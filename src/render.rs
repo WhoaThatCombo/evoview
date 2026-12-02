@@ -1939,6 +1939,13 @@ impl Default for ViewOpts {
 /// the navigation block, free-look owns WASD Q E.
 pub const KEYS: &str = "\
 KEYS
+  driving  (track drive: the original Assetto Corsa's keys) arrows drive, Z / X gear down / up,
+           Space handbrake, H horn, L lights, Esc pause menu (car setup, pits, quit)
+  cameras  F1 / C the car's driving cameras (Shift back), F6 its onboard cameras,
+           F3 TV cameras, F5 orbit, F7 free (WASD, Q / E, right mouse), Ctrl + / - field of view
+  toggles  Ctrl+A ABS, Ctrl+T traction control, Ctrl+H hide the HUD, Ctrl+O back to the pits,
+           F9 leaderboard, Ctrl+Num 1 / 2 / 3 watch the previous / your / next car,
+           Ctrl+F2..F12 the effects below (plain F-keys are the cameras while driving)
   view     drag orbit, wheel zoom, F free-look (WASD move, Q/E down/up, Shift fast,
            Alt slow), G floor, L track lighting, C camera (replays), M mute
   car      H light switch (off / stage 1 / 2 / 3), B driver, V / Shift+V livery,
@@ -1953,7 +1960,7 @@ KEYS
            Left/J Right/L steer, Space handbrake, X / Z gear up / down,
            Y wipers, T DRS
   aids     (track drive) Numpad 7/1 TC up/down, 8/2 ABS up/down, 9/3 brake
-           bias front/rear; T / A switch TC / ABS off. Wheel: the game's own
+           bias front/rear; Ctrl+T / Ctrl+A switch TC / ABS off. Wheel: the game's own
            buttons, or --wheel-setup tc_up tc_down abs_up abs_down bias_up bias_down
   pad      (track drive, XInput; EVOVIEW_PAD=0 off) left stick steer, RT throttle,
            LT brake, A handbrake, RB / LB gear up / down, Y camera, X car lights,
@@ -2016,6 +2023,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut pad_drives = false;
     // Escape / Start: the pause menu and the car setup screen (pause.rs)
     let mut pause = crate::pause::Pause::new(opts.mp.is_some(), opts.pits.is_some());
+    // Ctrl+H: the driving HUD off (AC1's hide apps)
+    let mut hud_off = false;
     // EVOVIEW_PAUSE_DEMO=menu|setup[:<section>]: open on the menu (captures)
     if let Ok(v) = crate::envc::var("EVOVIEW_PAUSE_DEMO") {
         pause.toggle();
@@ -3201,6 +3210,128 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 }
                                 pit_used = true;
                             }
+                            // AC1's keyboard while driving (the original Assetto Corsa's
+                            // defaults: cfg\controllers\presets\Default.ini and its
+                            // fixed keys). Only in a track drive and not while flying;
+                            // the viewer's and replays' keys are as before.
+                            //   F1 / C  the car's driving cameras (Shift back)   F3 TV
+                            //   F5 orbit (pivot)   F6 the car's onboard cameras   F7 free
+                            //   F9 leaderboard   L lights   H horn   Space handbrake
+                            //   Ctrl+A ABS   Ctrl+T TC   Ctrl+H HUD   Ctrl+O back to the pits
+                            //   Ctrl + / - field of view   Ctrl+Num 1 / 2 / 3 cars
+                            //   Ctrl+F2..F12 the effects (F-keys outside a drive)
+                            let ctrl = held.contains(&KeyCode::ControlLeft) || held.contains(&KeyCode::ControlRight);
+                            let code = match (ctrl && opts.track_drive.is_some(), code) {
+                                (true, KeyCode::Numpad1) => KeyCode::Numpad4,
+                                (true, KeyCode::Numpad2) => KeyCode::Numpad5,
+                                (true, KeyCode::Numpad3) => KeyCode::Numpad6,
+                                (_, c) => c,
+                            };
+                            if pressed && !event.repeat && !pit_used && opts.track_drive.is_some() {
+                                // in the free camera WASD / Q / E / Ctrl fly it: only the
+                                // camera keys are AC1's there
+                                let free = follow == crate::camera::Follow::Free;
+                                let shift = held.contains(&KeyCode::ShiftLeft) || held.contains(&KeyCode::ShiftRight);
+                                let nc = car_cams.len();
+                                let set_cam = |cam_sel: &mut usize, sel: usize, follow: &mut crate::camera::Follow, title_at: &mut f32| {
+                                    *cam_sel = sel;
+                                    *follow = if sel == nc + 2 { crate::camera::Follow::Free } else { crate::camera::Follow::Chase };
+                                    println!("camera: {}", cam_name(sel));
+                                    *title_at = 1e9;
+                                };
+                                let mut used = true;
+                                match (ctrl, code) {
+                                    (false, KeyCode::F1 | KeyCode::KeyC) | (false, KeyCode::F6) => {
+                                        // F1 / C: the cameras you drive from; F6 the car's onboard ones
+                                        let want_drivable = code != KeyCode::F6;
+                                        let list: Vec<usize> = (0..nc).filter(|&i| car_cams[i].drivable == want_drivable).collect();
+                                        if list.is_empty() {
+                                            println!("camera: this car has no {} cameras", if want_drivable { "driving" } else { "onboard" });
+                                        } else {
+                                            let at = list.iter().position(|&i| i == cam_sel);
+                                            let k = match at {
+                                                Some(a) if shift => (a + list.len() - 1) % list.len(),
+                                                Some(a) => (a + 1) % list.len(),
+                                                None => 0,
+                                            };
+                                            set_cam(&mut cam_sel, list[k], &mut follow, &mut title_at);
+                                        }
+                                    }
+                                    (false, KeyCode::F2 | KeyCode::F3) => set_cam(&mut cam_sel, nc, &mut follow, &mut title_at),
+                                    (false, KeyCode::F5) => set_cam(&mut cam_sel, nc + 1, &mut follow, &mut title_at),
+                                    (false, KeyCode::F7) => {
+                                        if fly.is_none() {
+                                            let mut f = Fly::from_orbit(&cam);
+                                            f.speed = (hi - lo).length() * 0.45;
+                                            fly = Some(f);
+                                        }
+                                        looking = false;
+                                        set_cam(&mut cam_sel, nc + 2, &mut follow, &mut title_at);
+                                        println!("camera: free - WASD, Q / E, right mouse to look; F1 back to the car");
+                                    }
+                                    _ if free => used = false,
+                                    (false, KeyCode::F9) => {
+                                        if let Some(l) = opts.laps.as_mut() {
+                                            l.toggle_board();
+                                        }
+                                    }
+                                    (false, KeyCode::KeyL) => {
+                                        let n = crate::lights::STATE_NAMES.len() as u32;
+                                        fxst.lights = (fxst.lights + 1) % n;
+                                        materials.light_state = fxst.lights;
+                                        let name = crate::lights::STATE_NAMES[fxst.lights as usize];
+                                        println!("car lights: {name}");
+                                        window.set_title(&format!("{} · lights {name}", opts.title));
+                                    }
+                                    (true, KeyCode::KeyA) => {
+                                        if let Some((rc, _)) = opts.track_drive.as_mut().and_then(|td| td.rig.as_mut()) {
+                                            rc.abs_on = !rc.abs_on;
+                                            println!("drive: ABS {}{}", if rc.abs_on { "on" } else { "off" },
+                                                if rc.abs.is_none() { " (this car has none)" } else { "" });
+                                        }
+                                    }
+                                    (true, KeyCode::KeyT) => {
+                                        if let Some(td) = opts.track_drive.as_mut() {
+                                            if let Some((rc, _)) = td.rig.as_mut() {
+                                                rc.tc_on = !rc.tc_on;
+                                                td.tc = rc.tc_on;
+                                                println!("drive: traction control {}{}", if rc.tc_on { "on" } else { "off" },
+                                                    if rc.tc.is_none() { " (this car has none)" } else { "" });
+                                            } else {
+                                                td.tc = !td.tc;
+                                                println!("drive: traction control {}", if td.tc { "on" } else { "off" });
+                                            }
+                                        }
+                                    }
+                                    (true, KeyCode::KeyH) => {
+                                        hud_off = !hud_off;
+                                        println!("HUD {}", if hud_off { "hidden" } else { "shown" });
+                                    }
+                                    (true, KeyCode::KeyO) => {
+                                        if let (Some(pt), Some(td)) = (opts.pits.as_mut(), opts.track_drive.as_mut()) {
+                                            pt.key(crate::pits::Key::Garage, td);
+                                        }
+                                    }
+                                    (true, KeyCode::Equal | KeyCode::Minus) => {
+                                        // the field of view of the camera you are in
+                                        if let Some(c) = car_cams.get_mut(cam_sel) {
+                                            let d = if code == KeyCode::Equal { 1.0 } else { -1.0 };
+                                            c.fov = (c.fov + d).clamp(10.0, 120.0);
+                                            cam_applied = None;
+                                            println!("camera: {} field of view {:.0} deg", c.name, c.fov);
+                                        }
+                                    }
+                                    // AC1's plain keys that evoview used for other things:
+                                    // nothing now (A / T were ABS / TC, H the lights, F free
+                                    // look, the F-keys the effects)
+                                    (false, KeyCode::KeyA | KeyCode::KeyT | KeyCode::KeyH | KeyCode::KeyF
+                                        | KeyCode::F4 | KeyCode::F8 | KeyCode::F10 | KeyCode::F11 | KeyCode::F12) => {}
+                                    _ => used = false,
+                                }
+                                if used {
+                                    pit_used = true;
+                                }
+                            }
                             if pressed && !event.repeat && !pit_used {
                                 // drive-mode keys first; they shadow the viewer's
                                 // own bindings only while driving
@@ -4113,12 +4244,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 throttle: if k(KeyCode::ArrowUp) || crate::envc::var_os("EVOVIEW_AUTO_THROTTLE").is_some() { 1.0 } else { 0.0 },
                                 brake: if k(KeyCode::ArrowDown) { 1.0 } else { 0.0 },
                                 steer: (k(KeyCode::ArrowLeft) as i32 - k(KeyCode::ArrowRight) as i32) as f32,
-                                handbrake: k(KeyCode::ControlRight) || k(KeyCode::ControlLeft),
+                                handbrake: k(KeyCode::Space),
                                 analog: false,
                                 ..Default::default()
                             };
                             // keyboard box: PageUp / PageDown shift, End starts
-                            let keys = [k(KeyCode::PageUp), k(KeyCode::PageDown), k(KeyCode::End)];
+                            // (and AC1's X / Z)
+                            let keys = [k(KeyCode::PageUp) || k(KeyCode::KeyX), k(KeyCode::PageDown) || k(KeyCode::KeyZ), k(KeyCode::End)];
                             c.shift_up = keys[0] && !kb_prev[0];
                             c.shift_down = keys[1] && !kb_prev[1];
                             c.starter = keys[2] && !kb_prev[2];
@@ -4864,7 +4996,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             f.cam_pos = eye.to_array();
                             f.cam_fwd = cam_fwd.to_array();
                             f.cam_up = if cam_up == glam::Vec3::ZERO { [0.0, 1.0, 0.0] } else { cam_up.to_array() };
-                            f.horn = held.contains(&KeyCode::KeyK);
+                            f.horn = held.contains(&KeyCode::KeyH) || held.contains(&KeyCode::KeyK);
                             f.onboard = follow == crate::camera::Follow::Onboard
                                 || car_cams.get(cam_sel).map_or(false, |c| c.mode == 1 || c.mode == 4);
                             // the opponents' engines, the nearest few
@@ -5353,7 +5485,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 }
                             }
                         }
-                        if let Some(td) = opts.track_drive.as_ref().filter(|_| crate::envc::var_os("EVOVIEW_NO_HUD").is_none()) {
+                        if let Some(td) = opts.track_drive.as_ref().filter(|_| !hud_off && crate::envc::var_os("EVOVIEW_NO_HUD").is_none()) {
                             let rig = td.rig.as_ref().map(|(rc, _)| rc);
                             // watching another car: its own speed, rpm, gear and pedals
                             let viewed = view_ai.and_then(|k| opts.race.as_ref().and_then(|r| r.ai.get(k))).filter(|a| a.td.pos.y > -1000.0);
@@ -5447,14 +5579,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 crate::aids::draw(&mut hud, rc, aid_pop, aspect, cluster.rect(aspect));
                             }
                         }
-                        if let (Some(l), true) = (opts.laps.as_ref(), opts.track_drive.is_some() && crate::envc::var_os("EVOVIEW_NO_HUD").is_none()) {
+                        if let (Some(l), true) = (opts.laps.as_ref(), opts.track_drive.is_some() && !hud_off && crate::envc::var_os("EVOVIEW_NO_HUD").is_none()) {
                             l.draw(&mut hud, aspect);
                             if let Some(p) = opts.pits.as_mut() {
                                 p.sign_right = crate::laps::panel_rect(aspect).0 - 0.012 / aspect;
                             }
                         }
                         if let (Some(p), Some(td)) = (opts.pits.as_ref(), opts.track_drive.as_ref()) {
-                            if crate::envc::var_os("EVOVIEW_NO_HUD").is_none() {
+                            if !hud_off && crate::envc::var_os("EVOVIEW_NO_HUD").is_none() {
                                 p.draw(&mut hud, td, view_proj, aspect);
                             }
                         }
