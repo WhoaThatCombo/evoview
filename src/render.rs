@@ -1892,6 +1892,8 @@ pub struct ViewOpts {
     pub line_driver: Option<crate::trackdrive::LineDriver>,
     /// the driven car's id (its camera settings in Saved Games)
     pub car_id: Option<String>,
+    /// the track driven on (the setups folder files under it)
+    pub track_id: Option<String>,
     /// the driven car's pit lane, stop and garage (pits.rs)
     pub pits: Option<crate::pits::Pits>,
     /// the driven car's lap timing and the leaderboard (laps.rs)
@@ -1921,6 +1923,7 @@ impl Default for ViewOpts {
             line_driver: None,
             tv: None,
             car_id: None,
+            track_id: None,
             pits: None,
             laps: None,
             race: None,
@@ -1954,7 +1957,7 @@ KEYS
            buttons, or --wheel-setup tc_up tc_down abs_up abs_down bias_up bias_down
   pad      (track drive, XInput; EVOVIEW_PAD=0 off) left stick steer, RT throttle,
            LT brake, A handbrake, RB / LB gear up / down, Y camera, X car lights,
-           B pit limiter, Start pit menu (d-pad moves in it, A = OK), Back leaderboard,
+           B pit limiter, Start pause menu (d-pad moves, A picks, B back, RB / LB section), Back leaderboard,
            d-pad up / down TC, right / left ABS, left stick click starter,
            right stick held back to the pits. Touch the pad and it drives; a
            driving key hands the car back to the keyboard. Stick and arrow keys
@@ -1968,7 +1971,7 @@ KEYS
            Home/End speed, Insert brake pedal, Delete reverse
   replay   Space / P play, Left / Right 5 s (Shift 30 s), Up / Down or - = speed, , . scrub,
            R restart, C camera, [ ] car, Tab car list, ` hide the overlay; click / drag the timeline
-  Esc quit
+  Esc quit (driving: the pause menu - car setup, pit strategy, back to the pits, quit)
 ";
 
 pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: Vec<crate::load::Animation>, mut opts: ViewOpts) {
@@ -2011,6 +2014,18 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     };
     // the pad has the car (it was touched last; a driving key takes it back)
     let mut pad_drives = false;
+    // Escape / Start: the pause menu and the car setup screen (pause.rs)
+    let mut pause = crate::pause::Pause::new(opts.mp.is_some(), opts.pits.is_some());
+    // EVOVIEW_PAUSE_DEMO=menu|setup[:<section>]: open on the menu (captures)
+    if let Ok(v) = crate::envc::var("EVOVIEW_PAUSE_DEMO") {
+        pause.toggle();
+        if let Some(rest) = v.strip_prefix("setup") {
+            pause_cmd(crate::pause::Cmd::OpenSetup, &mut pause, &mut opts);
+            for _ in 0..rest.trim_start_matches(':').parse::<usize>().unwrap_or(0) {
+                pause.nav(crate::pause::Nav::NextTab);
+            }
+        }
+    }
     let mut pad_t = 0.0f64;
     // the arrow keys steer through the pad's assist (EVOVIEW_KEY_ASSIST=0:
     // the old rate limit and speed-scaled lock)
@@ -3114,6 +3129,37 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             } else {
                                 held.remove(&code);
                             }
+                            // the pause menu (pause.rs): Escape opens / closes it; while
+                            // it is up every key is its
+                            if opts.track_drive.is_some() && bench.is_none() {
+                                if pressed && code == KeyCode::Escape && !event.repeat && !pause.open {
+                                    pause.toggle();
+                                    return;
+                                }
+                                if pause.open {
+                                    if pressed {
+                                        use crate::pause::Nav;
+                                        let big = held.contains(&KeyCode::ShiftLeft) || held.contains(&KeyCode::ShiftRight);
+                                        let n = match code {
+                                            KeyCode::ArrowUp | KeyCode::KeyW => Some(Nav::Up),
+                                            KeyCode::ArrowDown | KeyCode::KeyS => Some(Nav::Down),
+                                            KeyCode::ArrowLeft | KeyCode::KeyA => Some(Nav::Left(big)),
+                                            KeyCode::ArrowRight | KeyCode::KeyD => Some(Nav::Right(big)),
+                                            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => Some(Nav::Ok),
+                                            KeyCode::Escape | KeyCode::Backspace => Some(Nav::Back),
+                                            KeyCode::KeyQ | KeyCode::PageUp | KeyCode::BracketLeft => Some(Nav::PrevTab),
+                                            KeyCode::KeyE | KeyCode::PageDown | KeyCode::BracketRight | KeyCode::Tab => Some(Nav::NextTab),
+                                            _ => None,
+                                        };
+                                        if let Some(cmd) = n.and_then(|n| pause.nav(n)) {
+                                            if pause_cmd(cmd, &mut pause, &mut opts) {
+                                                elwt.exit();
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
                             // the pit keys (pits.rs): P limiter, Tab menu, Home back to the pits;
                             // with the menu up the arrows, Enter and Backspace are its
                             // (Shift = big steps; held arrows repeat)
@@ -3635,6 +3681,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 let span = opts.playback.as_ref().map_or(0.0, |pb| pb.replay.captured());
                                 let end = (span - 0.01).max(0.0);
                                 match a {
+                                    Pause(id) => {
+                                        if let Some(cmd) = pause.click(id) {
+                                            if pause_cmd(cmd, &mut pause, &mut opts) {
+                                                elwt.exit();
+                                            }
+                                        }
+                                    }
                                     PlayPause => playing = !playing,
                                     Slower => play_speed = (play_speed * 0.5).max(0.125),
                                     Faster => play_speed = (play_speed * 2.0).min(16.0),
@@ -3824,6 +3877,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 }
                             });
                         last_frame = std::time::Instant::now();
+                        // the pause menu's picks made while the car was borrowed
+                        let mut pause_pending: Vec<crate::pause::Cmd> = Vec::new();
+                        pause.tick(dt);
                         fxst.time += dt;
                         crate::clouds::advance(dt);
                         if clock_run {
@@ -4084,7 +4140,32 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // the gamepad (pad.rs): touched, it has the car until a
                             // driving key is pressed; its buttons work either way
                             let pit_menu = opts.pits.as_ref().map_or(false, |p| p.menu);
-                            let pi = pad.as_mut().and_then(|p| p.read(dt, pit_menu));
+                            let mut pi = pad.as_mut().and_then(|p| p.read(dt, pit_menu || pause.open));
+                            // Start: the pause menu; with it up the d-pad moves, A picks,
+                            // B goes back (pad.rs puts them on its pit roles)
+                            if let Some(g) = pi.as_mut() {
+                                use crate::pause::Nav;
+                                let mut navs = Vec::new();
+                                if g.pit[1] {
+                                    if pause.open { navs.push(Nav::Back) } else { pause.toggle() }
+                                    g.pit[1] = false;
+                                }
+                                if pause.open {
+                                    for (i, n) in [(2, Nav::Up), (3, Nav::Down), (4, Nav::Left(false)), (5, Nav::Right(false)), (6, Nav::Ok), (0, Nav::Back)] {
+                                        if g.pit[i] {
+                                            navs.push(n);
+                                        }
+                                    }
+                                    if g.shift_up { navs.push(Nav::NextTab) }
+                                    if g.shift_down { navs.push(Nav::PrevTab) }
+                                    *g = crate::pad::PadInput::default();
+                                }
+                                for n in navs {
+                                    if let Some(cmd) = pause.nav(n) {
+                                        pause_pending.push(cmd);
+                                    }
+                                }
+                            }
                             match pi.as_ref() {
                                 Some(p) if p.touched => pad_drives = true,
                                 Some(_) if c.throttle > 0.0 || c.brake > 0.0 || c.steer != 0.0 || c.handbrake => pad_drives = false,
@@ -4191,9 +4272,19 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 }
                                 p.filter(&mut c, td);
                             }
+                            // the menu up: offline the world waits; online the car
+                            // is held on its brakes
+                            if pause.open {
+                                c.throttle = 0.0;
+                                c.brake = 1.0;
+                                c.steer = 0.0;
+                                c.handbrake = true;
+                            }
                             drop(seg.replace(crate::bench::cpu("h2 sim")));
                             let _t = crate::bench::cpu("car physics");
-                            td.step(&c, dt);
+                            if !pause.freezes() {
+                                td.step(&c, dt);
+                            }
                             // the pad's motors: tyre slip, kerbs, bumps, ABS (pad.rs)
                             if let Some(p) = pad.as_mut() {
                                 pad_t += dt as f64;
@@ -4203,10 +4294,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 };
                                 p.vibrate(lo, hi);
                             }
-                            if let Some(p) = opts.pits.as_mut() {
+                            if let (Some(p), false) = (opts.pits.as_mut(), pause.freezes()) {
                                 p.update(td, dt);
                             }
-                            if let Some(l) = opts.laps.as_mut() {
+                            if let (Some(l), false) = (opts.laps.as_mut(), pause.freezes()) {
                                 let in_pit = opts.pits.as_ref().map_or(false, |p| p.in_lane);
                                 l.step(td, in_pit, dt);
                             }
@@ -4347,7 +4438,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         }
                                     }
                                 }
-                                r.step(td, dt);
+                                if !pause.freezes() {
+                                    r.step(td, dt);
+                                }
                                 let _ai_rows = crate::bench::cpu("ai laps + rows");
                                 // their laps, and the board in race order
                                 if let Some(l) = opts.laps.as_mut() {
@@ -5364,6 +5457,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if crate::envc::var_os("EVOVIEW_NO_HUD").is_none() {
                                 p.draw(&mut hud, td, view_proj, aspect);
                             }
+                        }
+                        for cmd in pause_pending.drain(..) {
+                            if pause_cmd(cmd, &mut pause, &mut opts) {
+                                elwt.exit();
+                            }
+                        }
+                        if opts.track_drive.is_some() {
+                            pause.draw(&mut hud, aspect);
                         }
                         let hud_n = hud.upload(&device, &queue);
                         let frame = match bench_rt.as_ref() {
@@ -6844,4 +6945,70 @@ impl Pace {
             m
         }
     }
+}
+
+/// One pick from the pause menu (pause.rs); true = quit.
+fn pause_cmd(cmd: crate::pause::Cmd, pause: &mut crate::pause::Pause, opts: &mut ViewOpts) -> bool {
+    use crate::pause::Cmd;
+    let track = opts.track_id.clone().unwrap_or_else(|| "track".into());
+    // the sheet for the car as it runs, or `over` (bytes, name) instead
+    let sheet = |opts: &mut ViewOpts, over: Option<(&[u8], String)>| -> Result<crate::setup::Sheet, String> {
+        let pt = opts.pits.as_mut().ok_or("no car data here")?;
+        let names: Vec<String> = pt.car.compounds.iter().map(|c| c.name.clone()).collect();
+        let (vfs, p) = pt.car.aero_src.as_mut().ok_or("the car's data is not open")?;
+        crate::setup::sheet_for(vfs, p, &names, over)
+    };
+    match cmd {
+        Cmd::OpenSetup => match sheet(opts, None) {
+            Ok(s) => pause.show_setup(s),
+            Err(e) => pause.say(e),
+        },
+        Cmd::PitMenu => {
+            if let (Some(pt), Some(td)) = (opts.pits.as_mut(), opts.track_drive.as_mut()) {
+                if !pt.menu {
+                    pt.key(crate::pits::Key::Menu, td);
+                }
+            }
+        }
+        Cmd::Pits => {
+            if let (Some(pt), Some(td)) = (opts.pits.as_mut(), opts.track_drive.as_mut()) {
+                pt.key(crate::pits::Key::Garage, td);
+            }
+        }
+        Cmd::Apply(bytes) => match (opts.pits.as_mut(), opts.track_drive.as_mut()) {
+            (Some(pt), Some(td)) => match crate::setup::apply_live(td, pt, &bytes, &track) {
+                Ok(m) => {
+                    if let Some(s) = pause.sheet.as_mut() {
+                        s.commit();
+                    }
+                    pause.say(m);
+                    pause.open = false;
+                }
+                Err(e) => pause.say(e),
+            },
+            _ => pause.say("no car to put it on"),
+        },
+        Cmd::SaveCopy(bytes) => {
+            let screen = pause.sheet.as_ref().map_or("car".to_string(), |s| s.car_screen.clone());
+            match crate::setup::save(&bytes, &screen, &track, &crate::setup::copy_name()) {
+                Ok(p) => pause.say(format!("saved {}", p.display())),
+                Err(e) => pause.say(format!("could not save: {e}")),
+            }
+        }
+        Cmd::Load(path) => match std::fs::read(&path) {
+            Ok(d) => {
+                let name = path.file_stem().map_or("setup".into(), |s| s.to_string_lossy().to_string());
+                match sheet(opts, Some((&d, name.clone()))) {
+                    Ok(s) => {
+                        pause.show_setup(s);
+                        pause.say(format!("{name} loaded: Apply in the pits to drive it"));
+                    }
+                    Err(e) => pause.say(e),
+                }
+            }
+            Err(e) => pause.say(format!("{}: {e}", path.display())),
+        },
+        Cmd::Quit => return true,
+    }
+    false
 }

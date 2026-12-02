@@ -138,6 +138,8 @@ mod ffb;
 mod wheel;
 mod pad;
 mod padassist;
+mod pause;
+mod setup;
 mod evophys;
 mod rigcar;
 mod rigode;
@@ -1188,6 +1190,7 @@ fn play_loaded(rep: replay::Replay, mut scene: replayscene::Scene, name: String,
             tv: None,
             line_driver: None,
             car_id: None,
+            track_id: None,
             pits: None,
             laps: None,
             race: None,
@@ -1356,6 +1359,39 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     }
     if let Some(p) = pits.as_mut() {
         pits::start(&mut td, p);
+    }
+    // --setup-test: the setup screen's sheet for this car, every slider one
+    // step up, applied the way the pause menu applies it (setup.rs)
+    if flag("--setup-test").is_some() {
+        let Some(pt) = pits.as_mut() else { eprintln!("setup-test: no pit data"); return };
+        let names: Vec<String> = pt.car.compounds.iter().map(|c| c.name.clone()).collect();
+        let (vfs, p) = pt.car.aero_src.as_mut().unwrap();
+        let mut sh = match setup::sheet_for(vfs, p, &names, None) {
+            Ok(s) => s,
+            Err(e) => { eprintln!("setup-test: {e}"); return }
+        };
+        println!("setup-test: {} sliders from {} ({}), sections {:?}", sh.sliders.len(), sh.source, sh.car_screen, sh.sections());
+        for s in &sh.sliders {
+            println!("  {:12} {:16} {:28} {:>14}  [{} .. {} step {}{}]", s.section.name(), s.group, s.name, s.shown(), s.lim.min, s.lim.max, s.lim.step,
+                     if s.lim.unit.is_empty() { String::new() } else { format!(" {}", s.lim.unit) });
+        }
+        for s in sh.sliders.iter_mut() {
+            s.nudge(1.0);
+        }
+        let bytes = sh.encode();
+        let before = td.rig.as_ref().map(|(rc, _)| rc.arb());
+        match setup::apply_live(&mut td, pt, &bytes, track) {
+            Ok(m) => println!("setup-test: {m}"),
+            Err(e) => { eprintln!("setup-test: apply failed: {e}"); return }
+        }
+        let p2 = &pt.car.aero_src.as_ref().unwrap().1;
+        println!("setup-test: now {} (user setup {}), arb {:?} -> {:?}, car at ({:.1}, {:.1}, {:.1})",
+                 p2.setup_source, p2.user_setup, before, td.rig.as_ref().map(|(rc, _)| rc.arb()), td.pos.x, td.pos.y, td.pos.z);
+        for _ in 0..240 {
+            td.step(&trackdrive::Controls::default(), 1.0 / 60.0);
+        }
+        println!("setup-test: 4 s parked: speed {:.2} km/h, pos ({:.2}, {:.2}, {:.2}), finite {}", td.speed_kmh(), td.pos.x, td.pos.y, td.pos.z, td.pos.is_finite());
+        return;
     }
     // lap timing (laps.rs); scripted drivers' laps are not saved as PBs
     let scripted = flag("--drive-test").is_some() || flag("--bench").is_some() || crate::envc::var_os("EVOVIEW_DRIVE_LINE").is_some();
@@ -1540,6 +1576,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             line_driver: crate::envc::var_os("EVOVIEW_DRIVE_LINE").map(|_| trackdrive::racing_line(pkg, track)).filter(|l| l.len() >= 3).map(trackdrive::LineDriver::new),
             tv: Some(cams::TvDirector::new(cams::load_tv(pkg, track))),
             car_id: Some(car_id.to_string()),
+            track_id: Some(track.to_string()),
             pits,
             laps,
             race,

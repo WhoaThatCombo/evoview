@@ -24,6 +24,8 @@ pub enum Action {
     Watch(usize),
     /// Somewhere on the timeline, as a fraction of the replay.
     Seek(f32),
+    /// a pause menu / setup screen hotspot (pause.rs ids)
+    Pause(u32),
 }
 
 /// Screen-space quads, built fresh each frame. A HUD is a few hundred

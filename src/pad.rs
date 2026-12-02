@@ -11,7 +11,7 @@
 //!   left stick   steer            RT / LT   throttle / brake (analog)
 //!   A            handbrake        B         pit limiter
 //!   X            car lights       Y         camera
-//!   RB / LB      gear up / down   Start     pit menu     Back  leaderboard
+//!   RB / LB      gear up / down   Start     pause menu   Back  leaderboard
 //!   d-pad        TC up / down (up / down), ABS up / down (right / left);
 //!                with the pit menu up it moves in the menu and A is OK
 //!   left stick click  starter     right stick held  back to the pits
