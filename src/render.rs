@@ -1894,6 +1894,9 @@ pub struct ViewOpts {
     pub car_id: Option<String>,
     /// the track driven on (the setups folder files under it)
     pub track_id: Option<String>,
+    /// free roam (freeroam.rs): Places and saved spots in the pause menu
+    pub freeroam: bool,
+    pub places: Vec<(String, Vec3, f32)>,
     /// the driven car's pit lane, stop and garage (pits.rs)
     pub pits: Option<crate::pits::Pits>,
     /// the driven car's lap timing and the leaderboard (laps.rs)
@@ -1924,6 +1927,8 @@ impl Default for ViewOpts {
             tv: None,
             car_id: None,
             track_id: None,
+            freeroam: false,
+            places: Vec::new(),
             pits: None,
             laps: None,
             race: None,
@@ -2023,11 +2028,18 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut pad_drives = false;
     // Escape / Start: the pause menu and the car setup screen (pause.rs)
     let mut pause = crate::pause::Pause::new(opts.mp.is_some(), opts.pits.is_some());
+    pause.freeroam = opts.freeroam;
+    pause.places = std::mem::take(&mut opts.places);
     // Ctrl+H: the driving HUD off (AC1's hide apps)
     let mut hud_off = false;
     // EVOVIEW_PAUSE_DEMO=menu|setup[:<section>]: open on the menu (captures)
     if let Ok(v) = crate::envc::var("EVOVIEW_PAUSE_DEMO") {
         pause.toggle();
+        if v == "places" {
+            for n in [crate::pause::Nav::Down, crate::pause::Nav::Down, crate::pause::Nav::Ok] {
+                pause.nav(n);
+            }
+        }
         if let Some(rest) = v.strip_prefix("setup") {
             pause_cmd(crate::pause::Cmd::OpenSetup, &mut pause, &mut opts);
             for _ in 0..rest.trim_start_matches(':').parse::<usize>().unwrap_or(0) {
@@ -7140,6 +7152,31 @@ fn pause_cmd(cmd: crate::pause::Cmd, pause: &mut crate::pause::Pause, opts: &mut
             }
             Err(e) => pause.say(format!("{}: {e}", path.display())),
         },
+        Cmd::Teleport(i) => {
+            if let (Some((name, pos, yaw)), Some(td)) = (pause.places.get(i).cloned(), opts.track_drive.as_mut()) {
+                if td.place_from(pos, yaw, 1.5) {
+                    // out of the garage / the box: the crew lets go
+                    if let Some(pt) = opts.pits.as_mut() {
+                        pt.stage = crate::pits::Stage::Driving;
+                        pt.menu = false;
+                    }
+                    pause.say(format!("{} - drive on", name.trim_start_matches("★ ")));
+                } else {
+                    pause.say(format!("{name}: no ground to stand on there"));
+                }
+            }
+        }
+        Cmd::SaveSpot => {
+            if let Some(td) = opts.track_drive.as_ref() {
+                match crate::freeroam::save(&track, td.pos, td.yaw) {
+                    Ok(n) => {
+                        pause.places.insert(0, (format!("★ {n}"), td.pos, td.yaw));
+                        pause.say(format!("saved as {n} (Places)"));
+                    }
+                    Err(e) => pause.say(format!("could not save the spot: {e}")),
+                }
+            }
+        }
         Cmd::Quit => return true,
     }
     false

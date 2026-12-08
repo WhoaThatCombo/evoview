@@ -140,6 +140,7 @@ mod pad;
 mod padassist;
 mod pause;
 mod setup;
+mod freeroam;
 mod evophys;
 mod rigcar;
 mod rigode;
@@ -1191,6 +1192,8 @@ fn play_loaded(rep: replay::Replay, mut scene: replayscene::Scene, name: String,
             line_driver: None,
             car_id: None,
             track_id: None,
+            freeroam: false,
+            places: Vec::new(),
             pits: None,
             laps: None,
             race: None,
@@ -1318,6 +1321,15 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     td.set_aero(aero);
     td.set_aero_maps(aero_maps);
     let (at, yaw) = trackdrive::spawn_point(pkg, track).unwrap_or((glam::Vec3::ZERO, 0.0));
+    // free roam (freeroam.rs): no laps, no pit-lane penalties, Places in the menu
+    let roam = freeroam::enabled(track);
+    if roam {
+        if crate::envc::var_os("EVOVIEW_PIT_RULES").is_none() {
+            crate::envc::set_var("EVOVIEW_PIT_RULES", "off");
+        }
+        println!("free roam: no lap timing or pit-lane penalties; Esc > Places to move about");
+    }
+    let roam_start = (at, yaw);
     if !td.place(at, yaw) {
         eprintln!("no drivable surface at the spawn point ({:.0}, {:.0}, {:.0})", at.x, at.y, at.z);
     }
@@ -1360,6 +1372,11 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     if let Some(p) = pits.as_mut() {
         pits::start(&mut td, p);
     }
+    let places = if roam {
+        freeroam::places(track, Some(roam_start), pits.as_ref().and_then(|p| p.lane.as_ref()))
+    } else {
+        Vec::new()
+    };
     // --setup-test: the setup screen's sheet for this car, every slider one
     // step up, applied the way the pause menu applies it (setup.rs)
     if flag("--setup-test").is_some() {
@@ -1577,8 +1594,10 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             tv: Some(cams::TvDirector::new(cams::load_tv(pkg, track))),
             car_id: Some(car_id.to_string()),
             track_id: Some(track.to_string()),
+            freeroam: roam,
+            places,
             pits,
-            laps,
+            laps: if roam { None } else { laps },
             race,
             ai_slots: scene.slots.iter().skip(1).cloned().collect(),
             mp,

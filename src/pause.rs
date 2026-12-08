@@ -17,6 +17,7 @@ enum Screen {
     Main,
     Setup,
     Load,
+    Places,
 }
 
 /// What the menu asks the drive loop to do.
@@ -34,6 +35,10 @@ pub enum Cmd {
     SaveCopy(Vec<u8>),
     /// load this setup file into the sheet
     Load(std::path::PathBuf),
+    /// free roam: drive on from this place (index into `places`)
+    Teleport(usize),
+    /// free roam: keep where the car is as a place
+    SaveSpot,
     Quit,
 }
 
@@ -62,16 +67,21 @@ pub struct Pause {
     msg: Option<(String, f32)>,
     pub online: bool,
     pub has_pits: bool,
+    /// free roam (no laps, no penalties): the Places screen and saved spots
+    pub freeroam: bool,
+    /// where Places can put the car: (name, position, heading rad)
+    pub places: Vec<(String, glam::Vec3, f32)>,
 }
 
-const MAIN: [&str; 5] = ["Resume", "Car setup", "Pit strategy", "Back to the pits", "Quit evoview"];
+const MAIN: [&str; 7] = ["Resume", "Car setup", "Places", "Save this spot", "Pit strategy", "Back to the pits", "Quit evoview"];
 
 /// The setup screen's buttons under the sliders.
 const BUTTONS: [&str; 5] = ["Apply in the pits", "Save a copy", "Load a setup", "Undo changes", "Back"];
 
 impl Pause {
     pub fn new(online: bool, has_pits: bool) -> Pause {
-        Pause { open: false, screen: Screen::Main, row: 0, tab: 0, scroll: 0, sheet: None, loads: Vec::new(), msg: None, online, has_pits }
+        Pause { open: false, screen: Screen::Main, row: 0, tab: 0, scroll: 0, sheet: None, loads: Vec::new(), msg: None, online, has_pits,
+                freeroam: false, places: Vec::new() }
     }
 
     /// Whether the world stands still (offline, menu up).
@@ -110,7 +120,11 @@ impl Pause {
     }
 
     fn main_items(&self) -> Vec<usize> {
-        (0..MAIN.len()).filter(|&i| self.has_pits || !(i == 2 || i == 3)).collect()
+        (0..MAIN.len()).filter(|&i| match i {
+            2 | 3 => self.freeroam,
+            4 | 5 => self.has_pits,
+            _ => true,
+        }).collect()
     }
 
     fn sections(&self) -> Vec<Section> {
@@ -140,10 +154,21 @@ impl Pause {
                             }
                             1 => Some(Cmd::OpenSetup),
                             2 => {
+                                if self.places.is_empty() {
+                                    self.say("this track has no places yet: Save this spot adds one");
+                                } else {
+                                    self.screen = Screen::Places;
+                                    self.row = 0;
+                                    self.scroll = 0;
+                                }
+                                None
+                            }
+                            3 => Some(Cmd::SaveSpot),
+                            4 => {
                                 self.open = false;
                                 Some(Cmd::PitMenu)
                             }
-                            3 => {
+                            5 => {
                                 self.open = false;
                                 Some(Cmd::Pits)
                             }
@@ -232,6 +257,24 @@ impl Pause {
                 }
                 None
             }
+            Screen::Places => {
+                let n_rows = self.places.len().max(1);
+                match n {
+                    Nav::Up => self.row = (self.row + n_rows - 1) % n_rows,
+                    Nav::Down => self.row = (self.row + 1) % n_rows,
+                    Nav::Back | Nav::Left(_) => {
+                        self.screen = Screen::Main;
+                        self.row = 2;
+                    }
+                    Nav::Ok if self.row < self.places.len() => {
+                        self.open = false;
+                        self.screen = Screen::Main;
+                        return Some(Cmd::Teleport(self.row));
+                    }
+                    _ => {}
+                }
+                None
+            }
         }
     }
 
@@ -267,7 +310,14 @@ impl Pause {
         match self.screen {
             Screen::Main => self.draw_main(hud, aspect),
             Screen::Setup => self.draw_setup(hud, aspect),
-            Screen::Load => self.draw_load(hud, aspect),
+            Screen::Load => {
+                let names: Vec<String> = self.loads.iter().map(|l| l.1.clone()).collect();
+                self.draw_list(hud, aspect, "Load a setup", "Enter loads it into the sheet · Esc back", &names);
+            }
+            Screen::Places => {
+                let names: Vec<String> = self.places.iter().map(|p| p.0.clone()).collect();
+                self.draw_list(hud, aspect, "Places", "Enter drives on from there · Esc back", &names);
+            }
         }
         if let Some((m, ttl)) = self.msg.as_ref() {
             let fs = 0.015;
@@ -416,7 +466,7 @@ impl Pause {
         }
     }
 
-    fn draw_load(&mut self, hud: &mut Hud, aspect: f32) {
+    fn draw_list(&mut self, hud: &mut Hud, aspect: f32, title: &str, hint: &str, names: &[String]) {
         let (fs, rh) = (0.015, 0.036);
         let w = (0.8 / aspect).min(0.55);
         let max_rows = 16usize;
@@ -425,17 +475,16 @@ impl Pause {
         } else if self.row >= self.scroll + max_rows {
             self.scroll = self.row + 1 - max_rows;
         }
-        let shown = self.loads.len().min(max_rows);
+        let shown = names.len().min(max_rows);
         let h = 0.08 + shown as f32 * rh + 0.05;
         let (x, y0) = (0.5 - w * 0.5, 0.5 - h * 0.5);
         hud.panel(x, y0, w, h, 8.0, t::panel(0.97), t::line(1.0));
         let px = 0.022 / aspect;
-        hud.label("Load a setup", x + px, y0 + 0.02, fs * 1.3, Weight::Semibold, t::fg(1.0));
-        let hint = "Enter loads it into the sheet · Esc back";
+        hud.label(title, x + px, y0 + 0.02, fs * 1.3, Weight::Semibold, t::fg(1.0));
         let hw = hud.label_w(hint, fs * 0.75, Weight::Regular);
         hud.label(hint, x + w - px - hw, y0 + 0.03, fs * 0.75, Weight::Regular, t::dim2(1.0));
         let mut y = y0 + 0.075;
-        for (k, (_, name)) in self.loads.iter().enumerate().skip(self.scroll).take(max_rows) {
+        for (k, name) in names.iter().enumerate().skip(self.scroll).take(max_rows) {
             let sel = k == self.row;
             if sel {
                 hud.round_rect(x + px * 0.6, y, w - px * 1.2, rh - 0.004, 4.0, t::panel2(1.0));
@@ -467,7 +516,7 @@ mod tests {
         let mut o = Pause::new(true, false);
         o.toggle();
         assert!(!o.freezes());
-        // no pits: Resume, Car setup, Quit
+        // no pits, not free roam: Resume, Car setup, Quit
         o.nav(Nav::Down);
         o.nav(Nav::Down);
         assert!(matches!(o.nav(Nav::Ok), Some(Cmd::Quit)));
