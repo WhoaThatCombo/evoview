@@ -31,6 +31,41 @@ use glam::{Mat4, Vec2, Vec3};
 use std::collections::HashMap;
 
 const CELL: f32 = 6.0;
+/// A triangle whose box covers more than this many ground cells goes in
+/// the coarse grid (COARSE m cells) instead: a free roam map's terrain has
+/// triangles hundreds of metres across, and spread over 6 m cells one map
+/// made 96 million entries - 25 s of a 30 s load.
+const BIG_CELLS: i64 = 16;
+const COARSE: f32 = CELL * 8.0;
+
+/// The ground's cell maps: keyed by (x, z) cell, hashed the Fx way (one
+/// multiply a word). The std SipHash took most of a big map's 25 s ground
+/// build: a terrain triangle 300 m across goes into a thousand 6 m cells.
+pub type CellMap<V> = HashMap<(i32, i32), V, std::hash::BuildHasherDefault<FxHasher>>;
+
+#[derive(Default, Clone, Copy)]
+pub struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, b: &[u8]) {
+        for &x in b {
+            self.write_u64(x as u64);
+        }
+    }
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u64(i as u32 as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
 const G: f32 = 9.81;
 
 /// Sub-cells per grid cell side (1.5 m): see `Fine`.
@@ -56,7 +91,7 @@ const SPLIT: usize = 12;
 struct Fine {
     /// per cell (a, b): a whole list `idx[a..b]`, or with b = u32::MAX the
     /// SUB * SUB + 1 offsets `off[a..]` of its sub-cells' lists in `idx`
-    cell: HashMap<(i32, i32), (u32, u32)>,
+    cell: CellMap<(u32, u32)>,
     off: Vec<u32>,
     idx: Vec<u32>,
     /// cells cut, and their triangle entries before the cut
@@ -64,8 +99,8 @@ struct Fine {
 }
 
 impl Fine {
-    fn build(grid: &HashMap<(i32, i32), Vec<u32>>, verts: &[[f32; 3]], tris: &[[u32; 3]]) -> Fine {
-        let mut f = Fine { cell: HashMap::with_capacity(grid.len()), off: Vec::new(), idx: Vec::new(), split: (0, 0) };
+    fn build(grid: &CellMap<Vec<u32>>, verts: &[[f32; 3]], tris: &[[u32; 3]]) -> Fine {
+        let mut f = Fine { cell: CellMap::with_capacity_and_hasher(grid.len(), Default::default()), off: Vec::new(), idx: Vec::new(), split: (0, 0) };
         let mut bins: Vec<Vec<u32>> = vec![Vec::new(); SUB * SUB];
         for (&(gx, gz), list) in grid {
             if list.len() <= SPLIT {
@@ -132,11 +167,13 @@ pub struct Ground {
     /// wall segments (Collision.walls) and their XZ grid
     walls: Vec<[f32; 6]>,
     wall_src: Vec<String>,
-    wall_grid: HashMap<(i32, i32), Vec<u32>>,
+    wall_grid: CellMap<Vec<u32>>,
+    /// the big triangles, in COARSE m cells (BIG_CELLS)
+    coarse: CellMap<Vec<u32>>,
     verts: Vec<[f32; 3]>,
     tris: Vec<[u32; 3]>,
     surf: Vec<u16>,
-    grid: HashMap<(i32, i32), Vec<u32>>,
+    grid: CellMap<Vec<u32>>,
     /// the grid in sub-cells (then `grid` is empty, unless checking)
     fine: Option<Fine>,
     fine_check: bool,
@@ -172,7 +209,9 @@ impl Ground {
 
     /// `mode`: EVOVIEW_GROUND_FINE ("0": whole cells, "check": both).
     fn new_mode(c: &Collision, defs: &[SurfaceDef], mode: &str) -> Ground {
-        let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        let t_grid = std::time::Instant::now();
+        let mut grid: CellMap<Vec<u32>> = CellMap::default();
+        let mut coarse: CellMap<Vec<u32>> = CellMap::default();
         let mut big = 0usize;
         // WALL-category surfaces are never ground, however they lean: a
         // tyre pressed into Laguna's slanted barriers found 'ground' 0.4 m
@@ -199,8 +238,17 @@ impl Ground {
             let (x0, x1) = (p[0][0].min(p[1][0]).min(p[2][0]), p[0][0].max(p[1][0]).max(p[2][0]));
             let (z0, z1) = (p[0][2].min(p[1][2]).min(p[2][2]), p[0][2].max(p[1][2]).max(p[2][2]));
             let c = |v: f32| (v / CELL).floor() as i32;
-            if (c(x1) - c(x0)) * (c(z1) - c(z0)) > 4096 {
-                big += 1;
+            if (c(x1) - c(x0) + 1) as i64 * (c(z1) - c(z0) + 1) as i64 > BIG_CELLS {
+                let k = |v: f32| (v / COARSE).floor() as i32;
+                if (k(x1) - k(x0) + 1) as i64 * (k(z1) - k(z0) + 1) as i64 > 4096 {
+                    big += 1;
+                    continue;
+                }
+                for gz in k(z0)..=k(z1) {
+                    for gx in k(x0)..=k(x1) {
+                        coarse.entry((gx, gz)).or_default().push(ti as u32);
+                    }
+                }
                 continue;
             }
             for gz in c(z0)..=c(z1) {
@@ -233,7 +281,7 @@ impl Ground {
             println!("ground: {wall_tris} wall-surface triangle(s) are not ground (EVOVIEW_WALLS_AS_GROUND=1 keeps them)");
         }
         if big > 0 {
-            println!("ground: {big} triangle(s) over 4096 grid cells left out");
+            println!("ground: {big} triangle(s) over 4096 coarse cells left out");
         }
         // ⚠ Untagged static meshes (no surface_id) are what the track draws,
         // not what the game collides with: its walls are WALL-category
@@ -246,7 +294,7 @@ impl Ground {
         let has_walls = c.surfaces.iter().any(|s| def(s).map_or(false, |d| d.category == 2));
         let untagged_walls = !has_walls || crate::envc::var_os("EVOVIEW_UNTAGGED_WALLS").is_some();
         let mut dropped = 0usize;
-        let mut wall_grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        let mut wall_grid: CellMap<Vec<u32>> = CellMap::default();
         // EVOVIEW_WALL_DUMP="x,z,r": every wall segment within r m, kept or not
         let dump: Option<(f32, f32, f32)> = crate::envc::var("EVOVIEW_WALL_DUMP").ok().and_then(|v| {
             let p: Vec<f32> = v.split(',').filter_map(|a| a.trim().parse().ok()).collect();
@@ -307,6 +355,8 @@ impl Ground {
             b.extend_from_slice(bytemuck::cast_slice(&c.tris));
             let _ = std::fs::write(&p, b);
         }
+        crate::perf::add("ground: grids", t_grid.elapsed().as_secs_f64());
+        let t_ode = std::time::Instant::now();
         let tagged = if crate::envc::var_os("EVOVIEW_UNTAGGED_GROUND").is_some() { vec![false; c.surfaces.len()] } else { c.surfaces.iter().map(|s| !s.is_empty()).collect() };
         // the same triangles the grid keeps (no walls, nothing steep)
         let ode = crate::groundode::OdeGround::enabled().then(|| {
@@ -321,6 +371,7 @@ impl Ground {
             let tg = |ti: usize| c.tri_surf.get(ti).map_or(false, |&s| tagged.get(s as usize).copied().unwrap_or(false));
             crate::groundode::OdeGround::build(&c.verts, &c.tris, keep, tg)
         });
+        crate::perf::add("ground: ode", t_ode.elapsed().as_secs_f64());
         let fine_check = mode == "check";
         let t0 = std::time::Instant::now();
         let fine = (mode != "0").then(|| Fine::build(&grid, &c.verts, &c.tris));
@@ -333,10 +384,14 @@ impl Ground {
                          coarse as f32 * 4.0 / 1048576.0, (f.idx.len() + f.off.len()) as f32 * 4.0 / 1048576.0, t0.elapsed().as_secs_f32());
             }
             if !fine_check {
-                grid = HashMap::new();
+                grid = CellMap::default();
             }
         }
-        Ground { walls: c.walls.clone(), wall_src: c.wall_src.clone(), wall_grid, verts: c.verts.clone(), tris: c.tris.clone(),
+        crate::perf::add("ground: fine", t0.elapsed().as_secs_f64());
+        if crate::simprof::on() {
+            println!("ground: {} coarse cells, {} big-triangle entries", coarse.len(), coarse.values().map(|l| l.len()).sum::<usize>());
+        }
+        Ground { coarse, walls: c.walls.clone(), wall_src: c.wall_src.clone(), wall_grid, verts: c.verts.clone(), tris: c.tris.clone(),
                  surf: c.tri_surf.clone(), grid, fine, fine_check, grip, bump, rain, kind, vib, names: c.surfaces.clone(), tagged, ode }
     }
 
@@ -458,14 +513,15 @@ impl Ground {
         if let Some(o) = self.ode.as_ref() {
             return o.probe(x, z, top).map(|(y, n, ti)| Hit { y, n, surf: self.surf[ti as usize] });
         }
+        let big: &[u32] = self.coarse.get(&((x / COARSE).floor() as i32, (z / COARSE).floor() as i32)).map_or(&[], |l| l.as_slice());
         let Some(f) = self.fine.as_ref() else {
             let cell = ((x / CELL).floor() as i32, (z / CELL).floor() as i32);
-            return self.probe_list(self.grid.get(&cell)?, x, z, top);
+            return self.probe_list(&[self.grid.get(&cell).map_or(&[][..], |l| l.as_slice()), big], x, z, top);
         };
-        let h = f.list(x, z).and_then(|l| self.probe_list(l, x, z, top));
+        let h = self.probe_list(&[f.list(x, z).unwrap_or(&[]), big], x, z, top);
         if self.fine_check {
             let cell = ((x / CELL).floor() as i32, (z / CELL).floor() as i32);
-            let o = self.grid.get(&cell).and_then(|l| self.probe_list(l, x, z, top));
+            let o = self.probe_list(&[self.grid.get(&cell).map_or(&[][..], |l| l.as_slice()), big], x, z, top);
             let bits = |h: Option<Hit>| h.map(|h| (h.y.to_bits(), h.n.to_array().map(f32::to_bits), h.surf));
             assert!(bits(h) == bits(o), "ground probe ({x}, {z}, {top}): sub-cells {h:?}, whole cell {o:?}");
         }
@@ -480,9 +536,10 @@ impl Ground {
         }
     }
 
-    fn probe_list(&self, list: &[u32], x: f32, z: f32, top: f32) -> Option<Hit> {
+    /// The best hit over these triangle lists (the cell's, the coarse cell's).
+    fn probe_list(&self, lists: &[&[u32]], x: f32, z: f32, top: f32) -> Option<Hit> {
         let (mut best, mut best_t): (Option<Hit>, Option<Hit>) = (None, None);
-        for &ti in list {
+        for &ti in lists.iter().flat_map(|l| l.iter()) {
             let t = self.tris[ti as usize];
             let a = Vec3::from(self.verts[t[0] as usize]);
             let b = Vec3::from(self.verts[t[1] as usize]);
