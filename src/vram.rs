@@ -252,6 +252,8 @@ pub fn plan(base_bytes: u64, opp: &mut [TextureEntry], blob: &mut [u8], opp_mesh
     let need = |k: u32| base + 1.25 * (tex_bytes(opp, k) + opp_mesh) as f64 + PER_LOOK * looks as f64;
     let room = free - margin();
     if crate::envc::var_os("EVOVIEW_VRAM_LOG").is_some() {
+        println!("vram: plan inputs: base {:.1} MB, opponents' textures {:.1} MB + geometry {:.1} MB, {looks} look(s), {px:.0} px",
+                 base_bytes as f64 / MB, tex_bytes(opp, 0) as f64 / MB, opp_mesh as f64 / MB);
         let mut by: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
         let mut seen = std::collections::HashSet::new();
         for t in opp.iter().filter(|t| seen.insert(t.data)) {

@@ -72,7 +72,7 @@ pub async fn device() -> (wgpu::Device, wgpu::Queue) {
                 label: Some("device"),
                 required_features: wgpu::Features::TEXTURE_COMPRESSION_BC,
                 required_limits: crate::render::limits(&adapter),
-                memory_hints: Default::default(),
+                memory_hints: crate::render::memory_hints(),
             },
             None,
         )

@@ -1,7 +1,7 @@
 # Third-party notices
 
 evoview links 219 Rust crates, under the licence shown. Every one is used unmodified
-except `wgpu-core`, and nothing but `wgpu-core` is redistributed in source form (see
+except `wgpu-core` and `gpu-alloc`, and nothing but those two is redistributed in source form (see
 "Vendored source"); these are the obligations that travel with the compiled binary.
 
 The Apache-2.0 entries are why this file exists: Apache-2.0 section 4(d) requires the
@@ -46,6 +46,11 @@ cargo metadata --format-version 1 --all-features
   out of the command buffer registry first and releases the registry before walking the
   resources they use, instead of holding it throughout. `vendor/wgpu-core/PATCH.md`
   explains it; `vendor/wgpu-core/evoview-submit-registry.diff` is the change alone.
+- `vendor/gpu-alloc` is a patched copy of gpu-alloc 0.6.2 (MIT OR Apache-2.0, by
+  Zakarum, https://github.com/zakarumych/gpu-alloc). One change: long-lived blocks
+  come from its free-list allocator instead of its buddy allocator, which rounded
+  every texture and buffer up to a power of two. `vendor/gpu-alloc/PATCH.md`
+  explains it; `vendor/gpu-alloc/evoview-free-list.diff` is the change alone.
 
 ## Techniques
 

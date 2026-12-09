@@ -50,3 +50,9 @@ codegen-units = 1
 # the submit thread (src/submit.rs). Drop this and vendor/ when wgpu is upgraded.
 [patch.crates-io]
 wgpu-core = { path = "vendor/wgpu-core" }
+# gpu-alloc 0.6.2 with one change (vendor/gpu-alloc/PATCH.md): long-lived blocks
+# come from its free-list allocator instead of its buddy allocator, which rounds
+# every texture and buffer up to a power of two (a mip chain is 4/3 of a power
+# of two: half as much again). Drop it when wgpu no longer allocates through
+# gpu-alloc.
+gpu-alloc = { path = "vendor/gpu-alloc" }

@@ -2100,7 +2100,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
             // and takes the feature as enabled
             | if crate::fsr::wanted() { adapter.features() & wgpu::Features::SHADER_F16 } else { wgpu::Features::empty() },
         required_limits: crate::render::limits(&adapter),
-        memory_hints: Default::default(),
+        memory_hints: crate::render::memory_hints(),
     };
     // EVOVIEW_UPSCALER=dlss on a track: the device carries NGX's extensions
     // (dlss.rs); None falls back to the plain device and TAA
@@ -6932,6 +6932,19 @@ struct Targets {
     depth: wgpu::TextureView,
     depth_tex: wgpu::Texture,
     msaa: wgpu::TextureView,
+}
+
+/// How wgpu's Vulkan allocator takes device memory: in blocks of 8 MB
+/// growing to 64, anything of 8 MB or more in a block of its own
+/// (MemoryUsage). wgpu's default (Performance) starts at 128 MB blocks
+/// growing to 512 and left 150-300 MB more allocated than was in use;
+/// EVOVIEW_MEM_HINTS=perf brings it back for A/B runs. See also
+/// vendor/gpu-alloc/PATCH.md: the bigger part of the same saving.
+pub fn memory_hints() -> wgpu::MemoryHints {
+    match crate::envc::var("EVOVIEW_MEM_HINTS").ok().as_deref() {
+        Some("perf") => wgpu::MemoryHints::Performance,
+        _ => wgpu::MemoryHints::MemoryUsage,
+    }
 }
 
 fn make_targets(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, samples: u32) -> Targets {
