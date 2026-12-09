@@ -72,7 +72,7 @@ pub async fn device() -> (wgpu::Device, wgpu::Queue) {
                 label: Some("device"),
                 required_features: wgpu::Features::TEXTURE_COMPRESSION_BC,
                 required_limits: crate::render::limits(&adapter),
-                memory_hints: Default::default(),
+                memory_hints: crate::render::memory_hints(),
             },
             None,
         )
@@ -192,6 +192,8 @@ impl Still {
         });
         let (shadow_view, shadow_samp, shadow_layers) = crate::render::shadow_target_dim(
             &device, if hero { crate::render::hero_dim() } else { crate::render::SHADOW_DIM });
+        // (no driven car in a shot: a stand-in for its hero map)
+        let hero_shadow = crate::render::hero_shadow_target(&device, 1);
         // Rest pose unless the caller posed the skeleton, which is what makes an
         // animation checkable from a screenshot instead of only by eye.
         let identity: [f32; 16] = [
@@ -207,7 +209,7 @@ impl Still {
         let pipes = crate::render::build_pipeline(
             &device, format, &uniform_buf, 4, &materials.layout, &bone_buf,
             &materials.env_view, &materials.env_samp, &materials.brdf_view, &materials.lut_view,
-            &shadow_view, &shadow_samp, &light_buf, &clouds, None, [None; 3], None, &crate::rain::streak_view(&device, &queue, None));
+            &shadow_view, &hero_shadow, &shadow_samp, &light_buf, &clouds, None, [None; 3], None, &crate::rain::streak_view(&device, &queue, None));
         let far = shadows && !hero && outdoor && crate::render::cascades();
         if far {
             let mut lf = cam_u;
@@ -215,7 +217,7 @@ impl Still {
             queue.write_buffer(&pipes.light_buf_far, 0, bytemuck::bytes_of(&lf));
         }
         let track = crate::track::TrackRender::new(
-            &device, &queue, &car, format, 4, &shadow_view, &shadow_samp, &materials.lut_view, &materials,
+            &device, &queue, &car, format, 4, &shadow_view, &hero_shadow, &shadow_samp, &materials.lut_view, &materials,
             &clouds);
         if let Some(t) = track.as_ref() {
             t.update(&queue, vp, eye, true, &cam_u);

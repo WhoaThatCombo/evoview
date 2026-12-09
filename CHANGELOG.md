@@ -2,6 +2,33 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### A track session holds a quarter less VRAM
+
+`vendor/gpu-alloc`, `src/render.rs`, `src/vram.rs`, `src/track.rs`, the car
+and track shaders. Same picture to the bit (bench shots of Imola, Spa and a
+free roam mod at 1280x720 and 2560x1440, the showroom shot, all 12 lookcmp
+cars), same frame time, same driving (a 60 s line-driver lap of Imola prints
+the same state lines).
+
+- wgpu's Vulkan allocator gave every texture and buffer under 32 MB a
+  power-of-two block; a mip chain is 4/3 of one, so most textures took half
+  as much again. `vendor/gpu-alloc` (gpu-alloc 0.6.2, one change, PATCH.md
+  beside it) hands those out at their own size, and wgpu is asked for 8-64 MB
+  blocks instead of 128-512 MB ones (`EVOVIEW_GPU_BUDDY=1`,
+  `EVOVIEW_MEM_HINTS=perf`: as before).
+- The multisampled colour target is 1x1 when nothing is multisampled.
+- The driven car's hero shadow map is a 1024 x 1024 texture of its own
+  instead of a corner of a fourth 4096 x 4096 layer of the cascade array.
+- The VRAM planner is refitted (it assumed the old blocks and ran 1.3 to
+  2.3 GB over, dropping the other cars' mips with room to spare).
+
+| session, 2560x1440 | VRAM before | after |
+|---|---|---|
+| Imola, BMW M4 GT3 | 3,791 MB | 2,750 MB |
+| Spa, BMW M4 GT3 | 3,515 MB | 2,521 MB |
+| free roam mod (County Road 284), MX-5 | 2,682 MB | 2,004 MB |
+| showroom, BMW M4 GT3, 1920x1080 | 886 MB | 628 MB |
+
 ### Every splat layer draws its own maps; mods open on their own preset
 
 `src/material.rs`, `src/layers.rs`, `src/shader.wgsl`. Green and Blue layers

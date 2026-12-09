@@ -73,7 +73,7 @@ struct Frame {
     // middle cascade (layer 2): x on, y bias, z m/texel, w normal offset m
     light_vp_mid: mat4x4<f32>,
     shadow_mid: vec4<f32>,
-    // the driven car's hero map (layer 3): x uv scale into its corner
+    // the driven car's hero map (t_shadow_hero): x 1 when it is drawn
     // (0 = off), y bias, z m/texel, w normal offset m
     light_vp_hero: mat4x4<f32>,
     shadow_hero: vec4<f32>,
@@ -175,6 +175,8 @@ struct TrackMat {
 // the dry line cars leave in the wet (rain.rs dry_map): per 1 m cell, how
 // much drier than the rest of the track, wrapped at 256 cells
 @group(0) @binding(16) var t_dry: texture_2d<f32>;
+// the driven car's hero shadow map (render.rs hero_shadow_target)
+@group(0) @binding(19) var t_shadow_hero: texture_depth_2d;
 
 @group(1) @binding(0) var<uniform> mat: TrackMat;
 @group(1) @binding(1) var s_wrap: sampler;
@@ -855,6 +857,29 @@ fn pcf5(uv: vec2<f32>, z: f32, layer: i32) -> f32 {
     return sum / 144.0;
 }
 
+/// pcf5 of the hero map (a texture of its own, not a layer).
+fn pcf5_hero(uv: vec2<f32>, z: f32) -> f32 {
+    let dim = f32(textureDimensions(t_shadow_hero).x);
+    let inv = 1.0 / dim;
+    let p = uv * dim + 0.5;
+    let b = floor(p);
+    let s = p.x - b.x;
+    let t = p.y - b.y;
+    let uw = vec3<f32>(4.0 - 3.0 * s, 7.0, 1.0 + 3.0 * s);
+    let uo = vec3<f32>((3.0 - 2.0 * s) / uw.x - 2.0, (3.0 + s) / 7.0, s / uw.z + 2.0);
+    let vw = vec3<f32>(4.0 - 3.0 * t, 7.0, 1.0 + 3.0 * t);
+    let vo = vec3<f32>((3.0 - 2.0 * t) / vw.x - 2.0, (3.0 + t) / 7.0, t / vw.z + 2.0);
+    let base = (b - 0.5) * inv;
+    var sum = 0.0;
+    for (var j = 0; j < 3; j = j + 1) {
+        for (var i = 0; i < 3; i = i + 1) {
+            sum += uw[i] * vw[j] * textureSampleCompareLevel(t_shadow_hero, s_shadow,
+                base + vec2<f32>(uo[i], vo[j]) * inv, z);
+        }
+    }
+    return sum / 144.0;
+}
+
 /// The 3x3 tent as 4 bilinear compare taps (Castano), weights over 16: for
 /// the coarse cascades, whose texels make the 5x5 blur metres wide.
 fn pcf3(uv: vec2<f32>, z: f32, layer: i32) -> f32 {
@@ -925,8 +950,8 @@ fn shadow_layer(world: vec3<f32>, n: vec3<f32>, n_dot_l: f32, vp: mat4x4<f32>, s
     return vec2<f32>(pcf_k(uv, ndc.z - bias, layer, sc.x), edge);
 }
 
-/// The driven car's hero map: the car's own shadow, at ~6 mm a texel, in
-/// a corner of layer 3 (render.rs hero_light_matrix). 1 outside it.
+/// The driven car's hero map: the car's own shadow, at ~6 mm a texel
+/// (render.rs hero_light_matrix, hero_shadow_target). 1 outside it.
 fn hero_shadow(world: vec3<f32>, nl: vec3<f32>, ndl: f32) -> f32 {
     let sc = frame.shadow_hero;
     if (sc.x <= 0.0) {
@@ -939,7 +964,7 @@ fn hero_shadow(world: vec3<f32>, nl: vec3<f32>, ndl: f32) -> f32 {
     if (ndc.z <= 0.0 || ndc.z >= 1.0 || any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
         return 1.0;
     }
-    return pcf5(uv * sc.x, ndc.z - sc.y * (1.0 + 2.0 * slope), 3);
+    return pcf5_hero(uv * sc.x, ndc.z - sc.y * (1.0 + 2.0 * slope));
 }
 
 /// Sun shadow from the near map, handing over to the middle cascade at its

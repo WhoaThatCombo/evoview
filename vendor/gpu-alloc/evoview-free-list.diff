@@ -1,0 +1,43 @@
+--- a/src/allocator.rs
++++ b/src/allocator.rs
+@@ -35,6 +35,9 @@
+     minimal_buddy_size: u64,
+     initial_buddy_dedicated_size: u64,
+     buffer_device_address: bool,
++    /// evoview: EVOVIEW_GPU_BUDDY=1 keeps upstream's buddy allocator for
++    /// long-lived blocks (for A/B runs).
++    evoview_buddy: bool,
+ 
+     buddy_allocators: Box<[Option<BuddyAllocator<M>>]>,
+     freelist_allocators: Box<[Option<FreeListAllocator<M>>]>,
+@@ -77,7 +80,14 @@
+             "`non_coherent_atom_size` must fit host address space"
+         );
+ 
++        // evoview: see the field
++        #[cfg(feature = "std")]
++        let evoview_buddy = std::env::var_os("EVOVIEW_GPU_BUDDY").is_some();
++        #[cfg(not(feature = "std"))]
++        let evoview_buddy = false;
++
+         GpuAllocator {
++            evoview_buddy,
+             dedicated_threshold: config.dedicated_threshold,
+             preferred_dedicated_threshold: config
+                 .preferred_dedicated_threshold
+@@ -241,7 +251,14 @@
+                     let threshold = self.dedicated_threshold.min(heap.size() / 32);
+ 
+                     if request.size < threshold {
+-                        Strategy::Buddy
++                        // evoview: the buddy allocator rounds every block up
++                        // to a power of two; the free list gives the size
++                        // asked for (vendor/gpu-alloc/PATCH.md)
++                        if self.evoview_buddy {
++                            Strategy::Buddy
++                        } else {
++                            Strategy::FreeList
++                        }
+                     } else {
+                         Strategy::Dedicated
+                     }
