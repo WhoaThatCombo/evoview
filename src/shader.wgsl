@@ -65,7 +65,7 @@ struct Camera {
     // the middle cascade (layer 2): x on, y bias, z m/texel, w normal offset
     light_vp_mid: mat4x4<f32>,
     shadow_mid: vec4<f32>,
-    // the driven car's hero map (layer 3): x uv scale into its corner
+    // the driven car's hero map (t_shadow_hero): x 1 when it is drawn
     // (0 = off), y bias, z m/texel, w normal offset m
     light_vp_hero: mat4x4<f32>,
     shadow_hero: vec4<f32>,
@@ -168,6 +168,8 @@ struct Material {
 // the side windows' rain streak maps (rain.rs pack_streaks): layers vertical,
 // diagonal, horizontal flow; r arrival time, g alpha, b flow normal y
 @group(0) @binding(15) var t_streaks: texture_2d_array<f32>;
+// the driven car's hero shadow map (render.rs hero_shadow_target)
+@group(0) @binding(16) var t_shadow_hero: texture_depth_2d;
 @group(0) @binding(5) var shadow_samp: sampler_comparison;
 // The game's grading LUT: 32x32x64, studio in z 0..32, outdoor in 32..64.
 @group(0) @binding(6) var t_lut: texture_3d<f32>;
@@ -1046,6 +1048,42 @@ fn pcf5(uv: vec2<f32>, z: f32, dim: f32, layer: i32) -> f32 {
     return sum / 144.0;
 }
 
+/// pcf5 of the hero map (a texture of its own, not a layer).
+fn pcf5_hero(uv: vec2<f32>, z: f32, dim: f32) -> f32 {
+    let inv = 1.0 / dim;
+    let p = uv * dim;
+    var base = floor(p + 0.5);
+    let s = p.x + 0.5 - base.x;
+    let t = p.y + 0.5 - base.y;
+    base = (base - 0.5) * inv;
+
+    let uw0 = 4.0 - 3.0 * s;
+    let uw1 = 7.0;
+    let uw2 = 1.0 + 3.0 * s;
+    let u0 = (3.0 - 2.0 * s) / uw0 - 2.0;
+    let u1 = (3.0 + s) / uw1;
+    let u2 = s / uw2 + 2.0;
+
+    let vw0 = 4.0 - 3.0 * t;
+    let vw1 = 7.0;
+    let vw2 = 1.0 + 3.0 * t;
+    let v0 = (3.0 - 2.0 * t) / vw0 - 2.0;
+    let v1 = (3.0 + t) / vw1;
+    let v2 = t / vw2 + 2.0;
+
+    var sum = 0.0;
+    sum += uw0 * vw0 * textureSampleCompareLevel(t_shadow_hero, shadow_samp, base + vec2<f32>(u0, v0) * inv, z);
+    sum += uw1 * vw0 * textureSampleCompareLevel(t_shadow_hero, shadow_samp, base + vec2<f32>(u1, v0) * inv, z);
+    sum += uw2 * vw0 * textureSampleCompareLevel(t_shadow_hero, shadow_samp, base + vec2<f32>(u2, v0) * inv, z);
+    sum += uw0 * vw1 * textureSampleCompareLevel(t_shadow_hero, shadow_samp, base + vec2<f32>(u0, v1) * inv, z);
+    sum += uw1 * vw1 * textureSampleCompareLevel(t_shadow_hero, shadow_samp, base + vec2<f32>(u1, v1) * inv, z);
+    sum += uw2 * vw1 * textureSampleCompareLevel(t_shadow_hero, shadow_samp, base + vec2<f32>(u2, v1) * inv, z);
+    sum += uw0 * vw2 * textureSampleCompareLevel(t_shadow_hero, shadow_samp, base + vec2<f32>(u0, v2) * inv, z);
+    sum += uw1 * vw2 * textureSampleCompareLevel(t_shadow_hero, shadow_samp, base + vec2<f32>(u1, v2) * inv, z);
+    sum += uw2 * vw2 * textureSampleCompareLevel(t_shadow_hero, shadow_samp, base + vec2<f32>(u2, v2) * inv, z);
+    return sum / 144.0;
+}
+
 /// Sun visibility from the shadow map: 0 fully shadowed, 1 fully lit.
 ///
 /// ⚠ Slope-scaled bias, not a constant. A flat constant big enough to stop
@@ -1143,7 +1181,7 @@ fn car_sun_shadow(world: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
     if (ndc.z <= 0.0 || ndc.z >= 1.0 || any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
         return s;
     }
-    let h = pcf5(uv * sc.x, ndc.z - sc.y * (1.0 + 2.0 * slope), f32(textureDimensions(t_shadow).x), 3);
+    let h = pcf5_hero(uv * sc.x, ndc.z - sc.y * (1.0 + 2.0 * slope), f32(textureDimensions(t_shadow_hero).x));
     return min(s, h);
 }
 

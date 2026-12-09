@@ -56,7 +56,7 @@ pub struct Uniforms {
     /// bias, z metres per texel, w normal offset (m).
     pub light_vp_mid: [[f32; 4]; 4],
     pub shadow_mid: [f32; 4],
-    /// The driven car's hero map (layer 3, a HERO_DIM corner of it): world
+    /// The driven car's hero map (a HERO_DIM texture of its own): world
     /// -> light clip, and x on, y depth bias, z metres per texel, w normal
     /// offset (m). The car casts into this one only.
     pub light_vp_hero: [[f32; 4]; 4],
@@ -100,8 +100,10 @@ pub const SHADOW_MID_SNAP: f32 = 96.0;
 
 /// The array layers of the sun shadow map.
 pub const LAYER_MID: u32 = 2;
+/// The hero map's shadow pass. Not an array layer: the map is a texture of
+/// its own (`hero_shadow_target`).
 pub const LAYER_HERO: u32 = 3;
-pub const SHADOW_LAYERS: u32 = 4;
+pub const SHADOW_LAYERS: u32 = 3;
 
 /// Whether tracks get the middle cascade (EVOVIEW_SHADOW_MID=0 turns it off).
 pub fn mid_cascade() -> bool {
@@ -303,13 +305,31 @@ pub fn shadow_target(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Sampler
 
 /// Same, at a chosen edge size (the car hero map is HERO_DIM).
 ///
-/// Always a 2-layer array: layer 0 is the near map (or the car hero map),
-/// layer 1 the far cascade, 2 the middle one, 3 the driven car's hero map. Returns the sampling view (2D array), the
+/// Always an array: layer 0 is the near map (or the showroom's car map),
+/// layer 1 the far cascade, 2 the middle one (the driven car's hero map is
+/// `hero_shadow_target`). Returns the sampling view (2D array), the
 /// sampler, and one render view per layer for the shadow passes.
 pub fn shadow_target_dim(device: &wgpu::Device, dim: u32)
         -> (wgpu::TextureView, wgpu::Sampler, Vec<wgpu::TextureView>) {
     let (v, s, l, _) = shadow_target_tex(device, dim);
     (v, s, l)
+}
+
+/// The driven car's hero shadow map, `dim` square, as the one view the hero
+/// pass draws into and the shaders sample. It was a HERO_DIM corner of a
+/// fourth SHADOW_DIM layer of the cascade array: 64 MB for the 4 MB in use.
+/// 1 x 1 where no hero map is drawn (never sampled: shadow_hero.x is 0).
+pub fn hero_shadow_target(device: &wgpu::Device, dim: u32) -> wgpu::TextureView {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shadow map (hero)"),
+        size: wgpu::Extent3d { width: dim, height: dim, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    }).create_view(&Default::default())
 }
 
 /// shadow_target_dim and the texture itself (COPY_DST, for the cached
@@ -1303,6 +1323,7 @@ pub fn build_pipeline(
     brdf_view: &wgpu::TextureView,
     lut_view: &wgpu::TextureView,
     shadow_view: &wgpu::TextureView,
+    hero_shadow: &wgpu::TextureView,
     shadow_samp: &wgpu::Sampler,
     light_buf: &wgpu::Buffer,
     clouds: &crate::clouds::CloudGpu,
@@ -1429,6 +1450,8 @@ pub fn build_pipeline(
             wgpu::BindGroupLayoutEntry { binding: 14, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
             // the side windows' streak maps (rain::pack_streaks), 3 layers
             wgpu::BindGroupLayoutEntry { binding: 15, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
+            // the driven car's hero shadow map (hero_shadow_target)
+            wgpu::BindGroupLayoutEntry { binding: 16, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
         ],
     });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1472,6 +1495,7 @@ pub fn build_pipeline(
             wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(rain_views[2]) },
             wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(copy_view) },
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(streaks) },
+            wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(hero_shadow) },
         ],
     });
     // ⚠ The shadow pass reuses `vs_main` unchanged by binding a DIFFERENT
@@ -1499,6 +1523,8 @@ pub fn build_pipeline(
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
+    // (and for the hero map, which its own pass writes)
+    let dummy_hero_view = dummy_shadow.create_view(&Default::default());
     // the far, middle and hero cascades' light cameras: same layout, their
     // own buffers
     let light_bg = |label: &str| {
@@ -1528,6 +1554,7 @@ pub fn build_pipeline(
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(rain_views[2]) },
                 wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(copy_view) },
                 wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(streaks) },
+                wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dummy_hero_view) },
             ],
         });
         (buf, bg)
@@ -1554,6 +1581,7 @@ pub fn build_pipeline(
             wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(rain_views[2]) },
             wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(copy_view) },
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(streaks) },
+            wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dummy_hero_view) },
         ],
     });
     let bone_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2268,10 +2296,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // EVOVIEW_SHADOW_CACHE=0 draws it all every frame again.
     let cached = opts.track_drive.is_some() && shadows_on && !hero_on
         && crate::envc::var("EVOVIEW_SHADOW_CACHE").map_or(true, |v| v != "0");
-    // With the car in its own hero map (layer 3) the near cascade holds the
+    // With the car in its own hero map the near cascade holds the
     // scenery alone: drawn straight into its layer when the cell changes, no
     // cache texture and no 64 MB copy a frame.
     let dhero = cached && drive_hero() && opts.playback.is_none();
+    let hero_shadow = hero_shadow_target(&device, if dhero { hero_dim() } else { 1 });
     let make_shadow_cache = |device: &wgpu::Device| {
         let t = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadow cache"),
@@ -2340,7 +2369,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         build_pipeline(
             &device, scene_format, &uniform_buf, samples, &materials.layout, &bone_buf,
             &materials.env_view, &materials.env_samp, &materials.brdf_view, &materials.lut_view,
-            &shadow_view, &shadow_samp, &light_buf, &clouds, probe.as_ref().map(|p| &p.cube),
+            &shadow_view, &hero_shadow, &shadow_samp, &light_buf, &clouds, probe.as_ref().map(|p| &p.cube),
             [rain_views[0].as_deref(), rain_views[1].as_deref(), rain_views[2].as_deref()],
             scene_copy.as_ref().map(|c| &c.view), &streak_view)
     });
@@ -2384,7 +2413,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // Track geometry gets its own pipeline; None for a car on its own.
     crate::perf::vram_note("car fx");
     let track = crate::track::TrackRender::new(
-        &device, &queue, &car, scene_format, samples, &shadow_view, &shadow_samp, &materials.lut_view, &materials,
+        &device, &queue, &car, scene_format, samples, &shadow_view, &hero_shadow, &shadow_samp, &materials.lut_view, &materials,
         &clouds);
 
     // Manual animation control. Each take has its own open/closed target and
@@ -5219,7 +5248,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let (m, texel) = hero_light_matrix(c, (hi - lo).length() * 0.5);
                             cam_u.light_vp_hero = m.to_cols_array_2d();
                             // y: ~1 cm of depth bias in its ~70 m box
-                            cam_u.shadow_hero = [hero_dim() as f32 / shadow_dim as f32, 0.00015, texel,
+                            cam_u.shadow_hero = [1.0, 0.00015, texel,
                                                  2.0 * texel];
                             m
                         });
@@ -5717,7 +5746,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 jobs.push((LAYER_MID as usize, &shadow_layers[LAYER_MID as usize], true, far_what));
                             }
                             if hero_vp.is_some() {
-                                jobs.push((LAYER_HERO as usize, &shadow_layers[LAYER_HERO as usize], true, 4));
+                                jobs.push((LAYER_HERO as usize, &hero_shadow, true, 4));
                             }
                             if cache_dirty && shadow_dirty {
                                 shadow_cache_vp = Some(light_vp);
@@ -5852,11 +5881,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     2 => &pipes_all.light_x[0].1,
                                     _ => &pipes_all.light_x[1].1,
                                 }, &[]);
-                                // the hero map is a HERO_DIM corner of its layer
-                                if layer == LAYER_HERO as usize {
-                                    let d = hero_dim().min(shadow_dim) as f32;
-                                    sp.set_viewport(0.0, 0.0, d, d, 0.0, 1.0);
-                                }
                                 // the culler's slot for this cascade (5: the middle one)
                                 let cslot = if layer == LAYER_MID as usize { 5 } else { layer };
                                 // this map's light box: a moving car's mesh whose
@@ -7033,8 +7057,8 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 
 pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     let have = adapter.limits().max_sampled_textures_per_shader_stage;
-    if have < 21 {
-        eprintln!("warning: this GPU allows {have} textures per shader stage; the car shader needs 21 (18 + the effects' FunctionMask2, Dirt_Map)");
+    if have < 22 {
+        eprintln!("warning: this GPU allows {have} textures per shader stage; the car shader needs 22 (19 + the effects' FunctionMask2, Dirt_Map)");
     }
     wgpu::Limits {
         max_sampled_textures_per_shader_stage: have.min(32).max(16),

@@ -1992,6 +1992,7 @@ impl TrackRender {
         format: wgpu::TextureFormat,
         samples: u32,
         shadow_view: &wgpu::TextureView,
+        hero_shadow: &wgpu::TextureView,
         shadow_samp: &wgpu::Sampler,
         lut_view: &wgpu::TextureView,
         materials: &crate::material::Materials,
@@ -2099,6 +2100,17 @@ impl TrackRender {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // the driven car's hero shadow map (render.rs hero_shadow_target)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 19,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -2286,6 +2298,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
             ],
         });
         // the car's mirrors (render.rs): the same frame, another camera
@@ -2318,6 +2331,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
             ],
         });
 
@@ -2351,6 +2365,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
             ],
         });
 
@@ -2384,6 +2399,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
             ],
         });
 
@@ -2400,6 +2416,8 @@ impl TrackRender {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
+        // (and for the hero map, which a shadow pass writes too)
+        let hero_standin = crate::render::hero_shadow_target(device, 1);
         let shadow_bufs: [wgpu::Buffer; 3] = std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("track shadow frame"),
             size: std::mem::size_of::<FrameUniform>() as u64,
@@ -2429,6 +2447,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&hero_standin) },
             ],
         }));
 
