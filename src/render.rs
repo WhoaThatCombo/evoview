@@ -2348,7 +2348,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    crate::perf::vram_note("before clouds");
     let clouds = crate::clouds::CloudGpu::new(&device, &queue, &car);
+    crate::perf::vram_note("clouds");
     // HDR on tracks (EVOVIEW_HDR=0 off): every pipeline drawing into the
     // main pass targets scene_format
     let hdr = opts.start_fly && crate::envc::var("EVOVIEW_HDR").map_or(true, |v| v != "0");
@@ -2381,6 +2383,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut probe = (opts.track_drive.is_some() && hdr
         && crate::envc::var("EVOVIEW_PROBE").map_or(true, |v| v != "0"))
         .then(|| crate::probe::Probe::new(&device, &queue, scene_format, samples));
+    crate::perf::vram_note("probe");
     let pipes = crate::perf::time("pipeline creation", || {
         build_pipeline(
             &device, scene_format, &uniform_buf, samples, &materials.layout, &bone_buf,

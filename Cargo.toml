@@ -39,6 +39,10 @@ opt-level = 3
 [features]
 # simprof.rs: count heap allocations per sim step (a counting global allocator)
 alloc-count = []
+# perf.rs ramtrace: who holds every live heap block of 2 MB or more
+# (EVOVIEW_RAM_LOG=1 prints them at bench frame 100, as addresses for a
+# linker map: tools/ramtrace.py)
+ram-trace = []
 
 [profile.release]
 lto = true
