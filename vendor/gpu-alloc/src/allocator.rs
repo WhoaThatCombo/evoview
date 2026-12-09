@@ -38,6 +38,11 @@ pub struct GpuAllocator<M> {
     /// evoview: EVOVIEW_GPU_BUDDY=1 keeps upstream's buddy allocator for
     /// long-lived blocks (for A/B runs).
     evoview_buddy: bool,
+    /// evoview: host-visible memory (staging, mapped buffers) keeps
+    /// wgpu's Performance block sizes even under MemoryHints::MemoryUsage;
+    /// small host blocks raised the process working set by ~600 MB.
+    /// EVOVIEW_GPU_HOST_SMALL=1 turns this off (for A/B runs).
+    evoview_host_big: bool,
 
     buddy_allocators: Box<[Option<BuddyAllocator<M>>]>,
     freelist_allocators: Box<[Option<FreeListAllocator<M>>]>,
@@ -85,9 +90,14 @@ where
         let evoview_buddy = std::env::var_os("EVOVIEW_GPU_BUDDY").is_some();
         #[cfg(not(feature = "std"))]
         let evoview_buddy = false;
+        #[cfg(feature = "std")]
+        let evoview_host_big = std::env::var_os("EVOVIEW_GPU_HOST_SMALL").is_none();
+        #[cfg(not(feature = "std"))]
+        let evoview_host_big = true;
 
         GpuAllocator {
             evoview_buddy,
+            evoview_host_big,
             dedicated_threshold: config.dedicated_threshold,
             preferred_dedicated_threshold: config
                 .preferred_dedicated_threshold
@@ -219,6 +229,12 @@ where
                 continue;
             }
 
+            // evoview: see `evoview_host_big`
+            let host_big = self.evoview_host_big
+                && memory_type.props.contains(MemoryPropertyFlags::HOST_VISIBLE);
+            const MB: u64 = 1024 * 1024;
+            let big = |v: u64, perf: u64| if host_big { v.max(perf) } else { v };
+
             let atom_mask = if host_visible_non_coherent(memory_type.props) {
                 self.non_coherent_atom_mask
             } else {
@@ -239,7 +255,7 @@ where
                     Strategy::Dedicated
                 }
                 (_, true) => {
-                    let threshold = self.transient_dedicated_threshold.min(heap.size() / 32);
+                    let threshold = big(self.transient_dedicated_threshold, 128 * MB).min(heap.size() / 32);
 
                     if request.size < threshold {
                         Strategy::FreeList
@@ -248,7 +264,7 @@ where
                     }
                 }
                 (_, false) => {
-                    let threshold = self.dedicated_threshold.min(heap.size() / 32);
+                    let threshold = big(self.dedicated_threshold, 32 * MB).min(heap.size() / 32);
 
                     if request.size < threshold {
                         // evoview: the buddy allocator rounds every block up
@@ -299,7 +315,7 @@ where
                         Some(allocator) => allocator,
                         slot => {
                             let starting_free_list_chunk = match align_down(
-                                self.starting_free_list_chunk.min(heap.size() / 32),
+                                big(self.starting_free_list_chunk, 128 * MB).min(heap.size() / 32),
                                 atom_mask,
                             ) {
                                 0 => atom_mask,
@@ -307,9 +323,9 @@ where
                             };
 
                             let final_free_list_chunk = match align_down(
-                                self.final_free_list_chunk
-                                    .max(self.starting_free_list_chunk)
-                                    .max(self.transient_dedicated_threshold)
+                                big(self.final_free_list_chunk, 512 * MB)
+                                    .max(big(self.starting_free_list_chunk, 128 * MB))
+                                    .max(big(self.transient_dedicated_threshold, 128 * MB))
                                     .min(heap.size() / 32),
                                 atom_mask,
                             ) {

@@ -56,3 +56,12 @@ driver when nothing is left in it. Same scene: 2,814 MB with `MemoryHints::Memor
 
 When wgpu stops allocating through gpu-alloc (wgpu's own plan, gfx-rs/wgpu#5925, is to move the Vulkan backend
 to `gpu-allocator`), or when gpu-alloc lets the caller choose the strategy.
+
+## Second change: host-visible memory keeps wgpu's Performance block sizes
+
+`MemoryHints::MemoryUsage` also shrank the blocks for host-visible memory (staging and mapped buffers): 16 MB
+transient threshold, 8-64 MB free-list chunks. Together with evoview's 96 MB staging cap that raised the process
+working set while driving on Imola from ~0.82 GB to ~1.42 GB. Memory types with `HOST_VISIBLE` now use the
+Performance values (128 MB transient threshold, 32 MB dedicated threshold, 128-512 MB chunks); device-local memory
+keeps the small blocks and the VRAM saving. Imola: 2.50 GB VRAM, 0.84 GB working set; pictures identical.
+`EVOVIEW_GPU_HOST_SMALL=1` turns it off.
