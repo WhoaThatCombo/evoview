@@ -415,14 +415,55 @@ pub(crate) fn upload_rc(
 /// Bytes written since the last flush, counted per `Materials::build`.
 static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Set while a session's first scene is uploaded (render::run, until its
+/// setup is done): staging is then kept under STAGING_LIMIT, counted before
+/// each write (`stage`).
+///
+/// ⚠ Why the limit is what it is. Staging memory is system RAM, handed out
+/// by wgpu from blocks of 128 MB, then 256, then 510 (1/32 of the heap),
+/// each new block twice the last - and the LAST block made is never given
+/// back. With up to 256 MB (plus one texture) in flight the load always
+/// reached the 510 MB block, which then stayed committed AND resident for
+/// the whole session: ~0.5 GB of the working set while driving, on every
+/// track. Kept under 96 MB the first 128 MB block is the only one made.
+/// After the load (a livery switch, a late joiner's car) the old rule
+/// stands: 256 MB, counted after the write, so no extra wait mid-session.
+pub(crate) static FIRST_LOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// (96, not 128: the writes nobody counts - cloud noise, irradiance, glyph
+// atlases - need room in the block too)
+const STAGING_LIMIT: u64 = 96 << 20;
+
+fn submit_staging(device: &wgpu::Device, queue: &wgpu::Queue) {
+    PENDING.store(0, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    queue.submit(std::iter::empty());
+    device.poll(wgpu::Maintain::Wait);
+    crate::perf::add("tex upload: staging flush", t.elapsed().as_secs_f64());
+}
+
+/// Before writing `bytes` to the GPU during the first load (a texture's
+/// levels, a buffer made with its contents): submit what is in flight first
+/// if this would take it past the limit. Does nothing after the load.
+pub(crate) fn stage(device: &wgpu::Device, queue: &wgpu::Queue, bytes: u64) {
+    use std::sync::atomic::Ordering;
+    if !FIRST_LOAD.load(Ordering::Relaxed) {
+        return;
+    }
+    let pending = PENDING.load(Ordering::Relaxed);
+    if pending > 0 && pending + bytes > STAGING_LIMIT {
+        submit_staging(device, queue);
+    }
+    PENDING.fetch_add(bytes, Ordering::Relaxed);
+}
+
 fn flush_staging(device: &wgpu::Device, queue: &wgpu::Queue, bytes: u64) {
     use std::sync::atomic::Ordering;
+    // (the first load counted these bytes before writing them: `stage`)
+    if FIRST_LOAD.load(Ordering::Relaxed) {
+        return;
+    }
     if PENDING.fetch_add(bytes, Ordering::Relaxed) + bytes >= 256 << 20 {
-        PENDING.store(0, Ordering::Relaxed);
-        let t = std::time::Instant::now();
-        queue.submit(std::iter::empty());
-        device.poll(wgpu::Maintain::Wait);
-        crate::perf::add("tex upload: staging flush", t.elapsed().as_secs_f64());
+        submit_staging(device, queue);
     }
 }
 
@@ -532,6 +573,7 @@ fn upload_texture(
         view_formats: &[],
     });
 
+    stage(device, queue, data.len() as u64);
     let mut off = 0usize;
     for (i, l) in t.levels.iter().take(count).enumerate() {
         let n = l.bytes as usize;
