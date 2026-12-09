@@ -93,18 +93,55 @@ pub struct TrackEnv {
     pub surface_defs: Vec<SurfaceDef>,
 }
 
+/// A Vec the track's colliders and the driving ground built from them
+/// (trackdrive::Ground) share: a clone is another handle on the same
+/// buffer, not a copy. A free roam map's 2.7 M triangles and 1.9 M walls
+/// were held twice from the load to the end of the renderer's setup.
+/// Writing through a handle that is not the only one copies first.
+pub struct SharedVec<T>(std::sync::Arc<Vec<T>>);
+
+impl<T> Default for SharedVec<T> {
+    fn default() -> Self {
+        SharedVec(Default::default())
+    }
+}
+
+impl<T> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        SharedVec(self.0.clone())
+    }
+}
+
+impl<T> std::ops::Deref for SharedVec<T> {
+    type Target = Vec<T>;
+    #[inline]
+    fn deref(&self) -> &Vec<T> {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for SharedVec<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
 /// World-space collider triangles, one surface index per triangle.
 #[derive(Default)]
 pub struct Collision {
-    pub verts: Vec<[f32; 3]>,
-    pub tris: Vec<[u32; 3]>,
-    pub tri_surf: Vec<u16>,
+    pub verts: SharedVec<[f32; 3]>,
+    pub tris: SharedVec<[u32; 3]>,
+    pub tri_surf: SharedVec<u16>,
     /// surface_id strings, indexed by tri_surf
     pub surfaces: Vec<String>,
     /// walls in XZ: [x0, z0, x1, z1, y low, y high]
-    pub walls: Vec<[f32; 6]>,
-    /// what each wall came from (a collider's or an instance's mesh path)
-    pub wall_src: Vec<String>,
+    pub walls: SharedVec<[f32; 6]>,
+    /// what each wall came from (a collider's or an instance's mesh path):
+    /// one string per source, shared by all its walls (a String each was
+    /// ~250 MB of the free roam map's 1.9 M walls, and as much again in the
+    /// ground's copy)
+    pub wall_src: SharedVec<std::sync::Arc<str>>,
     /// each wall's collider surface (index into `surfaces`), u16::MAX for
     /// an instance's box
     pub wall_surf: Vec<u16>,
@@ -1739,7 +1776,11 @@ struct CarpetSet {
     cells: HashMap<(i32, i32), Vec<u32>>,
     /// mean ground height of each cell, for a true 3D distance test
     cell_y: HashMap<(i32, i32), f32>,
-    rows: Vec<[f32; 20]>,
+    /// each tuft's matrix; its instance row is this and `tail`
+    rows: Vec<[f32; 16]>,
+    /// the last four floats of every row: facing, 0, and the tuft mesh's
+    /// height range (a copy per tuft was 16 bytes x 3 M on a free roam map)
+    tail: [f32; 4],
     last_eye: Shared<Option<glam::Vec3>>,
     /// the lodDistanceScale of the last upload
     last_scale: Shared<f32>,
@@ -1843,15 +1884,11 @@ impl CarpetSet {
         for (k, xf) in m.xforms.iter().enumerate() {
             let key = ((xf[12] / CARPET_CELL).floor() as i32, (xf[14] / CARPET_CELL).floor() as i32);
             cells.entry(key).or_default().push(k as u32);
-            let mut r = [0f32; 20];
-            r[..16].copy_from_slice(xf);
-            r[16] = m.facing as f32;
-            // the wind's height falloff (wind_rows does it for scene meshes):
-            // without bounds every tuft moved whole, its root sliding
-            r[18] = lo;
-            r[19] = hi;
-            rows.push(r);
+            rows.push(*xf);
         }
+        // the wind's height falloff (wind_rows does it for scene meshes):
+        // without bounds every tuft moved whole, its root sliding
+        let tail = [m.facing as f32, 0.0, lo, hi];
         let cell_y: HashMap<(i32, i32), f32> = cells
             .iter()
             .map(|(k, v)| (*k, v.iter().map(|&i| m.xforms[i as usize][13]).sum::<f32>() / v.len().max(1) as f32))
@@ -1863,6 +1900,7 @@ impl CarpetSet {
             cells,
             cell_y,
             rows,
+            tail,
             last_eye: Shared::new(None),
             last_scale: Shared::new(0.0),
             reach: last * 1.75,
@@ -1935,6 +1973,7 @@ impl CarpetSet {
                     }
                     let at = data[li].len();
                     data[li].extend_from_slice(row);
+                    data[li].extend_from_slice(&self.tail);
                     data[li][at + 3] = 1.0 - (cov.min(1.0) * 63.0).floor() / 63.0;
                     n[li] += 1;
                 };

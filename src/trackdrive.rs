@@ -165,14 +165,14 @@ impl Fine {
 
 pub struct Ground {
     /// wall segments (Collision.walls) and their XZ grid
-    walls: Vec<[f32; 6]>,
-    wall_src: Vec<String>,
+    walls: crate::track::SharedVec<[f32; 6]>,
+    wall_src: crate::track::SharedVec<std::sync::Arc<str>>,
     wall_grid: CellMap<Vec<u32>>,
     /// the big triangles, in COARSE m cells (BIG_CELLS)
     coarse: CellMap<Vec<u32>>,
-    verts: Vec<[f32; 3]>,
-    tris: Vec<[u32; 3]>,
-    surf: Vec<u16>,
+    verts: crate::track::SharedVec<[f32; 3]>,
+    tris: crate::track::SharedVec<[u32; 3]>,
+    surf: crate::track::SharedVec<u16>,
     grid: CellMap<Vec<u32>>,
     /// the grid in sub-cells (then `grid` is empty, unless checking)
     fine: Option<Fine>,
@@ -484,12 +484,12 @@ impl Ground {
                 }
             }
         }
-        best.map(|(_, i)| (self.wall_src.get(i).map_or("?", |s| s.as_str()), self.walls[i]))
+        best.map(|(_, i)| (self.wall_src.get(i).map_or("?", |s| &**s), self.walls[i]))
     }
 
     /// Wall segment `i`: its source and [x0, z0, x1, z1, y0, y1].
     pub fn wall(&self, i: u32) -> (&str, [f32; 6]) {
-        (self.wall_src.get(i as usize).map_or("?", |s| s.as_str()), self.walls[i as usize])
+        (self.wall_src.get(i as usize).map_or("?", |s| &**s), self.walls[i as usize])
     }
 
     pub fn surf_name(&self, s: u16) -> &str {
@@ -2881,8 +2881,7 @@ mod tests {
             seed ^= seed << 17;
             (seed >> 40) as f32 / (1u64 << 24) as f32
         };
-        let mut c = Collision { verts: Vec::new(), tris: Vec::new(), tri_surf: Vec::new(), surfaces: vec!["road".into(), String::new()],
-                                walls: Vec::new(), wall_src: Vec::new(), wall_surf: Vec::new() };
+        let mut c = Collision { surfaces: vec!["road".into(), String::new()], ..Default::default() };
         // a wavy 0.75 m lattice (shared edges), an untagged copy just above it
         let (n, step) = (64usize, 0.75f32);
         for layer in 0..2u16 {

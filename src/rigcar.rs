@@ -1979,15 +1979,7 @@ impl RigCar {
 /// A flat 4 x 4 km asphalt pad (50 m quads), for `pad_test`.
 pub fn flat_pad() -> Ground {
     let (n, s) = (80usize, 50.0f32);
-    let mut c = crate::track::Collision {
-        verts: Vec::new(),
-        tris: Vec::new(),
-        tri_surf: Vec::new(),
-        surfaces: vec!["pad_asphalt".into()],
-        walls: Vec::new(),
-        wall_src: Vec::new(),
-        wall_surf: Vec::new(),
-    };
+    let mut c = crate::track::Collision { surfaces: vec!["pad_asphalt".into()], ..Default::default() };
     let o = -(n as f32) * s * 0.5;
     for j in 0..=n {
         for i in 0..=n {

@@ -397,6 +397,9 @@ impl Bench {
         self.frame += 1;
         if matches!(self.frame, 1 | 2 | 10 | 100) {
             crate::perf::vram_note(&format!("frame {}", self.frame));
+            if self.frame == 100 {
+                crate::perf::ram_map("frame 100", true);
+            }
         }
         GPU.with(|g| {
             let mut g = g.borrow_mut();

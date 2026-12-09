@@ -779,12 +779,19 @@ impl GeomArena {
     }
 
     /// `zeros`: the bones of a split arena whose meshes have none.
-    fn flush(&mut self, device: &wgpu::Device, meshes: &mut [GpuMesh], zeros: Option<&std::sync::Arc<wgpu::Buffer>>) {
+    /// `queue`: the first load's, to count each buffer's staging copy
+    /// (material::stage).
+    fn flush(&mut self, device: &wgpu::Device, queue: Option<&wgpu::Queue>, meshes: &mut [GpuMesh], zeros: Option<&std::sync::Arc<wgpu::Buffer>>) {
         if self.members.is_empty() {
             return;
         }
-        let buf = |label: &str, bytes: &[u8], usage| std::sync::Arc::new(device.create_buffer_init(
-            &wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage }));
+        let buf = |label: &str, bytes: &[u8], usage| {
+            if let Some(q) = queue {
+                crate::material::stage(device, q, bytes.len() as u64);
+            }
+            std::sync::Arc::new(device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage }))
+        };
         let v = buf("track vertices", bytemuck::cast_slice(&self.verts), wgpu::BufferUsages::VERTEX);
         let e = buf("track vertices (colour, uv1)", bytemuck::cast_slice(&self.extra), wgpu::BufferUsages::VERTEX);
         let i = buf("track indices", bytemuck::cast_slice(&self.idx), wgpu::BufferUsages::INDEX);
@@ -893,7 +900,33 @@ pub fn build_scene(
     car: &Car,
     mats: Option<&Materials>,
 ) -> (Vec<GpuMesh>, Vec3, Vec3, u32) {
-    build_scene_impl(device, car, mats, false)
+    build_scene_impl(device, None, car, mats, false)
+}
+
+/// `build_scene` for a session's first scene, nothing else pending on the
+/// queue: the buffers' staging copies are let go as the upload goes.
+///
+/// Every buffer made with its contents (create_buffer_init) is written
+/// through a staging copy that lives until the next submit completes: all
+/// the scene's geometry a second time in system memory (1 GB on the
+/// Nordschleife) on top of the scene itself, at the load's peak. Counted
+/// and submitted with the textures' staging (material::stage).
+pub fn build_scene_flushing(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    car: &Car,
+    mats: Option<&Materials>,
+) -> (Vec<GpuMesh>, Vec3, Vec3, u32) {
+    let r = build_scene_impl(device, Some(queue), car, mats, false);
+    flush_scene_staging(device, queue);
+    r
+}
+
+fn flush_scene_staging(device: &wgpu::Device, queue: &wgpu::Queue) {
+    let t = std::time::Instant::now();
+    queue.submit(std::iter::empty());
+    device.poll(wgpu::Maintain::Wait);
+    crate::perf::add("scene upload: staging flush", t.elapsed().as_secs_f64());
 }
 
 /// `build_scene` for a car whose `Materials` do not exist yet (a late
@@ -902,7 +935,7 @@ pub fn build_scene(
 /// the fallback), turned into material indices by `resolve_materials` once
 /// the materials are built. Not for a track (its split streams need them).
 pub fn build_scene_deferred(device: &wgpu::Device, car: &Car) -> (Vec<GpuMesh>, Vec3, Vec3, u32) {
-    build_scene_impl(device, car, None, true)
+    build_scene_impl(device, None, car, None, true)
 }
 
 /// A `build_scene_deferred` result's draws pointed at `mats` - what
@@ -923,10 +956,19 @@ pub fn resolve_materials(car: &Car, meshes: &mut [GpuMesh], mats: &Materials) {
 
 fn build_scene_impl(
     device: &wgpu::Device,
+    // Some: submit as the upload goes (build_scene_flushing)
+    queue: Option<&wgpu::Queue>,
     car: &Car,
     mats: Option<&Materials>,
     defer: bool,
 ) -> (Vec<GpuMesh>, Vec3, Vec3, u32) {
+    // (a mesh counts before its buffers are made; one that joins a chunk
+    // counts again when the chunk is uploaded - early is harmless)
+    let stage = |bytes: usize| {
+        if let Some(q) = queue {
+            crate::material::stage(device, q, bytes as u64);
+        }
+    };
     // EVOVIEW_DET_LOG=1: what was loaded, one DS line per mesh, texture and
     // material with hashes of their data (two runs' lines diffed show a load
     // that did not repeat; DETERMINISM.md)
@@ -1038,6 +1080,7 @@ fn build_scene_impl(
             }
         }
         tris += (idx.len() / 3) as u32;
+        stage((verts.len() + idx.len()) * 4 + m.vertices as usize * 24 + m.xforms.len().max(1) * 80);
         // One draw per material batch. A mesh with no batches is drawn whole
         // with the fallback material rather than dropped.
         let mut draws: Vec<(u32, u32, usize)> = m
@@ -1101,7 +1144,7 @@ fn build_scene_impl(
                 let a = if skinned { &mut arena_skinned } else { &mut arena_static };
                 // (a chunk that this mesh would overfill is uploaded first)
                 if a.verts.len() / SPLIT_FLOATS + n > ARENA_SPLIT_VERTS || (a.idx.len() + idx.len()) * 4 > ARENA_BYTES {
-                    a.flush(device, &mut meshes, zero_bones.as_ref());
+                    a.flush(device, queue, &mut meshes, zero_bones.as_ref());
                 }
                 if !skinned && zero_bones.is_none() {
                     // (a new buffer reads as zeros)
@@ -1136,7 +1179,7 @@ fn build_scene_impl(
             } else if arena_on && verts.len() * 4 <= ARENA_BYTES && idx.len() * 4 <= ARENA_BYTES {
                 // (a chunk that this mesh would overfill is uploaded first)
                 if (arena.verts.len() + verts.len()) * 4 > ARENA_BYTES || (arena.idx.len() + idx.len()) * 4 > ARENA_BYTES {
-                    arena.flush(device, &mut meshes, None);
+                    arena.flush(device, queue, &mut meshes, None);
                 }
                 let base = (arena.verts.len() / FLOATS_PER_VERTEX) as u32;
                 let first = arena.idx.len() as u32;
@@ -1216,9 +1259,9 @@ fn build_scene_impl(
                 .map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).fold(0.0f32, f32::max).sqrt(),
         });
     }
-    arena.flush(device, &mut meshes, None);
-    arena_static.flush(device, &mut meshes, zero_bones.as_ref());
-    arena_skinned.flush(device, &mut meshes, None);
+    arena.flush(device, queue, &mut meshes, None);
+    arena_static.flush(device, queue, &mut meshes, zero_bones.as_ref());
+    arena_skinned.flush(device, queue, &mut meshes, None);
     if let Some(m) = mats {
         report_scene(car, &meshes, tris, m);
     }
@@ -2195,6 +2238,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         })
     });
 
+    // the first scene's uploads keep their staging small (material::stage)
+    crate::material::FIRST_LOAD.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut materials = crate::perf::time("materials+tex upload", || {
         Materials::build(&device, &queue, &car)
     });
@@ -2202,7 +2247,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         if crate::grid::wanted() {
             crate::grid::build(&device, &car, &materials)
         } else {
-            build_scene(&device, &car, Some(&materials))
+            build_scene_flushing(&device, &queue, &car, Some(&materials))
         }
     });
     // A track often has one sky/prop mesh kilometres out. Framing on the
@@ -2332,7 +2377,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    crate::perf::vram_note("before clouds");
     let clouds = crate::clouds::CloudGpu::new(&device, &queue, &car);
+    crate::perf::vram_note("clouds");
     // HDR on tracks (EVOVIEW_HDR=0 off): every pipeline drawing into the
     // main pass targets scene_format
     let hdr = opts.start_fly && crate::envc::var("EVOVIEW_HDR").map_or(true, |v| v != "0");
@@ -2365,6 +2412,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut probe = (opts.track_drive.is_some() && hdr
         && crate::envc::var("EVOVIEW_PROBE").map_or(true, |v| v != "0"))
         .then(|| crate::probe::Probe::new(&device, &queue, scene_format, samples));
+    crate::perf::vram_note("probe");
     let pipes = crate::perf::time("pipeline creation", || {
         build_pipeline(
             &device, scene_format, &uniform_buf, samples, &materials.layout, &bone_buf,
@@ -3102,6 +3150,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         println!("B toggles the driver");
     }
     drop(car);
+    crate::material::FIRST_LOAD.store(false, std::sync::atomic::Ordering::Relaxed);
     // light matrix the shadow map was last drawn with
     let mut shadow_drawn: Option<glam::Mat4> = None;
     let mut far_drawn: Option<glam::Mat4> = None;

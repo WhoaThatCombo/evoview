@@ -13,6 +13,28 @@ static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 /// Call first thing in main; `since_start` measures from here.
 pub fn mark_start() {
     let _ = START.set(Instant::now());
+    ram_sampler();
+}
+
+/// EVOVIEW_RAM_LOG=1: a thread that samples the process's memory every
+/// 50 ms and prints each new high (+100 MB) of working set or commit, so a
+/// load-time peak can be placed between the `load @` stamps.
+fn ram_sampler() {
+    if crate::envc::var_os("EVOVIEW_RAM_LOG").is_none() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("ram log".into()).spawn(|| {
+        let (mut hi_ws, mut hi_c) = (0u64, 0u64);
+        loop {
+            let (ws, c) = ram_now();
+            if ws > hi_ws + (100 << 20) || c > hi_c + (100 << 20) {
+                hi_ws = hi_ws.max(ws);
+                hi_c = hi_c.max(c);
+                println!("RAMS @ {:7.2} s: ws {} commit {} MB", since_start(), ws >> 20, c >> 20);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
 }
 
 pub fn since_start() -> f64 {
@@ -42,7 +64,13 @@ fn load_log() -> bool {
 /// A start-up checkpoint (EVOVIEW_LOAD_LOG=1).
 pub fn stamp(what: &str) {
     if load_log() {
-        println!("load @ {:7.2} s: {what}", since_start());
+        if crate::envc::var_os("EVOVIEW_RAM_LOG").is_some() {
+            let (ws, c) = ram_now();
+            println!("load @ {:7.2} s: {what} [ws {} commit {} MB]", since_start(), ws >> 20, c >> 20);
+            ram_map(what, false);
+        } else {
+            println!("load @ {:7.2} s: {what}", since_start());
+        }
     }
 }
 
@@ -61,6 +89,7 @@ pub fn time<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
 /// query over every process: ~ms, startup checkpoints only).
 pub fn vram_note(what: &str) {
     stamp(what);
+    ram_map(what, true);
     if crate::envc::var_os("EVOVIEW_VRAM_LOG").is_some() {
         if let Some(v) = vram_bytes() {
             println!("vram: {:.0} MB after {what}", v as f64 / 1048576.0);
@@ -121,11 +150,179 @@ pub fn ram() -> (u64, u64, u64) {
     if ok == 0 {
         return (0, 0, 0);
     }
+    CUR_COMMIT.store(c.pagefile as u64, std::sync::atomic::Ordering::Relaxed);
     (c.peak_ws as u64, c.peak_pagefile as u64, c.ws as u64)
 }
 #[cfg(not(windows))]
 pub fn ram() -> (u64, u64, u64) {
     (0, 0, 0)
+}
+
+/// EVOVIEW_RAM_LOG=1: what the process has committed, by kind, and its
+/// largest allocations (a size is often enough to tell whose it is).
+#[cfg(windows)]
+pub fn ram_map(what: &str, full: bool) {
+    if crate::envc::var_os("EVOVIEW_RAM_LOG").is_none() {
+        return;
+    }
+    #[repr(C)]
+    struct Mbi {
+        base: usize,
+        alloc_base: usize,
+        alloc_protect: u32,
+        partition: u16,
+        size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+    extern "system" {
+        fn VirtualQuery(addr: usize, buf: *mut Mbi, len: usize) -> usize;
+    }
+    let mut allocs: Vec<(usize, u64, u32)> = Vec::new();
+    let mut addr = 0x10000usize;
+    let mut m: Mbi = unsafe { std::mem::zeroed() };
+    // SAFETY: VirtualQuery fills a correctly sized struct for any address.
+    while unsafe { VirtualQuery(addr, &mut m, std::mem::size_of::<Mbi>()) } != 0 {
+        if m.state == 0x1000 {
+            match allocs.last_mut() {
+                Some(a) if a.0 == m.alloc_base => a.1 += m.size as u64,
+                _ => allocs.push((m.alloc_base, m.size as u64, m.kind)),
+            }
+        }
+        addr = m.base + m.size;
+    }
+    let sum = |k: u32| allocs.iter().filter(|a| a.2 == k).map(|a| a.1).sum::<u64>() >> 20;
+    if !full {
+        // a plain stamp: the five largest private allocations
+        let mut big: Vec<u64> = allocs.iter().filter(|a| a.2 == 0x20000).map(|a| a.1 >> 20).collect();
+        big.sort_unstable_by(|a, b| b.cmp(a));
+        big.truncate(5);
+        println!("RAMMAP {what}: largest private allocations {big:?} MB");
+        return;
+    }
+    #[cfg(feature = "ram-trace")]
+    ramtrace::dump(what);
+    println!("RAMMAP {what}: committed private {} MB, mapped {} MB, image {} MB in {} allocations", sum(0x20000), sum(0x40000), sum(0x1000000), allocs.len());
+    let mut hist = [(0u64, 0u32); 8];
+    for a in allocs.iter().filter(|a| a.2 == 0x20000) {
+        let b = [1u64 << 20, 4 << 20, 16 << 20, 64 << 20, 256 << 20, 1 << 30, 4 << 30].iter().position(|&l| a.1 < l).unwrap_or(7);
+        hist[b].0 += a.1;
+        hist[b].1 += 1;
+    }
+    println!("RAMMAP private by size (<1M <4M <16M <64M <256M <1G <4G more): {}",
+             hist.iter().map(|h| format!("{} MB x{}", h.0 >> 20, h.1)).collect::<Vec<_>>().join(", "));
+    allocs.sort_by(|a, b| b.1.cmp(&a.1));
+    if what != "frame 100" {
+        return;
+    }
+    for a in allocs.iter().take(40) {
+        println!("RAMMAP   {:8.1} MB  {}  at {:#x}", a.1 as f64 / 1048576.0,
+                 match a.2 { 0x20000 => "private", 0x40000 => "mapped", _ => "image" }, a.0);
+    }
+}
+#[cfg(not(windows))]
+pub fn ram_map(_: &str, _: bool) {}
+
+/// `--features ram-trace`: every live heap block of 2 MB or more with the
+/// call stack that allocated it, as offsets into the executable. Build with
+/// `cargo rustc --release --features ram-trace -- -C link-arg=-Wl,-Map=evoview.map`
+/// and feed the bench log and the map to tools/ramtrace.py.
+#[cfg(all(windows, feature = "ram-trace"))]
+pub mod ramtrace {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const MIN: usize = 2 << 20;
+    const SLOTS: usize = 8192;
+    const DEPTH: usize = 28;
+    static LOCK: AtomicBool = AtomicBool::new(false);
+    /// bytes live in blocks of every size
+    static LIVE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static mut RECS: [(usize, usize, [usize; DEPTH]); SLOTS] = [(0, 0, [0; DEPTH]); SLOTS];
+    extern "system" {
+        fn RtlCaptureStackBackTrace(skip: u32, n: u32, out: *mut usize, hash: *mut u32) -> u16;
+        fn GetModuleHandleW(name: *const u16) -> usize;
+    }
+    fn locked<T>(f: impl FnOnce() -> T) -> T {
+        while LOCK.swap(true, Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        let r = f();
+        LOCK.store(false, Ordering::Release);
+        r
+    }
+    #[allow(static_mut_refs)]
+    unsafe fn put(p: *mut u8, n: usize) {
+        if p.is_null() || n < MIN {
+            return;
+        }
+        let mut f = [0usize; DEPTH];
+        RtlCaptureStackBackTrace(2, DEPTH as u32, f.as_mut_ptr(), std::ptr::null_mut());
+        locked(|| {
+            if let Some(r) = RECS.iter_mut().find(|r| r.0 == 0) {
+                *r = (p as usize, n, f);
+            }
+        });
+    }
+    #[allow(static_mut_refs)]
+    unsafe fn del(p: *mut u8, n: usize) {
+        if n >= MIN {
+            locked(|| {
+                if let Some(r) = RECS.iter_mut().find(|r| r.0 == p as usize) {
+                    r.0 = 0;
+                }
+            });
+        }
+    }
+    struct Tracing;
+    unsafe impl GlobalAlloc for Tracing {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let p = System.alloc(l);
+            LIVE.fetch_add(l.size() as isize, Ordering::Relaxed);
+            put(p, l.size());
+            p
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            let p = System.alloc_zeroed(l);
+            LIVE.fetch_add(l.size() as isize, Ordering::Relaxed);
+            put(p, l.size());
+            p
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            LIVE.fetch_sub(l.size() as isize, Ordering::Relaxed);
+            del(p, l.size());
+            System.dealloc(p, l)
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            LIVE.fetch_add(n as isize - l.size() as isize, Ordering::Relaxed);
+            del(p, l.size());
+            let q = System.realloc(p, l, n);
+            put(q, n);
+            q
+        }
+    }
+    #[global_allocator]
+    static A: Tracing = Tracing;
+
+    #[allow(static_mut_refs)]
+    pub fn dump(what: &str) {
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let recs: Vec<(usize, usize, [usize; DEPTH])> = locked(|| unsafe { RECS.iter().filter(|r| r.0 != 0).copied().collect() });
+        println!("RAMTRACE {what}: {} live block(s) of 2 MB or more, {} MB; the heap holds {} MB in all",
+                 recs.len(), recs.iter().map(|r| r.1).sum::<usize>() >> 20, LIVE.load(Ordering::Relaxed) >> 20);
+        for r in &recs {
+            let f: Vec<String> = r.2.iter().take_while(|&&a| a != 0).map(|a| format!("{:x}", a.wrapping_sub(base))).collect();
+            println!("RAMTRACE {} {:#x} {}", r.1, r.0, f.join(" "));
+        }
+    }
+}
+
+static CUR_COMMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Process memory right now: (working set, commit).
+pub fn ram_now() -> (u64, u64) {
+    let (_, _, ws) = ram();
+    (ws, CUR_COMMIT.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Dedicated VRAM this process holds, from the OS GPU counters

@@ -297,14 +297,10 @@ pub struct Lod {
 /// ⚠ LOD0 and every coarser level go through here, so any per-vertex stream
 /// added to track meshes (vertex colour, a second UV set) must be added HERE
 /// once, from `l` - each level has its own vertex count.
-/// Append `data` to the blob, 4-byte aligned; returns its [offset, length].
-fn blob_add(blob: &mut Vec<u8>, data: &[u8]) -> [u64; 2] {
-    let off = blob.len() as u64;
-    blob.extend_from_slice(data);
-    while blob.len() % 4 != 0 {
-        blob.push(0);
-    }
-    [off, data.len() as u64]
+/// Append `data` to the (track's) blob, 4-byte aligned; returns its
+/// [offset, length].
+fn blob_add(blob: &mut crate::asset::Blob, data: &[u8]) -> [u64; 2] {
+    blob.add(data)
 }
 
 /// An instanced track LOD the viewer animates: bones, a full skin and a clip.
@@ -353,7 +349,7 @@ fn place_dump(name: &str, positions: &[u8], xforms: &[[f32; 16]]) {
 }
 
 fn instanced_entry(
-    blob: &mut Vec<u8>,
+    blob: &mut crate::asset::Blob,
     name: String,
     l: &Lod,
     xforms: Vec<[f32; 16]>,
@@ -826,7 +822,25 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex>
         }
     }
     let skip = skip.max(first);
-    let mut out: Vec<u8> = Vec::new();
+    // the bytes the loop below writes, so `out` is allocated once at its
+    // final size: grown level by level it ended at twice its top level
+    // (half as much again as the texture, in every decoded texture held)
+    let total: usize = {
+        let (mut off, mut n) = (0usize, 0usize);
+        for m in first..mips as u32 {
+            let pages = pages_of(m);
+            if off + pages * PAGE > raw.len() {
+                break;
+            }
+            if m >= skip {
+                let (mw, mh) = (((w as u32) >> m).max(1), ((h as u32) >> m).max(1));
+                n += row_bytes(kind, mw, bpp) * (mh.div_ceil(block).max(1)) as usize;
+            }
+            off += pages * PAGE;
+        }
+        n
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(total);
     let mut levels = Vec::new();
     let mut off = 0usize;
     for m in first..mips as u32 {
@@ -2509,6 +2523,18 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
     let wall_src: Option<(f32, f32)> = crate::envc::var("EVOVIEW_WALL_SRC").ok().and_then(|v| { let (a, b) = v.split_once(',')?; Some((a.trim().parse().ok()?, b.trim().parse().ok()?)) });
     let near = |x: f32, z: f32| wall_src.map_or(false, |(px, pz)| (x - px).powi(2) + (z - pz).powi(2) < 9.0);
     let mut failed: std::collections::HashSet<String> = Default::default();
+    // one string per wall source (Collision.wall_src)
+    let mut names: std::collections::HashSet<std::sync::Arc<str>> = Default::default();
+    let mut intern = move |s: String| -> std::sync::Arc<str> {
+        match names.get(s.as_str()) {
+            Some(a) => a.clone(),
+            None => {
+                let a: std::sync::Arc<str> = s.into();
+                names.insert(a.clone());
+                a
+            }
+        }
+    };
     for (inst, surf, hidden) in colliders {
         let key = inst.path.to_lowercase();
         let mesh = cache.entry(key).or_insert_with(|| {
@@ -2596,8 +2622,8 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
         if yhi - ylo < 0.25 {
             continue;
         }
-        let src = format!("collider {} ({})", tri_src.iter().find(|r| ti >= r.0 && ti < r.1).map_or("?", |r| r.2.as_str()),
-            c.surfaces.get(c.tri_surf[ti] as usize).map_or("?", |s| s.as_str()));
+        let src = intern(format!("collider {} ({})", tri_src.iter().find(|r| ti >= r.0 && ti < r.1).map_or("?", |r| r.2.as_str()),
+            c.surfaces.get(c.tri_surf[ti] as usize).map_or("?", |s| s.as_str())));
         if yhi - ylo <= 2.0 {
             c.walls.push([p[best.1][0], p[best.1][2], p[best.2][0], p[best.2][2], ylo, yhi]);
             c.wall_src.push(src);
@@ -2692,13 +2718,21 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
         for k in 0..4 {
             let (a, b) = (cs[k], cs[(k + 1) % 4]);
             c.walls.push([a[0], a[2], b[0], b[2], ylo, top.max(ylo + 0.3)]);
-            c.wall_src.push(format!("instance {}{}", inst.path, if *hidden { " [physics only]" } else { "" }));
+            c.wall_src.push(intern(format!("instance {}{}", inst.path, if *hidden { " [physics only]" } else { "" })));
             c.wall_surf.push(u16::MAX);
             if near(a[0], a[2]) {
                 println!("WALLSRC instance {} y {ylo:.2}..{top:.2}", inst.path);
             }
         }
     }
+    // (grown by pushes: up to twice their length, kept for the session by
+    // the ground that shares them)
+    c.verts.shrink_to_fit();
+    c.tris.shrink_to_fit();
+    c.tri_surf.shrink_to_fit();
+    c.walls.shrink_to_fit();
+    c.wall_src.shrink_to_fit();
+    c.wall_surf.shrink_to_fit();
     println!("collision: {} triangle(s), {} surface(s) from {} collider(s); {} wall segment(s) ({} from {} solid instance(s)), {:.2}s",
              c.tris.len(), c.surfaces.len(), colliders.len(), c.walls.len(),
              c.walls.len() - n_static_walls, wall_insts.len(), t0.elapsed().as_secs_f32());
@@ -3418,20 +3452,16 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         crate::perf::add(name, lap_t.elapsed().as_secs_f64());
         lap_t = std::time::Instant::now();
     };
-    let mut blob: Vec<u8> = Vec::new();
+    // (in chunks and whole decoded buffers, not one Vec: asset::Blob)
+    let mut blob = crate::asset::Blob::default();
     let mut meshes: Vec<MeshEntry> = Vec::new();
     let mut textures: Vec<TextureEntry> = Vec::new();
     let mut materials: Vec<MaterialEntry> = Vec::new();
     let mut tex_index: HashMap<String, usize> = HashMap::new();
 
-    let add = |blob: &mut Vec<u8>, data: &[u8]| -> [u64; 2] {
-        let off = blob.len() as u64;
-        blob.extend_from_slice(data);
-        while blob.len() % 4 != 0 {
-            blob.push(0);
-        }
-        [off, data.len() as u64]
-    };
+    let add = |blob: &mut crate::asset::Blob, data: &[u8]| -> [u64; 2] { blob.add(data) };
+    // a decoded texture: its buffer moves into the blob
+    let add_tex = |blob: &mut crate::asset::Blob, data: Vec<u8>| -> [u64; 2] { blob.add_owned(data) };
 
     let scene_size = |vfs: &Vfs, key: &str| -> u64 {
         match vfs.entries.get(key) {
@@ -4166,7 +4196,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
 
     let push_material = |vfs: &mut Vfs,
                              path: &str,
-                             blob: &mut Vec<u8>,
+                             blob: &mut crate::asset::Blob,
                              textures: &mut Vec<TextureEntry>,
                              tex_index: &mut HashMap<String, usize>,
                              materials: &mut Vec<MaterialEntry>| {
@@ -4192,7 +4222,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     continue;
                 };
                 let name = base_of(&found).replace(".texture", "");
-                let data = add(blob, &t.data);
+                let data = add_tex(blob, t.data);
                 textures.push(TextureEntry {
                     name,
                     format: t.format,
@@ -4237,7 +4267,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 } else {
                     let Some(t) = vfs.texture(&found, AUTO_MIP) else { continue };
                     let name = base_of(&found).replace(".texture", "");
-                    let data = add(blob, &t.data);
+                    let data = add_tex(blob, t.data);
                     textures.push(TextureEntry {
                         name,
                         format: t.format,
@@ -4277,7 +4307,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 .to_string();
             let near = parent_of(path).to_string();
             let mut adopt = |slot: &str, sfx: &[&str], resolved: &mut HashMap<String, usize>,
-                             blob: &mut Vec<u8>, textures: &mut Vec<TextureEntry>,
+                             blob: &mut crate::asset::Blob, textures: &mut Vec<TextureEntry>,
                              tex_index: &mut HashMap<String, usize>, vfs: &mut Vfs| {
                 if resolved.contains_key(slot) {
                     return;
@@ -4291,7 +4321,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         } else {
                             vfs.texture(&found, AUTO_MIP).map(|t| {
                                 let name = base_of(&found).replace(".texture", "");
-                                let data = add(blob, &t.data);
+                                let data = add_tex(blob, t.data);
                                 textures.push(TextureEntry {
                                     name, format: t.format, width: t.width,
                                     height: t.height, levels: t.levels, data,
@@ -4332,7 +4362,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     } else {
                         vfs.texture(&found, AUTO_MIP).map(|t| {
                             let name = base_of(&found).replace(".texture", "");
-                            let data = add(blob, &t.data);
+                            let data = add_tex(blob, t.data);
                             textures.push(TextureEntry {
                                 name,
                                 format: t.format,
@@ -4363,8 +4393,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     };
 
     let keys = material_texture_keys(vfs, &mat_paths);
-    let bytes = vfs.prefetch_textures(&keys, AUTO_MIP);
-    blob.reserve(bytes);
+    vfs.prefetch_textures(&keys, AUTO_MIP);
     for path in &mat_paths.clone() {
         push_material(vfs, path, &mut blob, &mut textures, &mut tex_index, &mut materials);
     }
@@ -4432,7 +4461,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             let hdr = vfs.read(&found);
             let mips = vfs.read(&mips_key(&found));
             if let Some(t) = read_texture_lod(&hdr, &mips, 0) {
-                let data = add(&mut blob, &t.data);
+                let data = add_tex(&mut blob, t.data);
                 textures.push(TextureEntry {
                     name: base_of(&found).replace(".texture", ""),
                     format: t.format,
@@ -4451,7 +4480,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         let hdr = vfs.read(&found);
         let mips = vfs.read(&mips_key(&found));
         if let Some(t) = read_texture_lod(&hdr, &mips, 0) {
-            let data = add(&mut blob, &t.data);
+            let data = add_tex(&mut blob, t.data);
             textures.push(TextureEntry {
                 name: "weather_map6".into(),
                 format: t.format,
@@ -4469,7 +4498,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         let hdr = vfs.read(&found);
         let mips = vfs.read(&mips_key(&found));
         if let Some(t) = read_texture_lod(&hdr, &mips, 0) {
-            let data = add(&mut blob, &t.data);
+            let data = add_tex(&mut blob, t.data);
             textures.push(TextureEntry {
                 name: "cirrus_layer".into(),
                 format: t.format,
@@ -5227,7 +5256,10 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     let mut bytes = vfs.prefetch_textures(&keys, lod);
     let keys = material_texture_keys(vfs, &drv_paths);
     bytes += vfs.prefetch_textures(&keys, lod + 1);
-    blob.reserve(bytes);
+    // with room for what comes after the materials' textures (the effects',
+    // decals, numbers: tens of MB): at exactly `bytes` the first of those
+    // doubled the blob - 1064 MB allocated, and 532 copied, for a GT3's 571
+    blob.reserve(bytes + bytes / 4 + (32 << 20));
     for path in &mat_paths.clone() {
         let skip = drv_skip(path);
         let mb = vfs.read(path);
@@ -5468,6 +5500,8 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         f.unresolved = unresolved.clone();
     }
     vfs.drop_prefetched();
+    // (the room reserved above, and any doubling past it, given back)
+    blob.shrink_to_fit();
     let mut car = Car::from_parts(meshes, textures, materials, blob);
     car.fx = fx;
     car.tex_src = vec![String::new(); car.textures.len()];

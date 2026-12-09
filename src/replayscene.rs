@@ -205,10 +205,23 @@ fn merge(
     tag: Option<&str>,
 ) -> std::ops::Range<usize> {
     let blob_off = blob.len() as u64;
-    let tex_off = textures.len();
     grow(blob, src.blob().len());
     blob.extend_from_slice(src.blob());
+    merge_at(meshes, textures, tex_src, materials, blob_off, src, tag)
+}
 
+/// `merge` without the bytes: `src`'s entries, their blob ranges shifted by
+/// `blob_off` (where the caller puts, or already has, its blob).
+fn merge_at(
+    meshes: &mut Vec<MeshEntry>,
+    textures: &mut Vec<crate::asset::TextureEntry>,
+    tex_src: &mut Vec<String>,
+    materials: &mut Vec<crate::asset::MaterialEntry>,
+    blob_off: u64,
+    src: &Car,
+    tag: Option<&str>,
+) -> std::ops::Range<usize> {
+    let tex_off = textures.len();
     tex_src.resize(tex_off, String::new());
     for i in 0..src.textures.len() {
         tex_src.push(src.tex_src.get(i).filter(|s| !s.is_empty()).cloned()
@@ -498,12 +511,16 @@ impl Scene {
         let mut textures = Vec::new();
         let mut materials = Vec::new();
         let mut tex_src: Vec<String> = Vec::new();
-        // ⚠ the track's blob is MOVED in (merged at offset 0 with nothing to
-        // copy), not copied: the copy and the loaded track both lived to the
-        // end of the build, 2x a multi-GB blob at the load peak
-        let mut blob: Vec<u8> = Vec::new();
-        merge(&mut meshes, &mut textures, &mut tex_src, &mut materials, &mut blob, &t.car, None);
-        let mut blob = t.car.take_blob();
+        // ⚠ the track's blob is MOVED in (its entries merged at offset 0),
+        // not copied: the copy and the loaded track both lived to the end
+        // of the build, 2x a multi-GB blob at the load peak. (`merge` into
+        // an empty blob here still made that copy, and the shadowed Vec
+        // lived to the end of the build: `merge_at` copies nothing.)
+        merge_at(&mut meshes, &mut textures, &mut tex_src, &mut materials, 0, &t.car, None);
+        // (the track's bytes are in the blob's segments: the cars go in its
+        // `main`, here until the scene is put together)
+        let mut track_blob = t.car.take_blob();
+        let mut blob = std::mem::take(&mut track_blob.main);
         drop(t);
         let track_meshes = meshes.len();
 
@@ -713,6 +730,8 @@ impl Scene {
         if kept.is_empty() {
             return Err("none of the replay's cars could be loaded".into());
         }
+        track_blob.main = blob;
+        let blob = track_blob;
         let mut car = Car::from_parts(meshes, textures, materials, blob);
         car.tex_src = tex_src;
         car.track_env = track_env;
@@ -873,20 +892,30 @@ impl Scene {
         let mut materials = Vec::new();
         let mut tex_src: Vec<String> = Vec::new();
         // the track's blob moved in, not copied (see Scene::build)
-        let mut blob: Vec<u8> = Vec::new();
-        merge(&mut meshes, &mut textures, &mut tex_src, &mut materials, &mut blob, &t.car, None);
-        let mut blob = t.car.take_blob();
+        merge_at(&mut meshes, &mut textures, &mut tex_src, &mut materials, 0, &t.car, None);
+        let mut track_blob = t.car.take_blob();
+        let mut blob = std::mem::take(&mut track_blob.main);
         drop(t);
         let track_meshes = meshes.len();
         let car_tex_base = textures.len();
-        // room for the player's car and the opponents at once: one move of
-        // the GBs of track blob, not one per append
-        grow(&mut blob, loaded.car.blob().len() + ai_blob.len() + 64);
-        let range = merge(&mut meshes, &mut textures, &mut tex_src, &mut materials, &mut blob, &loaded.car, Some("c0"));
-        let s = measure_slot(&mut meshes, range, &loaded.car, model, 1);
-        // merged and measured: its blob is a dead copy from here on (only
-        // fx / rain / skeleton are taken from `loaded` at the end)
-        drop(loaded.car.take_blob());
+        let s = if blob.is_empty() {
+            // the player's car is the first thing in the scene's run of car
+            // bytes (the track's are in segments): its blob is moved in, as
+            // the track's was, not copied (0.6 GB for a GT3, held twice)
+            let range = merge_at(&mut meshes, &mut textures, &mut tex_src, &mut materials, 0, &loaded.car, Some("c0"));
+            let s = measure_slot(&mut meshes, range, &loaded.car, model, 1);
+            blob = loaded.car.take_blob().main;
+            s
+        } else {
+            // room for the player's car and the opponents at once
+            grow(&mut blob, loaded.car.blob().len() + ai_blob.len() + 64);
+            let range = merge(&mut meshes, &mut textures, &mut tex_src, &mut materials, &mut blob, &loaded.car, Some("c0"));
+            let s = measure_slot(&mut meshes, range, &loaded.car, model, 1);
+            // merged and measured: its blob is a dead copy from here on (only
+            // fx / rain / skeleton are taken from `loaded` at the end)
+            drop(loaded.car.take_blob());
+            s
+        };
         ram_log("track + player car", Some(&blob));
         let mut slots = vec![s];
         let (ai_tex_base, ai_mesh_base) = (textures.len(), meshes.len());
@@ -910,9 +939,13 @@ impl Scene {
             }
         }
         drop(have);
-        grow(&mut blob, ai_blob.len() + 16);
-        while blob.len() % 16 != 0 {
-            blob.push(0);
+        // (no opponents: nothing to make room for - growing the blob for
+        // its padding alone copied the player's car)
+        if !ai_blob.is_empty() {
+            grow(&mut blob, ai_blob.len() + 16);
+            while blob.len() % 16 != 0 {
+                blob.push(0);
+            }
         }
         let off = blob.len() as u64;
         blob.extend_from_slice(&ai_blob);
@@ -967,7 +1000,8 @@ impl Scene {
             None => (None, None),
         };
         crate::perf::stamp("ground joined");
-        let mut car = Car::from_parts(meshes, textures, materials, blob);
+        track_blob.main = blob;
+        let mut car = Car::from_parts(meshes, textures, materials, track_blob);
         car.tex_src = tex_src;
         car.track_env = track_env;
         // lights, LEDs, dash: nothing in CarFx indexes meshes, so it carries
