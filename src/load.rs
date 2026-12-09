@@ -5256,7 +5256,10 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     let mut bytes = vfs.prefetch_textures(&keys, lod);
     let keys = material_texture_keys(vfs, &drv_paths);
     bytes += vfs.prefetch_textures(&keys, lod + 1);
-    blob.reserve(bytes);
+    // with room for what comes after the materials' textures (the effects',
+    // decals, numbers: tens of MB): at exactly `bytes` the first of those
+    // doubled the blob - 1064 MB allocated, and 532 copied, for a GT3's 571
+    blob.reserve(bytes + bytes / 4 + (32 << 20));
     for path in &mat_paths.clone() {
         let skip = drv_skip(path);
         let mb = vfs.read(path);
@@ -5497,6 +5500,8 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         f.unresolved = unresolved.clone();
     }
     vfs.drop_prefetched();
+    // (the room reserved above, and any doubling past it, given back)
+    blob.shrink_to_fit();
     let mut car = Car::from_parts(meshes, textures, materials, blob);
     car.fx = fx;
     car.tex_src = vec![String::new(); car.textures.len()];

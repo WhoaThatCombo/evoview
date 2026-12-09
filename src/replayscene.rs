@@ -898,14 +898,24 @@ impl Scene {
         drop(t);
         let track_meshes = meshes.len();
         let car_tex_base = textures.len();
-        // room for the player's car and the opponents at once: one move of
-        // the GBs of track blob, not one per append
-        grow(&mut blob, loaded.car.blob().len() + ai_blob.len() + 64);
-        let range = merge(&mut meshes, &mut textures, &mut tex_src, &mut materials, &mut blob, &loaded.car, Some("c0"));
-        let s = measure_slot(&mut meshes, range, &loaded.car, model, 1);
-        // merged and measured: its blob is a dead copy from here on (only
-        // fx / rain / skeleton are taken from `loaded` at the end)
-        drop(loaded.car.take_blob());
+        let s = if blob.is_empty() {
+            // the player's car is the first thing in the scene's run of car
+            // bytes (the track's are in segments): its blob is moved in, as
+            // the track's was, not copied (0.6 GB for a GT3, held twice)
+            let range = merge_at(&mut meshes, &mut textures, &mut tex_src, &mut materials, 0, &loaded.car, Some("c0"));
+            let s = measure_slot(&mut meshes, range, &loaded.car, model, 1);
+            blob = loaded.car.take_blob().main;
+            s
+        } else {
+            // room for the player's car and the opponents at once
+            grow(&mut blob, loaded.car.blob().len() + ai_blob.len() + 64);
+            let range = merge(&mut meshes, &mut textures, &mut tex_src, &mut materials, &mut blob, &loaded.car, Some("c0"));
+            let s = measure_slot(&mut meshes, range, &loaded.car, model, 1);
+            // merged and measured: its blob is a dead copy from here on (only
+            // fx / rain / skeleton are taken from `loaded` at the end)
+            drop(loaded.car.take_blob());
+            s
+        };
         ram_log("track + player car", Some(&blob));
         let mut slots = vec![s];
         let (ai_tex_base, ai_mesh_base) = (textures.len(), meshes.len());
@@ -929,9 +939,13 @@ impl Scene {
             }
         }
         drop(have);
-        grow(&mut blob, ai_blob.len() + 16);
-        while blob.len() % 16 != 0 {
-            blob.push(0);
+        // (no opponents: nothing to make room for - growing the blob for
+        // its padding alone copied the player's car)
+        if !ai_blob.is_empty() {
+            grow(&mut blob, ai_blob.len() + 16);
+            while blob.len() % 16 != 0 {
+                blob.push(0);
+            }
         }
         let off = blob.len() as u64;
         blob.extend_from_slice(&ai_blob);
