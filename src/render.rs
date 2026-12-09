@@ -2474,22 +2474,38 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     crate::perf::vram_note("taa");
     let mut ssr = crate::ssr::active().then(|| crate::ssr::Ssr::new(&device, scene_format, rw, rh));
     // DLSS (dlss.rs) in TAA's place, when its device opened and NGX starts
-    let mut dlss = match (dlss_device, taa.as_mut()) {
-        (true, Some(t)) => match crate::dlss::Dlss::new(&device, config.width, config.height, scene_format) {
-            Ok(d) => {
-                t.on = true;
-                println!("DLSS on: render {rw}x{rh} -> {}x{}", config.width, config.height);
-                Some(d)
-            }
-            Err(e) => {
-                eprintln!("DLSS: {e} - TAA");
-                None
-            }
-        },
+    // NGX's start takes ~2.7 s, so it runs on a thread: the first frames are
+    // TAA's, upsampling from DLSS's render size, and DLSS takes over the
+    // frame it is ready (the render size, motion vectors and targets are
+    // DLSS's from the start)
+    struct SendDlss(Result<crate::dlss::Dlss, String>);
+    // SAFETY: NGX's Init and the textures / pipeline Dlss::new makes touch
+    // no queue; the result moves to the render thread once, whole
+    unsafe impl Send for SendDlss {}
+    let mut dlss: Option<crate::dlss::Dlss> = None;
+    let mut dlss_job = match (dlss_device, taa.as_mut()) {
+        (true, Some(t)) => {
+            t.on = true;
+            let (dev, w, h) = (device.clone(), config.width, config.height);
+            std::thread::Builder::new().name("dlss init".into())
+                .spawn(move || SendDlss(crate::perf::time("init: dlss", || crate::dlss::Dlss::new(&dev, w, h, scene_format))))
+                .ok()
+        }
         _ => None,
     };
+    // the bench measures DLSS frames: it waits for it (EVOVIEW_DLSS_ASYNC_BENCH=1:
+    // it does not, to test the hand-over)
+    if bench.is_some() && crate::envc::var_os("EVOVIEW_DLSS_ASYNC_BENCH").is_none() {
+        if let Some(j) = dlss_job.take() {
+            match j.join() {
+                Ok(SendDlss(Ok(d))) => dlss = Some(d),
+                Ok(SendDlss(Err(e))) => eprintln!("DLSS: {e} - TAA"),
+                Err(_) => eprintln!("DLSS: its start stopped - TAA"),
+            }
+        }
+    }
     // AMD FSR (fsr.rs) in TAA's place: any Vulkan GPU, when its dlls load
-    let mut fsr = match (crate::fsr::wanted() && dlss.is_none(), taa.as_mut()) {
+    let mut fsr = match (crate::fsr::wanted() && dlss.is_none() && dlss_job.is_none(), taa.as_mut()) {
         (true, Some(t)) => match crate::fsr::Fsr::new(&device, config.width, config.height, samples) {
             Ok(f) => {
                 t.on = true;
@@ -2505,7 +2521,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     };
     // per-pixel motion vectors for TAA (motion.rs); EVOVIEW_MOTION=0 off
     // (DLSS / FSR need them: always on with either, plus their RG16 copy)
-    let ext_up = dlss.is_some() || fsr.is_some();
+    let ext_up = dlss.is_some() || dlss_job.is_some() || fsr.is_some();
     let mut motion = taa.as_ref().filter(|_| crate::motion::wanted() || ext_up)
         .map(|_| crate::motion::Motion::new(&device, rw, rh, samples, ext_up, bone_buf.size()));
     // the driven car's wheel bones and their centres (fast spin, motion.wgsl)
@@ -2542,9 +2558,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         }
     }
     crate::perf::vram_note("ssr");
-    let mut hud = crate::hud::Hud::new(&device, config.format);
+    let mut hud = crate::perf::time("init: hud", || crate::hud::Hud::new(&device, config.format));
     // the driving cluster (cluster.rs) and the pedals it shows
-    let mut cluster = crate::cluster::Cluster::load();
+    let mut cluster = crate::perf::time("init: cluster", crate::cluster::Cluster::load);
     // the opponent the camera follows instead of our car (online: another
     // player): EVOVIEW_VIEW_AI=k at start, Numpad 4 / 6 cycle, Numpad 5 ours
     let mut view_ai: Option<usize> = crate::envc::var("EVOVIEW_VIEW_AI").ok().and_then(|v| v.parse().ok());
@@ -2610,21 +2626,22 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
 
     // The driven car's sound (carsound.rs): the game's FMOD with every bank
     // the car's events use, fed by the drive model. --no-sound / M mute.
-    let mut car_snd = match (opts.track_drive.as_ref(), opts.pkg.as_ref()) {
+    // FMOD and the car's banks load on a thread (~0.7 s): the first frames
+    // draw meanwhile and the sound joins when it is ready (the studio API is
+    // thread-safe in its default, asynchronous mode)
+    struct SendSnd(Result<crate::carsound::CarSound, String>);
+    // SAFETY: FMOD Studio objects may be used from any thread outside
+    // FMOD_STUDIO_INIT_SYNCHRONOUS_UPDATE, which only the offline WAV
+    // capture sets; the handle moves to the render thread once, whole
+    unsafe impl Send for SendSnd {}
+    let mut car_snd: Option<crate::carsound::CarSound> = None;
+    let mut car_snd_job = match (opts.track_drive.as_ref(), opts.pkg.as_ref()) {
         (Some(td), Some(pkg)) if crate::envc::var_os("EVOVIEW_NO_SOUND").is_none() => {
             let evs = car.fx.as_ref().map_or(Vec::new(), |f| f.actor.audio_events.clone());
-            match crate::carsound::CarSound::new(pkg, &td.slot.model, &evs, None) {
-                Ok(mut s) => {
-                    s.muted = std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--drive-test");
-                    // a quarter of full scale by default (EVOVIEW_VOLUME 0..1)
-                    s.volume = crate::envc::var("EVOVIEW_VOLUME").ok().and_then(|v| v.parse().ok()).unwrap_or(0.25);
-                    Some(s)
-                }
-                Err(e) => {
-                    eprintln!("no car sound: {e}");
-                    None
-                }
-            }
+            let (pkg, model) = (pkg.clone(), td.slot.model.clone());
+            std::thread::Builder::new().name("car sound".into()).spawn(move || {
+                SendSnd(crate::perf::time("init: car sound", || crate::carsound::CarSound::new(&pkg, &model, &evs, None)))
+            }).ok()
         }
         _ => None,
     };
@@ -4992,8 +5009,20 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                         }
                         // the driven car's sound, from this frame's physics and camera
+                        if car_snd_job.as_ref().map_or(false, |j| j.is_finished()) {
+                            match car_snd_job.take().map(|j| j.join()) {
+                                Some(Ok(SendSnd(Ok(mut s)))) => {
+                                    s.muted = std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--drive-test");
+                                    // a quarter of full scale by default (EVOVIEW_VOLUME 0..1)
+                                    s.volume = crate::envc::var("EVOVIEW_VOLUME").ok().and_then(|v| v.parse().ok()).unwrap_or(0.25);
+                                    car_snd = Some(s);
+                                }
+                                Some(Ok(SendSnd(Err(e)))) => eprintln!("no car sound: {e}"),
+                                _ => eprintln!("no car sound: its loader stopped"),
+                            }
+                        }
                         if let (Some(s), Some(td)) = (car_snd.as_mut(), opts.track_drive.as_ref()) {
-                            let hb = held.contains(&KeyCode::ControlLeft) || held.contains(&KeyCode::ControlRight);
+                            let hb = held.contains(&KeyCode::Space);
                             let mut f = td.sound_feed(hb);
                             let p = td.pose();
                             // from the matrix rows (view_forward): clip y is
@@ -6696,6 +6725,18 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // its output, which the resolve then only finishes
                             // (occlusion, fog); a failure drops back to TAA
                             let mut ext_ok = false;
+                            if dlss_job.as_ref().map_or(false, |j| j.is_finished()) {
+                                match dlss_job.take().map(|j| j.join()) {
+                                    Some(Ok(SendDlss(Ok(mut d)))) => {
+                                        d.resize(&device, config.width, config.height);
+                                        println!("DLSS on: render {rw}x{rh} -> {}x{}", config.width, config.height);
+                                        t.reset();
+                                        dlss = Some(d);
+                                    }
+                                    Some(Ok(SendDlss(Err(e)))) => eprintln!("DLSS: {e} - TAA"),
+                                    _ => eprintln!("DLSS: its start stopped - TAA"),
+                                }
+                            }
                             if let (Some(d), Some(mo)) = (dlss.as_mut(), motion.as_ref()) {
                                 if hist_reset {
                                     d.reset();
