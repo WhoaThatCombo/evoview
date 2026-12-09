@@ -11,14 +11,18 @@
 //!
 //! The session's size is estimated before anything is on the GPU (the
 //! opponents upload before the track renderer), from the data loaded:
-//!   base      1.85 x (track + player texture and mesh bytes)
-//!             + 84 B per output pixel - 300 MB
-//!             (fitted on the Nordschleife and Imola at 3440x1440, the
-//!             pixel term from 1720x720: within ~20 MB of the OS counter)
-//!   opponents 1.25 x their texture and mesh bytes (materials, LOD meshes,
-//!             bones on top), geometry shared by a model's looks counted
-//!             once, + 4 MB per look (its materials, instance rows and
-//!             layer arrays: measured 1.7-4.8 MB a look at 23-69 looks)
+//!   base      1.13 x (track + player texture and mesh bytes)
+//!             + 88 B per output pixel + 80 MB
+//!   opponents their texture and mesh bytes, geometry shared by a model's
+//!             looks counted once, + 3 MB per look (its materials, instance
+//!             rows and layer arrays)
+//!   (fitted on 12 sessions: Imola, Spa, the Nordschleife, Brands Hatch,
+//!   Laguna Seca and a free roam mod at 2560x1440, Imola also at 1280x720
+//!   and 3840x2160, 1 to 24 opponents of 1 to 4 models: 17 MB under to
+//!   148 MB over the OS counter. The factors were 1.85 and 1.25 while every
+//!   texture took a power-of-two block - vendor/gpu-alloc/PATCH.md - and the
+//!   estimate ran 1.3 to 2.3 GB over once they no longer did: on a card with 7.6 GB
+//!   free the Nordschleife's opponents lost 3 mip levels for nothing.)
 //! and checked against total VRAM minus what other processes hold, less
 //! EVOVIEW_VRAM_MARGIN_MB (800: paging starts before the last byte, and late
 //! joiners need room). EVOVIEW_VRAM_FREE_MB pretends that much is free (to
@@ -30,7 +34,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 const MB: f64 = 1048576.0;
 
 /// VRAM an opponent look takes beyond its textures and (shared) geometry.
-const PER_LOOK: f64 = 4.0 * MB;
+const PER_LOOK: f64 = 3.0 * MB;
 
 /// Mip levels the other cars' textures were dropped by at load: late joiners
 /// get the same (or more, `late_drop`).
@@ -248,8 +252,8 @@ pub fn plan(base_bytes: u64, opp: &mut [TextureEntry], blob: &mut [u8], opp_mesh
     }
     let Some((free, total)) = free_total() else { return };
     let px = TARGET_PX.load(Relaxed) as f64;
-    let base = (1.85 * base_bytes as f64 + 84.0 * px - 300.0 * MB).max(base_bytes as f64);
-    let need = |k: u32| base + 1.25 * (tex_bytes(opp, k) + opp_mesh) as f64 + PER_LOOK * looks as f64;
+    let base = (1.13 * base_bytes as f64 + 88.0 * px + 80.0 * MB).max(base_bytes as f64);
+    let need = |k: u32| base + (tex_bytes(opp, k) + opp_mesh) as f64 + PER_LOOK * looks as f64;
     let room = free - margin();
     if crate::envc::var_os("EVOVIEW_VRAM_LOG").is_some() {
         println!("vram: plan inputs: base {:.1} MB, opponents' textures {:.1} MB + geometry {:.1} MB, {looks} look(s), {px:.0} px",
@@ -288,7 +292,7 @@ pub fn late_drop(tex: &mut [TextureEntry], blob: &mut [u8], mesh: u64) {
             // the margin held back at load is for exactly this; keep a
             // smaller one at run time
             let room = free - ours as f64 - 0.25 * margin();
-            while k < 3 && 1.25 * (tex_bytes(tex, k) + mesh) as f64 > room {
+            while k < 3 && (tex_bytes(tex, k) + mesh) as f64 + PER_LOOK > room {
                 k += 1;
             }
         }
