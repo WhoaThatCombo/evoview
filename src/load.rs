@@ -2509,6 +2509,18 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
     let wall_src: Option<(f32, f32)> = crate::envc::var("EVOVIEW_WALL_SRC").ok().and_then(|v| { let (a, b) = v.split_once(',')?; Some((a.trim().parse().ok()?, b.trim().parse().ok()?)) });
     let near = |x: f32, z: f32| wall_src.map_or(false, |(px, pz)| (x - px).powi(2) + (z - pz).powi(2) < 9.0);
     let mut failed: std::collections::HashSet<String> = Default::default();
+    // one string per wall source (Collision.wall_src)
+    let mut names: std::collections::HashSet<std::sync::Arc<str>> = Default::default();
+    let mut intern = move |s: String| -> std::sync::Arc<str> {
+        match names.get(s.as_str()) {
+            Some(a) => a.clone(),
+            None => {
+                let a: std::sync::Arc<str> = s.into();
+                names.insert(a.clone());
+                a
+            }
+        }
+    };
     for (inst, surf, hidden) in colliders {
         let key = inst.path.to_lowercase();
         let mesh = cache.entry(key).or_insert_with(|| {
@@ -2596,8 +2608,8 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
         if yhi - ylo < 0.25 {
             continue;
         }
-        let src = format!("collider {} ({})", tri_src.iter().find(|r| ti >= r.0 && ti < r.1).map_or("?", |r| r.2.as_str()),
-            c.surfaces.get(c.tri_surf[ti] as usize).map_or("?", |s| s.as_str()));
+        let src = intern(format!("collider {} ({})", tri_src.iter().find(|r| ti >= r.0 && ti < r.1).map_or("?", |r| r.2.as_str()),
+            c.surfaces.get(c.tri_surf[ti] as usize).map_or("?", |s| s.as_str())));
         if yhi - ylo <= 2.0 {
             c.walls.push([p[best.1][0], p[best.1][2], p[best.2][0], p[best.2][2], ylo, yhi]);
             c.wall_src.push(src);
@@ -2692,13 +2704,21 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
         for k in 0..4 {
             let (a, b) = (cs[k], cs[(k + 1) % 4]);
             c.walls.push([a[0], a[2], b[0], b[2], ylo, top.max(ylo + 0.3)]);
-            c.wall_src.push(format!("instance {}{}", inst.path, if *hidden { " [physics only]" } else { "" }));
+            c.wall_src.push(intern(format!("instance {}{}", inst.path, if *hidden { " [physics only]" } else { "" })));
             c.wall_surf.push(u16::MAX);
             if near(a[0], a[2]) {
                 println!("WALLSRC instance {} y {ylo:.2}..{top:.2}", inst.path);
             }
         }
     }
+    // (grown by pushes: up to twice their length, kept for the session by
+    // the ground that shares them)
+    c.verts.shrink_to_fit();
+    c.tris.shrink_to_fit();
+    c.tri_surf.shrink_to_fit();
+    c.walls.shrink_to_fit();
+    c.wall_src.shrink_to_fit();
+    c.wall_surf.shrink_to_fit();
     println!("collision: {} triangle(s), {} surface(s) from {} collider(s); {} wall segment(s) ({} from {} solid instance(s)), {:.2}s",
              c.tris.len(), c.surfaces.len(), colliders.len(), c.walls.len(),
              c.walls.len() - n_static_walls, wall_insts.len(), t0.elapsed().as_secs_f32());
