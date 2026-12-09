@@ -275,6 +275,29 @@ fn main() {
     // every texture through the renderer's decoder (load::tex_audit)
     // --replay-info <a.rpy> [b.rpy ...]: one JSON line per replay - its track,
     // how much motion it holds, the cars in it - for a replay browser (ACECM)
+    // --mesh-info <content.kspkg> <entry.mesh>...: bones and batches of a mesh
+    if let Some(i) = args.iter().position(|a| a == "--mesh-info") {
+        let pk = pkg::Package::open(std::path::Path::new(&args[i + 1])).expect("package");
+        for m in args[i + 2..].iter().take_while(|a| !a.starts_with("--")) {
+            let key = m.replace('/', "\\").to_lowercase();
+            let Some(e) = pk.by_path.get(&key).copied() else { println!("{m}: not found"); continue };
+            let lods = load::read_mesh_lods(&pk.read(e));
+            for (d, l) in &lods {
+                let nv = l.positions.len() / 12;
+                let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                for v in l.positions.chunks_exact(12) {
+                    for k in 0..3 {
+                        let x = f32::from_le_bytes(v[k * 4..k * 4 + 4].try_into().unwrap());
+                        lo[k] = lo[k].min(x); hi[k] = hi[k].max(x);
+                    }
+                }
+                println!("{m} lod@{d}: {nv} verts, {} tris, bbox {lo:.2?}..{hi:.2?}", l.indices.len() / 3);
+                println!("  bones: {:?}", l.bones.iter().map(|b| b.name.as_str()).collect::<Vec<_>>());
+                println!("  batches: {:?}", l.batches.iter().map(|b| (b.name.as_str(), b.material.as_str(), b.count)).collect::<Vec<_>>());
+            }
+        }
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--replay-info") {
         for p in args[i + 1..].iter().take_while(|a| !a.starts_with("--")) {
             let line = match replay::Replay::load(std::path::Path::new(p)) {
