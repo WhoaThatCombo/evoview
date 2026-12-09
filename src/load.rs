@@ -297,14 +297,10 @@ pub struct Lod {
 /// ⚠ LOD0 and every coarser level go through here, so any per-vertex stream
 /// added to track meshes (vertex colour, a second UV set) must be added HERE
 /// once, from `l` - each level has its own vertex count.
-/// Append `data` to the blob, 4-byte aligned; returns its [offset, length].
-fn blob_add(blob: &mut Vec<u8>, data: &[u8]) -> [u64; 2] {
-    let off = blob.len() as u64;
-    blob.extend_from_slice(data);
-    while blob.len() % 4 != 0 {
-        blob.push(0);
-    }
-    [off, data.len() as u64]
+/// Append `data` to the (track's) blob, 4-byte aligned; returns its
+/// [offset, length].
+fn blob_add(blob: &mut crate::asset::Blob, data: &[u8]) -> [u64; 2] {
+    blob.add(data)
 }
 
 /// An instanced track LOD the viewer animates: bones, a full skin and a clip.
@@ -353,7 +349,7 @@ fn place_dump(name: &str, positions: &[u8], xforms: &[[f32; 16]]) {
 }
 
 fn instanced_entry(
-    blob: &mut Vec<u8>,
+    blob: &mut crate::asset::Blob,
     name: String,
     l: &Lod,
     xforms: Vec<[f32; 16]>,
@@ -3438,20 +3434,16 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         crate::perf::add(name, lap_t.elapsed().as_secs_f64());
         lap_t = std::time::Instant::now();
     };
-    let mut blob: Vec<u8> = Vec::new();
+    // (in chunks and whole decoded buffers, not one Vec: asset::Blob)
+    let mut blob = crate::asset::Blob::default();
     let mut meshes: Vec<MeshEntry> = Vec::new();
     let mut textures: Vec<TextureEntry> = Vec::new();
     let mut materials: Vec<MaterialEntry> = Vec::new();
     let mut tex_index: HashMap<String, usize> = HashMap::new();
 
-    let add = |blob: &mut Vec<u8>, data: &[u8]| -> [u64; 2] {
-        let off = blob.len() as u64;
-        blob.extend_from_slice(data);
-        while blob.len() % 4 != 0 {
-            blob.push(0);
-        }
-        [off, data.len() as u64]
-    };
+    let add = |blob: &mut crate::asset::Blob, data: &[u8]| -> [u64; 2] { blob.add(data) };
+    // a decoded texture: its buffer moves into the blob
+    let add_tex = |blob: &mut crate::asset::Blob, data: Vec<u8>| -> [u64; 2] { blob.add_owned(data) };
 
     let scene_size = |vfs: &Vfs, key: &str| -> u64 {
         match vfs.entries.get(key) {
@@ -4186,7 +4178,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
 
     let push_material = |vfs: &mut Vfs,
                              path: &str,
-                             blob: &mut Vec<u8>,
+                             blob: &mut crate::asset::Blob,
                              textures: &mut Vec<TextureEntry>,
                              tex_index: &mut HashMap<String, usize>,
                              materials: &mut Vec<MaterialEntry>| {
@@ -4212,7 +4204,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     continue;
                 };
                 let name = base_of(&found).replace(".texture", "");
-                let data = add(blob, &t.data);
+                let data = add_tex(blob, t.data);
                 textures.push(TextureEntry {
                     name,
                     format: t.format,
@@ -4257,7 +4249,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 } else {
                     let Some(t) = vfs.texture(&found, AUTO_MIP) else { continue };
                     let name = base_of(&found).replace(".texture", "");
-                    let data = add(blob, &t.data);
+                    let data = add_tex(blob, t.data);
                     textures.push(TextureEntry {
                         name,
                         format: t.format,
@@ -4297,7 +4289,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 .to_string();
             let near = parent_of(path).to_string();
             let mut adopt = |slot: &str, sfx: &[&str], resolved: &mut HashMap<String, usize>,
-                             blob: &mut Vec<u8>, textures: &mut Vec<TextureEntry>,
+                             blob: &mut crate::asset::Blob, textures: &mut Vec<TextureEntry>,
                              tex_index: &mut HashMap<String, usize>, vfs: &mut Vfs| {
                 if resolved.contains_key(slot) {
                     return;
@@ -4311,7 +4303,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         } else {
                             vfs.texture(&found, AUTO_MIP).map(|t| {
                                 let name = base_of(&found).replace(".texture", "");
-                                let data = add(blob, &t.data);
+                                let data = add_tex(blob, t.data);
                                 textures.push(TextureEntry {
                                     name, format: t.format, width: t.width,
                                     height: t.height, levels: t.levels, data,
@@ -4352,7 +4344,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     } else {
                         vfs.texture(&found, AUTO_MIP).map(|t| {
                             let name = base_of(&found).replace(".texture", "");
-                            let data = add(blob, &t.data);
+                            let data = add_tex(blob, t.data);
                             textures.push(TextureEntry {
                                 name,
                                 format: t.format,
@@ -4383,8 +4375,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     };
 
     let keys = material_texture_keys(vfs, &mat_paths);
-    let bytes = vfs.prefetch_textures(&keys, AUTO_MIP);
-    blob.reserve(bytes);
+    vfs.prefetch_textures(&keys, AUTO_MIP);
     for path in &mat_paths.clone() {
         push_material(vfs, path, &mut blob, &mut textures, &mut tex_index, &mut materials);
     }
@@ -4452,7 +4443,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             let hdr = vfs.read(&found);
             let mips = vfs.read(&mips_key(&found));
             if let Some(t) = read_texture_lod(&hdr, &mips, 0) {
-                let data = add(&mut blob, &t.data);
+                let data = add_tex(&mut blob, t.data);
                 textures.push(TextureEntry {
                     name: base_of(&found).replace(".texture", ""),
                     format: t.format,
@@ -4471,7 +4462,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         let hdr = vfs.read(&found);
         let mips = vfs.read(&mips_key(&found));
         if let Some(t) = read_texture_lod(&hdr, &mips, 0) {
-            let data = add(&mut blob, &t.data);
+            let data = add_tex(&mut blob, t.data);
             textures.push(TextureEntry {
                 name: "weather_map6".into(),
                 format: t.format,
@@ -4489,7 +4480,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         let hdr = vfs.read(&found);
         let mips = vfs.read(&mips_key(&found));
         if let Some(t) = read_texture_lod(&hdr, &mips, 0) {
-            let data = add(&mut blob, &t.data);
+            let data = add_tex(&mut blob, t.data);
             textures.push(TextureEntry {
                 name: "cirrus_layer".into(),
                 format: t.format,

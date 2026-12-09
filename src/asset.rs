@@ -147,11 +147,103 @@ struct Manifest {
     materials: Vec<MaterialEntry>,
 }
 
+/// A scene's bytes: one run (`main`, what a car loader fills and the scene
+/// builders append cars to) plus any number of buffers of their own
+/// (`segs`, what the track loader fills).
+///
+/// A range's offset names its buffer in the bits from SEG_SHIFT up (0 =
+/// `main`, n = `segs[n - 1]`) and the place inside it below. A track's
+/// bytes all sit in segments: its meshes in chunks that are filled and
+/// never grown, each decoded texture as the buffer it was decoded into.
+/// As one Vec the track was copied whenever the Vec grew (the
+/// Nordschleife's 3.7 GB ended in a 5.2 GB allocation), every texture was
+/// copied out of its decoded buffer while both were held, and appending
+/// the cars could move it all once more.
+#[derive(Default)]
+pub struct Blob {
+    pub main: Vec<u8>,
+    segs: Vec<Vec<u8>>,
+    /// the chunk `add` is filling (an index into `segs`)
+    open: Option<usize>,
+}
+
+const SEG_SHIFT: u32 = 40;
+/// A mesh chunk's size, and the size from which a piece is a segment of
+/// its own instead (so a chunk's unused tail stays under this).
+const CHUNK: usize = 32 << 20;
+const OWN_SEG: usize = 4 << 20;
+
+impl From<Vec<u8>> for Blob {
+    fn from(main: Vec<u8>) -> Self {
+        Blob { main, segs: Vec::new(), open: None }
+    }
+}
+
+impl Blob {
+    /// Append `data` to a chunk, 4-byte aligned; returns its [offset, length].
+    pub fn add(&mut self, data: &[u8]) -> [u64; 2] {
+        let k = match self.open.filter(|&k| self.segs[k].capacity() - self.segs[k].len() >= data.len() + 3) {
+            Some(k) => k,
+            None => {
+                if data.len() >= OWN_SEG {
+                    self.segs.push(data.to_vec());
+                    return [(self.segs.len() as u64) << SEG_SHIFT, data.len() as u64];
+                }
+                self.segs.push(Vec::with_capacity(CHUNK));
+                self.open = Some(self.segs.len() - 1);
+                self.segs.len() - 1
+            }
+        };
+        let s = &mut self.segs[k];
+        let off = s.len() as u64;
+        s.extend_from_slice(data);
+        while s.len() % 4 != 0 {
+            s.push(0);
+        }
+        [((k as u64 + 1) << SEG_SHIFT) + off, data.len() as u64]
+    }
+
+    /// `add` for a buffer the caller is done with: a large one becomes a
+    /// segment as it is (no copy).
+    pub fn add_owned(&mut self, data: Vec<u8>) -> [u64; 2] {
+        if data.len() < OWN_SEG / 16 {
+            return self.add(&data);
+        }
+        let n = data.len() as u64;
+        self.segs.push(data);
+        [(self.segs.len() as u64) << SEG_SHIFT, n]
+    }
+
+    /// The bytes of a range, or an empty slice if the range is bogus.
+    pub fn slice(&self, off: u64, len: u64) -> &[u8] {
+        let buf: &[u8] = match (off >> SEG_SHIFT) as usize {
+            0 => &self.main,
+            k => match self.segs.get(k - 1) {
+                Some(s) => s,
+                None => return &[],
+            },
+        };
+        let a = off & ((1u64 << SEG_SHIFT) - 1);
+        // checked: a hostile manifest's off + len must not wrap to a
+        // reversed range (a > b) that slips past the length test
+        match a.checked_add(len) {
+            Some(b) if b <= buf.len() as u64 => &buf[a as usize..b as usize],
+            _ => &[],
+        }
+    }
+
+    /// Bytes held, and allocated.
+    pub fn size(&self) -> (u64, u64) {
+        self.segs.iter().fold((self.main.len() as u64, self.main.capacity() as u64),
+            |a, s| (a.0 + s.len() as u64, a.1 + s.capacity() as u64))
+    }
+}
+
 pub struct Car {
     pub meshes: Vec<MeshEntry>,
     pub textures: Vec<TextureEntry>,
     pub materials: Vec<MaterialEntry>,
-    blob: Vec<u8>,
+    blob: Blob,
     /// TerrainRenderSettings.world_uv_scale. 0 = not authored; the viewer
     /// keeps its 0.085 / metre grass-tile fallback.
     pub world_uv_scale: f32,
@@ -188,13 +280,13 @@ impl Car {
         meshes: Vec<MeshEntry>,
         textures: Vec<TextureEntry>,
         materials: Vec<MaterialEntry>,
-        blob: Vec<u8>,
+        blob: impl Into<Blob>,
     ) -> Self {
         Car {
             meshes,
             textures,
             materials,
-            blob,
+            blob: blob.into(),
             world_uv_scale: 0.0,
             env: None,
             brdf: None,
@@ -223,7 +315,7 @@ impl Car {
             meshes: m.meshes,
             textures: m.textures,
             materials: m.materials,
-            blob: bytes[json_end..].to_vec(),
+            blob: bytes[json_end..].to_vec().into(),
             world_uv_scale: 0.0,
             env: None,
             brdf: None,
@@ -236,28 +328,27 @@ impl Car {
         })
     }
 
-    /// The whole data blob. Needed when several loaded cars are merged into
-    /// one scene, which has to concatenate blobs and shift every range.
+    /// A CAR's whole data blob (its loader fills `Blob::main` only).
+    /// Needed when several loaded cars are merged into one scene, which
+    /// has to concatenate blobs and shift every range. ⚠ Not a track's:
+    /// its bytes are in segments (`take_blob`, and merge its entries at
+    /// offset 0).
     pub fn blob(&self) -> &[u8] {
-        &self.blob
+        assert!(self.blob.segs.is_empty(), "Car::blob on a segmented (track) blob");
+        &self.blob.main
     }
 
     /// Take the blob out, leaving this car's ranges pointing at nothing.
     /// Scene building moves the (multi-GB) track blob into the scene rather
     /// than copying it and holding both until the build ends.
-    pub fn take_blob(&mut self) -> Vec<u8> {
+    pub fn take_blob(&mut self) -> Blob {
         std::mem::take(&mut self.blob)
     }
 
     /// A slice of the data blob, or an empty slice if the range is bogus.
     pub fn slice(&self, r: Option<[u64; 2]>) -> &[u8] {
         match r {
-            // checked: a hostile manifest's off + len must not wrap to a
-            // reversed range (a > b) that slips past the length test
-            Some([off, len]) => match off.checked_add(len) {
-                Some(b) if b <= self.blob.len() as u64 => &self.blob[off as usize..b as usize],
-                _ => &[],
-            },
+            Some([off, len]) => self.blob.slice(off, len),
             None => &[],
         }
     }

@@ -517,7 +517,10 @@ impl Scene {
         // an empty blob here still made that copy, and the shadowed Vec
         // lived to the end of the build: `merge_at` copies nothing.)
         merge_at(&mut meshes, &mut textures, &mut tex_src, &mut materials, 0, &t.car, None);
-        let mut blob = t.car.take_blob();
+        // (the track's bytes are in the blob's segments: the cars go in its
+        // `main`, here until the scene is put together)
+        let mut track_blob = t.car.take_blob();
+        let mut blob = std::mem::take(&mut track_blob.main);
         drop(t);
         let track_meshes = meshes.len();
 
@@ -727,6 +730,8 @@ impl Scene {
         if kept.is_empty() {
             return Err("none of the replay's cars could be loaded".into());
         }
+        track_blob.main = blob;
+        let blob = track_blob;
         let mut car = Car::from_parts(meshes, textures, materials, blob);
         car.tex_src = tex_src;
         car.track_env = track_env;
@@ -888,7 +893,8 @@ impl Scene {
         let mut tex_src: Vec<String> = Vec::new();
         // the track's blob moved in, not copied (see Scene::build)
         merge_at(&mut meshes, &mut textures, &mut tex_src, &mut materials, 0, &t.car, None);
-        let mut blob = t.car.take_blob();
+        let mut track_blob = t.car.take_blob();
+        let mut blob = std::mem::take(&mut track_blob.main);
         drop(t);
         let track_meshes = meshes.len();
         let car_tex_base = textures.len();
@@ -980,7 +986,8 @@ impl Scene {
             None => (None, None),
         };
         crate::perf::stamp("ground joined");
-        let mut car = Car::from_parts(meshes, textures, materials, blob);
+        track_blob.main = blob;
+        let mut car = Car::from_parts(meshes, textures, materials, track_blob);
         car.tex_src = tex_src;
         car.track_env = track_env;
         // lights, LEDs, dash: nothing in CarFx indexes meshes, so it carries
