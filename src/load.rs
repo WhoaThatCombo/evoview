@@ -822,7 +822,25 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex>
         }
     }
     let skip = skip.max(first);
-    let mut out: Vec<u8> = Vec::new();
+    // the bytes the loop below writes, so `out` is allocated once at its
+    // final size: grown level by level it ended at twice its top level
+    // (half as much again as the texture, in every decoded texture held)
+    let total: usize = {
+        let (mut off, mut n) = (0usize, 0usize);
+        for m in first..mips as u32 {
+            let pages = pages_of(m);
+            if off + pages * PAGE > raw.len() {
+                break;
+            }
+            if m >= skip {
+                let (mw, mh) = (((w as u32) >> m).max(1), ((h as u32) >> m).max(1));
+                n += row_bytes(kind, mw, bpp) * (mh.div_ceil(block).max(1)) as usize;
+            }
+            off += pages * PAGE;
+        }
+        n
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(total);
     let mut levels = Vec::new();
     let mut off = 0usize;
     for m in first..mips as u32 {
