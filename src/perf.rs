@@ -13,6 +13,28 @@ static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 /// Call first thing in main; `since_start` measures from here.
 pub fn mark_start() {
     let _ = START.set(Instant::now());
+    ram_sampler();
+}
+
+/// EVOVIEW_RAM_LOG=1: a thread that samples the process's memory every
+/// 50 ms and prints each new high (+100 MB) of working set or commit, so a
+/// load-time peak can be placed between the `load @` stamps.
+fn ram_sampler() {
+    if crate::envc::var_os("EVOVIEW_RAM_LOG").is_none() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("ram log".into()).spawn(|| {
+        let (mut hi_ws, mut hi_c) = (0u64, 0u64);
+        loop {
+            let (ws, c) = ram_now();
+            if ws > hi_ws + (100 << 20) || c > hi_c + (100 << 20) {
+                hi_ws = hi_ws.max(ws);
+                hi_c = hi_c.max(c);
+                println!("RAMS @ {:7.2} s: ws {} commit {} MB", since_start(), ws >> 20, c >> 20);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
 }
 
 pub fn since_start() -> f64 {
@@ -42,7 +64,12 @@ fn load_log() -> bool {
 /// A start-up checkpoint (EVOVIEW_LOAD_LOG=1).
 pub fn stamp(what: &str) {
     if load_log() {
-        println!("load @ {:7.2} s: {what}", since_start());
+        if crate::envc::var_os("EVOVIEW_RAM_LOG").is_some() {
+            let (ws, c) = ram_now();
+            println!("load @ {:7.2} s: {what} [ws {} commit {} MB]", since_start(), ws >> 20, c >> 20);
+        } else {
+            println!("load @ {:7.2} s: {what}", since_start());
+        }
     }
 }
 
@@ -121,11 +148,20 @@ pub fn ram() -> (u64, u64, u64) {
     if ok == 0 {
         return (0, 0, 0);
     }
+    CUR_COMMIT.store(c.pagefile as u64, std::sync::atomic::Ordering::Relaxed);
     (c.peak_ws as u64, c.peak_pagefile as u64, c.ws as u64)
 }
 #[cfg(not(windows))]
 pub fn ram() -> (u64, u64, u64) {
     (0, 0, 0)
+}
+
+static CUR_COMMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Process memory right now: (working set, commit).
+pub fn ram_now() -> (u64, u64) {
+    let (_, _, ws) = ram();
+    (ws, CUR_COMMIT.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Dedicated VRAM this process holds, from the OS GPU counters
