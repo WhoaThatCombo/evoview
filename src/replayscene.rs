@@ -1207,7 +1207,10 @@ fn open_car(pkg: &Path, model: &str, base: Option<&Path>) -> Result<crate::load:
     match crate::load::package_vfs(pkg, model, base) {
         Ok(v) => Ok(v),
         Err(e) => {
-            let m = crate::envc::var_os("USERPROFILE").map(|h| std::path::Path::new(&h).join("Saved Games").join("ACE").join("mods").join(format!("{model}.kspkg")));
+            // EVOVIEW_MODS_DIR: try a mod from a work folder before installing it
+            let m = crate::envc::var_os("EVOVIEW_MODS_DIR").map(std::path::PathBuf::from)
+                .or_else(|| crate::envc::var_os("USERPROFILE").map(|h| std::path::Path::new(&h).join("Saved Games").join("ACE").join("mods")))
+                .map(|d| d.join(format!("{model}.kspkg")));
             match m.filter(|m| m.exists()) {
                 Some(m) => {
                     println!("car {model}: the mod {}", m.display());

@@ -1707,8 +1707,13 @@ impl Vfs {
     /// encrypted ones in a package) - read from the package alone, every
     /// texture of such a mod came out empty (ks_bmw_m8_comp_mod_v1: 98 of 98).
     pub fn over_loose(&mut self, prefix: &str) {
-        let Some(home) = crate::envc::var_os("USERPROFILE") else { return };
-        let root = Path::new(&home).join("Saved Games").join("ACE").join("mods");
+        let root = match crate::envc::var_os("EVOVIEW_MODS_DIR") {
+            Some(d) => PathBuf::from(d),
+            None => {
+                let Some(home) = crate::envc::var_os("USERPROFILE") else { return };
+                Path::new(&home).join("Saved Games").join("ACE").join("mods")
+            }
+        };
         let dir = root.join(prefix.trim_end_matches('/').replace('/', std::path::MAIN_SEPARATOR_STR));
         if !dir.is_dir() {
             return;

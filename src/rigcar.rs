@@ -1250,6 +1250,14 @@ impl RigCar {
             self.c[k].hub = hub;
             let hub_v = kn.map_or(self.v + self.w.cross(hub - self.cg) + up * self.c[k].xv, |kn| kn.v);
             let Some(mut t) = self.tyre[ax] else { continue };
+            // EVOVIEW_HUB_LOG: each hub in the body frame once the car has
+            // settled - where a body-swapped model's wheels must sit
+            static HUB_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if crate::envc::var_os("EVOVIEW_HUB_LOG").is_some() && self.t >= 3.0
+                && HUB_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                let l = r.inverse() * (hub - o);
+                eprintln!("HUB k {k} body ({:.3}, {:.3}, {:.3}) radius {:.3}", l.x, l.y, l.z, t.radius);
+            }
             // a blown tyre rolls on its rim (the game's radius getter lerps
             // to rimRadius as the tyre's +0x458 goes to 0)
             if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
