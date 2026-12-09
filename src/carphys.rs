@@ -689,7 +689,7 @@ pub struct Setup {
     pub aero: [Option<f32>; 6],
     /// f7 fuel_strategy {1 fuel litres}
     pub fuel: Option<f32>,
-    /// f9 final_state_name: <car id>_preset_<mech>_preset_<visual>
+    /// f9 final_state_name: <car id>_preset_<mech>_preset_<visual>; since the Dec 2026 update final_state_path content\cars\<car>\presets\<preset>
     pub final_state: String,
     pub version: Option<u64>,
 }
@@ -793,10 +793,18 @@ impl Setup {
         s
     }
 
-    /// The car id the setup was saved for (final_state_name up to
-    /// "_preset_"), "" when the file does not say.
+    /// The car id the setup was saved for, "" when the file does not say.
+    /// Before the Dec 2026 update the field was final_state_name
+    /// ("<car>_preset_..."); since then it is final_state_path
+    /// ("content\cars\<car>\presets\<preset>").
     pub fn car(&self) -> &str {
-        self.final_state.split("_preset_").next().unwrap_or("")
+        let fs = self.final_state.as_str();
+        let low = fs.to_ascii_lowercase().replace('\\', "/");
+        if let Some(i) = low.find("content/cars/") {
+            let rest = &fs[i + "content/cars/".len()..];
+            return rest.split(['/', '\\']).next().unwrap_or("");
+        }
+        fs.split("_preset_").next().unwrap_or("")
     }
 
     /// A player's setup is the game's whole in-memory setup written out, so
