@@ -6970,10 +6970,27 @@ fn make_targets(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureForm
     // sampled by the TAA resolve (taa.rs) as well as drawn into, and read
     // by DLSS through its texture
     let depth_tex = tex(wgpu::TextureFormat::Depth32Float);
+    // the multisampled colour target; without MSAA nothing draws into it
+    // (the main pass goes straight to the TAA / post target), so a 1x1
+    // stand-in: a full-size RGBA16F one was 28 MB at 2560x1440
+    let msaa = if samples > 1 {
+        tex(scene)
+    } else {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("msaa colour (unused)"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: scene,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+    };
     Targets {
         depth: depth_tex.create_view(&Default::default()),
         depth_tex,
-        msaa: tex(scene).create_view(&Default::default()),
+        msaa: msaa.create_view(&Default::default()),
     }
 }
 
