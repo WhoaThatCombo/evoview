@@ -1776,7 +1776,11 @@ struct CarpetSet {
     cells: HashMap<(i32, i32), Vec<u32>>,
     /// mean ground height of each cell, for a true 3D distance test
     cell_y: HashMap<(i32, i32), f32>,
-    rows: Vec<[f32; 20]>,
+    /// each tuft's matrix; its instance row is this and `tail`
+    rows: Vec<[f32; 16]>,
+    /// the last four floats of every row: facing, 0, and the tuft mesh's
+    /// height range (a copy per tuft was 16 bytes x 3 M on a free roam map)
+    tail: [f32; 4],
     last_eye: Shared<Option<glam::Vec3>>,
     /// the lodDistanceScale of the last upload
     last_scale: Shared<f32>,
@@ -1880,15 +1884,11 @@ impl CarpetSet {
         for (k, xf) in m.xforms.iter().enumerate() {
             let key = ((xf[12] / CARPET_CELL).floor() as i32, (xf[14] / CARPET_CELL).floor() as i32);
             cells.entry(key).or_default().push(k as u32);
-            let mut r = [0f32; 20];
-            r[..16].copy_from_slice(xf);
-            r[16] = m.facing as f32;
-            // the wind's height falloff (wind_rows does it for scene meshes):
-            // without bounds every tuft moved whole, its root sliding
-            r[18] = lo;
-            r[19] = hi;
-            rows.push(r);
+            rows.push(*xf);
         }
+        // the wind's height falloff (wind_rows does it for scene meshes):
+        // without bounds every tuft moved whole, its root sliding
+        let tail = [m.facing as f32, 0.0, lo, hi];
         let cell_y: HashMap<(i32, i32), f32> = cells
             .iter()
             .map(|(k, v)| (*k, v.iter().map(|&i| m.xforms[i as usize][13]).sum::<f32>() / v.len().max(1) as f32))
@@ -1900,6 +1900,7 @@ impl CarpetSet {
             cells,
             cell_y,
             rows,
+            tail,
             last_eye: Shared::new(None),
             last_scale: Shared::new(0.0),
             reach: last * 1.75,
@@ -1972,6 +1973,7 @@ impl CarpetSet {
                     }
                     let at = data[li].len();
                     data[li].extend_from_slice(row);
+                    data[li].extend_from_slice(&self.tail);
                     data[li][at + 3] = 1.0 - (cov.min(1.0) * 63.0).floor() / 63.0;
                     n[li] += 1;
                 };
