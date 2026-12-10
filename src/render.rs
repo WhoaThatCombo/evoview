@@ -3115,10 +3115,25 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // Static scenery is culled per instance (tracks and replays; a lone car
     // is a handful of skinned draws and has nothing to gain).
     // EVOVIEW_NO_CULL=1 turns it off to compare.
+    // free-roam traffic (traffic.rs, load.rs traffic_meshes): the meshes
+    // `traffic:<vehicle>:<part>`, drawn only from the rows written each frame
+    let mut traffic = if opts.track_drive.is_some() { crate::traffic::take() } else { None };
+    let traffic_gi: Vec<(usize, usize, usize)> = meshes.iter().enumerate().filter_map(|(gi, m)| {
+        let n = car.meshes.get(m.src)?.name.strip_prefix("traffic:")?;
+        let (a, b) = n.split_once(':')?;
+        Some((a.parse().ok()?, b.parse().ok()?, gi))
+    }).collect();
+    for &(_, _, gi) in &traffic_gi {
+        meshes[gi].instance_count = 0;
+    }
+    if traffic.is_none() && !traffic_gi.is_empty() {
+        println!("traffic: meshes loaded but no traffic to drive them");
+    }
     let mut culler = (opts.start_fly && crate::envc::var("EVOVIEW_NO_CULL").is_err()).then(|| {
         let skip: Vec<usize> = slot_gpu
             .iter()
             .flat_map(|(b, w)| b.iter().chain(w.iter().flatten()).copied())
+            .chain(traffic_gi.iter().map(|t| t.2))
             // the cars' coarse LODs move with them too (carcull.rs)
             .chain(carcull.lod_meshes())
             .collect();
@@ -4539,6 +4554,26 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if let (Some(l), false) = (opts.laps.as_mut(), pause.freezes()) {
                                 let in_pit = opts.pits.as_ref().map_or(false, |p| p.in_lane);
                                 l.step(td, in_pit, dt);
+                            }
+                            // free-roam traffic: its step, then each vehicle part's rows
+                            if let Some(tr) = traffic.as_mut() {
+                                let _t = crate::bench::cpu("traffic");
+                                if !pause.freezes() {
+                                    tr.step(dt, td.pos, Some((td.pos, td.vel().length())), Some(&td.ground));
+                                }
+                                for &(vt, part, gi) in &traffic_gi {
+                                    let cap = (meshes[gi].instances.size() / 80) as usize;
+                                    let mut rows: Vec<f32> = Vec::new();
+                                    for c in tr.cars.iter().filter(|c| c.vt == vt).take(cap) {
+                                        let m = if part == 0 { c.body } else { c.wheels[part - 1] };
+                                        rows.extend_from_slice(&m.to_cols_array());
+                                        rows.extend_from_slice(&[0.0; 4]);
+                                    }
+                                    if !rows.is_empty() {
+                                        queue.write_buffer(&meshes[gi].instances, 0, bytemuck::cast_slice(&rows));
+                                    }
+                                    meshes[gi].instance_count = (rows.len() / 20) as u32;
+                                }
                             }
                             // the AI cars' tyre smoke / spray / backfires (particles.rs),
                             // after the player's in the emitter list

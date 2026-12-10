@@ -398,6 +398,136 @@ pub fn read_mesh(d: &[u8]) -> Option<Lod> {
     crate::perf::time("mesh decode", || read_mesh_lods_inner(d, 1).pop().map(|l| l.1))
 }
 
+/// Free-roam traffic (traffic.rs): each vehicle prop of the traffic
+/// settings as five meshes, `traffic:<vehicle>:<part>` - the body and the
+/// wheels LF, RF, LR, RR, split by each triangle's dominant bone - with a
+/// spare instance row per car of its type (the renderer fills them and sets
+/// the counts each frame). Their hubs, rolling radius and axes go back to
+/// traffic.rs. LOD0 only.
+fn traffic_meshes(vfs: &mut Vfs, blob: &mut crate::asset::Blob, meshes: &mut Vec<MeshEntry>) {
+    use glam::{Mat4, Vec3};
+    let Some((paths, slots)) = crate::traffic::wanted_meshes() else { return };
+    const WHEELS: [&str; 4] = ["lf", "rf", "lr", "rr"];
+    let mut done = 0;
+    for (vt, path) in paths.iter().enumerate() {
+        let Some(key) = vfs.find(path, None) else {
+            eprintln!("traffic: {path} not found");
+            continue;
+        };
+        let d = vfs.read(&key);
+        let Some(mut l) = read_mesh(&d) else {
+            eprintln!("traffic: {path} did not decode");
+            continue;
+        };
+        l.batches.retain(|b| !material_is_helper(&b.material));
+        let n = l.positions.len() / 12;
+        if n == 0 || l.bone_idx.len() < n * 16 || l.bone_wgt.len() < n * 16 {
+            eprintln!("traffic: {path} has no skin to find its wheels by");
+            continue;
+        }
+        let pos: &[f32] = bytemuck::cast_slice(&l.positions);
+        let bi: &[f32] = bytemuck::cast_slice(&l.bone_idx);
+        let bw: &[f32] = bytemuck::cast_slice(&l.bone_wgt);
+        // bone -> part (0 body, 1..4 the wheels)
+        let part_of_bone: Vec<usize> = l.bones.iter().map(|b| {
+            let nm = b.name.to_lowercase();
+            WHEELS.iter().position(|w| nm == *w || nm.ends_with(&format!("_{w}")) || nm.starts_with(&format!("{w}_"))).map_or(0, |k| k + 1)
+        }).collect();
+        let vpart: Vec<usize> = (0..n).map(|v| {
+            let k = (0..4).max_by(|&a, &b| bw[v * 4 + a].total_cmp(&bw[v * 4 + b])).unwrap_or(0);
+            part_of_bone.get(bi[v * 4 + k] as usize).copied().unwrap_or(0)
+        }).collect();
+        let mut lo = [Vec3::splat(f32::MAX); 5];
+        let mut hi = [Vec3::splat(f32::MIN); 5];
+        for v in 0..n {
+            let p = Vec3::new(pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]);
+            lo[vpart[v]] = lo[vpart[v]].min(p);
+            hi[vpart[v]] = hi[vpart[v]].max(p);
+        }
+        let hub: [Option<Vec3>; 4] = std::array::from_fn(|k| (lo[k + 1].x <= hi[k + 1].x).then(|| (lo[k + 1] + hi[k + 1]) * 0.5));
+        let low: [f32; 4] = std::array::from_fn(|k| lo[k + 1].y);
+        let (zmin, zmax) = (lo.iter().map(|v| v.z).fold(f32::MAX, f32::min), hi.iter().map(|v| v.z).fold(f32::MIN, f32::max));
+        let Some(g) = crate::traffic::VehGeom::from_bones(hub, low, (zmin, zmax)) else {
+            eprintln!("traffic: {path}: wheel bones not found ({:?})", l.bones.iter().map(|b| &b.name).collect::<Vec<_>>());
+            continue;
+        };
+        crate::traffic::set_geom(vt, g);
+        let parts = split_lod(&l, &vpart, 5);
+        for (k, pl) in parts.iter().enumerate() {
+            let Some(pl) = pl else { continue };
+            let mut e = instanced_entry(blob, format!("traffic:{vt}:{k}"), pl, vec![Mat4::IDENTITY.to_cols_array(); slots], None);
+            e.lod = None;
+            meshes.push(e);
+        }
+        done += 1;
+    }
+    println!("traffic: {done} of {} vehicle mesh(es) loaded, {slots} instance row(s) each", paths.len());
+}
+
+/// `l` cut into `parts` meshes by each triangle's first vertex's part,
+/// vertices compacted, batches kept per part (no skin). None = empty part.
+fn split_lod(l: &Lod, vpart: &[usize], parts: usize) -> Vec<Option<Lod>> {
+    let n = vpart.len();
+    let stream = |v: &Vec<u8>, map: &[u32], cnt: usize| -> Vec<u8> {
+        if v.is_empty() || v.len() % n != 0 {
+            return Vec::new();
+        }
+        let st = v.len() / n;
+        let mut out = vec![0u8; cnt * st];
+        for (old, &new) in map.iter().enumerate() {
+            if new != u32::MAX {
+                out[new as usize * st..(new as usize + 1) * st].copy_from_slice(&v[old * st..(old + 1) * st]);
+            }
+        }
+        out
+    };
+    (0..parts).map(|p| {
+        let mut map = vec![u32::MAX; n];
+        let mut cnt = 0usize;
+        let mut indices = Vec::new();
+        let mut batches = Vec::new();
+        for b in &l.batches {
+            let start = indices.len() as u32;
+            for t in l.indices[b.start as usize..(b.start + b.count) as usize].chunks_exact(3) {
+                if vpart.get(t[0] as usize) != Some(&p) {
+                    continue;
+                }
+                for &i in t {
+                    if map[i as usize] == u32::MAX {
+                        map[i as usize] = cnt as u32;
+                        cnt += 1;
+                    }
+                    indices.push(map[i as usize]);
+                }
+            }
+            let count = indices.len() as u32 - start;
+            if count > 0 {
+                batches.push(Batch { name: b.name.clone(), material: b.material.clone(), start, count });
+            }
+        }
+        (cnt > 0).then(|| Lod {
+            positions: stream(&l.positions, &map, cnt),
+            normals: stream(&l.normals, &map, cnt),
+            uvs: stream(&l.uvs, &map, cnt),
+            tangents: stream(&l.tangents, &map, cnt),
+            bone_idx: Vec::new(),
+            bone_wgt: Vec::new(),
+            indices,
+            batches,
+            bones: Vec::new(),
+            facing: l.facing,
+            colors: stream(&l.colors, &map, cnt),
+            uv1: stream(&l.uv1, &map, cnt),
+            density: l.density,
+            dlt: l.dlt,
+            anim: String::new(),
+            cast_shadows: l.cast_shadows,
+            shadow_lod: l.shadow_lod,
+            shadow_proxy: l.shadow_proxy,
+        })
+    }).collect()
+}
+
 /// MeshData f4 lodOut and f11 ditheredLodOut: past lodDistanceScale x
 /// lodOut the whole mesh fades out over ditheredLodOut metres (033aa890).
 /// 0 = never.
@@ -4174,6 +4304,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             }
         }
     }
+    traffic_meshes(vfs, &mut blob, &mut meshes);
     if inst_lods > 0 {
         println!("scene instances: {inst_lods} coarser LOD level(s) added");
     }

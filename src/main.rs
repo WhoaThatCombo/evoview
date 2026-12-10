@@ -141,6 +141,7 @@ mod padassist;
 mod pause;
 mod setup;
 mod freeroam;
+mod traffic;
 mod evophys;
 mod rigcar;
 mod rigode;
@@ -275,6 +276,13 @@ fn main() {
     // every texture through the renderer's decoder (load::tex_audit)
     // --replay-info <a.rpy> [b.rpy ...]: one JSON line per replay - its track,
     // how much motion it holds, the cars in it - for a replay browser (ACECM)
+    // --traffic-test <content.kspkg> <track> [secs]: free-roam traffic
+    // headless (traffic.rs) - the lane graph's numbers, a run, lane maps
+    if let Some(i) = args.iter().position(|a| a == "--traffic-test") {
+        let secs = args.get(i + 3).and_then(|v| v.parse::<f32>().ok()).unwrap_or(120.0);
+        traffic::test(std::path::Path::new(&args[i + 1]), &args[i + 2], secs);
+        return;
+    }
     // --mesh-info <content.kspkg> <entry.mesh>...: bones and batches of a mesh
     if let Some(i) = args.iter().position(|a| a == "--mesh-info") {
         let pk = pkg::Package::open(std::path::Path::new(&args[i + 1])).expect("package");
@@ -1297,6 +1305,10 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
         vram::screen_px()
     };
     vram::TARGET_PX.store(px, std::sync::atomic::Ordering::Relaxed);
+    // free-roam traffic: its graph now, so the track load adds its vehicles
+    if mp.is_none() {
+        traffic::prepare(pkg, track, freeroam::enabled(track));
+    }
     let (mut scene, mut car_vfs, ai_vfs, ai_place) = match replayscene::Scene::build_race(pkg, base, track, car_id, &ai_models, &ai_own) {
         Ok(s) => s,
         Err(e) => {
