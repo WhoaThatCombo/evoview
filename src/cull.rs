@@ -963,6 +963,44 @@ pub fn lod_scale(fov_y: Option<f32>) -> f32 {
     p / k
 }
 
+/// The game's View Distance video settings, metres (VideoSettings f2
+/// graphics -> f53 ViewDistance in Saved Games/ACE/video.videosettings:
+/// 1 overall, 2 object, 3 tree, 4 vegetation = "grass and bushes",
+/// 5 crowd, 6 quality (0 Low .. 3 Ultra, 4 Custom), 7 shadow, 9 mirror).
+/// The defaults are the Medium values the file holds on Josh's PC.
+/// EVOVIEW_VEG_DIST=<m> overrides the vegetation distance.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewDistances {
+    pub vegetation: f32,
+    pub shadow: f32,
+}
+
+pub fn view_distances() -> ViewDistances {
+    static V: std::sync::OnceLock<ViewDistances> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let mut v = ViewDistances { vegetation: 300.0, shadow: 500.0 };
+        let file = crate::envc::var_os("USERPROFILE")
+            .map(|h| std::path::Path::new(&h).join("Saved Games").join("ACE").join("video.videosettings"));
+        if let Some(d) = file.and_then(|p| std::fs::read(p).ok()) {
+            crate::proto::fields(&d, 0, d.len(), |f, g| {
+                let (2, Some((a, b))) = (f, g.range()) else { return };
+                crate::proto::fields(&d, a, b, |f, g| {
+                    let (53, Some((a, b))) = (f, g.range()) else { return };
+                    crate::proto::fields(&d, a, b, |f, x| match (f, x) {
+                        (4, crate::proto::Val::Varint(n)) => v.vegetation = n as f32,
+                        (7, crate::proto::Val::Varint(n)) => v.shadow = n as f32,
+                        _ => {}
+                    });
+                });
+            });
+        }
+        if let Some(x) = crate::envc::var("EVOVIEW_VEG_DIST").ok().and_then(|s| s.parse().ok()) {
+            v.vegetation = x;
+        }
+        v
+    })
+}
+
 fn lod_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envc::var_os("EVOVIEW_LOD_LOG").is_some())

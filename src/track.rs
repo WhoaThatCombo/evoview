@@ -1784,11 +1784,44 @@ struct CarpetSet {
     last_eye: Shared<Option<glam::Vec3>>,
     /// the lodDistanceScale of the last upload
     last_scale: Shared<f32>,
+    /// the view direction of the last upload (cells behind it are skipped)
+    last_fwd: Shared<Option<glam::Vec3>>,
     /// beyond this nothing is drawn (the shader has faded it by then)
     reach: f32,
+    /// MeshData lodOut (raw metres, x lodDistanceScale at use) and
+    /// ditheredLodOut: the tufts fade out over `dlo` metres past it, and
+    /// never past the vegetation distance (`veg_far`). 0 = the old reach.
+    out: f32,
+    dlo: f32,
+}
+
+/// Draw the grass carpet as far as the game does: each tuft set to its
+/// lodOut x lodDistanceScale (120-180 m raw on Imola), capped at the video
+/// settings' vegetation distance (300 m on Medium), fading out over
+/// ditheredLodOut. EVOVIEW_VEG_FAR=0: the old reach, 1.75 x the last LOD
+/// switch (~70-105 m), with the shader's distance fade.
+pub fn veg_far() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envc::var("EVOVIEW_VEG_FAR").map_or(true, |v| v != "0"))
 }
 
 const CARPET_CELL: f32 = 16.0;
+/// a cell's bounding radius: its half diagonal, plus the tufts' height and
+/// the ground's rise across it
+const CARPET_CELL_R: f32 = 16.0;
+/// how far past the view's edge (radians) the carpet is uploaded, so a turn
+/// of the head shows no unfilled ground before the next re-upload
+const CARPET_CULL_MARGIN: f32 = 0.3;
+
+/// A tuft's stable thinning hash (its instance number scrambled): kept by a
+/// level when under that level's density.
+fn tuft_hash_bits(k: u32) -> u32 {
+    k.wrapping_mul(2654435761) >> 8
+}
+
+fn tuft_hash(k: u32) -> f32 {
+    tuft_hash_bits(k) as f32 / 16777216.0
+}
 /// instances per level uploaded at once (nearest first past this)
 const CARPET_CAP: u32 = 30_000;
 
@@ -1886,6 +1919,13 @@ impl CarpetSet {
             cells.entry(key).or_default().push(k as u32);
             rows.push(*xf);
         }
+        // each cell in thinning-hash order: a level keeps the tufts with
+        // hash < its density, so `update` stops walking a cell at the first
+        // tuft no level there can keep (the far cells, at the last level's
+        // 4-30 %, cost that fraction of a full walk)
+        for v in cells.values_mut() {
+            v.sort_by_key(|&k| tuft_hash_bits(k));
+        }
         // the wind's height falloff (wind_rows does it for scene meshes):
         // without bounds every tuft moved whole, its root sliding
         let tail = [m.facing as f32, 0.0, lo, hi];
@@ -1894,7 +1934,17 @@ impl CarpetSet {
             .map(|(k, v)| (*k, v.iter().map(|&i| m.xforms[i as usize][13]).sum::<f32>() / v.len().max(1) as f32))
             .collect();
         // the last level is drawn out to 1.75x its switch-in distance
+        // (EVOVIEW_VEG_FAR=0, or a tuft mesh with no lodOut)
         let last = lv.last().map_or(40.0, |l| l.near.max(20.0));
+        if crate::envc::var_os("EVOVIEW_CARPET_LOG").is_some() {
+            let mut top: Vec<(&(i32, i32), usize)> = cells.iter().map(|(k, v)| (k, v.len())).collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            println!("CARPET set {} tufts {} out {:.0} dlo {:.0}; densest cells (x, y, z, n): {:?}", m.name, m.xforms.len(),
+                     m.lod_fade[2], m.lod_fade[3],
+                     top.iter().take(6).map(|(k, n)| ((k.0 as f32 + 0.5) * CARPET_CELL, cell_y[k], (k.1 as f32 + 0.5) * CARPET_CELL, *n))
+                         .collect::<Vec<_>>());
+        }
+        let (out, dlo) = if veg_far() { (m.lod_fade[2], m.lod_fade[3].max(1.0)) } else { (0.0, 0.0) };
         Some(CarpetSet {
             levels: lv,
             cells,
@@ -1903,15 +1953,37 @@ impl CarpetSet {
             tail,
             last_eye: Shared::new(None),
             last_scale: Shared::new(0.0),
+            last_fwd: Shared::new(None),
             reach: last * 1.75,
+            out,
+            dlo,
         })
+    }
+
+    /// Where the tufts end at lodDistanceScale `s`, and the width of their
+    /// fade-out before it: the game's lodOut + ditheredLodOut, capped at the
+    /// vegetation distance; or the old reach (the shader fades those).
+    fn end(&self, s: f32) -> (f32, f32) {
+        if self.out > 0.0 {
+            let veg = crate::cull::view_distances().vegetation;
+            ((self.out * s + self.dlo).min(veg), self.dlo)
+        } else {
+            (self.reach * s, 0.0)
+        }
     }
 
     /// Upload the tufts within reach of `eye`, nearest cells first, each to
     /// the level its distance selects (thinned to that level's density).
     /// `s` is the lodDistanceScale (cull.rs lod_scale): the switch distances
     /// and the reach scale with it, the dither widths do not (033aa890).
-    fn update(&self, queue: &wgpu::Queue, eye: glam::Vec3, max_radius: f32, s: f32) {
+    ///
+    /// `view`: the view's forward direction and its half-angle (to the
+    /// screen corner, radians). Only cells in that cone, widened by
+    /// CARPET_CULL_MARGIN, are uploaded; turning further than half the
+    /// margin re-uploads. ⚠ The carpet used to upload every tuft all round
+    /// the eye, so ~2/3 of its vertex work was behind the camera.
+    fn update(&self, queue: &wgpu::Queue, eye: glam::Vec3, max_radius: f32, s: f32,
+              view: Option<(glam::Vec3, f32)>) {
         // Re-sorted every EVOVIEW_CARPET_STEP metres of camera travel: at
         // the old 4 m a tuft's crossfade (2 m / 5 m wide) jumped a whole
         // band in one update, so the grass switched in visible bursts.
@@ -1920,13 +1992,21 @@ impl CarpetSet {
         if let Some(l) = self.last_eye.get() {
             // the scale within 2 %: a TV camera eases its FOV every frame,
             // and an exact compare re-walked the whole carpet each frame
-            if l.distance(eye) < step && (self.last_scale.get() - s).abs() <= 0.02 * s {
+            let turned = match (view, self.last_fwd.get()) {
+                (Some((f, _)), Some(g)) => f.dot(g) < (CARPET_CULL_MARGIN * 0.5).cos(),
+                (a, b) => a.is_some() != b.is_some(),
+            };
+            if l.distance(eye) < step && (self.last_scale.get() - s).abs() <= 0.02 * s && !turned {
                 return;
             }
         }
+        self.last_fwd.set(view.map(|v| v.0));
         self.last_eye.set(Some(eye));
         self.last_scale.set(s);
-        let radius = (self.reach * s).min(max_radius);
+        let t0 = std::time::Instant::now();
+        let (end, fade) = self.end(s);
+        let radius = end.min(max_radius);
+        let fade_from = end - fade;
         let r = (radius / CARPET_CELL).ceil() as i32 + 1;
         let (cx, cz) = ((eye.x / CARPET_CELL).floor() as i32, (eye.z / CARPET_CELL).floor() as i32);
         let mut near: Vec<(f32, &Vec<u32>)> = Vec::new();
@@ -1939,6 +2019,15 @@ impl CarpetSet {
                     let dy = eye.y - self.cell_y.get(&(cx + dx, cz + dz)).copied().unwrap_or(eye.y);
                     let d = (c.distance_squared(glam::Vec2::new(eye.x, eye.z)) + dy * dy).sqrt();
                     if d < radius + CARPET_CELL {
+                        // in the view cone, widened by the margin and by the
+                        // cell's own angular size
+                        if let Some((f, half)) = view.filter(|_| d > CARPET_CELL_R) {
+                            let dir = (glam::Vec3::new(c.x, eye.y - dy, c.y) - eye) / d;
+                            let a = dir.dot(f).clamp(-1.0, 1.0).acos();
+                            if a > half + CARPET_CULL_MARGIN + (CARPET_CELL_R / d).asin() {
+                                continue;
+                            }
+                        }
                         near.push((d, v));
                     }
                 }
@@ -1949,8 +2038,17 @@ impl CarpetSet {
         let mut data: Vec<Vec<f32>> = vec![Vec::new(); nl];
         let mut n = vec![0u32; nl];
         let r2 = radius * radius;
-        for (_, v) in near {
+        for (dc, v) in near {
+            // the densest level any tuft of this cell can draw at: the levels
+            // from the cell's nearest corner out, and the one before for its
+            // crossfade (cells are in hash order: stop past it)
+            let lo = (dc - CARPET_CELL).max(0.0);
+            let first = self.levels.iter().rposition(|l| l.near * s <= lo).unwrap_or(0).saturating_sub(1);
+            let keep = self.levels[first..].iter().map(|l| l.density).fold(0.0f32, f32::max);
             for &k in v {
+                if tuft_hash(k) >= keep {
+                    break;
+                }
                 let row = &self.rows[k as usize];
                 let p = glam::Vec3::new(row[12], row[13], row[14]);
                 let d2 = p.distance_squared(eye);
@@ -1960,13 +2058,16 @@ impl CarpetSet {
                 let d = d2.sqrt();
                 let lvl = self.levels.iter().rposition(|l| l.near * s <= d).unwrap_or(0);
                 // a stable per-tuft hash, so thinning does not flicker
-                let h = ((k.wrapping_mul(2654435761)) >> 8) as f32 / 16777216.0;
+                let h = tuft_hash(k);
                 // The game's crossfade (cull.rs Band): the level whose band
                 // holds d draws whole; the next one dithers in over the dlt
                 // metres before its switch, the previous one out over the dlt
                 // after. A tuft the coarser level's density drops fades out
                 // instead of vanishing.
+                // past lodOut the whole tuft dithers out (cull.rs Band)
+                let out_cov = if fade > 0.0 && d > fade_from { (end - d) / fade } else { 1.0 };
                 let mut put = |li: usize, cov: f32| {
+                    let cov = cov * out_cov;
                     let l = &self.levels[li];
                     if h >= l.density || n[li] >= l.cap || cov <= 0.0 {
                         return;
@@ -1994,6 +2095,11 @@ impl CarpetSet {
                 queue.write_buffer(&l.instances, 0, bytemuck::cast_slice(&data[i]));
             }
             l.count.set(n[i]);
+        }
+        // EVOVIEW_CARPET_LOG=1: each re-sort's reach and tufts per level
+        if crate::envc::var_os("EVOVIEW_CARPET_LOG").is_some() {
+            println!("CARPET update end {end:.0} m fade {fade:.0} levels {:?} caps {:?} {:.2} ms",
+                     n, self.levels.iter().map(|l| l.cap).collect::<Vec<_>>(), t0.elapsed().as_secs_f64() * 1e3);
         }
     }
 }
@@ -3564,8 +3670,8 @@ impl TrackRender {
             iv_origin: self.iv_origin,
             iv_elev: self.iv_elev,
             misc: [self.ambient * sky_k, if lit && self.lit { 1.0 } else { 0.0 },
-                   env_f32("EVOVIEW_GRASS_FADE0", self.carpet_reach * carpet_scale(view_proj) * 0.7),
-                   env_f32("EVOVIEW_GRASS_FADE1", self.carpet_reach * carpet_scale(view_proj))],
+                   env_f32("EVOVIEW_GRASS_FADE0", self.grass_fade(view_proj)[0]),
+                   env_f32("EVOVIEW_GRASS_FADE1", self.grass_fade(view_proj)[1])],
             light_vp: cam.light_vp,
             shadow: cam.shadow,
             grade: cam.grade,
@@ -3658,8 +3764,31 @@ impl TrackRender {
         }
         let radius = env_f32("EVOVIEW_GRASS_FADE1", 1.0e9);
         let s = carpet_scale(view_proj);
+        // the view cone for the carpet's cell culling (EVOVIEW_CARPET_CULL=0
+        // uploads all round, as before): forward, and the half-angle to the
+        // screen's corner from the projection's x / y scales
+        static CULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let view = CULL.get_or_init(|| crate::envc::var("EVOVIEW_CARPET_CULL").map_or(true, |v| v != "0")).then(|| {
+            let (fx, fy) = (view_proj.row(0).truncate().length(), view_proj.row(1).truncate().length());
+            let (tx, ty) = (1.0 / fx.max(1e-6), 1.0 / fy.max(1e-6));
+            (crate::render::view_forward(view_proj), (tx * tx + ty * ty).sqrt().atan())
+        });
         for c in &self.carpet {
-            c.update(queue, eye, radius, s);
+            c.update(queue, eye, radius, s, view);
+        }
+    }
+
+    /// The grass materials' distance fade (track.wgsl shade, frame.misc.zw):
+    /// with EVOVIEW_VEG_FAR the vegetation distance's last 25 m (the carpet
+    /// fades itself per tuft before that, at its lodOut), else the old
+    /// 0.7..1 x the carpet's reach.
+    fn grass_fade(&self, view_proj: glam::Mat4) -> [f32; 2] {
+        if veg_far() {
+            let v = crate::cull::view_distances().vegetation;
+            [(v - 25.0).max(0.0), v.max(1.0)]
+        } else {
+            let r = self.carpet_reach * carpet_scale(view_proj);
+            [r * 0.7, r]
         }
     }
 

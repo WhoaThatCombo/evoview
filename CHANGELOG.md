@@ -2,6 +2,33 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The grass carpet reaches as far as the game draws it
+
+`src/track.rs`, `src/load.rs`, `src/cull.rs`. The carpet stopped at 1.75x
+its last LOD switch (70-105 m); past that the verge was flat texture. Each
+tuft set now goes out to its MeshData lodOut x lodDistanceScale (grass:
+120-180 m raw) and dithers out over ditheredLodOut (25 m), never past the
+video settings' vegetation distance (VideoSettings graphics f53 f4, 300 m
+on Medium; read from Saved Games/ACE/video.videosettings,
+`EVOVIEW_VEG_DIST=<m>` overrides). The shader's grass fade moves out to the
+vegetation distance's last 25 m. `EVOVIEW_VEG_FAR=0`: the old reach.
+
+Paid for twice over: each 16 m cell's tufts are kept in thinning-hash order,
+so the re-sort stops at the first tuft no level can keep (Spa's 1.3 M-tuft
+set: 4.9 -> 1.6 ms a re-sort at 243 m), and only cells in the view cone
+(+0.3 rad, re-sorted after turning half that) are uploaded, where every tuft
+all round the eye was before (`EVOVIEW_CARPET_CULL=0`: as before).
+`EVOVIEW_CARPET_LOG=1` prints each re-sort and the densest cells.
+
+GPU at 3440x1440 (bench, min of 2): Imola turning on the spot on the verge
+14.16 -> 14.13 ms, Brands Hatch on the grid 9.13 -> 9.12 ms.
+
+The big ground-vegetation scenes (`EVOVIEW_LOAD_VEG=1`) still do not load
+by default: they are most of Imola's trackside grass (ground_vegetation,
+1.1 M tufts) but cost +7.8 ms GPU on that Imola view (+1.4 ms on Brands),
+nearly all of it shading the near tufts. `EVOVIEW_LOAD_VEG=0` is accepted
+too.
+
 ### A track session holds a quarter less VRAM
 
 `vendor/gpu-alloc`, `src/render.rs`, `src/vram.rs`, `src/track.rs`, the car
