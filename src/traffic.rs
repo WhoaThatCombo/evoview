@@ -1304,6 +1304,9 @@ pub struct Traffic {
     pub night: f32,
     /// seconds run (the indicators' blink)
     clock: f32,
+    /// the camera (eye, unit forward) last frame: new cars appear out of
+    /// its view, or far down it (no popping in front of the player)
+    pub look: Option<(Vec3, Vec3)>,
 }
 
 pub fn quantity_from_env() -> Option<f32> {
@@ -1323,7 +1326,7 @@ impl Traffic {
             net, set, geom, cars: Vec::new(), rng: seed | 1, t_spawn: 0.0, next_id: 1,
             hour: 13.0, weekday: 2, quantity: 1.0,
             run: Run { spawned: 0, despawned: 0, dead_end: 0, forced: 0, overlap_max: 0, yields: 0, hits: 0 },
-            first: true, on_lane: HashMap::new(), night: 0.0, clock: 0.0,
+            first: true, on_lane: HashMap::new(), night: 0.0, clock: 0.0, look: None,
         }
     }
 
@@ -1472,7 +1475,24 @@ impl Traffic {
         (at(self.hour, self.weekday as f32) / peak).clamp(0.0, 1.0)
     }
 
+    /// Whether a car appearing at `p` could be seen popping in: inside the
+    /// camera's view cone (+-60 degrees, wider than any drive camera's
+    /// half-angle across) nearer than EVOVIEW_TRAFFIC_HIDE m (200; 0 =
+    /// anywhere).
+    fn in_view(&self, p: Vec3) -> bool {
+        let Some((eye, fwd)) = self.look else { return false };
+        let hide = crate::envc::var("EVOVIEW_TRAFFIC_HIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(200.0f32);
+        let to = p + Vec3::Y * 0.8 - eye;
+        let d = to.length();
+        d < hide && to.dot(fwd) > d * 0.5
+    }
+
     fn try_spawn(&mut self, viewer: Vec3, lo: f32, hi: f32) -> bool {
+        self.try_spawn_x(viewer, lo, hi, false)
+    }
+
+    /// `hidden`: only where the camera does not see it appear (in_view).
+    fn try_spawn_x(&mut self, viewer: Vec3, lo: f32, hi: f32, hidden: bool) -> bool {
         let (cx, cz) = ((viewer.x / GRID).floor() as i32, (viewer.z / GRID).floor() as i32);
         let k = (hi / GRID).ceil() as i32;
         let mut cand: Vec<u32> = Vec::new();
@@ -1480,8 +1500,9 @@ impl Traffic {
             for dz in -k..=k {
                 if let Some(v) = self.net.spawn_grid.get(&(cx + dx, cz + dz)) {
                     for &i in v {
-                        let d = (self.net.spawn[i as usize].2 - viewer).length();
-                        if d >= lo && d <= hi {
+                        let sp = self.net.spawn[i as usize].2;
+                        let d = (sp - viewer).length();
+                        if d >= lo && d <= hi && !(hidden && self.in_view(sp)) {
                             cand.push(i);
                         }
                     }
@@ -1655,7 +1676,8 @@ impl Traffic {
         while self.t_spawn >= p.spawn_delay {
             self.t_spawn -= p.spawn_delay;
             if self.cars.len() < cap {
-                self.try_spawn(viewer, p.spawn_min, p.spawn_max);
+                // out of the camera's sight (EVOVIEW_TRAFFIC_HIDE=0: anywhere)
+                self.try_spawn_x(viewer, p.spawn_min, p.spawn_max, true);
             }
         }
         // who is on which lane
@@ -2014,6 +2036,96 @@ impl Traffic {
     pub fn player_depth(&self, pl: &Player) -> f32 {
         let pb = (pl.c, pl.fwd, right_of(pl.fwd) * -1.0, pl.half_l, pl.half_w);
         (0..self.cars.len()).filter_map(|ci| box_overlap(pb, self.car_box(ci).0).map(|o| o.1)).fold(0.0, f32::max)
+    }
+
+    /// The headlight beams of the `n` lit cars nearest `eye`: per car
+    /// [position (its nose, lamp height) + `k`, direction (its heading,
+    /// dipped 4 degrees)], for track.rs BEAMS.
+    pub fn beams(&self, eye: Vec3, k: f32, out: &mut [[f32; 4]]) {
+        let mut lit: Vec<(f32, usize)> = self.cars.iter().enumerate()
+            .filter(|(_, c)| c.lights & LAMP_FRONT != 0)
+            .map(|(i, c)| ((c.body.w_axis.truncate() - eye).length_squared(), i)).collect();
+        lit.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for o in out.iter_mut() {
+            *o = [0.0; 4];
+        }
+        for (slot, &(_, ci)) in lit.iter().take(out.len() / 2).enumerate() {
+            let c = &self.cars[ci];
+            let g = &self.geom[c.vt];
+            let up = g.fwd.cross(g.left).normalize_or(Vec3::Y);
+            let up = if up.y < 0.0 { -up } else { up };
+            let nose = Vec3::new(g.box_c.x, 0.0, g.box_c.z) + up * 0.7 + g.fwd * (g.half_l * 0.95);
+            let p = c.body.transform_point3(nose);
+            let d = c.body.transform_vector3(g.fwd - up * 0.07).normalize_or(Vec3::Z);
+            out[slot * 2] = [p.x, p.y, p.z, k];
+            out[slot * 2 + 1] = [d.x, d.y, d.z, 0.0];
+        }
+    }
+
+    /// Debug overlay (EVOVIEW_TRAFFIC_LANES=1 in a drive): the lanes within
+    /// `r` m of the eye drawn over the frame - roads grey with a yellow
+    /// tick showing the way they run, junction paths blue, dead ends
+    /// magenta - and each car's speed and state (yield, hit) at its roof.
+    pub fn overlay(&self, hud: &mut crate::hud::Hud, vp: Mat4, eye: Vec3, r: f32) {
+        let proj = |p: Vec3| -> Option<(f32, f32)> {
+            let c = vp * p.extend(1.0);
+            if c.w < 0.5 {
+                return None;
+            }
+            let (x, y) = (c.x / c.w, c.y / c.w);
+            if x.abs() > 1.5 || y.abs() > 1.5 {
+                return None;
+            }
+            Some((x * 0.5 + 0.5, 0.5 - y * 0.5))
+        };
+        let (px, py) = (hud.px_x(1.5), hud.px_y(1.5));
+        let mut seg = |hud: &mut crate::hud::Hud, a: Vec3, b: Vec3, col: [f32; 4]| {
+            let (Some(sa), Some(sb)) = (proj(a + Vec3::Y * 0.15), proj(b + Vec3::Y * 0.15)) else { return };
+            let d = Vec2::new((sb.0 - sa.0) / px, (sb.1 - sa.1) / py);
+            let n = Vec2::new(-d.y, d.x).normalize_or_zero();
+            let (ox, oy) = (n.x * px, n.y * py);
+            hud.tri([(sa.0 - ox, sa.1 - oy), (sa.0 + ox, sa.1 + oy), (sb.0 + ox, sb.1 + oy)], col);
+            hud.tri([(sa.0 - ox, sa.1 - oy), (sb.0 + ox, sb.1 + oy), (sb.0 - ox, sb.1 - oy)], col);
+        };
+        let r2 = r * r;
+        for l in &self.net.lanes {
+            if !l.pts.iter().step_by(4).any(|p| (*p - eye).length_squared() < r2) {
+                continue;
+            }
+            let col = match l.kind {
+                Kind::Road if l.next.is_empty() => [0.9, 0.25, 0.9, 0.9],
+                Kind::Road => [0.75, 0.75, 0.75, 0.75],
+                Kind::Junction => [0.3, 0.55, 1.0, 0.9],
+            };
+            for w in l.pts.windows(2) {
+                if (w[0] - eye).length_squared() < r2 {
+                    seg(hud, w[0], w[1], col);
+                }
+            }
+            if l.kind == Kind::Road {
+                let mut x = 10.0;
+                while x < l.len {
+                    let (p, d) = l.at(x);
+                    if (p - eye).length_squared() < r2 {
+                        let rt = right_of(d);
+                        seg(hud, p, p - d * 1.5 + rt * 0.8, [1.0, 0.82, 0.3, 0.9]);
+                        seg(hud, p, p - d * 1.5 - rt * 0.8, [1.0, 0.82, 0.3, 0.9]);
+                    }
+                    x += 20.0;
+                }
+            }
+        }
+        for (ci, c) in self.cars.iter().enumerate() {
+            let (bx, _) = self.car_box(ci);
+            if (bx.0 - eye).length_squared() > r2 {
+                continue;
+            }
+            let Some((x, y)) = proj(bx.0 + Vec3::Y * 1.8) else { continue };
+            let what = if c.hit > 0.0 { " HIT" } else if c.yielding { " yield" } else { "" };
+            let s = format!("{:.0}{what}", c.v * 3.6);
+            let col = if c.hit > 0.0 { [1.0, 0.35, 0.3, 1.0] } else if c.yielding { [1.0, 0.82, 0.3, 1.0] } else { [0.9, 0.95, 1.0, 1.0] };
+            hud.label(&s, x, y, 0.018, crate::hud::Weight::Semibold, col);
+        }
     }
 
     /// Pairs of cars closer than 2 m (a debug measure of the right of way).

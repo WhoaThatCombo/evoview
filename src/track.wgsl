@@ -90,6 +90,9 @@ struct Frame {
     atm3: vec4<f32>,
     // x the deck's extinction as seen over its shadow's
     atm4: vec4<f32>,
+    // free-roam traffic headlights (track.rs BEAMS): per beam xyz position
+    // + strength (0 = off), xyz direction
+    beams: array<vec4<f32>, 16>,
 };
 
 struct Lamp {
@@ -1077,6 +1080,36 @@ fn iv_rows(p: vec3<f32>, n: vec3<f32>, row0: f32) -> vec3<f32> {
 // ------------------------------------------------------------- lamps ----
 
 /// The track's own lamps near `p` (LightData: point / spot, UE-style falloff).
+/// Free-roam traffic headlights: a spot per lit car (the nearest BEAM_N),
+/// diffuse only, inverse square in a 60 m window, a cone 14..32 degrees.
+fn beam_light(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+    var out = vec3<f32>(0.0);
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let b = frame.beams[i * 2u];
+        if (b.w <= 0.0) {
+            continue;
+        }
+        let d = b.xyz - p;
+        let d2 = dot(d, d);
+        if (d2 > 3600.0) {
+            continue;
+        }
+        let l = d * inverseSqrt(max(d2, 1e-4));
+        let nol = dot(n, l);
+        if (nol <= 0.0) {
+            continue;
+        }
+        let cd = dot(-l, frame.beams[i * 2u + 1u].xyz);
+        let cone = smoothstep(0.848, 0.970, cd);
+        if (cone <= 0.0) {
+            continue;
+        }
+        let win = clamp(1.0 - d2 * d2 / (3600.0 * 3600.0), 0.0, 1.0);
+        out += albedo / PI * (b.w * cone * nol * win / max(d2, 1.0));
+    }
+    return out;
+}
+
 fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: vec3<f32>, r: f32)
         -> vec3<f32> {
     if (frame.lamps.z <= 0.0 || frame.lamps.y < 0.5) {
@@ -1921,6 +1954,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
             }
         }
         color += lamp_light(in.world, n, v, s.albedo, f0, r);
+        color += beam_light(in.world, n, s.albedo);
         color += mat.emissive.rgb * select(1.0, dot(s.albedo, vec3<f32>(0.333)), mat.emissive.w > 0.5)
                * frame.debug.w;
         if (in.lamps.w > 0.5) {

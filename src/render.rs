@@ -4680,6 +4680,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     }
                                     meshes[gi].instance_count = (rows.len() / 20) as u32;
                                 }
+                                // its headlight beams on the road (track.wgsl
+                                // beam_light), EVOVIEW_TRAFFIC_BEAM = strength
+                                {
+                                    let k = crate::envc::var("EVOVIEW_TRAFFIC_BEAM").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0f32);
+                                    let mut b = crate::track::BEAMS.lock().unwrap();
+                                    tr.beams(td.pos, k, &mut b[..]);
+                                }
                                 traffic_prev.clear();
                                 traffic_prev.extend(tr.cars.iter().map(|c| (c.id, [c.body, c.wheels[0], c.wheels[1], c.wheels[2], c.wheels[3]])));
                             }
@@ -5242,6 +5249,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 _ => eprintln!("no car sound: its loader stopped"),
                             }
                         }
+                        // free-roam traffic spawns out of this camera's sight
+                        if let Some(tr) = traffic.as_mut() {
+                            tr.look = Some((eye, view_forward(view_proj)));
+                        }
                         if let (Some(s), Some(td)) = (car_snd.as_mut(), opts.track_drive.as_ref()) {
                             let hb = held.contains(&KeyCode::Space);
                             let mut f = td.sound_feed(hb);
@@ -5704,6 +5715,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // Build the overlay before the encoder exists, so the
                         // vertex upload is finished before the pass borrows it.
                         hud.begin(config.width, config.height);
+                        // EVOVIEW_TRAFFIC_LANES=1: the traffic's lanes and cars'
+                        // states over the frame (=n: within n m, default 120)
+                        if let (Some(tr), Ok(v)) = (traffic.as_ref(), crate::envc::var("EVOVIEW_TRAFFIC_LANES")) {
+                            let r = v.parse::<f32>().ok().filter(|r| *r > 1.0).unwrap_or(120.0);
+                            tr.overlay(&mut hud, view_proj, eye, r);
+                        }
                         // EVOVIEW_NO_HUD=1: clean frames (captures, GIFs)
                         if let Some(pb) = opts.playback.as_ref().filter(|_| crate::envc::var_os("EVOVIEW_NO_HUD").is_none()) {
                             let cur = last_pos.map(|p| {

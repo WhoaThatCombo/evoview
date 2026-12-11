@@ -968,7 +968,17 @@ pub struct FrameUniform {
     /// x the deck's extinction as seen (not as shadow) over the shadow's,
     /// y the share of TAA's mip bias see-through materials take
     pub atm4: [f32; 4],
+    /// free-roam traffic headlight beams (BEAMS): per beam xyz position +
+    /// strength (0 = off), xyz direction + 0
+    pub beams: [[f32; 4]; 2 * BEAM_N],
 }
+
+/// How many traffic headlight beams light the track (the nearest lit cars).
+pub const BEAM_N: usize = 8;
+
+/// This frame's traffic headlight beams (render.rs fills it from
+/// traffic.rs `beams`; Track::update copies it into the frame uniform).
+pub static BEAMS: std::sync::Mutex<[[f32; 4]; 2 * BEAM_N]> = std::sync::Mutex::new([[0.0; 4]; 2 * BEAM_N]);
 
 /// The cloud shadow map: texels across, and the ground it spans (m). The
 /// noise itself is ~16 m a texel (8 km over 512), so 16 m texels lose nothing.
@@ -3801,6 +3811,7 @@ impl TrackRender {
             // y: the share of TAA's mip bias see-through materials take (lod_bias)
             atm4: [if self.pano.on { env_f32("EVOVIEW_CLOUD_VIEW_DENSITY", 8.0) } else { 1.0 },
                    env_f32("EVOVIEW_SEETHROUGH_MIP_K", 0.0), 0.0, 0.0],
+            beams: *BEAMS.lock().unwrap(),
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
         self.last_frame.set(Some(u));

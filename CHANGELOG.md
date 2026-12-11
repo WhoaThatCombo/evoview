@@ -2,6 +2,23 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Free-roam traffic: no popping, headlight beams, lane overlay
+
+`src/traffic.rs`, `src/render.rs`, `src/track.rs`, `src/track.wgsl`.
+
+- New traffic spawns only where the camera does not see it appear: outside a
+  +-60 degree cone of last frame's view, or further than
+  EVOVIEW_TRAFFIC_HIDE m down it (200; 0 = anywhere). The first fill is not
+  limited.
+- Headlight beams: the 8 nearest cars with headlights on light the track
+  with a spot each (diffuse, inverse square, 60 m window, cone 14..32
+  degrees, dipped 4 degrees). EVOVIEW_TRAFFIC_BEAM=strength (1; 0 off).
+  Cost at night with 9x traffic: main pass 4.25 ms vs 4.19 ms off.
+- EVOVIEW_TRAFFIC_LANES=1 (or =radius m, default 120) draws the traffic's
+  lanes over the frame (grey road, magenta dead ends, blue junction paths,
+  yellow ticks every 20 m in the direction of travel) and each car's speed,
+  "yield" or "HIT".
+
 ### Free-roam traffic: the player's car collides
 
 `src/traffic.rs`, `src/render.rs`.
