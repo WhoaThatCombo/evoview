@@ -1795,6 +1795,17 @@ struct CarpetSet {
     dlo: f32,
 }
 
+/// EVOVIEW_GRASS_DENSITY=k: every carpet level keeps k x its tufts (default
+/// 1, the authored MeshLodData densities). For reference, the game's Grass
+/// Density video setting scales its terrain-scattered grass (vegetation
+/// layer type 2) by Low 0.15, Medium 0.35, High 0.75, Ultra 1.0 (getter
+/// FUN_141c911e0, build 20260907); whether it thins the scene carpets too
+/// is not known.
+fn grass_density() -> f32 {
+    static K: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| env_f32("EVOVIEW_GRASS_DENSITY", 1.0).max(0.0))
+}
+
 /// Draw the grass carpet as far as the game does: each tuft set to its
 /// lodOut x lodDistanceScale (120-180 m raw on Imola), capped at the video
 /// settings' vegetation distance (300 m on Medium), fading out over
@@ -1887,7 +1898,7 @@ impl CarpetLevel {
             draws,
             near,
             dlt,
-            density: density.clamp(0.0, 1.0),
+            density: (density * grass_density()).clamp(0.0, 1.0),
         })
     }
 }

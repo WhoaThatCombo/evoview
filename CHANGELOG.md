@@ -29,6 +29,13 @@ by default: they are most of Imola's trackside grass (ground_vegetation,
 nearly all of it shading the near tufts. `EVOVIEW_LOAD_VEG=0` is accepted
 too.
 
+`EVOVIEW_GRASS_DENSITY=k` thins every carpet level to k x its authored
+density. For reference, the game's Grass Density setting scales its
+terrain-scattered grass by Low 0.15, Medium 0.35, High 0.75, Ultra 1.0
+(FUN_141c911e0, 20260907); whether it thins scene carpets is not known.
+Imola's veg scenes at 0.35 cost +2.7 ms (0.5: +4.0, 1.0: +7.8) and look
+patchy, so the default stays 1.
+
 ### A track session holds a quarter less VRAM
 
 `vendor/gpu-alloc`, `src/render.rs`, `src/vram.rs`, `src/track.rs`, the car
