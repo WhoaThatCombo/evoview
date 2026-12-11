@@ -173,7 +173,8 @@ What that means for each feature:
 
   Anything per-instance must go through the culler, or it reintroduces the
   78 M-triangle problem. The grass carpet (track.rs) is outside the culler:
-  keep it inside its 90 m radius.
+  it reaches each set's lodOut, capped at the vegetation distance (300 m),
+  and uploads only the 16 m cells in the view cone; keep it that way.
 - **Load:** cars <= 1e5506d (1.3-2.0 s; currently 10-23% under). Tracks are
   over (+13..+79%) because of full-res textures. Don't add serial per-texture
   work; put it in the parallel prefetch (`Vfs::prefetch_textures`).

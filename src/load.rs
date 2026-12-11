@@ -3624,7 +3624,12 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             || low.contains("ground_grass")
             || low.contains("wild_");
         // EVOVIEW_LOAD_VEG=1: load the big ground-vegetation scenes too
-        (veg && sz > 16_000_000 && crate::envc::var_os("EVOVIEW_LOAD_VEG").is_none())
+        // (Imola ground_vegetation 40 MB, Brands ground_grass 21 MB, the
+        // Ring's grass_3 / flowers_2): the carpet's own tufts, 1.1 M on
+        // Imola, whose trackside grass has none without them. Off by
+        // default: +7.8 ms GPU at 3440x1440 turning on the spot on Imola's
+        // grass (+1.4 ms Brands), nearly all of it shading the near tufts.
+        (veg && sz > 16_000_000 && crate::envc::var("EVOVIEW_LOAD_VEG").map_or(true, |v| v == "0"))
             || ((low.contains("/misc_") || low.contains("do_not_use")) && sz > 4_000_000)
     };
 
@@ -4125,6 +4130,13 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             // (grass: 5 / 20 / 40), f25 = fraction of tufts the level keeps
             let mut levels = vec![instanced_entry(&mut blob, base_of(path), &src, xforms,
                                                   Some([0.0, src.density]))];
+            // MeshData lodOut / ditheredLodOut (grass: 120-180 m, 25 m):
+            // how far the game draws the tufts (capped by the vegetation
+            // distance, track.rs CarpetSet). Level 0 has no crossfade of its
+            // own, so they ride in its lod_fade[2..4] as for scene props.
+            let (out, dlo) = read_mesh_out(&bytes);
+            levels[0].lod_fade[2] = out;
+            levels[0].lod_fade[3] = dlo;
             let mut last = 0.0f32;
             for (d, mut l) in lods.drain(..) {
                 l.batches.retain(|b| !material_is_helper(&b.material));
