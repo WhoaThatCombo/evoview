@@ -226,6 +226,8 @@ struct VsOut {
     @location(5) uv1: vec2<f32>,
     // x = distance of the instance origin from the eye (grass fade)
     @location(6) inst: vec4<f32>,
+    // free-roam traffic: the car's body colour (rgb, w 1), w 0 = none
+    @location(7) @interpolate(flat) tint: vec4<f32>,
 };
 
 fn wind_ch(c: vec4<f32>, ch: f32, k: f32) -> f32 {
@@ -406,6 +408,13 @@ fn vs_main(in: VsIn) -> VsOut {
     // and with it front_facing, inside out)
     let hand = select(-1.0, 1.0, dot(cross(in.inst0.xyz, in.inst1.xyz), in.inst2.xyz) >= 0.0);
     out.inst = vec4<f32>(length(in.inst3.xyz - frame.eye.xyz), in.inst0.w, hand, 0.0);
+    // free-roam traffic (render.rs): the body colour in instance row 18/19,
+    // z = 1 + r, w = g and b in 12 bits each (TrafficVehicleMaterial only,
+    // extra.w bit 7: elsewhere those floats are the wind's)
+    if ((u32(mat.extra.w + 0.5) & 128u) != 0u && in.facing.z >= 1.0) {
+        let g = floor(in.facing.w / 4096.0);
+        out.tint = vec4<f32>(in.facing.z - 1.0, g / 4095.0, (in.facing.w - g * 4096.0) / 4095.0, 1.0);
+    }
     out.clip = frame.view_proj * vec4<f32>(pos, 1.0);
     return out;
 }
@@ -1359,14 +1368,18 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         // either a normalised weighted SUM, or (Splatmap_UseMultiply) a
         // PRODUCT of lerp(1, layer, w) terms.
         let flags = u32(mat.extra.w + 0.5);
-        if ((flags & 2u) == 0u) {
+        // bit 7: TrafficVehicleMaterial, UberVehicleMaterial's splat (SPEC_uber
+        // 3 / 5): no layer dropped, no contrast, Base -> Red -> Green -> Blue
+        // each a lerp by its own saturated weight, later layers on top
+        let vehicle = (flags & 128u) != 0u;
+        if ((flags & 2u) == 0u && !vehicle) {
             let mn = min(min(wts.x, wts.y), wts.z);
             wts = wts * select(vec3<f32>(1.0), vec3<f32>(0.0), wts == vec3<f32>(mn));
         }
         wts = clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>(mat.red.w, mat.green.w, mat.blue.w);
         // contrast: push towards the dominant layer (cheap height-blend stand-in)
         let c = max(mat.splat.w, 1.0);
-        if (c > 1.0) {
+        if (c > 1.0 && !vehicle) {
             wts = pow(wts, vec3<f32>(c));
         }
         let wbase = clamp(1.0 - wts.x - wts.y - wts.z, 0.0, 1.0);
@@ -1395,7 +1408,24 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         }
         var alb: vec3<f32>;
         let road = mat.base.w > 0.5 && mat.base.w < 1.5;
-        if (road) {
+        if (vehicle) {
+            // the mask (OW_cars_mask) is R body paint, G rims, B black
+            // trim: a traffic car's own colour (traffic.rs body_colors)
+            // replaces the Red layer's constant (Red_Basecolor, a mid grey;
+            // traffic layers carry no maps: the colour alone)
+            if (in.tint.w > 0.5) {
+                lr = in.tint.rgb;
+            }
+            // a layer that does not override roughness leaves it
+            // (layer_rough < 0); no layer normals (none set CombineNormal)
+            alb = mix(mix(mix(s.albedo, lr, wts.x), lg, wts.y), lb, wts.z);
+            var r = s.rough;
+            r = mix(r, select(mat.layer_rough.x, r, mat.layer_rough.x < 0.0), wts.x);
+            r = mix(r, select(mat.layer_rough.y, r, mat.layer_rough.y < 0.0), wts.y);
+            r = mix(r, select(mat.layer_rough.z, r, mat.layer_rough.z < 0.0), wts.z);
+            rgh = r * wsum;
+            nts = s.n_ts * wsum;
+        } else if (road) {
             // DynamicTrack is its own shader, not the lifted UberBiplanar: its
             // weights are the runtime rubber/dirt map. Treat every layer as a
             // grain over the base map, normalised by the layer's own mean
@@ -1419,7 +1449,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         //   out = saturate(layers * lerp(M * base, 1, base_weight))
         // This is what turns a brown grass tile green and a concrete grain
         // into blue/yellow kerbs.
-        if (mat.detail.x > 0.5 && !road) {
+        if (mat.detail.x > 0.5 && !road && !vehicle) {
             let k = mat.detail.y * s.albedo;
             var mk = wbase / wsum;
             // Detail_UseDetailMasks: faded by the layers' masks instead

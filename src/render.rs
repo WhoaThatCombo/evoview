@@ -112,6 +112,12 @@ pub fn mid_cascade() -> bool {
 
 /// Whether the driven car gets its own hero map (EVOVIEW_DRIVE_HERO=0: the
 /// car is drawn into the near cascade over the cached scenery, as before).
+/// Free-roam traffic gets motion vectors (EVOVIEW_TRAFFIC_MV=0: not).
+fn traffic_mv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envc::var("EVOVIEW_TRAFFIC_MV").map_or(true, |v| v != "0"))
+}
+
 pub fn drive_hero() -> bool {
     crate::envc::var("EVOVIEW_DRIVE_HERO").map_or(true, |v| v != "0")
 }
@@ -1139,7 +1145,10 @@ fn build_scene_impl(
                 }
             }
             let pure = !v12.is_empty() && draws.iter().all(|d| d.2 < n_track && !emissive(d.2));
-            if pure && arena_on && n <= ARENA_SPLIT_VERTS && idx.len() * 4 <= ARENA_BYTES {
+            // free-roam traffic (traffic.rs) keeps its interleaved vertex as
+            // well: the motion vectors draw it like a car (motion.rs)
+            let moving = m.name.starts_with("traffic:");
+            if pure && !moving && arena_on && n <= ARENA_SPLIT_VERTS && idx.len() * 4 <= ARENA_BYTES {
                 let skinned = b8.iter().any(|&x| x != 0.0);
                 let a = if skinned { &mut arena_skinned } else { &mut arena_static };
                 // (a chunk that this mesh would overfill is uploaded first)
@@ -1174,7 +1183,7 @@ fn build_scene_impl(
                 // car pipelines as well (a batch of another material, or an
                 // emissive one) - then the interleaved vertex stays too.
                 split = Some((vbuf_of(&m.name, &v12), vbuf_of("track vertices (bones)", &b8)));
-                split_only = pure;
+                split_only = pure && !moving;
                 extra = Some(vbuf_of(&format!("{}-extra", m.name), &e));
             } else if arena_on && verts.len() * 4 <= ARENA_BYTES && idx.len() * 4 <= ARENA_BYTES {
                 // (a chunk that this mesh would overfill is uploaded first)
@@ -3118,6 +3127,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // free-roam traffic (traffic.rs, load.rs traffic_meshes): the meshes
     // `traffic:<vehicle>:<part>`, drawn only from the rows written each frame
     let mut traffic = if opts.track_drive.is_some() { crate::traffic::take() } else { None };
+    // each traffic car's body and wheel matrices last frame, by car id: the
+    // motion vectors' previous rows (a mesh's rows are packed per frame, so
+    // row k need not be the same car twice)
+    let mut traffic_prev: std::collections::HashMap<u32, [glam::Mat4; 5]> = std::collections::HashMap::new();
+    // the traffic's hour / weekday last logged (once per change)
+    let mut traffic_hour_logged: Option<(u32, u32)> = None;
     let traffic_gi: Vec<(usize, usize, usize)> = meshes.iter().enumerate().filter_map(|(gi, m)| {
         let n = car.meshes.get(m.src)?.name.strip_prefix("traffic:")?;
         let (a, b) = n.split_once(':')?;
@@ -3125,6 +3140,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     }).collect();
     for &(_, _, gi) in &traffic_gi {
         meshes[gi].instance_count = 0;
+    }
+    // by mesh index: a traffic mesh (it moves, so it casts only into the
+    // shadow maps redrawn every frame, never into the cached scenery)
+    let mut is_traffic = vec![false; meshes.len()];
+    for &(_, _, gi) in &traffic_gi {
+        is_traffic[gi] = true;
     }
     if traffic.is_none() && !traffic_gi.is_empty() {
         println!("traffic: meshes loaded but no traffic to drive them");
@@ -4559,21 +4580,47 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if let Some(tr) = traffic.as_mut() {
                                 let _t = crate::bench::cpu("traffic");
                                 if !pause.freezes() {
+                                    // the hour and weekday of the drive's clock pick
+                                    // how many cars and which (the day / week curves)
+                                    let ck = crate::sky::clock();
+                                    tr.hour = (ck.minutes / 60.0).rem_euclid(24.0) as f32;
+                                    tr.weekday = ck.weekday_mon0();
+                                    if traffic_hour_logged != Some((tr.hour as u32, tr.weekday)) {
+                                        traffic_hour_logged = Some((tr.hour as u32, tr.weekday));
+                                        println!("traffic: {:.1} h, weekday {} (0 = Monday): density {:.2}", tr.hour, tr.weekday, tr.density());
+                                    }
                                     tr.step(dt, td.pos, Some((td.pos, td.vel().length())), Some(&td.ground));
                                 }
+                                // (and the same cars' rows last frame for the motion
+                                // vectors: a car new this frame stands still)
                                 for &(vt, part, gi) in &traffic_gi {
                                     let cap = (meshes[gi].instances.size() / 80) as usize;
                                     let mut rows: Vec<f32> = Vec::new();
+                                    let mut prev: Vec<f32> = Vec::new();
                                     for c in tr.cars.iter().filter(|c| c.vt == vt).take(cap) {
                                         let m = if part == 0 { c.body } else { c.wheels[part - 1] };
                                         rows.extend_from_slice(&m.to_cols_array());
-                                        rows.extend_from_slice(&[0.0; 4]);
+                                        // the body colour (track.wgsl vs_main): z 1 + r,
+                                        // w g and b in 12 bits each
+                                        let tint = c.color.map_or([0.0; 2], |[r, g, b]| {
+                                            let q = |x: f32| (x.clamp(0.0, 1.0) * 4095.0).round();
+                                            [1.0 + r.clamp(0.0, 1.0), q(g) * 4096.0 + q(b)]
+                                        });
+                                        rows.extend_from_slice(&[0.0, 0.0, tint[0], tint[1]]);
+                                        let pm = traffic_prev.get(&c.id).map_or(m, |p| p[part]);
+                                        prev.extend_from_slice(&pm.to_cols_array());
+                                        prev.extend_from_slice(&[0.0; 4]);
                                     }
                                     if !rows.is_empty() {
                                         queue.write_buffer(&meshes[gi].instances, 0, bytemuck::cast_slice(&rows));
+                                        if let Some(mo) = motion.as_mut() {
+                                            mo.set_prev(&device, &queue, &meshes, gi, &prev);
+                                        }
                                     }
                                     meshes[gi].instance_count = (rows.len() / 20) as u32;
                                 }
+                                traffic_prev.clear();
+                                traffic_prev.extend(tr.cars.iter().map(|c| (c.id, [c.body, c.wheels[0], c.wheels[1], c.wheels[2], c.wheels[3]])));
                             }
                             // the AI cars' tyre smoke / spray / backfires (particles.rs),
                             // after the player's in the emitter list
@@ -5511,7 +5558,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // copy with the opponents on top, every frame. A
                         // change either way redraws the cache / the layer
                         // (no opponent shadows left baked in it)
-                        let hero_opp = dhero && slot_gpu.len() > 1;
+                        // (free-roam traffic: moving casters, as opponents)
+                        let hero_opp = dhero && (slot_gpu.len() > 1 || traffic.is_some());
                         if hero_opp != hero_opp_last {
                             hero_opp_last = hero_opp;
                             shadow_cache_vp = None;
@@ -5525,7 +5573,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         let every = crate::envc::var_os("EVOVIEW_SHADOW_EVERY_FRAME").is_some();
                         let shadow_dirty = shadows_on && if dhero { cache_dirty || every || hero_opp } else {
                             shadow_invalid || shadow_drawn != Some(light_vp) || shadow_cache.is_some()
-                                || opts.playback.is_some() || every
+                                || opts.playback.is_some() || every || traffic.is_some()
                         };
                         // The far cascade is snapped to a coarse grid, so it
                         // redraws only when the target has moved far (or the
@@ -6014,12 +6062,21 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     if Some(mi_mesh) == ground_mesh {
                                         continue;
                                     }
+                                    // free-roam traffic moves: it casts with the cars
+                                    // (2) and the opponents (3) over the cached
+                                    // scenery, never into the scenery itself (1),
+                                    // the far / mid maps (redrawn per cell) or the
+                                    // player's hero map (4)
+                                    let traf = is_traffic.get(mi_mesh).copied().unwrap_or(false);
+                                    if traf && (what == 1 || what == 4 || layer == 1 || layer == LAYER_MID as usize) {
+                                        continue;
+                                    }
                                     // track geometry carries its extra stream, the car not
-                                    if (what == 1 && m.extra.is_none()) || (what >= 2 && m.extra.is_some()) {
+                                    if (what == 1 && m.extra.is_none()) || (what >= 2 && m.extra.is_some() && !traf) {
                                         continue;
                                     }
                                     // opponents (carcull's) vs the player's car
-                                    if (what == 3 && !carcull.manages(mi_mesh)) || (what == 4 && carcull.manages(mi_mesh)) {
+                                    if (what == 3 && !carcull.manages(mi_mesh) && !traf) || (what == 4 && carcull.manages(mi_mesh)) {
                                         continue;
                                     }
                                     if m.extra.is_none() && m.instance_count > 0
@@ -6116,6 +6173,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 if let Some(t) = track.filter(|_| what < 2) {
                                     t.draw_shadow_cutouts(&mut sp, layer, meshes, &|gi| {
                                         let m = &meshes[gi];
+                                        // (traffic: not into cached maps, as above)
+                                        if is_traffic.get(gi).copied().unwrap_or(false) && (what == 1 || layer != 0) {
+                                            return (&m.instances, 0);
+                                        }
                                         match culler.and_then(|c| c.shadow(cslot, gi)) {
                                             Some((b, n)) => (b.unwrap_or(&m.instances), n),
                                             None => (&m.instances, m.instance_count),
@@ -6339,6 +6400,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // the cars (everything not track geometry) drawn again
                             let taa_live = taa.as_ref().map_or(false, |t| t.on);
                             let (slot_gpu_r, bone_buf_r, device_r, queue_r, depth_r) = (&slot_gpu, &bone_buf, &device, &queue, &targets.depth);
+                            let traffic_gi_r = &traffic_gi;
                             rec_motion = move |mo: &mut crate::motion::Motion, enc: &mut wgpu::CommandEncoder| {
                                 let _t = crate::bench::cpu("enc motion");
                                 if hist_reset {
@@ -6357,6 +6419,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         if let Some(d) = dyn_mesh.get_mut(gi) {
                                             *d = true;
                                         }
+                                    }
+                                }
+                                // free-roam traffic (its last-frame rows: set_prev;
+                                // EVOVIEW_TRAFFIC_MV=0: none, to compare)
+                                for &(_, _, gi) in traffic_gi_r.iter().filter(|_| traffic_mv()) {
+                                    if let Some(d) = dyn_mesh.get_mut(gi) {
+                                        *d = true;
                                     }
                                 }
                                 // (the camera it reprojects through, before run moves it on)

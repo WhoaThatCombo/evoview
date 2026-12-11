@@ -1238,7 +1238,8 @@ fn track_cull() -> bool {
 
 /// Track shader templates evoview models (others: a generic surface; strict TR25).
 pub const KNOWN_SHADERS: &[&str] = &["uberbiplanarmaterial", "ubermaterial", "uberinteriormaterial", "dynamictrackmultilayer",
-    "dynamictrack", "defaultmaterial", "fence", "subsurface", "grass", "interiormapping", "semaphore", "particle"];
+    "dynamictrack", "defaultmaterial", "fence", "subsurface", "grass", "interiormapping", "semaphore", "particle",
+    "trafficvehiclematerial"];
 
 impl TrackMatUniform {
     fn from_entry(m: &MaterialEntry, s: &Slots, grass: bool) -> (Self, Blend) {
@@ -1394,9 +1395,15 @@ impl TrackMatUniform {
         // spec (SPEC_evo_shading 2.1) it chooses whether the map MULTIPLIES the
         // layer's constant colour (1) or REPLACES it (0). Reading it as a
         // multiply onto the base map made every grass hill 4x too dark.
+        // TrafficVehicleMaterial (free-roam traffic): UberVehicleMaterial's
+        // layers (SPEC_uber 5) - a layer with no map is its constant colour,
+        // and it touches only what its override flags name
+        let vehicle = shader == "trafficvehiclematerial";
         let layer = |name: &str, tex: Option<usize>| -> ([f32; 4], [f32; 4], f32) {
-            let on = p(&format!("{name}_Enable"), 0.0) > 0.5 && tex.is_some();
-            let modulate = p(&format!("Modulation_{name}BaseColor"), 0.0) > 0.5;
+            let ovr = |what: &str| p(&format!("{name}OverrideReplace_{what}"), 0.0) > 0.5
+                || p(&format!("{name}OverrideMultiply_{what}"), 0.0) > 0.5;
+            let on = p(&format!("{name}_Enable"), 0.0) > 0.5 && (tex.is_some() || vehicle && ovr("BaseColor"));
+            let modulate = p(&format!("Modulation_{name}BaseColor"), 0.0) > 0.5 || vehicle && tex.is_none();
             let c = if modulate {
                 m.color(&[&format!("{name}_Basecolor")], [1.0, 1.0, 1.0, 1.0])
             } else {
@@ -1420,7 +1427,8 @@ impl TrackMatUniform {
             (
                 [c[0].min(2.5), c[1].min(2.5), c[2].min(2.5), if on { 1.0 } else { 0.0 }],
                 [uv[0], uv[1], ts, ch],
-                p(&format!("{name}_Roughness"), 0.9).clamp(0.05, 1.0),
+                // (vehicle: -1 = the layer leaves the roughness)
+                if vehicle && !ovr("Roughness") { -1.0 } else { p(&format!("{name}_Roughness"), 0.9).clamp(0.05, 1.0) },
             )
         };
         let (r, ruv, rr) = layer("Red", s.red);
@@ -1522,7 +1530,10 @@ impl TrackMatUniform {
                 // bit 6: alpha-blended (fences, nets, screens): their own
                 // texture LOD bias (track.wgsl lod_bias). Not the cutouts:
                 // grass and foliage cards went visibly soft at 0
-                | (((blend == Blend::Alpha) as u32) << 6)) as f32,
+                | (((blend == Blend::Alpha) as u32) << 6)
+                // bit 7: TrafficVehicleMaterial - the vehicle splat, and the
+                // instance's body colour on its paint (track.wgsl)
+                | ((vehicle as u32) << 7)) as f32,
         ];
         u.flags = [
             if s.base_n.is_some() { 1.0 } else { 0.0 },
@@ -2687,12 +2698,15 @@ impl TrackRender {
                 if opacity.is_none() { u.flags[2] = 0.0; }
                 let splat = if u.splat[0] == 1.0 { get(slots.splat, false) } else { None };
                 if u.splat[0] == 1.0 && splat.is_none() { u.splat[0] = 3.0; }
+                // (TrafficVehicleMaterial, extra.w bit 7: a layer with no map
+                // is its constant colour - the white default x the colour)
+                let mapless = (u.extra[3] as u32 & 128) != 0;
                 let red = if u.red[3] > 0.5 { get(slots.red, true) } else { None };
-                if red.is_none() { u.red[3] = 0.0; }
+                if red.is_none() && !mapless { u.red[3] = 0.0; }
                 let green = if u.green[3] > 0.5 { get(slots.green, true) } else { None };
-                if green.is_none() { u.green[3] = 0.0; }
+                if green.is_none() && !mapless { u.green[3] = 0.0; }
                 let blue = if u.blue[3] > 0.5 { get(slots.blue, true) } else { None };
-                if blue.is_none() { u.blue[3] = 0.0; }
+                if blue.is_none() && !mapless { u.blue[3] = 0.0; }
                 let mut nmask = u.splat[2] as u32;
                 let red_n = if red.is_some() { get(slots.red_n, false) } else { None };
                 if red_n.is_none() { nmask &= !1; }

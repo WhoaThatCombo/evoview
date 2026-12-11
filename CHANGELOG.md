@@ -2,6 +2,46 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Free-roam traffic: motion vectors
+
+`src/render.rs`, `src/traffic.rs`.
+
+- Traffic cars get per-pixel motion vectors: each car's body and wheel
+  matrices are kept by car id, so last frame's rows line up with this
+  frame's however the per-type rows were packed, and the motion pass draws
+  them like the other cars (traffic meshes keep their interleaved vertex
+  for it). TAA trailed every moving car by ~4 px before. Off-screen A/B on
+  a free roam mod (fixed dt, same seed, 4 frames, the cars' strip against
+  a TAA-off reference): mean difference 2.05 -> 0.68 (0.68 is TAA's own
+  anti-aliasing), pixels off by more than 24 levels 1.65 % -> 0.01 %.
+  EVOVIEW_TRAFFIC_MV=0 turns them off to compare.
+- EVOVIEW_TRAFFIC_SEED=n: the same traffic every run.
+- Shadows: traffic meshes are track geometry, so they were drawn into the
+  cached scenery of the near cascade (redrawn only when its 32 m cell
+  changes) and into the far / middle maps: shadows stayed where the cars
+  had been. They now cast only over the cache, every frame, as opponents
+  do (with the driven car's hero map the near layer becomes the cache
+  copy + the moving casters while traffic exists). The cars' strip of a
+  frame matches a full uncached redraw (EVOVIEW_SHADOW_CACHE=0) to 0.05
+  levels.
+- Body colours: TrafficVehicleMaterial is UberVehicleMaterial's splat with
+  map-less constant-colour layers over the shared mask OW_cars_mask (R
+  body paint, G rims, B black trim). The track shader dropped every layer
+  without a map, so every car showed only its base map, a dark grey. The
+  layers are now drawn as the vehicle splat (Base -> Red -> Green -> Blue,
+  each a lerp by its own weight, touching only what its override flags
+  name), and each car draws one of its vehicle's `body_colors` (the
+  traffic settings' field 10: 190 colours over 24 vehicles, weighted) at
+  spawn, which replaces the Red layer's grey. The fire truck and the mixer
+  have no splat; their colour is in the base map. EVOVIEW_TRAFFIC_PAINT=
+  r,g,b paints every car one colour (to see which surfaces take it).
+- Time of day: the traffic's hour and weekday come from the drive's clock
+  (--tod / --date, the pause menu) instead of a fixed 13 h. They pick the
+  vehicle mix (already) and now how many cars: the vehicles' day and week
+  curves weighted by probability, over the same at a weekday's busiest
+  hour. 3 h on a Saturday 0.11, 13 h on a Thursday 0.75 (1 = the busiest
+  weekday hour). The value is logged when the hour changes.
+
 ### A track session holds a quarter less VRAM
 
 `vendor/gpu-alloc`, `src/render.rs`, `src/vram.rs`, `src/track.rs`, the car
