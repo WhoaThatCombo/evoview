@@ -1676,6 +1676,9 @@ pub struct TrackRender {
     /// the main view's cutouts as a depth prepass and a shading pass at
     /// depth Equal (`cut_prepass`); None = one pass, as the other views
     cut_pre: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    /// the grass carpet's depth and shading steps (None: drawn as the other
+    /// cutouts)
+    carpet_pipes: Option<CarpetPipes>,
     blended: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
     /// opaque, cutout, blended, sky for the other views (mirror, probe,
@@ -2029,39 +2032,50 @@ impl CarpetSet {
         }
     }
 
+    /// Does `update` have to re-sort (the eye moved a step, the view
+    /// turned or the scale changed)?
+    fn due(&self, eye: glam::Vec3, s: f32, view: Option<(glam::Vec3, f32)>) -> bool {
+        // Re-sorted every EVOVIEW_CARPET_STEP metres of camera travel: at
+        // the old 4 m a tuft's crossfade (2 m / 5 m wide) jumped a whole
+        // band in one update, so the grass switched in visible bursts.
+        static STEP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let step = *STEP.get_or_init(|| env_f32("EVOVIEW_CARPET_STEP", 1.0));
+        let Some(l) = self.last_eye.get() else { return true };
+        // the scale within 2 %: a TV camera eases its FOV every frame,
+        // and an exact compare re-walked the whole carpet each frame
+        let turned = match (view, self.last_fwd.get()) {
+            (Some((f, _)), Some(g)) => f.dot(g) < (CARPET_CULL_MARGIN * 0.5).cos(),
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        !(l.distance(eye) < step && (self.last_scale.get() - s).abs() <= 0.02 * s && !turned)
+    }
+
     /// Upload the tufts within reach of `eye`, nearest cells first, each to
     /// the level its distance selects (thinned to that level's density).
     /// `s` is the lodDistanceScale (cull.rs lod_scale): the switch distances
-    /// and the reach scale with it, the dither widths do not (033aa890).
+    /// (past the first: carpet_lod_scale) and the reach scale with it, the
+    /// dither widths do not (033aa890).
     ///
     /// `view`: the view's forward direction and its half-angle (to the
     /// screen corner, radians). Only cells in that cone, widened by
     /// CARPET_CULL_MARGIN, are uploaded; turning further than half the
     /// margin re-uploads. ⚠ The carpet used to upload every tuft all round
     /// the eye, so ~2/3 of its vertex work was behind the camera.
+    /// (Called only when `due`.)
     fn update(&self, queue: &wgpu::Queue, eye: glam::Vec3, max_radius: f32, s: f32,
               view: Option<(glam::Vec3, f32)>) {
-        // Re-sorted every EVOVIEW_CARPET_STEP metres of camera travel: at
-        // the old 4 m a tuft's crossfade (2 m / 5 m wide) jumped a whole
-        // band in one update, so the grass switched in visible bursts.
-        static STEP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        let step = *STEP.get_or_init(|| env_f32("EVOVIEW_CARPET_STEP", 1.0));
-        if let Some(l) = self.last_eye.get() {
-            // the scale within 2 %: a TV camera eases its FOV every frame,
-            // and an exact compare re-walked the whole carpet each frame
-            let turned = match (view, self.last_fwd.get()) {
-                (Some((f, _)), Some(g)) => f.dot(g) < (CARPET_CULL_MARGIN * 0.5).cos(),
-                (a, b) => a.is_some() != b.is_some(),
-            };
-            if l.distance(eye) < step && (self.last_scale.get() - s).abs() <= 0.02 * s && !turned {
-                return;
-            }
-        }
         self.last_fwd.set(view.map(|v| v.0));
         self.last_eye.set(Some(eye));
         self.last_scale.set(s);
         let t0 = std::time::Instant::now();
         let (end, fade) = self.end(s);
+        // each level's switch-in distance (carpet_lod_scale)
+        let sl = carpet_lod_scale(s);
+        let mut sw: Vec<f32> = Vec::with_capacity(self.levels.len());
+        for (i, l) in self.levels.iter().enumerate() {
+            let d = l.near * if i <= 1 { s } else { sl };
+            sw.push(d.max(sw.last().copied().unwrap_or(0.0)));
+        }
         let radius = end.min(max_radius);
         let fade_from = end - fade;
         let r = (radius / CARPET_CELL).ceil() as i32 + 1;
@@ -2100,7 +2114,7 @@ impl CarpetSet {
             // from the cell's nearest corner out, and the one before for its
             // crossfade (cells are in hash order: stop past it)
             let lo = (dc - CARPET_CELL).max(0.0);
-            let first = self.levels.iter().rposition(|l| l.near * s <= lo).unwrap_or(0).saturating_sub(1);
+            let first = sw.iter().rposition(|&w| w <= lo).unwrap_or(0).saturating_sub(1);
             let keep = self.levels[first..].iter().map(|l| l.density).fold(0.0f32, f32::max);
             for &k in v {
                 if tuft_hash(k) >= keep {
@@ -2113,7 +2127,7 @@ impl CarpetSet {
                     continue;
                 }
                 let d = d2.sqrt();
-                let lvl = self.levels.iter().rposition(|l| l.near * s <= d).unwrap_or(0);
+                let lvl = sw.iter().rposition(|&w| w <= d).unwrap_or(0);
                 // a stable per-tuft hash, so thinning does not flicker
                 let h = tuft_hash(k);
                 // The game's crossfade (cull.rs Band): the level whose band
@@ -2137,13 +2151,13 @@ impl CarpetSet {
                 };
                 put(lvl, 1.0);
                 if let Some(nx) = self.levels.get(lvl + 1) {
-                    if nx.dlt > 0.0 && d >= nx.near * s - nx.dlt {
-                        put(lvl + 1, (d - (nx.near * s - nx.dlt)) / nx.dlt);
+                    if nx.dlt > 0.0 && d >= sw[lvl + 1] - nx.dlt {
+                        put(lvl + 1, (d - (sw[lvl + 1] - nx.dlt)) / nx.dlt);
                     }
                 }
                 let cur = &self.levels[lvl];
-                if lvl > 0 && cur.dlt > 0.0 && d < cur.near * s + cur.dlt {
-                    put(lvl - 1, 1.0 - (d - cur.near * s) / cur.dlt);
+                if lvl > 0 && cur.dlt > 0.0 && d < sw[lvl] + cur.dlt {
+                    put(lvl - 1, 1.0 - (d - sw[lvl]) / cur.dlt);
                 }
             }
         }
@@ -2170,6 +2184,46 @@ fn carpet_scale(view_proj: glam::Mat4) -> f32 {
     }
     let fy = view_proj.row(1).truncate().length().max(1e-6);
     crate::cull::lod_scale(Some(2.0 * (1.0 / fy).atan()))
+}
+
+/// The grass carpet's two pipelines in the main view: its depth from the
+/// alpha alone (fs_carpet_pre; under MSAA with alpha-to-coverage), then
+/// shade() at depth Equal with no discard (NO_DISCARD), so every pixel is
+/// shaded once. In one pass with the other cutouts, the discards put the
+/// depth test after the fragment stage and every blade layer was shaded in
+/// full: standing on Imola's verge at 3440x1440 its vegetation scenes cost
+/// +8.0 ms (MSAA), +3.9 ms with the cutouts' own prepass (no MSAA), nearly
+/// all of it in shade(); now +2.3-2.9 / +2.1 ms (with carpet_lod_scale), most of
+/// it the depth pass's blade triangles. EVOVIEW_CARPET_PREPASS=0: as before.
+struct CarpetPipes {
+    depth: wgpu::RenderPipeline,
+    shade: wgpu::RenderPipeline,
+}
+
+/// EVOVIEW_CARPET_PREPASS=0: the carpet drawn as the other cutouts, as before.
+fn carpet_prepass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envc::var("EVOVIEW_CARPET_PREPASS").map_or(true, |v| v != "0"))
+}
+
+/// The scale of the carpet's LOD switches past the first, for
+/// lodDistanceScale `s`: the LOD preset's, without the field-of-view term
+/// (those switches as the game makes them at a vertical fov of 80 deg or
+/// more). The first switch (the full tuft to LOD1, where the density first
+/// drops) and the reach (lodOut) keep the full scale. A tuft's blades are
+/// single thin triangles and their count is the carpet's cost: at a 45 deg
+/// view the fov term held the 105-blade LOD1 out to 35 m instead of 20 m,
+/// ~1 ms at 3440x1440 standing on Imola's verge, for a mid-distance verge
+/// that looks the same. EVOVIEW_GRASS_LOD=game: the full scale; =<k>: k x
+/// the preset.
+fn carpet_lod_scale(s: f32) -> f32 {
+    static K: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let k = *K.get_or_init(|| match crate::envc::var("EVOVIEW_GRASS_LOD").ok().as_deref() {
+        Some("game") => None,
+        Some(v) => Some(v.parse().unwrap_or(1.0)),
+        None => Some(1.0),
+    });
+    k.map_or(s, |k| k * crate::cull::lod_scale(None).min(s))
 }
 
 /// EVOVIEW_CUT_PREPASS=0: the main view's cutouts in one pass, as before;
@@ -2985,7 +3039,11 @@ impl TrackRender {
         }
         // `ssr`: the main pass's SSR targets (ssr.rs) after the colour, Some(true)
         // where the material writes them; None for the other views' passes
-        let make_cmp = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>, cmp: wgpu::CompareFunction| {
+        // NO_DISCARD (track.wgsl): shade() without its discards, for a pass
+        // whose depth was laid down by its own depth pass
+        let no_discard: HashMap<String, f64> = [("NO_DISCARD".to_string(), 1.0)].into_iter().collect();
+        let no_consts: HashMap<String, f64> = HashMap::new();
+        let make_ep = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>, cmp: wgpu::CompareFunction, nd: bool, vs: &str| {
             let mut targets = vec![Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })];
             // blended: covers the reflection change behind by its alpha
             let cover = ssr == Some(false) && blend.is_some();
@@ -3005,14 +3063,17 @@ impl TrackRender {
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: "vs_main",
+                    entry_point: vs,
                     compilation_options: Default::default(),
                     buffers: &track_buffers,
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: entry,
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: if nd { &no_discard } else { &no_consts },
+                        ..Default::default()
+                    },
                     targets: &targets,
                 }),
                 primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
@@ -3032,6 +3093,42 @@ impl TrackRender {
                 cache: None,
             })
         };
+        let make_cmp = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>, cmp: wgpu::CompareFunction|
+            make_ep(label, blend, depth_write, a2c, ssr, cmp, false, "vs_main");
+        // The grass carpet in two steps, in the main view (CarpetPipes)
+        let carpet_pipes = carpet_prepass().then(|| CarpetPipes {
+            depth: device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("carpet depth"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs_carpet_pre",
+                    compilation_options: Default::default(),
+                    buffers: &track_buffers,
+                },
+                // (inside the main pass: its targets, none written; under
+                // MSAA the alpha is the coverage)
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: "fs_carpet_pre",
+                    compilation_options: Default::default(),
+                    targets: &std::iter::once(Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::empty() }))
+                        .chain(crate::ssr::extra_targets(false)).collect::<Vec<_>>(),
+                }),
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: samples, alpha_to_coverage_enabled: samples > 1, ..Default::default() },
+                multiview: None,
+                cache: None,
+            }),
+            shade: make_ep("carpet shade (depth equal)", None, false, false, Some(true), wgpu::CompareFunction::Equal, true, "vs_carpet"),
+        });
         let make = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>|
             make_cmp(label, blend, depth_write, a2c, ssr, wgpu::CompareFunction::Less);
         let opaque = make("track opaque", None, true, false, Some(true));
@@ -3425,6 +3522,7 @@ impl TrackRender {
             opaque,
             cutout,
             cut_pre,
+            carpet_pipes,
             blended,
             sky,
             view_pipes,
@@ -3834,8 +3932,17 @@ impl TrackRender {
             let (tx, ty) = (1.0 / fx.max(1e-6), 1.0 / fy.max(1e-6));
             (crate::render::view_forward(view_proj), (tx * tx + ty * ty).sqrt().atan())
         });
-        for c in &self.carpet {
-            c.update(queue, eye, radius, s, view);
+        // the sets that re-sort this frame, side by side: Imola's three
+        // with its vegetation scene took 2-3 ms in a row at every metre of
+        // travel (every frame at speed)
+        let due: Vec<&CarpetSet> = self.carpet.iter().filter(|c| c.due(eye, s, view)).collect();
+        if let Some((first, rest)) = due.split_first() {
+            std::thread::scope(|sc| {
+                for c in rest {
+                    sc.spawn(move || c.update(queue, eye, radius, s, view));
+                }
+                first.update(queue, eye, radius, s, view);
+            });
         }
     }
 
@@ -3990,36 +4097,48 @@ impl TrackRender {
                 n_tris += cnt as u64 / 3 * n as u64;
             }
         }
-        for l in self.carpet.iter().flat_map(|c| c.levels.iter()).filter(|_| view == 0) {
-            let n = l.count.get();
-            if n == 0 {
-                continue;
-            }
-            let mut bound = false;
-            for &(start, cnt, mi) in &l.draws {
-                if self.blend(mi) != Some(phase) {
-                    continue;
-                }
-                let Some(tm) = self.mats.get(mi).and_then(|m| m.as_ref()) else { continue };
-                if !set {
-                    pass.set_pipeline(pipe);
-                    pass.set_bind_group(0, &self.frame_bg, &[]);
-                    set = true;
-                }
-                if !bound {
-                    pass.set_vertex_buffer(0, l.vertices.slice(..));
-                    if let Some(b) = l.bones.as_ref() {
-                        pass.set_vertex_buffer(3, b.slice(..));
+        // the carpet: with the other cutouts in each step, or in its own two
+        // (CarpetPipes) once they are done
+        let own = self.carpet_pipes.as_ref().filter(|_| phase == Blend::Cutout);
+        if view == 0 && (own.is_none() || two.map_or(true, |(_, eq)| std::ptr::eq(eq, pipe))) {
+            let carpet_steps: [&wgpu::RenderPipeline; 2] = match own {
+                Some(c) => [&c.depth, &c.shade],
+                None => [pipe, pipe],
+            };
+            for cp in carpet_steps.into_iter().take(if own.is_some() { 2 } else { 1 }) {
+                let mut set = false;
+                for l in self.carpet.iter().flat_map(|c| c.levels.iter()) {
+                    let n = l.count.get();
+                    if n == 0 {
+                        continue;
                     }
-                    pass.set_vertex_buffer(1, l.instances.slice(..));
-                    pass.set_vertex_buffer(2, l.extra.slice(..));
-                    pass.set_index_buffer(l.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    bound = true;
+                    let mut bound = false;
+                    for &(start, cnt, mi) in &l.draws {
+                        if self.blend(mi) != Some(phase) {
+                            continue;
+                        }
+                        let Some(tm) = self.mats.get(mi).and_then(|m| m.as_ref()) else { continue };
+                        if !set {
+                            pass.set_pipeline(cp);
+                            pass.set_bind_group(0, &self.frame_bg, &[]);
+                            set = true;
+                        }
+                        if !bound {
+                            pass.set_vertex_buffer(0, l.vertices.slice(..));
+                            if let Some(b) = l.bones.as_ref() {
+                                pass.set_vertex_buffer(3, b.slice(..));
+                            }
+                            pass.set_vertex_buffer(1, l.instances.slice(..));
+                            pass.set_vertex_buffer(2, l.extra.slice(..));
+                            pass.set_index_buffer(l.indices.slice(..), wgpu::IndexFormat::Uint32);
+                            bound = true;
+                        }
+                        pass.set_bind_group(1, &tm.group, &[]);
+                        pass.draw_indexed(start..start + cnt, 0, 0..n);
+                        n_draws += 1;
+                        n_tris += cnt as u64 / 3 * n as u64;
+                    }
                 }
-                pass.set_bind_group(1, &tm.group, &[]);
-                pass.draw_indexed(start..start + cnt, 0, 0..n);
-                n_draws += 1;
-                n_tris += cnt as u64 / 3 * n as u64;
             }
         }
         }

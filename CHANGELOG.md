@@ -70,6 +70,39 @@
 - `--mesh-info` lists per colour channel the most common raw values with
   their bounding boxes, and per batch the rgb x 255 tuples its triangles use.
 
+### Trackside vegetation on by default
+
+`src/track.rs`, `src/track.wgsl`, `src/load.rs`.
+
+- The big ground-vegetation scenes load by default (Imola
+  ground_vegetation, 1.1 M grass tufts; Brands ground_grass; the Ring's
+  grass_3 and flowers_2): the verges have the game's grass out to its
+  lodOut instead of a bare ground texture. EVOVIEW_LOAD_VEG=0 skips them,
+  as before.
+- Why they were off: every blade is its own thin alpha-tested triangle,
+  many layers deep, and in one pass with the other cutouts the discards put
+  the depth test after the fragment stage, so every layer ran the full
+  shade(). The carpet now has its own two steps in the main view: a depth
+  pass from the alpha alone (a lean vertex stage, alpha-to-coverage under
+  MSAA), then shade() compiled without discards at depth Equal, once per
+  pixel. EVOVIEW_CARPET_PREPASS=0: the old single pass.
+- The carpet's LOD switches past the first use the LOD preset's scale
+  without the field-of-view term (at a 45 deg view it held the 105-blade
+  LOD1 out to 35 m instead of 20 m); the first switch and the reach keep
+  the full scale, so nothing near the camera changes. EVOVIEW_GRASS_LOD=
+  game: the old scale.
+- The carpet's sets re-sort side by side (Imola: 1.2 -> 0.9 ms CPU per
+  frame on the move).
+- GPU main pass at 3440x1440 (RTX 4070, bench, vegetation vs none):
+  standing on Imola's verge +8.0 -> +2.3-2.9 ms (MSAA fly view), +3.9 -> +2.1
+  (no MSAA); driving, Imola grid +0.1, Brands +1.0, the Nordschleife start
+  +1.1. Load +~1 s on Imola, VRAM +64 MB on Imola / the Ring, peak RAM
+  +150-220 MB. Spa has no such scene.
+- Grainy clouds in bench shots are the bench: the default shot is frame 0,
+  before the cloud panorama's running average has anything to average
+  (EVOVIEW_BENCH_SHOT_FRAME=300 is smooth). In a session they converge
+  within a few frames.
+
 ### Free-roam traffic: motion vectors
 
 `src/render.rs`, `src/traffic.rs`.

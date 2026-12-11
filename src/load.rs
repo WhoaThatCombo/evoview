@@ -3643,13 +3643,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             || low.contains("vegetation")
             || low.contains("ground_grass")
             || low.contains("wild_");
-        // EVOVIEW_LOAD_VEG=1: load the big ground-vegetation scenes too
-        // (Imola ground_vegetation 40 MB, Brands ground_grass 21 MB, the
-        // Ring's grass_3 / flowers_2): the carpet's own tufts, 1.1 M on
-        // Imola, whose trackside grass has none without them. Off by
-        // default: +7.8 ms GPU at 3440x1440 turning on the spot on Imola's
-        // grass (+1.4 ms Brands), nearly all of it shading the near tufts.
-        (veg && sz > 16_000_000 && crate::envc::var("EVOVIEW_LOAD_VEG").map_or(true, |v| v == "0"))
+        // The big ground-vegetation scenes (Imola ground_vegetation 40 MB,
+        // Brands ground_grass 21 MB, the Ring's grass_3 / flowers_2) are
+        // the carpet's own tufts, 1.1 M on Imola, whose trackside grass has
+        // none without them. They were skipped until the carpet got its own
+        // depth pass (track.rs CarpetPipes): +7.8 ms GPU at 3440x1440
+        // turning on the spot on Imola's grass. EVOVIEW_LOAD_VEG=0 skips
+        // them again.
+        (veg && sz > 16_000_000 && crate::envc::var("EVOVIEW_LOAD_VEG").map_or(false, |v| v == "0"))
             || ((low.contains("/misc_") || low.contains("do_not_use")) && sz > 4_000_000)
     };
 

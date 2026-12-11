@@ -341,6 +341,10 @@ fn facing_vertex(in: VsIn, face: f32) -> array<vec3<f32>, 2> {
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
+    return vs_common(in);
+}
+
+fn vs_common(in: VsIn) -> VsOut {
     var out: VsOut;
     let world = mat4x4<f32>(in.inst0, in.inst1, in.inst2, in.inst3);
     var pos: vec3<f32>;
@@ -430,6 +434,87 @@ fn vs_main(in: VsIn) -> VsOut {
         let back = max(select(0.0, 0.25, (b & 2u) != 0u), select(0.0, 1.0, (b & 4u) != 0u));
         out.lamps = vec4<f32>(select(0.0, 1.0, (b & 1u) != 0u), back, f32((b >> 3u) & 3u), 1.0);
     }
+    out.clip = frame.view_proj * vec4<f32>(pos, 1.0);
+    return out;
+}
+
+// ------------------------------------------------------ grass carpet ----
+// track.rs CarpetPipes: the carpet's depth pass carries only what its
+// discards read (uv, uv1, inst), a third of vs_main's outputs - the blades
+// are hundreds of thousands of thin triangles, and their setup cost scaled
+// with the outputs. Both carpet passes place the vertex through the same
+// carpet_world() with an invariant position, so depth Equal holds.
+
+struct CarpetPre {
+    @invariant @builtin(position) clip: vec4<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(5) uv1: vec2<f32>,
+    @location(6) inst: vec4<f32>,
+};
+
+struct VsOutI {
+    @invariant @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) tangent: vec4<f32>,
+    @location(4) color: vec4<f32>,
+    @location(5) uv1: vec2<f32>,
+    @location(6) inst: vec4<f32>,
+    @location(7) @interpolate(flat) tint: vec4<f32>,
+};
+
+/// vs_main's world position for an unskinned instance (the carpet's tufts)
+fn carpet_world(in: VsIn) -> vec3<f32> {
+    var pos: vec3<f32>;
+    let face = select(0.0, in.facing.x, frame.debug.z > 0.5);
+    if (face > 0.5) {
+        pos = facing_vertex(in, face)[0];
+    } else {
+        let world = mat4x4<f32>(in.inst0, in.inst1, in.inst2, in.inst3);
+        pos = (world * vec4<f32>(in.position, 1.0)).xyz;
+    }
+    if ((u32(mat.extra.w + 0.5) & 8u) != 0u) {
+        pos = pos + wind_offset(in, pos, frame.clouds3.x);
+    }
+    return pos;
+}
+
+fn carpet_inst(in: VsIn) -> vec4<f32> {
+    let hand = select(-1.0, 1.0, dot(cross(in.inst0.xyz, in.inst1.xyz), in.inst2.xyz) >= 0.0);
+    return vec4<f32>(length(in.inst3.xyz - frame.eye.xyz), in.inst0.w, hand, 0.0);
+}
+
+@vertex
+fn vs_carpet_pre(in: VsIn) -> CarpetPre {
+    var out: CarpetPre;
+    out.clip = frame.view_proj * vec4<f32>(carpet_world(in), 1.0);
+    out.uv = in.uv;
+    out.uv1 = in.uv1;
+    out.inst = carpet_inst(in);
+    return out;
+}
+
+/// vs_main for an unskinned instance with no body colour, the position
+/// through carpet_world() (the wind once, not twice)
+@vertex
+fn vs_carpet(in: VsIn) -> VsOutI {
+    var out: VsOutI;
+    let pos = carpet_world(in);
+    let face = select(0.0, in.facing.x, frame.debug.z > 0.5);
+    if (face > 0.5) {
+        out.normal = facing_vertex(in, face)[1];
+        out.tangent = in.tangent;
+    } else {
+        let m3 = mat3x3<f32>(in.inst0.xyz, in.inst1.xyz, in.inst2.xyz);
+        out.normal = normal_to_world(m3, in.normal);
+        out.tangent = vec4<f32>(m3 * in.tangent.xyz, tangent_w_to_world(m3, in.tangent.w));
+    }
+    out.world = pos;
+    out.uv = in.uv;
+    out.color = in.color;
+    out.uv1 = in.uv1;
+    out.inst = carpet_inst(in);
     out.clip = frame.view_proj * vec4<f32>(pos, 1.0);
     return out;
 }
@@ -1598,6 +1683,68 @@ fn fs_pre(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     return vec4<f32>(0.0);
 }
 
+/// A cutout's alpha exactly as surface() computes it (not for roads).
+fn cut_alpha(in: VsOut) -> f32 {
+    let buv = uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5);
+    var base_a = 1.0;
+    if (mat.base_uv.w > 0.5) {
+        base_a = textureSample(t_base, s_wrap, buv).a;
+    }
+    var a = base_a * mat.dmask.y;
+    if (mat.flags.z > 0.5) {
+        a = textureSample(t_opacity, s_wrap, buv).r * mat.dmask.y;
+    }
+    if (mat.surf.w > 0.0 && mat.ao.w != 0.0) {
+        if (mat.flags.z > 0.5) {
+            a = textureSampleBias(t_opacity, s_wrap, buv, lod_bias() + mat.ao.w).r;
+        } else if (mat.base_uv.w > 0.5) {
+            a = textureSampleBias(t_base, s_wrap, buv, lod_bias() + mat.ao.w).a;
+        }
+    }
+    return a;
+}
+
+/// The grass carpet's depth pass (track.rs CarpetPipes): shade()'s
+/// discards in its order, from the alpha alone, and under MSAA the same
+/// sharpened coverage for alpha-to-coverage. Nothing else is computed: a
+/// tuft's blades are thin, alpha-tested triangles many layers deep, and
+/// shading every layer in full cost ~8 ms at 3440x1440 on Imola's verges.
+@fragment
+fn fs_carpet_pre(in: CarpetPre, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var v: VsOut;
+    v.uv = in.uv;
+    v.uv1 = in.uv1;
+    if (in.inst.y > 0.0 && lod_dither(in.clip.xy, in.inst.y)) {
+        discard;
+    }
+    if (mat.flags.w > 0.5) {
+        let f = clamp((in.inst.x - frame.misc.z) / max(frame.misc.w - frame.misc.z, 1.0), 0.0, 1.0);
+        if (f > 0.0 && dither(in.clip.xy) < f) {
+            discard;
+        }
+    }
+    let cull = u32(mat.extra.w + 0.5) & 48u;
+    if (cull != 0u) {
+        let outer = front == (in.inst.z >= 0.0);
+        if ((cull == 16u && !outer) || (cull == 32u && outer)) {
+            discard;
+        }
+    }
+    let a = cut_alpha(v);
+    var cov = 1.0;
+    if (mat.surf.w > 0.0) {
+        if (frame.debug.y > 0.5) {
+            cov = clamp((a - mat.surf.w) / max(fwidth(a), 1e-4) + 0.5, 0.0, 1.0);
+            if (cov <= 0.0) {
+                discard;
+            }
+        } else if (cutout_drop(in.clip.xy, a)) {
+            discard;
+        }
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, cov);
+}
+
 /// 2D value noise, for puddles.
 fn vnoise(p: vec2<f32>) -> f32 {
     let i = floor(p);
@@ -1760,9 +1907,16 @@ fn traffic_lamp(in: VsOut) -> vec3<f32> {
     return vec3<f32>(0.0);
 }
 
+/// The grass carpet's shading pass (track.rs CarpetPipes) runs at depth
+/// Equal after the carpet's own depth pass (fs_carpet_pre), which made
+/// every one of shade()'s discards: compiled with this true, shade() has
+/// none, so the depth test runs before the fragment stage and each pixel is
+/// shaded once instead of once per blade layer.
+override NO_DISCARD: bool = false;
+
 fn shade(in: VsOut, front: bool) -> vec4<f32> {
     if (in.inst.y > 0.0 && lod_dither(in.clip.xy, in.inst.y)) {
-        discard;
+        if (!NO_DISCARD) { discard; }
     }
     let kind = mat.base.w;
     // Grass fades out with distance, the way the game thins its carpet. A
@@ -1770,7 +1924,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
     if (mat.flags.w > 0.5) {
         let f = clamp((in.inst.x - frame.misc.z) / max(frame.misc.w - frame.misc.z, 1.0), 0.0, 1.0);
         if (f > 0.0 && dither(in.clip.xy) < f) {
-            discard;
+            if (!NO_DISCARD) { discard; }
         }
     }
     // MaterialData.cullMode (extra.w bits 4 / 5): a single-sided surface
@@ -1779,7 +1933,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
     if (cull != 0u) {
         let outer = front == (in.inst.z >= 0.0);
         if ((cull == 16u && !outer) || (cull == 32u && outer)) {
-            discard;
+            if (!NO_DISCARD) { discard; }
         }
     }
     var ng = normalize(in.normal);
@@ -1816,10 +1970,10 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         if (frame.debug.y > 0.5) {
             cov = clamp((s.alpha - mat.surf.w) / max(fwidth(s.alpha), 1e-4) + 0.5, 0.0, 1.0);
             if (cov <= 0.0) {
-                discard;
+                if (!NO_DISCARD) { discard; }
             }
         } else if (cutout_drop(in.clip.xy, s.alpha)) {
-            discard;
+            if (!NO_DISCARD) { discard; }
         }
     }
     // tangent frame
@@ -2221,3 +2375,4 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     c = c * cl.a + cl.rgb;
     return vec4<f32>(tonemap(c * frame.sun_color.w), 1.0);
 }
+
