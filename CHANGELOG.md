@@ -16,6 +16,14 @@
   anti-aliasing), pixels off by more than 24 levels 1.65 % -> 0.01 %.
   EVOVIEW_TRAFFIC_MV=0 turns them off to compare.
 - EVOVIEW_TRAFFIC_SEED=n: the same traffic every run.
+- Shadows: traffic meshes are track geometry, so they were drawn into the
+  cached scenery of the near cascade (redrawn only when its 32 m cell
+  changes) and into the far / middle maps: shadows stayed where the cars
+  had been. They now cast only over the cache, every frame, as opponents
+  do (with the driven car's hero map the near layer becomes the cache
+  copy + the moving casters while traffic exists). The cars' strip of a
+  frame matches a full uncached redraw (EVOVIEW_SHADOW_CACHE=0) to 0.05
+  levels.
 
 ### A track session holds a quarter less VRAM
 

@@ -3139,6 +3139,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     for &(_, _, gi) in &traffic_gi {
         meshes[gi].instance_count = 0;
     }
+    // by mesh index: a traffic mesh (it moves, so it casts only into the
+    // shadow maps redrawn every frame, never into the cached scenery)
+    let mut is_traffic = vec![false; meshes.len()];
+    for &(_, _, gi) in &traffic_gi {
+        is_traffic[gi] = true;
+    }
     if traffic.is_none() && !traffic_gi.is_empty() {
         println!("traffic: meshes loaded but no traffic to drive them");
     }
@@ -5535,7 +5541,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // copy with the opponents on top, every frame. A
                         // change either way redraws the cache / the layer
                         // (no opponent shadows left baked in it)
-                        let hero_opp = dhero && slot_gpu.len() > 1;
+                        // (free-roam traffic: moving casters, as opponents)
+                        let hero_opp = dhero && (slot_gpu.len() > 1 || traffic.is_some());
                         if hero_opp != hero_opp_last {
                             hero_opp_last = hero_opp;
                             shadow_cache_vp = None;
@@ -5549,7 +5556,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         let every = crate::envc::var_os("EVOVIEW_SHADOW_EVERY_FRAME").is_some();
                         let shadow_dirty = shadows_on && if dhero { cache_dirty || every || hero_opp } else {
                             shadow_invalid || shadow_drawn != Some(light_vp) || shadow_cache.is_some()
-                                || opts.playback.is_some() || every
+                                || opts.playback.is_some() || every || traffic.is_some()
                         };
                         // The far cascade is snapped to a coarse grid, so it
                         // redraws only when the target has moved far (or the
@@ -6038,12 +6045,21 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     if Some(mi_mesh) == ground_mesh {
                                         continue;
                                     }
+                                    // free-roam traffic moves: it casts with the cars
+                                    // (2) and the opponents (3) over the cached
+                                    // scenery, never into the scenery itself (1),
+                                    // the far / mid maps (redrawn per cell) or the
+                                    // player's hero map (4)
+                                    let traf = is_traffic.get(mi_mesh).copied().unwrap_or(false);
+                                    if traf && (what == 1 || what == 4 || layer == 1 || layer == LAYER_MID as usize) {
+                                        continue;
+                                    }
                                     // track geometry carries its extra stream, the car not
-                                    if (what == 1 && m.extra.is_none()) || (what >= 2 && m.extra.is_some()) {
+                                    if (what == 1 && m.extra.is_none()) || (what >= 2 && m.extra.is_some() && !traf) {
                                         continue;
                                     }
                                     // opponents (carcull's) vs the player's car
-                                    if (what == 3 && !carcull.manages(mi_mesh)) || (what == 4 && carcull.manages(mi_mesh)) {
+                                    if (what == 3 && !carcull.manages(mi_mesh) && !traf) || (what == 4 && carcull.manages(mi_mesh)) {
                                         continue;
                                     }
                                     if m.extra.is_none() && m.instance_count > 0
@@ -6140,6 +6156,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 if let Some(t) = track.filter(|_| what < 2) {
                                     t.draw_shadow_cutouts(&mut sp, layer, meshes, &|gi| {
                                         let m = &meshes[gi];
+                                        // (traffic: not into cached maps, as above)
+                                        if is_traffic.get(gi).copied().unwrap_or(false) && (what == 1 || layer != 0) {
+                                            return (&m.instances, 0);
+                                        }
                                         match culler.and_then(|c| c.shadow(cslot, gi)) {
                                             Some((b, n)) => (b.unwrap_or(&m.instances), n),
                                             None => (&m.instances, m.instance_count),
