@@ -112,6 +112,25 @@ pub fn mid_cascade() -> bool {
 
 /// Whether the driven car gets its own hero map (EVOVIEW_DRIVE_HERO=0: the
 /// car is drawn into the near cascade over the cached scenery, as before).
+/// The driven car as free-roam traffic sees it: race.rs's contact box
+/// (footprint), velocity, mass and yaw inertia.
+fn traffic_player(td: &crate::trackdrive::TrackDrive) -> crate::traffic::Player {
+    let (hw, zf, zr) = td.footprint();
+    let f = td.forward();
+    let fwd = glam::Vec3::new(f.x, 0.0, f.z).normalize_or(glam::Vec3::Z);
+    let m = td.mass_kg();
+    crate::traffic::Player {
+        c: td.pos + f * (zf + zr) * 0.5,
+        fwd,
+        half_w: hw,
+        half_l: (zf - zr) * 0.5,
+        vel: td.vel(),
+        mass: m,
+        iz: m * (td.a + td.b).powi(2) * 0.28,
+        origin: td.pos,
+    }
+}
+
 /// Free-roam traffic gets motion vectors (EVOVIEW_TRAFFIC_MV=0: not).
 fn traffic_mv() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3133,6 +3152,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut traffic_prev: std::collections::HashMap<u32, [glam::Mat4; 5]> = std::collections::HashMap::new();
     // the traffic's hour / weekday last logged (once per change)
     let mut traffic_hour_logged: Option<(u32, u32)> = None;
+    // seconds of traffic run (its contact log)
+    let mut traffic_t = 0.0f32;
+    let mut traffic_rammed = false;
+    let (mut traffic_ram_log, mut traffic_ram_dt) = (0u32, 0.0f32);
     let traffic_gi: Vec<(usize, usize, usize)> = meshes.iter().enumerate().filter_map(|(gi, m)| {
         let n = car.meshes.get(m.src)?.name.strip_prefix("traffic:")?;
         let (a, b) = n.split_once(':')?;
@@ -4585,11 +4608,47 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     let ck = crate::sky::clock();
                                     tr.hour = (ck.minutes / 60.0).rem_euclid(24.0) as f32;
                                     tr.weekday = ck.weekday_mon0();
+                                    tr.night = if crate::sky::active() { crate::sky::now().night } else { 0.0 };
                                     if traffic_hour_logged != Some((tr.hour as u32, tr.weekday)) {
                                         traffic_hour_logged = Some((tr.hour as u32, tr.weekday));
                                         println!("traffic: {:.1} h, weekday {} (0 = Monday): density {:.2}", tr.hour, tr.weekday, tr.density());
                                     }
-                                    tr.step(dt, td.pos, Some((td.pos, td.vel().length())), Some(&td.ground));
+                                    // EVOVIEW_TRAFFIC_RAM="secs,behind_m,closing_kmh":
+                                    // once, put the player behind the nearest moving
+                                    // traffic car, rolling into it (a scripted crash)
+                                    if let (false, Ok(v)) = (traffic_rammed, crate::envc::var("EVOVIEW_TRAFFIC_RAM")) {
+                                        let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                                        if traffic_t >= n.first().copied().unwrap_or(1.0) {
+                                            traffic_rammed = true;
+                                            let behind = n.get(1).copied().unwrap_or(25.0);
+                                            if let Some((p, d, id, v)) = tr.ram_spot(td.pos, behind) {
+                                                if td.place_from(p, d.x.atan2(d.z), 1.0) {
+                                                    let vp = v + n.get(2).copied().unwrap_or(30.0) / 3.6;
+                                                    td.roll(vp);
+                                                    println!("TRAFFIC RAM t {traffic_t:.2}: player {behind:.0} m behind car {id} ({:.0} km/h) at {:.0} km/h", v * 3.6, vp * 3.6);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let pl = traffic_player(td);
+                                    tr.step(dt, td.pos, Some(&pl), Some(&td.ground));
+                                    // the player's car against the traffic (traffic.rs
+                                    // collide): pushed out, speed traded, a yaw kick
+                                    if let Some(pu) = tr.collide(&pl, traffic_t) {
+                                        td.nudge(pu.dp, pu.dv, pu.dr);
+                                    }
+                                    // after a scripted ram: the player's speed and
+                                    // any overlap left, every 0.25 s for 4 s
+                                    if traffic_rammed && traffic_ram_log < 16 && crate::envc::var_os("EVOVIEW_TRAFFIC_LOG").is_some() {
+                                        traffic_ram_dt += dt;
+                                        if traffic_ram_dt >= 0.25 {
+                                            traffic_ram_dt = 0.0;
+                                            traffic_ram_log += 1;
+                                            println!("TRAFFIC RAMLOG t {traffic_t:.2}: player {:.1} km/h yaw rate {:+.2} rad/s, overlap {:.3} m",
+                                                     td.vel().length() * 3.6, td.yaw_rate(), tr.player_depth(&traffic_player(td)));
+                                        }
+                                    }
+                                    traffic_t += dt;
                                 }
                                 // (and the same cars' rows last frame for the motion
                                 // vectors: a car new this frame stands still)
@@ -4606,7 +4665,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                             let q = |x: f32| (x.clamp(0.0, 1.0) * 4095.0).round();
                                             [1.0 + r.clamp(0.0, 1.0), q(g) * 4096.0 + q(b)]
                                         });
-                                        rows.extend_from_slice(&[0.0, 0.0, tint[0], tint[1]]);
+                                        // x: minus the lamps lit (traffic.rs LAMP_*;
+                                        // negative, so never a facing card's code)
+                                        rows.extend_from_slice(&[-(c.lights as f32), 0.0, tint[0], tint[1]]);
                                         let pm = traffic_prev.get(&c.id).map_or(m, |p| p[part]);
                                         prev.extend_from_slice(&pm.to_cols_array());
                                         prev.extend_from_slice(&[0.0; 4]);
@@ -4618,6 +4679,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         }
                                     }
                                     meshes[gi].instance_count = (rows.len() / 20) as u32;
+                                }
+                                // its headlight beams on the road (track.wgsl
+                                // beam_light), EVOVIEW_TRAFFIC_BEAM = strength
+                                {
+                                    let k = crate::envc::var("EVOVIEW_TRAFFIC_BEAM").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0f32);
+                                    let mut b = crate::track::BEAMS.lock().unwrap();
+                                    tr.beams(td.pos, k, &mut b[..]);
                                 }
                                 traffic_prev.clear();
                                 traffic_prev.extend(tr.cars.iter().map(|c| (c.id, [c.body, c.wheels[0], c.wheels[1], c.wheels[2], c.wheels[3]])));
@@ -5181,6 +5249,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 _ => eprintln!("no car sound: its loader stopped"),
                             }
                         }
+                        // free-roam traffic spawns out of this camera's sight
+                        if let Some(tr) = traffic.as_mut() {
+                            tr.look = Some((eye, view_forward(view_proj)));
+                        }
                         if let (Some(s), Some(td)) = (car_snd.as_mut(), opts.track_drive.as_ref()) {
                             let hb = held.contains(&KeyCode::Space);
                             let mut f = td.sound_feed(hb);
@@ -5643,6 +5715,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // Build the overlay before the encoder exists, so the
                         // vertex upload is finished before the pass borrows it.
                         hud.begin(config.width, config.height);
+                        // EVOVIEW_TRAFFIC_LANES=1: the traffic's lanes and cars'
+                        // states over the frame (=n: within n m, default 120)
+                        if let (Some(tr), Ok(v)) = (traffic.as_ref(), crate::envc::var("EVOVIEW_TRAFFIC_LANES")) {
+                            let r = v.parse::<f32>().ok().filter(|r| *r > 1.0).unwrap_or(120.0);
+                            tr.overlay(&mut hud, view_proj, eye, r);
+                        }
                         // EVOVIEW_NO_HUD=1: clean frames (captures, GIFs)
                         if let Some(pb) = opts.playback.as_ref().filter(|_| crate::envc::var_os("EVOVIEW_NO_HUD").is_none()) {
                             let cur = last_pos.map(|p| {

@@ -968,7 +968,17 @@ pub struct FrameUniform {
     /// x the deck's extinction as seen (not as shadow) over the shadow's,
     /// y the share of TAA's mip bias see-through materials take
     pub atm4: [f32; 4],
+    /// free-roam traffic headlight beams (BEAMS): per beam xyz position +
+    /// strength (0 = off), xyz direction + 0
+    pub beams: [[f32; 4]; 2 * BEAM_N],
 }
+
+/// How many traffic headlight beams light the track (the nearest lit cars).
+pub const BEAM_N: usize = 8;
+
+/// This frame's traffic headlight beams (render.rs fills it from
+/// traffic.rs `beams`; Track::update copies it into the frame uniform).
+pub static BEAMS: std::sync::Mutex<[[f32; 4]; 2 * BEAM_N]> = std::sync::Mutex::new([[0.0; 4]; 2 * BEAM_N]);
 
 /// The cloud shadow map: texels across, and the ground it spans (m). The
 /// noise itself is ~16 m a texel (8 km over 512), so 16 m texels lose nothing.
@@ -1157,6 +1167,20 @@ pub struct TrackMatUniform {
     /// x Detail_UseDetailMasks (the Detail tint fades by the layers' detail
     /// masks, not by the base weight), yzw unused
     pub dmask: [f32; 4],
+}
+
+/// Free-roam traffic lamp gains (front, rear, indicator) on the material's
+/// lamp colours, EVOVIEW_TRAFFIC_LAMPS=f,r,i.
+fn traffic_lamp_gains() -> [f32; 3] {
+    let mut g = [4.0f32, 2.0, 3.0];
+    if let Ok(v) = crate::envc::var("EVOVIEW_TRAFFIC_LAMPS") {
+        for (k, x) in v.split(',').enumerate().take(3) {
+            if let Ok(x) = x.trim().parse::<f32>() {
+                g[k] = x.max(0.0);
+            }
+        }
+    }
+    g
 }
 
 /// How many of the scene's materials (from index 0) the track pipeline
@@ -1547,6 +1571,17 @@ impl TrackMatUniform {
             [p("Wind_FlutterChannel", 0.0), p("Wind_FlutterConstant", 0.0), p("Wind_Stiffness", 0.0), p("Wind_Intensity", 0.0)],
             [p("Wind_HeightIntensity", 0.0), p("Wind_Frequency", 0.0), p("Height_RemapMin", 0.0), p("Height_RemapMax", 0.0)],
         ];
+        // TrafficVehicleMaterial never sways: its wind rows carry the lamps
+        // (track.wgsl traffic_lamp) - 0 ColorFrontLights, 1 ColorBackLights,
+        // 2 our gains front / rear / indicator (EVOVIEW_TRAFFIC_LAMPS=f,r,i;
+        // the game's runtime FrontLights / BackLights are unknown, so these
+        // are by eye against the drive's own lamps)
+        if vehicle {
+            let cf = m.color(&["ColorFrontLights"], [0.91, 1.0, 0.62, 1.0]);
+            let cb = m.color(&["ColorBackLights"], [0.6, 0.002, 0.002, 1.0]);
+            let g = traffic_lamp_gains();
+            u.wind = [[cf[0], cf[1], cf[2], 0.0], [cb[0], cb[1], cb[2], 0.0], [g[0], g[1], g[2], 0.0]];
+        }
         // The Grass shader's subsurface (lift 0350dcb0): sunlight through the
         // blades, a lobe exp(Subsurface_Power (v.-l - 1)) round the sun seen
         // through them, in SubsurfaceColorMap x Subsurface_Color x Amount.
@@ -3776,6 +3811,7 @@ impl TrackRender {
             // y: the share of TAA's mip bias see-through materials take (lod_bias)
             atm4: [if self.pano.on { env_f32("EVOVIEW_CLOUD_VIEW_DENSITY", 8.0) } else { 1.0 },
                    env_f32("EVOVIEW_SEETHROUGH_MIP_K", 0.0), 0.0, 0.0],
+            beams: *BEAMS.lock().unwrap(),
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
         self.last_frame.set(Some(u));

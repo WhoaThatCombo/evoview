@@ -446,11 +446,31 @@ fn traffic_meshes(vfs: &mut Vfs, blob: &mut crate::asset::Blob, meshes: &mut Vec
         }
         let hub: [Option<Vec3>; 4] = std::array::from_fn(|k| (lo[k + 1].x <= hi[k + 1].x).then(|| (lo[k + 1] + hi[k + 1]) * 0.5));
         let low: [f32; 4] = std::array::from_fn(|k| lo[k + 1].y);
-        let (zmin, zmax) = (lo.iter().map(|v| v.z).fold(f32::MAX, f32::min), hi.iter().map(|v| v.z).fold(f32::MIN, f32::max));
-        let Some(g) = crate::traffic::VehGeom::from_bones(hub, low, (zmin, zmax)) else {
+        let bb = (lo.iter().fold(Vec3::splat(f32::MAX), |a, v| a.min(*v)), hi.iter().fold(Vec3::splat(f32::MIN), |a, v| a.max(*v)));
+        let Some(mut g) = crate::traffic::VehGeom::from_bones(hub, low, bb) else {
             eprintln!("traffic: {path}: wheel bones not found ({:?})", l.bones.iter().map(|b| &b.name).collect::<Vec<_>>());
             continue;
         };
+        // the indicators: vertex colour B x 255 over 0.5 marks one side's
+        // (track.wgsl traffic_lamp) - which side, from where they are
+        let col: &[f32] = bytemuck::cast_slice(&l.colors);
+        g.lamps = col.len() >= n * 4 && (0..n).any(|v| col[v * 4] * 255.0 > 0.95 || col[v * 4 + 1] * 255.0 > 0.95);
+        if !g.lamps {
+            println!("traffic: {path}: no lamps in its vertex colour - drawn unlit");
+        }
+        if col.len() >= n * 4 {
+            let (mut hi_side, mut cnt) = (0.0f32, 0);
+            for v in 0..n {
+                if col[v * 4 + 2] * 255.0 > 0.5 {
+                    let p = Vec3::new(pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]);
+                    hi_side += (p - g.box_c).dot(g.left);
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                g.ind_hi_left = hi_side > 0.0;
+            }
+        }
         crate::traffic::set_geom(vt, g);
         let parts = split_lod(&l, &vpart, 5);
         for (k, pl) in parts.iter().enumerate() {

@@ -302,6 +302,47 @@ fn main() {
                 println!("{m} lod@{d}: {nv} verts, {} tris, bbox {lo:.2?}..{hi:.2?}", l.indices.len() / 3);
                 println!("  bones: {:?}", l.bones.iter().map(|b| b.name.as_str()).collect::<Vec<_>>());
                 println!("  batches: {:?}", l.batches.iter().map(|b| (b.name.as_str(), b.material.as_str(), b.count)).collect::<Vec<_>>());
+                // vertex colour (raw, as stored): per channel its most common
+                // non-zero values and where those vertices are (traffic props
+                // mark their lamps with it)
+                let col: &[f32] = bytemuck::cast_slice(&l.colors);
+                if col.len() >= nv * 4 && nv > 0 {
+                    let pos: &[f32] = bytemuck::cast_slice(&l.positions);
+                    for ch in 0..4 {
+                        let mut by: std::collections::BTreeMap<u32, (usize, [f32; 3], [f32; 3])> = Default::default();
+                        for v in 0..nv {
+                            let c = col[v * 4 + ch];
+                            if c != 0.0 {
+                                let e = by.entry(c.to_bits()).or_insert((0, [f32::MAX; 3], [f32::MIN; 3]));
+                                e.0 += 1;
+                                for k in 0..3 {
+                                    e.1[k] = e.1[k].min(pos[v * 3 + k]);
+                                    e.2[k] = e.2[k].max(pos[v * 3 + k]);
+                                }
+                            }
+                        }
+                        let mut top: Vec<_> = by.into_iter().collect();
+                        top.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+                        for (bits, (n, lo, hi)) in top.iter().take(6) {
+                            println!("  colour {} = {}: {n} verts, bbox {lo:.2?}..{hi:.2?}", ["r", "g", "b", "a"][ch], f32::from_bits(*bits));
+                        }
+                    }
+                    // per batch: the vertex colours (rgb x 255, 2 decimals)
+                    // its triangles use, most common first
+                    for b in &l.batches {
+                        let mut by: std::collections::BTreeMap<[i32; 3], usize> = Default::default();
+                        let (s0, s1) = (b.start as usize, (b.start + b.count) as usize);
+                        for &i in l.indices.get(s0..s1.min(l.indices.len())).unwrap_or(&[]) {
+                            let v = i as usize;
+                            let k = [0, 1, 2].map(|c| (col[v * 4 + c] * 25500.0).round() as i32);
+                            *by.entry(k).or_default() += 1;
+                        }
+                        let mut top: Vec<_> = by.into_iter().collect();
+                        top.sort_by(|a, b| b.1.cmp(&a.1));
+                        let txt: Vec<String> = top.iter().take(8).map(|(k, n)| format!("({:.2} {:.2} {:.2}) x{n}", k[0] as f32 / 100.0, k[1] as f32 / 100.0, k[2] as f32 / 100.0)).collect();
+                        println!("  batch {} rgb x255: {}", b.name, txt.join(", "));
+                    }
+                }
             }
         }
         return;

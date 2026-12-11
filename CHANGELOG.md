@@ -2,6 +2,74 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Free-roam traffic: no popping, headlight beams, lane overlay
+
+`src/traffic.rs`, `src/render.rs`, `src/track.rs`, `src/track.wgsl`.
+
+- New traffic spawns only where the camera does not see it appear: outside a
+  +-60 degree cone of last frame's view, or further than
+  EVOVIEW_TRAFFIC_HIDE m down it (200; 0 = anywhere). The first fill is not
+  limited.
+- Headlight beams: the 8 nearest cars with headlights on light the track
+  with a spot each (diffuse, inverse square, 60 m window, cone 14..32
+  degrees, dipped 4 degrees). EVOVIEW_TRAFFIC_BEAM=strength (1; 0 off).
+  Cost at night with 9x traffic: main pass 4.25 ms vs 4.19 ms off.
+- EVOVIEW_TRAFFIC_LANES=1 (or =radius m, default 120) draws the traffic's
+  lanes over the frame (grey road, magenta dead ends, blue junction paths,
+  yellow ticks every 20 m in the direction of travel) and each car's speed,
+  "yield" or "HIT".
+
+### Free-roam traffic: the player's car collides
+
+`src/traffic.rs`, `src/render.rs`.
+
+- The driven car no longer passes through traffic. Contacts use race.rs's
+  ground-plane boxes and response (separating-axis overlap, restitution
+  0.1, friction 0.3, half-strength yaw kick): the player's car is pushed out
+  in full and gets the impulse against the traffic car's mass from the
+  traffic settings; the traffic car keeps to its lane, takes the impulse
+  along it, then stands for ~6 s with hazards blinking.
+- Traffic brakes for the player's car on its lane: its path is tested
+  against the player's box (every 1 m, 80 m ahead) instead of a 2.2 m circle
+  around the car's origin, and the player counts at their speed along the
+  lane (one coming at it or crossing counts as standing).
+- `--traffic-test` drives a box into three traffic cars on their own lanes
+  (tdu2_s12, fixed seed): rear-end at 42 km/h closing, 7945 N s, player
+  70 -> 47 km/h, no overlap left after the push; a standing player: the car
+  stops 3.2 m short with brake lamps on, no contact; head-on at 36 km/h:
+  player 36 -> 9 km/h, the car stops with hazards. EVOVIEW_TRAFFIC_LOG=1
+  logs each contact.
+- EVOVIEW_TRAFFIC_RAM=secs,behind_m,closing_kmh: once, at `secs`, the drive
+  puts the player behind the nearest moving traffic car and rolls it in
+  (a scripted crash for off-screen runs; with EVOVIEW_TRAFFIC_LOG it logs
+  speed, yaw rate and any overlap every 0.25 s).
+
+### Free-roam traffic: lamps
+
+`src/traffic.rs`, `src/track.rs`, `src/track.wgsl`, `src/render.rs`,
+`src/load.rs`, `src/main.rs`.
+
+- Traffic cars light their lamps the way the game's TrafficVehicleMaterial
+  pixel shader does (lifted from its DXIL; the five variants share the
+  thresholds): the body's vertex colour x 255 marks the lamp. G over 0.95
+  is a front light (ColorFrontLights x FrontLights), R over 0.95 a rear
+  light (ColorBackLights x BackLights x 4), B over 0.15 an indicator (orange,
+  B over 0.5 on one side, the others on the other). The colours come from
+  each material; the game's runtime FrontLights / BackLights values are not
+  known, so on = 1 and tail = 0.25 of a brake lamp, times gains
+  EVOVIEW_TRAFFIC_LAMPS=front,rear,indicator (default 4,2,3).
+- Headlights and tail lights come on with the sky's night value, each car
+  at its own threshold (0.3..0.7) so a street does not switch on at once.
+  Brake lamps light when a car slows harder than 1.2 m/s^2 or stands (held
+  0.4 s, not when parked). Indicators blink at 1.5 Hz for a turn at the next
+  junction within 35 m.
+- ⚠ OW_car_05 / 06 / 14 / 17 carry white (1 1 1)/255 over half their body.
+  Taken literally (as the game's shader reads it) the whole car glows at
+  night; white is treated as no lamp. A mesh with no lamp colours at all
+  gets no lamps (the stream's fill would read as lamps everywhere).
+- `--mesh-info` lists per colour channel the most common raw values with
+  their bounding boxes, and per batch the rgb x 255 tuples its triangles use.
+
 ### Free-roam traffic: motion vectors
 
 `src/render.rs`, `src/traffic.rs`.

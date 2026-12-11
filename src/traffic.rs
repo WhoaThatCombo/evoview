@@ -349,6 +349,19 @@ impl Lane {
         (a + (b - a) * k, (b - a).normalize_or(Vec3::Z))
     }
 
+    /// -1 a left turn, 1 a right turn, 0 straight on (heading change under
+    /// ~25 degrees from its start to its end).
+    pub fn turn(&self) -> i8 {
+        let n = self.pts.len();
+        if n < 2 {
+            return 0;
+        }
+        let d0 = (self.pts[1] - self.pts[0]).normalize_or(Vec3::Z);
+        let d1 = (self.pts[n - 1] - self.pts[n - 2]).normalize_or(Vec3::Z);
+        let x = Vec3::new(d1.x, 0.0, d1.z).dot(right_of(d0));
+        if x > 0.42 { 1 } else if x < -0.42 { -1 } else { 0 }
+    }
+
     fn from_pts(kind: Kind, pts: Vec<Vec3>) -> Lane {
         let mut s = Vec::with_capacity(pts.len());
         let mut acc = 0.0;
@@ -1003,6 +1016,18 @@ pub struct VehGeom {
     pub left: Vec3,
     pub wheelbase: f32,
     pub length: f32,
+    /// the indicator lamps whose vertex colour B is over 0.5 are on the
+    /// mesh's left (TrafficVehicleMaterial: Indicator > 0.5 lights those,
+    /// 0 < Indicator <= 0.5 the others)
+    pub ind_hi_left: bool,
+    /// its body marks lamps in its vertex colour (a mesh with none would
+    /// read the stream's fill as lamps everywhere: it gets no lamps)
+    pub lamps: bool,
+    /// the whole mesh's box (mesh space): centre, and half extents across
+    /// (along `left`) and along (`fwd`) - the car's contact box
+    pub box_c: Vec3,
+    pub half_w: f32,
+    pub half_l: f32,
 }
 
 impl VehGeom {
@@ -1010,7 +1035,8 @@ impl VehGeom {
         let (hf, hr) = (wheelbase * 0.5, -wheelbase * 0.5);
         VehGeom {
             hubs: [Vec3::new(0.8, 0.32, hf), Vec3::new(-0.8, 0.32, hf), Vec3::new(0.8, 0.32, hr), Vec3::new(-0.8, 0.32, hr)],
-            radius: 0.32, fwd: Vec3::Z, left: Vec3::X, wheelbase, length: wheelbase + 1.8,
+            radius: 0.32, fwd: Vec3::Z, left: Vec3::X, wheelbase, length: wheelbase + 1.8, ind_hi_left: true, lamps: true,
+            box_c: Vec3::new(0.0, 0.7, 0.0), half_w: 0.9, half_l: wheelbase * 0.5 + 0.9,
         }
     }
 
@@ -1028,7 +1054,8 @@ impl VehGeom {
     /// From a traffic prop's rest skeleton (bones Body, LF, RF, LR, RR, any
     /// order) and the lowest vertex under each wheel bone (mesh space).
     /// None when a wheel bone is missing.
-    pub fn from_bones(hub: [Option<Vec3>; 4], wheel_low: [f32; 4], z_extent: (f32, f32)) -> Option<VehGeom> {
+    pub fn from_bones(hub: [Option<Vec3>; 4], wheel_low: [f32; 4], bb: (Vec3, Vec3)) -> Option<VehGeom> {
+        let z_extent = (bb.0.z, bb.1.z);
         let h = [hub[0]?, hub[1]?, hub[2]?, hub[3]?];
         let fm = (h[0] + h[1]) * 0.5;
         let rm = (h[2] + h[3]) * 0.5;
@@ -1046,6 +1073,11 @@ impl VehGeom {
             left,
             wheelbase,
             length: (z_extent.1 - z_extent.0).abs().max(wheelbase + 1.0),
+            ind_hi_left: true,
+            lamps: true,
+            box_c: (bb.0 + bb.1) * 0.5,
+            half_w: ((bb.1 - bb.0).abs().dot(left.abs()) * 0.5).max(0.5),
+            half_l: ((bb.1 - bb.0).abs().dot(fwd.abs()) * 0.5).max(wheelbase * 0.5 + 0.3),
         })
     }
 }
@@ -1163,6 +1195,79 @@ pub struct Car {
     cur: usize,
     /// went through on patience (counted once per wait)
     pushed: bool,
+    /// lamps lit (LAMP_*), for the renderer
+    pub lights: u32,
+    /// brake lamps held on for this long yet (no flicker)
+    brake_t: f32,
+    /// how dark it has to be before this car's headlights come on (sky
+    /// night 0..1; spread so a street does not switch on at once)
+    dusk: f32,
+    /// seconds left standing after the player hit it (hazard lights)
+    pub hit: f32,
+}
+
+/// Lamp bits of `Car::lights`. TrafficVehicleMaterial lights them by the
+/// vertex colour of the body: G front lights (FrontLights x
+/// ColorFrontLights), R rear (BackLights x 4 x ColorBackLights), B the
+/// indicators, B > 0.5 one side, below the other (VehGeom::ind_hi_left).
+pub const LAMP_FRONT: u32 = 1;
+pub const LAMP_TAIL: u32 = 2;
+pub const LAMP_BRAKE: u32 = 4;
+/// the indicator lamps with B > 0.5 / B <= 0.5 (lit phase of the blink)
+pub const LAMP_IND_HI: u32 = 8;
+pub const LAMP_IND_LO: u32 = 16;
+
+/// The player's car as the traffic sees it (render.rs builds it from the
+/// TrackDrive, as race.rs boxes its cars).
+#[derive(Clone, Copy, Debug)]
+pub struct Player {
+    /// contact box centre (at the car's origin height)
+    pub c: Vec3,
+    /// unit, flat
+    pub fwd: Vec3,
+    pub half_w: f32,
+    pub half_l: f32,
+    /// world, horizontal
+    pub vel: Vec3,
+    pub mass: f32,
+    /// yaw inertia, kg m^2
+    pub iz: f32,
+    /// the car's origin (its yaw kick is about it)
+    pub origin: Vec3,
+}
+
+/// What a contact does to the player's car: TrackDrive::nudge's position
+/// shift, velocity change and yaw rate change.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Push {
+    pub dp: Vec3,
+    pub dv: Vec3,
+    pub dr: f32,
+}
+
+/// Two boxes in the ground plane (centre, unit forward, unit left, half
+/// length, half width): the separating-axis overlap as (normal from a to
+/// b, depth, contact point on a's face) - race.rs `overlap`.
+fn box_overlap(a: (Vec3, Vec3, Vec3, f32, f32), b: (Vec3, Vec3, Vec3, f32, f32)) -> Option<(Vec3, f32, Vec3)> {
+    let (ca, fa, la, ha, wa) = a;
+    let (cb, fb, lb, hb, wb) = b;
+    let d = Vec3::new(cb.x - ca.x, 0.0, cb.z - ca.z);
+    let mut best = (f32::MAX, Vec3::X);
+    for ax in [fa, la, fb, lb] {
+        let ra = ha * fa.dot(ax).abs() + wa * la.dot(ax).abs();
+        let rb = hb * fb.dot(ax).abs() + wb * lb.dot(ax).abs();
+        let dist = d.dot(ax);
+        let o = ra + rb - dist.abs();
+        if o <= 0.0 {
+            return None;
+        }
+        if o < best.0 {
+            best = (o, if dist >= 0.0 { ax } else { -ax });
+        }
+    }
+    let n = best.1;
+    let ra = ha * fa.dot(n).abs() + wa * la.dot(n).abs();
+    Some((n, best.0, Vec3::new(ca.x, ca.y, ca.z) + n * (ra - best.0 * 0.5)))
 }
 
 pub struct Run {
@@ -1172,6 +1277,8 @@ pub struct Run {
     pub forced: u32,
     pub overlap_max: u32,
     pub yields: u32,
+    /// player contacts (a new one per car per second)
+    pub hits: u32,
 }
 
 pub struct Traffic {
@@ -1192,6 +1299,14 @@ pub struct Traffic {
     first: bool,
     /// lane -> cars on it (rebuilt each step)
     on_lane: HashMap<u32, Vec<(usize, f32)>>,
+    /// how dark it is (sky night, 0 day .. 1 night): headlights and tail
+    /// lights
+    pub night: f32,
+    /// seconds run (the indicators' blink)
+    clock: f32,
+    /// the camera (eye, unit forward) last frame: new cars appear out of
+    /// its view, or far down it (no popping in front of the player)
+    pub look: Option<(Vec3, Vec3)>,
 }
 
 pub fn quantity_from_env() -> Option<f32> {
@@ -1210,8 +1325,8 @@ impl Traffic {
         Traffic {
             net, set, geom, cars: Vec::new(), rng: seed | 1, t_spawn: 0.0, next_id: 1,
             hour: 13.0, weekday: 2, quantity: 1.0,
-            run: Run { spawned: 0, despawned: 0, dead_end: 0, forced: 0, overlap_max: 0, yields: 0 },
-            first: true, on_lane: HashMap::new(),
+            run: Run { spawned: 0, despawned: 0, dead_end: 0, forced: 0, overlap_max: 0, yields: 0, hits: 0 },
+            first: true, on_lane: HashMap::new(), night: 0.0, clock: 0.0, look: None,
         }
     }
 
@@ -1360,7 +1475,24 @@ impl Traffic {
         (at(self.hour, self.weekday as f32) / peak).clamp(0.0, 1.0)
     }
 
+    /// Whether a car appearing at `p` could be seen popping in: inside the
+    /// camera's view cone (+-60 degrees, wider than any drive camera's
+    /// half-angle across) nearer than EVOVIEW_TRAFFIC_HIDE m (200; 0 =
+    /// anywhere).
+    fn in_view(&self, p: Vec3) -> bool {
+        let Some((eye, fwd)) = self.look else { return false };
+        let hide = crate::envc::var("EVOVIEW_TRAFFIC_HIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(200.0f32);
+        let to = p + Vec3::Y * 0.8 - eye;
+        let d = to.length();
+        d < hide && to.dot(fwd) > d * 0.5
+    }
+
     fn try_spawn(&mut self, viewer: Vec3, lo: f32, hi: f32) -> bool {
+        self.try_spawn_x(viewer, lo, hi, false)
+    }
+
+    /// `hidden`: only where the camera does not see it appear (in_view).
+    fn try_spawn_x(&mut self, viewer: Vec3, lo: f32, hi: f32, hidden: bool) -> bool {
         let (cx, cz) = ((viewer.x / GRID).floor() as i32, (viewer.z / GRID).floor() as i32);
         let k = (hi / GRID).ceil() as i32;
         let mut cand: Vec<u32> = Vec::new();
@@ -1368,8 +1500,9 @@ impl Traffic {
             for dz in -k..=k {
                 if let Some(v) = self.net.spawn_grid.get(&(cx + dx, cz + dz)) {
                     for &i in v {
-                        let d = (self.net.spawn[i as usize].2 - viewer).length();
-                        if d >= lo && d <= hi {
+                        let sp = self.net.spawn[i as usize].2;
+                        let d = (sp - viewer).length();
+                        if d >= lo && d <= hi && !(hidden && self.in_view(sp)) {
                             cand.push(i);
                         }
                     }
@@ -1402,6 +1535,7 @@ impl Traffic {
                 id, vt, route: vec![lane], s, v: v_pref * 0.7, v_pref,
                 body: Mat4::from_translation(p), wheels: [Mat4::IDENTITY; 4], color, spin: 0.0, steer: 0.0,
                 wait: 0.0, parked: 0.0, y_front: p.y, y_rear: p.y, placed: false, yielding: false, cur: 0, pushed: false,
+                lights: 0, brake_t: 0.0, dusk: 0.3 + 0.4 * self.rand(), hit: 0.0,
             };
             // a short history behind, so the rear axle has a lane to stand on
             if c.s < g.wheelbase + 1.0 {
@@ -1416,7 +1550,7 @@ impl Traffic {
 
     /// The nearest thing ahead on the car's route: (distance from its
     /// front axle, its speed).
-    fn leader(&self, ci: usize, look: f32, player: Option<(Vec3, f32)>) -> Option<(f32, f32)> {
+    fn leader(&self, ci: usize, look: f32, player: Option<&Player>) -> Option<(f32, f32)> {
         let c = &self.cars[ci];
         let mut best: Option<(f32, f32)> = None;
         let mut acc = 0.0f32;
@@ -1444,20 +1578,26 @@ impl Traffic {
             }
             acc += self.lane(l).len;
         }
-        // the player, if they are on our way
-        if let Some((pp, pv)) = player {
+        // the player, if their car is on our way: our path within half our
+        // width of their box (in their frame), gap to its near end; their
+        // speed along our way, so one coming at us or across is standing
+        if let Some(pl) = player {
             let mut x = c.s;
-            while x < c.s + look.min(60.0) {
-                let (p, _, _) = self.route_at(&c.route, x);
-                let dy = (p.y - pp.y).abs();
-                if dy < 3.0 && Vec2::new(p.x - pp.x, p.z - pp.z).length() < 2.2 {
-                    let gap = x - c.s - 2.5;
+            let hw = self.geom[c.vt].half_w + 0.3;
+            let pf = Vec3::new(pl.fwd.x, 0.0, pl.fwd.z).normalize_or(Vec3::Z);
+            let pr = right_of(pf);
+            while x < c.s + look.min(80.0) {
+                let (p, d, _) = self.route_at(&c.route, x);
+                let rel = p - pl.c;
+                if rel.y.abs() < 3.0 && rel.dot(pf).abs() < pl.half_l + hw && rel.dot(pr).abs() < pl.half_w + hw {
+                    // our front axle to the box, less our nose
+                    let gap = x - c.s - self.geom[c.vt].length * 0.2;
                     if best.map_or(true, |b| gap < b.0) {
-                        best = Some((gap, pv));
+                        best = Some((gap, pl.vel.dot(d).max(0.0)));
                     }
                     break;
                 }
-                x += 2.0;
+                x += 1.0;
             }
         }
         best
@@ -1500,7 +1640,7 @@ impl Traffic {
     /// One step. `viewer`: the camera / player position; `player`: the
     /// player's car (position, speed) as an obstacle; `ground`: snaps the
     /// wheels to the drivable surface.
-    pub fn step(&mut self, dt: f32, viewer: Vec3, player: Option<(Vec3, f32)>, ground: Option<&crate::trackdrive::Ground>) {
+    pub fn step(&mut self, dt: f32, viewer: Vec3, player: Option<&Player>, ground: Option<&crate::trackdrive::Ground>) {
         if self.net.lanes.is_empty() || self.set.vehicles.is_empty() {
             return;
         }
@@ -1536,7 +1676,8 @@ impl Traffic {
         while self.t_spawn >= p.spawn_delay {
             self.t_spawn -= p.spawn_delay;
             if self.cars.len() < cap {
-                self.try_spawn(viewer, p.spawn_min, p.spawn_max);
+                // out of the camera's sight (EVOVIEW_TRAFFIC_HIDE=0: anywhere)
+                self.try_spawn_x(viewer, p.spawn_min, p.spawn_max, true);
             }
         }
         // who is on which lane
@@ -1628,6 +1769,10 @@ impl Traffic {
                 }
                 acc += ln.len;
             }
+            // hit by the player: it stops where it is for a while
+            if c.hit > 0.0 {
+                v_cap = 0.0;
+            }
             let total = self.route_len(c, c.route.len());
             let dead_end = total - c.s < look && self.lane(*c.route.last().unwrap()).next.is_empty();
             if dead_end {
@@ -1639,11 +1784,46 @@ impl Traffic {
         }
         let mut forced = 0;
         let mut yields = 0;
+        self.clock += dt;
+        // indicators blink at ~1.5 Hz, every car in step
+        let blink_on = (self.clock * 1.5).fract() < 0.5;
         for (ci, (v, yielding, dead_end, pushed)) in moves.into_iter().enumerate() {
+            let turn = self.turn_ahead(ci, 35.0);
+            let g_hi_left = self.geom[self.cars[ci].vt].ind_hi_left;
+            let has_lamps = self.geom[self.cars[ci].vt].lamps;
+            let night = self.night;
             let c = &mut self.cars[ci];
             if yielding && !c.yielding {
                 yields += 1;
             }
+            // lamps: brakes when slowing harder than a lift-off or standing
+            // (held 0.4 s so they do not flicker), headlights and tail
+            // lights once it is dark enough for this car, the indicator for
+            // a turn at the next junction
+            let decel = (c.v - v) / dt.max(1e-4);
+            if decel > 1.2 || (v < 0.5 && dt > 0.0) {
+                c.brake_t = 0.4;
+            } else {
+                c.brake_t = (c.brake_t - dt).max(0.0);
+            }
+            let mut lamps = 0;
+            if night > c.dusk {
+                lamps |= LAMP_FRONT | LAMP_TAIL;
+            }
+            if c.brake_t > 0.0 && c.parked <= 0.0 {
+                lamps |= LAMP_BRAKE;
+            }
+            if c.hit > 0.0 {
+                c.hit = (c.hit - dt).max(0.0);
+                // hazards
+                if blink_on {
+                    lamps |= LAMP_IND_HI | LAMP_IND_LO;
+                }
+            } else if turn != 0 && blink_on {
+                // turn -1 left: the lamps on the mesh's left
+                lamps |= if (turn < 0) == g_hi_left { LAMP_IND_HI } else { LAMP_IND_LO };
+            }
+            c.lights = if has_lamps { lamps } else { 0 };
             c.yielding = yielding;
             c.v = v;
             c.s += v * dt;
@@ -1735,6 +1915,216 @@ impl Traffic {
                 m *= Mat4::from_translation(-hub);
                 c.wheels[w] = body * m;
             }
+        }
+    }
+
+    /// The turn (-1 left, 1 right) of the junction path the car is on or
+    /// will take within `within` metres, 0 none / straight on.
+    fn turn_ahead(&self, ci: usize, within: f32) -> i8 {
+        let c = &self.cars[ci];
+        let mut acc = 0.0;
+        for (k, &l) in c.route.iter().enumerate() {
+            let ln = self.lane(l);
+            if acc - c.s > within {
+                break;
+            }
+            // passed lanes (behind the front axle) do not count
+            if acc + ln.len >= c.s && k >= c.cur && ln.kind == Kind::Junction {
+                return ln.turn();
+            }
+            acc += ln.len;
+        }
+        0
+    }
+
+    /// A traffic car's contact box in the ground plane (centre, forward,
+    /// left, half length, half width) and its heading (unit, flat).
+    fn car_box(&self, ci: usize) -> ((Vec3, Vec3, Vec3, f32, f32), Vec3) {
+        let c = &self.cars[ci];
+        let g = &self.geom[c.vt];
+        let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z).normalize_or(Vec3::Z);
+        let f = flat(c.body.transform_vector3(g.fwd));
+        let l = flat(c.body.transform_vector3(g.left));
+        ((c.body.transform_point3(g.box_c), f, l, g.half_l, g.half_w), f)
+    }
+
+    /// The player's car against every traffic car: boxes pushed apart (all
+    /// on the player - traffic is on rails) and speed traded along the
+    /// contact normal. A traffic car can only move along its lane, so it
+    /// takes the impulse with its mass (the settings' vehicle mass) seen
+    /// through its heading: (n.d)^2 / m. Restitution 0.1, friction 0.3 as
+    /// race.rs; a car hit at over 1 m/s closing stops for 6 s with its
+    /// hazards on. Returns the player's push, or None (no contact).
+    pub fn collide(&mut self, pl: &Player, t: f32) -> Option<Push> {
+        let mut push = Push::default();
+        let mut any = false;
+        let mut me = *pl;
+        let pbox = |p: &Player| (p.c, p.fwd, right_of(p.fwd) * -1.0, p.half_l, p.half_w);
+        for ci in 0..self.cars.len() {
+            let (bx, d) = self.car_box(ci);
+            if (bx.0 - me.c).length_squared() > 12.0 * 12.0 || (bx.0.y - me.c.y).abs() > 3.0 {
+                continue;
+            }
+            let Some((n, depth, cp)) = box_overlap(pbox(&me), bx) else { continue };
+            any = true;
+            let c = &self.cars[ci];
+            let mt = self.set.vehicles.get(c.vt).map_or(1300.0, |v| v.mass).max(300.0);
+            let vt = d * c.v;
+            let rel = vt - me.vel;
+            let vn = rel.dot(n);
+            let mut dv_p = Vec3::ZERO;
+            let mut dr = 0.0;
+            let mut dv_t = 0.0;
+            if vn < 0.0 {
+                let ind = n.dot(d).powi(2) / mt;
+                let inv = 1.0 / me.mass + ind;
+                let jn = -(1.1 * vn) / inv;
+                let vtan = rel - n * vn;
+                let tdir = vtan.normalize_or_zero();
+                let inv_t = 1.0 / me.mass + tdir.dot(d).powi(2) / mt;
+                let jt = (0.3 * jn).min(vtan.length() / inv_t);
+                let imp = n * jn + tdir * jt;
+                // on the player: -imp; on the traffic car: +imp, along its lane
+                dv_p = -imp / me.mass;
+                dv_t = imp.dot(d) / mt;
+                // a yaw kick from where it hit, half strength (race.rs)
+                let r = cp - me.origin;
+                let j = -imp;
+                dr = (r.z * j.x - r.x * j.z) * 0.5 / me.iz.max(100.0);
+                let closing = -vn;
+                let (id, v_before) = (c.id, c.v);
+                let c = &mut self.cars[ci];
+                let new_hit = c.hit <= 5.0;
+                c.v = (c.v + dv_t).clamp(0.0, c.v_pref * 1.5);
+                // it stops (hazards on): 6 s after a knock, a touch keeps
+                // it standing a while
+                c.hit = if closing > 1.0 { 6.0 } else { c.hit.max(5.5) };
+                if new_hit && closing > 0.3 {
+                    self.run.hits += 1;
+                    if crate::envc::var_os("EVOVIEW_TRAFFIC_LOG").is_some() {
+                        println!("TRAFFIC HIT t {t:6.2} car {id} ({:.0} kg) {:.1} km/h closing, {:.2} m deep at ({:.1}, {:.1}): impulse {:.0} N s, player dv {:.2} m/s yaw {:+.3} rad/s, traffic {:.1} -> {:.1} km/h",
+                                 mt, closing * 3.6, depth, cp.x, cp.z, imp.length(), dv_p.length(), dr, v_before * 3.6, c.v * 3.6);
+                    }
+                }
+            }
+            // all of the separation on the player (traffic does not leave
+            // its lane)
+            let dp = -n * depth;
+            push.dp += dp;
+            push.dv += dv_p;
+            push.dr += dr;
+            me.c += dp;
+            me.origin += dp;
+            me.vel += dv_p;
+            let _ = dv_t;
+        }
+        any.then_some(push)
+    }
+
+    /// A spot `behind` m back along the lanes of the moving traffic car
+    /// nearest `near` (with that much of its lanes behind it): (position,
+    /// unit heading, the car's id and speed) - EVOVIEW_TRAFFIC_RAM puts the
+    /// player there to drive into it.
+    pub fn ram_spot(&self, near: Vec3, behind: f32) -> Option<(Vec3, Vec3, u32, f32)> {
+        let c = self.cars.iter().filter(|c| c.v > 3.0 && c.s > behind + 2.0)
+            .min_by(|a, b| (a.body.w_axis.truncate() - near).length_squared().total_cmp(&(b.body.w_axis.truncate() - near).length_squared()))?;
+        let (p, d, _) = self.route_at(&c.route, c.s - behind);
+        Some((p, Vec3::new(d.x, 0.0, d.z).normalize_or(Vec3::Z), c.id, c.v))
+    }
+
+    /// The deepest overlap of the player's box with any traffic car (m).
+    pub fn player_depth(&self, pl: &Player) -> f32 {
+        let pb = (pl.c, pl.fwd, right_of(pl.fwd) * -1.0, pl.half_l, pl.half_w);
+        (0..self.cars.len()).filter_map(|ci| box_overlap(pb, self.car_box(ci).0).map(|o| o.1)).fold(0.0, f32::max)
+    }
+
+    /// The headlight beams of the `n` lit cars nearest `eye`: per car
+    /// [position (its nose, lamp height) + `k`, direction (its heading,
+    /// dipped 4 degrees)], for track.rs BEAMS.
+    pub fn beams(&self, eye: Vec3, k: f32, out: &mut [[f32; 4]]) {
+        let mut lit: Vec<(f32, usize)> = self.cars.iter().enumerate()
+            .filter(|(_, c)| c.lights & LAMP_FRONT != 0)
+            .map(|(i, c)| ((c.body.w_axis.truncate() - eye).length_squared(), i)).collect();
+        lit.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for o in out.iter_mut() {
+            *o = [0.0; 4];
+        }
+        for (slot, &(_, ci)) in lit.iter().take(out.len() / 2).enumerate() {
+            let c = &self.cars[ci];
+            let g = &self.geom[c.vt];
+            let up = g.fwd.cross(g.left).normalize_or(Vec3::Y);
+            let up = if up.y < 0.0 { -up } else { up };
+            let nose = Vec3::new(g.box_c.x, 0.0, g.box_c.z) + up * 0.7 + g.fwd * (g.half_l * 0.95);
+            let p = c.body.transform_point3(nose);
+            let d = c.body.transform_vector3(g.fwd - up * 0.07).normalize_or(Vec3::Z);
+            out[slot * 2] = [p.x, p.y, p.z, k];
+            out[slot * 2 + 1] = [d.x, d.y, d.z, 0.0];
+        }
+    }
+
+    /// Debug overlay (EVOVIEW_TRAFFIC_LANES=1 in a drive): the lanes within
+    /// `r` m of the eye drawn over the frame - roads grey with a yellow
+    /// tick showing the way they run, junction paths blue, dead ends
+    /// magenta - and each car's speed and state (yield, hit) at its roof.
+    pub fn overlay(&self, hud: &mut crate::hud::Hud, vp: Mat4, eye: Vec3, r: f32) {
+        let proj = |p: Vec3| -> Option<(f32, f32)> {
+            let c = vp * p.extend(1.0);
+            if c.w < 0.5 {
+                return None;
+            }
+            let (x, y) = (c.x / c.w, c.y / c.w);
+            if x.abs() > 1.5 || y.abs() > 1.5 {
+                return None;
+            }
+            Some((x * 0.5 + 0.5, 0.5 - y * 0.5))
+        };
+        let (px, py) = (hud.px_x(1.5), hud.px_y(1.5));
+        let mut seg = |hud: &mut crate::hud::Hud, a: Vec3, b: Vec3, col: [f32; 4]| {
+            let (Some(sa), Some(sb)) = (proj(a + Vec3::Y * 0.15), proj(b + Vec3::Y * 0.15)) else { return };
+            let d = Vec2::new((sb.0 - sa.0) / px, (sb.1 - sa.1) / py);
+            let n = Vec2::new(-d.y, d.x).normalize_or_zero();
+            let (ox, oy) = (n.x * px, n.y * py);
+            hud.tri([(sa.0 - ox, sa.1 - oy), (sa.0 + ox, sa.1 + oy), (sb.0 + ox, sb.1 + oy)], col);
+            hud.tri([(sa.0 - ox, sa.1 - oy), (sb.0 + ox, sb.1 + oy), (sb.0 - ox, sb.1 - oy)], col);
+        };
+        let r2 = r * r;
+        for l in &self.net.lanes {
+            if !l.pts.iter().step_by(4).any(|p| (*p - eye).length_squared() < r2) {
+                continue;
+            }
+            let col = match l.kind {
+                Kind::Road if l.next.is_empty() => [0.9, 0.25, 0.9, 0.9],
+                Kind::Road => [0.75, 0.75, 0.75, 0.75],
+                Kind::Junction => [0.3, 0.55, 1.0, 0.9],
+            };
+            for w in l.pts.windows(2) {
+                if (w[0] - eye).length_squared() < r2 {
+                    seg(hud, w[0], w[1], col);
+                }
+            }
+            if l.kind == Kind::Road {
+                let mut x = 10.0;
+                while x < l.len {
+                    let (p, d) = l.at(x);
+                    if (p - eye).length_squared() < r2 {
+                        let rt = right_of(d);
+                        seg(hud, p, p - d * 1.5 + rt * 0.8, [1.0, 0.82, 0.3, 0.9]);
+                        seg(hud, p, p - d * 1.5 - rt * 0.8, [1.0, 0.82, 0.3, 0.9]);
+                    }
+                    x += 20.0;
+                }
+            }
+        }
+        for (ci, c) in self.cars.iter().enumerate() {
+            let (bx, _) = self.car_box(ci);
+            if (bx.0 - eye).length_squared() > r2 {
+                continue;
+            }
+            let Some((x, y)) = proj(bx.0 + Vec3::Y * 1.8) else { continue };
+            let what = if c.hit > 0.0 { " HIT" } else if c.yielding { " yield" } else { "" };
+            let s = format!("{:.0}{what}", c.v * 3.6);
+            let col = if c.hit > 0.0 { [1.0, 0.35, 0.3, 1.0] } else if c.yielding { [1.0, 0.82, 0.3, 1.0] } else { [0.9, 0.95, 1.0, 1.0] };
+            hud.label(&s, x, y, 0.018, crate::hud::Weight::Semibold, col);
         }
     }
 
@@ -1981,4 +2371,87 @@ pub fn test(pkg: &Path, track: &str, secs: f32) {
         eprintln!("map: {e}");
     }
     println!("wrote traffic_{name}.png and traffic_{name}_near.png ({:.1}s)", t0.elapsed().as_secs_f32());
+    ram_test(&mut tr);
+}
+
+/// The player's car against the traffic, headless (--traffic-test): a
+/// 1200 kg, 4.2 x 1.9 m box that follows a traffic car's own lanes (no
+/// tyres: speed along the lane, pushed by `Traffic::collide` as the drive
+/// pushes the TrackDrive), each scenario on a different car:
+///   rear-end: 30 m behind a moving car, 12 m/s faster
+///   standing: stopped in a car's lane 40 m ahead of it (it must stop short)
+///   head-on: 40 m ahead in its lane, coming at it at 10 m/s
+fn ram_test(tr: &mut Traffic) {
+    let dt = 1.0 / 60.0;
+    let mut used: Vec<u32> = Vec::new();
+    for (name, rel, v_rel, toward) in [("rear-end", -30.0f32, 12.0f32, false), ("standing", 40.0, 0.0, false), ("head-on", 40.0, 10.0, true)] {
+        // a moving car with room behind it on its first lane, not hit
+        // (and no other car within 15 m of where the player starts)
+        let Some(ci) = (0..tr.cars.len()).find(|&k| {
+            let c = &tr.cars[k];
+            if !(c.v > 4.0 && c.hit <= 0.0 && c.s > 40.0 && !used.contains(&c.id)) {
+                return false;
+            }
+            let (at, _, _) = tr.route_at(&c.route, c.s + rel);
+            tr.cars.iter().enumerate().all(|(o, oc)| o == k || (oc.body.w_axis.truncate() - at).length() > 15.0)
+        }) else {
+            println!("ram {name}: no car with 40 m of lane behind it");
+            continue;
+        };
+        let id = tr.cars[ci].id;
+        used.push(id);
+        // the player rides a copy of the car's lanes
+        let route = tr.cars[ci].route.clone();
+        let mut s = tr.cars[ci].s + rel;
+        let v_car = tr.cars[ci].v;
+        let mut v = if rel < 0.0 { v_car + v_rel } else if toward { -v_rel } else { 0.0 };
+        let v0 = v.abs();
+        let place = |tr: &Traffic, s: f32, v: f32, toward: bool| -> Player {
+            let (p, d, _) = tr.route_at(&route, s);
+            let d = Vec3::new(d.x, 0.0, d.z).normalize_or(Vec3::Z);
+            let fwd = if toward { -d } else { d };
+            let c = p + Vec3::Y * 0.6;
+            Player { c, fwd, half_w: 0.95, half_l: 2.1, vel: d * v, mass: 1200.0,
+                     iz: 1200.0 * 2.6f32.powi(2) * 0.28, origin: c - fwd * 0.3 }
+        };
+        let hits0 = tr.run.hits;
+        let (mut deepest, mut gap_min, mut hazard_max, mut v_after) = (0.0f32, f32::MAX, 0.0f32, None);
+        let mut first: Option<(f32, f32, f32, f32)> = None;
+        let mut t = 0.0;
+        while t < 8.0 {
+            let pl = place(tr, s, v, toward);
+            tr.step(dt, pl.c, Some(&pl), None);
+            let Some(k) = tr.cars.iter().position(|c| c.id == id) else { break };
+            if let Some(pu) = tr.collide(&pl, t) {
+                let (_, d, _) = tr.route_at(&route, s);
+                let d = Vec3::new(d.x, 0.0, d.z).normalize_or(Vec3::Z);
+                let v_before = v;
+                v += pu.dv.dot(d);
+                s += pu.dp.dot(d);
+                if first.is_none() {
+                    first = Some((t, v_before.abs(), v.abs(), tr.cars[k].v));
+                }
+            }
+            let pl = place(tr, s, v, toward);
+            deepest = deepest.max(tr.player_depth(&pl));
+            let (cb, _) = tr.car_box(k);
+            gap_min = gap_min.min(((cb.0 - pl.c).length() - cb.3 - pl.half_l).max(0.0));
+            let c = &tr.cars[k];
+            hazard_max = hazard_max.max(c.hit);
+            if first.is_some() && v_after.is_none() && t > first.unwrap().0 + 1.5 {
+                v_after = Some((c.v, c.hit, c.lights));
+            }
+            s += v * dt;
+            if rel > 0.0 && !toward {
+                v = 0.0;
+            }
+            t += dt;
+        }
+        println!("ram {name}: car {id} at {:.0} km/h, player {:.0} km/h: {} hit(s){}, deepest overlap left after a push {:.3} m, closest {:.1} m{}",
+                 v_car * 3.6, v0 * 3.6, tr.run.hits - hits0,
+                 first.map_or(String::new(), |(t, a, b, c)| format!(" (first at {t:.2} s: player {:.0} -> {:.0} km/h, car -> {:.0} km/h)", a * 3.6, b * 3.6, c * 3.6)),
+                 deepest, gap_min,
+                 v_after.map_or(String::new(), |(v, h, l)| format!("; 1.5 s later the car {:.0} km/h, hazards {h:.1} s left, lamps {l:#x}", v * 3.6)));
+        let _ = hazard_max;
+    }
 }
