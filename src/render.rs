@@ -112,6 +112,25 @@ pub fn mid_cascade() -> bool {
 
 /// Whether the driven car gets its own hero map (EVOVIEW_DRIVE_HERO=0: the
 /// car is drawn into the near cascade over the cached scenery, as before).
+/// The driven car as free-roam traffic sees it: race.rs's contact box
+/// (footprint), velocity, mass and yaw inertia.
+fn traffic_player(td: &crate::trackdrive::TrackDrive) -> crate::traffic::Player {
+    let (hw, zf, zr) = td.footprint();
+    let f = td.forward();
+    let fwd = glam::Vec3::new(f.x, 0.0, f.z).normalize_or(glam::Vec3::Z);
+    let m = td.mass_kg();
+    crate::traffic::Player {
+        c: td.pos + f * (zf + zr) * 0.5,
+        fwd,
+        half_w: hw,
+        half_l: (zf - zr) * 0.5,
+        vel: td.vel(),
+        mass: m,
+        iz: m * (td.a + td.b).powi(2) * 0.28,
+        origin: td.pos,
+    }
+}
+
 /// Free-roam traffic gets motion vectors (EVOVIEW_TRAFFIC_MV=0: not).
 fn traffic_mv() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3133,6 +3152,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut traffic_prev: std::collections::HashMap<u32, [glam::Mat4; 5]> = std::collections::HashMap::new();
     // the traffic's hour / weekday last logged (once per change)
     let mut traffic_hour_logged: Option<(u32, u32)> = None;
+    // seconds of traffic run (its contact log)
+    let mut traffic_t = 0.0f32;
+    let mut traffic_rammed = false;
+    let (mut traffic_ram_log, mut traffic_ram_dt) = (0u32, 0.0f32);
     let traffic_gi: Vec<(usize, usize, usize)> = meshes.iter().enumerate().filter_map(|(gi, m)| {
         let n = car.meshes.get(m.src)?.name.strip_prefix("traffic:")?;
         let (a, b) = n.split_once(':')?;
@@ -4590,7 +4613,42 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         traffic_hour_logged = Some((tr.hour as u32, tr.weekday));
                                         println!("traffic: {:.1} h, weekday {} (0 = Monday): density {:.2}", tr.hour, tr.weekday, tr.density());
                                     }
-                                    tr.step(dt, td.pos, Some((td.pos, td.vel().length())), Some(&td.ground));
+                                    // EVOVIEW_TRAFFIC_RAM="secs,behind_m,closing_kmh":
+                                    // once, put the player behind the nearest moving
+                                    // traffic car, rolling into it (a scripted crash)
+                                    if let (false, Ok(v)) = (traffic_rammed, crate::envc::var("EVOVIEW_TRAFFIC_RAM")) {
+                                        let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                                        if traffic_t >= n.first().copied().unwrap_or(1.0) {
+                                            traffic_rammed = true;
+                                            let behind = n.get(1).copied().unwrap_or(25.0);
+                                            if let Some((p, d, id, v)) = tr.ram_spot(td.pos, behind) {
+                                                if td.place_from(p, d.x.atan2(d.z), 1.0) {
+                                                    let vp = v + n.get(2).copied().unwrap_or(30.0) / 3.6;
+                                                    td.roll(vp);
+                                                    println!("TRAFFIC RAM t {traffic_t:.2}: player {behind:.0} m behind car {id} ({:.0} km/h) at {:.0} km/h", v * 3.6, vp * 3.6);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let pl = traffic_player(td);
+                                    tr.step(dt, td.pos, Some(&pl), Some(&td.ground));
+                                    // the player's car against the traffic (traffic.rs
+                                    // collide): pushed out, speed traded, a yaw kick
+                                    if let Some(pu) = tr.collide(&pl, traffic_t) {
+                                        td.nudge(pu.dp, pu.dv, pu.dr);
+                                    }
+                                    // after a scripted ram: the player's speed and
+                                    // any overlap left, every 0.25 s for 4 s
+                                    if traffic_rammed && traffic_ram_log < 16 && crate::envc::var_os("EVOVIEW_TRAFFIC_LOG").is_some() {
+                                        traffic_ram_dt += dt;
+                                        if traffic_ram_dt >= 0.25 {
+                                            traffic_ram_dt = 0.0;
+                                            traffic_ram_log += 1;
+                                            println!("TRAFFIC RAMLOG t {traffic_t:.2}: player {:.1} km/h yaw rate {:+.2} rad/s, overlap {:.3} m",
+                                                     td.vel().length() * 3.6, td.yaw_rate(), tr.player_depth(&traffic_player(td)));
+                                        }
+                                    }
+                                    traffic_t += dt;
                                 }
                                 // (and the same cars' rows last frame for the motion
                                 // vectors: a car new this frame stands still)

@@ -2,6 +2,31 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Free-roam traffic: the player's car collides
+
+`src/traffic.rs`, `src/render.rs`.
+
+- The driven car no longer passes through traffic. Contacts use race.rs's
+  ground-plane boxes and response (separating-axis overlap, restitution
+  0.1, friction 0.3, half-strength yaw kick): the player's car is pushed out
+  in full and gets the impulse against the traffic car's mass from the
+  traffic settings; the traffic car keeps to its lane, takes the impulse
+  along it, then stands for ~6 s with hazards blinking.
+- Traffic brakes for the player's car on its lane: its path is tested
+  against the player's box (every 1 m, 80 m ahead) instead of a 2.2 m circle
+  around the car's origin, and the player counts at their speed along the
+  lane (one coming at it or crossing counts as standing).
+- `--traffic-test` drives a box into three traffic cars on their own lanes
+  (tdu2_s12, fixed seed): rear-end at 42 km/h closing, 7945 N s, player
+  70 -> 47 km/h, no overlap left after the push; a standing player: the car
+  stops 3.2 m short with brake lamps on, no contact; head-on at 36 km/h:
+  player 36 -> 9 km/h, the car stops with hazards. EVOVIEW_TRAFFIC_LOG=1
+  logs each contact.
+- EVOVIEW_TRAFFIC_RAM=secs,behind_m,closing_kmh: once, at `secs`, the drive
+  puts the player behind the nearest moving traffic car and rolls it in
+  (a scripted crash for off-screen runs; with EVOVIEW_TRAFFIC_LOG it logs
+  speed, yaw rate and any overlap every 0.25 s).
+
 ### Free-roam traffic: lamps
 
 `src/traffic.rs`, `src/track.rs`, `src/track.wgsl`, `src/render.rs`,
