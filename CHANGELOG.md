@@ -2,6 +2,21 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Free-roam traffic: motion vectors
+
+`src/render.rs`, `src/traffic.rs`.
+
+- Traffic cars get per-pixel motion vectors: each car's body and wheel
+  matrices are kept by car id, so last frame's rows line up with this
+  frame's however the per-type rows were packed, and the motion pass draws
+  them like the other cars (traffic meshes keep their interleaved vertex
+  for it). TAA trailed every moving car by ~4 px before. Off-screen A/B on
+  a free roam mod (fixed dt, same seed, 4 frames, the cars' strip against
+  a TAA-off reference): mean difference 2.05 -> 0.68 (0.68 is TAA's own
+  anti-aliasing), pixels off by more than 24 levels 1.65 % -> 0.01 %.
+  EVOVIEW_TRAFFIC_MV=0 turns them off to compare.
+- EVOVIEW_TRAFFIC_SEED=n: the same traffic every run.
+
 ### A track session holds a quarter less VRAM
 
 `vendor/gpu-alloc`, `src/render.rs`, `src/vram.rs`, `src/track.rs`, the car
