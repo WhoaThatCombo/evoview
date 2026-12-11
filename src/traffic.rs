@@ -1342,7 +1342,22 @@ impl Traffic {
         let metres = pts as f32 * SPAWN_STEP;
         let per_car = crate::envc::var("EVOVIEW_TRAFFIC_M_PER_CAR").ok().and_then(|v| v.parse().ok()).unwrap_or(40.0f32);
         let local = (metres / per_car) as usize;
-        ((self.set.p.max_cars.min(local.max(6)) as f32) * self.quantity).round() as usize
+        ((self.set.p.max_cars.min(local.max(6)) as f32) * self.quantity * self.density()).round() as usize
+    }
+
+    /// How busy the roads are at `hour` / `weekday`: the vehicles' day and
+    /// week curves summed by their probability, over the same at the
+    /// busiest hour of a weekday (1 = as many cars as `quantity` gives; the
+    /// urban curve is 0.15 at night, ~1 from 9 to 20 h, 0.8 at weekends).
+    pub fn density(&self) -> f32 {
+        let at = |hour: f32, wd: f32| -> f32 {
+            self.set.vehicles.iter().map(|v| (v.prob * v.day.at(hour / 24.0) * v.week.at(wd / 7.0)).max(0.0)).sum()
+        };
+        let peak = (0..96).map(|k| at(k as f32 * 0.25, 2.0)).fold(0.0f32, f32::max);
+        if peak <= 0.0 {
+            return 1.0;
+        }
+        (at(self.hour, self.weekday as f32) / peak).clamp(0.0, 1.0)
     }
 
     fn try_spawn(&mut self, viewer: Vec3, lo: f32, hi: f32) -> bool {

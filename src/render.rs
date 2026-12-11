@@ -3131,6 +3131,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // motion vectors' previous rows (a mesh's rows are packed per frame, so
     // row k need not be the same car twice)
     let mut traffic_prev: std::collections::HashMap<u32, [glam::Mat4; 5]> = std::collections::HashMap::new();
+    // the traffic's hour / weekday last logged (once per change)
+    let mut traffic_hour_logged: Option<(u32, u32)> = None;
     let traffic_gi: Vec<(usize, usize, usize)> = meshes.iter().enumerate().filter_map(|(gi, m)| {
         let n = car.meshes.get(m.src)?.name.strip_prefix("traffic:")?;
         let (a, b) = n.split_once(':')?;
@@ -4578,6 +4580,15 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if let Some(tr) = traffic.as_mut() {
                                 let _t = crate::bench::cpu("traffic");
                                 if !pause.freezes() {
+                                    // the hour and weekday of the drive's clock pick
+                                    // how many cars and which (the day / week curves)
+                                    let ck = crate::sky::clock();
+                                    tr.hour = (ck.minutes / 60.0).rem_euclid(24.0) as f32;
+                                    tr.weekday = ck.weekday_mon0();
+                                    if traffic_hour_logged != Some((tr.hour as u32, tr.weekday)) {
+                                        traffic_hour_logged = Some((tr.hour as u32, tr.weekday));
+                                        println!("traffic: {:.1} h, weekday {} (0 = Monday): density {:.2}", tr.hour, tr.weekday, tr.density());
+                                    }
                                     tr.step(dt, td.pos, Some((td.pos, td.vel().length())), Some(&td.ground));
                                 }
                                 // (and the same cars' rows last frame for the motion

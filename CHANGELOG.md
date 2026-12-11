@@ -35,6 +35,12 @@
   spawn, which replaces the Red layer's grey. The fire truck and the mixer
   have no splat; their colour is in the base map. EVOVIEW_TRAFFIC_PAINT=
   r,g,b paints every car one colour (to see which surfaces take it).
+- Time of day: the traffic's hour and weekday come from the drive's clock
+  (--tod / --date, the pause menu) instead of a fixed 13 h. They pick the
+  vehicle mix (already) and now how many cars: the vehicles' day and week
+  curves weighted by probability, over the same at a weekday's busiest
+  hour. 3 h on a Saturday 0.11, 13 h on a Thursday 0.75 (1 = the busiest
+  weekday hour). The value is logged when the hour changes.
 
 ### A track session holds a quarter less VRAM
 

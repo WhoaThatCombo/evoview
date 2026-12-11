@@ -134,6 +134,11 @@ impl Default for Clock {
 }
 
 impl Clock {
+    /// 0 = Monday .. 6 = Sunday (the traffic curves' week).
+    pub fn weekday_mon0(&self) -> u32 {
+        (weekday(self.year, self.month, self.day) + 6) % 7
+    }
+
     pub fn hhmm(&self) -> String {
         let m = self.minutes.rem_euclid(1440.0) as u32;
         format!("{:02}:{:02}", m / 60, m % 60)
