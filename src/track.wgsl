@@ -462,6 +462,8 @@ struct VsOutI {
     @location(5) uv1: vec2<f32>,
     @location(6) inst: vec4<f32>,
     @location(7) @interpolate(flat) tint: vec4<f32>,
+    // (VsOut's traffic lamps: the shading pass reads them; never lit here)
+    @location(8) @interpolate(flat) lamps: vec4<f32>,
 };
 
 /// vs_main's world position for an unskinned instance (the carpet's tufts)
