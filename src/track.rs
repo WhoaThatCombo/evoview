@@ -1159,6 +1159,20 @@ pub struct TrackMatUniform {
     pub dmask: [f32; 4],
 }
 
+/// Free-roam traffic lamp gains (front, rear, indicator) on the material's
+/// lamp colours, EVOVIEW_TRAFFIC_LAMPS=f,r,i.
+fn traffic_lamp_gains() -> [f32; 3] {
+    let mut g = [4.0f32, 2.0, 3.0];
+    if let Ok(v) = crate::envc::var("EVOVIEW_TRAFFIC_LAMPS") {
+        for (k, x) in v.split(',').enumerate().take(3) {
+            if let Ok(x) = x.trim().parse::<f32>() {
+                g[k] = x.max(0.0);
+            }
+        }
+    }
+    g
+}
+
 /// How many of the scene's materials (from index 0) the track pipeline
 /// shades - 0 when it is disabled (EVOVIEW_OLD_TRACK) or there is no track.
 pub fn owned_material_count(car: &Car) -> usize {
@@ -1547,6 +1561,17 @@ impl TrackMatUniform {
             [p("Wind_FlutterChannel", 0.0), p("Wind_FlutterConstant", 0.0), p("Wind_Stiffness", 0.0), p("Wind_Intensity", 0.0)],
             [p("Wind_HeightIntensity", 0.0), p("Wind_Frequency", 0.0), p("Height_RemapMin", 0.0), p("Height_RemapMax", 0.0)],
         ];
+        // TrafficVehicleMaterial never sways: its wind rows carry the lamps
+        // (track.wgsl traffic_lamp) - 0 ColorFrontLights, 1 ColorBackLights,
+        // 2 our gains front / rear / indicator (EVOVIEW_TRAFFIC_LAMPS=f,r,i;
+        // the game's runtime FrontLights / BackLights are unknown, so these
+        // are by eye against the drive's own lamps)
+        if vehicle {
+            let cf = m.color(&["ColorFrontLights"], [0.91, 1.0, 0.62, 1.0]);
+            let cb = m.color(&["ColorBackLights"], [0.6, 0.002, 0.002, 1.0]);
+            let g = traffic_lamp_gains();
+            u.wind = [[cf[0], cf[1], cf[2], 0.0], [cb[0], cb[1], cb[2], 0.0], [g[0], g[1], g[2], 0.0]];
+        }
         // The Grass shader's subsurface (lift 0350dcb0): sunlight through the
         // blades, a lobe exp(Subsurface_Power (v.-l - 1)) round the sun seen
         // through them, in SubsurfaceColorMap x Subsurface_Color x Amount.

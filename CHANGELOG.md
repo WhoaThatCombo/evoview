@@ -2,6 +2,32 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Free-roam traffic: lamps
+
+`src/traffic.rs`, `src/track.rs`, `src/track.wgsl`, `src/render.rs`,
+`src/load.rs`, `src/main.rs`.
+
+- Traffic cars light their lamps the way the game's TrafficVehicleMaterial
+  pixel shader does (lifted from its DXIL; the five variants share the
+  thresholds): the body's vertex colour x 255 marks the lamp. G over 0.95
+  is a front light (ColorFrontLights x FrontLights), R over 0.95 a rear
+  light (ColorBackLights x BackLights x 4), B over 0.15 an indicator (orange,
+  B over 0.5 on one side, the others on the other). The colours come from
+  each material; the game's runtime FrontLights / BackLights values are not
+  known, so on = 1 and tail = 0.25 of a brake lamp, times gains
+  EVOVIEW_TRAFFIC_LAMPS=front,rear,indicator (default 4,2,3).
+- Headlights and tail lights come on with the sky's night value, each car
+  at its own threshold (0.3..0.7) so a street does not switch on at once.
+  Brake lamps light when a car slows harder than 1.2 m/s^2 or stands (held
+  0.4 s, not when parked). Indicators blink at 1.5 Hz for a turn at the next
+  junction within 35 m.
+- ⚠ OW_car_05 / 06 / 14 / 17 carry white (1 1 1)/255 over half their body.
+  Taken literally (as the game's shader reads it) the whole car glows at
+  night; white is treated as no lamp. A mesh with no lamp colours at all
+  gets no lamps (the stream's fill would read as lamps everywhere).
+- `--mesh-info` lists per colour channel the most common raw values with
+  their bounding boxes, and per batch the rgb x 255 tuples its triangles use.
+
 ### Free-roam traffic: motion vectors
 
 `src/render.rs`, `src/traffic.rs`.

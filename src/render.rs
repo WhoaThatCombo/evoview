@@ -4585,6 +4585,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     let ck = crate::sky::clock();
                                     tr.hour = (ck.minutes / 60.0).rem_euclid(24.0) as f32;
                                     tr.weekday = ck.weekday_mon0();
+                                    tr.night = if crate::sky::active() { crate::sky::now().night } else { 0.0 };
                                     if traffic_hour_logged != Some((tr.hour as u32, tr.weekday)) {
                                         traffic_hour_logged = Some((tr.hour as u32, tr.weekday));
                                         println!("traffic: {:.1} h, weekday {} (0 = Monday): density {:.2}", tr.hour, tr.weekday, tr.density());
@@ -4606,7 +4607,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                             let q = |x: f32| (x.clamp(0.0, 1.0) * 4095.0).round();
                                             [1.0 + r.clamp(0.0, 1.0), q(g) * 4096.0 + q(b)]
                                         });
-                                        rows.extend_from_slice(&[0.0, 0.0, tint[0], tint[1]]);
+                                        // x: minus the lamps lit (traffic.rs LAMP_*;
+                                        // negative, so never a facing card's code)
+                                        rows.extend_from_slice(&[-(c.lights as f32), 0.0, tint[0], tint[1]]);
                                         let pm = traffic_prev.get(&c.id).map_or(m, |p| p[part]);
                                         prev.extend_from_slice(&pm.to_cols_array());
                                         prev.extend_from_slice(&[0.0; 4]);

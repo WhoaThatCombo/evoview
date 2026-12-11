@@ -349,6 +349,19 @@ impl Lane {
         (a + (b - a) * k, (b - a).normalize_or(Vec3::Z))
     }
 
+    /// -1 a left turn, 1 a right turn, 0 straight on (heading change under
+    /// ~25 degrees from its start to its end).
+    pub fn turn(&self) -> i8 {
+        let n = self.pts.len();
+        if n < 2 {
+            return 0;
+        }
+        let d0 = (self.pts[1] - self.pts[0]).normalize_or(Vec3::Z);
+        let d1 = (self.pts[n - 1] - self.pts[n - 2]).normalize_or(Vec3::Z);
+        let x = Vec3::new(d1.x, 0.0, d1.z).dot(right_of(d0));
+        if x > 0.42 { 1 } else if x < -0.42 { -1 } else { 0 }
+    }
+
     fn from_pts(kind: Kind, pts: Vec<Vec3>) -> Lane {
         let mut s = Vec::with_capacity(pts.len());
         let mut acc = 0.0;
@@ -1003,6 +1016,18 @@ pub struct VehGeom {
     pub left: Vec3,
     pub wheelbase: f32,
     pub length: f32,
+    /// the indicator lamps whose vertex colour B is over 0.5 are on the
+    /// mesh's left (TrafficVehicleMaterial: Indicator > 0.5 lights those,
+    /// 0 < Indicator <= 0.5 the others)
+    pub ind_hi_left: bool,
+    /// its body marks lamps in its vertex colour (a mesh with none would
+    /// read the stream's fill as lamps everywhere: it gets no lamps)
+    pub lamps: bool,
+    /// the whole mesh's box (mesh space): centre, and half extents across
+    /// (along `left`) and along (`fwd`) - the car's contact box
+    pub box_c: Vec3,
+    pub half_w: f32,
+    pub half_l: f32,
 }
 
 impl VehGeom {
@@ -1010,7 +1035,8 @@ impl VehGeom {
         let (hf, hr) = (wheelbase * 0.5, -wheelbase * 0.5);
         VehGeom {
             hubs: [Vec3::new(0.8, 0.32, hf), Vec3::new(-0.8, 0.32, hf), Vec3::new(0.8, 0.32, hr), Vec3::new(-0.8, 0.32, hr)],
-            radius: 0.32, fwd: Vec3::Z, left: Vec3::X, wheelbase, length: wheelbase + 1.8,
+            radius: 0.32, fwd: Vec3::Z, left: Vec3::X, wheelbase, length: wheelbase + 1.8, ind_hi_left: true, lamps: true,
+            box_c: Vec3::new(0.0, 0.7, 0.0), half_w: 0.9, half_l: wheelbase * 0.5 + 0.9,
         }
     }
 
@@ -1028,7 +1054,8 @@ impl VehGeom {
     /// From a traffic prop's rest skeleton (bones Body, LF, RF, LR, RR, any
     /// order) and the lowest vertex under each wheel bone (mesh space).
     /// None when a wheel bone is missing.
-    pub fn from_bones(hub: [Option<Vec3>; 4], wheel_low: [f32; 4], z_extent: (f32, f32)) -> Option<VehGeom> {
+    pub fn from_bones(hub: [Option<Vec3>; 4], wheel_low: [f32; 4], bb: (Vec3, Vec3)) -> Option<VehGeom> {
+        let z_extent = (bb.0.z, bb.1.z);
         let h = [hub[0]?, hub[1]?, hub[2]?, hub[3]?];
         let fm = (h[0] + h[1]) * 0.5;
         let rm = (h[2] + h[3]) * 0.5;
@@ -1046,6 +1073,11 @@ impl VehGeom {
             left,
             wheelbase,
             length: (z_extent.1 - z_extent.0).abs().max(wheelbase + 1.0),
+            ind_hi_left: true,
+            lamps: true,
+            box_c: (bb.0 + bb.1) * 0.5,
+            half_w: ((bb.1 - bb.0).abs().dot(left.abs()) * 0.5).max(0.5),
+            half_l: ((bb.1 - bb.0).abs().dot(fwd.abs()) * 0.5).max(wheelbase * 0.5 + 0.3),
         })
     }
 }
@@ -1163,7 +1195,27 @@ pub struct Car {
     cur: usize,
     /// went through on patience (counted once per wait)
     pushed: bool,
+    /// lamps lit (LAMP_*), for the renderer
+    pub lights: u32,
+    /// brake lamps held on for this long yet (no flicker)
+    brake_t: f32,
+    /// how dark it has to be before this car's headlights come on (sky
+    /// night 0..1; spread so a street does not switch on at once)
+    dusk: f32,
+    /// seconds left standing after the player hit it (hazard lights)
+    pub hit: f32,
 }
+
+/// Lamp bits of `Car::lights`. TrafficVehicleMaterial lights them by the
+/// vertex colour of the body: G front lights (FrontLights x
+/// ColorFrontLights), R rear (BackLights x 4 x ColorBackLights), B the
+/// indicators, B > 0.5 one side, below the other (VehGeom::ind_hi_left).
+pub const LAMP_FRONT: u32 = 1;
+pub const LAMP_TAIL: u32 = 2;
+pub const LAMP_BRAKE: u32 = 4;
+/// the indicator lamps with B > 0.5 / B <= 0.5 (lit phase of the blink)
+pub const LAMP_IND_HI: u32 = 8;
+pub const LAMP_IND_LO: u32 = 16;
 
 pub struct Run {
     pub spawned: u32,
@@ -1192,6 +1244,11 @@ pub struct Traffic {
     first: bool,
     /// lane -> cars on it (rebuilt each step)
     on_lane: HashMap<u32, Vec<(usize, f32)>>,
+    /// how dark it is (sky night, 0 day .. 1 night): headlights and tail
+    /// lights
+    pub night: f32,
+    /// seconds run (the indicators' blink)
+    clock: f32,
 }
 
 pub fn quantity_from_env() -> Option<f32> {
@@ -1211,7 +1268,7 @@ impl Traffic {
             net, set, geom, cars: Vec::new(), rng: seed | 1, t_spawn: 0.0, next_id: 1,
             hour: 13.0, weekday: 2, quantity: 1.0,
             run: Run { spawned: 0, despawned: 0, dead_end: 0, forced: 0, overlap_max: 0, yields: 0 },
-            first: true, on_lane: HashMap::new(),
+            first: true, on_lane: HashMap::new(), night: 0.0, clock: 0.0,
         }
     }
 
@@ -1402,6 +1459,7 @@ impl Traffic {
                 id, vt, route: vec![lane], s, v: v_pref * 0.7, v_pref,
                 body: Mat4::from_translation(p), wheels: [Mat4::IDENTITY; 4], color, spin: 0.0, steer: 0.0,
                 wait: 0.0, parked: 0.0, y_front: p.y, y_rear: p.y, placed: false, yielding: false, cur: 0, pushed: false,
+                lights: 0, brake_t: 0.0, dusk: 0.3 + 0.4 * self.rand(), hit: 0.0,
             };
             // a short history behind, so the rear axle has a lane to stand on
             if c.s < g.wheelbase + 1.0 {
@@ -1639,11 +1697,46 @@ impl Traffic {
         }
         let mut forced = 0;
         let mut yields = 0;
+        self.clock += dt;
+        // indicators blink at ~1.5 Hz, every car in step
+        let blink_on = (self.clock * 1.5).fract() < 0.5;
         for (ci, (v, yielding, dead_end, pushed)) in moves.into_iter().enumerate() {
+            let turn = self.turn_ahead(ci, 35.0);
+            let g_hi_left = self.geom[self.cars[ci].vt].ind_hi_left;
+            let has_lamps = self.geom[self.cars[ci].vt].lamps;
+            let night = self.night;
             let c = &mut self.cars[ci];
             if yielding && !c.yielding {
                 yields += 1;
             }
+            // lamps: brakes when slowing harder than a lift-off or standing
+            // (held 0.4 s so they do not flicker), headlights and tail
+            // lights once it is dark enough for this car, the indicator for
+            // a turn at the next junction
+            let decel = (c.v - v) / dt.max(1e-4);
+            if decel > 1.2 || (v < 0.5 && dt > 0.0) {
+                c.brake_t = 0.4;
+            } else {
+                c.brake_t = (c.brake_t - dt).max(0.0);
+            }
+            let mut lamps = 0;
+            if night > c.dusk {
+                lamps |= LAMP_FRONT | LAMP_TAIL;
+            }
+            if c.brake_t > 0.0 && c.parked <= 0.0 {
+                lamps |= LAMP_BRAKE;
+            }
+            if c.hit > 0.0 {
+                c.hit = (c.hit - dt).max(0.0);
+                // hazards
+                if blink_on {
+                    lamps |= LAMP_IND_HI | LAMP_IND_LO;
+                }
+            } else if turn != 0 && blink_on {
+                // turn -1 left: the lamps on the mesh's left
+                lamps |= if (turn < 0) == g_hi_left { LAMP_IND_HI } else { LAMP_IND_LO };
+            }
+            c.lights = if has_lamps { lamps } else { 0 };
             c.yielding = yielding;
             c.v = v;
             c.s += v * dt;
@@ -1736,6 +1829,25 @@ impl Traffic {
                 c.wheels[w] = body * m;
             }
         }
+    }
+
+    /// The turn (-1 left, 1 right) of the junction path the car is on or
+    /// will take within `within` metres, 0 none / straight on.
+    fn turn_ahead(&self, ci: usize, within: f32) -> i8 {
+        let c = &self.cars[ci];
+        let mut acc = 0.0;
+        for (k, &l) in c.route.iter().enumerate() {
+            let ln = self.lane(l);
+            if acc - c.s > within {
+                break;
+            }
+            // passed lanes (behind the front axle) do not count
+            if acc + ln.len >= c.s && k >= c.cur && ln.kind == Kind::Junction {
+                return ln.turn();
+            }
+            acc += ln.len;
+        }
+        0
     }
 
     /// Pairs of cars closer than 2 m (a debug measure of the right of way).

@@ -228,6 +228,9 @@ struct VsOut {
     @location(6) inst: vec4<f32>,
     // free-roam traffic: the car's body colour (rgb, w 1), w 0 = none
     @location(7) @interpolate(flat) tint: vec4<f32>,
+    // free-roam traffic lamps (traffic_lamp): x FrontLights, y BackLights,
+    // z indicator sides lit (1 B > 0.5, 2 the others), w 1 = any lit
+    @location(8) @interpolate(flat) lamps: vec4<f32>,
 };
 
 fn wind_ch(c: vec4<f32>, ch: f32, k: f32) -> f32 {
@@ -414,6 +417,15 @@ fn vs_main(in: VsIn) -> VsOut {
     if ((u32(mat.extra.w + 0.5) & 128u) != 0u && in.facing.z >= 1.0) {
         let g = floor(in.facing.w / 4096.0);
         out.tint = vec4<f32>(in.facing.z - 1.0, g / 4095.0, (in.facing.w - g * 4096.0) / 4095.0, 1.0);
+    }
+    // its lamps: instance row 16 = minus traffic.rs LAMP_* bits (negative,
+    // so never a camera-facing code). The game's runtime FrontLights /
+    // BackLights values are not known: on = 1, tail = 0.25 (x 4 in the
+    // shader = the colour once), brake = 1
+    if ((u32(mat.extra.w + 0.5) & 128u) != 0u && in.facing.x < -0.5) {
+        let b = u32(-in.facing.x + 0.5);
+        let back = max(select(0.0, 0.25, (b & 2u) != 0u), select(0.0, 1.0, (b & 4u) != 0u));
+        out.lamps = vec4<f32>(select(0.0, 1.0, (b & 1u) != 0u), back, f32((b >> 3u) & 3u), 1.0);
     }
     out.clip = frame.view_proj * vec4<f32>(pos, 1.0);
     return out;
@@ -1683,6 +1695,38 @@ fn fs_main_ssr(in: VsOut, @builtin(front_facing) front: bool) -> SsrOut {
     return SsrOut(c, g_env, g_geo);
 }
 
+/// A free-roam traffic car's lamps (TrafficVehicleMaterial, the game's
+/// pixel shader 0x03ab62f0 lifted): the body's VERTEX COLOUR x 255 says
+/// which lamp a texel is - G or R over 0.95 front / rear, B an indicator
+/// (over 0.5 one side, over 0.15 the other: OW_car_00 stores 1 / 255 and
+/// 0.25 / 255) - tested in that order, the first lit one
+/// emits: ColorFrontLights x FrontLights, ColorBackLights x BackLights x 4,
+/// or indicator orange (1, 0.45, 0). Vehicle materials carry the two
+/// colours in wind0 / wind1 (they never sway) and our gains in wind2.
+fn traffic_lamp(in: VsOut) -> vec3<f32> {
+    let c = in.color * 255.0;
+    // ⚠ four of the props (OW_car_05 / 06 / 14 / 17) carry white (1 1 1) /
+    // 255 over half their body: read literally they glow all over at night.
+    // White is no lamp here (every lamp mark is one channel)
+    if (min(c.r, min(c.g, c.b)) > 0.95) {
+        return vec3<f32>(0.0);
+    }
+    if (c.g > 0.95 && in.lamps.x > 0.0) {
+        return mat.wind0.rgb * (in.lamps.x * mat.wind2.x);
+    }
+    if (c.r > 0.95 && in.lamps.y > 0.0) {
+        return mat.wind1.rgb * (in.lamps.y * 4.0 * mat.wind2.y);
+    }
+    let ind = u32(in.lamps.z + 0.5);
+    if (c.b > 0.15 && ind != 0u) {
+        let hi = c.b > 0.5;
+        if ((hi && (ind & 1u) != 0u) || (!hi && (ind & 2u) != 0u)) {
+            return vec3<f32>(1.0, 0.45, 0.0) * mat.wind2.z;
+        }
+    }
+    return vec3<f32>(0.0);
+}
+
 fn shade(in: VsOut, front: bool) -> vec4<f32> {
     if (in.inst.y > 0.0 && lod_dither(in.clip.xy, in.inst.y)) {
         discard;
@@ -1879,6 +1923,9 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         color += lamp_light(in.world, n, v, s.albedo, f0, r);
         color += mat.emissive.rgb * select(1.0, dot(s.albedo, vec3<f32>(0.333)), mat.emissive.w > 0.5)
                * frame.debug.w;
+        if (in.lamps.w > 0.5) {
+            color += traffic_lamp(in) * frame.debug.w;
+        }
     }
 
     let dbg = i32(frame.debug.x + 0.5);
