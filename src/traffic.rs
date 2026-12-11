@@ -196,6 +196,9 @@ pub struct VehicleDef {
     pub wheelbase: f32,
     pub rear_axle: f32,
     pub up_offset: f32,
+    /// TrafficVehicle.body_colors (f10): linear rgb and its weight; each
+    /// car draws one at spawn (the paint layer of TrafficVehicleMaterial)
+    pub colors: Vec<([f32; 3], f32)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -250,11 +253,28 @@ impl Settings {
                     let mut vd = VehicleDef {
                         mesh: String::new(), prob: 0.0, day: Curve::default(), week: Curve::default(),
                         mass: 1300.0, speed_factor: 1.0, wheelbase: 0.0, rear_axle: 0.0, up_offset: 0.0,
+                        colors: Vec::new(),
                     };
                     let (mut day, mut week) = (String::new(), String::new());
                     fields(&d, a, b, |vf, vv| match (vf, vv) {
                         (1, Val::Bytes(x, y)) => vd.mesh = text(&d, (x, y)),
                         (3, v) => vd.up_offset = v.f32(),
+                        // BodyColor { Vector3Data body_color = 1 {x 1, y 2, z 3}, probability = 2 }
+                        (10, Val::Bytes(x, y)) => {
+                            let (mut c, mut w) = ([0.0f32; 3], 1.0f32);
+                            fields(&d, x, y, |cf, cv| match (cf, cv) {
+                                (1, Val::Bytes(a, b)) => fields(&d, a, b, |k, kv| {
+                                    if (1..=3).contains(&k) {
+                                        c[k as usize - 1] = kv.f32();
+                                    }
+                                }),
+                                (2, v) => w = v.f32(),
+                                _ => {}
+                            });
+                            if w > 0.0 {
+                                vd.colors.push((c, w));
+                            }
+                        }
                         (9, v) => vd.prob = v.f32(),
                         (14, Val::Bytes(x, y)) => day = text(&d, (x, y)),
                         (15, Val::Bytes(x, y)) => week = text(&d, (x, y)),
@@ -1128,6 +1148,8 @@ pub struct Car {
     v_pref: f32,
     pub body: Mat4,
     pub wheels: [Mat4; 4],
+    /// the paint (linear rgb), None = the material's own
+    pub color: Option<[f32; 3]>,
     spin: f32,
     steer: f32,
     wait: f32,
@@ -1278,6 +1300,31 @@ impl Traffic {
         Some(w.len() - 1)
     }
 
+    /// One of the vehicle's body colours, by weight.
+    fn pick_color(&mut self, vt: usize) -> Option<[f32; 3]> {
+        // EVOVIEW_TRAFFIC_PAINT=r,g,b (linear): every car that colour (to
+        // see which surfaces take the paint)
+        if let Ok(v) = crate::envc::var("EVOVIEW_TRAFFIC_PAINT") {
+            let c: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if c.len() == 3 {
+                return Some([c[0], c[1], c[2]]);
+            }
+        }
+        let sum: f32 = self.set.vehicles.get(vt)?.colors.iter().map(|c| c.1).sum();
+        if sum <= 0.0 {
+            return None;
+        }
+        let mut r = self.rand() * sum;
+        let cols = &self.set.vehicles[vt].colors;
+        for (c, w) in cols {
+            if r < *w {
+                return Some(*c);
+            }
+            r -= w;
+        }
+        cols.last().map(|c| c.0)
+    }
+
     /// Cars wanted around the viewer.
     fn cap(&self, viewer: Vec3) -> usize {
         // local lane length within the despawn radius / metres per car
@@ -1335,9 +1382,10 @@ impl Traffic {
             let id = self.next_id;
             self.next_id += 1;
             let g = self.geom[vt];
+            let color = self.pick_color(vt);
             let mut c = Car {
                 id, vt, route: vec![lane], s, v: v_pref * 0.7, v_pref,
-                body: Mat4::from_translation(p), wheels: [Mat4::IDENTITY; 4], spin: 0.0, steer: 0.0,
+                body: Mat4::from_translation(p), wheels: [Mat4::IDENTITY; 4], color, spin: 0.0, steer: 0.0,
                 wait: 0.0, parked: 0.0, y_front: p.y, y_rear: p.y, placed: false, yielding: false, cur: 0, pushed: false,
             };
             // a short history behind, so the rear axle has a lane to stand on

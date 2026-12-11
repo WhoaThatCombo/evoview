@@ -24,6 +24,17 @@
   copy + the moving casters while traffic exists). The cars' strip of a
   frame matches a full uncached redraw (EVOVIEW_SHADOW_CACHE=0) to 0.05
   levels.
+- Body colours: TrafficVehicleMaterial is UberVehicleMaterial's splat with
+  map-less constant-colour layers over the shared mask OW_cars_mask (R
+  body paint, G rims, B black trim). The track shader dropped every layer
+  without a map, so every car showed only its base map, a dark grey. The
+  layers are now drawn as the vehicle splat (Base -> Red -> Green -> Blue,
+  each a lerp by its own weight, touching only what its override flags
+  name), and each car draws one of its vehicle's `body_colors` (the
+  traffic settings' field 10: 190 colours over 24 vehicles, weighted) at
+  spawn, which replaces the Red layer's grey. The fire truck and the mixer
+  have no splat; their colour is in the base map. EVOVIEW_TRAFFIC_PAINT=
+  r,g,b paints every car one colour (to see which surfaces take it).
 
 ### A track session holds a quarter less VRAM
 

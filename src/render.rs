@@ -4589,7 +4589,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     for c in tr.cars.iter().filter(|c| c.vt == vt).take(cap) {
                                         let m = if part == 0 { c.body } else { c.wheels[part - 1] };
                                         rows.extend_from_slice(&m.to_cols_array());
-                                        rows.extend_from_slice(&[0.0; 4]);
+                                        // the body colour (track.wgsl vs_main): z 1 + r,
+                                        // w g and b in 12 bits each
+                                        let tint = c.color.map_or([0.0; 2], |[r, g, b]| {
+                                            let q = |x: f32| (x.clamp(0.0, 1.0) * 4095.0).round();
+                                            [1.0 + r.clamp(0.0, 1.0), q(g) * 4096.0 + q(b)]
+                                        });
+                                        rows.extend_from_slice(&[0.0, 0.0, tint[0], tint[1]]);
                                         let pm = traffic_prev.get(&c.id).map_or(m, |p| p[part]);
                                         prev.extend_from_slice(&pm.to_cols_array());
                                         prev.extend_from_slice(&[0.0; 4]);
