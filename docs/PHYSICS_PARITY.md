@@ -33,7 +33,7 @@ with a stated simplification; **missing** = not modelled yet.
 | Limiter (timed / hysteretic, cycles) | all | done | |
 | Engine map select from setup | 15 | done | setup `engine_map` |
 | Turbo + controllers | many | done | controllers stepped by the game's evaluator (0x1423ec990): filters, Add/Mult, limits, all inputs |
-| Engine damage (rpm/turbo) | 7 | missing | |
+| Engine damage (rpm/turbo) | 7 | partial | an impact over 180 km/h x rate kills the engine (FUN_14222c1f0 -> FUN_14237a190); the over-rev / boost wear that lowers lifeLeft was not found |
 | Fatigue / lifeLeft | 1 | missing | RX-7 FD |
 | Electric motor + battery | 2 | missing | Junior, A290 |
 
@@ -47,7 +47,7 @@ with a stated simplification; **missing** = not modelled yet.
 | AWD vectoring clutches + controllers | 8 | partial | lock = preload + controller; pos 1 centre, 2/3 rear wheels to the box |
 | eLSD lock controllers | 9 | done | FUN_1422e9300: output is the lock torque; max with ramp x input when max_between_lsd_and_elsd |
 | Driveline torsion (stiffness, damping) | 42 | missing | |
-| Gearbox damage (rpm window) | many | missing | |
+| Gearbox damage (rpm window) | many | missing | not found in the decompile |
 
 ## Brakes
 
@@ -66,7 +66,7 @@ with a stated simplification; **missing** = not modelled yet.
 | Wings, ground effect, lift/drag maps | all | done | |
 | Air density | all | done | was a fixed 1.22 |
 | Slipstream | all | partial | model done; wakes not yet fed from MP / race AI cars |
-| Aero damage (CD/CL) | many | missing | |
+| Aero damage (CD/CL) | many | done | FUN_1423f8c50 / FUN_1423f89e0: f = clamp(max over zones (zone/300)^2 x table x 300), CL x (1 - f), CD x (1 + f) |
 
 ## Tyres
 
@@ -87,7 +87,9 @@ with a stated simplification; **missing** = not modelled yet.
 |---|---|---|
 | Suspension (ODE links, coilovers, bump stops, dampers) | done | |
 | Box colliders (75 cars) | missing | body-vs-world uses the hull |
-| Suspension / damper / undertray damage | missing | |
+| Collision damage zones | done | FUN_14222c1f0: 0.1 x rate x closing km/h (> 5) on front/rear/left/right + centre; walls, AI, online and traffic contacts |
+| Suspension damage (bent tie rod) | done | FUN_142435f60 / FUN_1424360e0: min((zone mean - minVelocity) x gain, max) m of rack offset, random side |
+| Damper / undertray damage | missing | debug pages exist; no code found |
 | 4WS controllers | missing | field on all cars; check which actually steer the rears |
 | Active dampers | missing | performance modes only |
 
@@ -110,3 +112,18 @@ and ESP are off in its stock setup), less than before.
 reruns the pad test: 238 change the result. Most of the 571 that do not
 are situational (other ABS / TC levels, setup ranges, damage, explosion,
 flat spots) - see the tables above for the ones that are really missing.
+
+## Damage (src/damage.rs)
+
+`EVOVIEW_DAMAGE` is the assist multiplier (physics_car+0x3b8; default 1, 0 =
+off). Going back to the pits (a car reset) repairs everything.
+
+M4 GT3 pad test with `EVOVIEW_PAD_DAMAGE=n,kmh` (n hits into the nose and n
+into the left side before the run):
+
+| Hits | Zones F / L | FL tie rod | Aero (front lift, rear lift, drag) | Launch |
+|---|---|---|---|---|
+| none | 0 / 0 | 0 | 0.455 / 1.457 / 0.714 | 0-200 10.8 s, 0.6 m drift |
+| 3 x 150 km/h | 45 / 45 | 2 mm (1.1 deg toe) | -0.031 / -0.046 / +0.070 | 0-200 11.0 s, pulls 114 m off line in 305 m |
+| 6 x 150 km/h | 90 / 90 | 20 mm (9.7 deg toe) | -0.125 / -0.183 / +0.280 | 0-200 15.7 s, drives in circles |
+| 1 x 190 km/h | 19 / 19 | 0 | small | engine dead, no drive |

@@ -636,6 +636,10 @@ impl Race {
                         }
                     }
                 }
+                if vn < 0.0 {
+                    a.impact(cp, -nrm, -vn * 3.6);
+                    b.impact(cp, nrm, -vn * 3.6);
+                }
                 a.nudge(-nrm * depth * wa, dva, dra);
                 b.nudge(nrm * depth * wb, dvb, drb);
                 if let Some((_, d2, _)) = overlap(a, b) {

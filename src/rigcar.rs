@@ -37,6 +37,11 @@ use glam::{Mat3, Quat, Vec2, Vec3};
 const G: f32 = 9.806;
 /// the game's physics step
 pub const DT: f32 = 0.003;
+/// our corners FR FL RR RL in the game's order FL FR RL RR
+const GAME_IX: [usize; 4] = [1, 0, 3, 2];
+/// tie-rod travel per radian of wheel angle without the rods (m; a ~0.12 m
+/// steering arm)
+const RACK_PER_RAD: f32 = 0.12;
 
 fn env_t(k: &str, d: f32) -> f32 {
     crate::envc::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
@@ -264,6 +269,8 @@ pub struct RigCar {
     limiter: f32,
     engine_inertia: f32,
     pub aero: [f32; 3],
+    /// collision damage (src/damage.rs): zones, bent tie rods, aero, engine
+    pub damage: crate::damage::Damage,
     /// the body aero maps, sampled at the live ride heights (lapsim::AeroMaps;
     /// only with EVOVIEW_RIG_AERO_LIVE=1, see aero_static)
     pub aero_maps: Option<std::sync::Arc<crate::lapsim::AeroMaps>>,
@@ -535,6 +542,7 @@ impl RigCar {
             max_steer,
             steer_ratio: if p.steer_ratio.abs() > 1.0 { p.steer_ratio.abs() } else { 15.0 },
             rc_height: crate::envc::var("EVOVIEW_RIG_RC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            damage: crate::damage::Damage::new(p.susp_damage, p.mass.to_bits() ^ (crate::envc::var("EVOVIEW_DAMAGE_SEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0x5eed))),
             phys: p.clone(),
             ode: crate::rigode::OdeRig::enabled().then(|| Box::new(crate::rigode::OdeRig::new(mass, inertia, m_unsprung, &centres, cg_local))),
             links: crate::rigwish::Links::enabled()
@@ -598,6 +606,8 @@ impl RigCar {
         self.ac_prof = None;
         self.h_prev = None;
         self.missed = false;
+        // back to the pits / a reset: repaired
+        self.damage.reset();
         self.running = true;
         self.crank = 0.0;
         self.engine_w = self.idle * std::f32::consts::TAU / 60.0;
@@ -931,7 +941,7 @@ impl RigCar {
         if c.shift_up || c.shift_down || c.h_gear.map_or(false, |g| g != 0) {
             self.manual = true;
         }
-        if c.starter && !self.running {
+        if c.starter && !self.running && !self.damage.engine_dead {
             self.crank = 1.0;
         }
         // a change in progress
@@ -1290,7 +1300,7 @@ impl RigCar {
         }
         if !self.running {
             self.stalled_for += dt;
-            if self.crank <= 0.0 && self.stalled_for > 1.0 && (self.clutch_e < 0.3 || self.gear == 0) {
+            if self.crank <= 0.0 && self.stalled_for > 1.0 && (self.clutch_e < 0.3 || self.gear == 0) && !self.damage.engine_dead {
                 self.crank = 1.0;
             }
             if self.crank > 0.0 {
@@ -1532,7 +1542,9 @@ impl RigCar {
                     // the left (+x) wheel to the right
                     let toe_k = self.toe[ax] + self.toe_gain[ax] * (self.c[k].x - self.x_static[k]);
                     let toe = if k % 2 == 1 { -toe_k } else { toe_k };
-                    let steer = if ax == 0 { self.steer } else { 0.0 } + toe;
+                    // + a bent tie rod's (src/damage.rs)
+                    let steer = if ax == 0 { self.steer } else { 0.0 } + toe
+                        + self.damage.toe(GAME_IX[k], self.links.as_ref().map_or(RACK_PER_RAD, |l| l.rack_per_rad(k)));
                     // with the rods the hub's own nose: steer, toe and bump
                     // steer are the linkage's
                     let heading = kn.map_or(Quat::from_axis_angle(up, steer) * fw, |kn| kn.rot * Vec3::Z);
@@ -1854,7 +1866,8 @@ impl RigCar {
         if let Some(mut l) = self.links.take() {
             // the rack: steer on the fronts, the setup's toe on all four
             // (toe-in turns a left wheel's nose right)
-            let ang = [0usize, 1, 2, 3].map(|k| if k < 2 { self.steer } else { 0.0 } + if k % 2 == 1 { -self.toe[k / 2] } else { self.toe[k / 2] });
+            let ang = [0usize, 1, 2, 3].map(|k| if k < 2 { self.steer } else { 0.0 } + if k % 2 == 1 { -self.toe[k / 2] } else { self.toe[k / 2] }
+                + self.damage.toe(GAME_IX[k], l.rack_per_rad(k)));
             l.set_wheel_angles(ang);
             // walls() and body_ground() moved the chassis and changed its
             // velocity: hand that to the rods' world before it steps, or
@@ -2073,6 +2086,7 @@ impl RigCar {
         let i_world = r * Mat3::from_diagonal(self.inertia) * r.transpose();
         let i_inv = i_world.inverse();
         let mut hits = Vec::new();
+        let mut hard = None;
         for z in [zf - half_w, 0.5 * (zf + zr), zr + half_w] {
             let c = o + fw * z + up * 0.3;
             hits.clear();
@@ -2092,6 +2106,10 @@ impl RigCar {
                 }
                 if let Some(ev) = self.ev.as_mut() {
                     ev.wall(self.t, ground, wi, Vec3::new(q.x, c.y, q.z), n, vn, self.v.length() * 3.6);
+                }
+                // the hardest of this step's wall contacts goes to damage
+                if hard.map_or(true, |h: (Vec3, Vec3, f32)| -vn * 3.6 > h.2) {
+                    hard = Some((Vec3::new(q.x, c.y, q.z), n, -vn * 3.6));
                 }
                 // a hard hit: say where and what (finding invisible walls)
                 if vn < -2.0 && self.t - self.last_wall_log > 0.5 {
@@ -2113,6 +2131,9 @@ impl RigCar {
                 self.w += i_inv * arm.cross(imp);
             }
         }
+        if let Some((cp, n, kmh)) = hard {
+            self.impact(cp, n, kmh);
+        }
     }
 
     /// corner k's road-wheel steer + toe, as the tyre step turns it
@@ -2120,7 +2141,26 @@ impl RigCar {
         let ax = k / 2;
         let toe_k = self.toe[ax] + self.toe_gain[ax] * (self.c[k].x - self.x_static[k]);
         let toe = if k % 2 == 1 { -toe_k } else { toe_k };
-        (if ax == 0 { self.steer } else { 0.0 }) + toe
+        (if ax == 0 { self.steer } else { 0.0 }) + toe + self.damage.toe(GAME_IX[k], self.links.as_ref().map_or(RACK_PER_RAD, |l| l.rack_per_rad(k)))
+    }
+
+    /// A contact at `cp` (world), normal `n`, closing at `kmh` along it:
+    /// the game's damage zones (src/damage.rs).
+    pub fn impact(&mut self, cp: Vec3, n: Vec3, kmh: f32) {
+        let r = self.rot();
+        let (fw, side) = (r * Vec3::Z, r * Vec3::X);
+        let at = cp - self.cg;
+        // our corner 1 is front-left
+        let left = at.dot(side) * self.anchor[1].x.signum() > 0.0;
+        if self.damage.hit(kmh, n.normalize_or_zero().dot(fw), at.dot(fw) > 0.0, left) {
+            if self.damage.engine_dead {
+                self.running = false;
+                self.crank = 0.0;
+            }
+            let z = self.damage.zones;
+            println!("damage: {kmh:.0} km/h hit, zones front {:.1} rear {:.1} left {:.1} right {:.1} centre {:.1}, tie rods {:?} mm, aero {:?}",
+                     z[0], z[1], z[2], z[3], z[4], self.damage.susp_dmg.map(|x| (x * 1000.0 * 10.0).round() / 10.0), self.damage.aero_delta);
+        }
     }
 
     pub fn t(&self) -> f32 {
@@ -2274,6 +2314,12 @@ impl RigCar {
     /// figure moved by the axle's body drop since the car was at rest
     /// (hub gap - suspension compression; both wheels' mean).
     fn live_aero(&mut self) -> [f32; 3] {
+        let a = self.live_aero_undamaged();
+        let d = self.damage.aero_delta;
+        [(a[0] + d[0]).max(0.0), (a[1] + d[1]).max(0.0), (a[2] + d[2]).max(0.0)]
+    }
+
+    fn live_aero_undamaged(&mut self) -> [f32; 3] {
         let Some(m) = self.aero_maps.clone() else { return self.aero };
         if aero_static() {
             return self.aero;
@@ -2339,7 +2385,24 @@ pub fn pad_test(rc: &mut RigCar) {
     let tot: f32 = rc.c.iter().map(|c| c.fz).sum();
     println!("PAD static: corner loads FR FL RR RL {} N (sum {:.0} = {:.0} kg), travel {:?}, body y {:.3}",
         fz.join(" "), tot, tot / G, rc.c.iter().map(|c| (c.x * 1000.0).round() / 1000.0).collect::<Vec<_>>(), rc.origin().y);
+    // EVOVIEW_PAD_DAMAGE=n,kmh: n hits at kmh into the nose and n into the
+    // left side before the run (src/damage.rs)
+    if let Some((n, kmh)) = crate::envc::var("EVOVIEW_PAD_DAMAGE").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.parse::<u32>().ok()?, b.parse::<f32>().ok()?))
+    }) {
+        let r = rc.rot();
+        let (fw, side) = (r * Vec3::Z, r * Vec3::X * rc.anchor[1].x.signum());
+        for _ in 0..n {
+            let cg = rc.cg;
+            rc.impact(cg + fw * 2.3, -fw, kmh);
+            rc.impact(cg + side * 1.0 + fw * 0.8, -side, kmh);
+        }
+        println!("PAD damage: zones {:?} tie rods {:?} m toe {:?} rad aero delta {:?} of {:?}, engine dead {}",
+                 rc.damage.zones, rc.damage.susp_dmg, [0, 1, 2, 3].map(|k| rc.steer_of(k)), rc.damage.aero_delta, rc.aero, rc.damage.engine_dead);
+    }
     // launch
+    let x0 = rc.origin();
     let full = Controls { throttle: 1.0, ..Default::default() };
     let (mut t, mut t100, mut t200) = (0.0f32, None, None);
     while t < 40.0 && t200.is_none() {
@@ -2356,6 +2419,9 @@ pub fn pad_test(rc: &mut RigCar) {
             t200 = Some(t);
         }
     }
+    let off = rc.origin() - x0;
+    let fw0 = Vec3::new(0.0, 0.0, 1.0);
+    println!("PAD launch drift: {:.2} m sideways over {:.0} m", (off - fw0 * off.dot(fw0)).length(), off.dot(fw0));
     println!("PAD launch: 0-100 {:?} s, 0-200 {:?} s (gear {}, {:.0} rpm; TC {})", t100, t200, rc.gear, rc.rpm, rc.tc.as_ref().map_or("none".to_string(), |t| format!("level {} of {}, {:?}", t.level, t.levels.len(), t.levels.get(t.level))));
     // brake from here to a stop, straight
     let p0 = rc.origin();

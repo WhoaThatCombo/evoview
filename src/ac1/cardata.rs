@@ -553,6 +553,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         // AC1 cuts for 1 / LIMITER_HZ s
         limiter_cycles: (1.0 / eng.f32_or("ENGINE_DATA", "LIMITER_HZ", 30.0).max(1.0) / 0.003) as u32,
         esp: None,
+        susp_damage: None,
         edl: None,
         awd: None,
         lock_ctrl: [None, None, None],

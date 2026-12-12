@@ -436,6 +436,8 @@ impl Collider {
             }
             me.nudge(clamp_len(c.push_a, MAX_PUSH), c.dv_a, c.dr_a);
             if c.imp != Vec3::ZERO {
+                // our damage from the contact we saw (src/damage.rs)
+                me.impact(c.cp, -c.imp, c.closing * 3.6);
                 self.jolt = self.jolt.max((c.closing / 8.0).clamp(0.0, 1.0));
                 // what we gave it, carried until it shows (its answer: its own
                 // contact at once, or our hit a trip later)
@@ -469,6 +471,10 @@ impl Collider {
                 match (eff, p) {
                     (Some((dv, dr)), Some(p)) => {
                         me.nudge(Vec3::ZERO, dv, dr);
+                        // its hit as damage: the closing speed from our share
+                        // of the impulse (dv = 1.1 x closing x its mass / both)
+                        let share = h.mass / (h.mass + mine.mass).max(1.0);
+                        me.impact(h.cp, dv, dv.length() * 3.6 / (1.1 * share).max(0.1));
                         self.stats.hits_applied += 1;
                         self.jolt = self.jolt.max((dv.length() / 4.0).clamp(0.0, 1.0));
                         // its side of it, until its states show it

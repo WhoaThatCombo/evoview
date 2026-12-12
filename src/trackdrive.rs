@@ -1140,6 +1140,14 @@ impl TrackDrive {
         self.r
     }
 
+    /// A contact at `cp` (world) along normal `n`, closing at `kmh`: the
+    /// rigid-body car's damage (src/damage.rs). The simple model takes none.
+    pub fn impact(&mut self, cp: Vec3, n: Vec3, kmh: f32) {
+        if let Some((rc, _)) = self.rig.as_mut() {
+            rc.impact(cp, n, kmh);
+        }
+    }
+
     /// A contact with another car (race.rs): move the car by `dp`, change its
     /// velocity by `dv` and its yaw rate by `dr`, all world space.
     pub fn nudge(&mut self, dp: Vec3, dv: Vec3, dr: f32) {

@@ -39,6 +39,9 @@ struct Wing {
     k_d: f32,
     /// share of this wing's load on the front axle
     front: f32,
+    /// damage_CL / damage_CD per zone (front, rear, left, right)
+    cl_dmg: [f32; 4],
+    cd_dmg: [f32; 4],
 }
 
 /// Math.proto Surface3dData: 1 sizeX, 2 sizeY, 3/4 min/max X, 5/6 min/max
@@ -159,13 +162,23 @@ fn setup(vfs: &mut crate::load::Vfs, p: &Physics) -> (Option<f32>, Option<f32>, 
 /// The car's aero as (front lift, rear lift, drag) per (m/s)^2, N, at the
 /// stock setup: every wing plus the body maps (what `--lapsim` uses).
 pub fn aero(vfs: &mut crate::load::Vfs, p: &Physics) -> [f32; 3] {
+    aero_full(vfs, p).0
+}
+
+/// `aero()` and each wing's share of it with its damage table (src/damage.rs)
+pub fn aero_full(vfs: &mut crate::load::Vfs, p: &Physics) -> ([f32; 3], Vec<crate::damage::WingDamage>) {
     let mut k = [0.0f32; 3];
+    let mut dmg = Vec::new();
     for w in wings(vfs, p) {
-        k[0] += w.k_l * w.front;
-        k[1] += w.k_l * (1.0 - w.front);
+        let lift = [w.k_l * w.front, w.k_l * (1.0 - w.front)];
+        k[0] += lift[0];
+        k[1] += lift[1];
         k[2] += w.k_d;
+        if w.cl_dmg.iter().chain(w.cd_dmg.iter()).any(|&x| x != 0.0) {
+            dmg.push(crate::damage::WingDamage { lift, drag: w.k_d, cl: w.cl_dmg, cd: w.cd_dmg });
+        }
     }
-    k
+    (k, dmg)
 }
 
 /// The body aero maps (GT cars) for a ride-height-live lookup: the game
@@ -258,6 +271,8 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
     // DownForceData f1 position (z) and f2 cl_gain, in order: the first two
     // are the front map's points, the rest the rear's
     let mut points: Vec<(f32, f32)> = Vec::new();
+    // DownForceData f6 damage_CL / f7 damage_CD, per point
+    let mut point_dmg: Vec<([f32; 4], [f32; 4])> = Vec::new();
     fields(&cd_bytes, 0, cd_bytes.len(), |f, v| {
         let (12, Some((a, b))) = (f, v.range()) else { return };
         fields(&cd_bytes, a, b, |g, x| match (g, x.range()) {
@@ -266,6 +281,13 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
                 let z = sub_range(&cd_bytes, c, e, 1).and_then(|(i, j)| f32_at(&cd_bytes, i, j, 3)).unwrap_or(f32::NAN);
                 let gain = f32_at(&cd_bytes, c, e, 2).unwrap_or(1.0);
                 points.push((z, gain));
+                let (mut cl, mut cd) = (Vec::new(), Vec::new());
+                fields(&cd_bytes, c, e, |g, x| match g {
+                    6 => crate::damage::push_floats(x, &cd_bytes, &mut cl),
+                    7 => crate::damage::push_floats(x, &cd_bytes, &mut cd),
+                    _ => {}
+                });
+                point_dmg.push((crate::damage::zone4(&cl), crate::damage::zone4(&cd)));
                 if crate::envc::var_os("EVOVIEW_AERO_DUMP").is_some() {
                     let mut s = String::new();
                     fields(&cd_bytes, c, e, |f, v| if f != 1 && f != 9 { s += &format!(" f{f}={}", v.f32()) });
@@ -315,13 +337,27 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
         let (pf, pr) = points.split_at(points.len().min(2));
         let (sf, sr) = (share(pf, 1.0), share(pr, 0.0));
         println!("lapsim: downforce points {points:?}: front map at {:.0}% front, rear map at {:.0}% front", sf * 100.0, sr * 100.0);
-        out.push(Wing { name: "BODY_MAP_F".into(), k_l: q * body[0], k_d: q * body[2], front: sf });
-        out.push(Wing { name: "BODY_MAP_R".into(), k_l: q * body[1], k_d: 0.0, front: sr });
+        // each map's damage table: the strongest of its points'
+        let pd = |r: std::ops::Range<usize>| {
+            let mut o = ([0.0f32; 4], [0.0f32; 4]);
+            for (cl, cd) in point_dmg.get(r).unwrap_or(&[]) {
+                for z in 0..4 {
+                    o.0[z] = o.0[z].max(cl[z]);
+                    o.1[z] = o.1[z].max(cd[z]);
+                }
+            }
+            o
+        };
+        let nf = point_dmg.len().min(2);
+        let (fd, rd) = (pd(0..nf), pd(nf..point_dmg.len()));
+        out.push(Wing { name: "BODY_MAP_F".into(), k_l: q * body[0], k_d: q * body[2], front: sf, cl_dmg: fd.0, cd_dmg: fd.1 });
+        out.push(Wing { name: "BODY_MAP_R".into(), k_l: q * body[1], k_d: 0.0, front: sr, cl_dmg: rd.0, cd_dmg: rd.1 });
     }
     for d in blobs {
         let (mut vertical, mut name) = (false, String::new());
         let (mut chord, mut span, mut cd_gain, mut cl_gain, mut angle) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
         let (mut z, mut cl, mut cd, mut ghl, mut ghd) = (0.0f32, String::new(), String::new(), String::new(), String::new());
+        let (mut dcl, mut dcd) = (Vec::new(), Vec::new());
         fields(&d, 0, d.len(), |f, v| match f {
             1 => vertical = v.f32() != 0.0 || matches!(v, crate::proto::Val::Varint(1)),
             2 => name = text(&d, v.range().unwrap_or((0, 0))),
@@ -335,6 +371,8 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
             11 => cd_gain = v.f32(),
             12 => cl_gain = v.f32(),
             13 => angle = v.f32(),
+            15 => crate::damage::push_floats(v, &d, &mut dcd),
+            16 => crate::damage::push_floats(v, &d, &mut dcl),
             _ => {}
         });
         if vertical {
@@ -351,7 +389,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
         let front = ((z + to_rear) / p.wheelbase.max(0.5)).clamp(-0.5, 1.5);
         println!("lapsim: wing {name:12} {chord:.2} x {span:.2} m at {a:5.1} deg, h {:.0} mm: downforce {:6.1} N, drag {:5.1} N at 100 km/h, {:.0}% front",
                  h * 1e3, lift * 771.6, drag * 771.6, front * 100.0);
-        out.push(Wing { name, k_l: lift, k_d: drag, front });
+        out.push(Wing { name, k_l: lift, k_d: drag, front, cl_dmg: crate::damage::zone4(&dcl), cd_dmg: crate::damage::zone4(&dcd) });
     }
     out
 }
@@ -363,7 +401,7 @@ pub fn run(pkg: &std::path::Path, base: Option<&std::path::Path>, track: &str, l
             Ok((p, a, _)) => {
                 let k_l = a[0] + a[1];
                 let front = if k_l.abs() > 1e-6 { a[0] / k_l } else { 0.5 };
-                (p, vec![Wing { name: "ac1 aero.ini".into(), k_l, k_d: a[2], front }])
+                (p, vec![Wing { name: "ac1 aero.ini".into(), k_l, k_d: a[2], front, cl_dmg: [0.0; 4], cd_dmg: [0.0; 4] }])
             }
             Err(e) => {
                 eprintln!("lapsim: {e}");

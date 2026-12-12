@@ -213,6 +213,11 @@ impl Links {
     }
 
     /// Each wheel's yaw (steer + toe), rad, as rack travel.
+    /// corner k's tie-rod travel per radian of wheel angle, m
+    pub fn rack_per_rad(&self, k: usize) -> f32 {
+        self.link[k].rack_per_rad
+    }
+
     pub fn set_wheel_angles(&mut self, ang: [f32; 4]) {
         for k in 0..4 {
             let l = &self.link[k];

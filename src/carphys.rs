@@ -240,6 +240,8 @@ pub struct Physics {
     pub tc: Option<crate::evophys::Tc>,
     /// CarData f7 f4 ESPData (None: none, or no level with a gain)
     pub esp: Option<crate::evophys::Esp>,
+    /// SuspensionsData f4 SuspensionDamageData (src/damage.rs)
+    pub susp_damage: Option<crate::damage::SuspDamage>,
     /// CarData f7 f3 EDLData (None: none or inactive)
     pub edl: Option<crate::evophys::Edl>,
     /// DrivetrainData f15 / f45: the AWD diffs and clutches
@@ -1632,6 +1634,7 @@ impl Physics {
             abs: None,
             tc: None,
             esp: None,
+            susp_damage: None,
             edl: None,
             awd: None,
             lock_ctrl: [None, None, None],
@@ -1697,6 +1700,7 @@ impl Physics {
                     (51, Val::F32(x)) => p.base_y[1] = x,
                     (52, Val::F32(x)) => p.track[0] = x,
                     (53, Val::F32(x)) => p.track[1] = x,
+                    (4, Val::Bytes(a, b)) => p.susp_damage = crate::damage::read_susp(&d, a, b),
                     (8 | 9, Val::Bytes(a, b)) => {
                         let arb = p.coil[(g - 8) as usize].arb;
                         p.coil[(g - 8) as usize] = read_coil(&d, a, b);

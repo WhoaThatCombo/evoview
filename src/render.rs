@@ -4780,6 +4780,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     // collide): pushed out, speed traded, a yaw kick
                                     if let Some(pu) = tr.collide(&pl, traffic_t) {
                                         td.nudge(pu.dp, pu.dv, pu.dr);
+                                        // a traffic car is a prop: the speed change ~ 1.1 x closing
+                                        td.impact(td.pos + pu.dp.normalize_or_zero() * -1.0, pu.dv, pu.dv.length() * 3.6 / 1.1);
                                     }
                                     // after a scripted ram: the player's speed and
                                     // any overlap left, every 0.25 s for 4 s
