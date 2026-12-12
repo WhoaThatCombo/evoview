@@ -246,6 +246,10 @@ pub struct TimingTrack {
 
 impl TimingTrack {
     pub fn load(pkg: &std::path::Path, track: &str) -> Option<TimingTrack> {
+        // [ac1 physics] an AC1 track: fast_lane.ai + the AC_TIME gates
+        if crate::ac1::is_ac1(track) {
+            return crate::ac1::trackdata::load(track).ok()?.timing();
+        }
         let lay = crate::envc::var("EVOVIEW_LAYOUT").ok().map(|l| l.to_lowercase()).or_else(crate::load::loaded_layout);
         let src = Src::open(pkg, track);
         let mut found: Option<(String, HashMap<String, Vec<Vec3>>)> = None;

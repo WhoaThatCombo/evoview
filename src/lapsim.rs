@@ -357,6 +357,20 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
 }
 
 pub fn run(pkg: &std::path::Path, base: Option<&std::path::Path>, track: &str, layout: Option<&str>, car: &str) {
+    // [ac1 physics] an AC1 car: its physics + summed wings (src/ac1)
+    let (p, w) = if crate::ac1::is_ac1(car) {
+        match crate::ac1::cardata::load(pkg, car) {
+            Ok((p, a, _)) => {
+                let k_l = a[0] + a[1];
+                let front = if k_l.abs() > 1e-6 { a[0] / k_l } else { 0.5 };
+                (p, vec![Wing { name: "ac1 aero.ini".into(), k_l, k_d: a[2], front }])
+            }
+            Err(e) => {
+                eprintln!("lapsim: {e}");
+                return;
+            }
+        }
+    } else {
     let mut vfs = match crate::load::package_vfs(pkg, car, base) {
         Ok(v) => v,
         Err(e) => {
@@ -369,6 +383,8 @@ pub fn run(pkg: &std::path::Path, base: Option<&std::path::Path>, track: &str, l
         return;
     };
     let w = wings(&mut vfs, &p);
+    (p, w)
+    };
     if w.is_empty() {
         eprintln!("lapsim: ⚠ {car}: no aero data found - lap WITHOUT aero (no downforce, no drag)");
     }

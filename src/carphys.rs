@@ -265,6 +265,9 @@ pub struct Physics {
     pub final_drive: f32,
     /// What was missing or clamped while reading - surfaced by --check.
     pub notes: Vec<String>,
+    /// [ac1 physics] an Assetto Corsa (2014) car's extras (anchors, AWD
+    /// split, kn5 placement); None for EVO cars
+    pub ac1: Option<Box<crate::ac1::cardata::Extra>>,
 }
 
 fn v3(d: &[u8], s: usize, e: usize) -> Vec3 {
@@ -1486,6 +1489,7 @@ impl Physics {
             reverse: 0.0,
             final_drive: 0.0,
             notes: Vec::new(),
+            ac1: None,
         };
         let n = d.len();
         let mut geo_paths: [Option<String>; 2] = [None, None];
@@ -1765,7 +1769,7 @@ impl Physics {
     }
 
     /// Replace missing or absurd values with something drivable, and say so.
-    fn sanitise(&mut self) {
+    pub(crate) fn sanitise(&mut self) {
         let mut note = |s: String| self.notes.push(s);
         if !(1.5..=4.5).contains(&self.wheelbase) {
             note(format!("wheelbase {:.3} out of range", self.wheelbase));

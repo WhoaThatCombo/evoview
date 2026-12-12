@@ -1,0 +1,696 @@
+//! An AC1 car's data (data.acd, or a loose data/ folder) -> evoview's car
+//! physics (`carphys::Physics`), so it drives with evoview's EVO model: the
+//! rig car (EVOVIEW_RIGCAR=1, rigcar.rs) and the simple model alike.
+//!
+//! What maps one to one (EVO kept AC1's data model for these; the field
+//! meanings are rustyAC's: crates/rustyac-physics car/*.rs):
+//! - car.ini: TOTALMASS (+ FUEL x 0.75 kg/l), INERTIA (the box evoview's
+//!   inertia comes from), STEER_LOCK / STEER_RATIO, FFMULT (the same
+//!   ffMult x 0.001 the EVO FFB applies), GRAPHICS_OFFSET (kn5 -> car frame)
+//! - suspensions.ini: WHEELBASE, CG_LOCATION, TRACK, BASEY, HUB_MASS,
+//!   STATIC_CAMBER, the hard points (x inboard, y up, z forward from the
+//!   wheel centre, RIM_OFFSET applied as the game does) -> Geometry; the
+//!   coilover: SPRING_RATE (a wheel rate: motion ratio 1),
+//!   PROGRESSIVE_SPRING_RATE, ROD_LENGTH = the EVO collar (both preload the
+//!   spring: force = (t pk + k) t, t = travel + rod), BUMPSTOP_UP / _DN and
+//!   BUMP_STOP_RATE = the EVO bump stops, the two-speed damper as is; ARB
+//!   FRONT / REAR (the same F = k dz between the hubs)
+//! - engine.ini + power.lut (torque, rpm), LIMITER, MINIMUM, INERTIA,
+//!   COAST_REF (a straight line to TORQUE at RPM), [TURBO_n] MAX_BOOST /
+//!   WASTEGATE / REFERENCE_RPM / GAMMA (EVO's TurboData is AC1's)
+//! - drivetrain.ini: TYPE (+ [AWD] FRONT_SHARE), GEAR_n / GEAR_R / FINAL,
+//!   [DIFFERENTIAL] POWER / COAST / PRELOAD, [GEARBOX] times and inertia,
+//!   [CLUTCH], [AUTOCLUTCH] (+ its profiles), [AUTOBLIP]
+//! - brakes.ini MAX_TORQUE / FRONT_SHARE / HANDBRAKE_TORQUE
+//! - electronics.ini [ABS] / [TRACTION_CONTROL]: slip limit, rate, min speed
+//!   (AC1 cuts to 0 past the limit: EVO's levels with cut level 0)
+//! - aero.ini wings at their default ANGLE, height luts at the static ride
+//!   height -> evoview's (front lift, rear lift, drag) per (m/s)^2
+//! - tyres.ini (the [COMPOUND_DEFAULT] compound): size and carcass only -
+//!   the grip is an EVO compound's (tyremap.rs).
+//!
+//! The AC1 power.lut is the torque the game feeds its loss-free drivetrain;
+//! evoview's rig car runs at drive efficiency 1.0 too (validated on EVO
+//! replays), so the curve goes in as it is.
+
+use super::ini::{lut_at, parse_inline_lut, parse_lut, Ini};
+use crate::carphys::{Clutch, Gearbox, Geometry, Physics, SuspKind, Turbo, TyreModel};
+use glam::{Mat4, Vec3};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+const G: f32 = 9.81;
+/// AC1's air density at 25 C (PhysicsEngine::getAirDensity: 1.2922 - 0.0041 T)
+const RHO: f32 = 1.2922 - 25.0 * 0.0041;
+
+/// The parts of an AC1 car evoview's physics needs beyond `Physics`.
+#[derive(Clone, Debug)]
+pub struct Extra {
+    /// the wheel centres at design ride in the car frame (FR, FL, RR, RL;
+    /// +X left, +Z forward, y up from the ground under the CG): the rig
+    /// car's anchors
+    pub anchors: [Vec3; 4],
+    /// share of the drive at the front (AWD's [AWD] FRONT_SHARE)
+    pub front_share: Option<f32>,
+    /// kn5 model space -> the car frame above (GRAPHICS_OFFSET and
+    /// GRAPHICS_PITCH_ROTATION about the CG, AC1's body origin)
+    pub kn5_to_car: Mat4,
+    /// CG height over the ground at design ride, m
+    pub cg_h: f32,
+    /// the EVO compounds the AC1 tyres were matched to (front, rear) and why
+    pub tyre_map: [String; 2],
+}
+
+/// A car's data files: the archive's when it has data.acd, else data/.
+pub struct Files {
+    pub dir: PathBuf,
+    files: HashMap<String, Vec<u8>>,
+    pub from_acd: bool,
+}
+
+impl Files {
+    pub fn open(dir: &Path) -> Result<Files, String> {
+        let acd = dir.join("data.acd");
+        let mut files = HashMap::new();
+        let from_acd = acd.is_file();
+        if from_acd {
+            let a = rustyac_content::acd::Acd::open(&acd)?;
+            for (n, b) in a.entries() {
+                files.insert(n.to_ascii_lowercase(), b.to_vec());
+            }
+        } else {
+            let d = dir.join("data");
+            let rd = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            for e in rd.flatten() {
+                if e.path().is_file() {
+                    if let Ok(b) = std::fs::read(e.path()) {
+                        files.insert(e.file_name().to_string_lossy().to_ascii_lowercase(), b);
+                    }
+                }
+            }
+        }
+        if !files.contains_key("car.ini") {
+            return Err(format!("{}: no car.ini in its data", dir.display()));
+        }
+        Ok(Files { dir: dir.to_path_buf(), files, from_acd })
+    }
+
+    pub fn get(&self, name: &str) -> Option<&[u8]> {
+        self.files.get(&name.trim().to_ascii_lowercase()).map(|v| v.as_slice())
+    }
+
+    pub fn ini(&self, name: &str) -> Ini {
+        self.get(name).map(Ini::parse).unwrap_or_default()
+    }
+
+    /// A lut by file name, or an inline `(|x=y|...)` value.
+    pub fn lut(&self, name: &str) -> Vec<(f32, f32)> {
+        let n = name.trim();
+        if n.starts_with('(') {
+            return parse_inline_lut(n);
+        }
+        self.get(n).map(parse_lut).unwrap_or_default()
+    }
+}
+
+/// The car folder of an `ac1:` name.
+pub fn car_folder(name: &str) -> Result<PathBuf, String> {
+    let (folder, _) = super::parse(name).ok_or_else(|| format!("{name}: not an ac1:<folder> name"))?;
+    super::car_dir(&folder).ok_or_else(|| format!("{folder}: no such car in the Assetto Corsa install ({})",
+        super::install().map_or("not found".into(), |p| p.display().to_string())))
+}
+
+/// One axle's suspension geometry from its section (AC1: x inboard, y up,
+/// z forward from the wheel centre - evoview's Geometry convention).
+fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
+    let p = |k: &str| s.vec3(sec, k).map(Vec3::from);
+    // VERSION > 1: RIM_OFFSET moves every point inboard by -offset
+    let rim = if version > 1.0 { -s.f32_or(sec, "RIM_OFFSET", 0.0) } else { 0.0 };
+    let q = |k: &str| p(k).map(|v| Vec3::new(v.x + rim, v.y, v.z));
+    let ty = s.str_or(sec, "TYPE", "DWB").to_ascii_uppercase();
+    let mut g = Geometry {
+        kind: SuspKind::None,
+        low: None,
+        up: None,
+        strut_top: None,
+        hinge: None,
+        steer: None,
+        coil: None,
+        hub_mass: s.f32_or(sec, "HUB_MASS", 0.0),
+        static_camber: s.f32_or(sec, "STATIC_CAMBER", 0.0),
+    };
+    let steer = match (q("WBCAR_STEER"), q("WBTYRE_STEER")) {
+        (Some(a), Some(b)) => Some((a, b)),
+        _ => None,
+    };
+    match ty.as_str() {
+        "DWB" => {
+            g.kind = SuspKind::DoubleWishbone;
+            if let (Some(a), Some(b), Some(c)) = (q("WBCAR_BOTTOM_FRONT"), q("WBCAR_BOTTOM_REAR"), q("WBTYRE_BOTTOM")) {
+                g.low = Some((a, b, c));
+            }
+            if let (Some(a), Some(b), Some(c)) = (q("WBCAR_TOP_FRONT"), q("WBCAR_TOP_REAR"), q("WBTYRE_TOP")) {
+                g.up = Some((a, b, c));
+            }
+            g.steer = steer;
+        }
+        "STRUT" => {
+            g.kind = SuspKind::Strut;
+            if let (Some(a), Some(b), Some(c)) = (q("WBCAR_BOTTOM_FRONT"), q("WBCAR_BOTTOM_REAR"), q("WBTYRE_BOTTOM")) {
+                g.low = Some((a, b, c));
+            }
+            g.strut_top = q("STRUT_CAR");
+            g.steer = steer;
+        }
+        "AXLE" => g.kind = SuspKind::Axle,
+        // a 5-link hub: kept as multilink with no arms (no camber / toe
+        // gain from the linkage)
+        "ML" => g.kind = SuspKind::MultiLink,
+        _ => {}
+    }
+    g
+}
+
+/// The EVO coilover from an AC1 wheel section (see module doc).
+fn coilover(s: &Ini, sec: &str) -> crate::evophys::Coilover {
+    use crate::evophys::{BumpStop, Damper};
+    let k = s.f32_or(sec, "SPRING_RATE", 0.0);
+    let rod = s.f32_or(sec, "ROD_LENGTH", 0.0);
+    let rate = s.f32(sec, "BUMP_STOP_RATE").filter(|r| *r != 0.0).unwrap_or(500_000.0);
+    let up = s.f32_or(sec, "BUMPSTOP_UP", 0.0);
+    let packer = s.f32_or(sec, "PACKER_RANGE", 0.0);
+    // AC1 has two: the packer (travel incl. the rod past PACKER_RANGE) and
+    // the bump stop (travel without it past BUMPSTOP_UP), at the same rate.
+    // EVO has one: the first to touch.
+    let mut range_up = if up > 0.0 { up } else { f32::INFINITY };
+    if packer > 0.0 {
+        range_up = range_up.min(packer - rod);
+    }
+    if !range_up.is_finite() {
+        range_up = 0.15;
+    }
+    let dn = s.f32_or(sec, "BUMPSTOP_DN", 0.0);
+    let stop = |range: f32| BumpStop { range, reference: 1.0, force: rate, gamma: 1.0, length: 0.0, damping: 0.0 };
+    let slow_b = s.f32_or(sec, "DAMP_BUMP", 0.0);
+    let slow_r = s.f32_or(sec, "DAMP_REBOUND", 0.0);
+    // the game's fall-backs: a fast rate of 0 is the slow one, a threshold
+    // of 0 is 0.2 m/s
+    let nz = |v: f32, d: f32| if v != 0.0 { v } else { d };
+    crate::evophys::Coilover {
+        k,
+        k_prog: s.f32_or(sec, "PROGRESSIVE_SPRING_RATE", 0.0),
+        collar: rod,
+        helper_k: 0.0,
+        helper_range: 0.0,
+        stop_up: stop(range_up),
+        stop_down: stop(if dn > 0.0 { dn } else { 0.15 }),
+        damper: Damper {
+            slow_bump: slow_b,
+            slow_rebound: slow_r,
+            fast_bump: nz(s.f32_or(sec, "DAMP_FAST_BUMP", 0.0), slow_b),
+            fast_rebound: nz(s.f32_or(sec, "DAMP_FAST_REBOUND", 0.0), slow_r),
+            fast_threshold_bump: nz(s.f32_or(sec, "DAMP_FAST_BUMPTHRESHOLD", 0.0), 0.2),
+            fast_threshold_rebound: nz(s.f32_or(sec, "DAMP_FAST_REBOUNDTHRESHOLD", 0.0), 0.2),
+            lut: None,
+            lut_scale: 1.0,
+        },
+    }
+}
+
+/// Spring travel (from design ride, + compression) that holds `load` N.
+fn static_travel(c: &crate::evophys::Coilover, load: f32) -> f32 {
+    let (mut lo, mut hi) = (-0.3f32, 0.5f32);
+    for _ in 0..50 {
+        let mid = 0.5 * (lo + hi);
+        if c.force(mid, 0.0).0 < load {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// An AC1 clutch / blip profile section: POINT_0 (ms to the first state),
+/// POINT_1 (ms the second starts), POINT_2 (ms it ends).
+fn profile(d: &Ini, sec: &str, from: f32, to: f32, scale_s: bool) -> Vec<(f32, f32)> {
+    let (Some(a), Some(b), Some(c)) = (d.f32(sec, "POINT_0"), d.f32(sec, "POINT_1"), d.f32(sec, "POINT_2")) else { return Vec::new() };
+    let t = |ms: f32| if scale_s { ms * 0.001 } else { ms };
+    vec![(0.0, from), (t(a), to), (t(b), to), (t(c), from)]
+}
+
+/// The physics of `ac1:<folder>`, its aero (front lift, rear lift, drag)
+/// per (m/s)^2, and the AC1 extras. `pkg`: content.kspkg (the EVO tyres).
+pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String> {
+    let dir = car_folder(name)?;
+    let f = Files::open(&dir)?;
+    let car = f.ini("car.ini");
+    let susp = f.ini("suspensions.ini");
+    let eng = f.ini("engine.ini");
+    let dt = f.ini("drivetrain.ini");
+    let brakes = f.ini("brakes.ini");
+    let tyres = f.ini("tyres.ini");
+    let el = f.ini("electronics.ini");
+    let mut notes: Vec<String> = Vec::new();
+    if f.from_acd {
+        notes.push("data from data.acd".into());
+    } else {
+        notes.push("data from the loose data/ folder".into());
+    }
+
+    // ---- body ----
+    let mass_dry = car.f32_or("BASIC", "TOTALMASS", 1200.0);
+    let fuel_l = car.f32_or("FUEL", "FUEL", 0.0).max(0.0);
+    let inertia = car.vec3("BASIC", "INERTIA").map(Vec3::from).unwrap_or(Vec3::new(1.8, 1.2, 4.3));
+    let wb = susp.f32_or("BASIC", "WHEELBASE", 2.6);
+    let cgf = susp.f32_or("BASIC", "CG_LOCATION", 0.5);
+    let sv = susp.f32_or("HEADER", "VERSION", 1.0);
+    let secs = ["FRONT", "REAR"];
+    let track = secs.map(|s| susp.f32_or(s, "TRACK", 1.5));
+    let base_y = secs.map(|s| susp.f32_or(s, "BASEY", -0.1));
+    let coil = secs.map(|s| coilover(&susp, s));
+    let geo = secs.map(|s| geometry(&susp, s, sv));
+    let arb = [susp.f32_or("ARB", "FRONT", 0.0), susp.f32_or("ARB", "REAR", 0.0)];
+    if susp.str_or("REAR", "TYPE", "").eq_ignore_ascii_case("AXLE") {
+        notes.push("rear: rigid axle - evoview runs it as independent wheels (no axle body, no leaf springs)".into());
+    }
+
+    // ---- tyres: the default compound's size + carcass, EVO grip ----
+    let ci = tyres.f32("COMPOUND_DEFAULT", "INDEX").map_or(0, |v| v.max(0.0) as usize);
+    let ci = crate::envc::var("EVOVIEW_AC1_COMPOUND").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(ci);
+    let sec_of = |base: &str, n: usize| if n == 0 { base.to_string() } else { format!("{base}_{n}") };
+    let (tf, tr, ci) = if tyres.has(&sec_of("FRONT", ci)) { (sec_of("FRONT", ci), sec_of("REAR", ci), ci) } else { ("FRONT".to_string(), "REAR".to_string(), 0) };
+    let radius = [tyres.f32_or(&tf, "RADIUS", 0.31), tyres.f32_or(&tr, "RADIUS", 0.31)];
+    let width = [tyres.f32_or(&tf, "WIDTH", 0.22), tyres.f32_or(&tr, "WIDTH", 0.22)];
+    let total = mass_dry + fuel_l * 0.75;
+    let corner = [total * G * cgf * 0.5, total * G * (1.0 - cgf) * 0.5];
+    let p = crate::pkg::Package::open_filtered(pkg, &["content\\cars\\common_phsx\\"])
+        .map_err(|e| format!("the EVO tyres: {e}"))?;
+    let cat = super::tyremap::catalogue(&p);
+    if cat.is_empty() {
+        return Err("no EVO tyres (content\\cars\\common_phsx\\tyres) in the EVO install".into());
+    }
+    let mut tyre_models: [Option<TyreModel>; 2] = [None, None];
+    let mut thermal: [Option<crate::tyretherm::Data>; 2] = [None, None];
+    let mut tyre_map = [String::new(), String::new()];
+    for (ax, sec) in [&tf, &tr].into_iter().enumerate() {
+        let name = tyres.str_or(sec, "NAME", "");
+        let short = tyres.str_or(sec, "SHORT_NAME", "");
+        let dy0 = tyres.f32_or(sec, "DY0", 1.2);
+        let fz0 = tyres.f32_or(sec, "FZ0", 3000.0).max(100.0);
+        let ls = tyres.f32_or(sec, "LS_EXPY", 0.85);
+        let mu = dy0 * (corner[ax] / fz0).powf(ls - 1.0);
+        let class = super::tyremap::ac1_class(&name, &short, dy0);
+        let want = super::tyremap::Want { class, width: width[ax], radius: radius[ax], mu };
+        let t = super::tyremap::pick(&cat, &want).ok_or("no EVO tyre matched")?;
+        let td = p.read(p.by_path[&t.path]);
+        let Some((a, b)) = sub(&td, 4) else { return Err(format!("{}: no tyre model", t.path)) };
+        let g = |n: u32| f32_in(&td, a, b, n).unwrap_or(0.0);
+        let mut sctm = crate::sctm::Sctm::from_compound(&td).ok_or_else(|| format!("{}: no SCTM data", t.path))?;
+        // the AC1 wheel: its size and carcass
+        sctm.radius = radius[ax];
+        sctm.rate = tyres.f32(sec, "RATE").filter(|r| *r > 1000.0).unwrap_or(sctm.rate);
+        sctm.rate_prog = 0.0;
+        sctm.damping = tyres.f32(sec, "DAMP").filter(|r| *r > 0.0).unwrap_or(sctm.damping);
+        sctm.inertia = tyres.f32(sec, "ANGULAR_INERTIA").filter(|r| *r > 0.0).unwrap_or(sctm.inertia);
+        // AC1's HUB_MASS is the whole unsprung corner (no tyre mass of its own)
+        if geo[ax].hub_mass > 0.0 {
+            sctm.mass = 0.5;
+        }
+        tyre_models[ax] = Some(TyreModel { dy0: g(1), dx0: g(2), ls_y: g(3), ls_x: g(4), fz0: g(5), peak_deg: g(6), sctm: Some(sctm) });
+        let mut th = crate::tyretherm::Data::read(&td, &mut |c: &str| {
+            let k = c.to_ascii_lowercase().replace('/', "\\");
+            p.by_path.get(&k).map(|e| crate::carphys::read_curve(&p.read(*e))).unwrap_or_default()
+        });
+        if let Some(th) = th.as_mut() {
+            th.width = width[ax];
+            th.radius = radius[ax];
+            th.rim_radius = tyres.f32_or(sec, "RIM_RADIUS", th.rim_radius);
+        }
+        thermal[ax] = th;
+        let evo_mu = t.mu(corner[ax]);
+        tyre_map[ax] = format!("{} \"{name}\" {:.3}x{:.3} mu {mu:.3} @ {:.0} N -> {} ({}, {:.3}x{:.3}, EVO mu {evo_mu:.3})",
+            class.name(), width[ax], radius[ax], corner[ax], t.path.trim_start_matches(super::tyremap::ROOT), t.family, t.width, t.radius);
+    }
+    notes.push(format!("tyre compound {ci}: {} / {}", tyres.str_or(&tf, "NAME", "?"), tyres.str_or(&tr, "NAME", "?")));
+
+    // ---- the car frame ----
+    let cg_h = (0.5 * ((radius[0] - base_y[0]) + (radius[1] - base_y[1]))).clamp(0.15, 0.8);
+    let zf = (1.0 - cgf) * wb;
+    let zr = -cgf * wb;
+    let anchors = [
+        Vec3::new(-track[0] * 0.5, cg_h + base_y[0], zf),
+        Vec3::new(track[0] * 0.5, cg_h + base_y[0], zf),
+        Vec3::new(-track[1] * 0.5, cg_h + base_y[1], zr),
+        Vec3::new(track[1] * 0.5, cg_h + base_y[1], zr),
+    ];
+    let go = car.vec3("BASIC", "GRAPHICS_OFFSET").map(Vec3::from).unwrap_or(Vec3::ZERO);
+    let pitch = car.f32_or("BASIC", "GRAPHICS_PITCH_ROTATION", 0.0).to_radians();
+    let kn5_to_car = Mat4::from_translation(Vec3::new(0.0, cg_h, 0.0) + go) * Mat4::from_rotation_x(pitch);
+
+    // ---- engine ----
+    let power_file = eng.str_or("HEADER", "POWER_CURVE", "power.lut");
+    let mut torque = f.lut(&power_file);
+    torque.retain(|p| p.0.is_finite() && p.1.is_finite());
+    if torque.len() < 2 {
+        return Err(format!("{}: no power curve ({power_file})", dir.display()));
+    }
+    let idle = eng.f32_or("ENGINE_DATA", "MINIMUM", 900.0);
+    let mut limiter = eng.f32_or("ENGINE_DATA", "LIMITER", 0.0);
+    if limiter <= 0.0 {
+        // no limiter: where the curve ends (its last point with torque)
+        limiter = torque.iter().filter(|p| p.1 > 0.0).map(|p| p.0).fold(0.0, f32::max);
+        notes.push(format!("LIMITER 0: the power curve's end, {limiter:.0} rpm"));
+    }
+    let coast_rpm = eng.f32_or("COAST_REF", "RPM", limiter);
+    let coast_t = eng.f32_or("COAST_REF", "TORQUE", 0.0).abs();
+    let coast = if coast_t > 0.0 && coast_rpm > 0.0 { vec![(0.0, 0.0), (coast_rpm, coast_t), (coast_rpm * 2.0, coast_t * 2.0)] } else { Vec::new() };
+    let mut turbos = Vec::new();
+    for n in 0..8 {
+        let s = format!("TURBO_{n}");
+        if !eng.has(&s) {
+            break;
+        }
+        let t = Turbo {
+            max_boost: eng.f32_or(&s, "MAX_BOOST", 0.0),
+            wastegate: eng.f32_or(&s, "WASTEGATE", 0.0),
+            rpm_ref: eng.f32_or(&s, "REFERENCE_RPM", 0.0),
+            gamma_rpm: eng.f32_or(&s, "GAMMA", 1.0),
+            ctrl: Vec::new(),
+        };
+        if t.max_boost > 0.0 {
+            turbos.push(t);
+        }
+    }
+    if !turbos.is_empty() {
+        notes.push(format!("{} turbo(s), wastegate {:?}, no spool lag (LAG_UP / LAG_DN not modelled)", turbos.len(), turbos.iter().map(|t| t.wastegate).collect::<Vec<_>>()));
+        if f.files.keys().any(|k| k.starts_with("ctrl_turbo")) {
+            notes.push("turbo controllers (ctrl_turbo*.ini) not read: MAX_BOOST / WASTEGATE x rpm only".into());
+        }
+    }
+
+    // ---- drivetrain ----
+    let ty = dt.str_or("TRACTION", "TYPE", "RWD").to_ascii_uppercase();
+    let (traction, front_share) = match ty.as_str() {
+        "FWD" => (1, None),
+        "AWD" | "AWD2" => (3, Some(dt.f32_or("AWD", "FRONT_SHARE", 0.4).clamp(0.0, 1.0))),
+        _ => (0, None),
+    };
+    let count = dt.f32_or("GEARS", "COUNT", 0.0) as usize;
+    let gears: Vec<f32> = (1..=count.max(1)).filter_map(|n| dt.f32("GEARS", &format!("GEAR_{n}"))).filter(|r| *r > 0.0).collect();
+    let mut diff = crate::evophys::Diff {
+        power: dt.f32_or("DIFFERENTIAL", "POWER", 0.0),
+        coast: dt.f32_or("DIFFERENTIAL", "COAST", 0.0),
+        preload: dt.f32_or("DIFFERENTIAL", "PRELOAD", 0.0),
+        ..Default::default()
+    };
+    if diff.power >= 1.0 && diff.coast >= 1.0 {
+        diff.kind = crate::evophys::DiffKind::Spool;
+    }
+    let blip = profile(&dt, "AUTOBLIP", 0.0, dt.f32_or("AUTOBLIP", "LEVEL", 0.8), false);
+    let gearbox = Gearbox {
+        up_time: dt.f32_or("GEARBOX", "CHANGE_UP_TIME", 100.0),
+        dn_time: dt.f32_or("GEARBOX", "CHANGE_DN_TIME", 150.0),
+        cut_time: dt.f32_or("GEARBOX", "AUTO_CUTOFF_TIME", 0.0),
+        gas_cut: 0.0,
+        dual_clutch: false,
+        shifter: dt.f32_or("GEARBOX", "SUPPORTS_SHIFTER", 0.0) != 0.0,
+        inertia: dt.f32_or("GEARBOX", "INERTIA", 0.02),
+        protect: false,
+        protect_overrev: 0.0,
+        autoblip: !blip.is_empty(),
+        blip_electronic: dt.f32_or("AUTOBLIP", "ELECTRONIC", 0.0) != 0.0,
+        blip_path: String::new(),
+        blip,
+        lock_n: false,
+        protect_msg: false,
+        shift_window: dt.f32_or("GEARBOX", "VALID_SHIFT_RPM_WINDOW", 0.0),
+        window_gain: dt.f32_or("GEARBOX", "CONTROLS_WINDOW_GAIN", 0.0),
+        autoshifter: false,
+    };
+    let prof = |key: &str| {
+        let s = dt.str_or("AUTOCLUTCH", key, "NONE");
+        if s.eq_ignore_ascii_case("NONE") { Vec::new() } else { profile(&dt, &s, 1.0, 0.0, true) }
+    };
+    let clutch = Clutch {
+        inertia: 0.0,
+        max_torque: dt.f32("CLUTCH", "MAX_TORQUE").filter(|t| *t > 0.0).unwrap_or(450.0),
+        curve: Vec::new(),
+        auto_forced: dt.f32_or("AUTOCLUTCH", "FORCED_ON", 0.0) != 0.0,
+        auto_min_rpm: dt.f32("AUTOCLUTCH", "MIN_RPM").filter(|v| *v > 0.0).unwrap_or(1500.0),
+        auto_max_rpm: dt.f32("AUTOCLUTCH", "MAX_RPM").filter(|v| *v > 0.0).unwrap_or(2500.0),
+        auto_on_changes: dt.f32_or("AUTOCLUTCH", "USE_ON_CHANGES", 0.0) != 0.0,
+        up_profile: prof("UPSHIFT_PROFILE"),
+        down_profile: prof("DOWNSHIFT_PROFILE"),
+    };
+
+    // ---- brakes, aids ----
+    let br = crate::evophys::Brakes {
+        total: brakes.f32("DATA", "MAX_TORQUE").filter(|t| *t > 0.0).unwrap_or(2000.0),
+        front_bias: brakes.f32("DATA", "FRONT_SHARE").map(|b| if b > 1.0 { b * 0.01 } else { b }).unwrap_or(0.7),
+        handbrake: brakes.f32_or("DATA", "HANDBRAKE_TORQUE", 0.0),
+    };
+    let present = |s: &str| el.f32_or(s, "PRESENT", 0.0) != 0.0;
+    let active = |s: &str| el.f32_or(s, "ACTIVE", 0.0) != 0.0;
+    // AC1 ABS / TC: one level that cuts to 0 past the slip limit (level 0 = off)
+    let abs = present("ABS").then(|| {
+        let mut a = crate::evophys::Abs::default();
+        let sr = el.f32_or("ABS", "SLIP_RATIO_LIMIT", 0.15);
+        a.levels = vec![[0.0; 5], [sr, sr, 0.0, 0.0, 1.0]];
+        a.frequency = el.f32_or("ABS", "RATE_HZ", 50.0).max(1.0);
+        a.channels = 4;
+        a.min_speed = 20.0 / 3.6;
+        a.level = if active("ABS") { 1 } else { 0 };
+        a.mult = [1.0; 4];
+        a
+    });
+    let tc = present("TRACTION_CONTROL").then(|| {
+        let mut t = crate::evophys::Tc::default();
+        let sr = el.f32_or("TRACTION_CONTROL", "SLIP_RATIO_LIMIT", 0.15);
+        t.levels = vec![[0.0; 7], [sr, sr, 0.0, 0.0, 0.0, 0.0, 0.0]];
+        t.frequency = el.f32_or("TRACTION_CONTROL", "RATE_HZ", 50.0).max(1.0);
+        t.min_speed = el.f32_or("TRACTION_CONTROL", "MIN_SPEED_KMH", 0.0) / 3.6;
+        t.level = if active("TRACTION_CONTROL") { 1 } else { 0 };
+        t.mult = 1.0;
+        t
+    });
+
+    // ---- static ride (for the aero's height luts) ----
+    let unsprung = [0, 1].map(|ax| if geo[ax].hub_mass > 0.0 { geo[ax].hub_mass } else { 25.0 });
+    let sprung = (total - 2.0 * (unsprung[0] + unsprung[1])).max(100.0);
+    let sag = [0, 1].map(|ax| static_travel(&coil[ax], sprung * G * if ax == 0 { cgf } else { 1.0 - cgf } * 0.5));
+    let pickup = [car.f32_or("RIDE", "PICKUP_FRONT_HEIGHT", -0.3), car.f32_or("RIDE", "PICKUP_REAR_HEIGHT", -0.3)];
+    let ride = [0, 1].map(|ax| (cg_h + pickup[ax] - sag[ax]).max(0.0));
+    let (aero, aero_notes) = aero(&f, cgf, wb, ride);
+    notes.extend(aero_notes);
+
+    let mut p = Physics {
+        source: name.to_string(),
+        mass: total,
+        body_box: inertia,
+        wheelbase: wb,
+        cg_front: cgf,
+        track,
+        base_y,
+        coil: [0, 1].map(|ax| crate::carphys::Coilover {
+            spring: coil[ax].k,
+            bump: coil[ax].stop_up.range.max(0.01) + 0.03,
+            droop: coil[ax].stop_down.range.max(0.01),
+            bump_free: coil[ax].stop_up.range.max(0.003),
+            arb: arb[ax],
+        }),
+        geo,
+        steer_lock_deg: car.f32_or("CONTROLS", "STEER_LOCK", 360.0),
+        steer_ratio: car.f32_or("CONTROLS", "STEER_RATIO", 14.0),
+        ff_mult: car.f32_or("CONTROLS", "FFMULT", 0.0),
+        ff_gamma: 0.0,
+        idle_rpm: idle,
+        limiter_rpm: limiter,
+        limiter_raw: limiter,
+        torque,
+        turbos,
+        power_mult: 1.0,
+        tyre_radius: Some(radius[1]),
+        tyres: tyre_models,
+        thermal,
+        traction,
+        coilover: coil,
+        engine_inertia: eng.f32_or("ENGINE_DATA", "INERTIA", 0.1),
+        setup_source: String::new(),
+        align: [None, None],
+        gearbox,
+        clutch,
+        abs,
+        tc,
+        coast,
+        diff,
+        brakes: br,
+        limits: Default::default(),
+        engine_source: format!("{name} engine.ini + {power_file}"),
+        screen_name: car.str_or("INFO", "SCREEN_NAME", name),
+        mass_dry,
+        kg_per_l: 0.75,
+        fuel_l,
+        brake_base: br.total,
+        pressure: [None, None],
+        ride_h: [Some(ride[0]), Some(ride[1])],
+        wing: [None, None],
+        damper_lut: [None, None],
+        user_setup: String::new(),
+        electric: false,
+        gears,
+        reverse: dt.f32_or("GEARS", "GEAR_R", 0.0).abs(),
+        final_drive: dt.f32_or("GEARS", "FINAL", 4.0),
+        notes,
+        ac1: None,
+    };
+    let extra = Extra { anchors, front_share, kn5_to_car, cg_h, tyre_map };
+    p.ac1 = Some(Box::new(extra.clone()));
+    p.sanitise();
+    Ok((p, aero, extra))
+}
+
+/// aero.ini's wings at their default angle -> (front lift, rear lift,
+/// drag) per (m/s)^2, N; + downforce. `ride`: static ride height front /
+/// rear, m (the height luts' input).
+fn aero(f: &Files, cgf: f32, wb: f32, ride: [f32; 2]) -> ([f32; 3], Vec<String>) {
+    let a = f.ini("aero.ini");
+    let mut k = [0.0f32; 3];
+    let mut notes = Vec::new();
+    let (zf, zr) = ((1.0 - cgf) * wb, -cgf * wb);
+    for n in 0..16 {
+        let s = format!("WING_{n}");
+        if !a.has(&s) {
+            break;
+        }
+        let area = a.f32_or(&s, "CHORD", 1.0) * a.f32_or(&s, "SPAN", 1.0);
+        let pos = a.vec3(&s, "POSITION").map(Vec3::from).unwrap_or(Vec3::ZERO);
+        let ang = a.f32_or(&s, "ANGLE", 0.0);
+        let at = |key: &str| {
+            let l = f.lut(&a.str_or(&s, key, ""));
+            if l.is_empty() { None } else { Some(lut_at(&l, ang)) }
+        };
+        let cl = at("LUT_AOA_CL").unwrap_or(0.0) * a.f32_or(&s, "CL_GAIN", 1.0);
+        let cd = at("LUT_AOA_CD").unwrap_or(0.0) * a.f32_or(&s, "CD_GAIN", 1.0);
+        // the height luts at the ride height of the wing's end of the car
+        let front = ((pos.z - zr) / (zf - zr)).clamp(0.0, 1.0);
+        let h = ride[0] * front + ride[1] * (1.0 - front);
+        let gh = |key: &str| {
+            let l = f.lut(&a.str_or(&s, key, ""));
+            if l.is_empty() { 1.0 } else { lut_at(&l, h) }
+        };
+        let (gl, gd) = (gh("LUT_GH_CL"), gh("LUT_GH_CD"));
+        let kl = 0.5 * RHO * cl * area * gl;
+        let kd = 0.5 * RHO * cd * area * gd;
+        k[0] += kl * front;
+        k[1] += kl * (1.0 - front);
+        k[2] += kd;
+        notes.push(format!("aero {}: CL {cl:.3} x{gl:.2} CD {cd:.3} x{gd:.2} at {ang:.1} deg, {:.0}% front, h {:.0} mm", a.str_or(&s, "NAME", &s), front * 100.0, h * 1e3));
+    }
+    if a.sections().iter().any(|s| s.starts_with("DYNAMIC_CONTROLLER")) {
+        notes.push("aero: dynamic wing controllers (speed / brake driven angles) not modelled - default angles".into());
+    }
+    (k, notes)
+}
+
+fn sub(d: &[u8], want: u32) -> Option<(usize, usize)> {
+    let mut hit = None;
+    crate::proto::fields(d, 0, d.len(), |f, v| if f == want && hit.is_none() { hit = v.range() });
+    hit
+}
+
+fn f32_in(d: &[u8], a: usize, b: usize, want: u32) -> Option<f32> {
+    let mut hit = None;
+    crate::proto::fields(d, a, b, |f, v| if f == want { if let crate::proto::Val::F32(x) = v { hit = Some(x) } });
+    hit
+}
+
+/// `--ac1-check <ac1:car>`: the car as evoview's physics reads it.
+pub fn print_check(pkg: &Path, name: &str) {
+    let name = if super::is_ac1(name) { name.to_string() } else { format!("{}{name}", super::PREFIX) };
+    match load(pkg, &name) {
+        Err(e) => eprintln!("ac1-check: {e}"),
+        Ok((p, aero, x)) => {
+            println!("{} ({}): mass {:.0} kg ({:.0} dry + {:.0} l fuel), CG {:.0}% front {:.3} m high, wheelbase {:.3}, track {:.3}/{:.3}",
+                     name, p.screen_name, p.mass, p.mass_dry, p.fuel_l, p.cg_front * 100.0, x.cg_h, p.wheelbase, p.track[0], p.track[1]);
+            println!("  anchors {:?}", x.anchors.map(|a| [a.x, a.y, a.z]));
+            println!("  kn5 -> car {:?}", x.kn5_to_car.w_axis.truncate());
+            let pk = p.peak_torque();
+            println!("  engine idle {:.0} limiter {:.0} peak {:?} N m, {:.0} kW max, {} turbo(s), inertia {:.3}",
+                     p.idle_rpm, p.limiter_rpm, pk, {
+                         let mut best = 0.0f32;
+                         let mut r = p.idle_rpm;
+                         while r <= p.limiter_rpm { best = best.max(p.engine_torque(r, 1.0).unwrap_or(0.0) * r * 0.10472e-3); r += 50.0; }
+                         best
+                     }, p.turbos.len(), p.engine_inertia);
+            println!("  gears {:?} R {:.3} final {:.3}, traction {} front share {:?}, diff {:?}", p.gears, p.reverse, p.final_drive, p.traction, x.front_share, p.diff);
+            println!("  steer lock {:.0} deg ratio {:.1} -> {:.1} deg at the wheel, ffmult {:.2}", p.steer_lock_deg, p.steer_ratio, p.wheel_lock_deg(), p.ff_mult);
+            for ax in 0..2 {
+                let c = &p.coilover[ax];
+                println!("  {} {:?} k {:.0} prog {:.0} rod {:.3} stops +{:.3}/-{:.3} @ {:.0} damp {:.0}/{:.0} fast {:.0}/{:.0} arb {:.0} hub {:.1} kg camber {:.2} mr {:.2} camber gain {:.2} deg/10cm",
+                         ["front", "rear"][ax], p.geo[ax].kind, c.k, c.k_prog, c.collar, c.stop_up.range, c.stop_down.range, c.stop_up.force,
+                         c.damper.slow_bump, c.damper.slow_rebound, c.damper.fast_bump, c.damper.fast_rebound, p.coil[ax].arb, p.geo[ax].hub_mass,
+                         p.geo[ax].static_camber, p.geo[ax].motion_ratio(), p.geo[ax].camber_gain().to_degrees() * 0.1);
+                println!("  tyre {}: {}", ["front", "rear"][ax], x.tyre_map[ax]);
+            }
+            println!("  brakes {:.0} N m, {:.0}% front, handbrake {:.0}; ABS {}; TC {}", p.brakes.total, p.brakes.front_bias * 100.0, p.brakes.handbrake,
+                     p.abs.as_ref().map_or("none".into(), |a| format!("{:?} level {}", a.levels.get(1), a.level)),
+                     p.tc.as_ref().map_or("none".into(), |t| format!("{:?} level {}", t.levels.get(1), t.level)));
+            println!("  aero front {:.4} rear {:.4} drag {:.4} N/(m/s)^2 = {:.0} N downforce, {:.0} N drag at 200 km/h; ride {:?} mm",
+                     aero[0], aero[1], aero[2], (aero[0] + aero[1]) * 3086.4, aero[2] * 3086.4, p.ride_h.map(|h| h.map(|v| (v * 1e3) as i32)));
+            println!("  clutch {:.0} N m forced {} on-changes {} up {:?} down {:?}; box up {:.0} dn {:.0} cut {:.0} ms, shifter {}, blip {:?}",
+                     p.clutch.max_torque, p.clutch.auto_forced, p.clutch.auto_on_changes, p.clutch.up_profile, p.clutch.down_profile,
+                     p.gearbox.up_time, p.gearbox.dn_time, p.gearbox.cut_time, p.gearbox.shifter, p.gearbox.blip);
+            for n in &p.notes {
+                println!("  note: {n}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coilover_maps_rod_packer_and_stops() {
+        let s = Ini::parse(b"[FRONT]\nSPRING_RATE=11708\nPROGRESSIVE_SPRING_RATE=10000\nROD_LENGTH=0.180\nBUMP_STOP_RATE=50000\nBUMPSTOP_UP=0.100\nBUMPSTOP_DN=0.085\nPACKER_RANGE=0.200\nDAMP_BUMP=3500\nDAMP_FAST_BUMP=2100\nDAMP_FAST_BUMPTHRESHOLD=0.100\nDAMP_REBOUND=5500\nDAMP_FAST_REBOUND=0\nDAMP_FAST_REBOUNDTHRESHOLD=0\n");
+        let c = coilover(&s, "FRONT");
+        assert_eq!(c.collar, 0.18);
+        // the packer (0.2 - 0.18 = 0.02 m of travel) touches before the bump stop (0.1)
+        assert!((c.stop_up.range - 0.02).abs() < 1e-6);
+        assert_eq!(c.stop_down.range, 0.085);
+        // fall-backs: fast rebound = slow, threshold 0.2
+        assert_eq!(c.damper.fast_rebound, 5500.0);
+        assert_eq!(c.damper.fast_threshold_rebound, 0.2);
+        // AC1's spring: (t pk + k) t with t = x + rod
+        let x = 0.01f32;
+        let t = x + 0.18;
+        assert!((c.force(x, 0.0).0 - (t * 10000.0 + 11708.0) * t).abs() < 0.5);
+        // a static travel that holds 2700 N sits just under the packer
+        let s0 = static_travel(&c, 2700.0);
+        assert!(s0 > 0.0 && s0 < 0.02, "{s0}");
+    }
+
+    #[test]
+    fn geometry_applies_rim_offset_inboard() {
+        let s = Ini::parse(b"[FRONT]\nTYPE=DWB\nRIM_OFFSET=0.037\nWBCAR_TOP_FRONT=0.38, 0.12, 0.13\nWBCAR_TOP_REAR=0.38, 0.12, -0.16\nWBCAR_BOTTOM_FRONT=0.45, -0.07, -0.03\nWBCAR_BOTTOM_REAR=0.42, -0.08, -0.39\nWBTYRE_TOP=0.15, 0.11, -0.03\nWBTYRE_BOTTOM=0.10, -0.10, 0.0\nHUB_MASS=27\nSTATIC_CAMBER=-0.4\n");
+        let g = geometry(&s, "FRONT", 2.0);
+        assert_eq!(g.kind, SuspKind::DoubleWishbone);
+        let (pf, _, ball) = g.low.unwrap();
+        assert!((pf.x - (0.45 - 0.037)).abs() < 1e-6);
+        assert!((ball.x - (0.10 - 0.037)).abs() < 1e-6);
+        assert_eq!(g.hub_mass, 27.0);
+        assert!(g.kingpin().is_some());
+        // version 1: no offset
+        let g1 = geometry(&s, "FRONT", 1.0);
+        assert!((g1.low.unwrap().0.x - 0.45).abs() < 1e-6);
+    }
+
+    #[test]
+    fn profiles() {
+        let d = Ini::parse(b"[DOWNSHIFT_PROFILE]\nPOINT_0=50\nPOINT_1=280\nPOINT_2=600\n");
+        assert_eq!(profile(&d, "DOWNSHIFT_PROFILE", 1.0, 0.0, true), vec![(0.0, 1.0), (0.05, 0.0), (0.28, 0.0), (0.6, 1.0)]);
+        assert!(profile(&d, "NONE", 1.0, 0.0, true).is_empty());
+    }
+}

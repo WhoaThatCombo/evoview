@@ -601,6 +601,10 @@ fn main() {
             }
             return;
         }
+        // [ac1 physics] --ac1-tyres / --ac1-check <car> [--track <ac1 track>]
+        if ac1::diag(&path, &args, &flag) {
+            return;
+        }
         if args.iter().any(|a| a == "--sctm-dump") {
             return sctm::dump(&path);
         }
@@ -1447,16 +1451,30 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     }
     let (mut scene, mut car_vfs, ai_vfs, ai_place) = match replayscene::Scene::build_race(pkg, base, track, car_id, &ai_models, &ai_own) {
         Ok(s) => s,
+        // [ac1 physics] AC1 content the scene loader cannot read: a physics-only scene
+        Err(e) if ac1::is_ac1(track) || ac1::is_ac1(car_id) => match ac1::drive::scene(pkg, base, track, car_id) {
+            Ok(s) => {
+                println!("ac1: the scene loader said: {e}");
+                s
+            }
+            Err(e2) => {
+                eprintln!("could not load: {e}; ac1: {e2}");
+                std::process::exit(1);
+            }
+        },
         Err(e) => {
             eprintln!("could not load: {e}");
             std::process::exit(1);
         }
     };
     crate::perf::stamp("scene built");
-    let phys = carphys::Physics::read(&mut car_vfs);
+    // [ac1 physics] an AC1 car: physics + aero from its own data; an AC1 track's collision
+    let ac1_car = ac1::drive::physics(pkg, car_id);
+    ac1::drive::ensure_track_env(&mut scene, track);
+    let phys = match &ac1_car { Some((p, _)) => Some(p.clone()), None => carphys::Physics::read(&mut car_vfs) };
     let phys_pits = phys.clone();
-    let aero = phys.as_ref().map(|p| lapsim::aero(&mut car_vfs, p)).unwrap_or_default();
-    let aero_maps = phys.as_ref().and_then(|p| lapsim::aero_maps(&mut car_vfs, p)).map(std::sync::Arc::new);
+    let aero = match &ac1_car { Some((_, a)) => *a, None => phys.as_ref().map(|p| lapsim::aero(&mut car_vfs, p)).unwrap_or_default() };
+    let aero_maps = if ac1_car.is_some() { None } else { phys.as_ref().and_then(|p| lapsim::aero_maps(&mut car_vfs, p)).map(std::sync::Arc::new) };
     let env = scene.car.track_env.as_deref();
     let Some(coll) = env.and_then(|e| e.collision.as_ref()) else {
         eprintln!("{track}: no collision surfaces found");
