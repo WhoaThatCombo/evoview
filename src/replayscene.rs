@@ -48,6 +48,8 @@ pub struct Slot {
     /// The model's drivable cameras (cockpit, dash, bonnet, bumper, its
     /// chase cameras), the cockpit first: the replay cycles through them
     pub cams: Vec<crate::fxdata::CarCam>,
+    /// the model's audio_events (carsound.rs: the replay's sound for it)
+    pub audio: Vec<(String, u32, String)>,
     /// Coarser LODs of body meshes (load.rs CAR_LODS): (the LOD0 mesh in
     /// `meshes`, switch distance, the LOD's mesh). Not in `meshes`: only
     /// carcull.rs draws them, in place of LOD0 on far cars.
@@ -135,6 +137,8 @@ impl Wheels {
                         s.push((tel.steer_deg / 13.0).to_radians().clamp(-0.6, 0.6));
                     }
                     None => {
+                        // (no telemetry here: the wheels roll at the car's speed)
+                        spin += rep.speed(ci, t) / 0.34 * dt;
                         s.push(*s.last().unwrap_or(&0.0));
                     }
                 }
@@ -553,6 +557,7 @@ impl Scene {
                     skel: None,
                     cockpit: None,
                     cams: Vec::new(),
+                    audio: Vec::new(),
                     lods: Vec::new(),
                 }),
             }
@@ -722,6 +727,7 @@ impl Scene {
                         c.iter().find(|c| c.name.eq_ignore_ascii_case("cockpit")).or_else(|| c.iter().find(|c| c.mode == 1)).cloned()
                     });
                     s.cams = loaded.car.fx.as_ref().map_or(Vec::new(), |f| f.actor.cameras.iter().filter(|c| c.drivable).cloned().collect());
+                    s.audio = loaded.car.fx.as_ref().map_or(Vec::new(), |f| f.actor.audio_events.clone());
                     if let Some(c) = s.cockpit.as_ref() {
                         s.cams.retain(|x| x.name != c.name);
                         s.cams.insert(0, c.clone());
@@ -1289,6 +1295,7 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
         skel: None,
         cockpit: None,
         cams: Vec::new(),
+        audio: Vec::new(),
         lods: Vec::new(),
     };
     let ident = Mat4::IDENTITY.to_cols_array();

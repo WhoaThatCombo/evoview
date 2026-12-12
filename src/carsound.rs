@@ -1,7 +1,10 @@
 //! The driven car's sound on a track (`--drive-car`): the game's own FMOD
 //! events, fed the game's own inputs from the drive model (trackdrive.rs).
 //!
-//! ⚠ What made the replay engine (audio.rs) sound wrong: it fed the engine
+//! Replays use it too (render.rs `rep_snd`, `replay_feed`): the watched
+//! car as the player, the others as AI voices.
+//!
+//! ⚠ What made the old replay engine (audio.rs, gone) sound wrong: it fed the engine
 //! event only `speed` and `gear`, after a probe that guessed the name "rpm"
 //! concluded there was no engine-speed input. There is - it is `rpms` - and
 //! the event also takes throttle_position, torque, limiter, boost, gear_up /
@@ -160,19 +163,94 @@ pub struct AiCar<'a> {
     pub model: &'a str,
     /// the feed's `car_pos`
     pub pos: [f32; 3],
-    pub td: &'a crate::trackdrive::TrackDrive,
+    pub src: AiSrc<'a>,
+}
+
+/// Where an AI car's feed comes from: a driven car (race.rs), or one made
+/// already (a replay's recorded car, `replay_feed`).
+pub enum AiSrc<'a> {
+    Drive(&'a crate::trackdrive::TrackDrive),
+    Feed(Feed),
 }
 
 impl AiCar<'_> {
     pub fn feed(&self) -> Feed {
-        let mut f = self.td.sound_feed(false);
-        let p = self.td.pose();
-        f.car_pos = self.pos;
-        f.car_vel = self.td.vel().to_array();
-        f.car_fwd = p.forward.to_array();
-        f.car_up = p.up.to_array();
-        f
+        match &self.src {
+            AiSrc::Drive(td) => {
+                let mut f = td.sound_feed(false);
+                let p = td.pose();
+                f.car_pos = self.pos;
+                f.car_vel = td.vel().to_array();
+                f.car_fwd = p.forward.to_array();
+                f.car_up = p.up.to_array();
+                f
+            }
+            AiSrc::Feed(f) => Feed { car_pos: self.pos, ..*f },
+        }
     }
+
+    fn gear(&self) -> i32 {
+        match &self.src {
+            AiSrc::Drive(td) => td.gear,
+            AiSrc::Feed(f) => f.gear,
+        }
+    }
+}
+
+/// A recorded car's feed (replays): what the recording holds - rpm, the
+/// pedals, the gear, the speed, where it is and how it moves. There is no
+/// torque or boost on record: the load follows the throttle, with the
+/// overrun below zero off it. None where the car is not in the session.
+pub fn replay_feed(rep: &crate::replay::Replay, car: usize, t: f32) -> Option<Feed> {
+    let p = rep.sample(car, t)?;
+    if p.pos.length_squared() < 1.0 {
+        return None; // (a car not in the session sits at the origin)
+    }
+    let vel = match (rep.sample(car, (t - 0.05).max(0.0)), rep.sample(car, t + 0.05)) {
+        (Some(a), Some(b)) if a.pos.distance(b.pos) < 12.0 => (b.pos - a.pos) / 0.1,
+        _ => glam::Vec3::ZERO,
+    };
+    let kmh = rep.speed(car, t) * 3.6;
+    // The recorded rpm only where the recorded wheels agree with the speed
+    // on screen: in long online sessions the telemetry and the positions
+    // drift apart by up to a lap (Laguna Seca 30 min: braking to 76 km/h
+    // on record while the car is drawn at 250), and an engine note that
+    // does not match the picture is worse than a made-up one.
+    let tl = rep.telemetry(car, t).filter(|tl| {
+        let wheel = tl.wheel.iter().sum::<f32>() / 4.0 * 0.34 * 3.6;
+        tl.rpm > 1.0 && (wheel - kmh).abs() < 15.0 + 0.15 * kmh
+    });
+    // Only the recording player's own car has rpm and gear in an online
+    // session; the others read 0. Theirs come from the speed through a
+    // generic six-speed racing gearbox, the pedals from the acceleration.
+    let (rpm, gear, thr, brk) = if let Some(tl) = tl {
+        (tl.rpm, tl.gear as i32 - 1, tl.throttle.clamp(0.0, 1.0), tl.brake.clamp(0.0, 1.0))
+    } else if kmh < 3.0 {
+        (1000.0, 0, 0.0, 0.0)
+    } else {
+        const TOP: [f32; 6] = [100.0, 140.0, 175.0, 210.0, 245.0, 290.0];
+        let g = TOP.iter().position(|&v| kmh < v * 0.97).unwrap_or(TOP.len() - 1);
+        let acc = (rep.speed(car, t + 0.15) - rep.speed(car, (t - 0.15).max(0.0))) / 0.3;
+        ((7800.0 * kmh / TOP[g]).max(if g == 0 { 1500.0 } else { 4000.0 }), g as i32 + 1,
+         if acc > -1.0 { (acc / 4.0 + 0.2).clamp(0.0, 1.0) } else { 0.0 },
+         ((-acc - 3.0) / 10.0).clamp(0.0, 1.0))
+    };
+    Some(Feed {
+        rpm,
+        throttle: thr,
+        brake: brk,
+        gear,
+        speed_kmh: kmh,
+        load_pct: if thr > 0.02 { thr * 100.0 } else if rpm > 2500.0 { -40.0 } else { 0.0 },
+        boost: thr * (rpm / 6000.0).min(1.0),
+        grip: 1.0,
+        wheel_radius: 0.34,
+        car_pos: (p.pos + p.up * 0.5).to_array(),
+        car_vel: vel.to_array(),
+        car_fwd: p.forward.to_array(),
+        car_up: p.up.to_array(),
+        ..Default::default()
+    })
 }
 
 impl CarSound {
@@ -538,7 +616,7 @@ impl CarSound {
             if want && v.inst.is_none() {
                 if let Some(e) = self.ai.events.iter().find(|e| e.0.eq_ignore_ascii_case(c.model)).and_then(|e| e.1.as_deref()) {
                     v.inst = fm.spawn(e);
-                    v.last_gear = c.td.gear;
+                    v.last_gear = c.gear();
                     v.shift_t = 9.0;
                     self.ai.starts += 1;
                 }
@@ -645,4 +723,49 @@ pub fn sound_test(pkg: &Path, model: &str, out: &Path) {
     s.stop_all();
     s.fmod.release();
     println!("sound test: {} written", out.display());
+}
+
+/// `--replay-sound <file.rpy> --pkg content.kspkg [--car n] [--time t]
+/// [--secs s] [--wav out.wav]`: a replay's sound as the viewer plays it -
+/// car n from a chase position 6 m behind, the nearest others as voices -
+/// rendered offline, with the watched car's rpm logged once a second.
+pub fn replay_sound_test(pkg: &Path, rep: &crate::replay::Replay, car: usize, t0: f32, secs: f32, out: &Path) {
+    let Some(model) = rep.cars.get(car).and_then(|c| c.model.clone()) else {
+        eprintln!("no car {car}");
+        return;
+    };
+    let mut s = match CarSound::new(pkg, &model, &[], Some(out)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return;
+        }
+    };
+    let dt = s.fmod.block_seconds();
+    let (mut t, mut log) = (t0, t0);
+    while t < t0 + secs {
+        let mut f = replay_feed(rep, car, t).unwrap_or_default();
+        let fwd = glam::Vec3::from(f.car_fwd);
+        f.cam_pos = (glam::Vec3::from(f.car_pos) - fwd * 6.0 + glam::Vec3::Y * 1.5).to_array();
+        f.cam_fwd = fwd.to_array();
+        f.cam_up = [0.0, 1.0, 0.0];
+        let feeds: Vec<Option<Feed>> = (0..rep.cars.len()).map(|k| if k == car { None } else { replay_feed(rep, k, t) }).collect();
+        let cars: Vec<AiCar> = rep.cars.iter().zip(&feeds).map(|(c, fd)| AiCar {
+            name: "", model: c.model.as_deref().unwrap_or(""),
+            pos: fd.map_or([0.0, -1.0e6, 0.0], |x| x.car_pos),
+            src: AiSrc::Feed(fd.unwrap_or_default()),
+        }).collect();
+        s.update_ai(&cars, f.cam_pos, dt);
+        s.update(&f, dt);
+        if t >= log {
+            log += 1.0;
+            let live = s.ai.voices.iter().filter(|v| v.inst.is_some()).count();
+            let near = feeds.iter().flatten().map(|x| glam::Vec3::from(x.car_pos).distance(glam::Vec3::from(f.cam_pos))).fold(f32::INFINITY, f32::min);
+            println!("  t {t:6.1}  {:5.0} rpm  g{}  {:3.0} km/h  thr {:.2}  ({live} other engine(s), nearest {near:.0} m)", f.rpm, f.gear, f.speed_kmh, f.throttle);
+        }
+        t += dt;
+    }
+    s.stop_all();
+    s.fmod.release();
+    println!("replay sound: {} written", out.display());
 }

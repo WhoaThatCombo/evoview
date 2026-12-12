@@ -970,7 +970,7 @@ impl Race {
     pub fn sound_cars(&self) -> Vec<crate::carsound::AiCar<'_>> {
         self.ai.iter().map(|a| {
             let p = a.td.pose();
-            crate::carsound::AiCar { name: a.name, model: &a.td.slot.model, pos: (p.pos + p.up * 0.5).to_array(), td: &a.td }
+            crate::carsound::AiCar { name: a.name, model: &a.td.slot.model, pos: (p.pos + p.up * 0.5).to_array(), src: crate::carsound::AiSrc::Drive(&a.td) }
         }).collect()
     }
 }

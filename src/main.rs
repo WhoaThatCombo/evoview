@@ -75,7 +75,6 @@ mod install;
 mod bench;
 mod submit;
 mod perf;
-mod audio;
 mod carsound;
 mod load;
 mod parts;
@@ -423,6 +422,15 @@ fn main() {
         let pkg = PathBuf::from(flag("--pkg").expect("--sound-test needs --pkg content.kspkg"));
         let out = PathBuf::from(flag("--wav").unwrap_or_else(|| format!("{model}_sound.wav")));
         return carsound::sound_test(&pkg, &model, &out);
+    }
+    if let Some(file) = flag("--replay-sound") {
+        let pkg = PathBuf::from(flag("--pkg").expect("--replay-sound needs --pkg content.kspkg"));
+        let rep = replay::Replay::load(std::path::Path::new(&file)).expect("replay");
+        let car = flag("--car").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let t = flag("--time").and_then(|v| v.parse().ok()).unwrap_or(30.0);
+        let secs = flag("--secs").and_then(|v| v.parse().ok()).unwrap_or(20.0);
+        let out = PathBuf::from(flag("--wav").unwrap_or_else(|| "replay_sound.wav".into()));
+        return carsound::replay_sound_test(&pkg, &rep, car, t, secs, &out);
     }
     if let Some(model) = flag("--fmodprobe-all") {
         let pkg = PathBuf::from(flag("--pkg").expect("--fmodprobe-all needs --pkg content.kspkg"));

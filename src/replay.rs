@@ -955,6 +955,12 @@ impl Replay {
             let mid = (lo + hi) / 2;
             if stamp(mid) < t { lo = mid + 1; } else { hi = mid; }
         }
+        // A long session keeps telemetry for only part of it (Laguna Seca,
+        // 30 min: from about 4 min in): outside that the nearest frame was
+        // returned, minutes off - frozen dials, brake lights and engine note
+        if (stamp(lo) - t).abs() > 0.5 {
+            return None;
+        }
         let b = &self.data[c.base_off + lo * BASE..c.base_off + (lo + 1) * BASE];
         Some(Telemetry {
             rpm: f16(b, 0),

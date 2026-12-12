@@ -2758,25 +2758,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // online chat being typed (Shift+Enter or Numpad / opens it)
     let mut chat_input: Option<String> = None;
     let mut pedals = (0.0f32, 0.0f32, None::<f32>, 0.0f32);
-    // Engine audio, only for replays - there is nothing to sound like when
-    // looking at a parked car.
-    let mut engine = match (opts.playback.is_some(), opts.pkg.as_ref()) {
-        (true, Some(pkg)) => match crate::audio::Engine::new(&crate::audio::game_dir(pkg)) {
-            Ok(mut e) => {
-                // Sound is on by default now that it is the game's own mix.
-                // headless runs (--bench, --drive-test) are silent
-                e.muted = std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--drive-test");
-                println!("engine sound {} (M toggles)",
-                         if e.muted { "muted" } else { "on, via the game's FMOD" });
-                Some(e)
-            }
-            Err(err) => {
-                eprintln!("no engine sound: {err}");
-                None
-            }
-        },
-        _ => None,
-    };
 
     // The driven car's sound (carsound.rs): the game's FMOD with every bank
     // the car's events use, fed by the drive model. --no-sound / M mute.
@@ -2789,6 +2770,20 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // capture sets; the handle moves to the render thread once, whole
     unsafe impl Send for SendSnd {}
     let mut car_snd: Option<crate::carsound::CarSound> = None;
+    // A replay's sound: the watched car's (carsound.rs, as driving: engine
+    // inside / outside, wheels, wind) built on a thread for its model and
+    // rebuilt when the watched car is another model, the old one playing
+    // meanwhile; the nearest other cars' engines as its AI voices.
+    // M mutes; --no-sound / --bench / EVOVIEW_NO_SOUND: none.
+    let rep_snd_on = opts.playback.is_some() && opts.pkg.is_some() && crate::envc::var_os("EVOVIEW_NO_SOUND").is_none()
+        && !std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--drive-test");
+    let mut rep_snd: Option<(String, crate::carsound::CarSound)> = None;
+    let mut rep_snd_job: Option<(String, std::thread::JoinHandle<SendSnd>)> = None;
+    let mut rep_snd_failed: std::collections::HashSet<String> = Default::default();
+    let mut rep_muted = false;
+    if rep_snd_on {
+        println!("replay sound: the game's FMOD, the watched car and the nearest others (M mutes)");
+    }
     let mut car_snd_job = match (opts.track_drive.as_ref(), opts.pkg.as_ref()) {
         (Some(td), Some(pkg)) if crate::envc::var_os("EVOVIEW_NO_SOUND").is_none() => {
             let evs = car.fx.as_ref().map_or(Vec::new(), |f| f.actor.audio_events.clone());
@@ -3702,12 +3697,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                             println!("sound {}", if s.muted { "muted" } else { "on" });
                                         }
                                     }
-                                    KeyCode::KeyM if engine.is_some() => {
-                                        if let Some(e) = engine.as_mut() {
-                                            e.muted = !e.muted;
-                                            println!("sound {}",
-                                                if e.muted { "muted" } else { "on" });
+                                    KeyCode::KeyM if opts.playback.is_some() => {
+                                        rep_muted = !rep_muted;
+                                        if let Some((_, s)) = rep_snd.as_mut() {
+                                            s.muted = rep_muted;
                                         }
+                                        println!("sound {}", if rep_muted { "muted" } else { "on" });
                                     }
                                     KeyCode::Enter if opts.track_drive.is_some() => {
                                         // drop the car where the camera is, facing its way
@@ -5826,31 +5821,59 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 r.draw(&mut hud, &mut rcluster, &pb.replay, &drivers, watched, play_t, playing,
                                        play_speed, &cam, cur, aspect, dt);
                             }
-                            if let Some((ci, model)) = drivers.get(watched).cloned() {
-                                // Swap the engine bank when the watched car
-                                // changes; the read happens off-thread.
-                                if let (Some(e), Some(pkg)) =
-                                    (engine.as_mut(), opts.pkg.as_ref()) {
-                                    e.load_car(pkg, &model);
-                                    e.poll();
-                                    e.set_inside(
-                                        follow == crate::camera::Follow::Onboard);
-                                }
-                                if let Some(t) = pb.replay.telemetry(ci, play_t) {
-                                    // Feed the engine note. Quieter from
-                                    // outside the car than from the cockpit,
-                                    // and silent while paused.
-                                    if let Some(e) = engine.as_ref() {
-                                        let gain = if !playing { 0.0 }
-                                            else if follow == crate::camera::Follow::Onboard { 1.0 }
-                                            else { 0.6 };
-                                        // The event wants road speed and gear,
-                                        // not rpm. Limiter is derived: the bank
-                                        // has no rpm input to notice it itself.
-                                        let kmh = pb.replay.speed(ci, play_t) * 3.6;
-                                        let lim = if t.rpm > 7600.0 { 1.0 } else { 0.0 };
-                                        e.update(kmh, t.gear, lim, gain);
+                            if let (Some((ci, model)), Some(pkg), true) = (drivers.get(watched).cloned(), opts.pkg.as_ref(), rep_snd_on) {
+                                let want = model.to_ascii_lowercase();
+                                if rep_snd_job.as_ref().map_or(false, |j| j.1.is_finished()) {
+                                    let (m, h) = rep_snd_job.take().unwrap();
+                                    match h.join() {
+                                        Ok(SendSnd(Ok(mut s))) => {
+                                            s.muted = rep_muted;
+                                            s.volume = crate::envc::var("EVOVIEW_VOLUME").ok().and_then(|v| v.parse().ok()).unwrap_or(0.25);
+                                            rep_snd = Some((m, s)); // (the old one released here)
+                                        }
+                                        Ok(SendSnd(Err(e))) => {
+                                            eprintln!("replay sound {m}: {e}");
+                                            rep_snd_failed.insert(m);
+                                        }
+                                        Err(_) => { rep_snd_failed.insert(m); }
                                     }
+                                }
+                                if rep_snd_job.is_none() && rep_snd.as_ref().map_or(true, |s| s.0 != want) && !rep_snd_failed.contains(&want) {
+                                    let evs = pb.slots.iter().find(|s| s.cars.contains(&ci)).map_or(Vec::new(), |s| s.audio.clone());
+                                    let (pkg, m) = (pkg.clone(), want.clone());
+                                    if let Ok(h) = std::thread::Builder::new().name("replay sound".into())
+                                        .spawn(move || SendSnd(crate::carsound::CarSound::new(&pkg, &m, &evs, None))) {
+                                        rep_snd_job = Some((want.clone(), h));
+                                    }
+                                }
+                                if let Some((m, s)) = rep_snd.as_mut() {
+                                    let cam_fwd = view_forward(view_proj);
+                                    let up_row = view_proj.row(1).truncate();
+                                    let cam_up = (up_row - cam_fwd * up_row.dot(cam_fwd)).normalize_or_zero();
+                                    // the watched car (while its model's sound is
+                                    // the one loaded; silent while paused)
+                                    let mine = *m == want && playing;
+                                    let mut f = crate::carsound::replay_feed(&pb.replay, ci, play_t)
+                                        .filter(|_| mine).unwrap_or_default();
+                                    f.cam_pos = eye.to_array();
+                                    f.cam_fwd = cam_fwd.to_array();
+                                    f.cam_up = if cam_up == glam::Vec3::ZERO { [0.0, 1.0, 0.0] } else { cam_up.to_array() };
+                                    f.onboard = INTERIOR.load(std::sync::atomic::Ordering::Relaxed);
+                                    if !mine {
+                                        f.car_pos = [0.0, -1.0e6, 0.0]; // (out of earshot)
+                                    }
+                                    // every other car as a voice, in a fixed order
+                                    // (the watched one, and any not on track, far off)
+                                    let feeds: Vec<Option<crate::carsound::Feed>> = drivers.iter().enumerate()
+                                        .map(|(k, d)| if k == watched || !playing { None } else { crate::carsound::replay_feed(&pb.replay, d.0, play_t) })
+                                        .collect();
+                                    let cars: Vec<crate::carsound::AiCar> = drivers.iter().zip(feeds.iter()).map(|(d, fd)| crate::carsound::AiCar {
+                                        name: "", model: &d.1,
+                                        pos: fd.map_or([0.0, -1.0e6, 0.0], |x| x.car_pos),
+                                        src: crate::carsound::AiSrc::Feed(fd.unwrap_or_default()),
+                                    }).collect();
+                                    s.update_ai(&cars, f.cam_pos, dt);
+                                    s.update(&f, dt);
                                 }
                             }
                         }
