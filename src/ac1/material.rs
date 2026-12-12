@@ -12,14 +12,14 @@
 //!
 //! | AC1                         | evoview                                     |
 //! |-----------------------------|---------------------------------------------|
-//! | ksDiffuse / ksAmbient       | base colour tint: 2 x max(diffuse, 0.8 x ambient), max 1 (0.5 = a full albedo) |
+//! | ksDiffuse / ksAmbient       | base colour tint: 2.5 x max(diffuse, 0.8 x ambient), max 1 (0.4 = a full albedo) |
 //! | ksSpecularEXP, ksSpecular   | roughness: (2 / (exp + 2))^1/4, toward 0.9 as ksSpecular goes to 0 |
 //! | fresnelC                    | F0 -> Reflectance (F0 = 0.16 x r^2)          |
 //! | fresnelMaxLevel + isAdditive 2, a painted part | clear coat         |
 //! | strong fresnelC, dim diffuse | metal                                       |
 //! | txDiffuse / txNormal        | base colour / normal map                    |
 //! | txDetail (useDetail, detailUVMultiplier) | detail x where the base alpha is low (cars; the paint colour of Kunos cars) |
-//! | ksMultilayer txMask + txDetailR/G/B | splat map + Red/Green/Blue layers projected in world space at multR/G/B tiles a metre, x base x magicMult (tracks) |
+//! | ksMultilayer txMask + txDetailR/G/B | splat map + Red/Green/Blue layers projected in world space at multR/G/B tiles a metre, x base x magicMult x 2.5 (tracks) |
 //! | blend mode 1 / alpha tested | blendMode 1 (alpha) / 2 (cutout at ksAlphaRef) |
 //!
 //! Not mapped: txMaps (the multimap's per-texel specular / gloss /
@@ -62,7 +62,8 @@ pub fn pbr(m: &Material) -> Pbr {
     let fresnel_c = p("fresnelC", 0.0).clamp(0.0, 1.0);
     let fresnel_max = p("fresnelMaxLevel", 0.0).max(0.0);
     let additive = p("isAdditive", 0.0);
-    let tint = (2.0 * diffuse.max(0.8 * ambient)).clamp(0.02, 1.0);
+    // AC1's sun is ~2.5x its ambient unit: ksDiffuse 0.4 is a full albedo
+    let tint = (2.5 * diffuse.max(0.8 * ambient)).clamp(0.02, 1.0);
     let from_exp = (2.0 / (exp + 2.0)).powf(0.25).clamp(0.08, 1.0);
     let k = (spec * 2.0).clamp(0.0, 1.0);
     let mut rough = 0.9 + (from_exp - 0.9) * k;
@@ -199,7 +200,18 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
                 "UberMaterial".into()
             };
             let has_alb = bind(&mut slots, "txDiffuse", "Base_BaseColorMap");
-            bind(&mut slots, "txNormal", "Base_NormalMap");
+            // ksPerPixelNM_UVMult: the maps tiled diffuseMult / normalMult
+            // times (0 = once); a normal map tiled other than the base is
+            // left out
+            let uvmult = sh.contains("uvmult");
+            let dm = prop(m, "diffuseMult").unwrap_or(0.0);
+            let nm = prop(m, "normalMult").unwrap_or(0.0);
+            if uvmult && dm > 0.0 {
+                colors.insert("Base_UVscale".into(), vec![dm, dm]);
+            }
+            if !uvmult || (nm <= 0.0 && dm <= 0.0) || (nm - dm).abs() < 1e-3 {
+                bind(&mut slots, "txNormal", "Base_NormalMap");
+            }
             if has_alb {
                 params.insert("Modulation_BaseBaseColor".into(), 1.0);
             }
@@ -227,12 +239,19 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
                     }
                 }
                 params.insert("Splatmap_DisableRestrictBlendToTwoLayers".into(), 1.0);
-                // AC1: base x (the layers by the mask) x magicMult
+                // AC1: base x (the layers by the mask) x magicMult - in
+                // gamma space, lit by ksAmbient + ksDiffuse over 1: two
+                // mid-grey maps multiplied in linear came out near black
+                // (Nordschleife's tarmac); 2.5 stands in for AC1's light
                 params.insert("Detail_Enable".into(), 1.0);
-                params.insert("Detail_BaseColorMultiplier".into(), magic);
+                params.insert("Detail_BaseColorMultiplier".into(), (2.5 * magic).min(4.0));
+                // x the mask's mean r + g + b (track.rs, once the mask is read)
+                params.insert("ac1MaskSum".into(), 1.0);
             } else if prop(m, "useDetail").unwrap_or(0.0) > 0.5 || sh.contains("nmdetail") {
-                // a detail map multiplied over the base: Red layer alone at
-                // the detail scale, re-tinted by the base
+                // a detail map multiplied over the base (AC1: where the base
+                // map's alpha is low): the Red layer alone at the detail
+                // scale, x the base. track.rs drops it again when the base
+                // map has no alpha (ac1DetailMasked: AC1 shows no detail there)
                 let k = prop(m, "detailUVMultiplier").unwrap_or(0.0);
                 if k > 0.0 && bind(&mut slots, "txDetail", "Red_BaseColorMap") {
                     params.insert("Red_Enable".into(), 1.0);
@@ -241,7 +260,8 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
                     params.insert("Splatmap_UseConstant".into(), 1.0);
                     colors.insert("Splatmap_Constant".into(), vec![1.0, 0.0, 0.0]);
                     params.insert("Detail_Enable".into(), 1.0);
-                    params.insert("Detail_BaseColorMultiplier".into(), 2.0);
+                    params.insert("Detail_BaseColorMultiplier".into(), 1.0);
+                    params.insert("ac1DetailMasked".into(), 1.0);
                 }
             }
             if glass {
@@ -299,7 +319,7 @@ mod tests {
         let rubber = pbr(&mat("ksPerPixelMultiMap", &[("ksAmbient", 0.15), ("ksDiffuse", 0.05), ("ksSpecular", 0.1),
             ("ksSpecularEXP", 10.0)], &[], 0, false));
         assert!(rubber.rough > 0.7 && rubber.metal == 0.0 && rubber.coat == 0.0);
-        assert!(rubber.tint < 0.3);
+        assert!(rubber.tint < 0.35);
     }
 
     #[test]
@@ -309,7 +329,8 @@ mod tests {
             names.push(n.to_string());
             Some(names.len() - 1)
         };
-        let glass = mat("ksPerPixelReflection", &[("ksDiffuse", 0.1)], &[("txDiffuse", "EXT_Glass.dds")], 1, false);
+        let mut glass = mat("ksPerPixelReflection", &[("ksDiffuse", 0.1)], &[("txDiffuse", "EXT_Glass.dds")], 1, false);
+        glass.name = Name::from("EXT_Glass");
         let g = map(&glass, "ac1/x/EXT_Glass", &mut tex, For::Car);
         assert_eq!(g.shader.as_deref(), Some("VehicleGlass"));
         assert_eq!(g.params["HasBaseColorMap"], 1.0);

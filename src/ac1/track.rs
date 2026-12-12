@@ -6,7 +6,8 @@
 //!
 //! Hidden as the game hides them: inactive nodes (and all under them),
 //! meshes marked invisible or not renderable (the physics surfaces
-//! `1ROAD`, `1KERB` ..., AC_POBJECTs, camera-facing helpers). A mesh's LOD
+//! `1ROAD`, `1KERB` ..., AC_POBJECTs, camera-facing helpers), and the
+//! marker boxes (AC_START_n, AC_PIT_n, AC_TIME_n ...). A mesh's LOD
 //! range (lod in / lod out) goes to evoview's per-mesh LOD as it is.
 //!
 //! No sky, weather or lighting data is read: evoview's own track defaults
@@ -19,6 +20,14 @@ use crate::load::{Loaded, Skeleton};
 use rustyac_content::kn5::Kn5;
 use rustyac_content::track_files::TrackFiles;
 use std::path::{Path, PathBuf};
+
+/// The game's marker objects (AC_START_n, AC_PIT_n, AC_TIME_n,
+/// AC_HOTLAP_START_n, AC_AUDIO_*: boxes that only mark a place): never drawn.
+/// The pit crew (AC_CREW_*) is real scenery.
+pub fn is_marker(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    u.starts_with("AC_") && !u.starts_with("AC_CREW")
+}
 
 /// The layouts a track folder has (`models_<layout>.ini`), in name order.
 pub fn layouts(dir: &Path) -> Vec<String> {
@@ -102,7 +111,7 @@ pub fn load(folder: &str, layout: Option<&str>) -> Result<Loaded, String> {
         let ki = kn5s.len();
         let stem = model.file.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
         let place = placement(model.position, model.rotation);
-        let shown = kn5scene::shown(&k, &|_| false);
+        let shown = kn5scene::shown(&k, &|i| is_marker(&k.nodes[i].name.display()));
         let world = kn5scene::worlds(&k);
         let mut reader = k.reader().map_err(|e| format!("{}: {e}", model.file.display()))?;
         let mut n_here = 0usize;
@@ -234,6 +243,32 @@ pub fn load(folder: &str, layout: Option<&str>) -> Result<Loaded, String> {
     if !missing.is_empty() || !not_found.is_empty() {
         println!("ac1 track {tag}: {} texture(s) unreadable, {} not in any kn5", missing.len(), not_found.len());
     }
+    // ksMultilayer: AC1 SUMS the layers by the mask (r + g + b can be ~2 on
+    // a road), track.wgsl averages them: the mask's mean sum scales the
+    // re-tint back up
+    for m in materials.iter_mut() {
+        if m.params.get("ac1MaskSum").copied().unwrap_or(0.0) > 0.5 {
+            if let Some(sum) = m.slots.get("SplatMap").and_then(|&i| textures.get(i)).and_then(|t| mean_rgb(t, &blob)) {
+                let k = (sum[0] + sum[1] + sum[2]).clamp(1.0, 3.0);
+                if let Some(v) = m.params.get_mut("Detail_BaseColorMultiplier") {
+                    *v = (*v * k).min(6.0);
+                }
+            }
+        }
+    }
+    // a detail AC1 masks by the base map's alpha: none where that map has
+    // no alpha (BC1)
+    for m in materials.iter_mut() {
+        if m.params.get("ac1DetailMasked").copied().unwrap_or(0.0) > 0.5 {
+            let opaque = m.slots.get("Base_BaseColorMap").and_then(|&i| textures.get(i)).map_or(true, |t| t.format == "bc1");
+            if opaque {
+                for k in ["Red_Enable", "Detail_Enable", "Splatmap_UseConstant"] {
+                    m.params.remove(k);
+                }
+                m.slots.remove("Red_BaseColorMap");
+            }
+        }
+    }
     let n_meshes = meshes.len();
     let mut car = Car::from_parts(meshes, textures, materials, blob);
     car.tex_src = tex_src;
@@ -249,6 +284,44 @@ pub fn load(folder: &str, layout: Option<&str>) -> Result<Loaded, String> {
     println!("ac1 track {tag}: {n_meshes} mesh(es) ({hidden} hidden), {} material(s), {} texture(s) in {:.1}s",
         car.materials.len(), car.textures.len(), t0.elapsed().as_secs_f32());
     Ok(Loaded { car, skeleton: Skeleton::build(Vec::new()), animations: Vec::new() })
+}
+
+/// A texture's mean colour (0..1 per channel, as stored) from its smallest
+/// level of at least 4x4.
+fn mean_rgb(t: &crate::asset::TextureEntry, blob: &[u8]) -> Option<[f32; 3]> {
+    let mut off = t.data[0] as usize;
+    let mut pick = None;
+    for l in &t.levels {
+        if l.width >= 4 && l.height >= 4 {
+            pick = Some((off, l));
+        }
+        off += l.bytes as usize;
+    }
+    let (at, l) = pick?;
+    let bytes = blob.get(at..at + l.bytes as usize)?;
+    let (w, h) = (l.width as usize, l.height as usize);
+    let mut px = vec![0u32; w * h];
+    match t.format.as_str() {
+        "bc1" => texture2ddecoder::decode_bc1(bytes, w, h, &mut px).ok()?,
+        "bc3" => texture2ddecoder::decode_bc3(bytes, w, h, &mut px).ok()?,
+        "bc7" => texture2ddecoder::decode_bc7(bytes, w, h, &mut px).ok()?,
+        "rgba8" => {
+            for (p, c) in px.iter_mut().zip(bytes.chunks_exact(4)) {
+                *p = u32::from_le_bytes([c[2], c[1], c[0], c[3]]);
+            }
+        }
+        _ => return None,
+    }
+    let mut s = [0.0f32; 3];
+    for p in &px {
+        // B G R A
+        let [b, g, r, _] = p.to_le_bytes();
+        s[0] += r as f32;
+        s[1] += g as f32;
+        s[2] += b as f32;
+    }
+    let n = (px.len() as f32 * 255.0).max(1.0);
+    Some([s[0] / n, s[1] / n, s[2] / n])
 }
 
 // ---- stand-in physics ------------------------------------------------------
@@ -417,6 +490,12 @@ mod tests {
         let out: Vec<f32> = (0..4).map(|c| (0..4).map(|r| p[r] * m[r * 4 + c]).sum()).collect();
         assert!((out[0] - 10.0).abs() < 1e-5 && (out[1] - 2.0).abs() < 1e-5 && (out[2] + 4.0).abs() < 1e-5, "{out:?}");
         assert_eq!(placement([0.0; 3], [0.0; 3]), kn5scene::ID);
+    }
+
+    #[test]
+    fn markers() {
+        assert!(is_marker("AC_START_0") && is_marker("AC_PIT_12") && is_marker("ac_time_1_L") && is_marker("AC_AUDIO_BRIDGE_1"));
+        assert!(!is_marker("AC_CREW_3_LOD-FULL") && !is_marker("PIT_wall") && !is_marker("GRASS_AC_1"));
     }
 
     #[test]
