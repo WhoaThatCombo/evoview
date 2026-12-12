@@ -1690,6 +1690,10 @@ pub fn racing_line_layout(pkg: &std::path::Path, track: &str, layout: Option<&st
 
 /// Where to start: the racing line's first point, heading along it.
 pub fn spawn_point(pkg: &std::path::Path, track: &str) -> Option<(Vec3, f32)> {
+    // ac1: an AC1 track starts at its AC_START_0 (src/ac1/track.rs)
+    if crate::ac1::parse(track).is_some() {
+        return crate::ac1::track::start(track);
+    }
     let pts = racing_line(pkg, track);
     if let (Some(&a), Some(&b)) = (pts.first(), pts.get(5).or(pts.last())) {
         let d = b - a;

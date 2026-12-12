@@ -2039,7 +2039,11 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
                           + nov * sqrt(nol * nol * (1.0 - a2) + a2), 1e-5);
         let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - voh, 5.0);
         // the map's shadows, and the cumulus deck's on the ground
-        let shadow = sun_shadow(in.world, ng) * cloud_shadow_at(in.world);
+        var shadow = sun_shadow(in.world, ng) * cloud_shadow_at(in.world);
+        // ac1: ksTree cards (track.rs bit 8): shadows only part-darken them
+        if ((u32(mat.extra.w + 0.5) & 256u) != 0u) {
+            shadow = max(shadow, 0.65);
+        }
         // AO micro-shadow on the sun term
         let ms = mix(1.0, pow(clamp(nol / max(sqrt(1.0 - s.ao), 0.001), 0.0, 1.0), 2.0), 0.5);
         color = (s.albedo * fd + d_ggx * vis * f * mat.extra.z * ks) * nol * sun_e * shadow * ms;

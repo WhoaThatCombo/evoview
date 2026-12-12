@@ -1219,6 +1219,11 @@ fn race_cars(pkg: &Path, base: Option<&Path>, model: &str, ai: &[String], own: &
 /// A car's vfs: from the package, else a mod car (Saved Games/ACE/mods/
 /// <model>.kspkg) on the base game.
 fn open_car(pkg: &Path, model: &str, base: Option<&Path>) -> Result<crate::load::Vfs, String> {
+    // ac1: an AC1 car folder (load::load draws it from its kn5)
+    if let Some((folder, _)) = crate::ac1::parse(model) {
+        let dir = crate::ac1::car_dir(&folder).ok_or_else(|| format!("{model}: not in the AC1 install"))?;
+        return crate::load::car_dir_vfs(&dir, &[]);
+    }
     match crate::load::package_vfs(pkg, model, base) {
         Ok(v) => Ok(v),
         Err(e) => {

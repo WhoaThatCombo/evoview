@@ -16,6 +16,13 @@
 
 use std::path::{Path, PathBuf};
 
+// visuals (kn5 -> evoview scene)
+pub mod car;
+pub mod kn5scene;
+pub mod material;
+pub mod texture;
+pub mod track;
+
 /// The prefix that marks an AC1 car or track name.
 pub const PREFIX: &str = "ac1:";
 

@@ -1557,7 +1557,11 @@ impl TrackMatUniform {
                 | (((blend == Blend::Alpha) as u32) << 6)
                 // bit 7: TrafficVehicleMaterial - the vehicle splat, and the
                 // instance's body colour on its paint (track.wgsl)
-                | ((vehicle as u32) << 7)) as f32,
+                | ((vehicle as u32) << 7)
+                // bit 8 (ac1): ksTree's crossed cards - the sun's shadow only
+                // part-darkens them (AC1 lights trees mostly by ambient; the
+                // cards shadowing each other drew black wedges)
+                | (((p("ac1SoftShadow", 0.0) > 0.5) as u32) << 8)) as f32,
         ];
         u.flags = [
             if s.base_n.is_some() { 1.0 } else { 0.0 },

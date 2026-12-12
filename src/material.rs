@@ -1754,7 +1754,8 @@ impl Materials {
                 }
             } else if extra_mode > 2.5 {
                 let d = m.color(&["detailMultiplier"], [8.0, 8.0, 0.0, 0.0]);
-                d[0].abs().max(1.0)
+                // ac1: negative = AC1's detail (masked by the base alpha, shader.wgsl)
+                if m.param(&["ac1DetailMasked"], 0.0) > 0.5 { -d[0].abs().max(1.0) } else { d[0].abs().max(1.0) }
             } else {
                 0.0
             };
