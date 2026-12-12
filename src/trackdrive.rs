@@ -810,6 +810,8 @@ impl TrackDrive {
             front_share: match p.map_or(0, |p| p.traction) {
                 1 => 1.0,
                 2 => 0.5,
+                // [ac1 physics] an AC1 AWD: its [AWD] FRONT_SHARE
+                3 if p.and_then(|p| p.ac1.as_ref()).and_then(|x| x.front_share).is_some() => p.and_then(|p| p.ac1.as_ref()).and_then(|x| x.front_share).unwrap(),
                 3 => 0.4,
                 4 => 0.6,
                 _ => 0.0,
@@ -822,7 +824,9 @@ impl TrackDrive {
         };
         if rig {
             if let Some(p) = td.phys.as_ref().filter(|p| p.tyres.iter().all(|t| t.and_then(|t| t.sctm).is_some())) {
-                let mut rc = crate::rigcar::RigCar::new(p, td.slot.centres, td.h, td.max_steer, td.front_share, [0.0; 3]);
+                // [ac1 physics] an AC1 car: its wheel centres from its data
+                let centres = p.ac1.as_ref().map_or(td.slot.centres, |x| x.anchors);
+                let mut rc = crate::rigcar::RigCar::new(p, centres, td.h, td.max_steer, td.front_share, [0.0; 3]);
                 if player {
                     println!("rigcar: per-wheel rigid-body physics on");
                     // the last cockpit values for this car, then test overrides
@@ -1643,6 +1647,10 @@ impl TrackDrive {
 /// runs where no GP-Strecke ground was loaded, so the car fell out of the
 /// world at the start.
 pub fn racing_line(pkg: &std::path::Path, track: &str) -> Vec<Vec3> {
+    // [ac1 physics] an AC1 track: its ai/fast_lane.ai
+    if crate::ac1::is_ac1(track) {
+        return crate::ac1::trackdata::load(track).map(|t| t.racing_line()).unwrap_or_default();
+    }
     let lay = crate::envc::var("EVOVIEW_LAYOUT").ok().map(|l| l.to_lowercase()).or_else(crate::load::loaded_layout);
     if let Some(l) = lay.as_deref() {
         let pts = racing_line_layout(pkg, track, Some(l));
@@ -1656,6 +1664,10 @@ pub fn racing_line(pkg: &std::path::Path, track: &str) -> Vec<Vec3> {
 /// The racing line of `layout` (e.g. "nordschleife"), or the track's GP one.
 pub fn racing_line_layout(pkg: &std::path::Path, track: &str, layout: Option<&str>) -> Vec<Vec3> {
     use crate::proto::fields;
+    // [ac1 physics] an AC1 track (its layout is in the name: ac1:<track>/<layout>)
+    if crate::ac1::is_ac1(track) {
+        return racing_line(pkg, track);
+    }
     let Ok(p) = crate::pkg::Package::open_filtered(pkg, &[&format!("content\\tracks\\{}\\", track.to_lowercase())]) else {
         return Vec::new();
     };
@@ -1690,6 +1702,10 @@ pub fn racing_line_layout(pkg: &std::path::Path, track: &str, layout: Option<&st
 
 /// Where to start: the racing line's first point, heading along it.
 pub fn spawn_point(pkg: &std::path::Path, track: &str) -> Option<(Vec3, f32)> {
+    // [ac1 physics] an AC1 track: AC_HOTLAP_START_0 / AC_START_0 / AC_PIT_0
+    if crate::ac1::is_ac1(track) {
+        return crate::ac1::trackdata::load(track).ok()?.spawn();
+    }
     let pts = racing_line(pkg, track);
     if let (Some(&a), Some(&b)) = (pts.first(), pts.get(5).or(pts.last())) {
         let d = b - a;

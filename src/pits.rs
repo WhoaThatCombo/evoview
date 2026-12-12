@@ -217,6 +217,10 @@ impl PitLane {
     /// The track's pit lane: from content.kspkg, or a loose mod track's
     /// folder (None: the track has none).
     pub fn load(pkg: &std::path::Path, track: &str) -> Option<PitLane> {
+        // [ac1 physics] an AC1 track: AC_PIT_n / AC_START_n + ai/pit_lane.ai
+        if crate::ac1::is_ac1(track) {
+            return crate::ac1::trackdata::load(track).ok().map(|t| t.pit_lane());
+        }
         let p = TrackFiles::open(pkg, track)?;
         let all_keys = p.keys();
         let norm = |s: &str| s.to_lowercase().replace('/', "\\");

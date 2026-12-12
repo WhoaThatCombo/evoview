@@ -16,6 +16,34 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod cardata;
+pub mod drive;
+pub mod fastlane;
+pub mod ini;
+pub mod trackdata;
+pub mod tyremap;
+
+/// The physics side's command-line checks (no window, no GPU):
+/// `--ac1-tyres` lists the EVO tyre catalogue the AC1 tyres are matched
+/// against; `--ac1-check <ac1 car>` prints the car as evoview's physics
+/// sees it; `--ac1-track <ac1 track>` its ground, spawn, timing and line.
+/// True when one ran.
+pub fn diag(pkg: &Path, args: &[String], flag: &dyn Fn(&str) -> Option<String>) -> bool {
+    if args.iter().any(|a| a == "--ac1-tyres") {
+        tyremap::print_catalogue(pkg);
+        return true;
+    }
+    if let Some(car) = flag("--ac1-check") {
+        cardata::print_check(pkg, &car);
+        return true;
+    }
+    if let Some(track) = flag("--ac1-track") {
+        trackdata::print_check(&track);
+        return true;
+    }
+    false
+}
+
 /// The prefix that marks an AC1 car or track name.
 pub const PREFIX: &str = "ac1:";
 
