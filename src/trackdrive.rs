@@ -809,6 +809,11 @@ impl TrackDrive {
             tyres: p.map_or([None, None], |p| p.tyres),
             front_share: match p.map_or(0, |p| p.traction) {
                 1 => 1.0,
+                // the data's centre split; a clutch AWD drives one axle and
+                // couples the other through its clutches
+                2 if p.and_then(|p| p.awd.as_ref()).map_or(false, |a| a.front_share > 0.0) => p.and_then(|p| p.awd.as_ref()).unwrap().front_share,
+                3 if p.and_then(|p| p.awd.as_ref()).map_or(false, |a| !a.clutches.is_empty()) => 0.0,
+                4 if p.and_then(|p| p.awd.as_ref()).map_or(false, |a| !a.clutches.is_empty()) => 1.0,
                 2 => 0.5,
                 // [ac1 physics] an AC1 AWD: its [AWD] FRONT_SHARE
                 3 if p.and_then(|p| p.ac1.as_ref()).and_then(|x| x.front_share).is_some() => p.and_then(|p| p.ac1.as_ref()).and_then(|x| x.front_share).unwrap(),
@@ -1185,6 +1190,14 @@ impl TrackDrive {
                     f(v);
                 }
             }
+        }
+    }
+
+    /// The other cars on track (position, velocity): the rig car drives in
+    /// their wakes.
+    pub fn set_wakes(&mut self, w: Vec<(Vec3, Vec3)>) {
+        if let Some((rc, _)) = self.rig.as_mut() {
+            rc.wakes = w;
         }
     }
 

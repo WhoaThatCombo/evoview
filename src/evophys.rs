@@ -275,18 +275,210 @@ impl Diff {
     }
 }
 
-/// BrakesData {1 totalTorque, 2 frontBias (%), 3 handBrakeTorque}
-#[derive(Clone, Copy, Debug)]
+/// BrakesData {1 totalTorque, 2 frontBias (%), 3 handBrakeTorque, 6/7
+/// front/rear BrakeDiscData[], 12/13 front/rear compound path[]}
+#[derive(Clone, Debug)]
 pub struct Brakes {
     pub total: f32,
     pub front_bias: f32,
     pub handbrake: f32,
+    /// the disc compounds, front and rear (inline f6 / f7, first entry)
+    pub discs: [Option<BrakeDisc>; 2],
+    /// f12 / f13: a .brakes file each, which replaces the inline compound
+    pub disc_paths: [Option<String>; 2],
+    /// the setup's brake ducts FL FR RL RR (CarSetup f1 f3 f3[]): each
+    /// replaces its disc's coolTransfer (fn 0x1422d2fe0)
+    pub ducts: Vec<f32>,
 }
 
 impl Default for Brakes {
     // the game's own fallbacks (fn 0x1420d4c70): 2000 N m, 70 % front
     fn default() -> Self {
-        Brakes { total: 2000.0, front_bias: 0.7, handbrake: 0.0 }
+        Brakes { total: 2000.0, front_bias: 0.7, handbrake: 0.0, discs: [None, None], disc_paths: [None, None], ducts: Vec::new() }
+    }
+}
+
+/// BrakeDiscData (a .brakes file, or BrakesData f6/f7): one disc + pad.
+/// Defaults are the game's record (fn 0x1422d22f0) for a car without one.
+#[derive(Clone, Debug)]
+pub struct BrakeDisc {
+    /// 1 convection W/K per m^2 at rest (the setup's brake duct replaces it)
+    pub cool_transfer: f32,
+    /// 2 share of the friction power that heats the disc
+    pub torque_k: f32,
+    /// 3 convection gain per km/h
+    pub cool_speed: f32,
+    /// 4 extra convection per unit of wetness
+    pub rain_cool: f32,
+    pub emissivity: f32,
+    /// 6 disc area, m^2
+    pub surface: f32,
+    /// 7 deg C above which wear grows with the cube of the temperature
+    pub t_ref_wear: f32,
+    /// 8 / 9 heat capacities (J/K) of the surface and of the core
+    pub cap: f32,
+    pub core_cap: f32,
+    /// 10 / 11 surface-core conduction W/(m K) over a thickness m
+    pub conductivity: f32,
+    pub thickness: f32,
+    /// 12 pad friction against disc temperature (deg C -> torque factor)
+    pub perf_path: String,
+    pub perf: Vec<(f32, f32)>,
+    /// 13-16 below this pad thickness (mm) the pad loses grip and area
+    pub perf_decrease_mm: f32,
+    pub gamma_mm: f32,
+    pub mu_reduction_mm: f32,
+    pub area_reduction_mm: f32,
+    /// 17-20 mm, and mm per unit of wear work
+    pub pad_mm: f32,
+    pub disc_mm: f32,
+    pub disc_rate: f32,
+    pub pad_rate: f32,
+}
+
+impl Default for BrakeDisc {
+    fn default() -> Self {
+        BrakeDisc {
+            cool_transfer: 0.8, torque_k: 0.6, cool_speed: 0.8, rain_cool: 0.8, emissivity: 0.7, surface: 0.4,
+            t_ref_wear: 600.0, cap: 100.0, core_cap: 1600.0, conductivity: 38.0, thickness: 0.02,
+            perf_path: String::new(), perf: Vec::new(),
+            perf_decrease_mm: 15.0, gamma_mm: 1.5, mu_reduction_mm: 0.01, area_reduction_mm: 0.15,
+            pad_mm: 30.0, disc_mm: 30.0, disc_rate: 0.2, pad_rate: 0.2,
+        }
+    }
+}
+
+impl BrakeDisc {
+    pub fn read(d: &[u8], a: usize, b: usize) -> BrakeDisc {
+        let mut o = BrakeDisc::default();
+        // proto3: a field the file lacks is 0 in the game
+        let g = |f| f32_at(d, a, b, f).unwrap_or(0.0);
+        o.cool_transfer = g(1);
+        o.torque_k = g(2);
+        o.cool_speed = g(3);
+        o.rain_cool = g(4);
+        o.emissivity = g(5);
+        o.surface = g(6);
+        o.t_ref_wear = g(7);
+        o.cap = g(8);
+        o.core_cap = g(9);
+        o.conductivity = g(10);
+        o.thickness = g(11);
+        fields(d, a, b, |f, v| {
+            if f == 12 {
+                if let Some((x, y)) = v.range() {
+                    o.perf_path = String::from_utf8_lossy(&d[x..y]).into_owned();
+                }
+            }
+        });
+        o.perf_decrease_mm = g(13);
+        o.gamma_mm = g(14);
+        o.mu_reduction_mm = g(15);
+        o.area_reduction_mm = g(16);
+        o.pad_mm = g(17);
+        o.disc_mm = g(18);
+        o.disc_rate = g(19);
+        o.pad_rate = g(20);
+        o
+    }
+
+    /// the pad's grip at `t` deg C: the curve, linear between points,
+    /// clamped at the ends; no curve (under two points) = 1
+    pub fn perf_at(&self, t: f32) -> f32 {
+        let c = &self.perf;
+        if c.len() < 2 {
+            return 1.0;
+        }
+        if t <= c[0].0 {
+            return c[0].1;
+        }
+        for w in c.windows(2) {
+            if t <= w[1].0 {
+                let f = (t - w[0].0) / (w[1].0 - w[0].0).max(1e-6);
+                return w[0].1 + (w[1].1 - w[0].1) * f;
+            }
+        }
+        c[c.len() - 1].1
+    }
+}
+
+/// One brake's live state (brake system +0x360 + i*0x18): surface and core
+/// temperature deg C, pad and disc thickness mm, and its convection
+/// coefficient (+0x8f0: surface x cool transfer, or x the setup's duct).
+#[derive(Clone, Copy, Debug)]
+pub struct BrakeHeat {
+    pub t: f32,
+    pub core: f32,
+    pub pad: f64,
+    pub disc: f64,
+    pub conv: f32,
+}
+
+impl BrakeHeat {
+    pub fn new(d: &BrakeDisc, air: f32, duct: Option<f32>) -> BrakeHeat {
+        BrakeHeat { t: air, core: air, pad: d.pad_mm as f64, disc: d.disc_mm as f64, conv: d.surface * duct.unwrap_or(d.cool_transfer) }
+    }
+
+    /// The disc's radiated power, W (FUN_1422d2100; the tyre beside it takes
+    /// a share, tyretherm brake_transfer).
+    pub fn radiation(&self, d: &BrakeDisc, air: f32) -> f32 {
+        let (t, a) = ((self.t + 273.15).powi(2), (air + 273.15).powi(2));
+        (t * t - a * a) * 5.67e-8 * d.emissivity * d.surface
+    }
+
+    /// The pedal's torque factor for a worn pad (fn 0x1422d2ed0): under
+    /// perfDecreaseMM the pedal curve bends, x^((perf - pad) gamma + 1).
+    pub fn pedal(&self, d: &BrakeDisc, x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        let pd = d.perf_decrease_mm as f64;
+        if self.pad < pd {
+            x.powf((pd - self.pad) as f32 * d.gamma_mm + 1.0)
+        } else {
+            x
+        }
+    }
+
+    /// One step of fn 0x1422d3960 (heat) and 0x1422d3da0 (wear). `torque`
+    /// is the brake's torque this step (scaled here by the pad's grip, as
+    /// the game does), `omega` the wheel's spin rad/s, `kmh` the car's
+    /// speed, `wet` the wheel's wetness, `wear` the session's wear rate
+    /// (0 = none).
+    pub fn step(&mut self, d: &BrakeDisc, torque: &mut f32, omega: f32, kmh: f32, air: f32, wet: f32, wear: f32, dt: f32) {
+        let pd = d.perf_decrease_mm as f64;
+        let mut area = 1.0f32;
+        if pd <= self.pad {
+            *torque *= d.perf_at(self.t);
+        } else if self.pad <= 0.0 {
+            *torque = 0.0;
+        } else {
+            let x = (pd - self.pad) as f32;
+            area = (1.0 - x * d.area_reduction_mm).max(0.3);
+            *torque *= (d.perf_at(self.t) - x * d.mu_reduction_mm).max(0.1);
+        }
+        let h = (d.rain_cool * d.surface * wet + self.conv) * (kmh * d.cool_speed + 1.0);
+        let mut q = (air - self.t) * h * area;
+        let (ta, td) = ((air + 273.15).powi(2), (self.t + 273.15).powi(2));
+        q += (ta * ta - td * td) * 5.67e-8 * d.emissivity * d.surface * area;
+        q += omega.abs() * *torque * d.torque_k;
+        let cond = if d.thickness > 0.0 { (self.core - self.t) * d.conductivity * d.surface / d.thickness * area } else { 0.0 };
+        q += cond;
+        if d.core_cap > 0.0 {
+            self.core -= cond * dt / d.core_cap;
+        }
+        if d.cap > 0.0 {
+            self.t += dt * q / d.cap;
+        }
+        if wear > 0.0 {
+            let r = self.t / d.t_ref_wear.max(1.0);
+            let hot = (r * r * r - 1.0).max(0.0) * wear;
+            let w = omega.abs() as f64 * (hot + wear) as f64 * dt as f64 * 2.5e-7 * *torque as f64;
+            if self.disc > 0.0 {
+                self.disc -= (d.disc_rate as f64 * w) as f32 as f64;
+            }
+            if self.pad > 0.0 {
+                self.pad -= (d.pad_rate as f64 * w) as f32 as f64;
+            }
+        }
     }
 }
 
@@ -302,6 +494,17 @@ impl Brakes {
             out.front_bias = if p <= 1.0 { p } else { p * 0.01 };
         }
         out.handbrake = f32_at(d, a, b, 3).unwrap_or(0.0);
+        for (ax, (fc, fp)) in [(6u32, 12u32), (7, 13)].into_iter().enumerate() {
+            if let Some((x, y)) = sub(d, a, b, fc) {
+                out.discs[ax] = Some(BrakeDisc::read(d, x, y));
+            }
+            if let Some((x, y)) = sub(d, a, b, fp) {
+                let t = String::from_utf8_lossy(&d[x..y]).into_owned();
+                if !t.is_empty() {
+                    out.disc_paths[ax] = Some(t);
+                }
+            }
+        }
         out
     }
 
@@ -466,6 +669,346 @@ impl Tc {
     }
 }
 
+/// ESP as the game runs it, the player's car only (step FUN_142380300,
+/// init FUN_14237fe90, level FUN_142380240, wheel lever FUN_14237faa0).
+/// CarData f7 ElectronicsData f4 ESPData {1 frequencyHz, 2 minSpeedKmh, 3
+/// settings[] ESPSettingsData}; the setup's ElectronicsSettings f6 esc picks
+/// the level (default 0; a level with gain 0 is off). Wheels here in the
+/// game's order FL FR RL RR; yaw and steer positive turning right.
+///
+/// Every 1 / frequency s: target yaw = steer (normalised) x lerp(steer_gain
+/// -> min_steer_gain by speed / steer_gain_max_speed); err = target - yaw;
+/// intensity = clamp(|err| gain). Past the dead zone it brakes the inner
+/// rear (x oversteer_gain, only while the rears' slip sum < max_slip_ratio)
+/// or the outer front (x understeer_gain), each / its yaw lever arm (m);
+/// a rear correction past brake_perc_activation also brakes the rest at
+/// brake_perc of the axle's share. The command eases in at filter_gain
+/// ((1 - f) 1.3333 / 0.003 per s, x 0.003 a step) and goes to the brakes as
+/// a pedal (max with the driver's).
+#[derive(Clone, Debug, Default)]
+pub struct Esp {
+    /// gain, steer_gain, steer_gain_max_speed, min_steer_gain,
+    /// oversteer_gain, understeer_gain, max_slip_ratio, dead_zone, filter
+    /// rate, brake_perc, brake_perc_activation
+    pub levels: Vec<[f32; 11]>,
+    pub period: f32,
+    pub min_kmh: f32,
+    pub level: usize,
+    timer: f32,
+    raw: [f32; 4],
+    /// the brake commands 0..1 being applied, FL FR RL RR
+    pub out: [f32; 4],
+}
+
+impl Esp {
+    pub fn read(d: &[u8], a: usize, b: usize) -> Esp {
+        let mut out = Esp::default();
+        fields(d, a, b, |f, v| match f {
+            1 => {
+                let hz = v.f32();
+                out.period = if hz > 0.0 { 1.0 / hz } else { 0.0 };
+            }
+            2 => out.min_kmh = v.f32(),
+            3 => {
+                if let Some((x, y)) = v.range() {
+                    let g = |n| f32_at(d, x, y, n).unwrap_or(0.0);
+                    out.levels.push([g(1), g(2), g(13), g(12), g(3), g(4), g(5), g(6), (1.0 - g(8)) * 1.3333334 / 0.003, g(10), g(11)]);
+                }
+            }
+            _ => {}
+        });
+        out
+    }
+
+    /// One physics step: `kmh` speed, `steer` -1..1 and `yaw` rad/s (both +
+    /// turning right), `rear_slip` the rear wheels' slip ratios summed,
+    /// `arm` each wheel's yaw lever (m, 0 = braking it would not help),
+    /// `bias` the front brake share. Returns the brake commands.
+    pub fn step(&mut self, dt: f32, kmh: f32, steer: f32, yaw: f32, rear_slip: f32, arm: [f32; 4], bias: f32) -> [f32; 4] {
+        let Some(l) = self.levels.get(self.level).copied() else { return [0.0; 4] };
+        self.timer += dt;
+        if self.timer < self.period {
+            return self.out;
+        }
+        self.timer = 0.0;
+        self.raw = [0.0; 4];
+        let c1 = |x: f32| x.min(1.0).max(0.0);
+        if l[0] > 0.0 && kmh > self.min_kmh {
+            let t = if l[2] > 0.0 { (kmh / l[2]).clamp(0.0, 1.0) } else { 1.0 };
+            let target = (t * (l[3] - l[1]) + l[1]) * steer;
+            let err = target - yaw;
+            let f = c1(err.abs() * l[0]);
+            let (dz, max_slip) = (l[7], l[6]);
+            let mut set = |raw: &mut [f32; 4], i: usize, amount: f32| {
+                if arm[i] > 0.0 {
+                    raw[i] = amount / arm[i];
+                }
+            };
+            let mut iv = -1i32;
+            let mut done = false;
+            if yaw <= 0.0 {
+                if err < -dz && rear_slip < max_slip {
+                    iv = 2;
+                    set(&mut self.raw, 2, f * l[4]);
+                }
+                if dz < err {
+                    set(&mut self.raw, 1, f * l[5]);
+                    done = true;
+                }
+            } else {
+                if dz < err && rear_slip < max_slip {
+                    iv = 3;
+                    set(&mut self.raw, 3, f * l[4]);
+                }
+                if err < -dz {
+                    set(&mut self.raw, 0, f * l[5]);
+                    done = true;
+                }
+            }
+            if !done && iv >= 2 && err.abs() > l[10] {
+                let v = self.raw[iv as usize];
+                let base = if v <= 0.0 { c1(f) } else { c1(v) };
+                self.raw[0] = base * l[9] * bias;
+                self.raw[1] = base * l[9] * bias;
+                for i in [2usize, 3] {
+                    if v <= 0.0 {
+                        self.raw[i] = c1(f) * l[9] * (1.0 - bias);
+                    } else if iv as usize != i {
+                        self.raw[i] = c1(v) * l[9] * (1.0 - bias);
+                    }
+                }
+            }
+        }
+        let k = (l[8] * 0.003).clamp(0.0, 1.0);
+        for i in 0..4 {
+            self.out[i] += k * (self.raw[i] - self.out[i]);
+        }
+        self.out
+    }
+}
+
+/// EDL as the game runs it (init 0x142405b10, step 0x142405de0, called
+/// from the car step above minspeed km/h). CarData f7 ElectronicsData f3
+/// EDLData {1 active, 2 braketorquepower, 3 braketorquecoast, 4
+/// deadzonecoast, 5 deadzonepower, 6 maxspinpower, 7 maxspincoast, 8
+/// minspeed}. On the driven pair (rears, fronts on a front-driven car):
+/// r = max|w| / min|w| - 1; the faster wheel gets
+/// clamp((r - deadzone) / (maxspin - deadzone)) x braketorque added to its
+/// brake (power side while the engine drives, coast side otherwise).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Edl {
+    pub torque: [f32; 2],
+    pub dead: [f32; 2],
+    pub gain: [f32; 2],
+    pub min_kmh: f32,
+}
+
+impl Edl {
+    pub fn read(d: &[u8], a: usize, b: usize) -> Option<Edl> {
+        let mut active = false;
+        let mut v = [0.0f32; 9];
+        fields(d, a, b, |f, x| match f {
+            1 => active = x.f32() != 0.0,
+            2..=8 => v[f as usize] = x.f32(),
+            _ => {}
+        });
+        let g = |max: f32, dz: f32| if max > dz { 1.0 / (max - dz) } else { 0.0 };
+        active.then(|| Edl { torque: [v[2], v[3]], dead: [v[5], v[4]], gain: [g(v[6], v[5]), g(v[7], v[4])], min_kmh: v[8] })
+    }
+
+    /// `w` the driven pair's wheel speeds; `power` the engine drives. The
+    /// brake torque to add to each of the pair.
+    pub fn step(&self, kmh: f32, w: [f32; 2], power: bool) -> [f32; 2] {
+        let (a, b) = (w[0].abs(), w[1].abs());
+        if kmh <= self.min_kmh || a == 0.0 || b == 0.0 {
+            return [0.0; 2];
+        }
+        let i = if power { 0 } else { 1 };
+        let r = a.max(b) / a.min(b) - 1.0;
+        let x = ((r - self.dead[i]) * self.gain[i]).clamp(0.0, 1.0) * self.torque[i];
+        if a <= b { [0.0, x] } else { [x, 0.0] }
+    }
+}
+
+/// The game's DynamicControllerData (init 0x1423ec0b0, step 0x1423ec990,
+/// inputs 0x1423ecbe0): stages {1 inputVar, 2 combinatorMode, 3 lut, 4
+/// filterGain, 5 upLimit, 6 downLimit, 7 currentValue, 8 constValue}. Per
+/// stage: v = Const ? constValue : lut(input); eased toward at
+/// clamp(0.003 (1 - filterGain) 1.3333 / 0.003) unless within 0.001; then
+/// Add / Mult into the total (Undefined zeroes it), clamped to [down, up]
+/// when either is set. The total starts at 0.
+#[derive(Clone, Debug, Default)]
+pub struct DynCtrl {
+    pub stages: Vec<CtrlStage>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CtrlStage {
+    pub input: u32,
+    pub mode: u32,
+    pub lut_path: String,
+    pub lut: Vec<(f32, f32)>,
+    pub rate: f32,
+    pub up: f32,
+    pub down: f32,
+    pub cur: f32,
+    pub konst: f32,
+}
+
+/// The controllers' inputs, indexed by DynamicControllerStageData.Input:
+/// 1 brake, 2 gas, 3 latG, 4 lonG, 5 steer, 6 speed km/h, 7 gear, 10..13
+/// slip angle (deg) front/rear avg, front/rear max, 14 oversteer (rear avg
+/// - front avg slip angle, deg), 15 rear / front wheel speed, 16 steer
+/// deg, 18 rpm, 19 wheel steer deg, 20/21 load share left/right, 22..24
+/// rear travel mm (avg, L, R), 25..28 slip ratio front/rear avg, max.
+#[derive(Clone, Copy, Debug)]
+pub struct CtrlInputs(pub [f32; 33]);
+
+impl DynCtrl {
+    pub fn read(d: &[u8], a: usize, b: usize) -> DynCtrl {
+        let mut out = DynCtrl::default();
+        fields(d, a, b, |f, v| {
+            if let (2, Some((x, y))) = (f, v.range()) {
+                let mut st = CtrlStage::default();
+                let mut filter = 0.0;
+                fields(d, x, y, |g, u| match g {
+                    1 => st.input = u.f32() as u32,
+                    2 => st.mode = u.f32() as u32,
+                    3 => {
+                        if let Some((m, n)) = u.range() {
+                            st.lut_path = String::from_utf8_lossy(&d[m..n]).into_owned();
+                        }
+                    }
+                    4 => filter = u.f32(),
+                    5 => st.up = u.f32(),
+                    6 => st.down = u.f32(),
+                    7 => st.cur = u.f32(),
+                    8 => st.konst = u.f32(),
+                    _ => {}
+                });
+                st.rate = (1.0 - filter) * 1.3333334 / 0.003;
+                out.stages.push(st);
+            }
+        });
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stages.is_empty()
+    }
+
+    pub fn step(&mut self, inp: &CtrlInputs) -> f32 {
+        let mut acc = 0.0f32;
+        for st in &mut self.stages {
+            let mut v = if st.input == 17 {
+                st.konst
+            } else {
+                let x = inp.0.get(st.input as usize).copied().unwrap_or(0.0);
+                lut_lin(&st.lut, x)
+            };
+            let dv = v - st.cur;
+            if dv.abs() >= 0.001 {
+                v = (0.003 * st.rate).clamp(0.0, 1.0) * dv + st.cur;
+            }
+            st.cur = v;
+            acc = match st.mode {
+                1 => acc + v,
+                2 => acc * v,
+                _ => 0.0,
+            };
+            if st.up != 0.0 || st.down != 0.0 {
+                acc = acc.max(st.down).min(st.up);
+            }
+        }
+        acc
+    }
+}
+
+fn lut_lin(l: &[(f32, f32)], x: f32) -> f32 {
+    match l.len() {
+        0 => 0.0,
+        1 => l[0].1,
+        _ => {
+            if x <= l[0].0 {
+                return l[0].1;
+            }
+            for w in l.windows(2) {
+                if x <= w[1].0 {
+                    let t = (x - w[0].0) / (w[1].0 - w[0].0).max(1e-6);
+                    return w[0].1 + (w[1].1 - w[0].1) * t;
+                }
+            }
+            l[l.len() - 1].1
+        }
+    }
+}
+
+/// An AWD drivetrain as its data has it: DrivetrainData f15
+/// AWDDifferentialsData {1 frontDiff, 3 centerDiff, 2 rearDiff} (centre
+/// f13 front_share) and f45 AWDVectoringClutch {1 position, 2 preload, 3
+/// controllers}. The game joins each clutch's wheel shaft to the gearbox
+/// output (init near 0x1422a52a0): position 1 the centre coupling, 2 / 3
+/// the rear left / right wheels. Clutch lock torque = preload + its
+/// controller (N m).
+#[derive(Clone, Debug, Default)]
+pub struct Awd {
+    pub front: Option<Diff>,
+    pub centre: Option<Diff>,
+    pub rear: Option<Diff>,
+    pub front_share: f32,
+    pub clutches: Vec<AwdClutch>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AwdClutch {
+    pub pos: u32,
+    pub preload: f32,
+    pub ctrl: DynCtrl,
+    /// the last lock torque, N m
+    pub lock: f32,
+}
+
+impl Awd {
+    /// `dd` the DrivetrainData message
+    pub fn read(d: &[u8], a: usize, b: usize) -> Option<Awd> {
+        let mut out = Awd::default();
+        let mut any = false;
+        fields(d, a, b, |f, v| {
+            let Some((x, y)) = v.range() else { return };
+            match f {
+                15 => {
+                    any = true;
+                    fields(d, x, y, |g, u| {
+                        let Some((m, n)) = u.range() else { return };
+                        let df = Diff::read(d, m, n);
+                        match g {
+                            1 => out.front = Some(df),
+                            2 => out.rear = Some(df),
+                            3 => {
+                                out.front_share = f32_at(d, m, n, 13).unwrap_or(0.0);
+                                out.centre = Some(df);
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+                45 => {
+                    any = true;
+                    let mut c = AwdClutch { pos: f32_at(d, x, y, 1).unwrap_or(0.0) as u32, preload: f32_at(d, x, y, 2).unwrap_or(0.0), ..Default::default() };
+                    fields(d, x, y, |g, u| {
+                        if let (3, Some((m, n))) = (g, u.range()) {
+                            c.ctrl = DynCtrl::read(d, m, n);
+                        }
+                    });
+                    out.clutches.push(c);
+                }
+                _ => {}
+            }
+        });
+        any.then_some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,7 +1059,7 @@ mod tests {
         let df = Diff { kind: DiffKind::Lsd, power: 0.3, coast: 0.2, preload: 50.0, ..Default::default() };
         assert!((df.lock(1000.0, 0.0, 0.0) - 350.0).abs() < 1e-3);
         assert!((df.lock(-1000.0, 0.0, 0.0) - 250.0).abs() < 1e-3);
-        let b = Brakes { total: 3000.0, front_bias: 0.6, handbrake: 1000.0 };
+        let b = Brakes { total: 3000.0, front_bias: 0.6, handbrake: 1000.0, ..Default::default() };
         let t = b.torques(1.0, 1.0);
         assert!((t[0] - 1800.0).abs() < 1e-3 && (t[3] - 2200.0).abs() < 1e-3);
     }

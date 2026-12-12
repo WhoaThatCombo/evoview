@@ -2029,7 +2029,8 @@ impl Vfs {
             return b.clone();
         }
         let t = std::time::Instant::now();
-        let r = self.read_inner(key);
+        let mut r = self.read_inner(key);
+        perturb_hooks(key, &mut r);
         if self.keep.is_some() && !key.ends_with(".texture") && !key.ends_with(".texturemips") {
             self.kept_files.insert(key.to_string(), r.clone());
         }
@@ -7903,4 +7904,45 @@ pub fn mat_audit(path: &Path, known_track: &[&str], known_car: &[&str]) {
         println!("MATAUDIT {tree:6} {:9} {n:6}  {sh}  e.g. {ex}", if known { "modelled" } else { "GENERIC" });
     }
     println!("MATAUDIT {} materials, {unmodelled} on a shader evoview draws as generic PBR", keys.len());
+}
+
+/// Physics parity audit hooks (tools/parity.py):
+/// - EVOVIEW_READ_DUMP=<dir>: every file read is also written there (key with
+///   separators made '#'), so the audit can decode exactly what was loaded;
+/// - EVOVIEW_PERTURB=<key suffix>@<byte offset>:<f32|f64|varint>: one value in
+///   that file nudged (floats x1.25, or 0.5 when 0; varints +1, bools flipped)
+///   to see whether anything evoview computes depends on it.
+fn perturb_hooks(key: &str, r: &mut Vec<u8>) {
+    if let Some(dir) = crate::envc::var_os("EVOVIEW_READ_DUMP") {
+        let name: String = key.chars().map(|c| if c == '\\' || c == '/' || c == ':' { '#' } else { c }).collect();
+        let _ = std::fs::write(std::path::Path::new(&dir).join(name), &r[..]);
+    }
+    let Ok(spec) = crate::envc::var("EVOVIEW_PERTURB") else { return };
+    let Some((suffix, rest)) = spec.rsplit_once('@') else { return };
+    if !key.to_lowercase().replace('/', "\\").ends_with(&suffix.to_lowercase().replace('/', "\\")) {
+        return;
+    }
+    let Some((off, kind)) = rest.split_once(':') else { return };
+    let Ok(o) = off.parse::<usize>() else { return };
+    match kind {
+        "f32" if o + 4 <= r.len() => {
+            let v = f32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+            let n = if v == 0.0 { 0.5 } else { v * 1.25 };
+            r[o..o + 4].copy_from_slice(&n.to_le_bytes());
+            eprintln!("perturb: {key}@{o} f32 {v} -> {n}");
+        }
+        "f64" if o + 8 <= r.len() => {
+            let v = f64::from_le_bytes(r[o..o + 8].try_into().unwrap());
+            let n = if v == 0.0 { 0.5 } else { v * 1.25 };
+            r[o..o + 8].copy_from_slice(&n.to_le_bytes());
+            eprintln!("perturb: {key}@{o} f64 {v} -> {n}");
+        }
+        // a one-byte varint only (the audit offers no others): 0<->1, else +1
+        "varint" if o < r.len() && r[o] < 0x7f => {
+            let v = r[o];
+            r[o] = if v <= 1 { 1 - v } else { v + 1 };
+            eprintln!("perturb: {key}@{o} varint {v} -> {}", r[o]);
+        }
+        _ => {}
+    }
 }

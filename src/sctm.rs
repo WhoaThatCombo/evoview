@@ -95,6 +95,10 @@ pub struct Sctm {
     pub radius: f32,
     pub rate: f32,
     pub rate_prog: f32,
+    /// TyresData f7 radiusRaiseK x 0.001 (the compound loader): the
+    /// rolling radius grows by it x |w| (m per rad/s), as AC1's
+    /// RADIUS_ANGULAR_K
+    pub radius_raise: f32,
     /// TyresData angularInertia (kg m^2), damping (N s/m), mass (kg)
     pub inertia: f32,
     pub damping: f32,
@@ -289,6 +293,7 @@ impl Sctm {
             radius: td_f(3, 2).unwrap_or(0.33),
             rate: td_f(3, 3).filter(|v| *v > 0.0).unwrap_or(250_000.0),
             rate_prog: td_f(3, 300).unwrap_or(0.0),
+            radius_raise: td_f(3, 7).unwrap_or(0.0) * 0.001,
             inertia: td_f(3, 5).filter(|v| *v > 0.0).unwrap_or(1.5),
             damping: td_f(3, 4).unwrap_or(500.0),
             mass: td_f(3, 10).filter(|v| *v > 0.0).unwrap_or(12.0),
@@ -500,7 +505,7 @@ mod tests {
             falloff_y: fy, falloff_x: fy, mz_trail_remap: 0.1, mz_nd_slip_reduction: 0.8, mz_scale: 0.12,
             brush_exp: 3.0, new_combined: false, fx_shift_sa: 1.0, fx_scale_sa: 0.4, fy_shift_sr: 2.0, fy_scale_sr: 1.5,
             post_y: [0.0; 3], post_x: [0.0; 3], relax_y: 0.0, relax_x: 0.0, grain_factor: 0.0, pressure_gain: 0.1,
-            radius: 0.33, rate: 250_000.0, rate_prog: 0.0, inertia: 1.5, damping: 500.0, mass: 12.0,
+            radius: 0.33, rate: 250_000.0, rate_prog: 0.0, radius_raise: 0.0, inertia: 1.5, damping: 500.0, mass: 12.0,
             groove: 0.0, groove_sa: 0.45, groove_sr: 0.45,
             dcamber0_x: 0.0, dcamber1_x: 0.0, fla_t_ref: 0.0, fla_t_sens: 0.0,
         }

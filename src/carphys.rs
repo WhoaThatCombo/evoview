@@ -204,6 +204,15 @@ pub struct Physics {
     pub turbos: Vec<Turbo>,
     /// the default engine map's power multiplier (BoP / power modes)
     pub power_mult: f32,
+    /// EngineData f4 maps[] (the throttle side; the setup's engine map picks
+    /// one), else one default map from f40 / f41
+    pub maps: Vec<EngineMap>,
+    pub map_ix: usize,
+    /// EngineData f61 limiter_type (1 = hysteretic), f62 hysteresis_RPM,
+    /// f7 limiterCycles (a timed limiter's cut, in 3 ms steps)
+    pub limiter_hysteretic: bool,
+    pub limiter_hysteresis: f32,
+    pub limiter_cycles: u32,
     /// rolling radius of the driven (rear) tyre, from its .tyre file
     pub tyre_radius: Option<f32>,
     /// the front / rear tyres' grip model (.tyre f4 TyresModelData)
@@ -229,6 +238,17 @@ pub struct Physics {
     pub abs: Option<crate::evophys::Abs>,
     /// CarData f7 ElectronicsData f1 (None: no TC)
     pub tc: Option<crate::evophys::Tc>,
+    /// CarData f7 f4 ESPData (None: none, or no level with a gain)
+    pub esp: Option<crate::evophys::Esp>,
+    /// CarData f7 f3 EDLData (None: none or inactive)
+    pub edl: Option<crate::evophys::Edl>,
+    /// DrivetrainData f15 / f45: the AWD diffs and clutches
+    pub awd: Option<crate::evophys::Awd>,
+    /// DrivetrainData f8 / f7 / f5 front / centre / rear lock controllers
+    /// (an eLSD: the output is the diff's lock torque, N m) and f101
+    /// max_between_lsd_and_elsd (then max(ramp x input torque, it))
+    pub lock_ctrl: [Option<crate::evophys::DynCtrl>; 3],
+    pub lock_max_between: bool,
     pub coast: Vec<(f32, f32)>,
     pub diff: crate::evophys::Diff,
     pub brakes: crate::evophys::Brakes,
@@ -370,9 +390,22 @@ pub struct Turbo {
     /// LUT). The summed LUTs are the boost target. Input enum
     /// DynamicControllerStageData.Input: 18 RPMS, 2 Gas, 17 Const, ...
     pub ctrl: Vec<(u64, Vec<(f32, f32)>)>,
+    /// the same controller as the game runs it (filters, modes, limits,
+    /// every input); the rig steps it, ctrl above is the static estimate
+    pub dyn_ctrl: crate::evophys::DynCtrl,
 }
 
 impl Turbo {
+    /// boost with the controller's target already evaluated
+    pub fn boost_target(&self, target: f32, rpm: f32, throttle: f32) -> f32 {
+        let spool = if self.rpm_ref > 0.0 { (rpm / self.rpm_ref).max(0.0).powf(self.gamma_rpm.max(0.1)).min(1.0) } else { 1.0 };
+        let mut b = target.max(0.0) * spool * throttle;
+        if self.wastegate > 0.0 {
+            b = b.min(self.wastegate);
+        }
+        b.max(0.0)
+    }
+
     pub fn boost(&self, rpm: f32, throttle: f32) -> f32 {
         let spool = if self.rpm_ref > 0.0 { (rpm / self.rpm_ref).max(0.0).powf(self.gamma_rpm.max(0.1)).min(1.0) } else { 1.0 };
         // ⚠ A turbo with a controller often has NO max_boost at all (296
@@ -443,8 +476,21 @@ fn read_curve_path(vfs: &mut Vfs, path: &str) -> Vec<(f32, f32)> {
     }
 }
 
+fn read_lock_ctrls(p: &mut Physics, d: &[u8], s: usize, e: usize) {
+    fields(d, s, e, |f, v| match (f, v.range()) {
+        (8 | 7 | 5, Some((a, b))) => {
+            let c = crate::evophys::DynCtrl::read(d, a, b);
+            if !c.is_empty() {
+                p.lock_ctrl[match f { 8 => 0, 7 => 1, _ => 2 }] = Some(c);
+            }
+        }
+        (101, None) => p.lock_max_between = v.f32() != 0.0,
+        _ => {}
+    });
+}
+
 fn read_turbo(d: &[u8], s: usize, e: usize) -> Turbo {
-    let mut t = Turbo { max_boost: 0.0, wastegate: 0.0, rpm_ref: 0.0, gamma_rpm: 1.0, ctrl: Vec::new() };
+    let mut t = Turbo { max_boost: 0.0, wastegate: 0.0, rpm_ref: 0.0, gamma_rpm: 1.0, ctrl: Vec::new(), dyn_ctrl: Default::default() };
     fields(d, s, e, |f, v| match f {
         1 => t.max_boost = v.f32(),
         4 => t.rpm_ref = v.f32(),
@@ -913,6 +959,9 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
     if let Some(v) = ok(s.brakes[2].filter(|v| *v > 0.0), 10.0, 300.0, "brake torque %") {
         p.brakes.total = p.brake_base * v * 0.01;
     }
+    if !s.ducts.is_empty() {
+        p.brakes.ducts = s.ducts.clone();
+    }
     // power / coast are fractions as the data's are 0..1; a percent is scaled
     let frac = |v: f32| if v > 1.0 { v * 0.01 } else { v };
     if let Some(v) = ok(s.diff[1], 0.0, 100.0, "diff power") {
@@ -1013,6 +1062,18 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
         }
         if let (Some(l), Some(tc)) = (ok(e[1], 0.0, 20.0, "TC level"), p.tc.as_mut()) {
             tc.level = l as usize;
+        }
+        if let (Some(l), Some(esp)) = (ok(e[6], 0.0, 20.0, "ESC level"), p.esp.as_mut()) {
+            esp.level = l as usize;
+        }
+        if let Some(m) = ok(e[4], 0.0, 20.0, "engine map") {
+            if (m as usize) < p.maps.len() {
+                p.map_ix = m as usize;
+                let pm = p.maps[p.map_ix].power_mult;
+                if pm > 0.05 && pm < 5.0 {
+                    p.power_mult = pm;
+                }
+            }
         }
     }
     if let Some(v) = ok(s.fuel, 0.0, 300.0, "fuel") {
@@ -1315,6 +1376,45 @@ fn read_gearbox(d: &[u8], s: usize, e: usize, p: &mut Physics) {
 /// EngineData: 2 powerCurve (rpm -> N m before boost), 4 maps {1 powerMult},
 /// 24 turbos (inline TurboData) / 29 turbos_to_load (.turbo paths),
 /// 25 turboControllers {2 stages {1 inputVar, 2 combinator, 3 lut}}.
+/// EngineMapData, as the engine's loader packs it (0xa8-byte record):
+/// f9 type (0 gamma, 1 powerBased, 2 powerBasedUpdated), f1 powerMult, f3
+/// throttleResponseCurve (pedal % -> throttle %), f4 throttleGainKRPM, f8
+/// throttleRefRPMMove, f6 / f7 throttle_lag_up / _dn (rate = (1 - lag) x
+/// 1.3333 / 0.003 per second), f10 throttling_factor.
+#[derive(Clone, Debug, Default)]
+pub struct EngineMap {
+    pub kind: u64,
+    pub power_mult: f32,
+    pub curve: Vec<(f32, f32)>,
+    pub gain_krpm: f32,
+    pub ref_move: f32,
+    pub rate_up: f32,
+    pub rate_dn: f32,
+    pub throttling: f32,
+}
+
+impl EngineMap {
+    fn rate(lag: f32) -> f32 {
+        (1.0 - lag) * 1.3333334 / 0.003
+    }
+
+    /// The throttle for a pedal (FUN_14237ac10): through the curve; a gamma
+    /// map then bends it with rpm against the limiter.
+    pub fn response(&self, pedal: f32, rpm: f32, limiter: f32) -> f32 {
+        if self.curve.is_empty() {
+            return pedal;
+        }
+        let y = (lut(&self.curve, pedal * 100.0) * 0.01).clamp(0.0, 1.0);
+        if self.kind != 0 {
+            return y;
+        }
+        let l = limiter;
+        let f = l * y * self.ref_move;
+        let e = if rpm < f { 0.0 } else { (1.0 - (l - rpm) * self.gain_krpm / (l - f)).clamp(0.0, 1.0) };
+        y.powf(e)
+    }
+}
+
 fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
     let mut curve = None;
     let mut coast = None;
@@ -1324,13 +1424,35 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
     }
     let mut inline: Vec<Turbo> = Vec::new();
     let mut files: Vec<String> = Vec::new();
+    let mut maps: Vec<(EngineMap, Option<String>)> = Vec::new();
+    let g0 = |f| f32_of(d, s, e, f).unwrap_or(0.0);
+    let (lag_up, lag_dn) = (g0(40), g0(41));
+    p.limiter_hysteretic = g0(61) as u32 == 1;
+    p.limiter_hysteresis = g0(62);
+    p.limiter_cycles = g0(7).max(0.0) as u32;
     let mut ctrls: Vec<Vec<(u64, String)>> = Vec::new();
+    let mut dctrls: Vec<crate::evophys::DynCtrl> = Vec::new();
     fields(d, s, e, |f, v| {
         let Some((a, b)) = v.range() else { return };
         match f {
             2 => curve = Some(text(d, (a, b))),
             3 => coast = Some(text(d, (a, b))),
-            4 if map_mult.is_none() => map_mult = f32_of(d, a, b, 1),
+            4 => {
+                if map_mult.is_none() {
+                    map_mult = f32_of(d, a, b, 1);
+                }
+                let g = |f| f32_of(d, a, b, f).unwrap_or(0.0);
+                let mut path = None;
+                fields(d, a, b, |h, u| {
+                    if let (3, Some((x, y))) = (h, u.range()) {
+                        path = Some(text(d, (x, y))).filter(|t| !t.is_empty());
+                    }
+                });
+                maps.push((EngineMap {
+                    kind: g(9) as u64, power_mult: g(1), curve: Vec::new(), gain_krpm: g(4), ref_move: g(8),
+                    rate_up: EngineMap::rate(g(6)), rate_dn: EngineMap::rate(g(7)), throttling: g(10),
+                }, path));
+            }
             24 => inline.push(read_turbo(d, a, b)),
             29 => files.push(text(d, (a, b))),
             25 => {
@@ -1350,6 +1472,7 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
                     }
                 });
                 ctrls.push(stages);
+                dctrls.push(crate::evophys::DynCtrl::read(d, a, b));
             }
             _ => {}
         }
@@ -1361,6 +1484,18 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
         p.coast = read_curve_path(vfs, &c);
     }
     p.power_mult = map_mult.filter(|m| *m > 0.05 && *m < 5.0).unwrap_or(1.0);
+    // the loader's default record when there are no maps: type 0, x1, no
+    // curve (the pedal is the throttle), the engine's own lags
+    p.maps = if maps.is_empty() {
+        vec![EngineMap { power_mult: 1.0, rate_up: EngineMap::rate(lag_up), rate_dn: EngineMap::rate(lag_dn), throttling: 0.5, ..Default::default() }]
+    } else {
+        maps.into_iter().map(|(mut m, path)| {
+            if let Some(t) = path {
+                m.curve = read_curve_path(vfs, &t);
+            }
+            m
+        }).collect()
+    };
     // the .turbo files are the same TurboData; inline copies win when present
     let mut turbos = inline;
     if turbos.is_empty() {
@@ -1372,6 +1507,14 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
         }
     }
     for (i, t) in turbos.iter_mut().enumerate() {
+        if let Some(dc) = dctrls.get(i) {
+            t.dyn_ctrl = dc.clone();
+            for st in &mut t.dyn_ctrl.stages {
+                if st.input != 17 && !st.lut_path.is_empty() {
+                    st.lut = read_curve_path(vfs, &st.lut_path);
+                }
+            }
+        }
         if let Some(stages) = ctrls.get(i) {
             for (input, st) in stages {
                 let l = read_curve_path(vfs, st);
@@ -1394,6 +1537,20 @@ impl Physics {
         }
         let base = lut(&self.torque, rpm.max(self.torque[0].0));
         let boost: f32 = self.turbos.iter().map(|t| t.boost(rpm, throttle)).sum();
+        Some(base * (1.0 + boost) * self.power_mult * throttle)
+    }
+
+    /// engine_torque with each turbo's controller target given (the rig's
+    /// stepped controllers; None = the turbo has none, its static boost)
+    pub fn engine_torque_with(&self, rpm: f32, throttle: f32, targets: &[Option<f32>]) -> Option<f32> {
+        if self.torque.len() < 2 {
+            return None;
+        }
+        let base = lut(&self.torque, rpm.max(self.torque[0].0));
+        let boost: f32 = self.turbos.iter().enumerate().map(|(i, t)| match targets.get(i).copied().flatten() {
+            Some(x) => t.boost_target(x, rpm, throttle),
+            None => t.boost(rpm, throttle),
+        }).sum();
         Some(base * (1.0 + boost) * self.power_mult * throttle)
     }
 
@@ -1457,6 +1614,11 @@ impl Physics {
             torque: Vec::new(),
             turbos: Vec::new(),
             power_mult: 1.0,
+            maps: Vec::new(),
+            map_ix: 0,
+            limiter_hysteretic: false,
+            limiter_hysteresis: 0.0,
+            limiter_cycles: 0,
             tyre_radius: None,
             tyres: [None, None],
             thermal: [None, None],
@@ -1469,6 +1631,11 @@ impl Physics {
             clutch: Clutch { max_torque: 450.0, auto_min_rpm: 1500.0, auto_max_rpm: 2500.0, ..Default::default() },
             abs: None,
             tc: None,
+            esp: None,
+            edl: None,
+            awd: None,
+            lock_ctrl: [None, None, None],
+            lock_max_between: false,
             coast: Vec::new(),
             diff: Default::default(),
             brakes: Default::default(),
@@ -1555,6 +1722,8 @@ impl Physics {
                 3 => {
                     if let Some(t) = traction_of(&d, s, e) { p.traction = t; }
                     if let Some((a, b)) = sub(&d, s, e, 39) { p.diff = crate::evophys::Diff::read(&d, a, b); }
+                    if let Some(a) = crate::evophys::Awd::read(&d, s, e) { p.awd = Some(a); }
+                    read_lock_ctrls(&mut p, &d, s, e);
                 }
                 22 => drivetrain_path = Some(text(&d, (s, e))),
                 5 => p.brakes = crate::evophys::Brakes::read(&d, s, e),
@@ -1627,6 +1796,10 @@ impl Physics {
             if let Some(t) = traction_of(&dd, 0, dd.len()) {
                 p.traction = t;
             }
+            if let Some(a) = crate::evophys::Awd::read(&dd, 0, dd.len()) {
+                p.awd = Some(a);
+            }
+            read_lock_ctrls(&mut p, &dd, 0, dd.len());
             if let Some((a, b)) = sub(&dd, 0, dd.len(), 39) {
                 p.diff = crate::evophys::Diff::read(&dd, a, b);
             }
@@ -1643,9 +1816,58 @@ impl Physics {
                 p.abs = Some(abs);
             }
         }
+        if let Some((a, b)) = sub(&d, 0, d.len(), 7).and_then(|(a, b)| sub(&d, a, b, 3)) {
+            p.edl = crate::evophys::Edl::read(&d, a, b);
+        }
+        for c in p.lock_ctrl.iter_mut().flatten() {
+            for st in &mut c.stages {
+                if st.input != 17 && !st.lut_path.is_empty() {
+                    st.lut = read_curve_path(vfs, &st.lut_path);
+                }
+            }
+        }
+        if let Some(awd) = p.awd.as_mut() {
+            for c in &mut awd.clutches {
+                for st in &mut c.ctrl.stages {
+                    if st.input != 17 && !st.lut_path.is_empty() {
+                        st.lut = read_curve_path(vfs, &st.lut_path);
+                    }
+                }
+            }
+        }
+        if let Some((a, b)) = sub(&d, 0, d.len(), 7).and_then(|(a, b)| sub(&d, a, b, 4)) {
+            let esp = crate::evophys::Esp::read(&d, a, b);
+            if esp.levels.iter().any(|l| l[0] > 0.0) {
+                p.esp = Some(esp);
+            }
+        }
         if let Some(k) = brakes_path.as_ref().and_then(|t| vfs.find(t, None)) {
             let bd = vfs.read(&k);
-            p.brakes = crate::evophys::Brakes::read(&bd, 0, bd.len());
+            let inline = std::mem::replace(&mut p.brakes, crate::evophys::Brakes::read(&bd, 0, bd.len()));
+            // the disc compounds: the car's own copy is the one the build
+            // baked from the compound file (the .brakesystem's can be stale)
+            for ax in 0..2 {
+                if inline.discs[ax].is_some() {
+                    p.brakes.discs[ax] = inline.discs[ax].clone();
+                }
+                if p.brakes.disc_paths[ax].is_none() {
+                    p.brakes.disc_paths[ax] = inline.disc_paths[ax].clone();
+                }
+            }
+        }
+        // a compound path (f12 / f13) replaces the inline compound; then the
+        // pad's temperature curve
+        for ax in 0..2 {
+            if let Some(k) = p.brakes.disc_paths[ax].clone().and_then(|t| vfs.find(&t, None)) {
+                let bd = vfs.read(&k);
+                p.brakes.discs[ax] = Some(crate::evophys::BrakeDisc::read(&bd, 0, bd.len()));
+            }
+            if let Some(dsc) = p.brakes.discs[ax].as_mut() {
+                if !dsc.perf_path.is_empty() {
+                    let path = dsc.perf_path.clone();
+                    dsc.perf = read_curve_path(vfs, &path);
+                }
+            }
         }
         if let Some(k) = limits_path.as_ref().and_then(|t| vfs.find(t, None)) {
             p.limits = crate::aids::Limits::read(&vfs.read(&k));

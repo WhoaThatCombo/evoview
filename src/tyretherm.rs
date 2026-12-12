@@ -67,6 +67,10 @@ pub struct Data {
     pub flat_spot_k: f32,
     /// TyresData f15 explosionTemperature (C; 0 = never)
     pub explosion_t: f32,
+    /// TyresThermalPatchData f24 brakeTransferFactor: the core takes this
+    /// x the disc's radiated power x 0.001 K per joule (FUN_1423efa50,
+    /// thermal +0x44, the brake radiation FUN_1422d2100)
+    pub brake_transfer: f32,
     /// Tread wear (FUN_14236b020): TyresData f8 treadHeightMM, f9
     /// treadConsumptionK; TyresModelData f17 contactWearIMO (camber split),
     /// f14 wearCurve (tread mm -> grip %), and the reference load f5 Fz0.
@@ -182,6 +186,7 @@ impl Data {
             ideal_p,
             flat_spot_k: flat,
             explosion_t: boom,
+            brake_transfer: g.get(&24).copied().unwrap_or(0.0),
             tread_mm: tread,
             tread_k,
             wear_imo: imo,
@@ -306,6 +311,11 @@ impl Tyre {
             None => 0.012,
         };
         coef * fz.clamp(0.0, 10000.0) * d.radius
+    }
+
+    /// The brake beside it: `rad` W radiated by the disc this step.
+    pub fn brake_heat(&mut self, d: &Data, rad: f32, dt: f32) {
+        self.core += d.brake_transfer as f64 * rad as f64 * dt as f64 * 0.001;
     }
 
     /// Advance `dt` s: `omega` rad/s, air temperature C, `wet` 0..1.
@@ -524,7 +534,7 @@ mod tests {
         Data { density: 1100.0, specific_heat: 1600.0, surface_core_mass_ratio: 0.15, cool_factor_rain: 3.0,
                cool_factor: 0.9, heat_partition: 1.4, practical_temp_source: 0.8, contact_imo: 1.6,
                road_conduction: 1000.0, conductivity: 0.35, rolling_factor: 1.6, width: 0.3, radius: 0.34,
-               rim_radius: 0.23, blanket: 0.0, gain_d: 0.0025, ideal_p: 27.0, flat_spot_k: 0.1, explosion_t: 450.0,
+               rim_radius: 0.23, blanket: 0.0, gain_d: 0.0025, ideal_p: 27.0, flat_spot_k: 0.1, explosion_t: 450.0, brake_transfer: 0.0007,
                tread_mm: 3.0, tread_k: 6.0, wear_imo: 4.0, wear_curve: vec![(0.0, 0.0), (0.1, 80.0), (1.0, 95.0), (2.9, 100.0), (3.0, 99.0)],
                fz0: 4000.0, grain_gain: 0.47, grain_gamma: 0.47, grain_sa_gain: 0.565, grain_sa_gamma: 0.845, grain_sa_th: 10.6, grain_factor: 0.001,
                curve: vec![(0.0, 0.8), (70.0, 1.0), (105.0, 1.0), (140.0, 0.9)], rr: None, rr_p_gain: 0.0, spring_gain: 0.0, spring_curve: Vec::new(), limit_gain: 0.0 }

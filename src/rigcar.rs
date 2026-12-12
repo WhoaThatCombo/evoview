@@ -203,6 +203,21 @@ pub struct RigCar {
     /// the car's ABS (None: none, or EVOVIEW_NO_ABS)
     pub abs: Option<crate::evophys::Abs>,
     pub tc: Option<crate::evophys::Tc>,
+    /// the car's ESP (EVOVIEW_NO_ESP: off); its brake commands, game order
+    pub esp: Option<crate::evophys::Esp>,
+    esp_cmd: [f32; 4],
+    /// the car's EDL (EVOVIEW_NO_EDL: off)
+    pub edl: Option<crate::evophys::Edl>,
+    /// the AWD diffs and clutches (EVOVIEW_NO_AWD: the old single diff)
+    pub awd: Option<crate::evophys::Awd>,
+    /// eLSD lock controllers front / centre / rear and their last output
+    lock_ctrl: [Option<crate::evophys::DynCtrl>; 3],
+    lock_max_between: bool,
+    pub lock_out: [Option<f32>; 3],
+    /// each turbo's boost controller, stepped (EVOVIEW_TURBO_STATIC: the
+    /// old static estimate)
+    turbo_ctrl: Vec<Option<crate::evophys::DynCtrl>>,
+    pub turbo_target: Vec<Option<f32>>,
     /// the driver's switches (keys A / T while driving)
     pub abs_on: bool,
     pub tc_on: bool,
@@ -224,6 +239,22 @@ pub struct RigCar {
     /// (point, direction): geometry's left-wheel kingpin, x mirrored per side
     kingpin: [Option<(Vec3, Vec3)>; 2],
     brakes: Brakes,
+    /// each brake's disc and its temperature / wear, ours FR FL RR RL
+    /// (EVOVIEW_BRAKE_HEAT=0: off); the session's wear rate
+    pub brake_heat: [Option<(crate::evophys::BrakeDisc, crate::evophys::BrakeHeat)>; 4],
+    brake_wear: f32,
+    /// air density, kg/m^3: the game's 1.2922 - 0.0041 T - 0.0001333 alt
+    /// (FUN_14229d2d0; the aero coefficients are built at 1.22)
+    rho: f32,
+    /// the engine's throttle after its map's curve and lag (engine +0x378),
+    /// and a timed limiter's cut left, s (None: not cutting)
+    thr_state: f32,
+    lim_cut: Option<f32>,
+    /// the other cars (position, velocity, world): their wakes thin the air
+    /// (EVOVIEW_SLIPSTREAM=0: off); `slip` the density factor last step
+    pub wakes: Vec<(Vec3, Vec3)>,
+    pub slip: f32,
+    slipstream: bool,
     diff: Diff,
     front_share: f32,
     gears: Vec<f32>,
@@ -446,6 +477,15 @@ impl RigCar {
             body_len: bx.z.clamp(3.0, 6.0),
             abs: p.abs.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_ABS").is_none()),
             tc: p.tc.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_TC").is_none()),
+            esp: p.esp.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_ESP").is_none()),
+            esp_cmd: [0.0; 4],
+            edl: p.edl.filter(|_| crate::envc::var_os("EVOVIEW_NO_EDL").is_none()),
+            awd: p.awd.clone().filter(|_| p.traction >= 2 && crate::envc::var_os("EVOVIEW_NO_AWD").is_none()),
+            lock_ctrl: if crate::envc::var_os("EVOVIEW_NO_ELSD").is_none() { p.lock_ctrl.clone() } else { [None, None, None] },
+            lock_max_between: p.lock_max_between,
+            lock_out: [None; 3],
+            turbo_ctrl: p.turbos.iter().map(|t| Some(t.dyn_ctrl.clone()).filter(|c| !c.is_empty() && crate::envc::var_os("EVOVIEW_TURBO_STATIC").is_none())).collect(),
+            turbo_target: vec![None; p.turbos.len()],
             abs_on: true,
             ffb_fx: Default::default(),
             fx_in: Default::default(),
@@ -462,7 +502,24 @@ impl RigCar {
                     (Vec3::new(b.x * m, b.y, b.z), Vec3::new(d.x * m, d.y, d.z))
                 }))
             },
-            brakes: p.brakes,
+            brake_heat: {
+                let air = env_t("EVOVIEW_AIR_T", 25.0);
+                let on = crate::envc::var("EVOVIEW_BRAKE_HEAT").map_or(true, |v| v != "0");
+                // ours FR FL RR RL <- the game's FL FR RL RR
+                [1usize, 0, 3, 2].map(|gi| {
+                    let d = p.brakes.discs[gi / 2].clone().unwrap_or_default();
+                    let duct = p.brakes.ducts.get(gi).copied();
+                    on.then(|| { let h = crate::evophys::BrakeHeat::new(&d, air, duct); (d, h) })
+                })
+            },
+            brake_wear: env_t("EVOVIEW_BRAKE_WEAR", 1.0),
+            rho: 1.2922 - 0.0041 * env_t("EVOVIEW_AIR_T", 25.0) - 0.0001333 * env_t("EVOVIEW_ALT", 0.0),
+            thr_state: 0.0,
+            lim_cut: None,
+            wakes: Vec::new(),
+            slip: 1.0,
+            slipstream: crate::envc::var("EVOVIEW_SLIPSTREAM").map_or(true, |v| v != "0"),
+            brakes: p.brakes.clone(),
             diff: p.diff,
             front_share,
             gears,
@@ -671,6 +728,22 @@ impl RigCar {
                 let g = [1usize, 0, 3, 2];
                 let v = self.v.length();
                 abs.step(DT, v, self.brk, g.map(|k| self.c[k].sr), g.map(|k| self.c[k].alpha));
+            }
+            // ESP (the game's player car): yaw against the steering. Ours
+            // steer / yaw are + turning left; the game's + turning right.
+            if self.esp.is_some() {
+                let up = self.up();
+                let yaw = self.w.dot(up);
+                let vd = if self.v.length() > 0.5 { self.v.normalize() } else { self.forward() };
+                // each wheel's lever for a braking force along -v (game FL FR RL RR = ours 1 0 3 2)
+                let arm = [1usize, 0, 3, 2].map(|k| ((self.c[k].hub - self.cg).cross(vd)).dot(up).abs());
+                let rear_slip = self.c[2].sr + self.c[3].sr;
+                let steer_n = if self.max_steer > 0.0 { self.steer / self.max_steer } else { 0.0 };
+                let bias = self.brakes.front_bias;
+                let kmh = self.speed() * 3.6;
+                if let Some(esp) = self.esp.as_mut() {
+                    self.esp_cmd = esp.step(DT, kmh, -steer_n, -yaw, rear_slip, arm, bias);
+                }
             }
             // TC on the driven wheels' worst spin and their slip angle
             let sh = self.driven();
@@ -1041,6 +1114,47 @@ impl RigCar {
         };
     }
 
+    /// The dynamic controllers' inputs (CtrlInputs), from this step's state.
+    fn ctrl_inputs(&self) -> crate::evophys::CtrlInputs {
+        let mut i = [0.0f32; 33];
+        let r = self.rot();
+        let a = r.inverse() * self.acc_prev / 9.81;
+        let deg = 57.29578f32;
+        let sa = |k: usize| self.c[k].alpha.abs() * deg;
+        let sr = |k: usize| self.c[k].sr.abs();
+        let w = |k: usize| self.c[k].omega.abs();
+        i[1] = self.brk;
+        i[2] = self.thr;
+        i[3] = a.x;
+        i[4] = a.z;
+        i[5] = if self.max_steer > 0.0 { self.steer / self.max_steer } else { 0.0 };
+        i[6] = self.speed() * 3.6;
+        i[7] = self.gear as f32;
+        i[10] = (sa(0) + sa(1)) * 0.5;
+        i[11] = (sa(2) + sa(3)) * 0.5;
+        i[12] = sa(0).max(sa(1));
+        i[13] = sa(2).max(sa(3));
+        i[14] = i[11] - i[10];
+        let wf = (w(0) + w(1)) * 0.5;
+        i[15] = if wf != 0.0 { (w(2) + w(3)) * 0.5 / wf } else { 0.0 };
+        i[16] = self.steer * deg * self.steer_ratio;
+        i[18] = self.rpm;
+        i[19] = self.steer * deg;
+        let (fl, fr) = (self.c[1].fz + self.c[3].fz, self.c[0].fz + self.c[2].fz);
+        if fl + fr > 0.0 {
+            i[20] = fl / (fl + fr);
+            i[21] = fr / (fl + fr);
+        }
+        i[22] = (self.c[2].x + self.c[3].x) * 500.0;
+        i[23] = self.c[3].x * 1000.0;
+        i[24] = self.c[2].x * 1000.0;
+        i[25] = (sr(0) + sr(1)) * 0.5;
+        i[26] = (sr(2) + sr(3)) * 0.5;
+        i[27] = sr(0).max(sr(1));
+        i[28] = sr(2).max(sr(3));
+        crate::evophys::CtrlInputs(i)
+    }
+
     fn driven(&self) -> [f32; 4] {
         let f = self.front_share;
         [f * 0.5, f * 0.5, (1.0 - f) * 0.5, (1.0 - f) * 0.5]
@@ -1080,7 +1194,32 @@ impl RigCar {
         // plus the idle hold below idle. Below idle the torque is read at
         // idle: the 296 GT3's map is 0 at half idle, and an engine bogged
         // there sat frozen at full throttle with the clutch open
-        let mut throttle = drive_in.clamp(0.0, 1.0) * self.tc_mult;
+        // the engine's own throttle (FUN_14237cf20): the map's response
+        // curve, its lag, then the limiter - a timed one cuts for
+        // limiterCycles 3 ms steps, a hysteretic one until the revs fall
+        // hysteresis_RPM below it
+        let pedal = drive_in.clamp(0.0, 1.0);
+        let (target, rate_up, rate_dn) = match self.phys.maps.get(self.phys.map_ix) {
+            Some(m) => (m.response(pedal, rpm, self.limiter), m.rate_up, m.rate_dn),
+            None => (pedal, 1e9, 1e9),
+        };
+        let k = (dt * if target <= self.thr_state { rate_dn } else { rate_up }).clamp(0.0, 1.0);
+        self.thr_state += k * (target - self.thr_state);
+        if self.limiter > 0.0 && rpm > self.limiter {
+            self.lim_cut = Some(self.phys.limiter_cycles as f32 * DT);
+        }
+        if let Some(left) = self.lim_cut {
+            self.thr_state = 0.0;
+            if self.phys.limiter_hysteretic {
+                if rpm <= self.limiter - self.phys.limiter_hysteresis {
+                    self.lim_cut = None;
+                }
+            } else {
+                let l = left - dt;
+                self.lim_cut = if l > 1e-6 { Some(l) } else { None };
+            }
+        }
+        let mut throttle = self.thr_state * self.tc_mult;
         // the upshift cut (gas_cut_off_level) above 5 km/h
         let kmh = self.speed().abs() * 3.6;
         if self.cut_left > 0.0 && kmh > 5.0 {
@@ -1102,8 +1241,14 @@ impl RigCar {
             let cap = if self.clutch_e < 0.3 { 1.0 } else { 0.35 };
             throttle = throttle.max(((self.idle - rpm) / (0.25 * self.idle)).clamp(0.0, cap));
         }
-        self.limiter_hit = rpm >= self.limiter;
-        let on = if self.running { self.phys.engine_torque(rpm.max(self.idle), throttle).unwrap_or(400.0 * throttle) } else { 0.0 };
+        self.limiter_hit = self.lim_cut.is_some();
+        if self.turbo_ctrl.iter().any(|c| c.is_some()) {
+            let inp = self.ctrl_inputs();
+            for (i, c) in self.turbo_ctrl.iter_mut().enumerate() {
+                self.turbo_target[i] = c.as_mut().map(|c| c.step(&inp));
+            }
+        }
+        let on = if self.running { self.phys.engine_torque_with(rpm.max(self.idle), throttle, &self.turbo_target).unwrap_or(400.0 * throttle) } else { 0.0 };
         let coast = if self.phys.coast.is_empty() {
             -40.0 * rpm / self.limiter
         } else {
@@ -1113,6 +1258,9 @@ impl RigCar {
         if !self.running {
             te = coast * 1.5 + if self.crank > 0.0 { 120.0 } else { 0.0 };
         }
+        // x air density / 1.2102 (the engine's input +8: the session's air,
+        // not the slipstream's)
+        te *= self.rho / 1.2102;
         self.torque = te;
         let ie_eng = self.engine_inertia + self.cl.inertia;
         let e = self.clutch_e;
@@ -1197,6 +1345,27 @@ impl RigCar {
         let zr = (self.anchor[2].z + self.anchor[3].z) * 0.5;
         let o = self.cg - r * self.cg_local;
         let ka = self.live_aero();
+        // the air: density at this temperature, thinned in another car's
+        // wake (Car step 0x14223b0xx: wake FUN_1423f9390 = (1 - d / len) x
+        // (cos - 0.3) / 0.7 inside len = speed x 0.5 behind it, cos > 0.3
+        // off its tail; density x (0.75 + 0.25 min(1 - wake)))
+        let mut m = 1.0f32;
+        if self.slipstream {
+            for (p, v) in &self.wakes {
+                let sp = v.length();
+                let len = sp * 0.5;
+                let rel = self.cg - *p;
+                let d = rel.length();
+                if sp > 0.1 && d > 1e-3 && d < len {
+                    let cos = rel.dot(-*v / sp) / d;
+                    if cos > 0.3 {
+                        m = m.min((1.0 - (1.0 - d / len) * (cos - 0.3) / 0.7).clamp(0.0, 1.0));
+                    }
+                }
+            }
+        }
+        self.slip = 0.75 + 0.25 * m;
+        let ka = ka.map(|k| k * self.rho * self.slip / 1.22);
         apply(&mut f_body, &mut t_body, -up * ka[0] * vsq, o + fw * zf, self.cg);
         apply(&mut f_body, &mut t_body, -up * ka[1] * vsq, o + fw * zr, self.cg);
         f_body -= self.v.normalize_or_zero() * ka[2] * vsq;
@@ -1209,6 +1378,40 @@ impl RigCar {
             for (k, gi) in [(0usize, 1usize), (1, 0), (2, 3), (3, 2)] {
                 // the cut is on the pedal's torque, not the handbrake's
                 brakes[k] -= pedal[k] * (1.0 - m[gi]);
+            }
+        }
+        // ESP: each wheel braked as by a pedal at its command (max with the
+        // driver's)
+        if self.esp.is_some() {
+            let full = self.brakes.torques(1.0, 0.0);
+            for (k, gi) in [(0usize, 1usize), (1, 0), (2, 3), (3, 2)] {
+                let x = self.esp_cmd[gi].clamp(0.0, 1.0);
+                if x > 0.0 {
+                    brakes[k] = brakes[k].max(full[k] * x);
+                }
+            }
+        }
+        // EDL on the driven pair (rears; fronts on a front-driven car)
+        if let Some(edl) = self.edl {
+            let sh = self.driven();
+            let pair = if sh[2] + sh[3] > 0.0 { [2usize, 3] } else { [0, 1] };
+            let add = edl.step(self.speed() * 3.6, [self.c[pair[0]].omega, self.c[pair[1]].omega], self.torque > 0.0);
+            brakes[pair[0]] += add[0];
+            brakes[pair[1]] += add[1];
+        }
+        // the discs (fn 0x1422d3960): a worn pad bends the pedal, the pad's
+        // grip follows the disc's temperature; then the disc heats with the
+        // friction power and cools by air, rain, radiation and its core
+        let kmh = self.speed() * 3.6;
+        let wet_now = crate::rain::track_wetness();
+        for k in 0..4 {
+            if let Some((d, h)) = self.brake_heat[k].as_mut() {
+                if brake_in > 0.0 && h.pad < d.perf_decrease_mm as f64 {
+                    let ped = self.brakes.torques(brake_in, 0.0)[k];
+                    brakes[k] -= ped * (1.0 - h.pedal(d, brake_in) / brake_in);
+                }
+                let wet = if self.c[k].on_ground { wet_now } else { 0.0 };
+                h.step(d, &mut brakes[k], self.c[k].omega, kmh, self.air_t, wet, self.brake_wear, dt);
             }
         }
         // spring side (coil + helper + bump stops, then the ARB) and the
@@ -1258,6 +1461,8 @@ impl RigCar {
                 let l = r.inverse() * (hub - o);
                 eprintln!("HUB k {k} body ({:.3}, {:.3}, {:.3}) radius {:.3}", l.x, l.y, l.z, t.radius);
             }
+            // the radius grows with wheel speed (radiusRaiseK)
+            t.radius += t.radius_raise * self.c[k].omega.abs();
             // a blown tyre rolls on its rim (the game's radius getter lerps
             // to rimRadius as the tyre's +0x458 goes to 0)
             if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
@@ -1504,6 +1709,9 @@ impl RigCar {
             }
             if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
                 let wet = if self.c[k].on_ground { crate::rain::track_wetness() } else { 0.0 };
+                if let Some((bd, bh)) = self.brake_heat[k].as_ref() {
+                    th.brake_heat(d, bh.radiation(bd, self.air_t), dt);
+                }
                 th.step(d, dt, self.c[k].omega, self.air_t, wet);
             }
             if !self.c[k].on_ground {
@@ -1575,13 +1783,64 @@ impl RigCar {
         self.mz_front = mz_front;
         self.mz_sum += mz_front;
         self.mz_n += 1;
+        // eLSD lock controllers (FUN_1422e9300)
+        if self.lock_ctrl.iter().any(|c| c.is_some()) {
+            let inp = self.ctrl_inputs();
+            for i in 0..3 {
+                self.lock_out[i] = self.lock_ctrl[i].as_mut().map(|c| c.step(&inp));
+            }
+        }
+        let (lock_out, maxb) = (self.lock_out, self.lock_max_between);
+        let elsd = move |i: usize, df: &crate::evophys::Diff, t_in: f32, mech: f32| -> f32 {
+            match lock_out[i] {
+                Some(c) if maxb => c.max(if t_in > 0.0 { df.power } else { df.coast } * t_in),
+                Some(c) => c,
+                None => mech,
+            }
+        };
+        // AWD: the data's front / centre / rear diffs and its clutches
+        if self.awd.is_some() {
+            let inp = self.ctrl_inputs();
+            let iw: [f32; 4] = std::array::from_fn(|k| self.tyre[k / 2].map_or(1.0, |t| t.inertia) + ie * shares[k]);
+            let fx: [f32; 4] = std::array::from_fn(|k| self.c[k].fx);
+            let fs = self.front_share;
+            let awd = self.awd.as_mut().unwrap();
+            // each wheel pair through its axle's diff (ours FR FL RR RL)
+            for (ax, df) in [(0usize, awd.front), (1, awd.rear)] {
+                if let Some(df) = df {
+                    let share = if ax == 0 { fs } else { 1.0 - fs };
+                    let (r, l) = (ax * 2, ax * 2 + 1);
+                    let lock = elsd(ax * 2, &df, t_axle * share, df.lock(t_axle * share, fx[l], fx[r])) * diff_scale();
+                    couple(&mut self.c, &[l], &[r], &iw, lock * 0.5, dt);
+                }
+            }
+            if let Some(df) = awd.centre {
+                let lock = elsd(1, &df, t_axle, df.lock(t_axle, fx[0] + fx[1], fx[2] + fx[3]));
+                couple(&mut self.c, &[0, 1], &[2, 3], &iw, lock * 0.5, dt);
+            }
+            for c in &mut awd.clutches {
+                c.lock = (c.preload + if c.ctrl.is_empty() { 0.0 } else { c.ctrl.step(&inp) }).max(0.0);
+                // the clutch joins its side to the box: the driven axle
+                let driven: &[usize] = if fs >= 0.5 { &[0, 1] } else { &[2, 3] };
+                let side: &[usize] = match c.pos {
+                    1 => if fs >= 0.5 { &[2, 3] } else { &[0, 1] },
+                    2 => &[3],
+                    3 => &[2],
+                    _ => continue,
+                };
+                if side.iter().any(|k| driven.contains(k)) {
+                    continue;
+                }
+                couple(&mut self.c, driven, side, &iw, c.lock, dt);
+            }
+        }
         // the diff: equalise the driven pair within its lock
         let (lk, rk) = if self.front_share >= 1.0 { (1, 0) } else { (3, 2) };
-        if let Some(tl) = self.tyre[lk / 2] {
+        if let Some(tl) = self.tyre[lk / 2].filter(|_| self.awd.is_none()) {
             let iw = tl.inertia + ie * 0.5;
             let dw = self.c[lk].omega - self.c[rk].omega;
             let need = dw * iw / dt;
-            let lock = self.diff.lock(t_axle, self.c[lk].fx, self.c[rk].fx) * diff_scale();
+            let lock = elsd(if lk < 2 { 0 } else { 2 }, &self.diff, t_axle, self.diff.lock(t_axle, self.c[lk].fx, self.c[rk].fx)) * diff_scale();
             let td = need.clamp(-lock, lock) * 0.5;
             self.c[lk].omega -= td * dt / iw;
             self.c[rk].omega += td * dt / iw;
@@ -2120,6 +2379,13 @@ pub fn pad_test(rc: &mut RigCar) {
         .map(|(i, b)| format!("{}-{}: {:.2}", i * 40, i * 40 + 40, b.0 / b.1 as f32)).collect::<Vec<_>>().join(", "));
     println!("PAD braking: {:.0} km/h -> 0 in {:.1} m, {:.2} s, peak {:.2} g ({})", v0, (rc.origin() - p0).length(), tb, peak,
         rc.abs.as_ref().map_or("no ABS".to_string(), |a| format!("ABS level {} of {}", a.level, a.levels.len())));
+    if rc.brake_heat.iter().any(|b| b.is_some()) {
+        println!("PAD brakes after the stop FR FL RR RL: disc {:?} C, core {:?} C, pad grip {:?}, pad {:?} mm",
+            rc.brake_heat.iter().map(|b| b.as_ref().map_or(0.0, |(_, h)| h.t.round())).collect::<Vec<_>>(),
+            rc.brake_heat.iter().map(|b| b.as_ref().map_or(0.0, |(_, h)| h.core.round())).collect::<Vec<_>>(),
+            rc.brake_heat.iter().map(|b| b.as_ref().map_or(1.0, |(d, h)| (d.perf_at(h.t) * 1000.0).round() / 1000.0)).collect::<Vec<_>>(),
+            rc.brake_heat.iter().map(|b| b.as_ref().map_or(0.0, |(_, h)| (h.pad * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
+    }
     // skidpad: hold a speed with throttle, fixed steer
     for (kmh, steer) in [(80.0f32, 0.15f32), (80.0, 0.3), (120.0, 0.1), (160.0, 0.06)] {
         rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
@@ -2569,6 +2835,27 @@ pub fn steady_test(rc: &mut RigCar) {
         }
         println!("STEADY   + full throttle 1.5 s: rear alpha peak {:+.1} deg (front {:+.1}, r {:+.2}), end beta {:+.1} deg, gear {}",
             peak.0, peak.1, peak.2, rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees(), rc.gear);
+    }
+}
+
+/// Torque up to `max` (N m) between two groups of wheels, enough to bring
+/// their mean speeds together this step: T = dw / (dt (1/Ia + 1/Ib)). Every
+/// wheel of a group changes by the same amount (its own diff keeps the
+/// split within the group).
+fn couple(c: &mut [Corner; 4], a: &[usize], b: &[usize], iw: &[f32; 4], max: f32, dt: f32) {
+    if max <= 0.0 || a.is_empty() || b.is_empty() {
+        return;
+    }
+    let mean = |s: &[usize], c: &[Corner; 4]| s.iter().map(|&k| c[k].omega).sum::<f32>() / s.len() as f32;
+    let ia: f32 = a.iter().map(|&k| iw[k]).sum();
+    let ib: f32 = b.iter().map(|&k| iw[k]).sum();
+    let dw = mean(a, c) - mean(b, c);
+    let t = (dw / (dt * (1.0 / ia + 1.0 / ib))).clamp(-max, max);
+    for &k in a {
+        c[k].omega -= t * dt / ia;
+    }
+    for &k in b {
+        c[k].omega += t * dt / ib;
     }
 }
 

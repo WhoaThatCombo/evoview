@@ -377,6 +377,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
             rpm_ref: eng.f32_or(&s, "REFERENCE_RPM", 0.0),
             gamma_rpm: eng.f32_or(&s, "GAMMA", 1.0),
             ctrl: Vec::new(),
+            dyn_ctrl: Default::default(),
         };
         if t.max_boost > 0.0 {
             turbos.push(t);
@@ -449,7 +450,9 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         total: brakes.f32("DATA", "MAX_TORQUE").filter(|t| *t > 0.0).unwrap_or(2000.0),
         front_bias: brakes.f32("DATA", "FRONT_SHARE").map(|b| if b > 1.0 { b * 0.01 } else { b }).unwrap_or(0.7),
         handbrake: brakes.f32_or("DATA", "HANDBRAKE_TORQUE", 0.0),
+        ..Default::default()
     };
+    let brake_total = br.total;
     let present = |s: &str| el.f32_or(s, "PRESENT", 0.0) != 0.0;
     let active = |s: &str| el.f32_or(s, "ACTIVE", 0.0) != 0.0;
     // AC1 ABS / TC: one level that cuts to 0 past the slip limit (level 0 = off)
@@ -531,7 +534,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         mass_dry,
         kg_per_l: 0.75,
         fuel_l,
-        brake_base: br.total,
+        brake_base: brake_total,
         pressure: [None, None],
         ride_h: [Some(ride[0]), Some(ride[1])],
         wing: [None, None],
@@ -543,6 +546,17 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         final_drive: dt.f32_or("GEARS", "FINAL", 4.0),
         notes,
         ac1: None,
+        maps: Vec::new(),
+        map_ix: 0,
+        limiter_hysteretic: false,
+        limiter_hysteresis: 0.0,
+        // AC1 cuts for 1 / LIMITER_HZ s
+        limiter_cycles: (1.0 / eng.f32_or("ENGINE_DATA", "LIMITER_HZ", 30.0).max(1.0) / 0.003) as u32,
+        esp: None,
+        edl: None,
+        awd: None,
+        lock_ctrl: [None, None, None],
+        lock_max_between: false,
     };
     let extra = Extra { anchors, front_share, kn5_to_car, cg_h, tyre_map };
     p.ac1 = Some(Box::new(extra.clone()));
