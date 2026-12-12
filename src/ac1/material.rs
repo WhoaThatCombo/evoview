@@ -225,11 +225,14 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
         }
         For::Track => {
             let foliage = sh.starts_with("kstree") || sh.starts_with("ksgrass");
-            if sh.starts_with("kstree") {
-                // shadows part-darken the cards (track.rs bit 8); the up
-                // normals (track.rs here) stay up on the back face
-                params.insert("ac1SoftShadow".into(), 1.0);
+            if foliage {
+                // the up normals (ac1/track.rs) stay up on the back face
                 params.insert("doNotInvertNormalOnBackside".into(), 1.0);
+            }
+            // ksTree: shadows only part-darken the cards (track.rs bit 8).
+            // Not ksGrass: with the floor its tufts glowed in tree shade
+            if sh.starts_with("kstree") {
+                params.insert("ac1SoftShadow".into(), 1.0);
             }
             shader = if foliage {
                 "Subsurface".into()

@@ -129,7 +129,9 @@ pub fn load(folder: &str, layout: Option<&str>) -> Result<Loaded, String> {
                 // ksTree: crossed cards lit as a crown (AC1 lights them
                 // from above, whichever way a card faces) - the cards' own
                 // normals lit the cards edge-on to the sun dark
-                Ok(mut d) if mat.shader.display().to_lowercase().starts_with("kstree") => {
+                // (ksGrass the same: bushes and the distant tree-line cards,
+                // whose own normals turned whole hillsides of trees black)
+                Ok(mut d) if { let sh = mat.shader.display().to_lowercase(); sh.starts_with("kstree") || sh.starts_with("ksgrass") } => {
                     for n in d.normals.chunks_exact_mut(3) {
                         n.copy_from_slice(&[0.0, 1.0, 0.0]);
                     }

@@ -2063,6 +2063,13 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
             let sky_up = sky_radiance(vec3<f32>(0.0, 1.0, 0.0));
             let gnd = vec3<f32>(0.10, 0.11, 0.07);
             irr = mix(gnd, sky_up * 0.55, clamp(n.y * 0.5 + 0.5, 0.0, 1.0)) * 0.06;
+            // no volumes at all (AC1 tracks): x6, half desaturated. The bare
+            // hemisphere left shade ~1:90 of sun (shaded grass and Armco
+            // black); AC1 lights its shade with a flat ambient (ksAmbient)
+            if (frame.iv_elev.w < 0.5) {
+                let lum = dot(irr, vec3<f32>(0.2126, 0.7152, 0.0722));
+                irr = mix(vec3<f32>(lum), irr, 0.5) * 6.0;
+            }
         }
         // x1.8: the shade side of a sunlit scene was ~11:1 darker than the lit side
         // (clear sky is ~5-6:1 on a level surface) and shaded tarmac went black
