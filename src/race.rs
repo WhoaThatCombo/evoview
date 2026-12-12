@@ -609,7 +609,9 @@ impl Race {
                     let jn = -(1.1 * vn) / inv;
                     let vt = rel - nrm * vn;
                     let jt = (0.3 * jn).min(vt.length() / inv);
-                    let imp = nrm * jn + vt.normalize_or_zero() * jt;
+                    // (friction against b's slide along a: minus vt - it was
+                    // plus, which sped the slide up)
+                    let imp = nrm * jn - vt.normalize_or_zero() * jt;
                     dva = -imp / ma;
                     dvb = imp / mb;
                     // a yaw kick from where it hit, half strength (the box is
