@@ -62,6 +62,7 @@
 //! needed. tools/export_car.py still produces .evocar files, which load
 //! instantly and are handy for regression shots.
 
+mod ac1;
 mod asset;
 mod race;
 mod stress;

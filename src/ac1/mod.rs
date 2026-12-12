@@ -1,0 +1,93 @@
+//! Assetto Corsa (2014) content, read as it is - no conversion step.
+//!
+//! An AC1 car or track is named `ac1:<folder>` wherever evoview takes a car
+//! or a track (`--drive-car ac1:ks_mazda_mx5_nd`, `--track
+//! ac1:ks_nordschleife/nordschleife`: a track's layout after a slash). The
+//! files are read with the vendored rustyac-content crate (kn5 models,
+//! data.acd, models.ini); evoview's own renderer draws them and its EVO
+//! handling drives them.
+//!
+//! Layout of this module (who owns what):
+//! - `mod.rs` (this file): the install, the `ac1:` names.
+//! - visuals: kn5 -> evoview scene (meshes, node transforms, materials,
+//!   textures) for cars and tracks.
+//! - physics: data.acd -> evoview's car model (EVO handling); a track's
+//!   collision, surfaces, spawn points, pits, racing line.
+
+use std::path::{Path, PathBuf};
+
+/// The prefix that marks an AC1 car or track name.
+pub const PREFIX: &str = "ac1:";
+
+/// An AC1 name's folder (and a track's layout): `ac1:ks_nordschleife/nordschleife`
+/// -> ("ks_nordschleife", Some("nordschleife")). None when `name` is not an
+/// AC1 name or its folder part is not a plain folder name.
+pub fn parse(name: &str) -> Option<(String, Option<String>)> {
+    let rest = name.strip_prefix(PREFIX)?;
+    let (folder, layout) = match rest.split_once(['/', '\\']) {
+        Some((f, l)) => (f, Some(l)),
+        None => (rest, None),
+    };
+    let ok = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains([':', '/', '\\', '\0']);
+    if !ok(folder) || layout.map_or(false, |l| !ok(l)) {
+        return None;
+    }
+    Some((folder.to_string(), layout.map(str::to_string)))
+}
+
+/// Whether `name` names AC1 content.
+pub fn is_ac1(name: &str) -> bool {
+    name.starts_with(PREFIX)
+}
+
+/// The Assetto Corsa install: EVOVIEW_AC1_ROOT, else the usual Steam
+/// folders and every Steam library listed in libraryfolders.vdf.
+pub fn install() -> Option<PathBuf> {
+    if let Some(p) = crate::envc::var("EVOVIEW_AC1_ROOT").ok().filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(p);
+        return p.join("content").is_dir().then_some(p);
+    }
+    let steam = [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"];
+    let mut libs: Vec<PathBuf> = steam.iter().map(PathBuf::from).collect();
+    for s in steam {
+        if let Ok(t) = std::fs::read_to_string(Path::new(s).join(r"steamapps\libraryfolders.vdf")) {
+            for line in t.lines() {
+                let l = line.trim();
+                if let Some(v) = l.strip_prefix("\"path\"") {
+                    let v = v.trim().trim_matches('"').replace("\\\\", "\\");
+                    libs.push(PathBuf::from(v));
+                }
+            }
+        }
+    }
+    libs.into_iter()
+        .map(|l| l.join(r"steamapps\common\assettocorsa"))
+        .find(|p| p.join("content").is_dir())
+}
+
+/// `content/cars/<folder>` of the install.
+pub fn car_dir(folder: &str) -> Option<PathBuf> {
+    let d = install()?.join("content").join("cars").join(folder);
+    d.is_dir().then_some(d)
+}
+
+/// `content/tracks/<folder>` of the install.
+pub fn track_dir(folder: &str) -> Option<PathBuf> {
+    let d = install()?.join("content").join("tracks").join(folder);
+    d.is_dir().then_some(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(parse("ac1:ks_mazda_mx5_nd"), Some(("ks_mazda_mx5_nd".into(), None)));
+        assert_eq!(parse("ac1:ks_nordschleife/nordschleife"), Some(("ks_nordschleife".into(), Some("nordschleife".into()))));
+        assert_eq!(parse("ks_mazda_mx5_nd"), None);
+        assert_eq!(parse("ac1:../x"), None);
+        assert_eq!(parse("ac1:a/.."), None);
+        assert_eq!(parse("ac1:"), None);
+    }
+}
