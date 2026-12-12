@@ -75,7 +75,18 @@ pub enum Class {
     Display(usize),
     /// a glowing race-number decal (numbers.rs)
     Number,
+    /// ac1: an AC1 lamp mesh (lights.ini): txDiffuse x its LIGHT colour
+    /// with the lights on, x its BRAKE colour when braking, plus any
+    /// ksEmissive
+    Ac1Lamp,
+    /// ac1: txDiffuse x ksEmissive, always lit
+    Ac1Emissive,
 }
+
+/// AC1 emissive units (ksEmissive, lights.ini COLOR) to ours: AC1 draws
+/// `txDiffuse x COLOR` over a surface its sun lights to ~1, and a lamp's
+/// COLOR is ~100: x0.25 puts a lit brake lamp at the M4's (30 x LIGHT_GAIN)
+pub const AC1_EMISSIVE_GAIN: f32 = 0.25;
 
 /// What the uniform needs to know about one material's emission.
 #[derive(Clone)]
@@ -84,6 +95,8 @@ pub struct LightSrc {
     /// per function slot (see `FN_*`): material colour
     colors: [[f32; 3]; 15],
     emissive: [f32; 3],
+    /// ac1: the AC1 lamp / emissive colours by param name
+    ac1: std::collections::HashMap<&'static str, [f32; 3]>,
 }
 
 /// Material colour param per lighting function, in FN_* order.
@@ -108,6 +121,15 @@ pub fn classify(m: &MaterialEntry, fx: Option<&CarFx>) -> Class {
             && m.slots.contains_key("Base_EmissiveMap") {
             return Class::MechGlow;
         }
+    }
+    if m.colors.contains_key("ac1LightColor") || m.colors.contains_key("ac1BrakeColor") {
+        return Class::Ac1Lamp;
+    }
+    if m.params.contains_key("ac1Disc") && m.slots.contains_key("Base_EmissiveMap") {
+        return Class::Disc;
+    }
+    if m.colors.contains_key("ac1Emissive") {
+        return Class::Ac1Emissive;
     }
     if m.path.starts_with("evoview/numbers/") {
         return if m.slots.contains_key("Base_EmissiveMap") { Class::Number } else { Class::None };
@@ -144,6 +166,8 @@ pub fn emissive_slot(m: &MaterialEntry, fx: Option<&CarFx>) -> Option<(usize, bo
         Class::Interior | Class::MechGlow | Class::Number => m.slot(&["Base_EmissiveMap"]).map(|i| (i, true)),
         Class::Disc => m.slot(&["Base_EmissiveMap"]).map(|i| (i, false)),
         Class::Led => m.slot(&["Base_EmissiveMap"]).map(|i| (i, true)),
+        // no txDiffuse: a white stand-in (material.rs) - the colour alone
+        Class::Ac1Lamp | Class::Ac1Emissive => m.slot(&["txDiffuse"]).map(|i| (i, true)),
         Class::Display(_) | Class::None => None,
     }
 }
@@ -189,7 +213,13 @@ pub fn source(m: &MaterialEntry, fx: Option<&CarFx>) -> LightSrc {
         }
         _ => [e[0] * k, e[1] * k, e[2] * k],
     };
-    LightSrc { class, colors, emissive }
+    let mut ac1 = std::collections::HashMap::new();
+    for k in ["ac1LightColor", "ac1BrakeColor", "ac1Emissive"] {
+        if let Some(v) = m.colors.get(k).filter(|v| v.len() >= 3) {
+            ac1.insert(k, [v[0], v[1], v[2]]);
+        }
+    }
+    LightSrc { class, colors, emissive, ac1 }
 }
 
 /// The emissive part of the material uniform:
@@ -235,6 +265,20 @@ pub fn uniforms(src: &LightSrc) -> (f32, [[f32; 4]; 6], [[f32; 4]; 7], [f32; 4])
             (5.0, out, x, [0.0; 4])
         }
         Class::Display(_) => (6.0, out, x, [0.0; 4]),
+        Class::Ac1Lamp => {
+            let c = |k: &str| {
+                let v = src.ac1.get(k).copied().unwrap_or([0.0; 3]);
+                c4(v.map(|x| x * AC1_EMISSIVE_GAIN / LIGHT_GAIN))
+            };
+            out[0] = c("ac1LightColor");
+            out[1] = c("ac1BrakeColor");
+            out[2] = c("ac1Emissive");
+            (8.0, out, x, [0.0; 4])
+        }
+        Class::Ac1Emissive => {
+            out[0] = c4(src.ac1.get("ac1Emissive").copied().unwrap_or([0.0; 3]).map(|x| x * AC1_EMISSIVE_GAIN));
+            (7.0, out, x, [0.0; 4])
+        }
         // the emissive map x colour, always lit
         Class::Number => {
             out[0] = c4(src.emissive);

@@ -1209,6 +1209,15 @@ fn car_emissive(uv: vec2<f32>, obj: vec3<f32>, ai: vec2<f32>) -> vec3<f32> {
         return vec3<f32>(0.0);
     }
     let e = textureSample(t_emis, samp, uv);
+    if (mode > 7.5) {
+        // ac1: an AC1 lamp (lights.ini): its LIGHT colour with the lamps on
+        // (the tail function), its BRAKE colour with the pedal, whichever
+        // is brighter; plus its ksEmissive
+        let on = clamp(fn_i(3, ai), 0.0, 1.0);
+        let brake = clamp(fn_i(4, ai) * 0.1, 0.0, 1.0);
+        let lamp = max(mat.emis_f[0].rgb * on, mat.emis_f[1].rgb * brake);
+        return e.rgb * (lamp * camera.fx[2].w + mat.emis_f[2].rgb);
+    }
     if (mode > 6.5) {
         // a glowing race number (numbers.rs): always lit
         return e.rgb * mat.emis_f[0].rgb;
@@ -1928,6 +1937,10 @@ fn shade(in: VsOut) -> vec4<f32> {
         let d = textureSample(t_splat, samp, in.uv * -mat.uv_scale.w).rgb;
         albedo = albedo * mix(d, vec3<f32>(1.0), base_a);
         alpha = mat.flags.y;
+    } else if (mat.misc.w < -0.5) {
+        // ac1: an AC1 tyre's blurred tread (txBlur) by the wheel speed
+        let b = textureSample(t_splat, samp, in.uv).rgb * mat.base_color.rgb;
+        albedo = mix(albedo, b, clamp(camera.fx[1].y, 0.0, 1.0));
     } else if (mat.misc.w > 2.5 && mat.uv_scale.w > 0.0) {
         let d = textureSample(t_splat, samp, in.uv * mat.uv_scale.w).rgb;
         albedo = albedo * mix(vec3<f32>(1.0), d, 0.45);
@@ -1977,6 +1990,14 @@ fn shade(in: VsOut) -> vec4<f32> {
         }
     }
 
+    // ac1: an AC1 _NMDetail material's detail normal (carbon weave,
+    // leather grain) over the base one; uber[0].w 3 marks AC1
+    if (mat.uber[0].w > 2.5 && tbn_ok && mat.layer_nscale.w > 0.0) {
+        let d = paint_unpack_normal(textureSample(t_cc_n, samp, in.uv * mat.layer_uv.w).xyz, mat.layer_nscale.w);
+        tn_base = paint_rnm(tn_base, d);
+        n = normalize(tbn * tn_base);
+    }
+
     // Alpha-tested materials (decals, stitching, defroster lines) carry their
     // shape in the albedo alpha; without the discard they render as opaque
     // rectangles sitting on the bodywork.
@@ -1994,7 +2015,24 @@ fn shade(in: VsOut) -> vec4<f32> {
     }
     // A car ships a real roughness map; it used to fight the AO map for one
     // slot. Now it has its own, so both survive.
-    if (mat.maps.x > 0.5) {
+    // ac1: the reflection mask of an AC1 txMaps (b), applied to the clear
+    // coat and the F0 below
+    var ac1_refl = 1.0;
+    if (mat.maps.x > 1.5) {
+        // ac1: txMaps - r x ksSpecular, g x ksSpecularEXP, b x the
+        // reflection; the same Phong -> roughness as src/ac1/material.rs
+        let s = textureSample(t_rough, samp, in.uv);
+        let k = clamp(mat.uber[10].x * s.r * 2.0, 0.0, 1.0);
+        let e = max(mat.uber[10].y * s.g, 1.0);
+        let from_exp = clamp(pow(2.0 / (e + 2.0), 0.25), 0.08, 1.0);
+        rough = 0.9 + (from_exp - 0.9) * k;
+        // the sharp cube-map reflection of a reflective surface
+        if (mat.uber[10].z >= 0.3) {
+            rough = min(rough, mix(rough, 0.35, s.b));
+        }
+        rough = clamp(rough, 0.08, 1.0);
+        ac1_refl = s.b;
+    } else if (mat.maps.x > 0.5) {
         rough = clamp(sample2(t_rough, samp, in.uv, in.world, n).r, 0.045, 1.0);
     }
     // Global AO layered on top of the per-material AO, strength-scaled as a
@@ -2016,7 +2054,7 @@ fn shade(in: VsOut) -> vec4<f32> {
     let game_f0 = mat.uber[0].w > 0.5;
     var refl = clamp(mat.misc.z, 0.0, 1.0);
     if (game_f0) {
-        refl = mat.uber[0].x;
+        refl = mat.uber[0].x * sqrt(ac1_refl);
     }
     if (uber) {
         if (mat.flags.x > 0.5 && mat.flags.x < 1.5) {
@@ -2151,6 +2189,7 @@ fn shade(in: VsOut) -> vec4<f32> {
         }
     }
     cc_rough = max(cc_rough, 0.045);
+    clearcoat = clearcoat * ac1_refl;
     // ---- dirt and wetness (effects; off at their defaults) ----
     {
         let dd = apply_dirt(in.uv, albedo, rough, clearcoat);

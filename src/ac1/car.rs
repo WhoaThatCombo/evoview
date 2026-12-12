@@ -149,8 +149,27 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         let u = &upper[i];
         (u == "COCKPIT_LR" && has_cockpit_hr) || (u == "STEER_LR" && has_steer_hr) || u == "CINTURE_ON"
     };
-    let shown = kn5scene::shown(&k, &hide);
+    // the blurred rims (RIM_BLUR_xx, inactive in the file): drawn, faded in
+    // with the wheel speed while the plain rim (RIM_xx) fades out
+    // (shader.wgsl rim_visible, fx_m.z 1 / 2)
+    let blur_corners: Vec<&str> = CORNERS.iter().copied().filter(|c| has(&format!("RIM_BLUR_{c}"))).collect();
+    let mut shown: Vec<bool> = Vec::with_capacity(k.nodes.len());
+    for (i, n) in k.nodes.iter().enumerate() {
+        let parent_ok = n.parent.map_or(true, |p| shown.get(p).copied().unwrap_or(true));
+        let mesh_ok = n.mesh.as_ref().map_or(true, |m| m.is_visible && m.is_renderable);
+        let active = n.active || upper[i].starts_with("RIM_BLUR_");
+        shown.push(parent_ok && active && mesh_ok && !hide(i));
+    }
+    let rim_of = |i: usize| -> Option<usize> {
+        let a = kn5scene::ancestor(&k, i, &|nm| {
+            let u = nm.to_ascii_uppercase();
+            blur_corners.iter().any(|c| u == format!("RIM_BLUR_{c}") || u == format!("RIM_{c}"))
+        })?;
+        Some(if upper[a].starts_with("RIM_BLUR_") { RIM_BLUR } else { RIM_STATIC })
+    };
     let world = kn5scene::worlds(&k);
+    // analog_instruments.ini: the needle nodes become bones the rig turns
+    let needles = data_file(dir, "analog_instruments.ini").map(|t| needle_list(&t)).unwrap_or_default();
 
     // ---- the skeleton ----
     let mut bones: Vec<Bone> = vec![Bone { name: "CAR_BODY".into(), parent: None, local: kn5scene::ID }];
@@ -161,7 +180,9 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         if !shown[i] || kn5scene::is_mesh(n.class) {
             continue;
         }
-        let Some(name) = bone_name(&n.name.display(), has_steer_hr) else { continue };
+        let nm = n.name.display();
+        let needle = needles.iter().any(|x| x.node.eq_ignore_ascii_case(&nm));
+        let Some(name) = bone_name(&nm, has_steer_hr).or_else(|| needle.then(|| format!("NEEDLE_{}", nm.to_ascii_uppercase()))) else { continue };
         if bones.iter().any(|b| b.name == name) {
             continue;
         }
@@ -222,6 +243,12 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     let mut reader = k.reader().map_err(|e| format!("{}: {e}", kpath.display()))?;
     let mut meshes: Vec<MeshEntry> = Vec::new();
     let mut used_mats: Vec<u32> = Vec::new();
+    // lights.ini: lamp nodes (and the meshes under them) get their own copy
+    // of their material, carrying the LIGHT / BRAKE colours (lights.rs
+    // Class::Ac1Lamp)
+    let lamps = data_file(dir, "lights.ini").map(|t| lamp_list(&t)).unwrap_or_default();
+    // (material id, lamp index) per lamp variant
+    let mut lamp_mats: Vec<(u32, usize)> = Vec::new();
     for (i, n) in k.nodes.iter().enumerate() {
         let Some(mi) = n.mesh.as_ref() else { continue };
         if !shown[i] || mi.index_count == 0 || mi.vertex_count == 0 {
@@ -259,10 +286,22 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         if !used_mats.contains(&mi.material_id) {
             used_mats.push(mi.material_id);
         }
+        let lamp = kn5scene::ancestor(&k, i, &|nm| lamps.iter().any(|l| l.name.eq_ignore_ascii_case(nm)))
+            .and_then(|a| lamps.iter().position(|l| l.name.eq_ignore_ascii_case(&k.nodes[a].name.display())))
+            .or_else(|| rim_of(i));
+        let mref = match lamp {
+            Some(li) => {
+                if !lamp_mats.contains(&(mi.material_id, li)) {
+                    lamp_mats.push((mi.material_id, li));
+                }
+                format!("{}{}", mat_path(&folder, &mat.name.display()), variant_suffix(li))
+            }
+            None => mat_path(&folder, &mat.name.display()),
+        };
         meshes.push(MeshEntry {
             name: name.clone(),
             vertices: nv as u32,
-            batches: vec![Batch { name, material: mat_path(&folder, &mat.name.display()), start: 0, count: md.indices.len() as u32 }],
+            batches: vec![Batch { name, material: mref, start: 0, count: md.indices.len() as u32 }],
             positions: Some(push(&mut blob, kn5scene::bytes_f32(&md.positions))),
             normals: Some(push(&mut blob, kn5scene::bytes_f32(&md.normals))),
             uvs: Some(push(&mut blob, kn5scene::bytes_f32(&md.uvs))),
@@ -310,9 +349,43 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         let mut lookup = |n: &str| texs.by_name.get(&n.to_lowercase()).copied();
         materials.push(super::material::map(m, &mat_path(&folder, &m.name.display()), &mut lookup, super::material::For::Car));
     }
+    for &(mi, li) in &lamp_mats {
+        let m = &k.materials[mi as usize];
+        let mut lookup = |n: &str| texs.by_name.get(&n.to_lowercase()).copied();
+        let sfx = variant_suffix(li);
+        let mut e = super::material::map(m, &format!("{}{sfx}", mat_path(&folder, &m.name.display())), &mut lookup, super::material::For::Car);
+        // its own file name too: a merged car (replayscene.rs) binds by it
+        e.file = format!("{}{sfx}.material", m.name.display());
+        if li == RIM_BLUR || li == RIM_STATIC {
+            e.params.insert("ac1RimBlur".into(), if li == RIM_BLUR { 1.0 } else { 2.0 });
+            materials.push(e);
+            continue;
+        }
+        let l = &lamps[li];
+        if let Some(c) = l.light {
+            e.colors.insert("ac1LightColor".into(), vec![c[0], c[1], c[2], 1.0]);
+        }
+        if let Some(c) = l.brake {
+            e.colors.insert("ac1BrakeColor".into(), vec![c[0], c[1], c[2], 1.0]);
+        }
+        materials.push(e);
+    }
+    if !lamps.is_empty() {
+        let unmatched: Vec<&str> = lamps.iter().enumerate()
+            .filter(|(li, _)| !lamp_mats.iter().any(|m| m.1 == *li)).map(|(_, l)| l.name.as_str()).collect();
+        println!("ac1 car {folder}: {} lamp(s) from lights.ini on {} material(s){}", lamps.len(),
+            lamp_mats.iter().filter(|m| m.1 < RIM_STATIC).count(),
+            if unmatched.is_empty() { String::new() } else { format!("; no drawn mesh: {}", unmatched.join(", ")) });
+    }
 
     let mut skeleton = Skeleton::build(bones);
-    let rig = crate::carrig::Rig::build(vfs, &skeleton, &meshes, &blob);
+    let mut rig = crate::carrig::Rig::build(vfs, &skeleton, &meshes, &blob);
+    for nd in &needles {
+        let bone_name = format!("NEEDLE_{}", nd.node.to_ascii_uppercase());
+        if let Some(&b) = skeleton.index.get(&bone_name) {
+            rig.needles.push(crate::carrig::Needle { gauge: nd.gauge, bone_name, bone: Some(b), axis: 2, lut: nd.lut.clone() });
+        }
+    }
     skeleton.rig = Some(Box::new(rig));
     let mut car = Car::from_parts(meshes, textures, materials, blob);
     car.tex_src = tex_src;
@@ -327,10 +400,103 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             fx.actor.cameras.push(crate::fxdata::CarCam { name: "cockpit".into(), pos: [v[0], v[1], v[2]], rot: [0.0, 180.0, 0.0], fov: 56.0, mode: 1, drivable: true });
         }
     }
+    // the brake discs' glow by temperature (lights.rs disc_glow): a steel
+    // glow ramp - none below ~450 C, dull red, orange, yellow by 1100 C
+    let ramp = |pts: &[(f32, f32)]| crate::fxdata::Curve(pts.to_vec());
+    fx.shading.disc_curve = vec![
+        ramp(&[(450.0, 0.5), (700.0, 1.0), (1100.0, 1.0)]),
+        ramp(&[(450.0, 0.03), (700.0, 0.16), (900.0, 0.32), (1100.0, 0.55)]),
+        ramp(&[(450.0, 0.0), (800.0, 0.02), (1100.0, 0.18)]),
+        ramp(&[(420.0, 0.0), (550.0, 0.4), (700.0, 1.6), (900.0, 4.0), (1100.0, 6.0)]),
+    ];
+    fx.shading.disc_emissive_mult = 100.0;
+    // the tyres' blurred tread from 15 km/h, all of it by 60 (fx_block)
+    fx.shading.tyre_min_blur_speed = 15.0;
+    fx.shading.tyre_max_blur_speed = 60.0;
     car.fx = Some(Box::new(fx));
     println!("ac1 car {folder}: {} mesh(es), {} bone(s), {} material(s), {} texture(s) in {:.2}s",
         car.meshes.len(), skeleton.bones.len(), car.materials.len(), car.textures.len(), t0.elapsed().as_secs_f32());
     Ok(Loaded { car, skeleton, animations: Vec::new() })
+}
+
+/// Material variants past the lamps: the blurred rim / the plain rim.
+const RIM_BLUR: usize = usize::MAX;
+const RIM_STATIC: usize = usize::MAX - 1;
+
+fn variant_suffix(v: usize) -> String {
+    match v {
+        RIM_BLUR => "#rimblur".into(),
+        RIM_STATIC => "#rimstatic".into(),
+        li => format!("#lamp{li}"),
+    }
+}
+
+/// One lamp of lights.ini: the node it lights, its colour with the lamps
+/// on ([LIGHT_n]) and when braking ([BRAKE_n]). A node in both keeps both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lamp {
+    pub name: String,
+    pub light: Option<[f32; 3]>,
+    pub brake: Option<[f32; 3]>,
+}
+
+pub fn lamp_list(text: &str) -> Vec<Lamp> {
+    let ini = super::ini::Ini::parse(text.as_bytes());
+    let mut out: Vec<Lamp> = Vec::new();
+    for sec in ini.sections() {
+        let brake = sec.to_ascii_uppercase().starts_with("BRAKE_");
+        if !brake && !sec.to_ascii_uppercase().starts_with("LIGHT_") {
+            continue;
+        }
+        let Some(name) = ini.get(sec, "NAME").map(str::trim).filter(|n| !n.is_empty()) else { continue };
+        let Some(c) = ini.vec3(sec, "COLOR").filter(|c| c.iter().any(|v| *v > 0.0)) else { continue };
+        let i = match out.iter().position(|l| l.name.eq_ignore_ascii_case(name)) {
+            Some(i) => i,
+            None => {
+                out.push(Lamp { name: name.to_string(), light: None, brake: None });
+                out.len() - 1
+            }
+        };
+        if brake {
+            out[i].brake = Some(c);
+        } else {
+            out[i].light = Some(c);
+        }
+    }
+    out
+}
+
+/// One needle of analog_instruments.ini: the node it turns about its own
+/// Z, by ZERO + STEP x value degrees (rpm, km/h, bar ...).
+#[derive(Clone, Debug)]
+pub struct Ac1Needle {
+    pub node: String,
+    pub gauge: crate::carrig::Gauge,
+    pub lut: Vec<(f32, f32)>,
+}
+
+pub fn needle_list(text: &str) -> Vec<Ac1Needle> {
+    use crate::carrig::Gauge;
+    let ini = super::ini::Ini::parse(text.as_bytes());
+    let mut out = Vec::new();
+    for sec in ini.sections() {
+        // (gauge, the value range the line spans)
+        let (gauge, top) = match sec.to_ascii_uppercase().as_str() {
+            "RPM_INDICATOR" => (Gauge::Rpm, 20000.0),
+            "SPEED_INDICATOR" => (Gauge::Speed, 500.0),
+            "TURBO_INDICATOR" => (Gauge::Turbo, 5.0),
+            "FUEL_INDICATOR" => (Gauge::Fuel, 200.0),
+            "WATER_TEMP_INDICATOR" | "TEMP_INDICATOR" => (Gauge::WaterTemp, 200.0),
+            "OIL_TEMP_INDICATOR" => (Gauge::OilTemp, 200.0),
+            _ => continue,
+        };
+        let Some(node) = ini.get(sec, "OBJECT_NAME").map(str::trim).filter(|n| !n.is_empty()) else { continue };
+        let zero = ini.f32_or(sec, "ZERO", 0.0);
+        let step = ini.f32_or(sec, "STEP", 0.0);
+        let lo = ini.f32_or(sec, "MIN_VALUE", 0.0).max(0.0);
+        out.push(Ac1Needle { node: node.to_string(), gauge, lut: vec![(lo, zero + step * lo), (top, zero + step * top)] });
+    }
+    out
 }
 
 /// The reference a car's batches use for one of its materials.
@@ -352,6 +518,26 @@ mod tests {
         assert_eq!(bone_name("STEER_LR", true), None);
         assert_eq!(bone_name("STEER_LR", false).as_deref(), Some("STEER_BASE"));
         assert_eq!(bone_name("GEO_Chassis", true), None);
+    }
+
+    #[test]
+    fn needles() {
+        let t = "[RPM_INDICATOR]\nZERO=4.9\nSTEP=-0.0273\nOBJECT_NAME=ARROW_RPM\nMIN_VALUE=0\n[SPEED_INDICATOR]\nZERO=0\nSTEP=-1.2\nOBJECT_NAME=ARROW_SPEED\n[TURBO_INDICATOR]\nOBJECT_NAME=\n";
+        let n = needle_list(t);
+        assert_eq!(n.len(), 2);
+        assert_eq!(n[0].node, "ARROW_RPM");
+        assert_eq!(n[0].lut[0], (0.0, 4.9));
+        assert!((n[1].lut[1].1 - -600.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn lamps() {
+        let t = "[BRAKE_0]\nNAME=Rear\nCOLOR=150,5,0\n[LIGHT_0]\nNAME=rear\nCOLOR=20,1,1\n[LIGHT_1]\nNAME=Head\nCOLOR=80, 80, 80\n[LIGHT_2]\nNAME=Off\nCOLOR=0,0,0\n";
+        let l = lamp_list(t);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0], Lamp { name: "Rear".into(), light: Some([20.0, 1.0, 1.0]), brake: Some([150.0, 5.0, 0.0]) });
+        assert_eq!(l[1].light, Some([80.0, 80.0, 80.0]));
+        assert_eq!(l[1].brake, None);
     }
 
     #[test]

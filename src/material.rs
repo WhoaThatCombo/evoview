@@ -1260,10 +1260,13 @@ impl Materials {
             let normal_i = m.slot(&[
                 "Base_NormalMap", "NormalMap", "txNormal", "Normal",
             ]);
+            // ac1: an AC1 MultiMap's txMaps rides the roughness binding,
+            // decoded as spec / gloss / reflection (maps.x 2, shader.wgsl)
+            let ac1_maps = m.slot(&["ac1Maps"]);
             let rough_i = m.slot(&[
                 "RoughnessMap", "Base_RoughnessMap", "txRoughness",
                 "HasRoughnessMap",
-            ]);
+            ]).or(ac1_maps);
             // ⚠ The glass shaders (VehicleGlass / VehicleGlassInterior /
             // VehicleWindow) sample txDiffuse, NormalMap and RoughnessMap, each
             // only behind its Has flag; stock glass also carries Base_* slots
@@ -1291,7 +1294,9 @@ impl Materials {
             // and the AO map was dropped on the floor. Now roughness has its own
             // binding (6), so when both exist this slot can carry the AO and
             // nothing is lost. Rough-only materials (tracks) are unchanged.
-            let data_i = if rough_i.is_some() && ao_i.is_some() { ao_i } else { rough_i.or(ao_i) };
+            // (an AC1 txMaps is not a roughness map: it stays out of here)
+            let rough_d = if ac1_maps.is_some() && rough_i == ac1_maps { None } else { rough_i };
+            let data_i = if rough_d.is_some() && ao_i.is_some() { ao_i } else { rough_d.or(ao_i) };
             let data_is_rough = data_i.is_some() && ao_i.is_none();
 
             // colour goes through sRGB, data maps do not
@@ -1334,7 +1339,7 @@ impl Materials {
             }
             let has_rough_map = rough_tex.is_some();
             let maps = [
-                if has_rough_map { 1.0 } else { 0.0 },
+                if has_rough_map && ac1_maps.is_some() { 2.0 } else if has_rough_map { 1.0 } else { 0.0 },
                 // (was the Red layer's roughness map; the layer maps moved to
                 // the binding-7 array, see layer_xo)
                 0.0,
@@ -1733,7 +1738,10 @@ impl Materials {
             let _has_opacity_map = splat_i.is_none() && opacity_i.is_some();
             // misc.w: 0 none, 1 opacity-in-splat, 2 world-space terrain tile,
             // 3 mesh-UV detail multiply (roads).
-            let extra_mode = if grass_tile.is_some() {
+            let extra_mode = if m.param(&["ac1TyreBlur"], 0.0) > 0.5 && detail_i.is_some() {
+                // ac1: a tyre's blurred tread in the detail slot (shader.wgsl)
+                -1.0
+            } else if grass_tile.is_some() {
                 2.0
             } else if splat_i.is_none() && opacity_i.is_some() {
                 1.0
@@ -2064,6 +2072,12 @@ impl Materials {
                 } else { 1.0 };
                 uniform.fx_m[3] = m.param(&["VelocityGamma"], 1.0).max(0.01);
             }
+            // ac1: an AC1 car's blurred rim (1) / plain rim (2), car.rs
+            let rb = m.param(&["ac1RimBlur"], 0.0);
+            if rb > 0.5 {
+                uniform.fx_m[2] = rb;
+                uniform.fx_m[3] = 1.0;
+            }
             let dirt_tex = match m.slot(&["Dirt_Map"]).and_then(|i| upload_view(device, queue, car, i, false)) {
                 Some(v) => { uniform.fx_m[1] = 1.0; v }
                 None => solid_view(device, queue, [0, 0, 0, 255]),
@@ -2106,6 +2120,16 @@ impl Materials {
                 uniform.misc[3] = 4.0;
                 crate::render::CONTACT_DECALS
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            // ac1: F0 from fresnelC (game_f0); uber[10] the ks* numbers the
+            // txMaps decode scales (x ksSpecular, y ksSpecularEXP, z
+            // fresnelMaxLevel, w 1). uber[1..] are only read by the Uber path.
+            if m.param(&["ac1F0"], 0.0) > 0.5 {
+                // w 3: game_f0, and the AC1 marker (detail normals)
+                uniform.uber[0] = [m.param(&["Reflectance"], 0.5).clamp(0.0, 1.0), 0.0, 0.0, 3.0];
+                if ac1_maps.is_some() {
+                    uniform.uber[10] = m.color(&["ac1Spec"], [0.0, 10.0, 0.0, 0.0]);
+                }
             }
             // ---- glass shaders (SPEC_small §2): F0 from Reflectance, a txDiffuse
             // without Modulation_BaseColor replaces the colour, absent = 0 ----
