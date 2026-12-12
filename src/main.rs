@@ -65,6 +65,7 @@
 mod ac1;
 mod asset;
 mod race;
+mod mpcollide;
 mod stress;
 mod cluster;
 mod motion;
@@ -1581,7 +1582,10 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
         m.set_ai(ai_models.iter().enumerate().map(|(k, c)| (c.clone(), Some(k as u16 + 1))).collect(), car_id);
     }
     let real_mp = mp.as_ref().filter(|m| !m.is_fake());
-    let mp_spawn = real_mp.and_then(|m| mp_spawn(pkg, track, m));
+    // EVOVIEW_START online too, instead of the pit box (a scripted contact
+    // test starts on the track): where the car was just put
+    let start_set = crate::envc::var_os("EVOVIEW_START").is_some();
+    let mp_spawn = real_mp.and_then(|m| if start_set { Some((td.pos, yaw)) } else { mp_spawn(pkg, track, m) });
     if let Some(m) = real_mp {
         match mp_spawn {
             Some((at, yaw)) => {
@@ -1780,7 +1784,13 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             println!("drive sound: {wav} ({secs:.0} s)");
             return;
         }
+        let online = mp.as_ref().filter(|m| !m.is_fake());
         match (race.as_mut(), driver) {
+            // online: in real time against the other players (mpcollide.rs)
+            (Some(r), Some(d)) if online.is_some() => {
+                let lane = pits::PitLane::load(pkg, track);
+                mpcollide::test_run(online.unwrap(), r, &mut td, d, secs, lane.as_ref());
+            }
             (Some(r), Some(d)) => race::test_run(r, &mut td, d, secs),
             (_, driver) => trackdrive::test_run(&mut td, secs, driver, laps.as_mut()),
         }
@@ -1846,7 +1856,14 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             focus: Some(td.pos),
             pkg: Some(pkg.clone()),
             track_drive: Some(td),
-            line_driver: crate::envc::var_os("EVOVIEW_DRIVE_LINE").map(|_| trackdrive::racing_line(pkg, track)).filter(|l| l.len() >= 3).map(trackdrive::LineDriver::new),
+            // (EVOVIEW_MP_TEST_VCAP=km/h: its speed capped, as in mpcollide::test_run)
+            line_driver: crate::envc::var_os("EVOVIEW_DRIVE_LINE").map(|_| trackdrive::racing_line(pkg, track)).filter(|l| l.len() >= 3).map(|l| {
+                let mut d = trackdrive::LineDriver::new(l);
+                if let Some(v) = crate::envc::var("EVOVIEW_MP_TEST_VCAP").ok().and_then(|v| v.parse::<f32>().ok()) {
+                    d.vcap = v / 3.6;
+                }
+                d
+            }),
             tv: Some(cams::TvDirector::new(cams::load_tv(pkg, track))),
             car_id: Some(car_id.to_string()),
             track_id: Some(track.to_string()),
