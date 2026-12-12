@@ -1066,6 +1066,7 @@ fn race_cars(pkg: &Path, base: Option<&Path>, model: &str, ai: &[String], own: &
     let mut place = vec![(0usize, 0usize, 0usize); ai.len()];
     // the env the loader reads a look from, put back after
     let saved = (crate::envc::var("EVOVIEW_VISUAL").ok(), crate::envc::var("EVOVIEW_PAINT").ok());
+    let saved_skin = crate::envc::var("EVOVIEW_AC1_SKIN").ok();
     let restore = |k: &str, v: &Option<String>| match v {
         Some(v) => crate::envc::set_var(k, v),
         None => crate::envc::remove_var(k),
@@ -1106,8 +1107,15 @@ fn race_cars(pkg: &Path, base: Option<&Path>, model: &str, ai: &[String], own: &
                 (open(model)?, model)
             }
         };
-        let list = crate::livery::list(&mut v);
-        let looks: Vec<Option<crate::livery::Look>> = if max_looks == 0 {
+        // an AC1 opponent wears a skins folder: online, the one its driver
+        // picked (evonet sends the name where a game car's final state goes)
+        let ac1_model = crate::ac1::is_ac1(m);
+        let list = if ac1_model { Vec::new() } else { crate::livery::list(&mut v) };
+        let looks: Vec<Option<crate::livery::Look>> = if ac1_model {
+            cars.iter().map(|&c| own.get(c).and_then(|o| o.as_deref()).and_then(|b| std::str::from_utf8(b).ok())
+                .filter(|s| crate::mp::skin_ok(s))
+                .map(|s| crate::livery::Look { visual: format!("ac1skin:{s}"), paint: None })).collect()
+        } else if max_looks == 0 {
             vec![None; cars.len()]
         } else {
             let paints = crate::load::body_paints(&mut v);
@@ -1137,7 +1145,7 @@ fn race_cars(pkg: &Path, base: Option<&Path>, model: &str, ai: &[String], own: &
         // online: a player's own look, as a visual preset made from their
         // final state (named by a hash of it, so equal looks share a slot)
         let looks: Vec<Option<crate::livery::Look>> = cars.iter().zip(looks).map(|(&c, picked)| {
-            let Some(fs) = own.get(c).and_then(|o| o.as_ref()) else { return picked };
+            let Some(fs) = own.get(c).and_then(|o| o.as_ref()).filter(|_| !ac1_model) else { return picked };
             let Some(bytes) = crate::load::netcar_visual(&mut v, fs) else { return picked };
             let mut h: u64 = 0xcbf29ce484222325;
             for b in &bytes {
@@ -1158,16 +1166,25 @@ fn race_cars(pkg: &Path, base: Option<&Path>, model: &str, ai: &[String], own: &
             v.keep_textures();
         }
         for look in &distinct {
-            if let Some(l) = look {
-                crate::envc::set_var("EVOVIEW_VISUAL", &l.visual);
-                match &l.paint {
-                    Some(p) => crate::envc::set_var("EVOVIEW_PAINT", p),
-                    None => restore("EVOVIEW_PAINT", &saved.1),
-                }
+            match look {
+                Some(l) => match l.visual.strip_prefix("ac1skin:") {
+                    Some(sk) => crate::envc::set_var("EVOVIEW_AC1_SKIN", sk),
+                    None => {
+                        crate::envc::set_var("EVOVIEW_VISUAL", &l.visual);
+                        match &l.paint {
+                            Some(p) => crate::envc::set_var("EVOVIEW_PAINT", p),
+                            None => restore("EVOVIEW_PAINT", &saved.1),
+                        }
+                    }
+                },
+                // an AC1 opponent without a pick: its default skin, not ours
+                None if ac1_model => crate::envc::remove_var("EVOVIEW_AC1_SKIN"),
+                None => {}
             }
             let r = crate::load::load(&mut v);
             restore("EVOVIEW_VISUAL", &saved.0);
             restore("EVOVIEW_PAINT", &saved.1);
+            restore("EVOVIEW_AC1_SKIN", &saved_skin);
             // a look that fails: the model's default look, then the
             // player's model - never the whole session
             let r = r.or_else(|e| {
@@ -1251,7 +1268,14 @@ pub fn load_net_car(pkg: &Path, base: Option<&Path>, model: &str, own: Option<&[
     // joining after us in a mod car stayed on a borrowed spare model
     let mut v = open_car(pkg, model, base).map_err(|e| format!("car {model}: {e}"))?;
     let saved = crate::envc::var("EVOVIEW_VISUAL").ok();
-    if let Some(fs) = own {
+    let saved_skin = crate::envc::var("EVOVIEW_AC1_SKIN").ok();
+    // an AC1 car: `own` is the skins folder its driver picked (evonet)
+    if crate::ac1::is_ac1(model) {
+        match own.and_then(|b| std::str::from_utf8(b).ok()).filter(|s| crate::mp::skin_ok(s)) {
+            Some(sk) => crate::envc::set_var("EVOVIEW_AC1_SKIN", sk),
+            None => crate::envc::remove_var("EVOVIEW_AC1_SKIN"),
+        }
+    } else if let Some(fs) = own {
         if let Some(bytes) = crate::load::netcar_visual(&mut v, fs) {
             let stem = format!("mp_{tag}");
             v.add_file(&format!("presets/{stem}.visualcarpreset"), bytes);
@@ -1267,6 +1291,10 @@ pub fn load_net_car(pkg: &Path, base: Option<&Path>, model: &str, own: Option<&[
     match saved {
         Some(x) => crate::envc::set_var("EVOVIEW_VISUAL", x),
         None => crate::envc::remove_var("EVOVIEW_VISUAL"),
+    }
+    match saved_skin {
+        Some(x) => crate::envc::set_var("EVOVIEW_AC1_SKIN", x),
+        None => crate::envc::remove_var("EVOVIEW_AC1_SKIN"),
     }
     let l = r.map_err(|e| format!("car {model}: {e}"))?;
     let (mut meshes, mut textures, mut materials, mut blob, mut tex_src) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());

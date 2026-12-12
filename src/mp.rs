@@ -22,6 +22,10 @@ use std::net::{TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// evoview's own server and its client side (EVOVIEW_MP=evonet://host:port)
+#[path = "evonet.rs"]
+pub mod evonet;
+
 /// The largest CarFinalStateData taken from another car: a stock one is a
 /// few KB; a peer's is parsed on the main thread at join (load.rs
 /// netcar_visual) and kept for the session.
@@ -49,6 +53,13 @@ fn clean(s: &str, n: usize) -> String {
 /// `..`, `c:` or a NUL in one read outside the tracks or panicked set_var.
 pub fn ident_ok(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// A peer's AC1 skins folder name (evonet): a plain folder name, nothing
+/// that could step out of skins/ or break set_var.
+pub fn skin_ok(s: &str) -> bool {
+    (1..=100).contains(&s.len()) && s != "." && s != ".."
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-. ()".contains(c))
 }
 
 /// One TCP frame at the head of `buf`: (header length, body length), None
@@ -161,7 +172,12 @@ impl Hist {
             _ => self.off,
         };
         self.play = Some((off, local));
-        let t = local - off - interp_delay();
+        self.at(local - off - interp_delay())
+    }
+
+    /// The car at its own time `t`: Hermite between the packets around it,
+    /// else carried on from the newest for at most 0.25 s.
+    fn at(&self, t: f64) -> Option<CarState> {
         let last = self.buf.back()?;
         if t >= last.0 {
             let mut s = last.1;
@@ -208,6 +224,10 @@ struct Shared {
     spawn: Option<(Vec3, Vec3)>,
     /// our car's state, to send
     me: Option<CarState>,
+    /// when it was (`epoch` seconds): evonet stamps it with this, not the
+    /// send time - a frame-old state stamped "now" put the car a frame
+    /// (0.6 m at 140 km/h) ahead of itself on everyone else's screen
+    me_t: f64,
     /// The driving aids in use, as the game reports them (`set_assists`).
     assists: Option<Assists>,
     remotes: HashMap<u16, Remote>,
@@ -260,6 +280,8 @@ struct Shared {
     late: (usize, Option<Instant>),
     /// EVOVIEW_STRESS join=N: an offline stand-in session (no network)
     fake: Option<Fake>,
+    /// an evonet session: its clock sync, playback delay, our pit index
+    net: Option<evonet::Net>,
 }
 
 /// EVOVIEW_STRESS `join=N,join_at=s,join_gap=s`: an offline session whose
@@ -575,6 +597,35 @@ impl Mp {
         Mp { sh }
     }
 
+    /// Join an evonet server (evoview's own, `--host`): `car` any car name
+    /// evoview drives (an EVO id or `ac1:<folder>`), `look` what the others
+    /// draw it in (an EVO car's CarFinalStateData, an AC1 car's skin name).
+    pub fn start_evonet(addr: String, name: String, car: String, look: Vec<u8>) -> Mp {
+        let sh = Arc::new(Mutex::new(Shared { status: format!("connecting to {addr}"), me_name: name.clone(), ..Default::default() }));
+        let s2 = sh.clone();
+        std::thread::Builder::new().name("evonet".into()).spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evonet::run(&addr, &name, &car, &look, &s2)))
+                .unwrap_or_else(|_| Err("the network thread crashed".into()));
+            if let Err(e) = r {
+                eprintln!("evonet: {e}");
+                s2.clear_poison();
+                s2.lock().unwrap_or_else(|p| p.into_inner()).status = format!("disconnected: {e}");
+            }
+        }).ok();
+        Mp { sh }
+    }
+
+    /// An evonet session's pit index for us (the track's pit boxes in order;
+    /// the game's servers give a position instead, `spawn`).
+    pub fn pit_slot(&self) -> Option<usize> {
+        self.sh.lock().unwrap().net.as_ref().map(|n| n.pit)
+    }
+
+    /// An evonet session's layout (its track name carries an AC1 one).
+    pub fn net_layout(&self) -> Option<String> {
+        self.sh.lock().unwrap().net.as_ref().and_then(|n| n.layout.clone())
+    }
+
     /// The pit box the server gave us, once it has: position, and yaw in
     /// evoview's convention.
     pub fn spawn(&self) -> Option<(Vec3, f32)> {
@@ -583,7 +634,9 @@ impl Mp {
     }
 
     pub fn set_me(&self, s: CarState) {
-        self.sh.lock().unwrap().me = Some(s);
+        let mut g = self.sh.lock().unwrap();
+        g.me_t = g.epoch.get_or_insert_with(Instant::now).elapsed().as_secs_f64();
+        g.me = Some(s);
     }
 
     /// The driving aids evoview is driving with right now (sent to the
@@ -624,14 +677,15 @@ impl Mp {
                 }
                 let heard = g.remotes.len() + g.listed.len();
                 let known = g.remotes.keys().chain(g.listed.iter()).filter(|k| **k == g.slot || g.roster.contains_key(k)).count();
-                if g.spawn.is_some() && heard > 0 && known == heard {
+                let ready = g.spawn.is_some() || g.net.is_some();
+                if ready && heard > 0 && known == heard {
                     break;
                 }
                 // or 1.5 s without news (an empty server, cars that never answer)
                 let key = (heard, known);
                 match quiet {
                     Some((k, at)) if k == key => {
-                        if g.spawn.is_some() && at.elapsed().as_secs_f32() > 1.5 && t.elapsed().as_secs_f32() > 3.0 {
+                        if ready && at.elapsed().as_secs_f32() > 1.5 && t.elapsed().as_secs_f32() > 3.0 {
                             break;
                         }
                     }
@@ -802,10 +856,13 @@ impl Mp {
         // packet carried on by its age, as before)
         let now = g.epoch.map_or(0.0, |e| e.elapsed().as_secs_f64());
         let smooth = interp_delay() > 0.0;
+        // evonet: every car at one server time (stamps are server time)
+        let common = g.net.as_ref().filter(|n| n.synced).map(|n| now + n.off - n.delay);
         let g = &mut *g;
         g.ai.iter().map(|a| a.1.and_then(|n| {
             let r = g.remotes.get(&n).copied()?;
-            match g.hist.get_mut(&n).filter(|_| smooth).and_then(|h| h.sample(now)) {
+            let h = g.hist.get_mut(&n).filter(|_| smooth);
+            match h.and_then(|h| match common { Some(t) => h.at(t), None => h.sample(now) }) {
                 Some(st) => Some(Remote { state: st, at: Instant::now() }),
                 None => Some(r),
             }

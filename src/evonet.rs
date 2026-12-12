@@ -1,0 +1,1014 @@
+//! evonet: evoview's own multiplayer - a small server (`evoview --host`) and
+//! the client side of `Mp` for it. Unlike the game's dedicated server it
+//! names cars and tracks by string, so AC1 content (`ac1:<folder>`) and EVO
+//! content share a session; nothing is checked against content.kspkg.
+//!
+//! Netcode:
+//! - TCP carries control as length-prefixed JSON (u32 LE + body): hello /
+//!   welcome / join / leave / chat / ping.
+//! - UDP carries car state at the server's rate (30 Hz default). Each packet
+//!   holds the newest state AND the one before, so a single lost packet
+//!   costs nothing. The server relays a packet to every other player as it
+//!   arrives (no tick to wait for) after checking it came from its owner.
+//! - Clock sync, NTP style: the client pings, keeps the 16 latest samples
+//!   and takes the offset of the quickest round trip (its error is at most
+//!   half that trip), then slews toward newer quick samples at 2 ms a step.
+//!   Every state is stamped in SERVER time, so all remote cars are played at
+//!   one common moment - two cars side by side stay side by side. (The game
+//!   protocol stamps with each sender's own clock; evoview has to guess a
+//!   per-car offset there.)
+//! - Playback delay adapts to the measured lateness of packets (95th
+//!   percentile, plus half a send interval), between 35 and 350 ms: a clean
+//!   LAN plays ~40 ms behind, a jittery route as far back as it needs to stay
+//!   interpolating. Past the newest state a car is carried on (dead
+//!   reckoning) for at most 0.25 s, by Hist::at.
+//!
+//! Address form for the client: EVOVIEW_MP=evonet://host:port (or evonet:host:port).
+
+use super::*;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+
+pub const PROTO: u64 = 1;
+pub const DEFAULT_PORT: u16 = 9750;
+/// largest TCP message (a hello carries a car's look, a few KB as hex)
+const MAX_MSG: usize = 512 * 1024;
+/// largest look (CarFinalStateData) a player may send
+const MAX_LOOK: usize = 128 * 1024;
+
+const K_BIND: u8 = 1;
+const K_PING: u8 = 2;
+const K_PONG: u8 = 3;
+const K_BIND_OK: u8 = 4;
+const K_STATE: u8 = 0x10;
+/// one state on the wire: t f64, pos/ypr/vel 9 f32, rpm u16, gear u8,
+/// throttle u8, brake u8, steer i16, wheel f32
+const STATE_BYTES: usize = 55;
+
+/// The server address of an evonet EVOVIEW_MP value, None for a game server.
+pub fn addr_of(mp: &str) -> Option<&str> {
+    mp.strip_prefix("evonet://").or_else(|| mp.strip_prefix("evonet:"))
+}
+
+/// A car or track name a peer may hand us: a plain EVO id, or
+/// `ac1:<folder>[/<layout>]` with plain folder names.
+pub fn content_ok(s: &str) -> bool {
+    let plain = |p: &str| (1..=100).contains(&p.len()) && p != "." && p != ".."
+        && p.chars().all(|c| c.is_ascii_alphanumeric() || "_-. ".contains(c));
+    match s.strip_prefix("ac1:") {
+        Some(rest) => {
+            let mut it = rest.split('/');
+            it.next().is_some_and(plain) && it.next().map_or(true, plain) && it.next().is_none()
+        }
+        None => (1..=100).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 || s.len() > MAX_LOOK * 2 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+fn write_msg(s: &mut TcpStream, v: &Value) -> std::io::Result<()> {
+    let b = serde_json::to_vec(v)?;
+    let mut f = (b.len() as u32).to_le_bytes().to_vec();
+    f.extend_from_slice(&b);
+    s.write_all(&f)
+}
+
+fn read_msg(s: &mut TcpStream) -> std::io::Result<Value> {
+    let mut h = [0u8; 4];
+    s.read_exact(&mut h)?;
+    let n = u32::from_le_bytes(h) as usize;
+    if n > MAX_MSG {
+        return Err(std::io::Error::other(format!("message too large ({n} bytes)")));
+    }
+    let mut b = vec![0; n];
+    s.read_exact(&mut b)?;
+    serde_json::from_slice(&b).map_err(std::io::Error::other)
+}
+
+fn put_state(b: &mut Vec<u8>, t: f64, s: &CarState) {
+    b.extend_from_slice(&t.to_le_bytes());
+    for v in [s.pos, s.ypr, s.vel] {
+        for c in v.to_array() {
+            b.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    b.extend_from_slice(&s.rpm.to_le_bytes());
+    b.push(s.gear);
+    b.push((s.throttle.clamp(0.0, 1.0) * 255.0).round() as u8);
+    b.push((s.brake.clamp(0.0, 1.0) * 255.0).round() as u8);
+    b.extend_from_slice(&((s.steer.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+    b.extend_from_slice(&s.wheel.to_le_bytes());
+}
+
+fn get_state(p: &[u8]) -> Option<(f64, CarState)> {
+    if p.len() < STATE_BYTES {
+        return None;
+    }
+    let f = |o: usize| f32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
+    let v = |o: usize| Vec3::new(f(o), f(o + 4), f(o + 8));
+    let t = f64::from_le_bytes(p[0..8].try_into().ok()?);
+    let (pos, ypr, vel) = (v(8), v(20), v(32));
+    let wheel = f(51);
+    // a peer's bytes: nothing non-finite or absurd reaches the scene
+    if !(t.is_finite() && pos.is_finite() && ypr.is_finite() && vel.is_finite() && wheel.is_finite())
+        || pos.abs().max_element() > 1e5 || ypr.abs().max_element() > 100.0 || vel.length() > 200.0 {
+        return None;
+    }
+    Some((t, CarState {
+        pos,
+        ypr,
+        vel,
+        rpm: u16::from_le_bytes([p[44], p[45]]),
+        gear: p[46].min(12),
+        throttle: p[47] as f32 / 255.0,
+        brake: p[48] as f32 / 255.0,
+        steer: i16::from_le_bytes([p[49], p[50]]) as f32 / 32767.0,
+        wheel: wheel.clamp(-1000.0, 1000.0),
+    }))
+}
+
+/// `[K_STATE, id u16, seq u32, n u8, n x state]`, newest first.
+pub fn state_packet(id: u16, seq: u32, states: &[(f64, CarState)]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(8 + STATE_BYTES * states.len());
+    b.push(K_STATE);
+    b.extend_from_slice(&id.to_le_bytes());
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.push(states.len().min(4) as u8);
+    for (t, s) in states.iter().take(4) {
+        put_state(&mut b, *t, s);
+    }
+    b
+}
+
+/// (sender id, seq, states newest first)
+pub fn parse_state(p: &[u8]) -> Option<(u16, u32, Vec<(f64, CarState)>)> {
+    if p.len() < 8 || p[0] != K_STATE {
+        return None;
+    }
+    let id = u16::from_le_bytes([p[1], p[2]]);
+    let seq = u32::from_le_bytes([p[3], p[4], p[5], p[6]]);
+    let n = (p[7] as usize).min(4);
+    if p.len() < 8 + n * STATE_BYTES {
+        return None;
+    }
+    let v: Vec<_> = (0..n).filter_map(|i| get_state(&p[8 + i * STATE_BYTES..])).collect();
+    (!v.is_empty()).then_some((id, seq, v))
+}
+
+// ---- the client's netcode state (in Shared) --------------------------------
+
+/// evonet's half of the session state: the clock, the playback delay and
+/// what the welcome said.
+pub(super) struct Net {
+    /// server seconds - local seconds (local = Shared.epoch)
+    pub off: f64,
+    pub synced: bool,
+    /// recent (round trip, offset) samples
+    samples: std::collections::VecDeque<(f64, f64)>,
+    /// how far behind server time remote cars are played (s)
+    pub delay: f64,
+    /// recent lateness of arriving states: server-now minus their stamp (s)
+    late: std::collections::VecDeque<f64>,
+    late_at: Option<Instant>,
+    pub rate: f64,
+    pub pit: usize,
+    pub layout: Option<String>,
+}
+
+impl Net {
+    fn new(rate: f64, pit: usize, layout: Option<String>) -> Net {
+        Net { off: 0.0, synced: false, samples: Default::default(), delay: 0.1, late: Default::default(),
+              late_at: None, rate, pit, layout }
+    }
+
+    /// A pong: sent at local `c0`, back at local `c1`, the server's clock `s`.
+    fn pong(&mut self, c0: f64, c1: f64, s: f64) {
+        let rtt = c1 - c0;
+        if !(0.0..5.0).contains(&rtt) || !s.is_finite() {
+            return;
+        }
+        self.samples.push_back((rtt, s + rtt * 0.5 - c1));
+        while self.samples.len() > 16 {
+            self.samples.pop_front();
+        }
+        let best = self.samples.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+        if !self.synced {
+            self.off = best.1;
+            self.synced = true;
+        } else {
+            self.off += (best.1 - self.off).clamp(-0.002, 0.002);
+        }
+    }
+
+    /// A state stamped `t` arrived at server-now `now`: its lateness feeds the
+    /// playback delay (recomputed twice a second).
+    fn arrived(&mut self, now: f64, t: f64) {
+        self.late.push_back(now - t);
+        while self.late.len() > 240 {
+            self.late.pop_front();
+        }
+        if self.late_at.map_or(true, |a| a.elapsed() > Duration::from_millis(500)) && self.late.len() >= 10 {
+            self.late_at = Some(Instant::now());
+            let mut v: Vec<f64> = self.late.iter().copied().collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            let p95 = v[(v.len() * 95 / 100).min(v.len() - 1)];
+            let target = (p95 + 0.5 / self.rate.max(1.0) + 0.008).clamp(0.035, 0.35);
+            // quick to back off (no starving), slow to tighten
+            let k = if target > self.delay { 0.6 } else { 0.15 };
+            self.delay += (target - self.delay) * k;
+        }
+    }
+}
+
+// ---- client -----------------------------------------------------------------
+
+/// Join an evonet server: fills `sh` exactly as the game protocol's `run`
+/// does (roster, remotes, chat, clock), so the rest of evoview is unchanged.
+/// `look`: our car's CarFinalStateData (an EVO car) or skins folder name (an
+/// AC1 car), shown to the others.
+pub(super) fn run(addr: &str, name: &str, car: &str, look: &[u8], sh: &Arc<Mutex<Shared>>) -> Result<(), String> {
+    let sa: SocketAddr = addr.to_socket_addrs().map_err(|e| format!("{addr}: {e}"))?
+        .next().ok_or_else(|| format!("{addr}: no address"))?;
+    let mut tcp = TcpStream::connect_timeout(&sa, Duration::from_secs(5)).map_err(|e| format!("connect {addr}: {e}"))?;
+    tcp.set_nodelay(true).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    let password = crate::envc::var("EVOVIEW_MP_PASSWORD").unwrap_or_default();
+    write_msg(&mut tcp, &json!({"t": "hello", "proto": PROTO, "name": name, "car": car,
+        "look": hex(&look[..look.len().min(MAX_LOOK)]), "password": password}))
+        .map_err(|e| format!("hello: {e}"))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let w = read_msg(&mut tcp).map_err(|e| format!("no welcome: {e}"))?;
+    if w["t"] == "refused" {
+        return Err(format!("refused: {}", w["why"].as_str().unwrap_or("no reason")));
+    }
+    if w["t"] != "welcome" {
+        return Err("not an evonet server".into());
+    }
+    let id = w["id"].as_u64().unwrap_or(0) as u16;
+    let token = w["token"].as_u64().unwrap_or(0) as u32;
+    let track = w["track"].as_str().unwrap_or("").to_string();
+    if !content_ok(&track) {
+        return Err(format!("the server's track {track:?} is not a usable name"));
+    }
+    let layout = w["layout"].as_str().filter(|l| ident_ok(l)).map(String::from);
+    let rate = w["rate"].as_f64().unwrap_or(30.0).clamp(5.0, 120.0);
+    let pit = w["pit"].as_u64().unwrap_or(0) as usize;
+    println!("evonet: joined {:?} as #{id}: track {track}{}, {} Hz, pit {pit}",
+             w["name"].as_str().unwrap_or(""), layout.as_deref().map_or(String::new(), |l| format!(" layout {l}")), rate);
+    {
+        let mut g = sh.lock().unwrap();
+        g.slot = id;
+        g.track = Some(track);
+        g.net = Some(Net::new(rate, pit, layout));
+        let tod = w["tod"].as_array();
+        let date = w["date"].as_array();
+        let num = |a: Option<&Vec<Value>>, i: usize, d: f64| a.and_then(|a| a.get(i)).and_then(|v| v.as_f64()).unwrap_or(d);
+        g.clock = Some((num(tod, 0, 780.0), num(tod, 1, 1.0),
+                        (num(date, 0, 2024.0) as i32, num(date, 1, 8.0) as u32, num(date, 2, 15.0) as u32)));
+        g.world = Some((w["time"].as_f64().unwrap_or(0.0), Instant::now()));
+        g.mode_start = 0.0;
+        for p in w["players"].as_array().into_iter().flatten() {
+            add_player(&mut g, p);
+        }
+        g.listed = g.roster.keys().copied().collect();
+        g.status = format!("driving: evonet #{id}");
+        if let Some(m) = w["motd"].as_str().filter(|m| !m.is_empty()) {
+            g.chat.push_back((Instant::now(), String::new(), clean(m, 200), 4));
+        }
+    }
+    // TCP in: its own thread (blocking reads)
+    let mut rd = tcp.try_clone().map_err(|e| e.to_string())?;
+    rd.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    let gone = Arc::new(Mutex::new(None::<String>));
+    let gone2 = gone.clone();
+    let sh2 = sh.clone();
+    std::thread::Builder::new().name("evonet-tcp".into()).spawn(move || {
+        let why = loop {
+            match read_msg(&mut rd) {
+                Ok(m) => {
+                    let mut g = sh2.lock().unwrap_or_else(|p| p.into_inner());
+                    match m["t"].as_str() {
+                        Some("join") => {
+                            add_player(&mut g, &m["player"]);
+                            if let Some(n) = m["player"]["id"].as_u64() {
+                                let n = n as u16;
+                                if !g.listed.contains(&n) {
+                                    g.listed.push(n);
+                                }
+                            }
+                        }
+                        Some("leave") => {
+                            if let Some(n) = m["id"].as_u64().map(|n| n as u16) {
+                                let who = g.roster.remove(&n).map(|r| r.1).unwrap_or_default();
+                                g.listed.retain(|x| *x != n);
+                                g.remotes.remove(&n);
+                                g.hist.remove(&n);
+                                g.states.remove(&n);
+                                *g.gen.entry(n).or_default() += 1;
+                                g.loaded.remove(&n);
+                                g.loading.remove(&n);
+                                if !who.is_empty() {
+                                    g.chat.push_back((Instant::now(), String::new(), format!("{who} left"), 4));
+                                }
+                            }
+                        }
+                        Some("chat") => {
+                            let from = clean(m["name"].as_str().unwrap_or(""), 32);
+                            let text = clean(m["text"].as_str().unwrap_or(""), 200);
+                            let kind = m["kind"].as_u64().unwrap_or(0).min(5) as u32;
+                            g.chat.push_back((Instant::now(), from, text, kind));
+                            while g.chat.len() > 50 {
+                                g.chat.pop_front();
+                            }
+                        }
+                        Some("bye") => break format!("the server closed: {}", m["why"].as_str().unwrap_or("")),
+                        _ => {}
+                    }
+                }
+                Err(e) => break format!("connection lost: {e}"),
+            }
+        };
+        *gone2.lock().unwrap() = Some(why);
+    }).map_err(|e| e.to_string())?;
+
+    let udp = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    udp.connect(sa).map_err(|e| e.to_string())?;
+    udp.set_nonblocking(true).ok();
+    let epoch = *sh.lock().unwrap().epoch.get_or_insert_with(Instant::now);
+    let local = || epoch.elapsed().as_secs_f64();
+    let started = Instant::now();
+    let (mut bound, mut last_bind, mut last_ping, mut last_send, mut last_keep) = (false, None::<Instant>, None::<Instant>, Instant::now(), Instant::now());
+    let mut seq: u32 = 0;
+    let mut prev: Option<(f64, CarState)> = None;
+    let mut buf = [0u8; 2048];
+    let send_every = Duration::from_secs_f64(1.0 / rate);
+    let mut imp = Impair::from_env();
+    loop {
+        if let Some(why) = gone.lock().unwrap().take() {
+            return Err(why);
+        }
+        // UDP in
+        loop {
+            let n = match udp.recv(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => 0,
+                Err(e) => return Err(format!("udp: {e}")),
+            };
+            let pkt = match imp.as_mut() {
+                Some(im) => {
+                    if n > 0 {
+                        im.add(&buf[..n]);
+                    }
+                    match im.take() {
+                        Some(p) => p,
+                        None => break,
+                    }
+                }
+                None if n == 0 => break,
+                None => buf[..n].to_vec(),
+            };
+            let (p, n) = (&pkt[..], pkt.len());
+            match p.first() {
+                Some(&K_BIND_OK) => bound = true,
+                Some(&K_PONG) if n >= 17 => {
+                    let c0 = f64::from_le_bytes(p[1..9].try_into().unwrap());
+                    let s = f64::from_le_bytes(p[9..17].try_into().unwrap());
+                    let mut g = sh.lock().unwrap();
+                    if let Some(net) = g.net.as_mut() {
+                        net.pong(c0, local(), s);
+                    }
+                }
+                Some(&K_STATE) => {
+                    let Some((from, _, states)) = parse_state(p) else { continue };
+                    if from == id {
+                        continue;
+                    }
+                    let now_l = local();
+                    let mut g = sh.lock().unwrap();
+                    if !g.roster.contains_key(&from) {
+                        continue;
+                    }
+                    let now_s = now_l + g.net.as_ref().map_or(0.0, |n| n.off);
+                    if let Some(net) = g.net.as_mut() {
+                        net.arrived(now_s, states[0].0);
+                    }
+                    let h = g.hist.entry(from).or_insert_with(|| Hist { buf: Default::default(), off: 0.0, play: None });
+                    for (t, st) in states.iter().rev() {
+                        h.push(now_s, *t, *st);
+                    }
+                    g.remotes.insert(from, Remote { state: states[0].1, at: Instant::now() });
+                }
+                _ => {}
+            }
+        }
+        // bind our UDP address to our id (until acknowledged)
+        if !bound && last_bind.map_or(true, |t| t.elapsed() > Duration::from_millis(250)) {
+            last_bind = Some(Instant::now());
+            let mut b = vec![K_BIND];
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&token.to_le_bytes());
+            udp.send(&b).ok();
+        }
+        // clock pings: 4 a second for the first 3 s, then one a second
+        let ping_gap = if started.elapsed() < Duration::from_secs(3) { 250 } else { 1000 };
+        if bound && last_ping.map_or(true, |t| t.elapsed() > Duration::from_millis(ping_gap)) {
+            last_ping = Some(Instant::now());
+            let mut b = vec![K_PING];
+            b.extend_from_slice(&local().to_le_bytes());
+            udp.send(&b).ok();
+        }
+        // our car, at the server's rate, stamped in server time
+        if last_send.elapsed() >= send_every {
+            last_send += send_every;
+            if last_send.elapsed() > send_every * 4 {
+                last_send = Instant::now();
+            }
+            let (me, me_t, off, synced) = {
+                let g = sh.lock().unwrap();
+                (g.me, g.me_t, g.net.as_ref().map_or(0.0, |n| n.off), g.net.as_ref().map_or(false, |n| n.synced))
+            };
+            // a state not newer than the last one sent is not sent again
+            let fresh = prev.map_or(true, |p| me_t + off > p.0 + 1e-4);
+            if let (Some(me), true, true, true) = (me, synced, bound, fresh) {
+                let now = (me_t + off, me);
+                seq = seq.wrapping_add(1);
+                let mut v = vec![now];
+                v.extend(prev);
+                udp.send(&state_packet(id, seq, &v)).ok();
+                prev = Some(now);
+            }
+        }
+        // chat out, keepalive
+        let said: Vec<String> = std::mem::take(&mut sh.lock().unwrap().say);
+        for t in said {
+            write_msg(&mut tcp, &json!({"t": "chat", "text": t})).map_err(|e| format!("chat: {e}"))?;
+        }
+        if last_keep.elapsed() > Duration::from_secs(5) {
+            last_keep = Instant::now();
+            write_msg(&mut tcp, &json!({"t": "ping"})).map_err(|e| format!("connection lost: {e}"))?;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// EVOVIEW_NET_IMPAIR=`loss=0.1,jitter=60,lag=40`: received UDP is dropped
+/// (fraction), delayed by `lag` ms plus up to `jitter` ms (so reordered) -
+/// a bad route on loopback, to try the netcode against.
+struct Impair {
+    loss: f64,
+    jitter: f64,
+    lag: f64,
+    rng: u64,
+    q: Vec<(Instant, Vec<u8>)>,
+}
+
+impl Impair {
+    fn from_env() -> Option<Impair> {
+        Self::parse(&crate::envc::var("EVOVIEW_NET_IMPAIR").ok()?)
+    }
+
+    fn parse(v: &str) -> Option<Impair> {
+        let mut im = Impair { loss: 0.0, jitter: 0.0, lag: 0.0, rng: 0x9e3779b97f4a7c15, q: Vec::new() };
+        for kv in v.split(',') {
+            let (k, x) = kv.split_once('=')?;
+            let x: f64 = x.trim().parse().ok()?;
+            match k.trim() {
+                "loss" => im.loss = x.clamp(0.0, 0.9),
+                "jitter" => im.jitter = x.max(0.0),
+                "lag" => im.lag = x.max(0.0),
+                _ => {}
+            }
+        }
+        Some(im)
+    }
+
+    fn rand(&mut self) -> f64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn add(&mut self, p: &[u8]) {
+        if self.rand() < self.loss {
+            return;
+        }
+        let ms = self.lag + self.rand() * self.jitter;
+        self.q.push((Instant::now() + Duration::from_secs_f64(ms / 1000.0), p.to_vec()));
+    }
+
+    fn take(&mut self) -> Option<Vec<u8>> {
+        let now = Instant::now();
+        let i = self.q.iter().position(|q| q.0 <= now)?;
+        Some(self.q.swap_remove(i).1)
+    }
+}
+
+/// A roster entry from a welcome or a join: {id, name, car, look (hex)}.
+fn add_player(g: &mut Shared, p: &Value) {
+    let (Some(n), Some(car)) = (p["id"].as_u64(), p["car"].as_str()) else { return };
+    if !content_ok(car) || n == 0 || n > u16::MAX as u64 {
+        return;
+    }
+    let name = clean(p["name"].as_str().unwrap_or(""), 32);
+    let look = p["look"].as_str().and_then(unhex).unwrap_or_default();
+    g.set_car(n as u16, car.to_string(), name, look);
+}
+
+// ---- server -----------------------------------------------------------------
+
+struct Player {
+    name: String,
+    car: String,
+    look: String,
+    tcp: TcpStream,
+    udp: Option<SocketAddr>,
+    token: u32,
+    pit: usize,
+}
+
+struct Srv {
+    players: HashMap<u16, Player>,
+    t0: Instant,
+}
+
+impl Srv {
+    fn now(&self) -> f64 {
+        self.t0.elapsed().as_secs_f64()
+    }
+
+    /// Send to every player but `except`; a write that fails is left to that
+    /// player's own thread to notice.
+    fn broadcast(&mut self, v: &Value, except: Option<u16>) {
+        for (id, p) in self.players.iter_mut() {
+            if Some(*id) != except {
+                let _ = write_msg(&mut p.tcp, v);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct HostCfg {
+    pub port: u16,
+    pub track: String,
+    pub layout: Option<String>,
+    pub name: String,
+    pub password: String,
+    pub max: usize,
+    pub rate: f64,
+    /// start of day (minutes), time multiplier
+    pub tod: (f64, f64),
+    /// allowed cars (empty: any)
+    pub cars: Vec<String>,
+    pub motd: String,
+}
+
+/// `evoview --host [--port N] --track T [--layout L] [--server-name S]
+/// [--password P] [--max N] [--rate HZ] [--tod HH:MM] [--time-mult X]
+/// [--cars a,b,...] [--motd TEXT]`: run an evonet server (no window, no
+/// game install needed) until killed.
+pub fn host(args: &[String]) {
+    let flag = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let tod = flag("--tod").and_then(|t| {
+        let (h, m) = t.split_once(':')?;
+        Some(h.parse::<f64>().ok()? * 60.0 + m.parse::<f64>().ok()?)
+    }).unwrap_or(13.0 * 60.0);
+    let cfg = HostCfg {
+        port: flag("--port").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_PORT),
+        track: flag("--track").unwrap_or_default(),
+        layout: flag("--layout").filter(|l| !l.is_empty()),
+        name: flag("--server-name").unwrap_or_else(|| "evoview server".into()),
+        password: flag("--password").unwrap_or_default(),
+        max: flag("--max").and_then(|v| v.parse().ok()).unwrap_or(24).clamp(1, 200),
+        rate: flag("--rate").and_then(|v| v.parse().ok()).unwrap_or(30.0f64).clamp(5.0, 120.0),
+        tod: (tod.clamp(0.0, 1439.0), flag("--time-mult").and_then(|v| v.parse().ok()).unwrap_or(1.0f64).clamp(0.0, 100.0)),
+        cars: flag("--cars").map(|c| c.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
+        motd: flag("--motd").unwrap_or_default(),
+    };
+    if let Err(e) = serve(cfg) {
+        eprintln!("evonet server: {e}");
+        std::process::exit(1);
+    }
+}
+
+pub fn serve(cfg: HostCfg) -> Result<(), String> {
+    if !content_ok(&cfg.track) {
+        return Err(format!("--track {:?}: give an EVO track id or ac1:<folder>[/<layout>]", cfg.track));
+    }
+    if let Some(l) = cfg.layout.as_deref().filter(|l| !ident_ok(l)) {
+        return Err(format!("--layout {l:?} is not a layout id"));
+    }
+    let tcp = TcpListener::bind(("0.0.0.0", cfg.port)).map_err(|e| format!("TCP port {}: {e}", cfg.port))?;
+    let udp = UdpSocket::bind(("0.0.0.0", cfg.port)).map_err(|e| format!("UDP port {}: {e}", cfg.port))?;
+    println!("evonet server {:?}: port {} (TCP+UDP), track {}{}, up to {} players, {} Hz",
+             cfg.name, cfg.port, cfg.track, cfg.layout.as_deref().map_or(String::new(), |l| format!(" layout {l}")), cfg.max, cfg.rate);
+    let srv = Arc::new(Mutex::new(Srv { players: HashMap::new(), t0: Instant::now() }));
+    {
+        let srv = srv.clone();
+        let udp = udp.try_clone().map_err(|e| e.to_string())?;
+        std::thread::Builder::new().name("evonet-udp".into()).spawn(move || udp_loop(&udp, &srv)).map_err(|e| e.to_string())?;
+    }
+    for s in tcp.incoming() {
+        let Ok(s) = s else { continue };
+        let (srv, cfg) = (srv.clone(), cfg.clone());
+        std::thread::Builder::new().name("evonet-client".into()).spawn(move || {
+            let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+            if let Err(e) = client(s, &srv, &cfg) {
+                println!("evonet: {peer}: {e}");
+            }
+        }).ok();
+    }
+    Ok(())
+}
+
+fn udp_loop(udp: &UdpSocket, srv: &Mutex<Srv>) {
+    let mut buf = [0u8; 2048];
+    loop {
+        let (n, from) = match udp.recv_from(&mut buf) {
+            Ok(x) => x,
+            // Windows reports an earlier send's ICMP "port unreachable" here
+            Err(_) => continue,
+        };
+        let p = &buf[..n];
+        match p.first() {
+            Some(&K_BIND) if n >= 7 => {
+                let id = u16::from_le_bytes([p[1], p[2]]);
+                let token = u32::from_le_bytes([p[3], p[4], p[5], p[6]]);
+                let mut g = srv.lock().unwrap();
+                if let Some(pl) = g.players.get_mut(&id).filter(|pl| pl.token == token) {
+                    pl.udp = Some(from);
+                    let _ = udp.send_to(&[K_BIND_OK], from);
+                }
+            }
+            Some(&K_PING) if n >= 9 => {
+                // answered for bound players only (no reflection off us)
+                let g = srv.lock().unwrap();
+                if g.players.values().any(|pl| pl.udp == Some(from)) {
+                    let mut b = vec![K_PONG];
+                    b.extend_from_slice(&p[1..9]);
+                    b.extend_from_slice(&g.now().to_le_bytes());
+                    let _ = udp.send_to(&b, from);
+                }
+            }
+            Some(&K_STATE) if n >= 8 + STATE_BYTES => {
+                let id = u16::from_le_bytes([p[1], p[2]]);
+                let g = srv.lock().unwrap();
+                // only from the address its owner bound
+                if g.players.get(&id).and_then(|pl| pl.udp) != Some(from) {
+                    continue;
+                }
+                for (other, pl) in g.players.iter() {
+                    if *other != id {
+                        if let Some(a) = pl.udp {
+                            let _ = udp.send_to(p, a);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn client(mut s: TcpStream, srv: &Mutex<Srv>, cfg: &HostCfg) -> Result<(), String> {
+    s.set_nodelay(true).ok();
+    s.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    s.set_write_timeout(Some(Duration::from_secs(3))).ok();
+    let hello = read_msg(&mut s).map_err(|e| format!("no hello: {e}"))?;
+    let refuse = |s: &mut TcpStream, why: &str| -> Result<(), String> {
+        let _ = write_msg(s, &json!({"t": "refused", "why": why}));
+        Err(format!("refused: {why}"))
+    };
+    if hello["t"] != "hello" {
+        return refuse(&mut s, "expected a hello");
+    }
+    if hello["proto"].as_u64() != Some(PROTO) {
+        return refuse(&mut s, "a different evonet version - update evoview");
+    }
+    let name = clean(hello["name"].as_str().unwrap_or("").trim(), 32);
+    let car = hello["car"].as_str().unwrap_or("").to_string();
+    let look = hello["look"].as_str().unwrap_or("").to_string();
+    if name.is_empty() {
+        return refuse(&mut s, "no driver name");
+    }
+    if !content_ok(&car) {
+        return refuse(&mut s, "that car name is not valid");
+    }
+    if !cfg.cars.is_empty() && !cfg.cars.iter().any(|c| c.eq_ignore_ascii_case(&car)) {
+        return refuse(&mut s, &format!("this server does not allow {car}; it allows {}", cfg.cars.join(", ")));
+    }
+    if look.len() > MAX_LOOK * 2 || unhex(&look).is_none() {
+        return refuse(&mut s, "car look too large or malformed");
+    }
+    if !cfg.password.is_empty() && hello["password"].as_str() != Some(cfg.password.as_str()) {
+        return refuse(&mut s, "wrong password");
+    }
+    let id = {
+        let mut g = srv.lock().unwrap();
+        if g.players.len() >= cfg.max {
+            drop(g);
+            return refuse(&mut s, "the server is full");
+        }
+        let id = (1..=u16::MAX).find(|i| !g.players.contains_key(i)).ok_or("no id free")?;
+        let pit = (0..).find(|k| !g.players.values().any(|p| p.pit == *k)).unwrap_or(0);
+        let token = {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in format!("{:?}{id}{name}", Instant::now()).bytes().chain(g.now().to_le_bytes()) {
+                h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+            }
+            (h ^ (h >> 32)) as u32
+        };
+        let others: Vec<Value> = g.players.iter().map(|(i, p)| json!({"id": i, "name": p.name, "car": p.car, "look": p.look})).collect();
+        let welcome = json!({"t": "welcome", "id": id, "token": token, "name": cfg.name, "track": cfg.track,
+            "layout": cfg.layout, "rate": cfg.rate, "pit": pit, "tod": [cfg.tod.0, cfg.tod.1], "date": [2024, 8, 15],
+            "time": g.now(), "players": others, "motd": cfg.motd});
+        // the welcome first, under the lock: nothing (another join) can reach
+        // this client before it
+        write_msg(&mut s, &welcome).map_err(|e| format!("welcome: {e}"))?;
+        let me = json!({"id": id, "name": name, "car": car, "look": look});
+        g.broadcast(&json!({"t": "join", "player": me}), None);
+        g.broadcast(&json!({"t": "chat", "name": "", "text": format!("{name} joined in {car}"), "kind": 4}), None);
+        let w = s.try_clone().map_err(|e| e.to_string())?;
+        g.players.insert(id, Player { name: name.clone(), car: car.clone(), look, tcp: w, udp: None, token, pit });
+        println!("evonet: #{id} {name:?} joined in {car} (pit {pit}); {} player(s)", g.players.len());
+        id
+    };
+    let r = (|| -> Result<(), String> {
+        // the client pings every 5 s
+        s.set_read_timeout(Some(Duration::from_secs(20))).ok();
+        loop {
+            let m = read_msg(&mut s).map_err(|e| format!("gone ({e})"))?;
+            match m["t"].as_str() {
+                Some("chat") => {
+                    let text = clean(m["text"].as_str().unwrap_or("").trim(), 200);
+                    if !text.is_empty() {
+                        srv.lock().unwrap().broadcast(&json!({"t": "chat", "name": name, "text": text, "kind": 0}), None);
+                    }
+                }
+                // answered on the player's shared stream, under the lock, so
+                // it never interleaves with a broadcast; a quiet session's
+                // client would otherwise time out its reads (30 s)
+                Some("ping") => {
+                    let mut g = srv.lock().unwrap();
+                    if let Some(p) = g.players.get_mut(&id) {
+                        let _ = write_msg(&mut p.tcp, &json!({"t": "pong"}));
+                    }
+                }
+                Some("bye") => return Ok(()),
+                _ => {}
+            }
+        }
+    })();
+    let mut g = srv.lock().unwrap();
+    g.players.remove(&id);
+    g.broadcast(&json!({"t": "leave", "id": id}), None);
+    println!("evonet: #{id} {name:?} left ({}); {} player(s)", r.as_ref().err().map_or("bye", |e| e.as_str()), g.players.len());
+    Ok(())
+}
+
+/// `evoview --evonet-bot <host:port> [--car C] [--name N] [--speed M/S]
+/// [--secs S]`: a headless player that joins and drives the server track's
+/// racing line at a steady speed (an AC1 track's fast_lane.ai; a circle
+/// elsewhere) - a second car to test a server with, no second PC needed.
+pub fn bot(args: &[String]) {
+    let flag = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let Some(addr) = flag("--evonet-bot") else { return };
+    let car = flag("--car").unwrap_or_else(|| "ac1:ks_mazda_mx5_nd".into());
+    let name = flag("--name").unwrap_or_else(|| "evonet bot".into());
+    let speed: f32 = flag("--speed").and_then(|v| v.parse().ok()).unwrap_or(30.0);
+    let secs: f64 = flag("--secs").and_then(|v| v.parse().ok()).unwrap_or(600.0);
+    let m = Mp::start_evonet(addr.trim_start_matches("evonet://").to_string(), name, car, Vec::new());
+    let t0 = Instant::now();
+    let track = loop {
+        if let Some(t) = m.track() {
+            break t;
+        }
+        if let Some(e) = m.lost() {
+            eprintln!("bot: {e}");
+            return;
+        }
+        if t0.elapsed() > Duration::from_secs(10) {
+            eprintln!("bot: no welcome");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let line: Vec<Vec3> = if crate::ac1::is_ac1(&track) {
+        crate::ac1::trackdata::load(&track).map(|t| t.racing_line()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let line = if line.len() > 10 {
+        line
+    } else {
+        (0..360).map(|i| { let a = (i as f32).to_radians(); Vec3::new(60.0 * a.cos(), 0.0, 60.0 * a.sin()) }).collect()
+    };
+    // cumulative distance, closed loop
+    let mut cum = vec![0.0f32];
+    for i in 1..=line.len() {
+        let d = line[i % line.len()].distance(line[i - 1]);
+        cum.push(cum[i - 1] + d);
+    }
+    let len = *cum.last().unwrap();
+    println!("bot: driving {track}'s line ({len:.0} m) at {speed} m/s");
+    let at = |s: f32| {
+        let s = s.rem_euclid(len);
+        let i = cum.partition_point(|c| *c <= s).saturating_sub(1).min(line.len() - 1);
+        let (a, b) = (line[i], line[(i + 1) % line.len()]);
+        let f = ((s - cum[i]) / (cum[i + 1] - cum[i]).max(1e-3)).clamp(0.0, 1.0);
+        (a.lerp(b, f), (b - a).normalize_or_zero())
+    };
+    let start = Instant::now();
+    while start.elapsed().as_secs_f64() < secs {
+        if let Some(e) = m.lost() {
+            eprintln!("bot: {e}");
+            return;
+        }
+        let s = start.elapsed().as_secs_f32() * speed;
+        let (pos, dir) = at(s);
+        let yaw = dir.x.atan2(dir.z);
+        m.set_me(CarState { pos: pos + Vec3::Y * 0.3, ypr: Vec3::new(-yaw, 0.0, 0.0), vel: dir * speed, rpm: 5500, gear: 3,
+                            throttle: 0.6, wheel: speed / 0.31, ..Default::default() });
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_round_trip() {
+        let s = CarState { pos: Vec3::new(1.5, -2.0, 3000.25), ypr: Vec3::new(0.3, -0.1, 0.05), vel: Vec3::new(40.0, 0.0, -3.0),
+                           rpm: 7200, gear: 4, throttle: 1.0, brake: 0.0, steer: -0.25, wheel: 120.0 };
+        let p = state_packet(7, 99, &[(12.5, s), (12.466, s)]);
+        assert_eq!(p.len(), 8 + 2 * STATE_BYTES);
+        let (id, seq, v) = parse_state(&p).unwrap();
+        assert_eq!((id, seq, v.len()), (7, 99, 2));
+        assert_eq!(v[0].0, 12.5);
+        assert_eq!(v[0].1.pos, s.pos);
+        assert_eq!(v[0].1.gear, 4);
+        assert!((v[0].1.steer + 0.25).abs() < 1e-4);
+        // a NaN from a peer is dropped
+        let mut bad = p.clone();
+        bad[8 + 8..8 + 12].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(parse_state(&bad).unwrap().2.len(), 1);
+    }
+
+    #[test]
+    fn names() {
+        assert!(content_ok("ks_bmw_m4_gt3") && content_ok("ac1:ks_brands_hatch/gp") && content_ok("ac1:Brooklyn Park"));
+        assert!(!content_ok("ac1:../x") && !content_ok("ac1:a/b/c") && !content_ok("..\\x") && !content_ok("c:x") && !content_ok(""));
+        assert_eq!(addr_of("evonet://1.2.3.4:9750"), Some("1.2.3.4:9750"));
+        assert_eq!(addr_of("1.2.3.4:9600"), None);
+        assert_eq!(unhex(&hex(b"abc\x00\xff")).unwrap(), b"abc\x00\xff");
+    }
+
+    #[test]
+    fn clock_takes_quickest_sample() {
+        let mut n = Net::new(30.0, 0, None);
+        n.pong(0.0, 0.200, 100.15); // slow, asymmetric
+        n.pong(1.0, 1.020, 101.01); // quick: offset ~100.0
+        assert!((n.off - 100.15 - 0.1 + 0.2).abs() < 1e-9 || n.synced);
+        // the quick sample wins, by slewing 2 ms a step from the first
+        for k in 0..100 {
+            let c0 = 2.0 + k as f64;
+            n.pong(c0, c0 + 0.02, c0 + 0.01 + 100.0);
+        }
+        assert!((n.off - 100.0).abs() < 0.003, "{}", n.off);
+    }
+
+    #[test]
+    fn delay_follows_jitter() {
+        let mut n = Net::new(30.0, 0, None);
+        for k in 0..200 {
+            n.late_at = None;
+            n.arrived(k as f64, k as f64 - 0.02 - if k % 10 == 0 { 0.08 } else { 0.0 });
+        }
+        // 10 % of packets 80 ms late: p95 covers them
+        assert!(n.delay > 0.1 && n.delay < 0.13, "{}", n.delay);
+    }
+
+    /// A server and two clients on loopback: the welcome, the roster, and a
+    /// state relayed from one to the other with server-time stamps.
+    #[test]
+    fn loopback_session() {
+        let port = 39750 + (std::process::id() % 200) as u16;
+        let cfg = HostCfg { port, track: "ac1:magione".into(), layout: None, name: "t".into(), password: String::new(),
+                            max: 4, rate: 30.0, tod: (600.0, 1.0), cars: Vec::new(), motd: String::new() };
+        std::thread::spawn(move || serve(cfg));
+        std::thread::sleep(Duration::from_millis(200));
+        let addr = format!("127.0.0.1:{port}");
+        let a = Arc::new(Mutex::new(Shared::default()));
+        let b = Arc::new(Mutex::new(Shared::default()));
+        let (a1, b1, a2, b2) = (addr.clone(), addr.clone(), a.clone(), b.clone());
+        std::thread::spawn(move || run(&a1, "A", "ac1:ks_mazda_mx5_nd", b"00_red", &a2));
+        std::thread::sleep(Duration::from_millis(300));
+        std::thread::spawn(move || run(&b1, "B", "ks_bmw_m4_gt3", &[1, 2, 3], &b2));
+        let st = CarState { pos: Vec3::new(10.0, 1.0, 20.0), vel: Vec3::new(5.0, 0.0, 0.0), ..Default::default() };
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(5) {
+            {
+                let mut g = a.lock().unwrap();
+                g.me_t = g.epoch.get_or_insert_with(Instant::now).elapsed().as_secs_f64();
+                g.me = Some(st);
+            }
+            if b.lock().unwrap().remotes.contains_key(&1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let gb = b.lock().unwrap();
+        assert_eq!(gb.track.as_deref(), Some("ac1:magione"));
+        assert_eq!(gb.roster.get(&1).map(|r| r.0.as_str()), Some("ac1:ks_mazda_mx5_nd"));
+        assert_eq!(gb.states.get(&1).map(|s| s.as_slice()), Some(&b"00_red"[..]));
+        let r = gb.remotes.get(&1).expect("A's state reached B");
+        assert_eq!(r.state.pos, st.pos);
+        assert!(gb.net.as_ref().unwrap().synced);
+        drop(gb);
+        let ga = a.lock().unwrap();
+        assert_eq!(ga.roster.get(&2).map(|r| r.1.as_str()), Some("B"));
+        assert_eq!(ga.net.as_ref().unwrap().pit, 0);
+    }
+
+    /// The netcode against a bad route: A laps a 60 m circle at 40 m/s
+    /// (~0.7 g of turning: a sharp corner); B receives through 10 % loss,
+    /// 40 ms lag and 0-80 ms jitter. Measured: how far from A's true position
+    /// (at the playback's server time) B draws it, and how much of the time
+    /// B had to guess past the newest state. Run with --ignored --nocapture.
+    #[test]
+    #[ignore]
+    fn impaired_route() {
+        let port = 39950 + (std::process::id() % 40) as u16;
+        let cfg = HostCfg { port, track: "x".into(), layout: None, name: "t".into(), password: String::new(),
+                            max: 4, rate: 30.0, tod: (600.0, 1.0), cars: Vec::new(), motd: String::new() };
+        std::thread::spawn(move || serve(cfg));
+        std::thread::sleep(Duration::from_millis(200));
+        let addr = format!("127.0.0.1:{port}");
+        let imp = std::env::var("EVONET_TEST_IMPAIR").unwrap_or_else(|_| "loss=0.1,lag=40,jitter=80".into());
+        let a = Arc::new(Mutex::new(Shared::default()));
+        let b = Arc::new(Mutex::new(Shared::default()));
+        let (a1, b1, a2, b2) = (addr.clone(), addr.clone(), a.clone(), b.clone());
+        std::thread::spawn(move || run(&a1, "A", "x", &[], &a2));
+        std::thread::sleep(Duration::from_millis(200));
+        crate::envc::set_var("EVOVIEW_NET_IMPAIR", &imp);
+        std::thread::spawn(move || run(&b1, "B", "x", &[], &b2));
+        std::thread::sleep(Duration::from_millis(300));
+        crate::envc::remove_var("EVOVIEW_NET_IMPAIR");
+        let (r, v) = (60.0f32, 40.0f32);
+        let w = v / r;
+        let truth = |t: f64| {
+            let th = (t as f32) * w;
+            let pos = Vec3::new(r * th.cos(), 0.0, r * th.sin());
+            let vel = Vec3::new(-r * w * th.sin(), 0.0, r * w * th.cos());
+            CarState { pos, vel, ypr: Vec3::new(-(vel.x.atan2(vel.z)), 0.0, 0.0), ..Default::default() }
+        };
+        let t0 = Instant::now();
+        let (mut errs, mut extrap, mut n) = (Vec::new(), 0, 0);
+        while t0.elapsed() < Duration::from_secs(12) {
+            // A: its car at its own estimate of server time
+            {
+                let mut g = a.lock().unwrap();
+                let t = g.epoch.get_or_insert_with(Instant::now).elapsed().as_secs_f64();
+                let now = t + g.net.as_ref().map_or(0.0, |n| n.off);
+                g.me = Some(truth(now));
+                g.me_t = t;
+            }
+            if t0.elapsed() > Duration::from_secs(4) {
+                let mut g = b.lock().unwrap();
+                let now = g.epoch.map_or(0.0, |e| e.elapsed().as_secs_f64());
+                let (off, delay) = g.net.as_ref().map_or((0.0, 0.1), |n| (n.off, n.delay));
+                let t = now + off - delay;
+                if let Some(h) = g.hist.get(&1) {
+                    if let Some(st) = h.at(t) {
+                        errs.push(st.pos.distance(truth(t).pos));
+                        n += 1;
+                        if h.buf.back().map_or(true, |l| l.0 < t) {
+                            extrap += 1;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        errs.sort_by(|a, b| a.total_cmp(b));
+        let pct = |p: usize| errs[(errs.len() * p / 100).min(errs.len() - 1)];
+        let delay = b.lock().unwrap().net.as_ref().unwrap().delay;
+        println!("impair {imp}: {n} samples; error median {:.3} m, p95 {:.3} m, max {:.3} m; playback delay {:.0} ms; extrapolating {:.1} % of frames",
+                 pct(50), pct(95), errs.last().unwrap(), delay * 1000.0, extrap as f64 * 100.0 / n as f64);
+        assert!(n > 500);
+        assert!(pct(95) < 0.5, "p95 {}", pct(95));
+    }
+}

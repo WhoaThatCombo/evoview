@@ -268,6 +268,13 @@ fn main() {
     dlss::apply_render_scale();
     fsr::apply_render_scale();
     let args: Vec<String> = std::env::args().collect();
+    // --host: an evonet server (mp/evonet.rs) - no window, no game install
+    if args.iter().any(|a| a == "--host") {
+        return mp::evonet::host(&args);
+    }
+    if args.iter().any(|a| a == "--evonet-bot") {
+        return mp::evonet::bot(&args);
+    }
     // --wheel-setup: map the wheel, pedals, paddles and H shifter (wheel.rs)
     if args.iter().any(|a| a == "--wheel-setup") {
         let i = args.iter().position(|a| a == "--wheel-setup").unwrap_or(0);
@@ -1383,6 +1390,22 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     let mp_addr = crate::envc::var("EVOVIEW_MP").ok().filter(|v| !v.is_empty());
     // online: join first - the other players' cars decide what is loaded
     let mp = mp_addr.and_then(|addr| {
+        // evonet (evoview's own server): any car evoview drives, AC1 included;
+        // the others see our AC1 skin or our EVO car's final state
+        if let Some(a) = mp::evonet::addr_of(&addr) {
+            let name = crate::envc::var("EVOVIEW_MP_NAME").ok().map(|v| v.trim().chars().take(32).collect::<String>())
+                .filter(|v| !v.is_empty())
+                .or_else(|| mp::steam_user().map(|s| s.1).filter(|n| !n.is_empty()))
+                .unwrap_or_else(|| "evoview driver".into());
+            let look = if ac1::is_ac1(car_id) {
+                ac1::parse(car_id).and_then(|(f, _)| ac1::car_dir(&f)).and_then(|d| ac1::car::pick_skin(&d))
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned().into_bytes())).unwrap_or_default()
+            } else {
+                mp::car_final_state(pkg, car_id).map(|f| f.0).unwrap_or_default()
+            };
+            println!("mp: joining evonet {a} as {name:?} in {car_id}");
+            return Some(mp::Mp::start_evonet(a.to_string(), name, car_id.to_string(), look));
+        }
         let Some((fs, mech)) = mp::car_final_state(pkg, car_id) else {
             return Some(mp::Mp::failed(format!("could not join: no spawn preset (.carfinalstate) found for {car_id}")));
         };
@@ -1453,6 +1476,11 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             crate::envc::set_var("EVOVIEW_LAYOUT", l);
         }
         *load::SESSION_CONTAINERS.write().unwrap() = cs;
+        // evonet: the layout the server named (an EVO track's)
+        if let Some(l) = m.net_layout().filter(|_| !ac1::is_ac1(track)) {
+            println!("mp: the server runs layout {l}");
+            crate::envc::set_var("EVOVIEW_LAYOUT", l);
+        }
     }
     // the output size the VRAM plan counts on (vram.rs)
     let px = if flag("--bench").is_some() {
@@ -1922,6 +1950,18 @@ fn dump_replay(path: &PathBuf) {
 /// there does: the spawn transform's rotation has its own sign convention
 /// (taken as is, the car stood backwards in most boxes).
 fn mp_spawn(pkg: &PathBuf, track: &str, m: &mp::Mp) -> Option<(glam::Vec3, f32)> {
+    // evonet: the n-th pit box (garage, else pit stop, else grid), so no two
+    // players start in one; the track's own start when it has none
+    if let Some(k) = m.pit_slot() {
+        let lane = pits::PitLane::load(pkg, track);
+        let spot = lane.as_ref().and_then(|l| {
+            let mut set: Vec<&pits::Spot> = [&l.boxes, &l.pits, &l.grid].into_iter().find(|s| !s.is_empty())?.iter().collect();
+            set.sort_by_key(|s| s.slot);
+            set.get(k % set.len()).map(|s| (s.pos, s.yaw))
+        });
+        println!("mp: evonet pit {k}{}", if spot.is_none() { " (no pit boxes here: the track's start)" } else { "" });
+        return spot.or_else(|| trackdrive::spawn_point(pkg, track));
+    }
     let (at, yaw) = m.spawn()?;
     let lane = pits::PitLane::load(pkg, track);
     let near = lane.as_ref().and_then(|l| {
@@ -1944,6 +1984,9 @@ fn mp_models(pkg: &PathBuf, car_id: &str, m: &mp::Mp) -> (Vec<String>, Vec<Optio
     let roster = m.wait_roster(12.0);
     // only cars this install has (a server's mod car would fail the load)
     let have = |c: &str| {
+        if ac1::is_ac1(c) {
+            return ac1::parse(c).and_then(|(f, _)| ac1::car_dir(&f)).is_some();
+        }
         let dir = format!("content\\cars\\{}\\", c.to_lowercase());
         pkg::Package::open_filtered(pkg, &[&dir]).map_or(false, |p| !p.by_path.is_empty())
     };
