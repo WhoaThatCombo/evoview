@@ -1522,7 +1522,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     ac1::drive::ensure_track_env(&mut scene, track);
     let phys = match &ac1_car { Some((p, _)) => Some(p.clone()), None => carphys::Physics::read(&mut car_vfs) };
     let phys_pits = phys.clone();
-    let (aero, wing_dmg) = match &ac1_car { Some((_, a)) => (*a, Vec::new()), None => phys.as_ref().map(|p| lapsim::aero_full(&mut car_vfs, p)).unwrap_or_default() };
+    let (aero, wing_dmg, drs) = match &ac1_car { Some((_, a)) => (*a, Vec::new(), None), None => phys.as_ref().map(|p| lapsim::aero_full(&mut car_vfs, p)).unwrap_or_default() };
     let aero_maps = if ac1_car.is_some() { None } else { phys.as_ref().and_then(|p| lapsim::aero_maps(&mut car_vfs, p)).map(std::sync::Arc::new) };
     let env = scene.car.track_env.as_deref();
     let Some(coll) = env.and_then(|e| e.collision.as_ref()) else {
@@ -1540,9 +1540,9 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     let ai_rig = crate::envc::var("EVOVIEW_AI_RIG").map_or(crate::envc::var_os("EVOVIEW_RIGCAR").is_some(), |v| v != "0");
     let phys_ai: Vec<_> = ai_vfs.into_iter().map(|(_, mut vfs)| {
         let ph = carphys::Physics::read(&mut vfs);
-        let (aero, dmg) = ph.as_ref().map(|p| lapsim::aero_full(&mut vfs, p)).unwrap_or_default();
+        let (aero, dmg, drs) = ph.as_ref().map(|p| lapsim::aero_full(&mut vfs, p)).unwrap_or_default();
         let maps = ph.as_ref().and_then(|p| lapsim::aero_maps(&mut vfs, p)).map(std::sync::Arc::new);
-        (ph, (aero, maps, dmg))
+        (ph, (aero, maps, dmg, drs))
     }).collect();
     let mut ai_cars = Vec::new();
     for &(mi, si, inst) in &ai_place {
@@ -1552,6 +1552,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             rc.aero = aero.0;
             rc.aero_maps = aero.1.clone();
             rc.damage.wings = aero.2.clone();
+            rc.drs = aero.3;
             rc.water_flow = false;
         }
         ai_cars.push((t, si, inst));
@@ -1561,6 +1562,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     td.set_aero_maps(aero_maps);
     if let Some((rc, _)) = td.rig.as_mut() {
         rc.damage.wings = wing_dmg;
+        rc.drs = drs;
     }
     let (at, yaw) = trackdrive::spawn_point(pkg, track).unwrap_or((glam::Vec3::ZERO, 0.0));
     // EVOVIEW_START=x,y,z[,heading deg]: start there (a spot seen online,

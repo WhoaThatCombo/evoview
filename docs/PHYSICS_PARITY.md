@@ -19,7 +19,7 @@ with a stated simplification; **missing** = not modelled yet.
 | Performance modes | 29 | missing | override electronics, dampers, diff and AWD clutches; no stock setup picks one, so mode 0 |
 | Electronic brake bias (EBB) | few | missing | |
 | ERS / KERS | 4 | missing | 296 GTB, SF-25, Temerario, G63 |
-| DRS | 2 | missing | SF-25, 992 GT3 RS |
+| DRS | 2 | done | FUN_1423fa1d0 / FUN_1423fa6e0: each connected wing's angle x effect, or set to angle; T opens, the brakes shut it; no track zones (opens anywhere). 992 GT3 RS: 278 -> 294 km/h at a 3.5 km trap |
 | Push-to-pass | 0 | n/a | no stock car uses it |
 
 ## Engine
@@ -65,7 +65,7 @@ with a stated simplification; **missing** = not modelled yet.
 |---|---|---|---|
 | Wings, ground effect, lift/drag maps | all | done | |
 | Air density | all | done | was a fixed 1.22 |
-| Slipstream | all | partial | model done; wakes not yet fed from MP / race AI cars |
+| Slipstream | all | done | wakes from race AI and online cars |
 | Aero damage (CD/CL) | many | done | FUN_1423f8c50 / FUN_1423f89e0: f = clamp(max over zones (zone/300)^2 x table x 300), CL x (1 - f), CD x (1 + f) |
 
 ## Tyres

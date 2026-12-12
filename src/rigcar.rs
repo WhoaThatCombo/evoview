@@ -271,6 +271,10 @@ pub struct RigCar {
     pub aero: [f32; 3],
     /// collision damage (src/damage.rs): zones, bent tie rods, aero, engine
     pub damage: crate::damage::Damage,
+    /// DRS: the change to (front lift, rear lift, drag) with it open
+    /// (lapsim::aero_full), and whether it is
+    pub drs: Option<[f32; 3]>,
+    pub drs_open: bool,
     /// the body aero maps, sampled at the live ride heights (lapsim::AeroMaps;
     /// only with EVOVIEW_RIG_AERO_LIVE=1, see aero_static)
     pub aero_maps: Option<std::sync::Arc<crate::lapsim::AeroMaps>>,
@@ -542,6 +546,8 @@ impl RigCar {
             max_steer,
             steer_ratio: if p.steer_ratio.abs() > 1.0 { p.steer_ratio.abs() } else { 15.0 },
             rc_height: crate::envc::var("EVOVIEW_RIG_RC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            drs: None,
+            drs_open: false,
             damage: crate::damage::Damage::new(p.susp_damage, p.mass.to_bits() ^ (crate::envc::var("EVOVIEW_DAMAGE_SEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0x5eed))),
             phys: p.clone(),
             ode: crate::rigode::OdeRig::enabled().then(|| Box::new(crate::rigode::OdeRig::new(mass, inertia, m_unsprung, &centres, cg_local))),
@@ -608,6 +614,7 @@ impl RigCar {
         self.missed = false;
         // back to the pits / a reset: repaired
         self.damage.reset();
+        self.drs_open = false;
         self.running = true;
         self.crank = 0.0;
         self.engine_w = self.idle * std::f32::consts::TAU / 60.0;
@@ -940,6 +947,10 @@ impl RigCar {
     fn gearbox(&mut self, c: &Controls, dt: f32) {
         if c.shift_up || c.shift_down || c.h_gear.map_or(false, |g| g != 0) {
             self.manual = true;
+        }
+        // the DRS shuts on the brakes
+        if self.drs_open && c.brake > 0.05 {
+            self.drs_open = false;
         }
         if c.starter && !self.running && !self.damage.engine_dead {
             self.crank = 1.0;
@@ -2144,6 +2155,16 @@ impl RigCar {
         (if ax == 0 { self.steer } else { 0.0 }) + toe + self.damage.toe(GAME_IX[k], self.links.as_ref().map_or(RACK_PER_RAD, |l| l.rack_per_rad(k)))
     }
 
+    /// The DRS key: open / shut (a car without DRS says so)
+    pub fn drs_key(&mut self) {
+        if self.drs.is_none() {
+            println!("drive: this car has no DRS");
+            return;
+        }
+        self.drs_open = !self.drs_open;
+        println!("drive: DRS {}", if self.drs_open { "open" } else { "shut" });
+    }
+
     /// A contact at `cp` (world), normal `n`, closing at `kmh` along it:
     /// the game's damage zones (src/damage.rs).
     pub fn impact(&mut self, cp: Vec3, n: Vec3, kmh: f32) {
@@ -2314,7 +2335,12 @@ impl RigCar {
     /// figure moved by the axle's body drop since the car was at rest
     /// (hub gap - suspension compression; both wheels' mean).
     fn live_aero(&mut self) -> [f32; 3] {
-        let a = self.live_aero_undamaged();
+        let mut a = self.live_aero_undamaged();
+        if let (true, Some(o)) = (self.drs_open, self.drs) {
+            for i in 0..3 {
+                a[i] += o[i];
+            }
+        }
         let d = self.damage.aero_delta;
         [(a[0] + d[0]).max(0.0), (a[1] + d[1]).max(0.0), (a[2] + d[2]).max(0.0)]
     }
@@ -2401,6 +2427,10 @@ pub fn pad_test(rc: &mut RigCar) {
         println!("PAD damage: zones {:?} tie rods {:?} m toe {:?} rad aero delta {:?} of {:?}, engine dead {}",
                  rc.damage.zones, rc.damage.susp_dmg, [0, 1, 2, 3].map(|k| rc.steer_of(k)), rc.damage.aero_delta, rc.aero, rc.damage.engine_dead);
     }
+    // EVOVIEW_PAD_DRS=1: the launch and top speed with the DRS open
+    if crate::envc::var_os("EVOVIEW_PAD_DRS").is_some() {
+        rc.drs_key();
+    }
     // launch
     let x0 = rc.origin();
     let full = Controls { throttle: 1.0, ..Default::default() };
@@ -2423,6 +2453,19 @@ pub fn pad_test(rc: &mut RigCar) {
     let fw0 = Vec3::new(0.0, 0.0, 1.0);
     println!("PAD launch drift: {:.2} m sideways over {:.0} m", (off - fw0 * off.dot(fw0)).length(), off.dot(fw0));
     println!("PAD launch: 0-100 {:?} s, 0-200 {:?} s (gear {}, {:.0} rpm; TC {})", t100, t200, rc.gear, rc.rpm, rc.tc.as_ref().map_or("none".to_string(), |t| format!("level {} of {}, {:?}", t.level, t.levels.len(), t.levels.get(t.level))));
+    // EVOVIEW_PAD_TOP=1: on to top speed (60 s flat out)
+    if crate::envc::var_os("EVOVIEW_PAD_TOP").is_some() {
+        // a speed trap 3.5 km from the start (the pad ends at 2 km)
+        let mut top = 0.0f32;
+        for _ in 0..1200 {
+            run(rc, &mut acc, full, 0.05);
+            top = rc.speed() * 3.6;
+            if rc.origin().z > 1700.0 {
+                break;
+            }
+        }
+        println!("PAD speed trap {top:.1} km/h at {:.0} m (DRS {}, aero {:?})", rc.origin().z + 1800.0, if rc.drs_open { "open" } else { "shut" }, rc.live_aero());
+    }
     // brake from here to a stop, straight
     let p0 = rc.origin();
     let v0 = rc.speed() * 3.6;

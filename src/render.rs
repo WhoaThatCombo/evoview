@@ -2112,7 +2112,7 @@ KEYS
            Space handbrake, H horn, L lights, Esc pause menu (car setup, pits, quit)
   cameras  F1 / C the car's driving cameras (Shift back), F6 its onboard cameras,
            F3 TV cameras, F5 orbit, F7 free (WASD, Q / E, right mouse), Ctrl + / - field of view
-  toggles  Ctrl+A ABS, Ctrl+T traction control, Ctrl+H hide the HUD, Ctrl+O back to the pits,
+  toggles  Ctrl+A ABS, Ctrl+T traction control, T DRS (shuts on the brakes), Ctrl+H hide the HUD, Ctrl+O back to the pits,
            F9 leaderboard, Ctrl+Num 1 / 2 / 3 watch the previous / your / next car,
            Ctrl+F2..F12 the effects below (plain F-keys are the cameras while driving)
   view     drag orbit, wheel zoom, F free-look (WASD move, Q/E down/up, Shift fast,
@@ -3579,7 +3579,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     // AC1's plain keys that evoview used for other things:
                                     // nothing now (A / T were ABS / TC, H the lights, F free
                                     // look, the F-keys the effects)
-                                    (false, KeyCode::KeyA | KeyCode::KeyT | KeyCode::KeyH | KeyCode::KeyF
+                                    (false, KeyCode::KeyT) => {
+                                        if let Some((rc, _)) = opts.track_drive.as_mut().and_then(|td| td.rig.as_mut()) {
+                                            rc.drs_key();
+                                        }
+                                    }
+                                    (false, KeyCode::KeyA | KeyCode::KeyH | KeyCode::KeyF
                                         | KeyCode::F4 | KeyCode::F8 | KeyCode::F10 | KeyCode::F11 | KeyCode::F12) => {}
                                     _ => used = false,
                                 }

@@ -42,6 +42,8 @@ struct Wing {
     /// damage_CL / damage_CD per zone (front, rear, left, right)
     cl_dmg: [f32; 4],
     cd_dmg: [f32; 4],
+    /// lift and drag with the DRS open (a DRSData wing connection)
+    drs: Option<(f32, f32)>,
 }
 
 /// Math.proto Surface3dData: 1 sizeX, 2 sizeY, 3/4 min/max X, 5/6 min/max
@@ -166,11 +168,18 @@ pub fn aero(vfs: &mut crate::load::Vfs, p: &Physics) -> [f32; 3] {
 }
 
 /// `aero()` and each wing's share of it with its damage table (src/damage.rs)
-pub fn aero_full(vfs: &mut crate::load::Vfs, p: &Physics) -> ([f32; 3], Vec<crate::damage::WingDamage>) {
+pub fn aero_full(vfs: &mut crate::load::Vfs, p: &Physics) -> ([f32; 3], Vec<crate::damage::WingDamage>, Option<[f32; 3]>) {
     let mut k = [0.0f32; 3];
     let mut dmg = Vec::new();
+    let mut drs: Option<[f32; 3]> = None;
     for w in wings(vfs, p) {
         let lift = [w.k_l * w.front, w.k_l * (1.0 - w.front)];
+        if let Some((l, d)) = w.drs {
+            let o = drs.get_or_insert([0.0; 3]);
+            o[0] += (l - w.k_l) * w.front;
+            o[1] += (l - w.k_l) * (1.0 - w.front);
+            o[2] += d - w.k_d;
+        }
         k[0] += lift[0];
         k[1] += lift[1];
         k[2] += w.k_d;
@@ -178,7 +187,7 @@ pub fn aero_full(vfs: &mut crate::load::Vfs, p: &Physics) -> ([f32; 3], Vec<crat
             dmg.push(crate::damage::WingDamage { lift, drag: w.k_d, cl: w.cl_dmg, cd: w.cd_dmg });
         }
     }
-    (k, dmg)
+    (k, dmg, drs)
 }
 
 /// The body aero maps (GT cars) for a ride-height-live lookup: the game
@@ -350,10 +359,32 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
         };
         let nf = point_dmg.len().min(2);
         let (fd, rd) = (pd(0..nf), pd(nf..point_dmg.len()));
-        out.push(Wing { name: "BODY_MAP_F".into(), k_l: q * body[0], k_d: q * body[2], front: sf, cl_dmg: fd.0, cd_dmg: fd.1 });
-        out.push(Wing { name: "BODY_MAP_R".into(), k_l: q * body[1], k_d: 0.0, front: sr, cl_dmg: rd.0, cd_dmg: rd.1 });
+        out.push(Wing { name: "BODY_MAP_F".into(), k_l: q * body[0], k_d: q * body[2], front: sf, cl_dmg: fd.0, cd_dmg: fd.1, drs: None });
+        out.push(Wing { name: "BODY_MAP_R".into(), k_l: q * body[1], k_d: 0.0, front: sr, cl_dmg: rd.0, cd_dmg: rd.1, drs: None });
     }
-    for d in blobs {
+    // CarData f14 DRSData: f3 wing connections {1 mode (0 scale the
+    // angle by f2 effect, 1 set it to f3 angle), 4 connected_wing (1-based)}
+    // (loader FUN_1423fa1d0, applied by FUN_1423fa6e0: wing+0x2c4 x angle,
+    // or FUN_1423c1ef0's angle override)
+    let mut drs_conn: Vec<(usize, u64, f32, f32)> = Vec::new();
+    fields(&cd_bytes, 0, cd_bytes.len(), |f, v| {
+        let (14, Some((a, b))) = (f, v.range()) else { return };
+        fields(&cd_bytes, a, b, |g, x| {
+            let (3, Some((c, e))) = (g, x.range()) else { return };
+            let (mut mode, mut wing, mut effect, mut angle) = (0u64, 0usize, 0.0f32, 0.0f32);
+            fields(&cd_bytes, c, e, |h, y| match (h, y) {
+                (1, crate::proto::Val::Varint(m)) => mode = m,
+                (2, y) => effect = y.f32(),
+                (3, y) => angle = y.f32(),
+                (4, crate::proto::Val::Varint(w)) => wing = w as usize,
+                _ => {}
+            });
+            if wing > 0 {
+                drs_conn.push((wing - 1, mode, effect, angle));
+            }
+        });
+    });
+    for (wing_ix, d) in blobs.into_iter().enumerate() {
         let (mut vertical, mut name) = (false, String::new());
         let (mut chord, mut span, mut cd_gain, mut cl_gain, mut angle) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
         let (mut z, mut cl, mut cd, mut ghl, mut ghd) = (0.0f32, String::new(), String::new(), String::new(), String::new());
@@ -384,12 +415,19 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
         let (c_l, c_d) = (curve(vfs, &cl), curve(vfs, &cd));
         let (g_l, g_d) = (curve(vfs, &ghl), curve(vfs, &ghd));
         let area = chord * span;
-        let lift = 0.5 * RHO * area * lut(&c_l, a) * cl_gain * if g_l.is_empty() { 1.0 } else { lut(&g_l, h) };
-        let drag = 0.5 * RHO * area * lut(&c_d, a) * cd_gain * if g_d.is_empty() { 1.0 } else { lut(&g_d, h) };
+        let lift_at = |a: f32| 0.5 * RHO * area * lut(&c_l, a) * cl_gain * if g_l.is_empty() { 1.0 } else { lut(&g_l, h) };
+        let drag_at = |a: f32| 0.5 * RHO * area * lut(&c_d, a) * cd_gain * if g_d.is_empty() { 1.0 } else { lut(&g_d, h) };
+        let (lift, drag) = (lift_at(a), drag_at(a));
+        let drs = drs_conn.iter().find(|c| c.0 == wing_ix).map(|&(_, mode, effect, angle)| {
+            let ao = if mode == 1 { angle } else { a * effect };
+            println!("lapsim: DRS on wing {name} ({}): {a:.1} -> {ao:.1} deg, downforce {:.1} -> {:.1} N, drag {:.1} -> {:.1} N at 100 km/h",
+                     wing_ix + 1, lift * 771.6, lift_at(ao) * 771.6, drag * 771.6, drag_at(ao) * 771.6);
+            (lift_at(ao), drag_at(ao))
+        });
         let front = ((z + to_rear) / p.wheelbase.max(0.5)).clamp(-0.5, 1.5);
         println!("lapsim: wing {name:12} {chord:.2} x {span:.2} m at {a:5.1} deg, h {:.0} mm: downforce {:6.1} N, drag {:5.1} N at 100 km/h, {:.0}% front",
                  h * 1e3, lift * 771.6, drag * 771.6, front * 100.0);
-        out.push(Wing { name, k_l: lift, k_d: drag, front, cl_dmg: crate::damage::zone4(&dcl), cd_dmg: crate::damage::zone4(&dcd) });
+        out.push(Wing { name, k_l: lift, k_d: drag, front, cl_dmg: crate::damage::zone4(&dcl), cd_dmg: crate::damage::zone4(&dcd), drs });
     }
     out
 }
@@ -401,7 +439,7 @@ pub fn run(pkg: &std::path::Path, base: Option<&std::path::Path>, track: &str, l
             Ok((p, a, _)) => {
                 let k_l = a[0] + a[1];
                 let front = if k_l.abs() > 1e-6 { a[0] / k_l } else { 0.5 };
-                (p, vec![Wing { name: "ac1 aero.ini".into(), k_l, k_d: a[2], front, cl_dmg: [0.0; 4], cd_dmg: [0.0; 4] }])
+                (p, vec![Wing { name: "ac1 aero.ini".into(), k_l, k_d: a[2], front, cl_dmg: [0.0; 4], cd_dmg: [0.0; 4], drs: None }])
             }
             Err(e) => {
                 eprintln!("lapsim: {e}");
