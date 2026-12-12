@@ -11,7 +11,7 @@ from PIL import Image
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 CAMS = os.path.join(HERE, "ref_cameras.json")
-GAME_PKG = r"C:\Program Files (x86)\Steam\steamapps\common\Assetto Corsa EVO\content.kspkg"
+GAME_PKG = os.environ.get("EVOVIEW_PKG") or r"C:\Program Files (x86)\Steam\steamapps\common\Assetto Corsa EVO\content.kspkg"
 REF_ROOT = r"L:\evoview_work\ref"
 
 

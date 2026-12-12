@@ -2368,6 +2368,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     println!("uploaded {} mesh(es), {} triangles; bounds {:?} .. {:?}",
              meshes.len(), total_tris, lo, hi);
     let mut cam = Orbit::framing(lo, hi);
+    // EVOVIEW_ORBIT=<distance x>[,<yaw deg>[,<pitch deg>]]: the showroom
+    // orbit's start (bench captures of a car up close, A/B look checks)
+    if let Ok(v) = crate::envc::var("EVOVIEW_ORBIT") {
+        let p: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if let Some(&k) = p.first() { cam.distance *= k.clamp(0.05, 20.0); }
+        if let Some(&y) = p.get(1) { cam.yaw = y.to_radians(); }
+        if let Some(&pi) = p.get(2) { cam.pitch = pi.to_radians(); }
+    }
 
     let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("camera"),
