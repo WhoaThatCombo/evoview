@@ -1374,7 +1374,21 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             .or_else(|| steam.as_ref().map(|s| s.1.clone()).filter(|n| !n.is_empty()))
             .unwrap_or_else(|| "evoview driver".into());
         println!("mp: joining {addr} as {name:?}");
-        Some(mp::Mp::start(addr, user, name, fs, mech))
+        let m = mp::Mp::start(addr, user, name, fs, mech);
+        // the aids reported until the frame loop takes over (render.rs): the
+        // rig car's from the user's EVO assist preset; the simple drive model
+        // is an automatic
+        let a = carphys::Assists::read();
+        let rig = crate::envc::var_os("EVOVIEW_RIGCAR").is_some();
+        let manual = crate::envc::var_os("EVOVIEW_MANUAL").is_some();
+        m.set_assists(mp::Assists {
+            auto_gear: if rig { a.gear && !manual } else { true },
+            auto_blip: !rig || a.blip,
+            auto_clutch: !rig || a.clutch_changes,
+            auto_clutch_on_start: !rig || a.clutch_start,
+            auto_steer: 0.0,
+        });
+        Some(m)
     }).or_else(|| stress::joins().map(|(n, at, gap)| mp::Mp::fake(pkg, &stress::join_models(), n, at, gap, stress::join_swap())));
     // EVOVIEW_STRESS join=N: the stand-in session has no roster at start
     let real_mp = mp.as_ref().filter(|m| !m.is_fake());

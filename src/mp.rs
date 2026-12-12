@@ -208,6 +208,8 @@ struct Shared {
     spawn: Option<(Vec3, Vec3)>,
     /// our car's state, to send
     me: Option<CarState>,
+    /// The driving aids in use, as the game reports them (`set_assists`).
+    assists: Option<Assists>,
     remotes: HashMap<u16, Remote>,
     /// each remote car's recent packets (jitter buffer)
     hist: HashMap<u16, Hist>,
@@ -582,6 +584,12 @@ impl Mp {
 
     pub fn set_me(&self, s: CarState) {
         self.sh.lock().unwrap().me = Some(s);
+    }
+
+    /// The driving aids evoview is driving with right now (sent to the
+    /// server the way the game sends its own, `assists_bytes`).
+    pub fn set_assists(&self, a: Assists) {
+        self.sh.lock().unwrap().assists = Some(a);
     }
 
     /// Every other car heard from in the last 5 s.
@@ -1049,6 +1057,39 @@ fn netcar(d: &[u8]) -> Option<(u16, String, String, Vec<u8>)> {
     Some((num.unwrap_or(0), car, clean(&name, 32), fs))
 }
 
+/// The driving aids in use, as the game reports them in UpdateGameCarState
+/// field 5 (CarAssistsValues: 7 auto_gear, 8 auto_blip, 9 auto_steer f32,
+/// 10 auto_clutch, 11 auto_clutch_on_start).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Assists {
+    pub auto_gear: bool,
+    pub auto_blip: bool,
+    pub auto_clutch: bool,
+    pub auto_clutch_on_start: bool,
+    /// steering help, 0..1 (evoview's pad steering assist)
+    pub auto_steer: f32,
+}
+
+/// CarAssistsValues for `a`. Every field is written, zeros included (f_varint
+/// writes a 0): "absent" must not read as "not reported".
+///
+/// ⚠ Why this is sent at all: a server may hold a client until it knows the
+/// client's aids. assetto.club's Eifel cluster (Windows build
+/// 0.10.1+release.112 plus its own code; the stock build has no such check)
+/// accepted evoview's join and car and then never initialised it - players
+/// there are told to "disable the driving aids before joining". evoview
+/// used to send UpdateGameCarState with no aids in it. The values sent are
+/// evoview's own, so a rule against aids still applies to evoview.
+fn assists_bytes(a: &Assists) -> Vec<u8> {
+    let mut m = Vec::new();
+    f_varint(&mut m, 7, a.auto_gear as u64);
+    f_varint(&mut m, 8, a.auto_blip as u64);
+    f_f32(&mut m, 9, a.auto_steer);
+    f_varint(&mut m, 10, a.auto_clutch as u64);
+    f_varint(&mut m, 11, a.auto_clutch_on_start as u64);
+    m
+}
+
 /// The field of UpdateGameCarState another evoview's car rides in (see run).
 const EVOVIEW_TAG: u32 = 99;
 
@@ -1279,9 +1320,39 @@ fn run(addr: &str, user: &str, name: &str, fs: &[u8], mech: &str, sh: &Mutex<Sha
                     }
                     println!("mp: car {:?} number {number}, pit box ({:.1}, {:.1}, {:.1}) heading {:.0} deg", car_id, pos.x, pos.y, pos.z, rot.y);
                     let g = pguid(car_id.0, car_id.1);
+                    // our aids first, as the game's own state carries them (see
+                    // assists_bytes); before evoview has set them: the user's
+                    // EVO preset as read at start, else all off
+                    {
+                        let a = sh.lock().unwrap().assists.unwrap_or_default();
+                        let mut st = Vec::new();
+                        f_bytes(&mut st, 1, &g);
+                        f_bytes(&mut st, 5, &assists_bytes(&a));
+                        send(&mut tcp, "UpdateGameCarState", &st)?;
+                    }
                     let mut ev = Vec::new();
                     f_bytes(&mut ev, 1, &g);
                     send(&mut tcp, "CommandFromClient.ClientLoaded", &ev)?;
+                    // what the game reports once its car exists: GameCarCreatedEvent
+                    // {1 GameCarCreateCommand {1 car_spawn_data, 2 driver_info,
+                    // 3 car_id}}, echoing the server's own grant (its fields 1-3).
+                    // A stock server starts its game-mode clock on it and, after
+                    // PlayerReady, sends UIGameModeEvent + the player list; without
+                    // it neither came. (CoreSceneCreatedEvent is local to the game:
+                    // the server's TCP channel has no handler for it.)
+                    // EVOVIEW_MP_NOCREATED: leave it out.
+                    if crate::envc::var_os("EVOVIEW_MP_NOCREATED").is_none() {
+                        let mut cmd = Vec::new();
+                        crate::proto::fields(d, 0, d.len(), |n, v| {
+                            if let (1 | 2, crate::proto::Val::Bytes(a, b)) = (n, v) {
+                                f_bytes(&mut cmd, n, &d[a..b]);
+                            }
+                        });
+                        f_bytes(&mut cmd, 3, &g);
+                        let mut ev = Vec::new();
+                        f_bytes(&mut ev, 1, &cmd);
+                        send(&mut tcp, "GameCarCreatedEvent", &ev)?;
+                    }
                     send(&mut tcp, "CommandFromUI.PlayerReady", &ev)?;
                 }
                 "ServerWorldTime" => {
@@ -1479,6 +1550,9 @@ fn run(addr: &str, user: &str, name: &str, fs: &[u8], mech: &str, sh: &Mutex<Sha
             f_bytes(&mut tag, 4, name.as_bytes());
             let mut m = Vec::new();
             f_bytes(&mut m, 1, &pguid(car_id.0, car_id.1));
+            if let Some(a) = sh.lock().unwrap().assists {
+                f_bytes(&mut m, 5, &assists_bytes(&a));
+            }
             f_bytes(&mut m, EVOVIEW_TAG, &tag);
             send(&mut tcp, "UpdateGameCarState", &m)?;
         }

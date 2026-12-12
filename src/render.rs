@@ -4923,6 +4923,21 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         println!("mp: car #{n} ({model}) joined the scene in {:.0} ms", t0.elapsed().as_secs_f32() * 1000.0);
                                     }
                                     m.set_me(td.net_state());
+                                    // the aids in use, as the game reports its own (mp.rs
+                                    // assists_bytes): the rig car's box and clutch help,
+                                    // the pad's steering assist; the simple drive model
+                                    // is an automatic
+                                    {
+                                        let rc = td.rig.as_ref().map(|(rc, _)| rc);
+                                        let steer = if pad.is_some() && crate::envc::var("EVOVIEW_PAD_ASSIST").map_or(true, |v| v != "0") { 1.0 } else { 0.0 };
+                                        m.set_assists(crate::mp::Assists {
+                                            auto_gear: rc.map_or(true, |rc| (rc.auto_box || rc.assists.gear) && !rc.manual),
+                                            auto_blip: rc.map_or(true, |rc| rc.assists.blip),
+                                            auto_clutch: rc.map_or(true, |rc| rc.assists.clutch_changes),
+                                            auto_clutch_on_start: rc.map_or(true, |rc| rc.assists.clutch_start),
+                                            auto_steer: steer,
+                                        });
+                                    }
                                     let placed = m.placed();
                                     if crate::envc::var_os("EVOVIEW_MP_LOG").is_some() {
                                         static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
