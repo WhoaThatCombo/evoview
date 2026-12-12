@@ -205,6 +205,11 @@ pub struct Replay {
     /// which track to load rather than needing to be told.
     pub track: Option<String>,
     pub cars: Vec<Car>,
+    /// The session the replay holds ("Race", "Qualifying", "Practice"), from
+    /// the second metadata chunk's field 2.
+    pub session: Option<String>,
+    /// The server's name (the first chunk's field 2; "combo" offline).
+    pub server: Option<String>,
 }
 
 fn to_f16(x: f32) -> u16 {
@@ -360,7 +365,7 @@ impl Replay {
             guid[1] = k as u8;
             cars.push(Car { guid, model: Some(model.to_string()), n_matrix: frames as u32, n_base: frames as u32, off, base_off });
         }
-        Replay { data, explicit: true, version: 16, duration: d.seconds, model: model.to_string(), track: Some(track.to_string()), cars }
+        Replay { data, explicit: true, version: 16, duration: d.seconds, model: model.to_string(), track: Some(track.to_string()), cars, session: None, server: None }
     }
 
     /// Cars of `models` (one each, cycling) driving `c.line` two abreast,
@@ -596,7 +601,7 @@ impl Replay {
             cars.push(Car { guid, model: Some(model.clone()), n_matrix: frames as u32, n_base: frames as u32, off, base_off });
         }
         let model = models.first().cloned().unwrap_or_default();
-        Replay { data, explicit: true, version: 16, duration: c.seconds, model, track: Some(track.to_string()), cars }
+        Replay { data, explicit: true, version: 16, duration: c.seconds, model, track: Some(track.to_string()), cars, session: None, server: None }
     }
 
     pub fn load(path: &Path) -> Result<Replay, String> {
@@ -612,8 +617,11 @@ impl Replay {
         }
         let model = String::from_utf8_lossy(&data[30..30 + n]).into_owned();
 
-        let mut r = Replay { data, explicit: false, version, duration, model, track: None, cars: Vec::new() };
+        let mut r = Replay { data, explicit: false, version, duration, model, track: None, cars: Vec::new(), session: None, server: None };
         let o = r.skip_metadata(30 + n);
+        let names = r.chunk_names(30 + n, o);
+        r.server = names.first().cloned().flatten();
+        r.session = names.get(1).cloned().flatten();
         r.track = r.find_track(o);
         r.cars = r.read_cars(o)?;
         r.resolve_models();
@@ -637,6 +645,27 @@ impl Replay {
             .map_or(head.len(), |n| i + n);
         let name = &head[i..end];
         (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+    }
+
+    /// Each metadata chunk's top-level field 2 string: the server's name in
+    /// the first ("combo" offline), the session's in the second ("Race").
+    fn chunk_names(&self, mut o: usize, end: usize) -> Vec<Option<String>> {
+        let d = &self.data;
+        let mut out = Vec::new();
+        while o + 8 <= end {
+            let v = u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) as usize;
+            let (body, len) = if v == 123 {
+                (o + 8, u32::from_le_bytes(d[o + 4..o + 8].try_into().unwrap()) as usize)
+            } else {
+                (o + 4, v)
+            };
+            if body + len > end {
+                break;
+            }
+            out.push(top_string(&d[body..body + len], 2));
+            o = body + len;
+        }
+        out
     }
 
     /// Walk the `[u32 len][protobuf]` metadata chunks and stop at the car
@@ -844,6 +873,39 @@ impl Replay {
         }
         let (a, b) = (self.pose(car, i), self.pose(car, i + 1));
         let f = x - i as f32;
+        // Catmull-Rom through the frames either side: at 16.7 Hz a straight
+        // line between frames cuts every corner (4 m chords at 250 km/h) and
+        // the speed steps each 60 ms, which a chase camera shows as a judder.
+        // Only where all four frames are one continuous drive - not across a
+        // reset, a pit teleport or the stream's ends (then the old lerp).
+        if crate::envc::var_os("EVOVIEW_REPLAY_LERP").is_none() && i >= 1 && i + 2 < c.n_matrix as usize {
+            let (p0, p3) = (self.pose(car, i - 1), self.pose(car, i + 2));
+            let hop = 120.0 / rate; // 120 m/s (432 km/h) of travel in one frame
+            let ok = p0.pos.distance(a.pos) < hop && a.pos.distance(b.pos) < hop && b.pos.distance(p3.pos) < hop;
+            if ok {
+                let cr = |q0: Vec3, q1: Vec3, q2: Vec3, q3: Vec3| catmull_rom(q0, q1, q2, q3, f);
+                let wheels = [0, 1, 2, 3].map(|k| cr(p0.wheels[k], a.wheels[k], b.wheels[k], p3.wheels[k]));
+                let pos = cr(p0.pos, a.pos, b.pos, p3.pos);
+                if !self.explicit {
+                    // the basis the same way pose() builds it, from the
+                    // curved wheels, so body and wheels stay together
+                    let forward = ((wheels[0] + wheels[1]) - (wheels[2] + wheels[3])).normalize_or_zero();
+                    let across = (wheels[0] - wheels[1]).normalize_or_zero();
+                    let up = forward.cross(across).normalize_or_zero();
+                    if forward != Vec3::ZERO && up != Vec3::ZERO {
+                        return Some(Pose { pos, forward, right: up.cross(forward), up, wheels });
+                    }
+                } else {
+                    return Some(Pose {
+                        pos,
+                        forward: a.forward.lerp(b.forward, f).normalize_or_zero(),
+                        right: a.right.lerp(b.right, f).normalize_or_zero(),
+                        up: a.up.lerp(b.up, f).normalize_or_zero(),
+                        wheels,
+                    });
+                }
+            }
+        }
         Some(Pose {
             pos: a.pos.lerp(b.pos, f),
             forward: a.forward.lerp(b.forward, f).normalize_or_zero(),
@@ -962,6 +1024,47 @@ fn car_path(buf: &[u8], from: usize, to: usize) -> Option<String> {
     Some(String::from_utf8_lossy(name).into_owned())
 }
 
+/// A message's first top-level string field `want`, if it is printable.
+fn top_string(b: &[u8], want: u64) -> Option<String> {
+    let varint = |i: &mut usize| -> Option<u64> {
+        let (mut r, mut sh) = (0u64, 0);
+        loop {
+            let x = *b.get(*i)?;
+            *i += 1;
+            r |= ((x & 0x7f) as u64) << sh;
+            sh += 7;
+            if x < 0x80 || sh > 63 {
+                return Some(r);
+            }
+        }
+    };
+    let mut i = 0;
+    while i < b.len() {
+        let key = varint(&mut i)?;
+        match key & 7 {
+            0 => { varint(&mut i)?; }
+            1 => i += 8,
+            5 => i += 4,
+            2 => {
+                let l = varint(&mut i)? as usize;
+                let s = b.get(i..i + l)?;
+                if key >> 3 == want && !s.is_empty() && s.iter().all(|c| (32..127).contains(c)) {
+                    return Some(String::from_utf8_lossy(s).into_owned());
+                }
+                i += l;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Uniform Catmull-Rom between q1 (f = 0) and q2 (f = 1).
+fn catmull_rom(q0: Vec3, q1: Vec3, q2: Vec3, q3: Vec3, f: f32) -> Vec3 {
+    let (f2, f3) = (f * f, f * f * f);
+    ((q1 * 2.0) + (q2 - q0) * f + (q0 * 2.0 - q1 * 5.0 + q2 * 4.0 - q3) * f2 + (q1 * 3.0 - q0 - q2 * 3.0 + q3) * f3) * 0.5
+}
+
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -981,7 +1084,24 @@ mod skip_metadata_tests {
             model: String::new(),
             track: None,
             cars: Vec::new(),
+            session: None,
+            server: None,
         };
         assert_eq!(r.skip_metadata(0), 0);
+    }
+
+    /// A car on a 60 m circle at 200 km/h, sampled at 16.7 Hz: halfway
+    /// between frames the line cuts 23 mm inside it (a kink at every frame,
+    /// which is what showed); the curve stays within a fraction of that.
+    #[test]
+    fn catmull_rom_follows_a_corner() {
+        use glam::Vec3;
+        let (r, w) = (60.0f32, 55.6 / 60.0 / (50.0 / 3.0));
+        let p = |k: f32| Vec3::new(r * (w * k).cos(), 0.0, r * (w * k).sin());
+        let mid = super::catmull_rom(p(-1.0), p(0.0), p(1.0), p(2.0), 0.5);
+        let lin = p(0.0).lerp(p(1.0), 0.5);
+        let (el, ec) = ((lin.length() - r).abs(), (mid.length() - r).abs());
+        assert!(el > 0.02, "line {el:.4}");
+        assert!(ec < el / 10.0, "curve {ec:.5} vs line {el:.4}");
     }
 }
