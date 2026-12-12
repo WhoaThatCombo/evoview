@@ -4,8 +4,13 @@
 //! Everything but the cluster fades out after a few seconds without the
 //! mouse moving, so a replay left playing is a clean picture.
 //!
-//! Keys: Space play / pause, Left / Right 5 s back / on (Shift 30 s),
-//! Up / Down speed, [ ] car, C camera, Tab car list, ` hide the overlay.
+//! Keys: Space play / pause, Left / Right 5 s back / on (Shift 30 s, Ctrl
+//! the watched car's previous / next lap), Up / Down speed, [ ] car,
+//! C camera, Tab car list, ` hide the overlay.
+//!
+//! With lap timing (replaytiming.rs) the car list is the running order -
+//! gaps to the leader in a race, best laps otherwise - the watched car's
+//! lap clock sits at the top centre and its laps are ticked on the timeline.
 
 use crate::hud::{theme as t, Action, Hud, Weight};
 use crate::replay::Replay;
@@ -40,6 +45,10 @@ pub struct ReplayUi {
     engine: Vec<bool>,
     /// the replay car that recorded it (the only one with wheel speed)
     you: Option<usize>,
+    /// laps and running order, when the track has a timing line
+    timing: Option<std::sync::Arc<crate::replaytiming::ReplayTiming>>,
+    /// the session's name for the list's title ("Race", "Practice")
+    session: String,
 }
 
 /// "ks_audi_r8_lms_gt3_evo_2" -> "Audi R8 LMS GT3 Evo 2".
@@ -77,7 +86,8 @@ fn speed_label(s: f32) -> String {
 
 impl ReplayUi {
     /// `drivers`: (replay car, model) in list order.
-    pub fn new(rep: &Replay, drivers: &[(usize, String)]) -> ReplayUi {
+    pub fn new(rep: &Replay, drivers: &[(usize, String)],
+               timing: Option<std::sync::Arc<crate::replaytiming::ReplayTiming>>) -> ReplayUi {
         let span = rep.captured().max(0.001);
         let n = rep.cars.len();
         let mut names = vec![String::new(); n];
@@ -126,6 +136,8 @@ impl ReplayUi {
             limits,
             engine,
             you,
+            timing,
+            session: rep.session.clone().unwrap_or_default(),
         }
     }
 
@@ -238,6 +250,15 @@ impl ReplayUi {
             return;
         }
 
+        // ---- the watched car's lap clock, top centre ----
+        if let (Some(tm), Some(&(ci, _))) = (self.timing.clone().as_ref(), drivers.get(watched)) {
+            let cars: Vec<usize> = drivers.iter().map(|d| d.0).collect();
+            let rows = tm.rows(&cars, play_t);
+            if let Some((pos, r)) = rows.iter().enumerate().find(|(_, r)| r.car == ci) {
+                self.lap_panel(hud, pos, rows.len(), r, aspect, a);
+            }
+        }
+
         // ---- car list ----
         if self.list && drivers.len() > 0 {
             self.draw_list(hud, rep, drivers, watched, play_t, cur, aspect, a, live, by - 0.02);
@@ -276,6 +297,13 @@ impl ReplayUi {
             hud.label(&s, sx + u(0.006), by - sh - 0.008 + 0.003, 0.012, Weight::Semibold, t::fg(a));
         }
         hud.round_rect(gx, tyc - th * 0.5, gw * f, th, 3.0, t::accent(a));
+        // the watched car's laps: a tick where each one ended
+        if let (Some(tm), Some(&(ci, _))) = (self.timing.as_ref(), drivers.get(watched)) {
+            let (tkw, tkh) = (hud.px_x(2.0), th + hud.px_y(6.0));
+            for &(te, _) in tm.lap_ends(ci) {
+                hud.rect(gx + gw * (te / span).clamp(0.0, 1.0) - tkw * 0.5, tyc - tkh * 0.5, tkw, tkh, t::fg(0.55 * a));
+            }
+        }
         let kn = if hot_track || self.scrub { 14.0 } else { 11.0 };
         let (kw, kh) = (hud.px_x(kn), hud.px_y(kn));
         hud.round_rect(gx + gw * f - kw * 0.5, tyc - kh * 0.5, kw, kh, kn * 0.5, t::fg(a));
@@ -427,6 +455,37 @@ impl ReplayUi {
         }
     }
 
+    /// "P3/12  Lap 4  1:02.4  |  Last 1:15.437  Best 1:14.653", centred.
+    fn lap_panel(&self, hud: &mut Hud, pos: usize, of: usize, r: &crate::replaytiming::Row, aspect: f32, a: f32) {
+        let u = |v: f32| v / aspect;
+        let fs = 0.0145;
+        let f = |v: Option<f32>| v.map_or("-".to_string(), |x| crate::laps::fmt(x, 3));
+        let parts: [(String, Weight, [f32; 4]); 5] = [
+            (format!("P{}/{}", pos + 1, of), Weight::Semibold, t::fg(a)),
+            (format!("Lap {}", r.laps + 1), Weight::Regular, t::dim(a)),
+            (r.running.map_or("-".into(), |x| crate::laps::fmt(x, 1)), Weight::Semibold, t::fg(a)),
+            (format!("Last {}", f(r.last)), Weight::Regular, t::dim(a)),
+            (format!("Best {}", f(r.best)), Weight::Regular, t::gold(a)),
+        ];
+        let gap = u(0.016);
+        let mut w = -gap;
+        let mut ws = [0.0f32; 5];
+        for (k, p) in parts.iter().enumerate() {
+            ws[k] = hud.label_w(&p.0, fs, p.1);
+            w += ws[k] + gap;
+        }
+        let pad = u(0.014);
+        let h = hud.line_h(fs) + 0.016;
+        let x = 0.5 - (w + 2.0 * pad) * 0.5;
+        let y = 0.025;
+        hud.panel(x, y, w + 2.0 * pad, h, 9.0, t::panel(0.74 * a), t::line(0.55 * a));
+        let mut cx = x + pad;
+        for (k, p) in parts.iter().enumerate() {
+            hud.label(&p.0, cx, y + 0.008, fs, p.1, p.2);
+            cx += ws[k] + gap;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_list(&mut self, hud: &mut Hud, rep: &Replay, drivers: &[(usize, String)], watched: usize,
                  play_t: f32, cur: Option<(f32, f32)>, aspect: f32, a: f32, live: bool, bottom: f32) {
@@ -435,19 +494,30 @@ impl ReplayUi {
         let pad = 0.012;
         let lh = hud.line_h(fs) + 0.009;
         let (x, y) = (u(0.022), 0.025);
-        let w = u(0.34);
+        let w = u(if self.timing.is_some() { 0.42 } else { 0.34 });
         let head = hud.line_h(fs) + 0.012;
         // at most 15 rows; the wheel scrolls the rest
         let fit = ((((bottom - y) - pad * 2.0 - head) / lh).floor().max(1.0) as usize).min(15);
         let n = drivers.len();
         self.rows = fit.min(n);
-        // keep the watched car in view when it changes
-        if watched != self.last_watched {
+        // the rows: the running order with timing, else the replay's order
+        let timed: Option<Vec<crate::replaytiming::Row>> = self.timing.as_ref().map(|tm| {
+            let cars: Vec<usize> = drivers.iter().map(|d| d.0).collect();
+            tm.rows(&cars, play_t)
+        });
+        let order: Vec<(usize, Option<&crate::replaytiming::Row>)> = match timed.as_ref() {
+            Some(rows) => rows.iter().filter_map(|r| drivers.iter().position(|d| d.0 == r.car).map(|i| (i, Some(r)))).collect(),
+            None => (0..n).map(|i| (i, None)).collect(),
+        };
+        let race = self.timing.as_ref().map_or(false, |tm| tm.race);
+        let wpos = order.iter().position(|o| o.0 == watched).unwrap_or(watched);
+        // keep the watched car in view when it changes (or moves in the order)
+        if watched != self.last_watched || wpos < self.scroll || wpos >= self.scroll + self.rows {
             self.last_watched = watched;
-            if watched < self.scroll {
-                self.scroll = watched;
-            } else if watched >= self.scroll + self.rows {
-                self.scroll = watched + 1 - self.rows;
+            if wpos < self.scroll {
+                self.scroll = wpos;
+            } else if wpos >= self.scroll + self.rows {
+                self.scroll = wpos + 1 - self.rows;
             }
         }
         self.scroll = self.scroll.min(n.saturating_sub(self.rows));
@@ -455,16 +525,22 @@ impl ReplayUi {
         self.list_rect = (x, y, w, h);
         hud.panel(x, y, w, h, 10.0, t::panel(0.74 * a), t::line(0.55 * a));
         let (ix, iw) = (x + u(0.013), w - u(0.026));
-        hud.label("Cars", ix, y + pad, fs, Weight::Semibold, t::fg(a));
+        // the title: the session, and in a race the leader's lap
+        let title = match (timed.as_ref().and_then(|r| r.first()), self.session.is_empty()) {
+            (Some(lead), _) if race => format!("{}  Lap {}", if self.session.is_empty() { "Race" } else { &self.session }, lead.laps + 1),
+            (_, false) => self.session.clone(),
+            _ => "Cars".to_string(),
+        };
+        hud.label(&title, ix, y + pad, fs, Weight::Semibold, t::fg(a));
         let cnt = format!("{n}");
-        let cw = hud.label_w(&cnt, fs, Weight::Regular);
-        hud.label(&cnt, ix + u(0.045), y + pad, fs, Weight::Regular, t::dim2(a));
-        let _ = cw;
+        let tw = hud.label_w(&title, fs, Weight::Semibold);
+        hud.label(&cnt, ix + tw + u(0.01), y + pad, fs, Weight::Regular, t::dim2(a));
         let unit = if crate::cluster::mph() { "mph" } else { "km/h" };
         let uw = hud.label_w(unit, 0.0115, Weight::Regular);
         hud.label(unit, ix + iw - uw, y + pad + 0.002, 0.0115, Weight::Regular, t::dim2(a));
         let mut yy = y + pad + head;
-        for (i, &(ci, _)) in drivers.iter().enumerate().skip(self.scroll).take(self.rows) {
+        for (k, &(i, row)) in order.iter().enumerate().skip(self.scroll).take(self.rows) {
+            let ci = drivers[i].0;
             let hot = live && cur.map_or(false, |(cx, cy)| cx >= x && cx <= x + w && cy >= yy && cy < yy + lh);
             let me = i == watched;
             if me || hot {
@@ -474,7 +550,7 @@ impl ReplayUi {
                 hud.round_rect(x + u(0.004), yy + lh * 0.2, hud.px_x(3.0), lh * 0.6, 1.5, t::accent(a));
             }
             let ty = yy + (lh - hud.line_h(fs)) * 0.5;
-            let num = format!("{}", i + 1);
+            let num = format!("{}", if row.is_some() { k + 1 } else { i + 1 });
             let nw = hud.label_w(&num, fs, Weight::Regular);
             hud.label(&num, ix + u(0.022) - nw, ty, fs, Weight::Regular, t::dim2(a));
             let name = self.name(ci);
@@ -485,6 +561,22 @@ impl ReplayUi {
             let vs = format!("{v:.0}");
             let vw = hud.label_w(&vs, fs, Weight::Regular);
             hud.label(&vs, ix + iw - vw, ty, fs, Weight::Regular, t::dim(a));
+            // the gap: behind the leader in a race (laps down past a lap),
+            // else the best lap (the leader's) / its gap
+            if let Some(r) = row {
+                let g = if race {
+                    if k == 0 { format!("Lap {}", r.laps + 1) }
+                    else if r.down > 0 { format!("+{} lap{}", r.down, if r.down > 1 { "s" } else { "" }) }
+                    else { r.gap.map_or("-".into(), |g| format!("+{g:.3}")) }
+                } else if k == 0 {
+                    r.best.map_or("-".into(), |b| crate::laps::fmt(b, 3))
+                } else {
+                    r.gap.map_or(r.best.map_or("-".into(), |b| crate::laps::fmt(b, 3)), |g| format!("+{g:.3}"))
+                };
+                let gw = hud.label_w(&g, fs, Weight::Regular);
+                let right = ix + iw - hud.label_w("000", fs, Weight::Regular) - u(0.014);
+                hud.label(&g, right - gw, ty, fs, Weight::Regular, if k == 0 && !race { t::gold(a) } else { t::dim(a) });
+            }
             if live {
                 hud.hotspot(x, yy, w, lh, Action::Watch(i));
             }

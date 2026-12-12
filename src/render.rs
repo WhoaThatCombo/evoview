@@ -1960,6 +1960,8 @@ pub struct Playback {
     pub wheels: crate::replayscene::Wheels,
     /// where playback starts, seconds (--time)
     pub start: f32,
+    /// laps and running order (replaytiming.rs), when the track has a line
+    pub timing: Option<std::sync::Arc<crate::replaytiming::ReplayTiming>>,
 }
 
 pub struct ViewOpts {
@@ -3028,7 +3030,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         .unwrap_or_default();
     // the replay overlay (replayhud.rs) and its copy of the driving cluster
     crate::perf::vram_note("hud");
-    let mut rui = opts.playback.as_ref().map(|pb| crate::replayhud::ReplayUi::new(&pb.replay, &drivers));
+    let mut rui = opts.playback.as_ref().map(|pb| crate::replayhud::ReplayUi::new(&pb.replay, &drivers, pb.timing.clone()));
     let mut rcluster = crate::cluster::Cluster::fixed();
     // Slots address meshes by SOURCE index; build_scene drops some meshes, so
     // translate once here rather than searching every frame.
@@ -3575,6 +3577,23 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     }
                                     KeyCode::Space if opts.playback.is_some() && fly.is_none() => {
                                         playing = !playing;
+                                    }
+                                    // Ctrl: to the watched car's previous / next lap
+                                    KeyCode::ArrowLeft | KeyCode::ArrowRight if opts.playback.is_some()
+                                        && (held.contains(&KeyCode::ControlLeft) || held.contains(&KeyCode::ControlRight)) => {
+                                        let pb = opts.playback.as_ref().unwrap();
+                                        if let (Some(tm), Some(&(ci, _))) = (pb.timing.as_ref(), drivers.get(watched)) {
+                                            let ends = tm.lap_ends(ci);
+                                            let to = if code == KeyCode::ArrowLeft {
+                                                // (a second into a lap, back to its start; else the one before)
+                                                ends.iter().rev().map(|e| e.0).find(|&e| e < play_t - 1.0)
+                                            } else {
+                                                ends.iter().map(|e| e.0).find(|&e| e > play_t + 0.05)
+                                            };
+                                            if let Some(t) = to {
+                                                play_t = t;
+                                            }
+                                        }
                                     }
                                     KeyCode::ArrowLeft | KeyCode::ArrowRight if opts.playback.is_some() => {
                                         let span = opts.playback.as_ref().map_or(0.0, |pb| pb.replay.captured());

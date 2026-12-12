@@ -408,7 +408,7 @@ impl TimingTrack {
     }
 
     /// Distance from the line along the lap, 0..len.
-    fn rel(&self, s: f32) -> f32 {
+    pub fn rel(&self, s: f32) -> f32 {
         (s - self.start).rem_euclid(self.center.len)
     }
 
@@ -486,6 +486,8 @@ pub struct Timer {
     pub off: bool,
     /// lap 1 of a standing start: the next forward crossing is the grid's
     grid: bool,
+    /// no console lines (a replay times every car)
+    pub quiet: bool,
 }
 
 impl Default for Timer {
@@ -515,6 +517,7 @@ impl Default for Timer {
             event: None,
             off: false,
             grid: false,
+            quiet: false,
         }
     }
 }
@@ -568,6 +571,11 @@ impl Timer {
         self.off_t = 0.0;
         self.trace.clear();
         self.trace.push(0.0);
+    }
+
+    /// Metres into the running lap (below 0 after backing over the line).
+    pub fn lap_dist(&self) -> f32 {
+        self.dist
     }
 
     /// The lap number on the board: the one being driven.
@@ -645,7 +653,9 @@ impl Timer {
         }
         self.s = Some(s);
         if ds.abs() > 150.0 {
-            println!("laps: moved {ds:.0} m at once - out lap");
+            if !self.quiet {
+                println!("laps: moved {ds:.0} m at once - out lap");
+            }
             self.out_lap();
             return None;
         }
@@ -676,7 +686,7 @@ impl Timer {
                 self.off_t += dt;
                 if self.off_t >= env_f("EVOVIEW_CUT_SECS", 0.1) && !self.invalid {
                     self.invalid = true;
-                    println!("laps: lap {} invalid (all four wheels off at {:.0} m)", self.lap_no(), self.dist);
+                    if !self.quiet { println!("laps: lap {} invalid (all four wheels off at {:.0} m)", self.lap_no(), self.dist); }
                 }
             } else {
                 self.off_t = 0.0;
@@ -703,7 +713,9 @@ impl Timer {
                 self.t = over;
                 self.dist = s;
                 self.restart_lap();
-                println!("laps: out lap done, lap {} timed from here", self.lap_no());
+                if !self.quiet {
+                    println!("laps: out lap done, lap {} timed from here", self.lap_no());
+                }
             }
             return None;
         }

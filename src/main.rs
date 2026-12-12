@@ -101,6 +101,7 @@ mod render;
 mod replay;
 mod replayscene;
 mod replayhud;
+mod replaytiming;
 mod shot;
 mod track;
 mod mirrors;
@@ -468,6 +469,36 @@ fn main() {
         let pkg = PathBuf::from(flag("--pkg").expect("--replay-car needs --pkg content.kspkg"));
         let base = flag("--base").map(PathBuf::from);
         return replay_car(&PathBuf::from(rp), &pkg, base.as_deref(), &flag);
+    }
+    // `--replay-timing <file.rpy> --pkg content.kspkg [--time t]`: the
+    // replay's laps and running order (replaytiming.rs) at t (default: the
+    // end), printed - no window, no GPU
+    if let Some(rp) = flag("--replay-timing") {
+        let pkg = PathBuf::from(flag("--pkg").expect("--replay-timing needs --pkg content.kspkg"));
+        let rep = match replay::Replay::load(std::path::Path::new(&rp)) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("could not read replay {rp}: {e}");
+                std::process::exit(1);
+            }
+        };
+        println!("session {:?} on {:?}, server {:?}", rep.session, rep.track, rep.server);
+        let Some(rt) = replaytiming::ReplayTiming::compute(&rep, &pkg) else {
+            eprintln!("no timing line for this track");
+            std::process::exit(1);
+        };
+        let t = flag("--time").and_then(|v| v.parse::<f32>().ok()).unwrap_or(rep.captured() - 0.1);
+        let cars: Vec<usize> = (0..rep.cars.len()).filter(|&c| !rep.is_placeholder(c)).collect();
+        let f = |v: Option<f32>| v.map_or("-".to_string(), |x| laps::fmt(x, 3));
+        println!("at {t:.1} s ({}):", if rt.race { "race order" } else { "by best lap" });
+        for (i, r) in rt.rows(&cars, t).iter().enumerate() {
+            println!("  P{:<2} car {:<2} {:<34} laps {:>2}  last {:>9}  best {:>9}  gap {:>8}  int {:>8}{}",
+                     i + 1, r.car, rep.cars[r.car].model.as_deref().unwrap_or(&rep.model), r.laps,
+                     f(r.last), f(r.best), r.gap.map_or("-".into(), |g| format!("+{g:.3}")),
+                     r.interval.map_or("-".into(), |g| format!("+{g:.3}")),
+                     if r.down > 0 { format!("  {} lap(s) down", r.down) } else { String::new() });
+        }
+        return;
     }
     // `--replay <file>` alone summarises a .rpy; add `--pkg content.kspkg` to
     // load the track and cars it names and actually play it back.
@@ -1236,6 +1267,12 @@ fn play_loaded(rep: replay::Replay, mut scene: replayscene::Scene, name: String,
             Some(eye), None, true, view));
         return;
     }
+    // laps and the running order (EVOVIEW_REPLAY_TIMING=0: none)
+    let timing = if crate::envc::var("EVOVIEW_REPLAY_TIMING").map_or(true, |v| v != "0") {
+        replaytiming::ReplayTiming::compute(&rep, pkg).map(std::sync::Arc::new)
+    } else {
+        None
+    };
     let title = format!("evoview - {name}");
     let bench = flag("--bench").and_then(|v| v.parse::<f32>().ok()).map(|secs| {
         let (width, height) = flag("--size").and_then(|s| {
@@ -1251,7 +1288,7 @@ fn play_loaded(rep: replay::Replay, mut scene: replayscene::Scene, name: String,
             ground: false,
             title,
             playback: Some(render::Playback {
-                replay: rep, slots: scene.slots, wheels, start: at,
+                replay: rep, slots: scene.slots, wheels, start: at, timing,
             }),
             drive: 0,
             replay_feed: None,
@@ -1695,6 +1732,38 @@ fn dump_replay(path: &PathBuf) {
             std::process::exit(1);
         }
     };
+    // EVOVIEW_REPLAY_JERK=1: how smooth playback is - each car sampled at
+    // 120 Hz over its whole stream, RMS of the position's third difference
+    // (jerk, m/s^3) and its acceleration (m/s^2); a camera on the car shows
+    // the jerk as judder (EVOVIEW_REPLAY_LERP=1 compares the straight lines)
+    if crate::envc::var_os("EVOVIEW_REPLAY_JERK").is_some() {
+        let h = 1.0 / 120.0f32;
+        for ci in 0..r.cars.len() {
+            let span = r.cars[ci].n_matrix as f32 / r.rate();
+            let (mut js, mut acs): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+            let mut q: Vec<glam::Vec3> = Vec::new();
+            let mut t = 1.0;
+            while t < span - 1.0 {
+                if let Some(p) = r.sample(ci, t) {
+                    q.push(p.pos);
+                    let k = q.len();
+                    // moving (> 18 km/h) and no reset or teleport in the window
+                    if k >= 4 && (1..4).all(|m| { let s = (q[k - m] - q[k - m - 1]).length(); s > 5.0 * h && s < 120.0 * h }) {
+                        js.push(((q[k - 1] - q[k - 2] * 3.0 + q[k - 3] * 3.0 - q[k - 4]) / (h * h * h)).length());
+                        acs.push(((q[k - 1] - q[k - 2] * 2.0 + q[k - 3]) / (h * h)).length());
+                    }
+                } else {
+                    q.clear();
+                }
+                t += h;
+            }
+            if !js.is_empty() {
+                let pct = |v: &mut Vec<f32>, f: f32| { v.sort_by(|a, b| a.total_cmp(b)); v[((v.len() - 1) as f32 * f) as usize] };
+                println!("  car {ci}: jerk p50 {:.0} p95 {:.0} m/s^3, accel p50 {:.1} p95 {:.1} m/s^2 ({} samples)",
+                         pct(&mut js, 0.5), pct(&mut js, 0.95), pct(&mut acs, 0.5), pct(&mut acs, 0.95), js.len());
+            }
+        }
+    }
     let wrapped = if r.captured() < r.duration - 5.0 { " (buffer wrapped)" } else { "" };
     println!(
         "v{} {} - {} car(s), {:.0}s session, {:.0}s captured{} @ {:.2} Hz, read in {:.2}s",
