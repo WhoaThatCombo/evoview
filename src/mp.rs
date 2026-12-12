@@ -36,7 +36,7 @@ const EXTRA_NUMBERS: usize = 128;
 /// Late joiners' cars loaded per session, and the gap between two loads:
 /// nothing is ever unloaded, so a stream of tags or of joins grew the
 /// scene without end.
-const MAX_LATE: usize = 32;
+pub const MAX_LATE: usize = 32;
 const LATE_GAP: Duration = Duration::from_secs(2);
 
 /// Peer / server text for the console and the HUD: no control characters
@@ -676,6 +676,19 @@ impl Mp {
                 g.loading.insert(n);
                 continue;
             }
+            // past half the session's loads (a big free-roam server streams
+            // hundreds of players past): a player whose model is already
+            // loaded and free - its player gone - is drawn on that, in the
+            // other's livery, and the loads left go to models not loaded
+            // at all; without this the first 32 players near us took every
+            // load and the rest of the session was spares
+            if g.late.0 >= MAX_LATE / 2 {
+                let m = car.to_lowercase();
+                let same = |a: &(String, Option<u16>)| a.0.eq_ignore_ascii_case(&m);
+                if g.ai.iter().any(|a| same(a) && (a.1 == Some(n) || a.1.is_none())) {
+                    continue;
+                }
+            }
             // one at a time, a few seconds apart, and a session's worth at
             // most (the rest borrow a spare slot); the others stay fresh
             if g.late.0 >= MAX_LATE || g.late.1.map_or(false, |t| t.elapsed() < LATE_GAP) {
@@ -1165,6 +1178,16 @@ fn run(addr: &str, user: &str, name: &str, fs: &[u8], mech: &str, sh: &Mutex<Sha
             let ln = p[2] as usize;
             let Some(tn) = p.get(3..3 + ln).map(|t| String::from_utf8_lossy(t).to_string()) else { continue };
             let d = &p[3 + ln..];
+            // EVOVIEW_MP_DUMP=<dir>: every message the server sends, one file
+            // each (<n>_<type>.bin), the first 400 - protocol checks
+            if let Some(dir) = crate::envc::var("EVOVIEW_MP_DUMP").ok().filter(|v| !v.is_empty()) {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k < 400 && ident_ok(&tn.to_lowercase().replace('.', "_")) {
+                    std::fs::create_dir_all(&dir).ok();
+                    std::fs::write(format!("{dir}/{k:03}_{tn}.bin"), d).ok();
+                }
+            }
             match tn.as_str() {
                 "ConnectToServerHandshakeResponse" => {
                     let mut ok = 0;

@@ -1378,7 +1378,15 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     // EVOVIEW_STRESS join=N: the stand-in session has no roster at start
     let real_mp = mp.as_ref().filter(|m| !m.is_fake());
     let (ai_models, ai_own) = match real_mp {
-        Some(m) => mp_models(pkg, car_id, m),
+        Some(m) => {
+            let r = mp_models(pkg, car_id, m);
+            // the VRAM the other cars will take, kept from the track: each
+            // listed player's own look, the spares' one, and the late joiners
+            let own = r.1.iter().filter(|o| o.is_some()).count();
+            let plain: std::collections::HashSet<&String> = r.0.iter().zip(&r.1).filter(|(_, o)| o.is_none()).map(|(m, _)| m).collect();
+            vram::reserve_cars(own + plain.len(), mp::MAX_LATE);
+            r
+        }
         // EVOVIEW_AI_OWN=<file>: every opponent wears that CarFinalStateData
         // (a player's look captured online) - checks of the online liveries
         None => (race::models(car_id, n_ai), crate::envc::var("EVOVIEW_AI_OWN").ok()
@@ -1469,6 +1477,12 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     td.set_aero(aero);
     td.set_aero_maps(aero_maps);
     let (at, yaw) = trackdrive::spawn_point(pkg, track).unwrap_or((glam::Vec3::ZERO, 0.0));
+    // EVOVIEW_START=x,y,z[,heading deg]: start there (a spot seen online,
+    // for offline A/B captures of it)
+    let (at, yaw) = crate::envc::var("EVOVIEW_START").ok().and_then(|v| {
+        let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (n.len() >= 3).then(|| (glam::Vec3::new(n[0], n[1], n[2]), n.get(3).map_or(yaw, |d| d.to_radians())))
+    }).unwrap_or((at, yaw));
     // free roam (freeroam.rs): no laps, no pit-lane penalties, Places in the menu
     let roam = freeroam::enabled(track);
     if roam {

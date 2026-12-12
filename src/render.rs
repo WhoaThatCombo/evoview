@@ -5992,17 +5992,43 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 let lines: Vec<_> = m.chat().into_iter().filter(|c| typing || c.0 < 20.0).collect();
                                 let sz = 0.022;
                                 let lh = sz * 1.45;
-                                let mut y = 0.80 - lh * lines.len() as f32;
+                                // wrapped short of the radar (race.rs: its left edge is
+                                // 0.5 - u(0.1) - u(0.42)); a long line ran under it
+                                let right = (0.5 - (0.1 + 0.42) / aspect - 0.015).max(0.25);
+                                // (sender, its colour, text, alpha, a continuation) per screen row
+                                let mut rows: Vec<(String, [f32; 4], String, f32, bool)> = Vec::new();
                                 for (age, who, msg, kind) in &lines {
                                     let a = if typing { 1.0 } else { (20.0 - age).clamp(0.0, 1.0) };
-                                    let mut x = 0.02;
-                                    if !who.is_empty() {
-                                        let c = if *kind == 3 || *kind == 4 { t::gold(a) } else { t::accent(a) };
-                                        x += hud.label(&format!("{who}: "), x, y, sz, Weight::Semibold, c);
+                                    let (pre, c) = if !who.is_empty() {
+                                        (format!("{who}: "), if *kind == 3 || *kind == 4 { t::gold(a) } else { t::accent(a) })
                                     } else if *kind == 4 {
-                                        x += hud.label("server: ", x, y, sz, Weight::Semibold, t::gold(a));
+                                        ("server: ".to_string(), t::gold(a))
+                                    } else {
+                                        (String::new(), t::fg(a))
+                                    };
+                                    let mut avail = right - 0.02 - hud.label_w(&pre, sz, Weight::Semibold);
+                                    let mut pre = Some(pre);
+                                    let mut cur = String::new();
+                                    for word in msg.split(' ') {
+                                        let next = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+                                        if !cur.is_empty() && hud.label_w(&next, sz, Weight::Regular) > avail {
+                                            let cont = pre.is_none();
+                                            rows.push((pre.take().unwrap_or_default(), c, std::mem::replace(&mut cur, word.to_string()), a, cont));
+                                            avail = right - 0.035;
+                                        } else {
+                                            cur = next;
+                                        }
                                     }
-                                    hud.label(msg, x, y, sz, Weight::Regular, t::fg(a));
+                                    let cont = pre.is_none();
+                                    rows.push((pre.take().unwrap_or_default(), c, cur, a, cont));
+                                }
+                                let mut y = 0.80 - lh * rows.len() as f32;
+                                for (pre, c, text, a, cont) in &rows {
+                                    let mut x = if *cont { 0.035 } else { 0.02 };
+                                    if !pre.is_empty() {
+                                        x += hud.label(pre, x, y, sz, Weight::Semibold, *c);
+                                    }
+                                    hud.label(text, x, y, sz, Weight::Regular, t::fg(*a));
                                     y += lh;
                                 }
                                 if let Some(line) = chat_input.as_ref() {

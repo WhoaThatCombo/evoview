@@ -1271,7 +1271,7 @@ pub fn load_net_car(pkg: &Path, base: Option<&Path>, model: &str, own: Option<&[
         meshes[i].bone_wgt = None;
     }
     let slot = measure_slot(&mut meshes, range, &l.car, model, 1);
-    crate::vram::late_drop(&mut textures, &mut blob, crate::vram::mesh_bytes(&meshes));
+    crate::vram::late_drop(&mut textures, &mut blob, crate::vram::mesh_bytes(&meshes)).map_err(|e| format!("car {model}: {e}"))?;
     let mut car = Car::from_parts(meshes, textures, materials, blob);
     car.tex_src = tex_src;
     car.appended = true;

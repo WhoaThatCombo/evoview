@@ -523,6 +523,37 @@ impl Bench {
         });
         for (total, segs) in done_frames {
             self.gpu_ms.push(total);
+            // EVOVIEW_BENCH_TREND=s: the GPU mean of each s-second window and
+            // the VRAM then - whether a long run slows as it fills
+            {
+                static WIN: std::sync::Mutex<Option<(std::time::Instant, f64, u32, u32)>> = std::sync::Mutex::new(None);
+                static EVERY: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+                if let Some(every) = *EVERY.get_or_init(|| crate::envc::var("EVOVIEW_BENCH_TREND").ok().and_then(|v| v.parse().ok())) {
+                    let mut w = WIN.lock().unwrap();
+                    let e = w.get_or_insert((std::time::Instant::now(), 0.0, 0, 0));
+                    e.1 += total;
+                    e.2 += 1;
+                    if e.0.elapsed().as_secs_f32() >= every {
+                        e.3 += 1;
+                        // the passes that grew most since the last window, ms a frame
+                        static PREV: std::sync::Mutex<Vec<(&'static str, f64)>> = std::sync::Mutex::new(Vec::new());
+                        let mut prev = PREV.lock().unwrap();
+                        let sums: Vec<(&'static str, f64)> = self.seg_ms.iter().map(|(l, v)| (*l, v.iter().sum::<f64>())).collect();
+                        let mut d: Vec<(&str, f64)> = sums.iter()
+                            .map(|(l, v)| (*l, (v - prev.iter().find(|p| p.0 == *l).map_or(0.0, |p| p.1)) / e.2 as f64))
+                            .collect();
+                        d.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        *prev = sums;
+                        let top: Vec<String> = d.iter().take(6).map(|(l, v)| format!("{l} {v:.1}")).collect();
+                        let ours = crate::perf::vram_bytes().map_or(0.0, |b| b as f64 / 1048576.0);
+                        // (the other processes': the card less what is free for us)
+                        let others = crate::perf::vram_free_for_us().map_or(0.0, |(f, t)| (t as f64 - f as f64) / 1048576.0);
+                        println!("trend: {:>4.0} s  gpu {:5.1} ms over {} frame(s)  vram {ours:.0} MB, others {others:.0} MB  [{}]",
+                                 e.3 as f32 * every, e.1 / e.2 as f64, e.2, top.join(", "));
+                        *e = (std::time::Instant::now(), 0.0, 0, e.3);
+                    }
+                }
+            }
             // per frame, summed by label (a label may appear more than once)
             let mut frame: Vec<(&'static str, f64)> = Vec::new();
             for (l, v) in segs {

@@ -39,6 +39,38 @@ const PER_LOOK: f64 = 3.0 * MB;
 /// Mip levels the other cars' textures were dropped by at load: late joiners
 /// get the same (or more, `late_drop`).
 pub static OPP_TEX_DROP: AtomicU32 = AtomicU32::new(0);
+/// Bytes the track's texture budget leaves for the other cars (set before
+/// the track loads: `reserve_cars`).
+pub static CAR_RESERVE: AtomicU64 = AtomicU64::new(0);
+/// The part of it for cars not loaded yet (online: late joiners), which
+/// `plan` must leave free too.
+pub static LATE_RESERVE: AtomicU64 = AtomicU64::new(0);
+
+/// VRAM one other car's look takes once loaded - geometry with its LODs,
+/// textures 2 levels down, its bind groups. Measured online on Eifel
+/// (Fanatec Community free roam, 465 players): 32 late joiners took
+/// 1110 MB (61 looks at the plan's 3 levels down: 1526 MB).
+pub const CAR_LOOK_BYTES: u64 = 34 << 20;
+
+/// Hold back VRAM for `looks` other cars' looks from the track's textures.
+///
+/// ⚠ Without it the track planner took everything free and the cars went
+/// on top: Eifel online with 61 players' cars loaded used 9.6 of the 9.7 GB
+/// free and every pass paged - 59 ms a frame against 15.6 ms alone at the
+/// same spot.
+///
+/// ⚠ `late` (looks loaded later) is also kept out of `plan`: else the
+/// listed players' cars took the room at full size and the late joiners
+/// paged again (Eifel 4 min online: back to 9.55 of 9.8 GB).
+pub fn reserve_cars(looks: usize, late: usize) {
+    let b = (looks + late) as u64 * CAR_LOOK_BYTES;
+    CAR_RESERVE.store(b, Relaxed);
+    LATE_RESERVE.store(late as u64 * CAR_LOOK_BYTES, Relaxed);
+    let looks = looks + late;
+    if b > 0 {
+        println!("vram: {looks} other car look(s) expected, {:.0} MB held back from the track", b as f64 / MB);
+    }
+}
 
 /// The output size in pixels (main.rs: the bench size, else the screen).
 pub static TARGET_PX: AtomicU64 = AtomicU64::new(0);
@@ -251,6 +283,7 @@ pub fn mesh_bytes_shared(meshes: &[crate::asset::MeshEntry]) -> u64 {
 /// VRAM cannot be read (then the old fixed rule applies).
 /// EVOVIEW_VRAM_TRACK_TEX_MB fixes the budget (testing).
 pub fn track_tex_budget(mesh: u64) -> Option<u64> {
+    let cars = CAR_RESERVE.load(Relaxed) as f64;
     if let Some(mb) = crate::envc::var("EVOVIEW_VRAM_TRACK_TEX_MB").ok().and_then(|v| v.parse::<f64>().ok()) {
         return Some((mb * MB) as u64);
     }
@@ -260,15 +293,15 @@ pub fn track_tex_budget(mesh: u64) -> Option<u64> {
     let (free, _) = free_total()?;
     let px = TARGET_PX.load(Relaxed) as f64;
     let reserve = crate::envc::var("EVOVIEW_VRAM_TRACK_RESERVE_MB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1000.0) * MB;
-    let rest = 1.13 * mesh as f64 + 88.0 * px + 80.0 * MB + reserve;
+    let rest = 1.13 * mesh as f64 + 88.0 * px + 80.0 * MB + reserve + cars;
     // a wider margin than the opponents' plan: the desktop's own use moves
     // by a GB or more within a session (a browser video, an overlay, a game
     // left open), and paging Windows starts short of the last byte
     let track_margin = crate::envc::var("EVOVIEW_VRAM_TRACK_MARGIN_MB").ok().and_then(|v| v.parse::<f64>().ok())
         .map_or(margin().max(1500.0 * MB), |m| m * MB);
     let budget = free - track_margin - rest;
-    println!("vram: {:.0} MB free; track geometry {:.0} MB, frame + reserve {:.0} MB -> {:.0} MB for its textures",
-             free / MB, mesh as f64 / MB, (rest - 1.13 * mesh as f64) / MB, budget / MB);
+    println!("vram: {:.0} MB free; track geometry {:.0} MB, frame + reserve {:.0} MB, other cars {:.0} MB -> {:.0} MB for its textures",
+             free / MB, mesh as f64 / MB, (rest - 1.13 * mesh as f64 - cars) / MB, cars / MB, budget / MB);
     // never below 512 MB: past that the track is unreadable anyway, and
     // paging a little beats a smeared world
     Some(budget.max(512.0 * MB) as u64)
@@ -284,7 +317,8 @@ pub fn plan(base_bytes: u64, opp: &mut [TextureEntry], blob: &mut [u8], opp_mesh
     let Some((free, total)) = free_total() else { return };
     let px = TARGET_PX.load(Relaxed) as f64;
     let base = (1.13 * base_bytes as f64 + 88.0 * px + 80.0 * MB).max(base_bytes as f64);
-    let need = |k: u32| base + (tex_bytes(opp, k) + opp_mesh) as f64 + PER_LOOK * looks as f64;
+    let late = LATE_RESERVE.load(Relaxed) as f64;
+    let need = |k: u32| base + (tex_bytes(opp, k) + opp_mesh) as f64 + PER_LOOK * looks as f64 + late;
     let room = free - margin();
     if crate::envc::var_os("EVOVIEW_VRAM_LOG").is_some() {
         println!("vram: plan inputs: base {:.1} MB, opponents' textures {:.1} MB + geometry {:.1} MB, {looks} look(s), {px:.0} px",
@@ -310,8 +344,15 @@ pub fn plan(base_bytes: u64, opp: &mut [TextureEntry], blob: &mut [u8], opp_mesh
 
 /// A late joiner's car (worker thread, before upload): drop its textures
 /// like the others', and one level more while it would not fit beside what
-/// this process holds now.
-pub fn late_drop(tex: &mut [TextureEntry], blob: &mut [u8], mesh: u64) {
+/// this process holds now. Err when it does not fit even so: the player
+/// then borrows a loaded car.
+///
+/// ⚠ Most of a late joiner's VRAM is geometry (~25 MB with its LODs; its
+/// textures already come 2 levels down, EVOVIEW_AI_TEX_SKIP), which no
+/// level drop touches: without the refusal 32 joiners on a big free-roam
+/// server walked the session into paging (Eifel: 9.37 of 9.93 GB free,
+/// every pass ~40 % slower).
+pub fn late_drop(tex: &mut [TextureEntry], blob: &mut [u8], mesh: u64) -> Result<(), String> {
     let mut k = OPP_TEX_DROP.load(Relaxed);
     if on() {
         let t = std::time::Instant::now();
@@ -322,13 +363,22 @@ pub fn late_drop(tex: &mut [TextureEntry], blob: &mut [u8], mesh: u64) {
         if let (Some((free, _)), Some(ours)) = probe {
             // the margin held back at load is for exactly this; keep a
             // smaller one at run time
-            let room = free - ours as f64 - 0.25 * margin();
+            // ⚠ 1 GB short of full, not the 200-480 MB once kept: the
+            // desktop's use drifts during a session, and four-minute Eifel
+            // joins that ended 0.6-0.8 GB short of full (all passes x1.7 from
+            // 90-165 s on, our VRAM flat) paged while one 1.1 GB short did not
+            let room = free - ours as f64 - 1.25 * margin();
             while k < 3 && (tex_bytes(tex, k) + mesh) as f64 + PER_LOOK > room {
                 k += 1;
+            }
+            let need = (tex_bytes(tex, k) + mesh) as f64 + PER_LOOK;
+            if need > room {
+                return Err(format!("no VRAM room ({:.0} MB needed, {:.0} MB left)", need / MB, room.max(0.0) / MB));
             }
         }
     }
     shrink(tex, blob, k);
+    Ok(())
 }
 
 #[cfg(test)]
