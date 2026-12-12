@@ -78,9 +78,12 @@ pub fn pbr(m: &Material) -> Pbr {
     let f0 = if fresnel_max > 0.0 { fresnel_c.max(0.02) } else { 0.04 * k.max(0.1) };
     let reflectance = (f0 / 0.16).sqrt().clamp(0.0, 1.0);
     let metal = if fresnel_c >= 0.25 && fresnel_max >= 0.5 && diffuse < 0.35 { 1.0 } else { 0.0 };
-    // paint: an additive reflection (2) on a coloured diffuse part
+    // paint: an additive reflection (2) on a coloured diffuse part. AC1
+    // ADDS a sharp cube-map reflection of up to fresnelMaxLevel (0.5-0.6)
+    // over the full diffuse; a coat of fresnelMaxLevel alone (F 0.06 head
+    // on) read as plastic: x1.6 matches AC1's head-on 0.07-0.1
     let coat = if metal == 0.0 && fresnel_max >= 0.3 && (additive >= 1.5 || (fresnel_c < 0.15 && diffuse >= 0.3)) {
-        fresnel_max.clamp(0.0, 1.0)
+        (fresnel_max * 1.6).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -171,6 +174,44 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
                         params.insert("ac1DetailMasked".into(), 1.0);
                     }
                 }
+            }
+            // txMaps (the MultiMap shaders): r scales ksSpecular, g
+            // ksSpecularEXP, b the reflection - per texel (shader.wgsl,
+            // maps.x 2); the ks* numbers ride along for the shader's decode
+            if sh.starts_with("ksperpixelmultimap") && bind(&mut slots, "txMaps", "ac1Maps") {
+                let p = |n: &str, d: f32| prop(m, n).unwrap_or(d);
+                colors.insert("ac1Spec".into(), vec![p("ksSpecular", 0.0).max(0.0), p("ksSpecularEXP", 10.0).max(1.0),
+                    p("fresnelMaxLevel", 0.0).max(0.0), 1.0]);
+            }
+            // F0 from fresnelC (shader.wgsl's game_f0), not a flat 4 %
+            params.insert("ac1F0".into(), 1.0);
+            // ksEmissive (an rgb in value3): txDiffuse x it, always lit -
+            // backlit dials and screens. LED / limiter meshes are driven by
+            // the dash at runtime in AC1, off when idle: left dark
+            let n_l = m.name.display().to_lowercase();
+            if let Some(e) = m.property("ksEmissive").map(|p| p.value3).filter(|e| e.iter().any(|v| *v > 0.0 && v.is_finite())) {
+                if !(n_l.contains("led") || n_l.contains("limit") || n_l.contains("shift") || n_l.contains("rpm")) {
+                    colors.insert("ac1Emissive".into(), vec![e[0], e[1], e[2], 1.0]);
+                }
+            }
+            // ksBrakeDisc: txGlow is the hot disc's glow mask (lights.rs
+            // Class::Disc, by the simulated disc temperature)
+            if sh.starts_with("ksbrakedisc") && bind(&mut slots, "txGlow", "Base_EmissiveMap") {
+                params.insert("ac1Disc".into(), 1.0);
+            }
+            // _NMDetail: txNormalDetail tiled detailUVMultiplier times over
+            // the base normal, at detailNormalBlend (shader.wgsl, the AC1
+            // marker; the clear-coat normal slot carries it)
+            let k = prop(m, "detailUVMultiplier").unwrap_or(0.0);
+            let blend = prop(m, "detailNormalBlend").unwrap_or(1.0);
+            if sh.contains("nmdetail") && k > 0.0 && blend > 0.0 && bind(&mut slots, "txNormalDetail", "Base_ClearCoatNormalMap") {
+                params.insert("Base_ClearCoatNormalScale".into(), blend.min(4.0));
+                colors.insert("Base_UVscaleClearCoatNormal".into(), vec![k, k]);
+            }
+            // ksTyres: txBlur, the tread smeared round, fades in with the
+            // wheel speed (shader.wgsl misc.w -1; its normal stays)
+            if sh.starts_with("kstyres") && !slots.contains_key("txDetail") && bind(&mut slots, "txBlur", "txDetail") {
+                params.insert("ac1TyreBlur".into(), 1.0);
             }
             params.insert("Roughness".into(), pb.rough);
             params.insert("Metalness".into(), pb.metal);
