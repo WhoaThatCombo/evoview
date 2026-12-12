@@ -244,6 +244,8 @@ pub struct Physics {
     pub susp_damage: Option<crate::damage::SuspDamage>,
     /// CarData f7 f3 EDLData (None: none or inactive)
     pub edl: Option<crate::evophys::Edl>,
+    /// CarData f15 ERSData (hybrid motor + battery)
+    pub ers: Option<crate::evophys::Ers>,
     /// DrivetrainData f15 / f45: the AWD diffs and clutches
     pub awd: Option<crate::evophys::Awd>,
     /// DrivetrainData f8 / f7 / f5 front / centre / rear lock controllers
@@ -1636,6 +1638,7 @@ impl Physics {
             esp: None,
             susp_damage: None,
             edl: None,
+            ers: None,
             awd: None,
             lock_ctrl: [None, None, None],
             lock_max_between: false,
@@ -1822,6 +1825,25 @@ impl Physics {
         }
         if let Some((a, b)) = sub(&d, 0, d.len(), 7).and_then(|(a, b)| sub(&d, a, b, 3)) {
             p.edl = crate::evophys::Edl::read(&d, a, b);
+        }
+        if let Some((a, b)) = sub(&d, 0, d.len(), 15) {
+            p.ers = crate::evophys::Ers::read(&d, a, b);
+            if let Some(e) = p.ers.as_mut() {
+                e.torque_lut = read_curve_path(vfs, &e.torque_path);
+                e.coast_lut = read_curve_path(vfs, &e.coast_path);
+                if !e.front_path.is_empty() {
+                    e.front_lut = read_curve_path(vfs, &e.front_path);
+                }
+                for c in e.rear.iter_mut().chain(e.front.iter_mut()) {
+                    for st in &mut c.stages {
+                        if st.input != 17 && !st.lut_path.is_empty() {
+                            st.lut = read_curve_path(vfs, &st.lut_path);
+                        }
+                    }
+                }
+                p.notes.push(format!("ers: {:.0} kJ battery, {} rear / {} front controllers (using {}), torque {} pts, front motors {}",
+                                     e.capacity / 1000.0, e.rear.len(), e.front.len(), e.index, e.torque_lut.len(), !e.front_lut.is_empty()));
+            }
         }
         for c in p.lock_ctrl.iter_mut().flatten() {
             for st in &mut c.stages {

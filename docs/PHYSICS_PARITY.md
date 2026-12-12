@@ -18,7 +18,7 @@ with a stated simplification; **missing** = not modelled yet.
 | EDL | 25 | done | 0x142405de0; brakes the faster driven wheel |
 | Performance modes | 29 | missing | override electronics, dampers, diff and AWD clutches; no stock setup picks one, so mode 0 |
 | Electronic brake bias (EBB) | few | missing | |
-| ERS / KERS | 4 | missing | 296 GTB, SF-25, Temerario, G63 |
+| ERS / KERS | 4 | done | FUN_14238eac0 step, FUN_14238db90 deploy torque (added after the throttle mix), FUN_14238da70 regen (in the coast mix), battery + per-lap limits, MGU-H share (approximate), front motors split by load x torque-vectoring bias; controller input 31 = battery fraction. No key for the boost button yet. 296 GTB 0-200 11.4 -> 9.5 s, Temerario 10.45 -> 8.8 s |
 | DRS | 2 | done | FUN_1423fa1d0 / FUN_1423fa6e0: each connected wing's angle x effect, or set to angle; T opens, the brakes shut it; no track zones (opens anywhere). 992 GT3 RS: 278 -> 294 km/h at a 3.5 km trap |
 | Push-to-pass | 0 | n/a | no stock car uses it |
 

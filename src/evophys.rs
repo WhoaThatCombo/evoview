@@ -1064,3 +1064,151 @@ mod tests {
         assert!((t[0] - 1800.0).abs() < 1e-3 && (t[3] - 2200.0).abs() < 1e-3);
     }
 }
+
+/// ERS (CarData f15 ERSData; loader FUN_14238dc20, step FUN_14238eac0,
+/// crank torque FUN_14238db90 / regen FUN_14238da70):
+///  - the controller picked by defaultPowerControllerIndex (rear, and front
+///    for front motors) gives a power fraction -1..1; input 31 is the
+///    battery's charge fraction
+///  - > 0 deploys: torqueLut(engine rpm) x it is added to the engine's
+///    output torque (after the throttle mix); the battery pays omega x
+///    torque less the MGU-H's power; no deploy at or below idle, out of
+///    gear, with an empty battery or past maxKjPerLap
+///  - < 0 recovers: coastLut(rpm) x it x 0.5 joins the coast torque (x (1 -
+///    throttle) in the engine's mix); the battery gains half the power, up
+///    to maxChargeKjPerLap
+///  - hasButtonOverride: the boost button (on the throttle) forces 1
+///  - front motors (ERSFrontMotors): torqueLut(front wheel rpm) x the front
+///    controller, split left / right by load x torqueVectoringBias
+#[derive(Clone, Debug, Default)]
+pub struct Ers {
+    pub torque_path: String,
+    pub coast_path: String,
+    pub torque_lut: Vec<(f32, f32)>,
+    pub coast_lut: Vec<(f32, f32)>,
+    /// J
+    pub capacity: f32,
+    pub charge: f32,
+    pub max_deploy_lap: f32,
+    pub max_charge_lap: f32,
+    pub deployed_lap: f32,
+    pub charged_lap: f32,
+    pub heat_perc: f32,
+    /// W
+    pub heat_w: f32,
+    pub index: usize,
+    pub button_override: bool,
+    pub button: bool,
+    pub rear: Vec<DynCtrl>,
+    pub front: Vec<DynCtrl>,
+    pub front_path: String,
+    pub front_lut: Vec<(f32, f32)>,
+    pub tv_bias: f32,
+    /// this step: the rear controller's output, crank torque (N m, + deploy,
+    /// - regen) and the front wheels' torques (left, right)
+    pub out: f32,
+    pub out_front: f32,
+    pub torque: f32,
+    pub front_torque: [f32; 2],
+}
+
+impl Ers {
+    pub fn read(d: &[u8], a: usize, b: usize) -> Option<Ers> {
+        let mut e = Ers::default();
+        let text = |r: (usize, usize)| String::from_utf8_lossy(&d[r.0..r.1]).into_owned();
+        fields(d, a, b, |f, v| match (f, v) {
+            (2, crate::proto::Val::Bytes(x, y)) => e.torque_path = text((x, y)),
+            (3, crate::proto::Val::Bytes(x, y)) => e.coast_path = text((x, y)),
+            (4, v) => e.capacity = v.f32() * 1000.0,
+            (5, v) => e.button_override = v.f32() != 0.0,
+            (6, v) => e.max_deploy_lap = v.f32() * 1000.0,
+            (18, v) => e.max_charge_lap = v.f32() * 1000.0,
+            (7, v) => e.heat_perc = v.f32(),
+            (8, v) => e.heat_w = v.f32() * 1000.0,
+            (9, crate::proto::Val::Varint(i)) => e.index = i as usize,
+            (11, crate::proto::Val::Bytes(x, y)) => e.front.push(DynCtrl::read(d, x, y)),
+            (12, crate::proto::Val::Bytes(x, y)) => e.rear.push(DynCtrl::read(d, x, y)),
+            (17, crate::proto::Val::Bytes(x, y)) => fields(d, x, y, |g, w| match (g, w) {
+                (1, crate::proto::Val::Bytes(p, q)) => e.front_path = text((p, q)),
+                (3, w) => e.tv_bias = w.f32(),
+                _ => {}
+            }),
+            _ => {}
+        });
+        e.charge = e.capacity;
+        (e.capacity > 0.0 && !e.torque_path.is_empty() && !e.rear.is_empty()).then_some(e)
+    }
+
+    pub fn soc(&self) -> f32 {
+        if self.capacity > 0.0 { self.charge / self.capacity } else { 0.0 }
+    }
+
+    pub fn new_lap(&mut self) {
+        self.deployed_lap = 0.0;
+        self.charged_lap = 0.0;
+    }
+
+    /// One step. `rpm` / `w` the engine's, `idle` its idle rpm, `in_gear`,
+    /// `thr` the throttle, `limiter` the engine's limit (the MGU-H's share),
+    /// `front_w` the front wheels' mean spin (rad/s) and `load` their loads.
+    /// Returns (deploy torque on the crank, regen torque for the coast mix).
+    pub fn step(&mut self, inp: &CtrlInputs, dt: f32, rpm: f32, w: f32, idle: f32, in_gear: bool, thr: f32,
+                limiter: f32, front_w: f32, load: [f32; 2]) -> (f32, f32) {
+        let ix = self.index.min(self.rear.len().saturating_sub(1));
+        let mut c = self.rear.get_mut(ix).map_or(0.0, |c| c.step(inp));
+        let ixf = self.index.min(self.front.len().saturating_sub(1));
+        let mut cf = self.front.get_mut(ixf).map_or(0.0, |c| c.step(inp));
+        // the MGU-H: heat into power with the throttle open
+        let heat = (rpm / limiter.max(1.0)).clamp(0.0, 1.0) * thr * self.heat_w * self.heat_perc;
+        if self.button_override && self.button && thr > 0.0 {
+            c = 1.0;
+            cf = cf.max(1.0);
+        }
+        let lap_out = self.max_deploy_lap > 0.0 && self.deployed_lap > self.max_deploy_lap;
+        if c > 0.0 && (self.charge <= 0.0 || lap_out) {
+            c = 0.0;
+            cf = cf.min(0.0);
+        }
+        if rpm <= idle || !in_gear {
+            c = c.min(0.0);
+            cf = cf.min(0.0);
+        }
+        // recovery (the game's FUN_14238da70: only below a full battery)
+        let mut regen = 0.0;
+        let full = self.charge >= self.capacity;
+        let lap_full = self.max_charge_lap > 0.0 && self.charged_lap > self.max_charge_lap;
+        if c < 0.0 && !full && !lap_full && !self.coast_lut.is_empty() {
+            regen = lut_lin(&self.coast_lut, rpm) * c * 0.5;
+            let got = (-regen * w * 0.5).max(0.0) * dt;
+            self.charged_lap += got;
+            self.charge = (self.charge + got + heat * dt).min(self.capacity);
+        } else if !full {
+            self.charge = (self.charge + heat * dt).min(self.capacity);
+        }
+        // deploy
+        let mut deploy = if c > 0.0 { lut_lin(&self.torque_lut, rpm) * c } else { 0.0 };
+        let mut front = [0.0f32; 2];
+        if cf > 0.0 && !self.front_lut.is_empty() {
+            let t = lut_lin(&self.front_lut, front_w * 60.0 / std::f32::consts::TAU) * cf;
+            let s = if load[0] + load[1] > 0.0 { ((load[0] / (load[0] + load[1]) - 0.5) * self.tv_bias + 0.5).clamp(0.0, 1.0) } else { 0.5 };
+            front = [t * s, t * (1.0 - s)];
+        }
+        let p = (deploy * w + (front[0] + front[1]) * front_w - heat).max(0.0) * dt;
+        if p > 0.0 {
+            if p > self.charge {
+                let k = self.charge / p;
+                deploy *= k;
+                front = front.map(|x| x * k);
+                self.charge = 0.0;
+            } else {
+                self.charge -= p;
+            }
+            self.deployed_lap += p;
+        }
+        self.out = c;
+        self.out_front = cf;
+        self.torque = deploy + regen;
+        self.front_torque = front;
+        (deploy, regen)
+    }
+}

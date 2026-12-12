@@ -4746,7 +4746,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                             if let (Some(l), false) = (opts.laps.as_mut(), pause.freezes()) {
                                 let in_pit = opts.pits.as_ref().map_or(false, |p| p.in_lane);
+                                let lap0 = l.timer.lap_no();
                                 l.step(td, in_pit, dt);
+                                // the ERS's per-lap energy limits start again
+                                if l.timer.lap_no() != lap0 {
+                                    if let Some(e) = td.rig.as_mut().and_then(|(rc, _)| rc.ers.as_mut()) {
+                                        e.new_lap();
+                                    }
+                                }
                             }
                             // free-roam traffic: its step, then each vehicle part's rows
                             if let Some(tr) = traffic.as_mut() {

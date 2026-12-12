@@ -555,6 +555,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         esp: None,
         susp_damage: None,
         edl: None,
+        ers: None,
         awd: None,
         lock_ctrl: [None, None, None],
         lock_max_between: false,

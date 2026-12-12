@@ -213,6 +213,8 @@ pub struct RigCar {
     esp_cmd: [f32; 4],
     /// the car's EDL (EVOVIEW_NO_EDL: off)
     pub edl: Option<crate::evophys::Edl>,
+    /// the hybrid system (evophys::Ers); EVOVIEW_NO_ERS=1 off
+    pub ers: Option<crate::evophys::Ers>,
     /// the AWD diffs and clutches (EVOVIEW_NO_AWD: the old single diff)
     pub awd: Option<crate::evophys::Awd>,
     /// eLSD lock controllers front / centre / rear and their last output
@@ -275,6 +277,8 @@ pub struct RigCar {
     /// (lapsim::aero_full), and whether it is
     pub drs: Option<[f32; 3]>,
     pub drs_open: bool,
+    /// the ERS front motors' torque this step, left / right
+    ers_front: [f32; 2],
     /// the body aero maps, sampled at the live ride heights (lapsim::AeroMaps;
     /// only with EVOVIEW_RIG_AERO_LIVE=1, see aero_static)
     pub aero_maps: Option<std::sync::Arc<crate::lapsim::AeroMaps>>,
@@ -491,6 +495,7 @@ impl RigCar {
             esp: p.esp.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_ESP").is_none()),
             esp_cmd: [0.0; 4],
             edl: p.edl.filter(|_| crate::envc::var_os("EVOVIEW_NO_EDL").is_none()),
+            ers: p.ers.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_ERS").is_none()),
             awd: p.awd.clone().filter(|_| p.traction >= 2 && crate::envc::var_os("EVOVIEW_NO_AWD").is_none()),
             lock_ctrl: if crate::envc::var_os("EVOVIEW_NO_ELSD").is_none() { p.lock_ctrl.clone() } else { [None, None, None] },
             lock_max_between: p.lock_max_between,
@@ -548,6 +553,7 @@ impl RigCar {
             rc_height: crate::envc::var("EVOVIEW_RIG_RC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             drs: None,
             drs_open: false,
+            ers_front: [0.0; 2],
             damage: crate::damage::Damage::new(p.susp_damage, p.mass.to_bits() ^ (crate::envc::var("EVOVIEW_DAMAGE_SEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0x5eed))),
             phys: p.clone(),
             ode: crate::rigode::OdeRig::enabled().then(|| Box::new(crate::rigode::OdeRig::new(mass, inertia, m_unsprung, &centres, cg_local))),
@@ -1173,6 +1179,8 @@ impl RigCar {
         i[26] = (sr(2) + sr(3)) * 0.5;
         i[27] = sr(0).max(sr(1));
         i[28] = sr(2).max(sr(3));
+        // 31: the ERS battery's charge fraction (the ERS's double at +0x78)
+        i[31] = self.ers.as_ref().map_or(0.0, |e| e.soc());
         crate::evophys::CtrlInputs(i)
     }
 
@@ -1270,18 +1278,32 @@ impl RigCar {
             }
         }
         let on = if self.running { self.phys.engine_torque_with(rpm.max(self.idle), throttle, &self.turbo_target).unwrap_or(400.0 * throttle) } else { 0.0 };
+        // the ERS: deploy torque on top of the engine's, regen with its coast
+        let (ers_deploy, ers_regen) = if self.ers.is_some() {
+            let inp = self.ctrl_inputs();
+            let (fw, load) = (0.5 * (self.c[0].omega + self.c[1].omega), [self.c[1].fz, self.c[0].fz]);
+            let (idle, lim, gear, ew) = (self.idle, self.limiter, self.gear, self.engine_w);
+            let run = self.running;
+            let e = self.ers.as_mut().unwrap();
+            let r = e.step(&inp, dt, rpm, ew, idle, gear >= 1 && run, throttle, lim, fw, load);
+            self.ers_front = e.front_torque;
+            r
+        } else {
+            (0.0, 0.0)
+        };
         let coast = if self.phys.coast.is_empty() {
             -40.0 * rpm / self.limiter
         } else {
             -rate_curve(&self.phys.coast, rpm).abs()
         };
-        let mut te = if self.limiter_hit { coast } else { on + coast * (1.0 - throttle) };
+        let mut te = if self.limiter_hit { coast } else { on + (coast + ers_regen) * (1.0 - throttle) };
         if !self.running {
             te = coast * 1.5 + if self.crank > 0.0 { 120.0 } else { 0.0 };
         }
         // x air density / 1.2102 (the engine's input +8: the session's air,
         // not the slipstream's)
         te *= self.rho / 1.2102;
+        te += ers_deploy;
         self.torque = te;
         let ie_eng = self.engine_inertia + self.cl.inertia;
         let e = self.clutch_e;
@@ -1463,6 +1485,9 @@ impl RigCar {
         for k in 0..4 {
             t_drive[k] = t_axle * shares[k];
         }
+        // the ERS's front motors (left, right) on our FL / FR
+        t_drive[1] += self.ers_front[0];
+        t_drive[0] += self.ers_front[1];
         let mut mz_front = 0.0;
         self.f_tyres = Vec3::ZERO;
         for k in 0..4 {
@@ -2439,6 +2464,9 @@ pub fn pad_test(rc: &mut RigCar) {
         run(rc, &mut acc, full, 0.05);
         if crate::envc::var_os("EVOVIEW_PAD_TRACE").is_some() {
             println!("PADTRACE t {t:.2} {:.1} km/h gear {} rpm {:.0} omega R {:.1} {:.1} (v/r {:.1}) Fx R {:.0} {:.0} Fz R {:.0} {:.0}", rc.speed() * 3.6, rc.gear, rc.rpm, rc.c[2].omega, rc.c[3].omega, rc.speed() / 0.2888, rc.c[2].fx, rc.c[3].fx, rc.c[2].fz, rc.c[3].fz);
+            if let Some(e) = rc.ers.as_ref() {
+                println!("PADTRACE   ers out {:.2} front {:.2} torque {:.0} front {:?} soc {:.3}", e.out, e.out_front, e.torque, e.front_torque, e.soc());
+            }
         }
         t += 0.05;
         let kmh = rc.speed() * 3.6;
@@ -2448,6 +2476,10 @@ pub fn pad_test(rc: &mut RigCar) {
         if kmh >= 200.0 {
             t200 = Some(t);
         }
+    }
+    if let Some(e) = rc.ers.as_ref() {
+        println!("PAD ers after the launch: battery {:.0}% ({:.0} of {:.0} kJ), output {:.2} front {:.2} ({} pts), crank torque {:.0} N m, front {:?}",
+                 e.soc() * 100.0, e.charge / 1000.0, e.capacity / 1000.0, e.out, e.out_front, e.front_lut.len(), e.torque, e.front_torque);
     }
     let off = rc.origin() - x0;
     let fw0 = Vec3::new(0.0, 0.0, 1.0);
@@ -2486,6 +2518,9 @@ pub fn pad_test(rc: &mut RigCar) {
     }
     println!("PAD braking bands (km/h: mean g): {}", bands.iter().enumerate().filter(|(_, b)| b.1 > 0)
         .map(|(i, b)| format!("{}-{}: {:.2}", i * 40, i * 40 + 40, b.0 / b.1 as f32)).collect::<Vec<_>>().join(", "));
+    if let Some(e) = rc.ers.as_ref() {
+        println!("PAD ers after the stop: battery {:.0}%, output {:.2}", e.soc() * 100.0, e.out);
+    }
     println!("PAD braking: {:.0} km/h -> 0 in {:.1} m, {:.2} s, peak {:.2} g ({})", v0, (rc.origin() - p0).length(), tb, peak,
         rc.abs.as_ref().map_or("no ABS".to_string(), |a| format!("ABS level {} of {}", a.level, a.levels.len())));
     if rc.brake_heat.iter().any(|b| b.is_some()) {
