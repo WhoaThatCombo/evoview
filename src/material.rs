@@ -287,6 +287,9 @@ fn tex_key(car: &Car, idx: usize) -> TexKey {
     }
 }
 
+pub static TEX_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TEX_DUP_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl TexCache {
     #[allow(clippy::type_complexity)]
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(TexKey, bool), Option<(std::sync::Arc<wgpu::Texture>, std::sync::Arc<wgpu::TextureView>)>>> {
@@ -341,6 +344,16 @@ impl TexCache {
             return v.clone();
         }
         let t0 = std::time::Instant::now();
+        // (EVOVIEW_VRAM_LOG: what the uploads add up to, and how much of it
+        // is a second copy of a texture already up in the other colour space)
+        if let Some(t) = car.textures.get(idx) {
+            use std::sync::atomic::Ordering::Relaxed;
+            let b = t.data[1];
+            TEX_BYTES.fetch_add(b, Relaxed);
+            if self.lock().get(&(key.0.clone(), !srgb)).map_or(false, |v| v.is_some()) {
+                TEX_DUP_BYTES.fetch_add(b, Relaxed);
+            }
+        }
         let e = upload_texture(device, queue, car, idx, srgb).map(|t| {
             let v = std::sync::Arc::new(t.create_view(&Default::default()));
             (std::sync::Arc::new(t), v)

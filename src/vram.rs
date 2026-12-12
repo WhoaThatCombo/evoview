@@ -243,6 +243,37 @@ pub fn mesh_bytes_shared(meshes: &[crate::asset::MeshEntry]) -> u64 {
     }).sum()
 }
 
+/// Bytes of VRAM the track's textures may take: what is free, less a
+/// margin (EVOVIEW_VRAM_TRACK_MARGIN_MB, 1500), the geometry (1.13 x `mesh` bytes, as `plan`'s base), the frame's
+/// targets (88 B per output pixel + 80 MB) and EVOVIEW_VRAM_TRACK_RESERVE_MB
+/// (1000) for what is not loaded yet - the driven car, instance rows, the
+/// grass carpet, shadow maps, DLSS. None when planning is off or the free
+/// VRAM cannot be read (then the old fixed rule applies).
+/// EVOVIEW_VRAM_TRACK_TEX_MB fixes the budget (testing).
+pub fn track_tex_budget(mesh: u64) -> Option<u64> {
+    if let Some(mb) = crate::envc::var("EVOVIEW_VRAM_TRACK_TEX_MB").ok().and_then(|v| v.parse::<f64>().ok()) {
+        return Some((mb * MB) as u64);
+    }
+    if !on() {
+        return None;
+    }
+    let (free, _) = free_total()?;
+    let px = TARGET_PX.load(Relaxed) as f64;
+    let reserve = crate::envc::var("EVOVIEW_VRAM_TRACK_RESERVE_MB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1000.0) * MB;
+    let rest = 1.13 * mesh as f64 + 88.0 * px + 80.0 * MB + reserve;
+    // a wider margin than the opponents' plan: the desktop's own use moves
+    // by a GB or more within a session (a browser video, an overlay, a game
+    // left open), and paging Windows starts short of the last byte
+    let track_margin = crate::envc::var("EVOVIEW_VRAM_TRACK_MARGIN_MB").ok().and_then(|v| v.parse::<f64>().ok())
+        .map_or(margin().max(1500.0 * MB), |m| m * MB);
+    let budget = free - track_margin - rest;
+    println!("vram: {:.0} MB free; track geometry {:.0} MB, frame + reserve {:.0} MB -> {:.0} MB for its textures",
+             free / MB, mesh as f64 / MB, (rest - 1.13 * mesh as f64) / MB, budget / MB);
+    // never below 512 MB: past that the track is unreadable anyway, and
+    // paging a little beats a smeared world
+    Some(budget.max(512.0 * MB) as u64)
+}
+
 /// Load time (Scene::build_race): how many levels the opponents' textures
 /// drop so the session fits, applied to `opp`. `base_bytes`: the track and
 /// player car's texture + mesh bytes.

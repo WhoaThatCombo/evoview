@@ -832,6 +832,75 @@ pub fn track_mip_skip(w: u32, h: u32) -> u32 {
     }
 }
 
+/// GPU bytes of each level of a texture from its header (top first) and how
+/// many top levels may be dropped (block-compressed, 8 px or more, one level
+/// kept - the loader's own rule), or None for a header it cannot read.
+fn level_bytes(hdr: &[u8]) -> Option<(Vec<u64>, u32, u32)> {
+    let (mut w, mut h, mut mips, mut fmt) = (0u64, 0u64, 1u64, 0u64);
+    fields(hdr, 0, hdr.len(), |f, v| {
+        if let Val::Varint(n) = v {
+            match f {
+                1 => w = n,
+                2 => h = n,
+                3 => mips = n,
+                4 => fmt = n,
+                _ => {}
+            }
+        }
+    });
+    let (kind, bpp, _, _) = format_of(fmt)?;
+    if !sane_dims(w, h, mips) {
+        return None;
+    }
+    let bc = matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3");
+    let levels: Vec<u64> = (0..mips as u32).map(|m| {
+        let (lw, lh) = ((w >> m).max(1), (h >> m).max(1));
+        if bc { lw.div_ceil(4) * lh.div_ceil(4) * bpp as u64 * 2 } else { lw * lh * bpp as u64 / 8 }
+    }).collect();
+    let droppable = if bc && w >= 8 && h >= 8 { mips.saturating_sub(1) as u32 } else { 0 };
+    Some((levels, droppable, w.max(h) as u32))
+}
+
+/// Per texture, the top mip levels to drop so the set fits `budget` bytes:
+/// nothing while it fits; else the texture whose top level is biggest gives
+/// it up, again and again (a 4K asphalt sheet goes to 2K before any 1K sign
+/// is touched), never below EVOVIEW_TEX_MIN px (512).
+///
+/// Why: a big map's textures can outgrow the card on their own. Eifel's are
+/// ~4.4 GB at full size; with a desktop holding 2.6 GB of a 12 GB card the
+/// session went over and Windows paged every pass (DLSS 166 ms, a 221 ms
+/// frame against 26 ms one level down). The old rule (half the 4K maps past
+/// the 64th) did not look at the card at all.
+pub fn plan_track_mips(hdrs: &[Vec<u8>], budget: u64) -> Vec<u32> {
+    let min_px = crate::envc::var("EVOVIEW_TEX_MIN").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(512);
+    let info: Vec<Option<(Vec<u64>, u32, u32)>> = hdrs.iter().map(|h| level_bytes(h)).collect();
+    let full: u64 = info.iter().flatten().map(|(l, _, _)| l.iter().sum::<u64>()).sum();
+    let mut skip = vec![0u32; hdrs.len()];
+    let mut total = full;
+    let mut heap: std::collections::BinaryHeap<(u64, usize)> = info.iter().enumerate()
+        .filter_map(|(i, x)| x.as_ref().map(|(l, _, _)| (l[0], i)))
+        .collect();
+    while total > budget {
+        let Some((top, i)) = heap.pop() else { break };
+        let (levels, drop, dim) = info[i].as_ref().unwrap();
+        let s = skip[i];
+        if s >= *drop || (dim >> (s + 1)) < min_px {
+            continue; // this one is done; the next biggest goes
+        }
+        skip[i] = s + 1;
+        total -= top;
+        if let Some(&next) = levels.get(s as usize + 1) {
+            heap.push((next, i));
+        }
+    }
+    let n = skip.iter().filter(|&&s| s > 0).count();
+    println!("vram: track textures {:.0} MB at full size, budget {:.0} MB{}",
+             full as f64 / 1048576.0, budget as f64 / 1048576.0,
+             if n > 0 { format!(": {n} of {} shrunk, now {:.0} MB{}", hdrs.len(), total as f64 / 1048576.0,
+                                if total > budget { " (as far as they go)" } else { "" }) } else { String::new() });
+    skip
+}
+
 /// 4K track maps decided so far for the track being loaded (track_mip_skip).
 pub static TRACK_4K_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -1751,6 +1820,12 @@ pub struct Vfs {
     /// every key read so far (EVOVIEW_RENDER_AUDIT: what the car ships that
     /// nothing opened)
     reads: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Bytes of VRAM the track's textures may take (vram::track_tex_budget),
+    /// set by the track loader before its prefetch; None: the old rule
+    /// (track_mip_skip's 4K budget).
+    pub tex_budget: Option<u64>,
+    /// AUTO_MIP textures' skips as planned to that budget (vfs key -> skip)
+    planned: HashMap<String, u32>,
 }
 
 /// A material's texture slots by slot name. ⚠ The map's own order differs
@@ -1797,6 +1872,8 @@ impl Vfs {
             resident: std::collections::HashSet::new(),
             listed: Default::default(),
             reads: Default::default(),
+            tex_budget: None,
+            planned: HashMap::new(),
         };
         let mut files = Vec::new();
         collect_all(dir, &mut files);
@@ -1927,6 +2004,8 @@ impl Vfs {
             resident: std::collections::HashSet::new(),
             listed: Default::default(),
             reads: Default::default(),
+            tex_budget: None,
+            planned: HashMap::new(),
         };
         let own: Vec<(String, crate::pkg::Entry)> = pkg.by_path.iter().map(|(path, e)| (path.replace('\\', "/"), *e)).collect();
         for (path, e) in sorted_by_key(own) {
@@ -2068,7 +2147,10 @@ impl Vfs {
             Some(t) => Some(t),
             None => {
                 let hdr = self.read(key);
-                let s = concrete_skip(&hdr, skip_mips);
+                let s = match (skip_mips, self.planned.get(key)) {
+                    (AUTO_MIP, Some(&p)) => p,
+                    _ => concrete_skip(&hdr, skip_mips),
+                };
                 let mips = self.read_mips(&hdr, &mips_key(key), s);
                 read_texture_lod(&hdr, &mips, s)
             }
@@ -2145,9 +2227,21 @@ impl Vfs {
         // its header - in the workers the 4K budget went to whichever
         // textures were scheduled first, different every run
         let auto: Vec<(Vec<u8>, u32)> = if skip_mips == AUTO_MIP {
-            keys.iter().map(|k| {
-                let hdr = self.read_inner(k);
-                let s = concrete_skip(&hdr, AUTO_MIP);
+            let hdrs: Vec<Vec<u8>> = keys.iter().map(|k| self.read_inner(k)).collect();
+            // with a VRAM budget (and no EVOVIEW_TEX_LOD): every map at full
+            // size, the biggest giving up top levels until they all fit
+            let plan = match self.tex_budget {
+                Some(b) if crate::envc::var_os("EVOVIEW_TEX_LOD").is_none() => Some(plan_track_mips(&hdrs, b)),
+                _ => None,
+            };
+            hdrs.into_iter().enumerate().map(|(i, hdr)| {
+                let s = match &plan {
+                    Some(p) => {
+                        self.planned.insert(keys[i].clone(), p[i]);
+                        p[i]
+                    }
+                    None => concrete_skip(&hdr, AUTO_MIP),
+                };
                 (hdr, s)
             }).collect()
         } else {
@@ -4561,8 +4655,32 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         });
     };
 
-    let keys = material_texture_keys(vfs, &mat_paths);
+    // the materials meshes name that the track's list does not (props, the
+    // shared common_assets sets: 2.3 GB of Eifel's 5 GB of textures) are
+    // looked up below; their textures go into the plan too, or they all
+    // came in at full size past the budget
+    let late: Vec<String> = {
+        let listed: std::collections::HashSet<String> = mat_paths.iter()
+            .map(|p| base_of(p).to_lowercase().replace(".material", ""))
+            .collect();
+        let mut refs: Vec<String> = meshes.iter()
+            .chain(carpet.iter().flatten())
+            .flat_map(|m| m.batches.iter())
+            .map(|b| b.material.clone())
+            .filter(|r| {
+                let b = r.rsplit(['\\', '/']).next().unwrap_or(r).to_lowercase().replace(".material", "");
+                !b.is_empty() && !listed.contains(&b)
+            })
+            .collect();
+        refs.sort();
+        refs.dedup();
+        refs.iter().filter_map(|r| vfs.find(r, None)).collect()
+    };
+    let keys = material_texture_keys(vfs, &mat_paths.iter().chain(late.iter()).cloned().collect::<Vec<_>>());
+    // what VRAM is left for the textures once the geometry is in
+    vfs.tex_budget = crate::vram::track_tex_budget(crate::vram::mesh_bytes(&meshes));
     vfs.prefetch_textures(&keys, AUTO_MIP);
+    vfs.tex_budget = None;
     for path in &mat_paths.clone() {
         push_material(vfs, path, &mut blob, &mut textures, &mut tex_index, &mut materials);
     }

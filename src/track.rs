@@ -2410,6 +2410,7 @@ impl TrackRender {
         for b in 2..=17 {
             mat_entries.push(tex_entry(b, wgpu::TextureViewDimension::D2));
         }
+        crate::perf::vram_note("track: bones");
         let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("track material bgl"),
             entries: &mat_entries,
@@ -2466,6 +2467,7 @@ impl TrackRender {
                 (tex.create_view(&Default::default()), [0.0; 4], [1.5, 5.5, 13.5, 0.0])
             }
         };
+        crate::perf::vram_note("track: irradiance");
         let clamp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("track clamp"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -2509,6 +2511,7 @@ impl TrackRender {
             None => (storage("track lamps", &[0u8; 64]), storage("track lamp cells", &[0u8; 8]),
                      storage("track lamp index", &[0u8; 4]), [0.0; 4], [0.0; 2]),
         };
+        crate::perf::vram_note("track: lamps + storage");
         let pano = SkyPano::new(device);
         let cmap_view = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("cloud shadow map"),
@@ -2723,6 +2726,7 @@ impl TrackRender {
         let black = crate::material::solid(device, queue, [0, 0, 0, 255]);
         // ⚠ One upload per TEXTURE, not per material: the same grass tile is
         // named by a dozen terrain materials.
+        crate::perf::vram_note("track: frame/env buffers");
         // The shared texture cache Materials::build filled (material::TexCache):
         // one GPU copy per (texture, sRGB), whoever binds it.
         let mut n_get = std::collections::HashSet::new();
@@ -2977,6 +2981,13 @@ impl TrackRender {
                     m.shader.as_deref().unwrap_or("?"));
             }
             mats.push(Some(TrackMat { group, blend, wind: (u.extra[3] as u32 & 8) != 0 }));
+        }
+        crate::perf::vram_note("track: material loop + carpet");
+        if crate::envc::var_os("EVOVIEW_VRAM_LOG").is_some() {
+            use std::sync::atomic::Ordering::Relaxed;
+            println!("vram: textures uploaded so far {:.0} MB, of which {:.0} MB second colour-space copies",
+                     crate::material::TEX_BYTES.load(Relaxed) as f64 / 1048576.0,
+                     crate::material::TEX_DUP_BYTES.load(Relaxed) as f64 / 1048576.0);
         }
         let uploaded = n_get.len();
 
