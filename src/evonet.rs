@@ -243,6 +243,11 @@ impl Net {
               late_at: None, rate, pit, layout }
     }
 
+    #[cfg(test)]
+    pub fn test(delay: f64) -> Net {
+        Net { synced: true, delay, ..Net::new(30.0, 0, None) }
+    }
+
     /// A pong: sent at local `c0`, back at local `c1`, the server's clock `s`.
     fn pong(&mut self, c0: f64, c1: f64, s: f64) {
         let rtt = c1 - c0;

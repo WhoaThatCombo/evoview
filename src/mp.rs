@@ -1866,4 +1866,34 @@ mod tests {
         assert!(worst_off < 0.05, "off the circle by {worst_off} m");
         assert!(worst_step < 0.1, "a frame's step off 0.5 m by {worst_step} m");
     }
+
+    /// Contacts use the car where it is now; the drawn one is a playback
+    /// delay behind. A car going +Z at 20 m/s, turning: the newest state
+    /// carried on to server-now (capped at 0.25 s), its turn too.
+    #[test]
+    fn obstacle_is_now_not_drawn() {
+        let mut net = evonet::Net::test(0.1);
+        net.off = 100.0;
+        let mut h = Hist { buf: Default::default(), off: 0.0, play: None };
+        for i in 0..5 {
+            let t = 200.0 + i as f64 * 0.05;
+            let yaw = 0.5 * (t - 200.0) as f32;
+            h.push(t, t, CarState { pos: Vec3::new(0.0, 0.0, 20.0 * (t - 200.0) as f32), ypr: Vec3::new(-yaw, 0.0, 0.0),
+                                    vel: Vec3::new(0.0, 0.0, 20.0), ..Default::default() });
+        }
+        let epoch = Instant::now() - Duration::from_secs_f64(100.3);
+        let sh = Shared { epoch: Some(epoch), net: Some(net), ai: vec![("x".into(), Some(7))], hist: [(7, h)].into(),
+                          remotes: [(7, Remote { state: CarState::default(), at: Instant::now() })].into(), ..Default::default() };
+        let m = Mp { sh: Arc::new(Mutex::new(sh)) };
+        let o = m.obstacles()[0].unwrap();
+        // newest stamped 200.2, now ~200.3: 0.1 s on at 20 m/s
+        assert!((o.now - 200.3).abs() < 0.01, "{}", o.now);
+        assert!((o.state.pos.z - (4.0 + 2.0)).abs() < 0.2, "{}", o.state.pos.z);
+        assert!((o.yaw_rate - 0.5).abs() < 1e-3, "{}", o.yaw_rate);
+        assert!((-o.state.ypr.x - (0.1 + 0.05)).abs() < 0.01, "{}", o.state.ypr.x);
+        // a long silence: carried on at most 0.25 s
+        m.sh.lock().unwrap().epoch = Some(Instant::now() - Duration::from_secs_f64(102.0));
+        let o = m.obstacles()[0].unwrap();
+        assert!((o.state.pos.z - (4.0 + 5.0)).abs() < 0.01, "{}", o.state.pos.z);
+    }
 }

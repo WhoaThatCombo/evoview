@@ -339,6 +339,11 @@ impl Collider {
         let me_pits = in_pits(me.pos);
         let my_mass = me.mass_kg();
         let mut seen: Vec<u16> = Vec::new();
+        // EVOVIEW_MP_COLLIDE_LOG=2: where we are, every second
+        if self.near_log && (self.t - dt as f64).floor() != self.t.floor() {
+            let near = obs.iter().flatten().map(|o| (o.id, o.state.pos.distance(me.pos))).min_by(|a, b| a.1.total_cmp(&b.1));
+            println!("MPPOS t {:7.2}  us ({:.1}, {:.1}, {:.1}) {:.1} km/h; nearest {near:?}", self.t, me.pos.x, me.pos.y, me.pos.z, me.vel().length() * 3.6);
+        }
         for (k, o) in obs.iter().enumerate() {
             let Some(o) = o else { continue };
             let other = others.get(k);
