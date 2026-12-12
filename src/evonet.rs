@@ -749,7 +749,12 @@ fn client(mut s: TcpStream, srv: &Mutex<Srv>, cfg: &HostCfg) -> Result<(), Strin
         // the client pings every 5 s
         s.set_read_timeout(Some(Duration::from_secs(20))).ok();
         loop {
-            let m = read_msg(&mut s).map_err(|e| format!("gone ({e})"))?;
+            let m = read_msg(&mut s).map_err(|e| match e.kind() {
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted => "disconnected".to_string(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "timed out".to_string(),
+                _ => format!("dropped ({e})"),
+            })?;
             match m["t"].as_str() {
                 Some("chat") => {
                     let text = clean(m["text"].as_str().unwrap_or("").trim(), 200);
@@ -774,7 +779,7 @@ fn client(mut s: TcpStream, srv: &Mutex<Srv>, cfg: &HostCfg) -> Result<(), Strin
     let mut g = srv.lock().unwrap();
     g.players.remove(&id);
     g.broadcast(&json!({"t": "leave", "id": id}), None);
-    println!("evonet: #{id} {name:?} left ({}); {} player(s)", r.as_ref().err().map_or("bye", |e| e.as_str()), g.players.len());
+    println!("evonet: #{id} {name:?} left ({}); {} player(s)", r.as_ref().err().map_or("quit", |e| e.as_str()), g.players.len());
     Ok(())
 }
 
