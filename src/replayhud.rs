@@ -4,9 +4,11 @@
 //! Everything but the cluster fades out after a few seconds without the
 //! mouse moving, so a replay left playing is a clean picture.
 //!
-//! Keys: Space play / pause, Left / Right 5 s back / on (Shift 30 s, Ctrl
-//! the watched car's previous / next lap), Up / Down speed, [ ] car,
-//! C camera, Tab car list, ` hide the overlay.
+//! Keys: Space play / pause, Backspace backwards / forwards, , . a frame
+//! back / on while paused (held: scrub), Left / Right 5 s back / on
+//! (Shift 30 s, Ctrl the watched car's previous / next lap), Up / Down
+//! speed, [ ] car (leaves Auto), C camera (Auto, TV, chase, the car's own,
+//! side, orbit, free), M sound, Tab car list, ` hide the overlay.
 //!
 //! With lap timing (replaytiming.rs) the car list is the running order -
 //! gaps to the leader in a race, best laps otherwise - the watched car's
@@ -76,6 +78,10 @@ pub fn clock(s: f32) -> String {
 }
 
 fn speed_label(s: f32) -> String {
+    // (negative: playing backwards)
+    if s < 0.0 {
+        return format!("-{}", speed_label(-s));
+    }
     if s >= 1.0 {
         format!("{}×", s.round() as u32)
     } else {

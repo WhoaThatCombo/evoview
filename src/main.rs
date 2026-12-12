@@ -101,6 +101,7 @@ mod replay;
 mod replayscene;
 mod replayhud;
 mod replaytiming;
+mod director;
 mod shot;
 mod track;
 mod mirrors;
@@ -497,6 +498,30 @@ fn main() {
         };
         let t = flag("--time").and_then(|v| v.parse::<f32>().ok()).unwrap_or(rep.captured() - 0.1);
         let cars: Vec<usize> = (0..rep.cars.len()).filter(|&c| !rep.is_placeholder(c)).collect();
+        // --director: the auto director's picks over the whole replay
+        if std::env::args().any(|a| a == "--director") {
+            let mut d = director::Director::new();
+            let (mut cur, mut shot, mut tt) = (None, None, 0.0f32);
+            while tt < rep.captured() {
+                let rows = rt.rows(&cars, tt);
+                if let Some(c) = d.car(&rows, &rep, tt, cur, rt.race) {
+                    let p = rows.iter().position(|r| r.car == c).map_or(0, |p| p + 1);
+                    let iv = rows.iter().find(|r| r.car == c).and_then(|r| r.interval);
+                    println!("  {tt:7.1} s  car {c:<2} P{p:<2} {}{}", rep.cars[c].model.as_deref().unwrap_or(""),
+                             iv.map_or(String::new(), |i| format!("  ({i:.2} s behind the car ahead)")));
+                    cur = Some(c);
+                }
+                let s = d.shot(tt, true);
+                if shot != Some(s) {
+                    shot = Some(s);
+                    if std::env::args().any(|a| a == "--shots") {
+                        println!("  {tt:7.1} s    camera {s:?}");
+                    }
+                }
+                tt += 0.5;
+            }
+            return;
+        }
         let f = |v: Option<f32>| v.map_or("-".to_string(), |x| laps::fmt(x, 3));
         println!("at {t:.1} s ({}):", if rt.race { "race order" } else { "by best lap" });
         for (i, r) in rt.rows(&cars, t).iter().enumerate() {

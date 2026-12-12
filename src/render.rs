@@ -1966,6 +1966,8 @@ pub struct Playback {
 
 /// Which replay camera is live beyond `follow` (see `rep_cam` in run).
 struct RepCam {
+    /// the auto director picks the car and the camera (director.rs)
+    auto: bool,
     /// the track's TV cameras
     tv: bool,
     /// on Onboard: the watched car's camera (Slot::cams)
@@ -1973,9 +1975,16 @@ struct RepCam {
 }
 
 impl RepCam {
-    /// C: TV -> chase -> the car's own cameras -> side -> orbit -> free -> TV
-    fn next(&mut self, follow: crate::camera::Follow, has_tv: bool, n_car: usize) -> crate::camera::Follow {
+    /// C: auto -> TV -> chase -> the car's own cameras -> side -> orbit ->
+    /// free -> auto (TV and auto where there are TV cameras / lap timing)
+    fn next(&mut self, follow: crate::camera::Follow, has_tv: bool, n_car: usize, has_auto: bool) -> crate::camera::Follow {
         use crate::camera::Follow::*;
+        if self.auto {
+            self.auto = false;
+            self.tv = has_tv;
+            self.car = 0;
+            return Chase;
+        }
         if self.tv {
             self.tv = false;
             return Chase;
@@ -1989,6 +1998,10 @@ impl RepCam {
                 self.car = 0;
                 Onboard
             }
+            Free if has_auto => {
+                self.auto = true;
+                Chase
+            }
             Free if has_tv => {
                 self.tv = true;
                 Chase
@@ -1998,6 +2011,9 @@ impl RepCam {
     }
 
     fn name(&self, follow: crate::camera::Follow, pb: &Playback, car: Option<usize>) -> String {
+        if self.auto {
+            return "Auto".into();
+        }
         if self.tv {
             return "TV".into();
         }
@@ -2993,6 +3009,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut play_cut = false;
     let mut playing = true;
     let mut play_speed = 1.0f32;
+    let mut play_rev = false;
+    let mut scrub_hold = 0.0f32;
     let mut follow = if (opts.track_drive.is_some() && crate::envc::var_os("EVOVIEW_FLY").is_none())
         || (opts.playback.is_some() && opts.tv.is_some()) {
         crate::camera::Follow::Chase
@@ -3020,11 +3038,15 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // open on them), else `follow`; on Onboard, which of the watched car's
     // own cameras (Slot::cams, the cockpit first).
     // EVOVIEW_REPLAY_CAM=tv|chase|onboard|side|orbit|free: the first one
-    let mut rep_cam = RepCam { tv: opts.playback.is_some() && tv.is_some(), car: 0 };
+    // the auto director (director.rs) where there is lap timing to go by
+    let has_auto = opts.playback.as_ref().map_or(false, |pb| pb.timing.is_some());
+    let mut director = crate::director::Director::new();
+    let mut rep_cam = RepCam { auto: has_auto, tv: opts.playback.is_some() && tv.is_some(), car: 0 };
     if let (Some(_), Ok(w)) = (opts.playback.as_ref(), crate::envc::var("EVOVIEW_REPLAY_CAM")) {
         use crate::camera::Follow::*;
+        rep_cam.auto = w == "auto" && has_auto;
         rep_cam.tv = w == "tv" && tv.is_some();
-        follow = match w.as_str() { "chase" | "tv" => Chase, "onboard" => Onboard, "side" => Side, "orbit" => Orbit, _ => Free };
+        follow = match w.as_str() { "chase" | "tv" | "auto" => Chase, "onboard" => Onboard, "side" => Side, "orbit" => Orbit, _ => Free };
     }
     // the point the TV camera and its depth of field follow
     let mut tv_target: Option<glam::Vec3> = None;
@@ -3630,6 +3652,17 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     KeyCode::KeyP if opts.playback.is_some() => {
                                         playing = !playing;
                                     }
+                                    KeyCode::Backspace if opts.playback.is_some() => {
+                                        play_rev = !play_rev;
+                                        playing = true;
+                                        println!("playing {}", if play_rev { "backwards" } else { "forwards" });
+                                    }
+                                    KeyCode::Comma | KeyCode::Period if opts.playback.is_some() && !playing => {
+                                        let pb = opts.playback.as_ref().unwrap();
+                                        let f = 1.0 / pb.replay.rate();
+                                        let span = pb.replay.captured();
+                                        play_t = (play_t + if code == KeyCode::Comma { -f } else { f }).clamp(0.0, (span - 0.01).max(0.0));
+                                    }
                                     KeyCode::Space if opts.playback.is_some() && fly.is_none() => {
                                         playing = !playing;
                                     }
@@ -3796,17 +3829,19 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         let n = opts.playback.as_ref().zip(drivers.get(watched))
                                             .and_then(|(pb, &(ci, _))| pb.slots.iter().find(|s| s.cars.contains(&ci)))
                                             .map_or(0, |s| s.cams.len());
-                                        follow = rep_cam.next(follow, tv.is_some(), n);
+                                        follow = rep_cam.next(follow, tv.is_some(), n, has_auto);
                                         // Leaving a follow camera hands control
                                         // back to free-look from where it was,
                                         // rather than teleporting the view.
                                         title_at = 1e9;
                                     }
                                     KeyCode::BracketLeft if !drivers.is_empty() => {
+                                        rep_cam.auto = false;
                                         watched = (watched + drivers.len() - 1) % drivers.len();
                                         title_at = 1e9;
                                     }
                                     KeyCode::BracketRight if !drivers.is_empty() => {
+                                        rep_cam.auto = false;
                                         watched = (watched + 1) % drivers.len();
                                         title_at = 1e9;
                                     }
@@ -4072,16 +4107,21 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         let n = opts.playback.as_ref().zip(drivers.get(watched))
                                             .and_then(|(pb, &(ci, _))| pb.slots.iter().find(|s| s.cars.contains(&ci)))
                                             .map_or(0, |s| s.cams.len());
-                                        follow = rep_cam.next(follow, tv.is_some(), n);
+                                        follow = rep_cam.next(follow, tv.is_some(), n, has_auto);
                                         title_at = 1e9;
                                     }
                                     PrevCar if !drivers.is_empty() => {
+                                        rep_cam.auto = false;
                                         watched = (watched + drivers.len() - 1) % drivers.len();
                                     }
                                     NextCar if !drivers.is_empty() => {
+                                        rep_cam.auto = false;
                                         watched = (watched + 1) % drivers.len();
                                     }
-                                    Watch(i) if i < drivers.len() => watched = i,
+                                    Watch(i) if i < drivers.len() => {
+                                        rep_cam.auto = false;
+                                        watched = i;
+                                    }
                                     ToggleList => {
                                         if let Some(r) = rui.as_mut() {
                                             r.list = !r.list;
@@ -4326,12 +4366,16 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // springs and wheel spin advance by it)
                             let mut play_dt = 0.0f32;
                             let mut step = 0.0f32;
-                            if scrub != 0.0 {
+                            // paused, a tap of , / . steps one frame (on the
+                            // key press); held past 0.35 s it scrubs
+                            scrub_hold = if scrub != 0.0 { scrub_hold + dt } else { 0.0 };
+                            if scrub != 0.0 && (playing || scrub_hold > 0.35) {
                                 step = scrub * dt * 10.0 * play_speed;
                                 play_t += step;
                                 play_dt = dt * 10.0 * play_speed;
                             } else if playing {
-                                step = dt * play_speed;
+                                // Backspace: backwards
+                                step = dt * play_speed * if play_rev { -1.0 } else { 1.0 };
                                 play_t += step;
                                 play_dt = dt * play_speed;
                             }
@@ -5363,6 +5407,26 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // A follow camera overrides the fly camera rather than
                         // replacing it, so C can hand control back without the
                         // free view having moved in the meantime.
+                        if let (Some(pb), true) = (opts.playback.as_ref(), rep_cam.auto) {
+                            if let Some(tm) = pb.timing.as_ref() {
+                                let cars: Vec<usize> = drivers.iter().map(|d| d.0).collect();
+                                let rows = tm.rows(&cars, play_t);
+                                if let Some(ci) = director.car(&rows, &pb.replay, play_t, drivers.get(watched).map(|d| d.0), tm.race) {
+                                    if let Some(k) = drivers.iter().position(|d| d.0 == ci) {
+                                        watched = k;
+                                    }
+                                }
+                                use crate::director::Shot;
+                                let shot = director.shot(play_t, tv.is_some());
+                                rep_cam.tv = shot == Shot::Tv;
+                                rep_cam.car = 0;
+                                follow = match shot {
+                                    Shot::Tv | Shot::Chase => crate::camera::Follow::Chase,
+                                    Shot::Onboard => crate::camera::Follow::Onboard,
+                                    Shot::Side => crate::camera::Follow::Side,
+                                };
+                            }
+                        }
                         if let Some(pb) = opts.playback.as_ref() {
                             DASH_LIVE.store(follow == crate::camera::Follow::Onboard, std::sync::atomic::Ordering::Relaxed);
                             if follow != crate::camera::Follow::Free {
@@ -5819,7 +5883,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if let Some(r) = rui.as_mut() {
                                 let cam = rep_cam.name(follow, pb, drivers.get(watched).map(|d| d.0));
                                 r.draw(&mut hud, &mut rcluster, &pb.replay, &drivers, watched, play_t, playing,
-                                       play_speed, &cam, cur, aspect, dt);
+                                       if play_rev { -play_speed } else { play_speed }, &cam, cur, aspect, dt);
                             }
                             if let (Some((ci, model)), Some(pkg), true) = (drivers.get(watched).cloned(), opts.pkg.as_ref(), rep_snd_on) {
                                 let want = model.to_ascii_lowercase();
