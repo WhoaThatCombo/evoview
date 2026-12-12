@@ -1901,10 +1901,12 @@ fn shade(in: VsOut) -> vec4<f32> {
 
     var albedo = mat.base_color.rgb;
     var alpha = mat.flags.y;
+    var base_a = 1.0;
     if (mat.factors.z > 0.5) {
         let s = sample2(t_albedo, samp, in.uv, in.world, n);
         albedo = s.rgb * mat.base_color.rgb;
         alpha = alpha * s.a;
+        base_a = s.a;
     }
     // race-number decal (numbers.rs): soft edges, the depth fade in |w|
     if (mat.layer_pbr[3].w > 0.5) {
@@ -1919,6 +1921,13 @@ fn shade(in: VsOut) -> vec4<f32> {
         let d = textureSample(t_splat, samp, in.world.xz * max(mat.uv_scale.w, 0.04)).rgb;
         let baked = albedo;
         albedo = mix(d, d * baked, 0.22);
+    } else if (mat.misc.w > 2.5 && mat.uv_scale.w < 0.0) {
+        // ac1: an AC1 detail map (useDetail, src/ac1/material.rs) - multiplied
+        // in where the base map's alpha is low, at -uv_scale.w tiles; the
+        // alpha is that mask, not coverage
+        let d = textureSample(t_splat, samp, in.uv * -mat.uv_scale.w).rgb;
+        albedo = albedo * mix(d, vec3<f32>(1.0), base_a);
+        alpha = mat.flags.y;
     } else if (mat.misc.w > 2.5 && mat.uv_scale.w > 0.0) {
         let d = textureSample(t_splat, samp, in.uv * mat.uv_scale.w).rgb;
         albedo = albedo * mix(vec3<f32>(1.0), d, 0.45);

@@ -166,7 +166,7 @@ pub struct Skeleton {
 }
 
 impl Skeleton {
-    fn build(bones: Vec<Bone>) -> Self {
+    pub(crate) fn build(bones: Vec<Bone>) -> Self {
         let index: HashMap<String, usize> =
             bones.iter().enumerate().map(|(i, b)| (b.name.clone(), i)).collect();
         let mut bind = vec![IDENTITY; bones.len()];
@@ -1858,6 +1858,15 @@ impl Vfs {
         self.entries.insert(key, src);
     }
 
+    /// ac1: the AC1 car folder this Vfs was opened on (a kn5 at its top),
+    /// None for every EVO car.
+    pub fn ac1_car_dir(&self) -> Option<PathBuf> {
+        self.entries.iter().find_map(|(k, src)| match src {
+            Src::File(p) if !k.contains('/') && k.ends_with(".kn5") => p.parent().map(Path::to_path_buf),
+            _ => None,
+        })
+    }
+
     /// A car folder on disk, plus any shared asset roots.
     pub fn folder(dir: &Path, asset_roots: &[PathBuf]) -> Self {
         let mut v = Vfs {
@@ -2578,6 +2587,10 @@ pub fn load_track_from_package_opts(
 /// `track` is a folder id inside `pkg`, or a path to a loose imported track
 /// folder (then `pkg`, the game's content.kspkg, backs it for shared assets).
 pub fn load_track_any(pkg: &Path, track: &str, base: Option<&Path>) -> Result<Loaded, String> {
+    // ac1: an AC1 track folder [/layout], drawn from its kn5s (src/ac1)
+    if let Some((folder, layout)) = crate::ac1::parse(track) {
+        return crate::ac1::track::load(&folder, layout.as_deref());
+    }
     let dir = Path::new(track);
     if dir.is_dir() {
         load_track_dir_opts(dir, Some(pkg), None)
@@ -4844,6 +4857,10 @@ pub fn package_vfs(
 }
 
 pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
+    // ac1: an Assetto Corsa (2014) car folder is drawn from its kn5 (src/ac1)
+    if let Some(dir) = vfs.ac1_car_dir() {
+        return crate::ac1::car::load(vfs, &dir);
+    }
 
     let mut blob: Vec<u8> = Vec::new();
     let mut meshes: Vec<MeshEntry> = Vec::new();

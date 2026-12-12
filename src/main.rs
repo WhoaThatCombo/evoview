@@ -629,9 +629,11 @@ fn main() {
             } else {
                 None
             };
-            let l = match load::load_track_from_package_opts(
-                &path, &track_id, base.as_deref(), world,
-            ) {
+            // ac1: an AC1 track (src/ac1); EVO tracks as before
+            let l = match match crate::ac1::parse(&track_id) {
+                Some((f, layout)) => crate::ac1::track::load(&f, layout.as_deref()),
+                None => load::load_track_from_package_opts(&path, &track_id, base.as_deref(), world),
+            } {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("could not load track {track_id}: {e}");
@@ -651,6 +653,23 @@ fn main() {
                     ..Default::default()
                 },
             );
+        }
+        // ac1: an AC1 car in the showroom (src/ac1); no livery switcher -
+        // EVOVIEW_AC1_SKIN picks the skin
+        if let Some((folder, _)) = flag("--car").as_deref().and_then(crate::ac1::parse) {
+            let l = crate::ac1::car_dir(&folder)
+                .ok_or_else(|| format!("{folder}: not in the AC1 install"))
+                .and_then(|d| load::car_dir_vfs(&d, &[]))
+                .and_then(|mut v| load::load(&mut v));
+            let l = l.unwrap_or_else(|e| {
+                eprintln!("could not load ac1:{folder}: {e}");
+                std::process::exit(1);
+            });
+            if args.iter().any(|a| a == "--load-only") {
+                return;
+            }
+            let opts = render::ViewOpts { title: format!("evoview - ac1:{folder}"), ..Default::default() };
+            return run_or_shot(l.car, Some(l.skeleton), l.animations, &flag, opts);
         }
         if let Some(car_id) = flag("--car") {
             let mut sw = match livery::Switcher::from_package(&path, &car_id, base.as_deref()) {
