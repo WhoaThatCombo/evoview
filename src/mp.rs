@@ -101,6 +101,28 @@ pub struct CarState {
     pub wheel: f32,
 }
 
+/// Another car for the contact physics (mpcollide.rs): where it is NOW,
+/// not where it is drawn (playback runs 35-350 ms in the past) - its newest
+/// state carried on to the present, at most 0.25 s.
+#[derive(Clone, Copy, Debug)]
+pub struct Obstacle {
+    pub id: u16,
+    pub state: CarState,
+    /// rad/s, + = turning left (evoview's yaw), from its last two states
+    pub yaw_rate: f32,
+    /// the newest state's stamp and "now", on that car's clock (evonet:
+    /// server time; the game's servers: the sender's clock, estimated)
+    pub stamp: f64,
+    pub now: f64,
+    /// seconds since its last packet arrived
+    pub silent: f32,
+}
+
+/// How far the newest packet on the game's servers is taken to be behind
+/// its sender (s): its jitter buffer offset counts the quickest packet as
+/// on time, but that one was in flight too.
+const GAME_LEAD: f64 = 0.04;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Remote {
     pub state: CarState,
@@ -282,6 +304,9 @@ struct Shared {
     fake: Option<Fake>,
     /// an evonet session: its clock sync, playback delay, our pit index
     net: Option<evonet::Net>,
+    /// evonet car-to-car contacts: ours to send, the others' for us
+    hits_out: Vec<evonet::Hit>,
+    hits_in: Vec<evonet::Hit>,
 }
 
 /// EVOVIEW_STRESS `join=N,join_at=s,join_gap=s`: an offline session whose
@@ -867,6 +892,66 @@ impl Mp {
                 None => Some(r),
             }
         })).collect()
+    }
+
+    /// Per opponent index (as `placed`): that car now, for contacts. Call
+    /// after `placed`, which hands out the indices.
+    pub fn obstacles(&self) -> Vec<Option<Obstacle>> {
+        let g = self.sh.lock().unwrap();
+        let now_l = g.epoch.map_or(0.0, |e| e.elapsed().as_secs_f64());
+        let net = g.net.as_ref().map(|n| n.synced.then_some(n.off));
+        g.ai.iter().map(|a| a.1.and_then(|n| {
+            let r = g.remotes.get(&n)?;
+            let silent = r.at.elapsed().as_secs_f32();
+            let (stamp, st, yaw_rate, now) = match g.hist.get(&n).and_then(|h| Some((h, *h.buf.back()?))) {
+                Some((h, (t, st))) => {
+                    let now = match net {
+                        Some(off) => now_l + off?,
+                        None => now_l - h.off + GAME_LEAD,
+                    };
+                    // the turn rate from the two newest states (ypr.x = -yaw)
+                    let yr = h.buf.len().checked_sub(2).map(|i| h.buf[i]).and_then(|(t0, s0)| {
+                        let dt = t - t0;
+                        let d = (st.ypr.x - s0.ypr.x + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                        (0.005..0.5).contains(&dt).then(|| (-d / dt as f32).clamp(-6.0, 6.0))
+                    }).unwrap_or(0.0);
+                    (t, st, yr, now)
+                }
+                // no jitter buffer (the stand-in session): the state as it is
+                None => (0.0, r.state, 0.0, 0.0),
+            };
+            let dt = (now - stamp).clamp(0.0, 0.25) as f32;
+            let mut s = st;
+            s.pos += s.vel * dt;
+            s.ypr.x -= yaw_rate * dt;
+            Some(Obstacle { id: n, state: s, yaw_rate, stamp, now, silent })
+        })).collect()
+    }
+
+    /// Our car number (evonet: our player id).
+    pub fn slot(&self) -> u16 {
+        self.sh.lock().unwrap().slot
+    }
+
+    /// An evonet session: hand a contact to the network thread (the server
+    /// passes it to the car we hit). Elsewhere: dropped.
+    pub fn send_hit(&self, h: evonet::Hit) {
+        let mut g = self.sh.lock().unwrap();
+        if g.net.is_some() && g.hits_out.len() < 64 {
+            g.hits_out.push(h);
+        }
+    }
+
+    /// Contacts other evonet players had with our car since the last call.
+    pub fn take_hits(&self) -> Vec<evonet::Hit> {
+        std::mem::take(&mut self.sh.lock().unwrap().hits_in)
+    }
+
+    /// The session's clock now (evonet: server time, once synced).
+    pub fn server_now(&self) -> Option<f64> {
+        let g = self.sh.lock().unwrap();
+        let n = g.net.as_ref().filter(|n| n.synced)?;
+        Some(g.epoch?.elapsed().as_secs_f64() + n.off)
     }
 
     /// The chat, oldest first: (seconds ago, sender, text, kind 0 normal ..

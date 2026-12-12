@@ -22,6 +22,12 @@
 //!   LAN plays ~40 ms behind, a jittery route as far back as it needs to stay
 //!   interpolating. Past the newest state a car is carried on (dead
 //!   reckoning) for at most 0.25 s, by Hist::at.
+//! - Contacts (mpcollide.rs): each client pushes only its own car out of the
+//!   others, against where they are now (newest state carried on), and
+//!   sends the car it hit a UDP hit (impulse, contact point); the server
+//!   passes it to that car's owner only, who applies it unless it saw the
+//!   contact itself. Older clients and servers ignore the packet kind, so
+//!   PROTO stays 1 (contacts are then one-sided).
 //!
 //! Address form for the client: EVOVIEW_MP=evonet://host:port (or evonet:host:port).
 
@@ -42,6 +48,9 @@ const K_PING: u8 = 2;
 const K_PONG: u8 = 3;
 const K_BIND_OK: u8 = 4;
 const K_STATE: u8 = 0x10;
+const K_HIT: u8 = 0x11;
+/// `[K_HIT, from u16, to u16, t f64, impulse 3 f32, point 3 f32, mass f32]`
+const HIT_BYTES: usize = 41;
 /// one state on the wire: t f64, pos/ypr/vel 9 f32, rpm u16, gear u8,
 /// throttle u8, brake u8, steer i16, wheel f32
 const STATE_BYTES: usize = 55;
@@ -163,6 +172,49 @@ pub fn parse_state(p: &[u8]) -> Option<(u16, u32, Vec<(f64, CarState)>)> {
     }
     let v: Vec<_> = (0..n).filter_map(|i| get_state(&p[8 + i * STATE_BYTES..])).collect();
     (!v.is_empty()).then_some((id, seq, v))
+}
+
+/// A contact one player's car had with another's, for the other to apply:
+/// the impulse on the hit car (N s, world), where (world), when (server
+/// time) and the hitting car's mass (the hit car's view of it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub from: u16,
+    pub to: u16,
+    pub t: f64,
+    pub imp: Vec3,
+    pub cp: Vec3,
+    pub mass: f32,
+}
+
+pub fn hit_packet(h: &Hit) -> Vec<u8> {
+    let mut b = Vec::with_capacity(HIT_BYTES);
+    b.push(K_HIT);
+    b.extend_from_slice(&h.from.to_le_bytes());
+    b.extend_from_slice(&h.to.to_le_bytes());
+    b.extend_from_slice(&h.t.to_le_bytes());
+    for c in h.imp.to_array().into_iter().chain(h.cp.to_array()).chain([h.mass]) {
+        b.extend_from_slice(&c.to_le_bytes());
+    }
+    b
+}
+
+/// A peer's hit: None if short or not finite (the receiver checks it
+/// against its own car before using it).
+pub fn parse_hit(p: &[u8]) -> Option<Hit> {
+    if p.len() < HIT_BYTES || p[0] != K_HIT {
+        return None;
+    }
+    let f = |o: usize| f32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
+    let h = Hit {
+        from: u16::from_le_bytes([p[1], p[2]]),
+        to: u16::from_le_bytes([p[3], p[4]]),
+        t: f64::from_le_bytes(p[5..13].try_into().ok()?),
+        imp: Vec3::new(f(13), f(17), f(21)),
+        cp: Vec3::new(f(25), f(29), f(33)),
+        mass: f(37),
+    };
+    (h.t.is_finite() && h.imp.is_finite() && h.cp.is_finite() && h.mass.is_finite()).then_some(h)
 }
 
 // ---- the client's netcode state (in Shared) --------------------------------
@@ -409,6 +461,13 @@ pub(super) fn run(addr: &str, name: &str, car: &str, look: &[u8], sh: &Arc<Mutex
                     }
                     g.remotes.insert(from, Remote { state: states[0].1, at: Instant::now() });
                 }
+                Some(&K_HIT) => {
+                    let Some(h) = parse_hit(p) else { continue };
+                    let mut g = sh.lock().unwrap();
+                    if h.to == id && h.from != id && g.roster.contains_key(&h.from) && g.hits_in.len() < 64 {
+                        g.hits_in.push(h);
+                    }
+                }
                 _ => {}
             }
         }
@@ -447,6 +506,14 @@ pub(super) fn run(addr: &str, name: &str, car: &str, look: &[u8], sh: &Arc<Mutex
                 v.extend(prev);
                 udp.send(&state_packet(id, seq, &v)).ok();
                 prev = Some(now);
+            }
+        }
+        // contacts we had, to the cars we hit
+        let hits: Vec<Hit> = std::mem::take(&mut sh.lock().unwrap().hits_out);
+        if bound {
+            for mut h in hits {
+                h.from = id;
+                udp.send(&hit_packet(&h)).ok();
             }
         }
         // chat out, keepalive
@@ -662,6 +729,18 @@ fn udp_loop(udp: &UdpSocket, srv: &Mutex<Srv>) {
                     let _ = udp.send_to(&b, from);
                 }
             }
+            // a contact: to the hit car's owner only, from the hitter's own
+            // bound address
+            Some(&K_HIT) if n >= HIT_BYTES => {
+                let Some(h) = parse_hit(p) else { continue };
+                let g = srv.lock().unwrap();
+                if h.from == h.to || g.players.get(&h.from).and_then(|pl| pl.udp) != Some(from) {
+                    continue;
+                }
+                if let Some(a) = g.players.get(&h.to).and_then(|pl| pl.udp) {
+                    let _ = udp.send_to(&p[..HIT_BYTES], a);
+                }
+            }
             Some(&K_STATE) if n >= 8 + STATE_BYTES => {
                 let id = u16::from_le_bytes([p[1], p[2]]);
                 let g = srv.lock().unwrap();
@@ -784,9 +863,12 @@ fn client(mut s: TcpStream, srv: &Mutex<Srv>, cfg: &HostCfg) -> Result<(), Strin
 }
 
 /// `evoview --evonet-bot <host:port> [--car C] [--name N] [--speed M/S]
-/// [--secs S]`: a headless player that joins and drives the server track's
-/// racing line at a steady speed (an AC1 track's fast_lane.ai; a circle
-/// elsewhere) - a second car to test a server with, no second PC needed.
+/// [--secs S] [--start M] [--stop-at M]`: a headless player that joins and
+/// drives the server track's racing line at a steady speed (an AC1 track's
+/// fast_lane.ai; a circle elsewhere) - a second car to test a server with,
+/// no second PC needed. `--start`: from M metres along the line; `--stop-at`:
+/// at M metres it lets go and rolls to a stop, then is a free body that the
+/// other players' hits (mpcollide.rs) shove about.
 pub fn bot(args: &[String]) {
     let flag = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let Some(addr) = flag("--evonet-bot") else { return };
@@ -794,6 +876,8 @@ pub fn bot(args: &[String]) {
     let name = flag("--name").unwrap_or_else(|| "evonet bot".into());
     let speed: f32 = flag("--speed").and_then(|v| v.parse().ok()).unwrap_or(30.0);
     let secs: f64 = flag("--secs").and_then(|v| v.parse().ok()).unwrap_or(600.0);
+    let start_m: f32 = flag("--start").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let stop_at: Option<f32> = flag("--stop-at").and_then(|v| v.parse().ok());
     let m = Mp::start_evonet(addr.trim_start_matches("evonet://").to_string(), name, car, Vec::new());
     let t0 = Instant::now();
     let track = loop {
@@ -836,16 +920,71 @@ pub fn bot(args: &[String]) {
         (a.lerp(b, f), (b - a).normalize_or_zero())
     };
     let start = Instant::now();
+    // after --stop-at: a free body (mpcollide's numbers for a mid-size car)
+    let mut free: Option<crate::mpcollide::Body> = None;
+    let mut last = Instant::now();
+    let mut said = 0.0f32;
     while start.elapsed().as_secs_f64() < secs {
         if let Some(e) = m.lost() {
             eprintln!("bot: {e}");
             return;
         }
-        let s = start.elapsed().as_secs_f32() * speed;
-        let (pos, dir) = at(s);
-        let yaw = dir.x.atan2(dir.z);
-        m.set_me(CarState { pos: pos + Vec3::Y * 0.3, ypr: Vec3::new(-yaw, 0.0, 0.0), vel: dir * speed, rpm: 5500, gear: 3,
-                            throttle: 0.6, wheel: speed / 0.31, ..Default::default() });
+        let dt = last.elapsed().as_secs_f32().min(0.05);
+        last = Instant::now();
+        let s = start_m + start.elapsed().as_secs_f32() * speed;
+        if let (None, Some(stop)) = (free.as_ref(), stop_at) {
+            if s >= stop {
+                let (pos, dir) = at(s);
+                free = Some(crate::mpcollide::Body { pos: pos + Vec3::Y * 0.3, yaw: dir.x.atan2(dir.z), vel: dir * speed, yaw_rate: 0.0,
+                                                     mass: 1300.0, iz: crate::mpcollide::iz(1300.0, 2.6), fp: (0.95, 2.3, -2.2) });
+                println!("bot: letting go at {stop:.0} m ({:.1}, {:.1})", pos.x, pos.z);
+            }
+        }
+        let st = match free.as_mut() {
+            Some(b) => {
+                // the others' hits on us, checked as a client checks them
+                for h in m.take_hits() {
+                    let sender = m.remotes().into_iter().find(|r| r.0 == h.from).map(|r| crate::mpcollide::Body {
+                        pos: r.1.state.pos, vel: r.1.state.vel, yaw: -r.1.state.ypr.x, ..*b });
+                    match crate::mpcollide::hit_effect(b, sender.as_ref(), &h) {
+                        Some((dv, dr)) => {
+                            b.vel += dv;
+                            b.yaw_rate += dr;
+                            println!("bot: hit from #{} at {:.2} s: +{:.2} m/s, turn {:+.2} rad/s; now {:.1} km/h", h.from,
+                                     start.elapsed().as_secs_f32(), dv.length(), dr, b.vel.length() * 3.6);
+                        }
+                        None => println!("bot: hit from #{} not believed: {h:?}", h.from),
+                    }
+                }
+                // tyres scrubbing it down: 8 m/s^2, the spin dying away
+                let v = b.vel.length();
+                b.vel *= (v - 8.0 * dt).max(0.0) / v.max(1e-6);
+                b.yaw_rate *= (-3.0 * dt).exp();
+                b.pos += b.vel * dt;
+                b.yaw += b.yaw_rate * dt;
+                // on the road: the height of the line's nearest point (a car
+                // shoved up a hill stayed at its old height, under the road)
+                if let Some(q) = line.iter().min_by(|p, q| {
+                    let d = |a: &Vec3| (a.x - b.pos.x).powi(2) + (a.z - b.pos.z).powi(2);
+                    d(p).total_cmp(&d(q))
+                }) {
+                    b.pos.y = q.y + 0.3;
+                }
+                said += dt;
+                if said >= 1.0 && v > 0.05 {
+                    said = 0.0;
+                    println!("bot: rolling {:.1} km/h at ({:.1}, {:.1}), heading {:.0} deg", v * 3.6, b.pos.x, b.pos.z, b.yaw.to_degrees());
+                }
+                CarState { pos: b.pos, ypr: Vec3::new(-b.yaw, 0.0, 0.0), vel: b.vel, rpm: 900, gear: 1, wheel: v / 0.31, ..Default::default() }
+            }
+            None => {
+                let (pos, dir) = at(s);
+                let yaw = dir.x.atan2(dir.z);
+                CarState { pos: pos + Vec3::Y * 0.3, ypr: Vec3::new(-yaw, 0.0, 0.0), vel: dir * speed, rpm: 5500, gear: 3,
+                           throttle: 0.6, wheel: speed / 0.31, ..Default::default() }
+            }
+        };
+        m.set_me(st);
         std::thread::sleep(Duration::from_millis(8));
     }
 }
@@ -946,6 +1085,55 @@ mod tests {
         let ga = a.lock().unwrap();
         assert_eq!(ga.roster.get(&2).map(|r| r.1.as_str()), Some("B"));
         assert_eq!(ga.net.as_ref().unwrap().pit, 0);
+    }
+
+    #[test]
+    fn hit_round_trip() {
+        let h = Hit { from: 3, to: 9, t: 1234.5, imp: Vec3::new(-2500.0, 0.0, 800.0), cp: Vec3::new(10.0, 1.0, -3.5), mass: 1240.0 };
+        let p = hit_packet(&h);
+        assert_eq!(p.len(), HIT_BYTES);
+        assert_eq!(parse_hit(&p), Some(h));
+        assert!(parse_hit(&p[..HIT_BYTES - 1]).is_none());
+        let mut bad = p.clone();
+        bad[13..17].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(parse_hit(&bad).is_none());
+    }
+
+    /// A hit from A for B reaches B, through the server, and only B; one
+    /// claiming to be from B (A's address) is dropped.
+    #[test]
+    fn hit_relayed_to_its_car_only() {
+        let port = 39700 + (std::process::id() % 40) as u16;
+        let cfg = HostCfg { port, track: "x".into(), layout: None, name: "t".into(), password: String::new(),
+                            max: 4, rate: 30.0, tod: (600.0, 1.0), cars: Vec::new(), motd: String::new() };
+        std::thread::spawn(move || serve(cfg));
+        std::thread::sleep(Duration::from_millis(200));
+        let addr = format!("127.0.0.1:{port}");
+        let sh: Vec<Arc<Mutex<Shared>>> = (0..3).map(|_| Arc::new(Mutex::new(Shared::default()))).collect();
+        for (k, s) in sh.iter().enumerate() {
+            let (a, s) = (addr.clone(), s.clone());
+            std::thread::spawn(move || run(&a, &format!("P{k}"), "x", &[], &s));
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        // bound and synced (pings answered)
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(3) && !sh.iter().all(|s| s.lock().unwrap().net.as_ref().map_or(false, |n| n.synced)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let h = Hit { from: 0, to: 2, t: 5.0, imp: Vec3::new(1000.0, 0.0, 0.0), cp: Vec3::ZERO, mass: 1300.0 };
+        sh[0].lock().unwrap().hits_out.push(h);
+        // a forged sender (A's id, another address): dropped by the server
+        let u = UdpSocket::bind("127.0.0.1:0").unwrap();
+        u.send_to(&hit_packet(&Hit { from: 1, imp: Vec3::new(0.0, 0.0, 9.0), ..h }), ("127.0.0.1", port)).unwrap();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(2) && sh[1].lock().unwrap().hits_in.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let got = std::mem::take(&mut sh[1].lock().unwrap().hits_in);
+        assert_eq!(got, vec![Hit { from: 1, ..h }]);
+        assert!(sh[2].lock().unwrap().hits_in.is_empty());
+        assert!(sh[0].lock().unwrap().hits_in.is_empty());
     }
 
     /// The netcode against a bad route: A laps a 60 m circle at 40 m/s

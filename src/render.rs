@@ -3234,6 +3234,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // seconds of traffic run (its contact log)
     let mut traffic_t = 0.0f32;
     let mut traffic_rammed = false;
+    // online: our car against the other players' (mpcollide.rs)
+    let mut mp_collide = crate::mpcollide::Collider::new();
     let (mut traffic_ram_log, mut traffic_ram_dt) = (0u32, 0.0f32);
     let traffic_gi: Vec<(usize, usize, usize)> = meshes.iter().enumerate().filter_map(|(gi, m)| {
         let n = car.meshes.get(m.src)?.name.strip_prefix("traffic:")?;
@@ -4722,7 +4724,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     Some((rc, _)) if pad_drives => crate::pad::rumble(&rc.fx_in, p.rumble, pad_t),
                                     _ => (0.0, 0.0),
                                 };
-                                p.vibrate(lo, hi);
+                                // and a knock from another player's car (last frame's)
+                                let j = mp_collide.jolt;
+                                p.vibrate(lo.max(j), hi.max(j * 0.6));
                             }
                             if let (Some(p), false) = (opts.pits.as_mut(), pause.freezes()) {
                                 p.update(td, dt);
@@ -4961,6 +4965,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                             Some(x) => a.td.set_net(&x.state, x.at.elapsed().as_secs_f32(), dt),
                                             None => a.td.pos = glam::Vec3::new(0.0, -5000.0, 0.0),
                                         }
+                                    }
+                                    // our car against the others where they are now
+                                    {
+                                        let others: Vec<&crate::trackdrive::TrackDrive> = r.ai.iter().map(|a| &a.td).collect();
+                                        let lane = opts.pits.as_ref().and_then(|p| p.lane.as_ref());
+                                        mp_collide.frame(m, td, &others, lane, dt);
                                     }
                                     // the session's time of day (its start + elapsed x its
                                     // multiplier), whenever it has moved a minute

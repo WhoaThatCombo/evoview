@@ -829,29 +829,10 @@ fn room(line: &Line, td: &TrackDrive, j: usize, off: f32) -> bool {
 fn overlap(a: &TrackDrive, b: &TrackDrive) -> Option<(Vec3, f32, Vec3)> {
     let bx = |td: &TrackDrive| {
         let (hw, zf, zr) = td.footprint();
-        let (f, l) = (td.forward(), td.left());
-        (td.pos + f * (zf + zr) * 0.5, f, l, (zf - zr) * 0.5, hw)
+        let f = td.forward();
+        crate::mpcollide::Obb { c: td.pos + f * (zf + zr) * 0.5, f, l: td.left(), hl: (zf - zr) * 0.5, hw }
     };
-    let (ca, fa, la, ha, wa) = bx(a);
-    let (cb, fb, lb, hb, wb) = bx(b);
-    let d = Vec3::new(cb.x - ca.x, 0.0, cb.z - ca.z);
-    let mut best = (f32::MAX, Vec3::X);
-    for ax in [fa, la, fb, lb] {
-        let ra = ha * fa.dot(ax).abs() + wa * la.dot(ax).abs();
-        let rb = hb * fb.dot(ax).abs() + wb * lb.dot(ax).abs();
-        let dist = d.dot(ax);
-        let o = ra + rb - dist.abs();
-        if o <= 0.0 {
-            return None;
-        }
-        if o < best.0 {
-            best = (o, if dist >= 0.0 { ax } else { -ax });
-        }
-    }
-    let n = best.1;
-    // the contact: a's surface along the normal, toward b
-    let ra = ha * fa.dot(n).abs() + wa * la.dot(n).abs();
-    Some((n, best.0, Vec3::new(ca.x, a.pos.y, ca.z) + n * (ra - best.0 * 0.5)))
+    crate::mpcollide::sat(&bx(a), &bx(b), a.pos.y)
 }
 
 /// `--drive-test` with AI: the player's car on its own racing-line driver,
