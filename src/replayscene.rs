@@ -45,6 +45,9 @@ pub struct Slot {
     /// The model's own cockpit camera (actor cameras, mesh space): the
     /// replay's onboard view
     pub cockpit: Option<crate::fxdata::CarCam>,
+    /// The model's drivable cameras (cockpit, dash, bonnet, bumper, its
+    /// chase cameras), the cockpit first: the replay cycles through them
+    pub cams: Vec<crate::fxdata::CarCam>,
     /// Coarser LODs of body meshes (load.rs CAR_LODS): (the LOD0 mesh in
     /// `meshes`, switch distance, the LOD's mesh). Not in `meshes`: only
     /// carcull.rs draws them, in place of LOD0 on far cars.
@@ -549,6 +552,7 @@ impl Scene {
                     cars: vec![i],
                     skel: None,
                     cockpit: None,
+                    cams: Vec::new(),
                     lods: Vec::new(),
                 }),
             }
@@ -717,6 +721,11 @@ impl Scene {
                         let c = &f.actor.cameras;
                         c.iter().find(|c| c.name.eq_ignore_ascii_case("cockpit")).or_else(|| c.iter().find(|c| c.mode == 1)).cloned()
                     });
+                    s.cams = loaded.car.fx.as_ref().map_or(Vec::new(), |f| f.actor.cameras.iter().filter(|c| c.drivable).cloned().collect());
+                    if let Some(c) = s.cockpit.as_ref() {
+                        s.cams.retain(|x| x.name != c.name);
+                        s.cams.insert(0, c.clone());
+                    }
                     // EVOVIEW_REPLAY_RIG=0: the old rigid bodies and wheels
                     if loaded.skeleton.rig.is_some() && crate::envc::var("EVOVIEW_REPLAY_RIG").map_or(true, |v| v != "0") {
                         s.skel = Some(std::sync::Arc::new(loaded.skeleton));
@@ -1279,6 +1288,7 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
         cars: (0..n).collect(),
         skel: None,
         cockpit: None,
+        cams: Vec::new(),
         lods: Vec::new(),
     };
     let ident = Mat4::IDENTITY.to_cols_array();

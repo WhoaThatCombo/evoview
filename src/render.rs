@@ -1964,6 +1964,53 @@ pub struct Playback {
     pub timing: Option<std::sync::Arc<crate::replaytiming::ReplayTiming>>,
 }
 
+/// Which replay camera is live beyond `follow` (see `rep_cam` in run).
+struct RepCam {
+    /// the track's TV cameras
+    tv: bool,
+    /// on Onboard: the watched car's camera (Slot::cams)
+    car: usize,
+}
+
+impl RepCam {
+    /// C: TV -> chase -> the car's own cameras -> side -> orbit -> free -> TV
+    fn next(&mut self, follow: crate::camera::Follow, has_tv: bool, n_car: usize) -> crate::camera::Follow {
+        use crate::camera::Follow::*;
+        if self.tv {
+            self.tv = false;
+            return Chase;
+        }
+        match follow {
+            Onboard if self.car + 1 < n_car => {
+                self.car += 1;
+                Onboard
+            }
+            Chase => {
+                self.car = 0;
+                Onboard
+            }
+            Free if has_tv => {
+                self.tv = true;
+                Chase
+            }
+            f => f.next(),
+        }
+    }
+
+    fn name(&self, follow: crate::camera::Follow, pb: &Playback, car: Option<usize>) -> String {
+        if self.tv {
+            return "TV".into();
+        }
+        if follow == crate::camera::Follow::Onboard {
+            if let Some(c) = car.and_then(|ci| pb.slots.iter().find(|s| s.cars.contains(&ci)))
+                .and_then(|s| s.cams.get(self.car.min(s.cams.len().saturating_sub(1)))) {
+                return c.name.clone();
+            }
+        }
+        follow.name().to_string()
+    }
+}
+
 pub struct ViewOpts {
     pub start_fly: bool,
     pub ground: bool,
@@ -2951,7 +2998,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut play_cut = false;
     let mut playing = true;
     let mut play_speed = 1.0f32;
-    let mut follow = if opts.track_drive.is_some() && crate::envc::var_os("EVOVIEW_FLY").is_none() {
+    let mut follow = if (opts.track_drive.is_some() && crate::envc::var_os("EVOVIEW_FLY").is_none())
+        || (opts.playback.is_some() && opts.tv.is_some()) {
         crate::camera::Follow::Chase
     } else {
         crate::camera::Follow::Free
@@ -2973,6 +3021,18 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     });
     let mut vlog = opts.track_drive.as_ref().and_then(|_| crate::headcam::ViewLog::from_env());
     let mut tv = opts.tv.take();
+    // A replay's camera: the track's TV cameras (where it has them: replays
+    // open on them), else `follow`; on Onboard, which of the watched car's
+    // own cameras (Slot::cams, the cockpit first).
+    // EVOVIEW_REPLAY_CAM=tv|chase|onboard|side|orbit|free: the first one
+    let mut rep_cam = RepCam { tv: opts.playback.is_some() && tv.is_some(), car: 0 };
+    if let (Some(_), Ok(w)) = (opts.playback.as_ref(), crate::envc::var("EVOVIEW_REPLAY_CAM")) {
+        use crate::camera::Follow::*;
+        rep_cam.tv = w == "tv" && tv.is_some();
+        follow = match w.as_str() { "chase" | "tv" => Chase, "onboard" => Onboard, "side" => Side, "orbit" => Orbit, _ => Free };
+    }
+    // the point the TV camera and its depth of field follow
+    let mut tv_target: Option<glam::Vec3> = None;
     let mut cam_sel: usize = car_cams.iter().position(|c| c.name.eq_ignore_ascii_case("NearChase"))
         .unwrap_or(car_cams.len() + 1);
     if opts.track_drive.is_none() {
@@ -3738,7 +3798,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         title_at = 1e9;
                                     }
                                     KeyCode::KeyC if opts.playback.is_some() => {
-                                        follow = follow.next();
+                                        let n = opts.playback.as_ref().zip(drivers.get(watched))
+                                            .and_then(|(pb, &(ci, _))| pb.slots.iter().find(|s| s.cars.contains(&ci)))
+                                            .map_or(0, |s| s.cams.len());
+                                        follow = rep_cam.next(follow, tv.is_some(), n);
                                         // Leaving a follow camera hands control
                                         // back to free-look from where it was,
                                         // rather than teleporting the view.
@@ -4011,7 +4074,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     Back => play_t = (play_t - 5.0).clamp(0.0, end),
                                     Fwd => play_t = (play_t + 5.0).clamp(0.0, end),
                                     Camera => {
-                                        follow = follow.next();
+                                        let n = opts.playback.as_ref().zip(drivers.get(watched))
+                                            .and_then(|(pb, &(ci, _))| pb.slots.iter().find(|s| s.cars.contains(&ci)))
+                                            .map_or(0, |s| s.cams.len());
+                                        follow = rep_cam.next(follow, tv.is_some(), n);
                                         title_at = 1e9;
                                     }
                                     PrevCar if !drivers.is_empty() => {
@@ -5311,12 +5377,15 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         // the model has one (the wheel, the hands,
                                         // the dash), else the generic eye point
                                         let slot = pb.slots.iter().find(|s| s.cars.contains(&ci));
-                                        let cockpit = slot.and_then(|s| s.cockpit.as_ref().map(|c| (c, s.offset)))
-                                            .filter(|_| follow == crate::camera::Follow::Onboard);
-                                        INTERIOR.store(cockpit.is_some(), std::sync::atomic::Ordering::Relaxed);
-                                        let (vp, e) = match cockpit {
-                                            Some((c, off)) => crate::cams::car_view(c, crate::replayscene::car_matrix(&p, off), aspect),
-                                            None => follow.view_proj(
+                                        let own = slot.and_then(|s| s.cams.get(rep_cam.car.min(s.cams.len().saturating_sub(1))).map(|c| (c, s.offset)))
+                                            .filter(|_| follow == crate::camera::Follow::Onboard && !rep_cam.tv);
+                                        INTERIOR.store(own.map_or(false, |(c, _)| c.mode == 1 || c.mode == 4), std::sync::atomic::Ordering::Relaxed);
+                                        tv_target = rep_cam.tv.then_some(p.pos + p.up * 0.6);
+                                        let tv_view = tv_target.zip(tv.as_mut()).and_then(|(t, d)| d.view(t, aspect, dt));
+                                        let (vp, e) = match (tv_view, own) {
+                                            (Some(v), _) => v,
+                                            (None, Some((c, off))) => crate::cams::car_view(c, crate::replayscene::car_matrix(&p, off), aspect),
+                                            (None, None) => follow.view_proj(
                                                 aspect, p.pos, p.forward, p.up, p.right,
                                                 last_frame.elapsed().as_secs_f32() + play_t),
                                         };
@@ -5753,8 +5822,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
                             }));
                             if let Some(r) = rui.as_mut() {
+                                let cam = rep_cam.name(follow, pb, drivers.get(watched).map(|d| d.0));
                                 r.draw(&mut hud, &mut rcluster, &pb.replay, &drivers, watched, play_t, playing,
-                                       play_speed, follow.name(), cur, aspect, dt);
+                                       play_speed, &cam, cur, aspect, dt);
                             }
                             if let Some((ci, model)) = drivers.get(watched).cloned() {
                                 // Swap the engine bank when the watched car
@@ -7083,8 +7153,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 Some(p) => {
                                     p.set_eye(eye);
                                     // depth of field: only the TV cameras' overrides set one
-                                    p.dof = (opts.track_drive.is_some() && cam_sel == n_car_cams
-                                             && follow != crate::camera::Follow::Free)
+                                    p.dof = ((opts.track_drive.is_some() && cam_sel == n_car_cams
+                                             && follow != crate::camera::Follow::Free) || tv_target.is_some())
                                         .then(|| tv.as_ref().and_then(|d| d.dof())).flatten();
                                     // auto focus on the car (the game's path without an
                                     // explicit distance: the depth at the focus point, here
@@ -7092,8 +7162,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     // coverage, not the game's zones, so a camera's fixed
                                     // focus (141 m on Imola's pcot set) can land on a car
                                     // 60 m away. EVOVIEW_DOF_FOCUS=game keeps the file's.
-                                    if let (Some(d), Some(td)) = (p.dof.as_mut(), opts.track_drive.as_ref()) {
-                                        let pc = view_proj * (td.pose().pos + td.pose().up * 0.6).extend(1.0);
+                                    let focus = opts.track_drive.as_ref().map(|td| td.pose().pos + td.pose().up * 0.6).or(tv_target);
+                                    if let (Some(d), Some(f)) = (p.dof.as_mut(), focus) {
+                                        let pc = view_proj * f.extend(1.0);
                                         if pc.w > 0.0 && crate::envc::var("EVOVIEW_DOF_FOCUS").map_or(true, |v| v != "game") {
                                             d.focus = None;
                                             d.center = Some([(pc.x / pc.w * 0.5 + 0.5).clamp(0.0, 1.0),

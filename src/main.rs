@@ -1267,6 +1267,7 @@ fn play_loaded(rep: replay::Replay, mut scene: replayscene::Scene, name: String,
             Some(eye), None, true, view));
         return;
     }
+    let tv_cams = rep.track.as_deref().map(|t| cams::load_tv(pkg, t));
     // laps and the running order (EVOVIEW_REPLAY_TIMING=0: none)
     let timing = if crate::envc::var("EVOVIEW_REPLAY_TIMING").map_or(true, |v| v != "0") {
         replaytiming::ReplayTiming::compute(&rep, pkg).map(std::sync::Arc::new)
@@ -1297,7 +1298,8 @@ fn play_loaded(rep: replay::Replay, mut scene: replayscene::Scene, name: String,
             bench,
             livery: None,
             track_drive: None,
-            tv: None,
+            // the track's TV cameras, where it has them (replays open on them)
+            tv: tv_cams.filter(|c| !c.is_empty()).map(cams::TvDirector::new),
             line_driver: None,
             car_id: None,
             track_id: None,
