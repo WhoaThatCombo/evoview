@@ -1526,6 +1526,18 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             }
             None => eprintln!("mp: no car from the server yet ({})", m.status()),
         }
+        // EVOVIEW_MP_PLACE=<name>: on a free roam server, drive off from one of
+        // the spots saved with Esc > Places (freeroam.rs) instead of the pit
+        // box - the game's free roam map moves a car about the same way
+        if roam || m.free_roam() {
+            if let Some(want) = crate::envc::var("EVOVIEW_MP_PLACE").ok().map(|v| v.trim().trim_start_matches('★').trim().to_string()).filter(|v| !v.is_empty()) {
+                match freeroam::saved(track).into_iter().find(|(n, _, _)| n.eq_ignore_ascii_case(&want)) {
+                    Some((n, at, yaw)) if td.place_from(at, yaw, 3.0) => println!("mp: starting at {n} ({:.0}, {:.0}, {:.0})", at.x, at.y, at.z),
+                    Some((n, ..)) => eprintln!("mp: no surface at {n}; staying in the pit box"),
+                    None => eprintln!("mp: no saved place called {want:?} on this track; staying in the pit box"),
+                }
+            }
+        }
     }
     crate::perf::stamp("opponents' physics, spawn");
     println!("{car_id} on {track}: spawned at ({:.1}, {:.1}, {:.1}) heading {:.0} deg, {:.1}s",
@@ -1549,7 +1561,9 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     if let Some(p) = pits.as_mut() {
         pits::start(&mut td, p);
     }
-    let places = if roam {
+    // Places also on a free roam server (Mp::free_roam): the stock track has
+    // no free roam mod folder, so `roam` alone missed online Eifel
+    let places = if roam || real_mp.is_some_and(|m| m.free_roam()) {
         freeroam::places(track, Some(roam_start), pits.as_ref().and_then(|p| p.lane.as_ref()))
     } else {
         Vec::new()

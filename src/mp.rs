@@ -838,6 +838,13 @@ impl Mp {
         self.sh.lock().unwrap().containers.clone()
     }
 
+    /// The server runs free roam: its session loads the cruise game mode's
+    /// container (every free roam server seen does, a stock one included;
+    /// assetto.club's season leaves its gamemode_type out).
+    pub fn free_roam(&self) -> bool {
+        self.sh.lock().unwrap().containers.iter().any(|c| c.contains("CruiseGameMode"))
+    }
+
     /// The player drawn at opponent index `k`: (car number, car folder, driver).
     pub fn who(&self, k: usize) -> Option<(u16, String, String)> {
         let g = self.sh.lock().unwrap();
@@ -1184,6 +1191,12 @@ fn run(addr: &str, user: &str, name: &str, fs: &[u8], mech: &str, sh: &Mutex<Sha
     f_varint(&mut m, 6, 6); // server_version
     f_bytes(&mut m, 7, user.as_bytes());
     f_bytes(&mut m, 9, mech.as_bytes());
+    // EVOVIEW_MP_PASSWORD: a locked server's driver password
+    // (1 password_type Driver, 2 password)
+    if let Some(pw) = crate::envc::var("EVOVIEW_MP_PASSWORD").ok().filter(|p| !p.is_empty()) {
+        f_varint(&mut m, 1, 1);
+        f_bytes(&mut m, 2, pw.as_bytes());
+    }
     send(&mut tcp, "ClientConnectionRequest", &m)?;
     tcp.set_read_timeout(Some(Duration::from_millis(5))).ok();
 
