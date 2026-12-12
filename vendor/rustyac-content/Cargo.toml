@@ -1,0 +1,12 @@
+[package]
+name = "rustyac-content"
+description = "rustyAC: readers for Assetto Corsa's content files (kn5, data.acd, models.ini); vendored into evoview"
+version = "1.1.9"
+edition = "2021"
+authors = ["thesupersupersigma"]
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+miniz_oxide = "0.8"
+crc32fast = "1.5"
