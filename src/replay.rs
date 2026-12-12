@@ -167,6 +167,9 @@ pub struct Car {
     pub n_base: u32,
     /// Offset of this car's frame 0 within the file.
     off: usize,
+    /// Each matrix frame's time on the replay's clock, seconds (see
+    /// `Replay::build_times`).
+    times: Vec<f32>,
     /// Offset of this car's base-frame stream within the file.
     base_off: usize,
 }
@@ -205,6 +208,9 @@ pub struct Replay {
     /// which track to load rather than needing to be told.
     pub track: Option<String>,
     pub cars: Vec<Car>,
+    /// The session clock at replay time 0 (the earliest matrix frame), so
+    /// telemetry stamps line up: telemetry is searched at `t + origin`.
+    origin: f32,
     /// The session the replay holds ("Race", "Qualifying", "Practice"), from
     /// the second metadata chunk's field 2.
     pub session: Option<String>,
@@ -363,9 +369,11 @@ impl Replay {
             let mut guid = [0u8; 16];
             guid[0] = 0xd0;
             guid[1] = k as u8;
-            cars.push(Car { guid, model: Some(model.to_string()), n_matrix: frames as u32, n_base: frames as u32, off, base_off });
+            cars.push(Car { guid, model: Some(model.to_string()), n_matrix: frames as u32, n_base: frames as u32, off, base_off, times: Vec::new() });
         }
-        Replay { data, explicit: true, version: 16, duration: d.seconds, model: model.to_string(), track: Some(track.to_string()), cars, session: None, server: None }
+        let mut r = Replay { data, explicit: true, version: 16, duration: d.seconds, model: model.to_string(), track: Some(track.to_string()), cars, session: None, server: None, origin: 0.0 };
+        r.build_times();
+        r
     }
 
     /// Cars of `models` (one each, cycling) driving `c.line` two abreast,
@@ -598,10 +606,12 @@ impl Replay {
             let mut guid = [0u8; 16];
             guid[0] = 0xc0;
             guid[1] = k as u8;
-            cars.push(Car { guid, model: Some(model.clone()), n_matrix: frames as u32, n_base: frames as u32, off, base_off });
+            cars.push(Car { guid, model: Some(model.clone()), n_matrix: frames as u32, n_base: frames as u32, off, base_off, times: Vec::new() });
         }
         let model = models.first().cloned().unwrap_or_default();
-        Replay { data, explicit: true, version: 16, duration: c.seconds, model, track: Some(track.to_string()), cars, session: None, server: None }
+        let mut r = Replay { data, explicit: true, version: 16, duration: c.seconds, model, track: Some(track.to_string()), cars, session: None, server: None, origin: 0.0 };
+        r.build_times();
+        r
     }
 
     pub fn load(path: &Path) -> Result<Replay, String> {
@@ -617,7 +627,7 @@ impl Replay {
         }
         let model = String::from_utf8_lossy(&data[30..30 + n]).into_owned();
 
-        let mut r = Replay { data, explicit: false, version, duration, model, track: None, cars: Vec::new(), session: None, server: None };
+        let mut r = Replay { data, explicit: false, version, duration, model, track: None, cars: Vec::new(), session: None, server: None, origin: 0.0 };
         let o = r.skip_metadata(30 + n);
         let names = r.chunk_names(30 + n, o);
         r.server = names.first().cloned().flatten();
@@ -625,6 +635,7 @@ impl Replay {
         r.track = r.find_track(o);
         r.cars = r.read_cars(o)?;
         r.resolve_models();
+        r.build_times();
         Ok(r)
     }
 
@@ -724,7 +735,7 @@ impl Replay {
             // exact: the timestamp at +40 stays monotonic for precisely nBase
             // records and breaks at nBase+1, in every car checked.
             let base_off = q;
-            cars.push(Car { guid, model: None, n_matrix, n_base, off, base_off });
+            cars.push(Car { guid, model: None, n_matrix, n_base, off, base_off, times: Vec::new() });
             match self.next_car(q) {
                 Some(next) => q = next,
                 None => break,
@@ -854,25 +865,16 @@ impl Replay {
 
     /// Pose at a time in seconds, interpolated between frames.
     ///
-    /// ⚠ Cars have different frame counts because drivers join and leave, and
-    /// nothing on disk says when a car's stream STARTS. Every car is assumed to
-    /// begin at t = 0 and simply end early. The evidence for that is a race
-    /// replay where all 24 cars sit correctly on the starting grid at frame 0;
-    /// it has not been confirmed for drop-in lobbies, where a late joiner may
-    /// well be offset. Returns None once a car's stream has run out.
+    /// Cars have different frame counts because drivers join and leave; each
+    /// frame's own stamp (`build_times`) says when it was, so a late joiner
+    /// appears when it joined. None outside the car's stream.
     pub fn sample(&self, car: usize, t: f32) -> Option<Pose> {
         let c = &self.cars[car];
-        if c.n_matrix == 0 {
-            return None;
-        }
-        let rate = self.rate();
-        let x = (t * rate).max(0.0);
-        let i = x.floor() as usize;
+        let (i, f) = self.frame_at(car, t)?;
         if i + 1 >= c.n_matrix as usize {
-            return if i < c.n_matrix as usize { Some(self.pose(car, i)) } else { None };
+            return Some(self.pose(car, i));
         }
         let (a, b) = (self.pose(car, i), self.pose(car, i + 1));
-        let f = x - i as f32;
         // Catmull-Rom through the frames either side: at 16.7 Hz a straight
         // line between frames cuts every corner (4 m chords at 250 km/h) and
         // the speed steps each 60 ms, which a chase camera shows as a judder.
@@ -880,8 +882,11 @@ impl Replay {
         // reset, a pit teleport or the stream's ends (then the old lerp).
         if crate::envc::var_os("EVOVIEW_REPLAY_LERP").is_none() && i >= 1 && i + 2 < c.n_matrix as usize {
             let (p0, p3) = (self.pose(car, i - 1), self.pose(car, i + 2));
-            let hop = 120.0 / rate; // 120 m/s (432 km/h) of travel in one frame
-            let ok = p0.pos.distance(a.pos) < hop && a.pos.distance(b.pos) < hop && b.pos.distance(p3.pos) < hop;
+            // 120 m/s (432 km/h) of travel between frames, and no gap in the stream
+            let tm = &c.times;
+            let hop = |k: usize| 120.0 * (tm[k + 1] - tm[k]);
+            let even = (tm[i + 1] - tm[i]) < 0.25 && (tm[i] - tm[i - 1]) < 0.25 && (tm[i + 2] - tm[i + 1]) < 0.25;
+            let ok = even && p0.pos.distance(a.pos) < hop(i - 1) && a.pos.distance(b.pos) < hop(i) && b.pos.distance(p3.pos) < hop(i + 1);
             if ok {
                 let cr = |q0: Vec3, q1: Vec3, q2: Vec3, q3: Vec3| catmull_rom(q0, q1, q2, q3, f);
                 let wheels = [0, 1, 2, 3].map(|k| cr(p0.wheels[k], a.wheels[k], b.wheels[k], p3.wheels[k]));
@@ -926,12 +931,15 @@ impl Replay {
     /// player's car carries.
     pub fn speed(&self, car: usize, t: f32) -> f32 {
         let c = &self.cars[car];
-        let rate = self.rate();
-        let i = (t * rate) as usize;
+        let Some((i, _)) = self.frame_at(car, t) else { return 0.0 };
         if i < 1 || i + 2 >= c.n_matrix as usize {
             return 0.0;
         }
-        self.pose(car, i - 1).pos.distance(self.pose(car, i + 1).pos) * rate * 0.5
+        let dt = c.times[i + 1] - c.times[i - 1];
+        if !(dt > 0.0) || dt > 0.5 {
+            return 0.0;
+        }
+        self.pose(car, i - 1).pos.distance(self.pose(car, i + 1).pos) / dt
     }
 
     /// Telemetry for a car at a time in seconds.
@@ -950,6 +958,7 @@ impl Replay {
             let o = c.base_off + i * BASE + 40;
             f64::from_le_bytes(self.data[o..o + 8].try_into().unwrap()) as f32
         };
+        let t = t + self.origin; // (base frames stamp the session clock)
         let (mut lo, mut hi) = (0usize, n - 1);
         while lo < hi {
             let mid = (lo + hi) / 2;
@@ -971,7 +980,7 @@ impl Replay {
             speed_rads: f16(b, 22),
             lat_g: f16(b, 24),
             gear: b[31],
-            time: stamp(lo),
+            time: stamp(lo) - self.origin,
             scrape: if self.explicit { f16(b, 32) } else { 0.0 },
             scrape_at: if self.explicit { [f16(b, 34), f16(b, 36)] } else { [0.0; 2] },
         })
@@ -987,14 +996,92 @@ impl Replay {
     /// 168 km/h with 70 cars outside a plausible 40-300 km/h band, while
     /// frames/duration gives a median 109 km/h and 163 outside it. Racing cars
     /// average 168 km/h; they do not average 109.
+    /// ⚠ Only the NOMINAL rate now: each car's frames carry their own
+    /// times (`build_times`: 60 ms for the recording player, 69 ms for
+    /// remote cars) and playback goes by those. Synthetic replays and cars
+    /// with broken stamps still use this.
     pub fn rate(&self) -> f32 {
         50.0 / 3.0
     }
 
     /// Seconds of motion actually captured, which is what playback should span.
     pub fn captured(&self) -> f32 {
-        let longest = self.cars.iter().map(|c| c.n_matrix).max().unwrap_or(0);
-        longest as f32 / self.rate()
+        self.cars.iter().filter_map(|c| c.times.last().copied()).fold(0.0, f32::max)
+    }
+
+    /// When car `car`'s motion starts and ends on the replay clock (a late
+    /// joiner, or a car whose buffer wrapped, starts after 0).
+    pub fn span(&self, car: usize) -> (f32, f32) {
+        let tm = &self.cars[car].times;
+        (tm.first().copied().unwrap_or(0.0), tm.last().copied().unwrap_or(0.0))
+    }
+
+    /// Matrix frame `i`'s time on the replay clock.
+    pub fn frame_time(&self, car: usize, i: usize) -> f32 {
+        let tm = &self.cars[car].times;
+        tm.get(i).or(tm.last()).copied().unwrap_or(0.0)
+    }
+
+    /// (frame, fraction to the next) at time `t`; None outside the car's
+    /// stream. A frame more than 0.5 s from its neighbour is held, not
+    /// blended across the gap.
+    pub fn frame_at(&self, car: usize, t: f32) -> Option<(usize, f32)> {
+        let tm = &self.cars[car].times;
+        let (first, last) = (*tm.first()?, *tm.last()?);
+        if t < first - 0.05 || t > last + 0.05 {
+            return None;
+        }
+        let j = tm.partition_point(|&x| x <= t); // first frame after t
+        if j == 0 {
+            return Some((0, 0.0));
+        }
+        let i = j - 1;
+        if j >= tm.len() {
+            return Some((i, 0.0));
+        }
+        let gap = tm[j] - tm[i];
+        Some((i, if gap > 0.0 && gap < 0.5 { ((t - tm[i]) / gap).clamp(0.0, 1.0) } else { 0.0 }))
+    }
+
+    /// Every car's frame times, from the f64 session-clock stamp each
+    /// matrix frame carries at byte 96.
+    ///
+    /// ⚠ Each car has its own clock rate and start: the recording player's
+    /// car ticks every 60 ms, remote cars every 69 ms (1165 of 1302 cars in
+    /// 73 replays), and a car starts when it joined or where its rolling
+    /// buffer begins (Laguna Seca 30 min: 285.7 s). Indexing every car at a
+    /// constant 60 ms from 0 played remote cars 15 % fast and out of step
+    /// with each other and with their telemetry. A car whose stamps do not
+    /// run forward (7 of 1302) falls back to 60 ms frames ending with the
+    /// latest stamp seen; synthetic replays use 60 ms frames from 0.
+    fn build_times(&mut self) {
+        let rate = self.rate();
+        let stamps: Vec<Option<Vec<f64>>> = self.cars.iter().map(|c| {
+            if self.explicit || c.n_matrix < 2 {
+                return None;
+            }
+            let v: Vec<f64> = (0..c.n_matrix as usize).map(|i| {
+                let o = c.off + i * FRAME + 96;
+                self.data.get(o..o + 8).map_or(f64::NAN, |b| f64::from_le_bytes(b.try_into().unwrap()))
+            }).collect();
+            let ok = v.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] < 30.0) && v[0].is_finite() && v[0] >= 0.0 && v[0] < 1.0e6;
+            ok.then_some(v)
+        }).collect();
+        let origin = stamps.iter().flatten().map(|v| v[0]).fold(f64::INFINITY, f64::min);
+        let origin = if origin.is_finite() { origin } else { 0.0 };
+        let end = stamps.iter().flatten().map(|v| *v.last().unwrap()).fold(origin, f64::max);
+        self.origin = origin as f32;
+        for (c, st) in self.cars.iter_mut().zip(stamps) {
+            c.times = match st {
+                Some(v) => v.iter().map(|&x| (x - origin) as f32).collect(),
+                None if self.explicit || origin == 0.0 && end == 0.0 => (0..c.n_matrix).map(|i| i as f32 / rate).collect(),
+                None => {
+                    let n = c.n_matrix as f32;
+                    let t0 = ((end - origin) as f32 - (n - 1.0) / rate).max(0.0);
+                    (0..c.n_matrix).map(|i| t0 + i as f32 / rate).collect()
+                }
+            };
+        }
     }
 
     /// Cars that never leave the origin are unused session slots, not drivers.
@@ -1092,6 +1179,7 @@ mod skip_metadata_tests {
             cars: Vec::new(),
             session: None,
             server: None,
+            origin: 0.0,
         };
         assert_eq!(r.skip_metadata(0), 0);
     }

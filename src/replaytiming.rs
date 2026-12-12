@@ -74,7 +74,7 @@ impl ReplayTiming {
             if rep.is_placeholder(ci) {
                 return out;
             }
-            let span = rep.cars[ci].n_matrix as f32 / rep.rate();
+            let (_, span) = rep.span(ci);
             let mut tm = Timer::default();
             tm.quiet = true;
             let mut hint = None;

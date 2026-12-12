@@ -3658,10 +3658,18 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         println!("playing {}", if play_rev { "backwards" } else { "forwards" });
                                     }
                                     KeyCode::Comma | KeyCode::Period if opts.playback.is_some() && !playing => {
+                                        // to the watched car's previous / next recorded frame
                                         let pb = opts.playback.as_ref().unwrap();
-                                        let f = 1.0 / pb.replay.rate();
                                         let span = pb.replay.captured();
-                                        play_t = (play_t + if code == KeyCode::Comma { -f } else { f }).clamp(0.0, (span - 0.01).max(0.0));
+                                        let to = drivers.get(watched).and_then(|&(ci, _)| {
+                                            let (i, f) = pb.replay.frame_at(ci, play_t)?;
+                                            Some(if code == KeyCode::Comma {
+                                                pb.replay.frame_time(ci, if f > 0.01 { i } else { i.saturating_sub(1) })
+                                            } else {
+                                                pb.replay.frame_time(ci, i + 1)
+                                            })
+                                        }).unwrap_or(play_t + if code == KeyCode::Comma { -0.06 } else { 0.06 });
+                                        play_t = to.clamp(0.0, (span - 0.01).max(0.0));
                                     }
                                     KeyCode::Space if opts.playback.is_some() && fly.is_none() => {
                                         playing = !playing;

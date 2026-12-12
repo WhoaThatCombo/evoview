@@ -356,7 +356,7 @@ fn main() {
                         .filter(|&c| !r.is_placeholder(c))
                         .map(|c| serde_json::json!({
                             "model": r.cars[c].model.clone().unwrap_or_else(|| r.model.clone()),
-                            "seconds": r.cars[c].n_matrix as f32 / r.rate(),
+                            "seconds": r.span(c).1 - r.span(c).0,
                         }))
                         .collect();
                     serde_json::json!({"file": p, "ok": true, "track": r.track, "model": r.model,
@@ -948,7 +948,7 @@ fn replay_car(rp: &PathBuf, pkg: &PathBuf, base: Option<&std::path::Path>,
         (0..rep.cars.len()).find(|&i| !rep.is_placeholder(i) && rep.cars[i].model.is_some()).unwrap_or(0)
     });
     let model = rep.cars.get(car).and_then(|c| c.model.clone()).unwrap_or_else(|| rep.model.clone());
-    println!("replay car {car}: {model}, {:.0}s", rep.cars.get(car).map_or(0.0, |c| c.n_matrix as f32 / rep.rate()));
+    println!("replay car {car}: {model}, {:.0}s", if car < rep.cars.len() { rep.span(car).1 } else { 0.0 });
     let l = match load::load_from_package(pkg, &model, base) {
         Ok(l) => l,
         Err(e) => {
@@ -957,7 +957,7 @@ fn replay_car(rp: &PathBuf, pkg: &PathBuf, base: Option<&std::path::Path>,
         }
     };
     if crate::envc::var_os("EVOVIEW_REPLAY_DUMP").is_some() {
-        let span = rep.cars.get(car).map_or(0.0, |c| c.n_matrix as f32 / rep.rate());
+        let span = if car < rep.cars.len() { rep.span(car).1 } else { 0.0 };
         let mut t = 0.0;
         while t < span {
             if let Some(tel) = rep.telemetry(car, t) {
@@ -1774,7 +1774,7 @@ fn dump_replay(path: &PathBuf) {
     if crate::envc::var_os("EVOVIEW_REPLAY_JERK").is_some() {
         let h = 1.0 / 120.0f32;
         for ci in 0..r.cars.len() {
-            let span = r.cars[ci].n_matrix as f32 / r.rate();
+            let span = r.span(ci).1;
             let (mut js, mut acs): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
             let mut q: Vec<glam::Vec3> = Vec::new();
             let mut t = 1.0;
@@ -1801,8 +1801,8 @@ fn dump_replay(path: &PathBuf) {
     }
     let wrapped = if r.captured() < r.duration - 5.0 { " (buffer wrapped)" } else { "" };
     println!(
-        "v{} {} - {} car(s), {:.0}s session, {:.0}s captured{} @ {:.2} Hz, read in {:.2}s",
-        r.version, r.model, r.cars.len(), r.duration, r.captured(), wrapped, r.rate(),
+        "v{} {} - {} car(s), {:.0}s session, {:.0}s captured{}, read in {:.2}s",
+        r.version, r.model, r.cars.len(), r.duration, r.captured(), wrapped,
         t0.elapsed().as_secs_f32());
     for (i, c) in r.cars.iter().enumerate() {
         if r.is_placeholder(i) {
@@ -1818,6 +1818,8 @@ fn dump_replay(path: &PathBuf) {
             prev = q;
         }
         let tel = r.telemetry(i, r.captured() * 0.15);
+        let (a, b) = r.span(i);
+        print!("  {:5.0}-{:5.0}s {:3.0}ms", a, b, (b - a) / (c.n_matrix.max(2) - 1) as f32 * 1000.0);
         println!(
             "  car{i:2} {:30} {:5}f {:6.0}m  start=({:7.1},{:6.1},{:7.1})  \
              @15%: {:5.0}rpm g{} {:3.0}km/h thr{:3.0}% brk{:3.0}% steer{:+5.0}deg",

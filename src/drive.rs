@@ -633,7 +633,7 @@ impl ReplayFeed {
     }
 
     pub fn length(&self) -> f32 {
-        self.rep.cars.get(self.car).map_or(0.0, |c| c.n_matrix as f32 / self.rep.rate() / self.warp)
+        if self.car < self.rep.cars.len() { self.rep.span(self.car).1 / self.warp } else { 0.0 }
     }
 
     /// Set `d` to the replay at time `t` (seconds), advancing its spring
@@ -677,7 +677,7 @@ impl ReplayRig {
         // at 58 s from the wheels). Find the time warp that best lines the
         // position-derived speed up with the wheel speed - scale-free
         // correlation, so the tyre radius does not matter.
-        let span_tel = n as f32 / rep.rate();
+        let span_tel = if n > 0 { rep.span(car).1 } else { 0.0 };
         let wheel: Vec<f32> = (0..(span_tel * 2.0) as usize)
             .map(|i| rep.telemetry(car, i as f32 * 0.5).map_or(0.0, |t| t.wheel.iter().map(|w| w.abs()).sum::<f32>()))
             .collect();

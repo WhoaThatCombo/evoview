@@ -212,10 +212,8 @@ pub fn replay_feed(rep: &crate::replay::Replay, car: usize, t: f32) -> Option<Fe
     };
     let kmh = rep.speed(car, t) * 3.6;
     // The recorded rpm only where the recorded wheels agree with the speed
-    // on screen: in long online sessions the telemetry and the positions
-    // drift apart by up to a lap (Laguna Seca 30 min: braking to 76 km/h
-    // on record while the car is drawn at 250), and an engine note that
-    // does not match the picture is worse than a made-up one.
+    // on screen (a safety net: with Replay's per-frame clock they agree
+    // 98-100 % of the time; before it they drifted by up to a lap).
     let tl = rep.telemetry(car, t).filter(|tl| {
         let wheel = tl.wheel.iter().sum::<f32>() / 4.0 * 0.34 * 3.6;
         tl.rpm > 1.0 && (wheel - kmh).abs() < 15.0 + 0.15 * kmh

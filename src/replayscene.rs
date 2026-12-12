@@ -114,8 +114,6 @@ impl Wheels {
     /// spinning wheel looks locked or spinning instead of always matching road
     /// speed.
     pub fn build(rep: &Replay) -> Wheels {
-        let rate = rep.rate();
-        let dt = 1.0 / rate;
         let mut dist = Vec::with_capacity(rep.cars.len());
         let mut steer = Vec::with_capacity(rep.cars.len());
         for (ci, c) in rep.cars.iter().enumerate() {
@@ -124,7 +122,9 @@ impl Wheels {
             let mut s = Vec::with_capacity(n);
             let mut spin = 0.0f32;
             for f in 0..n {
-                let t = f as f32 * dt;
+                // (each frame's own time: frames are 60 or 69 ms apart)
+                let t = rep.frame_time(ci, f);
+                let dt = if f > 0 { (t - rep.frame_time(ci, f - 1)).clamp(0.0, 0.5) } else { 0.0 };
                 match rep.telemetry(ci, t) {
                     Some(tel) => {
                         // Average the four wheels: one spin angle drives all of
@@ -166,7 +166,7 @@ pub fn car_pose(
     rep: &Replay, w: &Wheels, slot: &Slot, car: usize, t: f32,
 ) -> Option<(Mat4, [Mat4; 4])> {
     let p = rep.sample(car, t)?;
-    let x = t * rep.rate();
+    let x = rep.frame_at(car, t).map_or(0.0, |(i, f)| i as f32 + f);
     let spin = Wheels::at(&w.dist[car], x);
     let steer = Wheels::at(&w.steer[car], x);
     let mut wm = [Mat4::ZERO; 4];
