@@ -637,7 +637,12 @@ impl GAero {
             }
             let v = st.vel_at(w.pos);
             let h = st.height(st.cg + st.rot * w.pos) as f32;
-            w.step(v, st.rho, h, &st.zones, 0.0, st.dmg_on);
+            // FUN_14253aba0: the wheel by the wing's position
+            let wh = (if w.pos.z >= 0.0 { 2 } else { 0 }) + if w.pos.x <= 0.0 { 1 } else { 0 };
+            w.step(v, st.rho, h, &st.zones, st.cool[wh], st.dmg_on);
+            if crate::envc::var_os("AEROXC_DEBUG").is_some() {
+                println!("  game wing {} angle {} h {h:.4} v {v:.2?} lift {:.2?} drag {:.2?}", w.name, w.angle, w.f_lift, w.f_drag);
+            }
             for fc in [w.f_lift, w.f_drag] {
                 f += fc;
                 t += w.pos.cross(fc);
@@ -727,6 +732,9 @@ impl GAero {
                 let vh = v * (1.0 / v.length());
                 p.f_lift = vh.cross(DVec3::X) * -(fl as f64);
             }
+            if crate::envc::var_os("AEROXC_DEBUG").is_some() {
+                println!("  game point {i} h {:.2} ph {:.2} cl {:.4} cd {:.4} lift {:.2?} drag {:.2?}", p.h, p.ph, p.cl, p.cd, p.f_lift, p.f_drag);
+            }
             for fc in [p.f_drag, p.f_lift] {
                 f += fc;
                 t += p.pos.cross(fc);
@@ -799,10 +807,21 @@ fn pose(rc: &mut RigCar, st: &GState) {
     rc.damage.aero_delta = d;
 }
 
+/// each wheel's brake cooling (brakes+0x7e0[i] / the disc's surface: the
+/// setup's duct, else the disc's coolTransfer)
+fn cool4(p: &crate::carphys::Physics) -> [f32; 4] {
+    [0, 1, 2, 3].map(|w| p.brakes.ducts.get(w).copied().unwrap_or_else(|| p.brakes.discs[w / 2].clone().unwrap_or_default().cool_transfer))
+}
+
 /// evoview's aero for the rig's state: (force, torque about the CG), body
 /// frame
 fn ev_wrench(rc: &mut RigCar) -> (DVec3, DVec3) {
-    let (f, t) = rc.aero_wrench();
+    let (f, t) = if crate::lapsim::aero_xc_old() {
+        rc.aero_wrench()
+    } else {
+        let [a, b] = rc.aero_game();
+        (a.0 + b.0, a.1 + b.1)
+    };
     let rt = rc.rot().transpose();
     ((rt * f).as_dvec3(), (rt * t).as_dvec3())
 }
@@ -971,6 +990,13 @@ fn aeroxc_forces() {
         let empty_aoa: Vec<String> = g0.wings.iter().filter(|w| w.c_l.is_empty() || w.c_d.is_empty()).map(|w| format!("{}{}{}", w.name, if w.c_l.is_empty() { " CL" } else { "" }, if w.c_d.is_empty() { " CD" } else { "" })).collect();
         println!("AEROXC {car} | game wings {gm_w:?} (fins {}) | evoview live wings {ev_w:?} | points {} maps {} | DRS {:?}{}",
             g0.n_fins, g0.pts.len(), g0.maps.is_some(), g0.drs, if empty_aoa.is_empty() { String::new() } else { format!(" | empty AOA curves (game reads 0): {empty_aoa:?}") });
+        if crate::envc::var_os("AEROXC_DEBUG").is_some() {
+            for s in &surfs {
+                if let Some(m) = &s.1 {
+                    println!("  map {} {}x{} x {:?} y {:?} at(115,110) {} coef0 {:?}", s.0, m.nx, m.ny, m.x, m.y, m.at(115.0, 110.0), m.coef[0]);
+                }
+            }
+        }
         let geo = geo(&p, &g0);
         let mut bad = false;
         for scen in ["clean", "drs", "damage", "bump"] {
@@ -984,9 +1010,15 @@ fn aeroxc_forces() {
                     x.roll = 1.0;
                 }
             }
+            if crate::envc::var_os("AEROXC_DEBUG").is_some() {
+                let b: f64 = crate::envc::var("AEROXC_BETA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                ps.retain(|x| x.kmh == 120.0 && x.beta == b && x.vy == 0.0 && x.yaw_rate == 0.0 && x.roll == 0.0 && x.pitch_rate == 0.0);
+                ps.truncate(1);
+            }
             let (mut wf, mut wt) = (Worst::default(), Worst::default());
             for pz in &ps {
                 let mut st = state(&geo, pz, rho);
+                st.cool = cool4(&p);
                 if scen == "damage" {
                     st.zones = [60.0, 25.0, 40.0, 10.0];
                 }
@@ -997,6 +1029,9 @@ fn aeroxc_forces() {
                 let (fg, tg) = g.step(&st, None, true);
                 pose(&mut rc, &st);
                 rc.drs_open = scen == "drs";
+                // (twice, as the game: the coupled points' pitch from the step before)
+                rc.aero_settle = true;
+                ev_wrench(&mut rc);
                 let (fe, te) = ev_wrench(&mut rc);
                 let (ef, et) = cmp(fg, tg, fe, te);
                 n_cmp += 1;
@@ -1087,6 +1122,9 @@ fn aeroxc_wings() {
             };
             n_wings += 1;
             let mut gw = g.wings[j].clone();
+            // (every wing from rest: the rig steps all its wings)
+            rc.wing_cur = m.wings.iter().map(|w| vec![0.0; w.ctrls.len()]).collect();
+            rc.wing_angle = m.wings.iter().map(|w| w.a0).collect();
             let mut w = Worst::default();
             let n = (8.0 / DT) as usize;
             let mut path = Vec::new();
@@ -1098,6 +1136,14 @@ fn aeroxc_wings() {
                 // as the rig runs them: rigcar::step, once a 3 ms step
                 for _ in 0..super::wing_calls_per_step() {
                     rc.step_wings();
+                }
+                if s < 2 && crate::envc::var_os("AEROXC_DEBUG").is_some() {
+                    let ci = rc.ctrl_inputs().0;
+                    println!("  t {t:.3} game inputs {inp:?} evoview {:?}", [0.0, ci[1], ci[2], ci[3], ci[4], ci[5], ci[6], ci[23], ci[24]]);
+                    for c in &gw.ctrls {
+                        println!("  stage mode {} input {} up {} down {} value {}", c.mode, c.input, c.up, c.down, c.value);
+                    }
+                    println!("  evoview stages {:?} base {} angle {}", rc.wing_cur[i], m.wings[i].base, rc.wing_angle[i]);
                 }
                 let (ga, ea) = (gw.angle as f64, rc.wing_angle[i] as f64);
                 n_cmp += 1;
@@ -1176,12 +1222,14 @@ fn aeroxc_dynamic() {
                 pitch_rate: 0.0,
                 bump: 0.0,
             };
-            let st = state(&geo, &ps, rho);
+            let mut st = state(&geo, &ps, rho);
+            st.cool = cool4(&p);
             let (fg, _) = g.step(&st, None, s == 0);
             pose(&mut rc, &st);
             let mut fe = DVec3::ZERO;
             // as the rig runs it: aero_wrench once a substep
-            for _ in 0..super::SUB {
+            rc.aero_settle = s == 0;
+            for _ in 0..super::wing_calls_per_step() {
                 fe = ev_wrench(&mut rc).0;
             }
             let sc = fg.length().max(5.0);

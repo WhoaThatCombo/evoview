@@ -83,7 +83,7 @@ pub struct LiveWing {
     g_l: Vec<(f32, f32)>,
     g_d: Vec<(f32, f32)>,
     /// the height `wings()` read the curves at, m
-    h0: f32,
+    pub h0: f32,
     /// the angle `wings()` used (the static figures), deg
     pub a0: f32,
     /// where the controllers start each step (+0x2b0, FUN_1423c21c0): the
@@ -97,6 +97,73 @@ pub struct LiveWing {
     pub yaw_gain: f32,
     /// WingData f17 wing_controllers (+0x2f8, 0xa0 bytes each)
     pub ctrls: Vec<WingCtrl>,
+    /// a fin (AeroData f4; the wing object's +0x258, set by the aero init
+    /// FUN_14253aec0 for the fins - WingData f1 is never read): its lift is
+    /// sideways, its angle of attack the yaw, no yaw factor
+    pub vertical: bool,
+    /// chord x span (+0x254), cl_gain f12 (+0x240), cd_gain f11 (+0x244),
+    /// drag_per_cool_transfer f20 (+0x248)
+    pub area: f32,
+    pub cl_gain: f32,
+    pub cd_gain: f32,
+    pub dpct: f32,
+    /// damage_CL f16 / damage_CD f15 (+0x260 / +0x278), kept only when
+    /// both have four entries (FUN_14266a400)
+    pub dmg: Option<([f32; 4], [f32; 4])>,
+    /// its DRS connection: (mode, effect, angle) (FUN_14268c700: mode 0
+    /// scales the angle by effect, mode 1 sets it to angle and stops the
+    /// controllers)
+    pub drs: Option<(u64, f32, f32)>,
+}
+
+/// FUN_14253aba0: the wheel whose brake cooling a wing's drag reads, from
+/// its position: 2 when z >= 0 (so a front wing reads a rear wheel, as the
+/// game has it), + 1 when x <= 0
+pub fn wing_wheel(pos: Vec3) -> usize {
+    (if pos.z >= 0.0 { 2 } else { 0 }) + if pos.x <= 0.0 { 1 } else { 0 }
+}
+
+/// FUN_142a2b2f0: the game's curve lookup; an empty curve reads 0 (lut()
+/// reads 1, which the static figures keep)
+pub fn lut0(c: &[(f32, f32)], x: f32) -> f32 {
+    if c.is_empty() {
+        0.0
+    } else {
+        lut(c, x)
+    }
+}
+
+/// The damage share a coefficient loses / gains (FUN_14266b0a0,
+/// FUN_14266acf0, FUN_14268ac20, FUN_14268a9b0): max(0, max over the four
+/// zones (z / 300)^2 x 300 x table), at most 1
+pub fn dmg_factor(zones: &[f32; 4], t: &[f32; 4]) -> f32 {
+    let mut m = 0.0f32;
+    for k in 0..4 {
+        m = m.max((zones[k] / 300.0) * (zones[k] / 300.0) * 300.0 * t[k]);
+    }
+    m.min(1.0).max(0.0)
+}
+
+/// EVOVIEW_AERO_XC_OLD=1: evoview's aero before the aero cross-check
+/// (src/aeroxc.rs): the static figures plus live changes, lift on the axle
+/// lines and clamped at 0, data/*.wing files before the CarData's wings, no
+/// fins, no lift ease, the wing controllers each substep
+pub fn aero_xc_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_AERO_XC_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_AERO_WING_FILES=1 (or EVOVIEW_AERO_XC_OLD=1): the wings from the
+/// car's data/*.wing files when it has any, no fins (evoview's old source).
+/// The game builds its wings from the CarData's AeroData f3 wings and f4
+/// fins only (FUN_14253aec0); the .wing files are the editor's sources
+/// (AeroData f10 wings_path lists those it copied in) and some are stale
+/// (Renault 5 GT Turbo: FRONT / REAR files, only BODY in the car; Dallara
+/// EXP: five files, no wings in the car; SF-25: an older diffuser and a
+/// monkey seat)
+pub fn wing_files_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| aero_xc_old() || crate::envc::var("EVOVIEW_AERO_WING_FILES").is_ok_and(|v| v != "0"))
 }
 
 /// WingControllerData {1 combinator_mode, 2 input, 3 filter, 4 up_limit,
@@ -134,6 +201,49 @@ impl LiveWing {
         let l = self.kl * (lut(&self.c_l, aoa) * gh(&self.g_l, h) * yawf - lut(&self.c_l, self.a0) * gh(&self.g_l, self.h0));
         let d = self.kd * (lut(&self.c_d, aoa) * gh(&self.g_d, h) - lut(&self.c_d, self.a0) * gh(&self.g_d, self.h0));
         [l * self.front, l * (1.0 - self.front), d]
+    }
+
+    /// The wing's forces in the body frame, as the wing step FUN_14266b6f0
+    /// gives them: (lift, drag), N. `vb` the body-frame velocity at the
+    /// wing, `h` its height over the tyre contacts (m), `angle` its live
+    /// angle (deg), `drs` the DRS factor (+0x2c4), `zones` the damage zones
+    /// (front, rear, left, right), `rho` the air's density.
+    ///   pitch / yaw = atan(vy / vz) / atan(vx / vz) deg; nothing at |vz| <= 1
+    ///   AoA = drs x angle + (yaw for a fin, else pitch)
+    ///   drag FUN_14266acf0 = 0.5 rho |v|^2 area CD(AoA) cd_gain (1 + dmg)
+    ///        GH_CD(h) + cool x drag_per_cool_transfer, along -v
+    ///   lift FUN_14266b0a0 = 0.5 rho (vy^2 or, a fin, vx^2 + vz^2) area
+    ///        CL(AoA) cl_gain yaw factor (1 - dmg) GH_CL(h), along v x the
+    ///        body's x (a fin: its y) times -1
+    pub fn forces(&self, vb: Vec3, rho: f32, h: f32, angle: f32, drs: f32, zones: &[f32; 4], dmg_on: bool, cool: f32) -> (Vec3, Vec3) {
+        if vb.z.abs() <= 1.0 {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let deg = |a: f32| ((a as f64 / vb.z as f64).atan() * 57.29578018188477) as f32;
+        let (pitch, yaw) = (deg(vb.y), deg(vb.x));
+        let aoa = drs * angle + if self.vertical { yaw } else { pitch };
+        let v2 = vb.length_squared();
+        let vh = vb / v2.sqrt();
+        let mut cd = lut0(&self.c_d, aoa) * self.cd_gain;
+        let mut cl = lut0(&self.c_l, aoa) * self.cl_gain;
+        if let (true, Some((dcl, dcd))) = (dmg_on, self.dmg.as_ref()) {
+            cd *= dmg_factor(zones, dcd) + 1.0;
+            cl *= 1.0 - dmg_factor(zones, dcl);
+        }
+        if !self.g_d.is_empty() {
+            cd *= lut(&self.g_d, h);
+        }
+        if self.yaw_gain != 0.0 && !self.vertical {
+            cl *= yaw_factor(self.yaw_gain, yaw);
+        }
+        if !self.g_l.is_empty() {
+            cl *= lut(&self.g_l, h);
+        }
+        // (+ the cooling of the wheel FUN_14253aba0 picks x drag_per_cool_transfer)
+        let drag = -vh * (0.5 * v2 * cd * rho * self.area + cool * self.dpct);
+        let q = if self.vertical { vb.x * vb.x } else { vb.y * vb.y } + vb.z * vb.z;
+        let lift = -vh.cross(if self.vertical { Vec3::Y } else { Vec3::X }) * (0.5 * q * cl * rho * self.area);
+        (lift, drag)
     }
 
     /// The wing's angle this step from its controllers (FUN_1423c21c0):
@@ -359,6 +469,8 @@ pub struct AeroMaps {
     pub terms: Vec<PointTerms>,
     pub angle: Vec<f32>,
     pub cool: Vec<f32>,
+    /// each wheel's brake cooling (FL FR RL RR) for the wings' drag
+    pub wcool: [f32; 4],
     /// the static drag's moment arm: sum over the drag sources of drag per
     /// (m/s)^2 x where it acts (CG-relative body frame, m). The game puts
     /// each DownForceData point's drag on the body at the point itself
@@ -369,6 +481,13 @@ pub struct AeroMaps {
     /// `aero()`'s drag is the point the total acts at.
     /// EVOVIEW_AERO_DRAG_CG=1: zero (all of it at the CG, as before)
     pub drag_m0: Vec3,
+    /// each point's damage_CL f6 / damage_CD f7 (point +0x38 / +0x50),
+    /// kept only when both have four entries (FUN_14253aec0)
+    pub pdmg: Vec<Option<([f32; 4], [f32; 4])>>,
+    /// whether the game runs the points at all: the aero init loads the
+    /// three maps only when the car has a point, throws without one of
+    /// them, and the aero step skips the points unless all three loaded
+    pub body: bool,
 }
 
 /// EVOVIEW_AERO_DRAG_CG=1: the aero drag at the centre of mass (evoview's
@@ -381,6 +500,12 @@ pub fn drag_at_cg() -> bool {
 impl AeroMaps {
     /// The mean DownForceData point (CG-relative body frame, m): where the
     /// body maps' drag acts (every point carries 0.25 x the drag map)
+    /// Map j (0 front lift, 1 rear lift, 2 drag) at the game's (X, Y):
+    /// the Surface3d lookup FUN_142b4ede0, exact bilinear, clamped
+    pub fn map_xy(&self, j: usize, x: f32, y: f32) -> f32 {
+        self.maps[j].as_ref().map_or(0.0, |s| s.at(x, y))
+    }
+
     pub fn pts_mean(&self) -> Vec3 {
         if self.pts.is_empty() {
             Vec3::ZERO
@@ -534,7 +659,12 @@ fn point_gains(b: &[u8], c: usize, e: usize) -> [f32; 3] {
     if aero_gain_old() {
         return [1.0, 1.0, 0.0];
     }
-    [f32_at(b, c, e, 2).unwrap_or(1.0), f32_at(b, c, e, 3).unwrap_or(1.0), f32_at(b, c, e, 4).unwrap_or(0.0)]
+    // (an unset field is 0: CarData.proto is proto3 and the point init
+    // FUN_14268a330 copies the message's floats as they are - the M2 CS
+    // Racing's four points set neither gain, so its body maps add nothing
+    // in the game. EVOVIEW_AERO_XC_OLD=1: unset gains 1, as before)
+    let d = if aero_xc_old() { 1.0 } else { 0.0 };
+    [f32_at(b, c, e, 2).unwrap_or(d), f32_at(b, c, e, 3).unwrap_or(d), f32_at(b, c, e, 4).unwrap_or(0.0)]
 }
 
 pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
@@ -547,12 +677,20 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
     let mut pts: Vec<Vec3> = Vec::new();
     let mut gains: Vec<[f32; 3]> = Vec::new();
     let mut terms: Vec<PointTerms> = Vec::new();
+    let mut pdmg = Vec::new();
     fields(&cd_bytes, 0, cd_bytes.len(), |f, v| {
         let (12, Some((a, b))) = (f, v.range()) else { return };
         fields(&cd_bytes, a, b, |g, x| match (g, x.range()) {
             (5, Some((c, e))) => {
                 gains.push(point_gains(&cd_bytes, c, e));
                 terms.push(point_terms(&cd_bytes, c, e));
+                let (mut cl, mut cd) = (Vec::new(), Vec::new());
+                fields(&cd_bytes, c, e, |g, x| match g {
+                    6 => crate::damage::push_floats(x, &cd_bytes, &mut cl),
+                    7 => crate::damage::push_floats(x, &cd_bytes, &mut cd),
+                    _ => {}
+                });
+                pdmg.push((cl.len() == 4 && cd.len() == 4).then(|| ([cl[0], cl[1], cl[2], cl[3]], [cd[0], cd[1], cd[2], cd[3]])));
                 let pos = sub_range(&cd_bytes, c, e, 1);
                 let at = |k: u32| pos.and_then(|(i, j)| f32_at(&cd_bytes, i, j, k));
                 points.push(at(3).unwrap_or(f32::NAN));
@@ -597,7 +735,10 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
     let (pf, pr) = points.split_at(points.len().min(2));
     let angle = point_angles(&terms, fa, ra, found);
     let cool = point_cool(p, terms.len());
-    Some(AeroMaps { maps, q: 0.5 * RHO, sf: share(pf, 1.0), sr: share(pr, 0.0), h0: [fh * 1000.0, rh * 1000.0], pts, wings: gh, gains, terms, angle, cool, drag_m0 })
+    let body = !pts.is_empty() && maps.iter().all(|m| m.is_some());
+    let wc = point_cool(p, 4);
+    let wcool = [wc[0], wc[1], wc[2], wc[3]];
+    Some(AeroMaps { maps, q: 0.5 * RHO, sf: share(pf, 1.0), sr: share(pr, 0.0), h0: [fh * 1000.0, rh * 1000.0], pts, wings: gh, gains, terms, angle, cool, wcool, drag_m0, pdmg, body })
 }
 
 fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
@@ -614,8 +755,12 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
     let to_rear = p.wheelbase * p.cg_front;
     // the wings: data/*.wing (F2004), or CarData.aero's inline wings (f3,
     // GT cars - their wings_path f10 lists the same ones again)
-    let mut blobs: Vec<Vec<u8>> = vfs.list("data", "wing").iter().map(|k| vfs.read(k)).collect();
+    // (the game's: the CarData's f3 wings then f4 fins, FUN_14253aec0;
+    // wing_files_old: evoview's old data/*.wing files first, no fins)
+    let old_src = wing_files_old();
+    let mut blobs: Vec<Vec<u8>> = if old_src { vfs.list("data", "wing").iter().map(|k| vfs.read(k)).collect() } else { Vec::new() };
     let had_files = !blobs.is_empty();
+    let mut fins: Vec<Vec<u8>> = Vec::new();
     let cd_bytes = vfs.read(&p.source);
     let mut maps: [String; 3] = Default::default();
     // DownForceData f1 position (z) and f2 cl_gain, in order: the first two
@@ -629,6 +774,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
         let (12, Some((a, b))) = (f, v.range()) else { return };
         fields(&cd_bytes, a, b, |g, x| match (g, x.range()) {
             (3, Some((c, e))) if !had_files => blobs.push(cd_bytes[c..e].to_vec()),
+            (4, Some((c, e))) if !old_src => fins.push(cd_bytes[c..e].to_vec()),
             (5, Some((c, e))) => {
                 let z = sub_range(&cd_bytes, c, e, 1).and_then(|(i, j)| f32_at(&cd_bytes, i, j, 3)).unwrap_or(f32::NAN);
                 let gain = point_gains(&cd_bytes, c, e);
@@ -760,8 +906,11 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
             }
         });
     });
+    let n_wings = blobs.len();
+    blobs.extend(fins);
     for (wing_ix, d) in blobs.into_iter().enumerate() {
         let (mut vertical, mut name) = (false, String::new());
+        let (mut dpct, fin) = (0.0f32, wing_ix >= n_wings);
         let (mut chord, mut span, mut cd_gain, mut cl_gain, mut angle) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
         let (mut pos, mut cl, mut cd, mut ghl, mut ghd) = (Vec3::ZERO, String::new(), String::new(), String::new(), String::new());
         let (mut dcl, mut dcd) = (Vec::new(), Vec::new());
@@ -782,6 +931,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
             12 => cl_gain = v.f32(),
             13 => angle = v.f32(),
             14 => yaw_gain = v.f32(),
+            20 => dpct = v.f32(),
             17 => if let Some((a, b)) = v.range() {
                 // WingControllerData {1 mode, 2 input, 3 filter, 4 up, 5 down, 6 lut}
                 let (mut mode, mut input, mut filter, mut up, mut down, mut lp) = (0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, String::new());
@@ -800,9 +950,12 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
             16 => crate::damage::push_floats(v, &d, &mut dcl),
             _ => {}
         });
-        if vertical {
+        // (WingData f1 vertical: the game never reads it; a fin is one of
+        // AeroData's f4 list)
+        if old_src && vertical {
             continue;
         }
+        let vertical = fin;
         let up = name.to_uppercase();
         // the setup step (FUN_142231810 20260907; 20261209 at 0x1424759ce)
         // writes the setup's AeroSettings front_wing_angle into the angle
@@ -825,7 +978,9 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
         let area = chord * span;
         let lift_at = |a: f32| 0.5 * RHO * area * lut(&c_l, a) * cl_gain * if g_l.is_empty() { 1.0 } else { lut(&g_l, h) };
         let drag_at = |a: f32| 0.5 * RHO * area * lut(&c_d, a) * cd_gain * if g_d.is_empty() { 1.0 } else { lut(&g_d, h) };
-        let (lift, drag) = (lift_at(a), drag_at(a));
+        // a fin's lift is sideways: no static downforce
+        let (lift, drag) = (if vertical { 0.0 } else { lift_at(a) }, drag_at(a));
+        let drs_live = drs_conn.iter().find(|c| c.0 == wing_ix).map(|&(_, mode, effect, angle)| (mode, effect, angle));
         let drs = drs_conn.iter().find(|c| c.0 == wing_ix).map(|&(_, mode, effect, angle)| {
             let ao = if mode == 1 { angle } else { a * effect };
             if !quiet {
@@ -866,6 +1021,13 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
             base: a,
             yaw_gain,
             ctrls,
+            vertical,
+            area,
+            cl_gain,
+            cd_gain,
+            dpct,
+            dmg: (dcl.len() == 4 && dcd.len() == 4).then(|| ([dcl[0], dcl[1], dcl[2], dcl[3]], [dcd[0], dcd[1], dcd[2], dcd[3]])),
+            drs: drs_live,
         });
         if !quiet {
         println!("lapsim: wing {name:12} {chord:.2} x {span:.2} m at {a:5.1} deg, h {:.0} mm: downforce {:6.1} N, drag {:5.1} N at 100 km/h, {:.0}% front",
@@ -1079,6 +1241,13 @@ mod tests {
             base,
             yaw_gain: 0.0,
             ctrls,
+            vertical: false,
+            area: 1.0,
+            cl_gain: 1.0,
+            cd_gain: 1.0,
+            dpct: 0.0,
+            dmg: None,
+            drs: None,
         }
     }
 

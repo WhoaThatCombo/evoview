@@ -469,6 +469,16 @@ pub struct RigCar {
     pub aero_maps: Option<std::sync::Arc<crate::lapsim::AeroMaps>>,
     /// the last live (front, rear) aero heights, mm (diagnostics)
     pub aero_dbg: [f32; 2],
+    /// each DownForceData point's eased lift coefficient (+0x8c) and its
+    /// last pitch (+0xdc, read by its coupled point) (aero_game)
+    aero_pt: Vec<[f32; 2]>,
+    /// the wings' then the points' last heights over the contacts (m / mm)
+    aero_hs: Vec<f32>,
+    /// this step's aero, world frame (force, torque about the CG): the
+    /// chassis' body, the rear points' body (two-body chassis)
+    aero_hold: [(Vec3, Vec3); 2],
+    /// (aeroxc) the points' eased lift set to its target
+    pub aero_settle: bool,
     /// where this step's aero drag acts, CG-relative body frame, m: the
     /// drag-weighted mean of the DownForceData points and wings it comes
     /// from (lapsim::AeroMaps::drag_m0 plus the live changes; zero with
@@ -1050,6 +1060,10 @@ impl RigCar {
             aero,
             aero_maps: None,
             aero_dbg: [f32::NAN; 2],
+            aero_pt: Vec::new(),
+            aero_hs: Vec::new(),
+            aero_hold: [(Vec3::ZERO, Vec3::ZERO); 2],
+            aero_settle: false,
             drag_arm: Vec3::ZERO,
             wing_angle: Vec::new(),
             wing_cur: Vec::new(),
@@ -1147,6 +1161,8 @@ impl RigCar {
         self.shift_window_now = if self.gb.shift_window > 0.0 { self.gb.shift_window } else { 500.0 };
         self.undertray.reset();
         self.drs_open = false;
+        self.aero_pt.clear();
+        self.aero_hs.clear();
         self.running = true;
         self.crank = 0.0;
         self.ign_on = true;
@@ -1356,6 +1372,14 @@ impl RigCar {
                 self.tc_mult = 1.0;
             }
             let keep = (self.cg, self.q, self.c);
+            // the aero step (FUN_14253c350), once a 3 ms step as the game
+            // runs it: the wing controllers, then the wings' and points'
+            // forces, held over the substeps (the game's relative forces go
+            // into ODE once a step). EVOVIEW_AERO_XC_OLD=1: both each substep
+            if !crate::lapsim::aero_xc_old() {
+                self.step_wings();
+                self.aero_hold = self.aero_game();
+            }
             for _ in 0..SUB {
                 if let Some(st) = self.surf_stat.as_mut() {
                     st.v_prev = self.v.length();
@@ -2523,11 +2547,23 @@ impl RigCar {
             *t_body += (at - cg).cross(f);
         };
         let o = self.cg - r * self.cg_local;
-        // aero (aero_wrench)
-        self.step_wings();
-        let (fa, ta) = self.aero_wrench();
-        f_body += fa;
-        t_body += ta;
+        // aero (aero_game, held from step; EVOVIEW_AERO_XC_OLD=1: the old
+        // aero_wrench here)
+        let [a0, a1] = if crate::lapsim::aero_xc_old() {
+            self.step_wings();
+            [self.aero_wrench(), (Vec3::ZERO, Vec3::ZERO)]
+        } else {
+            self.aero_hold
+        };
+        f_body += a0.0;
+        t_body += a0.1;
+        if two_bodies {
+            f_rear += a1.0;
+            t_rear += a1.1;
+        } else {
+            f_body += a1.0;
+            t_body += a1.1;
+        }
 
         // the EBB moves the front share from the setup's (ebb_base)
         if self.brakes.ebb_mode != 0 && crate::envc::var_os("EVOVIEW_NO_EBB").is_none() {
@@ -4364,6 +4400,137 @@ impl RigCar {
         (f_body, t_body)
     }
 
+    /// The game's aero step FUN_14253c350 (20261209; FUN_1422da770
+    /// 20260907): each wing and fin (the wing step FUN_14266b6f0, lift
+    /// FUN_14266b0a0, drag FUN_14266acf0) and each DownForceData point
+    /// (FUN_14268af10: lift coefficient FUN_14268ac20, drag coefficient
+    /// FUN_14268a9b0, drag FUN_14268a580, lift FUN_14268a6e0) at its own
+    /// position, with the air's velocity there and its height over the
+    /// tyres' contacts, the force added at that position (body vt+0x158).
+    /// World frame (force, torque about the CG) for the chassis' body and
+    /// the rear points' (points 2+ go on the second body of a two-body
+    /// chassis). Without the CarData's aero: aero_wrench.
+    fn aero_game(&mut self) -> [(Vec3, Vec3); 2] {
+        let Some(m) = self.aero_maps.clone() else {
+            return [self.aero_wrench(), (Vec3::ZERO, Vec3::ZERO)];
+        };
+        let r = self.rot();
+        let rt = r.transpose();
+        // the air: as aero_wrench (density at this temperature, thinned in a wake)
+        let wake = if self.slipstream { wake_factor(&self.wakes, self.cg) } else { 1.0 };
+        self.slip = 0.75 + 0.25 * wake;
+        let rho = self.rho * self.slip;
+        let (v, w) = (self.v, self.w);
+        let vb_at = move |p: Vec3| rt * (v + w.cross(r * p));
+        // the game's wheels FL FR RL RR <- ours FR FL RR RL; a missing
+        // contact (or one a teleport left behind) keeps the last heights
+        let cp = match (self.c[1].contact, self.c[0].contact, self.c[3].contact, self.c[2].contact) {
+            (Some(a), Some(b), Some(c), Some(d)) if [a, b, c, d].iter().all(|c| (*c - self.cg).length() <= 5.0) => Some([a, b, c, d]),
+            _ => None,
+        };
+        let (nw, np) = (m.wings.len(), if m.body { m.pts.len() } else { 0 });
+        if self.aero_hs.len() != nw + np {
+            self.aero_hs = m.wings.iter().map(|w| w.h0).chain((0..np).map(|i| m.h0[if i < 2 { 0 } else { 1 }])).collect();
+        }
+        let z = &self.damage.zones;
+        let zones = [z[0], z[1], z[2], z[3]];
+        let mut out = [(Vec3::ZERO, Vec3::ZERO); 2];
+        for (i, w) in m.wings.iter().enumerate() {
+            if w.has_gh() {
+                if let Some(h) = cp.as_ref().and_then(|cp| self.over_contacts(cp, w.pos)) {
+                    self.aero_hs[i] = h;
+                }
+            }
+            // the DRS (FUN_14268c700): mode 0 scales the angle (+0x2c4),
+            // mode 1 sets it (and stops the controllers, step_wings)
+            let (mut angle, mut drs) = (self.wing_angle.get(i).copied().unwrap_or(w.a0), 1.0);
+            if let (true, Some((mode, effect, a))) = (self.drs_open, w.drs) {
+                match mode {
+                    0 => drs = effect,
+                    1 => angle = a,
+                    _ => {}
+                }
+            }
+            let cool = m.wcool[crate::lapsim::wing_wheel(w.pos)];
+            let (l, d) = w.forces(vb_at(w.pos), rho, self.aero_hs[i], angle, drs, &zones, true, cool);
+            if aero_game_log() {
+                eprintln!("AEROGAME t {:.3} wing {} angle {angle:.2} drs {drs} h {:.4} lift {l:.2?} drag {d:.2?}", self.t, w.name, self.aero_hs[i]);
+            }
+            out[0].0 += l + d;
+            out[0].1 += w.pos.cross(l + d);
+        }
+        if np > 0 {
+            // heights, mm, less 4 x the standing water at the point's wheel;
+            // with four points each pair averaged
+            let wet = crate::rain::track_wetness() > 0.0;
+            if let Some(cp) = cp.as_ref() {
+                for i in 0..np {
+                    if let Some(h) = self.over_contacts(cp, m.pts[i]) {
+                        let water = if wet && i < 4 { crate::rain::patch_wetness(cp[i].x, cp[i].z).clamp(0.0, 1.0) } else { 0.0 };
+                        self.aero_hs[nw + i] = ((h * 1000.0) as f64 - 4.0 * water as f64) as f32;
+                    }
+                }
+            }
+            let mut h: Vec<f32> = self.aero_hs[nw..].to_vec();
+            if np == 4 {
+                h[0] = (h[1] + h[0]) * 0.5;
+                h[1] = h[0];
+                h[2] = (h[3] + h[2]) * 0.5;
+                h[3] = h[2];
+            }
+            self.aero_dbg = [h[0], h[if np > 2 { 2 } else { np - 1 }]];
+            if self.aero_pt.len() != np {
+                self.aero_pt = vec![[0.0; 2]; np];
+            }
+            for i in 0..np {
+                // the coupled point (FUN_14253a610: 0-2, 1-3)
+                let pi = [2usize, 3, 0, 1].get(i).copied().unwrap_or(0).min(np - 1);
+                let vb = vb_at(m.pts[i]);
+                if vb.z == 0.0 {
+                    self.aero_pt[i][1] = 0.0;
+                    continue;
+                }
+                let deg = |a: f32| ((a as f64 / vb.z as f64).atan() * 57.29578018188477) as f32;
+                let (yaw, pitch) = (deg(vb.x), deg(vb.y));
+                self.aero_pt[i][1] = pitch;
+                let (t, g) = (&m.terms[i], m.gains[i]);
+                let own = pitch + m.angle[i];
+                let par = self.aero_pt[pi][1] + m.angle[pi];
+                let front = i < 2;
+                // the front points read the front map at (partner h, own h),
+                // the rear the rear map at (own h, partner h)
+                let (mx, my) = if front { (h[pi], h[i]) } else { (h[i], h[pi]) };
+                let (fa, ra) = if front { (own, par) } else { (par, own) };
+                let mut cl = m.map_xy(if front { 0 } else { 1 }, mx, my) * 0.5;
+                cl = (ra * t.lpr + fa * t.lpf) * 0.5 + cl;
+                cl *= crate::lapsim::yaw_factor(g[2], yaw);
+                cl *= g[0];
+                let mut cd = (ra * t.dpr + fa * t.dpf) * 0.5 + m.map_xy(2, mx, my) * 0.25 + m.cool.get(i).copied().unwrap_or(0.0) * t.dpct * 0.5;
+                if let Some(Some((dcl, dcd))) = m.pdmg.get(i) {
+                    cl *= 1.0 - crate::lapsim::dmg_factor(&zones, dcl);
+                    cd *= crate::lapsim::dmg_factor(&zones, dcd) + 1.0;
+                }
+                cd *= g[1];
+                let v2 = vb.length_squared();
+                let vh = vb / v2.sqrt();
+                let drag = -vh * (v2 * cd * rho * 0.5);
+                // the lift's ease: k = |v in the y-z plane| x 0.6 x 0.003
+                let q = vb.z * vb.z + vb.y * vb.y;
+                let k = (q.sqrt() * 0.6 * 0.003).clamp(0.0, 1.0);
+                let e = &mut self.aero_pt[i][0];
+                *e = if self.aero_settle || ease_old() { cl } else { k * (cl - *e) + *e };
+                let lift = -vh.cross(Vec3::X) * (*e * q * rho * 0.5);
+                if aero_game_log() {
+                    eprintln!("AEROGAME t {:.3} point {i} h {:.2} / {:.2} cl {cl:.4} eased {:.4} cd {cd:.4} lift {lift:.2?} drag {drag:.2?}", self.t, h[i], h[pi], self.aero_pt[i][0]);
+                }
+                let b = if i >= 2 { 1 } else { 0 };
+                out[b].0 += lift + drag;
+                out[b].1 += m.pts[i].cross(lift + drag);
+            }
+        }
+        out.map(|(f, t)| (r * f, r * t))
+    }
+
     /// The aero for this step: the static figures plus the body maps'
     /// change at the live ride heights (aero_heights).
     fn live_aero(&mut self) -> [f32; 3] {
@@ -4471,6 +4638,8 @@ impl RigCar {
     /// body-frame velocity change, steer, km/h, rear travel mm.
     fn step_wings(&mut self) {
         let Some(m) = self.aero_maps.clone() else { return };
+        // (a DRS that sets the angle stops the wing's controllers, FUN_14253c350)
+        let drs_set = |w: &crate::lapsim::LiveWing| self.drs_open && !crate::lapsim::aero_xc_old() && matches!(w.drs, Some((1, _, _)));
         if self.wing_cur.len() != m.wings.len() {
             self.wing_cur = m.wings.iter().map(|w| vec![0.0; w.ctrls.len()]).collect();
             self.wing_angle = m.wings.iter().map(|w| w.a0).collect();
@@ -4483,7 +4652,7 @@ impl RigCar {
         // Speed 7 SusTravelLR 8 SusTravelRR
         let inp = [0.0, ci[1], ci[2], ci[3], ci[4], ci[5], ci[6], ci[23], ci[24]];
         for (i, w) in m.wings.iter().enumerate() {
-            if !w.ctrls.is_empty() {
+            if !w.ctrls.is_empty() && !drs_set(w) {
                 self.wing_angle[i] = w.ctrl_angle(&mut self.wing_cur[i], &inp);
             }
         }
@@ -4554,6 +4723,19 @@ fn hub_mass_old() -> bool {
 fn lift_bodyup() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_AERO_LIFT_BODYUP").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_AERO_EASE_OLD=1: the points' lift at its target each step, no
+/// ease (+0x8c, FUN_14268a6e0)
+fn ease_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_AERO_EASE_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_AERO_GAME_LOG=1: each wing's and point's forces every step (aero_game)
+fn aero_game_log() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_AERO_GAME_LOG").is_some())
 }
 
 fn aero_static() -> bool {
@@ -6739,5 +6921,5 @@ mod aeroxc;
 /// how often the rig runs the wing controllers a 3 ms step (aeroxc)
 #[cfg(test)]
 fn wing_calls_per_step() -> usize {
-    SUB
+    if crate::lapsim::aero_xc_old() { SUB } else { 1 }
 }
