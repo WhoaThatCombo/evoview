@@ -503,7 +503,7 @@ impl Race {
             drop(t);
             let _t = scope(Id::Physics);
             // stalled (a spin): the starter, as a driver would
-            a.ctl.starter = a.td.rig.as_ref().map_or(false, |(rc, _)| !rc.running);
+            a.ctl.starter = a.td.rig.as_ref().map_or(false, |(rc, _)| rc.needs_starter());
             a.td.step(&a.ctl, dt);
             a.smoke += (a.td.smoke_target() - a.smoke) * (dt * 6.0).min(1.0);
         };

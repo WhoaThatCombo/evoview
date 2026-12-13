@@ -740,7 +740,7 @@ pub struct Controls {
     pub shift_down: bool,
     /// H-pattern lever: Some(gear), 0 neutral, -1 reverse
     pub h_gear: Option<i32>,
-    /// starter / ignition, true on the frame it is pressed
+    /// starter / ignition: held (EVOVIEW_START_OLD=1: true on the frame it is pressed)
     pub starter: bool,
     /// the autopilot drives: the box shifts itself (as for the game's AI),
     /// whatever the player's auto-gear assist says
@@ -2109,7 +2109,10 @@ impl LineDriver {
             let half_w = td.slot.centres.iter().map(|c| c.x.abs()).fold(0.6f32, f32::max) + 0.12;
             self.clear_walls(&td.ground, half_w);
         }
-        Controls { auto_box: true, ..self.controls_line(td, dt) }
+        // stalled: the starter, as the race AI does (src/race.rs) - the
+        // game restarts nothing by itself (rigcar.rs `starter`)
+        let starter = td.rig.as_ref().map_or(false, |(rc, _)| rc.needs_starter());
+        Controls { auto_box: true, starter, ..self.controls_line(td, dt) }
     }
 
     fn controls_line(&mut self, td: &TrackDrive, dt: f32) -> Controls {

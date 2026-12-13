@@ -136,6 +136,15 @@ pub struct RigCar {
     pub running: bool,
     crank: f32,
     stalled_for: f32,
+    /// the game's ignition and starter (20261209 engine+0x46c on, +0x464
+    /// ignition countdown, +0x450 starter state, +0x380 cranking, +0x381
+    /// switched off by the starter; car+0x95bc the starter's hold timer)
+    pub ign_on: bool,
+    ign_timer: f32,
+    st_state: u8,
+    st_crank: bool,
+    st_off: bool,
+    st_hold: f32,
     /// clutch engagement 0..1 and whether it is locked
     pub clutch_e: f32,
     pub clutch_locked: bool,
@@ -822,6 +831,12 @@ impl RigCar {
             running: true,
             crank: 0.0,
             stalled_for: 0.0,
+            ign_on: true,
+            ign_timer: -1.0,
+            st_state: 0,
+            st_crank: false,
+            st_off: false,
+            st_hold: 0.0,
             clutch_e: 1.0,
             clutch_locked: false,
             shift: None,
@@ -1102,6 +1117,12 @@ impl RigCar {
         self.drs_open = false;
         self.running = true;
         self.crank = 0.0;
+        self.ign_on = true;
+        self.ign_timer = -1.0;
+        self.st_state = 0;
+        self.st_crank = false;
+        self.st_off = false;
+        self.st_hold = 0.0;
         self.engine_w = self.idle * std::f32::consts::TAU / 60.0;
         let (cg, q) = (self.cg, self.q);
         if let Some(l) = self.links.as_mut() {
@@ -1598,6 +1619,106 @@ impl RigCar {
     /// car follows the player's auto-clutch assist, any other the car's own
     /// useOnChanges (the assist only overrides when is_shifter_supported,
     /// car+0x1068 - str__Creating player car controller / assists apply).
+    /// Stopped under EngineData minimum: the starter would crank it. A
+    /// driver bot's cue - pressing with the revs above it would switch the
+    /// engine off (`starter`, state 3).
+    pub fn needs_starter(&self) -> bool {
+        !self.running && self.engine_w * 60.0 / std::f32::consts::TAU <= self.idle
+    }
+
+    /// A crash killed the engine and EVOVIEW_ENGINE_DEAD_OLD=1 keeps it off.
+    fn dead_stops(&self) -> bool {
+        self.damage.engine_dead && engine_dead_old()
+    }
+
+    /// The ignition switch, as the game's (20261209 FUN_14262e850, 20260907
+    /// FUN_14237ce50): off at once; on, the engine is live (engine+0x46c)
+    /// after EngineData ignitionTimeS (the countdown at +0x464, run at the
+    /// end of the engine step). The game calls it from its realtime
+    /// controller (the car state's ignition) and the AI driver alone.
+    pub fn ignition(&mut self, on: bool) {
+        if !on {
+            self.ign_on = false;
+            self.ign_timer = -1.0;
+        } else if self.ign_timer < 0.0 {
+            self.ign_timer = self.phys.ignition_time;
+        }
+    }
+
+    /// The starter button, as the game's. A press (the car's request flag,
+    /// car+0x95c0) holds the starter for 0.3 s (car+0x95b8; 20260907
+    /// car+0x9730 = 0.3 in the car's ctor): 20261209 FUN_142478b20 counts it
+    /// down and passes "held" to the engine's starter state machine
+    /// FUN_14262f7f0 (20260907 FUN_14237dce0) every step:
+    ///   live = ignition on and rpm > EngineData minimum
+    ///   0 idle:     held -> cranking (+0x380); to 3 if live, else 1
+    ///   1 cranking: held -> keep cranking; released -> 2 if live, else 0
+    ///   2 started:  held -> 4, switched off (+0x381); live -> 0 and the
+    ///               ignition countdown cancelled
+    ///   3 pressed while live -> 4, switched off
+    ///   4 off:      switched off until the revs are under 350 rpm, then 0
+    /// So a press with the engine running switches it off. The engine step
+    /// (20261209 FUN_14262f160, 20260907 FUN_14237cf20) then gives, below
+    /// `minimum` with the ignition on, the starter's torque (EngineData f20,
+    /// engine+0x1e0) while cranking and -0.05 x rpm otherwise; ignition off
+    /// or switched off: -0.01 x rpm. The engine is live again as soon as the
+    /// revs pass `minimum` - there is no other start condition, and nothing
+    /// restarts the player's engine by itself (the AI driver's flag
+    /// engine+0x382 cranks whenever it is under `minimum`, AIDriverEvo
+    /// ctor 20261209 FUN_1424c2110).
+    fn starter(&mut self, press: bool, dt: f32) {
+        if press {
+            self.st_hold = 0.3;
+        }
+        if self.st_hold > 0.0 {
+            self.st_hold -= dt;
+        }
+        let held = self.st_hold > 0.0;
+        let rpm = self.engine_w * 60.0 / std::f32::consts::TAU;
+        let live = self.ign_on && rpm > self.idle;
+        self.st_crank = false;
+        self.st_off = false;
+        match self.st_state {
+            0 => {
+                if held {
+                    self.st_crank = true;
+                    self.st_state = if live { 3 } else { 1 };
+                }
+            }
+            1 => {
+                if held {
+                    self.st_crank = true;
+                } else {
+                    self.st_state = if live { 2 } else { 0 };
+                }
+            }
+            2 => {
+                if held {
+                    self.st_state = 4;
+                    self.st_off = true;
+                } else if live {
+                    self.st_state = 0;
+                    self.ign_timer = -1.0;
+                }
+            }
+            3 => {
+                self.st_state = 4;
+                self.st_off = true;
+            }
+            _ => {
+                self.st_off = true;
+                if rpm < 350.0 {
+                    self.st_state = 0;
+                }
+            }
+        }
+        // switched off, or the ignition off: no power from this step on
+        if self.running && (!self.ign_on || self.st_off) {
+            self.running = false;
+            self.stalled_for = 0.0;
+        }
+    }
+
     fn changes_auto(&self, pedal: bool) -> bool {
         if self.gb.shifter { self.assists.clutch_changes || (!pedal && kb_clutch()) } else { self.cl.auto_on_changes }
     }
@@ -1619,8 +1740,12 @@ impl RigCar {
         if self.drs_open && c.brake > 0.05 {
             self.drs_open = false;
         }
-        if c.starter && !self.running && !self.damage.engine_dead {
-            self.crank = 1.0;
+        if start_old() {
+            if c.starter && !self.running && !self.dead_stops() {
+                self.crank = 1.0;
+            }
+        } else {
+            self.starter(c.starter, dt);
         }
         // a change in progress
         if let Some((to, t, up)) = self.shift {
@@ -2034,13 +2159,40 @@ impl RigCar {
         };
         let mut te = if self.limiter_hit { coast } else { on + (coast + ers_regen) * (1.0 - throttle) };
         if !self.running {
-            // a dead engine drags (the game: -0.01 x rpm; evoview keeps its
-            // 1.5 x |coast|), whatever the coast curve's sign
-            te = -coast.abs() * 1.5 + if self.crank > 0.0 { 120.0 } else { 0.0 };
+            te = if start_old() {
+                // evoview's old: a dead engine drags at 1.5 x |coast|,
+                // whatever the coast curve's sign, and cranks at 120 N m
+                -coast.abs() * 1.5 + if self.crank > 0.0 { 120.0 } else { 0.0 }
+            } else if !self.ign_on || self.st_off {
+                // the game: ignition off or switched off by the starter
+                -0.01 * rpm
+            } else if self.st_crank && rpm <= self.idle {
+                // cranking under EngineData minimum: the starter's torque
+                self.phys.starter_torque
+            } else {
+                -0.05 * rpm
+            };
         }
         // x air density / 1.2102 (the engine's input +8: the session's air,
         // not the slipstream's)
         te *= self.rho / 1.2102;
+        // A crash's dead engine (lifeLeft <= 0, src/damage.rs) is not
+        // switched off: the engine step (20261209 FUN_14262e920) sets a
+        // power loss of 0.3 (engine+0x460) and blends the torque 70 % of the
+        // way from the dead drag d = -0.01 x rpm: (1 - 0.3) x (T - d) + d.
+        // (20260907 FUN_14237cf20 set engine+0x364 = 0.5 instead: half.)
+        if self.damage.engine_dead && !engine_dead_old() {
+            let d = -0.01 * rpm;
+            te = 0.7 * (te - d) + d;
+        }
+        // the ignition countdown, at the end of the engine step
+        if self.ign_timer > 0.0 {
+            self.ign_timer -= dt;
+            if self.ign_timer < 0.0 {
+                self.ign_on = true;
+                self.ign_timer = -1.0;
+            }
+        }
         te += ers_deploy;
         // an electric car's pack (the engine step, ~line 8025458 Sept):
         // P = rpm x 2pi/60 x torque / 1000 kW, / 0.8 drawn when driving,
@@ -2167,21 +2319,34 @@ impl RigCar {
         // engine-side angle from the new ratio for one step (FUN_1422dff90)
         // and the box input dips below zero - kept a GT2 RS's engine dead
         // for 6 s mid-launch. EVOVIEW_STALL_LATCH=1: the old latch.
-        if !self.running && !stall_latch() && !self.damage.engine_dead && self.crank <= 0.0 && rpm > self.idle * 0.4 {
-            self.running = true;
-        }
-        if !self.running {
-            self.stalled_for += dt;
-            if self.crank <= 0.0 && self.stalled_for > 1.0 && (self.clutch_e < 0.3 || self.gear == 0) && !self.damage.engine_dead {
-                self.crank = 1.0;
+        if start_old() {
+            if !self.running && !stall_latch() && !self.dead_stops() && self.crank <= 0.0 && rpm > self.idle * 0.4 {
+                self.running = true;
             }
-            if self.crank > 0.0 {
-                self.crank -= dt;
-                if rpm > self.idle * 0.4 || self.crank <= 0.0 {
-                    self.running = true;
-                    self.engine_w = self.engine_w.max(self.idle * 0.7 * tau / 60.0);
-                    self.crank = 0.0;
+            if !self.running {
+                self.stalled_for += dt;
+                if self.crank <= 0.0 && self.stalled_for > 1.0 && (self.clutch_e < 0.3 || self.gear == 0) && !self.dead_stops() {
+                    self.crank = 1.0;
                 }
+                if self.crank > 0.0 {
+                    self.crank -= dt;
+                    if rpm > self.idle * 0.4 || self.crank <= 0.0 {
+                        self.running = true;
+                        self.engine_w = self.engine_w.max(self.idle * 0.7 * tau / 60.0);
+                        self.crank = 0.0;
+                    }
+                }
+            }
+        } else {
+            // the game's engine is live whenever the ignition is on, the
+            // starter has not switched it off and the revs are over
+            // EngineData minimum - cranked there or pushed there (see
+            // `starter`); with EVOVIEW_STALL_LATCH=1 only on the starter
+            if !self.running && self.ign_on && !self.st_off && !self.dead_stops() && rpm > self.idle && (!stall_latch() || self.st_crank) {
+                self.running = true;
+            }
+            if !self.running {
+                self.stalled_for += dt;
             }
         }
         self.rpm = rpm.min(self.limiter);
@@ -3906,7 +4071,7 @@ impl RigCar {
         // our corner 1 is front-left
         let left = at.dot(side) * self.anchor[1].x.signum() > 0.0;
         if self.damage.hit(kmh, n.normalize_or_zero().dot(fw), at.dot(fw) > 0.0, left) {
-            if self.damage.engine_dead {
+            if self.dead_stops() {
                 self.running = false;
                 self.crank = 0.0;
             }
@@ -4263,6 +4428,24 @@ fn aero_static() -> bool {
     *V.get_or_init(|| crate::envc::var("EVOVIEW_RIG_AERO_LIVE").is_ok_and(|v| v == "0"))
 }
 
+/// EVOVIEW_START_OLD=1: evoview's old starter - one press cranks for up
+/// to a second with 120 N m (less 1.5 x |coast|) until 0.4 x idle, the
+/// engine restarts by itself a second after a stall with the clutch in or
+/// in neutral, a stalled engine drags at 1.5 x |coast| and the revs coming
+/// back above 0.4 x idle restart it. The game's (default): see `starter`.
+pub fn start_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_START_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_ENGINE_DEAD_OLD=1: an engine killed by a crash (src/damage.rs)
+/// stops for good, evoview's old behaviour. The game's (default) keeps it
+/// running on 70 % (see `dead_engine`).
+fn engine_dead_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_ENGINE_DEAD_OLD").is_ok_and(|v| v != "0"))
+}
+
 /// EVOVIEW_STALL_LATCH=1: a stalled engine stays off until the starter (or
 /// the automatic restart a second later with the clutch in), whatever the
 /// revs do - evoview's old behaviour; the game's comes back with the revs.
@@ -4348,6 +4531,16 @@ pub fn pad_test(rc: &mut RigCar) {
     }
     // EVOVIEW_PAD_STATIC=1: the car at rest only
     if crate::envc::var_os("EVOVIEW_PAD_STATIC").is_some() {
+        return;
+    }
+    // EVOVIEW_PAD_COLDSTART=1: ignition off, then a cold start at rest
+    if crate::envc::var_os("EVOVIEW_PAD_COLDSTART").is_some() {
+        pad_cold_start(rc, &g, &mut acc);
+        return;
+    }
+    // EVOVIEW_PAD_OVERREV=1: a forced money-shift into 1st
+    if crate::envc::var_os("EVOVIEW_PAD_OVERREV").is_some() {
+        pad_overrev(rc, &g, &mut acc);
         return;
     }
     // EVOVIEW_PAD_CIRCLE_ONLY=1: straight to the closed-loop circles
@@ -4605,6 +4798,97 @@ pub fn pad_test(rc: &mut RigCar) {
 
 /// The closed-loop circles (pad_circle); EVOVIEW_PAD_CIRCLE=0 skips them,
 /// EVOVIEW_PAD_CIRCLE_R="50,150": the radii, m
+/// The engine at rest in neutral: the ignition off until it stops, then on
+/// and a driver on the starter - a press as soon as the ignition is live
+/// and again every 0.5 s while it has not caught (`press`), or the button
+/// held throughout (`hold`). Times from the ignition switched on.
+fn pad_cold_start(rc: &mut RigCar, g: &Ground, acc: &mut f32) {
+    // in neutral on the handbrake, the auto box off
+    rc.auto_box = false;
+    rc.gear = 0;
+    let c = Controls { handbrake: true, h_gear: Some(0), ..Default::default() };
+    let rpm = |rc: &RigCar| rc.engine_w * 60.0 / std::f32::consts::TAU;
+    for _ in 0..(1.0 / DT) as usize {
+        rc.step(&c, DT, g, acc);
+    }
+    let idle0 = rpm(rc);
+    println!("PAD cold start: {} - starter {:.0} N m, ignition {:.2} s, engine inertia {:.3} kg m^2, minimum {:.0} rpm, running at {:.0} rpm, gear {} clutch {:.2}",
+             rc.phys.screen_name, rc.phys.starter_torque, rc.phys.ignition_time, rc.phys.engine_inertia, rc.idle, idle0, rc.gear, rc.clutch_e);
+    for hold in [false, true] {
+        rc.ignition(false);
+        rc.running = false;
+        let mut t = 0.0;
+        while rpm(rc) > 1.0 && t < 20.0 {
+            rc.step(&c, DT, g, acc);
+            t += DT;
+        }
+        let spin_down = t;
+        rc.engine_w = 0.0;
+        rc.ignition(true);
+        let (mut t, mut last, mut presses) = (0.0f32, -10.0f32, 0);
+        let (mut t_live, mut t_catch, mut peak) = (None, None, 0.0f32);
+        let mut trace = Vec::new();
+        while t < 6.0 {
+            let live = rc.ign_on || crate::envc::var_os("EVOVIEW_START_OLD").is_some();
+            let press = !rc.running && live && (hold || t - last >= 0.5);
+            if press && (!hold || presses == 0) {
+                last = t;
+                presses += 1;
+            }
+            rc.step(&Controls { starter: press, ..c }, DT, g, acc);
+            t += DT;
+            if t_live.is_none() && rc.ign_on {
+                t_live = Some(t);
+            }
+            if t_catch.is_none() && rc.running {
+                t_catch = Some(t);
+            }
+            peak = peak.max(rpm(rc));
+            trace.push((t, rpm(rc)));
+        }
+        let fin = rpm(rc);
+        // settled: within 2 % of the final revs from then on
+        let t_idle = trace.iter().rev().take_while(|(_, r)| (r - fin).abs() <= 0.02 * fin.max(1.0)).last().map(|p| p.0);
+        let at = |x: f32| trace.iter().find(|p| p.0 >= x).map_or(0.0, |p| p.1);
+        println!("PAD cold start ({}): stopped in {spin_down:.2} s; ignition live at {:?} s, caught at {:?} s after {presses} press(es), settled {:.0} rpm at {:?} s (peak {peak:.0}); rpm at 0.1/0.2/0.3/0.5/1/2 s {:.0}/{:.0}/{:.0}/{:.0}/{:.0}/{:.0}",
+                 if hold { "hold" } else { "press" }, t_live.map(|x| (x * 1000.0).round() / 1000.0), t_catch.map(|x| (x * 1000.0).round() / 1000.0), fin,
+                 t_idle.map(|x| (x * 100.0).round() / 100.0), at(0.1), at(0.2), at(0.3), at(0.5), at(1.0), at(2.0));
+    }
+    // the starter pressed with the engine running: switched off
+    for _ in 0..(1.0 / DT) as usize {
+        rc.step(&c, DT, g, acc);
+    }
+    let r0 = rpm(rc);
+    rc.step(&Controls { starter: true, ..c }, DT, g, acc);
+    let mut t = 0.0;
+    while t < 3.0 {
+        rc.step(&c, DT, g, acc);
+        t += DT;
+    }
+    println!("PAD starter pressed while running at {r0:.0} rpm: after 3 s {:.0} rpm, running {}", rpm(rc), rc.running);
+}
+
+/// A money-shift: full throttle to 150 km/h on the auto box, then 1st forced
+/// in (the box's protection bypassed), clutch shut, 1 s off the throttle.
+fn pad_overrev(rc: &mut RigCar, g: &Ground, acc: &mut f32) {
+    let mut t = 0.0;
+    while rc.speed() * 3.6 < 150.0 && t < 40.0 {
+        rc.step(&Controls { throttle: 1.0, ..Default::default() }, DT, g, acc);
+        t += DT;
+    }
+    let (kmh, from) = (rc.speed() * 3.6, rc.gear);
+    rc.auto_box = false;
+    rc.shift = None;
+    rc.gear = 1;
+    let mut peak = 0.0f32;
+    for _ in 0..(1.0 / DT) as usize {
+        rc.step(&Controls::default(), DT, g, acc);
+        peak = peak.max(rc.engine_w * 60.0 / std::f32::consts::TAU);
+    }
+    println!("PAD over-rev: {} forced from gear {from} into 1st at {kmh:.0} km/h: engine peak {peak:.0} rpm (limiter {:.0}), {:.0} km/h after 1 s, running {}, engine dead {}, damage {:?}",
+             rc.phys.screen_name, rc.limiter, rc.speed() * 3.6, rc.running, rc.damage.engine_dead, rc.damage.zones);
+}
+
 fn pad_circles(rc: &mut RigCar, g: &Ground, acc: &mut f32) {
     if crate::envc::var("EVOVIEW_PAD_CIRCLE").is_ok_and(|v| v == "0") {
         return;
@@ -5349,6 +5633,9 @@ pub fn gear_test(rc: &mut RigCar) {
     println!("GEAR H: clutch dumped at idle {}", state(rc));
     run(rc, h(0, 1.0, 0.0), 2.0);
     println!("GEAR H: neutral, clutch in, after 2 s {}", state(rc));
+    run(rc, Controls { starter: true, ..h(0, 1.0, 0.0) }, DT);
+    run(rc, h(0, 1.0, 0.0), 2.0);
+    println!("GEAR H: starter pressed, after 2 s {}", state(rc));
     // 5. reverse: stopped, clutch in, R, ease out
     rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
     rc.gear = 0;
