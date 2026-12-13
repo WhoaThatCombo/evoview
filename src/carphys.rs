@@ -1220,7 +1220,7 @@ fn apply_perf_mode(vfs: &mut Vfs, p: &mut Physics, ix: usize) {
     if let Some(m) = awd {
         let base = p.awd.get_or_insert_with(Default::default);
         if m.front.is_some() || m.centre.is_some() || m.rear.is_some() {
-            (base.front, base.centre, base.rear, base.front_share) = (m.front, m.centre, m.rear, m.front_share);
+            (base.front, base.centre, base.rear, base.front_share, base.centre_ty) = (m.front, m.centre, m.rear, m.front_share, m.centre_ty);
         }
         if !m.clutches.is_empty() {
             base.clutches = m.clutches;

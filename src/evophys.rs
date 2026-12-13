@@ -1008,16 +1008,27 @@ fn lut_lin(l: &[(f32, f32)], x: f32) -> f32 {
 /// An AWD drivetrain as its data has it: DrivetrainData f15
 /// AWDDifferentialsData {1 frontDiff, 3 centerDiff, 2 rearDiff} (centre
 /// f13 front_share) and f45 AWDVectoringClutch {1 position, 2 preload, 3
-/// controllers}. The game joins each clutch's wheel shaft to the gearbox
-/// output (init near 0x1422a52a0): position 1 the centre coupling, 2 / 3
-/// the rear left / right wheels. Clutch lock torque = preload + its
-/// controller (N m).
+/// controllers}.
+///
+/// The game keeps a table of four clutches, one per wheel (FL FR RL RR),
+/// each between that wheel's shaft and the gearbox output shaft (init
+/// FUN_1422e3e00; 20261209 build FUN_1425459b0). All four start locked;
+/// an AWD (tractionType 3) opens the two front ones, an AWDF (4) the two
+/// rear ones. A data clutch's `position` is its index in that table - the
+/// wheel, 0 FL, 1 FR, 2 RL, 3 RR - and only a clutch with controllers is
+/// switched on: its slip torque (FUN_1422e99a0) is controller x dw /
+/// (|dw| + 1), dw the box output's speed minus the wheel's. The preload is
+/// stored and then overwritten by the controller's first output. A
+/// FourWD (2) never steps the clutches.
 #[derive(Clone, Debug, Default)]
 pub struct Awd {
     pub front: Option<Diff>,
     pub centre: Option<Diff>,
     pub rear: Option<Diff>,
     pub front_share: f32,
+    /// the centre diff's DifferentialType as the data has it (0 LSD, 1
+    /// Spool, 2 Torsen, 3 EpicyclicTorsen, 4 EpicyclicLSD)
+    pub centre_ty: u32,
     pub clutches: Vec<AwdClutch>,
 }
 
@@ -1028,9 +1039,21 @@ pub struct AwdClutch {
     pub ctrl: DynCtrl,
     /// the last lock torque, N m
     pub lock: f32,
+    /// the slip torque on the wheel, N m: worked out at the end of one
+    /// step, applied at the start of the next (clutch +0xc)
+    pub torque: f32,
 }
 
 impl Awd {
+    /// An epicyclic centre diff's (type 3 / 4) front : rear torque ratio,
+    /// share / (1 - share), as the loader keeps it (FUN_1422e1160, diff
+    /// +0x10); None for the others, which split evenly.
+    pub fn epicyclic(&self) -> Option<f64> {
+        let spool = self.centre.map_or(false, |c| c.kind == DiffKind::Spool);
+        ((self.centre_ty == 3 || self.centre_ty == 4) && !spool && self.front_share > 0.0 && self.front_share < 1.0)
+            .then(|| (self.front_share / (1.0 - self.front_share)) as f64)
+    }
+
     /// `dd` the DrivetrainData message
     pub fn read(d: &[u8], a: usize, b: usize) -> Option<Awd> {
         Awd::read_fields(d, a, b, 15, 45)
@@ -1054,6 +1077,7 @@ impl Awd {
                             2 => out.rear = Some(df),
                             3 => {
                                 out.front_share = f32_at(d, m, n, 13).unwrap_or(0.0);
+                                out.centre_ty = f32_at(d, m, n, 4).unwrap_or(0.0) as u32;
                                 out.centre = Some(df);
                             }
                             _ => {}
