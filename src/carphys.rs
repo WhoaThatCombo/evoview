@@ -276,6 +276,9 @@ pub struct Physics {
     /// max_between_lsd_and_elsd (then max(ramp x input torque, it))
     pub lock_ctrl: [Option<crate::evophys::DynCtrl>; 3],
     pub lock_max_between: bool,
+    /// SuspensionsData f60 dampers_controller, kept only when both
+    /// coilovers set f10 has_active_damper (as the game: FUN_1426a9510)
+    pub active_dampers: Option<crate::evophys::ActiveDampers>,
     /// DrivetrainData f46 / f47 / f102..f104: the driveline's twist
     pub torsion: Option<crate::evophys::Torsion>,
     /// CarData f9, the chassis' box colliders (the floor planks)
@@ -1191,6 +1194,7 @@ fn apply_perf_mode(vfs: &mut Vfs, p: &mut Physics, ix: usize) {
     let mut name = String::new();
     let mut awd: Option<crate::evophys::Awd> = None;
     let mut boost = None;
+    let mut damper_gain = 1.0f32;
     fields(&cd, a, b, |f, v| match (f, v) {
         (11, Val::Bytes(x, y)) => name = text(&cd, (x, y)),
         (1, Val::Bytes(x, y)) => {
@@ -1205,8 +1209,15 @@ fn apply_perf_mode(vfs: &mut Vfs, p: &mut Physics, ix: usize) {
         (3, Val::Bytes(x, y)) => s.damp.push(scalars(&cd, x, y)),
         (12, Val::Bytes(x, y)) => s.diff = scalars(&cd, x, y),
         (10, Val::Bytes(x, y)) => boost = f32_of(&cd, x, y, 10),
+        (15, Val::Bytes(x, y)) => damper_gain = f32_of(&cd, x, y, 1).unwrap_or(0.0),
         _ => {}
     });
+    // f15 active_damper_settings {1 gain}: the mode's multiplier on the
+    // active dampers' four gains (FUN_1424736b0 -> FUN_1426a9910; a mode
+    // without one keeps 1, the record's default at 0x14244d8f2)
+    if let Some(ad) = p.active_dampers.as_mut() {
+        ad.gain = damper_gain as f64;
+    }
     // dampers per wheel as the setup's (FL FR RL RR); one entry = all four
     if s.damp.len() == 1 {
         s.damp = vec![s.damp[0]; 4];
@@ -1816,6 +1827,7 @@ impl Physics {
             awd: None,
             lock_ctrl: [None, None, None],
             lock_max_between: false,
+            active_dampers: None,
             torsion: None,
             box_colliders: Vec::new(),
             coast: Vec::new(),
@@ -1845,6 +1857,8 @@ impl Physics {
         };
         let n = d.len();
         let mut geo_paths: [Option<String>; 2] = [None, None];
+        let mut active_axle = [false; 2];
+        let mut active_ctrl: Option<Result<crate::evophys::ActiveDampers, String>> = None;
         let mut engine_path = None;
         let mut engine_inline: Option<(usize, usize)> = None;
         let mut gearbox_path = None;
@@ -1897,7 +1911,14 @@ impl Physics {
                         p.damper_lut[(g - 8) as usize] = sub(&d, a, b, 6).and_then(|r| sub(&d, r.0, r.1, 13))
                             .map(|r| text(&d, r)).filter(|t| !t.is_empty());
                         p.coil[(g - 8) as usize].arb = arb;
+                        // CoiloverData f10 has_active_damper
+                        fields(&d, a, b, |f, v| {
+                            if let (10, Val::Varint(x)) = (f, v) {
+                                active_axle[(g - 8) as usize] = x != 0;
+                            }
+                        });
                     }
+                    (60, Val::Bytes(a, b)) => active_ctrl = Some(crate::evophys::ActiveDampers::read(&d, a, b)),
                     (18 | 19, Val::Bytes(a, b)) => {
                         p.coil[(g - 18) as usize].arb = f32_of(&d, a, b, 1).unwrap_or(0.0);
                     }
@@ -1941,6 +1962,19 @@ impl Physics {
                 _ => {}
             }
         });
+        // active dampers as the game takes them (FUN_1426a9510): both
+        // coilovers flagged and a dampers_controller, or the car is passive
+        if active_axle[0] || active_axle[1] {
+            match active_ctrl {
+                _ if active_axle[0] != active_axle[1] => p.notes.push("active dampers on one axle only: both axles stay passive".into()),
+                None => p.notes.push("active damper coilovers without dampers_controller: dampers stay passive".into()),
+                Some(Err(e)) => p.notes.push(format!("active dampers not used ({e}): dampers stay passive")),
+                Some(Ok(ad)) => {
+                    p.notes.push(format!("active dampers: gains wheel {} heave {} roll {} pitch {}", ad.gains[0], ad.gains[1], ad.gains[2], ad.gains[3]));
+                    p.active_dampers = Some(ad);
+                }
+            }
+        }
         // geometry kept in its own file when CarData does not inline it
         for a in 0..2 {
             if p.geo[a].kind == SuspKind::None {
