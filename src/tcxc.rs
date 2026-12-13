@@ -14,8 +14,12 @@
 //!     row; on a hasTC2 car the keep-the-cut level fn (FUN_1426335b0 /
 //!     FUN_142381a40) and the TC2 cut FUN_1426334a0 / FUN_142381930: cut =
 //!     (maxCutLevel - minCutLevel) x tc2 / levels + minCutLevel;
-//!   - TC step FUN_1426336a0 (gas multiplier car+0xfb8, kept between steps
-//!     by the car: the step writes it only on an update or while active);
+//!   - TC step FUN_1426336a0 (gas multiplier car+0xfb8 = engine+0x438,
+//!     the engine at car+0xb80 = drivetrain+0x4a0; the step writes it only
+//!     on an update or while active, and the engine step FUN_14262e920,
+//!     called by the drivetrain's FUN_14254b190 every step, multiplies the
+//!     gas by it and then sets it back to 1 unconditionally - so a step
+//!     that writes nothing leaves the gas x1, not the last value);
 //!   - the TC's inputs in the car step FUN_14247a350 (0x14247a6e8 ..
 //!     0x14247aa4c): max slip ratio from 0, max |slip angle|, a 2WD car's
 //!     driven wheels, an AWD car's rears; the oversteer measure |a_RR +
@@ -271,9 +275,9 @@ impl Worst {
 /// hasTC2 car), the game's step against evoview's Tc::step over a grid of
 /// slip ratio / slip angle / oversteer / yaw acceleration / speed / gas
 /// (each state held 3 steps, so updates and holds both run) and a smooth
-/// random drive through the same ranges. Above both sides' speed floor
-/// (evoview's 1.5 m/s floor and hold-at-1 below it are a known, separate
-/// difference).
+/// random drive through the same ranges, from a standstill up through
+/// minSpeedKmh (the game's only floor). The multiplier starts each step at
+/// 1: the engine step resets it after use (see the header).
 #[test]
 #[ignore]
 fn tcxc_fleet() {
@@ -311,9 +315,11 @@ fn tcxc_fleet() {
                     g.set_level_keep_cut(lv as i32);
                     g.set_tc2(tc2, tc0.min_cut, tc0.max_cut);
                 }
-                let floor = (tc0.min_speed).max(1.5) + 0.5;
+                let floor = 0.0f32;
                 let mut out = 1.0f32;
                 let mut cmp = |g: &mut GameTc, ev: &mut Tc, v: f32, sr: f32, al: f32, os: f32, ya: f32, gas: f32, w: &mut Worst, out: &mut f32| {
+                    // FUN_14262e920: engine+0x438 = 1 after each use
+                    *out = 1.0;
                     g.step(dt, v, sr, al, os, ya, gas, out);
                     let e = ev.step(dt, v, sr, al, gas, os, ya);
                     if *out < 0.98 {
@@ -324,7 +330,7 @@ fn tcxc_fleet() {
                     }
                     w.add(e, *out, || format!("{car} L{lv} tc2 {tc2}: v {v:.1} sr {sr} a {:.1} deg os {os} ya {ya} gas {gas} -> game {:.4} evoview {e:.4}", al.to_degrees(), *out));
                 };
-                for &v in &[floor, 40.0f32] {
+                for &v in &[floor, 0.5 * tc0.min_speed, tc0.min_speed + 0.5, 40.0f32] {
                     for &sr in &srs {
                         for &a in &als {
                             let al = a.to_radians();
