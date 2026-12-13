@@ -3590,7 +3590,8 @@ impl RigCar {
         let mut a = self.aero;
         if m.pts.len() >= 4 {
             if let Some([fh, rh]) = self.aero_heights(&cp, &m.pts) {
-                let d = m.delta(fh, rh);
+                let yaw = self.aero_yaw(&m.pts);
+                let d = m.delta(fh, rh, &yaw);
                 self.aero_dbg = [fh, rh];
                 for i in 0..3 {
                     a[i] += d[i];
@@ -3612,6 +3613,22 @@ impl RigCar {
             }
         }
         a.map(|x| x.max(0.0))
+    }
+
+    /// Each aero point's yaw angle, degrees: FUN_1423f8f40 (20260907) takes
+    /// the point's velocity (the body's velocity at the point, plus a wind
+    /// term - none here), turns it into the body frame and stores atan(x /
+    /// z) x 57.29578 at +0xa8 (0 when z is 0), which the lift's yaw factor
+    /// reads (lapsim::yaw_factor). atan, not atan2: reversing reads as small.
+    fn aero_yaw(&self, pts: &[Vec3]) -> Vec<f32> {
+        let r = self.rot();
+        let rt = r.transpose();
+        pts.iter()
+            .map(|&p| {
+                let v = rt * (self.v + self.w.cross(r * p));
+                if v.z == 0.0 { 0.0 } else { (v.x as f64 / v.z as f64).atan().to_degrees() as f32 }
+            })
+            .collect()
     }
 
     /// A body-frame point's (CG-relative) height over the tyres' contact
