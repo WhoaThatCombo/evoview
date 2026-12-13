@@ -170,7 +170,19 @@ pub struct RigCar {
     /// the CG, relative to the mesh origin
     anchor: [Vec3; 4],
     cg_local: Vec3,
+    /// the springs' travel with the car at rest on its wheels
     x_static: [f32; 4],
+    /// the travel with the hub on its anchor: 0 with the anchors at the
+    /// data's design points (`design`), else x_static (the anchors are the
+    /// car at rest)
+    x_ref: [f32; 4],
+    design: bool,
+    /// the centre of mass over the ground at rest, and the body's pitch
+    /// there (rad about x: nose down +)
+    rest_h: f32,
+    rest_pitch: f32,
+    /// the body mesh's pitch on the chassis body (bodyMeshOffset), rad
+    mesh_pitch: f32,
     coil: [Coilover; 2],
     arb: [f32; 2],
     /// coilover motion ratio per axle (spring compression per m of wheel
@@ -256,10 +268,6 @@ pub struct RigCar {
     boxes: Vec<crate::carphys::BoxCollider>,
     /// floor contacts solved so far
     pub floor_hits: u32,
-    /// the boxes raised along the body's up, m, and the time left before
-    /// they are measured and switched on (floor_ground())
-    pub floor_lift: f32,
-    floor_wait: f32,
     pub lock_out: [Option<f32>; 3],
     /// each turbo's boost controller, stepped (EVOVIEW_TURBO_STATIC: the
     /// old static estimate)
@@ -368,7 +376,7 @@ impl RigCar {
     /// 3 RL; +X left, +Z forward); `cg_h`: CG height above the ground.
     /// The CG's height over the car's ground origin at rest.
     pub fn cg_height(&self) -> f32 {
-        self.cg_local.y
+        self.rest_h
     }
 
     pub fn new(p: &crate::carphys::Physics, centres: [Vec3; 4], cg_h: f32, max_steer: f32, front_share: f32, aero: [f32; 3]) -> RigCar {
@@ -422,6 +430,39 @@ impl RigCar {
             }
             x_static[k] = 0.5 * (lo + hi);
         }
+        // Where the car stands. The game hangs each hub's design point from
+        // the centre of mass at (+-track / 2, base_y, the wheelbase's split)
+        // (FUN_1424123d0 / FUN_14242b210, susp+0x420) and counts the
+        // coilover's travel from its length there (FUN_142410eb0 /
+        // FUN_142433870, susp+0x590), with the collar inside the spring
+        // (FUN_1423f7540) - so the collars set the ride height, and the car
+        // rests x_static off the design points (296 GT3: 47 / 89 mm of
+        // droop), nose up or down as the two axles differ. The wheels' mesh
+        // centres are not that: the mesh hangs on the body by bodyMeshOffset.
+        let design = crate::carphys::design_ride() && p.ac1.is_none() && p.base_y.iter().any(|b| *b != 0.0);
+        let (mut centres, mut cg_local, mut x_ref) = (centres, cg_local, x_static);
+        let (mut rest_h, mut rest_pitch, mut mesh_pitch) = (cg_h, 0.0, 0.0);
+        if design {
+            // the centre of mass over each axle's ground: the loaded radius,
+            // the hub's design height, the spring's travel
+            let h = [0, 1].map(|ax| {
+                let share = if ax == 0 { cgf } else { 1.0 - cgf };
+                let load = (mass * share * 0.5 + m_unsprung[ax]) * G;
+                radius[ax] - load / tyre[ax].map_or(250_000.0, |t| t.rate).max(50_000.0) - p.base_y[ax] - x_static[ax * 2]
+            });
+            rest_h = (h[1] + (h[0] - h[1]) * cgf).clamp(0.1, 1.2);
+            rest_pitch = -((h[0] - h[1]) / wb).atan();
+            if let Some((pos, pitch)) = p.mesh_offset.filter(|m| m.0.y < -0.05) {
+                cg_local.y = -pos.y;
+                mesh_pitch = pitch;
+            } else {
+                cg_local.y = rest_h;
+            }
+            for k in 0..4 {
+                centres[k].y = cg_local.y + p.base_y[k / 2];
+            }
+            x_ref = [0.0; 4];
+        }
         if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
             let kw: Vec<String> = (10..=80).step_by(5).map(|r| {
                 let rpm = r as f32 * 100.0;
@@ -433,6 +474,28 @@ impl RigCar {
             eprintln!("RIGINFO toe_gain {:?} deg/10cm camber_gain {:?} deg/10cm base_y {:?} radius {:?} camber {camber:?} unsprung {m_unsprung:?} mass {mass:.0} cgf {cgf:.3} cg_h {cg_h:.2} inertia {inertia:?} arb {:?} mr {mr:?} geo {:?} x_static {x_static:?} anchors {centres:?}", [p.geo[0].toe_gain().to_degrees() * 0.1, p.geo[1].toe_gain().to_degrees() * 0.1], [p.geo[0].camber_gain().to_degrees() * 0.1, p.geo[1].camber_gain().to_degrees() * 0.1], p.base_y, [tyre[0].map(|t| t.radius), tyre[1].map(|t| t.radius)], [p.coil[0].arb, p.coil[1].arb], [(p.geo[0].kind, p.geo[0].coil.is_some(), p.geo[0].low.is_some()), (p.geo[1].kind, p.geo[1].coil.is_some(), p.geo[1].low.is_some())]);
         }
         let gears = if p.gears.is_empty() { vec![3.2, 2.1, 1.5, 1.2, 1.0, 0.85] } else { p.gears.clone() };
+        let mut links = crate::rigwish::Links::enabled()
+            .then(|| {
+                let l = crate::rigwish::Links::new(mass, inertia, m_unsprung, [&p.geo[0], &p.geo[1]], &centres, cg_local, x_ref, mr, radius);
+                if l.is_none() {
+                    println!("RIG links: not double wishbones front and rear ({:?} / {:?}): the explicit integrator", p.geo[0].kind, p.geo[1].kind);
+                }
+                l.map(Box::new)
+            })
+            .flatten();
+        // on the rods from the design points the hub takes what the game
+        // gives it there - static_camber, and toe_out_linear on the tie
+        // rod (FUN_142231810 -> susp+0x98 / +0xa0, FUN_142413050) - and
+        // the linkage brings them to the setup's camber and toe at ride
+        // height. (Without the rods: the setup's own, at rest, with the
+        // geometry's first-order gains about it.)
+        let (camber, toe) = match links.as_mut().filter(|_| design) {
+            Some(l) => {
+                l.set_toe_linear([0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].toe_out_linear, |a| a.1)));
+                ([0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians()), [0.0; 2])
+            }
+            None => (camber, toe),
+        };
         RigCar {
             cg: Vec3::ZERO,
             q: Quat::IDENTITY,
@@ -484,6 +547,11 @@ impl RigCar {
             anchor: centres,
             cg_local,
             x_static,
+            x_ref,
+            design,
+            rest_h,
+            rest_pitch,
+            mesh_pitch,
             coil,
             // EVOVIEW_RIG_ARB_SCALE="front,rear": diagnostic multipliers
             arb: {
@@ -552,8 +620,6 @@ impl RigCar {
             torsion: p.torsion.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_TORSION").is_none()),
             boxes: if crate::envc::var_os("EVOVIEW_NO_BOXES").is_none() { p.box_colliders.clone() } else { Vec::new() },
             floor_hits: 0,
-            floor_lift: 0.0,
-            floor_wait: 1.0,
             lock_out: [None; 3],
             turbo_ctrl: p.turbos.iter().map(|t| Some(t.dyn_ctrl.clone()).filter(|c| !c.is_empty() && crate::envc::var_os("EVOVIEW_TURBO_STATIC").is_none())).collect(),
             turbo_target: vec![None; p.turbos.len()],
@@ -615,15 +681,7 @@ impl RigCar {
             damage: crate::damage::Damage::new(p.susp_damage, p.mass.to_bits() ^ (crate::envc::var("EVOVIEW_DAMAGE_SEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0x5eed))),
             phys: p.clone(),
             ode: crate::rigode::OdeRig::enabled().then(|| Box::new(crate::rigode::OdeRig::new(mass, inertia, m_unsprung, &centres, cg_local))),
-            links: crate::rigwish::Links::enabled()
-                .then(|| {
-                    let l = crate::rigwish::Links::new(mass, inertia, m_unsprung, [&p.geo[0], &p.geo[1]], &centres, cg_local, x_static, mr, radius);
-                    if l.is_none() {
-                        println!("RIG links: not double wishbones front and rear ({:?} / {:?}): the explicit integrator", p.geo[0].kind, p.geo[1].kind);
-                    }
-                    l.map(Box::new)
-                })
-                .flatten(),
+            links,
             f_tyres: Vec3::ZERO,
         }
     }
@@ -637,12 +695,15 @@ impl RigCar {
         self.cg - self.rot() * self.cg_local
     }
 
+    /// The body mesh's axes: the chassis body's, pitched by bodyMeshOffset.
     pub fn forward(&self) -> Vec3 {
-        self.rot() * Vec3::Z
+        let (s, c) = self.mesh_pitch.sin_cos();
+        self.rot() * Vec3::new(0.0, -s, c)
     }
 
     pub fn up(&self) -> Vec3 {
-        self.rot() * Vec3::Y
+        let (s, c) = self.mesh_pitch.sin_cos();
+        self.rot() * Vec3::new(0.0, c, s)
     }
 
     pub fn left(&self) -> Vec3 {
@@ -653,13 +714,12 @@ impl RigCar {
     /// on its static ride.
     pub fn place(&mut self, origin: Vec3, yaw: f32) {
         self.q = Quat::from_rotation_y(yaw);
-        self.cg = origin + self.rot() * self.cg_local;
+        self.cg = origin + self.rot() * Vec3::new(self.cg_local.x, self.rest_h, self.cg_local.z);
+        self.q = self.q * Quat::from_rotation_x(self.rest_pitch);
         self.v = Vec3::ZERO;
         self.w = Vec3::ZERO;
         self.acc_prev = Vec3::ZERO;
         self.fx_v = Vec3::ZERO;
-        self.floor_lift = 0.0;
-        self.floor_wait = 1.0;
         for k in 0..4 {
             self.c[k].x = self.x_static[k];
             self.c[k].xv = 0.0;
@@ -686,7 +746,7 @@ impl RigCar {
         self.engine_w = self.idle * std::f32::consts::TAU / 60.0;
         let (cg, q) = (self.cg, self.q);
         if let Some(l) = self.links.as_mut() {
-            l.reset(cg, q);
+            l.reset(cg, q, [0, 1, 2, 3].map(|k| self.x_static[k] - self.x_ref[k]));
         }
     }
 
@@ -694,7 +754,7 @@ impl RigCar {
     /// the road, in the highest gear that keeps the engine over 40 % of the
     /// limiter, clutch in (a rolling start).
     pub fn roll(&mut self, v: f32) {
-        self.v = self.rot() * Vec3::Z * v;
+        self.v = self.forward() * v;
         for k in 0..4 {
             self.c[k].omega = v / self.radius(k).max(0.1);
         }
@@ -877,8 +937,9 @@ impl RigCar {
                 self.mz_n = 0;
                 self.mz_front = 0.0;
                 self.ffb_fx = Default::default();
+                let rest = [0, 1, 2, 3].map(|k| self.x_static[k] - self.x_ref[k]);
                 if let Some(l) = self.links.as_mut() {
-                    l.reset(self.cg, self.q);
+                    l.reset(self.cg, self.q, rest);
                 }
             }
             // the FFB's road effects at the game's rate (fn 0x14222d4f0):
@@ -1635,7 +1696,7 @@ impl RigCar {
             let ax = k / 2;
             let kn = kin.as_ref().map(|kk| kk[k]);
             let anchor_w = kn.map_or(o + r * self.anchor[k], |kn| kn.href);
-            let rel = self.c[k].x - self.x_static[k];
+            let rel = self.c[k].x - self.x_ref[k];
             let hub = kn.map_or(anchor_w + up * rel, |kn| kn.hub);
             self.c[k].hub = hub;
             let hub_v = kn.map_or(self.v + self.w.cross(hub - self.cg) + up * self.c[k].xv, |kn| kn.v);
@@ -2126,7 +2187,7 @@ impl RigCar {
                 w: self.w,
                 cg_local: self.cg_local,
                 anchor: &self.anchor,
-                x_static: &self.x_static,
+                x_static: &self.x_ref,
                 x: self.c.map(|c| c.x),
                 xv: self.c.map(|c| c.xv),
                 f_body,
@@ -2263,11 +2324,42 @@ impl RigCar {
             for sx in [-1.0f32, 0.0, 1.0] {
                 for sz in [-1.0f32, 0.0, 1.0] {
                     let (y, z) = (-h.y, sz * h.z);
-                    out.push((i, self.cg + r * (b.center + Vec3::new(sx * h.x, y * c - z * s + self.floor_lift, y * s + z * c))));
+                    out.push((i, self.cg + r * (b.center + Vec3::new(sx * h.x, y * c - z * s, y * s + z * c))));
                 }
             }
         }
         out
+    }
+
+    /// The game's ride heights, m (front, rear): its two pickup points - at
+    /// x 0, pickupFrontHeight / pickupRearHeight from the centre of mass, the
+    /// axle's z (car+0x91c0 / +0x91d8) - over the ground (FUN_14221fe20 ->
+    /// FUN_142403910: over the planes through the tyres' contacts; here over
+    /// the ground under the point). None without the data.
+    pub fn ride_heights(&self, ground: &Ground) -> Option<[f32; 2]> {
+        if self.phys.pickup_h == [0.0; 2] {
+            return None;
+        }
+        let r = self.rot();
+        let mut out = [0.0; 2];
+        for ax in 0..2 {
+            let z = 0.5 * (self.anchor[ax * 2].z + self.anchor[ax * 2 + 1].z) - self.cg_local.z;
+            let p = self.cg + r * Vec3::new(0.0, self.phys.pickup_h[ax], z);
+            let g = ground.probe(p.x, p.z, p.y + 0.5)?;
+            out[ax] = (p.y - g.y) * g.n.y;
+        }
+        Some(out)
+    }
+
+    /// Each wheel's camber against the body, degrees (top inboard -), where
+    /// the rods hold the hub; None without them.
+    pub fn link_camber(&self) -> Option<[f32; 4]> {
+        let kin = self.links.as_ref()?.kin();
+        let r = self.rot();
+        Some([0usize, 1, 2, 3].map(|k| {
+            let roll = (kin[k].rot * Vec3::X).dot(r * Vec3::Y).clamp(-1.0, 1.0).asin();
+            (if k % 2 == 1 { self.camber[k / 2] } else { -self.camber[k / 2] } - roll).to_degrees() * if k % 2 == 1 { 1.0 } else { -1.0 }
+        }))
     }
 
     /// The least gap between the floor boxes and the ground (m; negative:
@@ -2288,23 +2380,12 @@ impl RigCar {
     /// Here: the box bottoms sampled against the ground under them, the 4
     /// deepest a box, each one of ODE's soft contact rows solved by itself.
     ///
-    /// Not the game's: the boxes hang from the centre of mass, and where
-    /// this rig's car stands lower than the game's they reach the road at
-    /// rest (296 GT3: the nose of its plank carried the front axle, 200-0 in
-    /// 190 m). So they wait a second after the car is placed, and are then
-    /// raised to clear the ground it stands on by 5 mm if they do not.
+    /// The boxes hang from the centre of mass, so they are where the game's
+    /// are only with the car standing where the game's does (RigCar::new,
+    /// `design`): with the wheels' mesh centres as its rest the 296 GT3's
+    /// plank was 33 mm under the road.
     fn floor_ground(&mut self, ground: &Ground, dt: f32) {
         if self.boxes.is_empty() {
-            return;
-        }
-        if self.floor_wait > 0.0 {
-            self.floor_wait -= dt;
-            if self.floor_wait <= 0.0 {
-                if let Some(gap) = self.floor_clearance(ground).filter(|g| *g < 0.005) {
-                    self.floor_lift = 0.005 - gap;
-                    eprintln!("RIG floor: the box colliders reach {:.3} m under the road at rest - raised {:.3} m (this car stands lower here than its data's floor allows)", -gap, self.floor_lift);
-                }
-            }
             return;
         }
         const ERP: f32 = 0.6;
@@ -2753,8 +2834,20 @@ pub fn pad_test(rc: &mut RigCar) {
     let tot: f32 = rc.c.iter().map(|c| c.fz).sum();
     println!("PAD static: corner loads FR FL RR RL {} N (sum {:.0} = {:.0} kg), travel {:?}, body y {:.3}",
         fz.join(" "), tot, tot / G, rc.c.iter().map(|c| (c.x * 1000.0).round() / 1000.0).collect::<Vec<_>>(), rc.origin().y);
+    if let Some(h) = rc.ride_heights(&g) {
+        let tg = rc.phys.ride_h.map(|v| v.map_or("-".to_string(), |v| format!("{:.0}", v * 1000.0)));
+        println!("PAD ride: {:.1} / {:.1} mm at the pickup points (the setup's target {} / {} mm), body {:+.2} deg nose up, centre of mass {:.3} m up{}, camber at rest {}",
+            h[0] * 1000.0, h[1] * 1000.0, tg[0], tg[1], (rc.rot() * Vec3::Z).y.asin().to_degrees(), rc.cg.y,
+            if rc.design { "" } else { " (EVOVIEW_RIG_DESIGN=0)" },
+            rc.link_camber().map_or("-".to_string(), |c| format!("{:.2} / {:.2} deg (the setup's {:.2} / {:.2})", c[0], c[2],
+                rc.phys.align[0].map_or(f32::NAN, |a| a.0), rc.phys.align[1].map_or(f32::NAN, |a| a.0))));
+    }
     if let Some(gap) = rc.floor_clearance(&g) {
-        println!("PAD floor: {} box collider(s), least gap to the ground at rest {:.3} m (raised {:.3} m)", rc.boxes.len(), gap, rc.floor_lift);
+        println!("PAD floor: {} box collider(s), least gap to the ground at rest {:.3} m", rc.boxes.len(), gap);
+    }
+    // EVOVIEW_PAD_STATIC=1: the car at rest only
+    if crate::envc::var_os("EVOVIEW_PAD_STATIC").is_some() {
+        return;
     }
     // EVOVIEW_PAD_DAMAGE=n,kmh: n hits at kmh into the nose and n into the
     // left side before the run (src/damage.rs)

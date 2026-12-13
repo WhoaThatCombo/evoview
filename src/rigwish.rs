@@ -52,6 +52,10 @@ struct Link {
     spring: Spring,
     x_static: f32,
     mr: f32,
+    /// the tie rod's body end moved along x by the toe (toe_out_linear), m
+    toe_x: f32,
+    /// the tie rod's hub end ahead of the wheel centre (+1) or behind (-1)
+    tie_side: f32,
 }
 
 /// One corner as the tyre and spring code need it this substep.
@@ -160,7 +164,7 @@ impl Links {
                     Spring::Arm { top: pt(top), a, b: mir(lb), t, d, perp, len, rest: (pt(top) - p9).length() }
                 }
             };
-            Link { hub, tie, href, tie_body: p6, rack_per_rad, ball_up: mir(ub), ball_low: mir(lb), spring, x_static: x_static[k], mr: mr[k / 2].max(1e-3) }
+            Link { hub, tie, href, tie_body: p6, rack_per_rad, ball_up: mir(ub), ball_low: mir(lb), spring, x_static: x_static[k], mr: mr[k / 2].max(1e-3), toe_x: 0.0, tie_side: if t1.z < 0.0 { -1.0 } else { 1.0 } }
         });
         if crate::envc::var_os("EVOVIEW_RIG_LINKLOG").is_some() {
             for ax in 0..2 {
@@ -172,10 +176,11 @@ impl Links {
 
     /// At rest at (cg, q): the hubs back where they were built, nothing
     /// moving (a reset to the track)
-    pub fn reset(&mut self, cg: Vec3, q: Quat) {
+    /// `up`: each hub's rest above its design point (body up), m.
+    pub fn reset(&mut self, cg: Vec3, q: Quat, up: [f32; 4]) {
         for k in 0..4 {
             let (hub, href) = (self.link[k].hub, self.link[k].href);
-            self.put(hub, cg + q * href, q, Vec3::ZERO, Vec3::ZERO);
+            self.put(hub, cg + q * (href + Vec3::Y * up[k]), q, Vec3::ZERO, Vec3::ZERO);
         }
         self.put(self.body, cg, q, Vec3::ZERO, Vec3::ZERO);
         self.last = (cg, q, Vec3::ZERO, Vec3::ZERO);
@@ -218,10 +223,20 @@ impl Links {
         self.link[k].rack_per_rad
     }
 
+    /// toe_out_linear per axle (m, toe-out +): the game moves the tie rod's
+    /// body end by sign(hub x) x sign(the rod's hub end z) x it
+    /// (FUN_142413050), outboard with the rod ahead of the axle.
+    pub fn set_toe_linear(&mut self, lin: [f32; 2]) {
+        for k in 0..4 {
+            let l = &mut self.link[k];
+            l.toe_x = l.href.x.signum() * l.tie_side * lin[k / 2];
+        }
+    }
+
     pub fn set_wheel_angles(&mut self, ang: [f32; 4]) {
         for k in 0..4 {
             let l = &self.link[k];
-            let at = l.tie_body + Vec3::X * (ang[k] * l.rack_per_rad);
+            let at = l.tie_body + Vec3::X * (ang[k] * l.rack_per_rad + l.toe_x);
             if let JointKind::DBall(d) = &mut self.w.joints[l.tie].kind {
                 d.anchor1[0] = at.x as f64;
                 d.anchor1[1] = at.y as f64;

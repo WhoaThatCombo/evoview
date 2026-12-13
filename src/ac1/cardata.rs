@@ -138,6 +138,7 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
         coil: None,
         hub_mass: s.f32_or(sec, "HUB_MASS", 0.0),
         static_camber: s.f32_or(sec, "STATIC_CAMBER", 0.0),
+        toe_out_linear: 0.0,
     };
     let steer = match (q("WBCAR_STEER"), q("WBTYRE_STEER")) {
         (Some(a), Some(b)) => Some((a, b)),
@@ -537,6 +538,9 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         brake_base: brake_total,
         pressure: [None, None],
         ride_h: [Some(ride[0]), Some(ride[1])],
+        align_design: [None; 2],
+        pickup_h: [0.0; 2],
+        mesh_offset: None,
         wing: [None, None],
         damper_lut: [None, None],
         user_setup: String::new(),
