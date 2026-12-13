@@ -508,6 +508,8 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         source: name.to_string(),
         mass: total,
         body_box: inertia,
+        // AC1 cars have no chassis torsion data: rigid
+        chassis_torsion: (0.0, 0.0),
         wheelbase: wb,
         cg_front: cgf,
         track,

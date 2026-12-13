@@ -271,6 +271,10 @@ pub struct Physics {
     pub source: String,
     pub mass: f32,
     pub body_box: Vec3,
+    /// GeneralCarData f14 torsionalStiffness (N m / deg) and f15
+    /// torsionalDamping (N m s / deg): the chassis' twist between the axles
+    /// (rigwish.rs; car load FUN_142228810, Dec FUN_14246a7d0)
+    pub chassis_torsion: (f32, f32),
     pub wheelbase: f32,
     /// static front weight share 0..1
     pub cg_front: f32,
@@ -2266,6 +2270,7 @@ impl Physics {
             source: key.clone(),
             mass: 1200.0,
             body_box: Vec3::new(1.8, 1.3, 4.3),
+            chassis_torsion: (0.0, 0.0),
             wheelbase: 0.0,
             cg_front: 0.5,
             track: [0.0; 2],
@@ -2385,6 +2390,9 @@ impl Physics {
                         if b.min_element() > 0.1 { p.body_box = b; }
                     }
                     p.pickup_h = [f32_of(&d, s, e, 10).unwrap_or(0.0), f32_of(&d, s, e, 11).unwrap_or(0.0)];
+                    // EVOVIEW_RIG_TORSION_K: a test multiplier on both (default 1)
+                    let tk: f32 = crate::envc::var("EVOVIEW_RIG_TORSION_K").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+                    p.chassis_torsion = (f32_of(&d, s, e, 14).unwrap_or(0.0) * tk, f32_of(&d, s, e, 15).unwrap_or(0.0) * tk);
                     if let Some(r) = sub(&d, s, e, 18) {
                         let pos = sub(&d, r.0, r.1, 1).map_or(Vec3::ZERO, |q| v3(&d, q.0, q.1));
                         let rot = sub(&d, r.0, r.1, 2).map_or(Vec3::ZERO, |q| v3(&d, q.0, q.1));
