@@ -430,6 +430,11 @@ pub struct RigCar {
     pub aero_maps: Option<std::sync::Arc<crate::lapsim::AeroMaps>>,
     /// the last live (front, rear) aero heights, mm (diagnostics)
     pub aero_dbg: [f32; 2],
+    /// each live wing's angle this step (deg; lapsim::LiveWing, set by its
+    /// controllers, else its static angle) and its controllers' eased
+    /// values (step_wings)
+    pub wing_angle: Vec<f32>,
+    wing_cur: Vec<Vec<f32>>,
     pub max_steer: f32,
     /// steering-wheel degrees per road-wheel degree (setup steer_ratio)
     pub steer_ratio: f32,
@@ -914,6 +919,8 @@ impl RigCar {
             aero,
             aero_maps: None,
             aero_dbg: [f32::NAN; 2],
+            wing_angle: Vec::new(),
+            wing_cur: Vec::new(),
             max_steer,
             steer_ratio: if p.steer_ratio.abs() > 1.0 { p.steer_ratio.abs() } else { 15.0 },
             rc_height: crate::envc::var("EVOVIEW_RIG_RC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
@@ -977,6 +984,7 @@ impl RigCar {
         self.v = Vec3::ZERO;
         self.w = Vec3::ZERO;
         self.acc_prev = Vec3::ZERO;
+        self.wing_cur.clear();
         self.fx_v = Vec3::ZERO;
         for k in 0..4 {
             self.c[k].x = self.x_static[k];
@@ -2011,6 +2019,7 @@ impl RigCar {
         let zf = (self.anchor[0].z + self.anchor[1].z) * 0.5;
         let zr = (self.anchor[2].z + self.anchor[3].z) * 0.5;
         let o = self.cg - r * self.cg_local;
+        self.step_wings();
         let ka = self.live_aero();
         // the air: density at this temperature, thinned in another car's
         // wake (Car step 0x14223b0xx: wake FUN_1423f9390 = (1 - d / len) x
@@ -3748,8 +3757,8 @@ impl RigCar {
         let mut a = self.aero;
         if m.pts.len() >= 4 {
             if let Some([fh, rh]) = self.aero_heights(&cp, &m.pts) {
-                let yaw = self.aero_yaw(&m.pts);
-                let d = m.delta(fh, rh, &yaw);
+                let (yaw, pitch) = self.aero_yaw(&m.pts);
+                let d = m.delta(fh, rh, &yaw, &pitch);
                 self.aero_dbg = [fh, rh];
                 for i in 0..3 {
                     a[i] += d[i];
@@ -3758,9 +3767,26 @@ impl RigCar {
         }
         static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let log = *LOG.get_or_init(|| crate::envc::var_os("EVOVIEW_AERO_LOG").is_some());
-        for w in &m.wings {
-            if let Some(h) = self.over_contacts(&cp, w.pos) {
-                let d = w.delta(h);
+        let live = crate::lapsim::wing_live();
+        for (i, w) in m.wings.iter().enumerate() {
+            // (a wing without height curves never reads its height)
+            let h = if w.has_gh() { self.over_contacts(&cp, w.pos) } else { Some(f32::NAN) };
+            if let Some(h) = h {
+                // the wing step (lapsim::LiveWing): its angle plus the pitch
+                // of the air at it, the lift times the yaw factor; nothing
+                // live below |vz| 1 m/s (the game has no wing force there)
+                let (mut aoa, mut yf) = (w.a0, 1.0);
+                if live {
+                    let ang = self.wing_angle.get(i).copied().unwrap_or(w.a0);
+                    aoa = ang;
+                    let r = self.rot();
+                    let vb = r.transpose() * (self.v + self.w.cross(r * w.pos));
+                    if vb.z.abs() > 1.0 {
+                        aoa = ang + (vb.y as f64 / vb.z as f64).atan().to_degrees() as f32;
+                        yf = crate::lapsim::yaw_factor(w.yaw_gain, (vb.x as f64 / vb.z as f64).atan().to_degrees() as f32);
+                    }
+                }
+                let d = w.delta(h, aoa, yf);
                 // EVOVIEW_AERO_LOG=1: each wing's live height and change, every 0.25 s
                 if log && (self.t * 4.0).fract() < DT * 4.0 {
                     eprintln!("AEROLOG t {:.2} v {:.0} wing at {:?}: h {:.1} mm, d {:?} | contacts {:?}", self.t, self.speed() * 3.6, w.pos, h * 1000.0, d, cp.map(|c| (c - self.cg).to_array()));
@@ -3778,15 +3804,49 @@ impl RigCar {
     /// term - none here), turns it into the body frame and stores atan(x /
     /// z) x 57.29578 at +0xa8 (0 when z is 0), which the lift's yaw factor
     /// reads (lapsim::yaw_factor). atan, not atan2: reversing reads as small.
-    fn aero_yaw(&self, pts: &[Vec3]) -> Vec<f32> {
+    /// The second list is each point's pitch, atan(y / z) the same way
+    /// (+0xd8), which the angle terms add to the point's angle.
+    fn aero_yaw(&self, pts: &[Vec3]) -> (Vec<f32>, Vec<f32>) {
         let r = self.rot();
         let rt = r.transpose();
+        let at = |a: f32, z: f32| if z == 0.0 { 0.0 } else { (a as f64 / z as f64).atan().to_degrees() as f32 };
         pts.iter()
             .map(|&p| {
                 let v = rt * (self.v + self.w.cross(r * p));
-                if v.z == 0.0 { 0.0 } else { (v.x as f64 / v.z as f64).atan().to_degrees() as f32 }
+                (at(v.x, v.z), at(v.y, v.z))
             })
-            .collect()
+            .unzip()
+    }
+
+    /// The wings' controllers, once a step before the aero (the aero step
+    /// FUN_1422da770 20260907 / FUN_14253c350 20261209 runs FUN_1423c21c0 /
+    /// FUN_14266b9e0 on each wing first; lapsim::WingCtrl). Inputs as the
+    /// game's FUN_1424b0440: brake, gas, lateral / longitudinal g of the
+    /// body-frame velocity change, steer, km/h, rear travel mm.
+    fn step_wings(&mut self) {
+        let Some(m) = self.aero_maps.clone() else { return };
+        if self.wing_cur.len() != m.wings.len() {
+            self.wing_cur = m.wings.iter().map(|w| vec![0.0; w.ctrls.len()]).collect();
+            self.wing_angle = m.wings.iter().map(|w| w.a0).collect();
+        }
+        if !crate::lapsim::wing_live() || m.wings.iter().all(|w| w.ctrls.is_empty()) {
+            return;
+        }
+        let ci = self.ctrl_inputs().0;
+        // WingControllerData.Input: 1 Brake 2 Gas 3 LatG 4 LonG 5 Steer 6
+        // Speed 7 SusTravelLR 8 SusTravelRR
+        let inp = [0.0, ci[1], ci[2], ci[3], ci[4], ci[5], ci[6], ci[23], ci[24]];
+        for (i, w) in m.wings.iter().enumerate() {
+            if !w.ctrls.is_empty() {
+                self.wing_angle[i] = w.ctrl_angle(&mut self.wing_cur[i], &inp);
+            }
+        }
+        // EVOVIEW_WING_LOG=1: the controlled wings' angles every 0.1 s
+        static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *LOG.get_or_init(|| crate::envc::var_os("EVOVIEW_WING_LOG").is_some()) && (self.t * 10.0).fract() < DT * 10.0 {
+            let a: Vec<String> = m.wings.iter().zip(&self.wing_angle).filter(|(w, _)| !w.ctrls.is_empty()).map(|(w, a)| format!("{} {a:.2}", w.name)).collect();
+            println!("WINGLOG t {:.2} kmh {:.1} brake {:.2} gas {:.2} latg {:+.2} long {:+.2} steer {:+.2} | {}", self.t, inp[6], inp[1], inp[2], inp[3], inp[4], inp[5], a.join(" | "));
+        }
     }
 
     /// A body-frame point's (CG-relative) height over the tyres' contact
