@@ -2802,3 +2802,113 @@ pub fn compatible_tyres(vfs: &mut Vfs, car_data: &str) -> Vec<(u32, [String; 2])
     }
     out
 }
+
+/// Schema-coverage harness: which data fields change anything evoview loads.
+///
+/// `SCHEMA_MANIFEST=<file> SCHEMA_OUT=<file> cargo test --release
+/// schema_coverage -- --ignored`. Each manifest line is
+/// `car \t group \t variant \t (key \t replacement file)+`; the first variant of
+/// a group is its "base" (the file round-tripped unchanged), the rest are
+/// edits of one field. Every variant swaps its file into the car's Vfs and
+/// fingerprints what the car load produces: the Physics (normal, each
+/// performance mode, EVOVIEW_NO_SETUP=1), the aero (lapsim::aero_full /
+/// aero_maps), the pit-stop car (pits::PitCar::load) and the setup page
+/// (setup::sheet_for). Output per variant: the passes that differ from the group's
+/// base and the text around the first difference.
+/// (L:/evoview_work/q/agents/schema/cov.py writes the manifests.)
+#[cfg(test)]
+mod schema_cov {
+    use super::*;
+
+    fn fingerprint(vfs: &mut Vfs) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        crate::envc::remove_var("EVOVIEW_NO_SETUP");
+        let Some(p) = Physics::read(vfs) else {
+            out.push(("phys".into(), "None".into()));
+            return out;
+        };
+        out.push(("phys".into(), format!("{p:?}")));
+        for m in 1..p.perf_modes {
+            let mut q = p.clone();
+            apply_perf_mode(vfs, &mut q, m);
+            out.push((format!("mode{m}"), format!("{q:?}")));
+        }
+        out.push(("aero".into(), format!("{:?} {:?}", crate::lapsim::aero_full(vfs, &p), crate::lapsim::aero_maps(vfs, &p))));
+        let pc = crate::pits::PitCar::load(vfs, &p);
+        out.push(("pits".into(), format!("{} {} {} {:?} {} {:?} {:?} {:?} {:?} {:?} {}", pc.max_fuel, pc.kg_per_l, pc.fuel, pc.fitted, pc.single, pc.psi, pc.setup_psi, pc.arb, pc.aero_now, pc.aero_lim, pc.compounds.len())));
+        out.push(("sheet".into(), format!("{:?}", crate::setup::sheet_for(vfs, &p, &[], None))));
+        crate::envc::set_var("EVOVIEW_NO_SETUP", "1");
+        out.push(("nosetup".into(), format!("{:?}", Physics::read(vfs))));
+        crate::envc::remove_var("EVOVIEW_NO_SETUP");
+        out
+    }
+
+    fn context(a: &str, b: &str) -> String {
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        let i = a.iter().zip(b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+        let s = String::from_utf8_lossy(&a[i.saturating_sub(90)..(i + 30).min(a.len())]).into_owned();
+        let t = String::from_utf8_lossy(&b[i..(i + 30).min(b.len())]).into_owned();
+        format!("{} || {}", s, t).replace(['\t', '\n', '\r'], " ")
+    }
+
+    #[test]
+    #[ignore]
+    fn schema_coverage() {
+        let Ok(man) = std::env::var("SCHEMA_MANIFEST") else { return };
+        let out_path = std::env::var("SCHEMA_OUT").expect("SCHEMA_OUT");
+        let pkg_path = std::env::var("SCHEMA_PKG").unwrap_or_else(|_| "K:/SteamLibrary/steamapps/common/Assetto Corsa EVO/content.kspkg".into());
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&out_path).unwrap());
+        use std::io::Write;
+        let (mut cur_car, mut cur_group) = (String::new(), String::new());
+        let mut vfs: Option<Vfs> = None;
+        let mut base: Vec<(String, String)> = Vec::new();
+        for line in std::fs::read_to_string(&man).unwrap().lines() {
+            let c: Vec<&str> = line.split('\t').collect();
+            if c.len() < 5 {
+                continue;
+            }
+            let (car, group, variant) = (c[0], c[1], c[2]);
+            if car != cur_car {
+                let own = format!("content\\cars\\{}\\", car.to_lowercase());
+                let pkg = crate::pkg::Package::open_filtered(std::path::Path::new(&pkg_path), &[own.as_str(), "content\\cars\\common_phsx\\"]).unwrap();
+                vfs = Some(Vfs::package(pkg, car));
+                cur_car = car.to_string();
+                cur_group.clear();
+            }
+            let v = vfs.as_mut().unwrap();
+            // one or more (key, replacement) pairs, all swapped in at once
+            let mut origs = Vec::new();
+            for pair in c[3..].chunks(2).filter(|p| p.len() == 2) {
+                let k = pair[0].replace('\\', "/").to_lowercase();
+                origs.push((k.clone(), v.read(&k)));
+                v.put_key(&k, std::fs::read(pair[1]).unwrap());
+            }
+            let fp = fingerprint(v);
+            for (k, o) in origs.into_iter().rev() {
+                v.put_key(&k, o);
+            }
+            if group != cur_group {
+                base = fp;
+                cur_group = group.to_string();
+                writeln!(out, "{group}\t{variant}\tBASE\t").unwrap();
+                continue;
+            }
+            let mut hit = Vec::new();
+            let mut ctx = String::new();
+            for (name, s) in &fp {
+                match base.iter().find(|(n, _)| n == name) {
+                    Some((_, b)) if b == s => {}
+                    Some((_, b)) => {
+                        if ctx.is_empty() {
+                            ctx = context(b, s);
+                        }
+                        hit.push(name.clone());
+                    }
+                    None => hit.push(format!("{name}(new)")),
+                }
+            }
+            writeln!(out, "{group}\t{variant}\t{}\t{ctx}", if hit.is_empty() { "-".to_string() } else { hit.join(",") }).unwrap();
+            out.flush().unwrap();
+        }
+    }
+}
