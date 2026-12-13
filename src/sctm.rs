@@ -120,6 +120,128 @@ pub struct Sctm {
     /// (x0.80 at 50 C), road tyres 75 / 0.06. 0 tref = off.
     pub fla_t_ref: f32,
     pub fla_t_sens: f32,
+    /// the radial spring and carcass terms of the tyre step
+    pub carcass: Carcass,
+}
+
+/// The radial spring's and the carcass' data (TyresData f3, TyresCamberData
+/// f7), as the tyre step uses them. Offsets are the 20261209 build's tyre
+/// object (loader FUN_14261b140).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Carcass {
+    /// TyresData f33 rate_speed_gain (tyre+0x8c), s per rad: the radial
+    /// rate x (1 + gain |w|), w the wheel's spin (the rate fn FUN_14261ffd0;
+    /// the field is new since the 20260907 build). 0.0007 on most compounds:
+    /// +14 % at 200 rad/s.
+    pub rate_speed_gain: f32,
+    /// TyresCamberData f2 camberVerticalKRangeDeg (in radians here, as the
+    /// loader stores it: x 0.017453, tyre+0x270 / +0x2a0) and f3
+    /// camberVerticalKGain (+0x274 / +0x2a4): the radial rate x (1 + gain x
+    /// smoothstep(|camber| / range)). Stock: 5-8 deg, -0.1 - a tyre leaned
+    /// 3.5 deg of 6 is 6 % softer.
+    pub camber_vk_range: f32,
+    pub camber_vk_gain: f32,
+    /// TyresData f29 dampingMode (tyre+0xa0 / +0xc4): 0 simple, 2
+    /// hystereticNando (every stock compound); f30 dampingThresholdSpeedMs,
+    /// f31 speedDampingFactor, f32 deflectionDampingFactor (+0xa4.. /
+    /// +0xc8..). Stock: 1 m/s, 0.5, 3.
+    pub damping_mode: u32,
+    pub damp_thr: f32,
+    pub damp_speed: f32,
+    pub damp_defl: f32,
+    /// TyresData f11 lateralFlexK / f13 longitudinalFlexK (N/m, tyre+0x80 /
+    /// +0x88; +0xa4 / +0xac in 20261209) and f12 lateralFlexC / f14
+    /// longitudinalFlexC (+0x7c / +0x84; multipliers of the tyre's radial
+    /// damping): the carcass between the contact patch and the rim. Stock:
+    /// K 30-60 kN/m lateral, 6-30 longitudinal; C 2 and 2.5.
+    pub lat_flex_k: f32,
+    pub lat_flex_c: f32,
+    pub lon_flex_k: f32,
+    pub lon_flex_c: f32,
+}
+
+impl Carcass {
+    fn read(td: &[u8]) -> Carcass {
+        let f = |m: u32, f: u32| sub(td, m).and_then(|(c, e)| f32_at(td, c, e, f)).unwrap_or(0.0);
+        Carcass { rate_speed_gain: f(3, 33), camber_vk_range: f(7, 2) * 0.017453, camber_vk_gain: f(7, 3),
+                  damping_mode: f(3, 29) as u32, damp_thr: f(3, 30), damp_speed: f(3, 31), damp_defl: f(3, 32),
+                  lat_flex_k: f(3, 11), lat_flex_c: f(3, 12), lon_flex_k: f(3, 13), lon_flex_c: f(3, 14) }
+    }
+
+    /// One step of the carcass flex in one direction (FUN_1423752f0 ->
+    /// FUN_14236f600; FUN_142626e50 -> FUN_1426210d0 in 20261209): the patch
+    /// force `f` pulls a mass `m` (TyresData mass) on a spring `k` (flexK +
+    /// the radial rate) and damper `c` (flexC x the radial damping); what
+    /// spring and damper pass on is the force the hub gets. `s` = (deflection
+    /// m, its rate m/s), stepped as the game does (two implicit half steps,
+    /// the second second-order). Returns the hub's force.
+    pub fn flex_step(s: &mut [f32; 2], f: f32, m: f32, c: f32, k: f32, dt: f32) -> f32 {
+        let (x0, v0) = (s[0] as f64, s[1] as f64);
+        let (f, c, k) = (f as f64, c as f64, k as f64);
+        let h = dt as f64 * 0.5;
+        let im = 1.0 / m as f64;
+        let kk = im * k;
+        let d = (im * c + h * kk) * h;
+        let v1 = ((im * f - kk * x0) * h + v0) / (d + 1.0);
+        let x1 = v1 * h + x0;
+        let v2 = ((im * f - x1 * kk) * h * 0.666667 + (v1 * 1.3333 - v0 / 3.0)) / (d * 0.666667 + 1.0);
+        let x2 = v2 * h + x1;
+        *s = [x2 as f32, v2 as f32];
+        (v2 * c + x2 * k) as f32
+    }
+
+    /// The radial damper's coefficient, N s/m (FUN_142620400 in the 20261209
+    /// build; inline in FUN_142371a00 before). `c0` the tyre's damping
+    /// (TyresData damping + verticalDampK x core T), `defl` the deflection
+    /// (m), `v` its rate (m/s), `ref_defl` = Fz0 / the radial rate.
+    ///   simple:           c0
+    ///   hystereticNando:  c0 x (deflectionDampingFactor d^2 + 0.5) x s,
+    ///     d = clamp(defl, 0, 5 ref) / ref,
+    ///     s = max(1 - clamp((|v| - threshold) speedDampingFactor / threshold, 0, 1), 0.1)
+    /// - soft when barely loaded, 3.5 c0 at the reference load, fading with
+    /// the speed of the hit above the threshold. Any other mode: none.
+    pub fn damp_coef(&self, c0: f32, defl: f32, v: f32, ref_defl: f32) -> f32 {
+        match self.damping_mode {
+            0 => c0,
+            2 => {
+                let d = if ref_defl > 0.0 { defl.clamp(0.0, 5.0 * ref_defl) / ref_defl } else { 0.0 };
+                let av = v.abs();
+                let mut s = 1.0;
+                if av > self.damp_thr {
+                    let over = if self.damp_thr > 0.0 { (av - self.damp_thr) * self.damp_speed / self.damp_thr } else { 1.0 };
+                    s = 1.0 - over.clamp(0.0, 1.0);
+                }
+                s.max(0.1) * (self.damp_defl * d * d + 0.5) * c0
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// The radial damper's force for a step of `dt` on a hub of mass `m`
+    /// (FUN_14261eaf0): with a = c dt / m, c v (1 + a) / (1 + a + a^2) - the
+    /// force eases off where a step of it would stop the hub. (The game
+    /// puts the hysteretic damper on the middle one of its three contact
+    /// probes at 3 c and averages the three; one probe here.)
+    pub fn damp_force(&self, c0: f32, defl: f32, v: f32, ref_defl: f32, m: f32, dt: f32) -> f32 {
+        let c = self.damp_coef(c0, defl, v, ref_defl);
+        let a = if m > 0.0 { c * dt / m } else { 0.0 };
+        c * v * (1.0 + a) / (a * a + a + 1.0)
+    }
+
+    /// The radial rate's camber factor (FUN_14236e6d0 / FUN_14261ffd0), for
+    /// the tyre's camber to the ground in radians.
+    pub fn camber_rate(&self, camber: f32) -> f32 {
+        if self.camber_vk_range <= 0.0 {
+            return 1.0;
+        }
+        let x = (camber.abs() / self.camber_vk_range).clamp(0.0, 1.0);
+        1.0 + (3.0 - 2.0 * x) * x * x * self.camber_vk_gain
+    }
+
+    /// The radial rate's spin factor (FUN_14261ffd0): 1 + rate_speed_gain |w|.
+    pub fn speed_rate(&self, omega: f32) -> f32 {
+        1.0 + self.rate_speed_gain * omega.abs()
+    }
 }
 
 /// The water film's grip loss per (1 - groove) x wetness x m/s of patch
@@ -156,7 +278,8 @@ pub struct Input {
     /// 2 sqrt(R^2 - (R - deflection)^2) (fn 0x1425c1960). NaN = from this
     /// tyre's radius and vertical rate at `fz`.
     pub trail_base: f32,
-    /// wear percent 0..100 (grip / (1 + 0.2 x clamp(wear / 100)))
+    /// p[9], the tyre's blistering percent 0..100 (tyre+0x4e8): both peaks
+    /// / (1 + 0.2 x clamp(it / 100)). (Tread wear is in the grip input.)
     pub wear: f32,
     /// p[8], graining %, which softens the cornering stiffness
     pub grain: f32,
@@ -189,6 +312,13 @@ pub struct Output {
     /// peak friction used, lateral / longitudinal
     pub dy: f32,
     pub dx: f32,
+    /// the slip stiffnesses the tyre step sizes its relaxation lengths with
+    /// (20261209 build: SCTM out[9] / out[10] -> tyre+0x590 / +0x598), N per
+    /// tan(slip angle) and N per unit slip ratio: the brush's slope at zero
+    /// slip, brushExponent x k x D x Fz, and from there the secant
+    /// |F| / |slip| once that is lower (past the peak)
+    pub c_y: f32,
+    pub c_x: f32,
 }
 
 fn f32_at(d: &[u8], a: usize, b: usize, want: u32) -> Option<f32> {
@@ -304,6 +434,7 @@ impl Sctm {
             dcamber1_x: cg(9),
             fla_t_ref: td_f(5, 27).unwrap_or(0.0),
             fla_t_sens: td_f(5, 28).unwrap_or(0.0),
+            carcass: Carcass::read(td),
         })
     }
 
@@ -392,6 +523,8 @@ impl Sctm {
         // the game: sin(p1 + gain p3), cos(p1))
         let v_slip = ((i.speed * alpha.sin()).powi(2) + (i.alpha.cos() * i.speed * i.sr).powi(2)).sqrt();
         let t = |f: &Falloff| if i.temp.is_nan() { f.t_ref } else { i.temp };
+        // the peaks the slip stiffness is taken at: before the falloff
+        let (mut dy_s, mut dx_s) = (dy, dx);
         dy = self.falloff_y.apply(v_slip, dy, t(&self.falloff_y));
         dx = self.falloff_x.apply(v_slip, dx, t(&self.falloff_x));
         // standing water (fn 0x142297850, when p[12] > 0): the tread clears
@@ -403,6 +536,8 @@ impl Sctm {
             let f = (1.0 - (1.0 - q) * WET_K * i.wet * i.speed).clamp(0.0, 1.0);
             dy *= f;
             dx *= f;
+            dy_s *= f;
+            dx_s *= f;
         }
         let dl = (fz - self.fz0) / self.fz0;
         let gs = self.grip_slip_factor * (i.grip - 1.0) + 1.0;
@@ -478,6 +613,15 @@ impl Sctm {
         o.nd_slip = nd;
         o.dy = dy;
         o.dx = dx;
+        o.c_y = self.brush_exp * ky * dy_s * fz;
+        o.c_x = self.brush_exp * kx * dx_s * fz;
+        let ta = alpha.tan().abs();
+        if ta > 1e-3 {
+            o.c_y = o.c_y.min(fy.abs() / ta);
+        }
+        if sx.abs() > 1e-3 {
+            o.c_x = o.c_x.min(fx.abs() / sx.abs());
+        }
         o
     }
 }
@@ -507,7 +651,7 @@ mod tests {
             post_y: [0.0; 3], post_x: [0.0; 3], relax_y: 0.0, relax_x: 0.0, grain_factor: 0.0, pressure_gain: 0.1,
             radius: 0.33, rate: 250_000.0, rate_prog: 0.0, radius_raise: 0.0, inertia: 1.5, damping: 500.0, mass: 12.0,
             groove: 0.0, groove_sa: 0.45, groove_sr: 0.45,
-            dcamber0_x: 0.0, dcamber1_x: 0.0, fla_t_ref: 0.0, fla_t_sens: 0.0,
+            dcamber0_x: 0.0, dcamber1_x: 0.0, fla_t_ref: 0.0, fla_t_sens: 0.0, carcass: Carcass::default(),
         }
     }
 
@@ -607,5 +751,64 @@ mod patch_tests {
         t.rate_prog = 179_531.0;
         let l = t.patch_len(4170.0);
         assert!((0.17..0.23).contains(&l), "{l}");
+    }
+}
+
+#[cfg(test)]
+mod carcass_tests {
+    use super::Carcass;
+
+    fn stock() -> Carcass {
+        Carcass { rate_speed_gain: 0.0007, camber_vk_range: 6f32.to_radians(), camber_vk_gain: -0.1,
+                  damping_mode: 2, damp_thr: 1.0, damp_speed: 0.5, damp_defl: 3.0, ..Carcass::default() }
+    }
+
+    #[test]
+    fn rate_follows_spin_and_camber() {
+        let c = stock();
+        assert!((c.speed_rate(-100.0) - 1.07).abs() < 1e-6);
+        assert_eq!(c.camber_rate(0.0), 1.0);
+        // smoothstep: half way at half the range, all of the gain from the range on
+        assert!((c.camber_rate(3f32.to_radians()) - 0.95).abs() < 1e-5);
+        assert!((c.camber_rate(-9f32.to_radians()) - 0.9).abs() < 1e-6);
+        assert_eq!(Carcass::default().camber_rate(0.05), 1.0);
+    }
+
+    #[test]
+    fn hysteretic_damping() {
+        let c = stock();
+        // at the reference deflection, slow: (3 x 1 + 0.5) c0
+        assert!((c.damp_coef(500.0, 0.02, 0.5, 0.02) - 1750.0).abs() < 1e-2);
+        // unloaded: half of c0; deflection counted to 5 x the reference
+        assert!((c.damp_coef(500.0, 0.0, 0.0, 0.02) - 250.0).abs() < 1e-3);
+        assert!((c.damp_coef(500.0, 1.0, 0.0, 0.02) - 500.0 * 75.5).abs() < 1.0);
+        // fading over the threshold speed, to a tenth at most
+        assert!((c.damp_coef(500.0, 0.02, 2.0, 0.02) - 875.0).abs() < 1e-2);
+        assert!((c.damp_coef(500.0, 0.02, -9.0, 0.02) - 175.0).abs() < 1e-2);
+        // the simple mode is the plain coefficient; an unknown one has none
+        assert_eq!(Carcass { damping_mode: 0, ..c }.damp_coef(500.0, 0.02, 3.0, 0.02), 500.0);
+        assert_eq!(Carcass { damping_mode: 1, ..c }.damp_coef(500.0, 0.02, 3.0, 0.02), 0.0);
+        // the force: c v, eased where one step of it would stop the hub
+        let f = c.damp_force(500.0, 0.02, 0.5, 0.02, 20.0, 1.0 / 400.0);
+        let a = 1750.0f32 / 400.0 / 20.0;
+        assert!((f - 875.0 * (1.0 + a) / (1.0 + a + a * a)).abs() < 1e-2, "{f}");
+    }
+
+    #[test]
+    fn flex_settles_on_the_patch_force() {
+        // a 5 kg carcass on 350 kN/m and 1.5 kN s/m: a step of 4 kN reaches
+        // the hub within a few hundredths, deflected F / K
+        let mut s = [0.0f32; 2];
+        let mut f = 0.0;
+        let mut first = 0.0;
+        for i in 0..400 {
+            f = Carcass::flex_step(&mut s, 4000.0, 5.0, 1500.0, 350_000.0, 1.0 / 400.0);
+            if i == 0 {
+                first = f;
+            }
+        }
+        assert!(first > 0.0 && first < 4000.0, "{first}");
+        assert!((f - 4000.0).abs() < 1.0, "{f}");
+        assert!((s[0] - 4000.0 / 350_000.0).abs() < 1e-5 && s[1].abs() < 1e-3, "{s:?}");
     }
 }

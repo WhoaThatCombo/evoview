@@ -181,7 +181,7 @@ pub struct Ground {
     grip: Vec<f32>,
     bump: Vec<(f32, f32)>,
     /// per surface: frictionRain, frictionRainGamma (SurfaceDefinitionData
-    /// f18/f19; frictionRain <= 0 = none)
+    /// f18/f19; frictionRain < 0 = none, also with EVOVIEW_NO_FRICTION_RAIN=1)
     rain: Vec<(f32, f32)>,
     /// per surface: SurfaceDefinitionData f20 surface_type (4 = sand)
     kind: Vec<u32>,
@@ -266,7 +266,12 @@ impl Ground {
             }
             def(s).map_or(1.0, |d| if d.grip > 0.0 { d.grip } else { 1.0 })
         }).collect();
-        let rain = c.surfaces.iter().map(|s| def(s).map_or((-1.0, 1.0), |d| (d.friction_rain, d.friction_rain_gamma))).collect();
+        // a definition without the field (0 in the game's record too) would
+        // mix to no grip at all: stock surfaces all carry it, a mod's that
+        // does not keeps its dry grip here
+        let no_rain = crate::envc::var_os("EVOVIEW_NO_FRICTION_RAIN").is_some();
+        let rain = c.surfaces.iter().map(|s| def(s).filter(|d| !no_rain && (d.friction_rain != 0.0 || d.friction_rain_gamma != 0.0))
+            .map_or((-1.0, 1.0), |d| (d.friction_rain, d.friction_rain_gamma))).collect();
         let bump = c.surfaces.iter().map(|s| def(s).map_or((0.0, 1.0), |d| (d.sin_height, d.sin_length.max(0.05)))).collect();
         let kind = c.surfaces.iter().map(|s| def(s).map_or(0, |d| d.kind)).collect();
         let vib = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0), |d| (d.vibration_gain, d.vibration_length))).collect();
@@ -591,15 +596,18 @@ impl Ground {
         self.vib.get(s as usize).copied().unwrap_or((0.0, 0.0))
     }
 
-    /// The surface's grip under `wet` (0..1) water: toward its frictionRain
-    /// by wet^frictionRainGamma. ⚠ The consumer of these two fields was not
-    /// found (the tyre step takes the contact's grip ready-made); this blend
-    /// is a guess that fits the data (kerbs 0.95 -> 0.6 at gamma 0.1:
-    /// slippery as soon as they are damp; tarmac has none).
+    /// The surface's grip under `wet` (0..1) water, as the tyre's main step
+    /// picks it for the contact's surface (FUN_142372970 -> tyre+0xa78;
+    /// FUN_142624350 in the 20261209 build):
+    ///   wet <= 0 or frictionRain < 0:  gripMod
+    ///   else  f = wet^frictionRainGamma;  (1 - f) gripMod + f frictionRain
+    /// `wet` the dynamic track's wetness under the patch, clamped to 0..1
+    /// (tyre+0x490). Kerbs 0.95 -> 0.6 at gamma 0.1: slippery as soon as
+    /// they are damp; paint 0.75 linear; tarmac -1 = none.
     pub fn grip_wet(&self, s: u16, wet: f32) -> f32 {
         let g = self.grip(s);
         match self.rain.get(s as usize) {
-            Some(&(fr, gamma)) if fr > 0.0 && wet > 0.0 => g + (fr - g) * wet.min(1.0).powf(gamma.max(0.0)),
+            Some(&(fr, gamma)) if fr >= 0.0 && wet > 0.0 => g + (fr - g) * wet.min(1.0).powf(gamma),
             _ => g,
         }
     }
