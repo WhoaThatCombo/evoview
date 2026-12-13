@@ -78,7 +78,9 @@ with a stated simplification; **missing** = not modelled yet.
 | rate_speed_gain | done | TyresData f33, new in the 20261209 build (0.0007 on 314 of 374 compounds). The rate function FUN_14261ffd0: the whole radial rate x (1 + gain x \|w\|) (gain at tyre+0x8c, w at +0x3b8) - +7 % at 100 rad/s. sctm.rs `Carcass::speed_rate`; EVOVIEW_NO_RATE_SPEED=1 off. Pad, M4 GT3 (0-100 / 0-200 / 200-0 / skidpad 80 km/h 8.6 deg): 4.30 s / 10.80 s / 109.1 m / 1.46 g -> 4.30 / 10.80 / 109.3 / 1.46 |
 | Carcass flex (lateral/longitudinal K and C, normalToFlexRatio, depth gain) | missing | |
 | Damping modes (threshold, speed, deflection) | missing | |
-| Pressure reference, kerb pressure loss, camberVerticalK | missing | |
+| Pressure reference | done | TyresPressureData f6 -> tyre+0xe4 (+0x110 in 20261209). setCompound FUN_142370760 / FUN_142622250 and the reset FUN_142370f30 / FUN_142622a60 start the tyre at it: the pressure when the setup gives none. The spring and grip terms stay on idealPressure. tyretherm.rs `Data::start_p`, pits.rs; EVOVIEW_NO_PRESSURE_REF=1 off. Pad: unchanged (4.30 / 10.80 / 109.3 / 1.46) |
+| Kerb pressure loss | missing | |
+| camberVerticalK | missing | |
 | Blistering | missing | |
 
 ## Chassis

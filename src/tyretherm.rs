@@ -64,6 +64,12 @@ pub struct Data {
     /// f17 FlatSpotK
     pub gain_d: f32,
     pub ideal_p: f32,
+    /// TyresPressureData f6 pressureReference (psi; tyre+0xe4, +0x110 in
+    /// the 20261209 build): the pressure a compound starts at - setCompound
+    /// (FUN_142370760 / FUN_142622250) and the tyre's init set the pressure
+    /// to it at the tyre's temperature, before the setup's own. 0 = the
+    /// ideal (as before; EVOVIEW_NO_PRESSURE_REF=1)
+    pub p_ref: f32,
     pub flat_spot_k: f32,
     /// TyresData f15 explosionTemperature (C; 0 = never)
     pub explosion_t: f32,
@@ -107,6 +113,12 @@ pub struct Data {
 }
 
 impl Data {
+    /// The pressure a freshly fitted tyre starts at, psi: the compound's
+    /// pressureReference, else its ideal.
+    pub fn start_p(&self) -> f32 {
+        if self.p_ref > 0.0 && self.ideal_p > 0.0 { self.p_ref } else { self.ideal_p }
+    }
+
     /// From a .tyre (TyresCompoundData); `curve` loads a .curve by path.
     pub fn read(td: &[u8], curve: &mut dyn FnMut(&str) -> Vec<(f32, f32)>) -> Option<Data> {
         use crate::proto::{fields, Val};
@@ -146,9 +158,10 @@ impl Data {
             });
         }
         let (mut gain_d, mut ideal_p, mut rr_p_gain, mut spring_gain, mut spath, mut limit_gain) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, None, 0.0f32);
+        let mut p_ref = 0.0f32;
         if let Some((s, e)) = sub(td, 6) {
             fields(td, s, e, |k, v| match v {
-                Val::F32(x) => match k { 1 => limit_gain = x, 2 => rr_p_gain = x, 4 => gain_d = x, 5 => ideal_p = x, 8 => spring_gain = x, _ => {} },
+                Val::F32(x) => match k { 1 => limit_gain = x, 2 => rr_p_gain = x, 4 => gain_d = x, 5 => ideal_p = x, 6 => p_ref = x, 8 => spring_gain = x, _ => {} },
                 _ => if k == 7 {
                     if let Some((a, b)) = v.range() {
                         spath = std::str::from_utf8(&td[a..b]).ok().filter(|s| !s.is_empty()).map(|s| s.to_string());
@@ -184,6 +197,7 @@ impl Data {
             blanket,
             gain_d,
             ideal_p,
+            p_ref: if crate::envc::var_os("EVOVIEW_NO_PRESSURE_REF").is_none() { p_ref } else { 0.0 },
             flat_spot_k: flat,
             explosion_t: boom,
             brake_transfer: g.get(&24).copied().unwrap_or(0.0),
@@ -250,7 +264,9 @@ impl Tyre {
             core: t0 as f64,
             core_q: 0.0,
             phase: 0.0,
-            p_offset: d.ideal_p - from_core(t0, air),
+            // the compound's reference pressure at this temperature
+            // (FUN_142370f30: offset = pressure - the temperature part)
+            p_offset: d.start_p() - from_core(t0, air),
             flat: 0.0,
             blown: false,
             tread: [d.tread_mm; 3],
@@ -534,7 +550,7 @@ mod tests {
         Data { density: 1100.0, specific_heat: 1600.0, surface_core_mass_ratio: 0.15, cool_factor_rain: 3.0,
                cool_factor: 0.9, heat_partition: 1.4, practical_temp_source: 0.8, contact_imo: 1.6,
                road_conduction: 1000.0, conductivity: 0.35, rolling_factor: 1.6, width: 0.3, radius: 0.34,
-               rim_radius: 0.23, blanket: 0.0, gain_d: 0.0025, ideal_p: 27.0, flat_spot_k: 0.1, explosion_t: 450.0, brake_transfer: 0.0007,
+               rim_radius: 0.23, blanket: 0.0, gain_d: 0.0025, ideal_p: 27.0, p_ref: 0.0, flat_spot_k: 0.1, explosion_t: 450.0, brake_transfer: 0.0007,
                tread_mm: 3.0, tread_k: 6.0, wear_imo: 4.0, wear_curve: vec![(0.0, 0.0), (0.1, 80.0), (1.0, 95.0), (2.9, 100.0), (3.0, 99.0)],
                fz0: 4000.0, grain_gain: 0.47, grain_gamma: 0.47, grain_sa_gain: 0.565, grain_sa_gamma: 0.845, grain_sa_th: 10.6, grain_factor: 0.001,
                curve: vec![(0.0, 0.8), (70.0, 1.0), (105.0, 1.0), (140.0, 0.9)], rr: None, rr_p_gain: 0.0, spring_gain: 0.0, spring_curve: Vec::new(), limit_gain: 0.0 }

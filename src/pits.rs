@@ -874,7 +874,7 @@ impl Pits {
         let psi = [0, 1, 2, 3].map(|k| {
             let s = car.setup_psi[k];
             let ideal = car.compounds.get(car.fitted[k / 2]).and_then(|c| c.fit[k / 2].as_ref())
-                .and_then(|f| f.1.as_ref()).map_or(0.0, |d| d.ideal_p);
+                .and_then(|f| f.1.as_ref()).map_or(0.0, |d| d.start_p());
             if s > 0.0 { s } else { ideal }
         });
         println!("pits: lane limit {:.0} km/h ({} rules: {}), box {}",
@@ -992,11 +992,11 @@ impl Pits {
                 for a in 0..2 {
                     if ax == 2 || ax == a {
                         p.compound[a] = (p.compound[a] as i32 + dir as i32).rem_euclid(n as i32) as usize;
-                        // a new compound starts at its own ideal pressure
+                        // a new compound starts at its own reference pressure
                         if let Some(d) = self.car.compounds[p.compound[a]].fit[a].as_ref().and_then(|f| f.1.as_ref()) {
                             if d.ideal_p > 0.0 {
-                                p.psi[a * 2] = d.ideal_p;
-                                p.psi[a * 2 + 1] = d.ideal_p;
+                                p.psi[a * 2] = d.start_p();
+                                p.psi[a * 2 + 1] = d.start_p();
                             }
                         }
                     }

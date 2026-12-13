@@ -458,8 +458,8 @@ impl RigCar {
                 let t0 = crate::envc::var("EVOVIEW_TYRE_T0").ok().and_then(|v| v.parse().ok())
                     .unwrap_or(if d.blanket > 0.0 { d.blanket } else { air });
                 let mut t = crate::tyretherm::Tyre::new(d, t0, air);
-                // the setup's pressure, else the tyre's ideal
-                // (EVOVIEW_SETUP_PRESSURE=0: the ideal, as before)
+                // the setup's pressure, else the compound's reference
+                // (EVOVIEW_SETUP_PRESSURE=0: the reference only)
                 if let Some(psi) = p.pressure[k / 2].filter(|_| crate::envc::var("EVOVIEW_SETUP_PRESSURE").map_or(true, |v| v != "0")) {
                     t.set_pressure(psi);
                 }
