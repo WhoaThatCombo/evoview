@@ -1363,6 +1363,24 @@ impl RigCar {
         }
     }
 
+    /// The road speed (m/s) under which the game's auto-gear changes down
+    /// from gear `g` (AutoShifter step 20260907 FUN_1424054d0 / 20261209
+    /// FUN_142696ec0): the speed at which g turns up x (ratio g / ratio
+    /// g-1) - threshold, read through 0.95 of the tyre radius, i.e. the
+    /// lower gear lands threshold x the step under `up`; threshold =
+    /// AutoShifterData down_rpm_threshold, or up x 0.15 under 10 (loader
+    /// FUN_142405410 / FUN_142696e00). `up` is 0 in every shipped car, so
+    /// evoview's upshift point (0.95 x limiter) stands in. 0 below 2nd.
+    fn auto_down_speed(&self, g: i32) -> f32 {
+        if g < 2 || g as usize > self.gears.len() {
+            return 0.0;
+        }
+        let up = self.limiter * 0.95;
+        let thr = if self.gb.down_threshold >= 10.0 { self.gb.down_threshold } else { up * 0.15 };
+        let rpm = self.gears[g as usize - 1] / self.gears[g as usize - 2] * up - thr;
+        rpm * std::f32::consts::TAU / 60.0 / self.gear_ratio(g).abs().max(1e-3) * self.tyre[1].map_or(0.33, |t| t.radius) * 0.95
+    }
+
     /// Ask for gear `to` with the paddles / sequential lever (FUN_1422e1a10
     /// up, FUN_1422e1510 down): the box sits in neutral for the change's
     /// time (gear_up_time / gear_dn_time, 100 / 150 ms when 0) - a DCT
@@ -1527,13 +1545,51 @@ impl RigCar {
                     // dump read as the limiter - up at 17 km/h, 1-2-1 again)
                     let twist = self.torsion.as_ref().map_or(0.0, |t| t.root()) * 60.0 / std::f32::consts::TAU;
                     let cur = (wheel * self.gear_ratio(self.gear).abs() + twist).max(road * self.gear_ratio(self.gear).abs());
-                    if cur > self.limiter * 0.95 && (self.gear as usize) < self.gears.len() {
+                    // The game's auto-gear (AutoShifter, car+0x7990: 20260907
+                    // FUN_1424054d0, 20261209 FUN_142696ec0) decides on the
+                    // ROAD speed (car+0x8f2c), turned into revs through 0.95
+                    // of the tyre radius (car+0x3b00 x 0.95): up once it
+                    // passes the speed at which this gear turns `up`, down
+                    // once it falls under the speed at which this gear turns
+                    // up x (this ratio / the lower) - threshold (see
+                    // auto_down_speed). Its two points come from one `up`,
+                    // so it can never change up below the next gear's own
+                    // down point. `up` (AutoShifterData f1) is 0 in every
+                    // shipped car and the box input's revs here carry the
+                    // driveline twist's offset (the engine reaches the
+                    // limiter well before the road speed says so), so the
+                    // trigger stays evoview's 0.95 x limiter on the box
+                    // input; the game's rule adds the gate that the road
+                    // speed is past the next gear's down point - wheelspin
+                    // off the line no longer changes up at 15 km/h only to
+                    // come back down (GT2 RS, 935, 718 GT4 CS MR, R8 GT2).
+                    let game = !autoshift_old() && !crate::trackdrive::downshift_old();
+                    let v = self.speed().abs();
+                    // its oversteer gate: |rear slip angles summed| - |front|
+                    // over 5 deg above 5 m/s, no change either way
+                    let over = game && ((self.c[2].alpha + self.c[3].alpha).abs() - (self.c[0].alpha + self.c[1].alpha).abs()).to_degrees() > 5.0 && v > 5.0;
+                    // the gas cut-off timer (drivetrain+0x490 =
+                    // gasCutoffTime after each automatic upshift)
+                    let timer_ok = self.t - self.auto_up_t >= self.gb.as_cut_time.max(0.0);
+                    let go_up = cur > self.limiter * 0.95
+                        && (!game || (!over && v > self.auto_down_speed(self.gear + 1)));
+                    if go_up && (self.gear as usize) < self.gears.len() {
                         self.request(self.gear + 1);
                         self.auto_up_t = self.t;
                     } else if self.gear > 1 {
                         let down = self.gears[self.gear as usize - 2] * self.final_drive;
                         if road * down < self.limiter * 0.6 && cur < (self.idle * 1.3).max(self.limiter * 0.25) {
                             self.request(self.gear - 1);
+                        } else if game {
+                            // the game's rolling downshift: on the road speed
+                            // alone, with the clutch input over 0.99 (0.85
+                            // inside, 0.99 for any change), the timer run out
+                            // and no oversteer - no throttle or revs test, so
+                            // a TC cut that bogs the engine does not change
+                            // down at full throttle
+                            if v < self.auto_down_speed(self.gear) && self.clutch_in > 0.99 && !over && timer_ok {
+                                self.request(self.gear - 1);
+                            }
                         } else if self.speed().abs() > 8.0 && !crate::trackdrive::downshift_old()
                             // (nor in the second after going up on the gas:
                             // a twisting driveline's wheels swing below the
@@ -3852,6 +3908,17 @@ fn hub_mass_old() -> bool {
 fn aero_static() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_RIG_AERO_LIVE").is_ok_and(|v| v == "0"))
+}
+
+/// EVOVIEW_AUTOSHIFT_OLD=1: the automatic box as evoview had it - up at
+/// 0.95 x limiter on the box input's revs whatever the road speed (so
+/// wheelspin off the line changes up), down while rolling once the lower
+/// gear is under 80 % of the limiter and this one under 70 % (the revs, so
+/// a TC cut that bogs the engine changes down at full throttle), held 1 s
+/// after an upshift with a torsion model.
+fn autoshift_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_AUTOSHIFT_OLD").is_ok_and(|v| v != "0"))
 }
 
 /// EVOVIEW_STALL_LATCH=1: a stalled engine stays off until the starter (or

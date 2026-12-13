@@ -445,6 +445,8 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         window_gain: dt.f32_or("GEARBOX", "CONTROLS_WINDOW_GAIN", 0.0),
         damage_window: 0.0,
         autoshifter: false,
+        down_threshold: 0.0,
+        as_cut_time: 0.0,
     };
     let prof = |key: &str| {
         let s = dt.str_or("AUTOCLUTCH", key, "NONE");

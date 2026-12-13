@@ -958,6 +958,12 @@ pub struct Gearbox {
     pub damage_window: f32,
     /// f13 AutoShifterData present (the auto-gear assist's own table)
     pub autoshifter: bool,
+    /// AutoShifterData {1 up, 3 slipThreshold, 4 gasCutoffTime, 5
+    /// down_rpm_threshold} (FUN_142405410 / 20261209 FUN_142696e00): the
+    /// downshift's rpm margin (under 10: up x 0.15) and the seconds the box
+    /// waits after an automatic upshift before changing again
+    pub down_threshold: f32,
+    pub as_cut_time: f32,
 }
 
 /// ClutchData {1 clutch_inertia, 2 clutch_max_torque, 3 autoclutch, 40
@@ -1971,7 +1977,14 @@ fn read_gearbox(d: &[u8], s: usize, e: usize, p: &mut Physics) {
         (9, Val::F32(x)) => gb.shift_window = x,
         (20, Val::F32(x)) => gb.damage_window = x,
         (10, Val::F32(x)) => gb.window_gain = x,
-        (13, Val::Bytes(..)) => gb.autoshifter = true,
+        (13, Val::Bytes(a, b)) => {
+            gb.autoshifter = true;
+            fields(d, a, b, |h, x| match (h, x) {
+                (5, Val::Varint(v)) => gb.down_threshold = v as i32 as f32,
+                (4, Val::F32(v)) => gb.as_cut_time = v,
+                _ => {}
+            })
+        }
         // AutoBlipData {1 profile, 2 isElectronic}
         (12, Val::Bytes(a, b)) => fields(d, a, b, |h, x| match (h, x) {
             (1, Val::Bytes(i, j)) if j > i => {
