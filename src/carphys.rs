@@ -323,6 +323,13 @@ pub struct Physics {
     /// the game's full coilover per axle (spring, helper, stops, two-way
     /// damper), diff and brakes - evophys.rs
     pub coilover: [crate::evophys::Coilover; 2],
+    /// SuspensionsData f17 heaveSprings (repeated CoiloverData: front,
+    /// rear) - a coilover on the axle's mean travel (rigcar.rs heave);
+    /// None without one
+    pub heave: [Option<crate::evophys::Coilover>; 2],
+    /// SuspensionsData f24 / f25 flexBarFront / flexBarRear (ARBData f1
+    /// stiffness): the twist bar on the two hubs' relative roll (rigcar.rs)
+    pub flexbar: [f32; 2],
     /// EngineData f1 inertia (kg m^2) and f3 coastCurve (rpm -> N m off throttle)
     pub engine_inertia: f32,
     /// the .carsetup applied on top (apply_stock_setup), "" for none
@@ -1432,6 +1439,41 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             p.wing[ax] = Some(v);
         }
     }
+    // The heave springs take entries 4 / 5 of the setup's suspensions and
+    // dampers when the setup has six (FUN_142231810, Dec at 0x14247530a):
+    // the bump stops' ranges and rates, wheel_rate as the spring,
+    // helper_rate / helper_range, the dampers as the wheels'; the collar
+    // becomes the left wheel's (and every step the mean of the two wheels'
+    // collars - rigcar.rs).
+    for ax in 0..2 {
+        let Some(h) = p.heave[ax].as_mut() else { continue };
+        let i = 4 + ax;
+        if let Some(u) = s.susp.get(i).filter(|_| s.susp.len() == 6) {
+            if let Some(k) = ok(u[1].filter(|k| *k > 0.0), 1000.0, 3e6, "heave spring") {
+                h.k = k;
+            }
+            if let Some(v) = ok(u[4], 0.0, 1e6, "heave helper rate") {
+                h.helper_k = v;
+            }
+            if let Some(v) = ok(u[5], 0.0, 0.5, "heave helper range") {
+                h.helper_range = v;
+            }
+            if let Some(st) = s.stops.get(i) {
+                for (j, stop) in [&mut h.stop_up, &mut h.stop_down].into_iter().enumerate() {
+                    stop.range = st[j][1].unwrap_or(0.0);
+                    stop.force = st[j][2].unwrap_or(0.0);
+                }
+            }
+        }
+        if let Some(u) = s.damp.get(i).filter(|_| s.damp.len() == 6) {
+            let g = |f: usize| u[f].filter(|v| *v > 0.0 && v.is_finite());
+            let dm = &mut h.damper;
+            if let Some(v) = g(1) { dm.slow_bump = v; }
+            if let Some(v) = g(2) { dm.fast_bump = v; }
+            if let Some(v) = g(3) { dm.slow_rebound = v; }
+            if let Some(v) = g(4) { dm.fast_rebound = v; }
+        }
+    }
     if let Some(mut e) = s.elec {
         // a whole record, as the game reads it (FUN_142231810 /
         // FUN_142230960 take every level as it stands: one the file leaves
@@ -2148,6 +2190,8 @@ impl Physics {
             thermal: [None, None],
             traction: 0,
             coilover: Default::default(),
+            heave: [None; 2],
+            flexbar: [0.0; 2],
             engine_inertia: 0.0,
             setup_source: String::new(),
             align: [None, None],
@@ -2270,6 +2314,14 @@ impl Physics {
                     (18 | 19, Val::Bytes(a, b)) => {
                         p.coil[(g - 18) as usize].arb = f32_of(&d, a, b, 1).unwrap_or(0.0);
                     }
+                    // the heave springs, front then rear (the game's
+                    // FUN_1423f7f50 takes entry 0 / 1 for the front / rear)
+                    (17, Val::Bytes(a, b)) => {
+                        if let Some(h) = p.heave.iter_mut().find(|h| h.is_none()) {
+                            *h = Some(crate::evophys::Coilover::read(&d, a, b));
+                        }
+                    }
+                    (24 | 25, Val::Bytes(a, b)) => p.flexbar[(g - 24) as usize] = f32_of(&d, a, b, 1).unwrap_or(0.0),
                     (40 | 41, Val::Bytes(a, b)) => p.geo[(g - 40) as usize] = read_geometry(&d, a, b),
                     (22 | 23, Val::Bytes(a, b)) => geo_paths[(g - 22) as usize] = Some(text(&d, (a, b))),
                     _ => {}
