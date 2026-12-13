@@ -3162,6 +3162,9 @@ pub fn pad_test(rc: &mut RigCar) {
             rc.step(&c, DT, &g, acc);
         }
     };
+    for n in rc.phys.notes.iter().filter(|n| n.contains("turbo level")) {
+        println!("PAD {n}");
+    }
     rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
     run(rc, &mut acc, Controls::default(), 2.0);
     let fz: Vec<String> = rc.c.iter().map(|c| format!("{:.0}", c.fz)).collect();

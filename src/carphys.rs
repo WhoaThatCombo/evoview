@@ -425,15 +425,31 @@ pub struct Turbo {
     /// the same controller as the game runs it (filters, modes, limits,
     /// every input); the rig steps it, ctrl above is the static estimate
     pub dyn_ctrl: crate::evophys::DynCtrl,
+    /// TurboData f8 is_Adjustable and the level the setup / performance
+    /// mode set (turbo+0x94, +0x68 via FUN_1424b11c0): an adjustable
+    /// turbo's wastegate cap is wastegate x level (FUN_1424b1020), a fixed
+    /// one's level is 1
+    pub adjustable: bool,
+    pub level: f32,
 }
 
 impl Turbo {
+    /// the boost cap: wastegate, x the level on an adjustable turbo
+    /// (EVOVIEW_TURBO_LEVEL_OFF=1: the plain wastegate)
+    fn cap(&self) -> f32 {
+        if self.adjustable && crate::envc::var_os("EVOVIEW_TURBO_LEVEL_OFF").is_none() {
+            self.wastegate * self.level
+        } else {
+            self.wastegate
+        }
+    }
+
     /// boost with the controller's target already evaluated
     pub fn boost_target(&self, target: f32, rpm: f32, throttle: f32) -> f32 {
         let spool = if self.rpm_ref > 0.0 { (rpm / self.rpm_ref).max(0.0).powf(self.gamma_rpm.max(0.1)).min(1.0) } else { 1.0 };
         let mut b = target.max(0.0) * spool * throttle;
         if self.wastegate > 0.0 {
-            b = b.min(self.wastegate);
+            b = b.min(self.cap());
         }
         b.max(0.0)
     }
@@ -456,7 +472,7 @@ impl Turbo {
         };
         let mut b = target * spool * throttle;
         if self.wastegate > 0.0 {
-            b = b.min(self.wastegate);
+            b = b.min(self.cap());
         }
         b.max(0.0)
     }
@@ -549,12 +565,13 @@ fn read_lock_ctrls(p: &mut Physics, d: &[u8], s: usize, e: usize) {
 }
 
 fn read_turbo(d: &[u8], s: usize, e: usize) -> Turbo {
-    let mut t = Turbo { max_boost: 0.0, wastegate: 0.0, rpm_ref: 0.0, gamma_rpm: 1.0, ctrl: Vec::new(), dyn_ctrl: Default::default() };
+    let mut t = Turbo { max_boost: 0.0, wastegate: 0.0, rpm_ref: 0.0, gamma_rpm: 1.0, ctrl: Vec::new(), dyn_ctrl: Default::default(), adjustable: false, level: 1.0 };
     fields(d, s, e, |f, v| match f {
         1 => t.max_boost = v.f32(),
         4 => t.rpm_ref = v.f32(),
         5 => t.gamma_rpm = v.f32(),
         7 => t.wastegate = v.f32(),
+        8 => t.adjustable = v.f32() != 0.0,
         _ => {}
     });
     t
@@ -1149,6 +1166,16 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
         if let (Some(l), Some(esp)) = (ok(e[6], 0.0, 20.0, "ESC level"), p.esp.as_mut()) {
             esp.level = l as usize;
         }
+        // the turbo level (FUN_142231810 -> FUN_14237cea0): turbo_boost_lv
+        // / 100 on every turbo; an absent level is 0, as the record is
+        // whole
+        if p.turbos.iter().any(|t| t.adjustable) {
+            let lv = e[7].unwrap_or(0.0) / 100.0;
+            for t in p.turbos.iter_mut() {
+                t.level = lv;
+            }
+            p.notes.push(format!("turbo level {:.2} (setup turbo_boost_lv {:?})", lv, e[7]));
+        }
         // the EBB's controller (ebb, FUN_1422d3110)
         p.brakes.ebb_ix = ok(e[11].or(Some(0.0)), 0.0, 20.0, "EBB map").unwrap_or(0.0) as usize;
         // the ERS's power controller (ers_deployment_map)
@@ -1246,8 +1273,13 @@ fn apply_perf_mode(vfs: &mut Vfs, p: &mut Physics, ix: usize) {
             }
         }
     });
+    // TurboSettings boost_lv / 100 on every turbo (FUN_142230960 ->
+    // FUN_14237cea0); the mode's electronics turbo_boost_lv is not read
     if let Some(lv) = boost {
-        p.notes.push(format!("performance mode turbo boost_lv {lv} (not applied)"));
+        for t in p.turbos.iter_mut() {
+            t.level = lv / 100.0;
+        }
+        p.notes.push(format!("performance mode turbo level {:.2}", lv / 100.0));
     }
     p.perf_modes = modes.len();
     p.perf_mode = ix.min(modes.len() - 1);

@@ -379,6 +379,8 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
             gamma_rpm: eng.f32_or(&s, "GAMMA", 1.0),
             ctrl: Vec::new(),
             dyn_ctrl: Default::default(),
+            adjustable: false,
+            level: 1.0,
         };
         if t.max_boost > 0.0 {
             turbos.push(t);
