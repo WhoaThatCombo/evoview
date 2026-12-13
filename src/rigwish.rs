@@ -193,6 +193,15 @@ impl Links {
         self.w.body_set_angular_vel(b, wv[0], wv[1], wv[2]);
     }
 
+    /// A new chassis mass and inertia (the fuel burnt off).
+    pub fn set_mass(&mut self, mass: f32, inertia: Vec3) {
+        let mut m = Mass { mass: mass as f64, ..Default::default() };
+        m.i[0] = inertia.x as f64;
+        m.i[5] = inertia.y as f64;
+        m.i[10] = inertia.z as f64;
+        self.w.body_set_mass(self.body, &m);
+    }
+
     /// The rig's chassis state: when the rig moved it (placing the car, an
     /// impulse off a wall), carry the hubs along rigidly.
     pub fn sync(&mut self, cg: Vec3, q: Quat, v: Vec3, w: Vec3) {

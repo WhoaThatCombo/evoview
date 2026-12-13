@@ -1526,6 +1526,8 @@ pub struct EngineMap {
     pub rate_up: f32,
     pub rate_dn: f32,
     pub throttling: f32,
+    /// f2 consumptionMult (0: 1)
+    pub consumption: f32,
 }
 
 impl EngineMap {
@@ -1585,7 +1587,7 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
                 });
                 maps.push((EngineMap {
                     kind: g(9) as u64, power_mult: g(1), curve: Vec::new(), gain_krpm: g(4), ref_move: g(8),
-                    rate_up: EngineMap::rate(g(6)), rate_dn: EngineMap::rate(g(7)), throttling: g(10),
+                    rate_up: EngineMap::rate(g(6)), rate_dn: EngineMap::rate(g(7)), throttling: g(10), consumption: g(2),
                 }, path));
             }
             24 => inline.push(read_turbo(d, a, b)),

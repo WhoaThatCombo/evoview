@@ -324,6 +324,13 @@ pub struct RigCar {
     /// the setup's brake bias the EBB works from, and its torque multiplier
     ebb_base: f32,
     ebb_tm: f32,
+    /// the fuel on board (L), what it started with, and the chassis mass
+    /// and inertia at that fuel (the burn takes kg off them)
+    pub fuel_l: f32,
+    fuel0: f32,
+    mass_full: f32,
+    inertia_full: Vec3,
+    fuel_mass_set: f32,
     /// the steer-brake controller's torque last step (+ RR, - RL)
     pub steer_brake_t: f32,
     pub steer_brake_pk: [f32; 2],
@@ -615,6 +622,11 @@ impl RigCar {
             ers_coast: 0.0,
             ebb_base: p.brakes.front_bias,
             ebb_tm: 1.0,
+            fuel_l: p.fuel_l,
+            fuel0: p.fuel_l,
+            mass_full: mass,
+            inertia_full: inertia,
+            fuel_mass_set: p.fuel_l,
             steer_brake_t: 0.0,
             steer_brake_pk: [0.0; 2],
             damage: crate::damage::Damage::new(p.susp_damage, p.mass.to_bits() ^ (crate::envc::var("EVOVIEW_DAMAGE_SEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0x5eed))),
@@ -1356,6 +1368,9 @@ impl RigCar {
                 self.turbo_target[i] = c.as_mut().map(|c| c.step(&inp));
             }
         }
+        if self.fuel_l <= 0.0 && self.fuel0 > 0.0 {
+            throttle = 0.0;
+        }
         let on = if self.running { self.phys.engine_torque_with(rpm.max(self.idle), throttle, &self.turbo_target).unwrap_or(400.0 * throttle) } else { 0.0 };
         // the ERS: deploy torque on top of the engine's, regen with its coast
         let (ers_deploy, ers_regen) = if self.ers.is_some() {
@@ -1385,6 +1400,7 @@ impl RigCar {
         te *= self.rho / 1.2102;
         te += ers_deploy;
         self.torque = te;
+        self.burn_fuel(rpm, te, dt);
         let ie_eng = self.engine_inertia + self.cl.inertia;
         let e = self.clutch_e;
         // the box input's speed: the wheels' through the ratio, plus what the
@@ -2516,6 +2532,43 @@ impl RigCar {
     }
 
     /// The DRS key: open / shut (a car without DRS says so)
+    /// Fuel burn as the car step (line ~7839150 in the Sept decompile):
+    /// L -= rate x |rpm x 0.1407| x map consumptionMult x engine torque
+    /// (> 0 only) x dt x 0.001 / kgPerLiter / 32000. Empty: no throttle.
+    /// The chassis loses the mass (and inertia in proportion) every 0.1 L.
+    /// EVOVIEW_FUEL_RATE scales it (the session's fuel rate, 1);
+    /// EVOVIEW_NO_FUEL_BURN=1 off.
+    fn burn_fuel(&mut self, rpm: f32, torque: f32, dt: f32) {
+        if self.fuel0 <= 0.0 || torque <= 0.0 || self.fuel_l <= 0.0 {
+            return;
+        }
+        static RATE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let rate = *RATE.get_or_init(|| {
+            if crate::envc::var_os("EVOVIEW_NO_FUEL_BURN").is_some() {
+                0.0
+            } else {
+                crate::envc::var("EVOVIEW_FUEL_RATE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0)
+            }
+        });
+        if rate == 0.0 {
+            return;
+        }
+        let cm = self.phys.maps.get(self.phys.map_ix).map_or(1.0, |m| if m.consumption > 0.0 { m.consumption } else { 1.0 });
+        let kpl = self.phys.kg_per_l.max(0.3);
+        let burn = rate as f64 * (rpm as f64 * 0.1407).abs() * cm as f64 * torque as f64 * dt as f64 * 0.001 / kpl as f64 / 32000.0;
+        self.fuel_l = (self.fuel_l as f64 - burn).max(0.0) as f32;
+        if self.fuel_mass_set - self.fuel_l >= 0.1 {
+            self.fuel_mass_set = self.fuel_l;
+            let m = self.mass_full - (self.fuel0 - self.fuel_l) * kpl;
+            let k = m / self.mass_full;
+            self.mass = m;
+            self.inertia = self.inertia_full * k;
+            if let Some(l) = self.links.as_mut() {
+                l.set_mass(m, self.inertia);
+            }
+        }
+    }
+
     pub fn drs_key(&mut self) {
         if self.drs.is_none() {
             println!("drive: this car has no DRS");
@@ -2830,6 +2883,7 @@ pub fn pad_test(rc: &mut RigCar) {
     let off = rc.origin() - x0;
     let fw0 = Vec3::new(0.0, 0.0, 1.0);
     println!("PAD launch drift: {:.2} m sideways over {:.0} m", (off - fw0 * off.dot(fw0)).length(), off.dot(fw0));
+    println!("PAD fuel: {:.2} of {:.1} L burnt by the end of the launch ({:.1} s)", rc.fuel0 - rc.fuel_l, rc.fuel0, rc.t);
     println!("PAD launch: 0-100 {:?} s, 0-200 {:?} s (gear {}, {:.0} rpm; TC {})", t100, t200, rc.gear, rc.rpm, rc.tc.as_ref().map_or("none".to_string(), |t| format!("level {} of {}, {:?}", t.level, t.levels.len(), t.levels.get(t.level))));
     // EVOVIEW_PAD_TOP=1: on to top speed (60 s flat out)
     if crate::envc::var_os("EVOVIEW_PAD_TOP").is_some() {
