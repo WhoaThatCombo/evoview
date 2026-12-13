@@ -93,6 +93,10 @@ pub struct Corner {
     /// damper works on their change) and the tyre's deflection then
     pub pen: [f32; 3],
     pub defl: f32,
+    /// the tyre's contact point on the ground (world; the last one found
+    /// under the wheel - None before the first): the game's wheel+0x640
+    /// (20260907) / +0x690 (20261209), which the aero heights stand on
+    pub contact: Option<Vec3>,
 }
 
 pub struct RigCar {
@@ -366,12 +370,9 @@ pub struct RigCar {
     rear_rpr: f32,
     pub steer_brake_pk: [f32; 2],
     /// the body aero maps, sampled at the live ride heights (lapsim::AeroMaps;
-    /// only with EVOVIEW_RIG_AERO_LIVE=1, see aero_static)
+    /// EVOVIEW_RIG_AERO_LIVE=0: at the setup's, see aero_static)
     pub aero_maps: Option<std::sync::Arc<crate::lapsim::AeroMaps>>,
-    /// per axle, mean (hub gap - suspension compression) with the car at
-    /// rest: the ride height the setup's figure belongs to (m)
-    ride_ref: [f32; 2],
-    /// the last live (front, rear) ride heights, mm (diagnostics)
+    /// the last live (front, rear) aero heights, mm (diagnostics)
     pub aero_dbg: [f32; 2],
     pub max_steer: f32,
     /// steering-wheel degrees per road-wheel degree (setup steer_ratio)
@@ -703,7 +704,6 @@ impl RigCar {
             engine_inertia: if p.engine_inertia > 0.0 { p.engine_inertia } else { 0.15 },
             aero,
             aero_maps: None,
-            ride_ref: [f32::NAN; 2],
             aero_dbg: [f32::NAN; 2],
             max_steer,
             steer_ratio: if p.steer_ratio.abs() > 1.0 { p.steer_ratio.abs() } else { 15.0 },
@@ -775,6 +775,7 @@ impl RigCar {
             self.c[k].relax_ta = 0.0;
             self.c[k].relax_sr = 0.0;
             self.c[k].nd = 0.0;
+            self.c[k].contact = None;
         }
         self.gear = 1;
         // a reset also ends any change in progress, engine back at idle
@@ -1911,6 +1912,7 @@ impl RigCar {
                 self.c[k].gap = dist;
                 self.c[k].gn = n;
                 self.c[k].surf = h.surf;
+                self.c[k].contact = Some(pc.as_ref().map_or(hub - n * dist, |p| p.at));
                 if defl > 0.0 {
                     self.c[k].on_ground = true;
                     let ddot = -hub_v.dot(n);
@@ -3086,11 +3088,7 @@ pub fn flat_pad() -> Ground {
 
 impl RigCar {
     /// The aero for this step: the static figures plus the body maps'
-    /// change at the live ride heights. The game samples the maps at each
-    /// downforce point's height over the tyre contacts every step
-    /// (FUN_1422da770 / FUN_142403910); here the height is the setup's
-    /// figure moved by the axle's body drop since the car was at rest
-    /// (hub gap - suspension compression; both wheels' mean).
+    /// change at the live ride heights (aero_heights).
     fn live_aero(&mut self) -> [f32; 3] {
         let mut a = self.live_aero_undamaged();
         if let (true, Some(o)) = (self.drs_open, self.drs) {
@@ -3107,42 +3105,85 @@ impl RigCar {
         if aero_static() {
             return self.aero;
         }
-        let mut h = [0.0f32; 2];
-        for ax in 0..2 {
-            let (a, b) = (&self.c[ax * 2], &self.c[ax * 2 + 1]);
-            if !(a.on_ground && b.on_ground) {
-                return self.aero;
-            }
-            h[ax] = 0.5 * ((a.gap - a.x) + (b.gap - b.x));
-        }
-        // the rest reference: settles while the car is slow (none yet: the
-        // static figures)
-        if self.v.length() < 3.0 {
-            for ax in 0..2 {
-                self.ride_ref[ax] = if self.ride_ref[ax].is_nan() { h[ax] } else { self.ride_ref[ax] + (h[ax] - self.ride_ref[ax]) * 0.02 };
-            }
-        }
-        if self.ride_ref[0].is_nan() {
+        // the game's wheels FL FR RL RR <- ours FR FL RR RL
+        let (Some(c0), Some(c1), Some(c2), Some(c3)) = (self.c[1].contact, self.c[0].contact, self.c[3].contact, self.c[2].contact) else { return self.aero };
+        let cp = [c0, c1, c2, c3];
+        // (a contact left behind by a teleport the step hasn't caught up with)
+        if cp.iter().any(|c| (*c - self.cg).length() > 5.0) {
             return self.aero;
         }
-        let fh = m.h0[0] + (h[0] - self.ride_ref[0]) * 1000.0;
-        let rh = m.h0[1] + (h[1] - self.ride_ref[1]) * 1000.0;
-        let d = m.delta(fh, rh);
-        self.aero_dbg = [fh, rh];
-        [(self.aero[0] + d[0]).max(0.0), (self.aero[1] + d[1]).max(0.0), (self.aero[2] + d[2]).max(0.0)]
+        let mut a = self.aero;
+        if m.pts.len() >= 4 {
+            if let Some([fh, rh]) = self.aero_heights(&cp, &m.pts) {
+                let d = m.delta(fh, rh);
+                self.aero_dbg = [fh, rh];
+                for i in 0..3 {
+                    a[i] += d[i];
+                }
+            }
+        }
+        static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let log = *LOG.get_or_init(|| crate::envc::var_os("EVOVIEW_AERO_LOG").is_some());
+        for w in &m.wings {
+            if let Some(h) = self.over_contacts(&cp, w.pos) {
+                let d = w.delta(h);
+                // EVOVIEW_AERO_LOG=1: each wing's live height and change, every 0.25 s
+                if log && (self.t * 4.0).fract() < DT * 4.0 {
+                    eprintln!("AEROLOG t {:.2} v {:.0} wing at {:?}: h {:.1} mm, d {:?} | contacts {:?}", self.t, self.speed() * 3.6, w.pos, h * 1000.0, d, cp.map(|c| (c - self.cg).to_array()));
+                }
+                for i in 0..3 {
+                    a[i] += d[i];
+                }
+            }
+        }
+        a.map(|x| x.max(0.0))
+    }
+
+    /// A body-frame point's (CG-relative) height over the tyres' contact
+    /// points, m: FUN_142403910 (20260907) / FUN_1426952c0 (20261209) - the
+    /// point's world position dropped along world -y onto two planes, one
+    /// through the FL, FR, RL contacts and one through FL, FR, RR (`cp`, the
+    /// game's wheel order), and the two heights averaged.
+    fn over_contacts(&self, cp: &[Vec3; 4], local: Vec3) -> Option<f32> {
+        let p = self.cg + self.rot() * local;
+        let plane_y = |a: Vec3, b: Vec3, c: Vec3| -> Option<f32> {
+            let n = (b - a).cross(c - a);
+            (n.y.abs() > 1e-9).then(|| a.y - (n.x * (p.x - a.x) + n.z * (p.z - a.z)) / n.y)
+        };
+        let (ya, yb) = (plane_y(cp[0], cp[1], cp[2])?, plane_y(cp[0], cp[1], cp[3])?);
+        Some(0.5 * ((p.y - ya) + (p.y - yb)))
+    }
+
+    /// The heights the game reads the body maps at, mm: (front pair, rear
+    /// pair). Aero step FUN_1422da640 (20260907) / FUN_14253c350
+    /// (20261209), every step, per DownForceData point i:
+    ///   h_i = 1000 x over_contacts(position f1) - 4 x water_i      (mm)
+    /// with the position transformed by the chassis body (CG-relative: the
+    /// body frame's origin is the centre of mass) and water_i wheel i's
+    /// standing water at its contact (wheel+0x490: the track water map's
+    /// second channel clamped 0..1, FUN_14236b1e0; skipped by a wheel flag
+    /// in 20261209; here the patch's wetness, 0 on a dry track). With
+    /// exactly four points the pairs are averaged (0 with 1, 2 with 3), and
+    /// each point reads its map at its coupled point's height too (0-2,
+    /// 1-3, FUN_1422d8a30): so both maps see (the rear pair's height, the
+    /// front pair's). No filtering.
+    fn aero_heights(&self, cp: &[Vec3; 4], pts: &[Vec3]) -> Option<[f32; 2]> {
+        let wet = crate::rain::track_wetness() > 0.0;
+        let mut h = [0.0f32; 4];
+        for i in 0..4 {
+            let water = if wet { crate::rain::patch_wetness(cp[i].x, cp[i].z).clamp(0.0, 1.0) } else { 0.0 };
+            h[i] = 1000.0 * self.over_contacts(cp, pts[i])? - 4.0 * water;
+        }
+        Some([0.5 * (h[0] + h[1]), 0.5 * (h[2] + h[3])])
     }
 }
 
-/// The body maps at the setup's ride heights only, unless
-/// EVOVIEW_RIG_AERO_LIVE=1. The game samples them at the live heights (code
-/// above), but the height here is a proxy (hub gap - compression, not the
-/// game's downforce-point-over-contact-planes height) that reads the M4's
-/// front ~6 mm HIGH in a steady corner, and with it the Ferrari 296 GT3
-/// spins in the pad skidpad at 160 km/h - opt-in until the proxy is
-/// replaced by the point heights (DownForceData f1 position y is unread).
+/// The body maps at the setup's ride heights only, with
+/// EVOVIEW_RIG_AERO_LIVE=0. The game samples them at the live heights
+/// (aero_heights, above) every step.
 fn aero_static() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_RIG_AERO_LIVE").map_or(true, |v| v == "0"))
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_RIG_AERO_LIVE").is_ok_and(|v| v == "0"))
 }
 
 /// `EVOVIEW_RIG_PAD=1 --drive-test N`: the car's numbers on a flat pad -
@@ -3671,7 +3712,7 @@ pub fn steady_test(rc: &mut RigCar) {
     let set: Vec<(f32, f32)> = crate::envc::var("EVOVIEW_STEADY_SET").ok().map(|s| s.split(',').filter_map(|p| { let (a, b) = p.split_once(':')?; Some((a.trim().parse().ok()?, b.trim().parse().ok()?)) }).collect()).unwrap_or_else(|| vec![(60.0, 4.0), (80.0, 3.0), (80.0, 5.0), (100.0, 2.5)]);
     for (kmh, deg) in set {
         rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
-        // settle at rest first (the live aero's ride reference)
+        // settle at rest first (the tyres find their contacts)
         for _ in 0..(1.0 / DT) as usize {
             rc.step(&Controls { brake: 1.0, ..Default::default() }, DT, &g, &mut acc);
         }
