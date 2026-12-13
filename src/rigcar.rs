@@ -6116,6 +6116,11 @@ fn dct_neutral() -> bool {
     crate::envc::var_os("EVOVIEW_DCT_NEUTRAL").is_some()
 }
 
+fn trace_period() -> Option<f32> {
+    static V: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_STEADY_TRACE").ok().and_then(|s| s.parse().ok()))
+}
+
 /// `EVOVIEW_RIG_STEADY=1 EVOVIEW_RIG_PAD=1 --drive-test 1`: steady corners
 /// on the flat pad without the line driver - a rolling start, the road
 /// wheels ramped to a fixed angle, speed held by throttle; the last 2 s
@@ -6145,6 +6150,26 @@ pub fn steady_test(rc: &mut RigCar) {
             let st = deg.to_radians() * (t / 2.0).min(1.0);
             let c = Controls { throttle: thr, steer: st / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
             rc.step(&c, DT, &g, &mut acc);
+            // EVOVIEW_STEADY_TRACE=<period s>: one line per period (diagnostic
+            // only): yaw rate, sideslip, each rear tyre's slip angle / Fy /
+            // Fz / Fx / Mz / wheel speed, the fronts' sums, gear, rpm, TC,
+            // and the aero (body frame: up force, drag, side force; moments
+            // about the CG: pitch x, yaw y, roll z) as held this step
+            if let Some(p) = trace_period() {
+                if i % ((p / DT).round().max(1.0) as usize) == 0 {
+                    let c4 = &rc.c;
+                    let rt = rc.rot().transpose();
+                    let (af, at) = (rt * (rc.aero_hold[0].0 + rc.aero_hold[1].0), rt * (rc.aero_hold[0].1 + rc.aero_hold[1].1));
+                    let (af1, at1) = (rt * rc.aero_hold[1].0, rt * rc.aero_hold[1].1);
+                    println!("STRACE {kmh:.0}/{deg:.1} t {t:.3} v {:.2} r {:+.4} beta {:+.3} thr {thr:.3} st {:.3} | aF {:+.3} {:+.3} aR {:+.3} {:+.3} | FyF {:.0} FyR {:.0} {:.0} | FzF {:.0} {:.0} FzR {:.0} {:.0} | FxR {:.0} {:.0} | MzF {:.0} {:.0} MzR {:.0} {:.0} | wR {:.2} {:.2} | gear {} rpm {:.0} tc {:.3} os {:+.2} | aero up {:.0} drag {:.0} side {:.0} Mx {:.0} My {:.0} Mz {:.0} | rearpts up {:.0} Mx {:.0}",
+                        rc.speed() * 3.6, rc.w.dot(rc.up()), rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees(), st.to_degrees(),
+                        c4[1].alpha.to_degrees(), c4[0].alpha.to_degrees(), c4[3].alpha.to_degrees(), c4[2].alpha.to_degrees(),
+                        c4[0].fy + c4[1].fy, c4[3].fy, c4[2].fy, c4[1].fz, c4[0].fz, c4[3].fz, c4[2].fz, c4[3].fx, c4[2].fx,
+                        c4[1].mz, c4[0].mz, c4[3].mz, c4[2].mz, c4[3].omega, c4[2].omega,
+                        rc.gear, rc.rpm, rc.tc_cut(), rc.oversteer.to_degrees(),
+                        af.y, af.z, af.x, at.x, at.y, at.z, af1.y, at1.x);
+                }
+            }
             if t >= 8.0 {
                 let c4 = &rc.c;
                 let v = rc.v;
