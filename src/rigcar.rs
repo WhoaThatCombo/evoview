@@ -1804,7 +1804,12 @@ impl RigCar {
         i[2] = self.thr;
         i[3] = a.x;
         i[4] = a.z;
-        i[5] = if self.max_steer > 0.0 { self.steer / self.max_steer } else { 0.0 };
+        // the steer inputs in the game's sign, + turning right (the car's
+        // steer input car+0x3dc that FUN_1422386b0 copies to the inputs
+        // block; ours is + left). The AWD cars' steer_left_clutch curves
+        // close the left clutch for + steer: torque to the outer wheel
+        let ss = if ctrl_steer_old() { 1.0 } else { -1.0 };
+        i[5] = ss * if self.max_steer > 0.0 { self.steer / self.max_steer } else { 0.0 };
         i[6] = self.speed() * 3.6;
         i[7] = self.gear as f32;
         i[10] = (sa(0) + sa(1)) * 0.5;
@@ -1814,9 +1819,9 @@ impl RigCar {
         i[14] = i[11] - i[10];
         let wf = (w(0) + w(1)) * 0.5;
         i[15] = if wf != 0.0 { (w(2) + w(3)) * 0.5 / wf } else { 0.0 };
-        i[16] = self.steer * deg * self.steer_ratio;
+        i[16] = ss * self.steer * deg * self.steer_ratio;
         i[18] = self.rpm;
-        i[19] = self.steer * deg;
+        i[19] = ss * self.steer * deg;
         let (fl, fr) = (self.c[1].fz + self.c[3].fz, self.c[0].fz + self.c[2].fz);
         if fl + fr > 0.0 {
             i[20] = fl / (fl + fr);
@@ -2254,16 +2259,21 @@ impl RigCar {
         }
         // rear-wheel steering (FUN_1423fab20): the fronts' racks take
         // -linearSteerRodRatio x the steer, the rears' the 4WS controller's
-        // output, both in rack metres. Our rack travel per radian has the
-        // geometry's sign, so the angle is -output / it (the game's front
-        // rack is minus ours); without the rods, the rears' is taken as
-        // minus the fronts' (rod ratio x 57.3), which puts the 992 / Temerario
-        // curves out of phase at low speed and in phase at high, as sold
+        // output as it is, both in rack metres; the steer setter
+        // (FUN_1424360e0) moves the tie rod's body end by it along the
+        // car's x (+ left, as ours), so the angle is output / our rack
+        // travel per radian (the controllers see the game's + right
+        // steer). Without the rods the rears' rack is a guess
+        // (four_ws_rear_rpr) that puts the 992 / Temerario curves out of
+        // phase at low speed and in phase at high, as sold.
+        // EVOVIEW_CTRL_STEER_OLD=1: our + left steer in, -output out (the
+        // same on curves odd in steer; a latG curve - the RX-7's - mirrored)
         if self.four_ws.is_some() {
             let inp = self.ctrl_inputs();
             let v = self.four_ws.as_mut().unwrap().step(&inp);
             let rpr = self.links.as_ref().map_or(self.rear_rpr, |l| l.rack_per_rad(2));
-            self.rear_steer = if rpr.abs() > 1e-3 { -v / rpr } else { 0.0 };
+            let v = if ctrl_steer_old() { -v } else { v };
+            self.rear_steer = if rpr.abs() > 1e-3 { v / rpr } else { 0.0 };
             self.rear_steer_pk = [self.rear_steer_pk[0].min(self.rear_steer), self.rear_steer_pk[1].max(self.rear_steer)];
         }
         // brake torque vectoring (BrakesData f9 steerBrakeController,
@@ -5430,6 +5440,14 @@ struct Spin {
     flat: Option<(f32, f32, f32)>,
 }
 
+/// EVOVIEW_CTRL_STEER_OLD=1: the dynamic controllers' steer inputs (5, 16,
+/// 19) in our sign (+ left) and the 4WS output negated onto the rear rack,
+/// as before; the game's are + right and the output as it is
+pub fn ctrl_steer_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_CTRL_STEER_OLD").is_some())
+}
+
 /// EVOVIEW_AWD_CLUTCH_SEPT=1: the 20260907 build's AWD clutch torque (no
 /// slew limit)
 fn awd_clutch_sept() -> bool {
@@ -6032,18 +6050,21 @@ fn fmt_pose(p: [(f32, f32, f32); 4]) -> String {
 fn four_ws_rear_rpr(p: &crate::carphys::Physics) -> f32 {
     let mag = (p.rod_ratio * 57.29578).max(0.05);
     let Some(mut c) = p.four_ws.clone() else { return -mag };
+    // a left turn at 10 km/h (the game's sign: - steer)
+    let ss = if ctrl_steer_old() { 1.0 } else { -1.0 };
     let mut inp = crate::evophys::CtrlInputs([0.0; 33]);
     inp.0[6] = 10.0;
-    inp.0[16] = 90.0;
-    inp.0[19] = 90.0 / p.steer_ratio.abs().max(1.0);
-    inp.0[5] = 90.0 / p.steer_lock_deg.max(1.0);
+    inp.0[16] = ss * 90.0;
+    inp.0[19] = ss * 90.0 / p.steer_ratio.abs().max(1.0);
+    inp.0[5] = ss * 90.0 / p.steer_lock_deg.max(1.0);
     inp.0[15] = 1.0;
     let mut v = 0.0;
     for _ in 0..4000 {
         v = c.step(&inp);
     }
-    // rear angle = -v / rpr must be < 0 (against the fronts' +)
-    if v < 0.0 { -mag } else { mag }
+    let v = if ctrl_steer_old() { -v } else { v };
+    // rear angle = v / rpr must be < 0 (against the fronts' +)
+    if v > 0.0 { -mag } else { mag }
 }
 
 #[cfg(test)]

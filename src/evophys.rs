@@ -1374,6 +1374,7 @@ pub struct CtrlStage {
 /// - front avg slip angle, deg), 15 rear / front wheel speed, 16 steer
 /// deg, 18 rpm, 19 wheel steer deg, 20/21 load share left/right, 22..24
 /// rear travel mm (avg, L, R), 25..28 slip ratio front/rear avg, max.
+/// Signs as the game's: latG + left (car x), the steer ones + right.
 #[derive(Clone, Copy, Debug)]
 pub struct CtrlInputs(pub [f32; 33]);
 
