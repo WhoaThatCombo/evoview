@@ -210,6 +210,9 @@ pub struct RigCar {
     pub adamp_f: [f32; 4],
     /// their largest size since the car was built (the pad test prints it)
     pub adamp_pk: [f32; 4],
+    /// spring compression against wheel travel where the spring is not
+    /// vertical at the hub (Geometry::spring, suspkin.rs); None: travel x mr
+    spring_tab: [Option<Vec<(f32, f32)>>; 2],
     tyre: [Option<Sctm>; 2],
     /// tyre temperatures (tyretherm.rs): each axle's data, each wheel's
     /// state; the air and road temperatures; whether the tyre model reads
@@ -477,6 +480,9 @@ impl RigCar {
         );
         let mr_env: Option<f32> = crate::envc::var("EVOVIEW_RIG_MR").ok().and_then(|v| v.parse().ok());
         let mr = [0, 1].map(|ax| mr_env.unwrap_or_else(|| p.geo[ax].motion_ratio()));
+        let spring_tab = [0, 1].map(|ax| p.geo[ax].spring.clone().filter(|_| mr_env.is_none()));
+        // (spring compression, its rate against the wheel) at wheel travel x
+        let comp = |ax: usize, x: f32| spring_tab[ax].as_deref().map_or((x * mr[ax], mr[ax]), |t| crate::suspkin::comp_at(t, x));
         let tyre = [p.tyres[0].and_then(|t| t.sctm), p.tyres[1].and_then(|t| t.sctm)];
         // tyre + the geometry's hubMass (25 kg when the data has none)
         let m_unsprung = [0, 1].map(|ax| tyre[ax].map_or(12.0, |t| t.mass) + if p.geo[ax].hub_mass > 0.0 { p.geo[ax].hub_mass } else { 25.0 });
@@ -494,7 +500,8 @@ impl RigCar {
             let (mut lo, mut hi) = (-0.3f32, 0.5f32);
             for _ in 0..40 {
                 let mid = 0.5 * (lo + hi);
-                if coil[ax].force(mid * mr[ax], 0.0).0 * mr[ax] < load {
+                let (c, m) = comp(ax, mid);
+                if coil[ax].force(c, 0.0).0 * m < load {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -634,6 +641,7 @@ impl RigCar {
             adamp: p.active_dampers.filter(|_| crate::envc::var_os("EVOVIEW_NO_ACTIVE_DAMPER").is_none()),
             adamp_f: [0.0; 4],
             adamp_pk: [0.0; 4],
+            spring_tab,
             tyre,
             therm_data: p.thermal.clone(),
             // EVOVIEW_NO_TYRE_T=1: no thermal model (grip as at temperature)
@@ -721,7 +729,7 @@ impl RigCar {
                 }))
             },
             kp_shift: {
-                let rim = if crate::envc::var("EVOVIEW_FFB_OLD").map_or(false, |v| v == "1") { 0.0 } else { p.geo[0].rim_offset };
+                let rim = if crate::envc::var("EVOVIEW_FFB_OLD").map_or(false, |v| v == "1") || p.geo[0].rim_applied { 0.0 } else { p.geo[0].rim_offset };
                 [Vec3::new(-rim, 0.0, 0.0), Vec3::new(rim, 0.0, 0.0)]
             },
             brake_heat: {
@@ -1862,8 +1870,8 @@ impl RigCar {
         }
         for k in 0..4 {
             let ax = k / 2;
-            let m = self.mr[ax];
-            let (sp, dmp) = self.coil[ax].force(self.c[k].x * m, self.c[k].xv * m);
+            let (cx, m) = self.spring_tab[ax].as_deref().map_or((self.c[k].x * self.mr[ax], self.mr[ax]), |t| crate::suspkin::comp_at(t, self.c[k].x));
+            let (sp, dmp) = self.coil[ax].force(cx, self.c[k].xv * m);
             if let Some((f, dfdv)) = active {
                 // the controller's force replaces the damper and the bump
                 // stops' damping (the game keeps only [0], spring + stop
