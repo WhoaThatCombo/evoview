@@ -2121,7 +2121,7 @@ impl Physics {
                 }
             }
         }
-        for c in p.brakes.ebb_ctrls.iter_mut().chain(p.brakes.ebb_torque.iter_mut()) {
+        for c in p.brakes.ebb_ctrls.iter_mut().chain(p.brakes.ebb_torque.iter_mut()).chain(p.brakes.steer_brake.iter_mut()) {
             for st in &mut c.stages {
                 if st.input != 17 && !st.lut_path.is_empty() {
                     st.lut = read_curve_path(vfs, &st.lut_path);

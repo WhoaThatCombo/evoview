@@ -301,13 +301,16 @@ pub struct Brakes {
     pub ebb_ix: usize,
     /// f14 torqueControllerEbb: the total torque's multiplier (modes 2/3)
     pub ebb_torque: Option<DynCtrl>,
+    /// f9 steerBrakeController: brake torque vectoring, N m on one rear
+    /// wheel (FUN_1422d3410: >= 0 the game's RR, < 0 its RL)
+    pub steer_brake: Option<DynCtrl>,
 }
 
 impl Default for Brakes {
     // the game's own fallbacks (fn 0x1420d4c70): 2000 N m, 70 % front
     fn default() -> Self {
         Brakes { total: 2000.0, front_bias: 0.7, handbrake: 0.0, discs: [None, None], disc_paths: [None, None], ducts: Vec::new(),
-                 ebb_mode: 0, ebb_mult: 1.0, ebb_min_kmh: 0.0, ebb_ctrls: Vec::new(), ebb_ix: 0, ebb_torque: None }
+                 ebb_mode: 0, ebb_mult: 1.0, ebb_min_kmh: 0.0, ebb_ctrls: Vec::new(), ebb_ix: 0, ebb_torque: None, steer_brake: None }
     }
 }
 
@@ -515,6 +518,7 @@ impl Brakes {
             (8, crate::proto::Val::Bytes(x, y)) => single = Some(DynCtrl::read(d, x, y)),
             (16, crate::proto::Val::Bytes(x, y)) => out.ebb_ctrls.push(DynCtrl::read(d, x, y)),
             (14, crate::proto::Val::Bytes(x, y)) => out.ebb_torque = Some(DynCtrl::read(d, x, y)).filter(|c| !c.is_empty()),
+            (9, crate::proto::Val::Bytes(x, y)) => out.steer_brake = Some(DynCtrl::read(d, x, y)).filter(|c| !c.is_empty()),
             _ => {}
         });
         if out.ebb_ctrls.is_empty() {

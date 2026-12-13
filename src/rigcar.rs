@@ -324,6 +324,9 @@ pub struct RigCar {
     /// the setup's brake bias the EBB works from, and its torque multiplier
     ebb_base: f32,
     ebb_tm: f32,
+    /// the steer-brake controller's torque last step (+ RR, - RL)
+    pub steer_brake_t: f32,
+    pub steer_brake_pk: [f32; 2],
     /// the body aero maps, sampled at the live ride heights (lapsim::AeroMaps;
     /// only with EVOVIEW_RIG_AERO_LIVE=1, see aero_static)
     pub aero_maps: Option<std::sync::Arc<crate::lapsim::AeroMaps>>,
@@ -612,6 +615,8 @@ impl RigCar {
             ers_coast: 0.0,
             ebb_base: p.brakes.front_bias,
             ebb_tm: 1.0,
+            steer_brake_t: 0.0,
+            steer_brake_pk: [0.0; 2],
             damage: crate::damage::Damage::new(p.susp_damage, p.mass.to_bits() ^ (crate::envc::var("EVOVIEW_DAMAGE_SEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0x5eed))),
             phys: p.clone(),
             ode: crate::rigode::OdeRig::enabled().then(|| Box::new(crate::rigode::OdeRig::new(mass, inertia, m_unsprung, &centres, cg_local))),
@@ -1563,6 +1568,19 @@ impl RigCar {
                 // the cut is on the pedal's torque, not the handbrake's
                 brakes[k] -= pedal[k] * (1.0 - m[gi]);
             }
+        }
+        // brake torque vectoring (BrakesData f9 steerBrakeController,
+        // FUN_1422d3410): >= 0 on the game's RR (ours 2), < 0 its RL (ours 3)
+        if self.brakes.steer_brake.is_some() && crate::envc::var_os("EVOVIEW_NO_STEER_BRAKE").is_none() {
+            let inp = self.ctrl_inputs();
+            let v = self.brakes.steer_brake.as_mut().unwrap().step(&inp);
+            if v >= 0.0 {
+                brakes[2] += v;
+            } else {
+                brakes[3] -= v;
+            }
+            self.steer_brake_t = v;
+            self.steer_brake_pk = [self.steer_brake_pk[0].min(v), self.steer_brake_pk[1].max(v)];
         }
         // ESP: each wheel braked as by a pedal at its command (max with the
         // driver's)
@@ -2885,8 +2903,9 @@ pub fn pad_test(rc: &mut RigCar) {
         }
         let ffm = if rc.phys.ff_mult > 0.0 { rc.phys.ff_mult } else { 1.0 };
         println!("PAD ffb {kmh:.0} km/h steer {:.1} deg: rack torque {mz:+.0} N m -> device {:+.2} (ffMult {ffm})", steer.to_degrees(), mz * 0.9 * ffm * 0.001);
-        println!("PAD skidpad {kmh:.0} km/h, road-wheel steer {:.1} deg: lateral {:.2} g, body slip {:+.1} deg, speed now {:.0} km/h, loads {:?}",
-            steer.to_degrees(), ay, beta, rc.speed() * 3.6, rc.c.iter().map(|c| c.fz.round()).collect::<Vec<_>>());
+        println!("PAD skidpad {kmh:.0} km/h, road-wheel steer {:.1} deg: lateral {:.2} g, body slip {:+.1} deg, speed now {:.0} km/h, loads {:?}, steer brake peaks RL {:.0} / RR {:.0} N m",
+            steer.to_degrees(), ay, beta, rc.speed() * 3.6, rc.c.iter().map(|c| c.fz.round()).collect::<Vec<_>>(), -rc.steer_brake_pk[0], rc.steer_brake_pk[1]);
+        rc.steer_brake_pk = [0.0; 2];
     }
 }
 
