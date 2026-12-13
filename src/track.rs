@@ -173,6 +173,14 @@ pub struct SurfaceDef {
     /// f18 frictionRain / f19 frictionRainGamma: the surface's grip when wet
     pub friction_rain: f32,
     pub friction_rain_gamma: f32,
+    /// f21 is_free_roam: the game's surface record has it at +0x40, the
+    /// flag the soft-ground terms of the tyre step test (FUN_1426236f0,
+    /// FUN_142624350)
+    pub free_roam: bool,
+    /// f22 road_noise / f23 road_features: the tiled noise and the 5 m
+    /// cell bumps and dips the probe step adds to each hit (FUN_142b4e520)
+    pub road_noise: f32,
+    pub road_features: f32,
 }
 
 /// The game's default cloud deck (content/weather/clouds_settings/setting_1):
@@ -511,6 +519,9 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
                         (20, Val::Varint(n)) => s.kind = n as u32,
                         (18, v) => s.friction_rain = v.f32(),
                         (19, v) => s.friction_rain_gamma = v.f32(),
+                        (21, Val::Varint(n)) => s.free_roam = n != 0,
+                        (22, v) => s.road_noise = v.f32(),
+                        (23, v) => s.road_features = v.f32(),
                         _ => {}
                     });
                     if !s.id.is_empty() {
