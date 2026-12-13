@@ -192,6 +192,9 @@ pub struct RigCar {
     /// coilover motion ratio per axle (spring compression per m of wheel
     /// travel, carphys Geometry::motion_ratio); the corner state is wheel travel
     mr: [f32; 2],
+    /// spring compression against wheel travel where the spring is not
+    /// vertical at the hub (Geometry::spring, suspkin.rs); None: travel x mr
+    spring_tab: [Option<Vec<(f32, f32)>>; 2],
     tyre: [Option<Sctm>; 2],
     /// tyre temperatures (tyretherm.rs): each axle's data, each wheel's
     /// state; the air and road temperatures; whether the tyre model reads
@@ -438,6 +441,9 @@ impl RigCar {
         );
         let mr_env: Option<f32> = crate::envc::var("EVOVIEW_RIG_MR").ok().and_then(|v| v.parse().ok());
         let mr = [0, 1].map(|ax| mr_env.unwrap_or_else(|| p.geo[ax].motion_ratio()));
+        let spring_tab = [0, 1].map(|ax| p.geo[ax].spring.clone().filter(|_| mr_env.is_none()));
+        // (spring compression, its rate against the wheel) at wheel travel x
+        let comp = |ax: usize, x: f32| spring_tab[ax].as_deref().map_or((x * mr[ax], mr[ax]), |t| crate::suspkin::comp_at(t, x));
         let tyre = [p.tyres[0].and_then(|t| t.sctm), p.tyres[1].and_then(|t| t.sctm)];
         // tyre + the geometry's hubMass (25 kg when the data has none)
         let m_unsprung = [0, 1].map(|ax| tyre[ax].map_or(12.0, |t| t.mass) + if p.geo[ax].hub_mass > 0.0 { p.geo[ax].hub_mass } else { 25.0 });
@@ -455,7 +461,8 @@ impl RigCar {
             let (mut lo, mut hi) = (-0.3f32, 0.5f32);
             for _ in 0..40 {
                 let mid = 0.5 * (lo + hi);
-                if coil[ax].force(mid * mr[ax], 0.0).0 * mr[ax] < load {
+                let (c, m) = comp(ax, mid);
+                if coil[ax].force(c, 0.0).0 * m < load {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -592,6 +599,7 @@ impl RigCar {
                 [p.coil[0].arb * s.first().copied().unwrap_or(1.0), p.coil[1].arb * s.get(1).copied().unwrap_or(1.0)]
             },
             mr,
+            spring_tab,
             tyre,
             therm_data: p.thermal.clone(),
             // EVOVIEW_NO_TYRE_T=1: no thermal model (grip as at temperature)
@@ -1752,8 +1760,8 @@ impl RigCar {
         let mut c_eff = [0.0f32; 4];
         for k in 0..4 {
             let ax = k / 2;
-            let m = self.mr[ax];
-            let (sp, dmp) = self.coil[ax].force(self.c[k].x * m, self.c[k].xv * m);
+            let (cx, m) = self.spring_tab[ax].as_deref().map_or((self.c[k].x * self.mr[ax], self.mr[ax]), |t| crate::suspkin::comp_at(t, self.c[k].x));
+            let (sp, dmp) = self.coil[ax].force(cx, self.c[k].xv * m);
             let v = self.c[k].xv * m;
             let d = &self.coil[ax].damper;
             let stop_d = dmp + d.force(v);

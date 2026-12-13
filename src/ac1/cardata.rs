@@ -139,6 +139,7 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
         hub_mass: s.f32_or(sec, "HUB_MASS", 0.0),
         static_camber: s.f32_or(sec, "STATIC_CAMBER", 0.0),
         toe_out_linear: 0.0,
+        spring: None,
     };
     let steer = match (q("WBCAR_STEER"), q("WBTYRE_STEER")) {
         (Some(a), Some(b)) => Some((a, b)),
