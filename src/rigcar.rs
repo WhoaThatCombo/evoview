@@ -274,6 +274,10 @@ pub struct RigCar {
     /// and the car's speed change, and the steps with no tyre down
     pub surf_stat: Option<Box<SurfStat>>,
     last_tc_log: f32,
+    /// the yaw rate one step back (TC's yaw acceleration) and the step's
+    /// oversteer measure (rad; TC and the auto-gear)
+    tc_yaw_prev: f32,
+    oversteer: f32,
     /// the FFB flat-spot thump's phase (getFFB car+0x920c) and gain
     /// (car+0x3b0 = PhysicsEngine, +0x418 = 0.05 from its ctor 0x142294130;
     /// EVOVIEW_FLATSPOT_FFB overrides)
@@ -830,6 +834,8 @@ impl RigCar {
             surface: crate::envc::var_os("EVOVIEW_SURFACE_OLD").is_none(),
             flex_depth: crate::envc::var_os("EVOVIEW_NO_FLEX_DEPTH").is_none(),
             last_tc_log: -1.0,
+            tc_yaw_prev: 0.0,
+            oversteer: 0.0,
             vib_phase: 0.0,
             vib_gain: env_t("EVOVIEW_FLATSPOT_FFB", 0.05),
             m_unsprung,
@@ -978,6 +984,7 @@ impl RigCar {
         self.w = Vec3::ZERO;
         self.acc_prev = Vec3::ZERO;
         self.fx_v = Vec3::ZERO;
+        self.tc_yaw_prev = 0.0;
         for k in 0..4 {
             self.c[k].x = self.x_static[k];
             self.c[k].xv = 0.0;
@@ -1154,6 +1161,15 @@ impl RigCar {
             // (skipped while the launch control launches: its gas multiplier
             // stands in, car step 0x14247ae64)
             let sh = self.driven();
+            // the car step's oversteer measure, |a_RL + a_RR| - |a_FL +
+            // a_FR| (rad; fed to TC and the auto-gear), and the yaw
+            // acceleration's size from the body's angular velocity one step
+            // back (car+0x9450 Sept / Dec car step 0x14247a350)
+            let oversteer = (self.c[2].alpha + self.c[3].alpha).abs() - (self.c[0].alpha + self.c[1].alpha).abs();
+            self.oversteer = oversteer;
+            let yaw_now = self.w.y;
+            let yaw_acc = ((yaw_now - self.tc_yaw_prev) / DT).abs();
+            self.tc_yaw_prev = yaw_now;
             if self.lc.as_ref().map_or(false, |l| l.state == 2) {
                 self.tc_mult = self.lc_gas.unwrap_or(1.0);
             } else if let Some(tc) = self.tc.as_mut().filter(|_| self.tc_on) {
@@ -1165,7 +1181,7 @@ impl RigCar {
                     }
                 }
                 let v = self.v.length();
-                self.tc_mult = tc.step(DT, v, sr, al, self.thr);
+                self.tc_mult = tc.step(DT, v, sr, al, self.thr, oversteer, yaw_acc);
                 // say when TC takes power (it cuts harder as the rear's
                 // slip angle grows: power oversteer is where it bites)
                 if self.tc_mult < 0.9 && self.thr > 0.1 && self.t - self.last_tc_log > 1.0 {
@@ -1409,6 +1425,67 @@ impl RigCar {
         }
     }
 
+    /// Whether the automatic box shifts as the game's auto-gear assist does
+    /// (the car has AutoShifterData with an up rpm); EVOVIEW_AUTOSHIFT_OLD=1
+    /// keeps evoview's own limiter-based shift points.
+    fn game_autoshift(&self) -> bool {
+        self.gb.autoshifter && self.gb.as_up > 0.0 && crate::envc::var_os("EVOVIEW_AUTOSHIFT_OLD").is_none()
+    }
+
+    /// The game's auto-gear assist, one step (Sept fn 0x1424054d0, Dec
+    /// 0x142696ec0, object car+0x7990 Sept / +0x7560 Dec; init 0x142405490 /
+    /// 0x142696e80). Shift points are road speeds: the speed at which the
+    /// engine would turn `up` rpm in this gear on the rear tyre's radius x
+    /// 0.95 (fn 0x1422e5c70). With the box idle and the clutch in (> 0.99):
+    /// up when faster than that, on gas > 0.2, below top gear, the gas-cut
+    /// timer run out, the driven axle's normalised slip at most
+    /// slipThreshold (or under 5 m/s) and not oversteering (the step's
+    /// |a_RL + a_RR| - |a_FL + a_FR| at most 5 deg, or under 5 m/s); the
+    /// timer is then set to gasCutoffTime, which the box's own
+    /// auto_cut_off_time replaces when the car has one (fn 0x1422e1a10).
+    /// Down from 2nd and up, clutch > 0.85, not oversteering, timer run
+    /// out, when slower than the speed of (this ratio / the next lower) x up
+    /// - margin rpm, i.e. margin below where an upshift into this gear
+    /// lands. Under 2 m/s off the gas (< 0.1) it drops a gear a step down
+    /// to 1st. evoview keeps its own reverse / neutral handling around it.
+    fn auto_gear_game(&mut self) {
+        let gi = self.gear + 1; // the game's index: 0 R, 1 N, 2 1st
+        let n = self.gears.len() as i32 + 2;
+        let v = self.speed().abs();
+        let gas = self.thr;
+        let clutch = self.clutch_in;
+        let up = self.gb.as_up;
+        let r = self.tyre[1].map_or(0.33, |t| t.radius) * 0.95;
+        let ratio = self.gear_ratio(self.gear).abs().max(1e-6);
+        let to_v = |rpm: f32| rpm / ratio * r * std::f32::consts::TAU / 60.0;
+        // the driven axle's normalised slip (fn 0x142402620: the fronts on
+        // a front-driven car, else the rears)
+        let nd = if self.front_share >= 0.999 { self.c[0].nd.max(self.c[1].nd) } else { self.c[2].nd.max(self.c[3].nd) };
+        let spin = nd > self.gb.as_slip && v > 5.0;
+        let oversteering = self.oversteer.to_degrees() > 5.0 && v > 5.0;
+        let mut went_up = false;
+        if clutch > 0.99 {
+            if gi < n - 1 && gas > 0.2 && !oversteering && self.cut_left <= 0.0 && to_v(up) < v && !spin {
+                self.request(self.gear + 1);
+                if self.shift.is_some() {
+                    went_up = true;
+                    if self.gb.cut_time == 0.0 {
+                        self.cut_left = self.gb.as_gas_cut;
+                    }
+                }
+            }
+            if !went_up && gi >= 3 && clutch > 0.85 && !oversteering && self.cut_left <= 0.0 {
+                let down = ((self.gears[self.gear as usize - 1] / self.gears[self.gear as usize - 2]) * up - self.gb.as_margin) as i32 as f32;
+                if v < to_v(down) {
+                    self.request(self.gear - 1);
+                }
+            }
+        }
+        if !went_up && self.shift.is_none() && v < 2.0 && gas < 0.1 && self.cut_left <= 0.0 && gi > 2 {
+            self.request(self.gear - 1);
+        }
+    }
+
     /// Whether the car clutches through gear changes by itself: an H-gate
     /// car follows the player's auto-clutch assist, any other the car's own
     /// useOnChanges (the assist only overrides when is_shifter_supported,
@@ -1515,7 +1592,9 @@ impl RigCar {
                 if self.gear == 0 && self.shift.is_none() {
                     self.gear = 1;
                 }
-                if self.gear > 0 && self.shift.is_none() {
+                if self.gear > 0 && self.shift.is_none() && self.game_autoshift() {
+                    self.auto_gear_game();
+                } else if self.gear > 0 && self.shift.is_none() {
                     let wheel = self.driven_omega().abs() * 60.0 / std::f32::consts::TAU;
                     // up on the wheel side's revs (a free-revving engine with
                     // the clutch open must not count); down only once the
@@ -3973,7 +4052,7 @@ pub fn pad_test(rc: &mut RigCar) {
         println!("PAD battery: {:.3} of {:.1} kWh used by the end of the launch, pack {:.1} C", b.capacity - b.charge, b.capacity, b.temp);
     }
     println!("PAD fuel: {:.2} of {:.1} L burnt by the end of the launch ({:.1} s)", rc.fuel0 - rc.fuel_l, rc.fuel0, rc.t);
-    println!("PAD launch: 0-100 {:?} s, 0-200 {:?} s (gear {}, {:.0} rpm; TC {})", t100, t200, rc.gear, rc.rpm, rc.tc.as_ref().map_or("none".to_string(), |t| format!("level {} of {}, {:?}", t.level, t.levels.len(), t.levels.get(t.level))));
+    println!("PAD launch: 0-100 {:?} s, 0-200 {:?} s (gear {}, {:.0} rpm; TC {})", t100, t200, rc.gear, rc.rpm, rc.tc.as_ref().map_or("none".to_string(), |t| format!("level {} of {}, {:?}, cut {:.3}{}", t.level, t.levels.len(), t.levels.get(t.level), t.levels.get(t.level).map_or(0.0, |l| t.cut_level(l)), if t.has_tc2 { format!(" (TC2 {})", t.tc2) } else { String::new() })));
     // EVOVIEW_PAD_LAUNCH_ONLY=1: stop after the launch
     if crate::envc::var_os("EVOVIEW_PAD_LAUNCH_ONLY").is_some() {
         return;

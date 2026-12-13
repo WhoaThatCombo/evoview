@@ -958,6 +958,15 @@ pub struct Gearbox {
     pub damage_window: f32,
     /// f13 AutoShifterData present (the auto-gear assist's own table)
     pub autoshifter: bool,
+    /// AutoShifterData {1 up (rpm), 3 slipThreshold, 4 gasCutoffTime (s), 5
+    /// down_rpm_threshold (rpm; under 10 = 15 % of up)} as the auto-gear's
+    /// init takes them (Sept 0x142405410 from 0x142405490, Dec 0x142696e80).
+    /// Every stock car also carries a field 2 (3000..14500) the game's
+    /// parser does not know (fn 0x1421a24d0 reads 1, 3, 4, 5 only).
+    pub as_up: f32,
+    pub as_slip: f32,
+    pub as_gas_cut: f32,
+    pub as_margin: f32,
 }
 
 /// ClutchData {1 clutch_inertia, 2 clutch_max_torque, 3 autoclutch, 40
@@ -1580,6 +1589,10 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
         }
         if let (Some(l), Some(tc)) = (ok(e[1], 0.0, 20.0, "TC level"), p.tc.as_mut()) {
             tc.level = l as usize;
+            // tc2, the cut index on a hasTC2 car (FUN_142231810 /
+            // FUN_142230960 pass it to fn 0x142381930 only then); an absent
+            // tc2 is 0, the record being whole
+            tc.tc2 = e[2].unwrap_or(0.0).max(0.0) as usize;
         }
         if let (Some(l), Some(esp)) = (ok(e[6], 0.0, 20.0, "ESC level"), p.esp.as_mut()) {
             esp.level = l as usize;
@@ -1971,7 +1984,19 @@ fn read_gearbox(d: &[u8], s: usize, e: usize, p: &mut Physics) {
         (9, Val::F32(x)) => gb.shift_window = x,
         (20, Val::F32(x)) => gb.damage_window = x,
         (10, Val::F32(x)) => gb.window_gain = x,
-        (13, Val::Bytes(..)) => gb.autoshifter = true,
+        (13, Val::Bytes(a, b)) => {
+            gb.autoshifter = true;
+            let mut margin = 0u64;
+            fields(d, a, b, |h, x| match (h, x) {
+                (1, Val::Varint(v)) => gb.as_up = v as i32 as f32,
+                (3, Val::F32(v)) => gb.as_slip = v,
+                (4, Val::F32(v)) => gb.as_gas_cut = v,
+                (5, Val::Varint(v)) => margin = v,
+                _ => {}
+            });
+            let margin = margin as i32;
+            gb.as_margin = if margin < 10 { (gb.as_up as f64 * 0.15) as i32 as f32 } else { margin as f32 };
+        }
         // AutoBlipData {1 profile, 2 isElectronic}
         (12, Val::Bytes(a, b)) => fields(d, a, b, |h, x| match (h, x) {
             (1, Val::Bytes(i, j)) if j > i => {
