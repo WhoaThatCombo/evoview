@@ -2522,40 +2522,12 @@ impl RigCar {
             *f_body += f;
             *t_body += (at - cg).cross(f);
         };
-        // aero, on the axle lines, and drag at the CG
-        let vsq = self.v.length_squared();
-        let zf = (self.anchor[0].z + self.anchor[1].z) * 0.5;
-        let zr = (self.anchor[2].z + self.anchor[3].z) * 0.5;
         let o = self.cg - r * self.cg_local;
+        // aero (aero_wrench)
         self.step_wings();
-        let ka = self.live_aero();
-        // the air: density at this temperature, thinned in another car's
-        // wake (Car step FUN_14223afb0, 20261209 FUN_14247e960): the
-        // lowest of 1 - wake over the other cars' wakes, density x (0.75 +
-        // 0.25 x it) (car+0x9210 = 1, its only value)
-        let m = if self.slipstream { wake_factor(&self.wakes, self.cg) } else { 1.0 };
-        self.slip = 0.75 + 0.25 * m;
-        let ka = ka.map(|k| k * self.rho * self.slip / 1.22);
-        // the lift: the game's points and wings (FUN_1423f8710 / FUN_14268a6e0,
-        // the wing lift FUN_1423c1890 / FUN_14266b0a0) take it as
-        // -lift x (vy^2 + vz^2) x (v / |v| x the body's x axis), v the
-        // body-frame velocity: square to the air in the body's y-z plane,
-        // not along the body's up (a nose-up body's up leans back, which
-        // gave a forward push of lift x sin pitch), and x cos^3 of the
-        // sideslip. EVOVIEW_AERO_LIFT_BODYUP=1: along the body's -up, x |v|^2
-        let ldir = if lift_bodyup() {
-            -up * vsq
-        } else {
-            let vb = r.transpose() * self.v;
-            -self.v.normalize_or_zero().cross(r * Vec3::X) * (vb.y * vb.y + vb.z * vb.z)
-        };
-        apply(&mut f_body, &mut t_body, ldir * ka[0], o + fw * zf, self.cg);
-        apply(&mut f_body, &mut t_body, ldir * ka[1], o + fw * zr, self.cg);
-        // the drag, at the points and wings it comes from (drag_arm; the
-        // game: each DownForceData point's at the point, FUN_1423f85b0 /
-        // FUN_14268a580, each wing's at the wing). The DRS's and damage's
-        // share acts at the same point.
-        apply(&mut f_body, &mut t_body, -self.v.normalize_or_zero() * ka[2] * vsq, self.cg + r * self.drag_arm, self.cg);
+        let (fa, ta) = self.aero_wrench();
+        f_body += fa;
+        t_body += ta;
 
         // the EBB moves the front share from the setup's (ebb_base)
         if self.brakes.ebb_mode != 0 && crate::envc::var_os("EVOVIEW_NO_EBB").is_none() {
@@ -4347,6 +4319,51 @@ pub fn flat_pad() -> Ground {
 }
 
 impl RigCar {
+    /// The aero forces this substep, world frame: (force, torque about the
+    /// centre of mass). The lift on the axle lines, the drag at drag_arm.
+    fn aero_wrench(&mut self) -> (Vec3, Vec3) {
+        let r = self.rot();
+        let (fw, up) = (r * Vec3::Z, r * Vec3::Y);
+        let (mut f_body, mut t_body) = (Vec3::ZERO, Vec3::ZERO);
+        let apply = |f_body: &mut Vec3, t_body: &mut Vec3, f: Vec3, at: Vec3, cg: Vec3| {
+            *f_body += f;
+            *t_body += (at - cg).cross(f);
+        };
+        let vsq = self.v.length_squared();
+        let zf = (self.anchor[0].z + self.anchor[1].z) * 0.5;
+        let zr = (self.anchor[2].z + self.anchor[3].z) * 0.5;
+        let o = self.cg - r * self.cg_local;
+        let ka = self.live_aero();
+        // the air: density at this temperature, thinned in another car's
+        // wake (Car step FUN_14223afb0, 20261209 FUN_14247e960): the
+        // lowest of 1 - wake over the other cars' wakes, density x (0.75 +
+        // 0.25 x it) (car+0x9210 = 1, its only value)
+        let m = if self.slipstream { wake_factor(&self.wakes, self.cg) } else { 1.0 };
+        self.slip = 0.75 + 0.25 * m;
+        let ka = ka.map(|k| k * self.rho * self.slip / 1.22);
+        // the lift: the game's points and wings (FUN_1423f8710 / FUN_14268a6e0,
+        // the wing lift FUN_1423c1890 / FUN_14266b0a0) take it as
+        // -lift x (vy^2 + vz^2) x (v / |v| x the body's x axis), v the
+        // body-frame velocity: square to the air in the body's y-z plane,
+        // not along the body's up (a nose-up body's up leans back, which
+        // gave a forward push of lift x sin pitch), and x cos^3 of the
+        // sideslip. EVOVIEW_AERO_LIFT_BODYUP=1: along the body's -up, x |v|^2
+        let ldir = if lift_bodyup() {
+            -up * vsq
+        } else {
+            let vb = r.transpose() * self.v;
+            -self.v.normalize_or_zero().cross(r * Vec3::X) * (vb.y * vb.y + vb.z * vb.z)
+        };
+        apply(&mut f_body, &mut t_body, ldir * ka[0], o + fw * zf, self.cg);
+        apply(&mut f_body, &mut t_body, ldir * ka[1], o + fw * zr, self.cg);
+        // the drag, at the points and wings it comes from (drag_arm; the
+        // game: each DownForceData point's at the point, FUN_1423f85b0 /
+        // FUN_14268a580, each wing's at the wing). The DRS's and damage's
+        // share acts at the same point.
+        apply(&mut f_body, &mut t_body, -self.v.normalize_or_zero() * ka[2] * vsq, self.cg + r * self.drag_arm, self.cg);
+        (f_body, t_body)
+    }
+
     /// The aero for this step: the static figures plus the body maps'
     /// change at the live ride heights (aero_heights).
     fn live_aero(&mut self) -> [f32; 3] {
@@ -6714,3 +6731,13 @@ mod slip_tests {
 #[cfg(test)]
 #[path = "drivexc.rs"]
 mod drivexc;
+
+#[cfg(test)]
+#[path = "aeroxc.rs"]
+mod aeroxc;
+
+/// how often the rig runs the wing controllers a 3 ms step (aeroxc)
+#[cfg(test)]
+fn wing_calls_per_step() -> usize {
+    SUB
+}
