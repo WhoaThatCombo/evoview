@@ -149,13 +149,45 @@ pub struct Carcass {
     pub damp_thr: f32,
     pub damp_speed: f32,
     pub damp_defl: f32,
+    /// TyresData f11 lateralFlexK / f13 longitudinalFlexK (N/m, tyre+0x80 /
+    /// +0x88; +0xa4 / +0xac in 20261209) and f12 lateralFlexC / f14
+    /// longitudinalFlexC (+0x7c / +0x84; multipliers of the tyre's radial
+    /// damping): the carcass between the contact patch and the rim. Stock:
+    /// K 30-60 kN/m lateral, 6-30 longitudinal; C 2 and 2.5.
+    pub lat_flex_k: f32,
+    pub lat_flex_c: f32,
+    pub lon_flex_k: f32,
+    pub lon_flex_c: f32,
 }
 
 impl Carcass {
     fn read(td: &[u8]) -> Carcass {
         let f = |m: u32, f: u32| sub(td, m).and_then(|(c, e)| f32_at(td, c, e, f)).unwrap_or(0.0);
         Carcass { rate_speed_gain: f(3, 33), camber_vk_range: f(7, 2) * 0.017453, camber_vk_gain: f(7, 3),
-                  damping_mode: f(3, 29) as u32, damp_thr: f(3, 30), damp_speed: f(3, 31), damp_defl: f(3, 32) }
+                  damping_mode: f(3, 29) as u32, damp_thr: f(3, 30), damp_speed: f(3, 31), damp_defl: f(3, 32),
+                  lat_flex_k: f(3, 11), lat_flex_c: f(3, 12), lon_flex_k: f(3, 13), lon_flex_c: f(3, 14) }
+    }
+
+    /// One step of the carcass flex in one direction (FUN_1423752f0 ->
+    /// FUN_14236f600; FUN_142626e50 -> FUN_1426210d0 in 20261209): the patch
+    /// force `f` pulls a mass `m` (TyresData mass) on a spring `k` (flexK +
+    /// the radial rate) and damper `c` (flexC x the radial damping); what
+    /// spring and damper pass on is the force the hub gets. `s` = (deflection
+    /// m, its rate m/s), stepped as the game does (two implicit half steps,
+    /// the second second-order). Returns the hub's force.
+    pub fn flex_step(s: &mut [f32; 2], f: f32, m: f32, c: f32, k: f32, dt: f32) -> f32 {
+        let (x0, v0) = (s[0] as f64, s[1] as f64);
+        let (f, c, k) = (f as f64, c as f64, k as f64);
+        let h = dt as f64 * 0.5;
+        let im = 1.0 / m as f64;
+        let kk = im * k;
+        let d = (im * c + h * kk) * h;
+        let v1 = ((im * f - kk * x0) * h + v0) / (d + 1.0);
+        let x1 = v1 * h + x0;
+        let v2 = ((im * f - x1 * kk) * h * 0.666667 + (v1 * 1.3333 - v0 / 3.0)) / (d * 0.666667 + 1.0);
+        let x2 = v2 * h + x1;
+        *s = [x2 as f32, v2 as f32];
+        (v2 * c + x2 * k) as f32
     }
 
     /// The radial damper's coefficient, N s/m (FUN_142620400 in the 20261209
@@ -279,6 +311,13 @@ pub struct Output {
     /// peak friction used, lateral / longitudinal
     pub dy: f32,
     pub dx: f32,
+    /// the slip stiffnesses the tyre step sizes its relaxation lengths with
+    /// (20261209 build: SCTM out[9] / out[10] -> tyre+0x590 / +0x598), N per
+    /// tan(slip angle) and N per unit slip ratio: the brush's slope at zero
+    /// slip, brushExponent x k x D x Fz, and from there the secant
+    /// |F| / |slip| once that is lower (past the peak)
+    pub c_y: f32,
+    pub c_x: f32,
 }
 
 fn f32_at(d: &[u8], a: usize, b: usize, want: u32) -> Option<f32> {
@@ -483,6 +522,8 @@ impl Sctm {
         // the game: sin(p1 + gain p3), cos(p1))
         let v_slip = ((i.speed * alpha.sin()).powi(2) + (i.alpha.cos() * i.speed * i.sr).powi(2)).sqrt();
         let t = |f: &Falloff| if i.temp.is_nan() { f.t_ref } else { i.temp };
+        // the peaks the slip stiffness is taken at: before the falloff
+        let (mut dy_s, mut dx_s) = (dy, dx);
         dy = self.falloff_y.apply(v_slip, dy, t(&self.falloff_y));
         dx = self.falloff_x.apply(v_slip, dx, t(&self.falloff_x));
         // standing water (fn 0x142297850, when p[12] > 0): the tread clears
@@ -494,6 +535,8 @@ impl Sctm {
             let f = (1.0 - (1.0 - q) * WET_K * i.wet * i.speed).clamp(0.0, 1.0);
             dy *= f;
             dx *= f;
+            dy_s *= f;
+            dx_s *= f;
         }
         let dl = (fz - self.fz0) / self.fz0;
         let gs = self.grip_slip_factor * (i.grip - 1.0) + 1.0;
@@ -569,6 +612,15 @@ impl Sctm {
         o.nd_slip = nd;
         o.dy = dy;
         o.dx = dx;
+        o.c_y = self.brush_exp * ky * dy_s * fz;
+        o.c_x = self.brush_exp * kx * dx_s * fz;
+        let ta = alpha.tan().abs();
+        if ta > 1e-3 {
+            o.c_y = o.c_y.min(fy.abs() / ta);
+        }
+        if sx.abs() > 1e-3 {
+            o.c_x = o.c_x.min(fx.abs() / sx.abs());
+        }
         o
     }
 }
@@ -698,5 +750,64 @@ mod patch_tests {
         t.rate_prog = 179_531.0;
         let l = t.patch_len(4170.0);
         assert!((0.17..0.23).contains(&l), "{l}");
+    }
+}
+
+#[cfg(test)]
+mod carcass_tests {
+    use super::Carcass;
+
+    fn stock() -> Carcass {
+        Carcass { rate_speed_gain: 0.0007, camber_vk_range: 6f32.to_radians(), camber_vk_gain: -0.1,
+                  damping_mode: 2, damp_thr: 1.0, damp_speed: 0.5, damp_defl: 3.0, ..Carcass::default() }
+    }
+
+    #[test]
+    fn rate_follows_spin_and_camber() {
+        let c = stock();
+        assert!((c.speed_rate(-100.0) - 1.07).abs() < 1e-6);
+        assert_eq!(c.camber_rate(0.0), 1.0);
+        // smoothstep: half way at half the range, all of the gain from the range on
+        assert!((c.camber_rate(3f32.to_radians()) - 0.95).abs() < 1e-5);
+        assert!((c.camber_rate(-9f32.to_radians()) - 0.9).abs() < 1e-6);
+        assert_eq!(Carcass::default().camber_rate(0.05), 1.0);
+    }
+
+    #[test]
+    fn hysteretic_damping() {
+        let c = stock();
+        // at the reference deflection, slow: (3 x 1 + 0.5) c0
+        assert!((c.damp_coef(500.0, 0.02, 0.5, 0.02) - 1750.0).abs() < 1e-2);
+        // unloaded: half of c0; deflection counted to 5 x the reference
+        assert!((c.damp_coef(500.0, 0.0, 0.0, 0.02) - 250.0).abs() < 1e-3);
+        assert!((c.damp_coef(500.0, 1.0, 0.0, 0.02) - 500.0 * 75.5).abs() < 1.0);
+        // fading over the threshold speed, to a tenth at most
+        assert!((c.damp_coef(500.0, 0.02, 2.0, 0.02) - 875.0).abs() < 1e-2);
+        assert!((c.damp_coef(500.0, 0.02, -9.0, 0.02) - 175.0).abs() < 1e-2);
+        // the simple mode is the plain coefficient; an unknown one has none
+        assert_eq!(Carcass { damping_mode: 0, ..c }.damp_coef(500.0, 0.02, 3.0, 0.02), 500.0);
+        assert_eq!(Carcass { damping_mode: 1, ..c }.damp_coef(500.0, 0.02, 3.0, 0.02), 0.0);
+        // the force: c v, eased where one step of it would stop the hub
+        let f = c.damp_force(500.0, 0.02, 0.5, 0.02, 20.0, 1.0 / 400.0);
+        let a = 1750.0f32 / 400.0 / 20.0;
+        assert!((f - 875.0 * (1.0 + a) / (1.0 + a + a * a)).abs() < 1e-2, "{f}");
+    }
+
+    #[test]
+    fn flex_settles_on_the_patch_force() {
+        // a 5 kg carcass on 350 kN/m and 1.5 kN s/m: a step of 4 kN reaches
+        // the hub within a few hundredths, deflected F / K
+        let mut s = [0.0f32; 2];
+        let mut f = 0.0;
+        let mut first = 0.0;
+        for i in 0..400 {
+            f = Carcass::flex_step(&mut s, 4000.0, 5.0, 1500.0, 350_000.0, 1.0 / 400.0);
+            if i == 0 {
+                first = f;
+            }
+        }
+        assert!(first > 0.0 && first < 4000.0, "{first}");
+        assert!((f - 4000.0).abs() < 1.0, "{f}");
+        assert!((s[0] - 4000.0 / 350_000.0).abs() < 1e-5 && s[1].abs() < 1e-3, "{s:?}");
     }
 }

@@ -80,6 +80,12 @@ pub struct Corner {
     /// the tyre's radial rate (N/m) and damping (N s/m) this step
     pub tyre_k: f32,
     pub tyre_c: f32,
+    /// the carcass flex state: lateral, then longitudinal (deflection m,
+    /// rate m/s); zero off the ground
+    pub flex: [[f32; 2]; 2],
+    /// the last solve's slip stiffnesses (lateral N per tan, longitudinal N
+    /// per unit slip; sctm.rs Output c_y / c_x)
+    pub slip_k: [f32; 2],
 }
 
 pub struct RigCar {
@@ -190,6 +196,12 @@ pub struct RigCar {
     /// the radial damper follows TyresData dampingMode
     /// (EVOVIEW_NO_TYRE_DAMP_MODE=1: the plain damping x rate, as before)
     damp_mode: bool,
+    /// carcass flex between the patch and the hub, TyresData lateralFlexK /
+    /// C, longitudinalFlexK / C: 1 static, as the 20261209 build runs it (it
+    /// sizes the relaxation lengths); 2 the moving carcass mass of the
+    /// 20260907 build (EVOVIEW_TYRE_FLEX=dyn); 0 off (EVOVIEW_NO_TYRE_FLEX=1:
+    /// the data's relaxation lengths)
+    flex: u8,
     /// when the last hard wall hit / TC cut was printed
     last_wall_log: f32,
     /// EVOVIEW_TYRE_CONTACT=old: the tyre stands on the centre triangle's
@@ -491,6 +503,7 @@ impl RigCar {
             rate_speed: crate::envc::var_os("EVOVIEW_NO_RATE_SPEED").is_none(),
             camber_k: crate::envc::var_os("EVOVIEW_NO_CAMBER_K").is_none(),
             damp_mode: crate::envc::var_os("EVOVIEW_NO_TYRE_DAMP_MODE").is_none(),
+            flex: if crate::envc::var_os("EVOVIEW_NO_TYRE_FLEX").is_some() { 0 } else if crate::envc::var("EVOVIEW_TYRE_FLEX").is_ok_and(|v| v == "dyn") { 2 } else { 1 },
             last_wall_log: -1.0,
             ev: crate::collide::Events::from_env(),
             old_contact: crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() == Ok("old"),
@@ -1543,6 +1556,7 @@ impl RigCar {
             }
             let mut f_hub_u = susp[k] * -1.0 - self.m_unsprung[ax] * G * up.y;
             self.c[k].on_ground = false;
+            let mut flex = std::mem::take(&mut self.c[k].flex);
             self.c[k].fz = 0.0;
             // the tyre's envelope over what it rolls on (tyre_envelope);
             // EVOVIEW_TYRE_CONTACT=old: the centre triangle's own plane
@@ -1646,9 +1660,25 @@ impl RigCar {
                     // with p the slip velocity, so it settles at -p/|v|.
                     // Without it (EVOVIEW_NO_RELAX=1) the slip is instant on a
                     // 2 m/s floor.
-                    let relaxed = (self.relax && t.relax_x > 0.0 && t.relax_y > 0.0).then(|| {
+                    //
+                    // The 20261209 build (FUN_14261ca80, its carcass switch
+                    // DAT_14673e218 = 1) takes L off the carcass instead of
+                    // the data's relaxationLength: the last step's slip
+                    // stiffness over the carcass's, at least 5 cm -
+                    //   Ly = max(Cy / (lateralFlexK + radial rate), 0.05)
+                    //   Lx = max(Cx / (longitudinalFlexK + radial rate), 0.05)
+                    // (the data's lengths only until there is a stiffness).
+                    let flex_k = (self.flex == 1).then(|| (t.carcass.lat_flex_k + self.c[k].tyre_k, t.carcass.lon_flex_k + self.c[k].tyre_k));
+                    let relaxed = (self.relax && (flex_k.is_some() || (t.relax_x > 0.0 && t.relax_y > 0.0))).then(|| {
                         let kn = self.c[k].nd.clamp(0.0, 1.0);
-                        let (ly, lx) = (t.relax_y * (2.0 - kn), t.relax_x * (2.0 - kn));
+                        let (ly, lx) = match flex_k {
+                            Some((ky, kx)) => {
+                                let [cy, cx] = self.c[k].slip_k;
+                                let l = |c: f32, k: f32, data: f32| if c > 0.0 && k > 0.0 { (c / k).max(0.05) } else { data.max(0.05) };
+                                (l(cy, ky, t.relax_y), l(cx, kx, t.relax_x))
+                            }
+                            None => (t.relax_y * (2.0 - kn), t.relax_x * (2.0 - kn)),
+                        };
                         let v = vl.abs();
                         let step = |l: f32, p: f32, prev: f32| if v > 1e-4 {
                             let q = p / v;
@@ -1721,6 +1751,7 @@ impl RigCar {
                     self.c[k].sr = sr;
                     self.c[k].fx = o0.fx;
                     self.c[k].fy = o0.fy;
+                    self.c[k].slip_k = [o0.c_y, o0.c_x];
                     self.c[k].mz = o0.mz;
                     self.c[k].grip = grip;
                     self.c[k].nd = o0.nd_slip;
@@ -1731,8 +1762,25 @@ impl RigCar {
                         th.heat(d, fz, t.d_y(fz) * grip, v_slip, self.c[k].omega, camber, road, rr_k);
                         th.wear(d, fz, v_slip, vc.length(), alpha, o0.nd_slip, camber, dt);
                     }
-                    let f = n * fz + wf * o0.fx + wl * o0.fy;
-                    self.f_tyres += wf * o0.fx + wl * o0.fy;
+                    // the carcass between patch and rim as a moving mass
+                    // (FUN_1423752f0; in the 20261209 build FUN_142626e50,
+                    // behind the switch that build ships turned to the
+                    // static carcass above - EVOVIEW_TYRE_FLEX=dyn): the hub
+                    // gets the patch forces through a sprung, damped mass;
+                    // the wheel's spin below takes the patch's own Fx
+                    let (hub_fx, hub_fy) = if self.flex == 2 && t.mass > 0.0 {
+                        let cc = &t.carcass;
+                        let k_tot = self.c[k].tyre_k;
+                        let c0 = self.c[k].tyre_c;
+                        let fy = crate::sctm::Carcass::flex_step(&mut flex[0], o0.fy, t.mass, cc.lat_flex_c * c0, cc.lat_flex_k + k_tot, dt);
+                        let fx = crate::sctm::Carcass::flex_step(&mut flex[1], o0.fx, t.mass, cc.lon_flex_c * c0, cc.lon_flex_k + k_tot, dt);
+                        self.c[k].flex = flex;
+                        (fx, fy)
+                    } else {
+                        (o0.fx, o0.fy)
+                    };
+                    let f = n * fz + wf * hub_fx + wl * hub_fy;
+                    self.f_tyres += wf * hub_fx + wl * hub_fy;
                     if ax == 0 {
                         // what the rack feels: the tyre's whole force about the
                         // hub's steering axis (caster trail, scrub, kingpin
@@ -1751,7 +1799,7 @@ impl RigCar {
                                 // the road-plane force Fx + Fy at the contact,
                                 // plus Mz about the normal - the load is not
                                 // in it (EVOVIEW_FFB_FZ=1 puts it back)
-                                let fs = if self.ffb_fz { f } else { wf * o0.fx + wl * o0.fy };
+                                let fs = if self.ffb_fz { f } else { wf * hub_fx + wl * hub_fy };
                                 (contact - a).cross(fs).dot(kd) + o0.mz * kd.dot(n)
                             }
                             None => o0.mz,
