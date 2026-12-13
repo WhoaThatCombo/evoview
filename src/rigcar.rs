@@ -1699,13 +1699,15 @@ impl RigCar {
                     // the rain washing out the rubbered line's grip bonus
                     let wet = crate::rain::patch_wetness(contact.x, contact.z);
                     crate::rain::dry_patch(contact.x, contact.z, vl, dt);
-                    let mut grip = ground.grip_wet(h.surf, wet) * crate::rain::rubber_grip(wet);
+                    let surf_grip = ground.grip_wet(h.surf, wet);
+                    let mut grip = surf_grip * crate::rain::rubber_grip(wet);
                     // sand (surface_type 4): the game's rolling resistance x10
                     let rr_k = if ground.kind(h.surf) == 4 { 10.0 } else { 1.0 };
                     // the compound's thermal performance curve
                     let mut temp = f32::NAN;
                     let mut core_temp = f32::NAN;
                     let grain = self.therm[k].as_ref().map_or(0.0, |th| th.grain);
+                    let blister = self.therm[k].as_ref().map_or(0.0, |th| th.blister);
                     let pressure = match (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
                         (Some(d), Some(th)) => th.pressure_ratio(d),
                         _ => 0.0,
@@ -1730,7 +1732,7 @@ impl RigCar {
                     let grip_out = self.sctm_grip_out;
                     let solve = |sr: f32| {
                         let g_in = if grip_out { 1.0 } else { grip };
-                        let mut o = t.solve(&Input { fz, alpha, sr, camber, speed: vc.length(), grip: g_in, wet, temp, core_temp, grain, pressure, ..Default::default() });
+                        let mut o = t.solve(&Input { fz, alpha, sr, camber, speed: vc.length(), grip: g_in, wet, temp, core_temp, grain, wear: blister, pressure, ..Default::default() });
                         if grip_out {
                             o.fx *= grip;
                             o.fy *= grip;
@@ -1760,7 +1762,7 @@ impl RigCar {
                         let v_slip = Vec2::new(self.c[k].omega * re - vl, vt).length();
                         let road = if self.road_t.is_nan() { self.air_t + 8.0 * (1.0 - wet.min(1.0)) } else { self.road_t };
                         th.heat(d, fz, t.d_y(fz) * grip, v_slip, self.c[k].omega, camber, road, rr_k);
-                        th.wear(d, fz, v_slip, vc.length(), alpha, o0.nd_slip, camber, dt);
+                        th.wear(d, fz, v_slip, vc.length(), alpha, o0.nd_slip, camber, surf_grip, dt);
                     }
                     // the carcass between patch and rim as a moving mass
                     // (FUN_1423752f0; in the 20261209 build FUN_142626e50,

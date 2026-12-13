@@ -278,7 +278,8 @@ pub struct Input {
     /// 2 sqrt(R^2 - (R - deflection)^2) (fn 0x1425c1960). NaN = from this
     /// tyre's radius and vertical rate at `fz`.
     pub trail_base: f32,
-    /// wear percent 0..100 (grip / (1 + 0.2 x clamp(wear / 100)))
+    /// p[9], the tyre's blistering percent 0..100 (tyre+0x4e8): both peaks
+    /// / (1 + 0.2 x clamp(it / 100)). (Tread wear is in the grip input.)
     pub wear: f32,
     /// p[8], graining %, which softens the cornering stiffness
     pub grain: f32,
