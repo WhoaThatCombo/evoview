@@ -294,6 +294,14 @@ pub struct RigCar {
     pub edl: Option<crate::evophys::Edl>,
     /// the hybrid system (evophys::Ers); EVOVIEW_NO_ERS=1 off
     pub ers: Option<crate::evophys::Ers>,
+    /// the launch control (evophys::LaunchCtl, FUN_14269ea90);
+    /// EVOVIEW_NO_LAUNCH_CONTROL=1 off. `lc_cut` its engine cut left, s;
+    /// `lc_gas` its gas multiplier this step (TC's place while launching);
+    /// `peak_torque` the engine's full-throttle peak, N m (engine+0x444)
+    pub lc: Option<crate::evophys::LaunchCtl>,
+    lc_cut: f32,
+    lc_gas: Option<f32>,
+    peak_torque: f32,
     /// the AWD diffs and clutches (EVOVIEW_NO_AWD: the old single diff)
     pub awd: Option<crate::evophys::Awd>,
     /// the game's AWD shaft solver (awd_solve); EVOVIEW_AWD_OLD=1: the
@@ -708,6 +716,10 @@ impl RigCar {
             esp_cmd: [0.0; 4],
             edl: p.edl.filter(|_| crate::envc::var_os("EVOVIEW_NO_EDL").is_none()),
             ers: p.ers.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_ERS").is_none()),
+            lc: p.launch.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_LAUNCH_CONTROL").is_none()),
+            lc_cut: 0.0,
+            lc_gas: None,
+            peak_torque: p.peak_torque().map_or(0.0, |t| t.1),
             awd: p.awd.clone().filter(|_| p.traction >= 2 && crate::envc::var_os("EVOVIEW_NO_AWD").is_none()),
             awd_new,
             traction: p.traction,
@@ -1007,8 +1019,12 @@ impl RigCar {
                 }
             }
             // TC on the driven wheels' worst spin and their slip angle
+            // (skipped while the launch control launches: its gas multiplier
+            // stands in, car step 0x14247ae64)
             let sh = self.driven();
-            if let Some(tc) = self.tc.as_mut().filter(|_| self.tc_on) {
+            if self.lc.as_ref().map_or(false, |l| l.state == 2) {
+                self.tc_mult = self.lc_gas.unwrap_or(1.0);
+            } else if let Some(tc) = self.tc.as_mut().filter(|_| self.tc_on) {
                 let (mut sr, mut al) = (0.0f32, 0.0f32);
                 for k in 0..4 {
                     if sh[k] > 0.0 {
@@ -1137,6 +1153,74 @@ impl RigCar {
             approach(&mut self.steer, c.steer * self.max_steer * speed_k, 2.5);
         }
         self.gearbox(c, dt);
+        self.launch_control(c, dt);
+    }
+
+    /// The launch control's step (evophys::LaunchCtl): after the inputs
+    /// and the auto-clutch, ahead of TC and the engine, as the car step
+    /// calls it. HOLD_RPM opens the clutch; in LAUNCH the auto-clutch
+    /// stands aside (FUN_14268e8d0 returns early on state 2, its value
+    /// left at 1), so the clutch is the launch control's or the driver's.
+    fn launch_control(&mut self, c: &Controls, dt: f32) {
+        let Some(mut lc) = self.lc.take() else { return };
+        let sh = self.driven();
+        let (mut sr, mut n) = (0.0f32, 0);
+        for k in 0..4 {
+            if sh[k] > 0.0 {
+                sr += self.c[k].sr;
+                n += 1;
+            }
+        }
+        let inp = crate::evophys::LcIn {
+            gear: self.gear,
+            pit_limiter: false,
+            throttle: self.thr,
+            brake: self.brk,
+            steer: if self.max_steer > 0.0 { self.steer / self.max_steer } else { 0.0 },
+            kmh: self.v.length() * 3.6,
+            rpm: self.engine_w * 60.0 / std::f32::consts::TAU,
+            ratio: self.ratio(),
+            radius: self.radius(2),
+            slip: if n > 0 { sr / n as f32 } else { 0.0 },
+            // the engine's full-throttle torque at these revs (engine+0x290:
+            // the 'on' side of its throttle mix, so not zero in the cut)
+            torque: self.phys.engine_torque(self.engine_w * 60.0 / std::f32::consts::TAU, 1.0).unwrap_or(0.0),
+            peak_torque: self.peak_torque,
+            has_ers: self.ers.is_some(),
+            dt,
+        };
+        let o = lc.step(&inp);
+        if o.cut {
+            self.lc_cut = lc.cut_steps as f32 * DT;
+        }
+        self.lc_gas = o.gas;
+        if let Some(e) = self.ers.as_mut() {
+            e.lc_override = o.ers;
+        }
+        let x = match lc.state {
+            1 => Some(o.clutch.unwrap_or(0.0)),
+            2 => {
+                self.ac_value = 1.0;
+                Some(o.clutch.unwrap_or_else(|| c.clutch.map_or(1.0, |p| 1.0 - p.clamp(0.0, 1.0))))
+            }
+            _ => None,
+        };
+        if let Some(x) = x {
+            self.clutch_in = x;
+            self.clutch_e = self.clutch_curve(x);
+        }
+        self.lc = Some(lc);
+    }
+
+    /// clutch engagement for a clutch input (1 engaged): the data's curve,
+    /// else the game's default shape
+    fn clutch_curve(&self, x: f32) -> f32 {
+        if self.cl.curve.is_empty() {
+            let x = x.clamp(0.0, 1.0);
+            x.powf((std::f32::consts::PI * x).cos() * 0.7 + 1.3)
+        } else {
+            (rate_curve(&self.cl.curve, x * 100.0) * 0.01).clamp(0.0, 1.0)
+        }
     }
 
     fn gear_ratio(&self, g: i32) -> f32 {
@@ -1408,12 +1492,7 @@ impl RigCar {
             (None, None) => 1.0,
         };
         self.clutch_in = x;
-        self.clutch_e = if self.cl.curve.is_empty() {
-            let x = x.clamp(0.0, 1.0);
-            x.powf((std::f32::consts::PI * x).cos() * 0.7 + 1.3)
-        } else {
-            (rate_curve(&self.cl.curve, x * 100.0) * 0.01).clamp(0.0, 1.0)
-        };
+        self.clutch_e = self.clutch_curve(x);
     }
 
     /// The dynamic controllers' inputs (CtrlInputs), from this step's state.
@@ -1526,6 +1605,12 @@ impl RigCar {
                 self.lim_cut = if l > 1e-6 { Some(l) } else { None };
             }
         }
+        // the launch control's cut (the engine's counter at +0x374: the
+        // throttle state zeroed while it runs down)
+        if self.lc_cut > 1e-6 {
+            self.thr_state = 0.0;
+            self.lc_cut -= dt;
+        }
         let mut throttle = self.thr_state * self.tc_mult;
         // the upshift cut (gas_cut_off_level) above 5 km/h
         let kmh = self.speed().abs() * 3.6;
@@ -1630,15 +1715,16 @@ impl RigCar {
         // update): out of gear the state is zeroed; a DCT's blend holds it
         // (drivetrain +0x9b8 < 1); else one step, driven by the engine's
         // torque (locked) or the clutch's slip torque, and by the driven
-        // wheels' ground torque. The game also skips it while launch control
-        // runs (none here) and stiffens the damping to 0.9 for 0.15 s after
-        // the TC cut (or a driving aid, none here).
+        // wheels' ground torque. The game also skips it while the launch
+        // control launches (state 2: FUN_142541b80 returns before the step,
+        // the twist held), and stiffens the damping to 0.9 for 0.15 s after
+        // the TC cut (or the pit limiter / another aid, none here).
         let w_in = match self.torsion.take() {
             Some(mut t) => {
                 let w = if ratio == 0.0 {
                     t.reset();
                     self.driven_omega() * ratio
-                } else if self.shift.is_some() {
+                } else if self.shift.is_some() || (self.lc.as_ref().map_or(false, |l| l.state == 2) && !lc_torsion()) {
                     w_in
                 } else {
                     let dw = self.engine_w - w_in;
@@ -2903,6 +2989,13 @@ fn implicit_torsion() -> bool {
     *V.get_or_init(|| crate::envc::var_os("EVOVIEW_TORSION_IMPLICIT").is_some())
 }
 
+/// EVOVIEW_LC_TORSION=1: the driveline torsion keeps stepping while the
+/// launch control launches (the game holds it)
+fn lc_torsion() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_LC_TORSION").is_some())
+}
+
 /// EVOVIEW_TORSION_OLD=1 EVOVIEW_TORSION_EXPLICIT=1: the first port with the
 /// game's explicit tyre feedback.
 fn explicit_torsion() -> bool {
@@ -3558,6 +3651,16 @@ pub fn pad_test(rc: &mut RigCar) {
     if crate::envc::var_os("EVOVIEW_PAD_DRS").is_some() {
         rc.drs_key();
     }
+    // EVOVIEW_PAD_LC=1: a launch-control start - brake and throttle held
+    // together for 2 s (HOLD_RPM on a car with one), then the brake let go;
+    // the times count from the release
+    if crate::envc::var_os("EVOVIEW_PAD_LC").is_some() {
+        let hold = Controls { throttle: 1.0, brake: 1.0, ..Default::default() };
+        run(rc, &mut acc, hold, 2.0);
+        println!("PAD launch control: {} (state {}), {:.0} rpm held, clutch {:.2}{}",
+                 if rc.lc.is_some() { "present" } else { "none / off" }, rc.lc.as_ref().map_or(0, |l| l.state), rc.rpm, rc.clutch_in,
+                 rc.lc.as_ref().map_or(String::new(), |l| format!(" (rpm_limiter {:.0}, {}, slip {:.2}, gain {:.2}, to {:.0} km/h)", l.rpm, if l.use_clutch { "clutch" } else { "gas" }, l.slip_target, l.gain, l.speed_kmh)));
+    }
     // launch
     let x0 = rc.origin();
     let full = Controls { throttle: 1.0, ..Default::default() };
@@ -3568,6 +3671,9 @@ pub fn pad_test(rc: &mut RigCar) {
             println!("PADTRACE t {t:.2} {:.1} km/h gear {} rpm {:.0} omega R {:.1} {:.1} (v/r {:.1}) Fx R {:.0} {:.0} Fz R {:.0} {:.0}", rc.speed() * 3.6, rc.gear, rc.rpm, rc.c[2].omega, rc.c[3].omega, rc.speed() / 0.2888, rc.c[2].fx, rc.c[3].fx, rc.c[2].fz, rc.c[3].fz);
             if let Some(tw) = rc.torsion.as_ref() {
                 println!("PADTRACE   twist {:+.3} deg rate {:+.2} rad/s engine side {:+.1} rpm", tw.x.to_degrees(), tw.v, tw.offset * 60.0 / std::f64::consts::TAU);
+            }
+            if let Some(l) = rc.lc.as_ref() {
+                println!("PADTRACE   lc state {} clutch {:.3} e {:.3} gas x {:.2} sr R {:+.3} {:+.3} cut {:.3}", l.state, rc.clutch_in, rc.clutch_e, rc.tc_mult, rc.c[2].sr, rc.c[3].sr, rc.lc_cut);
             }
             if let Some(e) = rc.ers.as_ref() {
                 println!("PADTRACE   ers out {:.2} front {:.2} torque {:.0} front {:?} soc {:.3}", e.out, e.out_front, e.torque, e.front_torque, e.soc());
@@ -3602,6 +3708,10 @@ pub fn pad_test(rc: &mut RigCar) {
     }
     println!("PAD fuel: {:.2} of {:.1} L burnt by the end of the launch ({:.1} s)", rc.fuel0 - rc.fuel_l, rc.fuel0, rc.t);
     println!("PAD launch: 0-100 {:?} s, 0-200 {:?} s (gear {}, {:.0} rpm; TC {})", t100, t200, rc.gear, rc.rpm, rc.tc.as_ref().map_or("none".to_string(), |t| format!("level {} of {}, {:?}", t.level, t.levels.len(), t.levels.get(t.level))));
+    // EVOVIEW_PAD_LAUNCH_ONLY=1: stop after the launch
+    if crate::envc::var_os("EVOVIEW_PAD_LAUNCH_ONLY").is_some() {
+        return;
+    }
     // EVOVIEW_PAD_TOP=1: on to top speed (60 s flat out)
     if crate::envc::var_os("EVOVIEW_PAD_TOP").is_some() {
         // a speed trap 3.5 km from the start (the pad ends at 2 km)

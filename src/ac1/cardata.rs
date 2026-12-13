@@ -572,6 +572,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         susp_damage: None,
         edl: None,
         ers: None,
+        launch: None,
         perf_modes: 0,
         perf_mode: 0,
         awd: None,
