@@ -289,12 +289,25 @@ pub struct Brakes {
     /// the setup's brake ducts FL FR RL RR (CarSetup f1 f3 f3[]): each
     /// replaces its disc's coolTransfer (fn 0x1422d2fe0)
     pub ducts: Vec<f32>,
+    /// EBB (brake step FUN_1422d3410): f10 ebbMode 0 off / 1 internal
+    /// (load split) / 2 controller absolute / 3 controller relative
+    pub ebb_mode: u32,
+    /// f11 ebbFrontMultiplier (mode 1), f15 ebbMinSpeed km/h
+    pub ebb_mult: f32,
+    pub ebb_min_kmh: f32,
+    /// f16 controllersEbb (else f8 controllerEbb); the electronics' ebb
+    /// setting picks one (FUN_1422d3110)
+    pub ebb_ctrls: Vec<DynCtrl>,
+    pub ebb_ix: usize,
+    /// f14 torqueControllerEbb: the total torque's multiplier (modes 2/3)
+    pub ebb_torque: Option<DynCtrl>,
 }
 
 impl Default for Brakes {
     // the game's own fallbacks (fn 0x1420d4c70): 2000 N m, 70 % front
     fn default() -> Self {
-        Brakes { total: 2000.0, front_bias: 0.7, handbrake: 0.0, discs: [None, None], disc_paths: [None, None], ducts: Vec::new() }
+        Brakes { total: 2000.0, front_bias: 0.7, handbrake: 0.0, discs: [None, None], disc_paths: [None, None], ducts: Vec::new(),
+                 ebb_mode: 0, ebb_mult: 1.0, ebb_min_kmh: 0.0, ebb_ctrls: Vec::new(), ebb_ix: 0, ebb_torque: None }
     }
 }
 
@@ -494,6 +507,19 @@ impl Brakes {
             out.front_bias = if p <= 1.0 { p } else { p * 0.01 };
         }
         out.handbrake = f32_at(d, a, b, 3).unwrap_or(0.0);
+        let mut single = None;
+        fields(d, a, b, |f, v| match (f, v) {
+            (10, crate::proto::Val::Varint(m)) => out.ebb_mode = m as u32,
+            (11, crate::proto::Val::F32(x)) if x > 0.0 => out.ebb_mult = x,
+            (15, crate::proto::Val::F32(x)) => out.ebb_min_kmh = x,
+            (8, crate::proto::Val::Bytes(x, y)) => single = Some(DynCtrl::read(d, x, y)),
+            (16, crate::proto::Val::Bytes(x, y)) => out.ebb_ctrls.push(DynCtrl::read(d, x, y)),
+            (14, crate::proto::Val::Bytes(x, y)) => out.ebb_torque = Some(DynCtrl::read(d, x, y)).filter(|c| !c.is_empty()),
+            _ => {}
+        });
+        if out.ebb_ctrls.is_empty() {
+            out.ebb_ctrls.extend(single.filter(|c| !c.is_empty()));
+        }
         for (ax, (fc, fp)) in [(6u32, 12u32), (7, 13)].into_iter().enumerate() {
             if let Some((x, y)) = sub(d, a, b, fc) {
                 out.discs[ax] = Some(BrakeDisc::read(d, x, y));
@@ -506,6 +532,38 @@ impl Brakes {
             }
         }
         out
+    }
+
+    /// The EBB's front share and torque multiplier this step, as the brake
+    /// step FUN_1422d3410: below ebbMinSpeed the setup's bias; mode 1 the
+    /// front axle's load share x ebbFrontMultiplier (above 10 km/h, at
+    /// most 1); mode 2 the controller's value; mode 3 the bias + it.
+    /// `base` the setup's bias, `fz_front`/`fz_total` the tyre loads.
+    pub fn ebb(&mut self, base: f32, kmh: f32, fz_front: f32, fz_total: f32, inp: &CtrlInputs) -> (f32, f32) {
+        let mut bias = base;
+        let mut tm = 1.0;
+        if kmh > self.ebb_min_kmh {
+            let ix = self.ebb_ix.min(self.ebb_ctrls.len().saturating_sub(1));
+            match self.ebb_mode {
+                1 => {
+                    bias = if fz_total > 0.0 && kmh > 10.0 { (fz_front / fz_total * self.ebb_mult).min(1.0).max(0.0) } else { base };
+                }
+                2 | 3 => {
+                    if let Some(c) = self.ebb_ctrls.get_mut(ix) {
+                        let v = c.step(inp);
+                        bias = if self.ebb_mode == 2 { v } else { base + v };
+                    }
+                    // GUESS for mode 3: the game adds the torque controller
+                    // to its multiplier each step; taken here as 1 + it
+                    if let Some(c) = self.ebb_torque.as_mut() {
+                        let v = c.step(inp);
+                        tm = if self.ebb_mode == 2 { v } else { 1.0 + v };
+                    }
+                }
+                _ => {}
+            }
+        }
+        (bias.clamp(0.0, 1.0), tm)
     }
 
     /// Brake torque on each wheel FL FR RL RR, N m. Each wheel gets the

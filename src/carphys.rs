@@ -1082,6 +1082,8 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
         if let (Some(l), Some(esp)) = (ok(e[6], 0.0, 20.0, "ESC level"), p.esp.as_mut()) {
             esp.level = l as usize;
         }
+        // the EBB's controller (ebb, FUN_1422d3110)
+        p.brakes.ebb_ix = ok(e[11].or(Some(0.0)), 0.0, 20.0, "EBB map").unwrap_or(0.0) as usize;
         // the ERS's power controller (ers_deployment_map)
         if let (Some(m), Some(ers)) = (ok(e[8], 0.0, 20.0, "ERS map"), p.ers.as_mut()) {
             ers.index = m as usize;
@@ -2081,6 +2083,16 @@ impl Physics {
                     }
                 }
             }
+        }
+        for c in p.brakes.ebb_ctrls.iter_mut().chain(p.brakes.ebb_torque.iter_mut()) {
+            for st in &mut c.stages {
+                if st.input != 17 && !st.lut_path.is_empty() {
+                    st.lut = read_curve_path(vfs, &st.lut_path);
+                }
+            }
+        }
+        if p.brakes.ebb_mode != 0 {
+            p.notes.push(format!("ebb: mode {}, {} controllers, front x{}, from {} km/h", p.brakes.ebb_mode, p.brakes.ebb_ctrls.len(), p.brakes.ebb_mult, p.brakes.ebb_min_kmh));
         }
         if crate::envc::var_os("EVOVIEW_NO_SETUP").is_none() {
             // the car's constructor applies mode 0 (FUN_142230960 with

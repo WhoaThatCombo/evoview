@@ -279,6 +279,11 @@ pub struct RigCar {
     pub drs_open: bool,
     /// the ERS front motors' torque this step, left / right
     ers_front: [f32; 2],
+    /// the ERS's regen torque last step (controller input 32)
+    ers_coast: f32,
+    /// the setup's brake bias the EBB works from, and its torque multiplier
+    ebb_base: f32,
+    ebb_tm: f32,
     /// the body aero maps, sampled at the live ride heights (lapsim::AeroMaps;
     /// only with EVOVIEW_RIG_AERO_LIVE=1, see aero_static)
     pub aero_maps: Option<std::sync::Arc<crate::lapsim::AeroMaps>>,
@@ -554,6 +559,9 @@ impl RigCar {
             drs: None,
             drs_open: false,
             ers_front: [0.0; 2],
+            ers_coast: 0.0,
+            ebb_base: p.brakes.front_bias,
+            ebb_tm: 1.0,
             damage: crate::damage::Damage::new(p.susp_damage, p.mass.to_bits() ^ (crate::envc::var("EVOVIEW_DAMAGE_SEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0x5eed))),
             phys: p.clone(),
             ode: crate::rigode::OdeRig::enabled().then(|| Box::new(crate::rigode::OdeRig::new(mass, inertia, m_unsprung, &centres, cg_local))),
@@ -696,12 +704,13 @@ impl RigCar {
 
     /// Front share of the brake torque, 0..1 (the setup's front_bias).
     pub fn brake_bias(&self) -> f32 {
-        self.brakes.front_bias
+        self.ebb_base
     }
 
     /// Live: the next physics step brakes with it (aids.rs).
     pub fn set_brake_bias(&mut self, f: f32) {
         self.brakes.front_bias = f.clamp(0.0, 1.0);
+        self.ebb_base = self.brakes.front_bias;
     }
 
     /// The car's setup limits (.carsetuplimits), for the cockpit aids.
@@ -1181,6 +1190,9 @@ impl RigCar {
         i[28] = sr(2).max(sr(3));
         // 31: the ERS battery's charge fraction (the ERS's double at +0x78)
         i[31] = self.ers.as_ref().map_or(0.0, |e| e.soc());
+        // 32 ErsCoastTorque: the regen torque last step (N m; the 296's
+        // EBB curve is symmetric about 0, so its sign does not matter)
+        i[32] = self.ers_coast;
         crate::evophys::CtrlInputs(i)
     }
 
@@ -1287,6 +1299,7 @@ impl RigCar {
             let e = self.ers.as_mut().unwrap();
             let r = e.step(&inp, dt, rpm, ew, idle, gear >= 1 && run, throttle, lim, fw, load);
             self.ers_front = e.front_torque;
+            self.ers_coast = r.1 * (1.0 - throttle);
             r
         } else {
             (0.0, 0.0)
@@ -1413,7 +1426,22 @@ impl RigCar {
         apply(&mut f_body, &mut t_body, -up * ka[1] * vsq, o + fw * zr, self.cg);
         f_body -= self.v.normalize_or_zero() * ka[2] * vsq;
 
+        // the EBB moves the front share from the setup's (ebb_base)
+        if self.brakes.ebb_mode != 0 && crate::envc::var_os("EVOVIEW_NO_EBB").is_none() {
+            let inp = self.ctrl_inputs();
+            let (ff, ft) = (self.c[0].fz + self.c[1].fz, self.c.iter().map(|c| c.fz).sum::<f32>());
+            let kmh = self.speed().abs() * 3.6;
+            let base = self.ebb_base;
+            let (b, tm) = self.brakes.ebb(base, kmh, ff, ft, &inp);
+            self.brakes.front_bias = b;
+            self.ebb_tm = tm;
+        }
         let mut brakes = self.brakes.torques(brake_in, self.hb);
+        if self.ebb_tm != 1.0 {
+            for t in brakes.iter_mut() {
+                *t *= self.ebb_tm.max(0.0);
+            }
+        }
         if let Some(abs) = self.abs.as_ref().filter(|_| self.abs_on) {
             // ours FR FL RR RL <- the game's FL FR RL RR
             let m = abs.mult;
