@@ -35,7 +35,7 @@ with a stated simplification; **missing** = not modelled yet.
 | Engine map select from setup | 15 | done | setup `engine_map` |
 | Turbo + controllers | many | done | controllers stepped by the game's evaluator (0x1423ec990): filters, Add/Mult, limits, all inputs |
 | Engine damage (rpm/turbo) | 7 | partial | an impact over 180 km/h x rate kills the engine (FUN_14222c1f0 -> FUN_14237a190); the over-rev / boost wear that lowers lifeLeft was not found |
-| Fatigue / lifeLeft | 1 | missing | RX-7 FD |
+| Fatigue / lifeLeft | 1 | n/a (inactive in the game) | RX-7 FD's EngineData f30-33 set up an S-N object at engine+0x2b0 (FUN_14237b590: A = 10^log10_a, b = log10 A / log10 max_stress, FUN_1423f02a0); the damage step FUN_1423f03e0 (health -= 100 / (A s^-b) per cycle, s > max = instant) is fed only by the cycle counter FUN_1423f0460 from FUN_1423f7290 (another object) and the 0x10d8 / 0x38-stride objects - nothing steps the engine's. lifeLeft is never decremented either. Nothing to port |
 | Electric motor + battery | 2 | missing | Junior, A290 |
 
 ## Drivetrain
