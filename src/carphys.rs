@@ -93,6 +93,40 @@ pub struct Geometry {
     /// 0x142404490 / 0x142695e40), lower -> upper. That loader applies no
     /// rim offset.
     pub ml_new: Option<(Vec3, Vec3)>,
+    /// the rest of the trailing arm's, the old multilink's and the axle's
+    /// points (rigwish.rs builds them as the game does); None for the
+    /// other layouts, and with EVOVIEW_REAR_LAYOUT_OLD=1
+    pub layout: Option<Box<Layout>>,
+}
+
+/// The points of the layouts the plain fields above do not carry.
+#[derive(Clone, Debug)]
+pub enum Layout {
+    /// TrailingArmData (geometry f6), wheel-relative like the others and
+    /// with the rim offset applied (loader 20260907 0x14242b210): f3
+    /// tyreTop / f4 tyreBottom (the hub's turning axis on the arm), f5
+    /// carSteer / f6 tyreSteer (the toe rod) and f7 steer_link_to_body
+    /// (the rod's inner end on the body, else on the arm)
+    Trailing { top: Vec3, bottom: Vec3, car_steer: Vec3, tyre_steer: Vec3, steer_to_body: bool },
+    /// MultiLinkSuspensionData (geometry f5): one rod per (f1 jointCar,
+    /// f2 jointTyre) pair, wheel-relative, no rim offset (loader 20260907
+    /// 0x142420410); the last is the toe rod
+    MultiLink(Vec<(Vec3, Vec3)>),
+    /// AxleSuspensionData (geometry f4; ctor 20260907 0x142425e50): rods
+    /// f3 carSide -> f4 axleSide (the first f2 linkCount pairs), both
+    /// relative to the axle's centre (x 0, base_y, the rear axle's z) and
+    /// not mirrored; f1 attachRelativePos (0 -> 1: the springs sit at that
+    /// share of the half track), f5 hubMass (the one axle body's mass),
+    /// f6 leafSpringLatK, f7 torquereaction
+    Axle { attach: f32, links: Vec<(Vec3, Vec3)>, mass: f32, lat_k: f32, torque_reaction: f32 },
+}
+
+/// EVOVIEW_REAR_LAYOUT_OLD=1: the trailing arm, old multilink and axle as
+/// before (a hinge / the kind only, the hub masses by the old shares, no
+/// rods in the ODE rig)
+pub fn rear_layout_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_REAR_LAYOUT_OLD").is_ok_and(|v| v != "0"))
 }
 
 /// The midpoint of the closest approach of the lines a0-a1 and b0-b1
@@ -137,7 +171,7 @@ impl Geometry {
     }
 
     fn empty() -> Self {
-        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, rim_applied: false, spring: None, thrust: None, ml_new: None }
+        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, rim_applied: false, spring: None, thrust: None, ml_new: None, layout: None }
     }
     /// Kingpin (steering) axis at rest, left-wheel convention: lower ball
     /// joint -> upper ball joint / strut top. None for a rigid or unknown
@@ -148,6 +182,9 @@ impl Geometry {
     /// put (strut); the upright is the line between them. In the game ODE
     /// solves these joints; this is their first-order rate at ride height.
     pub fn camber_gain(&self) -> f32 {
+        if let Some(w) = self.layout_twist() {
+            return w.z;
+        }
         let Some((pf, pr, lb)) = self.low else { return 0.0 };
         let ax = (pr - pf).normalize_or_zero();
         let mut vl = ax.cross(lb - pf);
@@ -183,6 +220,9 @@ impl Geometry {
     /// (camber_gain) the hub end of the rod turns it about the kingpin -
     /// bump steer. First-order rate at ride height, like camber_gain.
     pub fn toe_gain(&self) -> f32 {
+        if let Some(w) = self.layout_twist() {
+            return w.y;
+        }
         let (Some((pf, pr, lb)), Some((t_in, t_hub)), Some((_, k))) = (self.low, self.steer, self.kingpin()) else { return 0.0 };
         let ax = (pr - pf).normalize_or_zero();
         let mut vl = ax.cross(lb - pf);
@@ -203,6 +243,72 @@ impl Geometry {
         }
         // about +y (up): +z goes to +x, inboard = toe-in
         -(vh0.dot(r)) / den * k.y.signum()
+    }
+
+    /// The hub's turn per metre of bump (rad; z: the top outboard, y:
+    /// toe-in) on the trailing arm and the old multilink, first order at
+    /// the design point like camber_gain: the trailing arm's hub turns
+    /// with its arm about the body hinge (and, with the toe rod on the
+    /// body, about its own hinge tyreTop - tyreBottom to keep the rod's
+    /// length); the multilink's hub moves so that none of its rods
+    /// stretch. None for the other layouts (and with
+    /// EVOVIEW_REAR_LAYOUT_OLD=1, where these were 0).
+    fn layout_twist(&self) -> Option<Vec3> {
+        match (self.kind, self.layout.as_deref()) {
+            (SuspKind::TrailingArm, Some(&Layout::Trailing { top, bottom, car_steer, tyre_steer, steer_to_body })) => {
+                let (hi, he) = self.hinge?;
+                let ax = (hi - he).normalize_or_zero();
+                let mid = 0.5 * (hi + he);
+                // the wheel centre (the origin) on the arm
+                let v = ax.cross(-mid);
+                if v.y.abs() < 1e-6 {
+                    return None;
+                }
+                let wa = ax / v.y;
+                if !steer_to_body {
+                    return Some(wa);
+                }
+                // the rod's hub end moves with the arm and turns about the
+                // hub's hinge; its body end stays put
+                let k = (top - bottom).normalize_or_zero();
+                let rod = tyre_steer - car_steer;
+                let den = k.cross(tyre_steer - bottom).dot(rod);
+                if den.abs() < 1e-9 {
+                    return Some(wa);
+                }
+                let phi = -wa.cross(tyre_steer - mid).dot(rod) / den;
+                Some(wa + k * phi)
+            }
+            (SuspKind::MultiLink, Some(Layout::MultiLink(rods))) if rods.len() >= 5 => {
+                // rows: each rod keeps its length, (v + w x p).d = 0, and
+                // the wheel centre rises 1 m
+                let mut a = [[0.0f64; 7]; 6];
+                for (i, &(c, p)) in rods.iter().take(5).enumerate() {
+                    let d = p - c;
+                    let pd = p.cross(d);
+                    a[i] = [d.x, d.y, d.z, pd.x, pd.y, pd.z, 0.0].map(|x| x as f64);
+                }
+                a[5] = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+                for col in 0..6 {
+                    let piv = (col..6).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
+                    if a[piv][col].abs() < 1e-9 {
+                        return None;
+                    }
+                    a.swap(col, piv);
+                    for r in 0..6 {
+                        if r != col {
+                            let f = a[r][col] / a[col][col];
+                            for c in col..7 {
+                                a[r][c] -= f * a[col][c];
+                            }
+                        }
+                    }
+                }
+                let x = |i: usize| (a[i][6] / a[i][i]) as f32;
+                Some(Vec3::new(x(3), x(4), x(5)))
+            }
+            _ => None,
+        }
     }
 
     pub fn kingpin(&self) -> Option<(Vec3, Vec3)> {
@@ -520,8 +626,34 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
                 if let (Some(a), Some(b)) = (pt(m, 1), pt(m, 2)) {
                     g.hinge = Some((a, b));
                 }
+                // unset points are the proto's zero vector, as the game reads them
+                let z = |k: u32| pt(m, k).unwrap_or(Vec3::ZERO);
+                g.layout = Some(Box::new(Layout::Trailing {
+                    top: z(3),
+                    bottom: z(4),
+                    car_steer: z(5),
+                    tyre_steer: z(6),
+                    steer_to_body: f32_of(d, m.0, m.1, 7).is_some_and(|x| x != 0.0),
+                }));
             }
-            4 => g.kind = SuspKind::Axle,
+            4 => {
+                g.kind = SuspKind::Axle;
+                let (mut car, mut axle) = (Vec::new(), Vec::new());
+                fields(d, m.0, m.1, |lf, lv| {
+                    if let (3 | 4, Some(r)) = (lf, lv.range()) {
+                        if lf == 3 { car.push(v3(d, r.0, r.1)) } else { axle.push(v3(d, r.0, r.1)) }
+                    }
+                });
+                let n = (f32_of(d, m.0, m.1, 2).unwrap_or(0.0).max(0.0) as usize).min(car.len()).min(axle.len());
+                let attach = f32_of(d, m.0, m.1, 1).unwrap_or(0.0);
+                g.layout = Some(Box::new(Layout::Axle {
+                    attach: if attach != 0.0 { attach } else { 1.0 },
+                    links: car.into_iter().zip(axle).take(n).collect(),
+                    mass: f32_of(d, m.0, m.1, 5).unwrap_or(0.0),
+                    lat_k: f32_of(d, m.0, m.1, 6).unwrap_or(0.0),
+                    torque_reaction: f32_of(d, m.0, m.1, 7).unwrap_or(0.0),
+                }));
+            }
             7 => {
                 g.kind = SuspKind::MultiLink;
                 // links (f1: 1 ball_car, 2 ball_Tyre, 6 is_toe), then arms
@@ -552,7 +684,16 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
                     g.ml_new = Some((closest_mid(lo[0].0, lo[0].1, lo[1].0, lo[1].1), closest_mid(up[0].0, up[0].1, up[1].0, up[1].1)));
                 }
             }
-            5 => g.kind = SuspKind::MultiLink,
+            5 => {
+                g.kind = SuspKind::MultiLink;
+                let (mut car, mut tyre) = (Vec::new(), Vec::new());
+                fields(d, m.0, m.1, |lf, lv| {
+                    if let (1 | 2, Some(r)) = (lf, lv.range()) {
+                        if lf == 1 { car.push(v3(d, r.0, r.1)) } else { tyre.push(v3(d, r.0, r.1)) }
+                    }
+                });
+                g.layout = Some(Box::new(Layout::MultiLink(car.into_iter().zip(tyre).collect())));
+            }
             _ => {}
         }
         if matches!(f, 3 | 7 | 9) {
@@ -566,6 +707,9 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
     // / FUN_14242b210 / FUN_142435430); the multilinks and the axle keep
     // theirs. EVOVIEW_RIDE_OLD=1: as before (no rim offset, every spring a
     // vertical one at the hub).
+    if rear_layout_old() {
+        g.layout = None;
+    }
     if ride_old() {
         return g;
     }
@@ -581,6 +725,11 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
         g.strut_top = g.strut_top.map(mv);
         g.hinge = g.hinge.map(|(a, b)| (mv(a), mv(b)));
         g.thrust = g.thrust.map(|t| t.map(|(a, b)| (mv(a), mv(b))));
+        if let Some(Layout::Trailing { top, bottom, car_steer, tyre_steer, .. }) = g.layout.as_deref_mut() {
+            for p in [top, bottom, car_steer, tyre_steer] {
+                *p = mv(*p);
+            }
+        }
     }
     let sh = |p: Vec3| if shifted { mv(p) } else { p };
     if let Some((f, m)) = body {
