@@ -5290,7 +5290,7 @@ pub fn steady_test(rc: &mut RigCar) {
                     // the probes' depths (mm) and their load spread p[16], from the depths alone
                     let s = c.pen[0] + c.pen[1] + c.pen[2];
                     let conc = if s > 1e-6 { 1.0 + 1.5 * (c.pen.iter().map(|p| (p / s) * (p / s)).sum::<f32>() - 1.0 / 3.0) } else { 1.0 };
-                    format!("k{k} fz {:.0} fy {:.0} fx {:.0} D {:.3} grip {:.3} alpha {:.2} util {:.2} pen {:.1}/{:.1}/{:.1} mm p16~{:.2}", c.fz, c.fy, c.fx, dy, c.grip, c.alpha.to_degrees(), (c.fy * c.fy + c.fx * c.fx).sqrt() / (dy * c.fz * c.grip).max(1.0), c.pen[0] * 1e3, c.pen[1] * 1e3, c.pen[2] * 1e3, conc)
+                    format!("k{k} fz {:.0} fy {:.0} mz {:.0} fx {:.0} D {:.3} grip {:.3} alpha {:.2} util {:.2} pen {:.1}/{:.1}/{:.1} mm p16~{:.2}", c.fz, c.fy, c.mz, c.fx, dy, c.grip, c.alpha.to_degrees(), (c.fy * c.fy + c.fx * c.fx).sqrt() / (dy * c.fz * c.grip).max(1.0), c.pen[0] * 1e3, c.pen[1] * 1e3, c.pen[2] * 1e3, conc)
                 }
             }).collect();
             let ka = rc.live_aero();
