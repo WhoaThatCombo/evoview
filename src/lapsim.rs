@@ -19,9 +19,10 @@
 //! * tyre peak friction mu(Fz) = K Fz^ls / Fz with K = D0 Fz0 / Fz0^ls
 //!   (carphys::TyreModel), Dx0 = 0 -> 1.2 Dy0;
 //! * wing force 0.5 rho v^2 x chord span x CL(angle) x cl_gain x GH(height);
-//! * body maps: every DownForceData point gives 0.5 map(front h, rear h)
-//!   (+ 0.5 x the angle terms, unset on the GT3s), front pair on the front
-//!   map, rear pair on the rear one - per axle the map value itself, in m^2.
+//! * body maps: every DownForceData point gives 0.5 map(X = rear h, Y =
+//!   front h) (+ 0.5 x the angle terms, unset on the GT3s), front pair on
+//!   the front map, rear pair on the rear one - per axle the map value
+//!   itself, in m^2 (map_at: the axis order).
 //!
 //! ⚠ Not the game's simulation: no tyre temperature / pressure, no transient
 //! slip, no lateral load transfer beyond a flat 5 %, no shift time, banking
@@ -44,6 +45,40 @@ struct Wing {
     cd_dmg: [f32; 4],
     /// lift and drag with the DRS open (a DRSData wing connection)
     drs: Option<(f32, f32)>,
+    /// its ground-height curves, for the live height (rigcar)
+    gh: Option<GhWing>,
+}
+
+/// A wing with ground-height multipliers (WingData lutGH_CL_mult f9 /
+/// lutGH_CD_mult f10). The game reads them at the wing's own height each
+/// step: the aero step (FUN_1422da640, 20260907) hands every wing the
+/// height of its position (f6, body frame) over the tyre contact planes
+/// (FUN_142403910, metres, no water term) into the wing step FUN_1423c1f10
+/// (wing+0x2b4), and the lift FUN_1423c14e0 / drag FUN_1423c1890 multiply by
+/// the curves there. `wings()` reads them at the setup's ride height.
+#[derive(Clone, Debug)]
+pub struct GhWing {
+    /// CG-relative body-frame position, m
+    pub pos: Vec3,
+    /// share of its load on the front axle
+    front: f32,
+    /// lift and drag per (m/s)^2 before the curves, at the setup's angle
+    l0: f32,
+    d0: f32,
+    g_l: Vec<(f32, f32)>,
+    g_d: Vec<(f32, f32)>,
+    /// the height `wings()` read the curves at, m
+    h0: f32,
+}
+
+impl GhWing {
+    /// (front lift, rear lift, drag) per (m/s)^2 to ADD to the static
+    /// figures with the wing at height h (m)
+    pub fn delta(&self, h: f32) -> [f32; 3] {
+        let d = |c: &[(f32, f32)], k: f32| if c.is_empty() { 0.0 } else { k * (lut(c, h) - lut(c, self.h0)) };
+        let l = d(&self.g_l, self.l0);
+        [l * self.front, l * (1.0 - self.front), d(&self.g_d, self.d0)]
+    }
 }
 
 /// Math.proto Surface3dData: 1 sizeX, 2 sizeY, 3/4 min/max X, 5/6 min/max
@@ -84,6 +119,25 @@ impl Surface {
         let lo = g(i, j) + (g(i + 1, j) - g(i, j)) * tx;
         let hi = g(i, j + 1) + (g(i + 1, j + 1) - g(i, j + 1)) * tx;
         lo + (hi - lo) * ty
+    }
+}
+
+/// A body map at (front, rear) ride height, mm. The game reads X = the
+/// REAR height, Y = the front: a point's map lookup (FUN_1423f8c50 lift /
+/// FUN_1423f89e0 drag, 20260907; FUN_14268ac20 20261209) passes (partner
+/// height, own height) for the front pair and (own, partner) for the rear
+/// pair into the bilinear Surface3d lookup FUN_14287d370 (X = its first
+/// argument, along sizeX), with each point coupled to the other axle's
+/// (0-2, 1-3, FUN_1422d8a30 "wrong coupling index for df"). The data agrees:
+/// every GT front_lift map rises with X and falls fast with Y (M4 GT3
+/// frontczmap 1.37 -> 0.20 over Y 35 -> 85 mm), the rear_lift map the other
+/// way round. EVOVIEW_AERO_MAP_AXES=old: X = front, as before.
+fn map_at(s: &Surface, fh: f32, rh: f32) -> f32 {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OLD.get_or_init(|| crate::envc::var("EVOVIEW_AERO_MAP_AXES").is_ok_and(|v| v == "old")) {
+        s.at(fh, rh)
+    } else {
+        s.at(rh, fh)
     }
 }
 
@@ -172,7 +226,7 @@ pub fn aero_full(vfs: &mut crate::load::Vfs, p: &Physics) -> ([f32; 3], Vec<crat
     let mut k = [0.0f32; 3];
     let mut dmg = Vec::new();
     let mut drs: Option<[f32; 3]> = None;
-    for w in wings(vfs, p) {
+    for w in wings(vfs, p, false) {
         let lift = [w.k_l * w.front, w.k_l * (1.0 - w.front)];
         if let Some((l, d)) = w.drs {
             let o = drs.get_or_insert([0.0; 3]);
@@ -192,11 +246,11 @@ pub fn aero_full(vfs: &mut crate::load::Vfs, p: &Physics) -> ([f32; 3], Vec<crat
 
 /// The body aero maps (GT cars) for a ride-height-live lookup: the game
 /// samples AeroData front_lift / rear_lift / drag at every DownForceData
-/// point's CURRENT height each step (aero step FUN_1422da770: height =
-/// the point over the planes through the tyre contacts, FUN_142403910, in
-/// mm; per point lift 0.5 x map(front h, rear h) x cl_gain, FUN_1423f8c50),
-/// not at the setup's static ride heights. `aero()` keeps the static
-/// figures; this gives the change from them.
+/// point's CURRENT height each step, not at the setup's static ride
+/// heights (aero step FUN_1422da640 20260907 / FUN_14253c350 20261209;
+/// rigcar::live_aero has the heights). Per point lift 0.5 x map(rear h,
+/// front h) x cl_gain (FUN_1423f8c50), drag 0.25 x the drag map. `aero()`
+/// keeps the static figures; this gives the change from them.
 #[derive(Clone, Debug)]
 pub struct AeroMaps {
     maps: [Option<Surface>; 3],
@@ -207,13 +261,19 @@ pub struct AeroMaps {
     sr: f32,
     /// the setup's ride heights, mm (where `aero()` sampled the maps)
     pub h0: [f32; 2],
+    /// each DownForceData point's position (f1), CG-relative body frame
+    /// (x across, y up, z forward), m - in data order: the front map's
+    /// pair, then the rear's
+    pub pts: Vec<Vec3>,
+    /// the wings with ground-height curves
+    pub wings: Vec<GhWing>,
 }
 
 impl AeroMaps {
     /// (front lift, rear lift, drag) per (m/s)^2 to ADD to the static
     /// figures with the ride at (front, rear) mm
     pub fn delta(&self, fh: f32, rh: f32) -> [f32; 3] {
-        let d = |j: usize| self.maps[j].as_ref().map_or(0.0, |s| s.at(fh, rh) - s.at(self.h0[0], self.h0[1])) * self.q;
+        let d = |j: usize| self.maps[j].as_ref().map_or(0.0, |s| map_at(s, fh, rh) - map_at(s, self.h0[0], self.h0[1])) * self.q;
         let (f, r, c) = (d(0), d(1), d(2));
         [f * self.sf + r * self.sr, f * (1.0 - self.sf) + r * (1.0 - self.sr), c]
     }
@@ -226,10 +286,16 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
     let cd_bytes = vfs.read(&p.source);
     let mut paths: [String; 3] = Default::default();
     let mut points: Vec<f32> = Vec::new();
+    let mut pts: Vec<Vec3> = Vec::new();
     fields(&cd_bytes, 0, cd_bytes.len(), |f, v| {
         let (12, Some((a, b))) = (f, v.range()) else { return };
         fields(&cd_bytes, a, b, |g, x| match (g, x.range()) {
-            (5, Some((c, e))) => points.push(sub_range(&cd_bytes, c, e, 1).and_then(|(i, j)| f32_at(&cd_bytes, i, j, 3)).unwrap_or(f32::NAN)),
+            (5, Some((c, e))) => {
+                let pos = sub_range(&cd_bytes, c, e, 1);
+                let at = |k: u32| pos.and_then(|(i, j)| f32_at(&cd_bytes, i, j, k));
+                points.push(at(3).unwrap_or(f32::NAN));
+                pts.push(Vec3::new(at(1).unwrap_or(0.0), at(2).unwrap_or(0.0), at(3).unwrap_or(0.0)));
+            }
             (7, Some(r)) => paths[0] = text(&cd_bytes, r),
             (8, Some(r)) => paths[1] = text(&cd_bytes, r),
             (9, Some(r)) => paths[2] = text(&cd_bytes, r),
@@ -244,7 +310,8 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
         let Some(k) = vfs.find(path, None) else { continue };
         maps[j] = Surface::read(&vfs.read(&k));
     }
-    if maps.iter().all(|m| m.is_none()) {
+    let gh: Vec<GhWing> = wings(vfs, p, true).into_iter().filter_map(|w| w.gh).collect();
+    if maps.iter().all(|m| m.is_none()) && gh.is_empty() {
         return None;
     }
     let share = |pts: &[f32], axle: f32| -> f32 {
@@ -256,10 +323,10 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
         ((z + to_rear) / p.wheelbase.max(0.5)).clamp(-0.5, 1.5)
     };
     let (pf, pr) = points.split_at(points.len().min(2));
-    Some(AeroMaps { maps, q: 0.5 * RHO, sf: share(pf, 1.0), sr: share(pr, 0.0), h0: [fh * 1000.0, rh * 1000.0] })
+    Some(AeroMaps { maps, q: 0.5 * RHO, sf: share(pf, 1.0), sr: share(pr, 0.0), h0: [fh * 1000.0, rh * 1000.0], pts, wings: gh })
 }
 
-fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
+fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
     const RHO: f32 = 1.22;
     let (fa, ra, fh, rh) = setup(vfs, p);
     let mut out = Vec::new();
@@ -319,19 +386,21 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
         }
         let Some(k) = vfs.find(path, None) else { continue };
         if let Some(s) = Surface::read(&vfs.read(&k)) {
-            body[j] = s.at(fh * 1000.0, rh * 1000.0);
+            body[j] = map_at(&s, fh * 1000.0, rh * 1000.0);
             if crate::envc::var_os("EVOVIEW_AERO_DUMP").is_some() {
-                println!("AERODUMP map {j} {path}: front h {:?} rear h {:?} ({}x{})", s.x, s.y, s.nx, s.ny);
+                println!("AERODUMP map {j} {path}: X {:?} Y {:?} ({}x{})", s.x, s.y, s.nx, s.ny);
                 for rhm in [30.0f32, 45.0, 55.0, 65.0, 80.0] {
-                    let row: Vec<String> = [25.0f32, 35.0, 45.0, 55.0, 65.0].iter().map(|f| format!("{:.3}", s.at(*f, rhm))).collect();
+                    let row: Vec<String> = [25.0f32, 35.0, 45.0, 55.0, 65.0].iter().map(|f| format!("{:.3}", map_at(&s, *f, rhm))).collect();
                     println!("AERODUMP   rear {rhm:.0} mm: front 25/35/45/55/65 mm -> {}", row.join(" "));
                 }
             }
         }
     }
     if body.iter().any(|&b| b != 0.0) {
-        println!("lapsim: body maps at {:.0} / {:.0} mm: front lift {:.3}, rear lift {:.3}, drag {:.3} m^2",
-                 fh * 1e3, rh * 1e3, body[0], body[1], body[2]);
+        if !quiet {
+            println!("lapsim: body maps at {:.0} / {:.0} mm: front lift {:.3}, rear lift {:.3}, drag {:.3} m^2",
+                     fh * 1e3, rh * 1e3, body[0], body[1], body[2]);
+        }
         let q = 0.5 * RHO;
         // where each map acts: its points' mean position (CG-relative z),
         // as a share of the front axle - the axle line when there are none
@@ -345,7 +414,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
         };
         let (pf, pr) = points.split_at(points.len().min(2));
         let (sf, sr) = (share(pf, 1.0), share(pr, 0.0));
-        println!("lapsim: downforce points {points:?}: front map at {:.0}% front, rear map at {:.0}% front", sf * 100.0, sr * 100.0);
+        if !quiet { println!("lapsim: downforce points {points:?}: front map at {:.0}% front, rear map at {:.0}% front", sf * 100.0, sr * 100.0) };
         // each map's damage table: the strongest of its points'
         let pd = |r: std::ops::Range<usize>| {
             let mut o = ([0.0f32; 4], [0.0f32; 4]);
@@ -359,8 +428,8 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
         };
         let nf = point_dmg.len().min(2);
         let (fd, rd) = (pd(0..nf), pd(nf..point_dmg.len()));
-        out.push(Wing { name: "BODY_MAP_F".into(), k_l: q * body[0], k_d: q * body[2], front: sf, cl_dmg: fd.0, cd_dmg: fd.1, drs: None });
-        out.push(Wing { name: "BODY_MAP_R".into(), k_l: q * body[1], k_d: 0.0, front: sr, cl_dmg: rd.0, cd_dmg: rd.1, drs: None });
+        out.push(Wing { name: "BODY_MAP_F".into(), k_l: q * body[0], k_d: q * body[2], front: sf, cl_dmg: fd.0, cd_dmg: fd.1, drs: None, gh: None });
+        out.push(Wing { name: "BODY_MAP_R".into(), k_l: q * body[1], k_d: 0.0, front: sr, cl_dmg: rd.0, cd_dmg: rd.1, drs: None, gh: None });
     }
     // CarData f14 DRSData: f3 wing connections {1 mode (0 scale the
     // angle by f2 effect, 1 set it to f3 angle), 4 connected_wing (1-based)}
@@ -387,14 +456,16 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
     for (wing_ix, d) in blobs.into_iter().enumerate() {
         let (mut vertical, mut name) = (false, String::new());
         let (mut chord, mut span, mut cd_gain, mut cl_gain, mut angle) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let (mut z, mut cl, mut cd, mut ghl, mut ghd) = (0.0f32, String::new(), String::new(), String::new(), String::new());
+        let (mut pos, mut cl, mut cd, mut ghl, mut ghd) = (Vec3::ZERO, String::new(), String::new(), String::new(), String::new());
         let (mut dcl, mut dcd) = (Vec::new(), Vec::new());
         fields(&d, 0, d.len(), |f, v| match f {
             1 => vertical = v.f32() != 0.0 || matches!(v, crate::proto::Val::Varint(1)),
             2 => name = text(&d, v.range().unwrap_or((0, 0))),
             3 => chord = v.f32(),
             4 => span = v.f32(),
-            6 => if let Some((a, b)) = v.range() { z = f32_at(&d, a, b, 3).unwrap_or(0.0) },
+            6 => if let Some((a, b)) = v.range() {
+                pos = Vec3::new(f32_at(&d, a, b, 1).unwrap_or(0.0), f32_at(&d, a, b, 2).unwrap_or(0.0), f32_at(&d, a, b, 3).unwrap_or(0.0));
+            },
             7 => cl = text(&d, v.range().unwrap_or((0, 0))),
             8 => cd = text(&d, v.range().unwrap_or((0, 0))),
             9 => ghl = text(&d, v.range().unwrap_or((0, 0))),
@@ -420,14 +491,27 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics) -> Vec<Wing> {
         let (lift, drag) = (lift_at(a), drag_at(a));
         let drs = drs_conn.iter().find(|c| c.0 == wing_ix).map(|&(_, mode, effect, angle)| {
             let ao = if mode == 1 { angle } else { a * effect };
-            println!("lapsim: DRS on wing {name} ({}): {a:.1} -> {ao:.1} deg, downforce {:.1} -> {:.1} N, drag {:.1} -> {:.1} N at 100 km/h",
-                     wing_ix + 1, lift * 771.6, lift_at(ao) * 771.6, drag * 771.6, drag_at(ao) * 771.6);
+            if !quiet {
+                println!("lapsim: DRS on wing {name} ({}): {a:.1} -> {ao:.1} deg, downforce {:.1} -> {:.1} N, drag {:.1} -> {:.1} N at 100 km/h",
+                         wing_ix + 1, lift * 771.6, lift_at(ao) * 771.6, drag * 771.6, drag_at(ao) * 771.6);
+            }
             (lift_at(ao), drag_at(ao))
         });
-        let front = ((z + to_rear) / p.wheelbase.max(0.5)).clamp(-0.5, 1.5);
+        let front = ((pos.z + to_rear) / p.wheelbase.max(0.5)).clamp(-0.5, 1.5);
+        let gh = (!g_l.is_empty() || !g_d.is_empty()).then(|| GhWing {
+            pos,
+            front,
+            l0: 0.5 * RHO * area * lut(&c_l, a) * cl_gain,
+            d0: 0.5 * RHO * area * lut(&c_d, a) * cd_gain,
+            g_l: g_l.clone(),
+            g_d: g_d.clone(),
+            h0: h,
+        });
+        if !quiet {
         println!("lapsim: wing {name:12} {chord:.2} x {span:.2} m at {a:5.1} deg, h {:.0} mm: downforce {:6.1} N, drag {:5.1} N at 100 km/h, {:.0}% front",
                  h * 1e3, lift * 771.6, drag * 771.6, front * 100.0);
-        out.push(Wing { name, k_l: lift, k_d: drag, front, cl_dmg: crate::damage::zone4(&dcl), cd_dmg: crate::damage::zone4(&dcd), drs });
+        }
+        out.push(Wing { name, k_l: lift, k_d: drag, front, cl_dmg: crate::damage::zone4(&dcl), cd_dmg: crate::damage::zone4(&dcd), drs, gh });
     }
     out
 }
@@ -439,7 +523,7 @@ pub fn run(pkg: &std::path::Path, base: Option<&std::path::Path>, track: &str, l
             Ok((p, a, _)) => {
                 let k_l = a[0] + a[1];
                 let front = if k_l.abs() > 1e-6 { a[0] / k_l } else { 0.5 };
-                (p, vec![Wing { name: "ac1 aero.ini".into(), k_l, k_d: a[2], front, cl_dmg: [0.0; 4], cd_dmg: [0.0; 4], drs: None }])
+                (p, vec![Wing { name: "ac1 aero.ini".into(), k_l, k_d: a[2], front, cl_dmg: [0.0; 4], cd_dmg: [0.0; 4], drs: None, gh: None }])
             }
             Err(e) => {
                 eprintln!("lapsim: {e}");
@@ -458,7 +542,7 @@ pub fn run(pkg: &std::path::Path, base: Option<&std::path::Path>, track: &str, l
         eprintln!("lapsim: no physics data for {car}");
         return;
     };
-    let w = wings(&mut vfs, &p);
+    let w = wings(&mut vfs, &p, false);
     (p, w)
     };
     if w.is_empty() {
