@@ -106,6 +106,35 @@ The contact probes, the damper on the middle one and the depth gain on, against 
 | Active dampers | missing | performance modes only |
 | Static ride height outliers | ~10 | open | the setup stores the collar the game's ride-height solve picked for its target heights; with it most cars rest within 10 mm of the target, but strut-front cars sit 10-43 mm high (M2 CS Racing +43/+24, AE86 +38/+16, A45 +26/+16, R5 +32, 935 +10/+29), and the Supra (+26/+39), Temerario (-26/-16) and G 63 front (-100) miss too. On the AE86 front the setup collar raises the car against a lower target (EVOVIEW_SETUP_COLLAR=0 compares). Needs the game's solve to compare against. |
 
+## Force feedback
+
+Chain (20261209 build; 20260907 addresses in brackets): Car::getFFB 0x142467ef0 [0x142225f30], Car::updateFFB 0x14246f6f0 [0x14222d070], rack stop 0x142478920 [0x142235590], InputManager::setFF 0x142337170 [0x1420f9160], DirectInputDevice::setFF 0x14236e8f0 [0x14212f0b0]. Test: `EVOVIEW_RIGCAR=1 EVOVIEW_RIG_PAD=1 EVOVIEW_RIG_FFB=curves --drive-test 1` (steer sweeps at 60 / 120 km/h, slalom, power slide, rolling backwards); `EVOVIEW_FFB_OLD=1` restores the pre-port chain.
+
+| Stage | Status | Notes |
+|---|---|---|
+| Rack torque source | done | The sum of the two front suspensions' vt+0x38 (car+0x6220 [0x6548]): a per-step accumulator (suspension+0x598 DW, +0x508 strut, reset in vt+0xb8 0x142413280) that the tyre step fills through vt+0x20 addForceAtPos(F, P, flag 1) with the road-plane force (Fx + Fy at the contact, no load) and vt+0x28 addTorque(Mz x normal): sum ((P - a) x F) . d + Mz n . d about the axis (a, d) from vt+0xb0. Nothing else adds to it (no load, no drive/brake reaction, no gyro). evoview: rigcar mz_front, the same sum |
+| Steering axis (vt+0xb0) | done | DW / DW-coilover: hub tyreBottom -> tyreTop (0x1424121f0, 0x142435250); strut: hub tyreBottomWB -> body carStrut (0x14241c0b0); strut multilink: the closest approach of the two lower links (tyreBottomWB -> mid(carBottomWBF/R), tyreThrustArm -> mid(carThrustBall1/2); helper 0x142404490 / 0x142695e40) -> carStrut (0x142423b40), now ported (Porsche 935, 991 II GT2 RS CS); evoview takes it at rest in hub axes |
+| Rim offset | done | BasicSuspensionData f6 rimOffset: the loaders move every suspension point x by -rimOffset ("APPLYING RIM OFFSET"), so the steering axis sits that much outboard of the wheel: scrub radius, i.e. the Fx (drive / brake) arm, not the Fy arm. 46 of 77 cars have one (MX-5 NA 0.045, 296 GT3 0.05, AE86 0.19 m). Ported for the FFB axis (both rig modes). Not applied to the links' rods themselves (their relative geometry is unchanged; the wheel's offset to the arms affects scrub-arm reactions in the suspension too: left for the geometry owner) |
+| Multilink-new front axis | missing | SuspensionMLNew vt+0xb0 0x142430330: virtual upper / lower balls from the first two records of two link vectors (+0x2e8, +0x300); which links fill them is not decoded. AMG GT 63 only: evoview keeps the bare Mz there (~4x light) |
+| getFFB | done | rack low-pass k = provider+0xc (0); rate damping (steer rate low-passed 0.2 / 3 ms, x min(1.08 x 0.5 x |wFL + wFR|, 60) x PhysicsEngine+0x48 = dynamic_damping, switch DAT_14673bcb1 = 1); F = -(rack + damp) x 0.9; flat-spot sawtooth (PhysicsEngine+0x430 [0x418]); x ffMult x 0.001, gamma = SteerControlsData f5 "steerAssist" (0 -> 1; all 77 cars 1 or unset). No +1.0 bias (DAT_14673bcb0 = 1). Unchanged Sept -> Dec |
+| updateFFB fades | done | load normaliser off (DAT_14743c0f2 = 0, was DAT_146987cf4); low-speed fade 3 km/h -> 0.5 (PhysicsEngine+0x68 / +0x6c) on |velocity| (car+0x8d94); NEW in Dec, switch DAT_14673bcb2 = 1: reverse fade x (1 - 0.75 clamp(-v_fwd km/h / 5, 0, 1)), the damper held at >= 0.7 x that share. Ported; before, evoview fed the signed forward speed, so backing up read as parked (x0.5, parked damper) |
+| Slew limit | differs | Dec adds a 25 /s rate limit (DAT_14673bcb8) behind DAT_14743c0f3 = 0 (off) or a reset window. evoview always slews the torque part at 25 /s as a blow-up guard: kerb / impact edges faster than that are softened vs the game |
+| Rack stop | done | 0x142478920: past 0.94 of the lock, s x 40 x over + s x 1.8 x outward rate (s = min(over / 0.06, 1)); added before setFF, so it scales with ffb_gain (ported; was added after) |
+| Reset fade-in | missing | car+0x92b8: x clamp(1 - t) after a reset, t -= 0.003 a step |
+| setFF / device | done | x ffb_gain x DAT_14673a1ac (per-car custom gain, 1.0); damper x damper_gain; + road-effect offset; optional soft clip / ffb.lut / min force (off); DirectInput lMagnitude = clamp(F x 10000), damper coefficient x 10000. No per-wheel N m normalisation |
+| Road effects (kerb, bumps, slip, ABS) | done | fn 0x14222d4f0 -> device vt+0x30 offset; see ffb.rs |
+
+Curves (EVO player settings: gain 1.0, damper gain 0.1; force = device fraction, 1 = the wheel's peak; peak of the 20 s 0 -> 10 deg road-wheel sweep):
+
+| Car (front, rimOffset) | 60 km/h peak | 120 km/h peak | Before (EVOVIEW_FFB_OLD) | Backing up 11.5 km/h, 5 deg |
+|---|---|---|---|---|
+| MX-5 NA (DW, 0.045) | -1.082 at 5.9 deg (front slip 5.4 deg), -0.90 by 9.5 deg | -1.049 at 2.6 deg, -0.66 by 9.5 deg | -1.087 / -1.054 | -0.011 (was -0.025) |
+| M4 GT3 (DW coil, 0) | -0.992 at 8.9 deg | -1.023 at 3.4 deg | same | -0.007 (was -0.014) |
+| 296 GT3 (DW coil, 0.05) | -1.205 at 7.9 deg | -1.278 at 2.8 deg | -1.210 / -1.285 | -0.005 (was -0.011) |
+| A45 S (strut, 0) | -1.119 at 7.7 deg | -1.113 at 3.8 deg | same | -0.010 (was -0.021) |
+
+The aligning torque builds linearly, peaks at the front tyres' peak slip (MX-5 ~5.5 deg) and falls ~20 % by 9 deg (60 km/h) / ~35 % (120 km/h); in a power slide the rack follows the front slip angle's sign, so as the rear steps out it pulls toward counter-steer and lightens as the fronts saturate; spun past 90 deg body slip the forward velocity turns negative and the Dec reverse fade drops it to a quarter (the game would too). The rim offset barely moves the cornering curves (it shifts the Fx arm: MX-5 rack under throttle -211 vs -279 N m at the slide's start). Needs a real wheel: the absolute level (most cars clip at the peak with ffb_gain 1.0, as players report), the 25 /s slew on kerbs, and the reverse fade's feel.
+
 ## Checks (M4 GT3, Imola pad test)
 
 | | before | after |

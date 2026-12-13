@@ -73,7 +73,18 @@ pub struct Settings {
     /// EVOVIEW_FFB_LEGACY=1: the chain before the 2026-11 audit
     /// (damper_gain as the damper itself, no low-speed fade), for A/B
     pub legacy: bool,
+    /// EVOVIEW_FFB_OLD=1: the chain before the 20261209 port (the signed
+    /// forward speed in the low-speed fades, no reverse fade)
+    pub old: bool,
 }
+
+/// The 20261209 build's reverse fade (updateFFB 0x14246f6f0, switch
+/// DAT_14673bcb2 = 1): backing up faster than REV_KMH the force drops to
+/// REV_FLOOR (DAT_14673bcc0) of itself, and the damper is held at least
+/// REV_DAMPER (DAT_14673bcc4) x the same share.
+const REV_KMH: f32 = 5.0;
+const REV_FLOOR: f32 = 0.25;
+const REV_DAMPER: f32 = 0.7;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -94,6 +105,7 @@ impl Default for Settings {
             min_force: 0.0,
             enh: Enhance::default(),
             legacy: false,
+            old: false,
         }
     }
 }
@@ -137,6 +149,7 @@ impl Settings {
         if let Some(v) = f("EVOVIEW_FFB_ABS") { s.enh.abs = v.max(0.0); }
         s.boost = load_boost();
         s.invert = crate::envc::var("EVOVIEW_FFB_INVERT").map(|v| v == "1").unwrap_or(false);
+        s.old = crate::envc::var("EVOVIEW_FFB_OLD").map_or(false, |v| v == "1");
         s
     }
 }
@@ -361,8 +374,11 @@ pub struct Out {
 impl Ffb {
     /// `hub_torque`: steer-axis torque of both front hubs, N m.
     /// `steer`: road-wheel steer angle, rad. `omega_front`: summed front
-    /// wheel angular speed, rad/s. `ff_mult`, `car_gamma`: CarData
-    /// SteerControlsData f1 and f5 (gamma 1 = linear).
+    /// wheel angular speed, rad/s. `speed_kmh`: the car's forward speed,
+    /// km/h, - backing up (the game's fades take |velocity|, car+0x8d94,
+    /// and the reverse fade the body's local forward velocity).
+    /// `ff_mult`, `car_gamma`: CarData SteerControlsData f1 and f5 (gamma
+    /// 1 = linear).
     pub fn step(&mut self, s: &Settings, hub_torque: f32, steer: f32, omega_front: f32, speed_kmh: f32, ff_mult: f32, car_gamma: f32, dt: f32) -> Out {
         let dt = dt.max(1e-4);
         // a NaN once latched `rack` (NaN x 0 = NaN) and the wheel went limp
@@ -387,16 +403,21 @@ impl Ffb {
         let m = ff_mult * 0.001;
         let gamma = if s.legacy { s.gamma.unwrap_or(1.0) } else { s.gamma.unwrap_or(car_gamma) };
         let out = if gamma == 1.0 { -f * m } else { -f.signum() * (m * f).abs().powf(gamma) };
+        // the fades take the speed's size (|velocity|); the old chain fed
+        // the signed forward speed, so backing up read as parked
+        let spd = if s.old { speed_kmh } else { speed_kmh.abs() };
         // updateFFB's low-speed fade (PhysicsEngine+0x68 / +0x6c)
         let low = if s.fade_kmh > 0.0 {
-            s.fade_floor + (1.0 - s.fade_floor) * (speed_kmh / s.fade_kmh).clamp(0.0, 1.0)
+            s.fade_floor + (1.0 - s.fade_floor) * (spd / s.fade_kmh).clamp(0.0, 1.0)
         } else {
             1.0
         };
-        let fade = (speed_kmh / 10.0).clamp(0.0, 1.0);
+        let fade = (spd / 10.0).clamp(0.0, 1.0);
+        // the reverse fade (20261209 updateFFB, after the low-speed one)
+        let rev = if s.old || s.legacy { 0.0 } else { (-speed_kmh / REV_KMH).clamp(0.0, 1.0) };
         // InputManager::setFF: the force x gain plus the device's road
         // effects, then the optional stages on the sum
-        let torque = out * low * s.gain * s.boost;
+        let torque = out * low * (1.0 + (REV_FLOOR - 1.0) * rev) * s.gain * s.boost;
         let torque = if torque.is_finite() {
             let k = TORQUE_SLEW * dt;
             self.torque_prev + (torque - self.torque_prev).clamp(-k, k)
@@ -418,7 +439,7 @@ impl Ffb {
         let damper = if s.legacy {
             (s.damper_gain.min(1.0) - 0.7) * fade + 0.7
         } else {
-            ((s.min_damper - 0.7) * fade + 0.7) * s.damper_gain
+            ((s.min_damper - 0.7) * fade + 0.7).max(rev * REV_DAMPER) * s.damper_gain
         };
         Out { force: raw.clamp(-1.0, 1.0), damper: damper.clamp(0.0, 1.0), raw }
     }
@@ -493,6 +514,22 @@ mod tests {
         assert!((p.damper - 0.07).abs() < 1e-6);
         // half the force at standstill (the low-speed fade)
         assert!((p.force - 0.45).abs() < 1e-4, "{p:?}");
+    }
+
+    /// Backing up: the fades take |speed|, and past 5 km/h the force drops
+    /// to a quarter with the damper held at 0.7 (20261209 updateFFB).
+    #[test]
+    fn reverse_fade() {
+        let s = Settings { min_damper: 0.0, damper_gain: 1.0, ..Default::default() };
+        let settle = |f: &mut Ffb, s: &Settings, kmh: f32| (0..100).map(|_| f.step(s, 500.0, 0.0, 0.0, kmh, 2.0, 1.0, 0.003)).last().unwrap();
+        let o = settle(&mut Ffb::default(), &s, -20.0);
+        assert!((o.force - 0.9 * 0.25).abs() < 1e-4, "{o:?}");
+        assert!((o.damper - 0.7).abs() < 1e-6, "{o:?}");
+        let o = settle(&mut Ffb::default(), &s, -2.5);
+        assert!((o.force - 0.9 * (0.5 + 0.5 * 2.5 / 3.0) * 0.625).abs() < 1e-4, "{o:?}");
+        let old = Settings { old: true, ..s };
+        let o = settle(&mut Ffb::default(), &old, -20.0);
+        assert!((o.force - 0.45).abs() < 1e-4, "{o:?}");
     }
 
     /// A NaN torque gives no force and does not latch; a spike is slewed.

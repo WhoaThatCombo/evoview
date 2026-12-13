@@ -2449,6 +2449,10 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                 crate::rigcar::donut_test(rc);
                 return;
             }
+            if crate::envc::var("EVOVIEW_RIG_FFB").map_or(false, |v| v == "curves") {
+                crate::rigcar::ffb_curves(rc);
+                return;
+            }
             if crate::envc::var_os("EVOVIEW_RIG_FFB").is_some() {
                 crate::rigcar::ffb_table(rc);
                 return;
