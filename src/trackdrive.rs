@@ -729,6 +729,9 @@ pub struct TrackDrive {
     /// the front tyres' aligning moment (sctm.rs), N m, both tyres - what
     /// the steering rack feels (force feedback)
     pub mz_front: f32,
+    /// how many times the car has been placed (place_from): the force
+    /// feedback fades back in after each (ffb::Ffb::start_fade_in)
+    pub placed: u32,
     // state
     pub pos: Vec3,
     pub yaw: f32,
@@ -859,6 +862,7 @@ impl TrackDrive {
             tc: crate::envc::var("EVOVIEW_TC").map_or(true, |v| v != "0"),
             snd: SoundState::default(),
             mz_front: 0.0,
+            placed: 0,
             rig: None,
             phys,
         };
@@ -1003,6 +1007,7 @@ impl TrackDrive {
             *acc = 0.0;
         }
         self.sync_rig();
+        self.placed = self.placed.wrapping_add(1);
         true
     }
 

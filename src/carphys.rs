@@ -75,6 +75,18 @@ pub struct Geometry {
     /// lines' closest approach up to the strut top (SuspensionStrutMultilink
     /// vt+0xb0, 0x142423b40; closest-point helper 0x142404490)
     pub thrust: Option<[(Vec3, Vec3); 2]>,
+    /// multilink-new (geometry f7, MultiLinkSuspensionNewData): the two
+    /// virtual ball joints the game's steering axis runs through (lower,
+    /// upper). Its loader (20260907 0x1424308f0 / 20261209 0x1426c0d10)
+    /// files every link that is not the toe link by its tyre ball's height
+    /// - above the wheel centre into the upper list (susp+0x2e8; Dec
+    /// +0x408), else the lower (+0x300; Dec +0x420) - and then
+    /// each arm (tyre ball, mid of its two body balls) the same way; the
+    /// axis (vt+0xb0, 20260907 0x142430330 / 20261209 0x1426c0750) runs
+    /// through the closest approach of each list's first two links (helper
+    /// 0x142404490 / 0x142695e40), lower -> upper. That loader applies no
+    /// rim offset.
+    pub ml_new: Option<(Vec3, Vec3)>,
 }
 
 /// The midpoint of the closest approach of the lines a0-a1 and b0-b1
@@ -116,7 +128,7 @@ impl Geometry {
     }
 
     fn empty() -> Self {
-        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, thrust: None }
+        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, thrust: None, ml_new: None }
     }
     /// Kingpin (steering) axis at rest, left-wheel convention: lower ball
     /// joint -> upper ball joint / strut top. None for a rigid or unknown
@@ -195,14 +207,26 @@ impl Geometry {
     /// suspension's vt+0xb0, 20260907: double wishbone 0x1424121f0 /
     /// 0x142435250 = hub tyreBottom -> tyreTop; strut 0x14241c0b0 = hub
     /// tyreBottomWB -> body carStrut; strut multilink 0x142423b40 = the two
-    /// lower links' virtual ball -> carStrut), at rest, left-wheel
-    /// convention, with the rim offset's shift. None for the multilink and
-    /// axle layouts (evoview keeps the bare Mz there).
+    /// lower links' virtual ball -> carStrut; multilink-new 0x142430330 =
+    /// lower -> upper virtual ball, Geometry::ml_new), at rest, left-wheel
+    /// convention, with the rim offset's shift (not on the multilink-new).
+    /// None for the old multilink (its vt+0xb0, 0x1424203c0, is empty: the
+    /// axis stays zero and that front adds nothing to the rack; no stock
+    /// car has one in front) and the axle (evoview keeps the bare Mz there).
     /// EVOVIEW_FFB_OLD=1: kingpin() as before (no rim offset, the strut
     /// multilink's real lower ball).
     pub fn ffb_axis(&self) -> Option<(Vec3, Vec3)> {
         if crate::envc::var("EVOVIEW_FFB_OLD").map_or(false, |v| v == "1") {
             return self.kingpin();
+        }
+        // the multilink-new's virtual balls (EVOVIEW_FFB_MLNEW=0: none, the
+        // bare Mz as before)
+        if let Some((lo, up)) = self.ml_new {
+            if crate::envc::var("EVOVIEW_FFB_MLNEW").map_or(true, |v| v != "0") {
+                let d = up - lo;
+                return (d.length() > 1e-3).then(|| ((lo + up) * 0.5, d.normalize()));
+            }
+            return None;
         }
         let (b, d) = match (self.thrust, self.strut_top) {
             (Some([(t0, c0), (t1, c1)]), Some(top)) => {
@@ -468,7 +492,37 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
                 }
             }
             4 => g.kind = SuspKind::Axle,
-            5 | 7 => g.kind = SuspKind::MultiLink,
+            7 => {
+                g.kind = SuspKind::MultiLink;
+                // links (f1: 1 ball_car, 2 ball_Tyre, 6 is_toe), then arms
+                // (f2: 1 / 4 ball_car_1 / _2, 2 ball_tyre), as (tyre, body)
+                let (mut lo, mut up) = (Vec::new(), Vec::new());
+                let mut arms = Vec::new();
+                fields(d, m.0, m.1, |lf, lv| {
+                    let Some(r) = lv.range() else { return };
+                    match lf {
+                        1 => {
+                            let toe = f32_of(d, r.0, r.1, 6).map_or(false, |x| x != 0.0);
+                            if let (false, Some(c), Some(t)) = (toe, pt(r, 1), pt(r, 2)) {
+                                if t.y > 0.0 { up.push((t, c)) } else { lo.push((t, c)) }
+                            }
+                        }
+                        2 => {
+                            if let (Some(c1), Some(c2), Some(t)) = (pt(r, 1), pt(r, 4), pt(r, 2)) {
+                                arms.push((t, (c1 + c2) * 0.5));
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+                for (t, c) in arms {
+                    if t.y > 0.0 { up.push((t, c)) } else { lo.push((t, c)) }
+                }
+                if lo.len() >= 2 && up.len() >= 2 {
+                    g.ml_new = Some((closest_mid(lo[0].0, lo[0].1, lo[1].0, lo[1].1), closest_mid(up[0].0, up[0].1, up[1].0, up[1].1)));
+                }
+            }
+            5 => g.kind = SuspKind::MultiLink,
             _ => {}
         }
     });
