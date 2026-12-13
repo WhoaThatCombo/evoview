@@ -1309,6 +1309,22 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
     if let Some(v) = ok(s.diff[3], 0.0, 5000.0, "diff preload") {
         p.diff.preload = v;
     }
+    // the ramp model (FUN_142231810 -> car+0x9d8 / 0x9dc / 0x9ec, flag
+    // 0x9d4): on when both ramp angles are > 0; the setup's faces and
+    // angles replace the data's
+    if let (Some(pw), Some(co)) = (s.diff[5], s.diff[6]) {
+        if pw > 0.0 && co > 0.0 {
+            let rad = std::f32::consts::PI / 180.0;
+            p.diff.ramp = true;
+            p.diff.ramp_power = pw * rad;
+            p.diff.ramp_coast = co * rad;
+            p.diff.faces = s.diff[4].unwrap_or(0.0).trunc();
+            let d = &p.diff;
+            let k = |a: f32| d.faces * d.fric_mu * d.fric_r / (a.tan() * d.ramp_r).max(1e-9);
+            println!("setup: ramp diff {pw:.0} / {co:.0} deg, {} faces, mu {}, radii {} / {} m: lock {:.2} / {:.2} x input + {:.0} N m",
+                     d.faces, d.fric_mu, d.fric_r, d.ramp_r, k(d.ramp_power), k(d.ramp_coast), d.preload);
+        }
+    }
     let lut_on = crate::envc::var("EVOVIEW_DAMPER_LUT").map_or(true, |v| v != "0");
     let static_camber = crate::envc::var("EVOVIEW_SETUP_CAMBER").is_ok_and(|v| v == "static");
     let collars = crate::envc::var("EVOVIEW_SETUP_COLLAR").map_or(true, |v| v != "0");

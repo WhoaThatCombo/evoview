@@ -2354,6 +2354,11 @@ impl LineDriver {
         if crate::envc::var("EVOVIEW_LINE_FOOT").map_or(true, |v| v != "0") {
             if let Some((rc, _)) = td.rig.as_ref() {
                 let ar = rc.c[2].alpha.abs().max(rc.c[3].alpha.abs()).to_degrees();
+                // (not at a standstill: there a slip angle is the angle of a
+                // few mm/s of wobble - the Purosangue's steered rears read
+                // 40-60 deg on Imola's grid and the foot never went down.
+                // EVOVIEW_LINE_FOOT_SLOW=1: as before, at any speed)
+                let ar = if v.abs() < 3.0 && !foot_slow() { 0.0 } else { ar };
                 let slide = ((10.0 - ar) / 5.0).clamp(0.0, 1.0);
                 let ay = (v * td.r).abs() / (G * td.grip_estimate().max(0.5));
                 let circle = (1.0 - 0.7 * ay * ay).max(0.3);
@@ -2476,6 +2481,13 @@ fn kerb_attack(line: Vec<Vec3>, m: f32, wander: f32) -> Vec<Vec3> {
         let w = (k[i].abs() * 60.0).min(1.0);
         line[i] + left * (k[i].signum() * m * w + wander * (s * std::f32::consts::TAU / 400.0).sin())
     }).collect()
+}
+
+/// EVOVIEW_LINE_FOOT_SLOW=1: the line driver's slide cut reads the rear
+/// slip angle at a standstill too (as before)
+fn foot_slow() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_LINE_FOOT_SLOW").is_ok_and(|v| v != "0"))
 }
 
 /// `--drive-test SECONDS`: drive a scripted run headless (full throttle,

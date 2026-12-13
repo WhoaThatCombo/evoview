@@ -220,7 +220,14 @@ pub fn save(rc: &crate::rigcar::RigCar) {
 /// so does a player setup (`use_saved` false: its own bias / TC / ABS win).
 pub fn startup(rc: &mut crate::rigcar::RigCar, use_saved: bool) {
     let car = car_id(rc);
-    if let Some((b, tc, abs)) = saved(&car).filter(|_| use_saved && crate::envc::var_os("EVOVIEW_AIDS_FRESH").is_none()) {
+    // a headless --drive-test / --bench runs the car as its setup has it,
+    // not with the knobs last turned while driving (aids.cfg held TC 0 for
+    // the road R8, Supra, Daytona SP3, R8 GT2 and F2004: the fleet sweep
+    // read their spins as the stock cars'). EVOVIEW_AIDS_SAVED=1: the
+    // saved values in scripted runs too
+    let scripted = std::env::args().any(|a| a == "--drive-test" || a == "--bench")
+        && crate::envc::var("EVOVIEW_AIDS_SAVED").map_or(true, |v| v == "0");
+    if let Some((b, tc, abs)) = saved(&car).filter(|_| use_saved && !scripted && crate::envc::var_os("EVOVIEW_AIDS_FRESH").is_none()) {
         let l = rc.limits().bias;
         if l.map_or(false, |l| l.modifiable && l.max > l.min) {
             let l = l.unwrap();
