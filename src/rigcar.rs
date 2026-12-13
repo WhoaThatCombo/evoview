@@ -103,6 +103,9 @@ pub struct Corner {
     /// under the wheel - None before the first): the game's wheel+0x640
     /// (20260907) / +0x690 (20261209), which the aero heights stand on
     pub contact: Option<Vec3>,
+    /// the spring side's force (spring, stops, bar) and the damper's rate
+    /// this step (diagnostics: EVOVIEW_PAD_CIRCLE_DUMP)
+    pub dbg_susp: [f32; 2],
 }
 
 pub struct RigCar {
@@ -2408,6 +2411,9 @@ impl RigCar {
             susp[lk] += self.arb[ax] * d;
             susp[rk] -= self.arb[ax] * d;
         }
+        for k in 0..4 {
+            self.c[k].dbg_susp = [susp[k], c_eff[k]];
+        }
         // the heave springs on both hubs from the axle's mean travel (the
         // damper's slope on each wheel's own speed rides in c_eff, half
         // each); the flex bars from the hubs' relative tilt
@@ -4624,7 +4630,11 @@ struct CircleOut { best: Option<(CircleS, f32, f32)>, t: f32, why: &'static str,
 /// (the cut and the clutch profile) can spin a car that would have held
 /// on, so the second holds one gear throughout - the lowest whose 95 % of
 /// the limiter covers 1.15 x the first run's top speed - and that is the
-/// `PAD circle` figure (the first is printed as `(auto box)`).
+/// `PAD circle` figure (the first is printed as `(auto box)`). A held run
+/// that reaches the limiter with the road speed's revs under 90 % of it
+/// ends as wheelspin (the car already past its limit, the throttle loop
+/// flat out - the 190E Evo II); one whose road speed did run the gear out
+/// goes again a gear up.
 /// EVOVIEW_PAD_CIRCLE_TRACE=1 prints the loop every 0.5 s.
 fn pad_circle(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32) {
     let line = |o: &CircleOut, tag: &str| match o.best {
@@ -4632,6 +4642,13 @@ fn pad_circle(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32) {
             m.ay, m.kmh, m.steer, m.beta, m.af, m.ar, m.af.abs() - m.ar.abs(), m.ay_acc, m.gear, m.d, dmax, m.dfz[0], m.dfz[1], 100.0 * m.dfz[0] / (m.dfz[0] + m.dfz[1]).max(1.0), m.twist, o.t, o.why, m.chat[0], m.chat[1]),
         None => println!("PAD circle R={radius:.0} m{tag}: never steady ({} at {:.0} s)", o.why, o.t),
     };
+    // the tyres as the circle finds them (the launch and the skidpads
+    // before it heat and wear them)
+    let tyres: Vec<String> = (0..4).filter_map(|k| {
+        let (d, th) = (rc.therm_data[k / 2].as_ref()?, rc.therm[k].as_ref()?);
+        Some(format!("{:.0} C {:.2} mm grip {:.3}", th.core, th.tread.iter().sum::<f32>() / 3.0, th.grip(d, 0.0)))
+    }).collect();
+    println!("PAD circle R={radius:.0} m tyres at the start FR FL RR RL (core, tread, thermal x pressure x wear grip): {}", tyres.join(" | "));
     let auto = circle_run(rc, g, acc, radius, None);
     line(&auto, " (auto box)");
     // the held gear: the lowest that reaches 1.15 x the top speed under 95 %
@@ -4639,11 +4656,28 @@ fn pad_circle(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32) {
     let w_top = auto.top_kmh / 3.6 * 1.15 / auto.v_per_w.max(1e-3);
     let n = rc.gears.len() as i32;
     let gear = (1..=n).find(|&k| w_top * rc.gear_ratio(k) * 60.0 / std::f32::consts::TAU < rc.limiter * 0.95).unwrap_or(n);
-    let held = circle_run(rc, g, acc, radius, Some(gear));
+    println!("PAD circle R={radius:.0} m held gear {gear}: auto top {:.1} km/h x 1.15, {:.4} m per driven rad/s at the start, {:.0} rpm there (limiter {:.0})",
+             auto.top_kmh, auto.v_per_w, w_top * rc.gear_ratio(gear) * 60.0 / std::f32::consts::TAU, rc.limiter);
+    let mut held = circle_run(rc, g, acc, radius, Some(gear));
+    // the held gear ran out of revs while the car still held the circle:
+    // once more a gear up (EVOVIEW_PAD_CIRCLE_END_OLD=1: not)
+    if held.why == LIMITER && gear < n && !circle_end_old() {
+        line(&held, &format!(" (held gear {gear}, ran out of revs)"));
+        held = circle_run(rc, g, acc, radius, Some(gear + 1));
+    }
     line(&held, "");
     if rc.diff.mu_temp.n + rc.diff.mu_rpm.n > 0 {
         println!("PAD diff plates after circle R={radius:.0} m: {:.1} C", rc.diff.temp);
     }
+}
+
+const LIMITER: &str = "at the limiter in the held gear";
+
+/// EVOVIEW_PAD_CIRCLE_END_OLD=1: every held-gear run that reaches 97 % of
+/// the limiter ends "at the limiter", wheelspin or not, and no retry a
+/// gear up (as the circle first was)
+fn circle_end_old() -> bool {
+    crate::envc::var_os("EVOVIEW_PAD_CIRCLE_END_OLD").is_some()
 }
 
 /// One circle run (pad_circle); `hold`: a gear held throughout (the
@@ -4698,7 +4732,9 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
     // one substep at the sample, as before (aliases a chattering body)
     let acc_point = crate::envc::var_os("EVOVIEW_PAD_ACC_POINT").is_some();
     let mut acc_s = [0.0f64; 4];
-    while t < 200.0 {
+    // EVOVIEW_PAD_CIRCLE_TMAX: a shorter run (s; diagnostics)
+    let t_max = crate::envc::var("EVOVIEW_PAD_CIRCLE_TMAX").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(200.0);
+    while t < t_max {
         let v_t = (a_t * G * radius).sqrt();
         if v_t - rc.speed() < 1.0 {
             a_t += rate * DT;
@@ -4724,6 +4760,15 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
         rc.step(&c, DT, g, acc);
         t += DT;
         k += 1;
+        // EVOVIEW_PAD_CIRCLE_DUMP=t0: every substep for 0.15 s from t0 s
+        // (the body's acceleration and each corner's loads and slips)
+        if let Some(t0) = crate::envc::var("EVOVIEW_PAD_CIRCLE_DUMP").ok().and_then(|v| v.parse::<f32>().ok()) {
+            if t >= t0 && t < t0 + 0.15 && hold.is_none() {
+                let cs: Vec<String> = rc.c.iter().map(|c| format!("{:.0} {:+.0} {:+.0} x{:.4} xv{:+.3} a{:+.2} sr{:+.3} s{:.0} c{:.0} d{:.4}", c.fz, c.fy, c.fx, c.x, c.xv, c.alpha.to_degrees(), c.sr, c.dbg_susp[0], c.dbg_susp[1], c.defl)).collect();
+                println!("CDUMP {t:.3} acc {:+.3} {:+.3} {:+.3} w {:+.4} {:+.4} {:+.4} | {}", rc.acc_prev.dot(rc.left()) / G, rc.acc_prev.dot(rc.up()) / G, rc.acc_prev.dot(rc.forward()) / G,
+                         rc.w.x, rc.w.y, rc.w.z, cs.join(" | "));
+            }
+        }
         {
             let (a, v) = ((rc.acc_prev.dot(rc.left()) / G) as f64, (rc.acc_prev.dot(rc.up()) / G) as f64);
             acc_s[0] += a;
@@ -4817,7 +4862,11 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
             slow_t = 0.0;
         }
         if hold.is_some() && rc.rpm >= rc.limiter * 0.97 {
-            why = "at the limiter in the held gear";
+            // the revs the road speed asks of the gear: well short of the
+            // limiter, the driven wheels spun up to it (the car past its
+            // limit, the throttle loop flat out) - not the gear running out
+            let road = rc.speed() / v_per_w.max(1e-3) * rc.gear_ratio(rc.gear) * 60.0 / std::f32::consts::TAU;
+            why = if !circle_end_old() && road < rc.limiter * 0.9 { "wheelspin up to the limiter (past the limit, flat out)" } else { LIMITER };
             break;
         }
         if !rc.v.is_finite() {
