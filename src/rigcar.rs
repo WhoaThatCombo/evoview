@@ -103,6 +103,9 @@ pub struct Corner {
     /// under the wheel - None before the first): the game's wheel+0x640
     /// (20260907) / +0x690 (20261209), which the aero heights stand on
     pub contact: Option<Vec3>,
+    /// the spring side's force (spring, stops, bar) and the damper's rate
+    /// this step (diagnostics: EVOVIEW_PAD_CIRCLE_DUMP)
+    pub dbg_susp: [f32; 2],
 }
 
 pub struct RigCar {
@@ -1801,7 +1804,12 @@ impl RigCar {
         i[2] = self.thr;
         i[3] = a.x;
         i[4] = a.z;
-        i[5] = if self.max_steer > 0.0 { self.steer / self.max_steer } else { 0.0 };
+        // the steer inputs in the game's sign, + turning right (the car's
+        // steer input car+0x3dc that FUN_1422386b0 copies to the inputs
+        // block; ours is + left). The AWD cars' steer_left_clutch curves
+        // close the left clutch for + steer: torque to the outer wheel
+        let ss = if ctrl_steer_old() { 1.0 } else { -1.0 };
+        i[5] = ss * if self.max_steer > 0.0 { self.steer / self.max_steer } else { 0.0 };
         i[6] = self.speed() * 3.6;
         i[7] = self.gear as f32;
         i[10] = (sa(0) + sa(1)) * 0.5;
@@ -1811,9 +1819,9 @@ impl RigCar {
         i[14] = i[11] - i[10];
         let wf = (w(0) + w(1)) * 0.5;
         i[15] = if wf != 0.0 { (w(2) + w(3)) * 0.5 / wf } else { 0.0 };
-        i[16] = self.steer * deg * self.steer_ratio;
+        i[16] = ss * self.steer * deg * self.steer_ratio;
         i[18] = self.rpm;
-        i[19] = self.steer * deg;
+        i[19] = ss * self.steer * deg;
         let (fl, fr) = (self.c[1].fz + self.c[3].fz, self.c[0].fz + self.c[2].fz);
         if fl + fr > 0.0 {
             i[20] = fl / (fl + fr);
@@ -2251,16 +2259,21 @@ impl RigCar {
         }
         // rear-wheel steering (FUN_1423fab20): the fronts' racks take
         // -linearSteerRodRatio x the steer, the rears' the 4WS controller's
-        // output, both in rack metres. Our rack travel per radian has the
-        // geometry's sign, so the angle is -output / it (the game's front
-        // rack is minus ours); without the rods, the rears' is taken as
-        // minus the fronts' (rod ratio x 57.3), which puts the 992 / Temerario
-        // curves out of phase at low speed and in phase at high, as sold
+        // output as it is, both in rack metres; the steer setter
+        // (FUN_1424360e0) moves the tie rod's body end by it along the
+        // car's x (+ left, as ours), so the angle is output / our rack
+        // travel per radian (the controllers see the game's + right
+        // steer). Without the rods the rears' rack is a guess
+        // (four_ws_rear_rpr) that puts the 992 / Temerario curves out of
+        // phase at low speed and in phase at high, as sold.
+        // EVOVIEW_CTRL_STEER_OLD=1: our + left steer in, -output out (the
+        // same on curves odd in steer; a latG curve - the RX-7's - mirrored)
         if self.four_ws.is_some() {
             let inp = self.ctrl_inputs();
             let v = self.four_ws.as_mut().unwrap().step(&inp);
             let rpr = self.links.as_ref().map_or(self.rear_rpr, |l| l.rack_per_rad(2));
-            self.rear_steer = if rpr.abs() > 1e-3 { -v / rpr } else { 0.0 };
+            let v = if ctrl_steer_old() { -v } else { v };
+            self.rear_steer = if rpr.abs() > 1e-3 { v / rpr } else { 0.0 };
             self.rear_steer_pk = [self.rear_steer_pk[0].min(self.rear_steer), self.rear_steer_pk[1].max(self.rear_steer)];
         }
         // brake torque vectoring (BrakesData f9 steerBrakeController,
@@ -2407,6 +2420,9 @@ impl RigCar {
             let d = self.c[lk].x - self.c[rk].x;
             susp[lk] += self.arb[ax] * d;
             susp[rk] -= self.arb[ax] * d;
+        }
+        for k in 0..4 {
+            self.c[k].dbg_susp = [susp[k], c_eff[k]];
         }
         // the heave springs on both hubs from the axle's mean travel (the
         // damper's slope on each wheel's own speed rides in c_eff, half
@@ -4224,8 +4240,28 @@ pub fn pad_test(rc: &mut RigCar) {
     for n in rc.phys.notes.iter().filter(|n| n.contains("turbo level")) {
         println!("PAD {n}");
     }
-    rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
-    run(rc, &mut acc, Controls::default(), 2.0);
+    // EVOVIEW_PAD_START="x,z,yaw_deg": where the launch starts (default
+    // 0,-1800,0: along +z); a diagnostic for the launch drift's seed
+    let start: Vec<f32> = crate::envc::var("EVOVIEW_PAD_START").ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).filter(|v: &Vec<f32>| v.len() == 3)
+        .unwrap_or_else(|| vec![0.0, -1800.0, 0.0]);
+    let yaw0 = start[2].to_radians();
+    rc.place(Vec3::new(start[0], 0.0, start[1]), yaw0);
+    // 2 s at rest; over the second the body's acceleration (rms, g: a body
+    // that chatters on its rods shows here)
+    let mut rest = [0.0f64; 3];
+    let n_rest = (2.0 / DT) as usize;
+    for i in 0..n_rest {
+        rc.step(&Controls::default(), DT, &g, &mut acc);
+        if i >= n_rest / 2 {
+            let a = rc.rot().inverse() * rc.acc_prev / G;
+            rest[0] += (a.x * a.x) as f64;
+            rest[1] += (a.y * a.y) as f64;
+            rest[2] += (a.z * a.z) as f64;
+        }
+    }
+    let rest = rest.map(|v| (v / (n_rest - n_rest / 2) as f64).sqrt());
+    println!("PAD at rest: body acceleration rms {:.4} / {:.4} / {:.4} g (across / vertical / along)", rest[0], rest[1], rest[2]);
     let fz: Vec<String> = rc.c.iter().map(|c| format!("{:.0}", c.fz)).collect();
     let tot: f32 = rc.c.iter().map(|c| c.fz).sum();
     println!("PAD static: corner loads FR FL RR RL {} N (sum {:.0} = {:.0} kg), travel {:?}, body y {:.3}",
@@ -4254,6 +4290,11 @@ pub fn pad_test(rc: &mut RigCar) {
     }
     // EVOVIEW_PAD_STATIC=1: the car at rest only
     if crate::envc::var_os("EVOVIEW_PAD_STATIC").is_some() {
+        return;
+    }
+    // EVOVIEW_PAD_CIRCLE_ONLY=1: straight to the closed-loop circles
+    if crate::envc::var_os("EVOVIEW_PAD_CIRCLE_ONLY").is_some() {
+        pad_circles(rc, &g, &mut acc);
         return;
     }
     // EVOVIEW_PAD_DAMAGE=n,kmh: n hits at kmh into the nose and n into the
@@ -4294,6 +4335,12 @@ pub fn pad_test(rc: &mut RigCar) {
         run(rc, &mut acc, full, 0.05);
         if crate::envc::var_os("EVOVIEW_PAD_TRACE").is_some() {
             println!("PADTRACE t {t:.2} {:.1} km/h gear {} rpm {:.0} omega R {:.1} {:.1} (v/r {:.1}) Fx R {:.0} {:.0} Fz R {:.0} {:.0}", rc.speed() * 3.6, rc.gear, rc.rpm, rc.c[2].omega, rc.c[3].omega, rc.speed() / 0.2888, rc.c[2].fx, rc.c[3].fx, rc.c[2].fz, rc.c[3].fz);
+            let fw = rc.forward();
+            let l0 = Vec3::new(yaw0.cos(), 0.0, -yaw0.sin());
+            println!("PADTRACE   side {:+.4} m heading {:+.4} deg yaw rate {:+.5} rad/s vside {:+.4} | Fz F {:.0} {:.0} | Fy {:+.0} {:+.0} {:+.0} {:+.0} | alpha {:+.3} {:+.3} {:+.3} {:+.3} deg | roll {:+.4} deg",
+                     (rc.origin() - x0).dot(l0), fw.dot(l0).atan2(fw.dot(Vec3::new(yaw0.sin(), 0.0, yaw0.cos()))).to_degrees(), rc.w.y, rc.v.dot(rc.left()), rc.c[0].fz, rc.c[1].fz,
+                     rc.c[0].fy, rc.c[1].fy, rc.c[2].fy, rc.c[3].fy, rc.c[0].alpha.to_degrees(), rc.c[1].alpha.to_degrees(), rc.c[2].alpha.to_degrees(), rc.c[3].alpha.to_degrees(),
+                     (rc.rot() * Vec3::X).y.asin().to_degrees());
             if !rc.phys.turbos.is_empty() {
                 println!("PADTRACE   boost {:.3} spool {:?} wastegate {:?}", rc.turbo_boost, rc.turbo_state.iter().map(|s| (s.spool * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
                          rc.wastegate.iter().map(|w| (w * 1000.0).round() / 1000.0).collect::<Vec<_>>());
@@ -4337,8 +4384,12 @@ pub fn pad_test(rc: &mut RigCar) {
                  e.soc() * 100.0, e.charge / 1000.0, e.capacity / 1000.0, e.out, e.out_front, e.front_lut.len(), e.torque, e.front_torque);
     }
     let off = rc.origin() - x0;
-    let fw0 = Vec3::new(0.0, 0.0, 1.0);
-    println!("PAD launch drift: {:.2} m sideways over {:.0} m", (off - fw0 * off.dot(fw0)).length(), off.dot(fw0));
+    let fw0 = Vec3::new(yaw0.sin(), 0.0, yaw0.cos());
+    let fw1 = rc.forward();
+    // signed: + to the car's left at the start (+x for a car facing +z)
+    let left0 = Vec3::new(fw0.z, 0.0, -fw0.x);
+    println!("PAD launch drift: {:.2} m sideways over {:.0} m (signed {:+.2} m to the left, heading {:+.2} deg)", (off - fw0 * off.dot(fw0)).length(), off.dot(fw0),
+             off.dot(left0), (fw1.dot(left0)).atan2(fw1.dot(fw0)).to_degrees());
     if let Some(l) = rc.links.as_ref() {
         println!("PAD rack per rad FR FL RR RL: {:?}", [0, 1, 2, 3].map(|k| l.rack_per_rad(k)));
     }
@@ -4491,16 +4542,20 @@ pub fn pad_test(rc: &mut RigCar) {
         println!("PAD skidpad clean {kmh:.0} km/h, road-wheel steer {:.1} deg: lateral {:.2} g, body slip {:+.1} deg, speed now {:.0} km/h, gear {gear0} at {rpm0:.0} rpm -> {} (clutch closed from the start)",
             steer.to_degrees(), ay, beta, rc.speed() * 3.6, rc.gear);
     }
-    // the closed-loop circle (pad_circle); EVOVIEW_PAD_CIRCLE=0 skips it
+    pad_circles(rc, &g, &mut acc);
+}
+
+/// The closed-loop circles (pad_circle); EVOVIEW_PAD_CIRCLE=0 skips them,
+/// EVOVIEW_PAD_CIRCLE_R="50,150": the radii, m
+fn pad_circles(rc: &mut RigCar, g: &Ground, acc: &mut f32) {
     if crate::envc::var("EVOVIEW_PAD_CIRCLE").is_ok_and(|v| v == "0") {
         return;
     }
-    // EVOVIEW_PAD_CIRCLE_R="50,150": the radii, m
     let radii: Vec<f32> = crate::envc::var("EVOVIEW_PAD_CIRCLE_R").ok()
         .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
         .unwrap_or_else(|| vec![50.0, 150.0]);
     for r in radii {
-        pad_circle(rc, &g, &mut acc, r);
+        pad_circle(rc, g, acc, r);
     }
 }
 
@@ -4559,7 +4614,7 @@ fn pad_roll(rc: &mut RigCar, v: f32, wy: f32) {
 
 /// One 1 s window of the circle run (means over it).
 #[derive(Clone, Copy)]
-struct CircleS { ay: f32, ay_acc: f32, steer: f32, beta: f32, af: f32, ar: f32, d: f32, kmh: f32, gear: i32, dfz: [f32; 2], twist: f32 }
+struct CircleS { ay: f32, ay_acc: f32, steer: f32, beta: f32, af: f32, ar: f32, d: f32, kmh: f32, gear: i32, dfz: [f32; 2], twist: f32, chat: [f32; 2] }
 
 /// What one circle run found: the best steady window (means, |radius
 /// error| max, time), when and why it ended, the top speed reached (km/h)
@@ -4585,14 +4640,25 @@ struct CircleOut { best: Option<(CircleS, f32, f32)>, t: f32, why: &'static str,
 /// (the cut and the clutch profile) can spin a car that would have held
 /// on, so the second holds one gear throughout - the lowest whose 95 % of
 /// the limiter covers 1.15 x the first run's top speed - and that is the
-/// `PAD circle` figure (the first is printed as `(auto box)`).
+/// `PAD circle` figure (the first is printed as `(auto box)`). A held run
+/// that reaches the limiter with the road speed's revs under 90 % of it
+/// ends as wheelspin (the car already past its limit, the throttle loop
+/// flat out - the 190E Evo II); one whose road speed did run the gear out
+/// goes again a gear up.
 /// EVOVIEW_PAD_CIRCLE_TRACE=1 prints the loop every 0.5 s.
 fn pad_circle(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32) {
     let line = |o: &CircleOut, tag: &str| match o.best {
-        Some((m, dmax, tb)) => println!("PAD circle R={radius:.0} m{tag}: max {:.2} g at {:.0} km/h, steer {:.2} deg, beta {:+.2} deg, slip F/R {:+.2} / {:+.2} deg (F-R {:+.2}), accelerometer {:.2} g, gear {}, radius {:+.2} m off (max {:.2}), load transfer F/R {:.0} / {:.0} N (front {:.1} %), chassis twist {:+.3} deg (at {tb:.0} s; ended at {:.0} s: {})",
-            m.ay, m.kmh, m.steer, m.beta, m.af, m.ar, m.af.abs() - m.ar.abs(), m.ay_acc, m.gear, m.d, dmax, m.dfz[0], m.dfz[1], 100.0 * m.dfz[0] / (m.dfz[0] + m.dfz[1]).max(1.0), m.twist, o.t, o.why),
+        Some((m, dmax, tb)) => println!("PAD circle R={radius:.0} m{tag}: max {:.2} g at {:.0} km/h, steer {:.2} deg, beta {:+.2} deg, slip F/R {:+.2} / {:+.2} deg (F-R {:+.2}), accelerometer {:.2} g, gear {}, radius {:+.2} m off (max {:.2}), load transfer F/R {:.0} / {:.0} N (front {:.1} %), chassis twist {:+.3} deg (at {tb:.0} s; ended at {:.0} s: {}), chatter (rms in 0.05 s) {:.3} g across / {:.3} g vertical",
+            m.ay, m.kmh, m.steer, m.beta, m.af, m.ar, m.af.abs() - m.ar.abs(), m.ay_acc, m.gear, m.d, dmax, m.dfz[0], m.dfz[1], 100.0 * m.dfz[0] / (m.dfz[0] + m.dfz[1]).max(1.0), m.twist, o.t, o.why, m.chat[0], m.chat[1]),
         None => println!("PAD circle R={radius:.0} m{tag}: never steady ({} at {:.0} s)", o.why, o.t),
     };
+    // the tyres as the circle finds them (the launch and the skidpads
+    // before it heat and wear them)
+    let tyres: Vec<String> = (0..4).filter_map(|k| {
+        let (d, th) = (rc.therm_data[k / 2].as_ref()?, rc.therm[k].as_ref()?);
+        Some(format!("{:.0} C {:.2} mm grip {:.3}", th.core, th.tread.iter().sum::<f32>() / 3.0, th.grip(d, 0.0)))
+    }).collect();
+    println!("PAD circle R={radius:.0} m tyres at the start FR FL RR RL (core, tread, thermal x pressure x wear grip): {}", tyres.join(" | "));
     let auto = circle_run(rc, g, acc, radius, None);
     line(&auto, " (auto box)");
     // the held gear: the lowest that reaches 1.15 x the top speed under 95 %
@@ -4600,11 +4666,28 @@ fn pad_circle(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32) {
     let w_top = auto.top_kmh / 3.6 * 1.15 / auto.v_per_w.max(1e-3);
     let n = rc.gears.len() as i32;
     let gear = (1..=n).find(|&k| w_top * rc.gear_ratio(k) * 60.0 / std::f32::consts::TAU < rc.limiter * 0.95).unwrap_or(n);
-    let held = circle_run(rc, g, acc, radius, Some(gear));
+    println!("PAD circle R={radius:.0} m held gear {gear}: auto top {:.1} km/h x 1.15, {:.4} m per driven rad/s at the start, {:.0} rpm there (limiter {:.0})",
+             auto.top_kmh, auto.v_per_w, w_top * rc.gear_ratio(gear) * 60.0 / std::f32::consts::TAU, rc.limiter);
+    let mut held = circle_run(rc, g, acc, radius, Some(gear));
+    // the held gear ran out of revs while the car still held the circle:
+    // once more a gear up (EVOVIEW_PAD_CIRCLE_END_OLD=1: not)
+    if held.why == LIMITER && gear < n && !circle_end_old() {
+        line(&held, &format!(" (held gear {gear}, ran out of revs)"));
+        held = circle_run(rc, g, acc, radius, Some(gear + 1));
+    }
     line(&held, "");
     if rc.diff.mu_temp.n + rc.diff.mu_rpm.n > 0 {
         println!("PAD diff plates after circle R={radius:.0} m: {:.1} C", rc.diff.temp);
     }
+}
+
+const LIMITER: &str = "at the limiter in the held gear";
+
+/// EVOVIEW_PAD_CIRCLE_END_OLD=1: every held-gear run that reaches 97 % of
+/// the limiter ends "at the limiter", wheelspin or not, and no retry a
+/// gear up (as the circle first was)
+fn circle_end_old() -> bool {
+    crate::envc::var_os("EVOVIEW_PAD_CIRCLE_END_OLD").is_some()
 }
 
 /// One circle run (pad_circle); `hold`: a gear held throughout (the
@@ -4654,7 +4737,14 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
     let mut why = "time";
     let n_sub = (0.05 / DT).round() as usize;
     let mut k = 0usize;
-    while t < 200.0 {
+    // the accelerometer over each 0.05 s (across and vertical, g): sums
+    // and sums of squares of every substep's. EVOVIEW_PAD_ACC_POINT=1: the
+    // one substep at the sample, as before (aliases a chattering body)
+    let acc_point = crate::envc::var_os("EVOVIEW_PAD_ACC_POINT").is_some();
+    let mut acc_s = [0.0f64; 4];
+    // EVOVIEW_PAD_CIRCLE_TMAX: a shorter run (s; diagnostics)
+    let t_max = crate::envc::var("EVOVIEW_PAD_CIRCLE_TMAX").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(200.0);
+    while t < t_max {
         let v_t = (a_t * G * radius).sqrt();
         if v_t - rc.speed() < 1.0 {
             a_t += rate * DT;
@@ -4680,9 +4770,29 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
         rc.step(&c, DT, g, acc);
         t += DT;
         k += 1;
+        // EVOVIEW_PAD_CIRCLE_DUMP=t0: every substep for 0.15 s from t0 s
+        // (the body's acceleration and each corner's loads and slips)
+        if let Some(t0) = crate::envc::var("EVOVIEW_PAD_CIRCLE_DUMP").ok().and_then(|v| v.parse::<f32>().ok()) {
+            if t >= t0 && t < t0 + 0.15 && hold.is_none() {
+                let cs: Vec<String> = rc.c.iter().map(|c| format!("{:.0} {:+.0} {:+.0} x{:.4} xv{:+.3} a{:+.2} sr{:+.3} s{:.0} c{:.0} d{:.4}", c.fz, c.fy, c.fx, c.x, c.xv, c.alpha.to_degrees(), c.sr, c.dbg_susp[0], c.dbg_susp[1], c.defl)).collect();
+                println!("CDUMP {t:.3} acc {:+.3} {:+.3} {:+.3} w {:+.4} {:+.4} {:+.4} | {}", rc.acc_prev.dot(rc.left()) / G, rc.acc_prev.dot(rc.up()) / G, rc.acc_prev.dot(rc.forward()) / G,
+                         rc.w.x, rc.w.y, rc.w.z, cs.join(" | "));
+            }
+        }
+        {
+            let (a, v) = ((rc.acc_prev.dot(rc.left()) / G) as f64, (rc.acc_prev.dot(rc.up()) / G) as f64);
+            acc_s[0] += a;
+            acc_s[1] += a * a;
+            acc_s[2] += v;
+            acc_s[3] += v * v;
+        }
         if k % n_sub != 0 {
             continue;
         }
+        let ns = n_sub as f64;
+        let (am, vm) = (acc_s[0] / ns, acc_s[2] / ns);
+        let chat = [(acc_s[1] / ns - am * am).max(0.0).sqrt() as f32, (acc_s[3] / ns - vm * vm).max(0.0).sqrt() as f32];
+        acc_s = [0.0; 4];
         top = top.max(rc.speed() * 3.6);
         let beta = rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees();
         // the tangential speed over the radius the car is on (the
@@ -4690,7 +4800,7 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
         let vt = (vh - out * vh.dot(out)).length();
         let s = CircleS {
             ay: vt * vt / dist / G,
-            ay_acc: rc.acc_prev.dot(rc.left()) / G,
+            ay_acc: if acc_point { rc.acc_prev.dot(rc.left()) / G } else { am as f32 },
             steer: rc.steer.to_degrees(),
             beta,
             af: ((rc.c[0].alpha + rc.c[1].alpha) * 0.5).to_degrees(),
@@ -4702,10 +4812,11 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
             // twist (deg)
             dfz: [(rc.c[0].fz - rc.c[1].fz).abs(), (rc.c[2].fz - rc.c[3].fz).abs()],
             twist: rc.links.as_ref().and_then(|l| l.twist()).map_or(0.0, |t| t.0),
+            chat,
         };
         if trace && k % (n_sub * 10) == 0 {
-            println!("CIRCLETRACE R {radius:.0}{} t {t:.1} target {:.0} km/h at {a_t:.2} g | {:.1} km/h gear {} rpm {:.0} thr {thr:.2} brk {brk:.2} | d {d:+.2} m psi {:+.2} deg kappa {kappa:.4} / {kappa_t:.4} steer {:.2} deg beta {beta:+.1} | ay {:.2} acc {:.2} g alpha F {:+.1} R {:+.1}",
-                if hold.is_some() { " held" } else { "" }, v_t * 3.6, s.kmh, rc.gear, rc.rpm, psi.to_degrees(), s.steer, s.ay, s.ay_acc, s.af, s.ar);
+            println!("CIRCLETRACE R {radius:.0}{} t {t:.1} target {:.0} km/h at {a_t:.2} g | {:.1} km/h gear {} rpm {:.0} thr {thr:.2} brk {brk:.2} | d {d:+.2} m psi {:+.2} deg kappa {kappa:.4} / {kappa_t:.4} steer {:.2} deg beta {beta:+.1} | ay {:.2} acc {:.2} g alpha F {:+.1} R {:+.1} chatter {:.3} / {:.3} g",
+                if hold.is_some() { " held" } else { "" }, v_t * 3.6, s.kmh, rc.gear, rc.rpm, psi.to_degrees(), s.steer, s.ay, s.ay_acc, s.af, s.ar, s.chat[0], s.chat[1]);
         }
         win.push_back(s);
         if win.len() > 20 {
@@ -4723,10 +4834,11 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
         }
         if win.len() == 20 {
             let n = win.len() as f32;
-            let m = win.iter().fold(CircleS { ay: 0.0, ay_acc: 0.0, steer: 0.0, beta: 0.0, af: 0.0, ar: 0.0, d: 0.0, kmh: 0.0, gear: s.gear, dfz: [0.0; 2], twist: 0.0 }, |a, w| CircleS {
+            let m = win.iter().fold(CircleS { ay: 0.0, ay_acc: 0.0, steer: 0.0, beta: 0.0, af: 0.0, ar: 0.0, d: 0.0, kmh: 0.0, gear: s.gear, dfz: [0.0; 2], twist: 0.0, chat: [0.0; 2] }, |a, w| CircleS {
                 ay: a.ay + w.ay / n, ay_acc: a.ay_acc + w.ay_acc / n, steer: a.steer + w.steer / n, beta: a.beta + w.beta / n,
                 af: a.af + w.af / n, ar: a.ar + w.ar / n, d: a.d + w.d / n, kmh: a.kmh + w.kmh / n, gear: a.gear,
                 dfz: [a.dfz[0] + w.dfz[0] / n, a.dfz[1] + w.dfz[1] / n], twist: a.twist + w.twist / n,
+                chat: [a.chat[0] + w.chat[0] / n, a.chat[1] + w.chat[1] / n],
             });
             let dmax = win.iter().map(|w| w.d.abs()).fold(0.0, f32::max);
             let (blo, bhi) = win.iter().fold((f32::MAX, f32::MIN), |(lo, hi), w| (lo.min(w.beta), hi.max(w.beta)));
@@ -4760,7 +4872,11 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
             slow_t = 0.0;
         }
         if hold.is_some() && rc.rpm >= rc.limiter * 0.97 {
-            why = "at the limiter in the held gear";
+            // the revs the road speed asks of the gear: well short of the
+            // limiter, the driven wheels spun up to it (the car past its
+            // limit, the throttle loop flat out) - not the gear running out
+            let road = rc.speed() / v_per_w.max(1e-3) * rc.gear_ratio(rc.gear) * 60.0 / std::f32::consts::TAU;
+            why = if !circle_end_old() && road < rc.limiter * 0.9 { "wheelspin up to the limiter (past the limit, flat out)" } else { LIMITER };
             break;
         }
         if !rc.v.is_finite() {
@@ -5322,6 +5438,14 @@ struct Spin {
     brake: f32,
     /// (slip ratio, road speed, load) for the tread's flat spots
     flat: Option<(f32, f32, f32)>,
+}
+
+/// EVOVIEW_CTRL_STEER_OLD=1: the dynamic controllers' steer inputs (5, 16,
+/// 19) in our sign (+ left) and the 4WS output negated onto the rear rack,
+/// as before; the game's are + right and the output as it is
+pub fn ctrl_steer_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_CTRL_STEER_OLD").is_some())
 }
 
 /// EVOVIEW_AWD_CLUTCH_SEPT=1: the 20260907 build's AWD clutch torque (no
@@ -5926,18 +6050,21 @@ fn fmt_pose(p: [(f32, f32, f32); 4]) -> String {
 fn four_ws_rear_rpr(p: &crate::carphys::Physics) -> f32 {
     let mag = (p.rod_ratio * 57.29578).max(0.05);
     let Some(mut c) = p.four_ws.clone() else { return -mag };
+    // a left turn at 10 km/h (the game's sign: - steer)
+    let ss = if ctrl_steer_old() { 1.0 } else { -1.0 };
     let mut inp = crate::evophys::CtrlInputs([0.0; 33]);
     inp.0[6] = 10.0;
-    inp.0[16] = 90.0;
-    inp.0[19] = 90.0 / p.steer_ratio.abs().max(1.0);
-    inp.0[5] = 90.0 / p.steer_lock_deg.max(1.0);
+    inp.0[16] = ss * 90.0;
+    inp.0[19] = ss * 90.0 / p.steer_ratio.abs().max(1.0);
+    inp.0[5] = ss * 90.0 / p.steer_lock_deg.max(1.0);
     inp.0[15] = 1.0;
     let mut v = 0.0;
     for _ in 0..4000 {
         v = c.step(&inp);
     }
-    // rear angle = -v / rpr must be < 0 (against the fronts' +)
-    if v < 0.0 { -mag } else { mag }
+    let v = if ctrl_steer_old() { -v } else { v };
+    // rear angle = v / rpr must be < 0 (against the fronts' +)
+    if v > 0.0 { -mag } else { mag }
 }
 
 #[cfg(test)]
