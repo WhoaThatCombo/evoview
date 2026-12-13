@@ -256,6 +256,8 @@ pub struct Physics {
     /// max_between_lsd_and_elsd (then max(ramp x input torque, it))
     pub lock_ctrl: [Option<crate::evophys::DynCtrl>; 3],
     pub lock_max_between: bool,
+    /// DrivetrainData f46 / f47 / f102..f104: the driveline's twist
+    pub torsion: Option<crate::evophys::Torsion>,
     pub coast: Vec<(f32, f32)>,
     pub diff: crate::evophys::Diff,
     pub brakes: crate::evophys::Brakes,
@@ -494,6 +496,9 @@ fn read_lock_ctrls(p: &mut Physics, d: &[u8], s: usize, e: usize) {
         (101, None) => p.lock_max_between = v.f32() != 0.0,
         _ => {}
     });
+    if let Some(t) = crate::evophys::Torsion::read(d, s, e) {
+        p.torsion = Some(t);
+    }
 }
 
 fn read_turbo(d: &[u8], s: usize, e: usize) -> Turbo {
@@ -1742,6 +1747,7 @@ impl Physics {
             awd: None,
             lock_ctrl: [None, None, None],
             lock_max_between: false,
+            torsion: None,
             coast: Vec::new(),
             diff: Default::default(),
             brakes: Default::default(),

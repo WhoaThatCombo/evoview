@@ -63,6 +63,9 @@ pub struct Corner {
     pub fx: f32,
     pub fy: f32,
     pub mz: f32,
+    /// the tyre's d torque / d spin at the last solve, N m s / rad (0 in
+    /// the air)
+    pub spin_g: f32,
     /// world wheel centre
     pub hub: Vec3,
     pub on_ground: bool,
@@ -115,6 +118,8 @@ pub struct RigCar {
     shift: Option<(i32, f32, bool)>,
     shift_from: i32,
     shift_len: f32,
+    /// when the automatic box last went up a gear (rig time, s)
+    auto_up_t: f32,
     cut_left: f32,
     /// seconds into a downshift's throttle blip (AutoBlip, car+0x78e8)
     blip_t: Option<f32>,
@@ -220,6 +225,8 @@ pub struct RigCar {
     /// eLSD lock controllers front / centre / rear and their last output
     lock_ctrl: [Option<crate::evophys::DynCtrl>; 3],
     lock_max_between: bool,
+    /// the driveline's twist (FUN_1422dff90); EVOVIEW_NO_TORSION=1 drops it
+    pub torsion: Option<crate::evophys::Torsion>,
     pub lock_out: [Option<f32>; 3],
     /// each turbo's boost controller, stepped (EVOVIEW_TURBO_STATIC: the
     /// old static estimate)
@@ -413,6 +420,7 @@ impl RigCar {
             clutch_locked: false,
             shift: None,
             shift_from: 1,
+            auto_up_t: -10.0,
             shift_len: 0.0,
             cut_left: 0.0,
             blip_t: None,
@@ -499,6 +507,7 @@ impl RigCar {
             awd: p.awd.clone().filter(|_| p.traction >= 2 && crate::envc::var_os("EVOVIEW_NO_AWD").is_none()),
             lock_ctrl: if crate::envc::var_os("EVOVIEW_NO_ELSD").is_none() { p.lock_ctrl.clone() } else { [None, None, None] },
             lock_max_between: p.lock_max_between,
+            torsion: p.torsion.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_TORSION").is_none()),
             lock_out: [None; 3],
             turbo_ctrl: p.turbos.iter().map(|t| Some(t.dyn_ctrl.clone()).filter(|c| !c.is_empty() && crate::envc::var_os("EVOVIEW_TURBO_STATIC").is_none())).collect(),
             turbo_target: vec![None; p.turbos.len()],
@@ -1041,14 +1050,24 @@ impl RigCar {
                     // current gear bogs - a spinning launch otherwise shifts
                     // 1-2-1 forever, the clutch open through every change
                     let road = (self.speed().abs() / self.tyre[1].map_or(0.33, |t| t.radius).max(0.1)) * 60.0 / std::f32::consts::TAU;
-                    let cur = wheel.max(road) * self.gear_ratio(self.gear).abs();
+                    // (the box input's revs: with a twisting driveline the
+                    // wheels swing about them, and the hop after a clutch
+                    // dump read as the limiter - up at 17 km/h, 1-2-1 again)
+                    let twist = self.torsion.as_ref().map_or(0.0, |t| t.root()) * 60.0 / std::f32::consts::TAU;
+                    let cur = (wheel * self.gear_ratio(self.gear).abs() + twist).max(road * self.gear_ratio(self.gear).abs());
                     if cur > self.limiter * 0.95 && (self.gear as usize) < self.gears.len() {
                         self.request(self.gear + 1);
+                        self.auto_up_t = self.t;
                     } else if self.gear > 1 {
                         let down = self.gears[self.gear as usize - 2] * self.final_drive;
                         if road * down < self.limiter * 0.6 && cur < (self.idle * 1.3).max(self.limiter * 0.25) {
                             self.request(self.gear - 1);
                         } else if self.speed().abs() > 8.0 && !crate::trackdrive::downshift_old()
+                            // (nor in the second after going up on the gas:
+                            // a twisting driveline's wheels swing below the
+                            // road's revs as the clutch bites, and the box
+                            // went 1-2-1 at 42 km/h for good - 288 GTO)
+                            && !(self.torsion.is_some() && c.throttle > 0.5 && self.t - self.auto_up_t < 1.0)
                             && cur * self.gear_ratio(self.gear - 1) / self.gear_ratio(self.gear).max(1e-3) < self.limiter * crate::trackdrive::downshift_at()
                             && cur < self.limiter * 0.7 {
                             // rolling: down once the lower gear is back under
@@ -1307,7 +1326,58 @@ impl RigCar {
         self.torque = te;
         let ie_eng = self.engine_inertia + self.cl.inertia;
         let e = self.clutch_e;
+        // the box input's speed: the wheels' through the ratio, plus what the
+        // driveline's twist has put on the engine's side
+        if let Some(t) = self.torsion.as_mut() {
+            t.set_gear(ratio / self.final_drive);
+        }
+        let w_in = w_in + self.torsion.as_ref().map_or(0.0, |t| t.root());
         let locked_now = ratio != 0.0 && e >= 1.0 && (w_in - self.engine_w).abs() <= 0.1 * self.engine_w.abs().max(1.0);
+        // ---- driveline torsion (FUN_1422dff90, called ahead of the rigid
+        // update): out of gear the state is zeroed; a DCT's blend holds it
+        // (drivetrain +0x9b8 < 1); else one step, driven by the engine's
+        // torque (locked) or the clutch's slip torque, and by the driven
+        // wheels' ground torque. The game also skips it while launch control
+        // runs (none here) and stiffens the damping to 0.9 for 0.15 s after
+        // the TC cut (or a driving aid, none here).
+        let w_in = match self.torsion.take() {
+            Some(mut t) => {
+                let w = if ratio == 0.0 {
+                    t.reset();
+                    self.driven_omega() * ratio
+                } else if self.shift.is_some() {
+                    w_in
+                } else {
+                    let dw = self.engine_w - w_in;
+                    let t_in = if locked_now { te } else { dw / (dw.abs() + 4.0) * -self.cl.max_torque * e };
+                    let sh = self.driven();
+                    let (mut t_w, mut i_w) = (0.0f64, if self.gb.inertia > 0.0 { self.gb.inertia } else { 0.01 } as f64);
+                    let mut tyre_g = 0.0f64;
+                    for k in 0..4 {
+                        if sh[k] > 0.0 {
+                            tyre_g += self.c[k].spin_g as f64;
+                            t_w -= (self.c[k].fx * self.radius(k)) as f64;
+                            i_w += self.tyre[k / 2].map_or(1.0, |t| t.inertia) as f64;
+                        }
+                    }
+                    let fin = self.final_drive;
+                    let (_, d_wheel) = t.step(dt as f64, self.tc_mult <= 0.98, t_in, t_w, i_w, ie_eng as f64, ratio / fin, fin, if explicit_torsion() { 0.0 } else { tyre_g });
+                    for k in 0..4 {
+                        if sh[k] > 0.0 {
+                            self.c[k].omega += d_wheel as f32;
+                        }
+                    }
+                    if crate::envc::var_os("EVOVIEW_TORSION_DBG").is_some() {
+                        eprintln!("TORSION t {:.3} locked {locked_now} e {e:.2} thr {throttle:.2} te {te:.0} t_in {t_in:.0} t_w {t_w:.0} gear {:.2} x {:+.2} deg v {:+.2} d_wheel {:+.3} off {:+.1} rpm, engine {:.0} rpm box in {:.0} rpm",
+                                  self.t, ratio / fin, t.x.to_degrees(), t.v, d_wheel, t.offset * 9.5493, self.engine_w * 9.5493, w_in * 9.5493);
+                    }
+                    self.driven_omega() * ratio + t.root()
+                };
+                self.torsion = Some(t);
+                w
+            }
+            None => w_in,
+        };
         let (t_gear, ie) = if locked_now {
             // rigid: the engine turns with the wheels, its inertia reflected
             self.engine_w = w_in;
@@ -1740,6 +1810,7 @@ impl RigCar {
                     // wheel spin: drive - Fx R - brake, implicit in kx
                     let iw = t.inertia + ie * shares[k] * if shares[k] > 0.0 { 1.0 } else { 0.0 };
                     let g = kx * re * relaxed.map_or(re / den, |r| r.2);
+                    self.c[k].spin_g = g;
                     let mut om = self.c[k].omega + dt / iw * (t_drive[k] - o0.fx * re) / (1.0 + dt * g / iw);
                     // rolling resistance (the tyre's own, tyre+0x400; x10 in
                     // sand) stops the wheel like a brake does
@@ -1766,6 +1837,7 @@ impl RigCar {
                 // off the ground the patch lets go of its slip
                 self.c[k].relax_ta = 0.0;
                 self.c[k].relax_sr = 0.0;
+                self.c[k].spin_g = 0.0;
                 let iw = t.inertia;
                 let tb = brakes[k] * dt / iw;
                 let mut om = self.c[k].omega + dt / iw * t_drive[k];
@@ -2038,6 +2110,13 @@ pub fn tyre_envelope(ground: &Ground, hub: Vec3, fw: Vec3, up: Vec3, steer: f32,
     let nrm = (Vec3::Y - fh * slope_f - lh * slope_l.clamp(-0.36, 0.36)).normalize();
     // as a height under the hub, for the caller's (hub.y - gy) n.y
     Some((hub.y - dist / nrm.y + ground.bump(surf, hub.x, hub.z), nrm, surf))
+}
+
+/// EVOVIEW_TORSION_EXPLICIT=1: the driveline twist with the game's explicit
+/// tyre feedback (Torsion::step's tyre_g).
+fn explicit_torsion() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_TORSION_EXPLICIT").is_some())
 }
 
 impl RigCar {
@@ -2464,6 +2543,9 @@ pub fn pad_test(rc: &mut RigCar) {
         run(rc, &mut acc, full, 0.05);
         if crate::envc::var_os("EVOVIEW_PAD_TRACE").is_some() {
             println!("PADTRACE t {t:.2} {:.1} km/h gear {} rpm {:.0} omega R {:.1} {:.1} (v/r {:.1}) Fx R {:.0} {:.0} Fz R {:.0} {:.0}", rc.speed() * 3.6, rc.gear, rc.rpm, rc.c[2].omega, rc.c[3].omega, rc.speed() / 0.2888, rc.c[2].fx, rc.c[3].fx, rc.c[2].fz, rc.c[3].fz);
+            if let Some(tw) = rc.torsion.as_ref() {
+                println!("PADTRACE   twist {:+.3} deg rate {:+.2} rad/s engine side {:+.1} rpm", tw.x.to_degrees(), tw.v, tw.offset * 60.0 / std::f64::consts::TAU);
+            }
             if let Some(e) = rc.ers.as_ref() {
                 println!("PADTRACE   ers out {:.2} front {:.2} torque {:.0} front {:?} soc {:.3}", e.out, e.out_front, e.torque, e.front_torque, e.soc());
             }
@@ -2476,6 +2558,11 @@ pub fn pad_test(rc: &mut RigCar) {
         if kmh >= 200.0 {
             t200 = Some(t);
         }
+    }
+    if let Some(tw) = rc.torsion.as_ref() {
+        println!("PAD torsion after the launch: {:.0} N m/rad, damping {:.3}{}, peak twist {:.2} deg, peak engine-side offset {:.0} rpm",
+                 tw.stiffness, tw.damping, if tw.non_linear { format!(", x{} past {:.1} deg", tw.stiffness_mult, tw.max_torsion.to_degrees()) } else { String::new() },
+                 tw.peak.0.to_degrees(), tw.peak.1 * 60.0 / std::f64::consts::TAU);
     }
     if let Some(e) = rc.ers.as_ref() {
         println!("PAD ers after the launch: battery {:.0}% ({:.0} of {:.0} kJ), output {:.2} front {:.2} ({} pts), crank torque {:.0} N m, front {:?}",

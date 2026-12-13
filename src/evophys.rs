@@ -1015,9 +1015,261 @@ impl Awd {
     }
 }
 
+/// Driveline torsion (DrivetrainData f46 stiffness, f47 damping_ratio, f102
+/// max_torsion_deg, f103 non_linear_model, f104 stiffness_mult), the game's
+/// FUN_1422dff90. The drivetrain itself stays rigid; this is one twist mode
+/// laid over it, in the propshaft's frame (after the box, before the final
+/// drive): the wheels' side (wheels + box shaft, / final^2) against the
+/// engine's (engine + clutch, x gear^2). Each step it is driven by the mean
+/// of the two ends' torques and hands back speed changes for both sides
+/// that cancel in angular momentum.
+#[derive(Clone, Debug, Default)]
+pub struct Torsion {
+    /// N m / rad
+    pub stiffness: f32,
+    /// the loader clamps it to 0 ..= 0.4 (FUN_1422e3430)
+    pub damping: f32,
+    /// rad; past it the non-linear spring is stiffness x stiffness_mult
+    pub max_torsion: f32,
+    pub non_linear: bool,
+    pub stiffness_mult: f32,
+    /// twist and its rate (drivetrain +0x1238 / +0x1248)
+    pub x: f64,
+    pub v: f64,
+    /// the engine side's angle and speed from the twist (+0x1218 / +0x1220)
+    th_e: f64,
+    w_e: f64,
+    /// 0.15 s of 0.9 damping after the TC or a driving aid cut in (+0x1258)
+    timer: f32,
+    /// the box input's speed over the wheels' (x ratio) since the last
+    /// change of ratio, rad/s, and that ratio
+    pub offset: f64,
+    gear: f32,
+    /// the wheel side's inertia over the engine side's at the last step
+    ke: f64,
+    /// the largest twist (rad) and box-input offset (rad/s) seen, for the pad test
+    pub peak: (f64, f64),
+}
+
+impl Torsion {
+    /// `dd` the DrivetrainData message; None without a stiffness.
+    pub fn read(d: &[u8], a: usize, b: usize) -> Option<Torsion> {
+        let mut t = Torsion::default();
+        fields(d, a, b, |f, v| match f {
+            46 => t.stiffness = v.f32(),
+            47 => t.damping = v.f32().clamp(0.0, 0.4),
+            102 => t.max_torsion = v.f32() * 0.017453,
+            103 => t.non_linear = v.f32() != 0.0,
+            104 => t.stiffness_mult = v.f32(),
+            _ => {}
+        });
+        (t.stiffness > 0.0).then_some(t)
+    }
+
+    /// Out of gear: the game zeroes the whole state.
+    pub fn reset(&mut self) {
+        self.x = 0.0;
+        self.v = 0.0;
+        self.th_e = 0.0;
+        self.w_e = 0.0;
+        self.timer = 0.0;
+        self.offset = 0.0;
+    }
+
+    /// The box input's speed over the driven wheels' through the ratio,
+    /// rad/s. The game keeps that speed (drivetrain +0x2d0) as a state of its
+    /// own: the twist's engine-side deltas go on it, the wheel-side ones on
+    /// the wheels, so the two drift apart by the engine side's share less
+    /// the wheels' twist rate through the gear.
+    pub fn root(&self) -> f32 {
+        self.offset as f32
+    }
+
+    /// A new ratio: the game then brings the box input and the shafts back
+    /// in line (FUN_1422e5270 / FUN_1422e53e0 / FUN_1422e5520, called when
+    /// drivetrain +0x2e0 differs from the last step's) - the only time it
+    /// does. The twist itself carries over.
+    pub fn set_gear(&mut self, gear: f32) {
+        if gear != self.gear {
+            self.gear = gear;
+            self.offset = 0.0;
+        }
+    }
+
+    /// The non-linear spring (the lambda at FUN_1422deb10): a step in
+    /// stiffness past max_torsion, not a knee.
+    fn spring(&self, x: f64) -> f64 {
+        if x.abs() < self.max_torsion as f64 {
+            self.stiffness as f64 * x
+        } else {
+            (self.stiffness_mult * self.stiffness) as f64 * x
+        }
+    }
+
+    /// One step, in gear. `aid`: the TC (or a driving aid) is cutting;
+    /// `t_in`: the engine's torque with the clutch locked, the clutch's slip
+    /// torque (as the engine feels it) otherwise; `t_wheels` / `i_wheels`:
+    /// the driven wheels' summed ground torque and inertia (+ the box
+    /// shaft's); `i_eng`: engine + clutch inertia; `gear` / `fin`: the
+    /// gear's and the final drive's ratios. Returns the speed to add at the
+    /// box input (engine side) and at each driven wheel.
+    ///
+    /// `tyre_g` is not the game's: the driven tyres' summed d torque / d
+    /// spin (N m s / rad). The game feeds the wheels' ground torque back
+    /// explicitly, a step late; its tyres stand that. Here the tyres are
+    /// stiff in spin at walking pace (the wheels' own update is implicit in
+    /// the same slope) and the explicit loop rang at a standstill: wheels
+    /// turning backwards with the clutch open, launches lost to the hop. So
+    /// the ground's answer to the wheel-side delta is taken inside the step
+    /// (backward Euler on that one term); 0 leaves the game's step as it is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&mut self, dt: f64, aid: bool, t_in: f32, t_wheels: f64, i_wheels: f64, i_eng: f64, gear: f32, fin: f32, tyre_g: f64) -> (f64, f64) {
+        if aid {
+            self.timer = 0.15;
+        }
+        self.timer = (self.timer as f64 - dt) as f32;
+        let zeta = if self.timer >= 0.0 { 0.9 } else { self.damping as f64 };
+        let ie = i_eng * (gear * gear) as f64;
+        let iw = i_wheels / (fin * fin) as f64;
+        let wn = ((1.0 / iw + 1.0 / ie) * self.stiffness as f64).sqrt();
+        let force = t_wheels / fin as f64 - (gear * t_in) as f64;
+        let m = iw + iw;
+        let (x0, v0) = (self.x, self.v);
+        // the engine side's angle is the twist through the two inertias'
+        // ratio, and that ratio is the gear's: a DCT changes gear under
+        // twist (every other box passes through neutral, which zeroes the
+        // state), and the angle's step read as a one-step spike of thousands
+        // of rpm at the box input - the engine stalled on it. Not the
+        // game's: the angle is carried over to the new gear.
+        if self.ke != iw / ie {
+            self.ke = iw / ie;
+            self.th_e = self.ke * -x0;
+        }
+        let (x, v) = if !self.non_linear {
+            // FUN_1422e4490: two implicit half steps of x'' = a - 2 z wn x' - wn^2 x
+            let a = force / m;
+            let h = dt * 0.5;
+            let w2 = wn * wn;
+            let g = ((zeta + zeta) * wn + h * w2) * h;
+            let v1 = ((a - w2 * x0) * h + v0) / (g + 1.0);
+            let x1 = h * v1 + x0;
+            let v2 = ((a - w2 * x1) * h * 0.666667 + (v1 * 1.3333 - v0 / 3.0)) / (g * 0.666667 + 1.0);
+            let x2 = v2 * h + x1;
+            (x2, (x2 - x0) / dt)
+        } else {
+            // FUN_1422e45d0: RK4 of m x'' = F - c x' - spring(x)
+            let c = (m + m) * wn * zeta;
+            let acc = |x: f64, v: f64| (force - v * c - self.spring(x)) / m;
+            let h = dt * 0.5;
+            let k1 = acc(x0, v0);
+            let va = h * k1 + v0;
+            let k2 = acc(h * v0 + x0, va);
+            let vb = k2 * h + v0;
+            let k3 = acc(va * h + x0, vb);
+            let vc = k3 * dt + v0;
+            let k4 = acc(vb * dt + x0, vc);
+            ((va + va + v0 + vb + vb + vc) * (dt / 6.0) + x0, (k4 + k2 + k2 + k1 + k3 + k3) * (dt / 6.0) + v0)
+        };
+        let (x, v) = if tyre_g > 0.0 {
+            let k = 1.0 / (1.0 + tyre_g / (fin * fin) as f64 * dt / m);
+            let vk = v0 + (v - v0) * k;
+            (x - (v - vk) * dt, vk)
+        } else {
+            (x, v)
+        };
+        let th_e = iw / ie * -x;
+        let w_e = (th_e - self.th_e) / dt;
+        let d_eng = (w_e - self.w_e) * gear as f64;
+        let d_wheel = (v - v0) / fin as f64;
+        self.x = x;
+        self.v = v;
+        self.th_e = th_e;
+        self.w_e = w_e;
+        self.offset += d_eng - (v - v0) * gear as f64;
+        self.peak = (self.peak.0.max(x.abs()), self.peak.1.max(self.offset.abs()));
+        (d_eng, d_wheel)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn twist(non_linear: bool) -> Torsion {
+        Torsion { stiffness: 400.0, damping: 0.3, max_torsion: 6.0 * 0.017453, non_linear, stiffness_mult: 3.0, ..Default::default() }
+    }
+
+    #[test]
+    fn torsion_read_clamps_damping() {
+        // f46 stiffness 600, f47 damping_ratio 10 (the loader clamps to 0.4),
+        // f102 max_torsion_deg 5, f103 non_linear_model, f104 stiffness_mult 3
+        let mut d = Vec::new();
+        for (f, v) in [(46u32, 600.0f32), (47, 10.0), (102, 5.0), (104, 3.0)] {
+            let key = (f << 3) | 5;
+            d.extend(if key < 128 { vec![key as u8] } else { vec![(key & 0x7f) as u8 | 0x80, (key >> 7) as u8] });
+            d.extend(v.to_le_bytes());
+        }
+        d.extend([((103u32 << 3) & 0x7f) as u8 | 0x80, (103u32 << 3 >> 7) as u8, 1]);
+        let t = Torsion::read(&d, 0, d.len()).unwrap();
+        assert_eq!((t.stiffness, t.damping, t.stiffness_mult, t.non_linear), (600.0, 0.4, 3.0, true));
+        assert!((t.max_torsion - 5.0 * 0.017453).abs() < 1e-6);
+        assert!(Torsion::read(&d[6..], 0, d.len() - 6).is_none(), "no stiffness, no torsion");
+    }
+
+    #[test]
+    fn torsion_conserves_momentum_and_settles() {
+        // 2 wheels of 1.2 + a 0.02 box shaft, engine + clutch 0.2, 2nd gear
+        let (iw, ie, gear, fin) = (2.42f64, 0.2f64, 2.1f32, 3.6f32);
+        let mut t = twist(false);
+        let (mut eng, mut wheel) = (0.0f64, 0.0f64);
+        for i in 0..2000 {
+            // 300 N m at the crank, the tyres pushing back with the same at the shaft
+            let (de, dw) = t.step(0.003, false, 300.0, -(300.0 * gear * fin) as f64, iw, ie, gear, fin, 0.0);
+            // the two sides' angular momentum in the propshaft's frame cancels
+            let (lw, le) = (iw / (fin * fin) as f64 * dw * fin as f64, ie * (gear * gear) as f64 * de / gear as f64);
+            assert!((lw + le).abs() < 1e-9 * (1.0 + lw.abs()), "step {i}: {lw} {le}");
+            eng += de;
+            wheel += dw;
+        }
+        // settled: no speed left on either side, the twist where the spring
+        // (in the game's reduced form) holds the mean torque
+        assert!(eng.abs() < 1e-6 && wheel.abs() < 1e-6 && t.v.abs() < 1e-6, "{eng} {wheel} {}", t.v);
+        let (iws, ies) = (iw / (fin * fin) as f64, ie * (gear * gear) as f64);
+        let want = -(300.0 * gear) as f64 / (iws * (1.0 / iws + 1.0 / ies) * 400.0);
+        assert!((t.x - want).abs() < 1e-6, "{} {want}", t.x);
+        assert!(t.peak.0 > t.x.abs(), "it overshoots on the way (damping 0.3)");
+        // a new ratio realigns the box input with the wheels; the twist stays
+        t.step(0.003, false, 0.0, 0.0, iw, ie, gear, fin, 0.0);
+        assert!(t.offset != 0.0);
+        let x = t.x;
+        t.set_gear(1.4);
+        assert_eq!((t.offset, t.x), (0.0, x));
+        t.reset();
+        assert_eq!((t.x, t.v, t.offset), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn torsion_non_linear_stiffens_past_the_limit() {
+        let (iw, ie, gear, fin) = (2.42f64, 0.2f64, 2.1f32, 3.6f32);
+        let run = |tq: f32| {
+            let mut t = twist(true);
+            for _ in 0..4000 {
+                t.step(0.003, false, tq, -(tq * gear * fin) as f64, iw, ie, gear, fin, 0.0);
+            }
+            (t.x, t.v)
+        };
+        // m x'' = F - c x' - spring(x): at rest the spring holds F = 2 r T
+        let (x, v) = run(5.0);
+        assert!(v.abs() < 1e-6 && (x + 2.0 * 2.1 * 5.0 / 400.0).abs() < 1e-5, "{x} {v}");
+        assert!(x.abs() < 6.0 * 0.017453);
+        // past max_torsion the whole spring is stiffness x mult (a step, as in the exe)
+        let (x, v) = run(60.0);
+        assert!(v.abs() < 1e-6 && (x + 2.0 * 2.1 * 60.0 / 1200.0).abs() < 1e-5, "{x} {v}");
+        // the TC cutting: 0.15 s of 0.9 damping, then the car's own
+        let mut t = twist(true);
+        t.step(0.003, true, 0.0, 0.0, iw, ie, gear, fin, 0.0);
+        assert!((t.timer - 0.147).abs() < 1e-6);
+    }
 
     fn coil() -> Coilover {
         Coilover {
