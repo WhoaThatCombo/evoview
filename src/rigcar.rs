@@ -422,6 +422,11 @@ pub struct RigCar {
     /// rear rack metres per radian when the rods aren't modelled (see
     /// four_ws_rear_rpr)
     rear_rpr: f32,
+    /// a rear axle on the explicit integrator (no rods): its springs'
+    /// attachRelativePos and the rear track, m; the springs and dampers
+    /// act at that share of the half track (0x142428630) and the wheels
+    /// lean with the axle's roll
+    axle_x: Option<(f32, f32)>,
     /// an electric car's battery (EngineData f50)
     pub battery: Option<crate::evophys::Battery>,
     pub steer_brake_pk: [f32; 2],
@@ -595,16 +600,35 @@ impl RigCar {
         // EVOVIEW_RIDE_HUB_OLD=1 (or EVOVIEW_RIDE_OLD=1): as before, tyre +
         // hubMass (25 kg without data) on the hub, the body the rest - the
         // springs carried the tyres' weight less
+        //
+        // The trailing arm (ctor 0x142428b90) splits hubMass 0.75 on the hub,
+        // 0.25 on its arm body (which the chassis carries: the chassis loses
+        // only the hub's, vt+0x98 0x14242afa0); the axle's two wheels share
+        // ONE body of AxleSuspensionData f5 hubMass (box track x 0.2 x 0.5,
+        // ctor 0x142425e50), half of it per side (vt+0x98 0x142428210);
+        // BasicSuspensionData's hubMass is not read for it.
+        // EVOVIEW_REAR_LAYOUT_OLD=1: as before (the axle 0.75 x hubMass,
+        // the trailing arm all of it on the hub)
         let hub_old = hub_mass_old() || p.ac1.is_some();
+        let layout_old = crate::carphys::rear_layout_old();
         let hub_share = |ax: usize| match p.geo[ax].kind {
             crate::carphys::SuspKind::Strut => 0.8,
-            crate::carphys::SuspKind::Axle => 0.75,
+            crate::carphys::SuspKind::Axle if layout_old => 0.75,
+            crate::carphys::SuspKind::TrailingArm if !layout_old => 0.75,
             _ => 1.0,
         };
+        let axle_mass = |ax: usize| match p.geo[ax].layout.as_deref() {
+            Some(crate::carphys::Layout::Axle { mass, .. }) if *mass > 0.0 => Some(*mass),
+            _ => None,
+        };
         let hub_data = |ax: usize| if p.geo[ax].hub_mass > 0.0 { p.geo[ax].hub_mass } else if hub_old { 25.0 } else { 20.0 };
-        let m_unsprung = [0, 1].map(|ax| if hub_old { hub_data(ax) + tyre[ax].map_or(12.0, |t| t.mass) } else { hub_data(ax) * hub_share(ax) });
-        // the strut bodies hang on the chassis
-        let m_strut: f32 = if hub_old { 0.0 } else { [0, 1].iter().map(|&ax| if hub_share(ax) == 0.8 { 2.0 * 0.2 * hub_data(ax) } else { 0.0 }).sum() };
+        let m_unsprung = [0, 1].map(|ax| if hub_old { hub_data(ax) + tyre[ax].map_or(12.0, |t| t.mass) } else { axle_mass(ax).map_or(hub_data(ax) * hub_share(ax), |m| 0.5 * m) });
+        // the strut bodies and the trailing arms hang on the chassis
+        let m_strut: f32 = if hub_old { 0.0 } else { [0, 1].iter().map(|&ax| match p.geo[ax].kind {
+            crate::carphys::SuspKind::Strut => 2.0 * 0.2 * hub_data(ax),
+            crate::carphys::SuspKind::TrailingArm if !layout_old => 2.0 * 0.25 * hub_data(ax),
+            _ => 0.0,
+        }).sum() };
         let camber = [0, 1].map(|ax| p.align[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians());
         let toe = [0, 1].map(|ax| p.align[ax].map_or(0.0, |a| a.1).to_radians());
         let coil = p.coilover;
@@ -699,7 +723,12 @@ impl RigCar {
             .then(|| {
                 let l = crate::rigwish::Links::new(mass, inertia, m_unsprung, [&p.geo[0], &p.geo[1]], &centres, cg_local, x_ref, mr, radius);
                 if l.is_none() {
-                    println!("RIG links: not double wishbones front and rear ({:?} / {:?}): the explicit integrator", p.geo[0].kind, p.geo[1].kind);
+                    println!("RIG links: not double wishbones front and rear ({:?} / {:?}, rear points {}): the explicit integrator", p.geo[0].kind, p.geo[1].kind, match p.geo[1].layout.as_deref() {
+                        Some(crate::carphys::Layout::MultiLink(r)) => format!("{} rods", r.len()),
+                        Some(crate::carphys::Layout::Axle { links, .. }) => format!("{} axle rods", links.len()),
+                        Some(crate::carphys::Layout::Trailing { .. }) => "trailing arm".into(),
+                        None => "none".into(),
+                    });
                 }
                 l.map(Box::new)
             })
@@ -710,6 +739,7 @@ impl RigCar {
         // the linkage brings them to the setup's camber and toe at ride
         // height. (Without the rods: the setup's own, at rest, with the
         // geometry's first-order gains about it.)
+        let links_none = links.is_none();
         let (camber, toe) = match links.as_mut().filter(|_| design) {
             Some(l) => {
                 l.set_toe_linear([0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].toe_out_linear, |a| a.1)));
@@ -934,6 +964,10 @@ impl RigCar {
             rear_steer_pk: [0.0; 2],
             four_ws: p.four_ws.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_4WS").is_none()),
             rear_rpr: four_ws_rear_rpr(p),
+            axle_x: match p.geo[1].layout.as_deref() {
+                Some(crate::carphys::Layout::Axle { attach, .. }) if links_none && p.geo[1].kind == crate::carphys::SuspKind::Axle => Some((*attach, (centres[2].x - centres[3].x).abs().max(0.1))),
+                _ => None,
+            },
             battery: p.battery.clone().filter(|_| p.electric && crate::envc::var_os("EVOVIEW_NO_BATTERY").is_none()),
             steer_brake_pk: [0.0; 2],
             damage: crate::damage::Damage::new(p.susp_damage, p.mass.to_bits() ^ (crate::envc::var("EVOVIEW_DAMAGE_SEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0x5eed))),
@@ -1971,6 +2005,11 @@ impl RigCar {
         }
         self.rpm = rpm.min(self.limiter);
         let t_axle = t_gear * ratio * self.drive_eff;
+        // the axle's torque reaction takes the game's gearbox output: the
+        // clutch's engagement x the engine's torque x the ratio
+        // (FUN_142547d40: car+0x11f8 x +0x728 x +0x111c, the gearbox's
+        // ratio without the final drive: +0x2e0 = +0x111c x +0x4)
+        let t_box = te * e * ratio / self.final_drive.max(1e-3);
 
         // ---- per corner: hub, tyre contact, forces
         // with ODE the world's gravity pulls the chassis and the hubs
@@ -2163,10 +2202,21 @@ impl RigCar {
                 self.adamp_pk[i] = self.adamp_pk[i].max(f[i].abs());
             }
         }
+        // a rear axle without the rods: its springs and dampers see the
+        // attach points' travel (mean + attach x half the difference)
+        let mut xin = [0, 1, 2, 3].map(|k| (self.c[k].x, self.c[k].xv));
+        let axle_x = self.axle_x.filter(|_| active.is_none());
+        if let Some((a, _)) = axle_x {
+            let (l, r) = (xin[3], xin[2]);
+            let at = |p: (f32, f32), o: (f32, f32)| (0.5 * (p.0 + o.0) + a * 0.5 * (p.0 - o.0), 0.5 * (p.1 + o.1) + a * 0.5 * (p.1 - o.1));
+            xin[3] = at(l, r);
+            xin[2] = at(r, l);
+        }
         for k in 0..4 {
             let ax = k / 2;
-            let (cx, m) = self.spring_tab[ax].as_deref().map_or((self.c[k].x * self.mr[ax], self.mr[ax]), |t| crate::suspkin::comp_at(t, self.c[k].x));
-            let (sp, dmp) = self.coil[ax].force(cx, self.c[k].xv * m);
+            let (x_k, xv_k) = xin[k];
+            let (cx, m) = self.spring_tab[ax].as_deref().map_or((x_k * self.mr[ax], self.mr[ax]), |t| crate::suspkin::comp_at(t, x_k));
+            let (sp, dmp) = self.coil[ax].force(cx, xv_k * m);
             if let Some((f, dfdv)) = active {
                 // the controller's force replaces the damper and the bump
                 // stops' damping (the game keeps only [0], spring + stop
@@ -2181,15 +2231,38 @@ impl RigCar {
                 c_eff[k] = c;
                 continue;
             }
-            let v = self.c[k].xv * m;
+            let v = xv_k * m;
             let d = &self.coil[ax].damper;
             let stop_d = dmp + d.force(v);
             susp[k] = (sp + stop_d) * m;
             c_eff[k] = if v.abs() > 1e-4 { (d.force(v) / v).abs() } else { d.slow_bump.max(d.slow_rebound) } * m * m;
         }
-        // ARB on the compression difference, pushing like the springs
+        // ... and their forces reach the wheels through the rigid axle: a
+        // force at one attach point is (1 + a) / 2 of it at its own wheel
+        // and (1 - a) / 2 at the other (same total, same moment)
+        if let Some((a, _)) = axle_x {
+            let (p, q) = (0.5 * (1.0 + a), 0.5 * (1.0 - a));
+            let (s, c) = ([susp[2], susp[3]], [c_eff[2], c_eff[3]]);
+            for (i, k) in [2usize, 3].into_iter().enumerate() {
+                let (o, ko) = (1 - i, 5 - k);
+                susp[k] = p * s[i] + q * s[o] + p * q * (c[i] + c[o]) * self.c[ko].xv;
+                c_eff[k] = p * p * c[i] + q * q * c[o];
+            }
+        }
+        // ARB on the compression difference, pushing like the springs; on
+        // the axle (the rods' rig) on the wheel centres' heights, applied
+        // there (the bar step FUN_142406040 reads each suspension's wheel
+        // frame, vt+0x8, which on the axle is the axle's end, not the
+        // spring's point)
+        let mut arb_wheel = [0.0f32; 4];
         for ax in 0..2 {
             let (rk, lk) = (ax * 2, ax * 2 + 1);
+            if let Some(kk) = kin.as_ref().filter(|kk| kk[lk].arb_wheel) {
+                let d = kk[lk].wheel_x - kk[rk].wheel_x;
+                arb_wheel[lk] = self.arb[ax] * d;
+                arb_wheel[rk] = -self.arb[ax] * d;
+                continue;
+            }
             let d = self.c[lk].x - self.c[rk].x;
             susp[lk] += self.arb[ax] * d;
             susp[rk] -= self.arb[ax] * d;
@@ -2282,6 +2355,12 @@ impl RigCar {
             // is + on the right, - on the left)
             // the rods tilt the hub itself: then only the static camber
             let cb = self.camber[ax] + if kn.is_some() { 0.0 } else { self.camber_gain[ax] * (self.c[k].x - self.x_static[k]) };
+            // a rear axle: both wheels square to it, so each leans in as
+            // it rises against the other
+            let cb = cb - match self.axle_x.filter(|_| k >= 2 && kn.is_none()) {
+                Some((_, track)) => ((self.c[k].x - self.c[5 - k].x) / track).atan(),
+                None => 0.0,
+            };
             let lat = kn.map_or(r * Vec3::X, |kn| kn.rot * Vec3::X);
             let camber_to = |n: Vec3| if k % 2 == 1 { cb } else { -cb } - lat.dot(n).clamp(-1.0, 1.0).asin();
             // the game's contact: three probes across the tread
@@ -2722,6 +2801,10 @@ impl RigCar {
                 f_hub[k] += fh;
                 t_hub[k] += (kn.bottom - hub).cross(fh);
                 apply(&mut f_body, &mut t_body, kn.axis * fs, kn.top, self.cg);
+                if arb_wheel[k] != 0.0 {
+                    f_hub[k] -= up * arb_wheel[k];
+                    apply(&mut f_body, &mut t_body, up * arb_wheel[k], kn.href, self.cg);
+                }
                 if kn.hub_share < 1.0 {
                     apply(&mut f_body, &mut t_body, -kn.axis * fs * (1.0 - kn.hub_share), kn.pivot, self.cg);
                 }
@@ -2860,6 +2943,7 @@ impl RigCar {
             let ang = [0usize, 1, 2, 3].map(|k| if k < 2 { self.steer } else { self.rear_steer } + if k % 2 == 1 { -self.toe[k / 2] } else { self.toe[k / 2] }
                 + self.damage.toe(GAME_IX[k], l.rack_per_rad(k)));
             l.set_wheel_angles(ang);
+            l.set_drive_torque(t_box);
             // walls() and body_ground() moved the chassis and changed its
             // velocity: hand that to the rods' world before it steps, or
             // the step integrates the old state and the push-out is lost
@@ -3503,6 +3587,36 @@ impl RigCar {
         }
     }
 
+    /// Each wheel's travel from rest (mm), camber (deg, top outboard +)
+    /// and toe less the steer (deg, toe-in +) against the body: the rods'
+    /// hubs, else the setup's with the first-order gains (and the axle's
+    /// roll). For the pad's camber / toe through travel.
+    pub fn wheel_pose(&self) -> [(f32, f32, f32); 4] {
+        let r = self.rot();
+        let kin = self.links.as_ref().map(|l| l.kin());
+        let lc = self.link_camber();
+        [0usize, 1, 2, 3].map(|k| {
+            let ax = k / 2;
+            let x = self.c[k].x - self.x_static[k];
+            let steer = if ax == 0 { self.steer } else { self.rear_steer };
+            let side = if k % 2 == 1 { -1.0 } else { 1.0 };
+            match (&kin, lc) {
+                (Some(kk), Some(c)) => {
+                    let f = r.transpose() * (kk[k].rot * Vec3::Z);
+                    (x * 1000.0, c[k], (side * f.x.atan2(f.z) - side * steer).to_degrees())
+                }
+                _ => {
+                    let roll = match self.axle_x.filter(|_| k >= 2) {
+                        Some((_, track)) => ((self.c[k].x - self.c[5 - k].x) / track).atan(),
+                        None => 0.0,
+                    };
+                    let cb = self.camber[ax] + self.camber_gain[ax] * x - roll;
+                    (x * 1000.0, cb.to_degrees(), (self.toe[ax] + self.toe_gain[ax] * x).to_degrees())
+                }
+            }
+        })
+    }
+
     /// corner k's road-wheel steer + toe, as the tyre step turns it
     fn steer_of(&self, k: usize) -> f32 {
         let ax = k / 2;
@@ -3882,6 +3996,7 @@ pub fn pad_test(rc: &mut RigCar) {
             rc.link_camber().map_or("-".to_string(), |c| format!("{:.2} / {:.2} deg (the setup's {:.2} / {:.2})", c[0], c[2],
                 rc.phys.align[0].map_or(f32::NAN, |a| a.0), rc.phys.align[1].map_or(f32::NAN, |a| a.0))));
     }
+    println!("PAD wheels at rest FR FL RR RL (travel mm, camber deg, toe-in deg): {}", fmt_pose(rc.wheel_pose()));
     // what the setup's target heights are: the aero points' heights when
     // the car has them, else the pickups' (solve_heights)
     if let Some(h) = rc.solve_heights() {
@@ -4061,6 +4176,7 @@ pub fn pad_test(rc: &mut RigCar) {
         println!("PAD skidpad {kmh:.0} km/h, road-wheel steer {:.1} deg: lateral {:.2} g, body slip {:+.1} deg, speed now {:.0} km/h, loads {:?}, steer brake peaks RL {:.0} / RR {:.0} N m",
             steer.to_degrees(), ay, beta, rc.speed() * 3.6, rc.c.iter().map(|c| c.fz.round()).collect::<Vec<_>>(), -rc.steer_brake_pk[0], rc.steer_brake_pk[1]);
         rc.steer_brake_pk = [0.0; 2];
+        println!("PAD wheels {kmh:.0} km/h FR FL RR RL (travel mm, camber deg, toe-in deg): {}", fmt_pose(rc.wheel_pose()));
         if rc.adamp.is_some() {
             println!("PAD skidpad active dampers FL FR RL RR: {:?} N", rc.adamp_f.map(|f| f.round()));
         }
@@ -5457,6 +5573,10 @@ fn stick_modes(base: crate::padassist::Params) -> Vec<(&'static str, crate::pada
 /// the rears against the fronts at walking pace (10 km/h, 90 deg of wheel),
 /// as every 4WS car in the game does on the road - the Temerario, whose
 /// rods are modelled, comes out the same way.
+fn fmt_pose(p: [(f32, f32, f32); 4]) -> String {
+    p.map(|(x, c, t)| format!("({x:+.1}, {c:+.2}, {t:+.3})")).join(" ")
+}
+
 fn four_ws_rear_rpr(p: &crate::carphys::Physics) -> f32 {
     let mag = (p.rod_ratio * 57.29578).max(0.05);
     let Some(mut c) = p.four_ws.clone() else { return -mag };
