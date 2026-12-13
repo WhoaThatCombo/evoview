@@ -704,7 +704,8 @@ pub fn apply(td: &mut TrackDrive, car: &mut PitCar, ch: &Change) -> String {
             let l = l.clamp(-car.fuel, car.max_fuel - car.fuel);
             car.fuel += l;
             if let Some(rc) = rig {
-                rc.add_mass(l * car.kg_per_l);
+                rc.refuel(l);
+                car.fuel = rc.fuel_l;
                 format!("fuel {:+.1} L -> {:.1} L, body {:.1} kg", l, car.fuel, rc.body_mass())
             } else {
                 format!("fuel {:+.1} L -> {:.1} L", l, car.fuel)
@@ -1146,6 +1147,10 @@ impl Pits {
     /// Each frame, after the physics step.
     pub fn update(&mut self, td: &mut TrackDrive, dt: f32) {
         self.time += dt;
+        // the tank as the rig burns it
+        if let Some((rc, _)) = td.rig.as_ref() {
+            self.car.fuel = rc.fuel_l;
+        }
         for m in self.msgs.iter_mut() {
             m.1 -= dt;
         }

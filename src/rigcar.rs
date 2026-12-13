@@ -2558,14 +2558,7 @@ impl RigCar {
         let burn = rate as f64 * (rpm as f64 * 0.1407).abs() * cm as f64 * torque as f64 * dt as f64 * 0.001 / kpl as f64 / 32000.0;
         self.fuel_l = (self.fuel_l as f64 - burn).max(0.0) as f32;
         if self.fuel_mass_set - self.fuel_l >= 0.1 {
-            self.fuel_mass_set = self.fuel_l;
-            let m = self.mass_full - (self.fuel0 - self.fuel_l) * kpl;
-            let k = m / self.mass_full;
-            self.mass = m;
-            self.inertia = self.inertia_full * k;
-            if let Some(l) = self.links.as_mut() {
-                l.set_mass(m, self.inertia);
-            }
+            self.refuel(0.0);
         }
     }
 
@@ -2660,12 +2653,18 @@ impl RigCar {
         self.mass
     }
 
-    /// Fuel in or out: the body gets heavier by `dm` kg, its inertia in
-    /// proportion (the tank sits near the CG; its offset is not modelled).
-    pub fn add_mass(&mut self, dm: f32) {
-        let m = (self.mass + dm).max(100.0);
-        self.inertia *= m / self.mass;
+    /// Fuel in or out (L): the body's mass and inertia follow the tank
+    /// (it sits near the CG; its offset is not modelled), the ODE chassis
+    /// too.
+    pub fn refuel(&mut self, l: f32) {
+        self.fuel_l = (self.fuel_l + l).max(0.0);
+        self.fuel_mass_set = self.fuel_l;
+        let m = (self.mass_full - (self.fuel0 - self.fuel_l) * self.phys.kg_per_l.max(0.3)).max(100.0);
+        self.inertia = self.inertia_full * (m / self.mass_full);
         self.mass = m;
+        if let Some(l) = self.links.as_mut() {
+            l.set_mass(m, self.inertia);
+        }
     }
 
     /// Fresh tyres on axle 0 front / 1 rear: the compound's grip model and
