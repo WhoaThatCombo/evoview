@@ -45,40 +45,122 @@ struct Wing {
     cd_dmg: [f32; 4],
     /// lift and drag with the DRS open (a DRSData wing connection)
     drs: Option<(f32, f32)>,
-    /// its ground-height curves, for the live height (rigcar)
-    gh: Option<GhWing>,
+    /// the live wing (rigcar: angle, height, pitch, yaw)
+    gh: Option<LiveWing>,
 }
 
-/// A wing with ground-height multipliers (WingData lutGH_CL_mult f9 /
-/// lutGH_CD_mult f10). The game reads them at the wing's own height each
-/// step: the aero step (FUN_1422da640, 20260907) hands every wing the
-/// height of its position (f6, body frame) over the tyre contact planes
-/// (FUN_142403910, metres, no water term) into the wing step FUN_1423c1f10
-/// (wing+0x2b4), and the lift FUN_1423c14e0 / drag FUN_1423c1890 multiply by
-/// the curves there. `wings()` reads them at the setup's ride height.
+/// A wing as the game steps it each physics step (WingData; wing object
+/// 0x348 bytes, built by FUN_1423c0bf0 20260907 / FUN_14266a400 20261209).
+/// The aero step (FUN_1422da770 20260907 / FUN_14253c350 20261209) first
+/// runs the wing's controllers (FUN_1423c21c0 / FUN_14266b9e0, see
+/// `WingCtrl`), then hands the wing step (FUN_1423c1f10 / FUN_14266b6f0)
+/// the velocity of the wing's position (f6) in the body frame and its
+/// height over the tyre contact planes (FUN_142403910, metres, no water).
+/// The step takes pitch = atan(vy / vz) and yaw = atan(vx / vz) in degrees
+/// (+0x298 / +0x2d0; nothing below |vz| 1 m/s) and:
+///   drag (FUN_1423c14e0 / FUN_14266acf0) = 0.5 rho |v|^2 area x
+///        lutAOA_CD(angle + pitch) x cd_gain x lutGH_CD_mult(h), along -v
+///   lift (FUN_1423c1890 / FUN_14266b0a0) = 0.5 rho (vy^2 + vz^2) area x
+///        lutAOA_CL(angle + pitch) x cl_gain x lutGH_CL_mult(h) x
+///        max(0, min(1, 1 + sin(|yaw| deg) x yaw_gain)), normal to v
+/// (angle = the live angle +0x2ac times the DRS factor +0x2c4; a fin -
+/// AeroData f4 - reads yaw for pitch and gets no yaw term). `wings()` gives
+/// the static figures at the setup's angle and ride height, straight
+/// ahead; `delta` is the change from them.
 #[derive(Clone, Debug)]
-pub struct GhWing {
+pub struct LiveWing {
+    pub name: String,
     /// CG-relative body-frame position, m
     pub pos: Vec3,
     /// share of its load on the front axle
     front: f32,
-    /// lift and drag per (m/s)^2 before the curves, at the setup's angle
-    l0: f32,
-    d0: f32,
+    /// 0.5 rho area cl_gain / cd_gain: lift and drag per (m/s)^2 per unit
+    /// of the AOA curves
+    kl: f32,
+    kd: f32,
+    c_l: Vec<(f32, f32)>,
+    c_d: Vec<(f32, f32)>,
     g_l: Vec<(f32, f32)>,
     g_d: Vec<(f32, f32)>,
     /// the height `wings()` read the curves at, m
     h0: f32,
+    /// the angle `wings()` used (the static figures), deg
+    pub a0: f32,
+    /// where the controllers start each step (+0x2b0, FUN_1423c21c0): the
+    /// data angle (f13), or for the wing named "FRONT" / "REAR" the setup's
+    /// angle - the 20261209 setup step (in FUN_1424759xx, the 'FRON' / 'REAR'
+    /// compares at 0x1424759ce / 0x142475a16) writes it to both +0x2ac and
+    /// +0x2b0; 20260907's (FUN_142231810) wrote +0x2ac only, which the
+    /// controllers then overwrote from the data angle
+    pub base: f32,
+    /// WingData f14 yaw_gain (+0x250)
+    pub yaw_gain: f32,
+    /// WingData f17 wing_controllers (+0x2f8, 0xa0 bytes each)
+    pub ctrls: Vec<WingCtrl>,
 }
 
-impl GhWing {
-    /// (front lift, rear lift, drag) per (m/s)^2 to ADD to the static
-    /// figures with the wing at height h (m)
-    pub fn delta(&self, h: f32) -> [f32; 3] {
-        let d = |c: &[(f32, f32)], k: f32| if c.is_empty() { 0.0 } else { k * (lut(c, h) - lut(c, self.h0)) };
-        let l = d(&self.g_l, self.l0);
-        [l * self.front, l * (1.0 - self.front), d(&self.g_d, self.d0)]
+/// WingControllerData {1 combinator_mode, 2 input, 3 filter, 4 up_limit,
+/// 5 down_limit, 6 lut} (init FUN_1424b0760 20260907 / FUN_14277a140
+/// 20261209; step FUN_1424b0a30 / FUN_14277a410, inputs FUN_1424b0440 /
+/// FUN_142779e20). Each stage keeps a value (0 at start) and eases it toward
+/// lut(input) by k = clamp((1 - filter) x 1.3333, 0, 1) a step (snaps when
+/// within 0.001); the wing's angle starts at its data angle and each stage
+/// adds (mode 1) or multiplies (mode 2) its value in (any other mode leaves
+/// it), clamped to [down, up] after every stage (FUN_140970640, always:
+/// down 0 when unset). Inputs: 1 brake, 2 gas, 3 lateral g, 4 longitudinal
+/// g (body frame, from the velocity change, / 9.806), 5 steer (-1..1), 6
+/// speed km/h, 7 / 8 rear-left / rear-right travel mm.
+#[derive(Clone, Debug)]
+pub struct WingCtrl {
+    pub mode: u32,
+    pub input: u32,
+    pub k: f32,
+    pub up: f32,
+    pub down: f32,
+    pub lut: Vec<(f32, f32)>,
+}
+
+impl LiveWing {
+    /// whether the wing has ground-height curves (needs its live height)
+    pub fn has_gh(&self) -> bool {
+        !self.g_l.is_empty() || !self.g_d.is_empty()
     }
+
+    /// (front lift, rear lift, drag) per (m/s)^2 to ADD to the static
+    /// figures with the wing at height h (m), its curves read at `aoa`
+    /// degrees, its lift times `yawf` (lapsim::yaw_factor)
+    pub fn delta(&self, h: f32, aoa: f32, yawf: f32) -> [f32; 3] {
+        let gh = |c: &[(f32, f32)], h: f32| if c.is_empty() { 1.0 } else { lut(c, h) };
+        let l = self.kl * (lut(&self.c_l, aoa) * gh(&self.g_l, h) * yawf - lut(&self.c_l, self.a0) * gh(&self.g_l, self.h0));
+        let d = self.kd * (lut(&self.c_d, aoa) * gh(&self.g_d, h) - lut(&self.c_d, self.a0) * gh(&self.g_d, self.h0));
+        [l * self.front, l * (1.0 - self.front), d]
+    }
+
+    /// The wing's angle this step from its controllers (FUN_1423c21c0):
+    /// `cur` is each stage's eased value, updated here; `inp` the inputs
+    /// indexed by WingControllerData.Input
+    pub fn ctrl_angle(&self, cur: &mut [f32], inp: &[f32; 9]) -> f32 {
+        let mut acc = self.base;
+        for (c, v) in self.ctrls.iter().zip(cur.iter_mut()) {
+            let t = lut(&c.lut, inp.get(c.input as usize).copied().unwrap_or(0.0));
+            let dv = t - *v;
+            *v = if dv.abs() >= 0.001 { c.k.clamp(0.0, 1.0) * dv + *v } else { t };
+            acc = match c.mode {
+                1 => acc + *v,
+                2 => acc * *v,
+                _ => acc,
+            };
+            acc = if acc > c.up { c.up } else { acc.max(c.down) };
+        }
+        acc
+    }
+}
+
+/// EVOVIEW_WING_LIVE=0: the wings at their static angle, no pitch / yaw
+/// terms, no controllers (only the ground-height curves live), as before
+pub fn wing_live() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_WING_LIVE").map_or(true, |v| v != "0"))
 }
 
 /// Math.proto Surface3dData: 1 sizeX, 2 sizeY, 3/4 min/max X, 5/6 min/max
@@ -177,11 +259,12 @@ fn f32_at(d: &[u8], a: usize, b: usize, want: u32) -> Option<f32> {
     hit
 }
 
-/// (front wing angle, rear wing angle, front ride height m, rear ride height m)
-/// from the setup the car loaded with (stock, or the player's: carphys)
-fn setup(vfs: &mut crate::load::Vfs, p: &Physics) -> (Option<f32>, Option<f32>, f32, f32) {
+/// (front wing angle, rear wing angle, front ride height m, rear ride height m,
+/// whether a setup was found) from the setup the car loaded with (stock, or
+/// the player's: carphys)
+fn setup(vfs: &mut crate::load::Vfs, p: &Physics) -> (Option<f32>, Option<f32>, f32, f32, bool) {
     if !p.setup_source.is_empty() {
-        let out = (p.wing[0], p.wing[1], p.ride_h[0].unwrap_or(0.05), p.ride_h[1].unwrap_or(0.05));
+        let out = (p.wing[0], p.wing[1], p.ride_h[0].unwrap_or(0.05), p.ride_h[1].unwrap_or(0.05), true);
         let src = if p.user_setup.is_empty() { &p.setup_source } else { &p.user_setup };
         println!("lapsim: setup {src}: wings {:?} / {:?} deg, ride {:.0} / {:.0} mm", out.0, out.1, out.2 * 1e3, out.3 * 1e3);
         return out;
@@ -197,9 +280,9 @@ fn setup(vfs: &mut crate::load::Vfs, p: &Physics) -> (Option<f32>, Option<f32>, 
     let mut keys = vfs.list_rec("data", "carsetup");
     keys.retain(|k| !k.contains("wet"));
     let found = (!stock.is_empty()).then(|| vfs.find(&stock, None)).flatten();
-    let Some(k) = found.or_else(|| keys.first().cloned()) else { return (None, None, 0.05, 0.05) };
+    let Some(k) = found.or_else(|| keys.first().cloned()) else { return (None, None, 0.05, 0.05, false) };
     let d = vfs.read(&k);
-    let mut out = (None, None, 0.05, 0.05);
+    let mut out = (None, None, 0.05, 0.05, true);
     fields(&d, 0, d.len(), |f, v| {
         let (6, Some((a, b))) = (f, v.range()) else { return };
         out.0 = f32_at(&d, a, b, 4);
@@ -265,11 +348,17 @@ pub struct AeroMaps {
     /// (x across, y up, z forward), m - in data order: the front map's
     /// pair, then the rear's
     pub pts: Vec<Vec3>,
-    /// the wings with ground-height curves
-    pub wings: Vec<GhWing>,
+    /// the live wings (EVOVIEW_WING_LIVE=0: only those with ground-height
+    /// curves)
+    pub wings: Vec<LiveWing>,
     /// each point's DownForceData (cl_gain f2, cd_gain f3, yaw_gain f4), in
     /// `pts` order (point_gains)
     pub gains: Vec<[f32; 3]>,
+    /// each point's angle and cooling terms (point_terms), its angle (deg,
+    /// point_angles) and its wheel's brake cooling (point_cool)
+    pub terms: Vec<PointTerms>,
+    pub angle: Vec<f32>,
+    pub cool: Vec<f32>,
 }
 
 impl AeroMaps {
@@ -281,7 +370,9 @@ impl AeroMaps {
     /// cl_gain (FUN_1423f8c50) and its drag 0.25 x map x cd_gain
     /// (FUN_1423f89e0), so a map's figure is its points' gain sum; the
     /// static figures (`aero()`) carry the gains at zero yaw.
-    pub fn delta(&self, fh: f32, rh: f32, yaw_deg: &[f32]) -> [f32; 3] {
+    /// `pitch_deg` is each point's atan(y / z) of the same velocity
+    /// (+0xd8), which the angle terms add to the point's angle.
+    pub fn delta(&self, fh: f32, rh: f32, yaw_deg: &[f32], pitch_deg: &[f32]) -> [f32; 3] {
         let n = self.gains.len();
         let nf = n.min(2);
         let g = |r: std::ops::Range<usize>, k: usize, w: f32, live: bool| -> f32 {
@@ -297,8 +388,96 @@ impl AeroMaps {
         let r = d(1, g(nf..n, 0, 0.5, true), g(nf..n, 0, 0.5, false));
         let gd = g(0..n, 1, 0.25, false);
         let c = d(2, gd, gd);
+        // the angle terms, live (with each point's pitch) less static
+        let mut t = [0.0f32; 3];
+        if self.terms.len() == n && self.angle.len() == n {
+            let live: Vec<f32> = (0..n).map(|i| self.angle[i] + pitch_deg.get(i).copied().unwrap_or(0.0)).collect();
+            for i in 0..n {
+                let yf = yaw_factor(self.gains[i][2], yaw_deg.get(i).copied().unwrap_or(0.0));
+                let (l1, d1) = point_angle_terms(&self.terms, &live, &self.cool, i);
+                let (l0, d0) = point_angle_terms(&self.terms, &self.angle, &self.cool, i);
+                t[if i < nf { 0 } else { 1 }] += self.gains[i][0] * (l1 * yf - l0);
+                t[2] += self.gains[i][1] * (d1 - d0);
+            }
+        }
+        let (f, r, c) = (f + t[0] * self.q, r + t[1] * self.q, c + t[2] * self.q);
         [f * self.sf + r * self.sr, f * (1.0 - self.sf) + r * (1.0 - self.sr), c]
     }
+}
+
+/// A DownForceData point's angle and cooling terms: f10 lift_per_front_angle,
+/// f11 lift_per_rear_angle, f12 drag_per_front_angle, f13
+/// drag_per_rear_angle, f5 drag_per_cool_transfer, and f14 / f15
+/// default_front_Angle / default_rear_Angle (point +0x6c..+0x80 and +0x30,
+/// copied by FUN_1423f8380 20260907). EVOVIEW_AERO_ANGLE_OLD=1: none.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PointTerms {
+    pub lpf: f32,
+    pub lpr: f32,
+    pub dpf: f32,
+    pub dpr: f32,
+    pub dpct: f32,
+    pub def: [f32; 2],
+}
+
+fn point_terms(b: &[u8], c: usize, e: usize) -> PointTerms {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OLD.get_or_init(|| crate::envc::var("EVOVIEW_AERO_ANGLE_OLD").is_ok_and(|v| v != "0")) {
+        return PointTerms::default();
+    }
+    let g = |f| f32_at(b, c, e, f).unwrap_or(0.0);
+    PointTerms { lpf: g(10), lpr: g(11), dpf: g(12), dpr: g(13), dpct: g(5), def: [g(14), g(15)] }
+}
+
+/// Point i's (lift, drag) angle and cooling terms in m^2, before the gains
+/// and the yaw factor: the lift FUN_1423f8c50 (20260907) / FUN_14268ac20
+/// (20261209) adds 0.5 x (front angle x lift_per_front_angle + rear angle x
+/// lift_per_rear_angle) to its 0.5 x map, the drag FUN_1423f89e0 adds 0.5 x
+/// (front angle x drag_per_front_angle + rear angle x drag_per_rear_angle)
+/// + 0.5 x cooling x drag_per_cool_transfer to its 0.25 x map. The front
+/// angle is the front point's of the coupled pair (0-2, 1-3), the rear the
+/// rear point's, each the point's own angle (+0xd4) plus its pitch (+0xd8,
+/// atan(y / z) of its body-frame velocity, deg). The cooling is the point's
+/// wheel's brake convection (brakes+0x8f0[i] / disc surface: the disc's
+/// coolTransfer, or the setup's duct, FUN_1422d2fe0).
+fn point_angle_terms(t: &[PointTerms], ang: &[f32], cool: &[f32], i: usize) -> (f32, f32) {
+    let n = t.len();
+    let j = if n == 4 { (i + 2) % 4 } else { i };
+    let (fa, ra) = if i < 2 { (ang[i], ang[j]) } else { (ang[j], ang[i]) };
+    let p = &t[i];
+    let c = cool.get(i).copied().unwrap_or(0.0);
+    (0.5 * (fa * p.lpf + ra * p.lpr), 0.5 * (fa * p.dpf + ra * p.dpr) + 0.5 * c * p.dpct)
+}
+
+/// Each point's angle, deg: the setup step (FUN_142231810 20260907; the
+/// same in 20261209 next to 0x1424759ce, the angle at point +0xd8) copies
+/// the setup's AeroSettings front_wing_angle (f4) into points 0-1 and
+/// rear_wing_angle (f5) into points 2-3 when the car has exactly four (an
+/// unset field is 0); otherwise the point keeps its own default_front_Angle
+/// (points 0-1) / default_rear_Angle (FUN_1423f8380).
+fn point_angles(t: &[PointTerms], fa: Option<f32>, ra: Option<f32>, setup_found: bool) -> Vec<f32> {
+    let n = t.len();
+    (0..n)
+        .map(|i| {
+            let f = i < 2;
+            if n == 4 && setup_found {
+                if f { fa.unwrap_or(0.0) } else { ra.unwrap_or(0.0) }
+            } else {
+                t[i].def[if f { 0 } else { 1 }]
+            }
+        })
+        .collect()
+}
+
+/// Each point's brake cooling (point_angle_terms): its wheel's (FL FR RL
+/// RR) setup duct, else its disc's coolTransfer
+fn point_cool(p: &Physics, n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            let w = i.min(3);
+            p.brakes.ducts.get(w).copied().unwrap_or_else(|| p.brakes.discs[w / 2].clone().unwrap_or_default().cool_transfer)
+        })
+        .collect()
 }
 
 /// The lift's yaw factor (FUN_1423f8c50 20260907 / FUN_14268ac20
@@ -333,18 +512,20 @@ fn point_gains(b: &[u8], c: usize, e: usize) -> [f32; 3] {
 
 pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
     const RHO: f32 = 1.22;
-    let (_, _, fh, rh) = setup(vfs, p);
+    let (fa, ra, fh, rh, found) = setup(vfs, p);
     let to_rear = p.wheelbase * p.cg_front;
     let cd_bytes = vfs.read(&p.source);
     let mut paths: [String; 3] = Default::default();
     let mut points: Vec<f32> = Vec::new();
     let mut pts: Vec<Vec3> = Vec::new();
     let mut gains: Vec<[f32; 3]> = Vec::new();
+    let mut terms: Vec<PointTerms> = Vec::new();
     fields(&cd_bytes, 0, cd_bytes.len(), |f, v| {
         let (12, Some((a, b))) = (f, v.range()) else { return };
         fields(&cd_bytes, a, b, |g, x| match (g, x.range()) {
             (5, Some((c, e))) => {
                 gains.push(point_gains(&cd_bytes, c, e));
+                terms.push(point_terms(&cd_bytes, c, e));
                 let pos = sub_range(&cd_bytes, c, e, 1);
                 let at = |k: u32| pos.and_then(|(i, j)| f32_at(&cd_bytes, i, j, k));
                 points.push(at(3).unwrap_or(f32::NAN));
@@ -364,7 +545,7 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
         let Some(k) = vfs.find(path, None) else { continue };
         maps[j] = Surface::read(&vfs.read(&k));
     }
-    let gh: Vec<GhWing> = wings(vfs, p, true).into_iter().filter_map(|w| w.gh).collect();
+    let gh: Vec<LiveWing> = wings(vfs, p, true).into_iter().filter_map(|w| w.gh).filter(|w| wing_live() || w.has_gh()).collect();
     if maps.iter().all(|m| m.is_none()) && gh.is_empty() {
         return None;
     }
@@ -377,12 +558,14 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
         ((z + to_rear) / p.wheelbase.max(0.5)).clamp(-0.5, 1.5)
     };
     let (pf, pr) = points.split_at(points.len().min(2));
-    Some(AeroMaps { maps, q: 0.5 * RHO, sf: share(pf, 1.0), sr: share(pr, 0.0), h0: [fh * 1000.0, rh * 1000.0], pts, wings: gh, gains })
+    let angle = point_angles(&terms, fa, ra, found);
+    let cool = point_cool(p, terms.len());
+    Some(AeroMaps { maps, q: 0.5 * RHO, sf: share(pf, 1.0), sr: share(pr, 0.0), h0: [fh * 1000.0, rh * 1000.0], pts, wings: gh, gains, terms, angle, cool })
 }
 
 fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
     const RHO: f32 = 1.22;
-    let (fa, ra, fh, rh) = setup(vfs, p);
+    let (fa, ra, fh, rh, setup_found) = setup(vfs, p);
     let mut out = Vec::new();
     let mut curve = |vfs: &mut crate::load::Vfs, path: &str| -> Vec<(f32, f32)> {
         if path.is_empty() {
@@ -402,6 +585,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
     // are the front map's points, the rest the rear's
     let mut points: Vec<(f32, f32)> = Vec::new();
     let mut cd_gains: Vec<f32> = Vec::new();
+    let mut pterms: Vec<PointTerms> = Vec::new();
     // DownForceData f6 damage_CL / f7 damage_CD, per point
     let mut point_dmg: Vec<([f32; 4], [f32; 4])> = Vec::new();
     fields(&cd_bytes, 0, cd_bytes.len(), |f, v| {
@@ -411,6 +595,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
             (5, Some((c, e))) => {
                 let z = sub_range(&cd_bytes, c, e, 1).and_then(|(i, j)| f32_at(&cd_bytes, i, j, 3)).unwrap_or(f32::NAN);
                 let gain = point_gains(&cd_bytes, c, e);
+                pterms.push(point_terms(&cd_bytes, c, e));
                 points.push((z, gain[0]));
                 cd_gains.push(gain[1]);
                 let (mut cl, mut cd) = (Vec::new(), Vec::new());
@@ -495,7 +680,24 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
         if !quiet && (gf, gr, gd) != (1.0, 1.0, 1.0) {
             println!("lapsim: body map gains (DownForceData cl_gain / cd_gain): front lift x{gf:.3}, rear lift x{gr:.3}, drag x{gd:.3}");
         }
-        let body = [body[0] * gf, body[1] * gr, body[2] * gd];
+        let mut body = [body[0] * gf, body[1] * gr, body[2] * gd];
+        // the points' angle and cooling terms at their static angle
+        // (point_angle_terms; zero on most cars)
+        let pang = point_angles(&pterms, fa, ra, setup_found);
+        let pcool = point_cool(p, pterms.len());
+        let nf = pterms.len().min(2);
+        let mut add = [0.0f32; 3];
+        for i in 0..pterms.len() {
+            let (l, d) = point_angle_terms(&pterms, &pang, &pcool, i);
+            add[if i < nf { 0 } else { 1 }] += points[i].1 * l;
+            add[2] += cd_gains[i] * d;
+        }
+        if !quiet && add.iter().any(|&a| a != 0.0) {
+            println!("lapsim: downforce point angle / cooling terms (angles {pang:?} deg, cooling {pcool:?}): front lift +{:.3}, rear lift +{:.3}, drag +{:.3} m^2", add[0], add[1], add[2]);
+        }
+        for k in 0..3 {
+            body[k] += add[k];
+        }
         out.push(Wing { name: "BODY_MAP_F".into(), k_l: q * body[0], k_d: q * body[2], front: sf, cl_dmg: fd.0, cd_dmg: fd.1, drs: None, gh: None });
         out.push(Wing { name: "BODY_MAP_R".into(), k_l: q * body[1], k_d: 0.0, front: sr, cl_dmg: rd.0, cd_dmg: rd.1, drs: None, gh: None });
     }
@@ -526,6 +728,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
         let (mut chord, mut span, mut cd_gain, mut cl_gain, mut angle) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
         let (mut pos, mut cl, mut cd, mut ghl, mut ghd) = (Vec3::ZERO, String::new(), String::new(), String::new(), String::new());
         let (mut dcl, mut dcd) = (Vec::new(), Vec::new());
+        let (mut yaw_gain, mut ctrl_raw) = (0.0f32, Vec::new());
         fields(&d, 0, d.len(), |f, v| match f {
             1 => vertical = v.f32() != 0.0 || matches!(v, crate::proto::Val::Varint(1)),
             2 => name = text(&d, v.range().unwrap_or((0, 0))),
@@ -541,6 +744,21 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
             11 => cd_gain = v.f32(),
             12 => cl_gain = v.f32(),
             13 => angle = v.f32(),
+            14 => yaw_gain = v.f32(),
+            17 => if let Some((a, b)) = v.range() {
+                // WingControllerData {1 mode, 2 input, 3 filter, 4 up, 5 down, 6 lut}
+                let (mut mode, mut input, mut filter, mut up, mut down, mut lp) = (0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, String::new());
+                fields(&d, a, b, |g, u| match g {
+                    1 => mode = u.f32() as u32,
+                    2 => input = u.f32() as u32,
+                    3 => filter = u.f32(),
+                    4 => up = u.f32(),
+                    5 => down = u.f32(),
+                    6 => lp = text(&d, u.range().unwrap_or((0, 0))),
+                    _ => {}
+                });
+                ctrl_raw.push((mode, input, filter, up, down, lp));
+            },
             15 => crate::damage::push_floats(v, &d, &mut dcd),
             16 => crate::damage::push_floats(v, &d, &mut dcl),
             _ => {}
@@ -549,7 +767,21 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
             continue;
         }
         let up = name.to_uppercase();
-        let a = if up == "FRONT" { fa.unwrap_or(angle) } else if up == "REAR" { ra.unwrap_or(angle) } else { angle };
+        // the setup step (FUN_142231810 20260907; 20261209 at 0x1424759ce)
+        // writes the setup's AeroSettings front_wing_angle into the angle
+        // (+0x2ac, and in 20261209 the controllers' base +0x2b0 too) of the
+        // wing named exactly "FRONT", rear_wing_angle into "REAR"'s (an
+        // unset field is 0); every other wing keeps its data angle.
+        // EVOVIEW_WING_SETUP_ANGLE=old: any case, unset -> the data angle
+        let a = if crate::envc::var("EVOVIEW_WING_SETUP_ANGLE").is_ok_and(|v| v == "old") {
+            if up == "FRONT" { fa.unwrap_or(angle) } else if up == "REAR" { ra.unwrap_or(angle) } else { angle }
+        } else if name == "FRONT" && setup_found {
+            fa.unwrap_or(0.0)
+        } else if name == "REAR" && setup_found {
+            ra.unwrap_or(0.0)
+        } else {
+            angle
+        };
         let h = if up.starts_with("FRONT") || up.ends_with("_F") { fh } else { rh };
         let (c_l, c_d) = (curve(vfs, &cl), curve(vfs, &cd));
         let (g_l, g_d) = (curve(vfs, &ghl), curve(vfs, &ghd));
@@ -566,14 +798,37 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
             (lift_at(ao), drag_at(ao))
         });
         let front = ((pos.z + to_rear) / p.wheelbase.max(0.5)).clamp(-0.5, 1.5);
-        let gh = (!g_l.is_empty() || !g_d.is_empty()).then(|| GhWing {
+        let ctrls: Vec<WingCtrl> = ctrl_raw
+            .iter()
+            .map(|(mode, input, filter, up, down, lp)| WingCtrl {
+                mode: *mode,
+                input: *input,
+                k: (1.0 - filter) * 1.3333334 / 0.003 * 0.003,
+                up: *up,
+                down: *down,
+                lut: curve(vfs, lp),
+            })
+            .collect();
+        if !quiet {
+            for c in &ctrls {
+                println!("lapsim: wing {name} controller: mode {} input {} k {:.4} limits {} / {} lut {:?}", c.mode, c.input, c.k, c.down, c.up, c.lut);
+            }
+        }
+        let gh = Some(LiveWing {
+            name: name.clone(),
             pos,
             front,
-            l0: 0.5 * RHO * area * lut(&c_l, a) * cl_gain,
-            d0: 0.5 * RHO * area * lut(&c_d, a) * cd_gain,
+            kl: 0.5 * RHO * area * cl_gain,
+            kd: 0.5 * RHO * area * cd_gain,
+            c_l: c_l.clone(),
+            c_d: c_d.clone(),
             g_l: g_l.clone(),
             g_d: g_d.clone(),
             h0: h,
+            a0: a,
+            base: a,
+            yaw_gain,
+            ctrls,
         });
         if !quiet {
         println!("lapsim: wing {name:12} {chord:.2} x {span:.2} m at {a:5.1} deg, h {:.0} mm: downforce {:6.1} N, drag {:5.1} N at 100 km/h, {:.0}% front",
@@ -764,5 +1019,88 @@ pub fn run(pkg: &std::path::Path, base: Option<&std::path::Path>, track: &str, l
             s += &format!("{:.0},{:.1},{:.1},{:.1},{:.5},{:.1}\n", i as f32 * ds, pts[i].x, pts[i].z, pts[i].y, curv[i], v[i] * 3.6);
         }
         let _ = std::fs::write(&dump, s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wing(base: f32, ctrls: Vec<WingCtrl>) -> LiveWing {
+        LiveWing {
+            name: "w".into(),
+            pos: Vec3::ZERO,
+            front: 0.0,
+            kl: 1.0,
+            kd: 1.0,
+            c_l: vec![(0.0, 0.0), (20.0, 2.0)],
+            c_d: vec![(0.0, 0.0), (20.0, 1.0)],
+            g_l: Vec::new(),
+            g_d: Vec::new(),
+            h0: 0.0,
+            a0: base,
+            base,
+            yaw_gain: 0.0,
+            ctrls,
+        }
+    }
+
+    #[test]
+    fn wing_controller_eases_adds_and_clamps() {
+        // the AMG GT 63's rear wing: speed stage, brake (LonG) stage
+        let speed = WingCtrl { mode: 1, input: 6, k: 0.005 * 1.3333334, up: 24.0, down: 0.0, lut: vec![(80.0, 0.0), (81.0, 6.0)] };
+        let brake = WingCtrl { mode: 1, input: 4, k: 0.005 * 1.3333334, up: 24.0, down: 0.0, lut: vec![(-0.7, 24.0), (-0.69, 0.0)] };
+        let w = wing(0.0, vec![speed, brake]);
+        let mut cur = vec![0.0; 2];
+        let mut inp = [0.0f32; 9];
+        inp[6] = 200.0;
+        let mut a = 0.0;
+        for _ in 0..4000 {
+            a = w.ctrl_angle(&mut cur, &inp);
+        }
+        assert!((a - 6.0).abs() < 1e-3, "{a}");
+        inp[4] = -1.2;
+        for _ in 0..4000 {
+            a = w.ctrl_angle(&mut cur, &inp);
+        }
+        // 6 + 24 clamped at the up limit
+        assert_eq!(a, 24.0);
+        // one step eases by k
+        let mut c1 = vec![0.0; 2];
+        inp[4] = 0.0;
+        let a1 = w.ctrl_angle(&mut c1, &inp);
+        assert!((a1 - 6.0 * 0.005 * 1.3333334).abs() < 1e-5);
+    }
+
+    #[test]
+    fn wing_delta_pitch_and_yaw() {
+        let mut w = wing(10.0, Vec::new());
+        w.yaw_gain = -0.5;
+        assert_eq!(w.delta(0.0, 10.0, 1.0), [0.0, 0.0, 0.0]);
+        // 2 deg more angle of attack: CL 0.1 / deg, CD 0.05 / deg
+        let d = w.delta(0.0, 12.0, 1.0);
+        assert!((d[1] - 0.2).abs() < 1e-5 && (d[2] - 0.1).abs() < 1e-5);
+        let yf = yaw_factor(-0.5, 30.0);
+        assert!((yf - 0.75).abs() < 1e-4);
+        let d = w.delta(0.0, 10.0, yf);
+        assert!((d[1] + 0.25).abs() < 1e-4 && d[2] == 0.0);
+    }
+
+    #[test]
+    fn point_angle_terms_couple_pairs() {
+        // AMG GT2-like: only the rear points carry angle terms
+        let r = PointTerms { lpf: -0.0029, lpr: 0.06, dpf: 0.0, dpr: 0.013, dpct: 0.01, def: [0.0, 6.0] };
+        let f = PointTerms { dpct: 0.015, ..Default::default() };
+        let t = [f, f, r, r];
+        let ang = point_angles(&t, None, Some(5.0), true);
+        assert_eq!(ang, vec![0.0, 0.0, 5.0, 5.0]);
+        assert_eq!(point_angles(&t, None, None, false), vec![0.0, 0.0, 6.0, 6.0]);
+        let cool = [0.9; 4];
+        let (l, d) = point_angle_terms(&t, &ang, &cool, 2);
+        assert!((l - 0.5 * 5.0 * 0.06).abs() < 1e-6);
+        assert!((d - (0.5 * 5.0 * 0.013 + 0.5 * 0.9 * 0.01)).abs() < 1e-6);
+        let (l, d) = point_angle_terms(&t, &ang, &cool, 0);
+        assert_eq!(l, 0.0);
+        assert!((d - 0.5 * 0.9 * 0.015).abs() < 1e-6);
     }
 }

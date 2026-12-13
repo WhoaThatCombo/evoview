@@ -321,6 +321,9 @@ pub struct Output {
     pub trail: f32,
     /// normalised combined slip (1 = at the peak)
     pub nd_slip: f32,
+    /// SCTM out[8]: tan(|slip angle| + |camberGain x camber|) + |slip
+    /// ratio|, the slip the rolling resistance's rr_slip term reads
+    pub slip_sum: f32,
     /// peak friction used, lateral / longitudinal
     pub dy: f32,
     pub dx: f32,
@@ -638,6 +641,8 @@ impl Sctm {
         o.trail = trail;
         o.mz = -fy * trail;
         o.nd_slip = nd;
+        // out[8] (20260907 FUN_1425086e0: tan(|p1| + |camberGain p3|) + |p2|)
+        o.slip_sum = (i.alpha.abs() + (self.camber_gain * i.camber).abs()).tan() + i.sr.abs();
         o.dy = dy;
         o.dx = dx;
         o.c_y = self.brush_exp * ky * dy_s * fz;

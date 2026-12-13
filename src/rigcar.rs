@@ -231,6 +231,8 @@ pub struct RigCar {
     therm_model: bool,
     /// EVOVIEW_SCTM_GRIP_OUT: grip 1 into SCTM, the forces scaled after
     sctm_grip_out: bool,
+    /// the tyres' aligning moment acts on the car (EVOVIEW_TYRE_MZ=0: off)
+    tyre_mz: bool,
     /// EVOVIEW_NO_RR=1: no rolling resistance on the wheels
     no_rr: bool,
     /// the tyres' relaxation lengths in use (EVOVIEW_NO_RELAX=1: instant slip)
@@ -274,6 +276,10 @@ pub struct RigCar {
     /// and the car's speed change, and the steps with no tyre down
     pub surf_stat: Option<Box<SurfStat>>,
     last_tc_log: f32,
+    /// the yaw rate one step back (TC's yaw acceleration) and the step's
+    /// oversteer measure (rad; TC and the auto-gear)
+    tc_yaw_prev: f32,
+    oversteer: f32,
     /// the FFB flat-spot thump's phase (getFFB car+0x920c) and gain
     /// (car+0x3b0 = PhysicsEngine, +0x418 = 0.05 from its ctor 0x142294130;
     /// EVOVIEW_FLATSPOT_FFB overrides)
@@ -435,6 +441,11 @@ pub struct RigCar {
     pub aero_maps: Option<std::sync::Arc<crate::lapsim::AeroMaps>>,
     /// the last live (front, rear) aero heights, mm (diagnostics)
     pub aero_dbg: [f32; 2],
+    /// each live wing's angle this step (deg; lapsim::LiveWing, set by its
+    /// controllers, else its static angle) and its controllers' eased
+    /// values (step_wings)
+    pub wing_angle: Vec<f32>,
+    wing_cur: Vec<Vec<f32>>,
     pub max_steer: f32,
     /// steering-wheel degrees per road-wheel degree (setup steer_ratio)
     pub steer_ratio: f32,
@@ -574,10 +585,21 @@ impl RigCar {
         let bx = if p.body_box.min_element() > 0.1 { p.body_box } else { Vec3::new(1.9, 1.2, 4.5) };
         // a solid box is too lazy in yaw for a car with its mass between
         // the axles; 0.8 of it
-        let inertia = Vec3::new(
-            mass / 12.0 * (bx.y * bx.y + bx.z * bx.z) * 0.8,
-            mass / 12.0 * (bx.x * bx.x + bx.z * bx.z) * 0.8,
-            mass / 12.0 * (bx.x * bx.x + bx.y * bx.y) * 0.8,
+        // The fuel is its own body (20260907: built in FUN_14221e010 ->
+        // car+0x370, placed at the chassis origin + GeneralCarData f4
+        // tankPosition (car+0x91f0) and welded to the chassis with a fixed
+        // joint (car+0x380); FUN_14223b220 / 20261209 FUN_14247ebd0 re-mass
+        // it every second as a 0.5 m box of max(fuel L x kgPerLiter, 0.1)
+        // kg). The chassis box carries totalMass less the hubs, no fuel. So
+        // the fuel pulls the centre of mass toward the tank (M4 GT3 0.75 m
+        // behind, MX-5 NA 1.0 m) and adds its offset to the inertia.
+        // EVOVIEW_FUEL_TANK=0: the fuel inside the chassis box at its centre
+        // of mass, as before.
+        let m_fuel = if fuel_tank_on() && p.ac1.is_none() && p.mass_dry > 0.0 { (p.mass - p.mass_dry).clamp(0.0, 0.5 * mass) } else { 0.0 };
+        let mut inertia = Vec3::new(
+            (mass - m_fuel) / 12.0 * (bx.y * bx.y + bx.z * bx.z) * 0.8,
+            (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.z * bx.z) * 0.8,
+            (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.y * bx.y) * 0.8,
         );
         let mr_env: Option<f32> = crate::envc::var("EVOVIEW_RIG_MR").ok().and_then(|v| v.parse().ok());
         let mr = [0, 1].map(|ax| mr_env.unwrap_or_else(|| p.geo[ax].motion_ratio()));
@@ -649,11 +671,23 @@ impl RigCar {
         let flexbar = [0, 1].map(|ax| FlexBar::new(p.flexbar[ax], &p.geo[ax]).filter(|_| crate::envc::var_os("EVOVIEW_NO_FLEXBAR").is_none() && p.ac1.is_none()));
         // the data's mass is the whole car: the body carries it less the hubs
         let mass = mass - 2.0 * (m_unsprung[0] + m_unsprung[1]) + m_strut;
+        // the tank welded on: the chassis + fuel's centre of mass moves
+        // m_fuel / mass of the way to it; each body's own box about its
+        // centre plus the offsets (the parallel axes; the y-z product of
+        // inertia is left out, evoview's chassis takes principal moments)
+        let tank_shift = if m_fuel > 0.0 { p.tank * (m_fuel / mass) } else { Vec3::ZERO };
+        if m_fuel > 0.0 {
+            let d = p.tank;
+            let mu = (mass - m_fuel) * m_fuel / mass;
+            inertia += Vec3::splat(m_fuel / 24.0) + mu * Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y);
+        }
+        // the front's share of the sprung weight with the tank in
+        let cgf_w = (cgf + tank_shift.z / wb).clamp(0.2, 0.8);
         // static compression: spring force = the corner's sprung weight
         let mut x_static = [0.0; 4];
         for k in 0..4 {
             let ax = k / 2;
-            let share = if ax == 0 { cgf } else { 1.0 - cgf };
+            let share = if ax == 0 { cgf_w } else { 1.0 - cgf_w };
             let load = mass * share * 0.5 * G;
             let (mut lo, mut hi) = (-0.3f32, 0.5f32);
             for _ in 0..40 {
@@ -691,7 +725,7 @@ impl RigCar {
             // the centre of mass over each axle's ground: the loaded radius,
             // the hub's design height, the spring's travel
             let h = [0, 1].map(|ax| {
-                let share = if ax == 0 { cgf } else { 1.0 - cgf };
+                let share = if ax == 0 { cgf_w } else { 1.0 - cgf_w };
                 let load = (mass * share * 0.5 + m_unsprung[ax]) * G;
                 radius[ax] - load / tyre[ax].map_or(250_000.0, |t| t.rate).max(50_000.0) - p.base_y[ax] - x_static[ax * 2]
             });
@@ -708,6 +742,13 @@ impl RigCar {
             }
             x_ref = [0.0; 4];
         }
+        // the design points hang from the chassis origin; the body's centre
+        // of mass is the chassis + tank one
+        cg_local += tank_shift;
+        rest_h += tank_shift.y;
+        if m_fuel > 0.0 {
+            println!("RIG fuel tank: {m_fuel:.1} kg at {:?} -> centre of mass moved {:?} m, inertia {inertia:?}", p.tank, tank_shift);
+        }
         if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
             let kw: Vec<String> = (10..=80).step_by(5).map(|r| {
                 let rpm = r as f32 * 100.0;
@@ -721,7 +762,7 @@ impl RigCar {
         let gears = if p.gears.is_empty() { vec![3.2, 2.1, 1.5, 1.2, 1.0, 0.85] } else { p.gears.clone() };
         let mut links = crate::rigwish::Links::enabled()
             .then(|| {
-                let l = crate::rigwish::Links::new(mass, inertia, m_unsprung, [&p.geo[0], &p.geo[1]], &centres, cg_local, x_ref, mr, radius);
+                let l = crate::rigwish::Links::new(mass, inertia, m_unsprung, [&p.geo[0], &p.geo[1]], &centres, cg_local, x_ref, mr, radius, p.chassis_torsion);
                 if l.is_none() {
                     println!("RIG links: not double wishbones front and rear ({:?} / {:?}, rear points {}): the explicit integrator", p.geo[0].kind, p.geo[1].kind, match p.geo[1].layout.as_deref() {
                         Some(crate::carphys::Layout::MultiLink(r)) => format!("{} rods", r.len()),
@@ -845,6 +886,7 @@ impl RigCar {
             // is judged on the wheel.
             therm_model: crate::envc::var("EVOVIEW_TYRE_T_MODEL").map_or(false, |v| v != "0"),
             sctm_grip_out: crate::envc::var_os("EVOVIEW_SCTM_GRIP_OUT").is_some(),
+            tyre_mz: crate::envc::var("EVOVIEW_TYRE_MZ").map_or(true, |v| v != "0"),
             no_rr: crate::envc::var_os("EVOVIEW_NO_RR").is_some(),
             relax: crate::envc::var_os("EVOVIEW_NO_RELAX").is_none(),
             rate_speed: crate::envc::var_os("EVOVIEW_NO_RATE_SPEED").is_none(),
@@ -860,6 +902,8 @@ impl RigCar {
             surface: crate::envc::var_os("EVOVIEW_SURFACE_OLD").is_none(),
             flex_depth: crate::envc::var_os("EVOVIEW_NO_FLEX_DEPTH").is_none(),
             last_tc_log: -1.0,
+            tc_yaw_prev: 0.0,
+            oversteer: 0.0,
             vib_phase: 0.0,
             vib_gain: env_t("EVOVIEW_FLATSPOT_FFB", 0.05),
             m_unsprung,
@@ -944,6 +988,8 @@ impl RigCar {
             aero,
             aero_maps: None,
             aero_dbg: [f32::NAN; 2],
+            wing_angle: Vec::new(),
+            wing_cur: Vec::new(),
             max_steer,
             steer_ratio: if p.steer_ratio.abs() > 1.0 { p.steer_ratio.abs() } else { 15.0 },
             rc_height: crate::envc::var("EVOVIEW_RIG_RC").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
@@ -1011,7 +1057,9 @@ impl RigCar {
         self.v = Vec3::ZERO;
         self.w = Vec3::ZERO;
         self.acc_prev = Vec3::ZERO;
+        self.wing_cur.clear();
         self.fx_v = Vec3::ZERO;
+        self.tc_yaw_prev = 0.0;
         for k in 0..4 {
             self.c[k].x = self.x_static[k];
             self.c[k].xv = 0.0;
@@ -1188,6 +1236,15 @@ impl RigCar {
             // (skipped while the launch control launches: its gas multiplier
             // stands in, car step 0x14247ae64)
             let sh = self.driven();
+            // the car step's oversteer measure, |a_RL + a_RR| - |a_FL +
+            // a_FR| (rad; fed to TC and the auto-gear), and the yaw
+            // acceleration's size from the body's angular velocity one step
+            // back (car+0x9450 Sept / Dec car step 0x14247a350)
+            let oversteer = (self.c[2].alpha + self.c[3].alpha).abs() - (self.c[0].alpha + self.c[1].alpha).abs();
+            self.oversteer = oversteer;
+            let yaw_now = self.w.y;
+            let yaw_acc = ((yaw_now - self.tc_yaw_prev) / DT).abs();
+            self.tc_yaw_prev = yaw_now;
             if self.lc.as_ref().map_or(false, |l| l.state == 2) {
                 self.tc_mult = self.lc_gas.unwrap_or(1.0);
             } else if let Some(tc) = self.tc.as_mut().filter(|_| self.tc_on) {
@@ -1199,7 +1256,7 @@ impl RigCar {
                     }
                 }
                 let v = self.v.length();
-                self.tc_mult = tc.step(DT, v, sr, al, self.thr);
+                self.tc_mult = tc.step(DT, v, sr, al, self.thr, oversteer, yaw_acc);
                 // say when TC takes power (it cuts harder as the rear's
                 // slip angle grows: power oversteer is where it bites)
                 if self.tc_mult < 0.9 && self.thr > 0.1 && self.t - self.last_tc_log > 1.0 {
@@ -1443,6 +1500,67 @@ impl RigCar {
         }
     }
 
+    /// Whether the automatic box shifts as the game's auto-gear assist does
+    /// (the car has AutoShifterData with an up rpm); EVOVIEW_AUTOSHIFT_OLD=1
+    /// keeps evoview's own limiter-based shift points.
+    fn game_autoshift(&self) -> bool {
+        self.gb.autoshifter && self.gb.as_up > 0.0 && crate::envc::var_os("EVOVIEW_AUTOSHIFT_OLD").is_none()
+    }
+
+    /// The game's auto-gear assist, one step (Sept fn 0x1424054d0, Dec
+    /// 0x142696ec0, object car+0x7990 Sept / +0x7560 Dec; init 0x142405490 /
+    /// 0x142696e80). Shift points are road speeds: the speed at which the
+    /// engine would turn `up` rpm in this gear on the rear tyre's radius x
+    /// 0.95 (fn 0x1422e5c70). With the box idle and the clutch in (> 0.99):
+    /// up when faster than that, on gas > 0.2, below top gear, the gas-cut
+    /// timer run out, the driven axle's normalised slip at most
+    /// slipThreshold (or under 5 m/s) and not oversteering (the step's
+    /// |a_RL + a_RR| - |a_FL + a_FR| at most 5 deg, or under 5 m/s); the
+    /// timer is then set to gasCutoffTime, which the box's own
+    /// auto_cut_off_time replaces when the car has one (fn 0x1422e1a10).
+    /// Down from 2nd and up, clutch > 0.85, not oversteering, timer run
+    /// out, when slower than the speed of (this ratio / the next lower) x up
+    /// - margin rpm, i.e. margin below where an upshift into this gear
+    /// lands. Under 2 m/s off the gas (< 0.1) it drops a gear a step down
+    /// to 1st. evoview keeps its own reverse / neutral handling around it.
+    fn auto_gear_game(&mut self) {
+        let gi = self.gear + 1; // the game's index: 0 R, 1 N, 2 1st
+        let n = self.gears.len() as i32 + 2;
+        let v = self.speed().abs();
+        let gas = self.thr;
+        let clutch = self.clutch_in;
+        let up = self.gb.as_up;
+        let r = self.tyre[1].map_or(0.33, |t| t.radius) * 0.95;
+        let ratio = self.gear_ratio(self.gear).abs().max(1e-6);
+        let to_v = |rpm: f32| rpm / ratio * r * std::f32::consts::TAU / 60.0;
+        // the driven axle's normalised slip (fn 0x142402620: the fronts on
+        // a front-driven car, else the rears)
+        let nd = if self.front_share >= 0.999 { self.c[0].nd.max(self.c[1].nd) } else { self.c[2].nd.max(self.c[3].nd) };
+        let spin = nd > self.gb.as_slip && v > 5.0;
+        let oversteering = self.oversteer.to_degrees() > 5.0 && v > 5.0;
+        let mut went_up = false;
+        if clutch > 0.99 {
+            if gi < n - 1 && gas > 0.2 && !oversteering && self.cut_left <= 0.0 && to_v(up) < v && !spin {
+                self.request(self.gear + 1);
+                if self.shift.is_some() {
+                    went_up = true;
+                    if self.gb.cut_time == 0.0 {
+                        self.cut_left = self.gb.as_gas_cut;
+                    }
+                }
+            }
+            if !went_up && gi >= 3 && clutch > 0.85 && !oversteering && self.cut_left <= 0.0 {
+                let down = ((self.gears[self.gear as usize - 1] / self.gears[self.gear as usize - 2]) * up - self.gb.as_margin) as i32 as f32;
+                if v < to_v(down) {
+                    self.request(self.gear - 1);
+                }
+            }
+        }
+        if !went_up && self.shift.is_none() && v < 2.0 && gas < 0.1 && self.cut_left <= 0.0 && gi > 2 {
+            self.request(self.gear - 1);
+        }
+    }
+
     /// Whether the car clutches through gear changes by itself: an H-gate
     /// car follows the player's auto-clutch assist, any other the car's own
     /// useOnChanges (the assist only overrides when is_shifter_supported,
@@ -1549,7 +1667,9 @@ impl RigCar {
                 if self.gear == 0 && self.shift.is_none() {
                     self.gear = 1;
                 }
-                if self.gear > 0 && self.shift.is_none() {
+                if self.gear > 0 && self.shift.is_none() && self.game_autoshift() {
+                    self.auto_gear_game();
+                } else if self.gear > 0 && self.shift.is_none() {
                     let wheel = self.driven_omega().abs() * 60.0 / std::f32::consts::TAU;
                     // up on the wheel side's revs (a free-revving engine with
                     // the clutch open must not count); down only once the
@@ -2038,6 +2158,10 @@ impl RigCar {
         let ode_on = self.ode.is_some() || kin.is_some();
         let mut f_body = if ode_on { Vec3::ZERO } else { Vec3::new(0.0, -self.mass * G, 0.0) };
         let mut t_body = Vec3::ZERO;
+        // the rods' rear axle: what goes into the chassis' second body
+        // (rigwish::Torsion; about the CG like f_body / t_body)
+        let (mut f_rear, mut t_rear) = (Vec3::ZERO, Vec3::ZERO);
+        let two_bodies = self.links.as_ref().is_some_and(|l| l.torsion_params().is_some());
         // ODE: each hub's own force and torque (about the hub)
         let mut f_hub = [Vec3::ZERO; 4];
         let mut t_hub = [Vec3::ZERO; 4];
@@ -2050,6 +2174,7 @@ impl RigCar {
         let zf = (self.anchor[0].z + self.anchor[1].z) * 0.5;
         let zr = (self.anchor[2].z + self.anchor[3].z) * 0.5;
         let o = self.cg - r * self.cg_local;
+        self.step_wings();
         let ka = self.live_aero();
         // the air: density at this temperature, thinned in another car's
         // wake (Car step 0x14223b0xx: wake FUN_1423f9390 = (1 - d / len) x
@@ -2703,6 +2828,23 @@ impl RigCar {
                         let rest = f - up * along;
                         apply(&mut f_body, &mut t_body, rest, contact + n * self.rc_height, self.cg);
                     }
+                    // the aligning moment on the car: the tyre step adds the
+                    // model's raw Mz (out[2]) about the contact normal to
+                    // the hub (20260907 str__TYRE_GENERATED_NAN_FORCE
+                    // 0x14236b450 -> hub vt+0x28 addTorque(Mz n); 20261209
+                    // FUN_14261ca80 the same) - the steering takes the part
+                    // about its axis (the rack, above), the chassis the
+                    // rest. mzTweakMult (TyresModelData f15, 0.6) scales
+                    // only a stored copy (tyre+0x3a0 / +0x3e8 = f15 x Mz)
+                    // that no physics or FFB code reads.
+                    // EVOVIEW_TYRE_MZ=0: no aligning moment on the car
+                    if self.tyre_mz {
+                        if ode_on {
+                            t_hub[k] += n * o0.mz;
+                        } else {
+                            t_body += n * o0.mz;
+                        }
+                    }
                     // the surface's damping (FUN_142624350 after the force
                     // step; 20260907: the same, on car+0x360): each tyre
                     // touching it drags the chassis body (tyre+0xa98) by
@@ -2760,6 +2902,11 @@ impl RigCar {
                             th.flat_spot(d, om, sr, vl.abs(), fz, dt);
                         }
                     }
+                    // the model's out[8], stored at the end of the step
+                    // (the rolling resistance above read the last one)
+                    if let Some(th) = self.therm[k].as_mut() {
+                        th.slip_sum = o0.slip_sum;
+                    }
                 }
             }
             if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
@@ -2800,13 +2947,17 @@ impl RigCar {
                 let fh = -kn.axis * fs * kn.hub_share;
                 f_hub[k] += fh;
                 t_hub[k] += (kn.bottom - hub).cross(fh);
-                apply(&mut f_body, &mut t_body, kn.axis * fs, kn.top, self.cg);
+                // the rear coilovers push on the rear axle's body
+                let (fb, tb) = if k >= 2 && two_bodies { (&mut f_rear, &mut t_rear) } else { (&mut f_body, &mut t_body) };
+                apply(fb, tb, kn.axis * fs, kn.top, self.cg);
+                // the axle's anti-roll bar at the wheel centres (kn.axis:
+                // the up of the body the corner hangs on)
                 if arb_wheel[k] != 0.0 {
-                    f_hub[k] -= up * arb_wheel[k];
-                    apply(&mut f_body, &mut t_body, up * arb_wheel[k], kn.href, self.cg);
+                    f_hub[k] -= kn.axis * arb_wheel[k];
+                    apply(fb, tb, kn.axis * arb_wheel[k], kn.href, self.cg);
                 }
                 if kn.hub_share < 1.0 {
-                    apply(&mut f_body, &mut t_body, -kn.axis * fs * (1.0 - kn.hub_share), kn.pivot, self.cg);
+                    apply(fb, tb, -kn.axis * fs * (1.0 - kn.hub_share), kn.pivot, self.cg);
                 }
                 self.c[k].angle += self.c[k].omega * dt;
                 continue;
@@ -2949,7 +3100,7 @@ impl RigCar {
             // the step integrates the old state and the push-out is lost
             // (the car drove through barriers)
             l.sync(self.cg, self.q, self.v, self.w);
-            let (cg, q, v, w) = l.step(f_body, t_body, &f_hub, &t_hub, dt);
+            let (cg, q, v, w) = l.step([f_body, f_rear], [t_body, t_rear], &f_hub, &t_hub, dt);
             self.links = Some(l);
             self.acc_prev = (v - self.v) / dt;
             (self.cg, self.q, self.v, self.w) = (cg, q, v, w);
@@ -3862,8 +4013,8 @@ impl RigCar {
         let mut a = self.aero;
         if m.pts.len() >= 4 {
             if let Some([fh, rh]) = self.aero_heights(&cp, &m.pts) {
-                let yaw = self.aero_yaw(&m.pts);
-                let d = m.delta(fh, rh, &yaw);
+                let (yaw, pitch) = self.aero_yaw(&m.pts);
+                let d = m.delta(fh, rh, &yaw, &pitch);
                 self.aero_dbg = [fh, rh];
                 for i in 0..3 {
                     a[i] += d[i];
@@ -3872,9 +4023,26 @@ impl RigCar {
         }
         static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let log = *LOG.get_or_init(|| crate::envc::var_os("EVOVIEW_AERO_LOG").is_some());
-        for w in &m.wings {
-            if let Some(h) = self.over_contacts(&cp, w.pos) {
-                let d = w.delta(h);
+        let live = crate::lapsim::wing_live();
+        for (i, w) in m.wings.iter().enumerate() {
+            // (a wing without height curves never reads its height)
+            let h = if w.has_gh() { self.over_contacts(&cp, w.pos) } else { Some(f32::NAN) };
+            if let Some(h) = h {
+                // the wing step (lapsim::LiveWing): its angle plus the pitch
+                // of the air at it, the lift times the yaw factor; nothing
+                // live below |vz| 1 m/s (the game has no wing force there)
+                let (mut aoa, mut yf) = (w.a0, 1.0);
+                if live {
+                    let ang = self.wing_angle.get(i).copied().unwrap_or(w.a0);
+                    aoa = ang;
+                    let r = self.rot();
+                    let vb = r.transpose() * (self.v + self.w.cross(r * w.pos));
+                    if vb.z.abs() > 1.0 {
+                        aoa = ang + (vb.y as f64 / vb.z as f64).atan().to_degrees() as f32;
+                        yf = crate::lapsim::yaw_factor(w.yaw_gain, (vb.x as f64 / vb.z as f64).atan().to_degrees() as f32);
+                    }
+                }
+                let d = w.delta(h, aoa, yf);
                 // EVOVIEW_AERO_LOG=1: each wing's live height and change, every 0.25 s
                 if log && (self.t * 4.0).fract() < DT * 4.0 {
                     eprintln!("AEROLOG t {:.2} v {:.0} wing at {:?}: h {:.1} mm, d {:?} | contacts {:?}", self.t, self.speed() * 3.6, w.pos, h * 1000.0, d, cp.map(|c| (c - self.cg).to_array()));
@@ -3892,15 +4060,49 @@ impl RigCar {
     /// term - none here), turns it into the body frame and stores atan(x /
     /// z) x 57.29578 at +0xa8 (0 when z is 0), which the lift's yaw factor
     /// reads (lapsim::yaw_factor). atan, not atan2: reversing reads as small.
-    fn aero_yaw(&self, pts: &[Vec3]) -> Vec<f32> {
+    /// The second list is each point's pitch, atan(y / z) the same way
+    /// (+0xd8), which the angle terms add to the point's angle.
+    fn aero_yaw(&self, pts: &[Vec3]) -> (Vec<f32>, Vec<f32>) {
         let r = self.rot();
         let rt = r.transpose();
+        let at = |a: f32, z: f32| if z == 0.0 { 0.0 } else { (a as f64 / z as f64).atan().to_degrees() as f32 };
         pts.iter()
             .map(|&p| {
                 let v = rt * (self.v + self.w.cross(r * p));
-                if v.z == 0.0 { 0.0 } else { (v.x as f64 / v.z as f64).atan().to_degrees() as f32 }
+                (at(v.x, v.z), at(v.y, v.z))
             })
-            .collect()
+            .unzip()
+    }
+
+    /// The wings' controllers, once a step before the aero (the aero step
+    /// FUN_1422da770 20260907 / FUN_14253c350 20261209 runs FUN_1423c21c0 /
+    /// FUN_14266b9e0 on each wing first; lapsim::WingCtrl). Inputs as the
+    /// game's FUN_1424b0440: brake, gas, lateral / longitudinal g of the
+    /// body-frame velocity change, steer, km/h, rear travel mm.
+    fn step_wings(&mut self) {
+        let Some(m) = self.aero_maps.clone() else { return };
+        if self.wing_cur.len() != m.wings.len() {
+            self.wing_cur = m.wings.iter().map(|w| vec![0.0; w.ctrls.len()]).collect();
+            self.wing_angle = m.wings.iter().map(|w| w.a0).collect();
+        }
+        if !crate::lapsim::wing_live() || m.wings.iter().all(|w| w.ctrls.is_empty()) {
+            return;
+        }
+        let ci = self.ctrl_inputs().0;
+        // WingControllerData.Input: 1 Brake 2 Gas 3 LatG 4 LonG 5 Steer 6
+        // Speed 7 SusTravelLR 8 SusTravelRR
+        let inp = [0.0, ci[1], ci[2], ci[3], ci[4], ci[5], ci[6], ci[23], ci[24]];
+        for (i, w) in m.wings.iter().enumerate() {
+            if !w.ctrls.is_empty() {
+                self.wing_angle[i] = w.ctrl_angle(&mut self.wing_cur[i], &inp);
+            }
+        }
+        // EVOVIEW_WING_LOG=1: the controlled wings' angles every 0.1 s
+        static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *LOG.get_or_init(|| crate::envc::var_os("EVOVIEW_WING_LOG").is_some()) && (self.t * 10.0).fract() < DT * 10.0 {
+            let a: Vec<String> = m.wings.iter().zip(&self.wing_angle).filter(|(w, _)| !w.ctrls.is_empty()).map(|(w, a)| format!("{} {a:.2}", w.name)).collect();
+            println!("WINGLOG t {:.2} kmh {:.1} brake {:.2} gas {:.2} latg {:+.2} long {:+.2} steer {:+.2} | {}", self.t, inp[6], inp[1], inp[2], inp[3], inp[4], inp[5], a.join(" | "));
+        }
     }
 
     /// A body-frame point's (CG-relative) height over the tyres' contact
@@ -3940,6 +4142,13 @@ impl RigCar {
         }
         Some([0.5 * (h[0] + h[1]), 0.5 * (h[2] + h[3])])
     }
+}
+
+/// EVOVIEW_FUEL_TANK=0: the fuel at the chassis' centre of mass, inside its
+/// box (no tank body).
+fn fuel_tank_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_FUEL_TANK").map_or(true, |v| v != "0"))
 }
 
 /// The body maps at the setup's ride heights only, with
@@ -3988,6 +4197,11 @@ pub fn pad_test(rc: &mut RigCar) {
     let tot: f32 = rc.c.iter().map(|c| c.fz).sum();
     println!("PAD static: corner loads FR FL RR RL {} N (sum {:.0} = {:.0} kg), travel {:?}, body y {:.3}",
         fz.join(" "), tot, tot / G, rc.c.iter().map(|c| (c.x * 1000.0).round() / 1000.0).collect::<Vec<_>>(), rc.origin().y);
+    match rc.links.as_ref().map(|l| (l.torsion_params(), l.twist())) {
+        Some((Some((k, c, s)), tw)) => println!("PAD chassis torsion: {k:.0} N m/deg, damping {c:.0} N m s/deg, main body {:.1} % of the mass, twist at rest {:+.4} deg", s * 100.0, tw.map_or(0.0, |t| t.0)),
+        Some((None, _)) => println!("PAD chassis torsion: rigid (GeneralCarData f14 {:.0}, EVOVIEW_RIG_TORSION {:?})", rc.phys.chassis_torsion.0, crate::envc::var("EVOVIEW_RIG_TORSION").ok()),
+        None => println!("PAD chassis torsion: rigid (no rods: the explicit / slider integrator)"),
+    }
     if let Some(h) = rc.ride_heights(&g) {
         let tg = rc.phys.ride_h.map(|v| v.map_or("-".to_string(), |v| format!("{:.0}", v * 1000.0)));
         println!("PAD ride: {:.1} / {:.1} mm at the pickup points (the setup's target {} / {} mm), body {:+.2} deg nose up, centre of mass {:.3} m up{}, camber at rest {}",
@@ -4088,7 +4302,7 @@ pub fn pad_test(rc: &mut RigCar) {
         println!("PAD battery: {:.3} of {:.1} kWh used by the end of the launch, pack {:.1} C", b.capacity - b.charge, b.capacity, b.temp);
     }
     println!("PAD fuel: {:.2} of {:.1} L burnt by the end of the launch ({:.1} s)", rc.fuel0 - rc.fuel_l, rc.fuel0, rc.t);
-    println!("PAD launch: 0-100 {:?} s, 0-200 {:?} s (gear {}, {:.0} rpm; TC {})", t100, t200, rc.gear, rc.rpm, rc.tc.as_ref().map_or("none".to_string(), |t| format!("level {} of {}, {:?}", t.level, t.levels.len(), t.levels.get(t.level))));
+    println!("PAD launch: 0-100 {:?} s, 0-200 {:?} s (gear {}, {:.0} rpm; TC {})", t100, t200, rc.gear, rc.rpm, rc.tc.as_ref().map_or("none".to_string(), |t| format!("level {} of {}, {:?}, cut {:.3}{}", t.level, t.levels.len(), t.levels.get(t.level), t.levels.get(t.level).map_or(0.0, |l| t.cut_level(l)), if t.has_tc2 { format!(" (TC2 {})", t.tc2) } else { String::new() })));
     // EVOVIEW_PAD_LAUNCH_ONLY=1: stop after the launch
     if crate::envc::var_os("EVOVIEW_PAD_LAUNCH_ONLY").is_some() {
         return;
@@ -4105,6 +4319,29 @@ pub fn pad_test(rc: &mut RigCar) {
             }
         }
         println!("PAD speed trap {top:.1} km/h at {:.0} m (DRS {}, aero {:?})", rc.origin().z + 1800.0, if rc.drs_open { "open" } else { "shut" }, rc.live_aero());
+    }
+    // EVOVIEW_PAD_COAST=1: a coast-down in neutral from 150 km/h at the
+    // pad's start (drag and the tyres' rolling resistance only), then stop
+    if crate::envc::var_os("EVOVIEW_PAD_COAST").is_some() {
+        rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
+        rc.v = rc.forward() * (150.0 / 3.6);
+        for k in 0..4 {
+            rc.c[k].omega = 150.0 / 3.6 / rc.radius(k).max(0.2);
+        }
+        rc.gear = 0;
+        run(rc, &mut acc, Controls::default(), 0.5);
+        let (v0, p0) = (rc.speed() * 3.6, rc.origin());
+        let mut marks = Vec::new();
+        let mut t = 0.0;
+        while t < 40.0 && rc.speed() * 3.6 > 30.0 {
+            run(rc, &mut acc, Controls::default(), 0.05);
+            t += 0.05;
+            if [10.0f32, 20.0, 30.0].iter().any(|m| (t - m).abs() < 0.025) {
+                marks.push(format!("{t:.0} s {:.1} km/h", rc.speed() * 3.6));
+            }
+        }
+        println!("PAD coast-down from {v0:.1} km/h in neutral: {} ; to {:.0} km/h in {t:.1} s over {:.0} m", marks.join(", "), rc.speed() * 3.6, (rc.origin() - p0).length());
+        return;
     }
     // brake from here to a stop, straight
     let p0 = rc.origin();
@@ -4275,7 +4512,7 @@ fn pad_roll(rc: &mut RigCar, v: f32, wy: f32) {
 
 /// One 1 s window of the circle run (means over it).
 #[derive(Clone, Copy)]
-struct CircleS { ay: f32, ay_acc: f32, steer: f32, beta: f32, af: f32, ar: f32, d: f32, kmh: f32, gear: i32 }
+struct CircleS { ay: f32, ay_acc: f32, steer: f32, beta: f32, af: f32, ar: f32, d: f32, kmh: f32, gear: i32, dfz: [f32; 2], twist: f32 }
 
 /// What one circle run found: the best steady window (means, |radius
 /// error| max, time), when and why it ended, the top speed reached (km/h)
@@ -4305,8 +4542,8 @@ struct CircleOut { best: Option<(CircleS, f32, f32)>, t: f32, why: &'static str,
 /// EVOVIEW_PAD_CIRCLE_TRACE=1 prints the loop every 0.5 s.
 fn pad_circle(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32) {
     let line = |o: &CircleOut, tag: &str| match o.best {
-        Some((m, dmax, tb)) => println!("PAD circle R={radius:.0} m{tag}: max {:.2} g at {:.0} km/h, steer {:.2} deg, beta {:+.2} deg, slip F/R {:+.2} / {:+.2} deg (F-R {:+.2}), accelerometer {:.2} g, gear {}, radius {:+.2} m off (max {:.2}) (at {tb:.0} s; ended at {:.0} s: {})",
-            m.ay, m.kmh, m.steer, m.beta, m.af, m.ar, m.af.abs() - m.ar.abs(), m.ay_acc, m.gear, m.d, dmax, o.t, o.why),
+        Some((m, dmax, tb)) => println!("PAD circle R={radius:.0} m{tag}: max {:.2} g at {:.0} km/h, steer {:.2} deg, beta {:+.2} deg, slip F/R {:+.2} / {:+.2} deg (F-R {:+.2}), accelerometer {:.2} g, gear {}, radius {:+.2} m off (max {:.2}), load transfer F/R {:.0} / {:.0} N (front {:.1} %), chassis twist {:+.3} deg (at {tb:.0} s; ended at {:.0} s: {})",
+            m.ay, m.kmh, m.steer, m.beta, m.af, m.ar, m.af.abs() - m.ar.abs(), m.ay_acc, m.gear, m.d, dmax, m.dfz[0], m.dfz[1], 100.0 * m.dfz[0] / (m.dfz[0] + m.dfz[1]).max(1.0), m.twist, o.t, o.why),
         None => println!("PAD circle R={radius:.0} m{tag}: never steady ({} at {:.0} s)", o.why, o.t),
     };
     let auto = circle_run(rc, g, acc, radius, None);
@@ -4411,6 +4648,10 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
             d,
             kmh: rc.speed() * 3.6,
             gear: rc.gear,
+            // each axle's load transfer (outer - inner, N) and the chassis'
+            // twist (deg)
+            dfz: [(rc.c[0].fz - rc.c[1].fz).abs(), (rc.c[2].fz - rc.c[3].fz).abs()],
+            twist: rc.links.as_ref().and_then(|l| l.twist()).map_or(0.0, |t| t.0),
         };
         if trace && k % (n_sub * 10) == 0 {
             println!("CIRCLETRACE R {radius:.0}{} t {t:.1} target {:.0} km/h at {a_t:.2} g | {:.1} km/h gear {} rpm {:.0} thr {thr:.2} brk {brk:.2} | d {d:+.2} m psi {:+.2} deg kappa {kappa:.4} / {kappa_t:.4} steer {:.2} deg beta {beta:+.1} | ay {:.2} acc {:.2} g alpha F {:+.1} R {:+.1}",
@@ -4432,9 +4673,10 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
         }
         if win.len() == 20 {
             let n = win.len() as f32;
-            let m = win.iter().fold(CircleS { ay: 0.0, ay_acc: 0.0, steer: 0.0, beta: 0.0, af: 0.0, ar: 0.0, d: 0.0, kmh: 0.0, gear: s.gear }, |a, w| CircleS {
+            let m = win.iter().fold(CircleS { ay: 0.0, ay_acc: 0.0, steer: 0.0, beta: 0.0, af: 0.0, ar: 0.0, d: 0.0, kmh: 0.0, gear: s.gear, dfz: [0.0; 2], twist: 0.0 }, |a, w| CircleS {
                 ay: a.ay + w.ay / n, ay_acc: a.ay_acc + w.ay_acc / n, steer: a.steer + w.steer / n, beta: a.beta + w.beta / n,
                 af: a.af + w.af / n, ar: a.ar + w.ar / n, d: a.d + w.d / n, kmh: a.kmh + w.kmh / n, gear: a.gear,
+                dfz: [a.dfz[0] + w.dfz[0] / n, a.dfz[1] + w.dfz[1] / n], twist: a.twist + w.twist / n,
             });
             let dmax = win.iter().map(|w| w.d.abs()).fold(0.0, f32::max);
             let (blo, bhi) = win.iter().fold((f32::MAX, f32::MIN), |(lo, hi), w| (lo.min(w.beta), hi.max(w.beta)));

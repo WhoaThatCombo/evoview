@@ -763,19 +763,37 @@ impl Abs {
     }
 }
 
-/// Traction control as the game runs it (ctor 0x142197c30, step
-/// 0x1421981d0). CarData f7 ElectronicsData f1 TCData {2 frequencyHz, 3
-/// minSpeedKmh, 7 settings[] {1 minSlipRatio, 2 maxSlipRatio, 3
-/// refSlipAngleDeg, 4 engineCutLevel, 5 angularACCgain, 6 oversteerGain,
-/// 7 slipAngleActivationDeg}}. The setup's tc1 picks the level (default 1).
-/// Out: a throttle multiplier, 1 - (x^2 (c + 1) - c), x = slip / allowed
-/// slip (max straight on, min at the reference angle), c the cut level.
+/// Traction control as the game runs it (Sept build: init 0x142381590,
+/// level 0x1423818a0, TC2 level 0x142381a40, TC2 cut 0x142381930, step
+/// 0x142381b30 from the car step 0x142236d40; Dec build: init 0x142633100,
+/// level 0x142633410, TC2 level 0x1426335b0, TC2 cut 0x1426334a0, step
+/// 0x1426336a0 from the car step 0x14247a350, object at car+0x1a68).
+/// CarData f7 ElectronicsData f1 TCData {1 hasTC2, 2 frequencyHz, 3
+/// minSpeedKmh, 4 gearChangeTime, 5 minCutLevel, 6 maxCutLevel, 7
+/// settings[] {1 minSlipRatio, 2 maxSlipRatio, 3 refSlipAngleDeg, 4
+/// engineCutLevel, 5 angularACCgain, 6 oversteerGain, 7
+/// slipAngleActivationDeg}}. The setup's tc1 picks the level (default 1;
+/// level 0 is off); on a hasTC2 car the setup's tc2 sets the cut level
+/// instead of the level's own: min + (max - min) x tc2 / levels.
+/// gearChangeTime is copied into the object (tc+0x2c) and read by nothing
+/// in either build. Out: a throttle multiplier, 1 - (x^2 (c + 1) - c), x =
+/// slip / allowed slip (max straight on, min at the reference angle), c the
+/// cut level; past the activation angle c = clamp(c - oversteerGain x
+/// oversteer - clamp(angularACCgain x |yaw accel|), 0, 1).
 #[derive(Clone, Debug, Default)]
 pub struct Tc {
     pub levels: Vec<[f32; 7]>,
     pub frequency: f32,
     pub min_speed: f32,
     pub level: usize,
+    /// f1 hasTC2, f5 minCutLevel, f6 maxCutLevel, f4 gearChangeTime (s;
+    /// unused by the game)
+    pub has_tc2: bool,
+    pub min_cut: f32,
+    pub max_cut: f32,
+    pub gear_change_time: f32,
+    /// the setup's tc2 (the cut index on a hasTC2 car)
+    pub tc2: usize,
     timer: f32,
     pub mult: f32,
 }
@@ -790,18 +808,41 @@ impl Tc {
                     out.levels.push([g(1), g(2), g(3).to_radians(), g(4), g(5), g(6), g(7).to_radians()]);
                 }
             }
+            1 => out.has_tc2 = v.f32() != 0.0,
             2 => out.frequency = v.f32(),
             3 => out.min_speed = v.f32() / 3.6,
+            4 => out.gear_change_time = v.f32(),
+            5 => out.min_cut = v.f32(),
+            6 => out.max_cut = v.f32(),
             _ => {}
         });
         out
     }
 
-    /// `sr` the driven wheels' worst slip ratio, `alpha` their slip angle
-    /// (rad), `throttle` 0..1. The game also feeds an oversteer measure and
-    /// the yaw acceleration into the cut once the slip angle passes the
-    /// activation angle; those two are left at 0 here.
-    pub fn step(&mut self, dt: f32, speed: f32, sr: f32, alpha: f32, throttle: f32) -> f32 {
+    /// The cut level in force: on a hasTC2 car the tc2 knob's (fn
+    /// 0x142381930 / Dec 0x1426334a0: min + (max - min) x tc2 / levels, an
+    /// index past the last level ignored, keeping the last valid one: here
+    /// the level's own), else the level's engineCutLevel.
+    /// EVOVIEW_TC_NO_TC2=1: always the level's own (the old behaviour).
+    pub fn cut_level(&self, l: &[f32; 7]) -> f32 {
+        let n = self.levels.len();
+        if self.has_tc2 && self.tc2 < n && crate::envc::var_os("EVOVIEW_TC_NO_TC2").is_none() {
+            self.min_cut + (self.max_cut - self.min_cut) * self.tc2 as f32 / n as f32
+        } else {
+            l[3]
+        }
+    }
+
+    /// `sr` the driven wheels' worst slip ratio, `alpha` their largest slip
+    /// angle (rad), `throttle` 0..1, `oversteer` |a_RL + a_RR| - |a_FL +
+    /// a_FR| (rad), `yaw_acc` |yaw acceleration| (rad/s^2), as the car step
+    /// passes them. EVOVIEW_TC_NO_OVERSTEER=1: the cut level stays the
+    /// level's past the activation angle too (the old behaviour).
+    pub fn step(&mut self, dt: f32, speed: f32, sr: f32, alpha: f32, throttle: f32, oversteer: f32, yaw_acc: f32) -> f32 {
+        if self.level == 0 {
+            self.mult = 1.0;
+            return 1.0;
+        }
         let Some(l) = self.levels.get(self.level.min(self.levels.len().saturating_sub(1))).copied() else { return 1.0 };
         // a slip ratio means nothing at a standstill; with no minSpeedKmh in
         // its data (the 296 GT3) the cut sat at 0 % and a stopped car could
@@ -816,7 +857,10 @@ impl Tc {
         }
         self.timer = 0.0;
         let t = if l[2] > 0.0 { (alpha.abs() / l[2]).clamp(0.0, 1.0) } else { 0.0 };
-        let c = l[3];
+        let mut c = self.cut_level(&l);
+        if alpha > l[6] && crate::envc::var_os("EVOVIEW_TC_NO_OVERSTEER").is_none() {
+            c = (c - l[5] * oversteer - (l[4] * yaw_acc).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        }
         let mut m = 1.0;
         if throttle > 0.1 {
             let x = sr / (t * (l[0] - l[1]) + l[1]);
