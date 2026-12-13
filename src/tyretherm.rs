@@ -106,6 +106,12 @@ pub struct Data {
     /// harder). None: the compound has no f9.
     pub rr: Option<(f32, f32)>,
     pub rr_p_gain: f32,
+    /// RollingResistanceData f3 rr_slip: the rolling resistance grows by
+    /// clamp(slip, 0, 1) x rr_slip x 0.001 x the pressure factor (see
+    /// `rr_torque`). (f4 rrWearMult multiplies a tyre state, 20260907
+    /// tyre+0x4c0 / 20261209 +0x4f0, that no code of either build writes:
+    /// it stays 0 and the factor 1 - not read.)
+    pub rr_slip: f32,
     /// The radial spring under pressure (FUN_14236e6d0): TyresPressureData
     /// f8 pressureSpringGain (N/m per psi off ideal), or f7
     /// pressureSpringCurve (psi -> N/m, replaces the rate when present)
@@ -195,10 +201,11 @@ impl Data {
                 }
             });
         }
+        let mut rr_slip = 0.0f32;
         let rr = sub(td, 9).map(|(s, e)| {
             let (mut a, mut b) = (0.0f32, 0.0f32);
             fields(td, s, e, |k, v| if let Val::F32(x) = v {
-                match k { 1 => a = x, 2 => b = x, _ => {} }
+                match k { 1 => a = x, 2 => b = x, 3 => rr_slip = x, _ => {} }
             });
             (a, b)
         });
@@ -245,6 +252,7 @@ impl Data {
             curve: curve_pts,
             rr,
             rr_p_gain,
+            rr_slip,
             spring_gain,
             spring_curve: spath.map(|p| curve(&p)).unwrap_or_default(),
             limit_gain,
@@ -275,6 +283,11 @@ pub struct Tyre {
     /// explosion temperature): no pressure, rolling on the rim
     pub flat: f32,
     pub blown: bool,
+    /// the tyre model's out[8] of the last step (tan(|slip angle| +
+    /// |camberGain x camber|) + |slip ratio|): the rolling resistance's
+    /// rr_slip term reads it before the step stores the new one (20260907
+    /// tyre+0x3b8, 20261209 +0x408)
+    pub slip_sum: f32,
     /// tread left per row (inner, middle, outer), mm, and graining, %
     pub tread: [f32; 3],
     pub grain: f32,
@@ -308,6 +321,7 @@ impl Tyre {
             p_offset: d.start_p() - from_core(t0, air),
             flat: 0.0,
             blown: false,
+            slip_sum: 0.0,
             tread: [d.tread_mm; 3],
             grain: 0.0,
             blister: 0.0,
@@ -354,16 +368,27 @@ impl Tyre {
     /// The rolling resistance torque, N m (unsigned; it opposes the spin).
     /// The game's (tyre+0x400 in FUN_14236b1e0) = min(Fz, 10 kN)/1000 x
     /// (rr0 + rr1 v^2) x ((ideal/P - 1) rollingResistanceGain + 1) x radius.
-    /// Left out: its rr_slip term (gated on an unidentified value > 20),
-    /// the track's wet factor, rrWearMult, and x10 on surface kind 4. A
-    /// compound without the data: 1.2 % of the load.
+    /// Spinning faster than 20 rad/s it grows by clamp(slip, 0, 1) x
+    /// rr_slip x the pressure factor x 0.001, the slip the tyre model's
+    /// out[8] of the step before (`slip_sum`; same in 20261209
+    /// FUN_14261ca80, tyre+0x408 x +0xec): a tyre sliding sideways or
+    /// spinning rolls harder (slicks rr_slip ~50-650: up to x1.65 at full
+    /// slip). EVOVIEW_RR_SLIP=0: without it.
+    /// Left out: the track's wet factor (PhysicsEngine+0x58 x tyre+0x490)
+    /// and x10 on surface kind 4 (the caller's `rr_k`). rrWearMult: see
+    /// `Data::rr_slip`. A compound without the data: 1.2 % of the load.
     pub fn rr_torque(&self, d: &Data, fz: f32, omega: f32) -> f32 {
         let v = omega * d.radius;
         let coef = match d.rr {
             Some((a, b)) => {
                 let p = self.pressure_raw();
                 let pk = if p > 0.0 && d.ideal_p > 0.0 { (d.ideal_p / p - 1.0) * d.rr_p_gain + 1.0 } else { 1.0 };
-                (a + b * v * v) * pk.max(0.0) * 0.001
+                let slip = if omega.abs() > 20.0 && rr_slip_on() {
+                    self.slip_sum.clamp(0.0, 1.0) * d.rr_slip * pk.max(0.0) * 0.001 + 1.0
+                } else {
+                    1.0
+                };
+                (a + b * v * v) * pk.max(0.0) * 0.001 * slip
             }
             None => 0.012,
         };
@@ -597,6 +622,12 @@ impl Tyre {
     }
 }
 
+/// EVOVIEW_RR_SLIP=0: the rolling resistance without its rr_slip term.
+fn rr_slip_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envc::var("EVOVIEW_RR_SLIP").map_or(true, |v| v != "0"))
+}
+
 fn lut(c: &[(f32, f32)], x: f32) -> f32 {
     if x <= c[0].0 {
         return c[0].1;
@@ -626,7 +657,7 @@ mod tests {
                rim_radius: 0.23, blanket: 0.0, gain_d: 0.0025, ideal_p: 27.0, p_ref: 0.0, flat_spot_k: 0.1, explosion_t: 450.0, brake_transfer: 0.0007,
                tread_mm: 3.0, tread_k: 6.0, wear_imo: 4.0, wear_curve: vec![(0.0, 0.0), (0.1, 80.0), (1.0, 95.0), (2.9, 100.0), (3.0, 99.0)],
                fz0: 4000.0, grain_gain: 0.47, grain_gamma: 0.47, grain_sa_gain: 0.565, grain_sa_gamma: 0.845, grain_sa_th: 10.6, grain_factor: 0.001,
-               curve: vec![(0.0, 0.8), (70.0, 1.0), (105.0, 1.0), (140.0, 0.9)], rr: None, rr_p_gain: 0.0, spring_gain: 0.0, spring_curve: Vec::new(), limit_gain: 0.0, v_spring_k: 0.0, v_damp_k: 0.0,
+               curve: vec![(0.0, 0.8), (70.0, 1.0), (105.0, 1.0), (140.0, 0.9)], rr: None, rr_p_gain: 0.0, rr_slip: 0.0, spring_gain: 0.0, spring_curve: Vec::new(), limit_gain: 0.0, v_spring_k: 0.0, v_damp_k: 0.0,
                blister_gain: 0.0, blister_gamma: 0.0, t_lo: 0.0, t_hi: 0.0, grain_terms: true }
     }
 

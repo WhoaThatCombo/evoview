@@ -445,8 +445,10 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         window_gain: dt.f32_or("GEARBOX", "CONTROLS_WINDOW_GAIN", 0.0),
         damage_window: 0.0,
         autoshifter: false,
-        down_threshold: 0.0,
-        as_cut_time: 0.0,
+        as_up: 0.0,
+        as_slip: 0.0,
+        as_gas_cut: 0.0,
+        as_margin: 0.0,
     };
     let prof = |key: &str| {
         let s = dt.str_or("AUTOCLUTCH", key, "NONE");
@@ -510,6 +512,9 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         source: name.to_string(),
         mass: total,
         body_box: inertia,
+        tank: Vec3::ZERO,
+        // AC1 cars have no chassis torsion data: rigid
+        chassis_torsion: (0.0, 0.0),
         wheelbase: wb,
         cg_front: cgf,
         track,
