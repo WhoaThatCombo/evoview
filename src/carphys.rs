@@ -1013,6 +1013,17 @@ fn chosen_setup_dry(cd: &[u8]) -> Option<String> {
 /// The tyres a setup fits: its alignments' f7 compound indexes the car's
 /// .compatibletyres physic compounds (f2: {1 compound enum, 2 front .tyre,
 /// 3 rear .tyre}); the M4 GT3's 0 is slicks, 1 wets.
+///
+/// The game (setup apply FUN_142231810, Sept build) calls each tyre's
+/// setCompound((int) alignment.compound) (FUN_142370760), which indexes the
+/// tyre's compound list, loaded by FUN_14236f340 from the CarData message's
+/// frontTyreCompounds / rearTyreCompounds (repeated f10 / f11, at +0x38 /
+/// +0x50). That list is the fitted rim's .compatibletyres at run time, not
+/// the shipped .car's own f10 / f11 (the M4 GT3's .car lists the slick
+/// alone, yet its wet setup's compound 1 is the wet). proto3 drops a 0, so
+/// a stock setup without f7 fits list entry 0: HYPERCAR on the R8 V10 and
+/// the 992 GT3 RS (their .car lists ROAD), SUPERCAR on the MX-5 NA (ECO).
+/// EVOVIEW_COMPOUND0=cardata: compound 0 = the .car's own f10 / f11 (old).
 fn setup_tyres(vfs: &mut Vfs, setup: &[u8]) -> Option<[String; 2]> {
     let mut idx = 0usize;
     fields(setup, 0, setup.len(), |f, v| {
@@ -1022,7 +1033,7 @@ fn setup_tyres(vfs: &mut Vfs, setup: &[u8]) -> Option<[String; 2]> {
             }
         }
     });
-    if idx == 0 {
+    if idx == 0 && crate::envc::var("EVOVIEW_COMPOUND0").is_ok_and(|v| v == "cardata") {
         return None;
     }
     for k in vfs.list("presets", "compatibletyres") {
@@ -1363,7 +1374,9 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             // as the stop's force (FUN_1423f7d40: stop+0x20), keeping the
             // car data's reference and gamma (FUN_142231810); a field the
             // file leaves out is 0 (EVOVIEW_RIDE_OLD=1: the car data's stops)
-            if let (Some(st), false) = (s.stops.get(i), ride_old()) {
+            // EVOVIEW_SETUP_BUMPSTOPS=0: the car data's stops alone (A/B switch)
+            let setup_stops = crate::envc::var("EVOVIEW_SETUP_BUMPSTOPS").map_or(true, |v| v != "0");
+            if let (Some(st), false, true) = (s.stops.get(i), ride_old(), setup_stops) {
                 for (j, stop) in [&mut c.stop_up, &mut c.stop_down].into_iter().enumerate() {
                     stop.range = st[j][1].unwrap_or(0.0);
                     stop.force = st[j][2].unwrap_or(0.0);
