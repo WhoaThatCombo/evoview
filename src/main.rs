@@ -139,6 +139,8 @@ mod lapsim;
 mod sctm;
 #[cfg(test)]
 mod sctm_xcheck;
+#[cfg(test)]
+mod tyretherm_xcheck;
 mod tyretherm;
 mod ffb;
 mod wheel;

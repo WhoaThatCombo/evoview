@@ -240,6 +240,7 @@ pub struct RigCar {
     pub therm: [Option<crate::tyretherm::Tyre>; 4],
     air_t: f32,
     road_t: f32,
+    env_old: bool,
     therm_model: bool,
     /// EVOVIEW_SCTM_GRIP_OUT: grip 1 into SCTM, the forces scaled after
     sctm_grip_out: bool,
@@ -891,11 +892,11 @@ impl RigCar {
             therm_data: p.thermal.clone(),
             // EVOVIEW_NO_TYRE_T=1: no thermal model (grip as at temperature)
             therm: [0, 1, 2, 3].map(|k| p.thermal[k / 2].as_ref().filter(|_| crate::envc::var_os("EVOVIEW_NO_TYRE_T").is_none()).map(|d| {
-                // the game starts them at the car's preset (car data +0x3a8)
-                // or 25 C; here the tyre's blanket temperature, else the air
-                let air = env_t("EVOVIEW_AIR_T", 25.0);
+                // the tyre init (FUN_142620920) starts them at the air, then
+                // setCompound (FUN_142622250) at the blanket's (`start_t`)
+                let air = env_t("EVOVIEW_AIR_T", if crate::envc::var_os("EVOVIEW_ENV_T_OLD").is_some() { 25.0 } else { 26.0 });
                 let t0 = crate::envc::var("EVOVIEW_TYRE_T0").ok().and_then(|v| v.parse().ok())
-                    .unwrap_or(if d.blanket > 0.0 { d.blanket } else { air });
+                    .unwrap_or(d.start_t(air));
                 let mut t = crate::tyretherm::Tyre::new(d, t0, air);
                 // the setup's pressure, else the compound's reference
                 // (EVOVIEW_SETUP_PRESSURE=0: the reference only)
@@ -906,7 +907,11 @@ impl RigCar {
                 t.blown = crate::envc::var("EVOVIEW_TYRE_BLOWN").ok().and_then(|v| v.parse::<usize>().ok()) == Some(k);
                 t
             })),
-            air_t: env_t("EVOVIEW_AIR_T", 25.0),
+            // the PhysicsEngine ctor's defaults (20261209 FUN_1424f4eb0):
+            // ambient +0x3c0 = 26 C, road +0x3c8 = 30 C (20260907 0x142294130:
+            // 26 / 32); EVOVIEW_ENV_T_OLD=1: evoview's old 25 C, road = air + 8
+            air_t: env_t("EVOVIEW_AIR_T", if crate::envc::var_os("EVOVIEW_ENV_T_OLD").is_some() { 25.0 } else { 26.0 }),
+            env_old: crate::envc::var_os("EVOVIEW_ENV_T_OLD").is_some(),
             road_t: env_t("EVOVIEW_ROAD_T", f32::NAN),
             // EVOVIEW_TYRE_T_MODEL=1: the falloff runs on the thermal model's
             // tread temperature (the game's p[14]). Safe for slicks now (their
@@ -2667,6 +2672,8 @@ impl RigCar {
         t_drive[0] += self.ers_front[1];
         let mut mz_front = 0.0;
         self.f_tyres = Vec3::ZERO;
+        // the car's speed, for the blankets' 10 km/h (FUN_142626df0)
+        let v_car = self.v.length();
         for k in 0..4 {
             let ax = k / 2;
             let kn = kin.as_ref().map(|kk| kk[k]);
@@ -2937,8 +2944,11 @@ impl RigCar {
                     crate::rain::dry_patch(contact.x, contact.z, vl, dt);
                     let surf_grip = ground.grip_wet(h.surf, wet);
                     let mut grip = surf_grip * crate::rain::rubber_grip(wet);
-                    // sand (surface_type 4): the game's rolling resistance x10
-                    let rr_k = if ground.kind(h.surf) == 4 { 10.0 } else { 1.0 };
+                    // sand (surface_type 4): the 20260907 rolling resistance
+                    // x10; the 20261209 force step FUN_14261ca80 has no such
+                    // factor (`tyretherm::Data::rr_dec`)
+                    let rr_dec = self.therm_data[ax].as_ref().is_some_and(|d| d.rr_dec);
+                    let rr_k = if ground.kind(h.surf) == 4 && !rr_dec { 10.0 } else { 1.0 };
                     // the compound's thermal performance curve
                     let mut temp = f32::NAN;
                     let mut core_temp = f32::NAN;
@@ -2951,7 +2961,7 @@ impl RigCar {
                     if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
                         grip *= th.grip(d, imo);
                         if self.therm_model {
-                            temp = th.model_temp(d);
+                            temp = th.model_temp(d, imo);
                         }
                         core_temp = th.core as f32;
                     }
@@ -3014,8 +3024,12 @@ impl RigCar {
                     // the friction work and rolling into the tread
                     if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
                         let v_slip = Vec2::new(self.c[k].omega * re - vl, vt).length();
-                        let road = if self.road_t.is_nan() { self.air_t + 8.0 * (1.0 - wet.min(1.0)) } else { self.road_t };
-                        th.heat(d, fz, t.d_y(fz) * grip, v_slip, self.c[k].omega, imo, road, rr_k);
+                        let road = if !self.road_t.is_nan() { self.road_t } else if self.env_old { self.air_t + 8.0 * (1.0 - wet.min(1.0)) } else { 30.0 };
+                        th.rr_update(d, fz, self.c[k].omega);
+                        // the friction heat reads D_y(Fz) x the surface's
+                        // grip (FUN_142626af0), the old way the whole grip
+                        let soft = matches!(ground.kind(h.surf), 3 | 4);
+                        th.heat(d, fz, t.d_y(fz), surf_grip, grip, v_slip, self.c[k].omega, imo, road, rr_k, soft);
                         th.wear(d, fz * conc, v_slip, vc.length(), alpha, o0.nd_slip, camber, imo, surf_grip, dt);
                     }
                     // the carcass between patch and rim as a moving mass
@@ -3126,7 +3140,7 @@ impl RigCar {
                             (Some(d), Some(th)) if !self.no_rr => th.rr_torque(d, fz, self.c[k].omega) * rr_k,
                             _ => 0.0,
                         };
-                        spin[k] = Spin { tau: -o0.fx * re, g, brake: brakes[k] + rr, flat: Some((sr, vl.abs(), fz)) };
+                        spin[k] = Spin { tau: -o0.fx * re, g, brake: brakes[k] + rr, flat: Some((sr, vl.abs(), fz, surf_grip)) };
                     }
                     let mut om = self.c[k].omega + dt / iw * (t_drive[k] - o0.fx * re) / (1.0 + dt * g / iw);
                     // rolling resistance (the tyre's own, tyre+0x400; x10 in
@@ -3147,7 +3161,7 @@ impl RigCar {
                     if !awd_new {
                         self.c[k].omega = om;
                         if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
-                            th.flat_spot(d, om, sr, vl.abs(), fz, dt);
+                            th.flat_spot(d, om, sr, vl.abs(), fz, surf_grip, dt);
                         }
                     }
                     // the model's out[8], stored at the end of the step
@@ -3163,6 +3177,7 @@ impl RigCar {
                     th.brake_heat(d, bh.radiation(bd, self.air_t), dt);
                 }
                 th.step(d, dt, self.c[k].omega, self.air_t, wet);
+                th.blanket(d, v_car);
             }
             if !self.c[k].on_ground {
                 // off the ground the patch lets go of its slip
@@ -4181,8 +4196,7 @@ impl RigCar {
         }
         for (i, k) in [axle * 2, axle * 2 + 1].into_iter().enumerate() {
             self.therm[k] = self.therm_data[axle].as_ref().map(|d| {
-                let t0 = if d.blanket > 0.0 { d.blanket } else { self.air_t };
-                let mut t = crate::tyretherm::Tyre::new(d, t0, self.air_t);
+                let mut t = crate::tyretherm::Tyre::new(d, d.start_t(self.air_t), self.air_t);
                 if psi[i] > 0.0 && d.ideal_p > 0.0 {
                     t.set_pressure(psi[i]);
                 }
@@ -5860,7 +5874,7 @@ struct Spin {
     /// brake + rolling resistance, N m, against the wheel's turning
     brake: f32,
     /// (slip ratio, road speed, load) for the tread's flat spots
-    flat: Option<(f32, f32, f32)>,
+    flat: Option<(f32, f32, f32, f32)>,
 }
 
 /// EVOVIEW_CTRL_STEER_OLD=1: the dynamic controllers' steer inputs (5, 16,
@@ -6162,8 +6176,8 @@ impl RigCar {
                 self.awd.as_ref().map(|a| a.clutches.iter().map(|c| (c.pos, c.lock.round(), c.torque.round())).collect::<Vec<_>>()));
         }
         for k in 0..4 {
-            if let (Some((sr, vl, fz)), Some(d), Some(th)) = (spin[k].flat, self.therm_data[k / 2].as_ref(), self.therm[k].as_mut()) {
-                th.flat_spot(d, self.c[k].omega, sr, vl, fz, dt);
+            if let (Some((sr, vl, fz, surf)), Some(d), Some(th)) = (spin[k].flat, self.therm_data[k / 2].as_ref(), self.therm[k].as_mut()) {
+                th.flat_spot(d, self.c[k].omega, sr, vl, fz, surf, dt);
             }
         }
     }
