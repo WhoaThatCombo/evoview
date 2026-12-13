@@ -5126,13 +5126,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 }
                             }
                             if let Some(w) = wheel.as_mut() {
-                                let (hub, steer, om, kmh, ffm) = td.ffb_inputs();
                                 ffb.fx = td.rig.as_ref().map_or(0.0, |(rc, _)| rc.ffb_fx.offset(&ffb_set));
                                 if td.placed != ffb_placed {
                                     ffb_placed = td.placed;
                                     ffb.start_fade_in(&ffb_set);
                                 }
-                                let mut o = ffb.step(&ffb_set, hub, steer, om, kmh, ffm, td.ffb_gamma(), dt);
+                                let mut o = ffb.step(&ffb_set, &td.ffb_in(&ffb_set), dt);
                                 // the rack's stop: the car's lock in wheel degrees
                                 if let (Some((rc, _)), Some(wd)) = (td.rig.as_ref(), c.wheel_deg) {
                                     let stop = rc.max_steer.to_degrees() * rc.steer_ratio;

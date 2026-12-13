@@ -4,13 +4,17 @@
 //!
 //! Per physics step the game low-passes the steer-axis torque of the two
 //! front hubs, adds a steering-rate damping term scaled by front wheel speed
-//! (coefficient PhysicsEngine+0x48 = the player's dynamic_damping), flips
+//! (the rate of the wheel over its lock, -1..1 a second; coefficient
+//! PhysicsEngine+0x48 = the player's dynamic_damping), flips
 //! and scales it by 0.9, then by the car's ffMult x 0.001 (and an optional gamma). updateFFB fades it
 //! to 50 % at standstill (PhysicsEngine+0x68 = 3 km/h, +0x6c = 0.5) and adds
 //! the rack stop. InputManager::setFF multiplies by the player's ffb_gain and
 //! the per-car custom gain (1.0 unless changed with the in-car binding), and
 //! the damper by damper_gain; ffb.lut, the tanh soft clip and min force are
-//! all off unless a file or flag turns them on. The device gets
+//! all off unless a file or flag turns them on (the InputManager ctor sets
+//! the soft clip and min force flags to 0 and nothing else writes them).
+//! Nothing slews the force (20261209 updateFFB's 25 /s limit is switched
+//! off, DAT_14743c0f3 = 0). The device gets
 //! clamp(force x 10000, +-10000): no per-wheel N m normalisation - the
 //! wheel's own driver maps 10000 to its peak torque.
 //!
@@ -79,6 +83,16 @@ pub struct Settings {
     /// the fade-in after a reset (Ffb::start_fade_in); EVOVIEW_FFB_FADEIN=0
     /// (or EVOVIEW_FFB_OLD=1): none, as before
     pub fade_in: bool,
+    /// EVOVIEW_FFB_DAMP_OLD=1 (or EVOVIEW_FFB_OLD=1): the rate damping on
+    /// the road wheel's angle in radians, + left - against the game's sign,
+    /// so it pushed the wheel along with its motion
+    pub damp_old: bool,
+    /// EVOVIEW_FFB_SLEW=1 (or EVOVIEW_FFB_OLD=1): the torque always slewed
+    /// at TORQUE_SLEW, as before; otherwise only a blown-up rack is
+    pub slew_old: bool,
+    /// EVOVIEW_FFB_SPEED_OLD=1 (or EVOVIEW_FFB_OLD=1): the fades on the
+    /// forward speed and the damping on 2 v / r, as before
+    pub speed_old: bool,
 }
 
 /// The 20261209 build's reverse fade (updateFFB 0x14246f6f0, switch
@@ -110,6 +124,9 @@ impl Default for Settings {
             legacy: false,
             old: false,
             fade_in: true,
+            damp_old: false,
+            slew_old: false,
+            speed_old: false,
         }
     }
 }
@@ -155,6 +172,10 @@ impl Settings {
         s.invert = crate::envc::var("EVOVIEW_FFB_INVERT").map(|v| v == "1").unwrap_or(false);
         s.old = crate::envc::var("EVOVIEW_FFB_OLD").map_or(false, |v| v == "1");
         s.fade_in = !s.old && crate::envc::var("EVOVIEW_FFB_FADEIN").map_or(true, |v| v != "0");
+        let on = |k: &str| crate::envc::var(k).map_or(false, |v| v == "1");
+        s.damp_old = s.old || on("EVOVIEW_FFB_DAMP_OLD");
+        s.slew_old = s.old || on("EVOVIEW_FFB_SLEW");
+        s.speed_old = s.old || on("EVOVIEW_FFB_SPEED_OLD");
         s
     }
 }
@@ -376,10 +397,45 @@ impl Default for Ffb {
 /// the device's road effects are not faded.
 const FADE_IN_S: f32 = 1.0;
 
-/// How fast the torque part of the force may change, full scale per second:
+/// How fast the torque part of the force may change, full scale per second,
+/// while the rack is blown up (BLOWUP_NM; always with EVOVIEW_FFB_SLEW=1):
 /// a physics blow-up's huge-but-finite frames went out as +-100 % at once.
 /// The road effects (kerb, ABS square wave) are not limited.
 const TORQUE_SLEW: f32 = 25.0;
+
+/// A rack torque past this (N m, both steering axes) is a physics blow-up,
+/// not a tyre force (an M4 GT3's worst kerb step, 85 kN on one tyre, is
+/// ~10 kN m): only then is the torque slewed at TORQUE_SLEW. The game has
+/// no slew at all (updateFFB 0x14246f6f0: its 25 /s limit sits behind
+/// DAT_14743c0f3 = 0).
+const BLOWUP_NM: f32 = 2.0e4;
+
+/// What the chain reads from the car each step.
+#[derive(Clone, Copy, Debug)]
+pub struct In {
+    /// steer-axis torque of both front hubs, N m, + pushes the wheel left
+    pub rack: f32,
+    /// road-wheel steer angle, rad, + left
+    pub steer: f32,
+    /// the road-wheel angle at full lock, rad (steer_lock / steerRatio):
+    /// the game's steer (car+0x3c4) is the wheel over its lock, -1..1
+    pub lock: f32,
+    /// the front wheels' spin, summed, rad/s (getFFB |wFL + wFR|)
+    pub omega_front: f32,
+    /// forward speed, km/h, - backing up (the reverse fade)
+    pub v_fwd_kmh: f32,
+    /// |velocity|, km/h (car+0x8d94: the low-speed fade and the damper)
+    pub v_kmh: f32,
+    /// CarData SteerControlsData f1 ffMult and f5 (the output gamma, 1 linear)
+    pub ff_mult: f32,
+    pub gamma: f32,
+}
+
+impl Default for In {
+    fn default() -> Self {
+        In { rack: 0.0, steer: 0.0, lock: 0.35, omega_front: 0.0, v_fwd_kmh: 0.0, v_kmh: 0.0, ff_mult: 1.0, gamma: 1.0 }
+    }
+}
 
 /// What one step sends to the wheel.
 #[derive(Clone, Copy, Debug, Default)]
@@ -393,29 +449,33 @@ pub struct Out {
 }
 
 impl Ffb {
-    /// `hub_torque`: steer-axis torque of both front hubs, N m.
-    /// `steer`: road-wheel steer angle, rad. `omega_front`: summed front
-    /// wheel angular speed, rad/s. `speed_kmh`: the car's forward speed,
-    /// km/h, - backing up (the game's fades take |velocity|, car+0x8d94,
-    /// and the reverse fade the body's local forward velocity).
-    /// `ff_mult`, `car_gamma`: CarData SteerControlsData f1 and f5 (gamma
-    /// 1 = linear).
-    pub fn step(&mut self, s: &Settings, hub_torque: f32, steer: f32, omega_front: f32, speed_kmh: f32, ff_mult: f32, car_gamma: f32, dt: f32) -> Out {
+    /// One step of getFFB / updateFFB / InputManager::setFF (see In).
+    pub fn step(&mut self, s: &Settings, i: &In, dt: f32) -> Out {
+        let In { rack: hub_torque, steer, omega_front, ff_mult, gamma: car_gamma, .. } = *i;
+        let speed_kmh = i.v_fwd_kmh;
         let dt = dt.max(1e-4);
         // a NaN once latched `rack` (NaN x 0 = NaN) and the wheel went limp
         // for the session: no force this step, and start over
-        if !(hub_torque.is_finite() && steer.is_finite() && omega_front.is_finite() && speed_kmh.is_finite() && dt.is_finite()) {
+        if !(hub_torque.is_finite() && steer.is_finite() && omega_front.is_finite() && speed_kmh.is_finite() && i.v_kmh.is_finite() && dt.is_finite()) {
             self.reset();
             return Out::default();
         }
         let fx = if self.fx.is_finite() { self.fx } else { 0.0 };
         self.rack = (self.rack - hub_torque) * s.smooth + hub_torque;
-        // The game's damping term with its smoothing switch (DAT_145c93be1,
-        // 1 in the shipped exe): the steering rate low-passed by 0.2 a 3 ms
-        // step (here scaled to this call's dt) and the wheel-speed factor
-        // capped at 60 (front wheels ~55 rad/s each, ~70 km/h): above that
-        // the damping no longer grows with speed.
-        let rate = (steer - self.steer_prev) / dt;
+        // The game's damping term with its smoothing switch (20261209
+        // getFFB 0x142467ef0, DAT_14673bcb1 = 1; 20260907 DAT_145c93be1):
+        // the rate of the game's steer, car+0x3c4 (20260907 car+0x3dc) - the
+        // wheel over the car's steer_lock, -1..1, + right (the rack stop
+        // 0x142478920 reads the same value against 0.94) - low-passed by
+        // 0.2 a 3 ms step (here scaled to this call's dt), times the
+        // wheel-speed factor 1.08 x 0.5 x |wFL + wFR| capped at 60 (~70 km/h)
+        // and PhysicsEngine+0x48 = the player's dynamic_damping. With the
+        // rack's sign (+ pushes the wheel left) it resists the motion.
+        let rate = if s.damp_old || s.old {
+            (steer - self.steer_prev) / dt
+        } else {
+            -(steer - self.steer_prev) / dt / i.lock.max(1e-3)
+        };
         let a = 1.0 - 0.8f32.powf(dt / 0.003);
         self.rate_f += (rate - self.rate_f) * a;
         let damp = (omega_front.abs() * 1.08 * 0.5).min(60.0) * self.rate_f * s.rate_damping;
@@ -424,9 +484,10 @@ impl Ffb {
         let m = ff_mult * 0.001;
         let gamma = if s.legacy { s.gamma.unwrap_or(1.0) } else { s.gamma.unwrap_or(car_gamma) };
         let out = if gamma == 1.0 { -f * m } else { -f.signum() * (m * f).abs().powf(gamma) };
-        // the fades take the speed's size (|velocity|); the old chain fed
-        // the signed forward speed, so backing up read as parked
-        let spd = if s.old { speed_kmh } else { speed_kmh.abs() };
+        // the fades take |velocity| (car+0x8d94); the old chain fed the
+        // signed forward speed, so backing up read as parked, and then its
+        // size, so a car sliding sideways read as slow
+        let spd = if s.old { speed_kmh } else if s.speed_old { speed_kmh.abs() } else { i.v_kmh };
         // updateFFB's low-speed fade (PhysicsEngine+0x68 / +0x6c)
         let low = if s.fade_kmh > 0.0 {
             s.fade_floor + (1.0 - s.fade_floor) * (spd / s.fade_kmh).clamp(0.0, 1.0)
@@ -446,11 +507,15 @@ impl Ffb {
             torque *= self.fade_k;
             self.fade_t -= dt;
         }
-        let torque = if torque.is_finite() {
+        // no slew in the game; evoview keeps one for a blown-up rack only
+        // (EVOVIEW_FFB_SLEW=1: always, as before)
+        let torque = if !torque.is_finite() {
+            0.0
+        } else if s.slew_old || s.old || hub_torque.abs() > BLOWUP_NM {
             let k = TORQUE_SLEW * dt;
             self.torque_prev + (torque - self.torque_prev).clamp(-k, k)
         } else {
-            0.0
+            torque
         };
         if !(torque.is_finite() && self.rack.is_finite() && self.rate_f.is_finite()) {
             self.reset();
@@ -488,6 +553,11 @@ impl Ffb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a car at `kmh` (forward, so |v| the same) with `rack` N m and ffMult 2
+    fn inp(rack: f32, kmh: f32) -> In {
+        In { rack, v_fwd_kmh: kmh, v_kmh: kmh.abs(), ff_mult: 2.0, ..Default::default() }
+    }
 
     #[test]
     fn soft_clip_bends_past_the_knee() {
@@ -538,7 +608,7 @@ mod tests {
     fn linear_in_torque_and_ffmult() {
         let s = Settings { min_damper: 0.0, damper_gain: 0.1, ..Default::default() };
         // settled past the torque slew limit
-        let settle = |f: &mut Ffb, kmh: f32| (0..100).map(|_| f.step(&s, 500.0, 0.0, 0.0, kmh, 2.0, 1.0, 0.003)).last().unwrap();
+        let settle = |f: &mut Ffb, kmh: f32| (0..100).map(|_| f.step(&s, &inp(500.0, kmh), 0.003)).last().unwrap();
         let mut a = Ffb::default();
         let o = settle(&mut a, 100.0);
         // -( -(500) x 0.9 ) ... out = 0.9 x 500 x 0.002
@@ -557,7 +627,7 @@ mod tests {
     #[test]
     fn reverse_fade() {
         let s = Settings { min_damper: 0.0, damper_gain: 1.0, ..Default::default() };
-        let settle = |f: &mut Ffb, s: &Settings, kmh: f32| (0..100).map(|_| f.step(s, 500.0, 0.0, 0.0, kmh, 2.0, 1.0, 0.003)).last().unwrap();
+        let settle = |f: &mut Ffb, s: &Settings, kmh: f32| (0..100).map(|_| f.step(s, &inp(500.0, kmh), 0.003)).last().unwrap();
         let o = settle(&mut Ffb::default(), &s, -20.0);
         assert!((o.force - 0.9 * 0.25).abs() < 1e-4, "{o:?}");
         assert!((o.damper - 0.7).abs() < 1e-6, "{o:?}");
@@ -568,28 +638,52 @@ mod tests {
         assert!((o.force - 0.45).abs() < 1e-4, "{o:?}");
     }
 
+    /// The rate damping resists the wheel's motion: turning the wheel left
+    /// (the road wheel's angle growing, + left) at speed pushes it right
+    /// (-), by the game's coefficient on the wheel over its lock; the old
+    /// term pushed along, smaller by the lock in radians.
+    #[test]
+    fn rate_damping_resists() {
+        let s = Settings { rate_damping: 0.2, ..Default::default() };
+        let run = |s: &Settings| {
+            let mut f = Ffb::default();
+            let mut o = Out::default();
+            for k in 0..200 {
+                // 0.5 rad/s of road wheel, lock 0.35 rad, wheels at 120 rad/s
+                let i = In { steer: 0.5 * 0.003 * k as f32, lock: 0.35, omega_front: 120.0, ..inp(0.0, 100.0) };
+                o = f.step(s, &i, 0.003);
+            }
+            o.raw
+        };
+        // 60 (capped) x 0.5 / 0.35 x 0.2 N m x 0.9 x 0.002
+        let new = run(&s);
+        assert!((new + 60.0 * 0.5 / 0.35 * 0.2 * 0.9 * 0.002).abs() < 1e-4, "{new}");
+        let old = run(&Settings { damp_old: true, ..s });
+        assert!((old - 60.0 * 0.5 * 0.2 * 0.9 * 0.002).abs() < 1e-4, "{old}");
+    }
+
     /// After a reset the force ramps from 0 to full over 1 s (333 steps of
     /// 3 ms), the damper untouched; EVOVIEW_FFB_FADEIN=0 skips it.
     #[test]
     fn fade_in_after_reset() {
         let s = Settings { min_damper: 0.0, damper_gain: 1.0, ..Default::default() };
         let mut f = Ffb::default();
-        for _ in 0..100 { f.step(&s, 500.0, 0.0, 0.0, 100.0, 2.0, 1.0, 0.003); }
+        for _ in 0..100 { f.step(&s, &inp(500.0, 100.0), 0.003); }
         f.start_fade_in(&s);
-        let o = f.step(&s, 500.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0.003);
+        let o = f.step(&s, &inp(500.0, 0.0), 0.003);
         assert_eq!(f.fade_k, 0.0);
         assert!((o.damper - 0.7).abs() < 1e-6, "{o:?}");
         // halfway: half of the parked 0.45
-        for _ in 0..166 { f.step(&s, 500.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0.003); }
+        for _ in 0..166 { f.step(&s, &inp(500.0, 0.0), 0.003); }
         assert!((f.fade_k - 0.498).abs() < 0.004, "{}", f.fade_k);
-        let o = (0..300).map(|_| f.step(&s, 500.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0.003)).last().unwrap();
+        let o = (0..300).map(|_| f.step(&s, &inp(500.0, 0.0), 0.003)).last().unwrap();
         assert_eq!(f.fade_k, 1.0);
         assert!((o.force - 0.45).abs() < 1e-4, "{o:?}");
         let off = Settings { fade_in: false, ..s };
         let mut g = Ffb::default();
-        for _ in 0..100 { g.step(&off, 500.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0.003); }
+        for _ in 0..100 { g.step(&off, &inp(500.0, 0.0), 0.003); }
         g.start_fade_in(&off);
-        let o = g.step(&off, 500.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0.003);
+        let o = g.step(&off, &inp(500.0, 0.0), 0.003);
         assert!((o.force - 0.45).abs() < 1e-4, "{o:?}");
     }
 
@@ -598,13 +692,21 @@ mod tests {
     fn nan_does_not_latch_and_spikes_are_slewed() {
         let s = Settings { gain: 1.0, ..Default::default() };
         let mut f = Ffb::default();
-        let o = f.step(&s, f32::NAN, 0.0, 0.0, 100.0, 2.0, 1.0, 0.016);
+        let o = f.step(&s, &inp(f32::NAN, 100.0), 0.016);
         assert_eq!(o.force, 0.0);
-        let o = f.step(&s, 100.0, 0.0, 0.0, 100.0, 2.0, 1.0, 0.016);
+        let o = f.step(&s, &inp(100.0, 100.0), 0.016);
         assert!(o.force.is_finite() && o.force != 0.0, "{o:?}");
         let mut g = Ffb::default();
-        let o = g.step(&s, 1e9, 0.0, 0.0, 100.0, 2.0, 1.0, 0.016);
+        let o = g.step(&s, &inp(1e9, 100.0), 0.016);
         assert!(o.force.abs() <= TORQUE_SLEW * 0.016 + 1e-6, "{o:?}");
+        // a big but finite step (a kerb) goes through at once, as in the
+        // game; EVOVIEW_FFB_SLEW=1 slews it
+        let mut h = Ffb::default();
+        let o = h.step(&s, &inp(400.0, 100.0), 0.003);
+        assert!((o.force - 0.72).abs() < 1e-4, "{o:?}");
+        let mut h = Ffb::default();
+        let o = h.step(&Settings { slew_old: true, ..s }, &inp(400.0, 100.0), 0.003);
+        assert!((o.force - TORQUE_SLEW * 0.003).abs() < 1e-4, "{o:?}");
         let mut e = Effects::default();
         e.step(&FxIn { speed: f32::NAN, ..Default::default() }, 0.003);
         e.step(&FxIn { speed: 20.0, kerb: (0.3, 0.5), ..Default::default() }, 0.003);
