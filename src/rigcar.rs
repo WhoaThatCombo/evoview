@@ -335,6 +335,14 @@ pub struct RigCar {
     fuel_mass_set: f32,
     /// the steer-brake controller's torque last step (+ RR, - RL)
     pub steer_brake_t: f32,
+    /// rear-wheel steer (rad, ours: + as the fronts' +) from the 4WS
+    /// controller, and its peaks for the pad print
+    pub rear_steer: f32,
+    pub rear_steer_pk: [f32; 2],
+    four_ws: Option<crate::evophys::DynCtrl>,
+    /// rear rack metres per radian when the rods aren't modelled (see
+    /// four_ws_rear_rpr)
+    rear_rpr: f32,
     pub steer_brake_pk: [f32; 2],
     /// the body aero maps, sampled at the live ride heights (lapsim::AeroMaps;
     /// only with EVOVIEW_RIG_AERO_LIVE=1, see aero_static)
@@ -631,6 +639,10 @@ impl RigCar {
             inertia_full: inertia,
             fuel_mass_set: p.fuel_l,
             steer_brake_t: 0.0,
+            rear_steer: 0.0,
+            rear_steer_pk: [0.0; 2],
+            four_ws: p.four_ws.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_4WS").is_none()),
+            rear_rpr: four_ws_rear_rpr(p),
             steer_brake_pk: [0.0; 2],
             damage: crate::damage::Damage::new(p.susp_damage, p.mass.to_bits() ^ (crate::envc::var("EVOVIEW_DAMAGE_SEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0x5eed))),
             phys: p.clone(),
@@ -1594,6 +1606,20 @@ impl RigCar {
                 brakes[k] -= pedal[k] * (1.0 - m[gi]);
             }
         }
+        // rear-wheel steering (FUN_1423fab20): the fronts' racks take
+        // -linearSteerRodRatio x the steer, the rears' the 4WS controller's
+        // output, both in rack metres. Our rack travel per radian has the
+        // geometry's sign, so the angle is -output / it (the game's front
+        // rack is minus ours); without the rods, the rears' is taken as
+        // minus the fronts' (rod ratio x 57.3), which puts the 992 / Temerario
+        // curves out of phase at low speed and in phase at high, as sold
+        if self.four_ws.is_some() {
+            let inp = self.ctrl_inputs();
+            let v = self.four_ws.as_mut().unwrap().step(&inp);
+            let rpr = self.links.as_ref().map_or(self.rear_rpr, |l| l.rack_per_rad(2));
+            self.rear_steer = if rpr.abs() > 1e-3 { -v / rpr } else { 0.0 };
+            self.rear_steer_pk = [self.rear_steer_pk[0].min(self.rear_steer), self.rear_steer_pk[1].max(self.rear_steer)];
+        }
         // brake torque vectoring (BrakesData f9 steerBrakeController,
         // FUN_1422d3410): >= 0 on the game's RR (ours 2), < 0 its RL (ours 3)
         if self.brakes.steer_brake.is_some() && crate::envc::var_os("EVOVIEW_NO_STEER_BRAKE").is_none() {
@@ -1795,7 +1821,7 @@ impl RigCar {
                     let toe_k = self.toe[ax] + self.toe_gain[ax] * (self.c[k].x - self.x_static[k]);
                     let toe = if k % 2 == 1 { -toe_k } else { toe_k };
                     // + a bent tie rod's (src/damage.rs)
-                    let steer = if ax == 0 { self.steer } else { 0.0 } + toe
+                    let steer = if ax == 0 { self.steer } else { self.rear_steer } + toe
                         + self.damage.toe(GAME_IX[k], self.links.as_ref().map_or(RACK_PER_RAD, |l| l.rack_per_rad(k)));
                     // with the rods the hub's own nose: steer, toe and bump
                     // steer are the linkage's
@@ -2147,7 +2173,7 @@ impl RigCar {
         if let Some(mut l) = self.links.take() {
             // the rack: steer on the fronts, the setup's toe on all four
             // (toe-in turns a left wheel's nose right)
-            let ang = [0usize, 1, 2, 3].map(|k| if k < 2 { self.steer } else { 0.0 } + if k % 2 == 1 { -self.toe[k / 2] } else { self.toe[k / 2] }
+            let ang = [0usize, 1, 2, 3].map(|k| if k < 2 { self.steer } else { self.rear_steer } + if k % 2 == 1 { -self.toe[k / 2] } else { self.toe[k / 2] }
                 + self.damage.toe(GAME_IX[k], l.rack_per_rad(k)));
             l.set_wheel_angles(ang);
             // walls() and body_ground() moved the chassis and changed its
@@ -2537,7 +2563,7 @@ impl RigCar {
         let ax = k / 2;
         let toe_k = self.toe[ax] + self.toe_gain[ax] * (self.c[k].x - self.x_static[k]);
         let toe = if k % 2 == 1 { -toe_k } else { toe_k };
-        (if ax == 0 { self.steer } else { 0.0 }) + toe + self.damage.toe(GAME_IX[k], self.links.as_ref().map_or(RACK_PER_RAD, |l| l.rack_per_rad(k)))
+        (if ax == 0 { self.steer } else { self.rear_steer }) + toe + self.damage.toe(GAME_IX[k], self.links.as_ref().map_or(RACK_PER_RAD, |l| l.rack_per_rad(k)))
     }
 
     /// The DRS key: open / shut (a car without DRS says so)
@@ -2891,6 +2917,9 @@ pub fn pad_test(rc: &mut RigCar) {
     let off = rc.origin() - x0;
     let fw0 = Vec3::new(0.0, 0.0, 1.0);
     println!("PAD launch drift: {:.2} m sideways over {:.0} m", (off - fw0 * off.dot(fw0)).length(), off.dot(fw0));
+    if let Some(l) = rc.links.as_ref() {
+        println!("PAD rack per rad FR FL RR RL: {:?}", [0, 1, 2, 3].map(|k| l.rack_per_rad(k)));
+    }
     println!("PAD fuel: {:.2} of {:.1} L burnt by the end of the launch ({:.1} s)", rc.fuel0 - rc.fuel_l, rc.fuel0, rc.t);
     println!("PAD launch: 0-100 {:?} s, 0-200 {:?} s (gear {}, {:.0} rpm; TC {})", t100, t200, rc.gear, rc.rpm, rc.tc.as_ref().map_or("none".to_string(), |t| format!("level {} of {}, {:?}", t.level, t.levels.len(), t.levels.get(t.level))));
     // EVOVIEW_PAD_TOP=1: on to top speed (60 s flat out)
@@ -2968,6 +2997,10 @@ pub fn pad_test(rc: &mut RigCar) {
         println!("PAD skidpad {kmh:.0} km/h, road-wheel steer {:.1} deg: lateral {:.2} g, body slip {:+.1} deg, speed now {:.0} km/h, loads {:?}, steer brake peaks RL {:.0} / RR {:.0} N m",
             steer.to_degrees(), ay, beta, rc.speed() * 3.6, rc.c.iter().map(|c| c.fz.round()).collect::<Vec<_>>(), -rc.steer_brake_pk[0], rc.steer_brake_pk[1]);
         rc.steer_brake_pk = [0.0; 2];
+        if rc.four_ws.is_some() {
+            println!("PAD skidpad rear steer {:+.2} .. {:+.2} deg (front {:+.2} deg)", rc.rear_steer_pk[0].to_degrees(), rc.rear_steer_pk[1].to_degrees(), rc.steer.to_degrees());
+            rc.rear_steer_pk = [0.0; 2];
+        }
     }
 }
 
@@ -3627,4 +3660,29 @@ fn stick_modes(base: crate::padassist::Params) -> Vec<(&'static str, crate::pada
         ("no guard", Params { rear_guard: 0.0, ..base }),
         ("pad assist", base),
     ]
+}
+
+/// The rear rack's metres per radian for 4WS when the rods aren't modelled.
+/// The game slides the rear tie rod by the controller's output with no sign
+/// of its own (every suspension's slot 0x30), so the steer direction is the
+/// geometry's, which evoview only has for double wishbones. The size is the
+/// front's (linearSteerRodRatio x 57.3); the sign is the one that steers
+/// the rears against the fronts at walking pace (10 km/h, 90 deg of wheel),
+/// as every 4WS car in the game does on the road - the Temerario, whose
+/// rods are modelled, comes out the same way.
+fn four_ws_rear_rpr(p: &crate::carphys::Physics) -> f32 {
+    let mag = (p.rod_ratio * 57.29578).max(0.05);
+    let Some(mut c) = p.four_ws.clone() else { return -mag };
+    let mut inp = crate::evophys::CtrlInputs([0.0; 33]);
+    inp.0[6] = 10.0;
+    inp.0[16] = 90.0;
+    inp.0[19] = 90.0 / p.steer_ratio.abs().max(1.0);
+    inp.0[5] = 90.0 / p.steer_lock_deg.max(1.0);
+    inp.0[15] = 1.0;
+    let mut v = 0.0;
+    for _ in 0..4000 {
+        v = c.step(&inp);
+    }
+    // rear angle = -v / rpr must be < 0 (against the fronts' +)
+    if v < 0.0 { -mag } else { mag }
 }

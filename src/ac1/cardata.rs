@@ -507,6 +507,8 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         steer_lock_deg: car.f32_or("CONTROLS", "STEER_LOCK", 360.0),
         steer_ratio: car.f32_or("CONTROLS", "STEER_RATIO", 14.0),
         ff_mult: car.f32_or("CONTROLS", "FFMULT", 0.0),
+        rod_ratio: 0.0,
+        four_ws: None,
         ff_gamma: 0.0,
         idle_rpm: idle,
         limiter_rpm: limiter,

@@ -192,6 +192,12 @@ pub struct Physics {
     /// SteerControlsData.ffMult: the game scales the rack force by
     /// ffMult * 0.001 before the wheel (Car::getFFB)
     pub ff_mult: f32,
+    /// SteerControlsData f4 linearSteerRodRatio: rack metres per road-wheel
+    /// degree (the game's front rack = -this x steer, FUN_1423fab20)
+    pub rod_ratio: f32,
+    /// SteeringSystemData f1 fourWSControllers (CarData f6): its output is
+    /// the rear rack's travel in metres (FUN_1423fab20)
+    pub four_ws: Option<crate::evophys::DynCtrl>,
     /// SteerControlsData f5 (named steerAssist in the proto): the car init
     /// stores it at car+0x8ca0, getFFB's output gamma (0 = 1, linear)
     pub ff_gamma: f32,
@@ -1747,6 +1753,8 @@ impl Physics {
             geo: [Geometry::empty(), Geometry::empty()],
             steer_lock_deg: 0.0,
             ff_mult: 0.0,
+            rod_ratio: 0.0,
+            four_ws: None,
             ff_gamma: 0.0,
             steer_ratio: 0.0,
             idle_rpm: 0.0,
@@ -1888,6 +1896,7 @@ impl Physics {
                     if let Some(x) = f32_of(&d, s, e, 1) { p.ff_mult = x; }
                     if let Some(x) = f32_of(&d, s, e, 2) { p.steer_lock_deg = x; }
                     if let Some(x) = f32_of(&d, s, e, 3) { p.steer_ratio = x; }
+                    if let Some(x) = f32_of(&d, s, e, 4) { p.rod_ratio = x; }
                     if let Some(x) = f32_of(&d, s, e, 5) { p.ff_gamma = x; }
                 }
                 23 => read_gearbox(&d, s, e, &mut p),
@@ -1970,6 +1979,9 @@ impl Physics {
         }
         if let Some((a, b)) = sub(&d, 0, d.len(), 7).and_then(|(a, b)| sub(&d, a, b, 3)) {
             p.edl = crate::evophys::Edl::read(&d, a, b);
+        }
+        if let Some((a, b)) = sub(&d, 0, d.len(), 6).and_then(|(a, b)| sub(&d, a, b, 1)) {
+            p.four_ws = Some(crate::evophys::DynCtrl::read(&d, a, b)).filter(|c| !c.is_empty());
         }
         if let Some((a, b)) = sub(&d, 0, d.len(), 15) {
             p.ers = crate::evophys::Ers::read(&d, a, b);
@@ -2127,7 +2139,7 @@ impl Physics {
                 }
             }
         }
-        for c in p.brakes.ebb_ctrls.iter_mut().chain(p.brakes.ebb_torque.iter_mut()).chain(p.brakes.steer_brake.iter_mut()) {
+        for c in p.brakes.ebb_ctrls.iter_mut().chain(p.brakes.ebb_torque.iter_mut()).chain(p.brakes.steer_brake.iter_mut()).chain(p.four_ws.iter_mut()) {
             for st in &mut c.stages {
                 if st.input != 17 && !st.lut_path.is_empty() {
                     st.lut = read_curve_path(vfs, &st.lut_path);

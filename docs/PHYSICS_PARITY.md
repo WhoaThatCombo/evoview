@@ -38,7 +38,6 @@ with a stated simplification; **missing** = not modelled yet.
 | Turbo + controllers | many | done | controllers stepped by the game's evaluator (0x1423ec990): filters, Add/Mult, limits, all inputs |
 | Engine damage (rpm/turbo) | 7 | done as the game | an impact over 180 km/h x rate kills the engine (FUN_14222c1f0 -> FUN_14237a190). EngineDamageData (rpm / boost thresholds and K, EngineData f27 at +0xb0) has no runtime reader: lifeLeft (engine+0x2a8) is only ever set to 100 (reset, 0x14237b... lines 8025090-8025116) or -101 (dead) and tested <= 0, so the game does no over-rev / boost wear |
 | Fatigue / lifeLeft | 1 | n/a (inactive in the game) | RX-7 FD's EngineData f30-33 set up an S-N object at engine+0x2b0 (FUN_14237b590: A = 10^log10_a, b = log10 A / log10 max_stress, FUN_1423f02a0); the damage step FUN_1423f03e0 (health -= 100 / (A s^-b) per cycle, s > max = instant) is fed only by the cycle counter FUN_1423f0460 from FUN_1423f7290 (another object) and the 0x10d8 / 0x38-stride objects - nothing steps the engine's. lifeLeft is never decremented either. Nothing to port |
-| Electric motor + battery | 2 | missing | Junior, A290 |
 
 ## Drivetrain
 
@@ -97,7 +96,7 @@ All of the 2026-12 tyre rows on against all off (their EVOVIEW_NO_* set), pad (0
 | Collision damage zones | done | FUN_14222c1f0: 0.1 x rate x closing km/h (> 5) on front/rear/left/right + centre; walls, AI, online and traffic contacts |
 | Suspension damage (bent tie rod) | done | FUN_142435f60 / FUN_1424360e0: min((zone mean - minVelocity) x gain, max) m of rack offset, random side |
 | Damper / undertray damage | missing | undertray: FUN_142407b30 books box-collider ground contacts into four zones at car+0x4c0 (read as 100 - value by FUN_142407e90); no effect on the car found. Dampers: no code found |
-| 4WS controllers | missing | field on all cars; check which actually steer the rears |
+| 4WS controllers | 7 | done | SteeringSystemData f1 fourWSControllers (RS 6, Purosangue, Huracan STO, Temerario, RX-7, AMG GT 63, 992 GT3 RS). FUN_1423fab20: the fronts' racks take -linearSteerRodRatio x the steer, the rears' the controller's output, both in rack metres; every suspension's steer setter (slot 0x30, e.g. FUN_1424360e0) slides the tie rod's body end along x by it, clamped to steer_lock x rod ratio / steerRatio. With modelled rods (double wishbones) the rear angle is the rods'; otherwise the rack per radian is the front's size with the sign that steers the rears against the fronts at 10 km/h (the Temerario's rods agree). Off while car+0x9310 is set (unidentified). Pad: 992 -3.7 deg at low speed and nothing above 60 km/h, RS 6 -4.9 deg low / +0.2 deg fast, Temerario under 0.3 deg. The 992's rear size is a guess (rod ratio from the front). EVOVIEW_NO_4WS=1 off. |
 | Active dampers | missing | performance modes only |
 
 ## Checks (M4 GT3, Imola pad test)
