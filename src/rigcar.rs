@@ -1425,13 +1425,7 @@ impl RigCar {
             if self.lc.as_ref().map_or(false, |l| l.state == 2) {
                 self.tc_mult = self.lc_gas.unwrap_or(1.0);
             } else if let Some(tc) = self.tc.as_mut().filter(|_| self.tc_on) {
-                let (mut sr, mut al) = (0.0f32, 0.0f32);
-                for k in 0..4 {
-                    if sh[k] > 0.0 {
-                        sr = sr.max(self.c[k].sr);
-                        al = al.max(self.c[k].alpha.abs());
-                    }
-                }
+                let (sr, al) = tc_wheel_inputs(self.phys.traction, sh, self.c.map(|c| c.sr), self.c.map(|c| c.alpha), tc_awd_all());
                 let v = self.v.length();
                 self.tc_mult = tc.step(DT, v, sr, al, self.thr, oversteer, yaw_acc);
                 // say when TC takes power (it cuts harder as the rear's
@@ -2028,26 +2022,9 @@ impl RigCar {
         let launch = self.cl.auto_forced || self.assists.clutch_start || (pedal.is_none() && kb_clutch());
         if auto.is_none() && launch {
             let (lo, hi) = (self.cl.auto_min_rpm, self.cl.auto_max_rpm.max(self.cl.auto_min_rpm + 1.0));
-            let target = match self.gear {
-                // reverse and 1st: engage across the rpm window
-                -1 | 1 => ((rpm - lo) / (hi - lo)).clamp(0.0, 1.0),
-                // neutral at a standstill: in only with some throttle
-                0 if kmh < 5.0 => {
-                    let t = if self.thr > 0.2 { 1.0 } else { 0.0 };
-                    self.ac_value = t;
-                    t
-                }
-                0 => 1.0,
-                // every other gear: engaged, open below the window (no stall)
-                _ => if rpm < lo { 0.0 } else { 1.0 },
-            };
-            // ~1 / s travel (the object's rate, 1.0 at init)
-            let step = dt;
-            self.ac_value = if (target - self.ac_value).abs() >= step {
-                self.ac_value + step * (target - self.ac_value).signum()
-            } else {
-                target
-            };
+            // the window in R / 1st, the anti-stall in the other gears
+            // (`auto_clutch_rpm`)
+            self.ac_value = auto_clutch_rpm(self.ac_value, self.gear, rpm, kmh, self.thr, lo, hi, dt, autoclutch_rate_old());
             // open while held on the brakes at a standstill - unless the
             // automatic box is in reverse, where the brake key is the gas
             // (it held the clutch open: no car could back out of a wall)
@@ -4893,6 +4870,128 @@ fn gas_pipe_old() -> bool {
     *V.get_or_init(|| crate::envc::var("EVOVIEW_GAS_PIPE_OLD").is_ok_and(|v| v != "0"))
 }
 
+/// The TC's wheel inputs as the 20261209 car step gathers them
+/// (FUN_14247a350, 0x14247a6e8..0x14247aa4c, after each tyre's step): the
+/// largest slip ratio (signed, from 0: braking slips never count) and the
+/// largest |slip angle| over the wheels it reads. A 2WD car (DrivetrainData
+/// tractionType 0 RWD / 1 FWD, drivetrain+0x1150) reads the wheels whose
+/// driven flag (tyre+0x8d8, set by the drivetrain init per traction type:
+/// 20260907 FUN_1422e3430) is on; every AWD type (2 FourWD, 3 AWD, 4 AWDF)
+/// reads the two rears only. The 20260907 car step (FUN_142236d40) read all
+/// driven wheels, as evoview did. Wheels here 0 / 1 front, 2 / 3 rear;
+/// `driven` evoview's drive shares (the old path's test).
+/// `all` (EVOVIEW_TC_AWD_ALL=1): every driven wheel, the old behaviour.
+pub(crate) fn tc_wheel_inputs(traction: u32, driven: [f32; 4], sr: [f32; 4], alpha: [f32; 4], all: bool) -> (f32, f32) {
+    let (mut s, mut a) = (0.0f32, 0.0f32);
+    for k in 0..4 {
+        let reads = if all {
+            driven[k] > 0.0
+        } else {
+            match traction {
+                0 => k >= 2,
+                1 => k < 2,
+                _ => k >= 2,
+            }
+        };
+        if reads {
+            s = s.max(sr[k]);
+            a = a.max(alpha[k].abs());
+        }
+    }
+    (s, a)
+}
+
+/// EVOVIEW_TC_AWD_ALL=1: the TC reads every driven wheel on an AWD car
+/// (the 20260907 build; evoview before), not the 20261209's two rears
+fn tc_awd_all() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_TC_AWD_ALL").is_ok_and(|v| v != "0"))
+}
+
+/// The AutoClutch's rpm logic, 20261209 FUN_14268e8d0 (20260907
+/// FUN_1423fc890), past its early exits (a shift profile playing, launch
+/// control launching, car+0xe00 == 1, neither launch nor forcedOn): `value`
+/// the object's clutch (+0x1a0, 1 engaged), `gear` evoview's (-1 R, 0 N, 1
+/// 1st; the game's index car+0x1834 is 0 R, 1 N, 2 1st), `rpm` the engine's
+/// (drivetrain+0x10 rad/s), `lo` / `hi` AutoClutchData min_rpms / max_rpms,
+/// rate 1 / s (+8, the init's 1.0). Returns the new value before the
+/// brake-at-a-standstill test.
+///   R / 1st: inside the window the value IS (rpm - lo) / (hi - lo) at once;
+///     over it the value closes at the rate; under lo it is 0 at once.
+///   N: 1 at once with gas > 0.2 under 5 km/h, 0 at once without; rolling
+///     it closes at the rate.
+///   Other gears: closes at the rate; under lo it is 0 at once (the
+///     anti-stall: a spin or a stop in gear never drags the engine down).
+/// `old` (EVOVIEW_AUTOCLUTCH_RATE_OLD=1): evoview's earlier reading, the
+/// window and the anti-stall also eased at 1 / s - a car spinning in 4th
+/// still had the clutch half in 0.5 s later and stalled.
+pub(crate) fn auto_clutch_rpm(value: f32, gear: i32, rpm: f32, kmh: f32, gas: f32, lo: f32, hi: f32, dt: f32, old: bool) -> f32 {
+    let mut v = value;
+    let target = if old {
+        match gear {
+            -1 | 1 => ((rpm - lo) / (hi - lo)).clamp(0.0, 1.0),
+            0 if kmh < 5.0 => {
+                let t = if gas > 0.2 { 1.0 } else { 0.0 };
+                v = t;
+                t
+            }
+            0 => 1.0,
+            _ => if rpm < lo { 0.0 } else { 1.0 },
+        }
+    } else {
+        match gear {
+            -1 | 1 => {
+                let mut t = 1.0;
+                if lo <= rpm && rpm <= hi {
+                    t = (rpm - lo) / (hi - lo);
+                    v = t;
+                }
+                if hi < rpm {
+                    t = 1.0;
+                }
+                if rpm < lo {
+                    v = 0.0;
+                    t = 0.0;
+                }
+                t
+            }
+            0 => {
+                if kmh < 5.0 {
+                    if gas <= 0.2 {
+                        v = 0.0;
+                        0.0
+                    } else {
+                        v = 1.0;
+                        1.0
+                    }
+                } else {
+                    1.0
+                }
+            }
+            _ => {
+                if rpm < lo {
+                    v = 0.0;
+                    0.0
+                } else {
+                    1.0
+                }
+            }
+        }
+    };
+    let step = dt;
+    if step <= (target - v).abs() {
+        if target <= v { v - step } else { v + step }
+    } else {
+        target
+    }
+}
+
+/// EVOVIEW_AUTOCLUTCH_RATE_OLD=1: see `auto_clutch_rpm`
+fn autoclutch_rate_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_AUTOCLUTCH_RATE_OLD").is_ok_and(|v| v != "0"))
+}
+
 /// EVOVIEW_TC_LAG_OLD=1: the TC's gas multiplier scales the throttle only;
 /// the game (FUN_14262e920) multiplies the lag state itself, so a cut is
 /// given back at the map's lag_up rate
@@ -6267,21 +6366,23 @@ pub fn steady_test(rc: &mut RigCar) {
             // EVOVIEW_STEADY_TRACE=<period s>: one line per period (diagnostic
             // only): yaw rate, sideslip, each rear tyre's slip angle / Fy /
             // Fz / Fx / Mz / wheel speed, the fronts' sums, gear, rpm, TC,
-            // and the aero (body frame: up force, drag, side force; moments
-            // about the CG: pitch x, yaw y, roll z) as held this step
+            // the aero (body frame: up force, drag, side force; moments
+            // about the CG: pitch x, yaw y, roll z) as held this step, the
+            // rears' slip ratios, the clutch (1 engaged) and whether the
+            // engine runs
             if let Some(p) = trace_period() {
                 if i % ((p / DT).round().max(1.0) as usize) == 0 {
                     let c4 = &rc.c;
                     let rt = rc.rot().transpose();
                     let (af, at) = (rt * (rc.aero_hold[0].0 + rc.aero_hold[1].0), rt * (rc.aero_hold[0].1 + rc.aero_hold[1].1));
                     let (af1, at1) = (rt * rc.aero_hold[1].0, rt * rc.aero_hold[1].1);
-                    println!("STRACE {kmh:.0}/{deg:.1} t {t:.3} v {:.2} r {:+.4} beta {:+.3} thr {thr:.3} st {:.3} | aF {:+.3} {:+.3} aR {:+.3} {:+.3} | FyF {:.0} FyR {:.0} {:.0} | FzF {:.0} {:.0} FzR {:.0} {:.0} | FxR {:.0} {:.0} | MzF {:.0} {:.0} MzR {:.0} {:.0} | wR {:.2} {:.2} | gear {} rpm {:.0} tc {:.3} os {:+.2} | aero up {:.0} drag {:.0} side {:.0} Mx {:.0} My {:.0} Mz {:.0} | rearpts up {:.0} Mx {:.0}",
+                    println!("STRACE {kmh:.0}/{deg:.1} t {t:.3} v {:.2} r {:+.4} beta {:+.3} thr {thr:.3} st {:.3} | aF {:+.3} {:+.3} aR {:+.3} {:+.3} | FyF {:.0} FyR {:.0} {:.0} | FzF {:.0} {:.0} FzR {:.0} {:.0} | FxR {:.0} {:.0} | MzF {:.0} {:.0} MzR {:.0} {:.0} | wR {:.2} {:.2} | gear {} rpm {:.0} tc {:.3} os {:+.2} | aero up {:.0} drag {:.0} side {:.0} Mx {:.0} My {:.0} Mz {:.0} | rearpts up {:.0} Mx {:.0} | srR {:+.3} {:+.3} clutch {:.3} running {}",
                         rc.speed() * 3.6, rc.w.dot(rc.up()), rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees(), st.to_degrees(),
                         c4[1].alpha.to_degrees(), c4[0].alpha.to_degrees(), c4[3].alpha.to_degrees(), c4[2].alpha.to_degrees(),
                         c4[0].fy + c4[1].fy, c4[3].fy, c4[2].fy, c4[1].fz, c4[0].fz, c4[3].fz, c4[2].fz, c4[3].fx, c4[2].fx,
                         c4[1].mz, c4[0].mz, c4[3].mz, c4[2].mz, c4[3].omega, c4[2].omega,
                         rc.gear, rc.rpm, rc.tc_cut(), rc.oversteer.to_degrees(),
-                        af.y, af.z, af.x, at.x, at.y, at.z, af1.y, at1.x);
+                        af.y, af.z, af.x, at.x, at.y, at.z, af1.y, at1.x, c4[3].sr, c4[2].sr, rc.clutch_in, rc.running);
                 }
             }
             if t >= 8.0 {

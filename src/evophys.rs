@@ -1170,7 +1170,12 @@ impl Tc {
             7 => {
                 if let Some((x, y)) = v.range() {
                     let g = |n| f32_at(d, x, y, n).unwrap_or(0.0);
-                    out.levels.push([g(1), g(2), g(3).to_radians(), g(4), g(5), g(6), g(7).to_radians()]);
+                    // the init (FUN_142633100) turns the two angles to radians
+                    // with its own 0.017453 (DAT_143481000), a hair under
+                    // pi / 180: a slip angle right at the activation angle
+                    // is past it. EVOVIEW_TC_DEG_OLD=1: pi / 180
+                    let rad = |d: f32| if crate::envc::var_os("EVOVIEW_TC_DEG_OLD").is_some() { d.to_radians() } else { d * 0.017453 };
+                    out.levels.push([g(1), g(2), rad(g(3)), g(4), g(5), g(6), rad(g(7))]);
                 }
             }
             1 => out.has_tc2 = v.f32() != 0.0,

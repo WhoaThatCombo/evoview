@@ -143,6 +143,8 @@ mod sctm_xcheck;
 mod tyretherm_xcheck;
 #[cfg(test)]
 mod brakexc;
+#[cfg(test)]
+mod tcxc;
 mod tyretherm;
 mod ffb;
 mod wheel;
