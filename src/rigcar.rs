@@ -243,6 +243,8 @@ pub struct RigCar {
     therm_model: bool,
     /// EVOVIEW_SCTM_GRIP_OUT: grip 1 into SCTM, the forces scaled after
     sctm_grip_out: bool,
+    /// EVOVIEW_TYRE_SPEED3D=1: SCTM p[4] = the contact's 3-D speed (old)
+    tyre_speed3d: bool,
     /// the tyres' aligning moment acts on the car (EVOVIEW_TYRE_MZ=0: off)
     tyre_mz: bool,
     /// EVOVIEW_NO_RR=1: no rolling resistance on the wheels
@@ -914,6 +916,7 @@ impl RigCar {
             // is judged on the wheel.
             therm_model: crate::envc::var("EVOVIEW_TYRE_T_MODEL").map_or(false, |v| v != "0"),
             sctm_grip_out: crate::envc::var_os("EVOVIEW_SCTM_GRIP_OUT").is_some(),
+            tyre_speed3d: crate::envc::var_os("EVOVIEW_TYRE_SPEED3D").is_some(),
             tyre_mz: crate::envc::var("EVOVIEW_TYRE_MZ").map_or(true, |v| v != "0"),
             no_rr: crate::envc::var_os("EVOVIEW_NO_RR").is_some(),
             relax: crate::envc::var_os("EVOVIEW_NO_RELAX").is_none(),
@@ -2963,9 +2966,17 @@ impl RigCar {
                     // EVOVIEW_SCTM_GRIP_OUT=1: the old way (grip 1 into the
                     // model, the forces scaled after).
                     let grip_out = self.sctm_grip_out;
+                    // p[4], the speed the falloff's slip speed and the
+                    // trail's fade-in read: the tyre step writes
+                    // sqrt(vlong^2 + vlat^2) of the contact in the tyre's
+                    // plane (20261209 FUN_14261ca80 -> tyre+0xa78, from
+                    // +0x6d0 / +0x6c0; 20260907 FUN_14236b450 +0xa30), not
+                    // the 3-D speed with the normal part.
+                    // EVOVIEW_TYRE_SPEED3D=1: the 3-D speed (old)
+                    let tyre_speed = if self.tyre_speed3d { vc.length() } else { (vl * vl + vt * vt).sqrt() };
                     let solve = |sr: f32| {
                         let g_in = if grip_out { 1.0 } else { grip };
-                        let mut o = t.solve(&Input { fz, alpha, sr, camber, speed: vc.length(), grip: g_in, wet, temp, core_temp, grain, wear: blister, pressure, conc, ..Default::default() });
+                        let mut o = t.solve(&Input { fz, alpha, sr, camber, speed: tyre_speed, grip: g_in, wet, temp, core_temp, grain, wear: blister, pressure, conc, ..Default::default() });
                         if grip_out {
                             o.fx *= grip;
                             o.fy *= grip;

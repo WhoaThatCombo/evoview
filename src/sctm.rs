@@ -86,9 +86,10 @@ pub struct Sctm {
     pub grain_factor: f32,
     /// SCTM +0x3c (ctor 0.1): both slip stiffnesses x (1 + it x p[10]),
     /// p[10] = pressure / ideal - 1 (the tyre step's local_208). Read from
-    /// TyresPressureData f1 pressure_limit_angle_gain - by its name (the
-    /// limit angle is what the stiffness inverts); the copy itself was not
-    /// found in the exe. Kunos compounds: 0.25.
+    /// TyresPressureData f1 pressure_limit_angle_gain (20261209: the compound
+    /// init FUN_14261b140 reads it raw into tyre+0x100, the copy
+    /// FUN_142622250 moves it to SCTM+0x44; an absent field is 0 there, 0.1
+    /// here - no shipped compound lacks it). Kunos compounds: 0.25.
     pub pressure_gain: f32,
     /// TyresData radius (m) and vertical rate (N/m, + progressive N/m^2),
     /// for the contact patch length

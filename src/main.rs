@@ -137,6 +137,8 @@ mod pits;
 mod laps;
 mod lapsim;
 mod sctm;
+#[cfg(test)]
+mod sctm_xcheck;
 mod tyretherm;
 mod ffb;
 mod wheel;
