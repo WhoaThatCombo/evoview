@@ -4053,6 +4053,29 @@ pub fn pad_test(rc: &mut RigCar) {
         }
         println!("PAD speed trap {top:.1} km/h at {:.0} m (DRS {}, aero {:?})", rc.origin().z + 1800.0, if rc.drs_open { "open" } else { "shut" }, rc.live_aero());
     }
+    // EVOVIEW_PAD_COAST=1: a coast-down in neutral from 150 km/h at the
+    // pad's start (drag and the tyres' rolling resistance only), then stop
+    if crate::envc::var_os("EVOVIEW_PAD_COAST").is_some() {
+        rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
+        rc.v = rc.forward() * (150.0 / 3.6);
+        for k in 0..4 {
+            rc.c[k].omega = 150.0 / 3.6 / rc.radius(k).max(0.2);
+        }
+        rc.gear = 0;
+        run(rc, &mut acc, Controls::default(), 0.5);
+        let (v0, p0) = (rc.speed() * 3.6, rc.origin());
+        let mut marks = Vec::new();
+        let mut t = 0.0;
+        while t < 40.0 && rc.speed() * 3.6 > 30.0 {
+            run(rc, &mut acc, Controls::default(), 0.05);
+            t += 0.05;
+            if [10.0f32, 20.0, 30.0].iter().any(|m| (t - m).abs() < 0.025) {
+                marks.push(format!("{t:.0} s {:.1} km/h", rc.speed() * 3.6));
+            }
+        }
+        println!("PAD coast-down from {v0:.1} km/h in neutral: {} ; to {:.0} km/h in {t:.1} s over {:.0} m", marks.join(", "), rc.speed() * 3.6, (rc.origin() - p0).length());
+        return;
+    }
     // brake from here to a stop, straight
     let p0 = rc.origin();
     let v0 = rc.speed() * 3.6;
