@@ -134,12 +134,29 @@ pub struct Carcass {
     /// the field is new since the 20260907 build). 0.0007 on most compounds:
     /// +14 % at 200 rad/s.
     pub rate_speed_gain: f32,
+    /// TyresCamberData f2 camberVerticalKRangeDeg (in radians here, as the
+    /// loader stores it: x 0.017453, tyre+0x270 / +0x2a0) and f3
+    /// camberVerticalKGain (+0x274 / +0x2a4): the radial rate x (1 + gain x
+    /// smoothstep(|camber| / range)). Stock: 5-8 deg, -0.1 - a tyre leaned
+    /// 3.5 deg of 6 is 6 % softer.
+    pub camber_vk_range: f32,
+    pub camber_vk_gain: f32,
 }
 
 impl Carcass {
     fn read(td: &[u8]) -> Carcass {
         let f = |m: u32, f: u32| sub(td, m).and_then(|(c, e)| f32_at(td, c, e, f)).unwrap_or(0.0);
-        Carcass { rate_speed_gain: f(3, 33) }
+        Carcass { rate_speed_gain: f(3, 33), camber_vk_range: f(7, 2) * 0.017453, camber_vk_gain: f(7, 3) }
+    }
+
+    /// The radial rate's camber factor (FUN_14236e6d0 / FUN_14261ffd0), for
+    /// the tyre's camber to the ground in radians.
+    pub fn camber_rate(&self, camber: f32) -> f32 {
+        if self.camber_vk_range <= 0.0 {
+            return 1.0;
+        }
+        let x = (camber.abs() / self.camber_vk_range).clamp(0.0, 1.0);
+        1.0 + (3.0 - 2.0 * x) * x * x * self.camber_vk_gain
     }
 
     /// The radial rate's spin factor (FUN_14261ffd0): 1 + rate_speed_gain |w|.

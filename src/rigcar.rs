@@ -181,6 +181,9 @@ pub struct RigCar {
     /// the radial rate stiffens with wheel spin, TyresData rate_speed_gain
     /// (EVOVIEW_NO_RATE_SPEED=1: off)
     rate_speed: bool,
+    /// the radial rate changes with camber, TyresCamberData
+    /// camberVerticalKRangeDeg / camberVerticalKGain (EVOVIEW_NO_CAMBER_K=1: off)
+    camber_k: bool,
     /// when the last hard wall hit / TC cut was printed
     last_wall_log: f32,
     /// EVOVIEW_TYRE_CONTACT=old: the tyre stands on the centre triangle's
@@ -480,6 +483,7 @@ impl RigCar {
             no_rr: crate::envc::var_os("EVOVIEW_NO_RR").is_some(),
             relax: crate::envc::var_os("EVOVIEW_NO_RELAX").is_none(),
             rate_speed: crate::envc::var_os("EVOVIEW_NO_RATE_SPEED").is_none(),
+            camber_k: crate::envc::var_os("EVOVIEW_NO_CAMBER_K").is_none(),
             last_wall_log: -1.0,
             ev: crate::collide::Events::from_env(),
             old_contact: crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() == Ok("old"),
@@ -1571,10 +1575,23 @@ impl RigCar {
                 if defl > 0.0 {
                     self.c[k].on_ground = true;
                     let ddot = -hub_v.dot(n);
-                    // the radial rate moves with the tyre's pressure
+                    // the wheel's camber to the body: static + the linkage's
+                    // gain with bump; then the body's roll to the ground
+                    // tilts both tops toward the low side (the tyre frame's
+                    // lateral axis is the car's left: a top leaning inward
+                    // is + on the right, - on the left)
+                    // the rods tilt the hub itself: then only the static camber
+                    let cb = self.camber[ax] + if kn.is_some() { 0.0 } else { self.camber_gain[ax] * (self.c[k].x - self.x_static[k]) };
+                    let lat = kn.map_or(r * Vec3::X, |kn| kn.rot * Vec3::X);
+                    let roll = lat.dot(n).clamp(-1.0, 1.0).asin();
+                    let camber = if k % 2 == 1 { cb } else { -cb } - roll;
+                    // the radial rate (FUN_14236e6d0 / FUN_14261ffd0): the
+                    // data's, softer leaned over (camberVerticalK), moved by
+                    // the pressure and the carcass temperature
+                    let cam_k = if self.camber_k { t.carcass.camber_rate(camber) } else { 1.0 };
                     let rate = match (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
-                        (Some(d), Some(th)) => th.spring_rate(d, t.rate),
-                        _ => t.rate,
+                        (Some(d), Some(th)) => th.spring_rate(d, t.rate, cam_k),
+                        _ => t.rate * cam_k,
                     };
                     // and with the wheel's spin (FUN_14261ffd0: the whole
                     // rate x (1 + rate_speed_gain |w|); the progressive
@@ -1634,16 +1651,6 @@ impl RigCar {
                     let mut grip = ground.grip_wet(h.surf, wet) * crate::rain::rubber_grip(wet);
                     // sand (surface_type 4): the game's rolling resistance x10
                     let rr_k = if ground.kind(h.surf) == 4 { 10.0 } else { 1.0 };
-                    // the wheel's camber to the body: static + the linkage's
-                    // gain with bump; then the body's roll to the ground
-                    // tilts both tops toward the low side (the tyre frame's
-                    // lateral axis is the car's left: a top leaning inward
-                    // is + on the right, - on the left)
-                    // the rods tilt the hub itself: then only the static camber
-                    let cb = self.camber[ax] + if kn.is_some() { 0.0 } else { self.camber_gain[ax] * (self.c[k].x - self.x_static[k]) };
-                    let lat = kn.map_or(r * Vec3::X, |kn| kn.rot * Vec3::X);
-                    let roll = lat.dot(n).clamp(-1.0, 1.0).asin();
-                    let camber = if k % 2 == 1 { cb } else { -cb } - roll;
                     // the compound's thermal performance curve
                     let mut temp = f32::NAN;
                     let mut core_temp = f32::NAN;

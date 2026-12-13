@@ -80,7 +80,7 @@ with a stated simplification; **missing** = not modelled yet.
 | Damping modes (threshold, speed, deflection) | missing | |
 | Pressure reference | done | TyresPressureData f6 -> tyre+0xe4 (+0x110 in 20261209). setCompound FUN_142370760 / FUN_142622250 and the reset FUN_142370f30 / FUN_142622a60 start the tyre at it: the pressure when the setup gives none. The spring and grip terms stay on idealPressure. tyretherm.rs `Data::start_p`, pits.rs; EVOVIEW_NO_PRESSURE_REF=1 off. Pad: unchanged (4.30 / 10.80 / 109.3 / 1.46) |
 | Kerb pressure loss | missing | |
-| camberVerticalK | missing | |
+| camberVerticalK | done | TyresCamberData f2 / f3. The rate function FUN_14236e6d0 / FUN_14261ffd0: rate x (1 + gain x smoothstep(\|camber\| / range)) (range in rad at tyre+0x270 / +0x2a0, gain +0x274 / +0x2a4; stock 5-8 deg, -0.1), and in the same function + verticalSpringK x core T (TyresThermalPatchData f1, stock 30-52 N/m per C). sctm.rs `Carcass::camber_rate`, tyretherm.rs `Tyre::spring_rate`; EVOVIEW_NO_CAMBER_K=1, EVOVIEW_NO_THERM_K=1 off. Pad: 4.30 / 10.80 / 109.3 / 1.46 -> 4.30 / 10.80 / 109.1 / 1.46 (skidpad 160 km/h 1.56 -> 1.57 g) |
 | Blistering | missing | |
 
 ## Chassis

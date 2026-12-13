@@ -110,6 +110,10 @@ pub struct Data {
     pub spring_curve: Vec<(f32, f32)>,
     /// TyresPressureData f1 pressure_limit_angle_gain
     pub limit_gain: f32,
+    /// TyresThermalPatchData f1 verticalSpringK (tyre+0x2dc; N/m per deg C
+    /// of core temperature on the radial rate, FUN_14236e6d0).
+    /// EVOVIEW_NO_THERM_K=1: 0
+    pub v_spring_k: f32,
 }
 
 impl Data {
@@ -218,6 +222,7 @@ impl Data {
             spring_gain,
             spring_curve: spath.map(|p| curve(&p)).unwrap_or_default(),
             limit_gain,
+            v_spring_k: if crate::envc::var_os("EVOVIEW_NO_THERM_K").is_none() { g.get(&1).copied().unwrap_or(0.0) } else { 0.0 },
         })
     }
 }
@@ -392,20 +397,22 @@ impl Tyre {
     }
 
     /// The radial spring rate (N/m) at this pressure, from the tyre's own
-    /// `rate` (FUN_14236e6d0): pressureSpringCurve(P) when the data has one,
-    /// else rate + (P - ideal) x pressureSpringGain. A blown tyre keeps the
-    /// plain rate (its change is the rim radius). Not ported: the game's
-    /// speed stiffening (smoothstep(|v| / tyre+0x270) x tyre+0x274; fields
-    /// unidentified).
-    pub fn spring_rate(&self, d: &Data, rate: f32) -> f32 {
+    /// `rate` (FUN_14236e6d0; FUN_14261ffd0 in the 20261209 build):
+    ///   pressureSpringCurve(P) x cam + verticalSpringK x T   with a curve,
+    ///   rate x cam + (P - ideal) x pressureSpringGain + verticalSpringK x T
+    /// `cam` the camber factor (sctm.rs Carcass::camber_rate), T the core
+    /// temperature in C (tyre+0x6e0; verticalSpringK 40: +3 kN/m at 80 C).
+    /// A blown tyre keeps the plain rate (its change is the rim radius).
+    pub fn spring_rate(&self, d: &Data, rate: f32, cam: f32) -> f32 {
+        let hot = d.v_spring_k * self.core as f32;
         if self.blown || d.ideal_p <= 0.0 {
-            return rate;
+            return rate * cam + hot;
         }
         let p = self.pressure_raw().max(0.0);
         if !d.spring_curve.is_empty() {
-            return lut(&d.spring_curve, p).max(0.0);
+            return lut(&d.spring_curve, p).max(0.0) * cam + hot;
         }
-        (rate + (p - d.ideal_p) * d.spring_gain).max(rate * 0.2)
+        (rate * cam + (p - d.ideal_p) * d.spring_gain + hot).max(rate * 0.2)
     }
 
     /// The tyre model's pressure input p[10]: pressure / ideal - 1 (0 when
@@ -553,7 +560,7 @@ mod tests {
                rim_radius: 0.23, blanket: 0.0, gain_d: 0.0025, ideal_p: 27.0, p_ref: 0.0, flat_spot_k: 0.1, explosion_t: 450.0, brake_transfer: 0.0007,
                tread_mm: 3.0, tread_k: 6.0, wear_imo: 4.0, wear_curve: vec![(0.0, 0.0), (0.1, 80.0), (1.0, 95.0), (2.9, 100.0), (3.0, 99.0)],
                fz0: 4000.0, grain_gain: 0.47, grain_gamma: 0.47, grain_sa_gain: 0.565, grain_sa_gamma: 0.845, grain_sa_th: 10.6, grain_factor: 0.001,
-               curve: vec![(0.0, 0.8), (70.0, 1.0), (105.0, 1.0), (140.0, 0.9)], rr: None, rr_p_gain: 0.0, spring_gain: 0.0, spring_curve: Vec::new(), limit_gain: 0.0 }
+               curve: vec![(0.0, 0.8), (70.0, 1.0), (105.0, 1.0), (140.0, 0.9)], rr: None, rr_p_gain: 0.0, spring_gain: 0.0, spring_curve: Vec::new(), limit_gain: 0.0, v_spring_k: 0.0 }
     }
 
     #[test]
