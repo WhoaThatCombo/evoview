@@ -950,7 +950,10 @@ impl RigCar {
             toe_gain: [0, 1].map(|ax| if crate::envc::var_os("EVOVIEW_RIG_NOBUMPSTEER").is_some() { 0.0 } else { p.geo[ax].toe_gain().clamp(-0.5, 0.5) }),
             body_h: bx.y.clamp(0.9, 1.8),
             body_len: bx.z.clamp(3.0, 6.0),
-            abs: p.abs.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_ABS").is_none()),
+            abs: p.abs.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_ABS").is_none()).map(|mut a| {
+                a.old = crate::envc::var_os("EVOVIEW_ABS_OLD").is_some();
+                a
+            }),
             tc: p.tc.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_TC").is_none()),
             esp: p.esp.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_ESP").is_none()),
             esp_cmd: [0.0; 4],
@@ -1014,7 +1017,14 @@ impl RigCar {
             wakes: Vec::new(),
             slip: 1.0,
             slipstream: crate::envc::var("EVOVIEW_SLIPSTREAM").map_or(true, |v| v != "0"),
-            brakes: p.brakes.clone(),
+            brakes: {
+                let mut b = p.brakes.clone();
+                b.ebb_old = crate::envc::var_os("EVOVIEW_EBB_OLD").is_some();
+                if let Some(l) = p.limits.bias.as_ref().filter(|l| l.max > l.min && l.max > 0.0) {
+                    b.bias_lim = (l.min * 0.01, l.max * 0.01);
+                }
+                b
+            },
             diff: p.diff,
             front_share,
             gears,
@@ -1288,7 +1298,10 @@ impl RigCar {
                 let arm = [1usize, 0, 3, 2].map(|k| ((self.c[k].hub - self.cg).cross(vd)).dot(up).abs());
                 let rear_slip = self.c[2].sr + self.c[3].sr;
                 let steer_n = if self.max_steer > 0.0 { self.steer / self.max_steer } else { 0.0 };
-                let bias = self.brakes.front_bias;
+                // the ESP spreads by the brake system's base bias (+0, the
+                // setup's; FUN_142631e30), not the EBB's live one
+                // (EVOVIEW_BRAKE_PATH_OLD=1: the live one)
+                let bias = if crate::envc::var_os("EVOVIEW_BRAKE_PATH_OLD").is_some() { self.brakes.front_bias } else { self.ebb_base };
                 let kmh = self.speed() * 3.6;
                 if let Some(esp) = self.esp.as_mut() {
                     self.esp_cmd = esp.step(DT, kmh, -steer_n, -yaw, rear_slip, arm, bias);
@@ -2448,28 +2461,6 @@ impl RigCar {
             self.brakes.front_bias = b;
             self.ebb_tm = tm;
         }
-        // the brake step (FUN_142535110) writes the pedal's torque
-        // (wheel+0x1c40) and the handbrake's (wheel+0x1c48, rears only:
-        // handbrake input x handBrakeTorque) apart; the wheel adds them
-        // after the disc has faded the pedal's. EVOVIEW_BRAKE_HEAT_SEPT=1:
-        // evoview's older sum from the start (faded and heating together).
-        let hb_apart = crate::envc::var_os("EVOVIEW_BRAKE_HEAT_SEPT").is_none();
-        let hb_t = if hb_apart { self.brakes.torques(0.0, self.hb) } else { [0.0; 4] };
-        let mut brakes = self.brakes.torques(brake_in, if hb_apart { 0.0 } else { self.hb });
-        if self.ebb_tm != 1.0 {
-            for t in brakes.iter_mut() {
-                *t *= self.ebb_tm.max(0.0);
-            }
-        }
-        if let Some(abs) = self.abs.as_ref().filter(|_| self.abs_on) {
-            // ours FR FL RR RL <- the game's FL FR RL RR
-            let m = abs.mult;
-            let pedal = self.brakes.torques(brake_in, 0.0);
-            for (k, gi) in [(0usize, 1usize), (1, 0), (2, 3), (3, 2)] {
-                // the cut is on the pedal's torque, not the handbrake's
-                brakes[k] -= pedal[k] * (1.0 - m[gi]);
-            }
-        }
         // rear-wheel steering (FUN_1423fab20): the fronts' racks take
         // -linearSteerRodRatio x the steer, the rears' the 4WS controller's
         // output as it is, both in rack metres; the steer setter
@@ -2491,54 +2482,48 @@ impl RigCar {
         }
         // brake torque vectoring (BrakesData f9 steerBrakeController,
         // FUN_1422d3410): >= 0 on the game's RR (ours 2), < 0 its RL (ours 3)
+        let mut steer_brake = None;
         if self.brakes.steer_brake.is_some() && crate::envc::var_os("EVOVIEW_NO_STEER_BRAKE").is_none() {
             let inp = self.ctrl_inputs();
             let v = self.brakes.steer_brake.as_mut().unwrap().step(&inp);
-            if v >= 0.0 {
-                brakes[2] += v;
-            } else {
-                brakes[3] -= v;
-            }
+            steer_brake = Some(v);
             self.steer_brake_t = v;
             self.steer_brake_pk = [self.steer_brake_pk[0].min(v), self.steer_brake_pk[1].max(v)];
         }
-        // ESP: each wheel braked as by a pedal at its command (max with the
-        // driver's)
-        if self.esp.is_some() {
-            let full = self.brakes.torques(1.0, 0.0);
-            for (k, gi) in [(0usize, 1usize), (1, 0), (2, 3), (3, 2)] {
-                let x = self.esp_cmd[gi].clamp(0.0, 1.0);
-                if x > 0.0 {
-                    brakes[k] = brakes[k].max(full[k] * x);
-                }
-            }
-        }
         // EDL on the driven pair (rears; fronts on a front-driven car)
-        if let Some(edl) = self.edl {
+        let edl = self.edl.map(|edl| {
             let sh = self.driven();
             let pair = if sh[2] + sh[3] > 0.0 { [2usize, 3] } else { [0, 1] };
-            let add = edl.step(self.speed() * 3.6, [self.c[pair[0]].omega, self.c[pair[1]].omega], self.torque > 0.0);
-            brakes[pair[0]] += add[0];
-            brakes[pair[1]] += add[1];
-        }
-        // the discs (fn 0x1422d3960): a worn pad bends the pedal, the pad's
-        // grip follows the disc's temperature; then the disc heats with the
-        // friction power and cools by air, rain, radiation and its core
-        let kmh = self.speed() * 3.6;
+            (pair, edl.step(self.speed() * 3.6, [self.c[pair[0]].omega, self.c[pair[1]].omega], self.torque > 0.0))
+        });
+        // the brake step (FUN_142535110: the pedal's torque at wheel+0x1c40,
+        // the handbrake's apart at +0x1c48), EDL, ESP (each wheel braked as
+        // by a pedal at its command, max with the driver's), the discs
+        // (FUN_142535de0: wear, then the pad's grip follows the disc's
+        // temperature and the disc heats with the friction power and cools
+        // by air, rain, radiation and its core), then the wheel's
+        // max(handbrake, ABS x it): Brakes::wheel_torques.
+        // EVOVIEW_BRAKE_PATH_OLD=1: evoview's order and sums before the
+        // brake cross-check; with it EVOVIEW_BRAKE_HEAT_SEPT=1 sums the
+        // handbrake in from the start (faded and heating together).
         let wet_now = crate::rain::track_wetness();
-        for k in 0..4 {
-            if let Some((d, h)) = self.brake_heat[k].as_mut() {
-                if brake_in > 0.0 && h.pad < d.perf_decrease_mm as f64 {
-                    let ped = self.brakes.torques(brake_in, 0.0)[k];
-                    brakes[k] -= ped * (1.0 - h.pedal(d, brake_in) / brake_in);
-                }
-                let wet = if self.c[k].on_ground { wet_now } else { 0.0 };
-                h.step(d, &mut brakes[k], hb_apart.then_some(hb_t[k]), self.c[k].omega, kmh, self.air_t, wet, self.brake_wear, dt);
-            }
-        }
-        for k in 0..4 {
-            brakes[k] += hb_t[k];
-        }
+        let bin = crate::evophys::BrakeIn {
+            pedal: brake_in,
+            hb: self.hb,
+            kmh: self.speed() * 3.6,
+            air: self.air_t,
+            dt,
+            wear: self.brake_wear,
+            omega: [0, 1, 2, 3].map(|k| self.c[k].omega),
+            wet: [0, 1, 2, 3].map(|k| if self.c[k].on_ground { wet_now } else { 0.0 }),
+            ebb_tm: self.ebb_tm,
+            abs: self.abs.as_ref().filter(|_| self.abs_on).map(|a| a.mult),
+            steer_brake,
+            esp: self.esp.is_some().then_some(self.esp_cmd),
+            edl,
+            hb_sept: crate::envc::var_os("EVOVIEW_BRAKE_HEAT_SEPT").is_some(),
+        };
+        let brakes = self.brakes.wheel_torques(&mut self.brake_heat, &bin, crate::envc::var_os("EVOVIEW_BRAKE_PATH_OLD").is_some());
         // spring side (coil + helper + bump stops, then the ARB) and the
         // damper as a linear coefficient at the current speed, solved
         // implicitly with the hub below
@@ -4755,6 +4740,43 @@ pub fn pad_test(rc: &mut RigCar) {
             rc.brake_heat.iter().map(|b| b.as_ref().map_or(0.0, |(_, h)| h.core.round())).collect::<Vec<_>>(),
             rc.brake_heat.iter().map(|b| b.as_ref().map_or(1.0, |(d, h)| (d.perf_at(h.t) * 1000.0).round() / 1000.0)).collect::<Vec<_>>(),
             rc.brake_heat.iter().map(|b| b.as_ref().map_or(0.0, |(_, h)| (h.pad * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
+    }
+    // EVOVIEW_PAD_FADE=1: ten full stops 200 -> 60 km/h in neutral, each
+    // followed by 20 s at 150 km/h off the pedals (the discs cool in the
+    // air): each stop's distance and time, the discs and the pads' grip
+    if crate::envc::var_os("EVOVIEW_PAD_FADE").is_some() {
+        let gear0 = rc.gear;
+        let set_speed = |rc: &mut RigCar, kmh: f32| {
+            rc.v = rc.forward() * (kmh / 3.6);
+            for k in 0..4 {
+                rc.c[k].omega = kmh / 3.6 / rc.radius(k).max(0.2);
+            }
+        };
+        for n in 1..=10 {
+            rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
+            set_speed(rc, 200.0);
+            rc.gear = 0;
+            let p0 = rc.origin();
+            let mut t = 0.0;
+            while rc.speed() * 3.6 > 60.0 && t < 10.0 {
+                run(rc, &mut acc, brake, 0.01);
+                t += 0.01;
+            }
+            let fmt = |rc: &RigCar| {
+                (rc.brake_heat.iter().map(|b| b.as_ref().map_or(0.0, |(_, h)| h.t.round())).collect::<Vec<_>>(),
+                 rc.brake_heat.iter().map(|b| b.as_ref().map_or(1.0, |(d, h)| (d.perf_at(h.t) * 1000.0).round() / 1000.0)).collect::<Vec<_>>())
+            };
+            let (disc, grip) = fmt(rc);
+            println!("PAD fade stop {n}: 200 -> 60 km/h in {:.1} m, {:.2} s; discs FR FL RR RL {disc:?} C, pad grip {grip:?}", (rc.origin() - p0).length(), t);
+            rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
+            for _ in 0..40 {
+                set_speed(rc, 150.0);
+                run(rc, &mut acc, Controls::default(), 0.5);
+            }
+            let (disc, _) = fmt(rc);
+            println!("PAD fade cool {n}: 20 s at 150 km/h -> discs {disc:?} C");
+        }
+        rc.gear = gear0;
     }
     // skidpad: hold a speed with throttle, fixed steer
     for (kmh, steer) in [(80.0f32, 0.15f32), (80.0, 0.3), (120.0, 0.1), (160.0, 0.06)] {

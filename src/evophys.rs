@@ -487,15 +487,60 @@ pub struct Brakes {
     /// f9 steerBrakeController: brake torque vectoring, N m on one rear
     /// wheel (FUN_1422d3410: >= 0 the game's RR, < 0 its RL)
     pub steer_brake: Option<DynCtrl>,
+    /// the front share's limits (brake system +0x3f0 / +0x3f4): the brake
+    /// step FUN_142535110 clamps every step's bias to them, the EBB's
+    /// included; every setup bias write clamps to the same pair. Taken from
+    /// the car's setup limits (front_bias min / max %), else 0..1.
+    pub bias_lim: (f32, f32),
+    /// EVOVIEW_EBB_OLD=1: the EBB as evoview ran it before the brake
+    /// cross-check (mode 1's multiplier as the data has it, the bias only
+    /// clamped to 0..1)
+    pub ebb_old: bool,
+    /// BrakesData f1 as read (the brake system's +0x410; the setup's
+    /// power scales `total`, not this)
+    pub data_total: f32,
 }
 
 impl Default for Brakes {
     // the game's own fallbacks (fn 0x1420d4c70): 2000 N m, 70 % front
     fn default() -> Self {
         Brakes { total: 2000.0, front_bias: 0.7, handbrake: 0.0, discs: [None, None], disc_paths: [None, None], ducts: Vec::new(),
-                 ebb_mode: 0, ebb_mult: 1.0, ebb_min_kmh: 0.0, ebb_ctrls: Vec::new(), ebb_ix: 0, ebb_torque: None, steer_brake: None }
+                 ebb_mode: 0, ebb_mult: 1.0, ebb_min_kmh: 0.0, ebb_ctrls: Vec::new(), ebb_ix: 0, ebb_torque: None, steer_brake: None,
+                 bias_lim: (0.0, 1.0), ebb_old: false, data_total: 2000.0 }
     }
 }
+
+/// What the brake path takes each step besides the pedal, wheels in
+/// evoview's order FR FL RR RL unless said otherwise.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BrakeIn {
+    pub pedal: f32,
+    /// handbrake input 0..1
+    pub hb: f32,
+    pub kmh: f32,
+    pub air: f32,
+    pub dt: f32,
+    /// the session's wear rate (0 = none)
+    pub wear: f32,
+    pub omega: [f32; 4],
+    pub wet: [f32; 4],
+    /// the EBB's torque multiplier this step
+    pub ebb_tm: f32,
+    /// ABS multipliers, the game's order FL FR RL RR (None: no ABS)
+    pub abs: Option<[f32; 4]>,
+    /// the steer-brake controller's torque (+ the game's RR, - its RL)
+    pub steer_brake: Option<f32>,
+    /// ESP brake commands 0..1, the game's order FL FR RL RR
+    pub esp: Option<[f32; 4]>,
+    /// EDL: the driven pair (ours) and the torque added to each
+    pub edl: Option<([usize; 2], [f32; 2])>,
+    /// EVOVIEW_BRAKE_HEAT_SEPT=1: the handbrake summed into the pedal's
+    /// torque from the start (old path only)
+    pub hb_sept: bool,
+}
+
+/// The game's wheel order FL FR RL RR for each of ours FR FL RR RL.
+const GAME_OF: [usize; 4] = [1, 0, 3, 2];
 
 /// BrakeDiscData (a .brakes file, or BrakesData f6/f7): one disc + pad.
 /// Defaults are the game's record (fn 0x1422d22f0) for a car without one.
@@ -708,6 +753,7 @@ impl Brakes {
         if let Some(t) = f32_at(d, a, b, 1).filter(|v| *v > 0.0) {
             out.total = t;
         }
+        out.data_total = out.total;
         // front bias in %; the Giulia GTAm, Delta Integrale and 190E store a
         // fraction (0.75) - their stock setups carry the % the game uses
         if let Some(p) = f32_at(d, a, b, 2).filter(|v| *v > 0.0) {
@@ -747,31 +793,188 @@ impl Brakes {
     /// front axle's load share x ebbFrontMultiplier (above 10 km/h, at
     /// most 1); mode 2 the controller's value; mode 3 the bias + it.
     /// `base` the setup's bias, `fz_front`/`fz_total` the tyre loads.
+    /// Mode 1's multiplier is at least 1.1 (the init FUN_1425347a0: max(
+    /// ebbFrontMultiplier, 1.1); the NSX-R's 0.9 runs as 1.1), and the
+    /// result is clamped to `bias_lim` (FUN_142535110), unless `ebb_old`.
     pub fn ebb(&mut self, base: f32, kmh: f32, fz_front: f32, fz_total: f32, inp: &CtrlInputs) -> (f32, f32) {
+        let (mut cv, mut tv) = (None, None);
+        if kmh > self.ebb_min_kmh && matches!(self.ebb_mode, 2 | 3) {
+            let ix = self.ebb_ix.min(self.ebb_ctrls.len().saturating_sub(1));
+            if let Some(c) = self.ebb_ctrls.get_mut(ix) {
+                cv = Some(c.step(inp));
+            }
+            if let Some(c) = self.ebb_torque.as_mut() {
+                tv = Some(c.step(inp));
+            }
+        }
+        self.ebb_with(base, kmh, fz_front, fz_total, cv, tv)
+    }
+
+    /// `ebb` with the controllers' outputs given (`ctrl` the bias
+    /// controller's, `torque` torqueControllerEbb's). The torque controller
+    /// replaces the total torque (mode 2) or adds to it (mode 3), for this
+    /// step only (FUN_142535110 keeps it in a local): returned as the
+    /// multiplier of the data's total. EVOVIEW_EBB_OLD: its value itself
+    /// (mode 2) or 1 + it (mode 3). No car in the fleet runs one.
+    pub fn ebb_with(&self, base: f32, kmh: f32, fz_front: f32, fz_total: f32, ctrl: Option<f32>, torque: Option<f32>) -> (f32, f32) {
         let mut bias = base;
         let mut tm = 1.0;
         if kmh > self.ebb_min_kmh {
-            let ix = self.ebb_ix.min(self.ebb_ctrls.len().saturating_sub(1));
+            let mult = if self.ebb_old { self.ebb_mult } else { self.ebb_mult.max(1.1) };
             match self.ebb_mode {
                 1 => {
-                    bias = if fz_total > 0.0 && kmh > 10.0 { (fz_front / fz_total * self.ebb_mult).min(1.0).max(0.0) } else { base };
+                    bias = if fz_total > 0.0 && kmh > 10.0 { (fz_front / fz_total * mult).min(1.0).max(0.0) } else { base };
                 }
                 2 | 3 => {
-                    if let Some(c) = self.ebb_ctrls.get_mut(ix) {
-                        let v = c.step(inp);
+                    if let Some(v) = ctrl {
                         bias = if self.ebb_mode == 2 { v } else { base + v };
                     }
-                    // GUESS for mode 3: the game adds the torque controller
-                    // to its multiplier each step; taken here as 1 + it
-                    if let Some(c) = self.ebb_torque.as_mut() {
-                        let v = c.step(inp);
-                        tm = if self.ebb_mode == 2 { v } else { 1.0 + v };
+                    if let Some(v) = torque {
+                        let d = self.data_total.max(1e-3);
+                        tm = match (self.ebb_old, self.ebb_mode) {
+                            (true, 2) => v,
+                            (true, _) => 1.0 + v,
+                            (false, 2) => v / d,
+                            (false, _) => (d + v) / d,
+                        };
                     }
                 }
                 _ => {}
             }
         }
-        (bias.clamp(0.0, 1.0), tm)
+        if self.ebb_old {
+            (bias.clamp(0.0, 1.0), tm)
+        } else {
+            (bias.max(self.bias_lim.0).min(self.bias_lim.1), tm)
+        }
+    }
+
+    /// The four wheels' brake torques this step, N m (ours FR FL RR RL),
+    /// with the discs stepped (heat, fade, wear) on the way.
+    ///
+    /// The game's path (20261209), `old` false:
+    ///  1. the brake step FUN_142535110: front = p_f x total x bias, rear =
+    ///     max(p_r x total x (1 - bias) - the ERS's rear correction, 0)
+    ///     with p = pedal^(e + 1), e = (perfDecreaseMM - pad) x gamma under
+    ///     perfDecreaseMM (FUN_142534ad0) - the FRONT LEFT pad's for both
+    ///     fronts and the REAR LEFT's for both rears; the steer-brake
+    ///     controller added on one rear; the handbrake apart (wheel+0x1c48)
+    ///  2. EDL (FUN_1426977d0) adds to its pair
+    ///  3. ESP (FUN_142631e30) per wheel through FUN_142534ce0: max(torque,
+    ///     x^(e + 1) x total) - total torque x the setup's power, NO axle
+    ///     share (the ESP's own commands carry it where it wants one)
+    ///  4. the discs (FUN_142535de0): wear on that torque, then the fade
+    ///     scales it in place and the disc heats with max(it, handbrake)
+    ///  5. the wheel (FUN_142624350, as FUN_1426274f0 reads it): max(the
+    ///     handbrake's, ABS multiplier x it) - the ABS cut is applied last
+    ///     and on everything, and never reaches the disc's heat or wear.
+    ///
+    /// `old` (EVOVIEW_BRAKE_PATH_OLD=1): evoview's path before the brake
+    /// cross-check: the ABS cut on the pedal's share only, before the
+    /// discs (so it cooled them), ESP x the axle's share, each wheel's own
+    /// pad for its pedal curve, the handbrake summed.
+    pub fn wheel_torques(&self, heat: &mut [Option<(BrakeDisc, BrakeHeat)>; 4], i: &BrakeIn, old: bool) -> [f32; 4] {
+        if old {
+            return self.wheel_torques_old(heat, i);
+        }
+        let hb_t = self.torques(0.0, i.hb);
+        let tm = i.ebb_tm.max(0.0);
+        // the pedal curve's exponent of a wheel's pad (0 without a disc
+        // model: the game's flag +0x400 is set for the player's car)
+        let ex = |heat: &[Option<(BrakeDisc, BrakeHeat)>; 4], k: usize| -> f32 {
+            match heat[k].as_ref() {
+                Some((d, h)) => {
+                    let x = d.perf_decrease_mm as f64 - h.pad;
+                    if x <= 0.0 { 0.0 } else { x as f32 * d.gamma_mm }
+                }
+                None => 0.0,
+            }
+        };
+        let p = i.pedal;
+        let (pf, pr) = if heat.iter().any(|h| h.is_some()) {
+            (p.powf(ex(heat, 1) + 1.0), p.powf(ex(heat, 3) + 1.0))
+        } else {
+            (p, p)
+        };
+        let f = pf * self.total * tm * self.front_bias;
+        let r = (pr * self.total * tm * (1.0 - self.front_bias)).max(0.0);
+        let mut t = [f, f, r, r];
+        if let Some(v) = i.steer_brake {
+            if v >= 0.0 {
+                t[2] += v;
+            } else {
+                t[3] -= v;
+            }
+        }
+        if let Some((pair, add)) = i.edl {
+            t[pair[0]] += add[0];
+            t[pair[1]] += add[1];
+        }
+        if let Some(cmd) = i.esp {
+            for k in 0..4 {
+                let x = cmd[GAME_OF[k]].min(1.0).max(0.0);
+                let e = if heat[k].is_some() { ex(heat, k) } else { 0.0 };
+                t[k] = t[k].max(x.powf(e + 1.0) * self.total);
+            }
+        }
+        for k in 0..4 {
+            if let Some((d, h)) = heat[k].as_mut() {
+                h.step(d, &mut t[k], Some(hb_t[k]), i.omega[k], i.kmh, i.air, i.wet[k], i.wear, i.dt);
+            }
+        }
+        let m = i.abs.unwrap_or([1.0; 4]);
+        [0, 1, 2, 3].map(|k| hb_t[k].max(m[GAME_OF[k]] * t[k]))
+    }
+
+    fn wheel_torques_old(&self, heat: &mut [Option<(BrakeDisc, BrakeHeat)>; 4], i: &BrakeIn) -> [f32; 4] {
+        let brake_in = i.pedal;
+        let hb_apart = !i.hb_sept;
+        let hb_t = if hb_apart { self.torques(0.0, i.hb) } else { [0.0; 4] };
+        let mut brakes = self.torques(brake_in, if hb_apart { 0.0 } else { i.hb });
+        if i.ebb_tm != 1.0 {
+            for t in brakes.iter_mut() {
+                *t *= i.ebb_tm.max(0.0);
+            }
+        }
+        if let Some(m) = i.abs {
+            let pedal = self.torques(brake_in, 0.0);
+            for (k, gi) in [(0usize, 1usize), (1, 0), (2, 3), (3, 2)] {
+                brakes[k] -= pedal[k] * (1.0 - m[gi]);
+            }
+        }
+        if let Some(v) = i.steer_brake {
+            if v >= 0.0 {
+                brakes[2] += v;
+            } else {
+                brakes[3] -= v;
+            }
+        }
+        if let Some(cmd) = i.esp {
+            let full = self.torques(1.0, 0.0);
+            for (k, gi) in [(0usize, 1usize), (1, 0), (2, 3), (3, 2)] {
+                let x = cmd[gi].clamp(0.0, 1.0);
+                if x > 0.0 {
+                    brakes[k] = brakes[k].max(full[k] * x);
+                }
+            }
+        }
+        if let Some((pair, add)) = i.edl {
+            brakes[pair[0]] += add[0];
+            brakes[pair[1]] += add[1];
+        }
+        for k in 0..4 {
+            if let Some((d, h)) = heat[k].as_mut() {
+                if brake_in > 0.0 && h.pad < d.perf_decrease_mm as f64 {
+                    let ped = self.torques(brake_in, 0.0)[k];
+                    brakes[k] -= ped * (1.0 - h.pedal(d, brake_in) / brake_in);
+                }
+                h.step(d, &mut brakes[k], hb_apart.then_some(hb_t[k]), i.omega[k], i.kmh, i.air, i.wet[k], i.wear, i.dt);
+            }
+        }
+        for k in 0..4 {
+            brakes[k] += hb_t[k];
+        }
+        brakes
     }
 
     /// Brake torque on each wheel FL FR RL RR, N m. Each wheel gets the
@@ -801,6 +1004,10 @@ pub struct Abs {
     /// per wheel brake multiplier, FL FR RL RR
     pub mult: [f32; 4],
     pub active: bool,
+    /// EVOVIEW_ABS_OLD=1: the update as evoview ran it before the brake
+    /// cross-check (all four reset, then the partner limit on this
+    /// update's values; active on any wheel)
+    pub old: bool,
 }
 
 impl Abs {
@@ -831,6 +1038,42 @@ impl Abs {
         self.timer = 0.0;
         let lv = self.levels.get(self.level.min(self.levels.len().saturating_sub(1))).copied();
         let on = matches!(lv, Some(l) if l[0] > 0.0) && speed > self.min_speed && pedal >= 0.01;
+        if !self.old && self.channels == 4 {
+            // FUN_142630790 (channels 4): each wheel in turn FL FR RL RR, 1
+            // or the cut, then held to within maxTorqueVariation of its
+            // axle partner as the partner stands NOW - for FL and RL that
+            // is the partner's value from the last update. The test
+            // (FUN_1426302f0) in doubles: sr < -(t (min - max) + max), t =
+            // clamp(|alpha| / refSlipAngle) (a NaN t - 0 / 0 - never
+            // trips). Active: FL or RL under 0.95 with the pedal down.
+            let Some(l) = lv.filter(|_| on) else {
+                self.mult = [1.0; 4];
+                self.active = false;
+                return;
+            };
+            let trig = |k: usize| {
+                if sr[k] > 0.0 {
+                    return false;
+                }
+                let q = alpha[k].abs() as f64 / l[2] as f64;
+                let t = if q.is_nan() { q } else { q.max(0.0).min(1.0) };
+                (sr[k] as f64) < -(t * (l[0] as f64 - l[1] as f64) + l[1] as f64)
+            };
+            for k in 0..4 {
+                if !trig(k) {
+                    self.mult[k] = 1.0;
+                    continue;
+                }
+                self.mult[k] = l[3];
+                let o = k ^ 1;
+                let (mk, mo) = (self.mult[k] as f64, self.mult[o] as f64);
+                if (((mk - mo) / mo) as f32) < -l[4] {
+                    self.mult[k] = ((1.0 - l[4] as f64) * mo) as f32;
+                }
+            }
+            self.active = (self.mult[0] < 0.95 || self.mult[2] < 0.95) && pedal > 0.0;
+            return;
+        }
         self.mult = [1.0; 4];
         self.active = false;
         let Some(l) = lv.filter(|_| on) else { return };
