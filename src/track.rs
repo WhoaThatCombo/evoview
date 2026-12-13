@@ -183,6 +183,109 @@ pub struct SurfaceDef {
     pub road_features: f32,
 }
 
+/// One SurfaceDefinitionData record (LogicScene.proto) in d[i..j].
+pub fn surface_def(d: &[u8], i: usize, j: usize) -> SurfaceDef {
+    let mut s = SurfaceDef { grip: 1.0, ..Default::default() };
+    fields(d, i, j, |f, v| match (f, v) {
+        (1, Val::Bytes(p, q)) => s.id = text(d, (p, q)),
+        (2, Val::Varint(n)) => s.category = n as u32,
+        (3, v) => s.grip = v.f32(),
+        (8, Val::Varint(n)) => s.valid = n != 0,
+        (10, v) => s.sin_height = v.f32(),
+        (11, v) => s.sin_length = v.f32(),
+        (12, v) => s.damping = v.f32(),
+        (13, v) => s.granularity = v.f32(),
+        (14, v) => s.vibration_gain = v.f32(),
+        (15, v) => s.vibration_length = v.f32(),
+        (20, Val::Varint(n)) => s.kind = n as u32,
+        (18, v) => s.friction_rain = v.f32(),
+        (19, v) => s.friction_rain_gamma = v.f32(),
+        (21, Val::Varint(n)) => s.free_roam = n != 0,
+        (22, v) => s.road_noise = v.f32(),
+        (23, v) => s.road_features = v.f32(),
+        _ => {}
+    });
+    s
+}
+
+/// The records of a SurfaceDefinitionActorData (actor f109) in d[x..y].
+pub fn surface_defs_in(d: &[u8], x: usize, y: usize) -> Vec<SurfaceDef> {
+    let mut out = Vec::new();
+    fields(d, x, y, |sf, sv| {
+        let (1, Some((i, j))) = (sf, sv.range()) else { return };
+        let s = surface_def(d, i, j);
+        if !s.id.is_empty() {
+            out.push(s);
+        }
+    });
+    out
+}
+
+/// The surface definitions of the first entity in a .scene that carries a
+/// SurfaceDefinitionActorData (actor f109), if any. The game's physics
+/// scene load (FUN_141576470, 20261209) walks the expanded scene's actors
+/// and takes the FIRST one whose component type is 0x6d (FUN_1415860e0);
+/// on the Nurburgring and the Eifel free roam map that actor lives in a
+/// container, content/tracks/nurburgring/containers/nurburgring_base.scene.
+pub fn scene_surface_defs(d: &[u8]) -> Option<Vec<SurfaceDef>> {
+    let mut found: Option<Vec<SurfaceDef>> = None;
+    fields(d, 0, d.len(), |f, v| {
+        let (2, Some((s, e)), None) = (f, v.range(), found.as_ref()) else { return };
+        fields(d, s, e, |ef, ev| {
+            let (50, Some((a, b))) = (ef, ev.range()) else { return };
+            fields(d, a, b, |af, av| {
+                if let (109, Some((x, y)), None) = (af, av.range(), found.as_ref()) {
+                    found = Some(surface_defs_in(d, x, y));
+                }
+            });
+        });
+    });
+    found
+}
+
+/// The terrain's own surfaces: TerrainDataNew (.terrainnew) splatmap f4,
+/// materials f6, each SplatmapMaterial's surface f5. The game builds one
+/// surface record per splat material with the same FUN_141585f60 the
+/// collider surfaces use (FUN_141576470, 20261209: the terrain branch) and
+/// picks the record under a contact from the splat map. Returns (material
+/// name, record).
+pub fn terrain_surfaces(d: &[u8]) -> Vec<(String, SurfaceDef)> {
+    let mut out = Vec::new();
+    fields(d, 0, d.len(), |f, v| {
+        let (4, Some((s, e))) = (f, v.range()) else { return };
+        fields(d, s, e, |mf, mv| {
+            let (6, Some((a, b))) = (mf, mv.range()) else { return };
+            let mut name = String::new();
+            let mut surf: Option<SurfaceDef> = None;
+            fields(d, a, b, |kf, kv| match (kf, kv.range()) {
+                (1, Some(r)) => name = text(d, r),
+                (5, Some((i, j))) => surf = Some(surface_def(d, i, j)),
+                _ => {}
+            });
+            if let Some(sd) = surf {
+                out.push((name, sd));
+            }
+        });
+    });
+    out
+}
+
+/// The record most of the terrain's splat materials share (by count of
+/// identical records; ties go to the first): what evoview's untagged ground
+/// stands in for on a map with a splat-surfaced terrain. Eifel: 14 of its
+/// 33 materials are GRASS grip 0.7, damping 0.03, is_free_roam.
+pub fn terrain_main_surface(t: &[(String, SurfaceDef)]) -> Option<SurfaceDef> {
+    let key = |s: &SurfaceDef| format!("{:?}", SurfaceDef { id: s.id.to_lowercase(), ..s.clone() });
+    let mut best: Option<(usize, &SurfaceDef)> = None;
+    for (_, s) in t {
+        let n = t.iter().filter(|(_, o)| key(o) == key(s)).count();
+        if best.map_or(true, |(m, _)| n > m) {
+            best = Some((n, s));
+        }
+    }
+    best.map(|(_, s)| s.clone())
+}
+
 /// The game's default cloud deck (content/weather/clouds_settings/setting_1):
 /// base 1100 m, thickness 1000 m, scale 1, erosion 35.05 / 0.223 / 0.081,
 /// density 0.125, coverage 0.294.
@@ -502,32 +605,7 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
             // surface definitions (actor f109): any entity carrying them
             fields(&d, a, b, |af, av| {
                 let (109, Some((x, y))) = (af, av.range()) else { return };
-                fields(&d, x, y, |sf, sv| {
-                    let (1, Some((i, j))) = (sf, sv.range()) else { return };
-                    let mut s = SurfaceDef { grip: 1.0, ..Default::default() };
-                    fields(&d, i, j, |f, v| match (f, v) {
-                        (1, Val::Bytes(p, q)) => s.id = text(&d, (p, q)),
-                        (2, Val::Varint(n)) => s.category = n as u32,
-                        (3, v) => s.grip = v.f32(),
-                        (8, Val::Varint(n)) => s.valid = n != 0,
-                        (10, v) => s.sin_height = v.f32(),
-                        (11, v) => s.sin_length = v.f32(),
-                        (12, v) => s.damping = v.f32(),
-                        (13, v) => s.granularity = v.f32(),
-                        (14, v) => s.vibration_gain = v.f32(),
-                        (15, v) => s.vibration_length = v.f32(),
-                        (20, Val::Varint(n)) => s.kind = n as u32,
-                        (18, v) => s.friction_rain = v.f32(),
-                        (19, v) => s.friction_rain_gamma = v.f32(),
-                        (21, Val::Varint(n)) => s.free_roam = n != 0,
-                        (22, v) => s.road_noise = v.f32(),
-                        (23, v) => s.road_features = v.f32(),
-                        _ => {}
-                    });
-                    if !s.id.is_empty() {
-                        env.surface_defs.push(s);
-                    }
-                });
+                env.surface_defs.extend(surface_defs_in(&d, x, y));
             });
             if kind == "Irradiance Probe" {
                 fields(&d, a, b, |af, av| {

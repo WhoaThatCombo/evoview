@@ -268,9 +268,10 @@ impl Ground {
         }
         let def = |id: &str| defs.iter().find(|d| d.id.eq_ignore_ascii_case(id));
         // untagged ground (no surface_id: terrain tiles, verges) grips like
-        // grass (strict DRV2)
+        // grass (strict DRV2) - unless the track's terrain gave it a record
+        // (load.rs: the terrain's main splat surface, Eifel)
         let grip = c.surfaces.iter().map(|s| {
-            if s.is_empty() {
+            if s.is_empty() && def(s).is_none() {
                 return 0.7;
             }
             def(s).map_or(1.0, |d| if d.grip > 0.0 { d.grip } else { 1.0 })

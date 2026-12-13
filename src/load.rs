@@ -3804,6 +3804,11 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut layout_set: Vec<String> = Vec::new();
     // the track's layout names (layout_<x>.scene containers)
     let mut layout_names: Vec<String> = Vec::new();
+    // EVOVIEW_SURFDEF_OLD=1: surface definitions from the track's root
+    // scenes only, and none for untagged ground (as before)
+    let surfdef_old = crate::envc::var_os("EVOVIEW_SURFDEF_OLD").is_some();
+    let mut scene_defs: Option<(String, Vec<crate::track::SurfaceDef>)> = None;
+    let mut terrain_surfs: Vec<(String, crate::track::SurfaceDef)> = Vec::new();
     while let Some((s, place_xf)) = queue.pop() {
         let key = vfs.find(&s, None).unwrap_or(s.clone());
         let low = key.to_lowercase();
@@ -3827,6 +3832,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         }
         let g = parse_scene_graph(&bytes, place_xf);
         physics_skip += g.physics_skip;
+        // the first loaded scene with a surface-definition actor: where the
+        // track's own root scenes carry none (the Nurburgring, Eifel), the
+        // game's expanded physics scene still finds the container's
+        if scene_defs.is_none() && !surfdef_old {
+            if let Some(d) = crate::track::scene_surface_defs(&bytes) {
+                scene_defs = Some((key.clone(), d));
+            }
+        }
         for (c, _) in &g.containers {
             if let Some(k) = layout_key(c) {
                 if !layout_names.contains(&k) {
@@ -3916,9 +3929,13 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut world_uv_scale = 0.0f32;
     for t in &terrain_paths {
         if let Some(k) = vfs.find(t, None) {
-            let s = parse_world_uv_scale(&vfs.read(&k));
+            let d = vfs.read(&k);
+            let s = parse_world_uv_scale(&d);
             if s > 0.0 {
                 world_uv_scale = s;
+            }
+            if terrain_surfs.is_empty() && !surfdef_old {
+                terrain_surfs = crate::track::terrain_surfaces(&d);
             }
         }
     }
@@ -4747,6 +4764,25 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         materials.len()
     );
     let mut env = crate::track::load_env(vfs);
+    if env.surface_defs.is_empty() {
+        if let Some((k, d)) = scene_defs {
+            println!("surfaces: {} definition(s) from {k}", d.len());
+            env.surface_defs = d;
+        }
+    }
+    // Untagged ground stands in for the game's terrain where the terrain
+    // carries its own splat surfaces (Eifel): the game collides with the
+    // terrain heightfield and takes the record of the splat material under
+    // the contact; evoview has no heightfield or splat lookup, so untagged
+    // ground gets the record most of the materials share.
+    if !env.surface_defs.iter().any(|d| d.id.is_empty()) {
+        if let Some(mut t) = crate::track::terrain_main_surface(&terrain_surfs) {
+            println!("surfaces: untagged ground = terrain {} (of {} splat material(s)): grip {} damping {} free roam {}",
+                     t.id, terrain_surfs.len(), t.grip, t.damping, t.free_roam);
+            t.id = String::new();
+            env.surface_defs.push(t);
+        }
+    }
     env.collision = build_collision(vfs, &colliders, &wall_insts);
     env.anim = build_track_anim(vfs, &meshes, anim_meshes).map(std::sync::Arc::new);
     env.n_materials = materials.len();
