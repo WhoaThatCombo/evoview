@@ -2820,6 +2820,10 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                      t, td.speed_kmh(), sp, td.vy.atan2(td.vx).to_degrees(), td.gear, td.rpm,
                      td.pos.x, td.pos.y, td.pos.z, td.yaw.to_degrees(), fpeak, hub, td.vx * td.r / G, off);
             fpeak = 0.0;
+            if let Some(e) = td.rig.as_ref().and_then(|(rc, _)| rc.ers.as_ref()).filter(|_| crate::envc::var_os("EVOVIEW_ERS_LOG").is_some()) {
+                println!("      ers: battery {:.1}% ({:.0} kJ), lap deployed {:.0} / charged {:.0} kJ, out {:+.2} front {:+.2}, crank {:+.0} N m, front {:+.0} {:+.0} N m",
+                         e.soc() * 100.0, e.charge / 1000.0, e.deployed_lap / 1000.0, e.charged_lap / 1000.0, e.out, e.out_front, e.torque, e.front_torque[0], e.front_torque[1]);
+            }
             if crate::envc::var_os("EVOVIEW_FFB_FX_LOG").is_some() {
                 println!("      road fx: kerb {:.2} bump {:.2} slip {:.2} abs {:.2} -> offset {:.2}", fxpk[0], fxpk[1], fxpk[2], fxpk[4], fxpk[5]);
             }
