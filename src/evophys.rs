@@ -268,6 +268,61 @@ pub struct Diff {
     pub fric_r: f32,
     pub fric_mu: f32,
     pub faces: f32,
+    /// the plates' heat (FUN_1422e1160 -> diff+0x80, a thermal body):
+    /// f5 thermal_capacity J/K (0: 500), f6 surface m^2 (0: 0.3), f7
+    /// heat_transfer_coeff (0: 30); `temp` deg C (25 at the drivetrain's
+    /// reset FUN_1422e5c10 -> FUN_1423f0270)
+    pub therm_cap: f32,
+    pub therm_surface: f32,
+    pub therm_htc: f32,
+    pub temp: f32,
+    /// f20 thermal_performance_curve (deg C -> mu factor) and f21
+    /// mu_rpm_diff_curve (side-to-side rpm -> mu factor), the paths kept
+    /// by `read` until carphys loads them (common_phsx/lsd/*.curve)
+    pub mu_temp: Curve16,
+    pub mu_rpm: Curve16,
+}
+
+/// A small curve that keeps `Diff` Copy: up to 16 points, the game's
+/// linear lookup clamped at the ends (FUN_142762960)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Curve16 {
+    pub n: usize,
+    pub p: [(f32, f32); 16],
+}
+
+impl Curve16 {
+    pub fn from(l: &[(f32, f32)]) -> Curve16 {
+        let mut c = Curve16::default();
+        for (k, x) in l.iter().take(16).enumerate() {
+            c.p[k] = *x;
+            c.n = k + 1;
+        }
+        c
+    }
+
+    pub fn at(&self, x: f32) -> f32 {
+        let l = &self.p[..self.n];
+        match l.len() {
+            0 => 0.0,
+            _ if x <= l[0].0 => l[0].1,
+            _ => {
+                for w in l.windows(2) {
+                    if x <= w[1].0 {
+                        return (w[1].1 - w[0].1) * (x - w[0].0) / (w[1].0 - w[0].0) + w[0].1;
+                    }
+                }
+                l[l.len() - 1].1
+            }
+        }
+    }
+}
+
+/// EVOVIEW_DIFF_THERMAL_OFF=1: the ramp LSD's plates keep the data's mu
+/// (no thermal or rpm-difference curve), as evoview had it
+pub fn diff_thermal_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_DIFF_THERMAL_OFF").map_or(true, |v| v == "0"))
 }
 
 impl Diff {
@@ -301,13 +356,66 @@ impl Diff {
             ramp: false, ramp_power: g(14) * rad, ramp_coast: g(15) * rad, ramp_r: g(16), fric_r: g(17), fric_mu: g(18),
             // (int) of the float, as the init stores it
             faces: g(19).trunc(),
+            therm_cap: Some(g(5)).filter(|x| *x != 0.0).unwrap_or(500.0),
+            therm_surface: Some(g(6)).filter(|x| *x != 0.0).unwrap_or(0.3),
+            therm_htc: Some(g(7)).filter(|x| *x != 0.0).unwrap_or(30.0),
+            temp: 25.0,
+            mu_temp: Curve16::default(),
+            mu_rpm: Curve16::default(),
         }
+    }
+
+    /// DifferentialData f20 / f21: the curve paths (empty when unset)
+    pub fn curve_paths(d: &[u8], a: usize, b: usize) -> (String, String) {
+        let (mut t, mut r) = (String::new(), String::new());
+        fields(d, a, b, |f, v| {
+            if let (20 | 21, Some((x, y))) = (f, v.range()) {
+                let s = String::from_utf8_lossy(&d[x..y]).into_owned();
+                if f == 20 { t = s } else { r = s }
+            }
+        });
+        (t, r)
+    }
+
+    /// The plates' mu (FUN_1422e7180 case 0, 20261209 FUN_142548dc0): the
+    /// data's friction_coefficient (diff+0x28 -> +0x194), x the thermal
+    /// curve at the plates' temperature and x the rpm curve at the two
+    /// sides' speed difference |dw| x 60 / 2 pi, each only when the car
+    /// has it (FUN_142761940 = its point count)
+    pub fn mu(&self, dw: f32) -> f32 {
+        let mut mu = self.fric_mu;
+        if diff_thermal_on() {
+            if self.mu_temp.n > 0 {
+                mu *= self.mu_temp.at(self.temp);
+            }
+            if self.mu_rpm.n > 0 {
+                mu *= self.mu_rpm.at(dw.abs() / 6.28318 * 60.0);
+            }
+        }
+        mu
+    }
+
+    /// The plates' heat after the lock (FUN_1422e7180 case 0, every step,
+    /// ramps or not): + |lock x dw| x dt / capacity (FUN_1423f0320), then
+    /// convection (FUN_1423f0340) + (min(speed / 80, 1) x htc + 5) x
+    /// (ambient - T) x surface x dt / capacity; speed in m/s (the car's,
+    /// FUN_142225f00), ambient the session's air (PhysicsEngine+0x3a8)
+    pub fn heat(&mut self, lock: f32, dw: f32, speed: f32, ambient: f32, dt: f32) {
+        self.temp += (lock * dw).abs() * dt / self.therm_cap;
+        let k = (speed / 80.0).clamp(0.0, 1.0) * self.therm_htc + 5.0;
+        self.temp += k * (ambient - self.temp) * self.therm_surface * dt / self.therm_cap;
     }
 
     /// Locking torque the diff can hold between the two sides, N m.
     /// `t_in` = input (driveshaft) torque, + driving; `t_left` / `t_right`
     /// = the tyre-side torques (for a torque-bias diff).
     pub fn lock(&self, t_in: f32, t_left: f32, t_right: f32) -> f32 {
+        self.lock_dw(t_in, t_left, t_right, 0.0)
+    }
+
+    /// `lock` with the sides' speed difference (rad/s, for the ramp LSD's
+    /// rpm-difference mu curve)
+    pub fn lock_dw(&self, t_in: f32, t_left: f32, t_right: f32, dw: f32) -> f32 {
         match self.kind {
             DiffKind::Spool => f32::INFINITY,
             // FUN_1422e7180 cases 2 / 3: bias x the smaller side's torque,
@@ -329,7 +437,7 @@ impl Diff {
             DiffKind::Lsd if self.ramp && ramp_on() => {
                 let a = if t_in > 0.0 { self.ramp_power } else { self.ramp_coast };
                 let den = a.tan() * self.ramp_r;
-                let k = if den > 0.0 { self.faces * self.fric_mu * self.fric_r / den } else { 0.0 };
+                let k = if den > 0.0 { self.faces * self.mu(dw) * self.fric_r / den } else { 0.0 };
                 t_in.abs() * k + self.preload
             }
             // case 4 (EpicyclicLSD) and case 0 without the ramps

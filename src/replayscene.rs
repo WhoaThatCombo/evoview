@@ -54,6 +54,9 @@ pub struct Slot {
     /// `meshes`, switch distance, the LOD's mesh). Not in `meshes`: only
     /// carcull.rs draws them, in place of LOD0 on far cars.
     pub lods: Vec<(usize, f32, usize)>,
+    /// AeroData f1 slip_gain_mult / f2 speed_factor_mult, for a car drawn
+    /// without its physics (online cars, load_net_car): its wake
+    pub slip: Option<(f32, f32)>,
 }
 
 /// Pair each `@lod` mesh in `range` with its LOD0 (same base name).
@@ -558,6 +561,7 @@ impl Scene {
                     cockpit: None,
                     cams: Vec::new(),
                     audio: Vec::new(),
+                    slip: None,
                     lods: Vec::new(),
                 }),
             }
@@ -1303,7 +1307,8 @@ pub fn load_net_car(pkg: &Path, base: Option<&Path>, model: &str, own: Option<&[
         meshes[i].bone_idx = None;
         meshes[i].bone_wgt = None;
     }
-    let slot = measure_slot(&mut meshes, range, &l.car, model, 1);
+    let mut slot = measure_slot(&mut meshes, range, &l.car, model, 1);
+    slot.slip = crate::carphys::Physics::slipstream_of(&mut v);
     crate::vram::late_drop(&mut textures, &mut blob, crate::vram::mesh_bytes(&meshes)).map_err(|e| format!("car {model}: {e}"))?;
     let mut car = Car::from_parts(meshes, textures, materials, blob);
     car.tex_src = tex_src;
@@ -1330,6 +1335,7 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
         cams: Vec::new(),
         audio: Vec::new(),
         lods: Vec::new(),
+        slip: None,
     };
     let ident = Mat4::IDENTITY.to_cols_array();
     collect_lods(meshes, range.clone(), &mut s.lods);

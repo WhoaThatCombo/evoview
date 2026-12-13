@@ -342,6 +342,11 @@ pub struct RigCar {
     /// old static estimate)
     turbo_ctrl: Vec<Option<crate::evophys::DynCtrl>>,
     pub turbo_target: Vec<Option<f32>>,
+    /// each turbo's wastegate controller (EngineData f26; None without
+    /// one, or EVOVIEW_WASTEGATE_CTRL_OFF=1) and the live wastegate it
+    /// writes (turbo+0x90; the data's until a controller steps)
+    wg_ctrl: Vec<Option<crate::evophys::DynCtrl>>,
+    pub wastegate: Vec<f32>,
     /// each turbo's spool filter (Turbo::step_lag) and the summed boost of
     /// the last step (engine+0x298)
     pub turbo_state: Vec<crate::carphys::TurboState>,
@@ -382,12 +387,12 @@ pub struct RigCar {
     /// and a timed limiter's cut left, s (None: not cutting)
     thr_state: f32,
     lim_cut: Option<f32>,
-    /// the other cars (position, velocity, world): their wakes thin the air
-    /// (EVOVIEW_SLIPSTREAM=0: off); `slip` the density factor last step
-    pub wakes: Vec<(Vec3, Vec3)>,
+    /// the other cars' wakes: they thin the air (EVOVIEW_SLIPSTREAM=0:
+    /// off); `slip` the density factor last step
+    pub wakes: Vec<Wake>,
     pub slip: f32,
     slipstream: bool,
-    diff: Diff,
+    pub diff: Diff,
     front_share: f32,
     gears: Vec<f32>,
     reverse: f32,
@@ -936,6 +941,8 @@ impl RigCar {
             lock_out: [None; 3],
             turbo_ctrl: p.turbos.iter().map(|t| Some(t.dyn_ctrl.clone()).filter(|c| !c.is_empty() && crate::envc::var_os("EVOVIEW_TURBO_STATIC").is_none())).collect(),
             turbo_target: vec![None; p.turbos.len()],
+            wg_ctrl: p.turbos.iter().map(|t| Some(t.wg_ctrl.clone()).filter(|c| !c.is_empty() && crate::envc::var("EVOVIEW_WASTEGATE_CTRL_OFF").map_or(true, |v| v == "0"))).collect(),
+            wastegate: p.turbos.iter().map(|t| t.wastegate).collect(),
             turbo_state: vec![Default::default(); p.turbos.len()],
             turbo_boost: 0.0,
             abs_on: true,
@@ -1936,6 +1943,16 @@ impl RigCar {
                 self.turbo_target[i] = c.as_mut().map(|c| c.step(&inp));
             }
         }
+        // the wastegate controllers, in the same loop in the game
+        // (FUN_14237da90: an entry flagged wastegate writes turbo+0x90)
+        if self.wg_ctrl.iter().any(|c| c.is_some()) {
+            let inp = self.ctrl_inputs();
+            for (i, c) in self.wg_ctrl.iter_mut().enumerate() {
+                if let Some(c) = c.as_mut() {
+                    self.wastegate[i] = c.step(&inp);
+                }
+            }
+        }
         if self.fuel_l <= 0.0 && self.fuel0 > 0.0 {
             throttle = 0.0;
         }
@@ -1952,7 +1969,7 @@ impl RigCar {
                     Some(x) => x.max(0.0),
                     None => t.static_target(rpm, gas),
                 };
-                sum += t.step_lag(&mut self.turbo_state[i], gas, rpm, dt, mb);
+                sum += t.step_lag(&mut self.turbo_state[i], gas, rpm, dt, mb, self.wastegate[i]);
             }
             self.turbo_boost = sum;
         }
@@ -2190,24 +2207,10 @@ impl RigCar {
         self.step_wings();
         let ka = self.live_aero();
         // the air: density at this temperature, thinned in another car's
-        // wake (Car step 0x14223b0xx: wake FUN_1423f9390 = (1 - d / len) x
-        // (cos - 0.3) / 0.7 inside len = speed x 0.5 behind it, cos > 0.3
-        // off its tail; density x (0.75 + 0.25 min(1 - wake)))
-        let mut m = 1.0f32;
-        if self.slipstream {
-            for (p, v) in &self.wakes {
-                let sp = v.length();
-                let len = sp * 0.5;
-                let rel = self.cg - *p;
-                let d = rel.length();
-                if sp > 0.1 && d > 1e-3 && d < len {
-                    let cos = rel.dot(-*v / sp) / d;
-                    if cos > 0.3 {
-                        m = m.min((1.0 - (1.0 - d / len) * (cos - 0.3) / 0.7).clamp(0.0, 1.0));
-                    }
-                }
-            }
-        }
+        // wake (Car step FUN_14223afb0, 20261209 FUN_14247e960): the
+        // lowest of 1 - wake over the other cars' wakes, density x (0.75 +
+        // 0.25 x it) (car+0x9210 = 1, its only value)
+        let m = if self.slipstream { wake_factor(&self.wakes, self.cg) } else { 1.0 };
         self.slip = 0.75 + 0.25 * m;
         let ka = ka.map(|k| k * self.rho * self.slip / 1.22);
         apply(&mut f_body, &mut t_body, -up * ka[0] * vsq, o + fw * zf, self.cg);
@@ -3089,7 +3092,16 @@ impl RigCar {
             // brake and the rolling resistance, N m); EVOVIEW_TORSEN_FX=1
             // the old Fx in newtons
             let (tl, tr) = if crate::evophys::torsen_fx() { (self.c[lk].fx, self.c[rk].fx) } else { (self.c[lk].t_ground, self.c[rk].t_ground) };
-            let lock = elsd(if lk < 2 { 0 } else { 2 }, &self.diff, t_axle, self.diff.lock(t_axle, tl, tr)) * diff_scale();
+            // the ramp LSD's plate mu reads the thermal curve at last step's
+            // temperature and the rpm curve at this |dw| (FUN_1422e7180
+            // case 0); the plates then heat with lock x |dw| and cool in
+            // the air stream (Diff::heat; EVOVIEW_DIFF_THERMAL_OFF=1: the
+            // data's mu, no heat)
+            let lock = elsd(if lk < 2 { 0 } else { 2 }, &self.diff, t_axle, self.diff.lock_dw(t_axle, tl, tr, dw)) * diff_scale();
+            if self.diff.kind == crate::evophys::DiffKind::Lsd && crate::evophys::diff_thermal_on() {
+                let sp = self.speed().abs();
+                self.diff.heat(lock, dw, sp, self.air_t, dt);
+            }
             let td = need.clamp(-lock, lock) * 0.5;
             self.c[lk].omega -= td * dt / iw;
             self.c[rk].omega += td * dt / iw;
@@ -4283,7 +4295,11 @@ pub fn pad_test(rc: &mut RigCar) {
         if crate::envc::var_os("EVOVIEW_PAD_TRACE").is_some() {
             println!("PADTRACE t {t:.2} {:.1} km/h gear {} rpm {:.0} omega R {:.1} {:.1} (v/r {:.1}) Fx R {:.0} {:.0} Fz R {:.0} {:.0}", rc.speed() * 3.6, rc.gear, rc.rpm, rc.c[2].omega, rc.c[3].omega, rc.speed() / 0.2888, rc.c[2].fx, rc.c[3].fx, rc.c[2].fz, rc.c[3].fz);
             if !rc.phys.turbos.is_empty() {
-                println!("PADTRACE   boost {:.3} spool {:?}", rc.turbo_boost, rc.turbo_state.iter().map(|s| (s.spool * 1000.0).round() / 1000.0).collect::<Vec<_>>());
+                println!("PADTRACE   boost {:.3} spool {:?} wastegate {:?}", rc.turbo_boost, rc.turbo_state.iter().map(|s| (s.spool * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
+                         rc.wastegate.iter().map(|w| (w * 1000.0).round() / 1000.0).collect::<Vec<_>>());
+            }
+            if rc.diff.mu_temp.n + rc.diff.mu_rpm.n > 0 {
+                println!("PADTRACE   diff plates {:.1} C, mu {:.4} at |dw| {:.2} rad/s", rc.diff.temp, rc.diff.mu(rc.c[2].omega - rc.c[3].omega), (rc.c[2].omega - rc.c[3].omega).abs());
             }
             println!("PADTRACE   engine thr state {:.3} torque {:.0} N m, limiter {:.0} cut {:?}, running {}, shift {:?}",
                      rc.thr_state, rc.torque, rc.limiter, rc.lim_cut, rc.running, rc.shift);
@@ -4330,6 +4346,9 @@ pub fn pad_test(rc: &mut RigCar) {
         println!("PAD battery: {:.3} of {:.1} kWh used by the end of the launch, pack {:.1} C", b.capacity - b.charge, b.capacity, b.temp);
     }
     println!("PAD fuel: {:.2} of {:.1} L burnt by the end of the launch ({:.1} s)", rc.fuel0 - rc.fuel_l, rc.fuel0, rc.t);
+    if rc.diff.mu_temp.n + rc.diff.mu_rpm.n > 0 {
+        println!("PAD diff plates after the launch: {:.1} C (thermal mu x {:.3})", rc.diff.temp, if rc.diff.mu_temp.n > 0 { rc.diff.mu_temp.at(rc.diff.temp) } else { 1.0 });
+    }
     println!("PAD launch: 0-100 {:?} s, 0-200 {:?} s (gear {}, {:.0} rpm; TC {})", t100, t200, rc.gear, rc.rpm, rc.tc.as_ref().map_or("none".to_string(), |t| format!("level {} of {}, {:?}, cut {:.3}{}", t.level, t.levels.len(), t.levels.get(t.level), t.levels.get(t.level).map_or(0.0, |l| t.cut_level(l)), if t.has_tc2 { format!(" (TC2 {})", t.tc2) } else { String::new() })));
     // EVOVIEW_PAD_LAUNCH_ONLY=1: stop after the launch
     if crate::envc::var_os("EVOVIEW_PAD_LAUNCH_ONLY").is_some() {
@@ -4583,6 +4602,9 @@ fn pad_circle(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32) {
     let gear = (1..=n).find(|&k| w_top * rc.gear_ratio(k) * 60.0 / std::f32::consts::TAU < rc.limiter * 0.95).unwrap_or(n);
     let held = circle_run(rc, g, acc, radius, Some(gear));
     line(&held, "");
+    if rc.diff.mu_temp.n + rc.diff.mu_rpm.n > 0 {
+        println!("PAD diff plates after circle R={radius:.0} m: {:.1} C", rc.diff.temp);
+    }
 }
 
 /// One circle run (pad_circle); `hold`: a gear held throughout (the
@@ -5621,6 +5643,60 @@ fn couple(c: &mut [Corner; 4], a: &[usize], b: &[usize], iw: &[f32; 4], max: f32
     }
 }
 
+/// Another car's wake (the game's SlipStream, one per car at car+0x8ce0,
+/// 20261209 +0x8ae8; reset FUN_1423f9500, update FUN_1423f9520 after each
+/// step with the car's body position and velocity): where the car is, its
+/// velocity, and its AeroData f1 slip_gain_mult (`gain`, SlipStream+0x44)
+/// and f2 speed_factor_mult (`speed`, +0x40).
+#[derive(Clone, Copy, Debug)]
+pub struct Wake {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub gain: f32,
+    pub speed: f32,
+}
+
+/// EVOVIEW_SLIP_MULTS_OFF=1: every wake as evoview had it before the
+/// AeroData multipliers (gain 1, length speed x 0.5)
+fn slip_mults_off() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_SLIP_MULTS_OFF").is_ok_and(|v| v != "0"))
+}
+
+impl Wake {
+    /// How deep `at` sits in this wake, 0..gain (FUN_1423f9390, 20261209
+    /// FUN_14268b3b0): the wake runs len = |v| x 0.5 x speed_factor_mult
+    /// back from the car (SlipStream+0x54 = |v| x +0x58 x +0x40; +0x58 is
+    /// 0.5 after the reset, Car::setSlipStreamEffects, which would change
+    /// it, has no caller in either build) along -v (+0x48); inside it,
+    /// with cos = the direction to `at` against -v over 0.3, it is
+    /// (1 - d / len) x (cos - 0.3) / 0.7 x slip_gain_mult
+    pub fn at(&self, at: Vec3) -> f32 {
+        let (gain, speed) = if slip_mults_off() { (1.0, 1.0) } else { (self.gain, self.speed) };
+        let sp = self.vel.length();
+        let len = sp * 0.5 * speed;
+        let rel = at - self.pos;
+        let d = rel.length();
+        if sp > 0.1 && d > 1e-3 && d < len {
+            let cos = rel.dot(-self.vel / sp) / d;
+            if cos > 0.3 {
+                return (1.0 - d / len) * (cos - 0.3) / 0.7 * gain;
+            }
+        }
+        0.0
+    }
+}
+
+/// The air-density factor's driver at `at` among `wakes` (FUN_14223afb0):
+/// min over the wakes of clamp(1 - wake x car+0x9210, 0, 1), 1 with none;
+/// the density is then rho x (m + (1 - m) x 0.75 / car+0x9210), and
+/// car+0x9210 is 1 (its ctor; only the uncalled setSlipStreamEffects writes
+/// it, also 1), so rho x (0.75 + 0.25 m): at most 25 % off the drag and
+/// the downforce alike
+pub fn wake_factor(wakes: &[Wake], at: Vec3) -> f32 {
+    wakes.iter().fold(1.0f32, |m, w| m.min((1.0 - w.at(at)).clamp(0.0, 1.0)))
+}
+
 /// EVOVIEW_RIG_DIFF_SCALE: diagnostic multiplier on the diff's lock torque
 fn diff_scale() -> f32 {
     static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -5862,4 +5938,45 @@ fn four_ws_rear_rpr(p: &crate::carphys::Physics) -> f32 {
     }
     // rear angle = -v / rpr must be < 0 (against the fronts' +)
     if v < 0.0 { -mag } else { mag }
+}
+
+#[cfg(test)]
+mod slip_tests {
+    use super::{wake_factor, Wake};
+    use glam::Vec3;
+
+    /// A synthetic leading car on +z: the density factor (0.75 + 0.25 m)
+    /// - the drag and downforce multiplier - right behind it and off to
+    /// the side, by gap and speed, for the fleet's two AeroData pairs
+    #[test]
+    fn slipstream_drag_vs_gap_and_speed() {
+        let factor = |gain: f32, speed: f32, kmh: f32, gap: f32, side: f32| {
+            let w = Wake { pos: Vec3::ZERO, vel: Vec3::new(0.0, 0.0, kmh / 3.6), gain, speed };
+            0.75 + 0.25 * wake_factor(&[w], Vec3::new(side, 0.0, -gap))
+        };
+        for (name, gain, speed) in [("76 cars (1.0 / 2.0)", 1.0, 2.0), ("MX-5 ND Cup (1.75 / 3.0)", 1.75, 3.0), ("old evoview (1 / 1)", 1.0, 1.0)] {
+            for kmh in [100.0, 200.0, 300.0] {
+                let row: Vec<String> = [5.0, 10.0, 20.0, 30.0, 50.0, 80.0].iter()
+                    .map(|&g| format!("{g:.0} m {:.1} %", (1.0 - factor(gain, speed, kmh, g, 0.0)) * 100.0)).collect();
+                println!("SLIP {name} {kmh:.0} km/h, drag cut straight behind: {}", row.join(", "));
+            }
+            println!("SLIP {name} 200 km/h 10 m back, 2 m to the side: {:.1} %", (1.0 - factor(gain, speed, 200.0, 10.0, 2.0)) * 100.0);
+        }
+        // 200 km/h, 10 m behind: len = 55.6 x 0.5 x 2 = 55.6 m, wake 0.82,
+        // density x 0.795
+        let f = factor(1.0, 2.0, 200.0, 10.0, 0.0);
+        assert!((f - (0.75 + 0.25 * (10.0 / 55.555_557))).abs() < 1e-4, "{f}");
+        // capped at 25 %: the MX-5 Cup's 1.75 gain saturates close behind
+        assert!((factor(1.75, 3.0, 200.0, 5.0, 0.0) - 0.75).abs() < 1e-6);
+        // nothing ahead of the leader, nothing past the wake's length
+        assert_eq!(factor(1.0, 2.0, 200.0, -10.0, 0.0), 1.0);
+        assert_eq!(factor(1.0, 2.0, 200.0, 60.0, 0.0), 1.0);
+        // off the cone (cos <= 0.3): 10 m back, 40 m aside
+        assert_eq!(factor(1.0, 2.0, 200.0, 10.0, 40.0), 1.0);
+        // the lowest of two wakes
+        let a = Wake { pos: Vec3::ZERO, vel: Vec3::new(0.0, 0.0, 50.0), gain: 1.0, speed: 2.0 };
+        let b = Wake { pos: Vec3::new(0.0, 0.0, -20.0), vel: Vec3::new(0.0, 0.0, 50.0), gain: 1.0, speed: 2.0 };
+        let at = Vec3::new(0.0, 0.0, -25.0);
+        assert_eq!(wake_factor(&[a, b], at), wake_factor(&[b], at).min(wake_factor(&[a], at)));
+    }
 }

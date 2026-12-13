@@ -386,6 +386,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
             gamma_rpm: eng.f32_or(&s, "GAMMA", 1.0),
             ctrl: Vec::new(),
             dyn_ctrl: Default::default(),
+            wg_ctrl: Default::default(),
             adjustable: false,
             level: 1.0,
             // AC1's keep factors, which EVO's loader converts the same way
@@ -516,6 +517,10 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         tank: Vec3::ZERO,
         // AC1 cars have no chassis torsion data: rigid
         chassis_torsion: (0.0, 0.0),
+        // no EVO AeroData: the wake evoview had before (gain 1, length
+        // speed x 0.5)
+        slip_gain: 1.0,
+        slip_speed: 1.0,
         wheelbase: wb,
         cg_front: cgf,
         track,
