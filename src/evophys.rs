@@ -205,17 +205,45 @@ fn ramp_on() -> bool {
     *V.get_or_init(|| crate::envc::var("EVOVIEW_DIFF_RAMP").map_or(true, |v| v != "0"))
 }
 
-/// DifferentialData.type (enum DifferentialType, as the step switches)
+/// EVOVIEW_DIFF_TYPES_OLD=1: DifferentialType 4 (EpicyclicLSD) locks as a
+/// Torsen and 5 (TorqueVectoring) as a plain LSD, as evoview first had it
+pub fn diff_types_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_DIFF_TYPES_OLD").is_some())
+}
+
+/// EVOVIEW_TORSEN_FX=1: the 2WD Torsen reads the tyres' Fx (N) and holds
+/// bias x the smaller one whatever the two sides' difference, as evoview
+/// first had it (the game: the tyres' feedback torque, N m, capped at the
+/// difference)
+pub fn torsen_fx() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_TORSEN_FX").is_some())
+}
+
+/// DifferentialData.type (enum DifferentialType). The axle diff step
+/// FUN_1422e7180 (20261209 FUN_142548dc0, the same cases) switches on it:
+/// 0 LSD (ramps / power-coast fractions + preload, thermal and rpm-diff mu
+/// curves; FUN_1422e94b0 applies it), 1 spool (both sides = the carrier),
+/// 2 Torsen and 3 EpicyclicTorsen alike (the sides' feedback-torque
+/// difference, clamped to +- bias x the smaller side), 4 EpicyclicLSD
+/// (power / coast fraction + preload with no ramps or curves, applied by
+/// FUN_1422e9830 weighted by its own front_share), 5 TorqueVectoring (two
+/// clutches to a 1.5x overdriven carrier, their torques written by the
+/// left / right lock controllers - FUN_1422e9940). The centre diff step
+/// FUN_1422e8720 has cases 0-4 only (a type-5 centre does nothing).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum DiffKind {
     /// clutch-pack LSD: preload + power / coast ramp on the input torque
     #[default]
     Lsd,
     Spool,
-    /// torque-bias (Torsen): the lighter-loaded side x TBR
+    /// torque-bias (Torsen, EpicyclicTorsen): the lighter-loaded side x TBR
     Tbr,
-    Tbr2,
-    Elsd,
+    /// EpicyclicLSD (4): power / coast fraction + preload, no ramps
+    EpiLsd,
+    /// TorqueVectoring (5): open but for its controller-driven clutches
+    Vector,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -262,8 +290,8 @@ impl Diff {
             match ty {
                 1 => DiffKind::Spool,
                 2 | 3 => DiffKind::Tbr,
-                4 => DiffKind::Tbr2,
-                5 => DiffKind::Elsd,
+                4 => DiffKind::EpiLsd,
+                5 => DiffKind::Vector,
                 _ => DiffKind::Lsd,
             }
         };
@@ -282,9 +310,19 @@ impl Diff {
     pub fn lock(&self, t_in: f32, t_left: f32, t_right: f32) -> f32 {
         match self.kind {
             DiffKind::Spool => f32::INFINITY,
-            DiffKind::Tbr | DiffKind::Tbr2 => {
+            // FUN_1422e7180 cases 2 / 3: bias x the smaller side's torque,
+            // but never more than the two sides' difference (the game
+            // clamps |T_l - T_r| x sign(dw) to +- bias x min)
+            DiffKind::Tbr => {
+                let b = t_left.abs().min(t_right.abs()) * if t_in > 0.0 { self.tbr_power } else { self.tbr_coast };
+                if torsen_fx() { b } else { b.min((t_left - t_right).abs()) }
+            }
+            DiffKind::EpiLsd if diff_types_old() => {
                 t_left.abs().min(t_right.abs()) * if t_in > 0.0 { self.tbr_power } else { self.tbr_coast }
             }
+            // case 5: only the left / right lock controllers (DrivetrainData
+            // f50 / f51) drive its clutches; no car has them, so it is open
+            DiffKind::Vector if !diff_types_old() => 0.0,
             // FUN_1422e6a10 case 0: with the ramp flag the plates' lock is
             // |input| x faces x mu x friction radius / (tan(ramp) x ramp
             // radius), the power ramp driving, the coast ramp otherwise
@@ -294,7 +332,8 @@ impl Diff {
                 let k = if den > 0.0 { self.faces * self.fric_mu * self.fric_r / den } else { 0.0 };
                 t_in.abs() * k + self.preload
             }
-            DiffKind::Lsd | DiffKind::Elsd => {
+            // case 4 (EpicyclicLSD) and case 0 without the ramps
+            DiffKind::Lsd | DiffKind::EpiLsd | DiffKind::Vector => {
                 (if t_in > 0.0 { self.power * t_in } else { (self.coast * t_in).abs() }) + self.preload
             }
         }
