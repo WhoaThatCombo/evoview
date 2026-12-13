@@ -323,6 +323,9 @@ pub struct Physics {
     pub perf_mode: usize,
     /// CarData f15 ERSData (hybrid motor + battery)
     pub ers: Option<crate::evophys::Ers>,
+    /// EngineData f19 StartECUAssistData: the launch control (None: the
+    /// car has none - neither slip_ratio_target nor gain set)
+    pub launch: Option<crate::evophys::LaunchCtl>,
     /// DrivetrainData f15 / f45: the AWD diffs and clutches
     pub awd: Option<crate::evophys::Awd>,
     /// DrivetrainData f8 / f7 / f5 front / centre / rear lock controllers
@@ -1733,6 +1736,7 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
                 }, path));
             }
             24 => inline.push(read_turbo(d, a, b)),
+            19 => p.launch = crate::evophys::LaunchCtl::read(d, a, b, g0(5)),
             29 => files.push(text(d, (a, b))),
             25 => {
                 let mut stages = Vec::new();
@@ -1916,6 +1920,7 @@ impl Physics {
             susp_damage: None,
             edl: None,
             ers: None,
+            launch: None,
             perf_modes: 0,
             perf_mode: 0,
             awd: None,
