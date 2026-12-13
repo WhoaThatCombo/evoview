@@ -180,6 +180,9 @@ pub struct Ground {
     /// per collision surface index: grip multiplier, bump (height, length)
     grip: Vec<f32>,
     bump: Vec<(f32, f32)>,
+    /// per surface: sinHeight, sinLength as the data has it, granularity
+    /// (ripple)
+    ripple: Vec<(f32, f32, f32)>,
     /// per surface: frictionRain, frictionRainGamma (SurfaceDefinitionData
     /// f18/f19; frictionRain < 0 = none, also with EVOVIEW_NO_FRICTION_RAIN=1)
     rain: Vec<(f32, f32)>,
@@ -273,6 +276,7 @@ impl Ground {
         let rain = c.surfaces.iter().map(|s| def(s).filter(|d| !no_rain && (d.friction_rain != 0.0 || d.friction_rain_gamma != 0.0))
             .map_or((-1.0, 1.0), |d| (d.friction_rain, d.friction_rain_gamma))).collect();
         let bump = c.surfaces.iter().map(|s| def(s).map_or((0.0, 1.0), |d| (d.sin_height, d.sin_length.max(0.05)))).collect();
+        let ripple = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0, 0.0), |d| (d.sin_height, d.sin_length, d.granularity))).collect();
         let kind = c.surfaces.iter().map(|s| def(s).map_or(0, |d| d.kind)).collect();
         let vib = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0), |d| (d.vibration_gain, d.vibration_length))).collect();
         if crate::envc::var_os("EVOVIEW_SURF_LIST").is_some() {
@@ -397,7 +401,7 @@ impl Ground {
             println!("ground: {} coarse cells, {} big-triangle entries", coarse.len(), coarse.values().map(|l| l.len()).sum::<usize>());
         }
         Ground { coarse, walls: c.walls.clone(), wall_src: c.wall_src.clone(), wall_grid, verts: c.verts.clone(), tris: c.tris.clone(),
-                 surf: c.tri_surf.clone(), grid, fine, fine_check, grip, bump, rain, kind, vib, names: c.surfaces.clone(), tagged, ode }
+                 surf: c.tri_surf.clone(), grid, fine, fine_check, grip, bump, ripple, rain, kind, vib, names: c.surfaces.clone(), tagged, ode }
     }
 
     /// Walls near `p` (XZ) whose height range overlaps [y0, y1]: each as
@@ -610,6 +614,29 @@ impl Ground {
             Some(&(fr, gamma)) if fr >= 0.0 && wet > 0.0 => g + (fr - g) * wet.min(1.0).powf(gamma),
             _ => g,
         }
+    }
+
+    /// What the game takes off a contact probe's hit height on surface `s`
+    /// (the tyre's probe step FUN_142622d10, 20261209), m, >= 0:
+    ///   sinHeight != 0:   sinHeight (1 + cos(z sinLength) sin(x sinLength))
+    ///   granularity != 0: 0.6 x (0.005 (1 + sin x cos z)
+    ///                     + 0.005 (1 + cos 5.8 z sin 5.8 x)
+    ///                     + 0.01 (1 + cos 11.4 z sin 11.4 x))
+    /// - sinLength is the wave number as the data has it, and the ground
+    /// only ever goes down. (road_noise / road_features, a tiled noise the
+    /// same function adds: not ported.)
+    pub fn ripple(&self, s: u16, x: f32, z: f32) -> f32 {
+        let Some(&(h, l, g)) = self.ripple.get(s as usize) else { return 0.0 };
+        let mut d = 0.0;
+        if h != 0.0 {
+            d += h * (1.0 + (z * l).cos() * (x * l).sin());
+        }
+        if g != 0.0 {
+            d += 0.6 * (0.005 * (1.0 + x.sin() * z.cos())
+                + 0.005 * (1.0 + (5.8 * z).cos() * (5.8 * x).sin())
+                + 0.01 * (1.0 + (11.4 * z).cos() * (11.4 * x).sin()));
+        }
+        d
     }
 
     pub fn bump(&self, s: u16, x: f32, z: f32) -> f32 {

@@ -11,6 +11,9 @@
 //!       + surface_core_mass_ratio x rolling                    (rolling)
 //!   per patch ((road T - their mean) road_conduction A + Q / 3) x a weight
 //!   for its row: 1 + c, 1, 1 - c with c = clamp(contactIMO camber, +-0.75)
+//!   - "camber" here and in the surface / tread reads below is the game's
+//!   tyre+0x538: the outer contact probes' depth difference in metres (left
+//!   - right, rigcar.rs tyre_probes), the camber angle only without them.
 //!   (the pressure-off-ideal term is left at ideal: evoview has no pressure).
 //! The core gets the rest of the rolling heat. Then each patch cools to the
 //! air at h = Re^0.571 0.318 cool_factor 4 0.02624 / L (Re = L v / 1.525e-5,
@@ -323,7 +326,8 @@ impl Tyre {
     }
 
     /// The step's heat: `fz` N, `mu` the tyre's peak friction at that load,
-    /// `v_slip` m/s, `omega` rad/s, `camber` rad, road temperature C, `rr_k`
+    /// `v_slip` m/s, `omega` rad/s, `camber` the probes' depth
+    /// difference (m; the camber in rad without them), road temperature C, `rr_k`
     /// the surface's rolling resistance multiplier (10 in sand).
     pub fn heat(&mut self, d: &Data, fz: f32, mu: f32, v_slip: f32, omega: f32, camber: f32, road: f32, rr_k: f32) {
         if fz <= 0.0 {
@@ -505,12 +509,15 @@ impl Tyre {
     /// grip (tyre+0xa78): off the tarmac (< 0.95) neither temperature term
     /// runs. (The game also scales all of it by the session's tyre wear
     /// rate, tyre+0x1244 - 1 here.)
-    pub fn wear(&mut self, d: &Data, fz: f32, v_slip: f32, speed: f32, alpha: f32, nd: f32, camber: f32, surf_grip: f32, dt: f32) {
+    ///
+    /// `imo`: what the surface read is weighted by - the contact probes'
+    /// depth difference (m) with the probes, the camber without.
+    pub fn wear(&mut self, d: &Data, fz: f32, v_slip: f32, speed: f32, alpha: f32, nd: f32, camber: f32, imo: f32, surf_grip: f32, dt: f32) {
         if fz <= 0.0 || d.tread_mm <= 0.0 {
             return;
         }
         let amount = fz / d.fz0 * d.tread_k * v_slip.abs() * dt * 1e-4;
-        let heat = 1.0 + ((self.surface(d, camber) - 60.0) * 0.01).max(0.0);
+        let heat = 1.0 + ((self.surface(d, imo) - 60.0) * 0.01).max(0.0);
         let per = amount / 3.0 * heat;
         let c = (d.wear_imo * camber).clamp(-1.0, 1.0);
         self.tread[0] -= (1.0 + c) * per;
@@ -671,23 +678,23 @@ mod tests {
         // sliding at the peak, 30 m/s, for a second: 40 C under the window
         // grains by gain x 40 x 1e-4 x 30, less the rolling wear-off (5e-5 x 30)
         let mut t = Tyre::new(&d, 30.0, 25.0);
-        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 1.0, 0.0, 1.0, 1.0);
+        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
         assert!((t.grain - 0.47 * 30.0 * (40.0 * 1e-4 - 5e-5)).abs() < 1e-4, "{}", t.grain);
         assert_eq!(t.blister, 0.0);
         // not off the tarmac (grip < 0.95): only the wear-off, x the grip
         let mut t = Tyre::new(&d, 30.0, 25.0);
         t.grain = 1.0;
-        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.9, 1.0);
+        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.9, 1.0);
         assert!((t.grain - (1.0 - 0.47 * 30.0 * 0.9 * 5e-5)).abs() < 1e-5, "{}", t.grain);
         // 15 C over the window: blisters, and grains no more
         let mut t = Tyre::new(&d, 120.0, 25.0);
-        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 2.0, 0.0, 1.0, 1.0);
+        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 2.0, 0.0, 0.0, 1.0, 1.0);
         assert!((t.blister - 2.0 * 15.0 * 1e-4 * 30.0 * 0.5).abs() < 1e-4, "{}", t.blister);
         assert_eq!(t.grain, 0.0);
         // a compound without a blisterGain (every stock one) never does
         d.blister_gain = 0.0;
         let mut t = Tyre::new(&d, 120.0, 25.0);
-        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 2.0, 0.0, 1.0, 1.0);
+        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 2.0, 0.0, 0.0, 1.0, 1.0);
         assert_eq!(t.blister, 0.0);
     }
 }

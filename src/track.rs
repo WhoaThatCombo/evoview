@@ -160,6 +160,8 @@ pub struct SurfaceDef {
     pub sin_length: f32,
     /// f12 damping
     pub damping: f32,
+    /// f13 granularity: a fixed three-octave ripple under the tyre's probes
+    pub granularity: f32,
     /// f8 isValidTrack
     pub valid: bool,
     /// f20 surface_type: 0 asphalt, 1 extra turf, 2 kerb, 3 grass, 4 sand, 5 flat kerb
@@ -503,6 +505,7 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
                         (10, v) => s.sin_height = v.f32(),
                         (11, v) => s.sin_length = v.f32(),
                         (12, v) => s.damping = v.f32(),
+                        (13, v) => s.granularity = v.f32(),
                         (14, v) => s.vibration_gain = v.f32(),
                         (15, v) => s.vibration_length = v.f32(),
                         (20, Val::Varint(n)) => s.kind = n as u32,
