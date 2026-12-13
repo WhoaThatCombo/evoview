@@ -2568,6 +2568,9 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
     let mut bad = false;
     let mut probe = AidsProbe::from_env();
     let (mut sim_dump, mut sim_steps, sim_allocs) = (crate::simprof::Dump::from_env(), 0u64, crate::simprof::allocs());
+    let mut trace = crate::envc::var("EVOVIEW_TRACE").ok().filter(|p| !p.is_empty())
+        .and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
+    let mut trace_next = 0.0f32;
     while t < secs {
         let mut c = match driver.as_mut() {
             Some(d) => d.controls(td, dt),
@@ -2635,6 +2638,18 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
         }
         sim_dump.tick(td, std::iter::empty());
         sim_steps += 1;
+        // EVOVIEW_TRACE=<file>: the rig body every 60 ms, as a game replay
+        // records its player (t, centre of mass, forward/left/up axes,
+        // gear, pedals, rpm) - for comparing the two with the same script
+        if let (Some(f), Some((rc, _))) = (trace.as_mut(), td.rig.as_ref()) {
+            if t >= trace_next {
+                use std::io::Write;
+                trace_next += 0.06;
+                let (p, fw, l, u) = (rc.cg, rc.forward(), rc.left(), rc.up());
+                let _ = writeln!(f, "{t:.3},{:.4},{:.4},{:.4},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{:.3},{:.3},{:.0}",
+                    p.x, p.y, p.z, fw.x, fw.y, fw.z, l.x, l.y, l.z, u.x, u.y, u.z, rc.gear, c.throttle, c.brake, rc.rpm);
+            }
+        }
         // out of the world (Mount Panorama: a car slid off a bank under a
         // wall's height band, past the collision mesh's edge, fell for
         // kilometres and its numbers ran wild): put it back on the line,
