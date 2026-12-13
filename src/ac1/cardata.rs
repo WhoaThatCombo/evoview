@@ -550,6 +550,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         damper_lut: [None, None],
         user_setup: String::new(),
         electric: false,
+        battery: None,
         gears,
         reverse: dt.f32_or("GEARS", "GEAR_R", 0.0).abs(),
         final_drive: dt.f32_or("GEARS", "FINAL", 4.0),

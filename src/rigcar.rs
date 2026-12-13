@@ -364,6 +364,8 @@ pub struct RigCar {
     /// rear rack metres per radian when the rods aren't modelled (see
     /// four_ws_rear_rpr)
     rear_rpr: f32,
+    /// an electric car's battery (EngineData f50)
+    pub battery: Option<crate::evophys::Battery>,
     pub steer_brake_pk: [f32; 2],
     /// the body aero maps, sampled at the live ride heights (lapsim::AeroMaps;
     /// only with EVOVIEW_RIG_AERO_LIVE=1, see aero_static)
@@ -725,6 +727,7 @@ impl RigCar {
             rear_steer_pk: [0.0; 2],
             four_ws: p.four_ws.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_4WS").is_none()),
             rear_rpr: four_ws_rear_rpr(p),
+            battery: p.battery.clone().filter(|_| p.electric && crate::envc::var_os("EVOVIEW_NO_BATTERY").is_none()),
             steer_brake_pk: [0.0; 2],
             damage: crate::damage::Damage::new(p.susp_damage, p.mass.to_bits() ^ (crate::envc::var("EVOVIEW_DAMAGE_SEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0x5eed))),
             phys: p.clone(),
@@ -1498,8 +1501,23 @@ impl RigCar {
         // not the slipstream's)
         te *= self.rho / 1.2102;
         te += ers_deploy;
+        // an electric car's pack (the engine step, ~line 8025458 Sept):
+        // P = rpm x 2pi/60 x torque / 1000 kW, / 0.8 drawn when driving,
+        // x 0.8 put back under regen; the torque scales by what the pack
+        // gives over what was asked. EVOVIEW_NO_BATTERY=1 off.
+        if let Some(b) = self.battery.as_mut().filter(|_| self.running) {
+            let p = rpm * std::f32::consts::TAU / 60.0 * te / 1000.0;
+            let p = if p <= 0.0 { p * 0.8 } else { p / 0.8 };
+            let v = self.v.length();
+            let got = b.step(dt, p, self.air_t, v);
+            if p != 0.0 {
+                te *= got / p;
+            }
+        }
         self.torque = te;
-        self.burn_fuel(rpm, te, dt);
+        if self.battery.is_none() {
+            self.burn_fuel(rpm, te, dt);
+        }
         let ie_eng = self.engine_inertia + self.cl.inertia;
         let e = self.clutch_e;
         // the box input's speed: the wheels' through the ratio, plus what the
@@ -3244,6 +3262,9 @@ pub fn pad_test(rc: &mut RigCar) {
     println!("PAD launch drift: {:.2} m sideways over {:.0} m", (off - fw0 * off.dot(fw0)).length(), off.dot(fw0));
     if let Some(l) = rc.links.as_ref() {
         println!("PAD rack per rad FR FL RR RL: {:?}", [0, 1, 2, 3].map(|k| l.rack_per_rad(k)));
+    }
+    if let Some(b) = rc.battery.as_ref() {
+        println!("PAD battery: {:.3} of {:.1} kWh used by the end of the launch, pack {:.1} C", b.capacity - b.charge, b.capacity, b.temp);
     }
     println!("PAD fuel: {:.2} of {:.1} L burnt by the end of the launch ({:.1} s)", rc.fuel0 - rc.fuel_l, rc.fuel0, rc.t);
     println!("PAD launch: 0-100 {:?} s, 0-200 {:?} s (gear {}, {:.0} rpm; TC {})", t100, t200, rc.gear, rc.rpm, rc.tc.as_ref().map_or("none".to_string(), |t| format!("level {} of {}, {:?}", t.level, t.levels.len(), t.levels.get(t.level))));

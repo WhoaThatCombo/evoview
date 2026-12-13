@@ -1532,3 +1532,119 @@ impl Ers {
         (deploy, regen)
     }
 }
+
+/// An electric car's battery (EngineData f50 BatteryProtoData; the engine's
+/// object at +0x328: init FUN_1423fac70, step FUN_1423facb0, thermal
+/// FUN_1423fae20). Charge in kWh, temperature in C (starts at 25).
+#[derive(Clone, Debug, Default)]
+pub struct Battery {
+    pub capacity: f32,
+    dis_eff0: f32,
+    chg_eff0: f32,
+    loss_per_deg: f32,
+    conv: f32,
+    conv_forced: f32,
+    thermal_cap: f32,
+    pub max_t: f32,
+    pub min_t: f32,
+    pub temp: f32,
+    pub charge: f32,
+    chg_eff: f32,
+    dis_eff: f32,
+    pub charging: bool,
+}
+
+impl Battery {
+    pub fn read(d: &[u8], a: usize, b: usize) -> Option<Battery> {
+        let mut x = Battery { temp: 25.0, ..Default::default() };
+        fields(d, a, b, |f, v| {
+            let y = v.f32();
+            match f {
+                1 => x.capacity = y,
+                2 => x.dis_eff0 = y,
+                3 => x.chg_eff0 = y,
+                4 => x.loss_per_deg = y,
+                5 => x.conv = y,
+                6 => x.conv_forced = y,
+                7 => x.thermal_cap = y,
+                8 => x.max_t = y,
+                9 => x.min_t = y,
+                _ => {}
+            }
+        });
+        if x.capacity <= 0.0 || x.thermal_cap <= 0.0 {
+            return None;
+        }
+        x.charge = x.capacity;
+        x.dis_eff = x.dis_eff0;
+        x.chg_eff = x.chg_eff0;
+        Some(x)
+    }
+
+    /// One step with `kw` asked of the pack (> 0 drawn, < 0 put back) for
+    /// `dt` s; returns the power the pack gives. Over max_t the power is
+    /// x 0.85, past max_t + 5 x 0.55 again; the losses, |kW s / efficiency
+    /// - kW s|, heat it over thermal_Capacity and convection (plus a
+    /// speed-forced part) cools it to the air. An empty pack gives 0. The
+    /// game divides the charge put back by the efficiency too.
+    pub fn step(&mut self, dt: f32, kw: f32, air: f32, speed_ms: f32) -> f32 {
+        let t0 = self.temp;
+        let mut p = kw;
+        if self.max_t < t0 {
+            p *= 0.85;
+        }
+        if self.max_t + 5.0 < t0 {
+            p *= 0.55;
+        }
+        let e = p * dt;
+        let drawn;
+        if e < 0.0 {
+            drawn = e / self.chg_eff.max(1e-3);
+            self.charge -= e / 3600.0 / self.chg_eff.max(1e-3);
+            self.charging = true;
+        } else {
+            self.charge -= e / 3600.0 / self.dis_eff.max(1e-3);
+            if self.charge < 0.0 {
+                p = 0.0;
+                drawn = 0.0;
+            } else {
+                drawn = e / self.dis_eff.max(1e-3);
+            }
+            self.charging = false;
+        }
+        let e = if p == 0.0 { 0.0 } else { e };
+        let heat = (drawn - e).abs() / self.thermal_cap;
+        let t = t0 + heat;
+        self.temp = t - ((speed_ms * self.conv_forced + self.conv) * (t - air)) / self.thermal_cap;
+        self.thermal(dt, air);
+        p
+    }
+
+    /// FUN_1423fae20: the efficiencies start from the data's; above max_t a
+    /// 2 kW cooler runs (drawing on the pack, cooling 30x the forced rate)
+    /// and every degree over costs temp_Eff_Loss_Per_Deg; under min_t an
+    /// 8 kW heater runs and every degree under costs the same
+    fn thermal(&mut self, dt: f32, air: f32) {
+        let (d0, c0) = (self.dis_eff0, self.chg_eff0);
+        self.chg_eff = c0;
+        self.dis_eff = d0;
+        let mut t = self.temp;
+        if self.max_t < t {
+            let e = dt + dt;
+            self.charge -= e / 3600.0 / d0.max(1e-3);
+            t = (e / d0.max(1e-3) - e).abs() / self.thermal_cap + (t - (t - air) * self.conv_forced * 30.0 / self.thermal_cap);
+            let l = (t - self.max_t) * self.loss_per_deg;
+            self.chg_eff = c0 - l;
+            self.dis_eff = d0 - l;
+            self.temp = t;
+        }
+        if t < self.min_t {
+            self.charge -= dt * 8.0 / 3600.0;
+            t += (dt * 8.0).abs() / self.thermal_cap;
+            self.temp = t;
+            let l = (t - self.min_t) * self.loss_per_deg;
+            self.chg_eff = c0 + l;
+            self.dis_eff = d0 + l;
+        }
+    }
+}

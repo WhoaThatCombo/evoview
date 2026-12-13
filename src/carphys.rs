@@ -310,6 +310,8 @@ pub struct Physics {
     pub user_setup: String,
     /// EngineData f51 engine_type = electric_motor
     pub electric: bool,
+    /// EngineData f50 battery_data (electric cars)
+    pub battery: Option<crate::evophys::Battery>,
     /// forward gear ratios, 1st first
     pub gears: Vec<f32>,
     pub reverse: f32,
@@ -1869,6 +1871,7 @@ impl Physics {
             damper_lut: [None, None],
             user_setup: String::new(),
             electric: false,
+            battery: None,
             gears: Vec::new(),
             reverse: 0.0,
             final_drive: 0.0,
@@ -2001,6 +2004,9 @@ impl Physics {
             if let Some(x) = f32_of(&ed, es, ee, 6) { p.limiter_rpm = x; }
             if let Some(x) = f32_of(&ed, es, ee, 5) { p.idle_rpm = x; }
             p.electric = f32_of(&ed, es, ee, 51).map_or(false, |t| t == 1.0);
+            if let Some((a, b)) = sub(&ed, es, ee, 50) {
+                p.battery = crate::evophys::Battery::read(&ed, a, b);
+            }
             read_engine(vfs, &ed, es, ee, &mut p);
         }
         if p.gears.is_empty() {
