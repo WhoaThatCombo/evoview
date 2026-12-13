@@ -73,7 +73,7 @@ with a stated simplification; **missing** = not modelled yet.
 | System | Status | Notes |
 |---|---|---|
 | SCTM forces, thermal, wear, graining, flat spots, explosion, pressure | done | tyretherm.rs |
-| Wet grip / groove water | partial | frictionRain + water flow not ported |
+| Wet grip / groove water | done | frictionRain: the tyre's main step FUN_142372970 / FUN_142624350 -> tyre+0xa78 / +0xad0. wet <= 0 or frictionRain < 0: gripMod; else f = wet^frictionRainGamma, (1 - f) gripMod + f frictionRain - the blend trackdrive.rs `grip_wet` had as a guess, now with the game's conditions (EVOVIEW_NO_FRICTION_RAIN=1 off). A surface with neither field keeps its dry grip here (the game's record would read 0, 0: Imola's WALL and "poly"). Water flow is rain.rs `flow`. The pad is one plain asphalt surface: unchanged by construction |
 | radiusRaiseK | done | x 0.001 in the compound loader; radius += k \|w\| (AC1's RADIUS_ANGULAR_K) |
 | rate_speed_gain | done | TyresData f33, new in the 20261209 build (0.0007 on 314 of 374 compounds). The rate function FUN_14261ffd0: the whole radial rate x (1 + gain x \|w\|) (gain at tyre+0x8c, w at +0x3b8) - +7 % at 100 rad/s. sctm.rs `Carcass::speed_rate`; EVOVIEW_NO_RATE_SPEED=1 off. Pad, M4 GT3 (0-100 / 0-200 / 200-0 / skidpad 80 km/h 8.6 deg): 4.30 s / 10.80 s / 109.1 m / 1.46 g -> 4.30 / 10.80 / 109.3 / 1.46 |
 | Carcass flex (lateral/longitudinal K and C, normalToFlexRatio, depth gain) | missing | |
