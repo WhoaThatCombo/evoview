@@ -1915,7 +1915,14 @@ impl RigCar {
             self.brakes.front_bias = b;
             self.ebb_tm = tm;
         }
-        let mut brakes = self.brakes.torques(brake_in, self.hb);
+        // the brake step (FUN_142535110) writes the pedal's torque
+        // (wheel+0x1c40) and the handbrake's (wheel+0x1c48, rears only:
+        // handbrake input x handBrakeTorque) apart; the wheel adds them
+        // after the disc has faded the pedal's. EVOVIEW_BRAKE_HEAT_SEPT=1:
+        // evoview's older sum from the start (faded and heating together).
+        let hb_apart = crate::envc::var_os("EVOVIEW_BRAKE_HEAT_SEPT").is_none();
+        let hb_t = if hb_apart { self.brakes.torques(0.0, self.hb) } else { [0.0; 4] };
+        let mut brakes = self.brakes.torques(brake_in, if hb_apart { 0.0 } else { self.hb });
         if self.ebb_tm != 1.0 {
             for t in brakes.iter_mut() {
                 *t *= self.ebb_tm.max(0.0);
@@ -1988,8 +1995,11 @@ impl RigCar {
                     brakes[k] -= ped * (1.0 - h.pedal(d, brake_in) / brake_in);
                 }
                 let wet = if self.c[k].on_ground { wet_now } else { 0.0 };
-                h.step(d, &mut brakes[k], self.c[k].omega, kmh, self.air_t, wet, self.brake_wear, dt);
+                h.step(d, &mut brakes[k], hb_apart.then_some(hb_t[k]), self.c[k].omega, kmh, self.air_t, wet, self.brake_wear, dt);
             }
+        }
+        for k in 0..4 {
+            brakes[k] += hb_t[k];
         }
         // spring side (coil + helper + bump stops, then the ARB) and the
         // damper as a linear coefficient at the current speed, solved

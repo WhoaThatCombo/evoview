@@ -494,8 +494,18 @@ impl BrakeHeat {
     /// is the brake's torque this step (scaled here by the pad's grip, as
     /// the game does), `omega` the wheel's spin rad/s, `kmh` the car's
     /// speed, `wet` the wheel's wetness, `wear` the session's wear rate
-    /// (0 = none).
-    pub fn step(&mut self, d: &BrakeDisc, torque: &mut f32, omega: f32, kmh: f32, air: f32, wet: f32, wear: f32, dt: f32) {
+    /// (0 = none). `hb` is the handbrake's torque on this wheel, `None` for
+    /// evoview's older form (the handbrake summed into `torque`, faded and
+    /// heating with it, wear after the fade). With `Some`, the December
+    /// form (FUN_142535de0): the wear (FUN_1425359a0) first, on the pedal
+    /// torque as the brake step wrote it (wheel+0x1c40, no handbrake); then
+    /// the heat (FUN_142535560) fades that torque in place and heats with
+    /// |w| x max(the faded torque, the handbrake's wheel+0x1c48) x k, only
+    /// while |w| > 0.2 rad/s. The handbrake itself is never faded.
+    pub fn step(&mut self, d: &BrakeDisc, torque: &mut f32, hb: Option<f32>, omega: f32, kmh: f32, air: f32, wet: f32, wear: f32, dt: f32) {
+        if hb.is_some() {
+            self.wear(d, *torque, omega, wear, dt);
+        }
         let pd = d.perf_decrease_mm as f64;
         let mut area = 1.0f32;
         if pd <= self.pad {
@@ -511,7 +521,11 @@ impl BrakeHeat {
         let mut q = (air - self.t) * h * area;
         let (ta, td) = ((air + 273.15).powi(2), (self.t + 273.15).powi(2));
         q += (ta * ta - td * td) * 5.67e-8 * d.emissivity * d.surface * area;
-        q += omega.abs() * *torque * d.torque_k;
+        match hb {
+            None => q += omega.abs() * *torque * d.torque_k,
+            Some(h) if omega.abs() > 0.2 => q += omega.abs() * torque.max(h) * d.torque_k,
+            Some(_) => {}
+        }
         let cond = if d.thickness > 0.0 { (self.core - self.t) * d.conductivity * d.surface / d.thickness * area } else { 0.0 };
         q += cond;
         if d.core_cap > 0.0 {
@@ -520,10 +534,17 @@ impl BrakeHeat {
         if d.cap > 0.0 {
             self.t += dt * q / d.cap;
         }
+        if hb.is_none() {
+            self.wear(d, *torque, omega, wear, dt);
+        }
+    }
+
+    /// Pad and disc wear (fn 0x1422d3da0 / FUN_1425359a0).
+    fn wear(&mut self, d: &BrakeDisc, torque: f32, omega: f32, wear: f32, dt: f32) {
         if wear > 0.0 {
             let r = self.t / d.t_ref_wear.max(1.0);
             let hot = (r * r * r - 1.0).max(0.0) * wear;
-            let w = omega.abs() as f64 * (hot + wear) as f64 * dt as f64 * 2.5e-7 * *torque as f64;
+            let w = omega.abs() as f64 * (hot + wear) as f64 * dt as f64 * 2.5e-7 * torque as f64;
             if self.disc > 0.0 {
                 self.disc -= (d.disc_rate as f64 * w) as f32 as f64;
             }
@@ -1875,6 +1896,23 @@ mod tests {
         let t = b.torques(1.0, 1.0);
         assert!((t[0] - 1800.0).abs() < 1e-3 && (t[3] - 2200.0).abs() < 1e-3);
     }
+
+    #[test]
+    fn disc_heat_december_gate_and_handbrake() {
+        let d = BrakeDisc::default();
+        let heat = |hb: Option<f32>, tq: f32, w: f32| {
+            let mut h = BrakeHeat::new(&d, 20.0, None);
+            let mut t = tq;
+            h.step(&d, &mut t, hb, w, 0.0, 20.0, 0.0, 0.0, 0.01);
+            h.t
+        };
+        // a locked wheel: the older form heats, the December one not
+        assert!(heat(None, 1000.0, 0.1) > 20.0);
+        assert!((heat(Some(0.0), 1000.0, 0.1) - 20.0).abs() < 1e-4);
+        // the handbrake alone heats the disc (max with the pedal's)
+        let a = heat(Some(800.0), 0.0, 50.0);
+        assert!(a > 20.0 && (a - heat(Some(0.0), 800.0, 50.0)).abs() < 1e-4);
+    }
 }
 
 /// ERS (CarData f15 ERSData; loader FUN_14238dc20, step FUN_14238eac0,
@@ -1970,6 +2008,101 @@ impl Ers {
     /// Returns (deploy torque on the crank, regen torque for the coast mix).
     pub fn step(&mut self, inp: &CtrlInputs, dt: f32, rpm: f32, w: f32, idle: f32, in_gear: bool, thr: f32,
                 limiter: f32, front_w: f32, load: [f32; 2]) -> (f32, f32) {
+        if crate::envc::var_os("EVOVIEW_ERS_SEPT").is_some() {
+            self.step_sept(inp, dt, rpm, w, idle, in_gear, thr, limiter, front_w, load)
+        } else {
+            self.step_dec(inp, dt, rpm, w, idle, in_gear, thr, limiter, front_w, load)
+        }
+    }
+
+    /// The December step (FUN_1426407e0). The front motors run first, on
+    /// the front controller (+0x2c0, stored at +0x3fc) as it comes out:
+    /// torqueLut(front rpm) x it, either sign (a negative output brakes the
+    /// fronts and recovers), and their power joins the crank's (omega x the
+    /// ERS torque) before the recovery / deploy split. Recovery then credits
+    /// max(-that power x 0.5, 0) + the MGU-H's heat unless the battery or
+    /// the lap's charge allowance (<= since December) is full. The battery,
+    /// lap-limit and idle / gear gates then zero both controllers (one
+    /// 8-byte store over +0x3f8 / +0x3fc), but the front torques are already
+    /// on the wheels: the gates only decide whether the battery pays. When
+    /// either controller is still > 0 the battery pays max(power - the heat
+    /// not yet credited, 0) dt for rear and front together; short of charge
+    /// both controllers are scaled by what was left, which shortens the
+    /// crank's deploy (FUN_14238db90 reads +0x3f8 after this) while the
+    /// front torques of this step stand. The lap's deploy tally counts the
+    /// front power twice (once in the front block, once in the deploy).
+    fn step_dec(&mut self, inp: &CtrlInputs, dt: f32, rpm: f32, w: f32, idle: f32, in_gear: bool, thr: f32,
+                limiter: f32, front_w: f32, load: [f32; 2]) -> (f32, f32) {
+        let ix = self.index.min(self.rear.len().saturating_sub(1));
+        let mut c = self.rear.get_mut(ix).map_or(0.0, |c| c.step(inp));
+        let ixf = self.index.min(self.front.len().saturating_sub(1));
+        let mut cf = self.front.get_mut(ixf).map_or(0.0, |c| c.step(inp));
+        let heat = (rpm / limiter.max(1.0)).clamp(0.0, 1.0) * thr * self.heat_w * self.heat_perc;
+        if self.button_override && self.button && thr > 0.0 {
+            c = 1.0;
+            cf = cf.max(1.0);
+        }
+        self.out_front = cf;
+        // the front motors, ahead of every gate
+        let mut front = [0.0f32; 2];
+        if !self.front_lut.is_empty() && load[0] + load[1] > 0.0 {
+            let t = lut_lin(&self.front_lut, front_w * 60.0 / std::f32::consts::TAU) * cf;
+            let s = ((load[0] / (load[0] + load[1]) - 0.5) * self.tv_bias + 0.5).clamp(0.0, 1.0);
+            front = [t * s, t * (1.0 - s)];
+        }
+        let pf = (front[0] + front[1]) * front_w;
+        self.deployed_lap += pf * dt;
+        let full = self.charge >= self.capacity;
+        let lap_full = self.max_charge_lap > 0.0 && self.charged_lap >= self.max_charge_lap;
+        let lap_out = self.max_deploy_lap > 0.0 && self.deployed_lap >= self.max_deploy_lap;
+        // the gates (evaluated on the charge before this step's credit;
+        // the crank's torque is this step's here, the game's last step's)
+        if c > 0.0 && (self.charge <= 0.0 || lap_out) {
+            c = 0.0;
+            cf = 0.0;
+        }
+        if rpm <= idle || !in_gear {
+            c = c.min(0.0);
+            cf = 0.0;
+        }
+        if let Some(o) = self.lc_override {
+            c = o;
+        }
+        let mut regen = 0.0;
+        if c < 0.0 && !full && !lap_full && !self.coast_lut.is_empty() {
+            regen = lut_lin(&self.coast_lut, rpm) * c * 0.5;
+        }
+        let mut deploy = if c > 0.0 { lut_lin(&self.torque_lut, rpm) * c } else { 0.0 };
+        let p = (deploy + regen) * w + pf;
+        let mut heat_in = 0.0;
+        if !full && !lap_full {
+            let got = (-p * 0.5).max(0.0) * dt;
+            self.charged_lap += got;
+            heat_in = heat;
+            self.charge = (self.charge + got + heat * dt).min(self.capacity);
+        }
+        if c > 0.0 || cf > 0.0 {
+            let e = (p - (heat - heat_in)).max(0.0) * dt;
+            self.deployed_lap += (p - heat).max(0.0) * dt;
+            if e > self.charge {
+                deploy *= self.charge / e;
+                self.charge = 0.0;
+            } else {
+                self.charge -= e;
+            }
+        }
+        self.out = c;
+        self.torque = deploy + regen;
+        self.front_torque = front;
+        (deploy, regen)
+    }
+
+    /// The September order (FUN_14238eac0) as evoview ran it before the
+    /// December port: front motors only on a positive front output, cut
+    /// with the rear by the battery / lap / idle gates, the battery paying
+    /// for the pair after the gates. EVOVIEW_ERS_SEPT=1.
+    fn step_sept(&mut self, inp: &CtrlInputs, dt: f32, rpm: f32, w: f32, idle: f32, in_gear: bool, thr: f32,
+                 limiter: f32, front_w: f32, load: [f32; 2]) -> (f32, f32) {
         let ix = self.index.min(self.rear.len().saturating_sub(1));
         let mut c = self.rear.get_mut(ix).map_or(0.0, |c| c.step(inp));
         let ixf = self.index.min(self.front.len().saturating_sub(1));
