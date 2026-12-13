@@ -2360,6 +2360,8 @@ impl Probes {
     /// FUN_142623d90). Each probe carries
     ///   F_i = max(depth_i x rate + rim + damper, 0)
     /// rim = 400 kN/m x what the tip's depth leaves under the rim radius.
+    /// The damper: see below - on the middle probe alone for every stock
+    /// compound, so a kerb under one shoulder is sprung but not damped.
     /// The tyre's load is their mean; with F_i / sum as weights the depth
     /// and the normal are the probes' weighted means, the contact point
     /// lies R - depth down the middle probe's ray, and the deflection is
@@ -2374,7 +2376,19 @@ impl Probes {
             let b = (rim - (self.reach[i] - pen)).max(0.0) * 400000.0;
             let spring = pen * k_tot + b;
             let v = (pen - prev[i]) / dt;
-            let fd = if damp_mode { t.carcass.damp_force(c0, pen, v, ref_defl, m, dt) } else { t.damping * v };
+            // the damper works on the depth's change over the step. The
+            // hysteretic mode (2) has one, on the middle probe, at 3 c on
+            // 3 x the hub's mass (FUN_14261eaf0: the same a = c dt / m);
+            // the simple mode one of c on every probe
+            let fd = if !damp_mode {
+                t.damping * v
+            } else if t.carcass.damping_mode != 2 {
+                t.carcass.damp_force(c0, pen, v, ref_defl, m, dt)
+            } else if i == 1 {
+                3.0 * t.carcass.damp_force(c0, pen, v, ref_defl, m, dt)
+            } else {
+                0.0
+            };
             f[i] = (spring + fd).max(0.0);
             if b > 0.0 {
                 on_rim += b / spring * f[i];

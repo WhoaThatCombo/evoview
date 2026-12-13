@@ -227,7 +227,8 @@ impl Carcass {
     /// (FUN_14261eaf0): with a = c dt / m, c v (1 + a) / (1 + a + a^2) - the
     /// force eases off where a step of it would stop the hub. (The game
     /// puts the hysteretic damper on the middle one of its three contact
-    /// probes at 3 c and averages the three; one probe here.)
+    /// probes at 3 c - on 3 x the hub's mass, so the same a - and averages
+    /// the three: rigcar.rs Probes::load.)
     pub fn damp_force(&self, c0: f32, defl: f32, v: f32, ref_defl: f32, m: f32, dt: f32) -> f32 {
         let c = self.damp_coef(c0, defl, v, ref_defl);
         let a = if m > 0.0 { c * dt / m } else { 0.0 };
