@@ -120,6 +120,32 @@ pub struct Sctm {
     /// (x0.80 at 50 C), road tyres 75 / 0.06. 0 tref = off.
     pub fla_t_ref: f32,
     pub fla_t_sens: f32,
+    /// the radial spring and carcass terms of the tyre step
+    pub carcass: Carcass,
+}
+
+/// The radial spring's and the carcass' data (TyresData f3, TyresCamberData
+/// f7), as the tyre step uses them. Offsets are the 20261209 build's tyre
+/// object (loader FUN_14261b140).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Carcass {
+    /// TyresData f33 rate_speed_gain (tyre+0x8c), s per rad: the radial
+    /// rate x (1 + gain |w|), w the wheel's spin (the rate fn FUN_14261ffd0;
+    /// the field is new since the 20260907 build). 0.0007 on most compounds:
+    /// +14 % at 200 rad/s.
+    pub rate_speed_gain: f32,
+}
+
+impl Carcass {
+    fn read(td: &[u8]) -> Carcass {
+        let f = |m: u32, f: u32| sub(td, m).and_then(|(c, e)| f32_at(td, c, e, f)).unwrap_or(0.0);
+        Carcass { rate_speed_gain: f(3, 33) }
+    }
+
+    /// The radial rate's spin factor (FUN_14261ffd0): 1 + rate_speed_gain |w|.
+    pub fn speed_rate(&self, omega: f32) -> f32 {
+        1.0 + self.rate_speed_gain * omega.abs()
+    }
 }
 
 /// The water film's grip loss per (1 - groove) x wetness x m/s of patch
@@ -304,6 +330,7 @@ impl Sctm {
             dcamber1_x: cg(9),
             fla_t_ref: td_f(5, 27).unwrap_or(0.0),
             fla_t_sens: td_f(5, 28).unwrap_or(0.0),
+            carcass: Carcass::read(td),
         })
     }
 
@@ -507,7 +534,7 @@ mod tests {
             post_y: [0.0; 3], post_x: [0.0; 3], relax_y: 0.0, relax_x: 0.0, grain_factor: 0.0, pressure_gain: 0.1,
             radius: 0.33, rate: 250_000.0, rate_prog: 0.0, radius_raise: 0.0, inertia: 1.5, damping: 500.0, mass: 12.0,
             groove: 0.0, groove_sa: 0.45, groove_sr: 0.45,
-            dcamber0_x: 0.0, dcamber1_x: 0.0, fla_t_ref: 0.0, fla_t_sens: 0.0,
+            dcamber0_x: 0.0, dcamber1_x: 0.0, fla_t_ref: 0.0, fla_t_sens: 0.0, carcass: Carcass::default(),
         }
     }
 

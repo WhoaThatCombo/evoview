@@ -178,6 +178,9 @@ pub struct RigCar {
     no_rr: bool,
     /// the tyres' relaxation lengths in use (EVOVIEW_NO_RELAX=1: instant slip)
     relax: bool,
+    /// the radial rate stiffens with wheel spin, TyresData rate_speed_gain
+    /// (EVOVIEW_NO_RATE_SPEED=1: off)
+    rate_speed: bool,
     /// when the last hard wall hit / TC cut was printed
     last_wall_log: f32,
     /// EVOVIEW_TYRE_CONTACT=old: the tyre stands on the centre triangle's
@@ -476,6 +479,7 @@ impl RigCar {
             sctm_grip_out: crate::envc::var_os("EVOVIEW_SCTM_GRIP_OUT").is_some(),
             no_rr: crate::envc::var_os("EVOVIEW_NO_RR").is_some(),
             relax: crate::envc::var_os("EVOVIEW_NO_RELAX").is_none(),
+            rate_speed: crate::envc::var_os("EVOVIEW_NO_RATE_SPEED").is_none(),
             last_wall_log: -1.0,
             ev: crate::collide::Events::from_env(),
             old_contact: crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() == Ok("old"),
@@ -1572,6 +1576,10 @@ impl RigCar {
                         (Some(d), Some(th)) => th.spring_rate(d, t.rate),
                         _ => t.rate,
                     };
+                    // and with the wheel's spin (FUN_14261ffd0: the whole
+                    // rate x (1 + rate_speed_gain |w|); the progressive
+                    // term is added after)
+                    let rate = if self.rate_speed { rate * t.carcass.speed_rate(self.c[k].omega) } else { rate };
                     let fz = (rate * defl + t.rate_prog * defl * defl + t.damping * ddot).max(0.0);
                     // wheel heading in the ground plane
                     // toe-in turns each wheel's nose toward the car's middle:
