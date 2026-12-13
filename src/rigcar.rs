@@ -199,6 +199,12 @@ pub struct RigCar {
     mesh_pitch: f32,
     coil: [Coilover; 2],
     arb: [f32; 2],
+    /// the heave springs (SuspensionsData f17) per axle: a coilover on the
+    /// axle's mean travel, its force on both hubs (EVOVIEW_NO_HEAVE=1: off)
+    heave: [Option<Coilover>; 2],
+    /// the flex bars (SuspensionsData f24 / f25) on trailing-arm axles
+    /// (EVOVIEW_NO_FLEXBAR=1: off)
+    flexbar: [Option<FlexBar>; 2],
     /// coilover motion ratio per axle (spring compression per m of wheel
     /// travel, carphys Geometry::motion_ratio); the corner state is wheel travel
     mr: [f32; 2],
@@ -432,6 +438,74 @@ pub struct RigCar {
     f_tyres: Vec3,
 }
 
+/// A flex bar (SuspensionsData f24 / f25, ARBData stiffness) on a
+/// trailing-arm axle. The game (FUN_1424063e0, Dec FUN_142697da0, stepped
+/// for car+0x7c70 / +0x7dc0, Dec +0x7840 / +0x7990, from FUN_14221dcd0 /
+/// FUN_14245f2d0) takes each hub body's up axis into the chassis frame, the
+/// angle between them about the chassis' forward axis, theta = asin(z .
+/// (up_left x up_right)), and pushes both hubs along the chassis' up by
+/// stiffness x theta / 2 (the chassis the opposite at each hub). The hub
+/// bodies' own tilt only: the static camber is put on the wheel's frame
+/// after the body (FUN_14242abe0). A trailing arm's hub turns with its arm
+/// about the hinge carHingeInt -> carHingeExt, so theta grows with the
+/// sum of the two wheels' travel where the hinge is swept (R5, Abarth) and
+/// stays 0 where it is square to the car (Junior).
+#[derive(Clone, Copy, Debug)]
+pub struct FlexBar {
+    k: f32,
+    /// the hinge's direction, left-wheel geometry (x inboard)
+    a: Vec3,
+    /// the wheel centre's rise per radian of the arm
+    lever: f32,
+}
+
+impl FlexBar {
+    fn new(k: f32, g: &crate::carphys::Geometry) -> Option<FlexBar> {
+        if k <= 0.0 || g.kind != crate::carphys::SuspKind::TrailingArm {
+            return None;
+        }
+        let (i, e) = g.hinge?;
+        let a = (e - i).normalize_or_zero();
+        let lever = a.cross(-i).y;
+        (a != Vec3::ZERO && lever.abs() > 0.02).then_some(FlexBar { k, a, lever })
+    }
+
+    /// the hub's up axis at travel x (m, + bump), body frame, left side
+    /// (body +x) or right
+    fn up(&self, x: f32, left: bool) -> Vec3 {
+        let u = Quat::from_axis_angle(self.a, x / self.lever) * Vec3::Y;
+        if left { Vec3::new(-u.x, u.y, u.z) } else { u }
+    }
+
+    /// the bar's push on each hub, N, + as a spring's (hub down, body up),
+    /// from the left and right travel
+    pub fn force(&self, x_left: f32, x_right: f32) -> f32 {
+        let (ul, ur) = (self.up(x_left, true), self.up(x_right, false));
+        let theta = Vec3::Z.dot(ul.cross(ur)).clamp(-1.0, 1.0).asin();
+        -self.k * theta * 0.5
+    }
+}
+
+/// The heave spring's force on each hub of the axle, + as a spring's: the
+/// game (FUN_1423f7fe0 after each step, Dec FUN_142689f70) measures the
+/// mean of the two hubs' heights in the chassis frame against the left
+/// design point (susp+0x428, Dec +0x540) and their mean speed along the
+/// chassis' up, sets the collar to the mean of the wheels' collars when
+/// either wheel has a spring (susp+0x238 / +0x268, Dec +0x240 / +0x260;
+/// Dec also the mean of the ride-height solve's offset +0x268, 0 for a
+/// stock car), and the suspension step (FUN_142418da0, Dec FUN_1426a99e0)
+/// runs the full coilover (FUN_1423f7970: spring, helper, stops, damper,
+/// sub-stepped with the wheels') and puts spring + damping on BOTH hubs
+/// (FUN_1423f7d40 / Dec FUN_142689d10 called per wheel with side i & 1),
+/// the chassis taking it at each design point.
+fn heave_force(h: &Coilover, wheel: &Coilover, x: f32, v: f32) -> (f32, f32) {
+    let mut h = *h;
+    if wheel.k != 0.0 {
+        h.collar = wheel.collar;
+    }
+    h.force(x, v)
+}
+
 fn rate_curve(c: &[(f32, f32)], x: f32) -> f32 {
     if c.is_empty() {
         return 0.0;
@@ -527,6 +601,21 @@ impl RigCar {
         let camber = [0, 1].map(|ax| p.align[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians());
         let toe = [0, 1].map(|ax| p.align[ax].map_or(0.0, |a| a.1).to_radians());
         let coil = p.coilover;
+        // the heave springs: the game builds them only when all four
+        // suspensions are double wishbones (FUN_142229670, Dec FUN_14246b720:
+        // "IGNORING HEAVE SPRING BECAUSE SUSPENSION {} IS NOT DOUBLE
+        // WISHBONE", a cast to the plain Suspension class); the front entry's
+        // flag gates both axles (FUN_142418da0 reads heave+8 of the front)
+        let dw = p.geo.iter().all(|g| g.kind == crate::carphys::SuspKind::DoubleWishbone && g.coil.is_none());
+        let heave = if crate::envc::var_os("EVOVIEW_NO_HEAVE").is_none() && dw && p.heave[0].is_some() && p.ac1.is_none() {
+            p.heave
+        } else {
+            [None; 2]
+        };
+        if p.heave[0].is_some() && heave[0].is_none() && crate::envc::var_os("EVOVIEW_NO_HEAVE").is_none() {
+            println!("RIG heave springs ignored: the suspensions are not all double wishbones");
+        }
+        let flexbar = [0, 1].map(|ax| FlexBar::new(p.flexbar[ax], &p.geo[ax]).filter(|_| crate::envc::var_os("EVOVIEW_NO_FLEXBAR").is_none() && p.ac1.is_none()));
         // the data's mass is the whole car: the body carries it less the hubs
         let mass = mass - 2.0 * (m_unsprung[0] + m_unsprung[1]) + m_strut;
         // static compression: spring force = the corner's sprung weight
@@ -539,7 +628,9 @@ impl RigCar {
             for _ in 0..40 {
                 let mid = 0.5 * (lo + hi);
                 let (c, m) = comp(ax, mid);
-                if coil[ax].force(c, 0.0).0 * m < load {
+                let extra = heave[ax].map_or(0.0, |h| heave_force(&h, &coil[ax], mid, 0.0).0)
+                    + flexbar[ax].map_or(0.0, |f| f.force(mid, mid));
+                if coil[ax].force(c, 0.0).0 * m + extra < load {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -556,6 +647,12 @@ impl RigCar {
         // rests x_static off the design points (296 GT3: 47 / 89 mm of
         // droop), nose up or down as the two axles differ. The wheels' mesh
         // centres are not that: the mesh hangs on the body by bodyMeshOffset.
+        if heave.iter().any(|h| h.is_some()) || flexbar.iter().any(|f| f.is_some()) {
+            println!("RIG heave springs {:?} N/m, flex bars {:?}; at rest per hub: heave {:?} N, flex bar {:?} N, travel {:?} m",
+                heave.map(|h| h.map(|h| h.k)), flexbar.map(|f| f.map(|f| (f.k, f.a, f.lever))),
+                [0, 1].map(|ax| heave[ax].map(|h| heave_force(&h, &coil[ax], x_static[ax * 2], 0.0).0)),
+                [0, 1].map(|ax| flexbar[ax].map(|f| f.force(x_static[ax * 2], x_static[ax * 2]))), [x_static[0], x_static[2]]);
+        }
         let design = crate::carphys::design_ride() && p.ac1.is_none() && p.base_y.iter().any(|b| *b != 0.0);
         let (mut centres, mut cg_local, mut x_ref) = (centres, cg_local, x_static);
         let (mut rest_h, mut rest_pitch, mut mesh_pitch) = (cg_h, 0.0, 0.0);
@@ -670,6 +767,8 @@ impl RigCar {
             rest_pitch,
             mesh_pitch,
             coil,
+            heave,
+            flexbar,
             // EVOVIEW_RIG_ARB_SCALE="front,rear": diagnostic multipliers
             arb: {
                 let s: Vec<f32> = crate::envc::var("EVOVIEW_RIG_ARB_SCALE").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
@@ -2051,6 +2150,26 @@ impl RigCar {
             let d = self.c[lk].x - self.c[rk].x;
             susp[lk] += self.arb[ax] * d;
             susp[rk] -= self.arb[ax] * d;
+        }
+        // the heave springs on both hubs from the axle's mean travel (the
+        // damper's slope on each wheel's own speed rides in c_eff, half
+        // each); the flex bars from the hubs' relative tilt
+        for ax in 0..2 {
+            let (rk, lk) = (ax * 2, ax * 2 + 1);
+            if let (Some(h), true) = (self.heave[ax], self.design) {
+                let (x, v) = (0.5 * (self.c[lk].x + self.c[rk].x), 0.5 * (self.c[lk].xv + self.c[rk].xv));
+                let (sp, dmp) = heave_force(&h, &self.coil[ax], x, v);
+                let c2 = 0.5 * if v.abs() > 1e-4 { (h.damper.force(v) / v).abs() } else { h.damper.slow_bump.max(h.damper.slow_rebound) };
+                for k in [lk, rk] {
+                    susp[k] += sp + dmp - c2 * self.c[k].xv;
+                    c_eff[k] += c2;
+                }
+            }
+            if let Some(f) = self.flexbar[ax] {
+                let fb = f.force(self.c[lk].x - self.x_ref[lk], self.c[rk].x - self.x_ref[rk]);
+                susp[lk] += fb;
+                susp[rk] += fb;
+            }
         }
 
         let shares = self.driven();

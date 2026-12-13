@@ -530,6 +530,8 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         thermal,
         traction,
         coilover: coil,
+        heave: [None; 2],
+        flexbar: [0.0; 2],
         engine_inertia: eng.f32_or("ENGINE_DATA", "INERTIA", 0.1),
         setup_source: String::new(),
         align: [None, None],
