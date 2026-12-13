@@ -551,6 +551,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         ride_h: [Some(ride[0]), Some(ride[1])],
         align_design: [None; 2],
         pickup_h: [0.0; 2],
+        aero_pts: Vec::new(),
         mesh_offset: None,
         wing: [None, None],
         damper_lut: [None, None],

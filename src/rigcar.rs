@@ -499,13 +499,36 @@ impl RigCar {
         // (spring compression, its rate against the wheel) at wheel travel x
         let comp = |ax: usize, x: f32| spring_tab[ax].as_deref().map_or((x * mr[ax], mr[ax]), |t| crate::suspkin::comp_at(t, x));
         let tyre = [p.tyres[0].and_then(|t| t.sctm), p.tyres[1].and_then(|t| t.sctm)];
-        // tyre + the geometry's hubMass (25 kg when the data has none)
-        let m_unsprung = [0, 1].map(|ax| tyre[ax].map_or(12.0, |t| t.mass) + if p.geo[ax].hub_mass > 0.0 { p.geo[ax].hub_mass } else { 25.0 });
+        // The game's hub body weighs BasicSuspensionData hubMass (20 kg when
+        // the data has none) times a share by type (the suspensions' builds,
+        // 20260907): double wishbone FUN_14240fae0 and new multilink
+        // FUN_142432b10 all of it; strut FUN_142419fd0 and strut multilink
+        // FUN_142421550 0.8, the other 0.2 a strut body slid along the hub
+        // and balled to the chassis (FUN_14241af50: joints at susp+0x318 /
+        // +0x320), so the chassis carries it; axle FUN_142428b90 0.75 (its
+        // 0.25 body is left out here). The chassis weighs the car's
+        // totalMass less the hub bodies (FUN_14221f460: car+0x4a0 - sum of
+        // susp vt+0x98, the hub body's mass, + car+0x9218, set on the
+        // chassis every second by FUN_14223b220). The tyre's TyresData mass
+        // is no body's - only the carcass flex uses it.
+        // EVOVIEW_RIDE_HUB_OLD=1 (or EVOVIEW_RIDE_OLD=1): as before, tyre +
+        // hubMass (25 kg without data) on the hub, the body the rest - the
+        // springs carried the tyres' weight less
+        let hub_old = hub_mass_old() || p.ac1.is_some();
+        let hub_share = |ax: usize| match p.geo[ax].kind {
+            crate::carphys::SuspKind::Strut => 0.8,
+            crate::carphys::SuspKind::Axle => 0.75,
+            _ => 1.0,
+        };
+        let hub_data = |ax: usize| if p.geo[ax].hub_mass > 0.0 { p.geo[ax].hub_mass } else if hub_old { 25.0 } else { 20.0 };
+        let m_unsprung = [0, 1].map(|ax| if hub_old { hub_data(ax) + tyre[ax].map_or(12.0, |t| t.mass) } else { hub_data(ax) * hub_share(ax) });
+        // the strut bodies hang on the chassis
+        let m_strut: f32 = if hub_old { 0.0 } else { [0, 1].iter().map(|&ax| if hub_share(ax) == 0.8 { 2.0 * 0.2 * hub_data(ax) } else { 0.0 }).sum() };
         let camber = [0, 1].map(|ax| p.align[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians());
         let toe = [0, 1].map(|ax| p.align[ax].map_or(0.0, |a| a.1).to_radians());
         let coil = p.coilover;
         // the data's mass is the whole car: the body carries it less the hubs
-        let mass = mass - 2.0 * (m_unsprung[0] + m_unsprung[1]);
+        let mass = mass - 2.0 * (m_unsprung[0] + m_unsprung[1]) + m_strut;
         // static compression: spring force = the corner's sprung weight
         let mut x_static = [0.0; 4];
         for k in 0..4 {
@@ -3029,6 +3052,23 @@ impl RigCar {
     /// axle's z (car+0x91c0 / +0x91d8) - over the ground (FUN_14221fe20 ->
     /// FUN_142403910: over the planes through the tyres' contacts; here over
     /// the ground under the point). None without the data.
+    /// The heights the game's ride-height solve (FUN_1424144e0 / Dec
+    /// FUN_1426a4eb0) holds against the setup's targets, m, (front, rear):
+    /// with DownForceData points, point i's height over the contacts (the
+    /// aero step's, FUN_1422da640: with exactly four points the pairs
+    /// averaged), front = points 0 / 1, rear = 2 / 3; None without points
+    /// (the solve then reads the pickup points, ride_heights).
+    pub fn solve_heights(&self) -> Option<[f32; 2]> {
+        let pts = &self.phys.aero_pts;
+        if pts.len() < 4 {
+            return None;
+        }
+        let (Some(c0), Some(c1), Some(c2), Some(c3)) = (self.c[1].contact, self.c[0].contact, self.c[3].contact, self.c[2].contact) else { return None };
+        let cp = [c0, c1, c2, c3];
+        let h = [0, 1, 2, 3].map(|i| self.over_contacts(&cp, pts[i]));
+        Some([0.5 * (h[0]? + h[1]?), 0.5 * (h[2]? + h[3]?)])
+    }
+
     pub fn ride_heights(&self, ground: &Ground) -> Option<[f32; 2]> {
         if self.phys.pickup_h == [0.0; 2] {
             return None;
@@ -3578,6 +3618,11 @@ impl RigCar {
 /// The body maps at the setup's ride heights only, with
 /// EVOVIEW_RIG_AERO_LIVE=0. The game samples them at the live heights
 /// (aero_heights, above) every step.
+fn hub_mass_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::carphys::ride_old() || crate::envc::var("EVOVIEW_RIDE_HUB_OLD").is_ok_and(|v| v != "0"))
+}
+
 fn aero_static() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_RIG_AERO_LIVE").is_ok_and(|v| v == "0"))
@@ -3623,6 +3668,11 @@ pub fn pad_test(rc: &mut RigCar) {
             if rc.design { "" } else { " (EVOVIEW_RIG_DESIGN=0)" },
             rc.link_camber().map_or("-".to_string(), |c| format!("{:.2} / {:.2} deg (the setup's {:.2} / {:.2})", c[0], c[2],
                 rc.phys.align[0].map_or(f32::NAN, |a| a.0), rc.phys.align[1].map_or(f32::NAN, |a| a.0))));
+    }
+    // what the setup's target heights are: the aero points' heights when
+    // the car has them, else the pickups' (solve_heights)
+    if let Some(h) = rc.solve_heights() {
+        println!("PAD solve: {:.1} / {:.1} mm at the {} aero points (the game's ride-height solve reads these, not the pickups)", h[0] * 1000.0, h[1] * 1000.0, rc.phys.aero_pts.len());
     }
     if let Some(gap) = rc.floor_clearance(&g) {
         println!("PAD floor: {} box collider(s), least gap to the ground at rest {:.3} m", rc.boxes.len(), gap);
