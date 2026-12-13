@@ -198,6 +198,13 @@ pub fn arb_forces(k: f32, z_left: f32, z_right: f32) -> (f32, f32) {
     (k * dz, -k * dz)
 }
 
+/// EVOVIEW_DIFF_RAMP=0: ignore the setup's ramp-angle diff (the plain
+/// power / coast fractions, 0 on the F40 LM: an open diff + preload)
+fn ramp_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_DIFF_RAMP").map_or(true, |v| v != "0"))
+}
+
 /// DifferentialData.type (enum DifferentialType, as the step switches)
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum DiffKind {
@@ -219,6 +226,20 @@ pub struct Diff {
     pub preload: f32,
     pub tbr_power: f32,
     pub tbr_coast: f32,
+    /// the clutch-pack ramp model (DifferentialData f14..f19, diff+0x18..
+    /// +0x2c after the init FUN_1422e1160): power / coast ramp angles
+    /// (rad), ramp and friction radii (m), the plates' friction
+    /// coefficient and number of faces. Used only once a setup turns it
+    /// on (`ramp`, car+0x9d4: FUN_142231810 sets it when the setup's
+    /// power and coast ramp angles are both > 0, and writes the setup's
+    /// faces and angles over the data's)
+    pub ramp: bool,
+    pub ramp_power: f32,
+    pub ramp_coast: f32,
+    pub ramp_r: f32,
+    pub fric_r: f32,
+    pub fric_mu: f32,
+    pub faces: f32,
 }
 
 impl Diff {
@@ -246,7 +267,13 @@ impl Diff {
                 _ => DiffKind::Lsd,
             }
         };
-        Diff { kind, power, coast, preload: g(3), tbr_power: g(11), tbr_coast: g(12) }
+        let rad = std::f32::consts::PI / 180.0;
+        Diff {
+            kind, power, coast, preload: g(3), tbr_power: g(11), tbr_coast: g(12),
+            ramp: false, ramp_power: g(14) * rad, ramp_coast: g(15) * rad, ramp_r: g(16), fric_r: g(17), fric_mu: g(18),
+            // (int) of the float, as the init stores it
+            faces: g(19).trunc(),
+        }
     }
 
     /// Locking torque the diff can hold between the two sides, N m.
@@ -257,6 +284,15 @@ impl Diff {
             DiffKind::Spool => f32::INFINITY,
             DiffKind::Tbr | DiffKind::Tbr2 => {
                 t_left.abs().min(t_right.abs()) * if t_in > 0.0 { self.tbr_power } else { self.tbr_coast }
+            }
+            // FUN_1422e6a10 case 0: with the ramp flag the plates' lock is
+            // |input| x faces x mu x friction radius / (tan(ramp) x ramp
+            // radius), the power ramp driving, the coast ramp otherwise
+            DiffKind::Lsd if self.ramp && ramp_on() => {
+                let a = if t_in > 0.0 { self.ramp_power } else { self.ramp_coast };
+                let den = a.tan() * self.ramp_r;
+                let k = if den > 0.0 { self.faces * self.fric_mu * self.fric_r / den } else { 0.0 };
+                t_in.abs() * k + self.preload
             }
             DiffKind::Lsd | DiffKind::Elsd => {
                 (if t_in > 0.0 { self.power * t_in } else { (self.coast * t_in).abs() }) + self.preload
@@ -1208,8 +1244,11 @@ impl Torsion {
     /// turning backwards with the clutch open, launches lost to the hop. So
     /// the ground's answer to the wheel-side delta is taken inside the step
     /// (backward Euler on that one term); 0 leaves the game's step as it is.
+    ///
+    /// `carry`: the first port's handling of a DCT's change of ratio under
+    /// twist (below); false is the game's.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(&mut self, dt: f64, aid: bool, t_in: f32, t_wheels: f64, i_wheels: f64, i_eng: f64, gear: f32, fin: f32, tyre_g: f64) -> (f64, f64) {
+    pub fn step(&mut self, dt: f64, aid: bool, t_in: f32, t_wheels: f64, i_wheels: f64, i_eng: f64, gear: f32, fin: f32, tyre_g: f64, carry: bool) -> (f64, f64) {
         if aid {
             self.timer = 0.15;
         }
@@ -1224,10 +1263,11 @@ impl Torsion {
         // the engine side's angle is the twist through the two inertias'
         // ratio, and that ratio is the gear's: a DCT changes gear under
         // twist (every other box passes through neutral, which zeroes the
-        // state), and the angle's step read as a one-step spike of thousands
-        // of rpm at the box input - the engine stalled on it. Not the
-        // game's: the angle is carried over to the new gear.
-        if self.ke != iw / ie {
+        // state). The game (FUN_1422dff90 / FUN_142541b80) takes the angle
+        // afresh from the new ratio, so its rate - and the box input - reads
+        // the step for one step, and gives it back on the next. With
+        // `carry` (EVOVIEW_TORSION_OLD) the angle is carried over instead.
+        if carry && self.ke != iw / ie {
             self.ke = iw / ie;
             self.th_e = self.ke * -x0;
         }
@@ -1513,7 +1553,7 @@ mod tests {
         let (mut eng, mut wheel) = (0.0f64, 0.0f64);
         for i in 0..2000 {
             // 300 N m at the crank, the tyres pushing back with the same at the shaft
-            let (de, dw) = t.step(0.003, false, 300.0, -(300.0 * gear * fin) as f64, iw, ie, gear, fin, 0.0);
+            let (de, dw) = t.step(0.003, false, 300.0, -(300.0 * gear * fin) as f64, iw, ie, gear, fin, 0.0, false);
             // the two sides' angular momentum in the propshaft's frame cancels
             let (lw, le) = (iw / (fin * fin) as f64 * dw * fin as f64, ie * (gear * gear) as f64 * de / gear as f64);
             assert!((lw + le).abs() < 1e-9 * (1.0 + lw.abs()), "step {i}: {lw} {le}");
@@ -1528,7 +1568,7 @@ mod tests {
         assert!((t.x - want).abs() < 1e-6, "{} {want}", t.x);
         assert!(t.peak.0 > t.x.abs(), "it overshoots on the way (damping 0.3)");
         // a new ratio realigns the box input with the wheels; the twist stays
-        t.step(0.003, false, 0.0, 0.0, iw, ie, gear, fin, 0.0);
+        t.step(0.003, false, 0.0, 0.0, iw, ie, gear, fin, 0.0, false);
         assert!(t.offset != 0.0);
         let x = t.x;
         t.set_gear(1.4);
@@ -1538,12 +1578,34 @@ mod tests {
     }
 
     #[test]
+    fn torsion_dct_change_spikes_the_box_input_one_step() {
+        // a DCT changing gear under twist: the game takes the engine side's
+        // angle afresh from the new ratio, so the box input gets the step in
+        // it for one step and gives it back on the next; the first port
+        // (carry) carried the angle over instead
+        let (iw, ie, fin) = (2.42f64, 0.2f64, 3.6f32);
+        for carry in [false, true] {
+            let mut t = twist(false);
+            for _ in 0..2000 {
+                t.step(0.003, false, 300.0, -(300.0 * 2.1 * fin) as f64, iw, ie, 2.1, fin, 0.0, carry);
+            }
+            let (a, _) = t.step(0.003, false, 300.0, -(300.0 * 2.1 * fin) as f64, iw, ie, 1.6, fin, 0.0, carry);
+            let (b, _) = t.step(0.003, false, 300.0, -(300.0 * 2.1 * fin) as f64, iw, ie, 1.6, fin, 0.0, carry);
+            if carry {
+                assert!(a.abs() < 5.0 && b.abs() < 5.0, "{a} {b}");
+            } else {
+                assert!(a.abs() > 10.0 && (a + b).abs() < 0.05 * a.abs(), "{a} {b}");
+            }
+        }
+    }
+
+    #[test]
     fn torsion_non_linear_stiffens_past_the_limit() {
         let (iw, ie, gear, fin) = (2.42f64, 0.2f64, 2.1f32, 3.6f32);
         let run = |tq: f32| {
             let mut t = twist(true);
             for _ in 0..4000 {
-                t.step(0.003, false, tq, -(tq * gear * fin) as f64, iw, ie, gear, fin, 0.0);
+                t.step(0.003, false, tq, -(tq * gear * fin) as f64, iw, ie, gear, fin, 0.0, false);
             }
             (t.x, t.v)
         };
@@ -1556,7 +1618,7 @@ mod tests {
         assert!(v.abs() < 1e-6 && (x + 2.0 * 2.1 * 60.0 / 1200.0).abs() < 1e-5, "{x} {v}");
         // the TC cutting: 0.15 s of 0.9 damping, then the car's own
         let mut t = twist(true);
-        t.step(0.003, true, 0.0, 0.0, iw, ie, gear, fin, 0.0);
+        t.step(0.003, true, 0.0, 0.0, iw, ie, gear, fin, 0.0, false);
         assert!((t.timer - 0.147).abs() < 1e-6);
     }
 

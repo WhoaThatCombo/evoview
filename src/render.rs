@@ -2216,6 +2216,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // the old rate limit and speed-scaled lock)
     let key_assist = crate::envc::var("EVOVIEW_KEY_ASSIST").map_or(true, |v| v != "0");
     let mut ffb = crate::ffb::Ffb::default();
+    // the car's placement count the FFB last saw: a new one (a reset, the
+    // pits, another car) fades the force back in
+    let mut ffb_placed = u32::MAX;
     let mut kb_prev = [false; 3];
     // the last cockpit-aid press, for the HUD pop-up (aids.rs); and the
     // EVOVIEW_AIDS_DEMO=s scripted presses (captures)
@@ -5125,6 +5128,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if let Some(w) = wheel.as_mut() {
                                 let (hub, steer, om, kmh, ffm) = td.ffb_inputs();
                                 ffb.fx = td.rig.as_ref().map_or(0.0, |(rc, _)| rc.ffb_fx.offset(&ffb_set));
+                                if td.placed != ffb_placed {
+                                    ffb_placed = td.placed;
+                                    ffb.start_fade_in(&ffb_set);
+                                }
                                 let mut o = ffb.step(&ffb_set, hub, steer, om, kmh, ffm, td.ffb_gamma(), dt);
                                 // the rack's stop: the car's lock in wheel degrees
                                 if let (Some((rc, _)), Some(wd)) = (td.rig.as_ref(), c.wheel_deg) {
@@ -5132,7 +5139,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     let x = wd / stop.max(1.0);
                                     let rate = (x - ffb.lock_prev) / dt.max(1e-4);
                                     ffb.lock_prev = x;
-                                    let lock = crate::ffb::soft_lock(wd, stop, rate);
+                                    // the game adds the stop to the car's force before
+                                    // InputManager::setFF's ffb_gain (updateFFB 0x14246f6f0)
+                                    // (and fades in with it after a reset)
+                                    let lock = crate::ffb::soft_lock(wd, stop, rate) * if ffb_set.old { 1.0 } else { ffb_set.gain * ffb.fade_k };
                                     o.force = (o.force + lock * if ffb_set.invert { -1.0 } else { 1.0 }).clamp(-1.0, 1.0);
                                 }
                                 w.send(o.force, o.damper);

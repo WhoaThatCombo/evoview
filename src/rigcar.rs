@@ -66,6 +66,12 @@ pub struct Corner {
     /// the tyre's d torque / d spin at the last solve, N m s / rad (0 in
     /// the air)
     pub spin_g: f32,
+    /// the torque the road and the brake put on the wheel at the last solve,
+    /// N m (the game's tyre feedbackTorque, tyre+0x410 / +0x460 in the
+    /// 20261209 build: -Fx R - brake - rolling resistance), and the wheel
+    /// speed it was taken at (the driveline twist reads it)
+    pub t_ground: f32,
+    pub om_ground: f32,
     /// world wheel centre
     pub hub: Vec3,
     pub on_ground: bool,
@@ -204,6 +210,9 @@ pub struct RigCar {
     pub adamp_f: [f32; 4],
     /// their largest size since the car was built (the pad test prints it)
     pub adamp_pk: [f32; 4],
+    /// spring compression against wheel travel where the spring is not
+    /// vertical at the hub (Geometry::spring, suspkin.rs); None: travel x mr
+    spring_tab: [Option<Vec<(f32, f32)>>; 2],
     tyre: [Option<Sctm>; 2],
     /// tyre temperatures (tyretherm.rs): each axle's data, each wheel's
     /// state; the air and road temperatures; whether the tyre model reads
@@ -243,6 +252,10 @@ pub struct RigCar {
     /// the probes on the ODE rods' hub lean by the setup's static camber
     /// too (EVOVIEW_PROBE_HUB_CAMBER=old: the bare hub frame)
     probe_cb: bool,
+    /// the tyre step's surface terms (road_noise / road_features, the
+    /// surface damping's drag, the soft-ground branch); EVOVIEW_SURFACE_OLD=1
+    /// leaves them out
+    surface: bool,
     /// TyresData lateralFlexDepthGain: the carcass's lateral deflection
     /// tilts the probes' reach (EVOVIEW_NO_FLEX_DEPTH=1: off)
     flex_depth: bool,
@@ -251,6 +264,9 @@ pub struct RigCar {
     old_contact: bool,
     /// EVOVIEW_COLLIDE_LOG: contact events (collide.rs)
     pub ev: Option<Box<crate::collide::Events>>,
+    /// EVOVIEW_SURF_STATS=1: per surface the tyre-steps on it, their load
+    /// and the car's speed change, and the steps with no tyre down
+    pub surf_stat: Option<Box<SurfStat>>,
     last_tc_log: f32,
     /// the FFB flat-spot thump's phase (getFFB car+0x920c) and gain
     /// (car+0x3b0 = PhysicsEngine, +0x418 = 0.05 from its ctor 0x142294130;
@@ -326,6 +342,10 @@ pub struct RigCar {
     /// front hubs' steering axis in body axes, relative to the wheel centre
     /// (point, direction): geometry's left-wheel kingpin, x mirrored per side
     kingpin: [Option<(Vec3, Vec3)>; 2],
+    /// the rim offset's shift of the front steering axis in hub axes, per
+    /// front corner (Geometry::rim_offset; 0 with EVOVIEW_FFB_OLD=1): the
+    /// links' rods are built at the data's points, so their axis moves here
+    kp_shift: [Vec3; 2],
     brakes: Brakes,
     /// each brake's disc and its temperature / wear, ours FR FL RR RL
     /// (EVOVIEW_BRAKE_HEAT=0: off); the session's wear rate
@@ -470,6 +490,9 @@ impl RigCar {
         );
         let mr_env: Option<f32> = crate::envc::var("EVOVIEW_RIG_MR").ok().and_then(|v| v.parse().ok());
         let mr = [0, 1].map(|ax| mr_env.unwrap_or_else(|| p.geo[ax].motion_ratio()));
+        let spring_tab = [0, 1].map(|ax| p.geo[ax].spring.clone().filter(|_| mr_env.is_none()));
+        // (spring compression, its rate against the wheel) at wheel travel x
+        let comp = |ax: usize, x: f32| spring_tab[ax].as_deref().map_or((x * mr[ax], mr[ax]), |t| crate::suspkin::comp_at(t, x));
         let tyre = [p.tyres[0].and_then(|t| t.sctm), p.tyres[1].and_then(|t| t.sctm)];
         // tyre + the geometry's hubMass (25 kg when the data has none)
         let m_unsprung = [0, 1].map(|ax| tyre[ax].map_or(12.0, |t| t.mass) + if p.geo[ax].hub_mass > 0.0 { p.geo[ax].hub_mass } else { 25.0 });
@@ -487,7 +510,8 @@ impl RigCar {
             let (mut lo, mut hi) = (-0.3f32, 0.5f32);
             for _ in 0..40 {
                 let mid = 0.5 * (lo + hi);
-                if coil[ax].force(mid * mr[ax], 0.0).0 * mr[ax] < load {
+                let (c, m) = comp(ax, mid);
+                if coil[ax].force(c, 0.0).0 * m < load {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -627,6 +651,7 @@ impl RigCar {
             adamp: p.active_dampers.filter(|_| crate::envc::var_os("EVOVIEW_NO_ACTIVE_DAMPER").is_none()),
             adamp_f: [0.0; 4],
             adamp_pk: [0.0; 4],
+            spring_tab,
             tyre,
             therm_data: p.thermal.clone(),
             // EVOVIEW_NO_TYRE_T=1: no thermal model (grip as at temperature)
@@ -664,9 +689,11 @@ impl RigCar {
             flex: if crate::envc::var_os("EVOVIEW_NO_TYRE_FLEX").is_some() { 0 } else if crate::envc::var("EVOVIEW_TYRE_FLEX").is_ok_and(|v| v == "dyn") { 2 } else { 1 },
             last_wall_log: -1.0,
             ev: crate::collide::Events::from_env(),
+            surf_stat: crate::envc::var_os("EVOVIEW_SURF_STATS").map(|_| Default::default()),
             old_contact: crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() == Ok("old"),
             probes: crate::envc::var_os("EVOVIEW_NO_TYRE_PROBES").is_none() && crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() != Ok("old"),
             probe_cb: crate::envc::var("EVOVIEW_PROBE_HUB_CAMBER").as_deref() != Ok("old"),
+            surface: crate::envc::var_os("EVOVIEW_SURFACE_OLD").is_none(),
             flex_depth: crate::envc::var_os("EVOVIEW_NO_FLEX_DEPTH").is_none(),
             last_tc_log: -1.0,
             vib_phase: 0.0,
@@ -707,11 +734,16 @@ impl RigCar {
             camber_gain: [0, 1].map(|ax| if crate::envc::var_os("EVOVIEW_RIG_NOCAMBER").is_some() { 0.0 } else { p.geo[ax].camber_gain() }),
             kingpin: {
                 // geometry x is inboard: the left wheel's inboard is -x here
-                let kp = p.geo[0].kingpin();
+                // the axis the game takes the rack torque about (Geometry::ffb_axis)
+                let kp = p.geo[0].ffb_axis();
                 [0usize, 1].map(|k| kp.map(|(b, d)| {
                     let m = if k == 1 { -1.0 } else { 1.0 };
                     (Vec3::new(b.x * m, b.y, b.z), Vec3::new(d.x * m, d.y, d.z))
                 }))
+            },
+            kp_shift: {
+                let rim = if crate::envc::var("EVOVIEW_FFB_OLD").map_or(false, |v| v == "1") || p.geo[0].rim_applied { 0.0 } else { p.geo[0].rim_offset };
+                [Vec3::new(-rim, 0.0, 0.0), Vec3::new(rim, 0.0, 0.0)]
             },
             brake_heat: {
                 let air = env_t("EVOVIEW_AIR_T", 25.0);
@@ -1001,7 +1033,28 @@ impl RigCar {
             }
             let keep = (self.cg, self.q, self.c);
             for _ in 0..SUB {
+                if let Some(st) = self.surf_stat.as_mut() {
+                    st.v_prev = self.v.length();
+                }
                 self.substep(ground, DT / SUB as f32);
+                // the car's speed change over the substep, a quarter to each
+                // tyre on the ground's surface
+                if let Some(st) = self.surf_stat.as_mut() {
+                    let dv = (self.v.length() - st.v_prev) as f64 / 4.0;
+                    for c in self.c.iter().filter(|c| c.on_ground) {
+                        st.by_surf.entry(c.surf).or_default().3 += dv;
+                    }
+                }
+            }
+            if let Some(st) = self.surf_stat.as_mut() {
+                if self.v.length() > 30.0 / 3.6 && !self.c.iter().any(|c| c.on_ground) {
+                    st.air_steps += 1;
+                    st.air_run += DT;
+                    st.air_max = st.air_max.max(st.air_run);
+                } else {
+                    st.air_run = 0.0;
+                }
+                st.vy_max = st.vy_max.max(self.v.y);
             }
             if let Some(mut ev) = self.ev.take() {
                 ev.step(self, ground);
@@ -1491,7 +1544,17 @@ impl RigCar {
                 throttle = throttle.max(rate_curve(&self.gb.blip, t * 1000.0).clamp(0.0, 1.0));
             }
         }
-        if self.running && rpm < self.idle {
+        // the coast curve as the data has it (FUN_14237cf20 reads it at the
+        // crank's rpm and adds coast x (1 - gas)): positive below the
+        // engine's idle on nearly every car - that is what holds its idle,
+        // the zero crossing (E46 CSL: +80 N m at 200 rpm, 0 near 930, with
+        // the power curve 0 at its 500 rpm minimum). evoview took -|coast|
+        // and held the idle with a throttle of its own, which on the E46
+        // read power(500) = 0 and sat at 375 rpm forever, full throttle or
+        // not. EVOVIEW_COAST_ABS=1: the old -|coast| and idle hold
+        let coast_signed = !self.phys.coast.is_empty() && !coast_abs();
+        let coast_up = coast_signed && rate_curve(&self.phys.coast, rpm) > 0.0;
+        if self.running && rpm < self.idle && !coast_up {
             // up to full well below idle: capped at 0.35, an engine whose
             // friction outweighs 35 % at idle (Mustang GT3) sat at the stall
             // threshold, 'running' at 240 rpm, forever
@@ -1526,12 +1589,16 @@ impl RigCar {
         };
         let coast = if self.phys.coast.is_empty() {
             -40.0 * rpm / self.limiter
+        } else if coast_signed {
+            rate_curve(&self.phys.coast, rpm)
         } else {
             -rate_curve(&self.phys.coast, rpm).abs()
         };
         let mut te = if self.limiter_hit { coast } else { on + (coast + ers_regen) * (1.0 - throttle) };
         if !self.running {
-            te = coast * 1.5 + if self.crank > 0.0 { 120.0 } else { 0.0 };
+            // a dead engine drags (the game: -0.01 x rpm; evoview keeps its
+            // 1.5 x |coast|), whatever the coast curve's sign
+            te = -coast.abs() * 1.5 + if self.crank > 0.0 { 120.0 } else { 0.0 };
         }
         // x air density / 1.2102 (the engine's input +8: the session's air,
         // not the slipstream's)
@@ -1579,19 +1646,39 @@ impl RigCar {
                     w_in
                 } else {
                     let dw = self.engine_w - w_in;
-                    let t_in = if locked_now { te } else { dw / (dw.abs() + 4.0) * -self.cl.max_torque * e };
+                    let old = torsion_old();
+                    // the clutch's slip torque into the box (FUN_1422e1b80
+                    // is the engine's side of it; the 20261209 build's
+                    // FUN_142541b80 negates it - the 20260907 one did not,
+                    // and drove the twist backwards while the clutch slips;
+                    // EVOVIEW_TORSION_OLD=1 keeps that)
+                    let slip = dw / (dw.abs() + 4.0) * self.cl.max_torque * e;
+                    let t_in = if locked_now { te } else if old { -slip } else { slip };
                     let sh = self.driven();
                     let (mut t_w, mut i_w) = (0.0f64, if self.gb.inertia > 0.0 { self.gb.inertia } else { 0.01 } as f64);
                     let mut tyre_g = 0.0f64;
                     for k in 0..4 {
                         if sh[k] > 0.0 {
                             tyre_g += self.c[k].spin_g as f64;
-                            t_w -= (self.c[k].fx * self.radius(k)) as f64;
+                            t_w += if old {
+                                -(self.c[k].fx * self.radius(k)) as f64
+                            } else {
+                                // the game's: each driven tyre's feedbackTorque
+                                // (-Fx R, the brake, the rolling resistance),
+                                // solved at the start of the step - here the
+                                // last solve's, moved along its slope to the
+                                // wheel's spin now
+                                (self.c[k].t_ground - self.c[k].spin_g * (self.c[k].omega - self.c[k].om_ground)) as f64
+                            };
                             i_w += self.tyre[k / 2].map_or(1.0, |t| t.inertia) as f64;
                         }
                     }
                     let fin = self.final_drive;
-                    let (_, d_wheel) = t.step(dt as f64, self.tc_mult <= 0.98, t_in, t_w, i_w, ie_eng as f64, ratio / fin, fin, if explicit_torsion() { 0.0 } else { tyre_g });
+                    // (EVOVIEW_TORSION_IMPLICIT=1: their answer to the
+                    // wheel-side change taken inside the step, as first ported)
+                    let implicit = if old { !explicit_torsion() } else { implicit_torsion() };
+                    let tyre_g = if implicit { tyre_g } else { 0.0 };
+                    let (_, d_wheel) = t.step(dt as f64, self.tc_mult <= 0.98, t_in, t_w, i_w, ie_eng as f64, ratio / fin, fin, tyre_g, old);
                     for k in 0..4 {
                         if sh[k] > 0.0 {
                             self.c[k].omega += d_wheel as f32;
@@ -1831,8 +1918,8 @@ impl RigCar {
         }
         for k in 0..4 {
             let ax = k / 2;
-            let m = self.mr[ax];
-            let (sp, dmp) = self.coil[ax].force(self.c[k].x * m, self.c[k].xv * m);
+            let (cx, m) = self.spring_tab[ax].as_deref().map_or((self.c[k].x * self.mr[ax], self.mr[ax]), |t| crate::suspkin::comp_at(t, self.c[k].x));
+            let (sp, dmp) = self.coil[ax].force(cx, self.c[k].xv * m);
             if let Some((f, dfdv)) = active {
                 // the controller's force replaces the damper and the bump
                 // stops' damping (the game keeps only [0], spring + stop
@@ -1970,10 +2057,18 @@ impl RigCar {
                     _ => 0.0,
                 };
                 let tilt = t.carcass.flex_depth_gain * lat_defl / side;
-                let g = tyre_probes(ground, hub, axes, t.radius, width, side, tilt, self.c[k].surf);
+                let g = tyre_probes(ground, hub, axes, t.radius, self.surface.then_some(r0), width, side, tilt, self.c[k].surf);
                 // the rate at the last step's deflection and the camber to
                 // the middle probe's ground (the game: the last step's)
-                let (k_tot, c0) = self.tyre_rates(k, &t, camber_to(g.n[1]), self.c[k].defl);
+                let (mut k_tot, mut c0) = self.tyre_rates(k, &t, camber_to(g.n[1]), self.c[k].defl);
+                // soft ground (FUN_1426236f0: the surface's damping set and
+                // its +0x40 flag): the radial rate x 0.75 and the damping
+                // x 5 - tyre+0x4d8 / +0x4e0, which everything after the
+                // loads reads (the deflection, the carcass's lengths)
+                if g.soft {
+                    k_tot *= 0.75;
+                    c0 *= 5.0;
+                }
                 let p = g.load(&t, rim, k_tot, c0, self.c[k].pen, self.damp_mode, self.m_unsprung[ax], dt);
                 self.c[k].pen = g.pen;
                 self.c[k].defl = p.defl;
@@ -2163,6 +2258,16 @@ impl RigCar {
                     let ds = 0.002;
                     let kx = ((solve(sr + ds).fx - o0.fx) / ds).abs();
                     self.c[k].fz = fz;
+                    if let Some(st) = self.surf_stat.as_mut() {
+                        let e = st.by_surf.entry(h.surf).or_default();
+                        e.0 += 1;
+                        e.1 += fz as f64;
+                        e.2 = e.2.max(fz);
+                        let at = st.at.entry(h.surf).or_default();
+                        if at.len() < 12 && at.iter().all(|q: &Vec3| q.distance(hub) > 30.0) {
+                            at.push(hub);
+                        }
+                    }
                     self.c[k].alpha = alpha;
                     self.c[k].sr = sr;
                     self.c[k].fx = o0.fx;
@@ -2204,7 +2309,7 @@ impl RigCar {
                         // without the geometry
                         let kp = match (kn, self.kingpin[k]) {
                             // the rods' steering axis, lower ball up to the upper
-                            (Some(kn), _) => Some(kn.kp),
+                            (Some(kn), _) => Some((kn.kp.0 + kn.rot * self.kp_shift[k], kn.kp.1)),
                             (None, Some((pt, dir))) => Some((hub + r * pt, (r * dir).normalize_or_zero())),
                             _ => None,
                         };
@@ -2236,6 +2341,29 @@ impl RigCar {
                         let rest = f - up * along;
                         apply(&mut f_body, &mut t_body, rest, contact + n * self.rc_height, self.cg);
                     }
+                    // the surface's damping (FUN_142624350 after the force
+                    // step; 20260907: the same, on car+0x360): each tyre
+                    // touching it drags the chassis body (tyre+0xa98) by
+                    // -damping x its mass x its velocity, at its centre
+                    let sd = if self.surface { ground.damping(h.surf) } else { 0.0 };
+                    if sd > 0.0 {
+                        f_body -= self.v * (sd * self.mass);
+                        // and on soft ground (the record's +0x40 flag; tyre+0x32
+                        // clear) the hub too, by -2 damping x its mass x its
+                        // velocity, and the chassis's spin by -100 damping
+                        // |w| w x the chassis's mass (20261209 only)
+                        if ground.soft(h.surf) {
+                            let fh = hub_v * (-2.0 * sd * self.m_unsprung[ax]);
+                            if ode_on {
+                                f_hub[k] += fh;
+                            } else {
+                                let along = fh.dot(up);
+                                f_hub_u += along;
+                                apply(&mut f_body, &mut t_body, fh - up * along, hub, self.cg);
+                            }
+                            t_body += self.w * (-100.0 * sd * self.w.length() * self.mass);
+                        }
+                    }
 
                     // wheel spin: drive - Fx R - brake, implicit in kx
                     let iw = t.inertia + ie * shares[k] * if shares[k] > 0.0 { 1.0 } else { 0.0 };
@@ -2256,7 +2384,14 @@ impl RigCar {
                         _ => 0.0,
                     };
                     let tb = (brakes[k] + rr) * dt / iw;
+                    let om_free = om;
                     om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
+                    // what the road and the brake put on the wheel: the
+                    // patch's Fx at the spin it was solved at, and the brake
+                    // and rolling torque as applied (a held wheel's brake
+                    // only as much as it took to hold it)
+                    self.c[k].t_ground = -o0.fx * re + (om - om_free) * iw / dt;
+                    self.c[k].om_ground = self.c[k].omega;
                     if !awd_new {
                         self.c[k].omega = om;
                         if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
@@ -2280,7 +2415,10 @@ impl RigCar {
                 let iw = t.inertia;
                 let tb = brakes[k] * dt / iw;
                 let mut om = self.c[k].omega + dt / iw * t_drive[k];
+                let om_free = om;
                 om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
+                self.c[k].t_ground = (om - om_free) * iw / dt;
+                self.c[k].om_ground = self.c[k].omega;
                 if awd_new {
                     spin[k] = Spin { brake: brakes[k], ..Default::default() };
                 } else {
@@ -2589,28 +2727,40 @@ pub fn tyre_envelope(ground: &Ground, hub: Vec3, fw: Vec3, up: Vec3, steer: f32,
 /// probe's start counts (the game starts R higher; here the body's walls
 /// take what stands that tall). 3 ground queries a tyre, where
 /// tyre_envelope takes 14.
-pub fn tyre_probes(ground: &Ground, hub: Vec3, axes: [Vec3; 3], r: f32, width: f32, sidewall: f32, tilt: f32, last_surf: u16) -> Probes {
+pub fn tyre_probes(ground: &Ground, hub: Vec3, axes: [Vec3; 3], r: f32, r0: Option<f32>, width: f32, sidewall: f32, tilt: f32, last_surf: u16) -> Probes {
     let [left, up, nose] = axes;
-    let mut p = Probes { pen: [0.0; 3], n: [up; 3], reach: [r; 3], hit: false, surf: last_surf, mid: hub - nose * (0.1 * r), down: -up, r, sidewall };
+    let mut p = Probes { pen: [0.0; 3], n: [up; 3], reach: [r; 3], hit: false, soft: false, surf: last_surf, mid: hub - nose * (0.1 * r), down: -up, r, sidewall };
     let mut hits: [Option<(Hit, Vec3)>; 3] = [None; 3];
     for i in 0..3 {
         let s = i as f32 - 1.0;
         let o = hub + left * (0.425 * width * s) + nose * (if i == 1 { -0.1 } else { 0.1 } * r);
-        p.reach[i] = r - tilt * 0.5 * width * s;
-        let tip = o - up * p.reach[i];
+        let tip = o - up * (r - tilt * 0.5 * width * s);
         // (a ground the hub's up points away from is not under the tyre:
         // rolled over, the roof takes it)
-        hits[i] = ground.probe(tip.x, tip.z, o.y + 0.02).filter(|h| h.n.dot(up) > 0.25).map(|h| (h, tip));
+        hits[i] = ground.probe(tip.x, tip.z, o.y + 0.02).filter(|h| h.n.dot(up) > 0.25).map(|h| (h, o));
     }
     // the surface is the middle probe's (the last one's while it has none)
     if let Some((h, _)) = hits[1] {
         p.surf = h.surf;
     }
+    // soft ground (FUN_1426236f0, after the casts: `r0` the data's radius,
+    // tyre+0x3c; None with EVOVIEW_SURFACE_OLD=1): the loads' radius,
+    // tyre+0x478, becomes r0 + (r0 - R) / 0.75 - the wheel speed's growth
+    // turned into a sinking. The contact point and the depths are off it.
+    if let Some(r0) = r0.filter(|_| ground.soft(p.surf)) {
+        p.soft = true;
+        p.r = r0 + (r0 - r) / 0.75;
+    }
     for i in 0..3 {
-        let Some((h, tip)) = hits[i] else { continue };
+        p.reach[i] = p.r - tilt * 0.5 * width * (i as f32 - 1.0);
+        let Some((h, o)) = hits[i] else { continue };
+        let tip = o - up * p.reach[i];
         p.hit = true;
         p.n[i] = h.n;
-        p.pen[i] = ((h.y - ground.ripple(p.surf, tip.x, tip.z) - tip.y) * h.n.y).clamp(0.0, sidewall);
+        // the hit's height less the ripple, plus road_noise / road_features
+        // (the same step, FUN_142b4e520)
+        let gy = h.y - ground.ripple(p.surf, tip.x, tip.z) + ground.road_noise(p.surf, tip.x, tip.z);
+        p.pen[i] = ((gy - tip.y) * h.n.y).clamp(0.0, sidewall);
     }
     p
 }
@@ -2623,12 +2773,32 @@ pub struct Probes {
     reach: [f32; 3],
     /// any probe has ground under it
     pub hit: bool,
+    /// on soft ground: the loads' radius is moved, and the caller scales
+    /// the rate x 0.75 and the damping x 5
+    pub soft: bool,
     pub surf: u16,
     /// the middle probe's start and the rays' direction
     mid: Vec3,
     down: Vec3,
     r: f32,
     sidewall: f32,
+}
+
+/// EVOVIEW_SURF_STATS (see RigCar::surf_stat).
+#[derive(Default)]
+pub struct SurfStat {
+    /// per surface: tyre-steps, load sum (N), peak load (N), the car's
+    /// speed change over those steps / 4 (m/s)
+    pub by_surf: std::collections::BTreeMap<u16, (u64, f64, f32, f64)>,
+    /// per surface: where the hubs touched it (30 m apart, the first 12)
+    pub at: std::collections::BTreeMap<u16, Vec<Vec3>>,
+    /// steps above 30 km/h with no tyre down, the longest such run (s), the
+    /// body's highest upward speed (m/s)
+    pub air_steps: u64,
+    pub air_run: f32,
+    pub air_max: f32,
+    pub vy_max: f32,
+    pub v_prev: f32,
 }
 
 /// The three probes as one contact.
@@ -2734,8 +2904,24 @@ impl RigCar {
     }
 }
 
-/// EVOVIEW_TORSION_EXPLICIT=1: the driveline twist with the game's explicit
-/// tyre feedback (Torsion::step's tyre_g).
+/// EVOVIEW_TORSION_OLD=1: the driveline twist as first ported (the
+/// 20260907 build's clutch sign, Fx R alone as the tyres' torque taken
+/// implicitly, a DCT's engine-side angle carried across its change).
+pub fn torsion_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_TORSION_OLD").is_some())
+}
+
+/// EVOVIEW_TORSION_IMPLICIT=1: the twist takes the tyres' answer to its
+/// wheel-side change inside the step (Torsion::step's tyre_g), not
+/// explicitly as the game.
+fn implicit_torsion() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_TORSION_IMPLICIT").is_some())
+}
+
+/// EVOVIEW_TORSION_OLD=1 EVOVIEW_TORSION_EXPLICIT=1: the first port with the
+/// game's explicit tyre feedback.
 fn explicit_torsion() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var_os("EVOVIEW_TORSION_EXPLICIT").is_some())
@@ -3321,6 +3507,13 @@ fn aero_static() -> bool {
     *V.get_or_init(|| crate::envc::var("EVOVIEW_RIG_AERO_LIVE").is_ok_and(|v| v == "0"))
 }
 
+/// EVOVIEW_COAST_ABS=1: the coast curve as a drag only (-|coast|) with
+/// evoview's own idle-hold throttle, as before the signed coast
+fn coast_abs() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_COAST_ABS").is_ok_and(|v| v != "0"))
+}
+
 /// `EVOVIEW_RIG_PAD=1 --drive-test N`: the car's numbers on a flat pad -
 /// static loads, 0-100 / 0-200, 200-0 braking, steady-state cornering.
 pub fn pad_test(rc: &mut RigCar) {
@@ -3485,7 +3678,8 @@ pub fn pad_test(rc: &mut RigCar) {
         for c in rc.c.iter_mut() {
             c.omega = kmh / 3.6 / 0.34;
         }
-        rc.gear = 3;
+        // (3rd, or the top gear of a shorter box: a one-speed EV)
+        rc.gear = 3.min(rc.gears.len() as i32);
         let mut ay = 0.0;
         let mut beta = 0.0;
         let mut mz = 0.0;
@@ -3494,6 +3688,9 @@ pub fn pad_test(rc: &mut RigCar) {
             let thr = (err * 0.5).clamp(0.0, 1.0);
             let c = Controls { throttle: thr, brake: (-err * 0.3).clamp(0.0, 1.0), steer: steer / rc.max_steer.max(1e-3), analog: true, handbrake: false, ..Default::default() };
             run(rc, &mut acc, c, 0.05);
+            if crate::envc::var_os("EVOVIEW_PAD_TRACE").is_some() && i % 4 == 0 {
+                println!("SKIDTRACE {kmh:.0}/{:.1} t {:.1} {:.1} km/h gear {} rpm {:.0} thr {thr:.2} ce {:.2} beta {:+.1} omega R {:.1} {:.1} Fx R {:.0} {:.0}", steer.to_degrees(), i as f32 * 0.05, rc.speed() * 3.6, rc.gear, rc.rpm, rc.clutch_e, rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees(), rc.c[2].omega, rc.c[3].omega, rc.c[2].fx, rc.c[3].fx);
+            }
             if i >= 150 {
                 ay += rc.speed() * rc.w.dot(rc.up()) / G / 50.0;
                 beta += rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees() / 50.0;
@@ -3585,6 +3782,117 @@ pub fn ffb_table(rc: &mut RigCar) {
         let r = rows.last().unwrap();
         println!("FFB  parked {deg:4.1} deg: rack {:6.0} N m  game force {:+.3} damper {:.3}  old force {:+.3} damper {:.3}", r.2, r.3.raw, r.3.damper, r.4.raw, r.4.damper);
     }
+}
+
+/// `EVOVIEW_RIG_PAD=1 EVOVIEW_RIG_FFB=curves --drive-test 1`: the wheel
+/// force (the game's chain with the player's settings, fed every 3 ms step)
+/// against steer angle and speed: a slow steer sweep at a held speed through
+/// the front tyres' peak slip (the aligning torque's build-up, peak and
+/// drop-off), a slalom, a power slide (rear out) and backing up. Run once
+/// with EVOVIEW_FFB_OLD=1 for the before curves.
+pub fn ffb_curves(rc: &mut RigCar) {
+    let g = flat_pad();
+    let mut acc = 0.0;
+    let set = crate::ffb::Settings { boost: 1.0, ..crate::ffb::Settings::from_env() };
+    let ffm = if rc.phys.ff_mult > 0.0 { rc.phys.ff_mult } else { 1.0 };
+    let gam = if rc.phys.ff_gamma > 0.0 { rc.phys.ff_gamma } else { 1.0 };
+    let geo = &rc.phys.geo[0];
+    println!("FFBC car {} | front {:?} rim offset {:.3} m | axis old {:?} game {:?}", rc.phys.screen_name, geo.kind, geo.rim_offset, geo.kingpin(), geo.ffb_axis());
+    println!("FFBC ffMult {ffm} gamma {gam}, device per rack N m {:.6}, max steer {:.1} deg, ratio {:.1}, settings gain {:.2} damping {:.4} min damper {:.2} damper gain {:.2} ({}){}",
+        0.9 * ffm * 0.001, rc.max_steer.to_degrees(), rc.steer_ratio, set.gain, set.rate_damping, set.min_damper, set.damper_gain, set.source,
+        if set.old { " EVOVIEW_FFB_OLD" } else { "" });
+    let place = |rc: &mut RigCar, kmh: f32, gear: i32| {
+        rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
+        rc.v = rc.forward() * (kmh / 3.6);
+        for c in rc.c.iter_mut() {
+            c.omega = kmh / 3.6 / 0.34;
+        }
+        rc.gear = gear;
+    };
+    // one 3 ms step: controls, then the chain; the forward speed signed
+    let step = |rc: &mut RigCar, acc: &mut f32, f: &mut crate::ffb::Ffb, c: &Controls| -> crate::ffb::Out {
+        rc.step(c, DT, &g, acc);
+        let om = rc.c[0].omega + rc.c[1].omega;
+        let fwd = rc.v.dot(rc.forward()) * 3.6;
+        f.step(&set, rc.mz_front, rc.steer, om, fwd, ffm, gam, DT)
+    };
+    let hold = |rc: &RigCar, kmh: f32| {
+        let err = kmh / 3.6 - rc.speed();
+        ((err * 0.5).clamp(0.0, 1.0), (-err * 0.3).clamp(0.0, 1.0))
+    };
+    let alpha_f = |rc: &RigCar| (rc.c[0].alpha.abs() + rc.c[1].alpha.abs()).to_degrees() * 0.5;
+    // 1. the sweep: road wheel 0 -> 10 deg over 20 s, speed held
+    for kmh in [60.0f32, 120.0] {
+        place(rc, kmh, if kmh < 90.0 { 2 } else { 3 });
+        let mut f = crate::ffb::Ffb::default();
+        println!("FFBC sweep {kmh:.0} km/h: road-wheel deg | front slip deg | lat g | rack N m | force (1 = the wheel's peak) | damper");
+        let n = (20.0 / DT) as usize;
+        let mut next = 0.25f32;
+        let mut pk = (0.0f32, 0.0f32);
+        for i in 0..n {
+            let deg = 10.0 * i as f32 / n as f32;
+            let (thr, brk) = hold(rc, kmh);
+            let c = Controls { throttle: thr, brake: brk, steer: deg.to_radians() / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
+            let o = step(rc, &mut acc, &mut f, &c);
+            if o.raw.abs() > pk.1.abs() {
+                pk = (deg, o.raw);
+            }
+            if deg >= next {
+                next += if deg < 2.0 { 0.25 } else { 0.5 };
+                println!("FFBC   {deg:5.2} | {:5.2} | {:5.2} | {:+7.0} | {:+7.3} | {:.3}", alpha_f(rc), rc.speed() * rc.w.dot(rc.up()) / G, rc.mz_front, o.raw, o.damper);
+            }
+        }
+        println!("FFBC sweep {kmh:.0} km/h peak force {:+.3} at {:.2} deg road wheel; at the end {:.0} km/h", pk.1, pk.0, rc.speed() * 3.6);
+    }
+    // 2. slalom: +-3 deg road wheel at 0.5 Hz, 100 km/h
+    place(rc, 100.0, 3);
+    let mut f = crate::ffb::Ffb::default();
+    println!("FFBC slalom 100 km/h, +-3 deg at 0.5 Hz: t | road deg | front slip deg | yaw deg/s | rack N m | force");
+    let n = (8.0 / DT) as usize;
+    for i in 0..n {
+        let t = i as f32 * DT;
+        let deg = 3.0 * (std::f32::consts::TAU * 0.5 * t).sin();
+        let (thr, brk) = hold(rc, 100.0);
+        let c = Controls { throttle: thr, brake: brk, steer: deg.to_radians() / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
+        let o = step(rc, &mut acc, &mut f, &c);
+        if t >= 4.0 && i % ((0.1 / DT) as usize) == 0 {
+            println!("FFBC   {t:4.1} | {deg:+5.2} | {:+5.2} | {:+6.1} | {:+7.0} | {:+7.3}", (rc.c[0].alpha + rc.c[1].alpha).to_degrees() * 0.5, rc.w.dot(rc.up()).to_degrees(), rc.mz_front, o.raw);
+        }
+    }
+    // 3. power slide: 50 km/h in 2nd, 8 deg left, full throttle, aids off;
+    // then the steer straightened (counter-steer as the rear steps out)
+    rc.abs_on = false;
+    rc.tc_on = false;
+    place(rc, 50.0, 2);
+    let mut f = crate::ffb::Ffb::default();
+    println!("FFBC slide 50 km/h 2nd, full throttle, aids off: t | road deg | body slip deg | yaw deg/s | front slip deg | rack N m | force");
+    let n = (6.0 / DT) as usize;
+    for i in 0..n {
+        let t = i as f32 * DT;
+        let deg = if t < 2.0 { 8.0 } else { 8.0 - 12.0 * ((t - 2.0) / 1.5).min(1.0) };
+        let c = Controls { throttle: if t < 0.5 { 0.3 } else { 1.0 }, steer: deg.to_radians() / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
+        let o = step(rc, &mut acc, &mut f, &c);
+        if i % ((0.2 / DT) as usize) == 0 {
+            let beta = rc.v.dot(rc.left()).atan2(rc.v.dot(rc.forward()).abs().max(0.1)).to_degrees();
+            println!("FFBC   {t:4.1} | {deg:+5.1} | {beta:+6.1} | {:+6.1} | {:+5.2} | {:+7.0} | {:+7.3}", rc.w.dot(rc.up()).to_degrees(),
+                (rc.c[0].alpha + rc.c[1].alpha).to_degrees() * 0.5, rc.mz_front, o.raw);
+        }
+    }
+    rc.abs_on = true;
+    rc.tc_on = true;
+    // 4. rolling backwards from 12 km/h, 5 deg, no pedals (1 s)
+    place(rc, 0.0, 0);
+    rc.v = -rc.forward() * (12.0 / 3.6);
+    for c in rc.c.iter_mut() {
+        c.omega = -12.0 / 3.6 / 0.34;
+    }
+    let mut f = crate::ffb::Ffb::default();
+    let mut last = (0.0, crate::ffb::Out::default());
+    for _ in 0..(1.0 / DT) as usize {
+        let c = Controls { steer: 5f32.to_radians() / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
+        last = (rc.mz_front, step(rc, &mut acc, &mut f, &c));
+    }
+    println!("FFBC reverse {:.1} km/h, 5 deg: rack {:+.0} N m, force {:+.3}, damper {:.3}", rc.v.dot(rc.forward()) * 3.6, last.0, last.1.raw, last.1.damper);
 }
 
 /// `EVOVIEW_RIG_DONUT=1 --drive-test 1`: full lock and full throttle from

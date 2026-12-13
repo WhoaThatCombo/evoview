@@ -63,6 +63,51 @@ pub struct Geometry {
     /// BasicSuspensionData f4 toeOutLinear: the tie rod's body end moved
     /// outboard, m (toe-out +)
     pub toe_out_linear: f32,
+    /// BasicSuspensionData f6 rimOffset, m, as read. The game moves the
+    /// points of the double wishbone, strut, strut multilink, trailing arm
+    /// and wishbone coilover by -rimOffset in x as it loads them ("APPLYING
+    /// RIM OFFSET"); see `rim_applied`
+    pub rim_offset: f32,
+    /// the points above already carry the -rim_offset shift (read_geometry,
+    /// unless EVOVIEW_RIDE_OLD=1 or a layout the game leaves unshifted)
+    pub rim_applied: bool,
+    /// spring compression against wheel travel (m, m) where the spring is
+    /// not a vertical one at the hub - strut, strut multilink, new multilink
+    /// (suspkin.rs); None: compression = wheel travel x motion_ratio()
+    pub spring: Option<Vec<(f32, f32)>>,
+    /// strut multilink (geometry f9): the two lower links, tyre end and the
+    /// midpoint of their two body ends (f5 tyreBottomWB with f3/f4, f8
+    /// tyreThrustArm with f6/f7). The game's steering axis runs from the
+    /// lines' closest approach up to the strut top (SuspensionStrutMultilink
+    /// vt+0xb0, 0x142423b40; closest-point helper 0x142404490)
+    pub thrust: Option<[(Vec3, Vec3); 2]>,
+    /// multilink-new (geometry f7, MultiLinkSuspensionNewData): the two
+    /// virtual ball joints the game's steering axis runs through (lower,
+    /// upper). Its loader (20260907 0x1424308f0 / 20261209 0x1426c0d10)
+    /// files every link that is not the toe link by its tyre ball's height
+    /// - above the wheel centre into the upper list (susp+0x2e8; Dec
+    /// +0x408), else the lower (+0x300; Dec +0x420) - and then
+    /// each arm (tyre ball, mid of its two body balls) the same way; the
+    /// axis (vt+0xb0, 20260907 0x142430330 / 20261209 0x1426c0750) runs
+    /// through the closest approach of each list's first two links (helper
+    /// 0x142404490 / 0x142695e40), lower -> upper. That loader applies no
+    /// rim offset.
+    pub ml_new: Option<(Vec3, Vec3)>,
+}
+
+/// The midpoint of the closest approach of the lines a0-a1 and b0-b1
+/// (20260907 fn 0x142404490 / 20261209 0x142695e40, epsilon 1e-6; parallel
+/// lines fall back to b's foot from a0).
+pub fn closest_mid(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> Vec3 {
+    let (w, u, v) = (a0 - b0, a1 - a0, b1 - b0);
+    let (uu, uv, vv, wu, wv) = (u.dot(u), u.dot(v), v.dot(v), w.dot(u), w.dot(v));
+    let den = vv * uu - uv * uv;
+    let (s, t) = if den.abs() <= 1e-6 {
+        (0.0, if vv <= 1e-6 { 0.0 } else { wv / vv })
+    } else {
+        ((uv * wv - vv * wu) / den, (uu * wv - uv * wu) / den)
+    };
+    (a0 + u * s + b0 + v * t) * 0.5
 }
 
 impl Geometry {
@@ -71,6 +116,9 @@ impl Geometry {
     /// differ, which sets the roll-stiffness balance). 1 when the spring acts
     /// at the wheel.
     pub fn motion_ratio(&self) -> f32 {
+        if let Some(t) = &self.spring {
+            return crate::suspkin::comp_at(t, 0.0).1;
+        }
         let (Some((top, bot)), Some((pf, pr, ball))) = (self.coil, self.low) else { return 1.0 };
         let axis = (pr - pf).normalize_or_zero();
         if axis == Vec3::ZERO {
@@ -89,7 +137,7 @@ impl Geometry {
     }
 
     fn empty() -> Self {
-        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0 }
+        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, rim_applied: false, spring: None, thrust: None, ml_new: None }
     }
     /// Kingpin (steering) axis at rest, left-wheel convention: lower ball
     /// joint -> upper ball joint / strut top. None for a rigid or unknown
@@ -162,6 +210,47 @@ impl Geometry {
         let t = self.up.map(|u| u.2).or(self.strut_top)?;
         let d = t - b;
         (d.length() > 1e-3).then(|| (b, d.normalize()))
+    }
+
+    /// The steering axis the game measures the rack torque about (each
+    /// suspension's vt+0xb0, 20260907: double wishbone 0x1424121f0 /
+    /// 0x142435250 = hub tyreBottom -> tyreTop; strut 0x14241c0b0 = hub
+    /// tyreBottomWB -> body carStrut; strut multilink 0x142423b40 = the two
+    /// lower links' virtual ball -> carStrut; multilink-new 0x142430330 =
+    /// lower -> upper virtual ball, Geometry::ml_new), at rest, left-wheel
+    /// convention, with the rim offset's shift (not on the multilink-new).
+    /// None for the old multilink (its vt+0xb0, 0x1424203c0, is empty: the
+    /// axis stays zero and that front adds nothing to the rack; no stock
+    /// car has one in front) and the axle (evoview keeps the bare Mz there).
+    /// EVOVIEW_FFB_OLD=1: kingpin() as before (no rim offset, the strut
+    /// multilink's real lower ball).
+    pub fn ffb_axis(&self) -> Option<(Vec3, Vec3)> {
+        if crate::envc::var("EVOVIEW_FFB_OLD").map_or(false, |v| v == "1") {
+            return self.kingpin();
+        }
+        // the multilink-new's virtual balls (EVOVIEW_FFB_MLNEW=0: none, the
+        // bare Mz as before)
+        if let Some((lo, up)) = self.ml_new {
+            if crate::envc::var("EVOVIEW_FFB_MLNEW").map_or(true, |v| v != "0") {
+                let d = up - lo;
+                return (d.length() > 1e-3).then(|| ((lo + up) * 0.5, d.normalize()));
+            }
+            return None;
+        }
+        let (b, d) = match (self.thrust, self.strut_top) {
+            (Some([(t0, c0), (t1, c1)]), Some(top)) => {
+                let b = closest_mid(t0, c0, t1, c1);
+                let d = top - b;
+                if d.length() < 1e-3 {
+                    return None;
+                }
+                (b, d.normalize())
+            }
+            _ => self.kingpin()?,
+        };
+        // the points carry the shift already when read_geometry applied it
+        let rim = if self.rim_applied { 0.0 } else { self.rim_offset };
+        Some((b - Vec3::new(rim, 0.0, 0.0), d))
     }
 }
 
@@ -363,6 +452,8 @@ fn f32_of(d: &[u8], s: usize, e: usize, want: u32) -> Option<f32> {
 fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
     let mut g = Geometry::empty();
     let pt = |m: (usize, usize), f: u32| sub(d, m.0, m.1, f).map(|r| v3(d, r.0, r.1));
+    // the type's own message (field, range) for the spring's table below
+    let mut body: Option<(u32, (usize, usize))> = None;
     fields(d, s, e, |f, v| {
         let Some(m) = v.range() else { return };
         match f {
@@ -370,6 +461,7 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
                 g.hub_mass = f32_of(d, m.0, m.1, 3).unwrap_or(0.0);
                 g.static_camber = f32_of(d, m.0, m.1, 5).unwrap_or(0.0);
                 g.toe_out_linear = f32_of(d, m.0, m.1, 4).unwrap_or(0.0);
+                g.rim_offset = f32_of(d, m.0, m.1, 6).unwrap_or(0.0);
             }
             // double wishbone (2) and DW + coilover (8): same first 8 fields
             2 | 8 => {
@@ -396,6 +488,11 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
                 if let (Some(a), Some(b), Some(c)) = (pt(m, 3), pt(m, 4), pt(m, 5)) {
                     g.low = Some((a, b, c));
                 }
+                if f == 9 {
+                    if let (Some(wf), Some(wr), Some(wb), Some(t1), Some(t2), Some(tt)) = (pt(m, 3), pt(m, 4), pt(m, 5), pt(m, 6), pt(m, 7), pt(m, 8)) {
+                        g.thrust = Some([(wb, (wf + wr) * 0.5), (tt, (t1 + t2) * 0.5)]);
+                    }
+                }
                 let (sa, sb) = if f == 3 { (6, 7) } else { (9, 10) };
                 if let (Some(a), Some(b)) = (pt(m, sa), pt(m, sb)) {
                     g.steer = Some((a, b));
@@ -408,11 +505,154 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
                 }
             }
             4 => g.kind = SuspKind::Axle,
-            5 | 7 => g.kind = SuspKind::MultiLink,
+            7 => {
+                g.kind = SuspKind::MultiLink;
+                // links (f1: 1 ball_car, 2 ball_Tyre, 6 is_toe), then arms
+                // (f2: 1 / 4 ball_car_1 / _2, 2 ball_tyre), as (tyre, body)
+                let (mut lo, mut up) = (Vec::new(), Vec::new());
+                let mut arms = Vec::new();
+                fields(d, m.0, m.1, |lf, lv| {
+                    let Some(r) = lv.range() else { return };
+                    match lf {
+                        1 => {
+                            let toe = f32_of(d, r.0, r.1, 6).map_or(false, |x| x != 0.0);
+                            if let (false, Some(c), Some(t)) = (toe, pt(r, 1), pt(r, 2)) {
+                                if t.y > 0.0 { up.push((t, c)) } else { lo.push((t, c)) }
+                            }
+                        }
+                        2 => {
+                            if let (Some(c1), Some(c2), Some(t)) = (pt(r, 1), pt(r, 4), pt(r, 2)) {
+                                arms.push((t, (c1 + c2) * 0.5));
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+                for (t, c) in arms {
+                    if t.y > 0.0 { up.push((t, c)) } else { lo.push((t, c)) }
+                }
+                if lo.len() >= 2 && up.len() >= 2 {
+                    g.ml_new = Some((closest_mid(lo[0].0, lo[0].1, lo[1].0, lo[1].1), closest_mid(up[0].0, up[0].1, up[1].0, up[1].1)));
+                }
+            }
+            5 => g.kind = SuspKind::MultiLink,
             _ => {}
         }
+        if matches!(f, 3 | 7 | 9) {
+            body = Some((f, m));
+        }
     });
+    // BasicSuspensionData f6 rimOffset: the game moves every point of the
+    // double wishbone, strut, strut multilink, trailing arm and wishbone
+    // coilover by -rimOffset in x before it builds the joints
+    // ("APPLYING RIM OFFSET", FUN_1424123d0 / FUN_14241c290 / FUN_142423e40
+    // / FUN_14242b210 / FUN_142435430); the multilinks and the axle keep
+    // theirs. EVOVIEW_RIDE_OLD=1: as before (no rim offset, every spring a
+    // vertical one at the hub).
+    if ride_old() {
+        return g;
+    }
+    let rim = g.rim_offset;
+    let mv = |p: Vec3| Vec3::new(p.x - rim, p.y, p.z);
+    let shifted = rim != 0.0 && !matches!(body.map(|b| b.0), Some(7)) && matches!(g.kind, SuspKind::DoubleWishbone | SuspKind::Strut | SuspKind::TrailingArm);
+    g.rim_applied = shifted;
+    if shifted {
+        g.low = g.low.map(|(a, b, c)| (mv(a), mv(b), mv(c)));
+        g.up = g.up.map(|(a, b, c)| (mv(a), mv(b), mv(c)));
+        g.steer = g.steer.map(|(a, b)| (mv(a), mv(b)));
+        g.coil = g.coil.map(|(a, b)| (mv(a), mv(b)));
+        g.strut_top = g.strut_top.map(mv);
+        g.hinge = g.hinge.map(|(a, b)| (mv(a), mv(b)));
+        g.thrust = g.thrust.map(|t| t.map(|(a, b)| (mv(a), mv(b))));
+    }
+    let sh = |p: Vec3| if shifted { mv(p) } else { p };
+    if let Some((f, m)) = body {
+        g.spring = spring_table(d, f, m, sh);
+    }
     g
+}
+
+/// The spring's compression against wheel travel for the strut (3), the
+/// strut multilink (9) and the new multilink (7), from the points as the
+/// game joins them (suspkin.rs): strut - rods lower pivots to the ball and
+/// the tie rod, the slider through the top mount, spring = top mount to the
+/// strut's hub point (FUN_14241af50); strut multilink - rods WBR (and WBF if
+/// apart) to the ball, the tie rod, thrust ball 1 (and 2 if apart) to the
+/// thrust arm's hub point, the same slider (FUN_1424223a0); new multilink -
+/// a rod per link, two per arm, spring = car_coilover to bottom_coilover on
+/// the hub or riding the link / arm marked has_coilover_attached
+/// (FUN_142431..., FUN_142432410).
+fn spring_table(d: &[u8], f: u32, m: (usize, usize), sh: impl Fn(Vec3) -> Vec3) -> Option<Vec<(f32, f32)>> {
+    use crate::suspkin::{Bottom, Linkage};
+    let pt = |m: (usize, usize), k: u32| sub(d, m.0, m.1, k).map(|r| sh(v3(d, r.0, r.1)));
+    let mut l = Linkage::default();
+    let (top, bottom) = match f {
+        3 | 9 => {
+            let (top, hub, wbf, wbr, ball) = (pt(m, 1)?, pt(m, 2)?, pt(m, 3)?, pt(m, 4)?, pt(m, 5)?);
+            l.rods.push((wbr, ball));
+            if f == 3 || wbf != wbr {
+                l.rods.push((wbf, ball));
+            }
+            let (sa, sb) = if f == 3 { (6, 7) } else { (9, 10) };
+            l.rods.push((pt(m, sa)?, pt(m, sb)?));
+            if f == 9 {
+                let (t1, t2, th) = (pt(m, 6)?, pt(m, 7)?, pt(m, 8)?);
+                l.rods.push((t1, th));
+                if t2 != t1 {
+                    l.rods.push((t2, th));
+                }
+            }
+            l.slider = Some((top, hub));
+            (top, Bottom::Hub(hub))
+        }
+        7 => {
+            let mut on: Option<(Vec3, Vec3)> = None;
+            fields(d, m.0, m.1, |k, v| {
+                let Some(r) = v.range() else { return };
+                let flag = f32_of(d, r.0, r.1, 3).unwrap_or(0.0) != 0.0;
+                match k {
+                    1 => {
+                        if let (Some(a), Some(b)) = (pt(r, 1), pt(r, 2)) {
+                            l.rods.push((a, b));
+                            if flag && on.is_none() {
+                                on = Some((a, b));
+                            }
+                        }
+                    }
+                    2 => {
+                        if let (Some(a), Some(c), Some(b)) = (pt(r, 1), pt(r, 4), pt(r, 2)) {
+                            l.rods.push((a, b));
+                            l.rods.push((c, b));
+                            if flag && on.is_none() {
+                                on = Some(((a + c) * 0.5, b));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            let (mut top, mut bot) = (pt(m, 9).unwrap_or(Vec3::ZERO), pt(m, 10).unwrap_or(Vec3::ZERO));
+            // neither given: the game puts the top 0.35 m over the hub
+            if top == Vec3::ZERO && bot == Vec3::ZERO {
+                top = Vec3::new(0.0, 0.35, 0.0);
+            }
+            let b = match on {
+                Some((a, h)) => Bottom::OnRod { a, h, p: bot },
+                None => Bottom::Hub(std::mem::take(&mut bot)),
+            };
+            (top, b)
+        }
+        _ => return None,
+    };
+    l.spring_table(top, bottom, 0.01, 15)
+}
+
+/// EVOVIEW_RIDE_OLD=1: the car at rest as before this port - no rim
+/// offset, every spring vertical at the hub (motion ratio 1 unless a
+/// wishbone coilover), the setup's bump stops unread, the .car file by name.
+pub fn ride_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_RIDE_OLD").is_ok_and(|v| v != "0"))
 }
 
 
@@ -1069,6 +1309,22 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
     if let Some(v) = ok(s.diff[3], 0.0, 5000.0, "diff preload") {
         p.diff.preload = v;
     }
+    // the ramp model (FUN_142231810 -> car+0x9d8 / 0x9dc / 0x9ec, flag
+    // 0x9d4): on when both ramp angles are > 0; the setup's faces and
+    // angles replace the data's
+    if let (Some(pw), Some(co)) = (s.diff[5], s.diff[6]) {
+        if pw > 0.0 && co > 0.0 {
+            let rad = std::f32::consts::PI / 180.0;
+            p.diff.ramp = true;
+            p.diff.ramp_power = pw * rad;
+            p.diff.ramp_coast = co * rad;
+            p.diff.faces = s.diff[4].unwrap_or(0.0).trunc();
+            let d = &p.diff;
+            let k = |a: f32| d.faces * d.fric_mu * d.fric_r / (a.tan() * d.ramp_r).max(1e-9);
+            println!("setup: ramp diff {pw:.0} / {co:.0} deg, {} faces, mu {}, radii {} / {} m: lock {:.2} / {:.2} x input + {:.0} N m",
+                     d.faces, d.fric_mu, d.fric_r, d.ramp_r, k(d.ramp_power), k(d.ramp_coast), d.preload);
+        }
+    }
     let lut_on = crate::envc::var("EVOVIEW_DAMPER_LUT").map_or(true, |v| v != "0");
     let static_camber = crate::envc::var("EVOVIEW_SETUP_CAMBER").is_ok_and(|v| v == "static");
     let collars = crate::envc::var("EVOVIEW_SETUP_COLLAR").map_or(true, |v| v != "0");
@@ -1084,6 +1340,17 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             }
             if let Some(h) = ok(u[5], 0.0, 0.5, "helper range") {
                 c.helper_range = h;
+            }
+            // the bump stops: the game takes the setup's range for both
+            // (susp+0x1d8 = up range, susp+0x208 = -down range) and its rate
+            // as the stop's force (FUN_1423f7d40: stop+0x20), keeping the
+            // car data's reference and gamma (FUN_142231810); a field the
+            // file leaves out is 0 (EVOVIEW_RIDE_OLD=1: the car data's stops)
+            if let (Some(st), false) = (s.stops.get(i), ride_old()) {
+                for (j, stop) in [&mut c.stop_up, &mut c.stop_down].into_iter().enumerate() {
+                    stop.range = st[j][1].unwrap_or(0.0);
+                    stop.force = st[j][2].unwrap_or(0.0);
+                }
             }
         }
         if let Some(u) = s.damp.get(i) {
@@ -1808,6 +2075,28 @@ impl Physics {
     pub fn read(vfs: &mut Vfs) -> Option<Physics> {
         let mut cars: Vec<String> = vfs.list("data", "car");
         cars.sort_by_key(|k| (!k.ends_with("_car.car"), !k.ends_with("cardata.car"), k.clone()));
+        // the .car the car's final states name (CarFinalState f1) - the one
+        // the game loads; the M2 CS Racing ships two (EVOVIEW_RIDE_OLD=1: by
+        // name as before)
+        if !ride_old() {
+            let named: Vec<String> = vfs.list("presets", "carfinalstate").iter().filter_map(|k| {
+                let d = vfs.read(k);
+                let mut n = None;
+                fields(&d, 0, d.len(), |f, v| {
+                    if let (1, Some(r)) = (f, v.range()) {
+                        if n.is_none() {
+                            n = Some(text(&d, r).replace('\\', "/").to_lowercase());
+                        }
+                    }
+                });
+                n
+            }).collect();
+            let base = |k: &str| k.rsplit('/').next().unwrap_or(k).to_lowercase();
+            if let Some(i) = cars.iter().position(|c| named.iter().any(|n| base(n) == base(c))) {
+                let k = cars.remove(i);
+                cars.insert(0, k);
+            }
+        }
         let key = cars.into_iter().next()?;
         let d = vfs.read(&key);
         if d.is_empty() {
