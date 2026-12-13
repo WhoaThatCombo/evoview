@@ -1253,9 +1253,212 @@ impl Torsion {
     }
 }
 
+/// One curve of the active dampers' controller (DamperVariantProto, built by
+/// FUN_1426aa760 in the 20261209 exe): speed in, force out, same sign as the
+/// speed for a damper that resists (positive = bump).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DamperCurve {
+    /// f1 poly3 {1 a3, 2 a2, 3 a1, 4 k} / f2 poly5 {1 a5 .. 5 a1, 6 k}:
+    /// k + a1 v + a2 v^2 + .. (FUN_1426a8200 / FUN_1426a8240), stored k first
+    Poly([f64; 6]),
+    /// f3 piece_wise {1 fast {1 bump, 2 rebound}, 2 slow, 3 fast_threshold_bump,
+    /// 4 fast_threshold_rebound} (FUN_1426a7f20): the slow slope up to the
+    /// threshold, the fast slope past it; rebound is the negative side
+    Piecewise { slow: [f64; 2], fast: [f64; 2], thr: [f64; 2] },
+}
+
+impl DamperCurve {
+    /// None: no variant set (the game throws "Damper variant not defined")
+    /// or f4 damper_lut_data, which no stock car uses and is not ported.
+    fn read(d: &[u8], a: usize, b: usize) -> Option<DamperCurve> {
+        let g = |r: (usize, usize), f: u32| f32_at(d, r.0, r.1, f).unwrap_or(0.0) as f64;
+        if let Some(r) = sub(d, a, b, 1) {
+            return Some(DamperCurve::Poly([g(r, 4), g(r, 3), g(r, 2), g(r, 1), 0.0, 0.0]));
+        }
+        if let Some(r) = sub(d, a, b, 2) {
+            return Some(DamperCurve::Poly([g(r, 6), g(r, 5), g(r, 4), g(r, 3), g(r, 2), g(r, 1)]));
+        }
+        let r = sub(d, a, b, 3)?;
+        let two = |f: u32| sub(d, r.0, r.1, f).map(|q| [g(q, 1), g(q, 2)]).unwrap_or_default();
+        Some(DamperCurve::Piecewise { slow: two(2), fast: two(1), thr: [g(r, 3), g(r, 4)] })
+    }
+
+    pub fn eval(&self, v: f64) -> f64 {
+        match *self {
+            DamperCurve::Poly(p) => p.iter().rev().fold(0.0, |acc, c| acc * v + c),
+            DamperCurve::Piecewise { slow, fast, thr } => {
+                if v < 0.0 {
+                    let t = -thr[1];
+                    if v < t { (v - t) * fast[1] + t * slow[1] } else { v * slow[1] }
+                } else if v > thr[0] {
+                    (v - thr[0]) * fast[0] + thr[0] * slow[0]
+                } else {
+                    v * slow[0]
+                }
+            }
+        }
+    }
+}
+
+/// SuspensionsData f60 dampers_controller (DampersController {1 wheel_gain,
+/// 2 heave_gain, 3 pitch_gain, 4 roll_gain, 5 front, 6 rear}; an axle is
+/// DamperControllerData {20 base, 21 heave, 22 roll, 23 pitch, 24 max,
+/// 25 min, 26 motion_ratio}): the active dampers of a car whose two
+/// coilovers both set f10 has_active_damper (20261209 exe: built by
+/// FUN_1426a9510 / FUN_1426a8bd0 at car+0x6238, stepped by FUN_1426a99e0).
+/// The controller's force replaces the coilover's own damper, and the bump
+/// stops' damping with it; the springs and the stops' springs stay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveDampers {
+    /// wheel, heave, roll, pitch gains as the data has them
+    pub gains: [f64; 4],
+    /// the performance mode's multiplier on all four (PerformanceModeData
+    /// f15 active_damper_settings {1 gain}; 1 without one - FUN_1426a9910)
+    pub gain: f64,
+    /// front / rear motion_ratio (1 unless the data's is above 0)
+    pub mr: [f64; 2],
+    /// per axle: base, heave, roll, pitch, max, min
+    pub curves: [[DamperCurve; 6]; 2],
+}
+
+impl ActiveDampers {
+    /// Err: why the car stays passive.
+    pub fn read(d: &[u8], a: usize, b: usize) -> Result<ActiveDampers, String> {
+        let g = |f: u32| f32_at(d, a, b, f).unwrap_or(0.0) as f64;
+        let mut mr = [1.0; 2];
+        let mut curves = [[DamperCurve::Poly([0.0; 6]); 6]; 2];
+        for ax in 0..2 {
+            let (x, y) = sub(d, a, b, 5 + ax as u32).ok_or("dampers_controller without both axles")?;
+            if let Some(m) = f32_at(d, x, y, 26).filter(|m| *m > 0.0) {
+                mr[ax] = m as f64;
+            }
+            for (i, c) in curves[ax].iter_mut().enumerate() {
+                *c = sub(d, x, y, 20 + i as u32)
+                    .and_then(|(p, q)| DamperCurve::read(d, p, q))
+                    .ok_or_else(|| format!("dampers_controller axle {ax} curve {i}: no poly3 / poly5 / piece_wise variant"))?;
+            }
+        }
+        Ok(ActiveDampers { gains: [g(1), g(2), g(4), g(3)], gain: 1.0, mr, curves })
+    }
+
+    /// The four dampers' forces (N, on the coilover's line, positive pushes
+    /// the wheel down like the spring), FL FR RL RR, from each hub's
+    /// vertical speed against the chassis (m/s along the chassis' up, bump
+    /// positive: suspension status +0x10) and the chassis' own roll and
+    /// pitch rates (rad/s about its forward and left axes; right side down
+    /// and nose down positive). FUN_1426a82d0:
+    ///   base(v) x wheel_gain + heave(mean v) x heave_gain
+    ///   + roll(-rate left, +rate right) x roll_gain
+    ///   + pitch(rate) x pitch_gain on the fronts, - .. on the rears,
+    /// then held between min(v x mr^2) and max(v x mr^2) (FUN_1426a8680).
+    pub fn forces(&self, v: [f32; 4], roll: f32, pitch: f32) -> [f32; 4] {
+        let v = v.map(|x| x as f64);
+        let mut out = [0.0f32; 4];
+        for i in 0..4 {
+            out[i] = self.one(i, v, roll as f64, pitch as f64) as f32;
+        }
+        out
+    }
+
+    /// Each damper's slope against its own wheel's speed (N per m/s, at
+    /// least 0), for the rig's implicit damper step: the game steps the
+    /// controller explicitly, this only keeps a stiff curve stable at our
+    /// step. Central difference over +-1 mm/s (the other wheels held).
+    pub fn rates(&self, v: [f32; 4], roll: f32, pitch: f32) -> [f32; 4] {
+        const H: f64 = 1e-3;
+        let v = v.map(|x| x as f64);
+        let mut out = [0.0f32; 4];
+        for i in 0..4 {
+            let (mut a, mut b) = (v, v);
+            a[i] += H;
+            b[i] -= H;
+            let d = (self.one(i, a, roll as f64, pitch as f64) - self.one(i, b, roll as f64, pitch as f64)) / (2.0 * H);
+            out[i] = d.max(0.0) as f32;
+        }
+        out
+    }
+
+    fn one(&self, i: usize, v: [f64; 4], roll: f64, pitch: f64) -> f64 {
+        let g = self.gains.map(|x| x * self.gain);
+        let heave = (v[0] + v[1] + v[2] + v[3]) * 0.25;
+        let ax = i / 2;
+        let c = &self.curves[ax];
+        let sum = c[0].eval(v[i]) * g[0]
+            + c[1].eval(heave) * g[1]
+            + c[2].eval(if i % 2 == 0 { -roll } else { roll }) * g[2]
+            + c[3].eval(pitch) * if ax == 0 { g[3] } else { -g[3] };
+        let vm = v[i] * self.mr[ax] * self.mr[ax];
+        let (hi, lo) = (c[4].eval(vm), c[5].eval(vm));
+        if v[i] < 0.0 { sum.min(lo).max(hi) } else { sum.max(lo).min(hi) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The RS 6's front axle on both axles (dampers_controller, 20261209).
+    fn rs6_front() -> ActiveDampers {
+        let pw = |sb, sr, fb, fr, t| DamperCurve::Piecewise { slow: [sb, sr], fast: [fb, fr], thr: [t, t] };
+        let axle = [
+            DamperCurve::Poly([0.0, 3210.2, 3.873, 49.864, 0.0, 0.0]),
+            DamperCurve::Poly([0.0, 3749.4, -308.59, -736.0, 0.0, 0.0]),
+            pw(9000.0, 10000.0, 2000.0, 1920.0, 0.02),
+            pw(5000.0, 10000.0, 4000.0, 10500.0, 0.05),
+            pw(22500.0, 22500.0, 1500.0, 1500.0, 0.09),
+            DamperCurve::Poly([0.0, 1064.0, 57.078, 29.895, 0.0, 0.0]),
+        ];
+        ActiveDampers { gains: [1.0, 1.0, 1.4, 1.4], gain: 1.0, mr: [1.0; 2], curves: [axle; 2] }
+    }
+
+    #[test]
+    fn active_damper_curves() {
+        let ad = rs6_front();
+        // piece-wise: slow slope to the threshold, fast slope past it,
+        // rebound on the negative side
+        assert!((ad.curves[0][2].eval(0.01) - 90.0).abs() < 1e-9);
+        assert!((ad.curves[0][2].eval(0.12) - (0.02 * 9000.0 + 0.1 * 2000.0)).abs() < 1e-9);
+        assert!((ad.curves[0][2].eval(-0.12) + (0.02 * 10000.0 + 0.1 * 1920.0)).abs() < 1e-9);
+        // polynomial: k + a1 v + a2 v^2 + a3 v^3
+        let v = 0.1f64;
+        assert!((ad.curves[0][0].eval(v) - (3210.2 * v + 3.873 * v * v + 49.864 * v * v * v)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn active_damper_forces() {
+        let ad = rs6_front();
+        // one wheel in bump, body still: base(v) + heave(v / 4), inside the
+        // min / max band; the other three get the heave term but are held
+        // to their own band, which is zero at rest
+        let f = ad.forces([0.1, 0.0, 0.0, 0.0], 0.0, 0.0);
+        let want = ad.curves[0][0].eval(0.1) + ad.curves[0][1].eval(0.025);
+        assert!((f[0] as f64 - want).abs() < 0.01, "{f:?} {want}");
+        assert_eq!(&f[1..], &[0.0, 0.0, 0.0]);
+        // body rolling right side down with the wheels following: left in
+        // rebound, right in bump, and the roll term adds to both
+        let f = ad.forces([-0.05, 0.05, -0.05, 0.05], 0.1, 0.0);
+        let base = ad.curves[0][0].eval(0.05);
+        assert!(f[1] as f64 > base && f[1] > 0.0 && f[0] < 0.0, "{f:?}");
+        // nose diving: the pitch term has the fronts' sign flipped at the rear
+        let a = ad.forces([0.05; 4], 0.0, 0.0);
+        let b = ad.forces([0.05; 4], 0.0, 0.02);
+        assert!(b[0] > a[0] && b[2] < a[2], "{a:?} {b:?}");
+        // never outside the band: a big roll rate saturates at max(v)
+        let f = ad.forces([0.01; 4], 5.0, 0.0);
+        assert!((f[1] as f64 - ad.curves[0][4].eval(0.01)).abs() < 0.01, "{f:?}");
+        // the performance mode's gain scales the sum, not the band
+        let mut soft = ad;
+        soft.gain = 0.0;
+        let f = soft.forces([0.1; 4], 0.0, 0.0);
+        assert!((f[0] as f64 - ad.curves[0][5].eval(0.1)).abs() < 0.01, "{f:?}");
+        // the rig's implicit rate: the slope against the wheel's own speed,
+        // base + a quarter of heave inside the band
+        let v = 0.05f64;
+        let want = 3210.2 + 2.0 * 3.873 * v + 3.0 * 49.864 * v * v
+            + 0.25 * (3749.4 - 2.0 * 308.59 * v * 0.25 - 3.0 * 736.0 * (v * 0.25) * (v * 0.25));
+        let r = ad.rates([v as f32, 0.0, 0.0, 0.0], 0.0, 0.0);
+        assert!((r[0] as f64 - want).abs() < 2.0, "{r:?} {want}");
+    }
 
     fn twist(non_linear: bool) -> Torsion {
         Torsion { stiffness: 400.0, damping: 0.3, max_torsion: 6.0 * 0.017453, non_linear, stiffness_mult: 3.0, ..Default::default() }

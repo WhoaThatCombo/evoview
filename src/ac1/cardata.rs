@@ -570,6 +570,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         perf_mode: 0,
         awd: None,
         lock_ctrl: [None, None, None],
+        active_dampers: None,
         lock_max_between: false,
         torsion: None,
         box_colliders: Vec::new(),

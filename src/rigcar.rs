@@ -192,6 +192,14 @@ pub struct RigCar {
     /// coilover motion ratio per axle (spring compression per m of wheel
     /// travel, carphys Geometry::motion_ratio); the corner state is wheel travel
     mr: [f32; 2],
+    /// the active dampers' controller (RS 6, M8, Purosangue, G 63, AMG GT
+    /// 63), in place of the coilovers' own dampers; EVOVIEW_NO_ACTIVE_DAMPER=1
+    /// keeps the passive ones
+    adamp: Option<crate::evophys::ActiveDampers>,
+    /// its last forces, N on the coilover, FL FR RL RR (the pad test prints them)
+    pub adamp_f: [f32; 4],
+    /// their largest size since the car was built (the pad test prints it)
+    pub adamp_pk: [f32; 4],
     tyre: [Option<Sctm>; 2],
     /// tyre temperatures (tyretherm.rs): each axle's data, each wheel's
     /// state; the air and road temperatures; whether the tyre model reads
@@ -594,6 +602,9 @@ impl RigCar {
                 [p.coil[0].arb * s.first().copied().unwrap_or(1.0), p.coil[1].arb * s.get(1).copied().unwrap_or(1.0)]
             },
             mr,
+            adamp: p.active_dampers.filter(|_| crate::envc::var_os("EVOVIEW_NO_ACTIVE_DAMPER").is_none()),
+            adamp_f: [0.0; 4],
+            adamp_pk: [0.0; 4],
             tyre,
             therm_data: p.thermal.clone(),
             // EVOVIEW_NO_TYRE_T=1: no thermal model (grip as at temperature)
@@ -1768,10 +1779,49 @@ impl RigCar {
         // implicitly with the hub below
         let mut susp = [0.0f32; 4];
         let mut c_eff = [0.0f32; 4];
+        // Active dampers (FUN_1426a99e0, the branch on car+0x6930): the
+        // controller's four forces from each hub's speed against the
+        // chassis along the chassis' up (suspension status +0x10, written
+        // by e.g. FUN_1426c2c40) and the chassis' angular velocity in its
+        // own frame (RigidBodyODE slot 0xd8): z is the roll rate, x the
+        // pitch rate. The suspension then pushes its coilover with spring +
+        // this force (slot 0xe0), where a passive car has spring + the
+        // damper's and the bump stops' damping.
+        let active = self.adamp.map(|ad| {
+            let mut v = [0.0f32; 4];
+            for k in 0..4 {
+                v[GAME_IX[k]] = match kin.as_ref() {
+                    Some(kk) => (kk[k].v - (self.v + self.w.cross(kk[k].hub - self.cg))).dot(up),
+                    None => self.c[k].xv,
+                };
+            }
+            let wl = r.transpose() * self.w;
+            (ad.forces(v, wl.z, wl.x), ad.rates(v, wl.z, wl.x))
+        });
+        if let Some((f, _)) = active {
+            self.adamp_f = f;
+            for i in 0..4 {
+                self.adamp_pk[i] = self.adamp_pk[i].max(f[i].abs());
+            }
+        }
         for k in 0..4 {
             let ax = k / 2;
             let m = self.mr[ax];
             let (sp, dmp) = self.coil[ax].force(self.c[k].x * m, self.c[k].xv * m);
+            if let Some((f, dfdv)) = active {
+                // the controller's force replaces the damper and the bump
+                // stops' damping (the game keeps only [0], spring + stop
+                // springs, of FUN_1426892f0 and adds the controller's), on
+                // the coilover line: x m at the wheel. The rig carries the
+                // damper as a rate on the corner's own speed (c_eff, implicit
+                // on the plain-strut path): the controller's slope against
+                // this wheel's speed, the rest of its force with the springs
+                let (fw, xv) = (f[GAME_IX[k]] * m, self.c[k].xv);
+                let c = dfdv[GAME_IX[k]] * m;
+                susp[k] = sp * m + fw - c * xv;
+                c_eff[k] = c;
+                continue;
+            }
             let v = self.c[k].xv * m;
             let d = &self.coil[ax].damper;
             let stop_d = dmp + d.force(v);
@@ -3306,6 +3356,9 @@ pub fn pad_test(rc: &mut RigCar) {
     }
     println!("PAD braking: {:.0} km/h -> 0 in {:.1} m, {:.2} s, peak {:.2} g ({})", v0, (rc.origin() - p0).length(), tb, peak,
         rc.abs.as_ref().map_or("no ABS".to_string(), |a| format!("ABS level {} of {}", a.level, a.levels.len())));
+    if rc.adamp.is_some() {
+        println!("PAD active dampers' peak force FL FR RL RR through the launch and the stop: {:?} N", rc.adamp_pk.map(|f| f.round()));
+    }
     if !rc.boxes.is_empty() {
         println!("PAD floor contacts through the launch and the stop: {}; undertray wear FR FL RR RL {:?} %, health {:?}", rc.floor_hits,
             rc.undertray.wear.map(|w| (w * 1000.0).round() / 1000.0), rc.undertray.health);
@@ -3344,6 +3397,9 @@ pub fn pad_test(rc: &mut RigCar) {
         println!("PAD skidpad {kmh:.0} km/h, road-wheel steer {:.1} deg: lateral {:.2} g, body slip {:+.1} deg, speed now {:.0} km/h, loads {:?}, steer brake peaks RL {:.0} / RR {:.0} N m",
             steer.to_degrees(), ay, beta, rc.speed() * 3.6, rc.c.iter().map(|c| c.fz.round()).collect::<Vec<_>>(), -rc.steer_brake_pk[0], rc.steer_brake_pk[1]);
         rc.steer_brake_pk = [0.0; 2];
+        if rc.adamp.is_some() {
+            println!("PAD skidpad active dampers FL FR RL RR: {:?} N", rc.adamp_f.map(|f| f.round()));
+        }
         if rc.four_ws.is_some() {
             println!("PAD skidpad rear steer {:+.2} .. {:+.2} deg (front {:+.2} deg)", rc.rear_steer_pk[0].to_degrees(), rc.rear_steer_pk[1].to_degrees(), rc.steer.to_degrees());
             rc.rear_steer_pk = [0.0; 2];
