@@ -276,6 +276,11 @@ pub struct RigCar {
     pub ers: Option<crate::evophys::Ers>,
     /// the AWD diffs and clutches (EVOVIEW_NO_AWD: the old single diff)
     pub awd: Option<crate::evophys::Awd>,
+    /// the game's AWD shaft solver (awd_solve); EVOVIEW_AWD_OLD=1: the
+    /// per-step couplings it replaced
+    awd_new: bool,
+    /// DrivetrainData f2 TractionType
+    traction: u32,
     /// eLSD lock controllers front / centre / rear and their last output
     lock_ctrl: [Option<crate::evophys::DynCtrl>; 3],
     lock_max_between: bool,
@@ -423,6 +428,19 @@ impl RigCar {
     }
 
     pub fn new(p: &crate::carphys::Physics, centres: [Vec3; 4], cg_h: f32, max_steer: f32, front_share: f32, aero: [f32; 3]) -> RigCar {
+        // The game's AWD solver: where the box output sits among the wheels.
+        // A FourWD's (2) centre diff holds the plain mean of the two axles,
+        // or, epicyclic (types 3 / 4, the only ones whose front_share the
+        // loader FUN_1422e1160 reads), share x front + (1 - share) x rear;
+        // an AWD (3) / AWDF (4) has it rigid with the rear / front pair.
+        let awd_new = p.awd.is_some() && p.traction >= 2 && p.traction <= 4
+            && crate::envc::var_os("EVOVIEW_NO_AWD").is_none() && crate::envc::var_os("EVOVIEW_AWD_OLD").is_none();
+        let front_share = match (awd_new, p.traction, p.awd.as_ref()) {
+            (true, 2, Some(a)) => a.epicyclic().map_or(0.5, |_| a.front_share),
+            (true, 3, _) => 0.0,
+            (true, 4, _) => 1.0,
+            _ => front_share,
+        };
         let mass = p.mass.max(400.0);
         let zf = (centres[0].z + centres[1].z) * 0.5;
         let zr = (centres[2].z + centres[3].z) * 0.5;
@@ -663,6 +681,8 @@ impl RigCar {
             edl: p.edl.filter(|_| crate::envc::var_os("EVOVIEW_NO_EDL").is_none()),
             ers: p.ers.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_ERS").is_none()),
             awd: p.awd.clone().filter(|_| p.traction >= 2 && crate::envc::var_os("EVOVIEW_NO_AWD").is_none()),
+            awd_new,
+            traction: p.traction,
             lock_ctrl: if crate::envc::var_os("EVOVIEW_NO_ELSD").is_none() { p.lock_ctrl.clone() } else { [None, None, None] },
             lock_max_between: p.lock_max_between,
             torsion: p.torsion.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_TORSION").is_none()),
@@ -1841,6 +1861,10 @@ impl RigCar {
         for k in 0..4 {
             t_drive[k] = t_axle * shares[k];
         }
+        // the game's AWD solver takes the wheels' torques and moves all four
+        // together after the loop (awd_solve)
+        let awd_new = self.awd_new;
+        let mut spin = [Spin::default(); 4];
         // the ERS's front motors (left, right) on our FL / FR
         t_drive[1] += self.ers_front[0];
         t_drive[0] += self.ers_front[1];
@@ -2198,6 +2222,13 @@ impl RigCar {
                     let iw = t.inertia + ie * shares[k] * if shares[k] > 0.0 { 1.0 } else { 0.0 };
                     let g = kx * re * relaxed.map_or(re / den, |r| r.2);
                     self.c[k].spin_g = g;
+                    if awd_new {
+                        let rr = match (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
+                            (Some(d), Some(th)) if !self.no_rr => th.rr_torque(d, fz, self.c[k].omega) * rr_k,
+                            _ => 0.0,
+                        };
+                        spin[k] = Spin { tau: -o0.fx * re, g, brake: brakes[k] + rr, flat: Some((sr, vl.abs(), fz)) };
+                    }
                     let mut om = self.c[k].omega + dt / iw * (t_drive[k] - o0.fx * re) / (1.0 + dt * g / iw);
                     // rolling resistance (the tyre's own, tyre+0x400; x10 in
                     // sand) stops the wheel like a brake does
@@ -2207,9 +2238,11 @@ impl RigCar {
                     };
                     let tb = (brakes[k] + rr) * dt / iw;
                     om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
-                    self.c[k].omega = om;
-                    if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
-                        th.flat_spot(d, om, sr, vl.abs(), fz, dt);
+                    if !awd_new {
+                        self.c[k].omega = om;
+                        if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
+                            th.flat_spot(d, om, sr, vl.abs(), fz, dt);
+                        }
                     }
                 }
             }
@@ -2229,7 +2262,11 @@ impl RigCar {
                 let tb = brakes[k] * dt / iw;
                 let mut om = self.c[k].omega + dt / iw * t_drive[k];
                 om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
-                self.c[k].omega = om;
+                if awd_new {
+                    spin[k] = Spin { brake: brakes[k], ..Default::default() };
+                } else {
+                    self.c[k].omega = om;
+                }
             }
             // hub along the body's up: its own forces minus the anchor's
             // acceleration (the frame it slides in), damper implicit
@@ -2305,8 +2342,15 @@ impl RigCar {
                 None => mech,
             }
         };
+        if awd_new {
+            // the ERS's front motors (left, right) on our FL / FR
+            spin[1].tau += self.ers_front[0];
+            spin[0].tau += self.ers_front[1];
+            self.awd_solve(&spin, t_axle, ie, dt);
+        }
         // AWD: the data's front / centre / rear diffs and its clutches
-        if self.awd.is_some() {
+        // (EVOVIEW_AWD_OLD=1; awd_solve otherwise)
+        if self.awd.is_some() && !awd_new {
             let inp = self.ctrl_inputs();
             let iw: [f32; 4] = std::array::from_fn(|k| self.tyre[k / 2].map_or(1.0, |t| t.inertia) + ie * shares[k]);
             let fx: [f32; 4] = std::array::from_fn(|k| self.c[k].fx);
@@ -3827,6 +3871,298 @@ pub fn steady_test(rc: &mut RigCar) {
         }
         println!("STEADY   + full throttle 1.5 s: rear alpha peak {:+.1} deg (front {:+.1}, r {:+.2}), end beta {:+.1} deg, gear {}",
             peak.0, peak.1, peak.2, rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees(), rc.gear);
+    }
+}
+
+/// One wheel's torques for the AWD solver (awd_solve).
+#[derive(Clone, Copy, Debug, Default)]
+struct Spin {
+    /// what the ground (and a hub motor) puts on the wheel, N m: -Fx R
+    tau: f32,
+    /// the tyre's slope: -d tau / d omega, N m s
+    g: f32,
+    /// brake + rolling resistance, N m, against the wheel's turning
+    brake: f32,
+    /// (slip ratio, road speed, load) for the tread's flat spots
+    flat: Option<(f32, f32, f32)>,
+}
+
+/// EVOVIEW_AWD_CLUTCH_SEPT=1: the 20260907 build's AWD clutch torque (no
+/// slew limit)
+fn awd_clutch_sept() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_AWD_CLUTCH_SEPT").is_some())
+}
+
+/// a x = b, 4 x 4, by elimination with pivoting
+fn solve4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> [f64; 4] {
+    for i in 0..4 {
+        let p = (i..4).max_by(|&x, &y| a[x][i].abs().total_cmp(&a[y][i].abs())).unwrap();
+        a.swap(i, p);
+        b.swap(i, p);
+        if a[i][i].abs() < 1e-12 {
+            continue;
+        }
+        for r in i + 1..4 {
+            let f = a[r][i] / a[i][i];
+            for c in i..4 {
+                a[r][c] -= f * a[i][c];
+            }
+            b[r] -= f * b[i];
+        }
+    }
+    let mut x = [0.0f64; 4];
+    for i in (0..4).rev() {
+        let s: f64 = (i + 1..4).map(|c| a[i][c] * x[c]).sum();
+        x[i] = if a[i][i].abs() < 1e-12 { 0.0 } else { (b[i] - s) / a[i][i] };
+    }
+    x
+}
+
+impl RigCar {
+    /// The game's AWD drivetrain step, FUN_1422e6a10 (FourWD) and
+    /// FUN_1422e80d0 (AWD / AWDF); FUN_142548630 / FUN_142549d30 in the
+    /// 20261209 build, the same code at new offsets. The gearbox output
+    /// and the wheels are shafts (speed +8, inertia +0x10; the wheels at
+    /// drivetrain +0x128 + 0x60 n, FL FR RL RR), moved in this order:
+    ///
+    /// AWD (3) / AWDF (4): the box output is rigid with the rear / front
+    /// pair (their table clutches stay locked), the other two wheels hang on
+    /// it by one slipping clutch each.
+    ///  1. FUN_1422e0970 sums each rigid group's inertia: the box output's
+    ///     group is its own + the pair's + (engine + clutch) x ratio^2.
+    ///  2. FUN_1422e99a0 puts each clutch's torque from the step before on
+    ///     its wheel (over the wheel's own inertia) and its reaction on the
+    ///     box output's group, then works out the next: lock x dw /
+    ///     (|dw| + 1), lock = max(controller, 0), dw the box output's
+    ///     speed less the wheel's. The 20261209 build (FUN_14254b5e0)
+    ///     clamps that to +- lock and lets the torque move towards it by
+    ///     3000 N m / s at most.
+    ///  3. FUN_1422df5b0: the torsion (FUN_1422dff90), the engine's torque
+    ///     on the box output's group, then each wheel's ground torque on
+    ///     its group (FUN_1422e9bb0 -> FUN_1422e9c00): a rear wheel's moves
+    ///     the whole group, a clutched front wheel's only itself.
+    ///  4. FUN_1422e9300 the lock controllers; FUN_1422e7180 the one axle
+    ///     diff, the rear's (3) or the front's (4), on the full gearbox
+    ///     torque: lock torque and the pair's ground-torque difference over
+    ///     the two wheels' inertia (FUN_1422e94b0). The other axle has no
+    ///     diff, and the centre diff's data is not used.
+    ///
+    /// FourWD (2): no clutches. FUN_1422df260 moves all four wheels and the
+    /// box output by (engine torque + the four ground torques) over the
+    /// whole inertia; FUN_1422e8720 then the centre diff - an LSD / Torsen
+    /// (0 / 2) splits evenly (FUN_1422e9000: fronts and rears apart by the
+    /// axles' torque difference over the four wheels' inertia), an
+    /// epicyclic (3 / 4) by front_share (FUN_1422e9100, r = share /
+    /// (1 - share): rears by (T_r - T_f / r) / (I_f / r^2 + I_r), fronts by
+    /// -1 / r of that), a spool (1) not at all - and FUN_1422e7180 the rear
+    /// and front diffs, whose ramps see (1 - s) and s of the gearbox torque,
+    /// s the centre's front_share (0 unless epicyclic).
+    ///
+    /// Here the same motions are one 4 x 4 system, so the tyres' answer can
+    /// stay implicit (the game steps them explicitly from last step's
+    /// torques): d omega = dt A (tau - G d omega) + dt u T / I, A the sum
+    /// of the modes above (v v^T / inertia each). The diffs' lock torques
+    /// then pull their two sides together within the lock, as the game's
+    /// smoothed sign and its snap to the box output's speed do.
+    fn awd_solve(&mut self, spin: &[Spin; 4], t_axle: f32, ie: f32, dt: f32) {
+        let Some(awd) = self.awd.clone() else { return };
+        let ty = self.traction;
+        let iw: [f32; 4] = std::array::from_fn(|k| self.tyre[k / 2].map_or(1.0, |t| t.inertia));
+        // the box output shaft's own inertia (GearboxData f11; 0.01)
+        let gb = if self.gb.inertia > 0.0 { self.gb.inertia } else { 0.01 };
+        let mut a = [[0.0f64; 4]; 4];
+        let mut add = |v: [f64; 4], inertia: f64| {
+            for i in 0..4 {
+                for j in 0..4 {
+                    a[i][j] += v[i] * v[j] / inertia;
+                }
+            }
+        };
+        let (i_f, i_r) = ((iw[0] + iw[1]) as f64, (iw[2] + iw[3]) as f64);
+        let epi = awd.epicyclic();
+        let centre = awd.centre.unwrap_or_default();
+        // u: the wheels rigid with the box output; i_root their inertia
+        let (u, i_root, prim): ([f64; 4], f64, Option<[bool; 4]>) = if ty == 2 {
+            let i_root = i_f + i_r + (gb + ie) as f64;
+            if centre.kind != crate::evophys::DiffKind::Spool {
+                match epi {
+                    Some(r) => add([-1.0 / r, -1.0 / r, 1.0, 1.0], i_f / (r * r) + i_r),
+                    None => add([-1.0, -1.0, 1.0, 1.0], i_f + i_r),
+                }
+            }
+            add([1.0, -1.0, 0.0, 0.0], i_f);
+            add([0.0, 0.0, 1.0, -1.0], i_r);
+            ([1.0; 4], i_root, None)
+        } else {
+            // the table clutches still locked (clutch +5): all four at init
+            // (FUN_1422e3e00), less the fronts of an AWD (3) / the rears of
+            // an AWDF (4); every step FUN_1422e99a0 opens each clutch the
+            // data switched on (one with controllers), whichever wheel
+            let by_type = if ty == 3 { [false, false, true, true] } else { [true, true, false, false] };
+            let mut locked = by_type;
+            for c in awd.clutches.iter().filter(|c| c.pos < 4 && !c.ctrl.is_empty()) {
+                locked[GAME_IX[c.pos as usize]] = false;
+            }
+            // none left on the box output (the AWDFs' second performance
+            // mode switches the front clutches on too): keep the type's
+            // pair on it, as this solver keeps no box speed of its own
+            if !locked.iter().any(|&l| l) {
+                locked = by_type;
+            }
+            let mut u = [0.0f64; 4];
+            let mut i_root = (gb + ie) as f64;
+            for k in 0..4 {
+                if locked[k] {
+                    u[k] = 1.0;
+                    i_root += iw[k] as f64;
+                } else {
+                    let mut e = [0.0f64; 4];
+                    e[k] = 1.0;
+                    add(e, iw[k] as f64);
+                }
+            }
+            // a pair both on the box output: its axle diff's difference mode
+            for (l, r) in [(0usize, 1usize), (2, 3)] {
+                if locked[l] && locked[r] {
+                    let mut v = [0.0f64; 4];
+                    (v[l], v[r]) = (1.0, -1.0);
+                    add(v, (iw[l] + iw[r]) as f64);
+                }
+            }
+            (u, i_root, Some(locked))
+        };
+        add(u, i_root);
+
+        // ---- the clutches (FUN_1422e99a0), one after the other as the
+        // game: last step's torque goes on, then the next is worked out
+        // from the speeds as they stand
+        let mut tau: [f64; 4] = std::array::from_fn(|k| spin[k].tau as f64);
+        let mut t_root = t_axle as f64;
+        if let Some(prim) = prim {
+            let inp = self.ctrl_inputs();
+            let on: Vec<usize> = (0..4).filter(|&k| prim[k]).collect();
+            let mut w_root = on.iter().map(|&k| self.c[k].omega).sum::<f32>() / on.len() as f32;
+            let n = awd.clutches.len();
+            let cl = &mut self.awd.as_mut().unwrap().clutches;
+            for i in 0..n {
+                let pos = cl[i].pos as usize;
+                // only a clutch with controllers is switched on (clutch
+                // +4); two such entries for one wheel: the later steps it.
+                // A wheel kept on the box output (the fallback above) keeps
+                // its clutch locked
+                if pos > 3 || cl[i].ctrl.is_empty() || cl[i + 1..].iter().any(|c| c.pos as usize == pos && !c.ctrl.is_empty()) {
+                    continue;
+                }
+                let k = GAME_IX[pos];
+                if prim[k] {
+                    continue;
+                }
+                let c = &mut cl[i];
+                tau[k] += c.torque as f64;
+                t_root -= c.torque as f64;
+                let w_k = self.c[k].omega + c.torque * dt / iw[k];
+                w_root -= c.torque * dt / i_root as f32;
+                c.lock = c.ctrl.step(&inp).max(0.0);
+                let dw = w_root - w_k;
+                let target = c.lock * dw / (dw.abs() + 1.0);
+                c.torque = if awd_clutch_sept() {
+                    target
+                } else {
+                    c.torque + (target.clamp(-c.lock, c.lock) - c.torque).clamp(-3000.0 * dt, 3000.0 * dt)
+                };
+            }
+        }
+
+        // ---- engine and ground torques, the tyres implicit
+        let mut m = [[0.0f64; 4]; 4];
+        let mut b = [0.0f64; 4];
+        let h = dt as f64;
+        for i in 0..4 {
+            for j in 0..4 {
+                m[i][j] = h * a[i][j] * spin[j].g as f64 + if i == j { 1.0 } else { 0.0 };
+                b[i] += h * a[i][j] * tau[j];
+            }
+            b[i] += h * u[i] * t_root / i_root;
+        }
+        let d = solve4(m, b);
+        let mut om: [f64; 4] = std::array::from_fn(|k| self.c[k].omega as f64 + d[k]);
+        // brakes and rolling resistance: against each wheel's turning,
+        // through the same modes, and never past a standstill
+        let tb: [f64; 4] = std::array::from_fn(|k| -(spin[k].brake as f64) * if om[k] > 0.0 { 1.0 } else if om[k] < 0.0 { -1.0 } else { 0.0 });
+        for i in 0..4 {
+            let db: f64 = (0..4).map(|j| h * a[i][j] * tb[j]).sum();
+            let hold = spin[i].brake as f64 * h * a[i][i];
+            let new = om[i] + db;
+            om[i] = if spin[i].brake > 0.0 && (om[i].abs() <= hold || new * om[i] < 0.0) { 0.0 } else { new };
+        }
+        for k in 0..4 {
+            self.c[k].omega = om[k] as f32;
+        }
+
+        // ---- the diffs' locks (FUN_1422e9300 the controllers'). The
+        // rear controller's output is the rear diff's preload and, as the
+        // game writes it (+0xb70 and +0x9c8), the front's too; a diff
+        // whose own controller exists (+0x188 of the diff) drops its ramps.
+        let (lo, maxb) = (self.lock_out, self.lock_max_between);
+        let ramp = |df: &crate::evophys::Diff, t: f32| if t > 0.0 { df.power * t } else { (df.coast * t).abs() };
+        // the game's Torsen (types 2 / 3): the two sides' torque
+        // difference, up to bias x the smaller of the two
+        let cap = |df: &crate::evophys::Diff, t: f32, ta: f32, tb: f32, pre: Option<f32>, own: bool| -> f32 {
+            match df.kind {
+                crate::evophys::DiffKind::Spool => f32::INFINITY,
+                crate::evophys::DiffKind::Tbr => (ta.abs().min(tb.abs()) * if t > 0.0 { df.tbr_power } else { df.tbr_coast }).min((ta - tb).abs()),
+                _ => match pre {
+                    Some(c) if own => c,
+                    Some(c) => ramp(df, t) + c,
+                    None => ramp(df, t) + df.preload,
+                },
+            }
+        };
+        let rear_out = if ty == 4 { None } else { lo[2].map(|c| if maxb { c.max(ramp(&self.diff, t_axle)) } else { c }) };
+        let front_out = if ty == 3 { None } else { lo[0] };
+        let tw: [f32; 4] = std::array::from_fn(|k| tau[k] as f32);
+        // the centre's front_share: what the axle diffs' ramps see
+        let s = if ty == 2 && epi.is_some() { awd.front_share } else if ty == 4 { 1.0 } else { 0.0 };
+        if ty != 4 {
+            let df = awd.rear.unwrap_or_default();
+            let l = cap(&df, t_axle * (1.0 - s), tw[3], tw[2], rear_out, true) * diff_scale();
+            couple(&mut self.c, &[3], &[2], &iw, l * 0.5, dt);
+        }
+        if ty != 3 {
+            let df = awd.front.unwrap_or_default();
+            let l = cap(&df, t_axle * s, tw[1], tw[0], rear_out.or(front_out), front_out.is_some()) * diff_scale();
+            couple(&mut self.c, &[1], &[0], &iw, l * 0.5, dt);
+        }
+        if ty == 2 {
+            // the centre: its controller is its preload, on top of the ramps
+            let l = cap(&centre, t_axle, tw[0] + tw[1], tw[2] + tw[3], lo[1], false);
+            match epi {
+                // the lock torque sits between the two outputs
+                Some(r) if l.is_finite() => {
+                    let r = r as f32;
+                    let sp = (self.c[2].omega + self.c[3].omega - self.c[0].omega - self.c[1].omega) * 0.5;
+                    let lim = l * (1.0 + 1.0 / r) * dt / ((iw[0] + iw[1]) / (r * r) + iw[2] + iw[3]);
+                    let dr = (-sp / (1.0 + 1.0 / r)).clamp(-lim, lim);
+                    for k in 0..4 {
+                        self.c[k].omega += if k < 2 { -dr / r } else { dr };
+                    }
+                }
+                _ => couple(&mut self.c, &[0, 1], &[2, 3], &iw, l * 0.5, dt),
+            }
+        }
+        // EVOVIEW_AWD_DBG=1: wheel speeds, ground torques and the clutches
+        // every 0.1 s
+        if crate::envc::var_os("EVOVIEW_AWD_DBG").is_some() && (self.t / 0.1).floor() != ((self.t - dt) / 0.1).floor() {
+            eprintln!("AWD t {:.2} v {:.1} type {ty} T {t_axle:.0} ie {ie:.1} w [FR FL RR RL] {:?} tau {:?} clutches (pos lock torque) {:?}",
+                self.t, self.speed() * 3.6, self.c.map(|c| (c.omega * 10.0).round() / 10.0), tw.map(|t| t.round()),
+                self.awd.as_ref().map(|a| a.clutches.iter().map(|c| (c.pos, c.lock.round(), c.torque.round())).collect::<Vec<_>>()));
+        }
+        for k in 0..4 {
+            if let (Some((sr, vl, fz)), Some(d), Some(th)) = (spin[k].flat, self.therm_data[k / 2].as_ref(), self.therm[k].as_mut()) {
+                th.flat_spot(d, self.c[k].omega, sr, vl, fz, dt);
+            }
+        }
     }
 }
 
