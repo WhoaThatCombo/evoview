@@ -158,6 +158,11 @@ pub struct Carcass {
     pub lat_flex_c: f32,
     pub lon_flex_k: f32,
     pub lon_flex_c: f32,
+    /// TyresData f34 lateralFlexDepthGain (tyre+0xd4; 0.4 when the compound
+    /// has none): the carcass's lateral deflection tilts the tread - the
+    /// outer contact probes reach deeper / less by gain x deflection x half
+    /// the width / the sidewall's height (the vertical force FUN_1426236f0)
+    pub flex_depth_gain: f32,
 }
 
 impl Carcass {
@@ -165,7 +170,8 @@ impl Carcass {
         let f = |m: u32, f: u32| sub(td, m).and_then(|(c, e)| f32_at(td, c, e, f)).unwrap_or(0.0);
         Carcass { rate_speed_gain: f(3, 33), camber_vk_range: f(7, 2) * 0.017453, camber_vk_gain: f(7, 3),
                   damping_mode: f(3, 29) as u32, damp_thr: f(3, 30), damp_speed: f(3, 31), damp_defl: f(3, 32),
-                  lat_flex_k: f(3, 11), lat_flex_c: f(3, 12), lon_flex_k: f(3, 13), lon_flex_c: f(3, 14) }
+                  lat_flex_k: f(3, 11), lat_flex_c: f(3, 12), lon_flex_k: f(3, 13), lon_flex_c: f(3, 14),
+                  flex_depth_gain: sub(td, 3).and_then(|(c, e)| f32_at(td, c, e, 34)).unwrap_or(0.4) }
     }
 
     /// One step of the carcass flex in one direction (FUN_1423752f0 ->
@@ -221,7 +227,8 @@ impl Carcass {
     /// (FUN_14261eaf0): with a = c dt / m, c v (1 + a) / (1 + a + a^2) - the
     /// force eases off where a step of it would stop the hub. (The game
     /// puts the hysteretic damper on the middle one of its three contact
-    /// probes at 3 c and averages the three; one probe here.)
+    /// probes at 3 c - on 3 x the hub's mass, so the same a - and averages
+    /// the three: rigcar.rs Probes::load.)
     pub fn damp_force(&self, c0: f32, defl: f32, v: f32, ref_defl: f32, m: f32, dt: f32) -> f32 {
         let c = self.damp_coef(c0, defl, v, ref_defl);
         let a = if m > 0.0 { c * dt / m } else { 0.0 };
@@ -289,11 +296,16 @@ pub struct Input {
     /// p[12], the water under the patch, 0..1: the dynamic track's wetness
     /// at the contact point (tyre step: the track map lookup's 2nd value)
     pub wet: f32,
+    /// p[16], how unevenly the three contact probes carry the load
+    /// (tyre+0x540, FUN_142623d90): 1 + 1.5 (sum of the load shares squared
+    /// - 1/3), 1 even .. 2 all on one. The peaks and the slip stiffness are
+    /// read at fz x this.
+    pub conc: f32,
 }
 
 impl Default for Input {
     fn default() -> Self {
-        Input { fz: 0.0, alpha: 0.0, sr: 0.0, camber: 0.0, speed: 0.0, grip: 1.0, temp: f32::NAN, core_temp: f32::NAN, trail_base: f32::NAN, wear: 0.0, wet: 0.0, grain: 0.0, pressure: 0.0 }
+        Input { fz: 0.0, alpha: 0.0, sr: 0.0, camber: 0.0, speed: 0.0, grip: 1.0, temp: f32::NAN, core_temp: f32::NAN, trail_base: f32::NAN, wear: 0.0, wet: 0.0, grain: 0.0, pressure: 0.0, conc: 1.0 }
     }
 }
 
@@ -494,8 +506,11 @@ impl Sctm {
         }
         let alpha = i.alpha + self.camber_gain * i.camber;
         let wear = 1.0 + 0.2 * (i.wear * 0.01).clamp(0.0, 1.0);
-        let dy0 = self.d_y(fz) / wear;
-        let dx0 = self.d_x(fz) / wear;
+        // the load the peaks and the slip stiffness see: x the probes'
+        // concentration (FUN_1427c84a0: Fz x p[16] into both D(Fz) and dl)
+        let fz_c = fz * i.conc;
+        let dy0 = self.d_y(fz_c) / wear;
+        let dx0 = self.d_x(fz_c) / wear;
         let mut dx = i.grip * dx0;
         if i.sr < 0.0 {
             dx *= self.brake_dx;
@@ -539,7 +554,7 @@ impl Sctm {
             dy_s *= f;
             dx_s *= f;
         }
-        let dl = (fz - self.fz0) / self.fz0;
+        let dl = (fz_c - self.fz0) / self.fz0;
         let gs = self.grip_slip_factor * (i.grip - 1.0) + 1.0;
         let pk = (1.0 + self.pressure_gain * i.pressure).max(0.1);
         // the carcass temperature's stiffness term (p[15] core T,

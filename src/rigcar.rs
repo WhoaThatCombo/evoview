@@ -89,6 +89,10 @@ pub struct Corner {
     /// the last solve's slip stiffnesses (lateral N per tan, longitudinal N
     /// per unit slip; sctm.rs Output c_y / c_x)
     pub slip_k: [f32; 2],
+    /// the three contact probes' depths at the last step (m; the radial
+    /// damper works on their change) and the tyre's deflection then
+    pub pen: [f32; 3],
+    pub defl: f32,
 }
 
 pub struct RigCar {
@@ -209,6 +213,12 @@ pub struct RigCar {
     flex: u8,
     /// when the last hard wall hit / TC cut was printed
     last_wall_log: f32,
+    /// the game's three contact probes across the tread (tyre_probes;
+    /// EVOVIEW_NO_TYRE_PROBES=1: one contact under the hub, tyre_envelope)
+    probes: bool,
+    /// TyresData lateralFlexDepthGain: the carcass's lateral deflection
+    /// tilts the probes' reach (EVOVIEW_NO_FLEX_DEPTH=1: off)
+    flex_depth: bool,
     /// EVOVIEW_TYRE_CONTACT=old: the tyre stands on the centre triangle's
     /// plane (kerb ridges launched the car; see tyre_envelope)
     old_contact: bool,
@@ -549,6 +559,8 @@ impl RigCar {
             last_wall_log: -1.0,
             ev: crate::collide::Events::from_env(),
             old_contact: crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() == Ok("old"),
+            probes: crate::envc::var_os("EVOVIEW_NO_TYRE_PROBES").is_none() && crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() != Ok("old"),
+            flex_depth: crate::envc::var_os("EVOVIEW_NO_FLEX_DEPTH").is_none(),
             last_tc_log: -1.0,
             vib_phase: 0.0,
             vib_gain: env_t("EVOVIEW_FLATSPOT_FFB", 0.05),
@@ -1717,6 +1729,7 @@ impl RigCar {
                 let l = r.inverse() * (hub - o);
                 eprintln!("HUB k {k} body ({:.3}, {:.3}, {:.3}) radius {:.3}", l.x, l.y, l.z, t.radius);
             }
+            let r0 = t.radius;
             // the radius grows with wheel speed (radiusRaiseK)
             t.radius += t.radius_raise * self.c[k].omega.abs();
             // a blown tyre rolls on its rim (the game's radius getter lerps
@@ -1728,8 +1741,8 @@ impl RigCar {
             }
             // a tyre only touches ground under the car: rolled over, the
             // ground beneath the hub is above the wheel and the roof takes it
-            let hit = ground.probe(hub.x, hub.z, hub.y + 0.5).filter(|h| h.n.dot(up) > 0.25);
-            if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
+            let hit = if self.probes { None } else { ground.probe(hub.x, hub.z, hub.y + 0.5).filter(|h| h.n.dot(up) > 0.25) };
+            if !self.probes && crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
                 match hit {
                     None => eprintln!("PROBE t {:.3} k {k} none at ({:.2} {:.2} {:.2})", self.t, hub.x, hub.y, hub.z),
                     Some(h) if (hub.y - h.y) > t.radius + 0.03 => eprintln!("PROBE t {:.3} k {k} gap {:.3} hub y {:.3} ground {:.3} n {:?}", self.t, hub.y - h.y - t.radius, hub.y, h.y, h.n),
@@ -1737,21 +1750,76 @@ impl RigCar {
                 }
             }
             let mut f_hub_u = susp[k] * -1.0 - self.m_unsprung[ax] * G * up.y;
+            let was_on = self.c[k].on_ground;
             self.c[k].on_ground = false;
             let mut flex = std::mem::take(&mut self.c[k].flex);
             self.c[k].fz = 0.0;
-            // the tyre's envelope over what it rolls on (tyre_envelope);
-            // EVOVIEW_TYRE_CONTACT=old: the centre triangle's own plane
-            let env = if self.old_contact { None } else { hit.and_then(|h| tyre_envelope(ground, hub, fw, up, self.steer_of(k), t.radius, h)) };
-            let hit = match env {
-                Some((_, n, s)) => hit.map(|h| Hit { n, surf: s, ..h }),
-                None if self.old_contact => hit,
+            // the wheel's camber to the body: static + the linkage's
+            // gain with bump; then the body's roll to the ground
+            // tilts both tops toward the low side (the tyre frame's
+            // lateral axis is the car's left: a top leaning inward
+            // is + on the right, - on the left)
+            // the rods tilt the hub itself: then only the static camber
+            let cb = self.camber[ax] + if kn.is_some() { 0.0 } else { self.camber_gain[ax] * (self.c[k].x - self.x_static[k]) };
+            let lat = kn.map_or(r * Vec3::X, |kn| kn.rot * Vec3::X);
+            let camber_to = |n: Vec3| if k % 2 == 1 { cb } else { -cb } - lat.dot(n).clamp(-1.0, 1.0).asin();
+            // the game's contact: three probes across the tread
+            let pc = if self.probes {
+                // the hub's own axes: its left, up and nose
+                let axes = match kn {
+                    Some(kn) => [kn.rot * Vec3::X, kn.rot * Vec3::Y, kn.rot * Vec3::Z],
+                    None => {
+                        let nose = Quat::from_axis_angle(up, self.steer_of(k)) * fw;
+                        let left = up.cross(nose).normalize_or_zero();
+                        let (sc, cc) = (if k % 2 == 1 { cb } else { -cb }).sin_cos();
+                        [left * cc - up * sc, up * cc + left * sc, nose]
+                    }
+                };
+                let (width, rim) = self.therm_data[ax].as_ref().map_or((0.6 * r0, 0.65 * r0), |d| (d.width, d.rim_radius));
+                // lateralFlexDepthGain (FUN_1426236f0): the carcass's lateral
+                // deflection (tyre+0x5a8 - the static carcass's: the last
+                // step's lateral force over lateralFlexK + the radial rate,
+                // FUN_142622ab0; the moving one's own state) leans the
+                // tread: per metre across, gain x deflection / the
+                // sidewall's height. The shoulder the force comes from
+                // reaches deeper.
+                let side = (r0 - rim).max(0.01);
+                let lat_defl = match self.flex {
+                    _ if !self.flex_depth || !was_on => 0.0,
+                    1 => {
+                        let kk = t.carcass.lat_flex_k + self.c[k].tyre_k;
+                        if kk > 0.0 { self.c[k].fy / kk } else { 0.0 }
+                    }
+                    2 => flex[0][0],
+                    _ => 0.0,
+                };
+                let tilt = t.carcass.flex_depth_gain * lat_defl / side;
+                let g = tyre_probes(ground, hub, axes, t.radius, width, side, tilt, self.c[k].surf);
+                // the rate at the last step's deflection and the camber to
+                // the middle probe's ground (the game: the last step's)
+                let (k_tot, c0) = self.tyre_rates(k, &t, camber_to(g.n[1]), self.c[k].defl);
+                let p = g.load(&t, rim, k_tot, c0, self.c[k].pen, self.damp_mode, self.m_unsprung[ax], dt);
+                self.c[k].pen = g.pen;
+                self.c[k].defl = p.defl;
+                Some(p)
+            } else {
+                None
+            };
+            // without them (EVOVIEW_NO_TYRE_PROBES=1) the tyre's envelope over
+            // what it rolls on (tyre_envelope); EVOVIEW_TYRE_CONTACT=old: the
+            // centre triangle's own plane
+            let env = if self.old_contact || self.probes { None } else { hit.and_then(|h| tyre_envelope(ground, hub, fw, up, self.steer_of(k), t.radius, h)) };
+            let hit = match (pc.as_ref(), env) {
+                (Some(p), _) => p.hit.then_some(Hit { y: p.at.y, n: p.n, surf: p.surf }),
+                (None, Some((_, n, s))) => hit.map(|h| Hit { n, surf: s, ..h }),
+                (None, None) if self.old_contact => hit,
                 // nothing low enough under the tyre to stand on
-                None => None,
+                (None, None) => None,
             };
             if let Some(h) = hit {
                 let n = h.n;
                 let dist = match env {
+                    _ if pc.is_some() => pc.as_ref().map_or(0.0, |p| p.dist),
                     Some((gy, n, _)) => (hub.y - gy) * n.y,
                     None => {
                         // the tyre envelops what it rolls over: the ground height is
@@ -1771,50 +1839,35 @@ impl RigCar {
                         (hub - gp).dot(n)
                     }
                 };
-                let defl = t.radius - dist;
+                // with the probes: the tyre's deflection off its load, 0 when
+                // they carry none
+                let defl = pc.as_ref().map_or(t.radius - dist, |p| p.defl);
                 self.c[k].gap = dist;
                 self.c[k].gn = n;
                 self.c[k].surf = h.surf;
                 if defl > 0.0 {
                     self.c[k].on_ground = true;
                     let ddot = -hub_v.dot(n);
-                    // the wheel's camber to the body: static + the linkage's
-                    // gain with bump; then the body's roll to the ground
-                    // tilts both tops toward the low side (the tyre frame's
-                    // lateral axis is the car's left: a top leaning inward
-                    // is + on the right, - on the left)
-                    // the rods tilt the hub itself: then only the static camber
-                    let cb = self.camber[ax] + if kn.is_some() { 0.0 } else { self.camber_gain[ax] * (self.c[k].x - self.x_static[k]) };
-                    let lat = kn.map_or(r * Vec3::X, |kn| kn.rot * Vec3::X);
-                    let roll = lat.dot(n).clamp(-1.0, 1.0).asin();
-                    let camber = if k % 2 == 1 { cb } else { -cb } - roll;
-                    // the radial rate (FUN_14236e6d0 / FUN_14261ffd0): the
-                    // data's, softer leaned over (camberVerticalK), moved by
-                    // the pressure and the carcass temperature
-                    let cam_k = if self.camber_k { t.carcass.camber_rate(camber) } else { 1.0 };
-                    let rate = match (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
-                        (Some(d), Some(th)) => th.spring_rate(d, t.rate, cam_k),
-                        _ => t.rate * cam_k,
-                    };
-                    // and with the wheel's spin (FUN_14261ffd0: the whole
-                    // rate x (1 + rate_speed_gain |w|); the progressive
-                    // term is added after)
-                    let rate = if self.rate_speed { rate * t.carcass.speed_rate(self.c[k].omega) } else { rate };
-                    let k_tot = rate + t.rate_prog * defl;
-                    // the tyre's own damping (+ verticalDampK per degree of
-                    // carcass), through the compound's damping mode
-                    let c0 = t.damping + match (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
-                        (Some(d), Some(th)) => d.v_damp_k * th.core as f32,
-                        _ => 0.0,
-                    };
+                    let camber = camber_to(n);
+                    let (k_tot, c0) = pc.as_ref().map_or_else(|| self.tyre_rates(k, &t, camber, defl), |p| (p.k_tot, p.c0));
                     self.c[k].tyre_c = c0;
                     self.c[k].tyre_k = k_tot;
-                    let fd = if self.damp_mode {
-                        t.carcass.damp_force(c0, defl, ddot, t.fz0 / k_tot.max(1.0), self.m_unsprung[ax], dt)
-                    } else {
-                        t.damping * ddot
+                    let fz = match pc.as_ref() {
+                        Some(p) => p.fz,
+                        None => {
+                            let fd = if self.damp_mode {
+                                t.carcass.damp_force(c0, defl, ddot, t.fz0 / k_tot.max(1.0), self.m_unsprung[ax], dt)
+                            } else {
+                                t.damping * ddot
+                            };
+                            (k_tot * defl + fd).max(0.0)
+                        }
                     };
-                    let fz = (k_tot * defl + fd).max(0.0);
+                    // what the tread's rows are weighted by: the outer
+                    // probes' depth difference (m, tyre+0x538), the camber
+                    // without them; and how unevenly the probes carry
+                    let imo = pc.as_ref().map_or(camber, |p| p.imo);
+                    let conc = pc.as_ref().map_or(1.0, |p| p.conc);
                     // wheel heading in the ground plane
                     // toe-in turns each wheel's nose toward the car's middle:
                     // the left (+x) wheel to the right
@@ -1828,7 +1881,9 @@ impl RigCar {
                     let heading = kn.map_or(Quat::from_axis_angle(up, steer) * fw, |kn| kn.rot * Vec3::Z);
                     let wf = (heading - n * heading.dot(n)).normalize_or_zero();
                     let wl = n.cross(wf);
-                    let contact = hub - n * dist;
+                    // (the probes: under the middle one, which sits 0.1 R
+                    // behind the axle)
+                    let contact = pc.as_ref().map_or(hub - n * dist, |p| p.at);
                     let vc = kn.map_or(self.v + self.w.cross(contact - self.cg), |kn| kn.v + kn.w.cross(contact - kn.hub));
                     let (vl, vt) = (vc.dot(wf), vc.dot(wl));
                     let re = (t.radius - defl * 0.3).max(0.1);
@@ -1895,7 +1950,7 @@ impl RigCar {
                         _ => 0.0,
                     };
                     if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
-                        grip *= th.grip(d, camber);
+                        grip *= th.grip(d, imo);
                         if self.therm_model {
                             temp = th.model_temp(d);
                         }
@@ -1914,7 +1969,7 @@ impl RigCar {
                     let grip_out = self.sctm_grip_out;
                     let solve = |sr: f32| {
                         let g_in = if grip_out { 1.0 } else { grip };
-                        let mut o = t.solve(&Input { fz, alpha, sr, camber, speed: vc.length(), grip: g_in, wet, temp, core_temp, grain, wear: blister, pressure, ..Default::default() });
+                        let mut o = t.solve(&Input { fz, alpha, sr, camber, speed: vc.length(), grip: g_in, wet, temp, core_temp, grain, wear: blister, pressure, conc, ..Default::default() });
                         if grip_out {
                             o.fx *= grip;
                             o.fy *= grip;
@@ -1943,8 +1998,8 @@ impl RigCar {
                     if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
                         let v_slip = Vec2::new(self.c[k].omega * re - vl, vt).length();
                         let road = if self.road_t.is_nan() { self.air_t + 8.0 * (1.0 - wet.min(1.0)) } else { self.road_t };
-                        th.heat(d, fz, t.d_y(fz) * grip, v_slip, self.c[k].omega, camber, road, rr_k);
-                        th.wear(d, fz, v_slip, vc.length(), alpha, o0.nd_slip, camber, surf_grip, dt);
+                        th.heat(d, fz, t.d_y(fz) * grip, v_slip, self.c[k].omega, imo, road, rr_k);
+                        th.wear(d, fz * conc, v_slip, vc.length(), alpha, o0.nd_slip, camber, imo, surf_grip, dt);
                     }
                     // the carcass between patch and rim as a moving mass
                     // (FUN_1423752f0; in the 20261209 build FUN_142626e50,
@@ -2309,6 +2364,171 @@ pub fn tyre_envelope(ground: &Ground, hub: Vec3, fw: Vec3, up: Vec3, steer: f32,
     let nrm = (Vec3::Y - fh * slope_f - lh * slope_l.clamp(-0.36, 0.36)).normalize();
     // as a height under the hub, for the caller's (hub.y - gy) n.y
     Some((hub.y - dist / nrm.y + ground.bump(surf, hub.x, hub.z), nrm, surf))
+}
+
+/// The game's tyre contact (20261209: FUN_142622d10 casts, FUN_1426236f0
+/// loads, FUN_142623d90 combines; FUN_1423722b0 & co in 20260907): three
+/// probes across the tread, each a ray down the hub's own up axis.
+///
+/// In the hub's frame (x its left, y up, z its nose) the probes start at
+///   x = 0.85 x width / 2 x (-1, 0, +1),  z = 0.1 R x (+1, -1, +1)
+/// - the outer two ahead of the axle, the middle one behind it - and the
+/// ray runs from R above that point down the hub's -y. A probe's depth is
+/// how far its tip (R_i down the ray; R_i = R but for the carcass's tilt,
+/// `tilt` per metre across) stands under the plane it hit:
+///   depth = (hit - tip) . normal,  clamped to 0 .. the sidewall's height
+/// after the surface's ripple came off the hit's height (Ground::ripple).
+/// No hit: depth 0, normal = the hub's up.
+///
+/// Here the ground is a height field, not the game's ray collider: the
+/// probe is the triangle under the tip (the game's ray hits the same one
+/// unless the hub leans far over a triangle's edge), and nothing above the
+/// probe's start counts (the game starts R higher; here the body's walls
+/// take what stands that tall). 3 ground queries a tyre, where
+/// tyre_envelope takes 14.
+pub fn tyre_probes(ground: &Ground, hub: Vec3, axes: [Vec3; 3], r: f32, width: f32, sidewall: f32, tilt: f32, last_surf: u16) -> Probes {
+    let [left, up, nose] = axes;
+    let mut p = Probes { pen: [0.0; 3], n: [up; 3], reach: [r; 3], hit: false, surf: last_surf, mid: hub - nose * (0.1 * r), down: -up, r, sidewall };
+    let mut hits: [Option<(Hit, Vec3)>; 3] = [None; 3];
+    for i in 0..3 {
+        let s = i as f32 - 1.0;
+        let o = hub + left * (0.425 * width * s) + nose * (if i == 1 { -0.1 } else { 0.1 } * r);
+        p.reach[i] = r - tilt * 0.5 * width * s;
+        let tip = o - up * p.reach[i];
+        // (a ground the hub's up points away from is not under the tyre:
+        // rolled over, the roof takes it)
+        hits[i] = ground.probe(tip.x, tip.z, o.y + 0.02).filter(|h| h.n.dot(up) > 0.25).map(|h| (h, tip));
+    }
+    // the surface is the middle probe's (the last one's while it has none)
+    if let Some((h, _)) = hits[1] {
+        p.surf = h.surf;
+    }
+    for i in 0..3 {
+        let Some((h, tip)) = hits[i] else { continue };
+        p.hit = true;
+        p.n[i] = h.n;
+        p.pen[i] = ((h.y - ground.ripple(p.surf, tip.x, tip.z) - tip.y) * h.n.y).clamp(0.0, sidewall);
+    }
+    p
+}
+
+/// What tyre_probes found: per probe (the hub's right, middle, left) its
+/// depth, the ground's normal and how far its tip reaches.
+pub struct Probes {
+    pub pen: [f32; 3],
+    pub n: [Vec3; 3],
+    reach: [f32; 3],
+    /// any probe has ground under it
+    pub hit: bool,
+    pub surf: u16,
+    /// the middle probe's start and the rays' direction
+    mid: Vec3,
+    down: Vec3,
+    r: f32,
+    sidewall: f32,
+}
+
+/// The three probes as one contact.
+pub struct Patch {
+    pub hit: bool,
+    pub n: Vec3,
+    pub surf: u16,
+    /// hub to the ground along the ray (R - the depth), the contact point
+    pub dist: f32,
+    pub at: Vec3,
+    /// the tyre's load (N) and its deflection (m; 0: no contact)
+    pub fz: f32,
+    pub defl: f32,
+    /// left probe's depth - the right one's, m (tyre+0x538)
+    pub imo: f32,
+    /// 1 + 1.5 (sum of the load shares squared - 1/3) (tyre+0x540)
+    pub conc: f32,
+    pub k_tot: f32,
+    pub c0: f32,
+}
+
+impl Probes {
+    /// The probes' forces and what they add up to (FUN_1426236f0,
+    /// FUN_142623d90). Each probe carries
+    ///   F_i = max(depth_i x rate + rim + damper, 0)
+    /// rim = 400 kN/m x what the tip's depth leaves under the rim radius.
+    /// The damper: see below - on the middle probe alone for every stock
+    /// compound, so a kerb under one shoulder is sprung but not damped.
+    /// The tyre's load is their mean; with F_i / sum as weights the depth
+    /// and the normal are the probes' weighted means, the contact point
+    /// lies R - depth down the middle probe's ray, and the deflection is
+    /// (load - the rim's share) / rate. A sum of 10 N or less is no
+    /// contact. `prev`: the depths a step ago.
+    pub fn load(&self, t: &Sctm, rim: f32, k_tot: f32, c0: f32, prev: [f32; 3], damp_mode: bool, m: f32, dt: f32) -> Patch {
+        let ref_defl = t.fz0 / k_tot.max(1.0);
+        let mut f = [0.0f32; 3];
+        let mut on_rim = 0.0;
+        for i in 0..3 {
+            let pen = self.pen[i];
+            let b = (rim - (self.reach[i] - pen)).max(0.0) * 400000.0;
+            let spring = pen * k_tot + b;
+            let v = (pen - prev[i]) / dt;
+            // the damper works on the depth's change over the step. The
+            // hysteretic mode (2) has one, on the middle probe, at 3 c on
+            // 3 x the hub's mass (FUN_14261eaf0: the same a = c dt / m);
+            // the simple mode one of c on every probe
+            let fd = if !damp_mode {
+                t.damping * v
+            } else if t.carcass.damping_mode != 2 {
+                t.carcass.damp_force(c0, pen, v, ref_defl, m, dt)
+            } else if i == 1 {
+                3.0 * t.carcass.damp_force(c0, pen, v, ref_defl, m, dt)
+            } else {
+                0.0
+            };
+            f[i] = (spring + fd).max(0.0);
+            if b > 0.0 {
+                on_rim += b / spring * f[i];
+            }
+        }
+        let sum = f[0] + f[1] + f[2];
+        let mut p = Patch { hit: self.hit, n: (self.n[0] + self.n[1] + self.n[2]).normalize_or_zero(), surf: self.surf, dist: self.r,
+                            at: self.mid + self.down * self.r, fz: 0.0, defl: 0.0, imo: self.pen[2] - self.pen[0], conc: 1.0, k_tot, c0 };
+        if sum > 10.0 {
+            let w = f.map(|x| x / sum);
+            let depth = w[0] * self.pen[0] + w[1] * self.pen[1] + w[2] * self.pen[2];
+            p.n = (self.n[0] * w[0] + self.n[1] * w[1] + self.n[2] * w[2]).normalize_or_zero();
+            p.dist = self.r - depth;
+            p.at = self.mid + self.down * p.dist;
+            p.fz = sum / 3.0;
+            p.defl = if k_tot > 0.0 { ((sum - on_rim) / 3.0 / k_tot).max(1e-6) } else { depth.max(1e-6) };
+            p.conc = 1.0 + 1.5 * (w[0] * w[0] + w[1] * w[1] + w[2] * w[2] - 1.0 / 3.0);
+        }
+        p
+    }
+}
+
+impl RigCar {
+    /// Wheel `k`'s radial rate (N/m) and damping (N s/m) at `camber` (rad,
+    /// to the ground) and deflection `defl` (m).
+    fn tyre_rates(&self, k: usize, t: &Sctm, camber: f32, defl: f32) -> (f32, f32) {
+        let ax = k / 2;
+        // the radial rate (FUN_14236e6d0 / FUN_14261ffd0): the
+        // data's, softer leaned over (camberVerticalK), moved by
+        // the pressure and the carcass temperature
+        let cam_k = if self.camber_k { t.carcass.camber_rate(camber) } else { 1.0 };
+        let rate = match (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
+            (Some(d), Some(th)) => th.spring_rate(d, t.rate, cam_k),
+            _ => t.rate * cam_k,
+        };
+        // and with the wheel's spin (FUN_14261ffd0: the whole
+        // rate x (1 + rate_speed_gain |w|); the progressive
+        // term is added after)
+        let rate = if self.rate_speed { rate * t.carcass.speed_rate(self.c[k].omega) } else { rate };
+        let k_tot = rate + t.rate_prog * defl;
+        // the tyre's own damping (+ verticalDampK per degree of
+        // carcass), through the compound's damping mode
+        let c0 = t.damping + match (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
+            (Some(d), Some(th)) => d.v_damp_k * th.core as f32,
+            _ => 0.0,
+        };
+        (k_tot, c0)
+    }
 }
 
 /// EVOVIEW_TORSION_EXPLICIT=1: the driveline twist with the game's explicit
