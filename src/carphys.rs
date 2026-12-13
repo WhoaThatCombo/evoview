@@ -837,6 +837,20 @@ fn spring_table(d: &[u8], f: u32, m: (usize, usize), sh: impl Fn(Vec3) -> Vec3) 
 /// EVOVIEW_RIDE_OLD=1: the car at rest as before this port - no rim
 /// offset, every spring vertical at the hub (motion ratio 1 unless a
 /// wishbone coilover), the setup's bump stops unread, the .car file by name.
+/// EVOVIEW_SETUP_SUSP_OLD=1: the setup's missing helper fields and 0 bars
+/// keep the car data's (before the 20261209 setup-apply check)
+pub fn setup_susp_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_SETUP_SUSP_OLD").is_some())
+}
+
+/// EVOVIEW_STEER_LOCK_OLD=1: a setup steer ratio keeps the steering wheel's
+/// lock (moving the road wheels' lock), as before
+pub fn steer_lock_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_STEER_LOCK_OLD").is_some())
+}
+
 pub fn ride_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_RIDE_OLD").is_ok_and(|v| v != "0"))
@@ -1629,13 +1643,27 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             None
         }
     };
+    // the setup's bars as they are, 0 too (FUN_1424747c0 writes car+0x76f0
+    // / +0x7838, the bars' k, from the setup's arbs; the Caterham
+    // Academy's, Purosangue's and X-Bow GT2's rear and the X-Bow GT4's two
+    // are 0: no bar). EVOVIEW_SETUP_SUSP_OLD=1: a 0 keeps the car data's
+    let susp_old = setup_susp_old();
     for ax in 0..2 {
-        if let Some(v) = ok(s.arbs.get(ax).copied().filter(|v| *v > 0.0), 0.0, 2e6, "arb") {
+        if let Some(v) = ok(s.arbs.get(ax).copied().filter(|v| *v > 0.0 || (!susp_old && *v == 0.0)), 0.0, 2e6, "arb") {
             p.coil[ax].arb = v;
         }
     }
     // the sign is the rack side (CarData controls f3): keep the car's
     if let Some(v) = ok(s.steer_ratio.map(f32::abs).filter(|v| *v > 1.0), 4.0, 30.0, "steer ratio") {
+        // the setup apply writes car+0x40c = the setup's ratio and car+0x408
+        // = |it| x car+0x410 (the car data's lock / |ratio|): the steering
+        // wheel's lock follows the ratio and the road wheels' lock stays
+        // the car data's (car step: steer = car+0x408 x input / car+0x40c).
+        // EVOVIEW_STEER_LOCK_OLD=1: the wheel's lock stays (the road
+        // wheels' lock moved with the ratio)
+        if !steer_lock_old() && p.steer_ratio.abs() > 1.0 {
+            p.steer_lock_deg *= v / p.steer_ratio.abs();
+        }
         p.steer_ratio = v * if p.steer_ratio < 0.0 { -1.0 } else { 1.0 };
     }
     // (a fraction, as some car data stores it, read as %)
@@ -1685,10 +1713,15 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             if let Some(k) = ok(u[1].filter(|k| *k > 0.0), 5000.0, 1.5e6, "spring") {
                 c.k = k;
             }
-            if let Some(h) = ok(u[4], 0.0, 1e6, "helper rate") {
+            // the helper as the file has it, a field it leaves out 0 (the
+            // setup apply FUN_1424747c0 writes susp+0x248 / +0x250 from
+            // helper_rate / helper_range unconditionally; EVOVIEW_SETUP_SUSP_OLD=1:
+            // a missing one keeps the car data's)
+            let asis = |v: Option<f32>| if susp_old { v } else { Some(v.unwrap_or(0.0)) };
+            if let Some(h) = ok(asis(u[4]), 0.0, 1e6, "helper rate") {
                 c.helper_k = h;
             }
-            if let Some(h) = ok(u[5], 0.0, 0.5, "helper range") {
+            if let Some(h) = ok(asis(u[5]), 0.0, 0.5, "helper range") {
                 c.helper_range = h;
             }
             // the bump stops: the game takes the setup's range for both
@@ -1706,8 +1739,15 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             }
         }
         if let Some(u) = s.damp.get(i) {
-            let fb = ok(u[2].filter(|v| *v > 0.0), 0.0, 2e5, "fast bump");
-            let fr = ok(u[4].filter(|v| *v > 0.0), 0.0, 2e5, "fast rebound");
+            // the four values as the file has them, a missing one 0 (the
+            // setup apply FUN_1424747c0 writes damper [0] [2] [1] [3] from
+            // f1..f4, or hands f2 / f4 to the LUT builder FUN_142687850 as
+            // the slopes past the curve's ends: 0 = flat; the i30 N's and
+            // Caterham Academy's setups have none). EVOVIEW_SETUP_SUSP_OLD=1:
+            // a missing or 0 one keeps the car data's
+            let asis = |v: Option<f32>| if susp_old { v.filter(|v| *v > 0.0) } else { Some(v.unwrap_or(0.0)) };
+            let fb = ok(asis(u[2]), 0.0, 2e5, "fast bump");
+            let fr = ok(asis(u[4]), 0.0, 2e5, "fast rebound");
             match p.damper_lut[ax].clone() {
                 // a LUT car: the slow values are clicks into the curve list
                 Some(list) => {
@@ -1724,7 +1764,7 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
                 }
                 None => {
                     let dm = &mut p.coilover[ax].damper;
-                    let g = |f: usize| u[f].filter(|v| *v > 0.0 && v.is_finite());
+                    let g = |f: usize| asis(u[f]).filter(|v| v.is_finite());
                     if let Some(v) = g(1) {
                         dm.slow_bump = v;
                     }

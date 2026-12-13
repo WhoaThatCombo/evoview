@@ -500,6 +500,24 @@ pub struct RigCar {
     ode: Option<Box<crate::rigode::OdeRig>>,
     /// the wishbones as ODE rods (rigwish.rs): the default, EVOVIEW_RIG_ODE=links
     links: Option<Box<crate::rigwish::Links>>,
+    /// the front racks' road-wheel angle scale on the rods: the game slides
+    /// each front tie rod by linearSteerRodRatio (0.003 when 0) x the steer
+    /// in road-wheel degrees (FUN_14268cb40 -> the steer setter
+    /// FUN_1426ad8b0), so the wheels turn by that over the rods' own metres
+    /// per degree; 1 with EVOVIEW_RACK_GEOM=1 (the rack per radian taken
+    /// from the rods: the commanded angle, as before)
+    rack_gain: [f32; 2],
+    /// the game's damping held over a game step (FUN_1426a99e0: the mean
+    /// of three dt / 3 sub-steps, applied for the whole step), N on the
+    /// coilover line per corner (FR FL RR RL) and per heave spring; the
+    /// substep index within the game step (the first one computes it)
+    damp_hold: [f32; 4],
+    heave_hold: [f32; 2],
+    sub_i: usize,
+    /// the suspension step's two masses per axle: susp+0x398 (total mass x
+    /// 0.5 x the axle's longitudinal_cg_location share - the hub) and
+    /// +0x3a0 (the hub body)
+    damp_mass: [(f32, f32); 2],
     /// the four tyres' road forces (world, summed) in the last substep
     f_tyres: Vec3,
 }
@@ -570,6 +588,45 @@ fn heave_force(h: &Coilover, wheel: &Coilover, x: f32, v: f32) -> (f32, f32) {
         h.collar = wheel.collar;
     }
     h.force(x, v)
+}
+
+/// The suspension step's damping over one game step `dt` (FUN_1426a99e0,
+/// the passive branch): an axle's two coilovers from their travel and
+/// speed `st` and its heave spring from `hv`, three sub-steps of dt / 3:
+/// each coilover's damping F (FUN_1426895a0), the heave's added to both,
+/// v += (F / m_s - F / m_h) dt / 3, x += v dt / 3, the heave's travel and
+/// speed then the mean of its two; returns the mean F of each coilover and
+/// of the heave spring.
+fn damp_step_mean(c: &Coilover, heave: Option<&Coilover>, mut st: [(f32, f32); 2], mut hv: (f32, f32), ms: f32, mh: f32, dt: f32) -> ([f32; 2], f32) {
+    let h = dt / 3.0;
+    let (mut sum, mut hsum) = ([0.0f32; 2], 0.0f32);
+    for _ in 0..3 {
+        let dh = heave.map_or(0.0, |hc| heave_force(hc, c, hv.0, hv.1).1);
+        hsum += dh;
+        for (i, s) in st.iter_mut().enumerate() {
+            let d = c.force(s.0, s.1).1;
+            sum[i] += d;
+            let f = d + dh;
+            s.1 += (f / ms - f / mh) * h;
+            s.0 += s.1 * h;
+        }
+        hv = (0.5 * (st[0].0 + st[1].0), 0.5 * (st[0].1 + st[1].1));
+    }
+    ([sum[0] / 3.0, sum[1] / 3.0], hsum / 3.0)
+}
+
+/// EVOVIEW_DAMP_SUBSTEP_OLD=1: the damper as a rate at each substep's
+/// speed, not the game's three-sub-step mean held over the step
+fn damp_substep_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_DAMP_SUBSTEP_OLD").is_some())
+}
+
+/// EVOVIEW_RACK_GEOM=1: the front racks per radian from the rods (the
+/// commanded road-wheel angle), not linearSteerRodRatio per degree
+fn rack_geom() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_RACK_GEOM").is_some())
 }
 
 fn rate_curve(c: &[(f32, f32)], x: f32) -> f32 {
@@ -1096,6 +1153,21 @@ impl RigCar {
             damage: crate::damage::Damage::new(p.susp_damage, p.mass.to_bits() ^ (crate::envc::var("EVOVIEW_DAMAGE_SEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0x5eed))),
             phys: p.clone(),
             ode: crate::rigode::OdeRig::enabled().then(|| Box::new(crate::rigode::OdeRig::new(mass, inertia, m_unsprung, &centres, cg_local))),
+            rack_gain: [0usize, 1].map(|k| match links.as_ref() {
+                Some(l) if !rack_geom() && l.rack_per_rad(k).abs() > 1e-5 => {
+                    let rod = if p.rod_ratio == 0.0 { 0.003 } else { p.rod_ratio.abs() };
+                    rod * 57.29578 / l.rack_per_rad(k).abs()
+                }
+                _ => 1.0,
+            }),
+            damp_hold: [0.0; 4],
+            heave_hold: [0.0; 2],
+            sub_i: 0,
+            damp_mass: [0, 1].map(|ax| {
+                let share = if ax == 0 { p.cg_front } else { 1.0 - p.cg_front };
+                let total = p.mass.max(400.0);
+                ((total * 0.5 * share - m_unsprung[ax]).max(1.0), m_unsprung[ax].max(1.0))
+            }),
             links,
             f_tyres: Vec3::ZERO,
         }
@@ -1380,10 +1452,11 @@ impl RigCar {
                 self.step_wings();
                 self.aero_hold = self.aero_game();
             }
-            for _ in 0..SUB {
+            for si in 0..SUB {
                 if let Some(st) = self.surf_stat.as_mut() {
                     st.v_prev = self.v.length();
                 }
+                self.sub_i = si;
                 self.substep(ground, DT / SUB as f32);
                 // the car's speed change over the substep, a quarter to each
                 // tyre on the ground's surface
@@ -2671,6 +2744,9 @@ impl RigCar {
         // a rear axle without the rods: its springs and dampers see the
         // attach points' travel (mean + attach x half the difference)
         let mut xin = [0, 1, 2, 3].map(|k| (self.c[k].x, self.c[k].xv));
+        // each corner's coilover travel, speed and motion ratio
+        let mut cl = [(0.0f32, 0.0f32, 1.0f32); 4];
+        let damp_held = active.is_none() && !damp_substep_old();
         let axle_x = self.axle_x.filter(|_| active.is_none());
         if let Some((a, _)) = axle_x {
             let (l, r) = (xin[3], xin[2]);
@@ -2698,10 +2774,42 @@ impl RigCar {
                 continue;
             }
             let v = xv_k * m;
+            cl[k] = (cx, v, m);
+            if damp_held {
+                // the damping comes from the step's hold, below
+                susp[k] = sp * m;
+                continue;
+            }
             let d = &self.coil[ax].damper;
             let stop_d = dmp + d.force(v);
             susp[k] = (sp + stop_d) * m;
             c_eff[k] = if v.abs() > 1e-4 { (d.force(v) / v).abs() } else { d.slow_bump.max(d.slow_rebound) } * m * m;
+        }
+        // The game's damping (FUN_1426a99e0, passive cars): once per game
+        // step, from each coilover's travel and speed, three sub-steps of dt
+        // / 3 - the damping part (FUN_1426895a0: damper + the stops'
+        // damping) F at each, the heave spring's (on the mean of its two
+        // wheels) added to its wheels' F, then v += (F / susp+0x398 - F /
+        // susp+0x3a0) dt / 3, x += v dt / 3 - and the mean of the three
+        // F pushes the coilover (with the spring) for the whole step, the
+        // heave its mean on both hubs. EVOVIEW_DAMP_SUBSTEP_OLD=1: the
+        // damper as a rate at each substep's speed (c_eff), as before
+        if damp_held {
+            if self.sub_i == 0 {
+                for ax in 0..2 {
+                    let (rk, lk) = (ax * 2, ax * 2 + 1);
+                    let (ms, mh) = self.damp_mass[ax];
+                    let heave = self.heave[ax].filter(|_| self.design);
+                    let hv = (0.5 * (self.c[lk].x + self.c[rk].x), 0.5 * (self.c[lk].xv + self.c[rk].xv));
+                    let (sum, hsum) = damp_step_mean(&self.coil[ax], heave.as_ref(), [(cl[rk].0, cl[rk].1), (cl[lk].0, cl[lk].1)], hv, ms, mh, DT);
+                    self.damp_hold[rk] = sum[0];
+                    self.damp_hold[lk] = sum[1];
+                    self.heave_hold[ax] = hsum;
+                }
+            }
+            for k in 0..4 {
+                susp[k] += self.damp_hold[k] * cl[k].2;
+            }
         }
         // ... and their forces reach the wheels through the rigid axle: a
         // force at one attach point is (1 + a) / 2 of it at its own wheel
@@ -2744,10 +2852,16 @@ impl RigCar {
             if let (Some(h), true) = (self.heave[ax], self.design) {
                 let (x, v) = (0.5 * (self.c[lk].x + self.c[rk].x), 0.5 * (self.c[lk].xv + self.c[rk].xv));
                 let (sp, dmp) = heave_force(&h, &self.coil[ax], x, v);
-                let c2 = 0.5 * if v.abs() > 1e-4 { (h.damper.force(v) / v).abs() } else { h.damper.slow_bump.max(h.damper.slow_rebound) };
-                for k in [lk, rk] {
-                    susp[k] += sp + dmp - c2 * self.c[k].xv;
-                    c_eff[k] += c2;
+                if damp_held {
+                    for k in [lk, rk] {
+                        susp[k] += sp + self.heave_hold[ax];
+                    }
+                } else {
+                    let c2 = 0.5 * if v.abs() > 1e-4 { (h.damper.force(v) / v).abs() } else { h.damper.slow_bump.max(h.damper.slow_rebound) };
+                    for k in [lk, rk] {
+                        susp[k] += sp + dmp - c2 * self.c[k].xv;
+                        c_eff[k] += c2;
+                    }
                 }
             }
             if let Some(f) = self.flexbar[ax] {
@@ -3462,7 +3576,7 @@ impl RigCar {
         if let Some(mut l) = self.links.take() {
             // the rack: steer on the fronts, the setup's toe on all four
             // (toe-in turns a left wheel's nose right)
-            let ang = [0usize, 1, 2, 3].map(|k| if k < 2 { self.steer } else { self.rear_steer } + if k % 2 == 1 { -self.toe[k / 2] } else { self.toe[k / 2] }
+            let ang = [0usize, 1, 2, 3].map(|k| if k < 2 { self.steer * self.rack_gain[k] } else { self.rear_steer } + if k % 2 == 1 { -self.toe[k / 2] } else { self.toe[k / 2] }
                 + self.damage.toe(GAME_IX[k], l.rack_per_rad(k)));
             l.set_wheel_angles(ang);
             l.set_drive_torque(t_box);
@@ -6923,3 +7037,7 @@ mod aeroxc;
 fn wing_calls_per_step() -> usize {
     if crate::lapsim::aero_xc_old() { SUB } else { 1 }
 }
+
+#[cfg(test)]
+#[path = "suspxc.rs"]
+mod suspxc;
