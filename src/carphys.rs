@@ -63,6 +63,14 @@ pub struct Geometry {
     /// BasicSuspensionData f4 toeOutLinear: the tie rod's body end moved
     /// outboard, m (toe-out +)
     pub toe_out_linear: f32,
+    /// BasicSuspensionData f6 rimOffset, m, as read. The game moves the
+    /// points of the double wishbone, strut, strut multilink, trailing arm
+    /// and wishbone coilover by -rimOffset in x as it loads them ("APPLYING
+    /// RIM OFFSET"); see `rim_applied`
+    pub rim_offset: f32,
+    /// the points above already carry the -rim_offset shift (read_geometry,
+    /// unless EVOVIEW_RIDE_OLD=1 or a layout the game leaves unshifted)
+    pub rim_applied: bool,
     /// spring compression against wheel travel (m, m) where the spring is
     /// not a vertical one at the hub - strut, strut multilink, new multilink
     /// (suspkin.rs); None: compression = wheel travel x motion_ratio()
@@ -96,7 +104,7 @@ impl Geometry {
     }
 
     fn empty() -> Self {
-        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, spring: None }
+        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, rim_applied: false, spring: None }
     }
     /// Kingpin (steering) axis at rest, left-wheel convention: lower ball
     /// joint -> upper ball joint / strut top. None for a rigid or unknown
@@ -365,7 +373,6 @@ fn f32_of(d: &[u8], s: usize, e: usize, want: u32) -> Option<f32> {
 fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
     let mut g = Geometry::empty();
     let pt = |m: (usize, usize), f: u32| sub(d, m.0, m.1, f).map(|r| v3(d, r.0, r.1));
-    let mut rim = 0.0f32;
     // the type's own message (field, range) for the spring's table below
     let mut body: Option<(u32, (usize, usize))> = None;
     fields(d, s, e, |f, v| {
@@ -375,7 +382,7 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
                 g.hub_mass = f32_of(d, m.0, m.1, 3).unwrap_or(0.0);
                 g.static_camber = f32_of(d, m.0, m.1, 5).unwrap_or(0.0);
                 g.toe_out_linear = f32_of(d, m.0, m.1, 4).unwrap_or(0.0);
-                rim = f32_of(d, m.0, m.1, 6).unwrap_or(0.0);
+                g.rim_offset = f32_of(d, m.0, m.1, 6).unwrap_or(0.0);
             }
             // double wishbone (2) and DW + coilover (8): same first 8 fields
             2 | 8 => {
@@ -431,8 +438,10 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
     if ride_old() {
         return g;
     }
+    let rim = g.rim_offset;
     let mv = |p: Vec3| Vec3::new(p.x - rim, p.y, p.z);
     let shifted = rim != 0.0 && !matches!(body.map(|b| b.0), Some(7)) && matches!(g.kind, SuspKind::DoubleWishbone | SuspKind::Strut | SuspKind::TrailingArm);
+    g.rim_applied = shifted;
     if shifted {
         g.low = g.low.map(|(a, b, c)| (mv(a), mv(b), mv(c)));
         g.up = g.up.map(|(a, b, c)| (mv(a), mv(b), mv(c)));
