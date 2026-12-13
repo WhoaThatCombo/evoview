@@ -210,7 +210,10 @@ fn rate(lag: f32) -> f32 {
 
 impl GEngine {
     /// FUN_14262cea0 on the engine message d[a..b]
-    fn load(d: &[u8], a: usize, b: usize, curve: &mut dyn FnMut(&str) -> Vec<(f32, f32)>, ix: usize) -> GEngine {
+    /// `files`: the TurboData of each turbos_to_load path (f29), which the
+    /// car assembler (20261209 FUN_1418cd280) puts in place of the engine
+    /// file's own f24 records before this loader runs
+    fn load(d: &[u8], a: usize, b: usize, curve: &mut dyn FnMut(&str) -> Vec<(f32, f32)>, ix: usize, files: &[Vec<u8>]) -> GEngine {
         let minimum = match geti(d, a, b, 5) { 0 => 1000, m => m };
         let cyc = geti(d, a, b, 7);
         let steps = if cyc == 0 { 50 } else { (1000 / cyc) / 3 };
@@ -227,11 +230,18 @@ impl GEngine {
         if maps.is_empty() {
             maps.push(GMap { kind: 0, mult: 1.0, curve: Vec::new(), gain: 0.0, refm: 0.0, up: rate(getf(d, a, b, 40)), dn: rate(getf(d, a, b, 41)), throttling: 0.5 });
         }
-        let mut turbos: Vec<GTurbo> = subs(d, a, b, 24).into_iter().map(|(x, y)| GTurbo {
+        let rec = |d: &[u8], x: usize, y: usize| GTurbo {
             maxb: getf(d, x, y, 1), up: rate(getf(d, x, y, 2)), dn: rate(getf(d, x, y, 3)), kpl: getf(d, x, y, 15),
             rref: getf(d, x, y, 4), grpm: getf(d, x, y, 5), ggas: getf(d, x, y, 6), wg: getf(d, x, y, 7), level: 1.0,
             adj: getf(d, x, y, 8) != 0.0, spool: 0.0, last: 0.0, ctrl: None, wgctrl: None,
-        }).collect();
+        };
+        // (EVOVIEW_TURBO_INLINE=1 on evoview's side: compare with the f24
+        // records, as this cross-check did before)
+        let mut turbos: Vec<GTurbo> = if crate::carphys::turbo_inline_old() && !subs(d, a, b, 24).is_empty() {
+            subs(d, a, b, 24).into_iter().map(|(x, y)| rec(d, x, y)).collect()
+        } else {
+            files.iter().map(|f| rec(f, 0, f.len())).collect()
+        };
         let _ = turbos.iter().any(|t| t.adj);
         let load_ctrl = |x: usize, y: usize, curve: &mut dyn FnMut(&str) -> Vec<(f32, f32)>| {
             let mut c = crate::evophys::DynCtrl::read(d, x, y);
@@ -522,13 +532,17 @@ fn drivexc_engine() {
             continue;
         }
         let Some(ed) = engine_bytes(&mut vfs) else { continue };
+        // the car assembler: one TurboData per turbos_to_load path
+        let keys: Vec<_> = subs(&ed, 0, ed.len(), 29).into_iter()
+            .filter_map(|(x, y)| vfs.find(&String::from_utf8_lossy(&ed[x..y]), None)).collect();
+        let files: Vec<Vec<u8>> = keys.iter().map(|k| vfs.read(k)).collect();
         let mut curve = |path: &str| -> Vec<(f32, f32)> {
             match vfs.find(path, None) {
                 Some(k) => crate::carphys::read_curve(&vfs.read(&k)),
                 None => Vec::new(),
             }
         };
-        let mut g0 = GEngine::load(&ed, 0, ed.len(), &mut curve, p.map_ix);
+        let mut g0 = GEngine::load(&ed, 0, ed.len(), &mut curve, p.map_ix, &files);
         // the setup's turbo level (FUN_1424b11c0 -> turbo+0x68) on an
         // adjustable turbo, after the load's peak power
         for (gt, et) in g0.turbos.iter_mut().filter(|t| t.maxb > 0.0 || t.ctrl.is_some()).zip(&p.turbos) {
@@ -621,9 +635,10 @@ fn drivexc_engine() {
                 n_cmp += 1;
             }
             // under EngineData minimum the game's engine makes -0.05 x rpm
-            // (FUN_14262f160) and evoview holds its idle with a throttle of
-            // its own (reported, not counted: see docs/PHYSICS_PARITY.md)
-            if (wt.e > 0.005 || ws.e > 0.005) && name != "low revs" {
+            // (FUN_14262f160); with EVOVIEW_IDLE_HOLD_OLD=1 evoview holds its
+            // idle with a throttle of its own there (then reported, not
+            // counted)
+            if (wt.e > 0.005 || ws.e > 0.005) && (name != "low revs" || !crate::rigcar::idle_hold_old()) {
                 bad = true;
             }
             worst_all.push((wt.e, format!("{car} {name}: {}", wt.at)));
@@ -641,8 +656,8 @@ fn drivexc_engine() {
             let tk = match gm.kind { 1 => g0.type1(r7, s, pw, cs, gm.throttling), 2 => g0.type2(r7, s, pw, cs, gm.throttling), _ => t0 };
             format!("{:.0}% gas {t0:.0} -> {tk:.0} N m", s * 100.0)
         });
-        println!("DRIVEXC {car}{} map {} type {} throttling {} | minimum {} limiter {} cycles {} steps {} (evoview {}) | peak power {:.0} kW | at {r7:.0} rpm type 0 -> map type: {}",
-            if bad { " DIFF" } else { "" }, g0.ix, gm.kind, gm.throttling, g0.minimum, g0.limiter, p.limiter_cycles, g0.steps, p.limiter_steps(), g0.pmax / 1000.0, part.join(", "));
+        println!("DRIVEXC {car}{} map {} type {} throttling {} | minimum {} (coast there {:.1} N m, idles at {:.0}) limiter {} cycles {} steps {} (evoview {}) | peak power {:.0} kW, {} turbo(s) | at {r7:.0} rpm type 0 -> map type: {}",
+            if bad { " DIFF" } else { "" }, g0.ix, gm.kind, gm.throttling, g0.minimum, lut(&g0.coast, g0.minimum as f32 + 1.0), crate::rigcar::idle_start_rpm(&p), g0.limiter, p.limiter_cycles, g0.steps, p.limiter_steps(), g0.pmax / 1000.0, g0.turbos.len(), part.join(", "));
         for l in &ld {
             println!("DRIVEXC {car}   loader: {l}");
         }
@@ -707,7 +722,25 @@ impl GDiff {
     /// 4; None for the spool (1) and the vectoring diff (5)
     fn torque(&self, t: f32, dw: f64, tl: f32, tr: f32) -> Option<f64> {
         match self.kind {
-            0 => {
+            0 => Some((dw / (dw.abs() + 0.009999999776482582)) * self.lsd_lock(t, dw)),
+            2 | 3 => {
+                let m = (tr.abs().min(tl.abs()) * if t <= 0.0 { self.tbr_coast } else { self.tbr_power }) as f64;
+                let s = if dw > 0.0 { 1.0 } else if dw < 0.0 { -1.0 } else { 0.0 };
+                let x = ((tl - tr) as f64).abs() * s;
+                Some(x.max(-m).min(m))
+            }
+            4 => {
+                let l = if t <= 0.0 { (self.coast as f64 * t as f64).abs() } else { self.power as f64 * t as f64 };
+                Some((dw / (dw.abs() + 0.009999999776482582)) * (l + self.preload as f64))
+            }
+            _ => None,
+        }
+    }
+
+    /// case 0's lock before the smoothed sign (diff[0x66], the snap's bound)
+    fn lsd_lock(&self, t: f32, dw: f64) -> f64 {
+        {
+            {
                 let rpm = ((dw.abs() / 6.283180236816406) * 60.0) as f32;
                 let mut mu = self.mu;
                 if !self.mu_temp.is_empty() {
@@ -729,20 +762,42 @@ impl GDiff {
                     let f = self.faces * mu * self.fric_r * t;
                     (f / (self.ramp_power.tan() * self.ramp_r)) as f64
                 } + self.preload as f64;
-                Some((dw / (dw.abs() + 0.009999999776482582)) * lock)
+                lock
             }
-            2 | 3 => {
-                let m = (tr.abs().min(tl.abs()) * if t <= 0.0 { self.tbr_coast } else { self.tbr_power }) as f64;
-                let s = if dw > 0.0 { 1.0 } else if dw < 0.0 { -1.0 } else { 0.0 };
-                let x = ((tl - tr) as f64).abs() * s;
-                Some(x.max(-m).min(m))
-            }
-            4 => {
-                let l = if t <= 0.0 { (self.coast as f64 * t as f64).abs() } else { self.power as f64 * t as f64 };
-                Some((dw / (dw.abs() + 0.009999999776482582)) * (l + self.preload as f64))
-            }
-            _ => None,
         }
+    }
+
+    /// The 2WD axle step (20261209 FUN_142547d40): the rigid update
+    /// (FUN_142540a90) moves both shafts and the box by the engine's and both
+    /// tyres' torques over every inertia (`i_all`), then the diff
+    /// (FUN_142548dc0): case 0 the box speed to both shafts when |w_r -
+    /// w_box| < 0.1, |dw| < 0.1 and |T_l - T_r| <= the lock (diff[0x66]),
+    /// else FUN_14254b0f0; case 1 both to the box; cases 2 / 3
+    /// FUN_14254b0f0. FUN_14254b0f0 (L, I_l, I_r the shafts' +0x10): w_r +=
+    /// dt L / (I_l + I_r), w_l -= the same; w_l += dt (T_l - T_r) / (I_l +
+    /// I_r), w_r -= the same.
+    #[allow(clippy::too_many_arguments)]
+    fn axle_step(&self, dt: f64, t_in: f32, w: &mut [f64; 3], tl: f32, tr: f32, i_all: f64, i_shaft: f64) {
+        let d = dt * (t_in + tl + tr) as f64 / i_all;
+        for x in w.iter_mut() {
+            *x += d;
+        }
+        let dw = w[0] - w[1];
+        let snap = match self.kind {
+            0 => (w[1] - w[2]).abs() < 0.1 && dw.abs() < 0.1 && ((tl - tr) as f64).abs() <= self.lsd_lock(t_in, dw),
+            1 => true,
+            _ => false,
+        };
+        if snap {
+            (w[0], w[1]) = (w[2], w[2]);
+            return;
+        }
+        let Some(l) = self.torque(t_in, dw, tl, tr) else { return };
+        let s = i_shaft + i_shaft;
+        w[1] += dt * l / s;
+        w[0] -= dt * l / s;
+        w[0] += dt * (tl - tr) as f64 / s;
+        w[1] -= dt * (tl - tr) as f64 / s;
     }
 
     /// the plates' heat (FUN_1426804d0 then FUN_1426804f0), case 0 only
@@ -752,6 +807,20 @@ impl GDiff {
         let k = (speed / 80.0).min(1.0).max(0.0) * self.htc + 5.0;
         self.temp += k * (amb - self.temp) * self.surface * dt / self.cap;
     }
+}
+
+/// a 2WD axle input at t s: (axle torque in, N m; tyre mu left / right;
+/// loads left / right, N; road speed m/s; wheel speed at the start, rad/s)
+type PairIn = (f32, [f32; 2], [f32; 2], f32, f32);
+
+fn pair_scenarios() -> Vec<(&'static str, Box<dyn Fn(f32) -> PairIn>)> {
+    vec![
+        ("split-mu launch", Box::new(|t: f32| (if t < 0.2 { 0.0 } else { 2400.0 }, [1.2, 0.45], [4000.0, 4000.0], 0.5 + 4.0 * t, 1.5 / 0.33))),
+        ("cornering on power", Box::new(|t: f32| (if t < 0.5 { 150.0 } else { 900.0 }, [1.2, 1.2], [6500.0, 1400.0], 25.0, 25.0 / 0.33))),
+        ("coast in a corner", Box::new(|t: f32| (if t < 0.3 { 0.0 } else { -450.0 }, [1.1, 1.1], [2200.0, 5800.0], 30.0 - 3.0 * t, 30.0 / 0.33))),
+        ("on / off the gas", Box::new(|t: f32| (700.0 * (t * 6.0).sin(), [1.0, 0.9], [4800.0, 3000.0], 18.0, 18.0 / 0.33))),
+        ("straight, even", Box::new(|t: f32| (300.0 + 200.0 * t, [1.1, 1.1], [4000.0, 4000.0], 20.0 + t, 20.0 / 0.33))),
+    ]
 }
 
 /// the driveline twist FUN_142541b80 (clutch locked or slipping: `t` is
@@ -929,8 +998,88 @@ fn drivexc_driveline() {
                 }
                 wh.add(e.temp as f64, g.temp as f64, 1.0, || "4 s at 250 N m x 8 rad/s".into());
             }
-            if wl.e > 0.005 || wh.e > 0.005 {
-                notes.push(format!("{name} diff type {}: lock {:.3} % at {} | heat {:.3} % {}", g0.kind, wl.e * 100.0, wl.at, wh.e * 100.0, wh.at));
+            // the axle step itself on a 2WD car: two driven wheels on a
+            // simple explicit tyre, the box in 1st gear, the game's form
+            // (GDiff::axle_step) against the rig's (rigcar::axle_pair after
+            // its spin step), one 3 ms step at a time from the game's run;
+            // EpicyclicLSD / vectoring axles (no stock 2WD car) skipped
+            let mut wp = Worst::default();
+            let mut wo = Worst::default();
+            let (mut n_pair, mut n_edge) = (0usize, 0usize);
+            // (the rig drives all four only with traction >= 2, RigCar::new)
+            if name == "axle" && (p.awd.is_none() || p.traction < 2) && matches!(g0.kind, 0 | 1 | 2 | 3) {
+                let r1 = p.gears.first().copied().unwrap_or(3.0) * p.final_drive.max(1.0);
+                let ie_r = ((p.engine_inertia + p.clutch.inertia).max(0.05) * r1 * r1) as f64;
+                for it in [0.8f32, 1.6] {
+                    for (sc, f) in pair_scenarios() {
+                        let (mut g, mut e) = (g0.clone(), *e0);
+                        (g.temp, e.temp, g.ramp) = (25.0, 25.0, e.ramp);
+                        let dt = 0.003f32;
+                        let mut gw = [f(0.0).4 as f64; 3];
+                        let (mut el, mut er, mut ol, mut or);
+                        for i in 0..(3.0 / dt) as usize {
+                            let tt = i as f32 * dt;
+                            let (t_in, mu, fz, v, _) = f(tt);
+                            let tyre = |w: f32, k: usize| -> f32 {
+                                let slip = (w * 0.33 - v) / v.abs().max(2.0);
+                                -0.33 * mu[k] * fz[k] * (slip / 0.08).clamp(-1.0, 1.0)
+                            };
+                            // one step each from the game's state (the
+                            // explicit lock chatters around dw = 0, so two
+                            // free runs part on f32 / f64 rounding alone)
+                            (el, er, ol, or) = (gw[0] as f32, gw[1] as f32, gw[0] as f32, gw[1] as f32);
+                            // (the difference itself from the f64 state: a
+                            // Torsen's sign at dw ~ 1e-9 would read 0 in f32)
+                            let dg = (gw[0] - gw[1]) as f32;
+                            // the game
+                            let (tl, tr) = (tyre(gw[0] as f32, 0), tyre(gw[1] as f32, 1));
+                            // a step on the LSD's snap threshold (|dw| = 0.1,
+                            // |T_l - T_r| = lock) goes either way on
+                            // f32 / f64 rounding: counted, not compared
+                            let edge = g.kind == 0 && {
+                                let lk = g.lsd_lock(t_in, gw[0] - gw[1]);
+                                ((gw[0] - gw[1]).abs() - 0.1).abs() < 1e-5 || (((tl - tr) as f64).abs() - lk).abs() < 1e-4 * lk.max(1.0)
+                            };
+                            g.axle_step(dt as f64, t_in, &mut gw, tl, tr, 2.0 * it as f64 + ie_r, it as f64);
+                            // evoview's rig: the spin step on the tyre plus
+                            // half the engine, the same on the tyre alone,
+                            // then the pair
+                            let iw = it + 0.5 * ie_r as f32;
+                            let (tl, tr) = (tyre(el, 0), tyre(er, 1));
+                            let (sl, sr) = (el + dt / iw * (0.5 * t_in + tl), er + dt / iw * (0.5 * t_in + tr));
+                            let (ql, qr) = (el + dt / it * (0.5 * t_in + tl), er + dt / it * (0.5 * t_in + tr));
+                            let d0 = dg;
+                            let lock = e.lock_dw(t_in, tl, tr, d0);
+                            (el, er) = crate::rigcar::axle_pair(e.kind, lock, 0.5 * (sl + sr), d0 + (ql - el) - (qr - er), d0, tl, tr, it, dt);
+                            // evoview's old form
+                            let (tl, tr) = (tyre(ol, 0), tyre(or, 1));
+                            let (sl, sr) = (ol + dt / iw * (0.5 * t_in + tl), or + dt / iw * (0.5 * t_in + tr));
+                            let lock = e.lock_dw(t_in, tl, tr, sl - sr);
+                            (ol, or) = crate::rigcar::axle_pair_old(lock, sl, sr, iw, dt);
+                            let at = || format!("{sc} wheel inertia {it} t {tt:.3}");
+                            if edge {
+                                n_edge += 1;
+                                continue;
+                            }
+                            n_pair += 1;
+                            for (ev, gm) in [(el, gw[0]), (er, gw[1])] {
+                                wp.add(ev as f64, gm, 5.0, at);
+                            }
+                            wp.add((el - er) as f64, gw[0] - gw[1], 2.0, at);
+                            for (ev, gm) in [(ol, gw[0]), (or, gw[1])] {
+                                wo.add(ev as f64, gm, 5.0, at);
+                            }
+                            wo.add((ol - or) as f64, gw[0] - gw[1], 2.0, at);
+                        }
+                    }
+                }
+                println!("DRIVEXC {car}   axle pair type {}: {n_pair} steps ({n_edge} on the snap threshold), {:.4} % at {} | evoview's old form {:.2} % at {}", g0.kind, wp.e * 100.0, wp.at, wo.e * 100.0, wo.at);
+                if crate::rigcar::axle_diff_old() {
+                    wp = Worst::default();
+                }
+            }
+            if wl.e > 0.005 || wh.e > 0.005 || wp.e > 0.005 {
+                notes.push(format!("{name} diff type {}: lock {:.3} % at {} | heat {:.3} % {} | pair {:.3} % {}", g0.kind, wl.e * 100.0, wl.at, wh.e * 100.0, wh.at, wp.e * 100.0, wp.at));
             }
         }
         // the twist: the data's spring on the car's 3rd gear, an engine

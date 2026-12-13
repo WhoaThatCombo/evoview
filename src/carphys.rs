@@ -934,6 +934,14 @@ pub fn lut_f32(c: &[(f32, f32)], x: f32) -> f32 {
     c[c.len() - 1].1
 }
 
+/// EVOVIEW_TURBO_INLINE=1: the engine file's inline TurboData (f24) win
+/// over its turbos_to_load files (f29), as before; the game uses only the
+/// files (the car assembler, see `read_engine`)
+pub fn turbo_inline_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_TURBO_INLINE").is_ok_and(|v| v != "0"))
+}
+
 /// EVOVIEW_TURBO_LAG_OLD=1: the old instantaneous boost, linear in throttle
 pub fn turbo_lag_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2473,8 +2481,19 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
             m
         }).collect()
     };
-    // the .turbo files are the same TurboData; inline copies win when present
-    let mut turbos = inline;
+    // The car assembler (20261209 FUN_1418cd280, 20260907 FUN_14177daa0,
+    // "loadMessage in car assembler") copies the .carengine file over
+    // CarData.engine (CopyFrom), then clears EngineData.turbos (f24) and
+    // adds one TurboData per turbos_to_load path (f29), loaded from its
+    // file: the engine file's own inline turbos are never used. Seven cars'
+    // inline copies differ from their .turbo files (Alfa 75 Turbo Evo, RS 3,
+    // M2 Coupe, M8, SF-25, AMG GT2: lags, rpm_Ref, gammas; the RS 3's file
+    // has no max_boost and no wastegate, its controller sets the boost);
+    // the Junior's file has a turbo and no turbos_to_load (an EV either
+    // way). EVOVIEW_TURBO_INLINE=1: the inline copies win when present, as
+    // before.
+    let inline_old = turbo_inline_old();
+    let mut turbos = if inline_old { inline } else { Vec::new() };
     if turbos.is_empty() {
         for f in &files {
             if let Some(k) = vfs.find(f, None) {
@@ -2509,7 +2528,10 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
             }
         }
     }
-    p.turbos = turbos.into_iter().filter(|t| t.max_boost > 0.0 || !t.ctrl.is_empty()).collect();
+    // (a turbo whose only boost comes from its dynamic controller - the
+    // RS 3's file - is live too; the game keeps every record, those with
+    // no boost add nothing)
+    p.turbos = turbos.into_iter().filter(|t| t.max_boost > 0.0 || !t.ctrl.is_empty() || (!inline_old && !t.dyn_ctrl.is_empty())).collect();
 }
 
 impl Physics {

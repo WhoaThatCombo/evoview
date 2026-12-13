@@ -1161,11 +1161,24 @@ pub struct Tc {
     pub tc2: usize,
     timer: f32,
     pub mult: f32,
+    /// the step's own state (tc+0 active, tc+0x64 the stored multiplier)
+    active: bool,
+    stored: f32,
+}
+
+/// EVOVIEW_TC_FLOOR_OLD=1: evoview's TC as before - off under max(minSpeed,
+/// 1.5 m/s), and between its 1 / frequencyHz evaluations the last
+/// multiplier held whatever it was. The game (default): only minSpeedKmh,
+/// and between evaluations the multiplier is 1 unless the last one cut
+/// (<= 0.98), see `Tc::step`.
+pub fn tc_floor_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_TC_FLOOR_OLD").is_ok_and(|v| v != "0"))
 }
 
 impl Tc {
     pub fn read(d: &[u8], a: usize, b: usize) -> Tc {
-        let mut out = Tc { frequency: 50.0, mult: 1.0, level: 1, ..Default::default() };
+        let mut out = Tc { frequency: 50.0, mult: 1.0, stored: 1.0, level: 1, ..Default::default() };
         fields(d, a, b, |f, v| match f {
             7 => {
                 if let Some((x, y)) = v.range() {
@@ -1214,16 +1227,45 @@ impl Tc {
             return 1.0;
         }
         let Some(l) = self.levels.get(self.level.min(self.levels.len().saturating_sub(1))).copied() else { return 1.0 };
-        // a slip ratio means nothing at a standstill; with no minSpeedKmh in
-        // its data (the 296 GT3) the cut sat at 0 % and a stopped car could
-        // never pull away again
-        if l[0] <= 0.0 || speed < self.min_speed.max(1.5) {
-            self.mult = 1.0;
-            return 1.0;
-        }
-        self.timer += dt;
-        if self.frequency > 0.0 && self.timer < 1.0 / self.frequency {
-            return self.mult;
+        if tc_floor_old() {
+            // a slip ratio means nothing at a standstill; with no minSpeedKmh in
+            // its data (the 296 GT3) the cut sat at 0 % and a stopped car could
+            // never pull away again
+            if l[0] <= 0.0 || speed < self.min_speed.max(1.5) {
+                self.mult = 1.0;
+                return 1.0;
+            }
+            self.timer += dt;
+            if self.frequency > 0.0 && self.timer < 1.0 / self.frequency {
+                return self.mult;
+            }
+        } else {
+            // The game's step (20261209 FUN_1426336a0, 20260907
+            // FUN_142381b30) writes the engine's gas multiplier
+            // (engine+0x438 = car+0xfb8), which the engine step
+            // FUN_14262e920 resets to 1 after every use. Under minSpeedKmh
+            // (no other floor) it resets its timer and goes inactive,
+            // writing nothing: 1. Between its 1 / frequencyHz evaluations it
+            // writes its stored multiplier only while active (the last one
+            // <= 0.98): else 1. An evaluation with level data minSlip <= 0
+            // writes nothing.
+            if speed < self.min_speed {
+                self.timer = 0.0;
+                self.active = false;
+                self.mult = 1.0;
+                return 1.0;
+            }
+            self.timer += dt;
+            if self.frequency > 0.0 && self.timer < 1.0 / self.frequency {
+                self.mult = if self.active { self.stored } else { 1.0 };
+                return self.mult;
+            }
+            self.timer = 0.0;
+            if l[0] <= 0.0 {
+                self.active = false;
+                self.mult = 1.0;
+                return 1.0;
+            }
         }
         self.timer = 0.0;
         let t = if l[2] > 0.0 { (alpha.abs() / l[2]).clamp(0.0, 1.0) } else { 0.0 };
@@ -1237,6 +1279,8 @@ impl Tc {
             m = (1.0 - (x * x * (c + 1.0) - c)).clamp(0.0, 1.0);
         }
         self.mult = m;
+        self.stored = m;
+        self.active = m <= 0.98;
         m
     }
 }
