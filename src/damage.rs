@@ -200,9 +200,95 @@ pub fn zone4(v: &[f32]) -> [f32; 4] {
     o
 }
 
+/// The undertray's wear and fatigue, as the game keeps it (car+0x4c0, built
+/// by FUN_14220a950 / FUN_142407ef0). Its collision callback (FUN_14222c1f0)
+/// hands every contact of a box collider with the track to FUN_1424079b0:
+/// the contact point in the car's frame picks one of four zones by the
+/// signs of its x and z, and FUN_142407b30 books into it
+///
+///   wear  += 0.01 x |vt| x |vn x mass x 0.1| x dt      (FUN_1423f05d0; %)
+///   s      = 0.5 vn^2 x mass x 0.1 / (totalMass x 2.45)
+///   s > 5:    health = 0                               (FUN_1423f03e0)
+///   s >= 0.3: health -= 100 / N,  N = 1e7 x s^-b,  b = 7 / log10(5)
+///
+/// vt / vn: the sliding and the closing speed at the contact, m/s; mass:
+/// the car's as it stands, kg; totalMass: the car data's. The wear block's
+/// second rate (0.005 under 10 m/s) is zeroed when the car is built.
+/// FUN_142407e90 reads a zone as its wear % - 100 once its health is gone.
+///
+/// Nothing in the game reads it back but the car state's per-wheel record
+/// (FUN_142407e90 / FUN_142407ed0 beside the dampers' numbers there - the
+/// Undertray_Damage debug page): no aero, grip or penalty change. So here it
+/// is a counter and no more.
+#[derive(Clone, Copy, Debug)]
+pub struct Undertray {
+    /// wear per zone, % (FR, FL, RR, RL - the rig's wheel order)
+    pub wear: [f32; 4],
+    /// fatigue health per zone, 100 -> 0
+    pub health: [f32; 4],
+    /// the car data's totalMass x 2.45
+    scale: f32,
+}
+
+impl Undertray {
+    pub fn new(total_mass: f32) -> Undertray {
+        Undertray { wear: [0.0; 4], health: [100.0; 4], scale: total_mass.max(1.0) * 2.45 }
+    }
+
+    pub fn reset(&mut self) {
+        self.wear = [0.0; 4];
+        self.health = [100.0; 4];
+    }
+
+    /// One floor contact for one step: `x`, `z` the contact in the car's
+    /// frame (x left, z ahead, from the centre of mass).
+    pub fn contact(&mut self, x: f32, z: f32, vt: f32, vn: f32, mass: f32, dt: f32) {
+        if x == 0.0 || z == 0.0 {
+            return;
+        }
+        let i = if z > 0.0 { 0 } else { 2 } + if x > 0.0 { 1 } else { 0 };
+        let s = (0.5 * vn * vn * mass * 0.1 / self.scale).abs();
+        if s >= 0.3 {
+            if s > 5.0 {
+                self.health[i] = 0.0;
+            } else {
+                let n = 1.0e7f64 * (s as f64).powf(-(7.0 / 5.0f64.log10()));
+                self.health[i] -= (100.0 / n) as f32;
+            }
+        }
+        self.wear[i] += 0.01 * vt.abs() * (vn * mass * 0.1).abs() * dt;
+    }
+
+    /// What the game shows for a zone (FUN_142407e90), %.
+    pub fn shown(&self, i: usize) -> f32 {
+        if self.health[i] > 0.0 { self.wear[i] } else { 100.0 }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undertray_numbers() {
+        let mut u = Undertray::new(1400.0);
+        // a second of scraping at 180 km/h, closing at 5 cm/s, front left
+        for _ in 0..333 {
+            u.contact(0.5, 1.0, 50.0, 0.05, 1400.0, 0.003);
+        }
+        assert!((u.wear[1] - 0.01 * 50.0 * 7.0 * 0.003 * 333.0).abs() < 1e-3, "{:?}", u.wear);
+        assert_eq!(u.health, [100.0; 4]);
+        // s = 0.5 vn^2 x 0.1 / 2.45: 11 m/s is s 2.47, N = 1e7 x 2.47^-10.01
+        u.contact(-0.5, -1.0, 0.0, 11.0, 1400.0, 0.003);
+        let n = 1.0e7 * (0.5f64 * 121.0 * 0.1 / 2.45).powf(-(7.0 / 5.0f64.log10()));
+        assert!((100.0 - u.health[2] as f64 - 100.0 / n).abs() < 1e-3, "{:?} {n}", u.health);
+        assert!(u.health[2] < 100.0 && u.health[2] > 99.0);
+        // 16 m/s is s 5.2: gone, and the zone reads 100
+        u.contact(-0.5, -1.0, 0.0, 16.0, 1400.0, 0.003);
+        assert_eq!(u.health[2], 0.0);
+        assert_eq!(u.shown(2), 100.0);
+        assert!(u.shown(1) > 3.0 && u.shown(1) < 4.0);
+    }
 
     #[test]
     fn m4_numbers() {

@@ -60,6 +60,9 @@ pub struct Geometry {
     /// BasicSuspensionData (geometry f1): hub mass (kg), static camber (deg)
     pub hub_mass: f32,
     pub static_camber: f32,
+    /// BasicSuspensionData f4 toeOutLinear: the tie rod's body end moved
+    /// outboard, m (toe-out +)
+    pub toe_out_linear: f32,
 }
 
 impl Geometry {
@@ -86,7 +89,7 @@ impl Geometry {
     }
 
     fn empty() -> Self {
-        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0 }
+        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0 }
     }
     /// Kingpin (steering) axis at rest, left-wheel convention: lower ball
     /// joint -> upper ball joint / strut top. None for a rigid or unknown
@@ -238,6 +241,17 @@ pub struct Physics {
     /// per axle from the setup's TyreAlignment (f4: 2 camber, 3 toe,
     /// 5 static_camber), degrees; None = not in the setup. Toe + = toe-in
     pub align: [Option<(f32, f32)>; 2],
+    /// what the game puts into the hub at its design point (FUN_142231810:
+    /// susp+0x98 static_camber f5, susp+0xa0 toe_out_linear f6): degrees,
+    /// metres of tie-rod travel (toe-out +). `align` is where the linkage
+    /// takes them at ride height
+    pub align_design: [Option<(f32, f32)>; 2],
+    /// GeneralCarData f10 / f11 pickupFrontHeight / pickupRearHeight: the
+    /// ride-height points' y from the centre of mass (at x 0, the axle's z)
+    pub pickup_h: [f32; 2],
+    /// GeneralCarData f18 bodyMeshOffset: the body mesh on the chassis body
+    /// (position from the centre of mass, pitch rad, nose down +)
+    pub mesh_offset: Option<(Vec3, f32)>,
     pub gearbox: Gearbox,
     pub clutch: Clutch,
     /// CarData f7 ElectronicsData f2 (None: the car has no ABS)
@@ -350,6 +364,7 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
             1 => {
                 g.hub_mass = f32_of(d, m.0, m.1, 3).unwrap_or(0.0);
                 g.static_camber = f32_of(d, m.0, m.1, 5).unwrap_or(0.0);
+                g.toe_out_linear = f32_of(d, m.0, m.1, 4).unwrap_or(0.0);
             }
             // double wishbone (2) and DW + coilover (8): same first 8 fields
             2 | 8 => {
@@ -982,6 +997,15 @@ fn damper_lut(vfs: &mut Vfs, list: &str, bump: f32, rebound: f32, fast_bump: f32
 /// Put a setup on the car, field by field. Values outside what any car
 /// could run are skipped (and noted), so a setup from another car or game
 /// build cannot put NaN or a zero spring into the physics.
+/// The hubs hang at the data's design points and the springs' travel counts
+/// from there, as the game builds them (rigcar::RigCar::new);
+/// EVOVIEW_RIG_DESIGN=0: the wheels' mesh centres as the car's rest, as
+/// before.
+pub fn design_ride() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_RIG_DESIGN").map_or(true, |v| v != "0"))
+}
+
 fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
     let (mut skipped, mut lut_miss) = (Vec::new(), Vec::new());
     let mut ok = |v: Option<f32>, lo: f32, hi: f32, what: &str| -> Option<f32> {
@@ -1087,6 +1111,9 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             // tie-rod offset that gives it
             let toe = ok(Some(u[3].unwrap_or(0.0)), -5.0, 5.0, "toe").unwrap_or(0.0);
             p.align[ax] = Some((cam, toe));
+            if let Some(c) = ok(u[5], -12.0, 6.0, "static camber") {
+                p.align_design[ax] = Some((c, ok(u[6], -0.05, 0.05, "toe out linear").unwrap_or(p.geo[ax].toe_out_linear)));
+            }
             if let Some(v) = ok(u[1], 5.0, 60.0, "tyre pressure") {
                 p.pressure[ax] = Some(v);
             }
@@ -1803,6 +1830,9 @@ impl Physics {
             brake_base: 0.0,
             pressure: [None; 2],
             ride_h: [None; 2],
+            align_design: [None; 2],
+            pickup_h: [0.0; 2],
+            mesh_offset: None,
             wing: [None; 2],
             damper_lut: [None, None],
             user_setup: String::new(),
@@ -1843,6 +1873,12 @@ impl Physics {
                     if let Some(r) = sub(&d, s, e, 9) {
                         let b = v3(&d, r.0, r.1);
                         if b.min_element() > 0.1 { p.body_box = b; }
+                    }
+                    p.pickup_h = [f32_of(&d, s, e, 10).unwrap_or(0.0), f32_of(&d, s, e, 11).unwrap_or(0.0)];
+                    if let Some(r) = sub(&d, s, e, 18) {
+                        let pos = sub(&d, r.0, r.1, 1).map_or(Vec3::ZERO, |q| v3(&d, q.0, q.1));
+                        let rot = sub(&d, r.0, r.1, 2).map_or(Vec3::ZERO, |q| v3(&d, q.0, q.1));
+                        p.mesh_offset = Some((pos, rot.x.to_radians()));
                     }
                 }
                 2 => fields(&d, s, e, |g, w| match (g, w) {
