@@ -55,14 +55,28 @@ impl BumpStop {
         BumpStop { range: g(1), reference: g(2), force: g(3), gamma: g(4), length: g(5), damping: g(6) }
     }
 
-    /// force at `depth` metres into the stop (fn 0x1421f3280)
+    /// force at `depth` metres into the stop (fn 0x1421f3280; 20261209
+    /// FUN_142689750): force x (depth / reference)^gamma, the depth held at
+    /// the stop's length when that is > 0 (the stop is solid past it: its
+    /// force stops growing), gamma as it is (0 = a constant force).
+    /// EVOVIEW_STOP_CAP_OLD=1: no length cap, gamma 0 read as 1 (as before)
     fn push(&self, depth: f32) -> f32 {
         if self.force > 0.0 && self.reference > 0.0 {
-            self.force * (depth / self.reference).powf(if self.gamma > 0.0 { self.gamma } else { 1.0 })
+            if stop_cap_old() {
+                return self.force * (depth / self.reference).powf(if self.gamma > 0.0 { self.gamma } else { 1.0 });
+            }
+            let d = if self.length > 0.0 { self.length.min(depth) } else { depth };
+            self.force * (d / self.reference).powf(self.gamma)
         } else {
             0.0
         }
     }
+}
+
+/// EVOVIEW_STOP_CAP_OLD=1: bump stops without the 20261209 length cap
+pub fn stop_cap_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_STOP_CAP_OLD").is_some())
 }
 
 /// DampersData: slow / fast bump and rebound, N per m/s, and the speeds
