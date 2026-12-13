@@ -413,6 +413,14 @@ pub struct RigCar {
     reverse: f32,
     final_drive: f32,
     idle: f32,
+    /// the engine's peak power (W) as the game works it out at the load
+    /// (engine+0x440, Physics::max_power)
+    pmax: f32,
+    /// time into the current 3 ms physics step (the engine's state runs
+    /// once per step, on its first substep)
+    eng_phase: f32,
+    /// this substep is the first of its 3 ms physics step
+    first_sub: bool,
     limiter: f32,
     engine_inertia: f32,
     pub aero: [f32; 3],
@@ -1008,7 +1016,10 @@ impl RigCar {
                 })
             },
             brake_wear: env_t("EVOVIEW_BRAKE_WEAR", 1.0),
-            rho: 1.2922 - 0.0041 * env_t("EVOVIEW_AIR_T", 25.0) - 0.0001333 * env_t("EVOVIEW_ALT", 0.0),
+            // the air's density (FUN_1424fe590): 1.2922 - 0.0041 x ambient -
+            // 0.0001333 x altitude, at the PhysicsEngine's 26 C ambient
+            // (EVOVIEW_ENV_T_OLD=1 or EVOVIEW_RHO_OLD=1: evoview's old 25 C)
+            rho: 1.2922 - 0.0041 * env_t("EVOVIEW_AIR_T", if crate::envc::var_os("EVOVIEW_ENV_T_OLD").is_some() || crate::envc::var_os("EVOVIEW_RHO_OLD").is_some() { 25.0 } else { 26.0 }) - 0.0001333 * env_t("EVOVIEW_ALT", 0.0),
             thr_state: 0.0,
             lim_cut: None,
             wakes: Vec::new(),
@@ -1022,6 +1033,9 @@ impl RigCar {
             final_drive: if p.final_drive > 0.0 { p.final_drive } else { 3.9 },
             idle: p.idle_rpm.max(500.0),
             limiter: p.limiter_rpm.max(3000.0),
+            pmax: p.max_power(),
+            eng_phase: 0.0,
+            first_sub: true,
             engine_inertia: if p.engine_inertia > 0.0 { p.engine_inertia } else { 0.15 },
             aero,
             aero_maps: None,
@@ -2009,39 +2023,10 @@ impl RigCar {
         (0..4).map(|k| self.c[k].omega * s[k]).sum::<f32>()
     }
 
-    fn substep(&mut self, ground: &Ground, dt: f32) {
-        let r = self.rot();
-        let (fw, up) = (r * Vec3::Z, r * Vec3::Y);
-        // the keyboard's automatic reverses on the brake key; a driver who
-        // picked R (paddles, H gate) uses the pedals as they are
-        let reversing = self.gear < 0 && self.auto_now;
-        let (drive_in, brake_in) = if reversing { (self.brk, self.thr) } else { (self.thr, self.brk) };
-
-        // ---- engine, clutch, box (the game's clutch: slip torque
-        // -dw / (|dw| + 4) x max_torque x e; locked once e = 1 and the two
-        // sides are within 10 %)
-        let tau = std::f32::consts::TAU;
-        // mid-change: neutral, or a DCT's blend of the two ratios
-        // (FUN_1422e7c20, has_dual_clutch: (1 - f) old + f new)
-        let ratio = match self.shift {
-            Some((to, left, _)) if self.gb.dual_clutch && !dct_neutral() => {
-                let f = (1.0 - left / self.shift_len.max(1e-4)).clamp(0.0, 1.0);
-                (1.0 - f) * self.gear_ratio(self.shift_from) + f * self.gear_ratio(to)
-            }
-            Some(_) => 0.0,
-            None => self.ratio(),
-        };
-        let w_in = self.driven_omega() * ratio;
-        let rpm = self.engine_w * 60.0 / tau;
-        // throttle: the driver's, cut for an upshift, blipped for a downshift,
-        // plus the idle hold below idle. Below idle the torque is read at
-        // idle: the 296 GT3's map is 0 at half idle, and an engine bogged
-        // there sat frozen at full throttle with the clutch open
-        // the engine's own throttle (FUN_14237cf20): the map's response
-        // curve, its lag, then the limiter - a timed one cuts for
-        // limiterCycles 3 ms steps, a hysteretic one until the revs fall
-        // hysteresis_RPM below it
-        let pedal = drive_in.clamp(0.0, 1.0);
+    /// The engine's 3 ms state (FUN_14262e920): the map's response to the
+    /// gas and its lag, the limiter's cut, the TC's multiplier and the
+    /// launch control's cut, all into the throttle state
+    fn engine_state(&mut self, pedal: f32, rpm: f32, dt: f32) {
         let (target, rate_up, rate_dn) = match self.phys.maps.get(self.phys.map_ix) {
             Some(m) => (m.response(pedal, rpm, self.limiter), m.rate_up, m.rate_dn),
             None => (pedal, 1e9, 1e9),
@@ -2049,7 +2034,7 @@ impl RigCar {
         let k = (dt * if target <= self.thr_state { rate_dn } else { rate_up }).clamp(0.0, 1.0);
         self.thr_state += k * (target - self.thr_state);
         if self.limiter > 0.0 && rpm > self.limiter {
-            self.lim_cut = Some(self.phys.limiter_cycles as f32 * DT);
+            self.lim_cut = Some(self.phys.limiter_steps() as f32 * DT);
         }
         if let Some(left) = self.lim_cut {
             self.thr_state = 0.0;
@@ -2062,24 +2047,93 @@ impl RigCar {
                 self.lim_cut = if l > 1e-6 { Some(l) } else { None };
             }
         }
+        // EVOVIEW_TC_LAG_OLD=1: the TC's multiplier on the throttle only,
+        // the lag state left as it was
+        if !tc_lag_old() {
+            self.thr_state *= self.tc_mult;
+        }
         // the launch control's cut (the engine's counter at +0x374: the
         // throttle state zeroed while it runs down)
         if self.lc_cut > 1e-6 {
             self.thr_state = 0.0;
             self.lc_cut -= dt;
         }
-        let mut throttle = self.thr_state * self.tc_mult;
-        // the upshift cut (gas_cut_off_level) above 5 km/h
+    }
+
+    /// The engine for one step (the game's drivetrain engine call
+    /// FUN_14254b190 -> engine step FUN_14262e920 -> ICE step FUN_14262f160):
+    /// the throttle from the pedal, the torque at the crank. Returns the
+    /// torque and the throttle the torque was made at.
+    fn engine_step(&mut self, drive_in: f32, rpm: f32, dt: f32) -> (f32, f32) {
+        // throttle: the driver's, cut for an upshift, blipped for a downshift,
+        // plus the idle hold below idle. Below idle the torque is read at
+        // idle: the 296 GT3's map is 0 at half idle, and an engine bogged
+        // there sat frozen at full throttle with the clutch open
+        // the engine's own throttle (FUN_14237cf20): the map's response
+        // curve, its lag, then the limiter - a timed one cuts for
+        // limiterCycles 3 ms steps, a hysteretic one until the revs fall
+        // hysteresis_RPM below it
         let kmh = self.speed().abs() * 3.6;
-        if self.cut_left > 0.0 && kmh > 5.0 {
-            throttle = throttle.min(self.gb.gas_cut.max(0.0));
+        // the game's input gas (the drivetrain's engine call FUN_14254b190):
+        // the car's gas - the auto-blip (FUN_14268f300) has already raised it
+        // to its profile - cut to gas_cut_off_level while the upshift cut
+        // runs above 5 km/h. Both go through the map and its lag below.
+        // EVOVIEW_GAS_PIPE_OLD=1: both on the lagged throttle, as before
+        let pipe = !gas_pipe_old();
+        let blip = match (self.shift, self.blip_t) {
+            (Some((to, _, false)), Some(t)) if to > 0 && kmh >= 5.0 && (self.gb.blip_electronic || self.assists.blip) && !self.gb.blip.is_empty() =>
+                Some(rate_curve(&self.gb.blip, t * 1000.0).clamp(0.0, 1.0)),
+            _ => None,
+        };
+        let cut = (self.cut_left > 0.0 && kmh > 5.0).then(|| self.gb.gas_cut.max(0.0));
+        let mut pedal = drive_in.clamp(0.0, 1.0);
+        if pipe {
+            if let Some(b) = blip {
+                pedal = pedal.max(b);
+            }
+            // (at 5 km/h or under the cut leaves no gas at all)
+            if self.cut_left > 0.0 {
+                pedal = cut.map_or(0.0, |c| pedal.min(c));
+            }
         }
-        // the downshift blip (FUN_1423fd2c0): gas = max(gas, profile(t))
-        // while the change runs, above 5 km/h, into a gear; an electronic
-        // box always, any other only with the auto-blip assist
-        if let (Some((to, _, false)), Some(t)) = (self.shift, self.blip_t) {
-            if to > 0 && kmh >= 5.0 && (self.gb.blip_electronic || self.assists.blip) && !self.gb.blip.is_empty() {
-                throttle = throttle.max(rate_curve(&self.gb.blip, t * 1000.0).clamp(0.0, 1.0));
+        // the engine step FUN_14262e920: the map's response (FUN_14262c690,
+        // against the limiter as the int the data has), its lag, then the
+        // limiter - a timed one cuts for (1000 / limiterCycles) / 3 steps
+        // (50 with none; the loader FUN_14262cea0, 20260907 FUN_14237b590),
+        // a hysteretic one until the revs fall hysteresis_RPM below it; then
+        // the gas multiplier the TC wrote (engine+0x438) goes into the lag
+        // state itself
+        //
+        // The game runs all of this - the map, the lag, the limiter, the TC's
+        // multiplier, the turbos' controllers and spool (fixed dt 0.003 in
+        // FUN_14262f5a0) - once per 3 ms physics step; the rig's 1.5 ms
+        // substeps ran it twice, which made each lag (k = dt x rate,
+        // clamped to 1) and each controller filter (k = 0.003 x rate per
+        // call) differ and applied the TC cut twice. Here it runs on the
+        // first substep of each 3 ms with the game's step and holds between;
+        // the torque is still worked out every substep from the revs.
+        // EVOVIEW_ENGINE_SUBSTEP_OLD=1: every substep with its own dt
+        self.first_sub = self.eng_phase <= 1e-6;
+        let tick = engine_substep_old() || self.first_sub;
+        let gdt = if engine_substep_old() { dt } else { DT };
+        self.eng_phase += dt;
+        if self.eng_phase >= DT - 1e-6 {
+            self.eng_phase = 0.0;
+        }
+        if tick {
+            self.engine_state(pedal, rpm, gdt);
+        }
+        let mut throttle = if tc_lag_old() { self.thr_state * self.tc_mult } else { self.thr_state };
+        if !pipe {
+            // the upshift cut (gas_cut_off_level) above 5 km/h
+            if let Some(c) = cut {
+                throttle = throttle.min(c);
+            }
+            // the downshift blip (FUN_1423fd2c0): gas = max(gas, profile(t))
+            // while the change runs, above 5 km/h, into a gear; an electronic
+            // box always, any other only with the auto-blip assist
+            if let Some(b) = blip {
+                throttle = throttle.max(b);
             }
         }
         // the coast curve as the data has it (FUN_14237cf20 reads it at the
@@ -2101,7 +2155,7 @@ impl RigCar {
             throttle = throttle.max(((self.idle - rpm) / (0.25 * self.idle)).clamp(0.0, cap));
         }
         self.limiter_hit = self.lim_cut.is_some();
-        if self.turbo_ctrl.iter().any(|c| c.is_some()) {
+        if tick && self.turbo_ctrl.iter().any(|c| c.is_some()) {
             let inp = self.ctrl_inputs();
             for (i, c) in self.turbo_ctrl.iter_mut().enumerate() {
                 self.turbo_target[i] = c.as_mut().map(|c| c.step(&inp));
@@ -2109,7 +2163,7 @@ impl RigCar {
         }
         // the wastegate controllers, in the same loop in the game
         // (FUN_14237da90: an entry flagged wastegate writes turbo+0x90)
-        if self.wg_ctrl.iter().any(|c| c.is_some()) {
+        if tick && self.wg_ctrl.iter().any(|c| c.is_some()) {
             let inp = self.ctrl_inputs();
             for (i, c) in self.wg_ctrl.iter_mut().enumerate() {
                 if let Some(c) = c.as_mut() {
@@ -2125,7 +2179,8 @@ impl RigCar {
         // FUN_1424b1200); the torque reads the filtered boost.
         // EVOVIEW_TURBO_LAG_OLD=1: the old instantaneous boost
         let lag = !crate::carphys::turbo_lag_old() && !self.phys.turbos.is_empty();
-        if lag {
+        if lag && tick {
+            let dt = gdt;
             let gas = if self.running { throttle } else { 0.0 };
             let mut sum = 0.0;
             for (i, t) in self.phys.turbos.iter().enumerate() {
@@ -2165,7 +2220,22 @@ impl RigCar {
         } else {
             -rate_curve(&self.phys.coast, rpm).abs()
         };
-        let mut te = if self.limiter_hit { coast } else { on + (coast + ers_regen) * (1.0 - throttle) };
+        // a power-based map (types 1 / 2) asks for a share of the engine's
+        // peak power rather than of its torque (FUN_14262c3f0 /
+        // FUN_14262c490 from the ICE step FUN_14262f160)
+        let map = self.phys.maps.get(self.phys.map_ix).filter(|m| (m.kind == 1 || m.kind == 2) && !crate::carphys::map_types_old());
+        let mut te = if self.limiter_hit {
+            coast
+        } else if let (Some(m), true) = (map, self.running) {
+            let full = if lag {
+                self.phys.engine_torque_boost(rpm.max(self.idle), 1.0, self.turbo_boost).unwrap_or(400.0)
+            } else {
+                self.phys.engine_torque_with(rpm.max(self.idle), 1.0, &self.turbo_target).unwrap_or(400.0)
+            };
+            m.torque(rpm, throttle, full, coast, self.pmax) + ers_regen * (1.0 - throttle)
+        } else {
+            on + (coast + ers_regen) * (1.0 - throttle)
+        };
         if !self.running {
             te = if start_old() {
                 // evoview's old: a dead engine drags at 1.5 x |coast|,
@@ -2219,6 +2289,38 @@ impl RigCar {
         if self.battery.is_none() {
             self.burn_fuel(rpm, te, dt);
         }
+        (te, throttle)
+    }
+
+    fn substep(&mut self, ground: &Ground, dt: f32) {
+        let r = self.rot();
+        let (fw, up) = (r * Vec3::Z, r * Vec3::Y);
+        // the keyboard's automatic reverses on the brake key; a driver who
+        // picked R (paddles, H gate) uses the pedals as they are
+        let reversing = self.gear < 0 && self.auto_now;
+        let (drive_in, brake_in) = if reversing { (self.brk, self.thr) } else { (self.thr, self.brk) };
+
+        // ---- engine, clutch, box (the game's clutch: slip torque
+        // -dw / (|dw| + 4) x max_torque x e; locked once e = 1 and the two
+        // sides are within 10 %)
+        let tau = std::f32::consts::TAU;
+        // mid-change: neutral, or a DCT's blend of the two ratios
+        // (FUN_1422e7c20, has_dual_clutch: (1 - f) old + f new). The game
+        // (20261209 FUN_142549860) blends only out of a forward gear (gear
+        // index >= 2) and into a gear: from neutral or reverse, or into
+        // neutral, the box sits in neutral until the change is done
+        // (EVOVIEW_DCT_BLEND_OLD=1: blend every change)
+        let ratio = match self.shift {
+            Some((to, left, _)) if self.gb.dual_clutch && !dct_neutral() && (dct_blend_old() || (self.shift_from >= 1 && to != 0)) => {
+                let f = (1.0 - left / self.shift_len.max(1e-4)).clamp(0.0, 1.0);
+                (1.0 - f) * self.gear_ratio(self.shift_from) + f * self.gear_ratio(to)
+            }
+            Some(_) => 0.0,
+            None => self.ratio(),
+        };
+        let w_in = self.driven_omega() * ratio;
+        let rpm = self.engine_w * 60.0 / tau;
+        let (te, throttle) = self.engine_step(drive_in, rpm, dt);
         let ie_eng = self.engine_inertia + self.cl.inertia;
         let e = self.clutch_e;
         // the box input's speed: the wheels' through the ratio, plus what the
@@ -2241,7 +2343,10 @@ impl RigCar {
                 let w = if ratio == 0.0 {
                     t.reset();
                     self.driven_omega() * ratio
-                } else if self.shift.is_some() || (self.lc.as_ref().map_or(false, |l| l.state == 2) && !lc_torsion()) {
+                } else if self.shift.is_some() || (self.lc.as_ref().map_or(false, |l| l.state == 2) && !lc_torsion()) || (!twist_substep_old() && !self.first_sub) {
+                    // (the game steps the twist once per 3 ms physics step;
+                    // on the rig's second 1.5 ms substep it holds.
+                    // EVOVIEW_TWIST_SUBSTEP_OLD=1: a step every substep)
                     w_in
                 } else {
                     let dw = self.engine_w - w_in;
@@ -2277,7 +2382,8 @@ impl RigCar {
                     // wheel-side change taken inside the step, as first ported)
                     let implicit = if old { !explicit_torsion() } else { implicit_torsion() };
                     let tyre_g = if implicit { tyre_g } else { 0.0 };
-                    let (_, d_wheel) = t.step(dt as f64, self.tc_mult <= 0.98, t_in, t_w, i_w, ie_eng as f64, ratio / fin, fin, tyre_g, old);
+                    let tdt = if twist_substep_old() { dt } else { DT };
+                    let (_, d_wheel) = t.step(tdt as f64, self.tc_mult <= 0.98, t_in, t_w, i_w, ie_eng as f64, ratio / fin, fin, tyre_g, old);
                     for k in 0..4 {
                         if sh[k] > 0.0 {
                             self.c[k].omega += d_wheel as f32;
@@ -4481,6 +4587,22 @@ fn stall_latch() -> bool {
 
 /// EVOVIEW_COAST_ABS=1: the coast curve as a drag only (-|coast|) with
 /// evoview's own idle-hold throttle, as before the signed coast
+/// EVOVIEW_GAS_PIPE_OLD=1: the upshift cut and the downshift blip act on
+/// the lagged throttle (evoview's first form), not on the gas going into
+/// the throttle map and its lag (the game, FUN_14254b190)
+fn gas_pipe_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_GAS_PIPE_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_TC_LAG_OLD=1: the TC's gas multiplier scales the throttle only;
+/// the game (FUN_14262e920) multiplies the lag state itself, so a cut is
+/// given back at the map's lag_up rate
+fn tc_lag_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_TC_LAG_OLD").is_ok_and(|v| v != "0"))
+}
+
 fn coast_abs() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_COAST_ABS").is_ok_and(|v| v != "0"))
@@ -5747,6 +5869,28 @@ fn pedal_dips() -> bool {
 
 /// EVOVIEW_DCT_NEUTRAL=1: a DCT drops to neutral through a change as a
 /// sequential box does (the old evoview behaviour).
+/// EVOVIEW_ENGINE_SUBSTEP_OLD=1: the engine's throttle state, limiter, TC
+/// multiplier, turbo controllers and spool step on every 1.5 ms substep
+/// with its dt, not once per 3 ms game step
+fn engine_substep_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_ENGINE_SUBSTEP_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_TWIST_SUBSTEP_OLD=1: the driveline twist steps on every 1.5 ms
+/// substep; the game (FUN_142541b80) steps it once per 3 ms physics step
+fn twist_substep_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_TWIST_SUBSTEP_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_DCT_BLEND_OLD=1: a DCT blends the ratios through every change,
+/// also out of neutral / reverse and into neutral
+fn dct_blend_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_DCT_BLEND_OLD").is_ok_and(|v| v != "0"))
+}
+
 fn dct_neutral() -> bool {
     crate::envc::var_os("EVOVIEW_DCT_NEUTRAL").is_some()
 }
@@ -6544,3 +6688,7 @@ mod slip_tests {
         assert_eq!(wake_factor(&[a, b], at), wake_factor(&[b], at).min(wake_factor(&[a], at)));
     }
 }
+
+#[cfg(test)]
+#[path = "drivexc.rs"]
+mod drivexc;
