@@ -63,6 +63,9 @@ pub struct Corner {
     pub fx: f32,
     pub fy: f32,
     pub mz: f32,
+    /// the tyre's d torque / d spin at the last solve, N m s / rad (0 in
+    /// the air)
+    pub spin_g: f32,
     /// world wheel centre
     pub hub: Vec3,
     pub on_ground: bool,
@@ -124,6 +127,8 @@ pub struct RigCar {
     shift: Option<(i32, f32, bool)>,
     shift_from: i32,
     shift_len: f32,
+    /// when the automatic box last went up a gear (rig time, s)
+    auto_up_t: f32,
     cut_left: f32,
     /// seconds into a downshift's throttle blip (AutoBlip, car+0x78e8)
     blip_t: Option<f32>,
@@ -244,6 +249,17 @@ pub struct RigCar {
     /// eLSD lock controllers front / centre / rear and their last output
     lock_ctrl: [Option<crate::evophys::DynCtrl>; 3],
     lock_max_between: bool,
+    /// the driveline's twist (FUN_1422dff90); EVOVIEW_NO_TORSION=1 drops it
+    pub torsion: Option<crate::evophys::Torsion>,
+    /// the car data's box colliders (the floor on the ground,
+    /// floor_ground()); EVOVIEW_NO_BOXES=1 drops them
+    boxes: Vec<crate::carphys::BoxCollider>,
+    /// floor contacts solved so far
+    pub floor_hits: u32,
+    /// the boxes raised along the body's up, m, and the time left before
+    /// they are measured and switched on (floor_ground())
+    pub floor_lift: f32,
+    floor_wait: f32,
     pub lock_out: [Option<f32>; 3],
     /// each turbo's boost controller, stepped (EVOVIEW_TURBO_STATIC: the
     /// old static estimate)
@@ -442,6 +458,7 @@ impl RigCar {
             clutch_locked: false,
             shift: None,
             shift_from: 1,
+            auto_up_t: -10.0,
             shift_len: 0.0,
             cut_left: 0.0,
             blip_t: None,
@@ -532,6 +549,11 @@ impl RigCar {
             awd: p.awd.clone().filter(|_| p.traction >= 2 && crate::envc::var_os("EVOVIEW_NO_AWD").is_none()),
             lock_ctrl: if crate::envc::var_os("EVOVIEW_NO_ELSD").is_none() { p.lock_ctrl.clone() } else { [None, None, None] },
             lock_max_between: p.lock_max_between,
+            torsion: p.torsion.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_TORSION").is_none()),
+            boxes: if crate::envc::var_os("EVOVIEW_NO_BOXES").is_none() { p.box_colliders.clone() } else { Vec::new() },
+            floor_hits: 0,
+            floor_lift: 0.0,
+            floor_wait: 1.0,
             lock_out: [None; 3],
             turbo_ctrl: p.turbos.iter().map(|t| Some(t.dyn_ctrl.clone()).filter(|c| !c.is_empty() && crate::envc::var_os("EVOVIEW_TURBO_STATIC").is_none())).collect(),
             turbo_target: vec![None; p.turbos.len()],
@@ -636,6 +658,8 @@ impl RigCar {
         self.w = Vec3::ZERO;
         self.acc_prev = Vec3::ZERO;
         self.fx_v = Vec3::ZERO;
+        self.floor_lift = 0.0;
+        self.floor_wait = 1.0;
         for k in 0..4 {
             self.c[k].x = self.x_static[k];
             self.c[k].xv = 0.0;
@@ -1078,14 +1102,24 @@ impl RigCar {
                     // current gear bogs - a spinning launch otherwise shifts
                     // 1-2-1 forever, the clutch open through every change
                     let road = (self.speed().abs() / self.tyre[1].map_or(0.33, |t| t.radius).max(0.1)) * 60.0 / std::f32::consts::TAU;
-                    let cur = wheel.max(road) * self.gear_ratio(self.gear).abs();
+                    // (the box input's revs: with a twisting driveline the
+                    // wheels swing about them, and the hop after a clutch
+                    // dump read as the limiter - up at 17 km/h, 1-2-1 again)
+                    let twist = self.torsion.as_ref().map_or(0.0, |t| t.root()) * 60.0 / std::f32::consts::TAU;
+                    let cur = (wheel * self.gear_ratio(self.gear).abs() + twist).max(road * self.gear_ratio(self.gear).abs());
                     if cur > self.limiter * 0.95 && (self.gear as usize) < self.gears.len() {
                         self.request(self.gear + 1);
+                        self.auto_up_t = self.t;
                     } else if self.gear > 1 {
                         let down = self.gears[self.gear as usize - 2] * self.final_drive;
                         if road * down < self.limiter * 0.6 && cur < (self.idle * 1.3).max(self.limiter * 0.25) {
                             self.request(self.gear - 1);
                         } else if self.speed().abs() > 8.0 && !crate::trackdrive::downshift_old()
+                            // (nor in the second after going up on the gas:
+                            // a twisting driveline's wheels swing below the
+                            // road's revs as the clutch bites, and the box
+                            // went 1-2-1 at 42 km/h for good - 288 GTO)
+                            && !(self.torsion.is_some() && c.throttle > 0.5 && self.t - self.auto_up_t < 1.0)
                             && cur * self.gear_ratio(self.gear - 1) / self.gear_ratio(self.gear).max(1e-3) < self.limiter * crate::trackdrive::downshift_at()
                             && cur < self.limiter * 0.7 {
                             // rolling: down once the lower gear is back under
@@ -1348,7 +1382,58 @@ impl RigCar {
         self.torque = te;
         let ie_eng = self.engine_inertia + self.cl.inertia;
         let e = self.clutch_e;
+        // the box input's speed: the wheels' through the ratio, plus what the
+        // driveline's twist has put on the engine's side
+        if let Some(t) = self.torsion.as_mut() {
+            t.set_gear(ratio / self.final_drive);
+        }
+        let w_in = w_in + self.torsion.as_ref().map_or(0.0, |t| t.root());
         let locked_now = ratio != 0.0 && e >= 1.0 && (w_in - self.engine_w).abs() <= 0.1 * self.engine_w.abs().max(1.0);
+        // ---- driveline torsion (FUN_1422dff90, called ahead of the rigid
+        // update): out of gear the state is zeroed; a DCT's blend holds it
+        // (drivetrain +0x9b8 < 1); else one step, driven by the engine's
+        // torque (locked) or the clutch's slip torque, and by the driven
+        // wheels' ground torque. The game also skips it while launch control
+        // runs (none here) and stiffens the damping to 0.9 for 0.15 s after
+        // the TC cut (or a driving aid, none here).
+        let w_in = match self.torsion.take() {
+            Some(mut t) => {
+                let w = if ratio == 0.0 {
+                    t.reset();
+                    self.driven_omega() * ratio
+                } else if self.shift.is_some() {
+                    w_in
+                } else {
+                    let dw = self.engine_w - w_in;
+                    let t_in = if locked_now { te } else { dw / (dw.abs() + 4.0) * -self.cl.max_torque * e };
+                    let sh = self.driven();
+                    let (mut t_w, mut i_w) = (0.0f64, if self.gb.inertia > 0.0 { self.gb.inertia } else { 0.01 } as f64);
+                    let mut tyre_g = 0.0f64;
+                    for k in 0..4 {
+                        if sh[k] > 0.0 {
+                            tyre_g += self.c[k].spin_g as f64;
+                            t_w -= (self.c[k].fx * self.radius(k)) as f64;
+                            i_w += self.tyre[k / 2].map_or(1.0, |t| t.inertia) as f64;
+                        }
+                    }
+                    let fin = self.final_drive;
+                    let (_, d_wheel) = t.step(dt as f64, self.tc_mult <= 0.98, t_in, t_w, i_w, ie_eng as f64, ratio / fin, fin, if explicit_torsion() { 0.0 } else { tyre_g });
+                    for k in 0..4 {
+                        if sh[k] > 0.0 {
+                            self.c[k].omega += d_wheel as f32;
+                        }
+                    }
+                    if crate::envc::var_os("EVOVIEW_TORSION_DBG").is_some() {
+                        eprintln!("TORSION t {:.3} locked {locked_now} e {e:.2} thr {throttle:.2} te {te:.0} t_in {t_in:.0} t_w {t_w:.0} gear {:.2} x {:+.2} deg v {:+.2} d_wheel {:+.3} off {:+.1} rpm, engine {:.0} rpm box in {:.0} rpm",
+                                  self.t, ratio / fin, t.x.to_degrees(), t.v, d_wheel, t.offset * 9.5493, self.engine_w * 9.5493, w_in * 9.5493);
+                    }
+                    self.driven_omega() * ratio + t.root()
+                };
+                self.torsion = Some(t);
+                w
+            }
+            None => w_in,
+        };
         let (t_gear, ie) = if locked_now {
             // rigid: the engine turns with the wheels, its inertia reflected
             self.engine_w = w_in;
@@ -1854,6 +1939,7 @@ impl RigCar {
                     // wheel spin: drive - Fx R - brake, implicit in kx
                     let iw = t.inertia + ie * shares[k] * if shares[k] > 0.0 { 1.0 } else { 0.0 };
                     let g = kx * re * relaxed.map_or(re / den, |r| r.2);
+                    self.c[k].spin_g = g;
                     let mut om = self.c[k].omega + dt / iw * (t_drive[k] - o0.fx * re) / (1.0 + dt * g / iw);
                     // rolling resistance (the tyre's own, tyre+0x400; x10 in
                     // sand) stops the wheel like a brake does
@@ -1880,6 +1966,7 @@ impl RigCar {
                 // off the ground the patch lets go of its slip
                 self.c[k].relax_ta = 0.0;
                 self.c[k].relax_sr = 0.0;
+                self.c[k].spin_g = 0.0;
                 let iw = t.inertia;
                 let tb = brakes[k] * dt / iw;
                 let mut om = self.c[k].omega + dt / iw * t_drive[k];
@@ -2011,6 +2098,7 @@ impl RigCar {
         if crate::envc::var_os("EVOVIEW_RIG_NOWALLS").is_none() {
             self.walls(ground);
         }
+        self.floor_ground(ground, dt);
         self.body_ground(ground);
 
         if let Some(mut l) = self.links.take() {
@@ -2152,6 +2240,121 @@ pub fn tyre_envelope(ground: &Ground, hub: Vec3, fw: Vec3, up: Vec3, steer: f32,
     let nrm = (Vec3::Y - fh * slope_f - lh * slope_l.clamp(-0.36, 0.36)).normalize();
     // as a height under the hub, for the caller's (hub.y - gy) n.y
     Some((hub.y - dist / nrm.y + ground.bump(surf, hub.x, hub.z), nrm, surf))
+}
+
+/// EVOVIEW_TORSION_EXPLICIT=1: the driveline twist with the game's explicit
+/// tyre feedback (Torsion::step's tyre_g).
+fn explicit_torsion() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_TORSION_EXPLICIT").is_some())
+}
+
+impl RigCar {
+    /// The bottom faces of the car data's box colliders, sampled 3 x 3:
+    /// (box, world point). The boxes hang on the chassis body, their centres
+    /// from its centre of mass, turned about the car's X by their pitch
+    /// (FUN_14250cd30: y' = y cos - z sin, z' = y sin + z cos).
+    fn floor_points(&self) -> Vec<(usize, Vec3)> {
+        let r = self.rot();
+        let mut out = Vec::with_capacity(self.boxes.len() * 9);
+        for (i, b) in self.boxes.iter().enumerate() {
+            let (s, c) = b.pitch.sin_cos();
+            let h = b.size * 0.5;
+            for sx in [-1.0f32, 0.0, 1.0] {
+                for sz in [-1.0f32, 0.0, 1.0] {
+                    let (y, z) = (-h.y, sz * h.z);
+                    out.push((i, self.cg + r * (b.center + Vec3::new(sx * h.x, y * c - z * s + self.floor_lift, y * s + z * c))));
+                }
+            }
+        }
+        out
+    }
+
+    /// The least gap between the floor boxes and the ground (m; negative:
+    /// in it). None without boxes.
+    pub fn floor_clearance(&self, ground: &Ground) -> Option<f32> {
+        self.floor_points().iter().filter_map(|&(_, p)| ground.probe(p.x, p.z, p.y + 0.5).map(|g| (p.y - g.y) * g.n.y)).reduce(f32::min)
+    }
+
+    /// The floor on the ground. The game hangs the car data's box colliders
+    /// on the chassis (FUN_142408080 -> RigidBodyODE slot 0x108, category 4,
+    /// collides with 0x111: the track's Surface category, objects - not its
+    /// walls, which the collider mesh takes, mask 0x11e). Its contact
+    /// callback (FUN_142514b50) treats a box on the track mesh apart from
+    /// every other pair: only where the contact normal is within 41 degrees
+    /// of the car's up (body-frame y >= 0.75), friction 0.1, no bounce,
+    /// soft ERP 0.6 / CFM 1e-4, at most 4 contacts a box - and no collision
+    /// damage (FUN_14222c1f0 leaves contacts with the surface out).
+    /// Here: the box bottoms sampled against the ground under them, the 4
+    /// deepest a box, each one of ODE's soft contact rows solved by itself.
+    ///
+    /// Not the game's: the boxes hang from the centre of mass, and where
+    /// this rig's car stands lower than the game's they reach the road at
+    /// rest (296 GT3: the nose of its plank carried the front axle, 200-0 in
+    /// 190 m). So they wait a second after the car is placed, and are then
+    /// raised to clear the ground it stands on by 5 mm if they do not.
+    fn floor_ground(&mut self, ground: &Ground, dt: f32) {
+        if self.boxes.is_empty() {
+            return;
+        }
+        if self.floor_wait > 0.0 {
+            self.floor_wait -= dt;
+            if self.floor_wait <= 0.0 {
+                if let Some(gap) = self.floor_clearance(ground).filter(|g| *g < 0.005) {
+                    self.floor_lift = 0.005 - gap;
+                    eprintln!("RIG floor: the box colliders reach {:.3} m under the road at rest - raised {:.3} m (this car stands lower here than its data's floor allows)", -gap, self.floor_lift);
+                }
+            }
+            return;
+        }
+        const ERP: f32 = 0.6;
+        const CFM: f32 = 1e-4;
+        const MU: f32 = 0.1;
+        let r = self.rot();
+        let rt = r.transpose();
+        let i_inv = (r * Mat3::from_diagonal(self.inertia) * rt).inverse();
+        let pts = self.floor_points();
+        let mut hits: Vec<(f32, Vec3, Vec3)> = Vec::new();
+        for i in 0..self.boxes.len() {
+            hits.clear();
+            let thick = self.boxes[i].size.y;
+            for &(_, p) in pts.iter().filter(|q| q.0 == i) {
+                let Some(g) = ground.probe(p.x, p.z, p.y + thick.max(0.05)) else { continue };
+                let pen = (g.y - p.y) * g.n.y;
+                // deeper than the box is thick: a surface over the box (a
+                // ledge beside the car), not one its bottom sits on
+                if pen <= 0.0 || pen > thick || (rt * g.n).y < 0.75 {
+                    continue;
+                }
+                hits.push((pen, p, g.n));
+            }
+            hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            hits.truncate(4);
+            for &(pen, p, n) in hits.iter() {
+                let arm = p - self.cg;
+                let vp = self.v + self.w.cross(arm);
+                let vn = vp.dot(n);
+                let rn = arm.cross(n);
+                let k = 1.0 / self.mass + rn.dot(i_inv * rn);
+                // J v' = erp depth / h - cfm lambda, lambda >= 0
+                let j = (ERP * pen / dt - vn) / (k + CFM / dt);
+                if j <= 0.0 {
+                    continue;
+                }
+                let vt = vp - n * vn;
+                let t = vt.normalize_or_zero();
+                let rtan = arm.cross(t);
+                let jt = (vt.length() / (1.0 / self.mass + rtan.dot(i_inv * rtan))).min(MU * j);
+                let imp = n * j - t * jt;
+                self.v += imp / self.mass;
+                self.w += i_inv * arm.cross(imp);
+                self.floor_hits += 1;
+                if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
+                    eprintln!("FLOOR t {:.3} box {i} at ({:.1} {:.2} {:.1}) pen {:.3} vn {vn:+.2} push {:.0} N", self.t, p.x, p.y, p.z, pen, j / dt);
+                }
+            }
+        }
+    }
 }
 
 impl RigCar {
@@ -2550,6 +2753,9 @@ pub fn pad_test(rc: &mut RigCar) {
     let tot: f32 = rc.c.iter().map(|c| c.fz).sum();
     println!("PAD static: corner loads FR FL RR RL {} N (sum {:.0} = {:.0} kg), travel {:?}, body y {:.3}",
         fz.join(" "), tot, tot / G, rc.c.iter().map(|c| (c.x * 1000.0).round() / 1000.0).collect::<Vec<_>>(), rc.origin().y);
+    if let Some(gap) = rc.floor_clearance(&g) {
+        println!("PAD floor: {} box collider(s), least gap to the ground at rest {:.3} m (raised {:.3} m)", rc.boxes.len(), gap, rc.floor_lift);
+    }
     // EVOVIEW_PAD_DAMAGE=n,kmh: n hits at kmh into the nose and n into the
     // left side before the run (src/damage.rs)
     if let Some((n, kmh)) = crate::envc::var("EVOVIEW_PAD_DAMAGE").ok().and_then(|v| {
@@ -2578,6 +2784,9 @@ pub fn pad_test(rc: &mut RigCar) {
         run(rc, &mut acc, full, 0.05);
         if crate::envc::var_os("EVOVIEW_PAD_TRACE").is_some() {
             println!("PADTRACE t {t:.2} {:.1} km/h gear {} rpm {:.0} omega R {:.1} {:.1} (v/r {:.1}) Fx R {:.0} {:.0} Fz R {:.0} {:.0}", rc.speed() * 3.6, rc.gear, rc.rpm, rc.c[2].omega, rc.c[3].omega, rc.speed() / 0.2888, rc.c[2].fx, rc.c[3].fx, rc.c[2].fz, rc.c[3].fz);
+            if let Some(tw) = rc.torsion.as_ref() {
+                println!("PADTRACE   twist {:+.3} deg rate {:+.2} rad/s engine side {:+.1} rpm", tw.x.to_degrees(), tw.v, tw.offset * 60.0 / std::f64::consts::TAU);
+            }
             if let Some(e) = rc.ers.as_ref() {
                 println!("PADTRACE   ers out {:.2} front {:.2} torque {:.0} front {:?} soc {:.3}", e.out, e.out_front, e.torque, e.front_torque, e.soc());
             }
@@ -2590,6 +2799,11 @@ pub fn pad_test(rc: &mut RigCar) {
         if kmh >= 200.0 {
             t200 = Some(t);
         }
+    }
+    if let Some(tw) = rc.torsion.as_ref() {
+        println!("PAD torsion after the launch: {:.0} N m/rad, damping {:.3}{}, peak twist {:.2} deg, peak engine-side offset {:.0} rpm",
+                 tw.stiffness, tw.damping, if tw.non_linear { format!(", x{} past {:.1} deg", tw.stiffness_mult, tw.max_torsion.to_degrees()) } else { String::new() },
+                 tw.peak.0.to_degrees(), tw.peak.1 * 60.0 / std::f64::consts::TAU);
     }
     if let Some(e) = rc.ers.as_ref() {
         println!("PAD ers after the launch: battery {:.0}% ({:.0} of {:.0} kJ), output {:.2} front {:.2} ({} pts), crank torque {:.0} N m, front {:?}",
@@ -2637,6 +2851,9 @@ pub fn pad_test(rc: &mut RigCar) {
     }
     println!("PAD braking: {:.0} km/h -> 0 in {:.1} m, {:.2} s, peak {:.2} g ({})", v0, (rc.origin() - p0).length(), tb, peak,
         rc.abs.as_ref().map_or("no ABS".to_string(), |a| format!("ABS level {} of {}", a.level, a.levels.len())));
+    if !rc.boxes.is_empty() {
+        println!("PAD floor contacts through the launch and the stop: {}", rc.floor_hits);
+    }
     if rc.brake_heat.iter().any(|b| b.is_some()) {
         println!("PAD brakes after the stop FR FL RR RL: disc {:?} C, core {:?} C, pad grip {:?}, pad {:?} mm",
             rc.brake_heat.iter().map(|b| b.as_ref().map_or(0.0, |(_, h)| h.t.round())).collect::<Vec<_>>(),

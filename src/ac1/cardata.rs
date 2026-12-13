@@ -561,6 +561,8 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         awd: None,
         lock_ctrl: [None, None, None],
         lock_max_between: false,
+        torsion: None,
+        box_colliders: Vec::new(),
     };
     let extra = Extra { anchors, front_share, kn5_to_car, cg_h, tyre_map };
     p.ac1 = Some(Box::new(extra.clone()));

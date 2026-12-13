@@ -256,6 +256,10 @@ pub struct Physics {
     /// max_between_lsd_and_elsd (then max(ramp x input torque, it))
     pub lock_ctrl: [Option<crate::evophys::DynCtrl>; 3],
     pub lock_max_between: bool,
+    /// DrivetrainData f46 / f47 / f102..f104: the driveline's twist
+    pub torsion: Option<crate::evophys::Torsion>,
+    /// CarData f9, the chassis' box colliders (the floor planks)
+    pub box_colliders: Vec<BoxCollider>,
     pub coast: Vec<(f32, f32)>,
     pub diff: crate::evophys::Diff,
     pub brakes: crate::evophys::Brakes,
@@ -483,6 +487,30 @@ fn read_curve_path(vfs: &mut Vfs, path: &str) -> Vec<(f32, f32)> {
     }
 }
 
+/// BoxColliderData {1 center, 2 size, 3 pitch_rotation_deg}: a box on the
+/// chassis body, its centre from the body's centre of mass (m, x right /
+/// y up / z ahead), turned about the car's X by the pitch.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BoxCollider {
+    pub center: Vec3,
+    pub size: Vec3,
+    /// rad (the game: deg x 0.017453, FUN_142407880)
+    pub pitch: f32,
+}
+
+impl BoxCollider {
+    pub fn read(d: &[u8], s: usize, e: usize) -> BoxCollider {
+        let mut b = BoxCollider::default();
+        fields(d, s, e, |f, v| match (f, v.range()) {
+            (1, Some((x, y))) => b.center = v3(d, x, y),
+            (2, Some((x, y))) => b.size = v3(d, x, y),
+            (3, None) => b.pitch = v.f32() * 0.017453,
+            _ => {}
+        });
+        b
+    }
+}
+
 fn read_lock_ctrls(p: &mut Physics, d: &[u8], s: usize, e: usize) {
     fields(d, s, e, |f, v| match (f, v.range()) {
         (8 | 7 | 5, Some((a, b))) => {
@@ -494,6 +522,9 @@ fn read_lock_ctrls(p: &mut Physics, d: &[u8], s: usize, e: usize) {
         (101, None) => p.lock_max_between = v.f32() != 0.0,
         _ => {}
     });
+    if let Some(t) = crate::evophys::Torsion::read(d, s, e) {
+        p.torsion = Some(t);
+    }
 }
 
 fn read_turbo(d: &[u8], s: usize, e: usize) -> Turbo {
@@ -1744,6 +1775,8 @@ impl Physics {
             awd: None,
             lock_ctrl: [None, None, None],
             lock_max_between: false,
+            torsion: None,
+            box_colliders: Vec::new(),
             coast: Vec::new(),
             diff: Default::default(),
             brakes: Default::default(),
@@ -1835,6 +1868,10 @@ impl Physics {
                     read_lock_ctrls(&mut p, &d, s, e);
                 }
                 22 => drivetrain_path = Some(text(&d, (s, e))),
+                9 => {
+                    let b = BoxCollider::read(&d, s, e);
+                    if b.size.min_element() > 0.0 { p.box_colliders.push(b); }
+                }
                 5 => p.brakes = crate::evophys::Brakes::read(&d, s, e),
                 27 => brakes_path = Some(text(&d, (s, e))),
                 16 => limits_path = Some(text(&d, (s, e))),
