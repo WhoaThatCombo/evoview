@@ -381,6 +381,13 @@ pub struct Physics {
     /// torsionalDamping (N m s / deg): the chassis' twist between the axles
     /// (rigwish.rs; car load FUN_142228810, Dec FUN_14246a7d0)
     pub chassis_torsion: (f32, f32),
+    /// AeroData (CarData f12) f1 slip_gain_mult and f2 speed_factor_mult:
+    /// this car's wake as another car feels it. The aero init (20260907
+    /// str__DYNAMIC_CONTROLLER_DOWNFORCE_OUT_OF_RANG_1422d92e0) copies them
+    /// into the car's SlipStream (car+0x8ce0): +0x44 = f1 (message +0x88),
+    /// +0x40 = f2 (+0x8c); absent = 0 (the message's own default)
+    pub slip_gain: f32,
+    pub slip_speed: f32,
     pub wheelbase: f32,
     /// static front weight share 0..1
     pub cg_front: f32,
@@ -843,6 +850,13 @@ pub struct Turbo {
     /// the same controller as the game runs it (filters, modes, limits,
     /// every input); the rig steps it, ctrl above is the static estimate
     pub dyn_ctrl: crate::evophys::DynCtrl,
+    /// EngineData f26 wasteGateControllers[i] for turbo i (RS 6 Avant, 964
+    /// Turbo): the engine loader (20260907 0x14237c160, "Loading dynamic
+    /// controller for Turbo Wastegate") pairs controller i with turbo i
+    /// and flags it; the engine step FUN_14237da90 then writes its output
+    /// to the turbo's wastegate (turbo+0x90) every step, where a boost
+    /// controller writes max_boost (+0x74)
+    pub wg_ctrl: crate::evophys::DynCtrl,
     /// TurboData f8 is_Adjustable and the level the setup / performance
     /// mode set (turbo+0x94, +0x68 via FUN_1424b11c0): an adjustable
     /// turbo's wastegate cap is wastegate x level (FUN_1424b1020), a fixed
@@ -888,7 +902,9 @@ impl Turbo {
     /// Returns the boost, max_boost x spool (FUN_1424b0ff0; its damage
     /// factor is inert, the engine damage row). `max_boost` is turbo+0x74,
     /// which a turbo controller overwrites each step (FUN_14237da90).
-    pub fn step_lag(&self, st: &mut TurboState, gas: f32, rpm: f32, dt: f32, max_boost: f32) -> f32 {
+    /// `wastegate`: the live turbo+0x90 (the data's, or its wastegate
+    /// controller's output this step); 0 = no cap, as the game tests it.
+    pub fn step_lag(&self, st: &mut TurboState, gas: f32, rpm: f32, dt: f32, max_boost: f32, wastegate: f32) -> f32 {
         let rpm = rpm.max(0.0);
         let target = if rpm > 0.0 && gas > 0.0 {
             (rpm / self.rpm_ref).min(1.0).max(0.0).powf(self.gamma_rpm_raw) * gas.min(1.0).max(0.0).powf(self.gamma_gas)
@@ -903,8 +919,8 @@ impl Turbo {
             rate(self.lag_up) / (drpm * self.k_plenum + 1.0) * dt
         };
         st.spool += k.clamp(0.0, 1.0) * (target - st.spool);
-        if self.wastegate != 0.0 {
-            let cap = self.cap();
+        if wastegate != 0.0 {
+            let cap = self.cap_with(wastegate);
             if cap < max_boost * st.spool {
                 st.spool = cap / max_boost;
             }
@@ -931,10 +947,14 @@ impl Turbo {
     /// the boost cap: wastegate, x the level on an adjustable turbo
     /// (EVOVIEW_TURBO_LEVEL_OFF=1: the plain wastegate)
     fn cap(&self) -> f32 {
+        self.cap_with(self.wastegate)
+    }
+
+    fn cap_with(&self, wastegate: f32) -> f32 {
         if self.adjustable && crate::envc::var_os("EVOVIEW_TURBO_LEVEL_OFF").is_none() {
-            self.wastegate * self.level
+            wastegate * self.level
         } else {
-            self.wastegate
+            wastegate
         }
     }
 
@@ -1059,7 +1079,7 @@ fn read_lock_ctrls(p: &mut Physics, d: &[u8], s: usize, e: usize) {
 }
 
 fn read_turbo(d: &[u8], s: usize, e: usize) -> Turbo {
-    let mut t = Turbo { max_boost: 0.0, wastegate: 0.0, rpm_ref: 0.0, gamma_rpm: 1.0, ctrl: Vec::new(), dyn_ctrl: Default::default(), adjustable: false, level: 1.0,
+    let mut t = Turbo { max_boost: 0.0, wastegate: 0.0, rpm_ref: 0.0, gamma_rpm: 1.0, ctrl: Vec::new(), dyn_ctrl: Default::default(), wg_ctrl: Default::default(), adjustable: false, level: 1.0,
                         lag_up: 0.0, lag_dn: 0.0, k_plenum: 0.0, gamma_gas: 0.0, gamma_rpm_raw: 0.0 };
     fields(d, s, e, |f, v| match f {
         1 => t.max_boost = v.f32(),
@@ -2248,6 +2268,7 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
     p.limiter_cycles = g0(7).max(0.0) as u32;
     let mut ctrls: Vec<Vec<(u64, String)>> = Vec::new();
     let mut dctrls: Vec<crate::evophys::DynCtrl> = Vec::new();
+    let mut wgctrls: Vec<crate::evophys::DynCtrl> = Vec::new();
     fields(d, s, e, |f, v| {
         let Some((a, b)) = v.range() else { return };
         match f {
@@ -2291,6 +2312,7 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
                 ctrls.push(stages);
                 dctrls.push(crate::evophys::DynCtrl::read(d, a, b));
             }
+            26 => wgctrls.push(crate::evophys::DynCtrl::read(d, a, b)),
             _ => {}
         }
     });
@@ -2324,6 +2346,14 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
         }
     }
     for (i, t) in turbos.iter_mut().enumerate() {
+        if let Some(dc) = wgctrls.get(i) {
+            t.wg_ctrl = dc.clone();
+            for st in &mut t.wg_ctrl.stages {
+                if st.input != 17 && !st.lut_path.is_empty() {
+                    st.lut = read_curve_path(vfs, &st.lut_path);
+                }
+            }
+        }
         if let Some(dc) = dctrls.get(i) {
             t.dyn_ctrl = dc.clone();
             for st in &mut t.dyn_ctrl.stages {
@@ -2413,7 +2443,9 @@ fn read_coil(d: &[u8], s: usize, e: usize) -> Coilover {
 }
 
 impl Physics {
-    pub fn read(vfs: &mut Vfs) -> Option<Physics> {
+    /// the .car the game loads: the one the car's final states name, else
+    /// by name (see `read`)
+    pub fn car_data_key(vfs: &mut Vfs) -> Option<String> {
         let mut cars: Vec<String> = vfs.list("data", "car");
         cars.sort_by_key(|k| (!k.ends_with("_car.car"), !k.ends_with("cardata.car"), k.clone()));
         // the .car the car's final states name (CarFinalState f1) - the one
@@ -2438,7 +2470,21 @@ impl Physics {
                 cars.insert(0, k);
             }
         }
-        let key = cars.into_iter().next()?;
+        cars.into_iter().next()
+    }
+
+    /// AeroData f1 slip_gain_mult / f2 speed_factor_mult of a car's data
+    /// alone (absent = 0), for cars evoview draws without their physics
+    /// (online cars)
+    pub fn slipstream_of(vfs: &mut Vfs) -> Option<(f32, f32)> {
+        let key = Self::car_data_key(vfs)?;
+        let d = vfs.read(&key);
+        let (a, b) = sub(&d, 0, d.len(), 12)?;
+        Some((f32_of(&d, a, b, 1).unwrap_or(0.0), f32_of(&d, a, b, 2).unwrap_or(0.0)))
+    }
+
+    pub fn read(vfs: &mut Vfs) -> Option<Physics> {
+        let key = Self::car_data_key(vfs)?;
         let d = vfs.read(&key);
         if d.is_empty() {
             return None;
@@ -2449,6 +2495,8 @@ impl Physics {
             body_box: Vec3::new(1.8, 1.3, 4.3),
             tank: Vec3::ZERO,
             chassis_torsion: (0.0, 0.0),
+            slip_gain: 0.0,
+            slip_speed: 0.0,
             wheelbase: 0.0,
             cg_front: 0.5,
             track: [0.0; 2],
@@ -2537,6 +2585,7 @@ impl Physics {
         let mut clutch_path: Option<String> = None;
         let mut tyre_paths: [Option<String>; 2] = [None, None];
         let mut drivetrain_path: Option<String> = None;
+        let mut diff_curves = (String::new(), String::new());
         let mut brakes_path: Option<String> = None;
         let mut limits_path: Option<String> = None;
         let traction_of = |d: &[u8], s: usize, e: usize| -> Option<u32> {
@@ -2552,6 +2601,8 @@ impl Physics {
         fields(&d, 0, n, |f, v| {
             let Some((s, e)) = v.range() else { return };
             if f == 12 {
+                p.slip_gain = f32_of(&d, s, e, 1).unwrap_or(0.0);
+                p.slip_speed = f32_of(&d, s, e, 2).unwrap_or(0.0);
                 fields(&d, s, e, |g, w| {
                     if let (5, Some((a, b))) = (g, w.range()) {
                         p.aero_pts.push(sub(&d, a, b, 1).map_or(Vec3::ZERO, |r| v3(&d, r.0, r.1)));
@@ -2627,7 +2678,7 @@ impl Physics {
                 20 => engine_path = Some(text(&d, (s, e))),
                 3 => {
                     if let Some(t) = traction_of(&d, s, e) { p.traction = t; }
-                    if let Some((a, b)) = sub(&d, s, e, 39) { p.diff = crate::evophys::Diff::read(&d, a, b); }
+                    if let Some((a, b)) = sub(&d, s, e, 39) { p.diff = crate::evophys::Diff::read(&d, a, b); diff_curves = crate::evophys::Diff::curve_paths(&d, a, b); }
                     if let Some(a) = crate::evophys::Awd::read(&d, s, e) { p.awd = Some(a); }
                     read_lock_ctrls(&mut p, &d, s, e);
                 }
@@ -2729,7 +2780,16 @@ impl Physics {
             read_lock_ctrls(&mut p, &dd, 0, dd.len());
             if let Some((a, b)) = sub(&dd, 0, dd.len(), 39) {
                 p.diff = crate::evophys::Diff::read(&dd, a, b);
+                diff_curves = crate::evophys::Diff::curve_paths(&dd, a, b);
             }
+        }
+        // the LSD's plate mu curves (DifferentialData f20 / f21, loaded by
+        // the diff init FUN_1422e1160 into diff+0x88 / +0x108)
+        if !diff_curves.0.is_empty() {
+            p.diff.mu_temp = crate::evophys::Curve16::from(&read_curve_path(vfs, &diff_curves.0));
+        }
+        if !diff_curves.1.is_empty() {
+            p.diff.mu_rpm = crate::evophys::Curve16::from(&read_curve_path(vfs, &diff_curves.1));
         }
         if let Some((a, b)) = sub(&d, 0, d.len(), 7).and_then(|(a, b)| sub(&d, a, b, 1)) {
             let tc = crate::evophys::Tc::read(&d, a, b);

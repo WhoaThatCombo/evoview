@@ -1308,9 +1308,17 @@ impl TrackDrive {
         }
     }
 
-    /// The other cars on track (position, velocity): the rig car drives in
-    /// their wakes.
-    pub fn set_wakes(&mut self, w: Vec<(Vec3, Vec3)>) {
+    /// This car's wake as the cars behind feel it: its AeroData f1
+    /// slip_gain_mult and f2 speed_factor_mult (from its physics, else
+    /// from the online car's data; neither: gain 1, length factor 1, the
+    /// wake evoview had before)
+    pub fn wake(&self) -> crate::rigcar::Wake {
+        let (gain, speed) = self.phys.as_ref().map(|p| (p.slip_gain, p.slip_speed)).or(self.slot.slip).unwrap_or((1.0, 1.0));
+        crate::rigcar::Wake { pos: self.pos, vel: self.forward() * self.vx, gain, speed }
+    }
+
+    /// The other cars on track: the rig car drives in their wakes.
+    pub fn set_wakes(&mut self, w: Vec<crate::rigcar::Wake>) {
         if let Some((rc, _)) = self.rig.as_mut() {
             rc.wakes = w;
         }

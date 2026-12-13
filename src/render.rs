@@ -5015,7 +5015,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 }
                                 // their wakes thin our air (the game's slipstream,
                                 // FUN_1423f9390): AI and online cars alike
-                                td.set_wakes(r.ai.iter().filter(|a| a.td.pos.y > -1000.0).map(|a| (a.td.pos, a.td.forward() * a.td.vx)).collect());
+                                td.set_wakes(r.ai.iter().filter(|a| a.td.pos.y > -1000.0).map(|a| a.td.wake()).collect());
                                 if !pause.freezes() {
                                     r.step(td, dt);
                                 }

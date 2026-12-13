@@ -65,6 +65,7 @@ fn bare_slot(model: &str, centres: [Vec3; 4], radius: f32) -> Slot {
         cams: Vec::new(),
         audio: Vec::new(),
         lods: Vec::new(),
+        slip: None,
     }
 }
 
