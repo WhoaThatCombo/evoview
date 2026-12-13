@@ -359,9 +359,36 @@ pub struct AeroMaps {
     pub terms: Vec<PointTerms>,
     pub angle: Vec<f32>,
     pub cool: Vec<f32>,
+    /// the static drag's moment arm: sum over the drag sources of drag per
+    /// (m/s)^2 x where it acts (CG-relative body frame, m). The game puts
+    /// each DownForceData point's drag on the body at the point itself
+    /// (FUN_1423f85b0 20260907 / FUN_14268a580 20261209: -v x 0.5 rho v^2
+    /// x drag, body vt+0x130 / +0x158 add-relative-force-at-relative-
+    /// position with the point's f1 position) and each wing's at the
+    /// wing's position (FUN_1422da770 / FUN_14253c350); `drag_arm` /
+    /// `aero()`'s drag is the point the total acts at.
+    /// EVOVIEW_AERO_DRAG_CG=1: zero (all of it at the CG, as before)
+    pub drag_m0: Vec3,
+}
+
+/// EVOVIEW_AERO_DRAG_CG=1: the aero drag at the centre of mass (evoview's
+/// old way), not at the points and wings it comes from
+pub fn drag_at_cg() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_AERO_DRAG_CG").is_ok_and(|v| v != "0"))
 }
 
 impl AeroMaps {
+    /// The mean DownForceData point (CG-relative body frame, m): where the
+    /// body maps' drag acts (every point carries 0.25 x the drag map)
+    pub fn pts_mean(&self) -> Vec3 {
+        if self.pts.is_empty() {
+            Vec3::ZERO
+        } else {
+            self.pts.iter().copied().sum::<Vec3>() / self.pts.len() as f32
+        }
+    }
+
     /// (front lift, rear lift, drag) per (m/s)^2 to ADD to the static
     /// figures with the ride at (front, rear) mm
     /// `yaw_deg` is each point's yaw angle (FUN_1423f8f40's atan(x / z) of
@@ -545,7 +572,17 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
         let Some(k) = vfs.find(path, None) else { continue };
         maps[j] = Surface::read(&vfs.read(&k));
     }
-    let gh: Vec<LiveWing> = wings(vfs, p, true).into_iter().filter_map(|w| w.gh).filter(|w| wing_live() || w.has_gh()).collect();
+    let all = wings(vfs, p, true);
+    // the static drag's moment arm (drag_m0): the body maps' drag (and
+    // their points' angle / cooling terms) at the points' mean, each wing's
+    // at its position
+    let pm = if pts.is_empty() { Vec3::ZERO } else { pts.iter().copied().sum::<Vec3>() / pts.len() as f32 };
+    let drag_m0 = if drag_at_cg() {
+        Vec3::ZERO
+    } else {
+        all.iter().map(|w| w.k_d * w.gh.as_ref().map_or(pm, |g| g.pos)).sum::<Vec3>()
+    };
+    let gh: Vec<LiveWing> = all.into_iter().filter_map(|w| w.gh).filter(|w| wing_live() || w.has_gh()).collect();
     if maps.iter().all(|m| m.is_none()) && gh.is_empty() {
         return None;
     }
@@ -560,7 +597,7 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
     let (pf, pr) = points.split_at(points.len().min(2));
     let angle = point_angles(&terms, fa, ra, found);
     let cool = point_cool(p, terms.len());
-    Some(AeroMaps { maps, q: 0.5 * RHO, sf: share(pf, 1.0), sr: share(pr, 0.0), h0: [fh * 1000.0, rh * 1000.0], pts, wings: gh, gains, terms, angle, cool })
+    Some(AeroMaps { maps, q: 0.5 * RHO, sf: share(pf, 1.0), sr: share(pr, 0.0), h0: [fh * 1000.0, rh * 1000.0], pts, wings: gh, gains, terms, angle, cool, drag_m0 })
 }
 
 fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
