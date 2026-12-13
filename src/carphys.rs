@@ -404,6 +404,9 @@ pub struct Physics {
     pub mass_dry: f32,
     pub kg_per_l: f32,
     pub fuel_l: f32,
+    /// GeneralCarData f4 tankPosition: where the fuel sits against the
+    /// chassis body's origin (its dry centre of mass), m
+    pub tank: Vec3,
     /// BrakesData totalTorque before the setup's torque_multiplier
     pub brake_base: f32,
     /// per axle from the setup: cold tyre pressure psi (the tyre starts at
@@ -2266,6 +2269,7 @@ impl Physics {
             source: key.clone(),
             mass: 1200.0,
             body_box: Vec3::new(1.8, 1.3, 4.3),
+            tank: Vec3::ZERO,
             wheelbase: 0.0,
             cg_front: 0.5,
             track: [0.0; 2],
@@ -2383,6 +2387,9 @@ impl Physics {
                     if let Some(r) = sub(&d, s, e, 9) {
                         let b = v3(&d, r.0, r.1);
                         if b.min_element() > 0.1 { p.body_box = b; }
+                    }
+                    if let Some(r) = sub(&d, s, e, 4) {
+                        p.tank = v3(&d, r.0, r.1);
                     }
                     p.pickup_h = [f32_of(&d, s, e, 10).unwrap_or(0.0), f32_of(&d, s, e, 11).unwrap_or(0.0)];
                     if let Some(r) = sub(&d, s, e, 18) {

@@ -571,10 +571,21 @@ impl RigCar {
         let bx = if p.body_box.min_element() > 0.1 { p.body_box } else { Vec3::new(1.9, 1.2, 4.5) };
         // a solid box is too lazy in yaw for a car with its mass between
         // the axles; 0.8 of it
-        let inertia = Vec3::new(
-            mass / 12.0 * (bx.y * bx.y + bx.z * bx.z) * 0.8,
-            mass / 12.0 * (bx.x * bx.x + bx.z * bx.z) * 0.8,
-            mass / 12.0 * (bx.x * bx.x + bx.y * bx.y) * 0.8,
+        // The fuel is its own body (20260907: built in FUN_14221e010 ->
+        // car+0x370, placed at the chassis origin + GeneralCarData f4
+        // tankPosition (car+0x91f0) and welded to the chassis with a fixed
+        // joint (car+0x380); FUN_14223b220 / 20261209 FUN_14247ebd0 re-mass
+        // it every second as a 0.5 m box of max(fuel L x kgPerLiter, 0.1)
+        // kg). The chassis box carries totalMass less the hubs, no fuel. So
+        // the fuel pulls the centre of mass toward the tank (M4 GT3 0.75 m
+        // behind, MX-5 NA 1.0 m) and adds its offset to the inertia.
+        // EVOVIEW_FUEL_TANK=0: the fuel inside the chassis box at its centre
+        // of mass, as before.
+        let m_fuel = if fuel_tank_on() && p.ac1.is_none() && p.mass_dry > 0.0 { (p.mass - p.mass_dry).clamp(0.0, 0.5 * mass) } else { 0.0 };
+        let mut inertia = Vec3::new(
+            (mass - m_fuel) / 12.0 * (bx.y * bx.y + bx.z * bx.z) * 0.8,
+            (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.z * bx.z) * 0.8,
+            (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.y * bx.y) * 0.8,
         );
         let mr_env: Option<f32> = crate::envc::var("EVOVIEW_RIG_MR").ok().and_then(|v| v.parse().ok());
         let mr = [0, 1].map(|ax| mr_env.unwrap_or_else(|| p.geo[ax].motion_ratio()));
@@ -627,11 +638,23 @@ impl RigCar {
         let flexbar = [0, 1].map(|ax| FlexBar::new(p.flexbar[ax], &p.geo[ax]).filter(|_| crate::envc::var_os("EVOVIEW_NO_FLEXBAR").is_none() && p.ac1.is_none()));
         // the data's mass is the whole car: the body carries it less the hubs
         let mass = mass - 2.0 * (m_unsprung[0] + m_unsprung[1]) + m_strut;
+        // the tank welded on: the chassis + fuel's centre of mass moves
+        // m_fuel / mass of the way to it; each body's own box about its
+        // centre plus the offsets (the parallel axes; the y-z product of
+        // inertia is left out, evoview's chassis takes principal moments)
+        let tank_shift = if m_fuel > 0.0 { p.tank * (m_fuel / mass) } else { Vec3::ZERO };
+        if m_fuel > 0.0 {
+            let d = p.tank;
+            let mu = (mass - m_fuel) * m_fuel / mass;
+            inertia += Vec3::splat(m_fuel / 24.0) + mu * Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y);
+        }
+        // the front's share of the sprung weight with the tank in
+        let cgf_w = (cgf + tank_shift.z / wb).clamp(0.2, 0.8);
         // static compression: spring force = the corner's sprung weight
         let mut x_static = [0.0; 4];
         for k in 0..4 {
             let ax = k / 2;
-            let share = if ax == 0 { cgf } else { 1.0 - cgf };
+            let share = if ax == 0 { cgf_w } else { 1.0 - cgf_w };
             let load = mass * share * 0.5 * G;
             let (mut lo, mut hi) = (-0.3f32, 0.5f32);
             for _ in 0..40 {
@@ -669,7 +692,7 @@ impl RigCar {
             // the centre of mass over each axle's ground: the loaded radius,
             // the hub's design height, the spring's travel
             let h = [0, 1].map(|ax| {
-                let share = if ax == 0 { cgf } else { 1.0 - cgf };
+                let share = if ax == 0 { cgf_w } else { 1.0 - cgf_w };
                 let load = (mass * share * 0.5 + m_unsprung[ax]) * G;
                 radius[ax] - load / tyre[ax].map_or(250_000.0, |t| t.rate).max(50_000.0) - p.base_y[ax] - x_static[ax * 2]
             });
@@ -685,6 +708,13 @@ impl RigCar {
                 centres[k].y = cg_local.y + p.base_y[k / 2];
             }
             x_ref = [0.0; 4];
+        }
+        // the design points hang from the chassis origin; the body's centre
+        // of mass is the chassis + tank one
+        cg_local += tank_shift;
+        rest_h += tank_shift.y;
+        if m_fuel > 0.0 {
+            println!("RIG fuel tank: {m_fuel:.1} kg at {:?} -> centre of mass moved {:?} m, inertia {inertia:?}", p.tank, tank_shift);
         }
         if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
             let kw: Vec<String> = (10..=80).step_by(5).map(|r| {
@@ -3851,6 +3881,13 @@ impl RigCar {
         }
         Some([0.5 * (h[0] + h[1]), 0.5 * (h[2] + h[3])])
     }
+}
+
+/// EVOVIEW_FUEL_TANK=0: the fuel at the chassis' centre of mass, inside its
+/// box (no tank body).
+fn fuel_tank_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_FUEL_TANK").map_or(true, |v| v != "0"))
 }
 
 /// The body maps at the setup's ride heights only, with
