@@ -329,6 +329,10 @@ pub struct RigCar {
     /// front hubs' steering axis in body axes, relative to the wheel centre
     /// (point, direction): geometry's left-wheel kingpin, x mirrored per side
     kingpin: [Option<(Vec3, Vec3)>; 2],
+    /// the rim offset's shift of the front steering axis in hub axes, per
+    /// front corner (Geometry::rim_offset; 0 with EVOVIEW_FFB_OLD=1): the
+    /// links' rods are built at the data's points, so their axis moves here
+    kp_shift: [Vec3; 2],
     brakes: Brakes,
     /// each brake's disc and its temperature / wear, ours FR FL RR RL
     /// (EVOVIEW_BRAKE_HEAT=0: off); the session's wear rate
@@ -709,11 +713,16 @@ impl RigCar {
             camber_gain: [0, 1].map(|ax| if crate::envc::var_os("EVOVIEW_RIG_NOCAMBER").is_some() { 0.0 } else { p.geo[ax].camber_gain() }),
             kingpin: {
                 // geometry x is inboard: the left wheel's inboard is -x here
-                let kp = p.geo[0].kingpin();
+                // the axis the game takes the rack torque about (Geometry::ffb_axis)
+                let kp = p.geo[0].ffb_axis();
                 [0usize, 1].map(|k| kp.map(|(b, d)| {
                     let m = if k == 1 { -1.0 } else { 1.0 };
                     (Vec3::new(b.x * m, b.y, b.z), Vec3::new(d.x * m, d.y, d.z))
                 }))
+            },
+            kp_shift: {
+                let rim = if crate::envc::var("EVOVIEW_FFB_OLD").map_or(false, |v| v == "1") { 0.0 } else { p.geo[0].rim_offset };
+                [Vec3::new(-rim, 0.0, 0.0), Vec3::new(rim, 0.0, 0.0)]
             },
             brake_heat: {
                 let air = env_t("EVOVIEW_AIR_T", 25.0);
@@ -2213,7 +2222,7 @@ impl RigCar {
                         // without the geometry
                         let kp = match (kn, self.kingpin[k]) {
                             // the rods' steering axis, lower ball up to the upper
-                            (Some(kn), _) => Some(kn.kp),
+                            (Some(kn), _) => Some((kn.kp.0 + kn.rot * self.kp_shift[k], kn.kp.1)),
                             (None, Some((pt, dir))) => Some((hub + r * pt, (r * dir).normalize_or_zero())),
                             _ => None,
                         };
@@ -3620,6 +3629,117 @@ pub fn ffb_table(rc: &mut RigCar) {
         let r = rows.last().unwrap();
         println!("FFB  parked {deg:4.1} deg: rack {:6.0} N m  game force {:+.3} damper {:.3}  old force {:+.3} damper {:.3}", r.2, r.3.raw, r.3.damper, r.4.raw, r.4.damper);
     }
+}
+
+/// `EVOVIEW_RIG_PAD=1 EVOVIEW_RIG_FFB=curves --drive-test 1`: the wheel
+/// force (the game's chain with the player's settings, fed every 3 ms step)
+/// against steer angle and speed: a slow steer sweep at a held speed through
+/// the front tyres' peak slip (the aligning torque's build-up, peak and
+/// drop-off), a slalom, a power slide (rear out) and backing up. Run once
+/// with EVOVIEW_FFB_OLD=1 for the before curves.
+pub fn ffb_curves(rc: &mut RigCar) {
+    let g = flat_pad();
+    let mut acc = 0.0;
+    let set = crate::ffb::Settings { boost: 1.0, ..crate::ffb::Settings::from_env() };
+    let ffm = if rc.phys.ff_mult > 0.0 { rc.phys.ff_mult } else { 1.0 };
+    let gam = if rc.phys.ff_gamma > 0.0 { rc.phys.ff_gamma } else { 1.0 };
+    let geo = &rc.phys.geo[0];
+    println!("FFBC car {} | front {:?} rim offset {:.3} m | axis old {:?} game {:?}", rc.phys.screen_name, geo.kind, geo.rim_offset, geo.kingpin(), geo.ffb_axis());
+    println!("FFBC ffMult {ffm} gamma {gam}, device per rack N m {:.6}, max steer {:.1} deg, ratio {:.1}, settings gain {:.2} damping {:.4} min damper {:.2} damper gain {:.2} ({}){}",
+        0.9 * ffm * 0.001, rc.max_steer.to_degrees(), rc.steer_ratio, set.gain, set.rate_damping, set.min_damper, set.damper_gain, set.source,
+        if set.old { " EVOVIEW_FFB_OLD" } else { "" });
+    let place = |rc: &mut RigCar, kmh: f32, gear: i32| {
+        rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
+        rc.v = rc.forward() * (kmh / 3.6);
+        for c in rc.c.iter_mut() {
+            c.omega = kmh / 3.6 / 0.34;
+        }
+        rc.gear = gear;
+    };
+    // one 3 ms step: controls, then the chain; the forward speed signed
+    let step = |rc: &mut RigCar, acc: &mut f32, f: &mut crate::ffb::Ffb, c: &Controls| -> crate::ffb::Out {
+        rc.step(c, DT, &g, acc);
+        let om = rc.c[0].omega + rc.c[1].omega;
+        let fwd = rc.v.dot(rc.forward()) * 3.6;
+        f.step(&set, rc.mz_front, rc.steer, om, fwd, ffm, gam, DT)
+    };
+    let hold = |rc: &RigCar, kmh: f32| {
+        let err = kmh / 3.6 - rc.speed();
+        ((err * 0.5).clamp(0.0, 1.0), (-err * 0.3).clamp(0.0, 1.0))
+    };
+    let alpha_f = |rc: &RigCar| (rc.c[0].alpha.abs() + rc.c[1].alpha.abs()).to_degrees() * 0.5;
+    // 1. the sweep: road wheel 0 -> 10 deg over 20 s, speed held
+    for kmh in [60.0f32, 120.0] {
+        place(rc, kmh, if kmh < 90.0 { 2 } else { 3 });
+        let mut f = crate::ffb::Ffb::default();
+        println!("FFBC sweep {kmh:.0} km/h: road-wheel deg | front slip deg | lat g | rack N m | force (1 = the wheel's peak) | damper");
+        let n = (20.0 / DT) as usize;
+        let mut next = 0.25f32;
+        let mut pk = (0.0f32, 0.0f32);
+        for i in 0..n {
+            let deg = 10.0 * i as f32 / n as f32;
+            let (thr, brk) = hold(rc, kmh);
+            let c = Controls { throttle: thr, brake: brk, steer: deg.to_radians() / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
+            let o = step(rc, &mut acc, &mut f, &c);
+            if o.raw.abs() > pk.1.abs() {
+                pk = (deg, o.raw);
+            }
+            if deg >= next {
+                next += if deg < 2.0 { 0.25 } else { 0.5 };
+                println!("FFBC   {deg:5.2} | {:5.2} | {:5.2} | {:+7.0} | {:+7.3} | {:.3}", alpha_f(rc), rc.speed() * rc.w.dot(rc.up()) / G, rc.mz_front, o.raw, o.damper);
+            }
+        }
+        println!("FFBC sweep {kmh:.0} km/h peak force {:+.3} at {:.2} deg road wheel; at the end {:.0} km/h", pk.1, pk.0, rc.speed() * 3.6);
+    }
+    // 2. slalom: +-3 deg road wheel at 0.5 Hz, 100 km/h
+    place(rc, 100.0, 3);
+    let mut f = crate::ffb::Ffb::default();
+    println!("FFBC slalom 100 km/h, +-3 deg at 0.5 Hz: t | road deg | front slip deg | yaw deg/s | rack N m | force");
+    let n = (8.0 / DT) as usize;
+    for i in 0..n {
+        let t = i as f32 * DT;
+        let deg = 3.0 * (std::f32::consts::TAU * 0.5 * t).sin();
+        let (thr, brk) = hold(rc, 100.0);
+        let c = Controls { throttle: thr, brake: brk, steer: deg.to_radians() / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
+        let o = step(rc, &mut acc, &mut f, &c);
+        if t >= 4.0 && i % ((0.1 / DT) as usize) == 0 {
+            println!("FFBC   {t:4.1} | {deg:+5.2} | {:+5.2} | {:+6.1} | {:+7.0} | {:+7.3}", (rc.c[0].alpha + rc.c[1].alpha).to_degrees() * 0.5, rc.w.dot(rc.up()).to_degrees(), rc.mz_front, o.raw);
+        }
+    }
+    // 3. power slide: 50 km/h in 2nd, 8 deg left, full throttle, aids off;
+    // then the steer straightened (counter-steer as the rear steps out)
+    rc.abs_on = false;
+    rc.tc_on = false;
+    place(rc, 50.0, 2);
+    let mut f = crate::ffb::Ffb::default();
+    println!("FFBC slide 50 km/h 2nd, full throttle, aids off: t | road deg | body slip deg | yaw deg/s | front slip deg | rack N m | force");
+    let n = (6.0 / DT) as usize;
+    for i in 0..n {
+        let t = i as f32 * DT;
+        let deg = if t < 2.0 { 8.0 } else { 8.0 - 12.0 * ((t - 2.0) / 1.5).min(1.0) };
+        let c = Controls { throttle: if t < 0.5 { 0.3 } else { 1.0 }, steer: deg.to_radians() / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
+        let o = step(rc, &mut acc, &mut f, &c);
+        if i % ((0.2 / DT) as usize) == 0 {
+            let beta = rc.v.dot(rc.left()).atan2(rc.v.dot(rc.forward()).abs().max(0.1)).to_degrees();
+            println!("FFBC   {t:4.1} | {deg:+5.1} | {beta:+6.1} | {:+6.1} | {:+5.2} | {:+7.0} | {:+7.3}", rc.w.dot(rc.up()).to_degrees(),
+                (rc.c[0].alpha + rc.c[1].alpha).to_degrees() * 0.5, rc.mz_front, o.raw);
+        }
+    }
+    rc.abs_on = true;
+    rc.tc_on = true;
+    // 4. rolling backwards from 12 km/h, 5 deg, no pedals (1 s)
+    place(rc, 0.0, 0);
+    rc.v = -rc.forward() * (12.0 / 3.6);
+    for c in rc.c.iter_mut() {
+        c.omega = -12.0 / 3.6 / 0.34;
+    }
+    let mut f = crate::ffb::Ffb::default();
+    let mut last = (0.0, crate::ffb::Out::default());
+    for _ in 0..(1.0 / DT) as usize {
+        let c = Controls { steer: 5f32.to_radians() / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
+        last = (rc.mz_front, step(rc, &mut acc, &mut f, &c));
+    }
+    println!("FFBC reverse {:.1} km/h, 5 deg: rack {:+.0} N m, force {:+.3}, damper {:.3}", rc.v.dot(rc.forward()) * 3.6, last.0, last.1.raw, last.1.damper);
 }
 
 /// `EVOVIEW_RIG_DONUT=1 --drive-test 1`: full lock and full throttle from

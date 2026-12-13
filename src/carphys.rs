@@ -63,6 +63,33 @@ pub struct Geometry {
     /// BasicSuspensionData f4 toeOutLinear: the tie rod's body end moved
     /// outboard, m (toe-out +)
     pub toe_out_linear: f32,
+    /// BasicSuspensionData f6 rimOffset, m: the game moves every point of
+    /// the suspension (car and hub side) by -rimOffset in x as it loads them
+    /// ("APPLYING RIM OFFSET", 20260907 fn 0x142411xxx DW / strut loaders),
+    /// so the arms sit that much outboard of the wheel centre: it shifts the
+    /// steering axis against the tyre (scrub radius), not the track
+    pub rim_offset: f32,
+    /// strut multilink (geometry f9): the two lower links, tyre end and the
+    /// midpoint of their two body ends (f5 tyreBottomWB with f3/f4, f8
+    /// tyreThrustArm with f6/f7). The game's steering axis runs from the
+    /// lines' closest approach up to the strut top (SuspensionStrutMultilink
+    /// vt+0xb0, 0x142423b40; closest-point helper 0x142404490)
+    pub thrust: Option<[(Vec3, Vec3); 2]>,
+}
+
+/// The midpoint of the closest approach of the lines a0-a1 and b0-b1
+/// (20260907 fn 0x142404490 / 20261209 0x142695e40, epsilon 1e-6; parallel
+/// lines fall back to b's foot from a0).
+pub fn closest_mid(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> Vec3 {
+    let (w, u, v) = (a0 - b0, a1 - a0, b1 - b0);
+    let (uu, uv, vv, wu, wv) = (u.dot(u), u.dot(v), v.dot(v), w.dot(u), w.dot(v));
+    let den = vv * uu - uv * uv;
+    let (s, t) = if den.abs() <= 1e-6 {
+        (0.0, if vv <= 1e-6 { 0.0 } else { wv / vv })
+    } else {
+        ((uv * wv - vv * wu) / den, (uu * wv - uv * wu) / den)
+    };
+    (a0 + u * s + b0 + v * t) * 0.5
 }
 
 impl Geometry {
@@ -89,7 +116,7 @@ impl Geometry {
     }
 
     fn empty() -> Self {
-        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0 }
+        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, thrust: None }
     }
     /// Kingpin (steering) axis at rest, left-wheel convention: lower ball
     /// joint -> upper ball joint / strut top. None for a rigid or unknown
@@ -162,6 +189,33 @@ impl Geometry {
         let t = self.up.map(|u| u.2).or(self.strut_top)?;
         let d = t - b;
         (d.length() > 1e-3).then(|| (b, d.normalize()))
+    }
+
+    /// The steering axis the game measures the rack torque about (each
+    /// suspension's vt+0xb0, 20260907: double wishbone 0x1424121f0 /
+    /// 0x142435250 = hub tyreBottom -> tyreTop; strut 0x14241c0b0 = hub
+    /// tyreBottomWB -> body carStrut; strut multilink 0x142423b40 = the two
+    /// lower links' virtual ball -> carStrut), at rest, left-wheel
+    /// convention, with the rim offset's shift. None for the multilink and
+    /// axle layouts (evoview keeps the bare Mz there).
+    /// EVOVIEW_FFB_OLD=1: kingpin() as before (no rim offset, the strut
+    /// multilink's real lower ball).
+    pub fn ffb_axis(&self) -> Option<(Vec3, Vec3)> {
+        if crate::envc::var("EVOVIEW_FFB_OLD").map_or(false, |v| v == "1") {
+            return self.kingpin();
+        }
+        let (b, d) = match (self.thrust, self.strut_top) {
+            (Some([(t0, c0), (t1, c1)]), Some(top)) => {
+                let b = closest_mid(t0, c0, t1, c1);
+                let d = top - b;
+                if d.length() < 1e-3 {
+                    return None;
+                }
+                (b, d.normalize())
+            }
+            _ => self.kingpin()?,
+        };
+        Some((b - Vec3::new(self.rim_offset, 0.0, 0.0), d))
     }
 }
 
@@ -370,6 +424,7 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
                 g.hub_mass = f32_of(d, m.0, m.1, 3).unwrap_or(0.0);
                 g.static_camber = f32_of(d, m.0, m.1, 5).unwrap_or(0.0);
                 g.toe_out_linear = f32_of(d, m.0, m.1, 4).unwrap_or(0.0);
+                g.rim_offset = f32_of(d, m.0, m.1, 6).unwrap_or(0.0);
             }
             // double wishbone (2) and DW + coilover (8): same first 8 fields
             2 | 8 => {
@@ -395,6 +450,11 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
                 g.strut_top = pt(m, 1);
                 if let (Some(a), Some(b), Some(c)) = (pt(m, 3), pt(m, 4), pt(m, 5)) {
                     g.low = Some((a, b, c));
+                }
+                if f == 9 {
+                    if let (Some(wf), Some(wr), Some(wb), Some(t1), Some(t2), Some(tt)) = (pt(m, 3), pt(m, 4), pt(m, 5), pt(m, 6), pt(m, 7), pt(m, 8)) {
+                        g.thrust = Some([(wb, (wf + wr) * 0.5), (tt, (t1 + t2) * 0.5)]);
+                    }
                 }
                 let (sa, sb) = if f == 3 { (6, 7) } else { (9, 10) };
                 if let (Some(a), Some(b)) = (pt(m, sa), pt(m, sb)) {
