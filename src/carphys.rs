@@ -888,6 +888,38 @@ pub struct TurboState {
     pub last_rpm: f32,
 }
 
+/// EVOVIEW_LIMITER_CYCLES_OLD=1: a timed limiter cuts for limiterCycles
+/// steps, not the loader's (1000 / limiterCycles) / 3
+pub fn limiter_cycles_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_LIMITER_CYCLES_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_MAP_TYPES_OLD=1: every throttle map makes (power - coast) x gas
+/// + coast; the game's power-based maps (types 1 / 2) go through
+/// FUN_14262c3f0 / FUN_14262c490
+pub fn map_types_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_MAP_TYPES_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// The game's curve lookup (FUN_142a2b2f0) in f32: clamped at both ends,
+/// linear between
+pub fn lut_f32(c: &[(f32, f32)], x: f32) -> f32 {
+    if c.is_empty() {
+        return 0.0;
+    }
+    if !(c[0].0 < x) {
+        return c[0].1;
+    }
+    for i in 1..c.len() {
+        if x <= c[i].0 {
+            return ((c[i].1 - c[i - 1].1) * (x - c[i - 1].0)) / (c[i].0 - c[i - 1].0) + c[i - 1].1;
+        }
+    }
+    c[c.len() - 1].1
+}
+
 /// EVOVIEW_TURBO_LAG_OLD=1: the old instantaneous boost, linear in throttle
 pub fn turbo_lag_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -934,6 +966,23 @@ impl Turbo {
         }
         st.last_rpm = rpm;
         max_boost * st.spool
+    }
+
+    /// The boost at a fixed gas and rpm with no lag (FUN_14277aa00):
+    /// min(rpm / rpm_Ref, 1)^gamma_Rpm x min(gas, 1)^gamma_Gas (0 with no
+    /// rpm or gas), held under wastegate x level, x the ceiling `max_boost`
+    pub fn static_boost(&self, rpm: f32, gas: f32, max_boost: f32, wastegate: f32) -> f32 {
+        let mut f = 0.0f32;
+        if 0.0 < rpm && 0.0 < gas {
+            f = (rpm / self.rpm_ref).min(1.0).max(0.0).powf(self.gamma_rpm_raw) * gas.min(1.0).max(0.0).powf(self.gamma_gas);
+        }
+        if wastegate != 0.0 {
+            let cap = self.cap_with(wastegate);
+            if cap < max_boost * f {
+                f = cap / max_boost;
+            }
+        }
+        f * max_boost
     }
 
     /// the boost ceiling (turbo+0x74) the old static model used: max_boost,
@@ -2258,6 +2307,44 @@ impl EngineMap {
     }
 }
 
+impl EngineMap {
+    /// The torque at a throttle state for the map's type (the ICE step
+    /// FUN_14262f160): type 0 (gamma) (full - coast) x gas + coast; type 1
+    /// (powerBased, FUN_14262c3f0) and type 2 (powerBasedUpdated,
+    /// FUN_14262c490) treat the gas as a demand on the engine's peak power
+    /// `pmax` (W) x throttling_factor. `full` is the full-throttle torque
+    /// (curve x (1 + boost) x powerMult), `coast` the coast curve's, both
+    /// at `rpm`; the game uses these only with rpm > 0.
+    pub fn torque(&self, rpm: f32, gas: f32, full: f32, coast: f32, pmax: f32) -> f32 {
+        if map_types_old() || rpm <= 0.0 || !(self.kind == 1 || self.kind == 2) {
+            return (full - coast) * gas + coast;
+        }
+        let w = (rpm * 3.14159) / 30.0;
+        let p = (full - coast) * w;
+        let th = self.throttling;
+        if self.kind == 1 {
+            let lim = th * pmax;
+            let mut p = p;
+            if lim * gas <= p {
+                p = (((1.0 - gas as f64) * lim as f64 + p as f64) * gas as f64) as f32;
+            }
+            return (w * coast + p) / w;
+        }
+        let f2 = ((1.0 - th) * gas + th) * p;
+        let f3 = pmax * gas;
+        let f4 = (pmax * th * (1.0 - gas) + p) * gas;
+        let f5 = f3 * 0.2;
+        let f6 = f5 * th * (1.0 - gas);
+        let out = if 1.0 <= gas || th <= 0.0 || f6 <= 0.0 {
+            f4.min(f2)
+        } else {
+            let x = (((f3 - p) / f5) * 0.5 + 0.5).clamp(0.0, 1.0);
+            (x * f2 + (1.0 - x) * f4) - x * f6 * (1.0 - x)
+        };
+        (w * coast + out) / w
+    }
+}
+
 fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
     let mut curve = None;
     let mut coast = None;
@@ -2420,6 +2507,65 @@ impl Physics {
         }
         let base = lut(&self.torque, rpm.max(self.torque[0].0));
         Some(base * (1.0 + boost) * self.power_mult * throttle)
+    }
+
+    /// How many 3 ms steps a timed limiter cuts for: the engine loader
+    /// (20261209 FUN_14262cea0, 20260907 FUN_14237b590) turns
+    /// limiterCycles c into (1000 / c) / 3 in integer division, 50 when c is
+    /// 0. EVOVIEW_LIMITER_CYCLES_OLD=1: c steps, as evoview first read it.
+    pub fn limiter_steps(&self) -> u32 {
+        let c = self.limiter_cycles;
+        if limiter_cycles_old() {
+            c
+        } else if c == 0 {
+            50
+        } else {
+            (1000 / c) / 3
+        }
+    }
+
+    /// The engine's peak power at the crank, W (engine+0x440, FUN_14262e1c0,
+    /// run once, from the controller loader FUN_14262da70 at the engine's
+    /// load - before any setup: the first map, the turbos at level 1):
+    /// every 50 rpm from 0 while under the power curve's last point, rpm x
+    /// 2 pi / 60 x the full-throttle torque (FUN_14262bc60: the curve x the
+    /// map's powerMult x (1 + each turbo's boost at full gas,
+    /// FUN_14262c9c0 -> FUN_14277aa00, its controller stepped once from a
+    /// saved copy for the boost ceiling)). The power-based throttle maps
+    /// (types 1 and 2) scale the driver's demand by it.
+    pub fn max_power(&self) -> f32 {
+        let Some(last) = self.torque.last().map(|p| p.0) else { return 0.0 };
+        let mult = self.maps.first().map_or(1.0, |m| m.power_mult);
+        let (mut best, mut i) = (0.0f32, 0i32);
+        let mut r = 0.0f32;
+        if 0.0 < last {
+            loop {
+                let mut boost = 0.0f32;
+                for t in &self.turbos {
+                    let mut inp = crate::evophys::CtrlInputs([0.0; 33]);
+                    (inp.0[2], inp.0[18]) = (1.0, r);
+                    let mut wg = t.wastegate;
+                    if !t.wg_ctrl.is_empty() {
+                        wg = t.wg_ctrl.clone().step(&inp);
+                    }
+                    let mb = if t.dyn_ctrl.is_empty() { t.max_boost } else { t.dyn_ctrl.clone().step(&inp) };
+                    let mut t1 = t.clone();
+                    t1.level = 1.0;
+                    boost += t1.static_boost(r, 1.0, mb, wg);
+                }
+                let tq = lut_f32(&self.torque, r) * mult * (boost + 1.0);
+                let pw = ((r * 6.28318) / 60.0) * tq;
+                if best < pw {
+                    best = pw;
+                }
+                i += 50;
+                r = i as f32;
+                if !(r < last) {
+                    break;
+                }
+            }
+        }
+        best
     }
 
     /// Peak of engine_torque at full throttle (diagnostic).
