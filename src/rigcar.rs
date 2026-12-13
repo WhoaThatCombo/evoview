@@ -249,6 +249,10 @@ pub struct RigCar {
     /// the game's three contact probes across the tread (tyre_probes;
     /// EVOVIEW_NO_TYRE_PROBES=1: one contact under the hub, tyre_envelope)
     probes: bool,
+    /// the tyre step's surface terms (road_noise / road_features, the
+    /// surface damping's drag, the soft-ground branch); EVOVIEW_SURFACE_OLD=1
+    /// leaves them out
+    surface: bool,
     /// TyresData lateralFlexDepthGain: the carcass's lateral deflection
     /// tilts the probes' reach (EVOVIEW_NO_FLEX_DEPTH=1: off)
     flex_depth: bool,
@@ -257,6 +261,9 @@ pub struct RigCar {
     old_contact: bool,
     /// EVOVIEW_COLLIDE_LOG: contact events (collide.rs)
     pub ev: Option<Box<crate::collide::Events>>,
+    /// EVOVIEW_SURF_STATS=1: per surface the tyre-steps on it, their load
+    /// and the car's speed change, and the steps with no tyre down
+    pub surf_stat: Option<Box<SurfStat>>,
     last_tc_log: f32,
     /// the FFB flat-spot thump's phase (getFFB car+0x920c) and gain
     /// (car+0x3b0 = PhysicsEngine, +0x418 = 0.05 from its ctor 0x142294130;
@@ -679,8 +686,10 @@ impl RigCar {
             flex: if crate::envc::var_os("EVOVIEW_NO_TYRE_FLEX").is_some() { 0 } else if crate::envc::var("EVOVIEW_TYRE_FLEX").is_ok_and(|v| v == "dyn") { 2 } else { 1 },
             last_wall_log: -1.0,
             ev: crate::collide::Events::from_env(),
+            surf_stat: crate::envc::var_os("EVOVIEW_SURF_STATS").map(|_| Default::default()),
             old_contact: crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() == Ok("old"),
             probes: crate::envc::var_os("EVOVIEW_NO_TYRE_PROBES").is_none() && crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() != Ok("old"),
+            surface: crate::envc::var_os("EVOVIEW_SURFACE_OLD").is_none(),
             flex_depth: crate::envc::var_os("EVOVIEW_NO_FLEX_DEPTH").is_none(),
             last_tc_log: -1.0,
             vib_phase: 0.0,
@@ -1020,7 +1029,28 @@ impl RigCar {
             }
             let keep = (self.cg, self.q, self.c);
             for _ in 0..SUB {
+                if let Some(st) = self.surf_stat.as_mut() {
+                    st.v_prev = self.v.length();
+                }
                 self.substep(ground, DT / SUB as f32);
+                // the car's speed change over the substep, a quarter to each
+                // tyre on the ground's surface
+                if let Some(st) = self.surf_stat.as_mut() {
+                    let dv = (self.v.length() - st.v_prev) as f64 / 4.0;
+                    for c in self.c.iter().filter(|c| c.on_ground) {
+                        st.by_surf.entry(c.surf).or_default().3 += dv;
+                    }
+                }
+            }
+            if let Some(st) = self.surf_stat.as_mut() {
+                if self.v.length() > 30.0 / 3.6 && !self.c.iter().any(|c| c.on_ground) {
+                    st.air_steps += 1;
+                    st.air_run += DT;
+                    st.air_max = st.air_max.max(st.air_run);
+                } else {
+                    st.air_run = 0.0;
+                }
+                st.vy_max = st.vy_max.max(self.v.y);
             }
             if let Some(mut ev) = self.ev.take() {
                 ev.step(self, ground);
@@ -1996,10 +2026,18 @@ impl RigCar {
                     _ => 0.0,
                 };
                 let tilt = t.carcass.flex_depth_gain * lat_defl / side;
-                let g = tyre_probes(ground, hub, axes, t.radius, width, side, tilt, self.c[k].surf);
+                let g = tyre_probes(ground, hub, axes, t.radius, self.surface.then_some(r0), width, side, tilt, self.c[k].surf);
                 // the rate at the last step's deflection and the camber to
                 // the middle probe's ground (the game: the last step's)
-                let (k_tot, c0) = self.tyre_rates(k, &t, camber_to(g.n[1]), self.c[k].defl);
+                let (mut k_tot, mut c0) = self.tyre_rates(k, &t, camber_to(g.n[1]), self.c[k].defl);
+                // soft ground (FUN_1426236f0: the surface's damping set and
+                // its +0x40 flag): the radial rate x 0.75 and the damping
+                // x 5 - tyre+0x4d8 / +0x4e0, which everything after the
+                // loads reads (the deflection, the carcass's lengths)
+                if g.soft {
+                    k_tot *= 0.75;
+                    c0 *= 5.0;
+                }
                 let p = g.load(&t, rim, k_tot, c0, self.c[k].pen, self.damp_mode, self.m_unsprung[ax], dt);
                 self.c[k].pen = g.pen;
                 self.c[k].defl = p.defl;
@@ -2189,6 +2227,16 @@ impl RigCar {
                     let ds = 0.002;
                     let kx = ((solve(sr + ds).fx - o0.fx) / ds).abs();
                     self.c[k].fz = fz;
+                    if let Some(st) = self.surf_stat.as_mut() {
+                        let e = st.by_surf.entry(h.surf).or_default();
+                        e.0 += 1;
+                        e.1 += fz as f64;
+                        e.2 = e.2.max(fz);
+                        let at = st.at.entry(h.surf).or_default();
+                        if at.len() < 12 && at.iter().all(|q: &Vec3| q.distance(hub) > 30.0) {
+                            at.push(hub);
+                        }
+                    }
                     self.c[k].alpha = alpha;
                     self.c[k].sr = sr;
                     self.c[k].fx = o0.fx;
@@ -2261,6 +2309,29 @@ impl RigCar {
                         f_hub_u += along;
                         let rest = f - up * along;
                         apply(&mut f_body, &mut t_body, rest, contact + n * self.rc_height, self.cg);
+                    }
+                    // the surface's damping (FUN_142624350 after the force
+                    // step; 20260907: the same, on car+0x360): each tyre
+                    // touching it drags the chassis body (tyre+0xa98) by
+                    // -damping x its mass x its velocity, at its centre
+                    let sd = if self.surface { ground.damping(h.surf) } else { 0.0 };
+                    if sd > 0.0 {
+                        f_body -= self.v * (sd * self.mass);
+                        // and on soft ground (the record's +0x40 flag; tyre+0x32
+                        // clear) the hub too, by -2 damping x its mass x its
+                        // velocity, and the chassis's spin by -100 damping
+                        // |w| w x the chassis's mass (20261209 only)
+                        if ground.soft(h.surf) {
+                            let fh = hub_v * (-2.0 * sd * self.m_unsprung[ax]);
+                            if ode_on {
+                                f_hub[k] += fh;
+                            } else {
+                                let along = fh.dot(up);
+                                f_hub_u += along;
+                                apply(&mut f_body, &mut t_body, fh - up * along, hub, self.cg);
+                            }
+                            t_body += self.w * (-100.0 * sd * self.w.length() * self.mass);
+                        }
                     }
 
                     // wheel spin: drive - Fx R - brake, implicit in kx
@@ -2625,28 +2696,40 @@ pub fn tyre_envelope(ground: &Ground, hub: Vec3, fw: Vec3, up: Vec3, steer: f32,
 /// probe's start counts (the game starts R higher; here the body's walls
 /// take what stands that tall). 3 ground queries a tyre, where
 /// tyre_envelope takes 14.
-pub fn tyre_probes(ground: &Ground, hub: Vec3, axes: [Vec3; 3], r: f32, width: f32, sidewall: f32, tilt: f32, last_surf: u16) -> Probes {
+pub fn tyre_probes(ground: &Ground, hub: Vec3, axes: [Vec3; 3], r: f32, r0: Option<f32>, width: f32, sidewall: f32, tilt: f32, last_surf: u16) -> Probes {
     let [left, up, nose] = axes;
-    let mut p = Probes { pen: [0.0; 3], n: [up; 3], reach: [r; 3], hit: false, surf: last_surf, mid: hub - nose * (0.1 * r), down: -up, r, sidewall };
+    let mut p = Probes { pen: [0.0; 3], n: [up; 3], reach: [r; 3], hit: false, soft: false, surf: last_surf, mid: hub - nose * (0.1 * r), down: -up, r, sidewall };
     let mut hits: [Option<(Hit, Vec3)>; 3] = [None; 3];
     for i in 0..3 {
         let s = i as f32 - 1.0;
         let o = hub + left * (0.425 * width * s) + nose * (if i == 1 { -0.1 } else { 0.1 } * r);
-        p.reach[i] = r - tilt * 0.5 * width * s;
-        let tip = o - up * p.reach[i];
+        let tip = o - up * (r - tilt * 0.5 * width * s);
         // (a ground the hub's up points away from is not under the tyre:
         // rolled over, the roof takes it)
-        hits[i] = ground.probe(tip.x, tip.z, o.y + 0.02).filter(|h| h.n.dot(up) > 0.25).map(|h| (h, tip));
+        hits[i] = ground.probe(tip.x, tip.z, o.y + 0.02).filter(|h| h.n.dot(up) > 0.25).map(|h| (h, o));
     }
     // the surface is the middle probe's (the last one's while it has none)
     if let Some((h, _)) = hits[1] {
         p.surf = h.surf;
     }
+    // soft ground (FUN_1426236f0, after the casts: `r0` the data's radius,
+    // tyre+0x3c; None with EVOVIEW_SURFACE_OLD=1): the loads' radius,
+    // tyre+0x478, becomes r0 + (r0 - R) / 0.75 - the wheel speed's growth
+    // turned into a sinking. The contact point and the depths are off it.
+    if let Some(r0) = r0.filter(|_| ground.soft(p.surf)) {
+        p.soft = true;
+        p.r = r0 + (r0 - r) / 0.75;
+    }
     for i in 0..3 {
-        let Some((h, tip)) = hits[i] else { continue };
+        p.reach[i] = p.r - tilt * 0.5 * width * (i as f32 - 1.0);
+        let Some((h, o)) = hits[i] else { continue };
+        let tip = o - up * p.reach[i];
         p.hit = true;
         p.n[i] = h.n;
-        p.pen[i] = ((h.y - ground.ripple(p.surf, tip.x, tip.z) - tip.y) * h.n.y).clamp(0.0, sidewall);
+        // the hit's height less the ripple, plus road_noise / road_features
+        // (the same step, FUN_142b4e520)
+        let gy = h.y - ground.ripple(p.surf, tip.x, tip.z) + ground.road_noise(p.surf, tip.x, tip.z);
+        p.pen[i] = ((gy - tip.y) * h.n.y).clamp(0.0, sidewall);
     }
     p
 }
@@ -2659,12 +2742,32 @@ pub struct Probes {
     reach: [f32; 3],
     /// any probe has ground under it
     pub hit: bool,
+    /// on soft ground: the loads' radius is moved, and the caller scales
+    /// the rate x 0.75 and the damping x 5
+    pub soft: bool,
     pub surf: u16,
     /// the middle probe's start and the rays' direction
     mid: Vec3,
     down: Vec3,
     r: f32,
     sidewall: f32,
+}
+
+/// EVOVIEW_SURF_STATS (see RigCar::surf_stat).
+#[derive(Default)]
+pub struct SurfStat {
+    /// per surface: tyre-steps, load sum (N), peak load (N), the car's
+    /// speed change over those steps / 4 (m/s)
+    pub by_surf: std::collections::BTreeMap<u16, (u64, f64, f32, f64)>,
+    /// per surface: where the hubs touched it (30 m apart, the first 12)
+    pub at: std::collections::BTreeMap<u16, Vec<Vec3>>,
+    /// steps above 30 km/h with no tyre down, the longest such run (s), the
+    /// body's highest upward speed (m/s)
+    pub air_steps: u64,
+    pub air_run: f32,
+    pub air_max: f32,
+    pub vy_max: f32,
+    pub v_prev: f32,
 }
 
 /// The three probes as one contact.
