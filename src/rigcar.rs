@@ -216,6 +216,9 @@ pub struct RigCar {
     /// the game's three contact probes across the tread (tyre_probes;
     /// EVOVIEW_NO_TYRE_PROBES=1: one contact under the hub, tyre_envelope)
     probes: bool,
+    /// TyresData lateralFlexDepthGain: the carcass's lateral deflection
+    /// tilts the probes' reach (EVOVIEW_NO_FLEX_DEPTH=1: off)
+    flex_depth: bool,
     /// EVOVIEW_TYRE_CONTACT=old: the tyre stands on the centre triangle's
     /// plane (kerb ridges launched the car; see tyre_envelope)
     old_contact: bool,
@@ -537,6 +540,7 @@ impl RigCar {
             ev: crate::collide::Events::from_env(),
             old_contact: crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() == Ok("old"),
             probes: crate::envc::var_os("EVOVIEW_NO_TYRE_PROBES").is_none() && crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() != Ok("old"),
+            flex_depth: crate::envc::var_os("EVOVIEW_NO_FLEX_DEPTH").is_none(),
             last_tc_log: -1.0,
             vib_phase: 0.0,
             vib_gain: env_t("EVOVIEW_FLATSPOT_FFB", 0.05),
@@ -1677,6 +1681,7 @@ impl RigCar {
                 }
             }
             let mut f_hub_u = susp[k] * -1.0 - self.m_unsprung[ax] * G * up.y;
+            let was_on = self.c[k].on_ground;
             self.c[k].on_ground = false;
             let mut flex = std::mem::take(&mut self.c[k].flex);
             self.c[k].fz = 0.0;
@@ -1702,7 +1707,25 @@ impl RigCar {
                     }
                 };
                 let (width, rim) = self.therm_data[ax].as_ref().map_or((0.6 * r0, 0.65 * r0), |d| (d.width, d.rim_radius));
-                let g = tyre_probes(ground, hub, axes, t.radius, width, (r0 - rim).max(0.01), 0.0, self.c[k].surf);
+                // lateralFlexDepthGain (FUN_1426236f0): the carcass's lateral
+                // deflection (tyre+0x5a8 - the static carcass's: the last
+                // step's lateral force over lateralFlexK + the radial rate,
+                // FUN_142622ab0; the moving one's own state) leans the
+                // tread: per metre across, gain x deflection / the
+                // sidewall's height. The shoulder the force comes from
+                // reaches deeper.
+                let side = (r0 - rim).max(0.01);
+                let lat_defl = match self.flex {
+                    _ if !self.flex_depth || !was_on => 0.0,
+                    1 => {
+                        let kk = t.carcass.lat_flex_k + self.c[k].tyre_k;
+                        if kk > 0.0 { self.c[k].fy / kk } else { 0.0 }
+                    }
+                    2 => flex[0][0],
+                    _ => 0.0,
+                };
+                let tilt = t.carcass.flex_depth_gain * lat_defl / side;
+                let g = tyre_probes(ground, hub, axes, t.radius, width, side, tilt, self.c[k].surf);
                 // the rate at the last step's deflection and the camber to
                 // the middle probe's ground (the game: the last step's)
                 let (k_tot, c0) = self.tyre_rates(k, &t, camber_to(g.n[1]), self.c[k].defl);
