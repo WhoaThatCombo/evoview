@@ -227,6 +227,15 @@ pub struct RigCar {
     lock_max_between: bool,
     /// the driveline's twist (FUN_1422dff90); EVOVIEW_NO_TORSION=1 drops it
     pub torsion: Option<crate::evophys::Torsion>,
+    /// the car data's box colliders (the floor on the ground,
+    /// floor_ground()); EVOVIEW_NO_BOXES=1 drops them
+    boxes: Vec<crate::carphys::BoxCollider>,
+    /// floor contacts solved so far
+    pub floor_hits: u32,
+    /// the boxes raised along the body's up, m, and the time left before
+    /// they are measured and switched on (floor_ground())
+    pub floor_lift: f32,
+    floor_wait: f32,
     pub lock_out: [Option<f32>; 3],
     /// each turbo's boost controller, stepped (EVOVIEW_TURBO_STATIC: the
     /// old static estimate)
@@ -508,6 +517,10 @@ impl RigCar {
             lock_ctrl: if crate::envc::var_os("EVOVIEW_NO_ELSD").is_none() { p.lock_ctrl.clone() } else { [None, None, None] },
             lock_max_between: p.lock_max_between,
             torsion: p.torsion.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_TORSION").is_none()),
+            boxes: if crate::envc::var_os("EVOVIEW_NO_BOXES").is_none() { p.box_colliders.clone() } else { Vec::new() },
+            floor_hits: 0,
+            floor_lift: 0.0,
+            floor_wait: 1.0,
             lock_out: [None; 3],
             turbo_ctrl: p.turbos.iter().map(|t| Some(t.dyn_ctrl.clone()).filter(|c| !c.is_empty() && crate::envc::var_os("EVOVIEW_TURBO_STATIC").is_none())).collect(),
             turbo_target: vec![None; p.turbos.len()],
@@ -609,6 +622,8 @@ impl RigCar {
         self.w = Vec3::ZERO;
         self.acc_prev = Vec3::ZERO;
         self.fx_v = Vec3::ZERO;
+        self.floor_lift = 0.0;
+        self.floor_wait = 1.0;
         for k in 0..4 {
             self.c[k].x = self.x_static[k];
             self.c[k].xv = 0.0;
@@ -1969,6 +1984,7 @@ impl RigCar {
         if crate::envc::var_os("EVOVIEW_RIG_NOWALLS").is_none() {
             self.walls(ground);
         }
+        self.floor_ground(ground, dt);
         self.body_ground(ground);
 
         if let Some(mut l) = self.links.take() {
@@ -2117,6 +2133,114 @@ pub fn tyre_envelope(ground: &Ground, hub: Vec3, fw: Vec3, up: Vec3, steer: f32,
 fn explicit_torsion() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var_os("EVOVIEW_TORSION_EXPLICIT").is_some())
+}
+
+impl RigCar {
+    /// The bottom faces of the car data's box colliders, sampled 3 x 3:
+    /// (box, world point). The boxes hang on the chassis body, their centres
+    /// from its centre of mass, turned about the car's X by their pitch
+    /// (FUN_14250cd30: y' = y cos - z sin, z' = y sin + z cos).
+    fn floor_points(&self) -> Vec<(usize, Vec3)> {
+        let r = self.rot();
+        let mut out = Vec::with_capacity(self.boxes.len() * 9);
+        for (i, b) in self.boxes.iter().enumerate() {
+            let (s, c) = b.pitch.sin_cos();
+            let h = b.size * 0.5;
+            for sx in [-1.0f32, 0.0, 1.0] {
+                for sz in [-1.0f32, 0.0, 1.0] {
+                    let (y, z) = (-h.y, sz * h.z);
+                    out.push((i, self.cg + r * (b.center + Vec3::new(sx * h.x, y * c - z * s + self.floor_lift, y * s + z * c))));
+                }
+            }
+        }
+        out
+    }
+
+    /// The least gap between the floor boxes and the ground (m; negative:
+    /// in it). None without boxes.
+    pub fn floor_clearance(&self, ground: &Ground) -> Option<f32> {
+        self.floor_points().iter().filter_map(|&(_, p)| ground.probe(p.x, p.z, p.y + 0.5).map(|g| (p.y - g.y) * g.n.y)).reduce(f32::min)
+    }
+
+    /// The floor on the ground. The game hangs the car data's box colliders
+    /// on the chassis (FUN_142408080 -> RigidBodyODE slot 0x108, category 4,
+    /// collides with 0x111: the track's Surface category, objects - not its
+    /// walls, which the collider mesh takes, mask 0x11e). Its contact
+    /// callback (FUN_142514b50) treats a box on the track mesh apart from
+    /// every other pair: only where the contact normal is within 41 degrees
+    /// of the car's up (body-frame y >= 0.75), friction 0.1, no bounce,
+    /// soft ERP 0.6 / CFM 1e-4, at most 4 contacts a box - and no collision
+    /// damage (FUN_14222c1f0 leaves contacts with the surface out).
+    /// Here: the box bottoms sampled against the ground under them, the 4
+    /// deepest a box, each one of ODE's soft contact rows solved by itself.
+    ///
+    /// Not the game's: the boxes hang from the centre of mass, and where
+    /// this rig's car stands lower than the game's they reach the road at
+    /// rest (296 GT3: the nose of its plank carried the front axle, 200-0 in
+    /// 190 m). So they wait a second after the car is placed, and are then
+    /// raised to clear the ground it stands on by 5 mm if they do not.
+    fn floor_ground(&mut self, ground: &Ground, dt: f32) {
+        if self.boxes.is_empty() {
+            return;
+        }
+        if self.floor_wait > 0.0 {
+            self.floor_wait -= dt;
+            if self.floor_wait <= 0.0 {
+                if let Some(gap) = self.floor_clearance(ground).filter(|g| *g < 0.005) {
+                    self.floor_lift = 0.005 - gap;
+                    eprintln!("RIG floor: the box colliders reach {:.3} m under the road at rest - raised {:.3} m (this car stands lower here than its data's floor allows)", -gap, self.floor_lift);
+                }
+            }
+            return;
+        }
+        const ERP: f32 = 0.6;
+        const CFM: f32 = 1e-4;
+        const MU: f32 = 0.1;
+        let r = self.rot();
+        let rt = r.transpose();
+        let i_inv = (r * Mat3::from_diagonal(self.inertia) * rt).inverse();
+        let pts = self.floor_points();
+        let mut hits: Vec<(f32, Vec3, Vec3)> = Vec::new();
+        for i in 0..self.boxes.len() {
+            hits.clear();
+            let thick = self.boxes[i].size.y;
+            for &(_, p) in pts.iter().filter(|q| q.0 == i) {
+                let Some(g) = ground.probe(p.x, p.z, p.y + thick.max(0.05)) else { continue };
+                let pen = (g.y - p.y) * g.n.y;
+                // deeper than the box is thick: a surface over the box (a
+                // ledge beside the car), not one its bottom sits on
+                if pen <= 0.0 || pen > thick || (rt * g.n).y < 0.75 {
+                    continue;
+                }
+                hits.push((pen, p, g.n));
+            }
+            hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            hits.truncate(4);
+            for &(pen, p, n) in hits.iter() {
+                let arm = p - self.cg;
+                let vp = self.v + self.w.cross(arm);
+                let vn = vp.dot(n);
+                let rn = arm.cross(n);
+                let k = 1.0 / self.mass + rn.dot(i_inv * rn);
+                // J v' = erp depth / h - cfm lambda, lambda >= 0
+                let j = (ERP * pen / dt - vn) / (k + CFM / dt);
+                if j <= 0.0 {
+                    continue;
+                }
+                let vt = vp - n * vn;
+                let t = vt.normalize_or_zero();
+                let rtan = arm.cross(t);
+                let jt = (vt.length() / (1.0 / self.mass + rtan.dot(i_inv * rtan))).min(MU * j);
+                let imp = n * j - t * jt;
+                self.v += imp / self.mass;
+                self.w += i_inv * arm.cross(imp);
+                self.floor_hits += 1;
+                if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
+                    eprintln!("FLOOR t {:.3} box {i} at ({:.1} {:.2} {:.1}) pen {:.3} vn {vn:+.2} push {:.0} N", self.t, p.x, p.y, p.z, pen, j / dt);
+                }
+            }
+        }
+    }
 }
 
 impl RigCar {
@@ -2515,6 +2639,9 @@ pub fn pad_test(rc: &mut RigCar) {
     let tot: f32 = rc.c.iter().map(|c| c.fz).sum();
     println!("PAD static: corner loads FR FL RR RL {} N (sum {:.0} = {:.0} kg), travel {:?}, body y {:.3}",
         fz.join(" "), tot, tot / G, rc.c.iter().map(|c| (c.x * 1000.0).round() / 1000.0).collect::<Vec<_>>(), rc.origin().y);
+    if let Some(gap) = rc.floor_clearance(&g) {
+        println!("PAD floor: {} box collider(s), least gap to the ground at rest {:.3} m (raised {:.3} m)", rc.boxes.len(), gap, rc.floor_lift);
+    }
     // EVOVIEW_PAD_DAMAGE=n,kmh: n hits at kmh into the nose and n into the
     // left side before the run (src/damage.rs)
     if let Some((n, kmh)) = crate::envc::var("EVOVIEW_PAD_DAMAGE").ok().and_then(|v| {
@@ -2610,6 +2737,9 @@ pub fn pad_test(rc: &mut RigCar) {
     }
     println!("PAD braking: {:.0} km/h -> 0 in {:.1} m, {:.2} s, peak {:.2} g ({})", v0, (rc.origin() - p0).length(), tb, peak,
         rc.abs.as_ref().map_or("no ABS".to_string(), |a| format!("ABS level {} of {}", a.level, a.levels.len())));
+    if !rc.boxes.is_empty() {
+        println!("PAD floor contacts through the launch and the stop: {}", rc.floor_hits);
+    }
     if rc.brake_heat.iter().any(|b| b.is_some()) {
         println!("PAD brakes after the stop FR FL RR RL: disc {:?} C, core {:?} C, pad grip {:?}, pad {:?} mm",
             rc.brake_heat.iter().map(|b| b.as_ref().map_or(0.0, |(_, h)| h.t.round())).collect::<Vec<_>>(),

@@ -86,10 +86,10 @@ with a stated simplification; **missing** = not modelled yet.
 | System | Status | Notes |
 |---|---|---|
 | Suspension (ODE links, coilovers, bump stops, dampers) | done | |
-| Box colliders (75 cars) | missing | body-vs-world uses the hull |
+| Box colliders (75 cars) | partial | CarData f9 BoxColliderData {center, size, pitch_rotation_deg}: FUN_142408080 -> FUN_142407880 hangs each on the chassis body (RigidBodyODE slot 0x108, FUN_14250cd30; centre from the centre of mass, turned about X), category 4, collide mask 0x111 - the track's Surface (1) and objects (0x10), not its walls (2): those, and other cars, are the collider mesh's (FUN_142228ca0, mask 0x11e), so walls stay on the hull here. A box on the track mesh has its own contact (FUN_142514b50): only where the normal is within 41 deg of the car's up, friction 0.1, no bounce, soft ERP 0.6 / CFM 1e-4, 4 contacts a box, no collision damage. Here (floor_ground): the box bottoms sampled 3 x 3 against the ground, the 4 deepest solved as soft contact rows - not ODE's box-trimesh collider, so a kerb between samples is missed, and objects are not hit. Not the game's: boxes that reach the road at rest are raised to clear it by 5 mm (296 GT3 only: 38 mm - the rig stands lower than its plank allows; unraised its nose carried the front axle, 200-0 in 190 m). The floor's wear accounting (FUN_1424079b0 / FUN_142407b30, four zones at car+0x4c0) is not ported. EVOVIEW_NO_BOXES=1 drops them. Pad, M4 GT3 (plank 43 mm clear at rest, never touches): 0-100 4.35, 0-200 10.90, 200-0 109.7 m, 1.46 g with and without; of the 75 cars only the 296 touches on the flat pad (146 contacts, numbers unchanged). 40 s of Imola in the M4 identical with and without. Bottoming on kerbs untested |
 | Collision damage zones | done | FUN_14222c1f0: 0.1 x rate x closing km/h (> 5) on front/rear/left/right + centre; walls, AI, online and traffic contacts |
 | Suspension damage (bent tie rod) | done | FUN_142435f60 / FUN_1424360e0: min((zone mean - minVelocity) x gain, max) m of rack offset, random side |
-| Damper / undertray damage | missing | debug pages exist; no code found |
+| Damper / undertray damage | missing | undertray: FUN_142407b30 books box-collider ground contacts into four zones at car+0x4c0 (read as 100 - value by FUN_142407e90); no effect on the car found. Dampers: no code found |
 | 4WS controllers | missing | field on all cars; check which actually steer the rears |
 | Active dampers | missing | performance modes only |
 
