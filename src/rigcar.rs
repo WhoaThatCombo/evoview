@@ -446,6 +446,11 @@ pub struct RigCar {
     pub aero_maps: Option<std::sync::Arc<crate::lapsim::AeroMaps>>,
     /// the last live (front, rear) aero heights, mm (diagnostics)
     pub aero_dbg: [f32; 2],
+    /// where this step's aero drag acts, CG-relative body frame, m: the
+    /// drag-weighted mean of the DownForceData points and wings it comes
+    /// from (lapsim::AeroMaps::drag_m0 plus the live changes; zero with
+    /// EVOVIEW_AERO_DRAG_CG=1 or without aero maps)
+    pub drag_arm: Vec3,
     /// each live wing's angle this step (deg; lapsim::LiveWing, set by its
     /// controllers, else its static angle) and its controllers' eased
     /// values (step_wings)
@@ -995,6 +1000,7 @@ impl RigCar {
             aero,
             aero_maps: None,
             aero_dbg: [f32::NAN; 2],
+            drag_arm: Vec3::ZERO,
             wing_angle: Vec::new(),
             wing_cur: Vec::new(),
             max_steer,
@@ -2213,9 +2219,26 @@ impl RigCar {
         let m = if self.slipstream { wake_factor(&self.wakes, self.cg) } else { 1.0 };
         self.slip = 0.75 + 0.25 * m;
         let ka = ka.map(|k| k * self.rho * self.slip / 1.22);
-        apply(&mut f_body, &mut t_body, -up * ka[0] * vsq, o + fw * zf, self.cg);
-        apply(&mut f_body, &mut t_body, -up * ka[1] * vsq, o + fw * zr, self.cg);
-        f_body -= self.v.normalize_or_zero() * ka[2] * vsq;
+        // the lift: the game's points and wings (FUN_1423f8710 / FUN_14268a6e0,
+        // the wing lift FUN_1423c1890 / FUN_14266b0a0) take it as
+        // -lift x (vy^2 + vz^2) x (v / |v| x the body's x axis), v the
+        // body-frame velocity: square to the air in the body's y-z plane,
+        // not along the body's up (a nose-up body's up leans back, which
+        // gave a forward push of lift x sin pitch), and x cos^3 of the
+        // sideslip. EVOVIEW_AERO_LIFT_BODYUP=1: along the body's -up, x |v|^2
+        let ldir = if lift_bodyup() {
+            -up * vsq
+        } else {
+            let vb = r.transpose() * self.v;
+            -self.v.normalize_or_zero().cross(r * Vec3::X) * (vb.y * vb.y + vb.z * vb.z)
+        };
+        apply(&mut f_body, &mut t_body, ldir * ka[0], o + fw * zf, self.cg);
+        apply(&mut f_body, &mut t_body, ldir * ka[1], o + fw * zr, self.cg);
+        // the drag, at the points and wings it comes from (drag_arm; the
+        // game: each DownForceData point's at the point, FUN_1423f85b0 /
+        // FUN_14268a580, each wing's at the wing). The DRS's and damage's
+        // share acts at the same point.
+        apply(&mut f_body, &mut t_body, -self.v.normalize_or_zero() * ka[2] * vsq, self.cg + r * self.drag_arm, self.cg);
 
         // the EBB moves the front share from the setup's (ebb_base)
         if self.brakes.ebb_mode != 0 && crate::envc::var_os("EVOVIEW_NO_EBB").is_none() {
@@ -4024,7 +4047,15 @@ impl RigCar {
     }
 
     fn live_aero_undamaged(&mut self) -> [f32; 3] {
-        let Some(m) = self.aero_maps.clone() else { return self.aero };
+        let Some(m) = self.aero_maps.clone() else {
+            self.drag_arm = Vec3::ZERO;
+            return self.aero;
+        };
+        // the drag's moment arm (see drag_arm): the static sum, plus each
+        // live change at its source below
+        let mut dm = m.drag_m0;
+        let arm = |dm: Vec3, d: f32| if crate::lapsim::drag_at_cg() || d.abs() < 1e-6 { Vec3::ZERO } else { dm / d };
+        self.drag_arm = arm(dm, self.aero[2]);
         if aero_static() {
             return self.aero;
         }
@@ -4044,6 +4075,7 @@ impl RigCar {
                 for i in 0..3 {
                     a[i] += d[i];
                 }
+                dm += m.pts_mean() * d[2];
             }
         }
         static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4068,6 +4100,7 @@ impl RigCar {
                     }
                 }
                 let d = w.delta(h, aoa, yf);
+                dm += w.pos * d[2];
                 // EVOVIEW_AERO_LOG=1: each wing's live height and change, every 0.25 s
                 if log && (self.t * 4.0).fract() < DT * 4.0 {
                     eprintln!("AEROLOG t {:.2} v {:.0} wing at {:?}: h {:.1} mm, d {:?} | contacts {:?}", self.t, self.speed() * 3.6, w.pos, h * 1000.0, d, cp.map(|c| (c - self.cg).to_array()));
@@ -4077,6 +4110,7 @@ impl RigCar {
                 }
             }
         }
+        self.drag_arm = arm(dm, a[2]);
         a.map(|x| x.max(0.0))
     }
 
@@ -4182,6 +4216,13 @@ fn fuel_tank_on() -> bool {
 fn hub_mass_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::carphys::ride_old() || crate::envc::var("EVOVIEW_RIDE_HUB_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_AERO_LIFT_BODYUP=1: the aero lift along the body's -up axis x
+/// |v|^2 (evoview's old way), not square to the air (see the aero in step)
+fn lift_bodyup() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_AERO_LIFT_BODYUP").is_ok_and(|v| v != "0"))
 }
 
 fn aero_static() -> bool {
@@ -5295,6 +5336,23 @@ pub fn steady_test(rc: &mut RigCar) {
             }).collect();
             let ka = rc.live_aero();
             println!("STEADYUTIL {} | aero F {:.0} R {:.0} N at ride {:.1} / {:.1} mm", u.join(" | "), ka[0] * rc.v.length_squared(), ka[1] * rc.v.length_squared(), rc.aero_dbg[0], rc.aero_dbg[1]);
+        }
+        // EVOVIEW_STEADY_AERO=1: the body's height over the wheel-centre
+        // lines (as the replays' squat is measured), the map heights and
+        // the aero loads, for comparing the heave at speed with the game's
+        if crate::envc::var_os("EVOVIEW_STEADY_AERO").is_some() {
+            let ka = rc.live_aero().map(|k| k * rc.rho * rc.slip / 1.22 * rc.v.length_squared());
+            let c = &rc.c;
+            let (fm, rm) = ((c[0].hub + c[1].hub) * 0.5, (c[2].hub + c[3].hub) * 0.5);
+            let fwd = (fm - rm).normalize_or_zero();
+            let mut up = fwd.cross(c[0].hub - c[1].hub).normalize_or_zero();
+            if up.y < 0.0 {
+                up = -up;
+            }
+            let pitch = (rc.rot() * Vec3::Z).y.asin().to_degrees();
+            println!("STEADYAERO {kmh:.0} km/h v {:.1} | body over wheel lines F {:.1} R {:.1} mm | map h F {:.1} R {:.1} mm | aero F {:.0} R {:.0} drag {:.0} N | pitch {:+.3} deg | Fz F {:.0} R {:.0} | hub y F {:.1} R {:.1} mm | rho {:.4} | drag arm {:.3?}",
+                rc.speed() * 3.6, (rc.cg - fm).dot(up) * 1e3, (rc.cg - rm).dot(up) * 1e3, rc.aero_dbg[0], rc.aero_dbg[1], ka[0], ka[1], ka[2], pitch,
+                c[0].fz + c[1].fz, c[2].fz + c[3].fz, fm.y * 1e3, rm.y * 1e3, rc.rho, rc.drag_arm);
         }
         // full throttle for 1.5 s from there
         let mut peak = (0.0f32, 0.0f32, 0.0f32);
