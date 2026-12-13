@@ -16,7 +16,7 @@ with a stated simplification; **missing** = not modelled yet.
 | TC | most | done | 0x1421981d0; oversteer/yaw-acc inputs left at 0 |
 | ESP | 40 | done | 0x142380300; setup `esc` picks the level |
 | EDL | 25 | done | 0x142405de0; brakes the faster driven wheel |
-| Performance modes | 29 | missing | override electronics, dampers, diff and AWD clutches; no stock setup picks one, so mode 0 |
+| Performance modes | 29 | done | FUN_142230960(car, ix): the constructor applies mode 0, then the setup (FUN_142231810) goes over its electronics / brakes / dampers / diff; its AWD diffs + clutches and lock controllers stay. Electronics are whole records (absent = 0) in both, so the 296 GTB starts TC off / ESC 1 as its stock setup says. EVOVIEW_PERF_MODE=n switches. Turbo boost_lv not applied. (The game puts AI SF-25s in mode 1.) |
 | Electronic brake bias (EBB) | few | missing | |
 | ERS / KERS | 4 | done | FUN_14238eac0 step, FUN_14238db90 deploy torque (added after the throttle mix), FUN_14238da70 regen (in the coast mix), battery + per-lap limits, MGU-H share (approximate), front motors split by load x torque-vectoring bias; controller input 31 = battery fraction. No key for the boost button yet. 296 GTB 0-200 11.4 -> 9.5 s, Temerario 10.45 -> 8.8 s |
 | DRS | 2 | done | FUN_1423fa1d0 / FUN_1423fa6e0: each connected wing's angle x effect, or set to angle; T opens, the brakes shut it; no track zones (opens anywhere). 992 GT3 RS: 278 -> 294 km/h at a 3.5 km trap |

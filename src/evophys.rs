@@ -971,12 +971,18 @@ pub struct AwdClutch {
 impl Awd {
     /// `dd` the DrivetrainData message
     pub fn read(d: &[u8], a: usize, b: usize) -> Option<Awd> {
+        Awd::read_fields(d, a, b, 15, 45)
+    }
+
+    /// the diffs (AWDDifferentialsData) at field `fd`, the clutches at `fc`
+    /// (DrivetrainData 15 / 45; PerformanceModeData 13 / 4)
+    pub fn read_fields(d: &[u8], a: usize, b: usize, fd: u32, fc: u32) -> Option<Awd> {
         let mut out = Awd::default();
         let mut any = false;
         fields(d, a, b, |f, v| {
             let Some((x, y)) = v.range() else { return };
             match f {
-                15 => {
+                _ if f == fd => {
                     any = true;
                     fields(d, x, y, |g, u| {
                         let Some((m, n)) = u.range() else { return };
@@ -992,7 +998,7 @@ impl Awd {
                         }
                     });
                 }
-                45 => {
+                _ if f == fc => {
                     any = true;
                     let mut c = AwdClutch { pos: f32_at(d, x, y, 1).unwrap_or(0.0) as u32, preload: f32_at(d, x, y, 2).unwrap_or(0.0), ..Default::default() };
                     fields(d, x, y, |g, u| {

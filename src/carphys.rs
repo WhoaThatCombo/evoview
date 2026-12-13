@@ -244,6 +244,9 @@ pub struct Physics {
     pub susp_damage: Option<crate::damage::SuspDamage>,
     /// CarData f7 f3 EDLData (None: none or inactive)
     pub edl: Option<crate::evophys::Edl>,
+    /// CarData f30 performance modes: how many, and the one applied
+    pub perf_modes: usize,
+    pub perf_mode: usize,
     /// CarData f15 ERSData (hybrid motor + battery)
     pub ers: Option<crate::evophys::Ers>,
     /// DrivetrainData f15 / f45: the AWD diffs and clutches
@@ -745,6 +748,8 @@ pub struct Setup {
     /// f9 final_state_name: <car id>_preset_<mech>_preset_<visual>; since the Dec 2026 update final_state_path content\cars\<car>\presets\<preset>
     pub final_state: String,
     pub version: Option<u64>,
+    /// CarSetupData f13 performance_mode (the car's PerformanceModeData)
+    pub perf_mode: Option<u64>,
 }
 
 fn scalars<const N: usize>(d: &[u8], a: usize, b: usize) -> [Option<f32>; N] {
@@ -841,6 +846,7 @@ impl Setup {
             (7, Val::Bytes(a, b)) => s.fuel = f32_of(d, a, b, 1),
             (9, Val::Bytes(a, b)) => s.final_state = text(d, (a, b)),
             (10, Val::Varint(x)) => s.version = Some(x),
+            (13, Val::Varint(x)) => s.perf_mode = Some(x),
             _ => {}
         });
         s
@@ -1060,7 +1066,13 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             p.wing[ax] = Some(v);
         }
     }
-    if let Some(e) = s.elec {
+    if let Some(mut e) = s.elec {
+        // a whole record, as the game reads it (FUN_142231810 /
+        // FUN_142230960 take every level as it stands: one the file leaves
+        // out is 0)
+        for k in [1, 3, 4, 6] {
+            e[k] = e[k].or(Some(0.0));
+        }
         if let (Some(l), Some(abs)) = (ok(e[3], 0.0, 20.0, "ABS level"), p.abs.as_mut()) {
             abs.level = l as usize;
         }
@@ -1069,6 +1081,10 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
         }
         if let (Some(l), Some(esp)) = (ok(e[6], 0.0, 20.0, "ESC level"), p.esp.as_mut()) {
             esp.level = l as usize;
+        }
+        // the ERS's power controller (ers_deployment_map)
+        if let (Some(m), Some(ers)) = (ok(e[8], 0.0, 20.0, "ERS map"), p.ers.as_mut()) {
+            ers.index = m as usize;
         }
         if let Some(m) = ok(e[4], 0.0, 20.0, "engine map") {
             if (m as usize) < p.maps.len() {
@@ -1085,6 +1101,88 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
     }
     p.notes.extend(skipped);
     p.notes.extend(lut_miss);
+}
+
+/// CarData f30 performance_modes[ix] over the setup, as the game applies
+/// the active mode (CarSetupData f13, 0 unless the setup says): its
+/// electronics (a whole record: an absent level is 0), brakes, dampers and
+/// diff as setup values; f13 FourWD_differentials and f4 awd_clutches
+/// replace the AWD's; f6 / f5 / f7 front / centre / rear lock controllers;
+/// f10 turbo_settings boost_lv.
+fn apply_perf_mode(vfs: &mut Vfs, p: &mut Physics, ix: usize) {
+    let cd = vfs.read(&p.source);
+    let mut modes = Vec::new();
+    fields(&cd, 0, cd.len(), |f, v| {
+        if let (30, Some(r)) = (f, v.range()) {
+            modes.push(r);
+        }
+    });
+    let Some(&(a, b)) = modes.get(ix).or(modes.first()) else { return };
+    let mut s = Setup::default();
+    let mut name = String::new();
+    let mut awd: Option<crate::evophys::Awd> = None;
+    let mut boost = None;
+    fields(&cd, a, b, |f, v| match (f, v) {
+        (11, Val::Bytes(x, y)) => name = text(&cd, (x, y)),
+        (1, Val::Bytes(x, y)) => {
+            // a whole record: the levels it leaves out are 0
+            let mut e: [Option<f32>; 12] = scalars(&cd, x, y);
+            for k in [1, 3, 4, 6, 8] {
+                e[k] = e[k].or(Some(0.0));
+            }
+            s.elec = Some(e);
+        }
+        (2, Val::Bytes(x, y)) => s.brakes = scalars(&cd, x, y),
+        (3, Val::Bytes(x, y)) => s.damp.push(scalars(&cd, x, y)),
+        (12, Val::Bytes(x, y)) => s.diff = scalars(&cd, x, y),
+        (10, Val::Bytes(x, y)) => boost = f32_of(&cd, x, y, 10),
+        _ => {}
+    });
+    // dampers per wheel as the setup's (FL FR RL RR); one entry = all four
+    if s.damp.len() == 1 {
+        s.damp = vec![s.damp[0]; 4];
+    } else if s.damp.len() == 2 {
+        s.damp = vec![s.damp[0], s.damp[0], s.damp[1], s.damp[1]];
+    }
+    if let Some(m) = crate::evophys::Awd::read_fields(&cd, a, b, 13, 4) {
+        awd = Some(m);
+    }
+    apply_setup(vfs, p, &s);
+    if let Some(m) = awd {
+        let base = p.awd.get_or_insert_with(Default::default);
+        if m.front.is_some() || m.centre.is_some() || m.rear.is_some() {
+            (base.front, base.centre, base.rear, base.front_share) = (m.front, m.centre, m.rear, m.front_share);
+        }
+        if !m.clutches.is_empty() {
+            base.clutches = m.clutches;
+            for c in &mut base.clutches {
+                for st in &mut c.ctrl.stages {
+                    if st.input != 17 && !st.lut_path.is_empty() {
+                        st.lut = read_curve_path(vfs, &st.lut_path);
+                    }
+                }
+            }
+        }
+    }
+    fields(&cd, a, b, |f, v| {
+        if let (6 | 5 | 7, Some((x, y))) = (f, v.range()) {
+            let mut c = crate::evophys::DynCtrl::read(&cd, x, y);
+            for st in &mut c.stages {
+                if st.input != 17 && !st.lut_path.is_empty() {
+                    st.lut = read_curve_path(vfs, &st.lut_path);
+                }
+            }
+            if !c.is_empty() {
+                p.lock_ctrl[match f { 6 => 0, 5 => 1, _ => 2 }] = Some(c);
+            }
+        }
+    });
+    if let Some(lv) = boost {
+        p.notes.push(format!("performance mode turbo boost_lv {lv} (not applied)"));
+    }
+    p.perf_modes = modes.len();
+    p.perf_mode = ix.min(modes.len() - 1);
+    p.notes.push(format!("performance mode {} of {}: {name}", p.perf_mode, modes.len()));
 }
 
 /// The car's stock setup (CarData f19 stock_setup, else the first dry
@@ -1639,6 +1737,8 @@ impl Physics {
             susp_damage: None,
             edl: None,
             ers: None,
+            perf_modes: 0,
+            perf_mode: 0,
             awd: None,
             lock_ctrl: [None, None, None],
             lock_max_between: false,
@@ -1983,8 +2083,15 @@ impl Physics {
             }
         }
         if crate::envc::var_os("EVOVIEW_NO_SETUP").is_none() {
+            // the car's constructor applies mode 0 (FUN_142230960 with
+            // car+0x9098 = 0), then the setup goes over it (FUN_142231810):
+            // the mode's AWD / lock controllers stay, its electronics,
+            // brakes, dampers and diff are the setup's
+            apply_perf_mode(vfs, &mut p, 0);
             let stock = apply_stock_setup(vfs, &mut p).unwrap_or_default();
+            let mut mode = stock.perf_mode;
             if let Some((path, _, mut s)) = user {
+                mode = s.perf_mode.or(mode);
                 let before = setup_rows(&p);
                 let n0 = p.notes.len();
                 s.zero_fill(&stock);
@@ -2004,6 +2111,13 @@ impl Physics {
                     }
                 }
                 p.user_setup = path;
+            }
+            // a mode picked afterwards (the cockpit switch, FUN_142230960
+            // from the realtime controller): EVOVIEW_PERF_MODE=n, or a
+            // setup that names one other than 0
+            let mode = crate::envc::var("EVOVIEW_PERF_MODE").ok().and_then(|v| v.parse::<u64>().ok()).or(mode.filter(|m| *m > 0));
+            if let Some(m) = mode {
+                apply_perf_mode(vfs, &mut p, m as usize);
             }
         }
         // the fuel the setup carries (EVOVIEW_FUEL_MASS=0: the dry mass, as
