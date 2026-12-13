@@ -291,6 +291,30 @@ impl Ground {
         let vib = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0), |d| (d.vibration_gain, d.vibration_length))).collect();
         if crate::envc::var_os("EVOVIEW_SURF_LIST").is_some() {
             let grip_v: &Vec<f32> = &grip;
+            // a few flat spots of each surface (every 5000th level
+            // triangle's centre), somewhere to start a test drive on it
+            let mut spots: Vec<Vec<[f32; 3]>> = vec![Vec::new(); c.surfaces.len()];
+            let mut seen = vec![0usize; c.surfaces.len()];
+            for (ti, t) in c.tris.iter().enumerate() {
+                let Some(&s) = c.tri_surf.get(ti) else { continue };
+                let s = s as usize;
+                if s >= spots.len() || spots[s].len() >= 6 {
+                    continue;
+                }
+                let p = t.map(|i| Vec3::from(c.verts[i as usize]));
+                let n = (p[1] - p[0]).cross(p[2] - p[0]);
+                if n.length_squared() < 1e-6 || n.y.abs() / n.length() < 0.98 {
+                    continue;
+                }
+                seen[s] += 1;
+                if seen[s] % 5000 == 1 {
+                    let m = (p[0] + p[1] + p[2]) / 3.0;
+                    spots[s].push([m.x, m.y, m.z]);
+                }
+            }
+            for (i, s) in c.surfaces.iter().enumerate() {
+                println!("SURF {i} {:?} flat spots {}", s, spots[i].iter().map(|p| format!("({:.0},{:.0},{:.0})", p[0], p[1], p[2])).collect::<Vec<_>>().join(" "));
+            }
             for (i, s) in c.surfaces.iter().enumerate() {
                 let n = c.tri_surf.iter().filter(|t| **t as usize == i).count();
                 println!("SURF {i} {:?} grip {:.2} tris {n} def {:?}", s, grip_v[i], def(s).map(|d| (d.category, d.kind, d.grip, d.sin_height, d.sin_length, d.vibration_gain, d.vibration_length, d.friction_rain, d.friction_rain_gamma)));
