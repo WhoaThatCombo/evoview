@@ -198,6 +198,13 @@ pub fn arb_forces(k: f32, z_left: f32, z_right: f32) -> (f32, f32) {
     (k * dz, -k * dz)
 }
 
+/// EVOVIEW_DIFF_RAMP=0: ignore the setup's ramp-angle diff (the plain
+/// power / coast fractions, 0 on the F40 LM: an open diff + preload)
+fn ramp_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_DIFF_RAMP").map_or(true, |v| v != "0"))
+}
+
 /// DifferentialData.type (enum DifferentialType, as the step switches)
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum DiffKind {
@@ -219,6 +226,20 @@ pub struct Diff {
     pub preload: f32,
     pub tbr_power: f32,
     pub tbr_coast: f32,
+    /// the clutch-pack ramp model (DifferentialData f14..f19, diff+0x18..
+    /// +0x2c after the init FUN_1422e1160): power / coast ramp angles
+    /// (rad), ramp and friction radii (m), the plates' friction
+    /// coefficient and number of faces. Used only once a setup turns it
+    /// on (`ramp`, car+0x9d4: FUN_142231810 sets it when the setup's
+    /// power and coast ramp angles are both > 0, and writes the setup's
+    /// faces and angles over the data's)
+    pub ramp: bool,
+    pub ramp_power: f32,
+    pub ramp_coast: f32,
+    pub ramp_r: f32,
+    pub fric_r: f32,
+    pub fric_mu: f32,
+    pub faces: f32,
 }
 
 impl Diff {
@@ -246,7 +267,13 @@ impl Diff {
                 _ => DiffKind::Lsd,
             }
         };
-        Diff { kind, power, coast, preload: g(3), tbr_power: g(11), tbr_coast: g(12) }
+        let rad = std::f32::consts::PI / 180.0;
+        Diff {
+            kind, power, coast, preload: g(3), tbr_power: g(11), tbr_coast: g(12),
+            ramp: false, ramp_power: g(14) * rad, ramp_coast: g(15) * rad, ramp_r: g(16), fric_r: g(17), fric_mu: g(18),
+            // (int) of the float, as the init stores it
+            faces: g(19).trunc(),
+        }
     }
 
     /// Locking torque the diff can hold between the two sides, N m.
@@ -257,6 +284,15 @@ impl Diff {
             DiffKind::Spool => f32::INFINITY,
             DiffKind::Tbr | DiffKind::Tbr2 => {
                 t_left.abs().min(t_right.abs()) * if t_in > 0.0 { self.tbr_power } else { self.tbr_coast }
+            }
+            // FUN_1422e6a10 case 0: with the ramp flag the plates' lock is
+            // |input| x faces x mu x friction radius / (tan(ramp) x ramp
+            // radius), the power ramp driving, the coast ramp otherwise
+            DiffKind::Lsd if self.ramp && ramp_on() => {
+                let a = if t_in > 0.0 { self.ramp_power } else { self.ramp_coast };
+                let den = a.tan() * self.ramp_r;
+                let k = if den > 0.0 { self.faces * self.fric_mu * self.fric_r / den } else { 0.0 };
+                t_in.abs() * k + self.preload
             }
             DiffKind::Lsd | DiffKind::Elsd => {
                 (if t_in > 0.0 { self.power * t_in } else { (self.coast * t_in).abs() }) + self.preload
