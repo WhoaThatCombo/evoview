@@ -2112,7 +2112,7 @@ KEYS
            Space handbrake, H horn, L lights, Esc pause menu (car setup, pits, quit)
   cameras  F1 / C the car's driving cameras (Shift back), F6 its onboard cameras,
            F3 TV cameras, F5 orbit, F7 free (WASD, Q / E, right mouse), Ctrl + / - field of view
-  toggles  Ctrl+A ABS, Ctrl+T traction control, T DRS (shuts on the brakes), Ctrl+H hide the HUD, Ctrl+O back to the pits,
+  toggles  Ctrl+A ABS, Ctrl+T traction control, T DRS (shuts on the brakes), N hybrid boost (held), Ctrl+H hide the HUD, Ctrl+O back to the pits,
            F9 leaderboard, Ctrl+Num 1 / 2 / 3 watch the previous / your / next car,
            Ctrl+F2..F12 the effects below (plain F-keys are the cameras while driving)
   view     drag orbit, wheel zoom, F free-look (WASD move, Q/E down/up, Shift fast,
@@ -4581,6 +4581,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 c.wheel_deg = Some(w.steer * ffb_set.wheel_range * 0.5);
                                 c.handbrake |= w.handbrake.map_or(false, |h| h > 0.5);
                                 c.handbrake_v = w.handbrake.map(|h| if c.handbrake && h <= 0.5 { 1.0 } else { h });
+                            }
+                            // the ERS boost button (ERSData hasButtonOverride), held: N
+                            if let Some(e) = td.rig.as_mut().and_then(|(rc, _)| rc.ers.as_mut()) {
+                                e.button = held.contains(&KeyCode::KeyN);
                             }
                             // the gamepad (pad.rs): touched, it has the car until a
                             // driving key is pressed; its buttons work either way
