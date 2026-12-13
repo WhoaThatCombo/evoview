@@ -66,6 +66,12 @@ pub struct Corner {
     /// the tyre's d torque / d spin at the last solve, N m s / rad (0 in
     /// the air)
     pub spin_g: f32,
+    /// the torque the road and the brake put on the wheel at the last solve,
+    /// N m (the game's tyre feedbackTorque, tyre+0x410 / +0x460 in the
+    /// 20261209 build: -Fx R - brake - rolling resistance), and the wheel
+    /// speed it was taken at (the driveline twist reads it)
+    pub t_ground: f32,
+    pub om_ground: f32,
     /// world wheel centre
     pub hub: Vec3,
     pub on_ground: bool,
@@ -1575,19 +1581,39 @@ impl RigCar {
                     w_in
                 } else {
                     let dw = self.engine_w - w_in;
-                    let t_in = if locked_now { te } else { dw / (dw.abs() + 4.0) * -self.cl.max_torque * e };
+                    let old = torsion_old();
+                    // the clutch's slip torque into the box (FUN_1422e1b80
+                    // is the engine's side of it; the 20261209 build's
+                    // FUN_142541b80 negates it - the 20260907 one did not,
+                    // and drove the twist backwards while the clutch slips;
+                    // EVOVIEW_TORSION_OLD=1 keeps that)
+                    let slip = dw / (dw.abs() + 4.0) * self.cl.max_torque * e;
+                    let t_in = if locked_now { te } else if old { -slip } else { slip };
                     let sh = self.driven();
                     let (mut t_w, mut i_w) = (0.0f64, if self.gb.inertia > 0.0 { self.gb.inertia } else { 0.01 } as f64);
                     let mut tyre_g = 0.0f64;
                     for k in 0..4 {
                         if sh[k] > 0.0 {
                             tyre_g += self.c[k].spin_g as f64;
-                            t_w -= (self.c[k].fx * self.radius(k)) as f64;
+                            t_w += if old {
+                                -(self.c[k].fx * self.radius(k)) as f64
+                            } else {
+                                // the game's: each driven tyre's feedbackTorque
+                                // (-Fx R, the brake, the rolling resistance),
+                                // solved at the start of the step - here the
+                                // last solve's, moved along its slope to the
+                                // wheel's spin now
+                                (self.c[k].t_ground - self.c[k].spin_g * (self.c[k].omega - self.c[k].om_ground)) as f64
+                            };
                             i_w += self.tyre[k / 2].map_or(1.0, |t| t.inertia) as f64;
                         }
                     }
                     let fin = self.final_drive;
-                    let (_, d_wheel) = t.step(dt as f64, self.tc_mult <= 0.98, t_in, t_w, i_w, ie_eng as f64, ratio / fin, fin, if explicit_torsion() { 0.0 } else { tyre_g });
+                    // (EVOVIEW_TORSION_IMPLICIT=1: their answer to the
+                    // wheel-side change taken inside the step, as first ported)
+                    let implicit = if old { !explicit_torsion() } else { implicit_torsion() };
+                    let tyre_g = if implicit { tyre_g } else { 0.0 };
+                    let (_, d_wheel) = t.step(dt as f64, self.tc_mult <= 0.98, t_in, t_w, i_w, ie_eng as f64, ratio / fin, fin, tyre_g, old);
                     for k in 0..4 {
                         if sh[k] > 0.0 {
                             self.c[k].omega += d_wheel as f32;
@@ -2239,7 +2265,14 @@ impl RigCar {
                         _ => 0.0,
                     };
                     let tb = (brakes[k] + rr) * dt / iw;
+                    let om_free = om;
                     om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
+                    // what the road and the brake put on the wheel: the
+                    // patch's Fx at the spin it was solved at, and the brake
+                    // and rolling torque as applied (a held wheel's brake
+                    // only as much as it took to hold it)
+                    self.c[k].t_ground = -o0.fx * re + (om - om_free) * iw / dt;
+                    self.c[k].om_ground = self.c[k].omega;
                     if !awd_new {
                         self.c[k].omega = om;
                         if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
@@ -2263,7 +2296,10 @@ impl RigCar {
                 let iw = t.inertia;
                 let tb = brakes[k] * dt / iw;
                 let mut om = self.c[k].omega + dt / iw * t_drive[k];
+                let om_free = om;
                 om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
+                self.c[k].t_ground = (om - om_free) * iw / dt;
+                self.c[k].om_ground = self.c[k].omega;
                 if awd_new {
                     spin[k] = Spin { brake: brakes[k], ..Default::default() };
                 } else {
@@ -2717,8 +2753,24 @@ impl RigCar {
     }
 }
 
-/// EVOVIEW_TORSION_EXPLICIT=1: the driveline twist with the game's explicit
-/// tyre feedback (Torsion::step's tyre_g).
+/// EVOVIEW_TORSION_OLD=1: the driveline twist as first ported (the
+/// 20260907 build's clutch sign, Fx R alone as the tyres' torque taken
+/// implicitly, a DCT's engine-side angle carried across its change).
+pub fn torsion_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_TORSION_OLD").is_some())
+}
+
+/// EVOVIEW_TORSION_IMPLICIT=1: the twist takes the tyres' answer to its
+/// wheel-side change inside the step (Torsion::step's tyre_g), not
+/// explicitly as the game.
+fn implicit_torsion() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_TORSION_IMPLICIT").is_some())
+}
+
+/// EVOVIEW_TORSION_OLD=1 EVOVIEW_TORSION_EXPLICIT=1: the first port with the
+/// game's explicit tyre feedback.
 fn explicit_torsion() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var_os("EVOVIEW_TORSION_EXPLICIT").is_some())
