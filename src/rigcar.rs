@@ -231,6 +231,8 @@ pub struct RigCar {
     therm_model: bool,
     /// EVOVIEW_SCTM_GRIP_OUT: grip 1 into SCTM, the forces scaled after
     sctm_grip_out: bool,
+    /// the tyres' aligning moment acts on the car (EVOVIEW_TYRE_MZ=0: off)
+    tyre_mz: bool,
     /// EVOVIEW_NO_RR=1: no rolling resistance on the wheels
     no_rr: bool,
     /// the tyres' relaxation lengths in use (EVOVIEW_NO_RELAX=1: instant slip)
@@ -815,6 +817,7 @@ impl RigCar {
             // is judged on the wheel.
             therm_model: crate::envc::var("EVOVIEW_TYRE_T_MODEL").map_or(false, |v| v != "0"),
             sctm_grip_out: crate::envc::var_os("EVOVIEW_SCTM_GRIP_OUT").is_some(),
+            tyre_mz: crate::envc::var("EVOVIEW_TYRE_MZ").map_or(true, |v| v != "0"),
             no_rr: crate::envc::var_os("EVOVIEW_NO_RR").is_some(),
             relax: crate::envc::var_os("EVOVIEW_NO_RELAX").is_none(),
             rate_speed: crate::envc::var_os("EVOVIEW_NO_RATE_SPEED").is_none(),
@@ -2623,6 +2626,23 @@ impl RigCar {
                         f_hub_u += along;
                         let rest = f - up * along;
                         apply(&mut f_body, &mut t_body, rest, contact + n * self.rc_height, self.cg);
+                    }
+                    // the aligning moment on the car: the tyre step adds the
+                    // model's raw Mz (out[2]) about the contact normal to
+                    // the hub (20260907 str__TYRE_GENERATED_NAN_FORCE
+                    // 0x14236b450 -> hub vt+0x28 addTorque(Mz n); 20261209
+                    // FUN_14261ca80 the same) - the steering takes the part
+                    // about its axis (the rack, above), the chassis the
+                    // rest. mzTweakMult (TyresModelData f15, 0.6) scales
+                    // only a stored copy (tyre+0x3a0 / +0x3e8 = f15 x Mz)
+                    // that no physics or FFB code reads.
+                    // EVOVIEW_TYRE_MZ=0: no aligning moment on the car
+                    if self.tyre_mz {
+                        if ode_on {
+                            t_hub[k] += n * o0.mz;
+                        } else {
+                            t_body += n * o0.mz;
+                        }
                     }
                     // the surface's damping (FUN_142624350 after the force
                     // step; 20260907: the same, on car+0x360): each tyre
