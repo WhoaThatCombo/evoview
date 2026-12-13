@@ -210,6 +210,36 @@ reruns the pad test: 238 change the result. Most of the 571 that do not
 are situational (other ABS / TC levels, setup ranges, damage, explosion,
 flat spots) - see the tables above for the ones that are really missing.
 
+## Unread data fields (schema coverage, 2026-12-13)
+
+Every field of every message reachable from CarData, TyresCompoundData,
+CarSetupData, CarSetupDataLimits and TuningPart (133 messages, 958 fields,
+schemas from the exe's embedded descriptors), checked against all 77 stock
+cars: each field the fleet sets was changed in turn and evoview's whole
+car load fingerprinted (Physics, every performance mode, NO_SETUP, the
+aero, the pit car, the setup page) - the ignored test
+`carphys::schema_cov::schema_coverage`. 644 fields change something, 265
+change nothing (221 of them set by some stock car), 49 sit in messages no
+stock car uses. evoview reads no schema-less (old, game-ignored) field.
+Full table: L:/evoview_work/q/agents/schema/coverage.md.
+
+Set by stock cars, ignored by evoview, by likely effect on driving:
+
+| field(s) | cars | game | status |
+|---|---:|---|---|
+| DownForceData f2 cl_gain, f4 yaw_gain | 21 / 17 (cl_gain != 1 on 7: R8 GT3 Evo II, Huracan ST Evo2, 718 GT4 RS, Dallara Stradale, 488 Challenge Evo, MC20 GT2, AMG GT2; 0.27..2.3, front != rear) | per-point lift x max(0, min(1, 1 + sin abs(yaw) x yaw_gain)) x cl_gain (FUN_1423f8c50; live gains at point +0xd0 / +0xcc from +0x24 / +0x2c, FUN_1423f8f40; controller modes 3-6 FUN_1423f91d0) | **missing** - lapsim parses cl_gain and drops it |
+| DownForceData f3 cd_gain, f5, f10-f15 | 21 / 17 / 2-6 | point drag FUN_1423f89e0 (not traced) | **missing** |
+| TurboData f2 lag_UP, f3 lag_DN, f6 gamma_Gas, f15 k_plenum; EngineData f34 max_turbo_boost | 41-46 / 44 | spool lag, throttle exponent | **missing** - boost is instantaneous, linear in throttle |
+| GeneralCarData f14 torsionalStiffness, f15 torsionalDamping | 77 | chassis torsion | **missing** (rigid chassis) |
+| TCData f4 gearChangeTime, f5 minCutLevel, f6 maxCutLevel, f1 hasTC2 | 48-57 | TC around shifts, cut limits | **missing** |
+| WingData f14 yaw_gain, f17 wing_controllers | 41 / 6 | wing yaw term, active aero | **missing** |
+| TrailingArmData f3-f6, AxleSuspensionData f1-f7, MultiLinkSuspensionData f1/f2 (rear) | 6 / 5 / 4 | those layouts' joints | **partial** (hinge / kind only) |
+| TyresModelData f15 mzTweakMult, RollingResistanceData f3/f4, TyresThermalPatchData f3 wearMult, TyresPressureData f9/f10 | 77 | aligning moment, rr slip term, wear, kerb pressure loss | **missing** |
+| GeneralCarData f4 tankPosition | 77 | fuel CG | **missing** |
+| AeroData f1 slip_gain_mult, f2 speed_factor_mult | 77 | slipstream | **missing** |
+| AutoShifterData f1/f3/f4 | 77 | auto-gear shift points | **missing** |
+| engine/turbo/damper damage, starter, diff thermal, heave springs, rear flex bar, ERS limits, wastegate controllers | 1-57 | | see coverage.md (several are other agents' work) |
+
 ## Damage (src/damage.rs)
 
 `EVOVIEW_DAMAGE` is the assist multiplier (physics_car+0x3b8; default 1, 0 =

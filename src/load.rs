@@ -2129,6 +2129,21 @@ impl Vfs {
         &self.root
     }
 
+    /// Replace one file's bytes by its full key ("content/cars/...", any
+    /// case or separator); the schema-coverage harness (carphys tests)
+    /// swaps edited copies of the car's data in and out with it.
+    #[cfg(test)]
+    pub fn put_key(&mut self, key: &str, bytes: Vec<u8>) {
+        let key = key.replace('\\', "/").to_lowercase();
+        self.kept_files.remove(&key);
+        if !self.entries.contains_key(&key) {
+            self.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
+        } else {
+            self.entries.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
+        }
+        self.forget_lists();
+    }
+
     /// Add a file made in memory at `rel` (car-relative, e.g.
     /// "presets/x.visualcarpreset"), replacing any of that name.
     pub fn add_file(&mut self, rel: &str, bytes: Vec<u8>) {
