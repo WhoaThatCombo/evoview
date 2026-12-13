@@ -197,6 +197,10 @@ pub struct Links {
 }
 
 impl Links {
+    pub fn arb_coil_old() -> bool {
+        crate::envc::var_os("EVOVIEW_ARB_COIL_OLD").is_some()
+    }
+
     pub fn enabled() -> bool {
         crate::envc::var("EVOVIEW_RIG_ODE").map_or(true, |v| v == "links")
     }
@@ -396,7 +400,13 @@ impl Links {
                     Spring::Arm { top: pt(top), a, b: mir(lb), t, d, perp, len, rest: (pt(top) - p9).length() }
                 }
             };
-            Link { hub, off: Vec3::ZERO, tie: Some(tie), href, tie_body: p6, rack_per_rad, ball_up: mir(ub), ball_low: mir(lb), spring, x_static: x_static[k], mr: mr[k / 2].max(1e-3), toe_x: 0.0, tie_side: if t1.z < 0.0 { -1.0 } else { 1.0 }, yaw: None, arb_wheel: false }
+            // the anti-roll bar (FUN_142406040, Dec FUN_142697a20) pushes
+            // k x the wheel centres' height difference on each hub at its
+            // centre along the chassis' up, the chassis at the same point -
+            // the coilover corners too (EVOVIEW_ARB_COIL_OLD=1: k x the
+            // coilover travel difference on the spring's line)
+            let arb_wheel = matches!(spring, Spring::Arm { .. }) && !Links::arb_coil_old();
+            Link { hub, off: Vec3::ZERO, tie: Some(tie), href, tie_body: p6, rack_per_rad, ball_up: mir(ub), ball_low: mir(lb), spring, x_static: x_static[k], mr: mr[k / 2].max(1e-3), toe_x: 0.0, tie_side: if t1.z < 0.0 { -1.0 } else { 1.0 }, yaw: None, arb_wheel }
         });
         // the chassis weighs the car less the hubs (rigcar); the arms hang
         // on it as their own bodies
