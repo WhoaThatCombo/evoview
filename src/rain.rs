@@ -296,14 +296,26 @@ pub fn dry_patch(x: f32, z: f32, speed: f32, dt: f32) {
 }
 
 /// The water under a tyre at world x, z (0..1), the tyre model's wet input:
-/// the cell's wetness (its dry line, if cars have run there), deeper in the
-/// puddles the track shader draws.
+/// the dynamic track cell's wetness (its dry line, if cars have run there,
+/// and what the flow piled up), clamped to 0..1, as the game's tyre step
+/// reads its track map (tyre+0x490). The game has no other water source:
+/// the DynamicTrack data (TrackData.proto DynamicTrackProtoData /
+/// DynamicTrackSettingsData) carries no puddle map, so the track shader's
+/// noise puddles are a look only. EVOVIEW_PUDDLE_GRIP=1: the tyres see
+/// them too (up to twice the water, as before).
 pub fn patch_wetness(x: f32, z: f32) -> f32 {
+    static PUDDLE_GRIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let w = with_water(|w| {
         let g = if w.started { w.wet } else { w.fixed.unwrap_or(0.0) };
         w.cells.get(&cell_of(x, z)).copied().unwrap_or(g)
     });
-    if w <= 0.0 { 0.0 } else { (w * (1.0 + puddle(x, z))).min(1.0) }
+    if w <= 0.0 {
+        0.0
+    } else if *PUDDLE_GRIP.get_or_init(|| crate::envc::var("EVOVIEW_PUDDLE_GRIP").is_ok_and(|v| v != "0")) {
+        (w * (1.0 + puddle(x, z))).min(1.0)
+    } else {
+        w.min(1.0)
+    }
 }
 
 /// The dynamic track's grip at wetness `w`, relative to a dry rubbered line:
