@@ -268,9 +268,10 @@ impl Ground {
         }
         let def = |id: &str| defs.iter().find(|d| d.id.eq_ignore_ascii_case(id));
         // untagged ground (no surface_id: terrain tiles, verges) grips like
-        // grass (strict DRV2)
+        // grass (strict DRV2) - unless the track's terrain gave it a record
+        // (load.rs: the terrain's main splat surface, Eifel)
         let grip = c.surfaces.iter().map(|s| {
-            if s.is_empty() {
+            if s.is_empty() && def(s).is_none() {
                 return 0.7;
             }
             def(s).map_or(1.0, |d| if d.grip > 0.0 { d.grip } else { 1.0 })
@@ -290,6 +291,30 @@ impl Ground {
         let vib = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0), |d| (d.vibration_gain, d.vibration_length))).collect();
         if crate::envc::var_os("EVOVIEW_SURF_LIST").is_some() {
             let grip_v: &Vec<f32> = &grip;
+            // a few flat spots of each surface (every 5000th level
+            // triangle's centre), somewhere to start a test drive on it
+            let mut spots: Vec<Vec<[f32; 3]>> = vec![Vec::new(); c.surfaces.len()];
+            let mut seen = vec![0usize; c.surfaces.len()];
+            for (ti, t) in c.tris.iter().enumerate() {
+                let Some(&s) = c.tri_surf.get(ti) else { continue };
+                let s = s as usize;
+                if s >= spots.len() || spots[s].len() >= 6 {
+                    continue;
+                }
+                let p = t.map(|i| Vec3::from(c.verts[i as usize]));
+                let n = (p[1] - p[0]).cross(p[2] - p[0]);
+                if n.length_squared() < 1e-6 || n.y.abs() / n.length() < 0.98 {
+                    continue;
+                }
+                seen[s] += 1;
+                if seen[s] % 5000 == 1 {
+                    let m = (p[0] + p[1] + p[2]) / 3.0;
+                    spots[s].push([m.x, m.y, m.z]);
+                }
+            }
+            for (i, s) in c.surfaces.iter().enumerate() {
+                println!("SURF {i} {:?} flat spots {}", s, spots[i].iter().map(|p| format!("({:.0},{:.0},{:.0})", p[0], p[1], p[2])).collect::<Vec<_>>().join(" "));
+            }
             for (i, s) in c.surfaces.iter().enumerate() {
                 let n = c.tri_surf.iter().filter(|t| **t as usize == i).count();
                 println!("SURF {i} {:?} grip {:.2} tris {n} def {:?}", s, grip_v[i], def(s).map(|d| (d.category, d.kind, d.grip, d.sin_height, d.sin_length, d.vibration_gain, d.vibration_length, d.friction_rain, d.friction_rain_gamma)));
@@ -2631,6 +2656,9 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
     let mut bad = false;
     let mut probe = AidsProbe::from_env();
     let (mut sim_dump, mut sim_steps, sim_allocs) = (crate::simprof::Dump::from_env(), 0u64, crate::simprof::allocs());
+    let mut trace = crate::envc::var("EVOVIEW_TRACE").ok().filter(|p| !p.is_empty())
+        .and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
+    let mut trace_next = 0.0f32;
     while t < secs {
         let mut c = match driver.as_mut() {
             Some(d) => d.controls(td, dt),
@@ -2698,6 +2726,18 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
         }
         sim_dump.tick(td, std::iter::empty());
         sim_steps += 1;
+        // EVOVIEW_TRACE=<file>: the rig body every 60 ms, as a game replay
+        // records its player (t, centre of mass, forward/left/up axes,
+        // gear, pedals, rpm) - for comparing the two with the same script
+        if let (Some(f), Some((rc, _))) = (trace.as_mut(), td.rig.as_ref()) {
+            if t >= trace_next {
+                use std::io::Write;
+                trace_next += 0.06;
+                let (p, fw, l, u) = (rc.cg, rc.forward(), rc.left(), rc.up());
+                let _ = writeln!(f, "{t:.3},{:.4},{:.4},{:.4},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{:.3},{:.3},{:.0}",
+                    p.x, p.y, p.z, fw.x, fw.y, fw.z, l.x, l.y, l.z, u.x, u.y, u.z, rc.gear, c.throttle, c.brake, rc.rpm);
+            }
+        }
         // out of the world (Mount Panorama: a car slid off a bank under a
         // wall's height band, past the collision mesh's edge, fell for
         // kilometres and its numbers ran wild): put it back on the line,

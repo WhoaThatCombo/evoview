@@ -928,6 +928,209 @@ impl Edl {
     }
 }
 
+/// The game's launch control (EngineData f19 StartECUAssistData; the
+/// object at car+0x1940, Sept car+0x1938). Init FUN_14269e8d0 (Sept
+/// FUN_14240cf10), step FUN_14269ea90 (Sept FUN_14240d090), called every
+/// step from the car step ahead of the drivetrain and TC; state getter
+/// FUN_14269e8c0. Present when slip_ratio_target or gain > 0 - nothing in
+/// the setup or the assists switches it: it is armed by the pedals.
+///  - IDLE -> HOLD_RPM: in 1st or 2nd, the pit limiter not acting, throttle
+///    > 0.1, brake > 0.3, under 1 km/h, |steer| < 0.2 of lock. For at least
+///    50 steps it holds the clutch open and cuts the engine (the engine's
+///    cut counter, engine+0x374) whenever the revs reach rpm_limiter.
+///  - HOLD_RPM -> LAUNCH once the 50 steps are up: brake < 0.3, throttle >
+///    0.9, |steer| < 0.2. Back to IDLE instead on throttle < 0.6, |steer| >
+///    0.3 or out of 1st / 2nd.
+///  - LAUNCH, at least 100 steps, until the pit limiter, speed >
+///    speedRangeKHM, |steer| > 0.3, brake > 0.35 or throttle < 0.6. TC is
+///    skipped while it runs (its gas multiplier, engine+0x438, is the
+///    launch control's), so is the driveline torsion, and the auto-clutch
+///    leaves the clutch alone. The target is the speed rpm_limiter gives in
+///    this gear at 0.95 of the tyre's radius:
+///    - use_clutch off: gas x= clamp(clamp01(1 - (rpm - minimum) /
+///      rpmRange) x gain + throttle), the rpm_limiter cut; IDLE at 0.9 of
+///      the target.
+///    - use_clutch on: below 0.75 of the target the clutch is an integrator
+///      (from 0.2) of the driven wheels' mean slip ratio error against
+///      slip_ratio_target, rate clutch_gain x 2 pi / max(1, ratio x the
+///      engine's full-throttle torque at its revs (engine+0x290, not cut)
+///      / its peak (+0x444)); the ERS deploys clamp01((rpm_limiter - rpm) /
+///      rpm_limiter x ers_gain); the rpm_limiter cut below 0.7 of the
+///      target. From 0.75 on (latched) the clutch is the driver's and the
+///      gas multiplier clamp01(throttle + clamp(err x gas_gain, -1, 0)).
+/// Defaults (car ctor 0x142449d8b): rpmRange 1500, speedRangeKHM 40,
+/// rpm_limiter 5000, clutch_gain 4, ers_gain 2, gas_gain 2.5 - each taken
+/// from the data only when > 0. The cut lasts max(1, 1000 / limiter_cycles
+/// / 3) steps (5 when limiter_cycles is 0). The Sept build had no ERS term,
+/// gas_gain in the ers_gain slot, its clutch integrator the other way up
+/// (- err) and a stop condition that also left on a gear outside 1st / 2nd.
+#[derive(Clone, Debug, Default)]
+pub struct LaunchCtl {
+    pub gain: f32,
+    pub use_clutch: bool,
+    pub rpm_range: f32,
+    pub speed_kmh: f32,
+    pub rpm: f32,
+    pub slip_target: f32,
+    pub clutch_gain: f32,
+    pub ers_gain: f32,
+    pub gas_gain: f32,
+    /// the engine cut per hit, steps
+    pub cut_steps: i32,
+    /// EngineData f5 minimum, as the data has it
+    pub minimum: f32,
+    /// 0 IDLE, 1 HOLD_RPM, 2 LAUNCH
+    pub state: u8,
+    timer: i32,
+    latched: bool,
+    integ: f32,
+}
+
+/// What the launch control reads each step.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LcIn {
+    /// evoview's gear (-1 R, 0 N, 1 first...)
+    pub gear: i32,
+    pub pit_limiter: bool,
+    pub throttle: f32,
+    pub brake: f32,
+    /// steer / lock, -1..1
+    pub steer: f32,
+    pub kmh: f32,
+    pub rpm: f32,
+    /// the drivetrain's total ratio (gear x final)
+    pub ratio: f32,
+    /// the rear tyre's radius, m
+    pub radius: f32,
+    /// the driven wheels' mean slip ratio (0 with none)
+    pub slip: f32,
+    /// the engine's full-throttle torque at its revs and its peak, N m
+    pub torque: f32,
+    pub peak_torque: f32,
+    pub has_ers: bool,
+    pub dt: f32,
+}
+
+/// What it writes this step (None: leaves alone).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LcOut {
+    /// cut the engine for cut_steps steps
+    pub cut: bool,
+    /// the clutch (1 engaged)
+    pub clutch: Option<f32>,
+    /// the engine's gas multiplier (in place of TC's)
+    pub gas: Option<f32>,
+    /// the ERS deploy fraction
+    pub ers: Option<f32>,
+}
+
+impl LaunchCtl {
+    /// `a..b` the StartECUAssistData message, `minimum` EngineData f5.
+    pub fn read(d: &[u8], a: usize, b: usize, minimum: f32) -> Option<LaunchCtl> {
+        let mut v = [0.0f32; 11];
+        let mut cycles = 0i64;
+        fields(d, a, b, |f, x| match f {
+            5 => cycles = x.f32() as i64,
+            1..=10 => v[f as usize] = x.f32(),
+            _ => {}
+        });
+        let pos = |x: f32, def: f32| if x > 0.0 { x } else { def };
+        let cut_steps = if cycles > 0 { ((1000 / cycles) / 3).max(1) as i32 } else { 5 };
+        (v[6] > 0.0 || v[2] > 0.0).then(|| LaunchCtl {
+            gain: v[2],
+            use_clutch: v[7] != 0.0,
+            rpm_range: pos(v[1], 1500.0),
+            speed_kmh: pos(v[3], 40.0),
+            rpm: pos(v[4], 5000.0),
+            slip_target: v[6],
+            clutch_gain: pos(v[8], 4.0),
+            ers_gain: pos(v[10], 2.0),
+            gas_gain: pos(v[9], 2.5),
+            cut_steps,
+            minimum,
+            ..Default::default()
+        })
+    }
+
+    pub fn step(&mut self, i: &LcIn) -> LcOut {
+        let mut o = LcOut::default();
+        let x = i.steer.abs();
+        let gear_ok = (i.gear == 1 || i.gear == 2) && !i.pit_limiter;
+        let arm = gear_ok && i.throttle > 0.1 && i.kmh < 1.0 && i.brake > 0.3 && x < 0.2;
+        let go = gear_ok && i.brake < 0.3 && i.throttle > 0.9 && x < 0.2;
+        let cancel = !gear_ok || x > 0.3 || i.throttle < 0.6;
+        let stop = i.pit_limiter || i.kmh > self.speed_kmh || x > 0.3 || i.brake > 0.35 || i.throttle < 0.6;
+        let log = |s: &str| if crate::envc::var_os("EVOVIEW_LC_QUIET").is_none() { println!("Launch control: switched to {s}") };
+        match self.state {
+            0 if arm => {
+                self.state = 1;
+                self.integ = 0.0;
+                self.timer = 50;
+                self.latched = false;
+                log("HOLD_RPM");
+            }
+            1 if self.timer < 0 => {
+                if go {
+                    self.state = 2;
+                    self.timer = 100;
+                    self.integ = 0.2;
+                    log("LAUNCH");
+                }
+                if cancel {
+                    self.state = 0;
+                    self.latched = false;
+                }
+            }
+            2 if self.timer < 0 && stop => {
+                self.state = 0;
+                self.latched = false;
+                log(if i.kmh <= self.speed_kmh { "IDLE, deactivated" } else { "IDLE, speed range reached" });
+            }
+            _ => {}
+        }
+        match self.state {
+            0 => self.integ = 0.0,
+            1 => {
+                self.timer -= 1;
+                o.cut = i.rpm >= self.rpm;
+                if i.has_ers {
+                    o.ers = Some(0.0);
+                }
+                o.clutch = Some(0.0);
+            }
+            _ => {
+                self.timer -= 1;
+                let target = self.rpm / i.ratio * (i.radius * 0.95) * std::f32::consts::TAU / 60.0 * 3.6;
+                if !self.use_clutch {
+                    if target * 0.9 <= i.kmh {
+                        self.state = 0;
+                    } else {
+                        let k = (1.0 - (i.rpm - self.minimum) / self.rpm_range).clamp(0.0, 1.0);
+                        o.gas = Some((k * self.gain + i.throttle).clamp(0.0, 1.0));
+                        o.cut = i.rpm >= self.rpm;
+                    }
+                } else {
+                    let err = self.slip_target - i.slip;
+                    if target * 0.75 <= i.kmh || self.latched {
+                        self.latched = true;
+                        let add = if err < 0.0 { (err * self.gas_gain).max(-1.0).min(0.0) } else { 0.0 };
+                        o.gas = Some((add + i.throttle).clamp(0.0, 1.0));
+                    } else {
+                        let den = (i.ratio * i.torque / i.peak_torque).max(1.0);
+                        self.integ = (self.integ + self.clutch_gain * std::f32::consts::TAU / den * err * i.dt).clamp(0.0, 1.0);
+                        o.clutch = Some(self.integ);
+                        if i.has_ers {
+                            o.ers = Some(((self.rpm - i.rpm).max(0.0) / self.rpm * self.ers_gain).clamp(0.0, 1.0));
+                        }
+                        o.cut = i.rpm >= self.rpm && i.kmh < target * 0.7;
+                    }
+                }
+            }
+        }
+        o
+    }
+}
+
 /// The game's DynamicControllerData (init 0x1423ec0b0, step 0x1423ec990,
 /// inputs 0x1423ecbe0): stages {1 inputVar, 2 combinatorMode, 3 lut, 4
 /// filterGain, 5 upLimit, 6 downLimit, 7 currentValue, 8 constValue}. Per
@@ -1719,6 +1922,10 @@ pub struct Ers {
     pub out_front: f32,
     pub torque: f32,
     pub front_torque: [f32; 2],
+    /// the launch control's deploy fraction this step (FUN_142640300 writes
+    /// the ERS's +0x3f8 after its own step, so it stands in for the
+    /// controller's past the battery / idle / gear checks)
+    pub lc_override: Option<f32>,
 }
 
 impl Ers {
@@ -1793,6 +2000,9 @@ impl Ers {
             self.charge = (self.charge + got + heat * dt).min(self.capacity);
         } else if !full {
             self.charge = (self.charge + heat * dt).min(self.capacity);
+        }
+        if let Some(o) = self.lc_override {
+            c = o;
         }
         // deploy
         let mut deploy = if c > 0.0 { lut_lin(&self.torque_lut, rpm) * c } else { 0.0 };

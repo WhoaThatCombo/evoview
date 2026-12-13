@@ -338,6 +338,13 @@ pub struct Physics {
     /// GeneralCarData f10 / f11 pickupFrontHeight / pickupRearHeight: the
     /// ride-height points' y from the centre of mass (at x 0, the axle's z)
     pub pickup_h: [f32; 2],
+    /// AeroData (CarData f12) f5 DownForceData f1 position: the body maps'
+    /// height points, CG-relative. The game's ride-height solve
+    /// (FUN_1424144e0, Dec FUN_1426a4eb0) reads wheel i's height from point
+    /// i (aero+0x20 entry i, +0x94: the aero step's height in mm) when the
+    /// car has these points, and from the pickup points only when it has
+    /// none - so a setup's target heights are these points' heights
+    pub aero_pts: Vec<Vec3>,
     /// GeneralCarData f18 bodyMeshOffset: the body mesh on the chassis body
     /// (position from the centre of mass, pitch rad, nose down +)
     pub mesh_offset: Option<(Vec3, f32)>,
@@ -358,6 +365,9 @@ pub struct Physics {
     pub perf_mode: usize,
     /// CarData f15 ERSData (hybrid motor + battery)
     pub ers: Option<crate::evophys::Ers>,
+    /// EngineData f19 StartECUAssistData: the launch control (None: the
+    /// car has none - neither slip_ratio_target nor gain set)
+    pub launch: Option<crate::evophys::LaunchCtl>,
     /// DrivetrainData f15 / f45: the AWD diffs and clutches
     pub awd: Option<crate::evophys::Awd>,
     /// DrivetrainData f8 / f7 / f5 front / centre / rear lock controllers
@@ -1694,7 +1704,10 @@ fn user_setup(car: Option<&str>, screen: &str) -> Option<Result<(String, Vec<u8>
     // spring / tyre pressure as a plain float (the .carsetuplimits for the
     // same fields holds messages there)
     let floats_in = s.susp.iter().any(|u| u[1].is_some()) || s.align.iter().any(|u| u[1].is_some() || u[2].is_some());
-    if !floats_in || (s.final_state.is_empty() && s.version.is_none()) {
+    // the stock setups in the package carry neither (34 of 124): with
+    // EVOVIEW_SETUP_FORCE=1 the springs / pressures are enough
+    let forced = crate::envc::var_os("EVOVIEW_SETUP_FORCE").is_some();
+    if !floats_in || (s.final_state.is_empty() && s.version.is_none() && !forced) {
         return Some(Err(format!("{shown}: not a car setup (no springs / pressures, final state or version in it)")));
     }
     // the car it was saved for: the final state's id, else the folder the
@@ -1940,6 +1953,7 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
                 }, path));
             }
             24 => inline.push(read_turbo(d, a, b)),
+            19 => p.launch = crate::evophys::LaunchCtl::read(d, a, b, g0(5)),
             29 => files.push(text(d, (a, b))),
             25 => {
                 let mut stages = Vec::new();
@@ -2145,6 +2159,7 @@ impl Physics {
             susp_damage: None,
             edl: None,
             ers: None,
+            launch: None,
             perf_modes: 0,
             perf_mode: 0,
             awd: None,
@@ -2167,6 +2182,7 @@ impl Physics {
             ride_h: [None; 2],
             align_design: [None; 2],
             pickup_h: [0.0; 2],
+            aero_pts: Vec::new(),
             mesh_offset: None,
             wing: [None; 2],
             damper_lut: [None, None],
@@ -2201,8 +2217,16 @@ impl Physics {
             });
             t
         };
+        p.aero_pts.clear();
         fields(&d, 0, n, |f, v| {
             let Some((s, e)) = v.range() else { return };
+            if f == 12 {
+                fields(&d, s, e, |g, w| {
+                    if let (5, Some((a, b))) = (g, w.range()) {
+                        p.aero_pts.push(sub(&d, a, b, 1).map_or(Vec3::ZERO, |r| v3(&d, r.0, r.1)));
+                    }
+                });
+            }
             match f {
                 1 => {
                     if let Some(m) = f32_of(&d, s, e, 1) { p.mass = m; }

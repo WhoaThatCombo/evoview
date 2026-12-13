@@ -249,6 +249,9 @@ pub struct RigCar {
     /// the game's three contact probes across the tread (tyre_probes;
     /// EVOVIEW_NO_TYRE_PROBES=1: one contact under the hub, tyre_envelope)
     probes: bool,
+    /// the probes on the ODE rods' hub lean by the setup's static camber
+    /// too (EVOVIEW_PROBE_HUB_CAMBER=old: the bare hub frame)
+    probe_cb: bool,
     /// the tyre step's surface terms (road_noise / road_features, the
     /// surface damping's drag, the soft-ground branch); EVOVIEW_SURFACE_OLD=1
     /// leaves them out
@@ -294,6 +297,14 @@ pub struct RigCar {
     pub edl: Option<crate::evophys::Edl>,
     /// the hybrid system (evophys::Ers); EVOVIEW_NO_ERS=1 off
     pub ers: Option<crate::evophys::Ers>,
+    /// the launch control (evophys::LaunchCtl, FUN_14269ea90);
+    /// EVOVIEW_NO_LAUNCH_CONTROL=1 off. `lc_cut` its engine cut left, s;
+    /// `lc_gas` its gas multiplier this step (TC's place while launching);
+    /// `peak_torque` the engine's full-throttle peak, N m (engine+0x444)
+    pub lc: Option<crate::evophys::LaunchCtl>,
+    lc_cut: f32,
+    lc_gas: Option<f32>,
+    peak_torque: f32,
     /// the AWD diffs and clutches (EVOVIEW_NO_AWD: the old single diff)
     pub awd: Option<crate::evophys::Awd>,
     /// the game's AWD shaft solver (awd_solve); EVOVIEW_AWD_OLD=1: the
@@ -491,13 +502,36 @@ impl RigCar {
         // (spring compression, its rate against the wheel) at wheel travel x
         let comp = |ax: usize, x: f32| spring_tab[ax].as_deref().map_or((x * mr[ax], mr[ax]), |t| crate::suspkin::comp_at(t, x));
         let tyre = [p.tyres[0].and_then(|t| t.sctm), p.tyres[1].and_then(|t| t.sctm)];
-        // tyre + the geometry's hubMass (25 kg when the data has none)
-        let m_unsprung = [0, 1].map(|ax| tyre[ax].map_or(12.0, |t| t.mass) + if p.geo[ax].hub_mass > 0.0 { p.geo[ax].hub_mass } else { 25.0 });
+        // The game's hub body weighs BasicSuspensionData hubMass (20 kg when
+        // the data has none) times a share by type (the suspensions' builds,
+        // 20260907): double wishbone FUN_14240fae0 and new multilink
+        // FUN_142432b10 all of it; strut FUN_142419fd0 and strut multilink
+        // FUN_142421550 0.8, the other 0.2 a strut body slid along the hub
+        // and balled to the chassis (FUN_14241af50: joints at susp+0x318 /
+        // +0x320), so the chassis carries it; axle FUN_142428b90 0.75 (its
+        // 0.25 body is left out here). The chassis weighs the car's
+        // totalMass less the hub bodies (FUN_14221f460: car+0x4a0 - sum of
+        // susp vt+0x98, the hub body's mass, + car+0x9218, set on the
+        // chassis every second by FUN_14223b220). The tyre's TyresData mass
+        // is no body's - only the carcass flex uses it.
+        // EVOVIEW_RIDE_HUB_OLD=1 (or EVOVIEW_RIDE_OLD=1): as before, tyre +
+        // hubMass (25 kg without data) on the hub, the body the rest - the
+        // springs carried the tyres' weight less
+        let hub_old = hub_mass_old() || p.ac1.is_some();
+        let hub_share = |ax: usize| match p.geo[ax].kind {
+            crate::carphys::SuspKind::Strut => 0.8,
+            crate::carphys::SuspKind::Axle => 0.75,
+            _ => 1.0,
+        };
+        let hub_data = |ax: usize| if p.geo[ax].hub_mass > 0.0 { p.geo[ax].hub_mass } else if hub_old { 25.0 } else { 20.0 };
+        let m_unsprung = [0, 1].map(|ax| if hub_old { hub_data(ax) + tyre[ax].map_or(12.0, |t| t.mass) } else { hub_data(ax) * hub_share(ax) });
+        // the strut bodies hang on the chassis
+        let m_strut: f32 = if hub_old { 0.0 } else { [0, 1].iter().map(|&ax| if hub_share(ax) == 0.8 { 2.0 * 0.2 * hub_data(ax) } else { 0.0 }).sum() };
         let camber = [0, 1].map(|ax| p.align[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians());
         let toe = [0, 1].map(|ax| p.align[ax].map_or(0.0, |a| a.1).to_radians());
         let coil = p.coilover;
         // the data's mass is the whole car: the body carries it less the hubs
-        let mass = mass - 2.0 * (m_unsprung[0] + m_unsprung[1]);
+        let mass = mass - 2.0 * (m_unsprung[0] + m_unsprung[1]) + m_strut;
         // static compression: spring force = the corner's sprung weight
         let mut x_static = [0.0; 4];
         for k in 0..4 {
@@ -689,6 +723,7 @@ impl RigCar {
             surf_stat: crate::envc::var_os("EVOVIEW_SURF_STATS").map(|_| Default::default()),
             old_contact: crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() == Ok("old"),
             probes: crate::envc::var_os("EVOVIEW_NO_TYRE_PROBES").is_none() && crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() != Ok("old"),
+            probe_cb: crate::envc::var("EVOVIEW_PROBE_HUB_CAMBER").as_deref() != Ok("old"),
             surface: crate::envc::var_os("EVOVIEW_SURFACE_OLD").is_none(),
             flex_depth: crate::envc::var_os("EVOVIEW_NO_FLEX_DEPTH").is_none(),
             last_tc_log: -1.0,
@@ -708,6 +743,10 @@ impl RigCar {
             esp_cmd: [0.0; 4],
             edl: p.edl.filter(|_| crate::envc::var_os("EVOVIEW_NO_EDL").is_none()),
             ers: p.ers.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_ERS").is_none()),
+            lc: p.launch.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_LAUNCH_CONTROL").is_none()),
+            lc_cut: 0.0,
+            lc_gas: None,
+            peak_torque: p.peak_torque().map_or(0.0, |t| t.1),
             awd: p.awd.clone().filter(|_| p.traction >= 2 && crate::envc::var_os("EVOVIEW_NO_AWD").is_none()),
             awd_new,
             traction: p.traction,
@@ -1007,8 +1046,12 @@ impl RigCar {
                 }
             }
             // TC on the driven wheels' worst spin and their slip angle
+            // (skipped while the launch control launches: its gas multiplier
+            // stands in, car step 0x14247ae64)
             let sh = self.driven();
-            if let Some(tc) = self.tc.as_mut().filter(|_| self.tc_on) {
+            if self.lc.as_ref().map_or(false, |l| l.state == 2) {
+                self.tc_mult = self.lc_gas.unwrap_or(1.0);
+            } else if let Some(tc) = self.tc.as_mut().filter(|_| self.tc_on) {
                 let (mut sr, mut al) = (0.0f32, 0.0f32);
                 for k in 0..4 {
                     if sh[k] > 0.0 {
@@ -1137,6 +1180,74 @@ impl RigCar {
             approach(&mut self.steer, c.steer * self.max_steer * speed_k, 2.5);
         }
         self.gearbox(c, dt);
+        self.launch_control(c, dt);
+    }
+
+    /// The launch control's step (evophys::LaunchCtl): after the inputs
+    /// and the auto-clutch, ahead of TC and the engine, as the car step
+    /// calls it. HOLD_RPM opens the clutch; in LAUNCH the auto-clutch
+    /// stands aside (FUN_14268e8d0 returns early on state 2, its value
+    /// left at 1), so the clutch is the launch control's or the driver's.
+    fn launch_control(&mut self, c: &Controls, dt: f32) {
+        let Some(mut lc) = self.lc.take() else { return };
+        let sh = self.driven();
+        let (mut sr, mut n) = (0.0f32, 0);
+        for k in 0..4 {
+            if sh[k] > 0.0 {
+                sr += self.c[k].sr;
+                n += 1;
+            }
+        }
+        let inp = crate::evophys::LcIn {
+            gear: self.gear,
+            pit_limiter: false,
+            throttle: self.thr,
+            brake: self.brk,
+            steer: if self.max_steer > 0.0 { self.steer / self.max_steer } else { 0.0 },
+            kmh: self.v.length() * 3.6,
+            rpm: self.engine_w * 60.0 / std::f32::consts::TAU,
+            ratio: self.ratio(),
+            radius: self.radius(2),
+            slip: if n > 0 { sr / n as f32 } else { 0.0 },
+            // the engine's full-throttle torque at these revs (engine+0x290:
+            // the 'on' side of its throttle mix, so not zero in the cut)
+            torque: self.phys.engine_torque(self.engine_w * 60.0 / std::f32::consts::TAU, 1.0).unwrap_or(0.0),
+            peak_torque: self.peak_torque,
+            has_ers: self.ers.is_some(),
+            dt,
+        };
+        let o = lc.step(&inp);
+        if o.cut {
+            self.lc_cut = lc.cut_steps as f32 * DT;
+        }
+        self.lc_gas = o.gas;
+        if let Some(e) = self.ers.as_mut() {
+            e.lc_override = o.ers;
+        }
+        let x = match lc.state {
+            1 => Some(o.clutch.unwrap_or(0.0)),
+            2 => {
+                self.ac_value = 1.0;
+                Some(o.clutch.unwrap_or_else(|| c.clutch.map_or(1.0, |p| 1.0 - p.clamp(0.0, 1.0))))
+            }
+            _ => None,
+        };
+        if let Some(x) = x {
+            self.clutch_in = x;
+            self.clutch_e = self.clutch_curve(x);
+        }
+        self.lc = Some(lc);
+    }
+
+    /// clutch engagement for a clutch input (1 engaged): the data's curve,
+    /// else the game's default shape
+    fn clutch_curve(&self, x: f32) -> f32 {
+        if self.cl.curve.is_empty() {
+            let x = x.clamp(0.0, 1.0);
+            x.powf((std::f32::consts::PI * x).cos() * 0.7 + 1.3)
+        } else {
+            (rate_curve(&self.cl.curve, x * 100.0) * 0.01).clamp(0.0, 1.0)
+        }
     }
 
     fn gear_ratio(&self, g: i32) -> f32 {
@@ -1408,12 +1519,7 @@ impl RigCar {
             (None, None) => 1.0,
         };
         self.clutch_in = x;
-        self.clutch_e = if self.cl.curve.is_empty() {
-            let x = x.clamp(0.0, 1.0);
-            x.powf((std::f32::consts::PI * x).cos() * 0.7 + 1.3)
-        } else {
-            (rate_curve(&self.cl.curve, x * 100.0) * 0.01).clamp(0.0, 1.0)
-        };
+        self.clutch_e = self.clutch_curve(x);
     }
 
     /// The dynamic controllers' inputs (CtrlInputs), from this step's state.
@@ -1526,6 +1632,12 @@ impl RigCar {
                 self.lim_cut = if l > 1e-6 { Some(l) } else { None };
             }
         }
+        // the launch control's cut (the engine's counter at +0x374: the
+        // throttle state zeroed while it runs down)
+        if self.lc_cut > 1e-6 {
+            self.thr_state = 0.0;
+            self.lc_cut -= dt;
+        }
         let mut throttle = self.thr_state * self.tc_mult;
         // the upshift cut (gas_cut_off_level) above 5 km/h
         let kmh = self.speed().abs() * 3.6;
@@ -1630,15 +1742,16 @@ impl RigCar {
         // update): out of gear the state is zeroed; a DCT's blend holds it
         // (drivetrain +0x9b8 < 1); else one step, driven by the engine's
         // torque (locked) or the clutch's slip torque, and by the driven
-        // wheels' ground torque. The game also skips it while launch control
-        // runs (none here) and stiffens the damping to 0.9 for 0.15 s after
-        // the TC cut (or a driving aid, none here).
+        // wheels' ground torque. The game also skips it while the launch
+        // control launches (state 2: FUN_142541b80 returns before the step,
+        // the twist held), and stiffens the damping to 0.9 for 0.15 s after
+        // the TC cut (or the pit limiter / another aid, none here).
         let w_in = match self.torsion.take() {
             Some(mut t) => {
                 let w = if ratio == 0.0 {
                     t.reset();
                     self.driven_omega() * ratio
-                } else if self.shift.is_some() {
+                } else if self.shift.is_some() || (self.lc.as_ref().map_or(false, |l| l.state == 2) && !lc_torsion()) {
                     w_in
                 } else {
                     let dw = self.engine_w - w_in;
@@ -1976,8 +2089,12 @@ impl RigCar {
                 eprintln!("HUB k {k} body ({:.3}, {:.3}, {:.3}) radius {:.3}", l.x, l.y, l.z, t.radius);
             }
             let r0 = t.radius;
-            // the radius grows with wheel speed (radiusRaiseK)
-            t.radius += t.radius_raise * self.c[k].omega.abs();
+            // the radius grows with wheel speed (radiusRaiseK): the
+            // 20261209 radius getter FUN_142620580 adds k w^2 / 250 (k =
+            // radiusRaiseK x 0.001); the 20260907 one (FUN_14236ead0) k |w|.
+            // EVOVIEW_RADIUS_RAISE_SEPT=1: the September form
+            let w = self.c[k].omega;
+            t.radius += if crate::envc::var_os("EVOVIEW_RADIUS_RAISE_SEPT").is_some() { t.radius_raise * w.abs() } else { t.radius_raise * w * w / 250.0 };
             // a blown tyre rolls on its rim (the game's radius getter lerps
             // to rimRadius as the tyre's +0x458 goes to 0)
             if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
@@ -2013,6 +2130,19 @@ impl RigCar {
             let pc = if self.probes {
                 // the hub's own axes: its left, up and nose
                 let axes = match kn {
+                    // the rods' hub stands at the hard points' own camber;
+                    // the setup's static camber is `cb` on top of it (as
+                    // camber_to and link_camber add it). The game's hub is
+                    // the one the setup tilted, so the probes lean by cb too
+                    // - without it a 296 GT3 rear (hard points +3.6 deg, cb
+                    // -6.1) stood on its outer shoulder at rest, p[16] ~1.3
+                    // on the loaded tyre. EVOVIEW_PROBE_HUB_CAMBER=old: the
+                    // bare hub frame, as before
+                    Some(kn) if self.probe_cb => {
+                        let (l, u) = (kn.rot * Vec3::X, kn.rot * Vec3::Y);
+                        let (sc, cc) = (if k % 2 == 1 { cb } else { -cb }).sin_cos();
+                        [l * cc - u * sc, u * cc + l * sc, kn.rot * Vec3::Z]
+                    }
                     Some(kn) => [kn.rot * Vec3::X, kn.rot * Vec3::Y, kn.rot * Vec3::Z],
                     None => {
                         let nose = Quat::from_axis_angle(up, self.steer_of(k)) * fw;
@@ -2141,7 +2271,19 @@ impl RigCar {
                     let contact = pc.as_ref().map_or(hub - n * dist, |p| p.at);
                     let vc = kn.map_or(self.v + self.w.cross(contact - self.cg), |kn| kn.v + kn.w.cross(contact - kn.hub));
                     let (vl, vt) = (vc.dot(wf), vc.dot(wl));
-                    let re = (t.radius - defl * 0.3).max(0.1);
+                    // the rolling radius the slip and the tyre's torque on
+                    // the wheel use (tyre+0x470, set in the tyre's main step
+                    // FUN_142624350, read by the force step FUN_14261ca80):
+                    // R - min(0.09 d + 0.00436, d), d the deflection; the
+                    // 20260907 build (FUN_142372970, tyre+0x420) R - 0.2 d.
+                    // EVOVIEW_EFF_RADIUS=sept: that; =old: R - 0.3 d, what
+                    // evoview had
+                    let re = match crate::envc::var("EVOVIEW_EFF_RADIUS").ok().as_deref() {
+                        Some("sept") => t.radius - defl * 0.2,
+                        Some("old") => t.radius - defl * 0.3,
+                        _ => t.radius - (defl * 0.09 + 0.00436).min(defl.max(0.0)),
+                    }
+                    .max(0.1);
                     let den = vl.abs().max(2.0);
                     // Relaxation (the game's tyre step, FUN_14287d580): the
                     // slip angle's tangent and the slip ratio follow the
@@ -2903,6 +3045,13 @@ fn implicit_torsion() -> bool {
     *V.get_or_init(|| crate::envc::var_os("EVOVIEW_TORSION_IMPLICIT").is_some())
 }
 
+/// EVOVIEW_LC_TORSION=1: the driveline torsion keeps stepping while the
+/// launch control launches (the game holds it)
+fn lc_torsion() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_LC_TORSION").is_some())
+}
+
 /// EVOVIEW_TORSION_OLD=1 EVOVIEW_TORSION_EXPLICIT=1: the first port with the
 /// game's explicit tyre feedback.
 fn explicit_torsion() -> bool {
@@ -2936,6 +3085,23 @@ impl RigCar {
     /// axle's z (car+0x91c0 / +0x91d8) - over the ground (FUN_14221fe20 ->
     /// FUN_142403910: over the planes through the tyres' contacts; here over
     /// the ground under the point). None without the data.
+    /// The heights the game's ride-height solve (FUN_1424144e0 / Dec
+    /// FUN_1426a4eb0) holds against the setup's targets, m, (front, rear):
+    /// with DownForceData points, point i's height over the contacts (the
+    /// aero step's, FUN_1422da640: with exactly four points the pairs
+    /// averaged), front = points 0 / 1, rear = 2 / 3; None without points
+    /// (the solve then reads the pickup points, ride_heights).
+    pub fn solve_heights(&self) -> Option<[f32; 2]> {
+        let pts = &self.phys.aero_pts;
+        if pts.len() < 4 {
+            return None;
+        }
+        let (Some(c0), Some(c1), Some(c2), Some(c3)) = (self.c[1].contact, self.c[0].contact, self.c[3].contact, self.c[2].contact) else { return None };
+        let cp = [c0, c1, c2, c3];
+        let h = [0, 1, 2, 3].map(|i| self.over_contacts(&cp, pts[i]));
+        Some([0.5 * (h[0]? + h[1]?), 0.5 * (h[2]? + h[3]?)])
+    }
+
     pub fn ride_heights(&self, ground: &Ground) -> Option<[f32; 2]> {
         if self.phys.pickup_h == [0.0; 2] {
             return None;
@@ -3485,6 +3651,11 @@ impl RigCar {
 /// The body maps at the setup's ride heights only, with
 /// EVOVIEW_RIG_AERO_LIVE=0. The game samples them at the live heights
 /// (aero_heights, above) every step.
+fn hub_mass_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::carphys::ride_old() || crate::envc::var("EVOVIEW_RIDE_HUB_OLD").is_ok_and(|v| v != "0"))
+}
+
 fn aero_static() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_RIG_AERO_LIVE").is_ok_and(|v| v == "0"))
@@ -3531,6 +3702,11 @@ pub fn pad_test(rc: &mut RigCar) {
             rc.link_camber().map_or("-".to_string(), |c| format!("{:.2} / {:.2} deg (the setup's {:.2} / {:.2})", c[0], c[2],
                 rc.phys.align[0].map_or(f32::NAN, |a| a.0), rc.phys.align[1].map_or(f32::NAN, |a| a.0))));
     }
+    // what the setup's target heights are: the aero points' heights when
+    // the car has them, else the pickups' (solve_heights)
+    if let Some(h) = rc.solve_heights() {
+        println!("PAD solve: {:.1} / {:.1} mm at the {} aero points (the game's ride-height solve reads these, not the pickups)", h[0] * 1000.0, h[1] * 1000.0, rc.phys.aero_pts.len());
+    }
     if let Some(gap) = rc.floor_clearance(&g) {
         println!("PAD floor: {} box collider(s), least gap to the ground at rest {:.3} m", rc.boxes.len(), gap);
     }
@@ -3558,6 +3734,16 @@ pub fn pad_test(rc: &mut RigCar) {
     if crate::envc::var_os("EVOVIEW_PAD_DRS").is_some() {
         rc.drs_key();
     }
+    // EVOVIEW_PAD_LC=1: a launch-control start - brake and throttle held
+    // together for 2 s (HOLD_RPM on a car with one), then the brake let go;
+    // the times count from the release
+    if crate::envc::var_os("EVOVIEW_PAD_LC").is_some() {
+        let hold = Controls { throttle: 1.0, brake: 1.0, ..Default::default() };
+        run(rc, &mut acc, hold, 2.0);
+        println!("PAD launch control: {} (state {}), {:.0} rpm held, clutch {:.2}{}",
+                 if rc.lc.is_some() { "present" } else { "none / off" }, rc.lc.as_ref().map_or(0, |l| l.state), rc.rpm, rc.clutch_in,
+                 rc.lc.as_ref().map_or(String::new(), |l| format!(" (rpm_limiter {:.0}, {}, slip {:.2}, gain {:.2}, to {:.0} km/h)", l.rpm, if l.use_clutch { "clutch" } else { "gas" }, l.slip_target, l.gain, l.speed_kmh)));
+    }
     // launch
     let x0 = rc.origin();
     let full = Controls { throttle: 1.0, ..Default::default() };
@@ -3568,6 +3754,9 @@ pub fn pad_test(rc: &mut RigCar) {
             println!("PADTRACE t {t:.2} {:.1} km/h gear {} rpm {:.0} omega R {:.1} {:.1} (v/r {:.1}) Fx R {:.0} {:.0} Fz R {:.0} {:.0}", rc.speed() * 3.6, rc.gear, rc.rpm, rc.c[2].omega, rc.c[3].omega, rc.speed() / 0.2888, rc.c[2].fx, rc.c[3].fx, rc.c[2].fz, rc.c[3].fz);
             if let Some(tw) = rc.torsion.as_ref() {
                 println!("PADTRACE   twist {:+.3} deg rate {:+.2} rad/s engine side {:+.1} rpm", tw.x.to_degrees(), tw.v, tw.offset * 60.0 / std::f64::consts::TAU);
+            }
+            if let Some(l) = rc.lc.as_ref() {
+                println!("PADTRACE   lc state {} clutch {:.3} e {:.3} gas x {:.2} sr R {:+.3} {:+.3} cut {:.3}", l.state, rc.clutch_in, rc.clutch_e, rc.tc_mult, rc.c[2].sr, rc.c[3].sr, rc.lc_cut);
             }
             if let Some(e) = rc.ers.as_ref() {
                 println!("PADTRACE   ers out {:.2} front {:.2} torque {:.0} front {:?} soc {:.3}", e.out, e.out_front, e.torque, e.front_torque, e.soc());
@@ -3602,6 +3791,10 @@ pub fn pad_test(rc: &mut RigCar) {
     }
     println!("PAD fuel: {:.2} of {:.1} L burnt by the end of the launch ({:.1} s)", rc.fuel0 - rc.fuel_l, rc.fuel0, rc.t);
     println!("PAD launch: 0-100 {:?} s, 0-200 {:?} s (gear {}, {:.0} rpm; TC {})", t100, t200, rc.gear, rc.rpm, rc.tc.as_ref().map_or("none".to_string(), |t| format!("level {} of {}, {:?}", t.level, t.levels.len(), t.levels.get(t.level))));
+    // EVOVIEW_PAD_LAUNCH_ONLY=1: stop after the launch
+    if crate::envc::var_os("EVOVIEW_PAD_LAUNCH_ONLY").is_some() {
+        return;
+    }
     // EVOVIEW_PAD_TOP=1: on to top speed (60 s flat out)
     if crate::envc::var_os("EVOVIEW_PAD_TOP").is_some() {
         // a speed trap 3.5 km from the start (the pad ends at 2 km)
@@ -4501,7 +4694,12 @@ pub fn steady_test(rc: &mut RigCar) {
             let u: Vec<String> = (0..4).map(|k| {
                 let c = &rc.c[k];
                 let dy = rc.tyre[k / 2].as_ref().map_or(f32::NAN, |t| t.d_y(c.fz));
-                format!("k{k} fz {:.0} fy {:.0} fx {:.0} D {:.3} grip {:.3} alpha {:.2} camber? util {:.2}", c.fz, c.fy, c.fx, dy, c.grip, c.alpha.to_degrees(), (c.fy * c.fy + c.fx * c.fx).sqrt() / (dy * c.fz * c.grip).max(1.0))
+                {
+                    // the probes' depths (mm) and their load spread p[16], from the depths alone
+                    let s = c.pen[0] + c.pen[1] + c.pen[2];
+                    let conc = if s > 1e-6 { 1.0 + 1.5 * (c.pen.iter().map(|p| (p / s) * (p / s)).sum::<f32>() - 1.0 / 3.0) } else { 1.0 };
+                    format!("k{k} fz {:.0} fy {:.0} fx {:.0} D {:.3} grip {:.3} alpha {:.2} util {:.2} pen {:.1}/{:.1}/{:.1} mm p16~{:.2}", c.fz, c.fy, c.fx, dy, c.grip, c.alpha.to_degrees(), (c.fy * c.fy + c.fx * c.fx).sqrt() / (dy * c.fz * c.grip).max(1.0), c.pen[0] * 1e3, c.pen[1] * 1e3, c.pen[2] * 1e3, conc)
+                }
             }).collect();
             let ka = rc.live_aero();
             println!("STEADYUTIL {} | aero F {:.0} R {:.0} N at ride {:.1} / {:.1} mm", u.join(" | "), ka[0] * rc.v.length_squared(), ka[1] * rc.v.length_squared(), rc.aero_dbg[0], rc.aero_dbg[1]);
