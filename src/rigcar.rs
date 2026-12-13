@@ -249,6 +249,9 @@ pub struct RigCar {
     /// the game's three contact probes across the tread (tyre_probes;
     /// EVOVIEW_NO_TYRE_PROBES=1: one contact under the hub, tyre_envelope)
     probes: bool,
+    /// the probes on the ODE rods' hub lean by the setup's static camber
+    /// too (EVOVIEW_PROBE_HUB_CAMBER=old: the bare hub frame)
+    probe_cb: bool,
     /// the tyre step's surface terms (road_noise / road_features, the
     /// surface damping's drag, the soft-ground branch); EVOVIEW_SURFACE_OLD=1
     /// leaves them out
@@ -720,6 +723,7 @@ impl RigCar {
             surf_stat: crate::envc::var_os("EVOVIEW_SURF_STATS").map(|_| Default::default()),
             old_contact: crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() == Ok("old"),
             probes: crate::envc::var_os("EVOVIEW_NO_TYRE_PROBES").is_none() && crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() != Ok("old"),
+            probe_cb: crate::envc::var("EVOVIEW_PROBE_HUB_CAMBER").as_deref() != Ok("old"),
             surface: crate::envc::var_os("EVOVIEW_SURFACE_OLD").is_none(),
             flex_depth: crate::envc::var_os("EVOVIEW_NO_FLEX_DEPTH").is_none(),
             last_tc_log: -1.0,
@@ -2126,6 +2130,19 @@ impl RigCar {
             let pc = if self.probes {
                 // the hub's own axes: its left, up and nose
                 let axes = match kn {
+                    // the rods' hub stands at the hard points' own camber;
+                    // the setup's static camber is `cb` on top of it (as
+                    // camber_to and link_camber add it). The game's hub is
+                    // the one the setup tilted, so the probes lean by cb too
+                    // - without it a 296 GT3 rear (hard points +3.6 deg, cb
+                    // -6.1) stood on its outer shoulder at rest, p[16] ~1.3
+                    // on the loaded tyre. EVOVIEW_PROBE_HUB_CAMBER=old: the
+                    // bare hub frame, as before
+                    Some(kn) if self.probe_cb => {
+                        let (l, u) = (kn.rot * Vec3::X, kn.rot * Vec3::Y);
+                        let (sc, cc) = (if k % 2 == 1 { cb } else { -cb }).sin_cos();
+                        [l * cc - u * sc, u * cc + l * sc, kn.rot * Vec3::Z]
+                    }
                     Some(kn) => [kn.rot * Vec3::X, kn.rot * Vec3::Y, kn.rot * Vec3::Z],
                     None => {
                         let nose = Quat::from_axis_angle(up, self.steer_of(k)) * fw;
@@ -4385,7 +4402,12 @@ pub fn steady_test(rc: &mut RigCar) {
             let u: Vec<String> = (0..4).map(|k| {
                 let c = &rc.c[k];
                 let dy = rc.tyre[k / 2].as_ref().map_or(f32::NAN, |t| t.d_y(c.fz));
-                format!("k{k} fz {:.0} fy {:.0} fx {:.0} D {:.3} grip {:.3} alpha {:.2} camber? util {:.2}", c.fz, c.fy, c.fx, dy, c.grip, c.alpha.to_degrees(), (c.fy * c.fy + c.fx * c.fx).sqrt() / (dy * c.fz * c.grip).max(1.0))
+                {
+                    // the probes' depths (mm) and their load spread p[16], from the depths alone
+                    let s = c.pen[0] + c.pen[1] + c.pen[2];
+                    let conc = if s > 1e-6 { 1.0 + 1.5 * (c.pen.iter().map(|p| (p / s) * (p / s)).sum::<f32>() - 1.0 / 3.0) } else { 1.0 };
+                    format!("k{k} fz {:.0} fy {:.0} fx {:.0} D {:.3} grip {:.3} alpha {:.2} util {:.2} pen {:.1}/{:.1}/{:.1} mm p16~{:.2}", c.fz, c.fy, c.fx, dy, c.grip, c.alpha.to_degrees(), (c.fy * c.fy + c.fx * c.fx).sqrt() / (dy * c.fz * c.grip).max(1.0), c.pen[0] * 1e3, c.pen[1] * 1e3, c.pen[2] * 1e3, conc)
+                }
             }).collect();
             let ka = rc.live_aero();
             println!("STEADYUTIL {} | aero F {:.0} R {:.0} N at ride {:.1} / {:.1} mm", u.join(" | "), ka[0] * rc.v.length_squared(), ka[1] * rc.v.length_squared(), rc.aero_dbg[0], rc.aero_dbg[1]);
