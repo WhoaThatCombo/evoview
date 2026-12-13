@@ -2335,8 +2335,14 @@ impl RigCar {
             }
         }
         let (lock_out, maxb) = (self.lock_out, self.lock_max_between);
+        // max_between_lsd_and_elsd: the controller's lock or the LSD ramp's,
+        // whichever is more; the Dec build (FUN_14254af60) takes the coast
+        // ramp as |T| x coast (the Sept FUN_1422e9300's coast x T is
+        // negative, so it never won). EVOVIEW_LOCK_SEPT=1: the Sept form.
+        let sept = crate::envc::var_os("EVOVIEW_LOCK_SEPT").is_some();
         let elsd = move |i: usize, df: &crate::evophys::Diff, t_in: f32, mech: f32| -> f32 {
             match lock_out[i] {
+                Some(c) if maxb && !sept => c.max(if t_in > 0.0 { df.power * t_in } else { (df.coast * t_in).abs() }),
                 Some(c) if maxb => c.max(if t_in > 0.0 { df.power } else { df.coast } * t_in),
                 Some(c) => c,
                 None => mech,
