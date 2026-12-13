@@ -4,6 +4,7 @@
 //!   impact = closing speed along the contact normal, km/h
 //!   rate   = physics_car+0x3b8 (the damage assist multiplier)
 //!   if impact x rate > 180: the engine dies (FUN_14237a190: lifeLeft = -101)
+//!     - not switched off: 20261209 runs it on 70 % (rigcar.rs, engine_dead)
 //!   if impact > 5: d = 0.1 x rate x impact is added to ONE side zone
 //!     (front / rear when |normal . car forward| > 0.86, else left / right)
 //!     and to the centre zone.

@@ -4569,7 +4569,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let keys = [k(KeyCode::PageUp) || k(KeyCode::KeyX), k(KeyCode::PageDown) || k(KeyCode::KeyZ), k(KeyCode::End)];
                             c.shift_up = keys[0] && !kb_prev[0];
                             c.shift_down = keys[1] && !kb_prev[1];
-                            c.starter = keys[2] && !kb_prev[2];
+                            // the starter is held, as the game's: its request
+                            // repeats while the button is down and each keeps
+                            // the starter in for 0.3 s (rigcar.rs `starter`) -
+                            // a 15 N m starter needs ~0.8 s to catch
+                            c.starter = keys[2] && (!kb_prev[2] || !crate::rigcar::start_old());
                             kb_prev = keys;
                             if let Some(w) = wi {
                                 c.steer = w.steer;

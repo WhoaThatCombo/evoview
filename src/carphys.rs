@@ -492,6 +492,13 @@ pub struct Physics {
     /// EngineData f19 StartECUAssistData: the launch control (None: the
     /// car has none - neither slip_ratio_target nor gain set)
     pub launch: Option<crate::evophys::LaunchCtl>,
+    /// EngineData f20 starterEngineTorque (N m) and f18 ignitionTimeS (s).
+    /// The engine loader (20260907 FUN_14237b590, 20261209 FUN_14262cea0)
+    /// takes both only when f20 > 0 - the ignition time then, 0.1 s when it
+    /// is <= 0.0001 - and keeps the engine's defaults, 15 N m and 0.4 s
+    /// (ctor FUN_142378060: engine+0x1e0 / +0x1dc), otherwise
+    pub starter_torque: f32,
+    pub ignition_time: f32,
     /// DrivetrainData f15 / f45: the AWD diffs and clutches
     pub awd: Option<crate::evophys::Awd>,
     /// DrivetrainData f8 / f7 / f5 front / centre / rear lock controllers
@@ -2266,6 +2273,10 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
     p.limiter_hysteretic = g0(61) as u32 == 1;
     p.limiter_hysteresis = g0(62);
     p.limiter_cycles = g0(7).max(0.0) as u32;
+    if g0(20) > 0.0 {
+        p.starter_torque = g0(20);
+        p.ignition_time = if g0(18) <= 0.0001 { 0.1 } else { g0(18) };
+    }
     let mut ctrls: Vec<Vec<(u64, String)>> = Vec::new();
     let mut dctrls: Vec<crate::evophys::DynCtrl> = Vec::new();
     let mut wgctrls: Vec<crate::evophys::DynCtrl> = Vec::new();
@@ -2539,6 +2550,8 @@ impl Physics {
             edl: None,
             ers: None,
             launch: None,
+            starter_torque: 15.0,
+            ignition_time: 0.4,
             perf_modes: 0,
             perf_mode: 0,
             awd: None,

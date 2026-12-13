@@ -596,6 +596,9 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         edl: None,
         ers: None,
         launch: None,
+        // the game's engine defaults (carphys::Physics::starter_torque)
+        starter_torque: 15.0,
+        ignition_time: 0.4,
         perf_modes: 0,
         perf_mode: 0,
         awd: None,
