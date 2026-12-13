@@ -77,6 +77,9 @@ pub struct Corner {
     pub nd: f32,
     /// the collision surface under the patch
     pub surf: u16,
+    /// the tyre's radial rate (N/m) and damping (N s/m) this step
+    pub tyre_k: f32,
+    pub tyre_c: f32,
 }
 
 pub struct RigCar {
@@ -184,6 +187,9 @@ pub struct RigCar {
     /// the radial rate changes with camber, TyresCamberData
     /// camberVerticalKRangeDeg / camberVerticalKGain (EVOVIEW_NO_CAMBER_K=1: off)
     camber_k: bool,
+    /// the radial damper follows TyresData dampingMode
+    /// (EVOVIEW_NO_TYRE_DAMP_MODE=1: the plain damping x rate, as before)
+    damp_mode: bool,
     /// when the last hard wall hit / TC cut was printed
     last_wall_log: f32,
     /// EVOVIEW_TYRE_CONTACT=old: the tyre stands on the centre triangle's
@@ -484,6 +490,7 @@ impl RigCar {
             relax: crate::envc::var_os("EVOVIEW_NO_RELAX").is_none(),
             rate_speed: crate::envc::var_os("EVOVIEW_NO_RATE_SPEED").is_none(),
             camber_k: crate::envc::var_os("EVOVIEW_NO_CAMBER_K").is_none(),
+            damp_mode: crate::envc::var_os("EVOVIEW_NO_TYRE_DAMP_MODE").is_none(),
             last_wall_log: -1.0,
             ev: crate::collide::Events::from_env(),
             old_contact: crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() == Ok("old"),
@@ -1597,7 +1604,21 @@ impl RigCar {
                     // rate x (1 + rate_speed_gain |w|); the progressive
                     // term is added after)
                     let rate = if self.rate_speed { rate * t.carcass.speed_rate(self.c[k].omega) } else { rate };
-                    let fz = (rate * defl + t.rate_prog * defl * defl + t.damping * ddot).max(0.0);
+                    let k_tot = rate + t.rate_prog * defl;
+                    // the tyre's own damping (+ verticalDampK per degree of
+                    // carcass), through the compound's damping mode
+                    let c0 = t.damping + match (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
+                        (Some(d), Some(th)) => d.v_damp_k * th.core as f32,
+                        _ => 0.0,
+                    };
+                    self.c[k].tyre_c = c0;
+                    self.c[k].tyre_k = k_tot;
+                    let fd = if self.damp_mode {
+                        t.carcass.damp_force(c0, defl, ddot, t.fz0 / k_tot.max(1.0), self.m_unsprung[ax], dt)
+                    } else {
+                        t.damping * ddot
+                    };
+                    let fz = (k_tot * defl + fd).max(0.0);
                     // wheel heading in the ground plane
                     // toe-in turns each wheel's nose toward the car's middle:
                     // the left (+x) wheel to the right

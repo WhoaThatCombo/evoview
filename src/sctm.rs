@@ -141,12 +141,59 @@ pub struct Carcass {
     /// 3.5 deg of 6 is 6 % softer.
     pub camber_vk_range: f32,
     pub camber_vk_gain: f32,
+    /// TyresData f29 dampingMode (tyre+0xa0 / +0xc4): 0 simple, 2
+    /// hystereticNando (every stock compound); f30 dampingThresholdSpeedMs,
+    /// f31 speedDampingFactor, f32 deflectionDampingFactor (+0xa4.. /
+    /// +0xc8..). Stock: 1 m/s, 0.5, 3.
+    pub damping_mode: u32,
+    pub damp_thr: f32,
+    pub damp_speed: f32,
+    pub damp_defl: f32,
 }
 
 impl Carcass {
     fn read(td: &[u8]) -> Carcass {
         let f = |m: u32, f: u32| sub(td, m).and_then(|(c, e)| f32_at(td, c, e, f)).unwrap_or(0.0);
-        Carcass { rate_speed_gain: f(3, 33), camber_vk_range: f(7, 2) * 0.017453, camber_vk_gain: f(7, 3) }
+        Carcass { rate_speed_gain: f(3, 33), camber_vk_range: f(7, 2) * 0.017453, camber_vk_gain: f(7, 3),
+                  damping_mode: f(3, 29) as u32, damp_thr: f(3, 30), damp_speed: f(3, 31), damp_defl: f(3, 32) }
+    }
+
+    /// The radial damper's coefficient, N s/m (FUN_142620400 in the 20261209
+    /// build; inline in FUN_142371a00 before). `c0` the tyre's damping
+    /// (TyresData damping + verticalDampK x core T), `defl` the deflection
+    /// (m), `v` its rate (m/s), `ref_defl` = Fz0 / the radial rate.
+    ///   simple:           c0
+    ///   hystereticNando:  c0 x (deflectionDampingFactor d^2 + 0.5) x s,
+    ///     d = clamp(defl, 0, 5 ref) / ref,
+    ///     s = max(1 - clamp((|v| - threshold) speedDampingFactor / threshold, 0, 1), 0.1)
+    /// - soft when barely loaded, 3.5 c0 at the reference load, fading with
+    /// the speed of the hit above the threshold. Any other mode: none.
+    pub fn damp_coef(&self, c0: f32, defl: f32, v: f32, ref_defl: f32) -> f32 {
+        match self.damping_mode {
+            0 => c0,
+            2 => {
+                let d = if ref_defl > 0.0 { defl.clamp(0.0, 5.0 * ref_defl) / ref_defl } else { 0.0 };
+                let av = v.abs();
+                let mut s = 1.0;
+                if av > self.damp_thr {
+                    let over = if self.damp_thr > 0.0 { (av - self.damp_thr) * self.damp_speed / self.damp_thr } else { 1.0 };
+                    s = 1.0 - over.clamp(0.0, 1.0);
+                }
+                s.max(0.1) * (self.damp_defl * d * d + 0.5) * c0
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// The radial damper's force for a step of `dt` on a hub of mass `m`
+    /// (FUN_14261eaf0): with a = c dt / m, c v (1 + a) / (1 + a + a^2) - the
+    /// force eases off where a step of it would stop the hub. (The game
+    /// puts the hysteretic damper on the middle one of its three contact
+    /// probes at 3 c and averages the three; one probe here.)
+    pub fn damp_force(&self, c0: f32, defl: f32, v: f32, ref_defl: f32, m: f32, dt: f32) -> f32 {
+        let c = self.damp_coef(c0, defl, v, ref_defl);
+        let a = if m > 0.0 { c * dt / m } else { 0.0 };
+        c * v * (1.0 + a) / (a * a + a + 1.0)
     }
 
     /// The radial rate's camber factor (FUN_14236e6d0 / FUN_14261ffd0), for

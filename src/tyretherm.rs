@@ -114,6 +114,10 @@ pub struct Data {
     /// of core temperature on the radial rate, FUN_14236e6d0).
     /// EVOVIEW_NO_THERM_K=1: 0
     pub v_spring_k: f32,
+    /// TyresThermalPatchData f2 verticalDampK (tyre+0x2e0): N s/m per deg C
+    /// on the radial damping (the vertical force fn FUN_142371a00 /
+    /// FUN_1426236f0; stock 2: +160 at 80 C on a damping of ~500)
+    pub v_damp_k: f32,
 }
 
 impl Data {
@@ -223,6 +227,7 @@ impl Data {
             spring_curve: spath.map(|p| curve(&p)).unwrap_or_default(),
             limit_gain,
             v_spring_k: if crate::envc::var_os("EVOVIEW_NO_THERM_K").is_none() { g.get(&1).copied().unwrap_or(0.0) } else { 0.0 },
+            v_damp_k: if crate::envc::var_os("EVOVIEW_NO_THERM_K").is_none() { g.get(&2).copied().unwrap_or(0.0) } else { 0.0 },
         })
     }
 }
@@ -560,7 +565,7 @@ mod tests {
                rim_radius: 0.23, blanket: 0.0, gain_d: 0.0025, ideal_p: 27.0, p_ref: 0.0, flat_spot_k: 0.1, explosion_t: 450.0, brake_transfer: 0.0007,
                tread_mm: 3.0, tread_k: 6.0, wear_imo: 4.0, wear_curve: vec![(0.0, 0.0), (0.1, 80.0), (1.0, 95.0), (2.9, 100.0), (3.0, 99.0)],
                fz0: 4000.0, grain_gain: 0.47, grain_gamma: 0.47, grain_sa_gain: 0.565, grain_sa_gamma: 0.845, grain_sa_th: 10.6, grain_factor: 0.001,
-               curve: vec![(0.0, 0.8), (70.0, 1.0), (105.0, 1.0), (140.0, 0.9)], rr: None, rr_p_gain: 0.0, spring_gain: 0.0, spring_curve: Vec::new(), limit_gain: 0.0, v_spring_k: 0.0 }
+               curve: vec![(0.0, 0.8), (70.0, 1.0), (105.0, 1.0), (140.0, 0.9)], rr: None, rr_p_gain: 0.0, spring_gain: 0.0, spring_curve: Vec::new(), limit_gain: 0.0, v_spring_k: 0.0, v_damp_k: 0.0 }
     }
 
     #[test]
