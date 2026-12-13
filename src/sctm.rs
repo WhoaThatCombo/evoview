@@ -96,8 +96,8 @@ pub struct Sctm {
     pub rate: f32,
     pub rate_prog: f32,
     /// TyresData f7 radiusRaiseK x 0.001 (the compound loader): the
-    /// rolling radius grows by it x |w| (m per rad/s), as AC1's
-    /// RADIUS_ANGULAR_K
+    /// radius grows by it x w^2 / 250 (FUN_142620580, 20261209; the
+    /// 20260907 build and AC1's RADIUS_ANGULAR_K: it x |w|)
     pub radius_raise: f32,
     /// TyresData angularInertia (kg m^2), damping (N s/m), mass (kg)
     pub inertia: f32,
@@ -413,7 +413,19 @@ impl Sctm {
             cf_x_mult: nz(g(8), 1.0),
             brake_dx: if g(9) != 0.0 { g(9) + 1.0 } else { 1.0 },
             combined_exp: g(10),
-            grip_slip_factor: nz(g(13), 0.75),
+            // gripSlipFactor: the 20261209 loader (FUN_14261b140) clamps
+            // a set value to 0..1 ("gripSlipFactor {} out of range, clamped
+            // to {}"), unset 0.75; the 20260907 one (FUN_142369bd0) never
+            // read it - 0.75 for every compound (EVOVIEW_GRIPSLIP_SEPT=1).
+            // EVOVIEW_GRIPSLIP_RAW=1: the data's value unclamped (evoview's
+            // old reading)
+            grip_slip_factor: if crate::envc::var_os("EVOVIEW_GRIPSLIP_SEPT").is_some() {
+                0.75
+            } else if crate::envc::var_os("EVOVIEW_GRIPSLIP_RAW").is_some() {
+                nz(g(13), 0.75)
+            } else {
+                nz(g(13), 0.75).clamp(0.0, 1.0)
+            },
             falloff_y: fy,
             falloff_x: fx,
             mz_trail_remap: nz(g(22), 0.1),

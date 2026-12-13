@@ -2085,8 +2085,12 @@ impl RigCar {
                 eprintln!("HUB k {k} body ({:.3}, {:.3}, {:.3}) radius {:.3}", l.x, l.y, l.z, t.radius);
             }
             let r0 = t.radius;
-            // the radius grows with wheel speed (radiusRaiseK)
-            t.radius += t.radius_raise * self.c[k].omega.abs();
+            // the radius grows with wheel speed (radiusRaiseK): the
+            // 20261209 radius getter FUN_142620580 adds k w^2 / 250 (k =
+            // radiusRaiseK x 0.001); the 20260907 one (FUN_14236ead0) k |w|.
+            // EVOVIEW_RADIUS_RAISE_SEPT=1: the September form
+            let w = self.c[k].omega;
+            t.radius += if crate::envc::var_os("EVOVIEW_RADIUS_RAISE_SEPT").is_some() { t.radius_raise * w.abs() } else { t.radius_raise * w * w / 250.0 };
             // a blown tyre rolls on its rim (the game's radius getter lerps
             // to rimRadius as the tyre's +0x458 goes to 0)
             if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
@@ -2250,7 +2254,19 @@ impl RigCar {
                     let contact = pc.as_ref().map_or(hub - n * dist, |p| p.at);
                     let vc = kn.map_or(self.v + self.w.cross(contact - self.cg), |kn| kn.v + kn.w.cross(contact - kn.hub));
                     let (vl, vt) = (vc.dot(wf), vc.dot(wl));
-                    let re = (t.radius - defl * 0.3).max(0.1);
+                    // the rolling radius the slip and the tyre's torque on
+                    // the wheel use (tyre+0x470, set in the tyre's main step
+                    // FUN_142624350, read by the force step FUN_14261ca80):
+                    // R - min(0.09 d + 0.00436, d), d the deflection; the
+                    // 20260907 build (FUN_142372970, tyre+0x420) R - 0.2 d.
+                    // EVOVIEW_EFF_RADIUS=sept: that; =old: R - 0.3 d, what
+                    // evoview had
+                    let re = match crate::envc::var("EVOVIEW_EFF_RADIUS").ok().as_deref() {
+                        Some("sept") => t.radius - defl * 0.2,
+                        Some("old") => t.radius - defl * 0.3,
+                        _ => t.radius - (defl * 0.09 + 0.00436).min(defl.max(0.0)),
+                    }
+                    .max(0.1);
                     let den = vl.abs().max(2.0);
                     // Relaxation (the game's tyre step, FUN_14287d580): the
                     // slip angle's tangent and the slip ratio follow the
