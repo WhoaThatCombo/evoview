@@ -146,6 +146,7 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
         rim_applied: false,
         spring: None,
         layout: None,
+        kin: None,
     };
     let steer = match (q("WBCAR_STEER"), q("WBTYRE_STEER")) {
         (Some(a), Some(b)) => Some((a, b)),

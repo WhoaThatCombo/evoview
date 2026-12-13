@@ -97,6 +97,10 @@ pub struct Geometry {
     /// points (rigwish.rs builds them as the game does); None for the
     /// other layouts, and with EVOVIEW_REAR_LAYOUT_OLD=1
     pub layout: Option<Box<Layout>>,
+    /// the hub's whole linkage as the game's joints hold it (suspkin::Def;
+    /// the wheel's yaw and camber against travel and rack for the cars the
+    /// rig runs without its ODE rods); None for the axle
+    pub kin: Option<Box<crate::suspkin::Def>>,
 }
 
 /// The points of the layouts the plain fields above do not carry.
@@ -171,7 +175,7 @@ impl Geometry {
     }
 
     fn empty() -> Self {
-        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, rim_applied: false, spring: None, thrust: None, ml_new: None, layout: None }
+        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, rim_applied: false, spring: None, thrust: None, ml_new: None, layout: None, kin: None }
     }
     /// Kingpin (steering) axis at rest, left-wheel convention: lower ball
     /// joint -> upper ball joint / strut top. None for a rigid or unknown
@@ -598,6 +602,7 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
     let pt = |m: (usize, usize), f: u32| sub(d, m.0, m.1, f).map(|r| v3(d, r.0, r.1));
     // the type's own message (field, range) for the spring's table below
     let mut body: Option<(u32, (usize, usize))> = None;
+    let mut ml_new_body: Option<(usize, usize)> = None;
     fields(d, s, e, |f, v| {
         let Some(m) = v.range() else { return };
         match f {
@@ -720,6 +725,9 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
         if matches!(f, 3 | 7 | 9) {
             body = Some((f, m));
         }
+        if f == 7 {
+            ml_new_body = Some(m);
+        }
     });
     // BasicSuspensionData f6 rimOffset: the game moves every point of the
     // double wishbone, strut, strut multilink, trailing arm and wishbone
@@ -756,7 +764,84 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
     if let Some((f, m)) = body {
         g.spring = spring_table(d, f, m, sh);
     }
+    g.kin = kin_def(d, &g, body.filter(|b| b.0 != 7).map(|b| b.1), ml_new_body, sh).map(Box::new);
     g
+}
+
+/// The hub's linkage as the game builds its joints (20260907): double
+/// wishbone / wishbone coilover - upper rear, upper front, lower rear, lower
+/// front rods and the tie rod (FUN_142413050's builder; the same in
+/// 0x142432b10's); strut - lower WBR and WBF rods to the ball, the tie rod,
+/// the strut body on a ball at carStrut sliding on the hub along carStrut ->
+/// tyreStrut (FUN_14241af50); strut multilink - WBR (and WBF if apart), the
+/// tie rod, thrust ball 1 (and 2 if apart) to the thrust arm, the same
+/// slider (FUN_1424223a0); old multilink - one rod a pair, the last the toe
+/// rod; new multilink - a rod per link, two per arm, the is_toe link the
+/// rack's (loader FUN_1424308f0, steer setter FUN_142432290); trailing arm -
+/// suspkin::Def::Trailing. The axle: None.
+fn kin_def(d: &[u8], g: &Geometry, strut: Option<(usize, usize)>, ml_new: Option<(usize, usize)>, sh: impl Fn(Vec3) -> Vec3) -> Option<crate::suspkin::Def> {
+    use crate::suspkin::{Def, Linkage};
+    let rods = |rods: Vec<(Vec3, Vec3)>, slider: Option<(Vec3, Vec3)>, tie: usize| Def::Rods(Linkage { rods, slider, tie: Some(tie) });
+    match (g.kind, g.layout.as_deref()) {
+        (SuspKind::DoubleWishbone, _) => {
+            let ((u0, u1, ub), (l0, l1, lb), (t0, t1)) = (g.up?, g.low?, g.steer?);
+            Some(rods(vec![(u1, ub), (u0, ub), (l1, lb), (l0, lb), (t0, t1)], None, 4))
+        }
+        (SuspKind::Strut, _) => {
+            let ((wbf, wbr, ball), (t0, t1), top) = (g.low?, g.steer?, g.strut_top?);
+            let m = strut?;
+            let pt = |f: u32| sub(d, m.0, m.1, f).map(|x| sh(v3(d, x.0, x.1)));
+            // the strut's point on the hub (f2 tyreStrut)
+            let hub_pt = pt(2)?;
+            let mut r = vec![(wbr, ball)];
+            if g.thrust.is_none() || wbf != wbr {
+                r.push((wbf, ball));
+            }
+            r.push((t0, t1));
+            let tie = r.len() - 1;
+            if g.thrust.is_some() {
+                let (t1b, t2b, tt) = (pt(6)?, pt(7)?, pt(8)?);
+                r.push((t1b, tt));
+                if t2b != t1b {
+                    r.push((t2b, tt));
+                }
+            }
+            Some(rods(r, Some((top, hub_pt)), tie))
+        }
+        (SuspKind::TrailingArm, Some(&Layout::Trailing { top, bottom, car_steer, tyre_steer, steer_to_body })) => {
+            let (hi, he) = g.hinge?;
+            Some(Def::Trailing { hi, he, top, bottom, car_steer, tyre_steer, to_body: steer_to_body })
+        }
+        (SuspKind::MultiLink, Some(Layout::MultiLink(r))) if r.len() >= 5 => Some(rods(r.clone(), None, r.len() - 1)),
+        (SuspKind::MultiLink, _) => {
+            let m = ml_new?;
+            let mut r = Vec::new();
+            let mut tie = None;
+            fields(d, m.0, m.1, |k, v| {
+                let Some(q) = v.range() else { return };
+                let pt = |f: u32| sub(d, q.0, q.1, f).map(|x| v3(d, x.0, x.1));
+                match k {
+                    1 => {
+                        if let (Some(a), Some(b)) = (pt(1), pt(2)) {
+                            if f32_of(d, q.0, q.1, 6).is_some_and(|x| x != 0.0) && tie.is_none() {
+                                tie = Some(r.len());
+                            }
+                            r.push((a, b));
+                        }
+                    }
+                    2 => {
+                        if let (Some(a), Some(c), Some(b)) = (pt(1), pt(4), pt(2)) {
+                            r.push((a, b));
+                            r.push((c, b));
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            Some(Def::Rods(Linkage { rods: r, slider: None, tie }))
+        }
+        _ => None,
+    }
 }
 
 /// The spring's compression against wheel travel for the strut (3), the

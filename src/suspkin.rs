@@ -30,6 +30,9 @@ use glam::{DQuat, DVec3, Vec3};
 pub struct Linkage {
     pub rods: Vec<(Vec3, Vec3)>,
     pub slider: Option<(Vec3, Vec3)>,
+    /// the rod the rack moves (its body end slides along x: the tie rod,
+    /// the toe rod / link)
+    pub tie: Option<usize>,
 }
 
 /// Where the spring's lower end rides.
@@ -63,12 +66,17 @@ impl Linkage {
         self.rods.len() + if self.slider.is_some() { 2 } else { 0 } == 5
     }
 
-    fn residual(&self, u: &[f64; 6], y: f64, out: &mut Vec<f64>) {
+    /// the rods keep their design lengths; the rack's rod's body end sits
+    /// `rack` m along x (the game's steer setters move the joint's body
+    /// anchor after the joint took its length: 20260907 FUN_14241cea0,
+    /// FUN_142424b80, FUN_1424360e0, FUN_142432290)
+    fn residual_rack(&self, u: &[f64; 6], y: f64, rack: f64, out: &mut Vec<f64>) {
         out.clear();
         let p = pose(u);
-        for &(b, h) in &self.rods {
+        for (i, &(b, h)) in self.rods.iter().enumerate() {
             let l0 = (b - h).as_dvec3().length();
-            out.push((p.at(h) - b.as_dvec3()).length() - l0);
+            let b = b.as_dvec3() + if self.tie == Some(i) { DVec3::X * rack } else { DVec3::ZERO };
+            out.push((p.at(h) - b).length() - l0);
         }
         if let Some((top, s)) = self.slider {
             let a = (s - top).as_dvec3().normalize();
@@ -79,11 +87,18 @@ impl Linkage {
     }
 
     /// The hub's pose with its centre `y` above the design point.
-    fn solve(&self, y: f64, mut u: [f64; 6]) -> Option<[f64; 6]> {
+    fn solve(&self, y: f64, u: [f64; 6]) -> Option<[f64; 6]> {
+        self.solve_rack(y, 0.0, u)
+    }
+
+    /// The hub's pose (scaled axis, translation) with its centre `y` above
+    /// the design point and the rack's rod's body end moved `rack` m along
+    /// x, from the guess `u`.
+    pub fn solve_rack(&self, y: f64, rack: f64, mut u: [f64; 6]) -> Option<[f64; 6]> {
         let mut r = Vec::new();
         let mut rp = Vec::new();
         for _ in 0..40 {
-            self.residual(&u, y, &mut r);
+            self.residual_rack(&u, y, rack, &mut r);
             let err: f64 = r.iter().map(|v| v * v).sum();
             if err < 1e-22 {
                 return Some(u);
@@ -95,11 +110,11 @@ impl Linkage {
                 let h = 1e-7;
                 let mut up = u;
                 up[c] += h;
-                self.residual(&up, y, &mut rp);
+                self.residual_rack(&up, y, rack, &mut rp);
                 let mut um = u;
                 um[c] -= h;
                 let mut rm = Vec::new();
-                self.residual(&um, y, &mut rm);
+                self.residual_rack(&um, y, rack, &mut rm);
                 for i in 0..n {
                     j[i][c] = (rp[i] - rm[i]) / (2.0 * h);
                 }
@@ -122,8 +137,13 @@ impl Linkage {
                 u[c] -= d[c];
             }
         }
-        self.residual(&u, y, &mut r);
+        self.residual_rack(&u, y, rack, &mut r);
         (r.iter().map(|v| v * v).sum::<f64>() < 1e-14).then_some(u)
+    }
+
+    /// The hub's rotation for a solved pose.
+    pub fn rot(u: &[f64; 6]) -> DQuat {
+        DQuat::from_scaled_axis(DVec3::new(u[0], u[1], u[2]))
     }
 
     /// Spring compression (m, + = shorter than at the design point) against
@@ -181,6 +201,228 @@ impl Linkage {
     }
 }
 
+/// The whole hub linkage as the game's joints hold it, for the wheel's pose
+/// (yaw and camber) against travel and rack - the cars the rig does not run
+/// on its ODE rods (rigwish.rs) take their wheel angles from a table of it.
+/// Points wheel-relative, as the data has them (after the rim offset).
+#[derive(Clone, Debug)]
+pub enum Def {
+    /// rods (and a strut's slider); `tie` the rack's rod
+    Rods(Linkage),
+    /// SuspensionTrailingArm (20260907 ctor 0x142428b90, joints
+    /// 0x142429b60): the arm on a hinge through the middle of carHingeInt /
+    /// carHingeExt along int - ext; the hub on a hinge to the arm along
+    /// tyreTop - tyreBottom whose anchor the game hands over as the wheel
+    /// centre in the ARM's frame, i.e. the world origin at build - the
+    /// car's centre of mass (see rigwish.rs) - and the toe rod carSteer
+    /// (on the arm, or on the body with steer_link_to_body) -> tyreSteer
+    Trailing { hi: Vec3, he: Vec3, top: Vec3, bottom: Vec3, car_steer: Vec3, tyre_steer: Vec3, to_body: bool },
+}
+
+impl Def {
+    /// the same linkage mirrored on x (a left wheel; rigwish's `mir`)
+    pub fn mirrored(&self) -> Def {
+        let m = |p: Vec3| Vec3::new(-p.x, p.y, p.z);
+        match self {
+            Def::Rods(l) => Def::Rods(Linkage { rods: l.rods.iter().map(|&(a, b)| (m(a), m(b))).collect(), slider: l.slider.map(|(a, b)| (m(a), m(b))), tie: l.tie }),
+            &Def::Trailing { hi, he, top, bottom, car_steer, tyre_steer, to_body } => Def::Trailing { hi: m(hi), he: m(he), top: m(top), bottom: m(bottom), car_steer: m(car_steer), tyre_steer: m(tyre_steer), to_body },
+        }
+    }
+
+    /// the rack's rod's hub end (its z sets the toe's sign: FUN_142413050)
+    pub fn tie_hub(&self) -> Option<Vec3> {
+        match self {
+            Def::Rods(l) => l.tie.and_then(|i| l.rods.get(i)).map(|r| r.1),
+            Def::Trailing { tyre_steer, .. } => Some(*tyre_steer),
+        }
+    }
+
+    /// The hub's rotation with the wheel centre `y` over its design height
+    /// and the rack's rod moved `rack` m along x; `cg` the car's centre of
+    /// mass from the wheel centre (the trailing arm's hub hinge runs
+    /// through it); `u` the guess, updated.
+    pub fn pose(&self, y: f64, rack: f64, cg: Vec3, u: &mut [f64; 6]) -> Option<DQuat> {
+        match self {
+            Def::Rods(l) => {
+                let v = l.solve_rack(y, rack, *u)?;
+                *u = v;
+                Some(Linkage::rot(&v))
+            }
+            &Def::Trailing { hi, he, top, bottom, car_steer, tyre_steer, to_body } => {
+                let (mid, ax) = ((0.5 * (hi + he)).as_dvec3(), (hi - he).as_dvec3().normalize());
+                let (c, kd) = (cg.as_dvec3(), (top - bottom).as_dvec3().normalize());
+                let l0 = (tyre_steer - car_steer).as_dvec3().length();
+                let cs = car_steer.as_dvec3() + DVec3::X * rack;
+                let f = |a: f64, b: f64| -> (DQuat, [f64; 2]) {
+                    let ra = DQuat::from_axis_angle(ax, a);
+                    let rb = DQuat::from_axis_angle(kd, b);
+                    // hub point p: about the hub hinge on the arm, then the arm
+                    let hub = |p: DVec3| ra * (rb * (p - c) + c - mid) + mid;
+                    let arm = |p: DVec3| ra * (p - mid) + mid;
+                    let inner = if to_body { cs } else { arm(cs) };
+                    (ra * rb, [hub(DVec3::ZERO).y - y, (hub(tyre_steer.as_dvec3()) - inner).length() - l0])
+                };
+                let (mut a, mut b) = (u[0], u[1]);
+                for _ in 0..30 {
+                    let (_, r) = f(a, b);
+                    if r[0] * r[0] + r[1] * r[1] < 1e-24 {
+                        break;
+                    }
+                    let h = 1e-7;
+                    let (_, ra) = f(a + h, b);
+                    let (_, rb) = f(a, b + h);
+                    let j = [[(ra[0] - r[0]) / h, (rb[0] - r[0]) / h], [(ra[1] - r[1]) / h, (rb[1] - r[1]) / h]];
+                    let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+                    if det.abs() < 1e-18 {
+                        return None;
+                    }
+                    a -= (r[0] * j[1][1] - r[1] * j[0][1]) / det;
+                    b -= (j[0][0] * r[1] - j[1][0] * r[0]) / det;
+                }
+                let (q, r) = f(a, b);
+                if r[0] * r[0] + r[1] * r[1] > 1e-14 {
+                    return None;
+                }
+                (u[0], u[1]) = (a, b);
+                Some(q)
+            }
+        }
+    }
+}
+
+/// The hub's yaw (rad, about the body's up: + turns the nose to +x) and
+/// roll (asin of its lateral axis' height) for a rotation.
+pub fn yaw_roll(q: DQuat) -> (f64, f64) {
+    let f = q * DVec3::Z;
+    let l = q * DVec3::X;
+    (f.x.atan2(f.z), l.y.clamp(-1.0, 1.0).asin())
+}
+
+/// A wheel's yaw and roll over a grid of travel (y) x rack, from Def::pose,
+/// bilinear between the points; the rack's metres per radian at the design
+/// point.
+#[derive(Clone, Debug)]
+pub struct KinTab {
+    y0: f32,
+    dy: f32,
+    ny: usize,
+    s0: f32,
+    ds: f32,
+    ns: usize,
+    yaw: Vec<f32>,
+    roll: Vec<f32>,
+    /// rack m per radian of yaw at the design point (sign: the yaw's)
+    pub rpr: f32,
+    /// grid points that did not close (filled from a neighbour)
+    pub misses: usize,
+}
+
+impl KinTab {
+    /// `y` over ylo..yhi (widened to take in the design point, 0) every
+    /// `dy`, the rack +-smax in `ns` (odd) points.
+    pub fn build(def: &Def, cg: Vec3, ylo: f32, yhi: f32, dy: f32, smax: f32, ns: usize) -> Option<KinTab> {
+        let ns = ns | 1;
+        let (ylo, yhi) = (ylo.min(-dy), yhi.max(dy));
+        // the design point on a grid line
+        let (i_lo, i_hi) = ((ylo / dy).floor() as i64, (yhi / dy).ceil() as i64);
+        let ny = (i_hi - i_lo + 1) as usize;
+        let ymin = i_lo as f32 * dy;
+        let ds = 2.0 * smax / (ns - 1) as f32;
+        let mut u0 = [0.0; 6];
+        def.pose(0.0, 0.0, cg, &mut u0)?;
+        let h = 1e-4;
+        let (mut up, mut um) = (u0, u0);
+        let yp = yaw_roll(def.pose(0.0, h, cg, &mut up)?).0;
+        let ym = yaw_roll(def.pose(0.0, -h, cg, &mut um)?).0;
+        let rpr = if (yp - ym).abs() > 1e-12 { (2.0 * h / (yp - ym)) as f32 } else { 0.0 };
+        let mut yaw = vec![f32::NAN; ny * ns];
+        let mut roll = vec![f32::NAN; ny * ns];
+        let (cy, cs) = ((-i_lo) as usize, ns / 2);
+        let mut misses = 0;
+        // out from the design point along the rack at y = 0, then along y
+        // from each, each solve warm-started from its neighbour's
+        let order = |c: usize, n: usize| -> Vec<usize> { (c..n).chain((0..c).rev()).collect() };
+        let mut row0: Vec<Option<[f64; 6]>> = vec![None; ns];
+        for &j in &order(cs, ns) {
+            let start = if j >= cs { if j == cs { Some(u0) } else { row0[j - 1] } } else { row0[j + 1] };
+            let mut u = start.unwrap_or(u0);
+            let s = -smax + ds * j as f32;
+            if def.pose(0.0, s as f64, cg, &mut u).is_some() {
+                row0[j] = Some(u);
+            }
+        }
+        for j in 0..ns {
+            let s = -smax + ds * j as f32;
+            let Some(base) = row0[j] else {
+                misses += ny;
+                continue;
+            };
+            for dir in [1i64, -1] {
+                let mut u = base;
+                let mut i = cy as i64;
+                while i >= 0 && (i as usize) < ny {
+                    let y = ymin + dy * i as f32;
+                    match def.pose(y as f64, s as f64, cg, &mut u) {
+                        Some(q) => {
+                            let (a, r) = yaw_roll(q);
+                            yaw[i as usize * ns + j] = a as f32;
+                            roll[i as usize * ns + j] = r as f32;
+                        }
+                        None => {
+                            // past where it closes: the rest of this column
+                            // takes the last good point
+                            misses += 1;
+                            break;
+                        }
+                    }
+                    i += dir;
+                }
+            }
+        }
+        // fill holes from the nearest good point in the column, then row
+        for v in [&mut yaw, &mut roll] {
+            for j in 0..ns {
+                for i in 0..ny {
+                    if v[i * ns + j].is_nan() {
+                        let near = (0..ny).filter(|&k| !v[k * ns + j].is_nan()).min_by_key(|&k| (k as i64 - i as i64).abs());
+                        if let Some(k) = near {
+                            v[i * ns + j] = v[k * ns + j];
+                        }
+                    }
+                }
+            }
+            for i in 0..ny {
+                for j in 0..ns {
+                    if v[i * ns + j].is_nan() {
+                        let near = (0..ns).filter(|&k| !v[i * ns + k].is_nan()).min_by_key(|&k| (k as i64 - j as i64).abs());
+                        if let Some(k) = near {
+                            v[i * ns + j] = v[i * ns + k];
+                        }
+                    }
+                }
+            }
+        }
+        if yaw.iter().any(|v| v.is_nan()) {
+            return None;
+        }
+        Some(KinTab { y0: ymin, dy, ny, s0: -smax, ds, ns, yaw, roll, rpr, misses })
+    }
+
+    /// (yaw, roll) at travel `y` and rack `s`, clamped to the grid
+    pub fn at(&self, y: f32, s: f32) -> (f32, f32) {
+        let fy = ((y - self.y0) / self.dy).clamp(0.0, (self.ny - 1) as f32);
+        let fs = ((s - self.s0) / self.ds).clamp(0.0, (self.ns - 1) as f32);
+        let (i, j) = ((fy as usize).min(self.ny - 2), (fs as usize).min(self.ns - 2));
+        let (ty, ts) = (fy - i as f32, fs - j as f32);
+        let g = |v: &[f32]| {
+            let a = v[i * self.ns + j] * (1.0 - ts) + v[i * self.ns + j + 1] * ts;
+            let b = v[(i + 1) * self.ns + j] * (1.0 - ts) + v[(i + 1) * self.ns + j + 1] * ts;
+            a * (1.0 - ty) + b * ty
+        };
+        (g(&self.yaw), g(&self.roll))
+    }
+}
+
 /// a x = b for a symmetric 6x6 (Gaussian elimination, partial pivoting)
 fn solve6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
     for c in 0..6 {
@@ -234,6 +476,7 @@ mod tests {
                 (Vec3::new(0.5, 0.05, 0.15), Vec3::new(0.0, 0.05, 0.15)),
             ],
             slider: Some((Vec3::new(0.0, 0.6, 0.0), Vec3::new(0.0, 0.1, 0.0))),
+            tie: None,
         };
         let t = l.spring_table(Vec3::new(0.0, 0.6, 0.0), Bottom::Hub(Vec3::new(0.0, 0.1, 0.0)), 0.01, 3).unwrap();
         let (c, m) = comp_at(&t, 0.0);
@@ -251,6 +494,7 @@ mod tests {
         let l = Linkage {
             rods: vec![(p(0.55, -0.0088, 0.365), ball), (p(0.55, 0.0212, -0.01), ball), (p(0.55, 0.0712, -0.1), p(0.315, -0.0138, -0.1))],
             slider: Some((p(0.477, 0.5262, -0.018), ball)),
+            tie: None,
         };
         let t = l.spring_table(p(0.477, 0.5262, -0.018), Bottom::Hub(ball), 0.01, 10).unwrap();
         let (_, m) = comp_at(&t, 0.0);
