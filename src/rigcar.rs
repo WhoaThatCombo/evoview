@@ -324,6 +324,8 @@ pub struct RigCar {
     /// the setup's brake bias the EBB works from, and its torque multiplier
     ebb_base: f32,
     ebb_tm: f32,
+    /// the H gate's valid shift window now (rpm): grinds shrink it
+    pub shift_window_now: f32,
     /// the fuel on board (L), what it started with, and the chassis mass
     /// and inertia at that fuel (the burn takes kg off them)
     pub fuel_l: f32,
@@ -622,6 +624,7 @@ impl RigCar {
             ers_coast: 0.0,
             ebb_base: p.brakes.front_bias,
             ebb_tm: 1.0,
+            shift_window_now: if p.gearbox.shift_window > 0.0 { p.gearbox.shift_window } else { 500.0 },
             fuel_l: p.fuel_l,
             fuel0: p.fuel_l,
             mass_full: mass,
@@ -697,6 +700,7 @@ impl RigCar {
         self.missed = false;
         // back to the pits / a reset: repaired
         self.damage.reset();
+        self.shift_window_now = if self.gb.shift_window > 0.0 { self.gb.shift_window } else { 500.0 };
         self.drs_open = false;
         self.running = true;
         self.crank = 0.0;
@@ -1081,12 +1085,17 @@ impl RigCar {
                     let w_in = self.driven_omega() * self.gear_ratio(g);
                     let gap = (self.engine_w - w_in).abs() * self.clutch_e;
                     let need = gap * (1.0 + (self.thr - 1.0) * self.gb.window_gain) * 60.0 / std::f32::consts::TAU;
-                    let window = if self.gb.shift_window > 0.0 { self.gb.shift_window } else { 500.0 };
+                    let window = self.shift_window_now;
                     if need < window {
                         self.gear = g;
                         self.missed = false;
                     } else {
                         self.missed = true;
+                        // the grind wears the box: the window shrinks (the
+                        // game's world+0x3b8 damage rate: evoview's)
+                        if window > 0.0 && self.damage.rate > 0.0 && crate::envc::var_os("EVOVIEW_NO_GEAR_DAMAGE").is_none() {
+                            self.shift_window_now = (window - self.gb.damage_window * 0.003 * self.damage.rate).max(0.0);
+                        }
                     }
                 } else {
                     self.missed = false;

@@ -572,6 +572,9 @@ pub struct Gearbox {
     /// gain) is at or above the window (FUN_1422e5c90)
     pub shift_window: f32,
     pub window_gain: f32,
+    /// f20 damageRpmWindow: each step a gear grinds, the window shrinks by
+    /// it x 0.003 x the session's damage rate (FUN_1422e5c90)
+    pub damage_window: f32,
     /// f13 AutoShifterData present (the auto-gear assist's own table)
     pub autoshifter: bool,
 }
@@ -1472,6 +1475,7 @@ fn read_gearbox(d: &[u8], s: usize, e: usize, p: &mut Physics) {
             })
         }
         (9, Val::F32(x)) => gb.shift_window = x,
+        (20, Val::F32(x)) => gb.damage_window = x,
         (10, Val::F32(x)) => gb.window_gain = x,
         (13, Val::Bytes(..)) => gb.autoshifter = true,
         // AutoBlipData {1 profile, 2 isElectronic}

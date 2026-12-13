@@ -427,6 +427,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         protect_msg: false,
         shift_window: dt.f32_or("GEARBOX", "VALID_SHIFT_RPM_WINDOW", 0.0),
         window_gain: dt.f32_or("GEARBOX", "CONTROLS_WINDOW_GAIN", 0.0),
+        damage_window: 0.0,
         autoshifter: false,
     };
     let prof = |key: &str| {
