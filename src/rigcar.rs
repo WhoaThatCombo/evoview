@@ -2109,6 +2109,19 @@ impl RigCar {
             self.running = false;
             self.stalled_for = 0.0;
         }
+        // The game has no stall latch: its engine (20260907 FUN_14237cf20)
+        // stays switched on - only the ignition (FUN_14237ce50, called from
+        // RealtimePhysicsEngineController alone) turns it off - and below
+        // EngineData `minimum` it only stops making power (-0.05 x rpm).
+        // So the revs coming back through a locked or slipping clutch bring
+        // the power straight back (a bump start). Latched, a one-step dip
+        // - a DCT finishing a change under driveline twist reads its
+        // engine-side angle from the new ratio for one step (FUN_1422dff90)
+        // and the box input dips below zero - kept a GT2 RS's engine dead
+        // for 6 s mid-launch. EVOVIEW_STALL_LATCH=1: the old latch.
+        if !self.running && !stall_latch() && !self.damage.engine_dead && self.crank <= 0.0 && rpm > self.idle * 0.4 {
+            self.running = true;
+        }
         if !self.running {
             self.stalled_for += dt;
             if self.crank <= 0.0 && self.stalled_for > 1.0 && (self.clutch_e < 0.3 || self.gear == 0) && !self.damage.engine_dead {
@@ -4164,6 +4177,14 @@ fn aero_static() -> bool {
     *V.get_or_init(|| crate::envc::var("EVOVIEW_RIG_AERO_LIVE").is_ok_and(|v| v == "0"))
 }
 
+/// EVOVIEW_STALL_LATCH=1: a stalled engine stays off until the starter (or
+/// the automatic restart a second later with the clutch in), whatever the
+/// revs do - evoview's old behaviour; the game's comes back with the revs.
+fn stall_latch() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_STALL_LATCH").is_ok_and(|v| v != "0"))
+}
+
 /// EVOVIEW_COAST_ABS=1: the coast curve as a drag only (-|coast|) with
 /// evoview's own idle-hold throttle, as before the signed coast
 fn coast_abs() -> bool {
@@ -4264,7 +4285,14 @@ pub fn pad_test(rc: &mut RigCar) {
             if !rc.phys.turbos.is_empty() {
                 println!("PADTRACE   boost {:.3} spool {:?}", rc.turbo_boost, rc.turbo_state.iter().map(|s| (s.spool * 1000.0).round() / 1000.0).collect::<Vec<_>>());
             }
-                        if let Some(tw) = rc.torsion.as_ref() {
+            println!("PADTRACE   engine thr state {:.3} torque {:.0} N m, limiter {:.0} cut {:?}, running {}, shift {:?}",
+                     rc.thr_state, rc.torque, rc.limiter, rc.lim_cut, rc.running, rc.shift);
+            if rc.gb.autoshifter && rc.gear > 0 {
+                let up_v = rc.gb.as_up / rc.gear_ratio(rc.gear).abs().max(1e-6) * rc.tyre[1].map_or(0.33, |t| t.radius) * 0.95 * std::f32::consts::TAU / 60.0;
+                println!("PADTRACE   autoshift up at {:.1} km/h, gas {:.2} clutch {:.2} timer {:.3} s, nd F {:.2} {:.2} R {:.2} {:.2} (slip gate {:.2}), oversteer {:+.1} deg",
+                         up_v * 3.6, rc.thr, rc.clutch_in, rc.cut_left, rc.c[0].nd, rc.c[1].nd, rc.c[2].nd, rc.c[3].nd, rc.gb.as_slip, rc.oversteer.to_degrees());
+            }
+            if let Some(tw) = rc.torsion.as_ref() {
                 println!("PADTRACE   twist {:+.3} deg rate {:+.2} rad/s engine side {:+.1} rpm", tw.x.to_degrees(), tw.v, tw.offset * 60.0 / std::f64::consts::TAU);
             }
             if let Some(l) = rc.lc.as_ref() {
