@@ -1137,6 +1137,23 @@ impl RigCar {
         }
     }
 
+    /// What the force feedback chain reads each step (ffb::In): the front
+    /// wheels' spin and |velocity| (EVOVIEW_FFB_SPEED_OLD=1: |the forward
+    /// speed|, as the curves fed before).
+    pub fn ffb_in(&self, s: &crate::ffb::Settings) -> crate::ffb::In {
+        let fwd = self.v.dot(self.forward()) * 3.6;
+        crate::ffb::In {
+            rack: self.mz_front,
+            steer: self.steer,
+            lock: self.max_steer,
+            omega_front: self.c[0].omega + self.c[1].omega,
+            v_fwd_kmh: fwd,
+            v_kmh: if s.speed_old { fwd.abs() } else { self.v.length() * 3.6 },
+            ff_mult: if self.phys.ff_mult > 0.0 { self.phys.ff_mult } else { 1.0 },
+            gamma: if self.phys.ff_gamma > 0.0 { self.phys.ff_gamma } else { 1.0 },
+        }
+    }
+
     /// The rack torque averaged over every substep since the last call (the
     /// game feeds FFB each 3 ms step; a frame-rate reader of the last
     /// substep alone got a noisy sample of it).
@@ -4966,10 +4983,8 @@ pub fn ffb_table(rc: &mut RigCar) {
             let (thr, brk) = if kmh < 1.0 { (0.0, 1.0) } else { ((err * 0.5).clamp(0.0, 1.0), (-err * 0.3).clamp(0.0, 1.0)) };
             let c = Controls { throttle: thr, brake: brk, steer: st / rc.max_steer.max(1e-3), analog: true, handbrake: false, ..Default::default() };
             rc.step(&c, DT, &g, acc);
-            let om = rc.c[0].omega + rc.c[1].omega;
-            let sp = rc.speed() * 3.6;
-            let og = fg.step(&game, rc.mz_front, rc.steer, om, sp, ffm, gam, DT);
-            let oo = fo.step(&old, rc.mz_front, rc.steer, om, sp, ffm, 1.0, DT);
+            let og = fg.step(&game, &rc.ffb_in(&game), DT);
+            let oo = fo.step(&old, &crate::ffb::In { gamma: 1.0, ..rc.ffb_in(&old) }, DT);
             rows.push((t, rc.speed() * rc.w.dot(rc.up()) / G, rc.mz_front, og, oo));
         }
         rows
@@ -5015,9 +5030,13 @@ pub fn ffb_curves(rc: &mut RigCar) {
     let gam = if rc.phys.ff_gamma > 0.0 { rc.phys.ff_gamma } else { 1.0 };
     let geo = &rc.phys.geo[0];
     println!("FFBC car {} | front {:?} rim offset {:.3} m | axis old {:?} game {:?}", rc.phys.screen_name, geo.kind, geo.rim_offset, geo.kingpin(), geo.ffb_axis());
-    println!("FFBC ffMult {ffm} gamma {gam}, device per rack N m {:.6}, max steer {:.1} deg, ratio {:.1}, settings gain {:.2} damping {:.4} min damper {:.2} damper gain {:.2} ({}){}",
+    println!("FFBC ffMult {ffm} gamma {gam}, device per rack N m {:.6}, max steer {:.1} deg, ratio {:.1}, settings gain {:.2} damping {:.4} min damper {:.2} damper gain {:.2} ({}){}{}{}{}",
         0.9 * ffm * 0.001, rc.max_steer.to_degrees(), rc.steer_ratio, set.gain, set.rate_damping, set.min_damper, set.damper_gain, set.source,
-        if set.old { " EVOVIEW_FFB_OLD" } else { "" });
+        if set.old { " EVOVIEW_FFB_OLD" } else { "" }, if set.damp_old { " DAMP_OLD" } else { "" },
+        if set.slew_old { " SLEW" } else { "" }, if set.speed_old { " SPEED_OLD" } else { "" });
+    // full scale: getFFB's out = (rack + damping) x 0.9 x ffMult x 0.001
+    // (gamma 1), x ffb_gain in setFF, DirectInput 10000 = the wheel's peak
+    println!("FFBC full scale at gain {:.2}: rack {:.0} N m (1 / (0.9 x ffMult x 0.001 x gain))", set.gain, 1.0 / (0.9 * ffm * 0.001 * set.gain.max(1e-3)));
     let place = |rc: &mut RigCar, kmh: f32, gear: i32| {
         rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
         rc.v = rc.forward() * (kmh / 3.6);
@@ -5029,9 +5048,7 @@ pub fn ffb_curves(rc: &mut RigCar) {
     // one 3 ms step: controls, then the chain; the forward speed signed
     let step = |rc: &mut RigCar, acc: &mut f32, f: &mut crate::ffb::Ffb, c: &Controls| -> crate::ffb::Out {
         rc.step(c, DT, &g, acc);
-        let om = rc.c[0].omega + rc.c[1].omega;
-        let fwd = rc.v.dot(rc.forward()) * 3.6;
-        f.step(&set, rc.mz_front, rc.steer, om, fwd, ffm, gam, DT)
+        f.step(&set, &rc.ffb_in(&set), DT)
     };
     let hold = |rc: &RigCar, kmh: f32| {
         let err = kmh / 3.6 - rc.speed();
@@ -5046,6 +5063,7 @@ pub fn ffb_curves(rc: &mut RigCar) {
         let n = (20.0 / DT) as usize;
         let mut next = 0.25f32;
         let mut pk = (0.0f32, 0.0f32);
+        let mut clip = f32::NAN;
         for i in 0..n {
             let deg = 10.0 * i as f32 / n as f32;
             let (thr, brk) = hold(rc, kmh);
@@ -5054,17 +5072,23 @@ pub fn ffb_curves(rc: &mut RigCar) {
             if o.raw.abs() > pk.1.abs() {
                 pk = (deg, o.raw);
             }
+            if clip.is_nan() && o.raw.abs() >= 1.0 {
+                clip = deg;
+            }
             if deg >= next {
                 next += if deg < 2.0 { 0.25 } else { 0.5 };
                 println!("FFBC   {deg:5.2} | {:5.2} | {:5.2} | {:+7.0} | {:+7.3} | {:.3}", alpha_f(rc), rc.speed() * rc.w.dot(rc.up()) / G, rc.mz_front, o.raw, o.damper);
             }
         }
-        println!("FFBC sweep {kmh:.0} km/h peak force {:+.3} at {:.2} deg road wheel; at the end {:.0} km/h", pk.1, pk.0, rc.speed() * 3.6);
+        println!("FFBC sweep {kmh:.0} km/h peak force {:+.3} at {:.2} deg road wheel; at the end {:.0} km/h; at full scale from {}", pk.1, pk.0, rc.speed() * 3.6,
+            if clip.is_nan() { "never".to_string() } else { format!("{clip:.2} deg") });
     }
     // 2. slalom: +-3 deg road wheel at 0.5 Hz, 100 km/h
     place(rc, 100.0, 3);
     let mut f = crate::ffb::Ffb::default();
-    println!("FFBC slalom 100 km/h, +-3 deg at 0.5 Hz: t | road deg | front slip deg | yaw deg/s | rack N m | force");
+    let set0 = crate::ffb::Settings { rate_damping: 0.0, ..set };
+    let mut f0 = crate::ffb::Ffb::default();
+    println!("FFBC slalom 100 km/h, +-3 deg at 0.5 Hz: t | road deg | front slip deg | yaw deg/s | rack N m | force | of it the rate damping");
     let n = (8.0 / DT) as usize;
     for i in 0..n {
         let t = i as f32 * DT;
@@ -5072,8 +5096,9 @@ pub fn ffb_curves(rc: &mut RigCar) {
         let (thr, brk) = hold(rc, 100.0);
         let c = Controls { throttle: thr, brake: brk, steer: deg.to_radians() / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
         let o = step(rc, &mut acc, &mut f, &c);
+        let o0 = f0.step(&set0, &rc.ffb_in(&set0), DT);
         if t >= 4.0 && i % ((0.1 / DT) as usize) == 0 {
-            println!("FFBC   {t:4.1} | {deg:+5.2} | {:+5.2} | {:+6.1} | {:+7.0} | {:+7.3}", (rc.c[0].alpha + rc.c[1].alpha).to_degrees() * 0.5, rc.w.dot(rc.up()).to_degrees(), rc.mz_front, o.raw);
+            println!("FFBC   {t:4.1} | {deg:+5.2} | {:+5.2} | {:+6.1} | {:+7.0} | {:+7.3} | {:+.4}", (rc.c[0].alpha + rc.c[1].alpha).to_degrees() * 0.5, rc.w.dot(rc.up()).to_degrees(), rc.mz_front, o.raw, o.raw - o0.raw);
         }
     }
     // 3. power slide: 50 km/h in 2nd, 8 deg left, full throttle, aids off;
@@ -5110,6 +5135,48 @@ pub fn ffb_curves(rc: &mut RigCar) {
         last = (rc.mz_front, step(rc, &mut acc, &mut f, &c));
     }
     println!("FFBC reverse {:.1} km/h, 5 deg: rack {:+.0} N m, force {:+.3}, damper {:.3}", rc.v.dot(rc.forward()) * 3.6, last.0, last.1.raw, last.1.damper);
+    // 5. constant-radius circle (EVOVIEW_FFB_CIRCLE_R, 50 m): speed ramped
+    // 1.5 km/h a second from 30 km/h, the steer held on the radius by a
+    // curvature loop (yaw rate / speed -> 1 / R), until the fronts give up
+    // (the steer runs out or the radius opens past 1.5 R)
+    let r0 = crate::envc::var("EVOVIEW_FFB_CIRCLE_R").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(50.0);
+    place(rc, 30.0, 2);
+    let mut f = crate::ffb::Ffb::default();
+    let mut st = (rc.phys.wheelbase.max(2.0) / r0).min(rc.max_steer);
+    println!("FFBC circle R {r0:.0} m: km/h | lat g | road deg | front slip deg | rack N m | force | radius m");
+    let n = (60.0 / DT) as usize;
+    let mut next = 0.0f32;
+    let mut clip_g = f32::NAN;
+    let mut pk = (0.0f32, 0.0f32);
+    for i in 0..n {
+        let t = i as f32 * DT;
+        let kmh = 30.0 + 1.5 * t;
+        let (thr, brk) = hold(rc, kmh);
+        let v = rc.speed().max(1.0);
+        let kappa = rc.w.dot(rc.up()) / v;
+        st = (st + 4.0 * (1.0 / r0 - kappa) * DT).clamp(-rc.max_steer, rc.max_steer);
+        let c = Controls { throttle: thr, brake: brk, steer: st / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
+        let o = step(rc, &mut acc, &mut f, &c);
+        let lat = rc.speed() * rc.w.dot(rc.up()) / G;
+        if o.raw.abs() > pk.1.abs() {
+            pk = (lat, o.raw);
+        }
+        if clip_g.is_nan() && o.raw.abs() >= 1.0 && t > 2.0 {
+            clip_g = lat;
+        }
+        let rad = v / rc.w.dot(rc.up()).abs().max(1e-3);
+        if t >= next {
+            next += 2.0;
+            println!("FFBC   {:5.1} | {lat:5.2} | {:5.2} | {:5.2} | {:+7.0} | {:+7.3} | {rad:5.1}", rc.speed() * 3.6, st.to_degrees(), alpha_f(rc), rc.mz_front, o.raw);
+        }
+        if t > 5.0 && (st.abs() >= rc.max_steer * 0.999 || rad > 1.5 * r0) {
+            println!("FFBC   {:5.1} | {lat:5.2} | {:5.2} | {:5.2} | {:+7.0} | {:+7.3} | {rad:5.1}  (end: {})", rc.speed() * 3.6, st.to_degrees(), alpha_f(rc), rc.mz_front, o.raw,
+                if rad > 1.5 * r0 { "radius lost" } else { "steer at lock" });
+            break;
+        }
+    }
+    println!("FFBC circle R {r0:.0} m peak force {:+.3} at {:.2} g; first at full scale at {}", pk.1, pk.0,
+        if clip_g.is_nan() { "never".to_string() } else { format!("{clip_g:.2} g") });
 }
 
 /// `EVOVIEW_RIG_DONUT=1 --drive-test 1`: full lock and full throttle from

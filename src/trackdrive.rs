@@ -1714,6 +1714,19 @@ impl TrackDrive {
         self.phys.as_ref().map(|p| p.ff_gamma).filter(|g| *g > 0.0).unwrap_or(1.0)
     }
 
+    /// What the force feedback chain reads each step (ffb::In): the front
+    /// wheels' own spin and |velocity| from the rig where there is one
+    /// (EVOVIEW_FFB_SPEED_OLD=1: 2 v / r and the forward speed, as before).
+    pub fn ffb_in(&self, s: &crate::ffb::Settings) -> crate::ffb::In {
+        let (rack, steer, om, kmh, ff_mult) = self.ffb_inputs();
+        let (om, v_kmh) = match self.rig.as_ref() {
+            Some((rc, _)) if !s.speed_old => (rc.c[0].omega + rc.c[1].omega, rc.v.length() * 3.6),
+            _ => (om, kmh.abs()),
+        };
+        let lock = self.rig.as_ref().map_or(self.max_steer, |(rc, _)| rc.max_steer);
+        crate::ffb::In { rack, steer, lock, omega_front: om, v_fwd_kmh: kmh, v_kmh, ff_mult, gamma: self.ffb_gamma() }
+    }
+
     pub fn ffb_inputs(&self) -> (f32, f32, f32, f32, f32) {
         let ff = self.phys.as_ref().map(|p| p.ff_mult).filter(|m| *m > 0.0).unwrap_or(1.0);
         (self.mz_front, self.steer, 2.0 * self.vx / self.radius, self.speed_kmh(), ff)
@@ -2805,9 +2818,9 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                 break;
             }
         }
-        let (hub, st, om, kmh, ffm) = td.ffb_inputs();
+        let hub = td.ffb_inputs().0;
         ffb.fx = td.rig.as_ref().map_or(0.0, |(rc, _)| rc.ffb_fx.offset(&fset));
-        let fo = ffb.step(&fset, hub, st, om, kmh, ffm, td.ffb_gamma(), dt);
+        let fo = ffb.step(&fset, &td.ffb_in(&fset), dt);
         if fo.force.abs() > fpeak.abs() {
             fpeak = fo.force;
         }
