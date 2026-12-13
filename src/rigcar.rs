@@ -231,6 +231,8 @@ pub struct RigCar {
     therm_model: bool,
     /// EVOVIEW_SCTM_GRIP_OUT: grip 1 into SCTM, the forces scaled after
     sctm_grip_out: bool,
+    /// the tyres' aligning moment acts on the car (EVOVIEW_TYRE_MZ=0: off)
+    tyre_mz: bool,
     /// EVOVIEW_NO_RR=1: no rolling resistance on the wheels
     no_rr: bool,
     /// the tyres' relaxation lengths in use (EVOVIEW_NO_RELAX=1: instant slip)
@@ -578,10 +580,21 @@ impl RigCar {
         let bx = if p.body_box.min_element() > 0.1 { p.body_box } else { Vec3::new(1.9, 1.2, 4.5) };
         // a solid box is too lazy in yaw for a car with its mass between
         // the axles; 0.8 of it
-        let inertia = Vec3::new(
-            mass / 12.0 * (bx.y * bx.y + bx.z * bx.z) * 0.8,
-            mass / 12.0 * (bx.x * bx.x + bx.z * bx.z) * 0.8,
-            mass / 12.0 * (bx.x * bx.x + bx.y * bx.y) * 0.8,
+        // The fuel is its own body (20260907: built in FUN_14221e010 ->
+        // car+0x370, placed at the chassis origin + GeneralCarData f4
+        // tankPosition (car+0x91f0) and welded to the chassis with a fixed
+        // joint (car+0x380); FUN_14223b220 / 20261209 FUN_14247ebd0 re-mass
+        // it every second as a 0.5 m box of max(fuel L x kgPerLiter, 0.1)
+        // kg). The chassis box carries totalMass less the hubs, no fuel. So
+        // the fuel pulls the centre of mass toward the tank (M4 GT3 0.75 m
+        // behind, MX-5 NA 1.0 m) and adds its offset to the inertia.
+        // EVOVIEW_FUEL_TANK=0: the fuel inside the chassis box at its centre
+        // of mass, as before.
+        let m_fuel = if fuel_tank_on() && p.ac1.is_none() && p.mass_dry > 0.0 { (p.mass - p.mass_dry).clamp(0.0, 0.5 * mass) } else { 0.0 };
+        let mut inertia = Vec3::new(
+            (mass - m_fuel) / 12.0 * (bx.y * bx.y + bx.z * bx.z) * 0.8,
+            (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.z * bx.z) * 0.8,
+            (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.y * bx.y) * 0.8,
         );
         let mr_env: Option<f32> = crate::envc::var("EVOVIEW_RIG_MR").ok().and_then(|v| v.parse().ok());
         let mr = [0, 1].map(|ax| mr_env.unwrap_or_else(|| p.geo[ax].motion_ratio()));
@@ -634,11 +647,23 @@ impl RigCar {
         let flexbar = [0, 1].map(|ax| FlexBar::new(p.flexbar[ax], &p.geo[ax]).filter(|_| crate::envc::var_os("EVOVIEW_NO_FLEXBAR").is_none() && p.ac1.is_none()));
         // the data's mass is the whole car: the body carries it less the hubs
         let mass = mass - 2.0 * (m_unsprung[0] + m_unsprung[1]) + m_strut;
+        // the tank welded on: the chassis + fuel's centre of mass moves
+        // m_fuel / mass of the way to it; each body's own box about its
+        // centre plus the offsets (the parallel axes; the y-z product of
+        // inertia is left out, evoview's chassis takes principal moments)
+        let tank_shift = if m_fuel > 0.0 { p.tank * (m_fuel / mass) } else { Vec3::ZERO };
+        if m_fuel > 0.0 {
+            let d = p.tank;
+            let mu = (mass - m_fuel) * m_fuel / mass;
+            inertia += Vec3::splat(m_fuel / 24.0) + mu * Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y);
+        }
+        // the front's share of the sprung weight with the tank in
+        let cgf_w = (cgf + tank_shift.z / wb).clamp(0.2, 0.8);
         // static compression: spring force = the corner's sprung weight
         let mut x_static = [0.0; 4];
         for k in 0..4 {
             let ax = k / 2;
-            let share = if ax == 0 { cgf } else { 1.0 - cgf };
+            let share = if ax == 0 { cgf_w } else { 1.0 - cgf_w };
             let load = mass * share * 0.5 * G;
             let (mut lo, mut hi) = (-0.3f32, 0.5f32);
             for _ in 0..40 {
@@ -676,7 +701,7 @@ impl RigCar {
             // the centre of mass over each axle's ground: the loaded radius,
             // the hub's design height, the spring's travel
             let h = [0, 1].map(|ax| {
-                let share = if ax == 0 { cgf } else { 1.0 - cgf };
+                let share = if ax == 0 { cgf_w } else { 1.0 - cgf_w };
                 let load = (mass * share * 0.5 + m_unsprung[ax]) * G;
                 radius[ax] - load / tyre[ax].map_or(250_000.0, |t| t.rate).max(50_000.0) - p.base_y[ax] - x_static[ax * 2]
             });
@@ -692,6 +717,13 @@ impl RigCar {
                 centres[k].y = cg_local.y + p.base_y[k / 2];
             }
             x_ref = [0.0; 4];
+        }
+        // the design points hang from the chassis origin; the body's centre
+        // of mass is the chassis + tank one
+        cg_local += tank_shift;
+        rest_h += tank_shift.y;
+        if m_fuel > 0.0 {
+            println!("RIG fuel tank: {m_fuel:.1} kg at {:?} -> centre of mass moved {:?} m, inertia {inertia:?}", p.tank, tank_shift);
         }
         if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
             let kw: Vec<String> = (10..=80).step_by(5).map(|r| {
@@ -824,6 +856,7 @@ impl RigCar {
             // is judged on the wheel.
             therm_model: crate::envc::var("EVOVIEW_TYRE_T_MODEL").map_or(false, |v| v != "0"),
             sctm_grip_out: crate::envc::var_os("EVOVIEW_SCTM_GRIP_OUT").is_some(),
+            tyre_mz: crate::envc::var("EVOVIEW_TYRE_MZ").map_or(true, |v| v != "0"),
             no_rr: crate::envc::var_os("EVOVIEW_NO_RR").is_some(),
             relax: crate::envc::var_os("EVOVIEW_NO_RELAX").is_none(),
             rate_speed: crate::envc::var_os("EVOVIEW_NO_RATE_SPEED").is_none(),
@@ -2712,6 +2745,23 @@ impl RigCar {
                         let rest = f - up * along;
                         apply(&mut f_body, &mut t_body, rest, contact + n * self.rc_height, self.cg);
                     }
+                    // the aligning moment on the car: the tyre step adds the
+                    // model's raw Mz (out[2]) about the contact normal to
+                    // the hub (20260907 str__TYRE_GENERATED_NAN_FORCE
+                    // 0x14236b450 -> hub vt+0x28 addTorque(Mz n); 20261209
+                    // FUN_14261ca80 the same) - the steering takes the part
+                    // about its axis (the rack, above), the chassis the
+                    // rest. mzTweakMult (TyresModelData f15, 0.6) scales
+                    // only a stored copy (tyre+0x3a0 / +0x3e8 = f15 x Mz)
+                    // that no physics or FFB code reads.
+                    // EVOVIEW_TYRE_MZ=0: no aligning moment on the car
+                    if self.tyre_mz {
+                        if ode_on {
+                            t_hub[k] += n * o0.mz;
+                        } else {
+                            t_body += n * o0.mz;
+                        }
+                    }
                     // the surface's damping (FUN_142624350 after the force
                     // step; 20260907: the same, on car+0x360): each tyre
                     // touching it drags the chassis body (tyre+0xa98) by
@@ -2768,6 +2818,11 @@ impl RigCar {
                         if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
                             th.flat_spot(d, om, sr, vl.abs(), fz, dt);
                         }
+                    }
+                    // the model's out[8], stored at the end of the step
+                    // (the rolling resistance above read the last one)
+                    if let Some(th) = self.therm[k].as_mut() {
+                        th.slip_sum = o0.slip_sum;
                     }
                 }
             }
@@ -3967,6 +4022,13 @@ impl RigCar {
     }
 }
 
+/// EVOVIEW_FUEL_TANK=0: the fuel at the chassis' centre of mass, inside its
+/// box (no tank body).
+fn fuel_tank_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_FUEL_TANK").map_or(true, |v| v != "0"))
+}
+
 /// The body maps at the setup's ride heights only, with
 /// EVOVIEW_RIG_AERO_LIVE=0. The game samples them at the live heights
 /// (aero_heights, above) every step.
@@ -4129,6 +4191,29 @@ pub fn pad_test(rc: &mut RigCar) {
             }
         }
         println!("PAD speed trap {top:.1} km/h at {:.0} m (DRS {}, aero {:?})", rc.origin().z + 1800.0, if rc.drs_open { "open" } else { "shut" }, rc.live_aero());
+    }
+    // EVOVIEW_PAD_COAST=1: a coast-down in neutral from 150 km/h at the
+    // pad's start (drag and the tyres' rolling resistance only), then stop
+    if crate::envc::var_os("EVOVIEW_PAD_COAST").is_some() {
+        rc.place(Vec3::new(0.0, 0.0, -1800.0), 0.0);
+        rc.v = rc.forward() * (150.0 / 3.6);
+        for k in 0..4 {
+            rc.c[k].omega = 150.0 / 3.6 / rc.radius(k).max(0.2);
+        }
+        rc.gear = 0;
+        run(rc, &mut acc, Controls::default(), 0.5);
+        let (v0, p0) = (rc.speed() * 3.6, rc.origin());
+        let mut marks = Vec::new();
+        let mut t = 0.0;
+        while t < 40.0 && rc.speed() * 3.6 > 30.0 {
+            run(rc, &mut acc, Controls::default(), 0.05);
+            t += 0.05;
+            if [10.0f32, 20.0, 30.0].iter().any(|m| (t - m).abs() < 0.025) {
+                marks.push(format!("{t:.0} s {:.1} km/h", rc.speed() * 3.6));
+            }
+        }
+        println!("PAD coast-down from {v0:.1} km/h in neutral: {} ; to {:.0} km/h in {t:.1} s over {:.0} m", marks.join(", "), rc.speed() * 3.6, (rc.origin() - p0).length());
+        return;
     }
     // brake from here to a stop, straight
     let p0 = rc.origin();

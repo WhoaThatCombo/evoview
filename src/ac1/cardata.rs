@@ -512,6 +512,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         source: name.to_string(),
         mass: total,
         body_box: inertia,
+        tank: Vec3::ZERO,
         wheelbase: wb,
         cg_front: cgf,
         track,
