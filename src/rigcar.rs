@@ -3990,10 +3990,11 @@ struct CircleOut { best: Option<(CircleS, f32, f32)>, t: f32, why: &'static str,
 /// while the car is over 1 m/s short of it), until
 /// the car can no longer hold the circle. The best 1 s window in which it
 /// held the radius (within max(1 m, 1.5 % R)), a steady body slip (range
-/// < 2 deg) and one gear, steer short of the lock, with the most
-/// accelerometer g (the centre of mass's acceleration across the body) is
-/// the limit: lateral g from v^2/R (the tangential speed over the radius
-/// the car is actually on) and from the accelerometer, road-wheel steer,
+/// < 2 deg) and one gear, steer short of the lock, with the most v^2/R
+/// (the tangential speed over the radius the car is actually on; smooth,
+/// where a chattering body - RX-7 FD - makes the accelerometer noisy) is
+/// the limit: lateral g from v^2/R and from the accelerometer (the centre
+/// of mass's acceleration across the body, a check), road-wheel steer,
 /// body slip and the axles' mean slip angles (|front| - |rear| > 0:
 /// understeer at the limit).
 ///
@@ -4139,7 +4140,7 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
             let dmax = win.iter().map(|w| w.d.abs()).fold(0.0, f32::max);
             let (blo, bhi) = win.iter().fold((f32::MAX, f32::MIN), |(lo, hi), w| (lo.min(w.beta), hi.max(w.beta)));
             let steady = dmax < tol && bhi - blo < 2.0 && win.iter().all(|w| w.gear == s.gear && w.steer.abs() < rc.max_steer.to_degrees() * 0.98);
-            if steady && best.is_none_or(|b| m.ay_acc > b.0.ay_acc) {
+            if steady && best.is_none_or(|b| m.ay > b.0.ay) {
                 best = Some((m, dmax, t));
             }
         }
