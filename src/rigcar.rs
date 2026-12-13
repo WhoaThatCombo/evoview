@@ -1486,7 +1486,17 @@ impl RigCar {
                 throttle = throttle.max(rate_curve(&self.gb.blip, t * 1000.0).clamp(0.0, 1.0));
             }
         }
-        if self.running && rpm < self.idle {
+        // the coast curve as the data has it (FUN_14237cf20 reads it at the
+        // crank's rpm and adds coast x (1 - gas)): positive below the
+        // engine's idle on nearly every car - that is what holds its idle,
+        // the zero crossing (E46 CSL: +80 N m at 200 rpm, 0 near 930, with
+        // the power curve 0 at its 500 rpm minimum). evoview took -|coast|
+        // and held the idle with a throttle of its own, which on the E46
+        // read power(500) = 0 and sat at 375 rpm forever, full throttle or
+        // not. EVOVIEW_COAST_ABS=1: the old -|coast| and idle hold
+        let coast_signed = !self.phys.coast.is_empty() && !coast_abs();
+        let coast_up = coast_signed && rate_curve(&self.phys.coast, rpm) > 0.0;
+        if self.running && rpm < self.idle && !coast_up {
             // up to full well below idle: capped at 0.35, an engine whose
             // friction outweighs 35 % at idle (Mustang GT3) sat at the stall
             // threshold, 'running' at 240 rpm, forever
@@ -1521,12 +1531,16 @@ impl RigCar {
         };
         let coast = if self.phys.coast.is_empty() {
             -40.0 * rpm / self.limiter
+        } else if coast_signed {
+            rate_curve(&self.phys.coast, rpm)
         } else {
             -rate_curve(&self.phys.coast, rpm).abs()
         };
         let mut te = if self.limiter_hit { coast } else { on + (coast + ers_regen) * (1.0 - throttle) };
         if !self.running {
-            te = coast * 1.5 + if self.crank > 0.0 { 120.0 } else { 0.0 };
+            // a dead engine drags (the game: -0.01 x rpm; evoview keeps its
+            // 1.5 x |coast|), whatever the coast curve's sign
+            te = -coast.abs() * 1.5 + if self.crank > 0.0 { 120.0 } else { 0.0 };
         }
         // x air density / 1.2102 (the engine's input +8: the session's air,
         // not the slipstream's)
@@ -3257,6 +3271,13 @@ fn aero_static() -> bool {
     *V.get_or_init(|| crate::envc::var("EVOVIEW_RIG_AERO_LIVE").map_or(true, |v| v == "0"))
 }
 
+/// EVOVIEW_COAST_ABS=1: the coast curve as a drag only (-|coast|) with
+/// evoview's own idle-hold throttle, as before the signed coast
+fn coast_abs() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_COAST_ABS").is_ok_and(|v| v != "0"))
+}
+
 /// `EVOVIEW_RIG_PAD=1 --drive-test N`: the car's numbers on a flat pad -
 /// static loads, 0-100 / 0-200, 200-0 braking, steady-state cornering.
 pub fn pad_test(rc: &mut RigCar) {
@@ -3421,7 +3442,8 @@ pub fn pad_test(rc: &mut RigCar) {
         for c in rc.c.iter_mut() {
             c.omega = kmh / 3.6 / 0.34;
         }
-        rc.gear = 3;
+        // (3rd, or the top gear of a shorter box: a one-speed EV)
+        rc.gear = 3.min(rc.gears.len() as i32);
         let mut ay = 0.0;
         let mut beta = 0.0;
         let mut mz = 0.0;
@@ -3430,6 +3452,9 @@ pub fn pad_test(rc: &mut RigCar) {
             let thr = (err * 0.5).clamp(0.0, 1.0);
             let c = Controls { throttle: thr, brake: (-err * 0.3).clamp(0.0, 1.0), steer: steer / rc.max_steer.max(1e-3), analog: true, handbrake: false, ..Default::default() };
             run(rc, &mut acc, c, 0.05);
+            if crate::envc::var_os("EVOVIEW_PAD_TRACE").is_some() && i % 4 == 0 {
+                println!("SKIDTRACE {kmh:.0}/{:.1} t {:.1} {:.1} km/h gear {} rpm {:.0} thr {thr:.2} ce {:.2} beta {:+.1} omega R {:.1} {:.1} Fx R {:.0} {:.0}", steer.to_degrees(), i as f32 * 0.05, rc.speed() * 3.6, rc.gear, rc.rpm, rc.clutch_e, rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees(), rc.c[2].omega, rc.c[3].omega, rc.c[2].fx, rc.c[3].fx);
+            }
             if i >= 150 {
                 ay += rc.speed() * rc.w.dot(rc.up()) / G / 50.0;
                 beta += rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees() / 50.0;
