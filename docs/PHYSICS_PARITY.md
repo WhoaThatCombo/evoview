@@ -48,7 +48,7 @@ with a stated simplification; **missing** = not modelled yet.
 | AWD vectoring clutches + controllers | 8 | partial | lock = preload + controller; pos 1 centre, 2/3 rear wheels to the box |
 | eLSD lock controllers | 9 | done | FUN_1422e9300: output is the lock torque; max with ramp x input when max_between_lsd_and_elsd |
 | Driveline torsion (stiffness, damping) | 42 | missing | |
-| Gearbox damage (rpm window) | many | missing | not found in the decompile |
+| Gearbox damage (rpm window) | many | missing | not found in the decompile Gear fatigue found (RX-7 only, GearboxData f14-17): gearbox step FUN_1422e6a10 adds one S-N cycle per output-shaft revolution at |torque| / nominal (object +0x10d8, init near line 7941768); what zero health does is not traced. Unported. |
 
 ## Brakes
 
