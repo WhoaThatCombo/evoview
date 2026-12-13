@@ -330,6 +330,10 @@ pub struct RigCar {
     /// old static estimate)
     turbo_ctrl: Vec<Option<crate::evophys::DynCtrl>>,
     pub turbo_target: Vec<Option<f32>>,
+    /// each turbo's spool filter (Turbo::step_lag) and the summed boost of
+    /// the last step (engine+0x298)
+    pub turbo_state: Vec<crate::carphys::TurboState>,
+    pub turbo_boost: f32,
     /// the driver's switches (keys A / T while driving)
     pub abs_on: bool,
     pub tc_on: bool,
@@ -759,6 +763,8 @@ impl RigCar {
             lock_out: [None; 3],
             turbo_ctrl: p.turbos.iter().map(|t| Some(t.dyn_ctrl.clone()).filter(|c| !c.is_empty() && crate::envc::var_os("EVOVIEW_TURBO_STATIC").is_none())).collect(),
             turbo_target: vec![None; p.turbos.len()],
+            turbo_state: vec![Default::default(); p.turbos.len()],
+            turbo_boost: 0.0,
             abs_on: true,
             ffb_fx: Default::default(),
             fx_in: Default::default(),
@@ -1680,7 +1686,30 @@ impl RigCar {
         if self.fuel_l <= 0.0 && self.fuel0 > 0.0 {
             throttle = 0.0;
         }
-        let on = if self.running { self.phys.engine_torque_with(rpm.max(self.idle), throttle, &self.turbo_target).unwrap_or(400.0 * throttle) } else { 0.0 };
+        // the turbos spool through their lag filters every step, with the
+        // engine's gas (0 while it is off) and rpm (FUN_14237da90 ->
+        // FUN_1424b1200); the torque reads the filtered boost.
+        // EVOVIEW_TURBO_LAG_OLD=1: the old instantaneous boost
+        let lag = !crate::carphys::turbo_lag_old() && !self.phys.turbos.is_empty();
+        if lag {
+            let gas = if self.running { throttle } else { 0.0 };
+            let mut sum = 0.0;
+            for (i, t) in self.phys.turbos.iter().enumerate() {
+                let mb = match self.turbo_target.get(i).copied().flatten() {
+                    Some(x) => x.max(0.0),
+                    None => t.static_target(rpm, gas),
+                };
+                sum += t.step_lag(&mut self.turbo_state[i], gas, rpm, dt, mb);
+            }
+            self.turbo_boost = sum;
+        }
+        let on = if !self.running {
+            0.0
+        } else if lag {
+            self.phys.engine_torque_boost(rpm.max(self.idle), throttle, self.turbo_boost).unwrap_or(400.0 * throttle)
+        } else {
+            self.phys.engine_torque_with(rpm.max(self.idle), throttle, &self.turbo_target).unwrap_or(400.0 * throttle)
+        };
         // the ERS: deploy torque on top of the engine's, regen with its coast
         let (ers_deploy, ers_regen) = if self.ers.is_some() {
             let inp = self.ctrl_inputs();
@@ -3757,7 +3786,10 @@ pub fn pad_test(rc: &mut RigCar) {
         run(rc, &mut acc, full, 0.05);
         if crate::envc::var_os("EVOVIEW_PAD_TRACE").is_some() {
             println!("PADTRACE t {t:.2} {:.1} km/h gear {} rpm {:.0} omega R {:.1} {:.1} (v/r {:.1}) Fx R {:.0} {:.0} Fz R {:.0} {:.0}", rc.speed() * 3.6, rc.gear, rc.rpm, rc.c[2].omega, rc.c[3].omega, rc.speed() / 0.2888, rc.c[2].fx, rc.c[3].fx, rc.c[2].fz, rc.c[3].fz);
-            if let Some(tw) = rc.torsion.as_ref() {
+            if !rc.phys.turbos.is_empty() {
+                println!("PADTRACE   boost {:.3} spool {:?}", rc.turbo_boost, rc.turbo_state.iter().map(|s| (s.spool * 1000.0).round() / 1000.0).collect::<Vec<_>>());
+            }
+                        if let Some(tw) = rc.torsion.as_ref() {
                 println!("PADTRACE   twist {:+.3} deg rate {:+.2} rad/s engine side {:+.1} rpm", tw.x.to_degrees(), tw.v, tw.offset * 60.0 / std::f64::consts::TAU);
             }
             if let Some(l) = rc.lc.as_ref() {
