@@ -2681,6 +2681,11 @@ impl RigCar {
                             th.flat_spot(d, om, sr, vl.abs(), fz, dt);
                         }
                     }
+                    // the model's out[8], stored at the end of the step
+                    // (the rolling resistance above read the last one)
+                    if let Some(th) = self.therm[k].as_mut() {
+                        th.slip_sum = o0.slip_sum;
+                    }
                 }
             }
             if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
