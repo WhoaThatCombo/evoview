@@ -3693,6 +3693,298 @@ pub fn pad_test(rc: &mut RigCar) {
             rc.rear_steer_pk = [0.0; 2];
         }
     }
+    // the same four steps from a clean rolling start (pad_roll): the lines
+    // above keep their old start (engine at idle, clutch open, 3rd forced,
+    // wheels at v / 0.34) so they stay comparable with earlier runs; those
+    // 80 / 120 km/h steps are power-on tests on a no-TC RWD car
+    for (kmh, steer) in [(80.0f32, 0.15f32), (80.0, 0.3), (120.0, 0.1), (160.0, 0.06)] {
+        pad_settle(rc, &g, Vec3::new(0.0, 0.0, -1800.0), 0.0);
+        pad_roll(rc, kmh / 3.6, 0.0);
+        let (gear0, rpm0) = (rc.gear, rc.engine_w * 60.0 / std::f32::consts::TAU);
+        let (mut ay, mut beta) = (0.0, 0.0);
+        for i in 0..200 {
+            let err = kmh / 3.6 - rc.speed();
+            let thr = (err * 0.5).clamp(0.0, 1.0);
+            let c = Controls { throttle: thr, brake: (-err * 0.3).clamp(0.0, 1.0), steer: steer / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
+            run(rc, &mut acc, c, 0.05);
+            if i >= 150 {
+                ay += rc.speed() * rc.w.dot(rc.up()) / G / 50.0;
+                beta += rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees() / 50.0;
+            }
+        }
+        println!("PAD skidpad clean {kmh:.0} km/h, road-wheel steer {:.1} deg: lateral {:.2} g, body slip {:+.1} deg, speed now {:.0} km/h, gear {gear0} at {rpm0:.0} rpm -> {} (clutch closed from the start)",
+            steer.to_degrees(), ay, beta, rc.speed() * 3.6, rc.gear);
+    }
+    // the closed-loop circle (pad_circle); EVOVIEW_PAD_CIRCLE=0 skips it
+    if crate::envc::var("EVOVIEW_PAD_CIRCLE").is_ok_and(|v| v == "0") {
+        return;
+    }
+    // EVOVIEW_PAD_CIRCLE_R="50,150": the radii, m
+    let radii: Vec<f32> = crate::envc::var("EVOVIEW_PAD_CIRCLE_R").ok()
+        .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![50.0, 150.0]);
+    for r in radii {
+        pad_circle(rc, &g, &mut acc, r);
+    }
+}
+
+/// The car at rest at `origin`, held on the brakes for 0.5 s so the tyres
+/// find their contacts and loads (the start of every clean pad step).
+fn pad_settle(rc: &mut RigCar, g: &Ground, origin: Vec3, yaw: f32) {
+    rc.place(origin, yaw);
+    let mut acc = 0.0;
+    for _ in 0..(0.5 / DT) as usize {
+        rc.step(&Controls { brake: 1.0, ..Default::default() }, DT, g, &mut acc);
+    }
+}
+
+/// A clean rolling start for the pad tests: the car at `v` m/s along its
+/// nose yawing at `wy` rad/s, each wheel turning at its own road speed over
+/// its own loaded radius (the tyre step's re = R - 0.3 x deflection), the
+/// box in the highest gear the automatic box would hold at that speed (up
+/// at 95 % of the limiter; down under 70 % once the gear below is under
+/// 80 % - gearbox()), the engine at the wheels' revs through it, the
+/// clutch closed and the driveline's twist at rest. Nothing is left to
+/// sync on the first step, so no clutch dump and no shift.
+fn pad_roll(rc: &mut RigCar, v: f32, wy: f32) {
+    let r = rc.rot();
+    let (fw, up) = (rc.forward(), rc.up());
+    rc.v = fw * v;
+    rc.w = up * wy;
+    for k in 0..4 {
+        let t = rc.tyre[k / 2].map_or(0.33, |t| t.radius);
+        let defl = if rc.c[k].defl > 1e-6 { rc.c[k].defl } else { (t - rc.c[k].gap).max(0.0) };
+        let re = (t - defl * 0.3).max(0.1);
+        let vk = (rc.v + rc.w.cross(r * (rc.anchor[k] - rc.cg_local))).dot(fw);
+        rc.c[k].omega = vk / re;
+        rc.c[k].relax_ta = 0.0;
+        rc.c[k].relax_sr = 0.0;
+    }
+    let wheel = rc.driven_omega();
+    let lim = rc.limiter;
+    let rpm = |g: i32| wheel * rc.gear_ratio(g) * 60.0 / std::f32::consts::TAU;
+    let n = rc.gears.len() as i32;
+    let hold = |g: i32| rpm(g) < lim * 0.95 && (rpm(g) >= lim * 0.7 || (g > 1 && rpm(g - 1) >= lim * 0.8));
+    rc.gear = (1..=n).rev().find(|&g| hold(g))
+        .or_else(|| (1..=n).find(|&g| rpm(g) < lim * 0.95))
+        .unwrap_or(n);
+    rc.engine_w = (wheel * rc.ratio()).max(rc.idle * std::f32::consts::TAU / 60.0);
+    rc.shift = None;
+    rc.cut_left = 0.0;
+    rc.blip_t = None;
+    rc.ac_prof = None;
+    rc.ac_value = 1.0;
+    rc.auto_up_t = rc.t - 10.0;
+    rc.running = true;
+    if let Some(tw) = rc.torsion.as_mut() {
+        tw.reset();
+    }
+}
+
+/// One 1 s window of the circle run (means over it).
+#[derive(Clone, Copy)]
+struct CircleS { ay: f32, ay_acc: f32, steer: f32, beta: f32, af: f32, ar: f32, d: f32, kmh: f32, gear: i32 }
+
+/// What one circle run found: the best steady window (means, |radius
+/// error| max, time), when and why it ended, the top speed reached (km/h)
+/// and the road speed per driven-wheel rad/s at the start.
+struct CircleOut { best: Option<(CircleS, f32, f32)>, t: f32, why: &'static str, top_kmh: f32, v_per_w: f32 }
+
+/// `PAD circle`: the closed-loop skidpad. The car drives a circle of
+/// `radius` m (its centre of mass on it) turning left, a steering loop
+/// holding the radius and a throttle loop holding a speed that rises at
+/// EVOVIEW_PAD_CIRCLE_RATE g/s of v^2/R (default 0.02) from 0.35 g (waiting
+/// while the car is over 1 m/s short of it), until
+/// the car can no longer hold the circle. The best 1 s window in which it
+/// held the radius (within max(1 m, 1.5 % R)), a steady body slip (range
+/// < 2 deg) and one gear, steer short of the lock, with the most
+/// accelerometer g (the centre of mass's acceleration across the body) is
+/// the limit: lateral g from v^2/R (the tangential speed over the radius
+/// the car is actually on) and from the accelerometer, road-wheel steer,
+/// body slip and the axles' mean slip angles (|front| - |rear| > 0:
+/// understeer at the limit).
+///
+/// Two runs: the first with the automatic box; its upshift at the limit
+/// (the cut and the clutch profile) can spin a car that would have held
+/// on, so the second holds one gear throughout - the lowest whose 95 % of
+/// the limiter covers 1.15 x the first run's top speed - and that is the
+/// `PAD circle` figure (the first is printed as `(auto box)`).
+/// EVOVIEW_PAD_CIRCLE_TRACE=1 prints the loop every 0.5 s.
+fn pad_circle(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32) {
+    let line = |o: &CircleOut, tag: &str| match o.best {
+        Some((m, dmax, tb)) => println!("PAD circle R={radius:.0} m{tag}: max {:.2} g at {:.0} km/h, steer {:.2} deg, beta {:+.2} deg, slip F/R {:+.2} / {:+.2} deg (F-R {:+.2}), accelerometer {:.2} g, gear {}, radius {:+.2} m off (max {:.2}) (at {tb:.0} s; ended at {:.0} s: {})",
+            m.ay, m.kmh, m.steer, m.beta, m.af, m.ar, m.af.abs() - m.ar.abs(), m.ay_acc, m.gear, m.d, dmax, o.t, o.why),
+        None => println!("PAD circle R={radius:.0} m{tag}: never steady ({} at {:.0} s)", o.why, o.t),
+    };
+    let auto = circle_run(rc, g, acc, radius, None);
+    line(&auto, " (auto box)");
+    // the held gear: the lowest that reaches 1.15 x the top speed under 95 %
+    // of the limiter
+    let w_top = auto.top_kmh / 3.6 * 1.15 / auto.v_per_w.max(1e-3);
+    let n = rc.gears.len() as i32;
+    let gear = (1..=n).find(|&k| w_top * rc.gear_ratio(k) * 60.0 / std::f32::consts::TAU < rc.limiter * 0.95).unwrap_or(n);
+    let held = circle_run(rc, g, acc, radius, Some(gear));
+    line(&held, "");
+}
+
+/// One circle run (pad_circle); `hold`: a gear held throughout (the
+/// automatic box off) rather than the automatic box.
+fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Option<i32>) -> CircleOut {
+    let tol = (radius * 0.015).max(1.0);
+    let rate = crate::envc::var("EVOVIEW_PAD_CIRCLE_RATE").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.0).unwrap_or(0.02);
+    let trace = crate::envc::var_os("EVOVIEW_PAD_CIRCLE_TRACE").is_some();
+    let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
+    pad_settle(rc, g, Vec3::new(-radius, 0.0, 0.0), 0.0);
+    let centre = flat(rc.cg) + flat(rc.left()).normalize_or_zero() * radius;
+    let wheelbase = (rc.anchor[0].z - rc.anchor[2].z).abs().max(1.0);
+    let mut a0 = 0.35f32;
+    let mut v0 = (a0 * G * radius).sqrt();
+    pad_roll(rc, v0, v0 / radius);
+    let v_per_w = v0 / rc.driven_omega().max(1e-3);
+    // start fast enough for the engine to pull in the gear it starts in:
+    // 1.2 x the auto-clutch's lower revs or idle (below them the clutch
+    // opens), in 1st past its upper revs (it engages across the window)
+    let gear = hold.unwrap_or(rc.gear);
+    let rpm_min = rc.cl.auto_min_rpm.max(rc.idle) * 1.2;
+    let rpm_min = if gear == 1 { rpm_min.max(rc.cl.auto_max_rpm * 1.05) } else { rpm_min };
+    let rpm0 = v0 / v_per_w * rc.gear_ratio(gear) * 60.0 / std::f32::consts::TAU;
+    if rpm0 < rpm_min && rpm_min < rc.limiter * 0.8 {
+        v0 *= rpm_min / rpm0.max(1.0);
+        a0 = v0 * v0 / (G * radius);
+        pad_settle(rc, g, Vec3::new(-radius, 0.0, 0.0), 0.0);
+        pad_roll(rc, v0, v0 / radius);
+    }
+    if let Some(gh) = hold {
+        rc.gear = gh;
+        rc.engine_w = (rc.driven_omega() * rc.ratio()).max(rc.idle * std::f32::consts::TAU / 60.0);
+        rc.auto_box = false;
+    }
+    // the steering loop: curvature asked of the path (1/R, plus the radius
+    // and the course errors through a 0.5 rad/s critically damped loop),
+    // the road wheels integrating the yaw-rate curvature's shortfall
+    let mut steer = (wheelbase / radius).min(rc.max_steer);
+    let (mut thr_i, mut t) = (0.1f32, 0.0f32);
+    // 1 s windows of samples every 0.05 s
+    let mut win: std::collections::VecDeque<CircleS> = std::collections::VecDeque::new();
+    let mut best: Option<(CircleS, f32, f32)> = None;
+    let (mut sat_t, mut slow_t, mut slow_v, mut top) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    // the ramp waits while the car is more than 1 m/s short of it (flat
+    // out on a slow car), so the end is the grip's, not the ramp's
+    let mut a_t = a0;
+    let mut why = "time";
+    let n_sub = (0.05 / DT).round() as usize;
+    let mut k = 0usize;
+    while t < 200.0 {
+        let v_t = (a_t * G * radius).sqrt();
+        if v_t - rc.speed() < 1.0 {
+            a_t += rate * DT;
+        }
+        let p = flat(rc.cg) - centre;
+        let dist = p.length().max(1e-3);
+        let out = p / dist;
+        let d = dist - radius;
+        let vh = flat(rc.v);
+        let vs = vh.length().max(0.1);
+        // the course's angle off the tangent, + outward
+        let psi = (vh / vs).dot(out).clamp(-1.0, 1.0).asin();
+        let wn = 0.5f32;
+        let kappa_t = 1.0 / radius + (2.0 * wn / vs) * psi + (wn * wn / (vs * vs)) * d;
+        let kappa = rc.w.dot(Vec3::Y) / vs;
+        let ki = 4.0 * wheelbase;
+        steer = (steer + ki * (kappa_t - kappa) * DT).clamp(-rc.max_steer, rc.max_steer);
+        let err = v_t - rc.speed();
+        thr_i = (thr_i + 0.15 * err * DT).clamp(0.0, 1.0);
+        let thr = (thr_i + 0.4 * err).clamp(0.0, 1.0);
+        let brk = ((-err - 1.0) * 0.3).clamp(0.0, 1.0);
+        let c = Controls { throttle: thr, brake: brk, steer: steer / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
+        rc.step(&c, DT, g, acc);
+        t += DT;
+        k += 1;
+        if k % n_sub != 0 {
+            continue;
+        }
+        top = top.max(rc.speed() * 3.6);
+        let beta = rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees();
+        // the tangential speed over the radius the car is on (the
+        // nominal R reads high once it drifts wide)
+        let vt = (vh - out * vh.dot(out)).length();
+        let s = CircleS {
+            ay: vt * vt / dist / G,
+            ay_acc: rc.acc_prev.dot(rc.left()) / G,
+            steer: rc.steer.to_degrees(),
+            beta,
+            af: ((rc.c[0].alpha + rc.c[1].alpha) * 0.5).to_degrees(),
+            ar: ((rc.c[2].alpha + rc.c[3].alpha) * 0.5).to_degrees(),
+            d,
+            kmh: rc.speed() * 3.6,
+            gear: rc.gear,
+        };
+        if trace && k % (n_sub * 10) == 0 {
+            println!("CIRCLETRACE R {radius:.0}{} t {t:.1} target {:.0} km/h at {a_t:.2} g | {:.1} km/h gear {} rpm {:.0} thr {thr:.2} brk {brk:.2} | d {d:+.2} m psi {:+.2} deg kappa {kappa:.4} / {kappa_t:.4} steer {:.2} deg beta {beta:+.1} | ay {:.2} acc {:.2} g alpha F {:+.1} R {:+.1}",
+                if hold.is_some() { " held" } else { "" }, v_t * 3.6, s.kmh, rc.gear, rc.rpm, psi.to_degrees(), s.steer, s.ay, s.ay_acc, s.af, s.ar);
+        }
+        win.push_back(s);
+        if win.len() > 20 {
+            win.pop_front();
+        }
+        sat_t = if steer.abs() >= rc.max_steer * 0.99 { sat_t + 0.05 } else { 0.0 };
+        // flat out and gaining under 1 km/h in 5 s: out of power
+        if err > 1.0 && thr >= 0.99 {
+            if slow_t == 0.0 {
+                slow_v = rc.speed();
+            }
+            slow_t += 0.05;
+        } else {
+            slow_t = 0.0;
+        }
+        if win.len() == 20 {
+            let n = win.len() as f32;
+            let m = win.iter().fold(CircleS { ay: 0.0, ay_acc: 0.0, steer: 0.0, beta: 0.0, af: 0.0, ar: 0.0, d: 0.0, kmh: 0.0, gear: s.gear }, |a, w| CircleS {
+                ay: a.ay + w.ay / n, ay_acc: a.ay_acc + w.ay_acc / n, steer: a.steer + w.steer / n, beta: a.beta + w.beta / n,
+                af: a.af + w.af / n, ar: a.ar + w.ar / n, d: a.d + w.d / n, kmh: a.kmh + w.kmh / n, gear: a.gear,
+            });
+            let dmax = win.iter().map(|w| w.d.abs()).fold(0.0, f32::max);
+            let (blo, bhi) = win.iter().fold((f32::MAX, f32::MIN), |(lo, hi), w| (lo.min(w.beta), hi.max(w.beta)));
+            let steady = dmax < tol && bhi - blo < 2.0 && win.iter().all(|w| w.gear == s.gear && w.steer.abs() < rc.max_steer.to_degrees() * 0.98);
+            if steady && best.is_none_or(|b| m.ay_acc > b.0.ay_acc) {
+                best = Some((m, dmax, t));
+            }
+        }
+        // the end: off the circle, sideways, at the lock or out of power
+        if beta.abs() > 25.0 {
+            why = "spins (body slip past 25 deg)";
+            break;
+        }
+        if d > 4.0 * tol {
+            why = "pushes wide (off the circle outward)";
+            break;
+        }
+        if d < -4.0 * tol {
+            why = "tightens in (off the circle inward)";
+            break;
+        }
+        if sat_t > 2.0 {
+            why = "steer at the lock for 2 s";
+            break;
+        }
+        if slow_t > 5.0 {
+            if rc.speed() - slow_v < 1.0 / 3.6 {
+                why = "flat out and not gaining speed (power / drag limit)";
+                break;
+            }
+            slow_t = 0.0;
+        }
+        if hold.is_some() && rc.rpm >= rc.limiter * 0.97 {
+            why = "at the limiter in the held gear";
+            break;
+        }
+        if !rc.v.is_finite() {
+            why = "non-finite state";
+            break;
+        }
+    }
+    rc.auto_box = true;
+    CircleOut { best, t, why, top_kmh: top, v_per_w }
 }
 
 /// `EVOVIEW_RIG_PAD=1 EVOVIEW_RIG_FFB=1 --drive-test 1`: the wheel force
