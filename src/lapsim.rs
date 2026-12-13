@@ -267,16 +267,68 @@ pub struct AeroMaps {
     pub pts: Vec<Vec3>,
     /// the wings with ground-height curves
     pub wings: Vec<GhWing>,
+    /// each point's DownForceData (cl_gain f2, cd_gain f3, yaw_gain f4), in
+    /// `pts` order (point_gains)
+    pub gains: Vec<[f32; 3]>,
 }
 
 impl AeroMaps {
     /// (front lift, rear lift, drag) per (m/s)^2 to ADD to the static
     /// figures with the ride at (front, rear) mm
-    pub fn delta(&self, fh: f32, rh: f32) -> [f32; 3] {
-        let d = |j: usize| self.maps[j].as_ref().map_or(0.0, |s| map_at(s, fh, rh) - map_at(s, self.h0[0], self.h0[1])) * self.q;
-        let (f, r, c) = (d(0), d(1), d(2));
+    /// `yaw_deg` is each point's yaw angle (FUN_1423f8f40's atan(x / z) of
+    /// the point's body-frame velocity, degrees; 0 = straight ahead), in
+    /// `pts` order. Per point the game's lift is 0.5 x map x yaw factor x
+    /// cl_gain (FUN_1423f8c50) and its drag 0.25 x map x cd_gain
+    /// (FUN_1423f89e0), so a map's figure is its points' gain sum; the
+    /// static figures (`aero()`) carry the gains at zero yaw.
+    pub fn delta(&self, fh: f32, rh: f32, yaw_deg: &[f32]) -> [f32; 3] {
+        let n = self.gains.len();
+        let nf = n.min(2);
+        let g = |r: std::ops::Range<usize>, k: usize, w: f32, live: bool| -> f32 {
+            if n == 0 {
+                return 1.0;
+            }
+            r.map(|i| self.gains[i][k] * if live { yaw_factor(self.gains[i][2], yaw_deg.get(i).copied().unwrap_or(0.0)) } else { 1.0 }).sum::<f32>() * w
+        };
+        let d = |j: usize, live: f32, stat: f32| {
+            self.maps[j].as_ref().map_or(0.0, |s| map_at(s, fh, rh) * live - map_at(s, self.h0[0], self.h0[1]) * stat) * self.q
+        };
+        let f = d(0, g(0..nf, 0, 0.5, true), g(0..nf, 0, 0.5, false));
+        let r = d(1, g(nf..n, 0, 0.5, true), g(nf..n, 0, 0.5, false));
+        let gd = g(0..n, 1, 0.25, false);
+        let c = d(2, gd, gd);
         [f * self.sf + r * self.sr, f * (1.0 - self.sf) + r * (1.0 - self.sr), c]
     }
+}
+
+/// The lift's yaw factor (FUN_1423f8c50 20260907 / FUN_14268ac20
+/// 20261209, the same in both): with a yaw_gain, max(0, min(1, 1 + sin(|yaw|
+/// in degrees x 0.017453) x yaw_gain)) - only ever lowers the lift (the
+/// data's gains are all negative).
+pub fn yaw_factor(yaw_gain: f32, yaw_deg: f32) -> f32 {
+    if yaw_gain == 0.0 {
+        return 1.0;
+    }
+    (1.0 + (yaw_deg.abs() * 0.017453).sin() * yaw_gain).min(1.0).max(0.0)
+}
+
+/// EVOVIEW_AERO_GAIN_OLD=1: the body maps without the DownForceData
+/// cl_gain / cd_gain / yaw_gain (every point at 1, no yaw term), as before
+pub fn aero_gain_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_AERO_GAIN_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// A DownForceData's (cl_gain f2, cd_gain f3, yaw_gain f4). The point
+/// keeps them at +0x24 / +0x28 / +0x2c; each step FUN_1423f8f40 copies
+/// cl_gain to the live +0xd0 and yaw_gain to +0xcc (which the downforce
+/// controllers' modes 3-6 then change, FUN_1423f91d0; not ported), and the
+/// lift / drag read +0xd0 / +0xcc / +0x28. An unset gain is 1 (yaw 0).
+fn point_gains(b: &[u8], c: usize, e: usize) -> [f32; 3] {
+    if aero_gain_old() {
+        return [1.0, 1.0, 0.0];
+    }
+    [f32_at(b, c, e, 2).unwrap_or(1.0), f32_at(b, c, e, 3).unwrap_or(1.0), f32_at(b, c, e, 4).unwrap_or(0.0)]
 }
 
 pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
@@ -287,10 +339,12 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
     let mut paths: [String; 3] = Default::default();
     let mut points: Vec<f32> = Vec::new();
     let mut pts: Vec<Vec3> = Vec::new();
+    let mut gains: Vec<[f32; 3]> = Vec::new();
     fields(&cd_bytes, 0, cd_bytes.len(), |f, v| {
         let (12, Some((a, b))) = (f, v.range()) else { return };
         fields(&cd_bytes, a, b, |g, x| match (g, x.range()) {
             (5, Some((c, e))) => {
+                gains.push(point_gains(&cd_bytes, c, e));
                 let pos = sub_range(&cd_bytes, c, e, 1);
                 let at = |k: u32| pos.and_then(|(i, j)| f32_at(&cd_bytes, i, j, k));
                 points.push(at(3).unwrap_or(f32::NAN));
@@ -323,7 +377,7 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
         ((z + to_rear) / p.wheelbase.max(0.5)).clamp(-0.5, 1.5)
     };
     let (pf, pr) = points.split_at(points.len().min(2));
-    Some(AeroMaps { maps, q: 0.5 * RHO, sf: share(pf, 1.0), sr: share(pr, 0.0), h0: [fh * 1000.0, rh * 1000.0], pts, wings: gh })
+    Some(AeroMaps { maps, q: 0.5 * RHO, sf: share(pf, 1.0), sr: share(pr, 0.0), h0: [fh * 1000.0, rh * 1000.0], pts, wings: gh, gains })
 }
 
 fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
@@ -347,6 +401,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
     // DownForceData f1 position (z) and f2 cl_gain, in order: the first two
     // are the front map's points, the rest the rear's
     let mut points: Vec<(f32, f32)> = Vec::new();
+    let mut cd_gains: Vec<f32> = Vec::new();
     // DownForceData f6 damage_CL / f7 damage_CD, per point
     let mut point_dmg: Vec<([f32; 4], [f32; 4])> = Vec::new();
     fields(&cd_bytes, 0, cd_bytes.len(), |f, v| {
@@ -355,8 +410,9 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
             (3, Some((c, e))) if !had_files => blobs.push(cd_bytes[c..e].to_vec()),
             (5, Some((c, e))) => {
                 let z = sub_range(&cd_bytes, c, e, 1).and_then(|(i, j)| f32_at(&cd_bytes, i, j, 3)).unwrap_or(f32::NAN);
-                let gain = f32_at(&cd_bytes, c, e, 2).unwrap_or(1.0);
-                points.push((z, gain));
+                let gain = point_gains(&cd_bytes, c, e);
+                points.push((z, gain[0]));
+                cd_gains.push(gain[1]);
                 let (mut cl, mut cd) = (Vec::new(), Vec::new());
                 fields(&cd_bytes, c, e, |g, x| match g {
                     6 => crate::damage::push_floats(x, &cd_bytes, &mut cl),
@@ -428,6 +484,18 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
         };
         let nf = point_dmg.len().min(2);
         let (fd, rd) = (pd(0..nf), pd(nf..point_dmg.len()));
+        // the gains (point_gains; yaw 0 here): a map's lift is 0.5 x its
+        // points' cl_gain sum, the drag 0.25 x every point's cd_gain
+        let (gf, gr, gd) = if points.is_empty() {
+            (1.0, 1.0, 1.0)
+        } else {
+            let s = |r: &[(f32, f32)]| 0.5 * r.iter().map(|p| p.1).sum::<f32>();
+            (s(pf), s(pr), 0.25 * cd_gains.iter().sum::<f32>())
+        };
+        if !quiet && (gf, gr, gd) != (1.0, 1.0, 1.0) {
+            println!("lapsim: body map gains (DownForceData cl_gain / cd_gain): front lift x{gf:.3}, rear lift x{gr:.3}, drag x{gd:.3}");
+        }
+        let body = [body[0] * gf, body[1] * gr, body[2] * gd];
         out.push(Wing { name: "BODY_MAP_F".into(), k_l: q * body[0], k_d: q * body[2], front: sf, cl_dmg: fd.0, cd_dmg: fd.1, drs: None, gh: None });
         out.push(Wing { name: "BODY_MAP_R".into(), k_l: q * body[1], k_d: 0.0, front: sr, cl_dmg: rd.0, cd_dmg: rd.1, drs: None, gh: None });
     }
@@ -514,6 +582,19 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
         out.push(Wing { name, k_l: lift, k_d: drag, front, cl_dmg: crate::damage::zone4(&dcl), cd_dmg: crate::damage::zone4(&dcd), drs, gh });
     }
     out
+}
+
+/// `--aero-table <car ids...>`: each car's static aero at 200 km/h, N
+/// (front downforce, rear downforce, drag; the stock setup's heights)
+pub fn aero_table(pkg: &std::path::Path, base: Option<&std::path::Path>, cars: &[String]) {
+    let v2 = (200.0f32 / 3.6).powi(2);
+    for car in cars {
+        let Ok(mut vfs) = crate::load::package_vfs(pkg, car, base) else { continue };
+        let Some(p) = Physics::read(&mut vfs) else { continue };
+        let k = aero(&mut vfs, &p);
+        println!("AEROTABLE {car}: 200 km/h front {:.0} N rear {:.0} N drag {:.0} N (front {:.1}%)", k[0] * v2, k[1] * v2, k[2] * v2,
+                 100.0 * k[0] / (k[0] + k[1]));
+    }
 }
 
 pub fn run(pkg: &std::path::Path, base: Option<&std::path::Path>, track: &str, layout: Option<&str>, car: &str) {

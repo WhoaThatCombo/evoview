@@ -621,6 +621,9 @@ fn main() {
         if args.iter().any(|a| a == "--gearbox-table") {
             return rigcar::fleet_table(&path, base.as_deref());
         }
+        if let Some(i) = args.iter().position(|a| a == "--aero-table") {
+            return lapsim::aero_table(&path, base.as_deref(), &args[i + 1..]);
+        }
         if let (Some(track_id), Some(car_id)) = (flag("--lapsim"), flag("--car")) {
             lapsim::run(&path, base.as_deref(), &track_id, flag("--layout").as_deref(), &car_id);
             return;
