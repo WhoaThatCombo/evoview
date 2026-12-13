@@ -188,6 +188,12 @@ pub struct Ground {
     rain: Vec<(f32, f32)>,
     /// per surface: SurfaceDefinitionData f20 surface_type (4 = sand)
     kind: Vec<u32>,
+    /// per surface: road_noise, road_features (f22/f23; the tiled noise
+    /// the tyre's probes add, `road_noise`); zero with EVOVIEW_SURFACE_OLD=1
+    noise: Vec<(f32, f32)>,
+    /// per surface: damping (f12) and is_free_roam (f21) - the tyre step's
+    /// drag and soft-ground terms (`damping`, `soft`)
+    soft: Vec<(f32, bool)>,
     /// per surface: vibrationGain, vibrationLength (f14/f15; the FFB kerb buzz)
     vib: Vec<(f32, f32)>,
     /// per surface: its id ("" = untagged)
@@ -278,12 +284,17 @@ impl Ground {
         let bump = c.surfaces.iter().map(|s| def(s).map_or((0.0, 1.0), |d| (d.sin_height, d.sin_length.max(0.05)))).collect();
         let ripple = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0, 0.0), |d| (d.sin_height, d.sin_length, d.granularity))).collect();
         let kind = c.surfaces.iter().map(|s| def(s).map_or(0, |d| d.kind)).collect();
+        let surf_old = crate::envc::var_os("EVOVIEW_SURFACE_OLD").is_some();
+        let noise = c.surfaces.iter().map(|s| def(s).filter(|_| !surf_old).map_or((0.0, 0.0), |d| (d.road_noise, d.road_features))).collect();
+        let soft = c.surfaces.iter().map(|s| def(s).map_or((0.0, false), |d| (d.damping, d.free_roam))).collect();
         let vib = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0), |d| (d.vibration_gain, d.vibration_length))).collect();
         if crate::envc::var_os("EVOVIEW_SURF_LIST").is_some() {
             let grip_v: &Vec<f32> = &grip;
             for (i, s) in c.surfaces.iter().enumerate() {
                 let n = c.tri_surf.iter().filter(|t| **t as usize == i).count();
                 println!("SURF {i} {:?} grip {:.2} tris {n} def {:?}", s, grip_v[i], def(s).map(|d| (d.category, d.kind, d.grip, d.sin_height, d.sin_length, d.vibration_gain, d.vibration_length, d.friction_rain, d.friction_rain_gamma)));
+                println!("SURF {i} {:?} damping {:?} granularity {:?} valid {:?} free_roam {:?} road_noise {:?} road_features {:?}", s,
+                         def(s).map(|d| d.damping), def(s).map(|d| d.granularity), def(s).map(|d| d.valid), def(s).map(|d| d.free_roam), def(s).map(|d| d.road_noise), def(s).map(|d| d.road_features));
             }
         }
         if wall_tris > 0 {
@@ -401,7 +412,7 @@ impl Ground {
             println!("ground: {} coarse cells, {} big-triangle entries", coarse.len(), coarse.values().map(|l| l.len()).sum::<usize>());
         }
         Ground { coarse, walls: c.walls.clone(), wall_src: c.wall_src.clone(), wall_grid, verts: c.verts.clone(), tris: c.tris.clone(),
-                 surf: c.tri_surf.clone(), grid, fine, fine_check, grip, bump, ripple, rain, kind, vib, names: c.surfaces.clone(), tagged, ode }
+                 surf: c.tri_surf.clone(), grid, fine, fine_check, grip, bump, ripple, rain, kind, noise, soft, vib, names: c.surfaces.clone(), tagged, ode }
     }
 
     /// Walls near `p` (XZ) whose height range overlaps [y0, y1]: each as
@@ -623,8 +634,8 @@ impl Ground {
     ///                     + 0.005 (1 + cos 5.8 z sin 5.8 x)
     ///                     + 0.01 (1 + cos 11.4 z sin 11.4 x))
     /// - sinLength is the wave number as the data has it, and the ground
-    /// only ever goes down. (road_noise / road_features, a tiled noise the
-    /// same function adds: not ported.)
+    /// only ever goes down. (road_noise / road_features, which the same
+    /// function adds after: `road_noise`.)
     pub fn ripple(&self, s: u16, x: f32, z: f32) -> f32 {
         let Some(&(h, l, g)) = self.ripple.get(s as usize) else { return 0.0 };
         let mut d = 0.0;
@@ -637,6 +648,37 @@ impl Ground {
                 + 0.01 * (1.0 + (11.4 * z).cos() * (11.4 * x).sin()));
         }
         d
+    }
+
+    /// What the game adds to a contact probe's hit height on surface `s`
+    /// after the ripple came off (the probe step FUN_142622d10 ->
+    /// FUN_142b4e520, 20261209; the 20260907 build has neither field), m:
+    ///   road_noise a > 0:    a (0.001 n(2x, 2z) + 0.002 n(x/2, z/2)),
+    ///     n a smoothstep value noise in -1..1 on the unit lattice
+    ///     (FUN_142b4e390; lattice hash FUN_142b4e340)
+    ///   road_features f > 0: the bumps and dips of the 5 m cells around
+    ///     the point (FUN_142b4e0f0 places one in a cell, FUN_142b4dfe0
+    ///     shapes it): a cell has one when its first hash draw is under
+    ///     0.35 f, centred at a random point of the cell, a rotated
+    ///     rectangle 1..5 m by 1..25 m with a raised-cosine profile, a bump
+    ///     of (0.002 + 0.02 u) f m or, for half of them, a dip of
+    ///     (0.005 + 0.045 u) f m.
+    pub fn road_noise(&self, s: u16, x: f32, z: f32) -> f32 {
+        let Some(&(a, f)) = self.noise.get(s as usize) else { return 0.0 };
+        road_noise(x, z, a, f)
+    }
+
+    /// The surface's damping (SurfaceDefinitionData f12): the tyre step's
+    /// drag on the car body (FUN_142624350).
+    pub fn damping(&self, s: u16) -> f32 {
+        self.soft.get(s as usize).map_or(0.0, |d| d.0)
+    }
+
+    /// A soft surface: damping set and the record's flag at +0x40
+    /// (is_free_roam, f21) - the tyre's radial rate x 0.75 and damping x 5
+    /// (FUN_1426236f0), the hub drag and the spin damper (FUN_142624350).
+    pub fn soft(&self, s: u16) -> bool {
+        self.soft.get(s as usize).map_or(false, |d| d.1 && d.0 != 0.0)
     }
 
     pub fn bump(&self, s: u16, x: f32, z: f32) -> f32 {
@@ -2740,6 +2782,15 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
     if let Some(ev) = td.rig.as_ref().and_then(|(rc, _)| rc.ev.as_ref()) {
         println!("EVENTS total over {t:.0} s: {}", ev.total_line());
     }
+    if let Some((rc, g)) = td.rig.as_ref().and_then(|(rc, _)| rc.surf_stat.as_ref().map(|st| (st, &td.ground))) {
+        for (&sf, &(n, fz, fz_max, dv)) in &rc.by_surf {
+            println!("SURFSTAT {:<24} tyre-steps {n:8}  mean load {:6.0} N  peak {:6.0} N  speed change {:+8.2} m/s", g.surf_name(sf), fz / n.max(1) as f64, fz_max, dv);
+            if let Some(at) = rc.at.get(&sf).filter(|_| g.surf_name(sf) != "untagged" && n < 100000) {
+                println!("SURFSTAT   at {}", at.iter().map(|p| format!("({:.0} {:.0})", p.x, p.z)).collect::<Vec<_>>().join(" "));
+            }
+        }
+        println!("SURFSTAT airborne over 30 km/h {:.2} s (longest {:.3} s), body up to {:.2} m/s", rc.air_steps as f32 * crate::rigcar::DT, rc.air_max, rc.vy_max);
+    }
     if let Some(p) = probe.as_ref() {
         p.report(td);
     }
@@ -2950,6 +3001,24 @@ fn recover() -> bool {
 mod tests {
     use super::*;
 
+    /// road_noise / road_features (FUN_142b4e520): the noise stays within
+    /// +-0.003 a, the features within their bump / dip heights, nothing
+    /// without either, and a surface with features has some in 100 m.
+    #[test]
+    fn road_noise_bounds() {
+        assert_eq!(road_noise(12.3, -45.6, 0.0, 0.0), 0.0);
+        let (mut lo, mut hi) = (0.0f32, 0.0f32);
+        for i in 0..20000 {
+            let (x, z) = (i as f32 * 0.37 - 3000.0, (i % 97) as f32 * 1.13 - 50.0);
+            let n = road_noise(x, z, 1.0, 0.0);
+            assert!(n.abs() <= 0.0030001, "{n}");
+            let f = road_noise(x, z, 0.0, 1.0);
+            lo = lo.min(f);
+            hi = hi.max(f);
+        }
+        assert!(lo < -0.005 && lo >= -9.0 * 0.05 && hi > 0.002 && hi <= 9.0 * 0.022, "{lo} {hi}");
+    }
+
     /// The sub-cell lists give every probe the whole cell's answer, bit for
     /// bit: overlapping layers, tagged over untagged, slivers, triangles
     /// across many cells, points on shared edges and vertices.
@@ -3027,4 +3096,67 @@ mod tests {
         }
         assert!(hits > 100_000, "{hits} hits");
     }
+}
+
+/// The game's surface hash (FUN_142b4e360): a 32-bit integer mixer.
+fn mix(mut h: u32) -> u32 {
+    h = (h ^ (h >> 16)).wrapping_mul(0x7feb352d);
+    h = (h ^ (h >> 15)).wrapping_mul(0x846ca68b);
+    h ^ (h >> 16)
+}
+
+/// A hash as 0..1 (FUN_142b4e310 / FUN_142b4e4f0: x 2^-32).
+fn unit(h: u32) -> f32 {
+    h as f32 * 2.3283064e-10
+}
+
+/// The value noise (FUN_142b4e390): the lattice's corners hashed
+/// (FUN_142b4e340: x * 0x8da6b343 ^ z * 0xd8163841), blended with
+/// (3 - 2t) t^2, as -1..1.
+fn value_noise(x: f32, z: f32) -> f32 {
+    let (ix, iz) = (x.floor() as i32, z.floor() as i32);
+    let (fx, fz) = (x - ix as f32, z - iz as f32);
+    let corner = |i: i32, j: i32| unit(mix((i as u32).wrapping_mul(0x8da6b343) ^ (j as u32).wrapping_mul(0xd8163841)));
+    let sx = (3.0 - (fx + fx)) * fx * fx;
+    let a = corner(ix, iz) + (corner(ix + 1, iz) - corner(ix, iz)) * sx;
+    let b = corner(ix, iz + 1) + (corner(ix + 1, iz + 1) - corner(ix, iz + 1)) * sx;
+    let r = a + (b - a) * ((3.0 - (fz + fz)) * fz * fz);
+    (r + r) - 1.0
+}
+
+/// FUN_142b4e520 (20261209): see Ground::road_noise.
+pub fn road_noise(x: f32, z: f32, a: f32, f: f32) -> f32 {
+    let mut out = 0.0f32;
+    if a > 0.0 {
+        out = value_noise(x + x, z + z) * 0.001 * a + value_noise(x * 0.5, z * 0.5) * 0.002 * a;
+    }
+    if f > 0.0 {
+        let (cx, cz) = ((x / 5.0).floor() as i32, (z / 5.0).floor() as i32);
+        for j in cz - 1..=cz + 1 {
+            for i in cx - 1..=cx + 1 {
+                // FUN_142b4e0f0: the cell's feature, if it has one
+                let h = mix((j as u32).wrapping_mul(0x2915b14b) ^ (i as u32).wrapping_mul(0x058894f7));
+                let r = |k: u32| unit(mix(h.wrapping_add(k)));
+                if r(0) > f * 0.35 {
+                    continue;
+                }
+                let px = (r(1) + i as f32) * 5.0;
+                let pz = (r(2) + j as f32) * 5.0;
+                let w = r(3) * r(3) * 4.0 + 1.0;
+                let b = r(4);
+                let len = (b * b * 5.0 + 1.0) * w;
+                let u = r(5);
+                let ang = u * std::f32::consts::PI;
+                let height = if b < 0.5 { (r(6) * 0.045 + 0.005) * -f } else { (u * 0.02 + 0.002) * f };
+                // FUN_142b4dfe0: a raised cosine over the rotated rectangle
+                let (dx, dz) = (x - px, z - pz);
+                let (sn, cs) = ang.sin_cos();
+                let m = ((cs * dz - sn * dx).abs() / (0.5 * w)).max((sn * dz + cs * dx).abs() / (0.5 * len));
+                if m < 1.0 {
+                    out += ((m * std::f32::consts::PI).cos() + 1.0) * 0.5 * height;
+                }
+            }
+        }
+    }
+    out
 }

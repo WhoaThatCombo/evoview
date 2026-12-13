@@ -111,6 +111,7 @@ mod probe;
 mod driver;
 mod carstate;
 mod carphys;
+mod suspkin;
 mod carrig;
 mod drive;
 mod fxstate;
