@@ -413,6 +413,12 @@ pub struct RigCar {
     reverse: f32,
     final_drive: f32,
     idle: f32,
+    /// the revs a spawned / reset engine starts at: EngineData minimum, or
+    /// with the game's idle (`idle_hold_old` off) where the engine settles
+    /// by itself just above it (`idle_start_rpm`)
+    idle_start: f32,
+    /// EngineData f5 `minimum` as it is (`idle` floors it at 500 rpm)
+    minimum: f32,
     /// the engine's peak power (W) as the game works it out at the load
     /// (engine+0x440, Physics::max_power)
     pmax: f32,
@@ -627,6 +633,34 @@ fn damp_substep_old() -> bool {
 fn rack_geom() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var_os("EVOVIEW_RACK_GEOM").is_some())
+}
+
+/// Where an engine idles by itself: the game's engine makes no power at or
+/// under EngineData minimum (-0.05 x rpm, FUN_14262f160) and above it holds
+/// its idle on the coast curve's positive part (the torque with no gas), so
+/// it settles where that curve comes down through zero above `minimum`.
+/// A spawn or reset starts it there (at `minimum` itself it would die on
+/// the first step); with no positive coast above `minimum` (nothing holds
+/// an idle) 1.1 x minimum. EVOVIEW_IDLE_HOLD_OLD=1: `minimum`, as before.
+pub fn idle_start_rpm(p: &crate::carphys::Physics) -> f32 {
+    if idle_hold_old() || start_old() || p.coast.is_empty() {
+        return p.idle_rpm.max(500.0);
+    }
+    let idle = p.idle_rpm.max(0.0);
+    let lim = p.limiter_rpm.max(3000.0);
+    let mut r = idle + 10.0;
+    let mut found = None;
+    while r < lim {
+        if rate_curve(&p.coast, r) <= 0.0 {
+            found = Some(r);
+            break;
+        }
+        r += 10.0;
+    }
+    match found {
+        Some(r) if r > idle + 10.0 => r - 10.0,
+        _ => p.idle_rpm.max(500.0) * 1.1,
+    }
 }
 
 fn rate_curve(c: &[(f32, f32)], x: f32) -> f32 {
@@ -899,13 +933,13 @@ impl RigCar {
             brk: 0.0,
             hb: 0.0,
             gear: 1,
-            rpm: p.idle_rpm.max(500.0),
+            rpm: idle_start_rpm(p),
             torque: 0.0,
             limiter_hit: false,
             mz_front: 0.0,
             mz_sum: 0.0,
             mz_n: 0,
-            engine_w: p.idle_rpm.max(500.0) * std::f32::consts::TAU / 60.0,
+            engine_w: idle_start_rpm(p) * std::f32::consts::TAU / 60.0,
             running: true,
             crank: 0.0,
             stalled_for: 0.0,
@@ -1109,6 +1143,8 @@ impl RigCar {
             reverse: if p.reverse != 0.0 { p.reverse.abs() } else { 3.2 },
             final_drive: if p.final_drive > 0.0 { p.final_drive } else { 3.9 },
             idle: p.idle_rpm.max(500.0),
+            idle_start: idle_start_rpm(p),
+            minimum: p.idle_rpm.max(0.0),
             limiter: p.limiter_rpm.max(3000.0),
             pmax: p.max_power(),
             eng_phase: 0.0,
@@ -1243,7 +1279,7 @@ impl RigCar {
         self.st_crank = false;
         self.st_off = false;
         self.st_hold = 0.0;
-        self.engine_w = self.idle * std::f32::consts::TAU / 60.0;
+        self.engine_w = self.idle_start * std::f32::consts::TAU / 60.0;
         let (cg, q) = (self.cg, self.q);
         if let Some(l) = self.links.as_mut() {
             l.reset(cg, q, [0, 1, 2, 3].map(|k| self.x_static[k] - self.x_ref[k]));
@@ -1266,7 +1302,7 @@ impl RigCar {
             }
         }
         self.gear = g;
-        self.engine_w = (road_w * self.ratio()).max(self.idle * std::f32::consts::TAU / 60.0);
+        self.engine_w = (road_w * self.ratio()).max(self.idle_start * std::f32::consts::TAU / 60.0);
         self.ac_value = 1.0;
     }
 
@@ -1755,7 +1791,15 @@ impl RigCar {
     /// driver bot's cue - pressing with the revs above it would switch the
     /// engine off (`starter`, state 3).
     pub fn needs_starter(&self) -> bool {
-        !self.running && self.engine_w * 60.0 / std::f32::consts::TAU <= self.idle
+        !self.running && self.engine_w * 60.0 / std::f32::consts::TAU <= self.min_rpm()
+    }
+
+    /// The revs at or under which the engine makes no power: EngineData
+    /// `minimum` as the data has it (the game, FUN_14262f160); with
+    /// EVOVIEW_IDLE_HOLD_OLD=1 / EVOVIEW_START_OLD=1 evoview's idle (the
+    /// same, floored at 500 rpm)
+    fn min_rpm(&self) -> f32 {
+        if idle_hold_old() || start_old() { self.idle } else { self.minimum }
     }
 
     /// A crash killed the engine and EVOVIEW_ENGINE_DEAD_OLD=1 keeps it off.
@@ -1807,7 +1851,7 @@ impl RigCar {
         }
         let held = self.st_hold > 0.0;
         let rpm = self.engine_w * 60.0 / std::f32::consts::TAU;
-        let live = self.ign_on && rpm > self.idle;
+        let live = self.ign_on && rpm > self.min_rpm();
         self.st_crank = false;
         self.st_off = false;
         match self.st_state {
@@ -2256,7 +2300,10 @@ impl RigCar {
         // not. EVOVIEW_COAST_ABS=1: the old -|coast| and idle hold
         let coast_signed = !self.phys.coast.is_empty() && !coast_abs();
         let coast_up = coast_signed && rate_curve(&self.phys.coast, rpm) > 0.0;
-        if self.running && rpm < self.idle && !coast_up {
+        // (the game's engine makes no power under `minimum` - see below -
+        // so it has nothing to hold an idle with there)
+        let game_idle = !idle_hold_old() && !start_old();
+        if self.running && rpm < self.idle && !coast_up && !game_idle {
             // up to full well below idle: capped at 0.35, an engine whose
             // friction outweighs 35 % at idle (Mustang GT3) sat at the stall
             // threshold, 'running' at 240 rpm, forever
@@ -2305,9 +2352,9 @@ impl RigCar {
         let on = if !self.running {
             0.0
         } else if lag {
-            self.phys.engine_torque_boost(rpm.max(self.idle), throttle, self.turbo_boost).unwrap_or(400.0 * throttle)
+            self.phys.engine_torque_boost(rpm.max(self.min_rpm()), throttle, self.turbo_boost).unwrap_or(400.0 * throttle)
         } else {
-            self.phys.engine_torque_with(rpm.max(self.idle), throttle, &self.turbo_target).unwrap_or(400.0 * throttle)
+            self.phys.engine_torque_with(rpm.max(self.min_rpm()), throttle, &self.turbo_target).unwrap_or(400.0 * throttle)
         };
         // the ERS: deploy torque on top of the engine's, regen with its coast
         let (ers_deploy, ers_regen) = if self.ers.is_some() {
@@ -2338,9 +2385,9 @@ impl RigCar {
             coast
         } else if let (Some(m), true) = (map, self.running) {
             let full = if lag {
-                self.phys.engine_torque_boost(rpm.max(self.idle), 1.0, self.turbo_boost).unwrap_or(400.0)
+                self.phys.engine_torque_boost(rpm.max(self.min_rpm()), 1.0, self.turbo_boost).unwrap_or(400.0)
             } else {
-                self.phys.engine_torque_with(rpm.max(self.idle), 1.0, &self.turbo_target).unwrap_or(400.0)
+                self.phys.engine_torque_with(rpm.max(self.min_rpm()), 1.0, &self.turbo_target).unwrap_or(400.0)
             };
             m.torque(rpm, throttle, full, coast, self.pmax) + ers_regen * (1.0 - throttle)
         } else {
@@ -2354,12 +2401,18 @@ impl RigCar {
             } else if !self.ign_on || self.st_off {
                 // the game: ignition off or switched off by the starter
                 -0.01 * rpm
-            } else if self.st_crank && rpm <= self.idle {
+            } else if self.st_crank && rpm <= self.min_rpm() {
                 // cranking under EngineData minimum: the starter's torque
                 self.phys.starter_torque
             } else {
                 -0.05 * rpm
             };
+        } else if game_idle && rpm <= self.minimum {
+            // running, at or under EngineData minimum: the ICE step (20261209
+            // FUN_14262f160) zeroes the coast and sets both curves' torque
+            // to -0.05 x rpm (the starter's while cranking) whatever the
+            // map, gas or limiter - the engine has no idle of its own there
+            te = if self.st_crank { self.phys.starter_torque } else { -0.05 * rpm };
         }
         // x air density / 1.2102 (the engine's input +8: the session's air,
         // not the slipstream's)
@@ -2529,7 +2582,11 @@ impl RigCar {
         // stall below ~30 % of idle; the starter brings it back, or by itself
         // after a second with the clutch in or in neutral
         let rpm = self.engine_w * 60.0 / tau;
-        if self.running && rpm < self.idle * 0.3 {
+        // (the game's engine is live only above EngineData minimum; under it
+        // it makes -0.05 x rpm. EVOVIEW_IDLE_HOLD_OLD=1: running down to
+        // 0.3 x minimum on evoview's idle hold)
+        let stalls = if idle_hold_old() || start_old() { rpm < self.idle * 0.3 } else { rpm <= self.minimum };
+        if self.running && stalls {
             self.running = false;
             self.stalled_for = 0.0;
         }
@@ -2566,7 +2623,7 @@ impl RigCar {
             // starter has not switched it off and the revs are over
             // EngineData minimum - cranked there or pushed there (see
             // `starter`); with EVOVIEW_STALL_LATCH=1 only on the starter
-            if !self.running && self.ign_on && !self.st_off && !self.dead_stops() && rpm > self.idle && (!stall_latch() || self.st_crank) {
+            if !self.running && self.ign_on && !self.st_off && !self.dead_stops() && rpm > self.min_rpm() && (!stall_latch() || self.st_crank) {
                 self.running = true;
             }
             if !self.running {
@@ -2872,6 +2929,12 @@ impl RigCar {
         }
 
         let shares = self.driven();
+        // the 2WD driven pair's differential mode on the wheels' own
+        // inertia (axle_pair): each driven wheel's spin worked out a second
+        // time without the engine's share, and the speeds the step started at
+        let pair_new = !axle_diff_old() && self.awd.is_none();
+        let mut om_tyre = [0.0f32; 4];
+        let om_start: [f32; 4] = std::array::from_fn(|k| self.c[k].omega);
         let mut t_drive = [0.0f32; 4];
         for k in 0..4 {
             t_drive[k] = t_axle * shares[k];
@@ -3365,6 +3428,13 @@ impl RigCar {
                     let tb = (brakes[k] + rr) * dt / iw;
                     let om_free = om;
                     om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
+                    if pair_new && shares[k] > 0.0 {
+                        // the same step on the tyre's inertia alone
+                        let it = t.inertia;
+                        let o = self.c[k].omega + dt / it * (t_drive[k] - o0.fx * re) / (1.0 + dt * g / it);
+                        let tb = (brakes[k] + rr) * dt / it;
+                        om_tyre[k] = if o.abs() <= tb { 0.0 } else { o - o.signum() * tb };
+                    }
                     // what the road and the brake put on the wheel: the
                     // patch's Fx at the spin it was solved at, and the brake
                     // and rolling torque as applied (a held wheel's brake
@@ -3402,6 +3472,7 @@ impl RigCar {
                 let mut om = self.c[k].omega + dt / iw * t_drive[k];
                 let om_free = om;
                 om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
+                om_tyre[k] = om;
                 self.c[k].t_ground = (om - om_free) * iw / dt;
                 self.c[k].om_ground = self.c[k].omega;
                 if awd_new {
@@ -3544,9 +3615,9 @@ impl RigCar {
         // the diff: equalise the driven pair within its lock
         let (lk, rk) = if self.front_share >= 1.0 { (1, 0) } else { (3, 2) };
         if let Some(tl) = self.tyre[lk / 2].filter(|_| self.awd.is_none()) {
+            let tl_inertia = tl.inertia;
             let iw = tl.inertia + ie * 0.5;
             let dw = self.c[lk].omega - self.c[rk].omega;
-            let need = dw * iw / dt;
             // a Torsen reads the two tyres' feedback torque (FUN_1422e6120
             // hands FUN_1422e7180 tyre+0x410, 20261209 +0x460: -Fx R, the
             // brake and the rolling resistance, N m); EVOVIEW_TORSEN_FX=1
@@ -3557,14 +3628,30 @@ impl RigCar {
             // case 0); the plates then heat with lock x |dw| and cool in
             // the air stream (Diff::heat; EVOVIEW_DIFF_THERMAL_OFF=1: the
             // data's mu, no heat)
-            let lock = elsd(if lk < 2 { 0 } else { 2 }, &self.diff, t_axle, self.diff.lock_dw(t_axle, tl, tr, dw)) * diff_scale();
-            if self.diff.kind == crate::evophys::DiffKind::Lsd && crate::evophys::diff_thermal_on() {
-                let sp = self.speed().abs();
-                self.diff.heat(lock, dw, sp, self.air_t, dt);
+            if pair_new {
+                // the game's form (20261209 FUN_142548dc0 -> FUN_14254b0f0):
+                // the lock and its plate mu at the speed difference the step
+                // started with
+                let d0 = om_start[lk] - om_start[rk];
+                let lock = elsd(if lk < 2 { 0 } else { 2 }, &self.diff, t_axle, self.diff.lock_dw(t_axle, tl, tr, d0)) * diff_scale();
+                if self.diff.kind == crate::evophys::DiffKind::Lsd && crate::evophys::diff_thermal_on() {
+                    let sp = self.speed().abs();
+                    self.diff.heat(lock, d0, sp, self.air_t, dt);
+                }
+                let m = 0.5 * (self.c[lk].omega + self.c[rk].omega);
+                let (wl, wr) = axle_pair(self.diff.kind, lock, m, om_tyre[lk] - om_tyre[rk], d0, tl, tr, tl_inertia, dt);
+                self.c[lk].omega = wl;
+                self.c[rk].omega = wr;
+            } else {
+                let lock = elsd(if lk < 2 { 0 } else { 2 }, &self.diff, t_axle, self.diff.lock_dw(t_axle, tl, tr, dw)) * diff_scale();
+                if self.diff.kind == crate::evophys::DiffKind::Lsd && crate::evophys::diff_thermal_on() {
+                    let sp = self.speed().abs();
+                    self.diff.heat(lock, dw, sp, self.air_t, dt);
+                }
+                let (wl, wr) = axle_pair_old(lock, self.c[lk].omega, self.c[rk].omega, iw, dt);
+                self.c[lk].omega = wl;
+                self.c[rk].omega = wr;
             }
-            let td = need.clamp(-lock, lock) * 0.5;
-            self.c[lk].omega -= td * dt / iw;
-            self.c[rk].omega += td * dt / iw;
         }
 
         if crate::envc::var_os("EVOVIEW_RIG_NOWALLS").is_none() {
@@ -4906,6 +4993,17 @@ fn coast_abs() -> bool {
     *V.get_or_init(|| crate::envc::var("EVOVIEW_COAST_ABS").is_ok_and(|v| v != "0"))
 }
 
+/// EVOVIEW_IDLE_HOLD_OLD=1: evoview's own idle below EngineData `minimum` -
+/// the torque read at `minimum`, an idle-hold throttle where the coast
+/// curve is not positive, and a running engine only stalling under 0.3 x
+/// `minimum`. The game (default; ICE step 20261209 FUN_14262f160, 20260907
+/// FUN_14237cf20): at or under `minimum` the engine makes -0.05 x rpm (the
+/// starter's torque while cranking), and it is live only above `minimum`.
+pub fn idle_hold_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_IDLE_HOLD_OLD").is_ok_and(|v| v != "0"))
+}
+
 /// `EVOVIEW_RIG_PAD=1 --drive-test N`: the car's numbers on a flat pad -
 /// static loads, 0-100 / 0-200, 200-0 braking, steady-state cornering.
 pub fn pad_test(rc: &mut RigCar) {
@@ -5423,7 +5521,7 @@ fn pad_roll(rc: &mut RigCar, v: f32, wy: f32) {
     rc.gear = (1..=n).rev().find(|&g| hold(g))
         .or_else(|| (1..=n).find(|&g| rpm(g) < lim * 0.95))
         .unwrap_or(n);
-    rc.engine_w = (wheel * rc.ratio()).max(rc.idle * std::f32::consts::TAU / 60.0);
+    rc.engine_w = (wheel * rc.ratio()).max(rc.idle_start * std::f32::consts::TAU / 60.0);
     rc.shift = None;
     rc.cut_left = 0.0;
     rc.blip_t = None;
@@ -5543,7 +5641,7 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
     }
     if let Some(gh) = hold {
         rc.gear = gh;
-        rc.engine_w = (rc.driven_omega() * rc.ratio()).max(rc.idle * std::f32::consts::TAU / 60.0);
+        rc.engine_w = (rc.driven_omega() * rc.ratio()).max(rc.idle_start * std::f32::consts::TAU / 60.0);
         rc.auto_box = false;
     }
     // the steering loop: curvature asked of the path (1/R, plus the radius
@@ -6738,6 +6836,64 @@ pub fn wake_factor(wakes: &[Wake], at: Vec3) -> f32 {
 }
 
 /// EVOVIEW_RIG_DIFF_SCALE: diagnostic multiplier on the diff's lock torque
+/// EVOVIEW_AXLE_DIFF_OLD=1: the 2WD axle diff as evoview had it - each
+/// driven wheel's spin on the tyre's inertia plus half the engine's
+/// reflected one, then a speed-equalising impulse clamped to the lock
+/// (`axle_pair_old`). The game (default): `axle_pair`.
+pub fn axle_diff_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_AXLE_DIFF_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// evoview's old 2WD axle diff: `om_l` / `om_r` the wheels after their own
+/// spin step on `iw` (the tyre plus half the engine's reflected inertia),
+/// equalised by an impulse clamped to +- `lock` / 2 on each.
+pub(crate) fn axle_pair_old(lock: f32, om_l: f32, om_r: f32, iw: f32, dt: f32) -> (f32, f32) {
+    let need = (om_l - om_r) * iw / dt;
+    let td = need.clamp(-lock, lock) * 0.5;
+    (om_l - td * dt / iw, om_r + td * dt / iw)
+}
+
+/// The game's 2WD axle diff (20261209: the driveline step FUN_142547d40
+/// calls the diff FUN_142548dc0, 20260907 FUN_1422e7180). The box output
+/// and both shafts move together on the engine's and both tyres' torques
+/// (the rigid update FUN_142540a90, every inertia summed: here `m`, the
+/// mean of the two wheels after their spin step on the tyre's inertia plus
+/// half the engine's). The diff then moves the shafts apart, on the two
+/// wheel shafts' inertia alone (I_l + I_r, shaft+0x10 - no engine in it),
+/// by FUN_14254b0f0: w_r += dt L / (I_l + I_r), w_l -= the same, then w_l +=
+/// dt (T_l - T_r) / (I_l + I_r), w_r -= the same, T the tyres' feedback
+/// torques. Here the open part is `d_open`, the two wheels' difference
+/// after the same spin step on the tyre's inertia alone (the tyre's slope
+/// implicit, as the rig's spin step is), and the lock goes on explicitly:
+/// - LSD (case 0) and EpicyclicLSD (case 4): L = lock x dw / (|dw| + 0.01),
+///   dw the difference the step started with (`d0`); rigid instead (both
+///   shafts to the box's speed, `m`) when |w_r - w_box| < 0.1, |dw| < 0.1
+///   and |T_l - T_r| <= lock (DAT_1460386e0 0.1, DAT_14603e910 0.01).
+/// - spool (case 1): rigid.
+/// - Torsen (cases 2 / 3): L = |T_l - T_r| x sign(dw) clamped to +- bias x
+///   min(|T_l|, |T_r|) (= sign(dw) x `lock`, `Diff::lock_dw`), never rigid.
+/// - torque vectoring (case 5, no stock car's data drives it): open here.
+/// (The game's EpicyclicLSD applies through FUN_14254b470, weighted by its
+/// front share; no car has one as its 2WD axle diff.)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn axle_pair(kind: crate::evophys::DiffKind, lock: f32, m: f32, d_open: f32, d0: f32, tl: f32, tr: f32, it: f32, dt: f32) -> (f32, f32) {
+    use crate::evophys::DiffKind;
+    let l = match kind {
+        DiffKind::Spool => return (m, m),
+        DiffKind::Lsd | DiffKind::EpiLsd => {
+            if (0.5 * d0).abs() < 0.1 && d0.abs() < 0.1 && (tl - tr).abs() <= lock {
+                return (m, m);
+            }
+            d0 / (d0.abs() + 0.01) * lock
+        }
+        DiffKind::Tbr => if d0 > 0.0 { lock } else if d0 < 0.0 { -lock } else { 0.0 },
+        DiffKind::Vector => 0.0,
+    };
+    let k = dt * l / (2.0 * it);
+    (m + 0.5 * d_open - k, m - 0.5 * d_open + k)
+}
+
 fn diff_scale() -> f32 {
     static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *V.get_or_init(|| env_t("EVOVIEW_RIG_DIFF_SCALE", 1.0))

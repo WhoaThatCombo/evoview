@@ -749,7 +749,8 @@ fn brakexc_fleet() {
 }
 
 /// TC: the game's step against evoview's Tc::step on the same inputs, every
-/// car's levels and the stock setup's level, above both sides' speed floor.
+/// car's levels and the stock setup's level, from a standstill up (the
+/// game's multiplier reset to 1 by the engine step each time).
 #[test]
 #[ignore]
 fn brakexc_tc_fleet() {
@@ -772,7 +773,9 @@ fn brakexc_tc_fleet() {
             let mut g = GTc::new(&tc);
             let mut out = 1.0f32;
             let mut w = Worst::default();
-            let floor = tc.min_speed.max(1.5) + 0.5;
+            // from a standstill up through the data's minSpeedKmh (the
+            // game's only floor) to ~180 km/h
+            let floor = 0.0;
             for st in 0..(30.0 / dt) as usize {
                 let t = st as f32 * dt;
                 let v = floor + 50.0 * wave(t, 0.05, 0.0);
@@ -781,6 +784,9 @@ fn brakexc_tc_fleet() {
                 let os = 0.15 * (t * 0.9).sin();
                 let ya = 3.0 * wave(t, 0.6, 2.0);
                 let thr = wave(t, 0.4, 0.0);
+                // the engine step FUN_14262e920 resets the multiplier
+                // (engine+0x438 = car+0xfb8) to 1 after each use
+                out = 1.0;
                 g.step(dt, v, sr, alpha, os, ya, thr, &mut out);
                 if out < 0.98 {
                     n_cut += 1;
