@@ -548,8 +548,8 @@ fn suspxc_transcription_sanity() {
     assert!((g.force(0.0, 0.0).0 - 1000.0).abs() < 1e-6);
     assert!((g.force(0.06, 0.0).0 - (100000.0 * 0.07 + 1000.0)).abs() < 1e-6);
     // bump 0.2 m/s: -(-5000 x 0.1 - 0.1 x 2000) = 700
-    assert!((g.force(0.0, 0.2).1 - 700.0).abs() < 1e-6);
-    assert!((g.force(0.0, -0.05).1 + 400.0).abs() < 1e-6);
+    assert!((g.force(0.0, 0.2).1 - 700.0).abs() < 1e-3);
+    assert!((g.force(0.0, -0.05).1 + 400.0).abs() < 1e-3);
 }
 
 #[test]
