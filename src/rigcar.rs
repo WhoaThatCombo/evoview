@@ -738,7 +738,7 @@ impl RigCar {
         let gears = if p.gears.is_empty() { vec![3.2, 2.1, 1.5, 1.2, 1.0, 0.85] } else { p.gears.clone() };
         let mut links = crate::rigwish::Links::enabled()
             .then(|| {
-                let l = crate::rigwish::Links::new(mass, inertia, m_unsprung, [&p.geo[0], &p.geo[1]], &centres, cg_local, x_ref, mr, radius);
+                let l = crate::rigwish::Links::new(mass, inertia, m_unsprung, [&p.geo[0], &p.geo[1]], &centres, cg_local, x_ref, mr, radius, p.chassis_torsion);
                 if l.is_none() {
                     println!("RIG links: not double wishbones front and rear ({:?} / {:?}): the explicit integrator", p.geo[0].kind, p.geo[1].kind);
                 }
@@ -2119,6 +2119,10 @@ impl RigCar {
         let ode_on = self.ode.is_some() || kin.is_some();
         let mut f_body = if ode_on { Vec3::ZERO } else { Vec3::new(0.0, -self.mass * G, 0.0) };
         let mut t_body = Vec3::ZERO;
+        // the rods' rear axle: what goes into the chassis' second body
+        // (rigwish::Torsion; about the CG like f_body / t_body)
+        let (mut f_rear, mut t_rear) = (Vec3::ZERO, Vec3::ZERO);
+        let two_bodies = self.links.as_ref().is_some_and(|l| l.torsion_params().is_some());
         // ODE: each hub's own force and torque (about the hub)
         let mut f_hub = [Vec3::ZERO; 4];
         let mut t_hub = [Vec3::ZERO; 4];
@@ -2864,9 +2868,11 @@ impl RigCar {
                 let fh = -kn.axis * fs * kn.hub_share;
                 f_hub[k] += fh;
                 t_hub[k] += (kn.bottom - hub).cross(fh);
-                apply(&mut f_body, &mut t_body, kn.axis * fs, kn.top, self.cg);
+                // the rear coilovers push on the rear axle's body
+                let (fb, tb) = if k >= 2 && two_bodies { (&mut f_rear, &mut t_rear) } else { (&mut f_body, &mut t_body) };
+                apply(fb, tb, kn.axis * fs, kn.top, self.cg);
                 if kn.hub_share < 1.0 {
-                    apply(&mut f_body, &mut t_body, -kn.axis * fs * (1.0 - kn.hub_share), kn.pivot, self.cg);
+                    apply(fb, tb, -kn.axis * fs * (1.0 - kn.hub_share), kn.pivot, self.cg);
                 }
                 self.c[k].angle += self.c[k].omega * dt;
                 continue;
@@ -3008,7 +3014,7 @@ impl RigCar {
             // the step integrates the old state and the push-out is lost
             // (the car drove through barriers)
             l.sync(self.cg, self.q, self.v, self.w);
-            let (cg, q, v, w) = l.step(f_body, t_body, &f_hub, &t_hub, dt);
+            let (cg, q, v, w) = l.step([f_body, f_rear], [t_body, t_rear], &f_hub, &t_hub, dt);
             self.links = Some(l);
             self.acc_prev = (v - self.v) / dt;
             (self.cg, self.q, self.v, self.w) = (cg, q, v, w);
@@ -4075,6 +4081,11 @@ pub fn pad_test(rc: &mut RigCar) {
     let tot: f32 = rc.c.iter().map(|c| c.fz).sum();
     println!("PAD static: corner loads FR FL RR RL {} N (sum {:.0} = {:.0} kg), travel {:?}, body y {:.3}",
         fz.join(" "), tot, tot / G, rc.c.iter().map(|c| (c.x * 1000.0).round() / 1000.0).collect::<Vec<_>>(), rc.origin().y);
+    match rc.links.as_ref().map(|l| (l.torsion_params(), l.twist())) {
+        Some((Some((k, c, s)), tw)) => println!("PAD chassis torsion: {k:.0} N m/deg, damping {c:.0} N m s/deg, main body {:.1} % of the mass, twist at rest {:+.4} deg", s * 100.0, tw.map_or(0.0, |t| t.0)),
+        Some((None, _)) => println!("PAD chassis torsion: rigid (GeneralCarData f14 {:.0}, EVOVIEW_RIG_TORSION {:?})", rc.phys.chassis_torsion.0, crate::envc::var("EVOVIEW_RIG_TORSION").ok()),
+        None => println!("PAD chassis torsion: rigid (no rods: the explicit / slider integrator)"),
+    }
     if let Some(h) = rc.ride_heights(&g) {
         let tg = rc.phys.ride_h.map(|v| v.map_or("-".to_string(), |v| format!("{:.0}", v * 1000.0)));
         println!("PAD ride: {:.1} / {:.1} mm at the pickup points (the setup's target {} / {} mm), body {:+.2} deg nose up, centre of mass {:.3} m up{}, camber at rest {}",
@@ -4383,7 +4394,7 @@ fn pad_roll(rc: &mut RigCar, v: f32, wy: f32) {
 
 /// One 1 s window of the circle run (means over it).
 #[derive(Clone, Copy)]
-struct CircleS { ay: f32, ay_acc: f32, steer: f32, beta: f32, af: f32, ar: f32, d: f32, kmh: f32, gear: i32 }
+struct CircleS { ay: f32, ay_acc: f32, steer: f32, beta: f32, af: f32, ar: f32, d: f32, kmh: f32, gear: i32, dfz: [f32; 2], twist: f32 }
 
 /// What one circle run found: the best steady window (means, |radius
 /// error| max, time), when and why it ended, the top speed reached (km/h)
@@ -4413,8 +4424,8 @@ struct CircleOut { best: Option<(CircleS, f32, f32)>, t: f32, why: &'static str,
 /// EVOVIEW_PAD_CIRCLE_TRACE=1 prints the loop every 0.5 s.
 fn pad_circle(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32) {
     let line = |o: &CircleOut, tag: &str| match o.best {
-        Some((m, dmax, tb)) => println!("PAD circle R={radius:.0} m{tag}: max {:.2} g at {:.0} km/h, steer {:.2} deg, beta {:+.2} deg, slip F/R {:+.2} / {:+.2} deg (F-R {:+.2}), accelerometer {:.2} g, gear {}, radius {:+.2} m off (max {:.2}) (at {tb:.0} s; ended at {:.0} s: {})",
-            m.ay, m.kmh, m.steer, m.beta, m.af, m.ar, m.af.abs() - m.ar.abs(), m.ay_acc, m.gear, m.d, dmax, o.t, o.why),
+        Some((m, dmax, tb)) => println!("PAD circle R={radius:.0} m{tag}: max {:.2} g at {:.0} km/h, steer {:.2} deg, beta {:+.2} deg, slip F/R {:+.2} / {:+.2} deg (F-R {:+.2}), accelerometer {:.2} g, gear {}, radius {:+.2} m off (max {:.2}), load transfer F/R {:.0} / {:.0} N (front {:.1} %), chassis twist {:+.3} deg (at {tb:.0} s; ended at {:.0} s: {})",
+            m.ay, m.kmh, m.steer, m.beta, m.af, m.ar, m.af.abs() - m.ar.abs(), m.ay_acc, m.gear, m.d, dmax, m.dfz[0], m.dfz[1], 100.0 * m.dfz[0] / (m.dfz[0] + m.dfz[1]).max(1.0), m.twist, o.t, o.why),
         None => println!("PAD circle R={radius:.0} m{tag}: never steady ({} at {:.0} s)", o.why, o.t),
     };
     let auto = circle_run(rc, g, acc, radius, None);
@@ -4519,6 +4530,10 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
             d,
             kmh: rc.speed() * 3.6,
             gear: rc.gear,
+            // each axle's load transfer (outer - inner, N) and the chassis'
+            // twist (deg)
+            dfz: [(rc.c[0].fz - rc.c[1].fz).abs(), (rc.c[2].fz - rc.c[3].fz).abs()],
+            twist: rc.links.as_ref().and_then(|l| l.twist()).map_or(0.0, |t| t.0),
         };
         if trace && k % (n_sub * 10) == 0 {
             println!("CIRCLETRACE R {radius:.0}{} t {t:.1} target {:.0} km/h at {a_t:.2} g | {:.1} km/h gear {} rpm {:.0} thr {thr:.2} brk {brk:.2} | d {d:+.2} m psi {:+.2} deg kappa {kappa:.4} / {kappa_t:.4} steer {:.2} deg beta {beta:+.1} | ay {:.2} acc {:.2} g alpha F {:+.1} R {:+.1}",
@@ -4540,9 +4555,10 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
         }
         if win.len() == 20 {
             let n = win.len() as f32;
-            let m = win.iter().fold(CircleS { ay: 0.0, ay_acc: 0.0, steer: 0.0, beta: 0.0, af: 0.0, ar: 0.0, d: 0.0, kmh: 0.0, gear: s.gear }, |a, w| CircleS {
+            let m = win.iter().fold(CircleS { ay: 0.0, ay_acc: 0.0, steer: 0.0, beta: 0.0, af: 0.0, ar: 0.0, d: 0.0, kmh: 0.0, gear: s.gear, dfz: [0.0; 2], twist: 0.0 }, |a, w| CircleS {
                 ay: a.ay + w.ay / n, ay_acc: a.ay_acc + w.ay_acc / n, steer: a.steer + w.steer / n, beta: a.beta + w.beta / n,
                 af: a.af + w.af / n, ar: a.ar + w.ar / n, d: a.d + w.d / n, kmh: a.kmh + w.kmh / n, gear: a.gear,
+                dfz: [a.dfz[0] + w.dfz[0] / n, a.dfz[1] + w.dfz[1] / n], twist: a.twist + w.twist / n,
             });
             let dmax = win.iter().map(|w| w.d.abs()).fold(0.0, f32::max);
             let (blo, bhi) = win.iter().fold((f32::MAX, f32::MIN), |(lo, hi), w| (lo.min(w.beta), hi.max(w.beta)));
