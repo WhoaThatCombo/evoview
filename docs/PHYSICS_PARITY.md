@@ -176,11 +176,66 @@ branch; Imola laps from the line driver (`--drive-test 260`).
 | Purosangue parked on Imola's grid | Purosangue | fixed (harness) | the line driver's slide cut read its steered rears' 40-60 deg standstill slip angle and held the throttle at 0; ignored below 3 m/s now (out lap 2:16). EVOVIEW_LINE_FOOT_SLOW=1: as before. The pad launch was always fine (4.2 s) |
 | Skidpad panic on one-speed EVs | Junior, A290 | fixed (harness) | the skidpad forced gear 3 on a 1-gear box (index out of bounds); now min(3, gears) |
 | SF-25 never reaches 100 km/h | SF-25 | as the data | 845 kg, no TC in its data: full throttle spins the rears at ~3x road speed from 45 km/h in 3rd-4th and the car yaws round. Open-loop full throttle - needs a driver (or a wheel test) |
-| Skidpad spins on RWD road / no-TC cars | ~25 | harness | the skidpad starts with the engine at idle from the braking run and the clutch open: the box drops to 2nd and the auto-clutch closes at 5-6000 rpm, so the 80 / 120 km/h steps are 2nd-gear power-on tests. Syncing the engine to the wheels was tried: 9 cars settle, ~6 others (RX-7, Caterham, ND Cup) spin instead - the result flips on small differences, so it was left as is. A closed-loop skidpad is the fix; the spins are not evidence of a physics bug |
+| Skidpad spins on RWD road / no-TC cars | ~25 | harness: closed-loop circle added | the skidpad starts with the engine at idle from the braking run and the clutch open: the box drops to 2nd and the auto-clutch closes at 5-6000 rpm, so the 80 / 120 km/h steps are 2nd-gear power-on tests. Syncing the engine to the wheels was tried: 9 cars settle, ~6 others (RX-7, Caterham, ND Cup) spin instead - the result flips on small differences, so it was left as is. A closed-loop skidpad is the fix; the spins are not evidence of a physics bug. Now measured by `PAD circle` (below); the old lines are kept as they were |
 | R8 V10 slides at Imola | R8 V10 | open | stock setup TC 1 / ESP 1 / ABS 1 (ported); the line driver still slides it -20..-40 deg at two corners (63 s and 110 s into the out lap). Needs a wheel test against the game |
 | 296 GTB 80 / 160 km/h skidpad slides | 296 GTB | open | 2WD eLSD (main is changing its coast term) - retest after that lands |
 | AWD straight-line drift | RS 3, A45, G 63, Golf R | as the game (AWDF) / ride (G 63) | AWDFs: the rear clutches are stepped one after the other (FUN_1422e99a0 walks the table FL FR RL RR, each clutch applying last step's torque to the box group before the next reads its speed), so RL ends a few N m above RR (Golf R 304 vs 296 N m at 160 km/h) and the car yaws slowly right. The game does the same; evoview now walks the clutches in wheel order as well (was data order; the same on every car today). EVOVIEW_AWD_CLUTCH_DBG=sim (all read the same box speed): Golf R 3.61 -> 0.00 m, RS 3 2.58 -> 0.00 m; =rev reverses the walk. The wheel order / GAME_IX mapping in awd_solve is right everywhere. G 63 (FourWD, no clutches): 13 m with every diff lock at 0 too - its static corner loads are uneven (FL 6689 / FR 6578 N, ride 240 / 322 mm vs the setup's 300 / 315): ride-height side, not the diffs |
 | DifferentialType 4 / 5 | AWD centres | fixed (diff) | see "Diff on the driven axle": 4 = power / coast + preload, 5 = clutch torque vectoring driven only by f50 / f51 controllers (none in the data). No fleet car changes (type 4 only as a centre, where awd_solve already used power / coast); 2WD Torsen now reads the tyres' feedback torque (EVOVIEW_TORSEN_FX=1 / EVOVIEW_DIFF_TYPES_OLD=1 restore) |
+
+
+### Closed-loop skidpad (`PAD circle`, 2026-12-13)
+
+The four open-loop skidpad steps hold a fixed road-wheel angle at a fixed
+speed: 8.6 deg at 80 km/h asks for ~2-3 g on any car, so they are
+over-the-limit tests whose outcome (plough or spin) flips on balance and
+on the start transient. Their lines are unchanged for comparability. The
+pad test now also prints (src/rigcar.rs `pad_roll`, `pad_circle`, no
+physics changes):
+
+- `PAD skidpad clean ...`: the same four steps from a clean rolling start -
+  each wheel at its road speed over its own loaded radius (R - 0.3 x
+  deflection, as the tyre step), the gear the automatic box would hold,
+  engine at the wheels' revs, clutch closed, driveline twist at rest.
+  The MX-5 NA's 80 km/h step goes from -23 deg body slip to -2.7 deg; but
+  20 cars still spin at 8.6 deg / 80 km/h (23 with the old start): the
+  step is past their limit whatever the start.
+- `PAD circle R=50 m` / `R=150 m`: a steering loop holds the centre of
+  mass on the circle (curvature asked = 1/R + radius and course errors
+  through a 0.5 rad/s critically damped loop, the road wheels integrating
+  the yaw-rate curvature's shortfall), a throttle loop holds a speed ramped
+  at 0.02 g/s of v^2/R from 0.35 g (paused while the car is over 1 m/s
+  short). The limit is the best 1 s window that held the radius within
+  max(1 m, 1.5 % R) with a steady body slip and one gear: g from v^2/R
+  (tangential speed over the actual radius) and from the accelerometer,
+  speed, steer, body slip, front / rear slip angles. Run once on the
+  automatic box (`(auto box)` line) and once in one held gear (the lowest
+  that covers 1.15 x the first run's top speed) - an upshift at the limit
+  spun the F40 LM at R=150 (1.44 g on the box, 1.64 g held). The held
+  line is the figure to compare. Adds ~4-5 s to a pad run.
+  EVOVIEW_PAD_CIRCLE=0 skips it; EVOVIEW_PAD_CIRCLE_R="50,150",
+  EVOVIEW_PAD_CIRCLE_RATE (g/s), EVOVIEW_PAD_CIRCLE_TRACE=1.
+
+Fleet (77 cars, table in L:/evoview_work/q/agents/skid/circle_fleet.txt):
+
+| Car | R=50 m | R=150 m | balance at the limit |
+|---|---|---|---|
+| M4 GT3 | 1.41 g, 95 km/h, steer 6.5 deg, beta -1.0 | 1.71 g, 181 km/h | pushes; slip F/R 5.6 / 2.5 deg |
+| MX-5 NA | 0.92 g, 77 km/h, steer 5.5 deg, beta -2.8 | 0.90 g, 131 km/h (out of power) | pushes; 7.0 / 4.1 deg |
+| 296 GT3 | 1.60 g, 101 km/h, beta -3.8 | 1.90 g, 191 km/h | R=50: near neutral (6.0 / 5.2 deg), spins at the limit; R=150 pushes |
+| F40 LM | 1.43 g, 96 km/h, beta -1.4 | 1.64 g, 177 km/h | pushes; 4.8 / 2.7 deg |
+
+- Repeatable: ramp rate 0.01 / 0.02 / 0.04 g/s moves R=50 by <= 0.02 g on
+  those four, R=150 by <= 0.03 g except the 296 GT3 (1.72 / 1.78 / 1.81:
+  the slow ramp spends ~140 s near the limit and the tyres run hotter).
+- Ends: R=50 68 push, 7 spin, 1 limiter; R=150 65 push, 7 spin, 4 power.
+  Spin at the limit (neutral or loose balance): Caterham 485 CSR and
+  Academy, 296 GT3 (R=50), F2004 (R=50), MC20 GT2, 992 GT3 Cup, Supra
+  MkIV, Temerario and 992 GT3 RS (R=150).
+- Open: SF-25 never holds the circle (spins within 1 s at 0.35 g, 47 km/h
+  - the same no-TC wheelspin as its launch); RX-7 FD's accelerometer
+  disagrees with v^2/R by 0.2 g both ways (its body chatters - floor
+  boxes or the links, not looked at); M4 GT3 1.41 / 1.71 g sits against the
+  replays' lateral (Checks below: within 5 % at 140-240 km/h).
 
 ## Checks against the game's replays (2026-12-13)
 
