@@ -693,9 +693,85 @@ pub struct Turbo {
     /// one's level is 1
     pub adjustable: bool,
     pub level: f32,
+    /// TurboData f2 lag_UP / f3 lag_DN (AC1-style per-step keep factors),
+    /// f15 k_plenum, f6 gamma_Gas and f5 gamma_Rpm as the data has them
+    /// (absent = 0): the spool filter of FUN_1424b1200
+    pub lag_up: f32,
+    pub lag_dn: f32,
+    pub k_plenum: f32,
+    pub gamma_gas: f32,
+    pub gamma_rpm_raw: f32,
+}
+
+/// a turbo's running state (turbo+0x6c the spool fraction, +0x70 the rpm
+/// of the last step)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TurboState {
+    pub spool: f32,
+    pub last_rpm: f32,
+}
+
+/// EVOVIEW_TURBO_LAG_OLD=1: the old instantaneous boost, linear in throttle
+pub fn turbo_lag_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_TURBO_LAG_OLD").is_ok_and(|v| v != "0"))
 }
 
 impl Turbo {
+    /// The game's turbo step, FUN_1424b1200(turbo, gas, rpm, dt) (20261209:
+    /// FUN_14277abf0), called per turbo from the engine step FUN_14237da90
+    /// at dt 0.003 with the engine's gas (0 while it is off) and rpm.
+    /// target = min(rpm / rpm_Ref, 1)^gamma_Rpm x min(gas, 1)^gamma_Gas (0
+    /// with no rpm or no gas). The spool fraction (turbo+0x6c) moves toward
+    /// it by k = rate x dt (clamped 0..1): falling, rate = lag_DN' (+0x7c);
+    /// rising, rate = lag_UP' (+0x78) / (1 + k_plenum x rpm rise per ms).
+    /// The engine loader (0x14237b590; 20261209 FUN_14262cea0, its turbo
+    /// loop before the ctor FUN_1424b0e20 / FUN_14277a800) turns the data's AC1 keep factors into rates:
+    /// lag' = (1 - lag) x 1.3333 / 0.003 per second. The wastegate then caps
+    /// max_boost x spool at wastegate x level (spool = cap / max_boost).
+    /// Returns the boost, max_boost x spool (FUN_1424b0ff0; its damage
+    /// factor is inert, the engine damage row). `max_boost` is turbo+0x74,
+    /// which a turbo controller overwrites each step (FUN_14237da90).
+    pub fn step_lag(&self, st: &mut TurboState, gas: f32, rpm: f32, dt: f32, max_boost: f32) -> f32 {
+        let rpm = rpm.max(0.0);
+        let target = if rpm > 0.0 && gas > 0.0 {
+            (rpm / self.rpm_ref).min(1.0).max(0.0).powf(self.gamma_rpm_raw) * gas.min(1.0).max(0.0).powf(self.gamma_gas)
+        } else {
+            0.0
+        };
+        let rate = |lag: f32| (1.0 - lag) * 1.333_333_4 / 0.003;
+        let k = if target <= st.spool {
+            dt * rate(self.lag_dn)
+        } else {
+            let drpm = ((rpm - st.last_rpm) / (dt * 1000.0)).max(0.0);
+            rate(self.lag_up) / (drpm * self.k_plenum + 1.0) * dt
+        };
+        st.spool += k.clamp(0.0, 1.0) * (target - st.spool);
+        if self.wastegate != 0.0 {
+            let cap = self.cap();
+            if cap < max_boost * st.spool {
+                st.spool = cap / max_boost;
+            }
+        }
+        st.last_rpm = rpm;
+        max_boost * st.spool
+    }
+
+    /// the boost ceiling (turbo+0x74) the old static model used: max_boost,
+    /// or a controller's static estimate when the turbo has controllers
+    pub fn static_target(&self, rpm: f32, throttle: f32) -> f32 {
+        if self.ctrl.is_empty() {
+            self.max_boost
+        } else {
+            self.ctrl.iter().map(|(input, l)| match input {
+                18 => lut(l, rpm),
+                2 => lut(l, throttle),
+                17 => l.first().map_or(0.0, |p| p.1),
+                _ => l.iter().fold(0.0f32, |a, p| a.max(p.1)),
+            }).sum::<f32>().max(0.0)
+        }
+    }
+
     /// the boost cap: wastegate, x the level on an adjustable turbo
     /// (EVOVIEW_TURBO_LEVEL_OFF=1: the plain wastegate)
     fn cap(&self) -> f32 {
@@ -827,11 +903,16 @@ fn read_lock_ctrls(p: &mut Physics, d: &[u8], s: usize, e: usize) {
 }
 
 fn read_turbo(d: &[u8], s: usize, e: usize) -> Turbo {
-    let mut t = Turbo { max_boost: 0.0, wastegate: 0.0, rpm_ref: 0.0, gamma_rpm: 1.0, ctrl: Vec::new(), dyn_ctrl: Default::default(), adjustable: false, level: 1.0 };
+    let mut t = Turbo { max_boost: 0.0, wastegate: 0.0, rpm_ref: 0.0, gamma_rpm: 1.0, ctrl: Vec::new(), dyn_ctrl: Default::default(), adjustable: false, level: 1.0,
+                        lag_up: 0.0, lag_dn: 0.0, k_plenum: 0.0, gamma_gas: 0.0, gamma_rpm_raw: 0.0 };
     fields(d, s, e, |f, v| match f {
         1 => t.max_boost = v.f32(),
+        2 => t.lag_up = v.f32(),
+        3 => t.lag_dn = v.f32(),
+        6 => t.gamma_gas = v.f32(),
+        15 => t.k_plenum = v.f32(),
         4 => t.rpm_ref = v.f32(),
-        5 => t.gamma_rpm = v.f32(),
+        5 => { t.gamma_rpm = v.f32(); t.gamma_rpm_raw = t.gamma_rpm }
         7 => t.wastegate = v.f32(),
         8 => t.adjustable = v.f32() != 0.0,
         _ => {}
@@ -2106,6 +2187,16 @@ impl Physics {
             Some(x) => t.boost_target(x, rpm, throttle),
             None => t.boost(rpm, throttle),
         }).sum();
+        Some(base * (1.0 + boost) * self.power_mult * throttle)
+    }
+
+    /// engine_torque with the turbos' summed boost given (the rig's stepped
+    /// spool filters, Turbo::step_lag): power curve x (1 + boost) x map
+    pub fn engine_torque_boost(&self, rpm: f32, throttle: f32, boost: f32) -> Option<f32> {
+        if self.torque.len() < 2 {
+            return None;
+        }
+        let base = lut(&self.torque, rpm.max(self.torque[0].0));
         Some(base * (1.0 + boost) * self.power_mult * throttle)
     }
 

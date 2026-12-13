@@ -387,13 +387,20 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
             dyn_ctrl: Default::default(),
             adjustable: false,
             level: 1.0,
+            // AC1's keep factors, which EVO's loader converts the same way
+            // (Turbo::step_lag); AC1 boost is linear in gas
+            lag_up: eng.f32_or(&s, "LAG_UP", 0.0),
+            lag_dn: eng.f32_or(&s, "LAG_DN", 0.0),
+            k_plenum: 0.0,
+            gamma_gas: 1.0,
+            gamma_rpm_raw: eng.f32_or(&s, "GAMMA", 1.0),
         };
         if t.max_boost > 0.0 {
             turbos.push(t);
         }
     }
     if !turbos.is_empty() {
-        notes.push(format!("{} turbo(s), wastegate {:?}, no spool lag (LAG_UP / LAG_DN not modelled)", turbos.len(), turbos.iter().map(|t| t.wastegate).collect::<Vec<_>>()));
+        notes.push(format!("{} turbo(s), wastegate {:?}, spool lag from LAG_UP / LAG_DN", turbos.len(), turbos.iter().map(|t| t.wastegate).collect::<Vec<_>>()));
         if f.files.keys().any(|k| k.starts_with("ctrl_turbo")) {
             notes.push("turbo controllers (ctrl_turbo*.ini) not read: MAX_BOOST / WASTEGATE x rpm only".into());
         }
