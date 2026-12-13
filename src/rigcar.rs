@@ -2537,7 +2537,12 @@ impl RigCar {
             let iw = tl.inertia + ie * 0.5;
             let dw = self.c[lk].omega - self.c[rk].omega;
             let need = dw * iw / dt;
-            let lock = elsd(if lk < 2 { 0 } else { 2 }, &self.diff, t_axle, self.diff.lock(t_axle, self.c[lk].fx, self.c[rk].fx)) * diff_scale();
+            // a Torsen reads the two tyres' feedback torque (FUN_1422e6120
+            // hands FUN_1422e7180 tyre+0x410, 20261209 +0x460: -Fx R, the
+            // brake and the rolling resistance, N m); EVOVIEW_TORSEN_FX=1
+            // the old Fx in newtons
+            let (tl, tr) = if crate::evophys::torsen_fx() { (self.c[lk].fx, self.c[rk].fx) } else { (self.c[lk].t_ground, self.c[rk].t_ground) };
+            let lock = elsd(if lk < 2 { 0 } else { 2 }, &self.diff, t_axle, self.diff.lock(t_axle, tl, tr)) * diff_scale();
             let td = need.clamp(-lock, lock) * 0.5;
             self.c[lk].omega -= td * dt / iw;
             self.c[rk].omega += td * dt / iw;
@@ -4400,7 +4405,19 @@ impl RigCar {
             let mut w_root = on.iter().map(|&k| self.c[k].omega).sum::<f32>() / on.len() as f32;
             let n = awd.clutches.len();
             let cl = &mut self.awd.as_mut().unwrap().clutches;
-            for i in 0..n {
+            // EVOVIEW_AWD_CLUTCH_DBG=sim: every clutch reads the box output's
+            // speed as it was before any of them acted (diagnostic; the
+            // game's FUN_1422e99a0 goes through them one after the other in
+            // wheel order, FL FR RL RR, each seeing the ones before it);
+            // =rev: the table in reverse
+            let dbg = crate::envc::var("EVOVIEW_AWD_CLUTCH_DBG").unwrap_or_default();
+            let w_root0 = w_root;
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by_key(|&i| cl[i].pos);
+            if dbg == "rev" {
+                order.reverse();
+            }
+            for i in order {
                 let pos = cl[i].pos as usize;
                 // only a clutch with controllers is switched on (clutch
                 // +4); two such entries for one wheel: the later steps it.
@@ -4419,7 +4436,7 @@ impl RigCar {
                 let w_k = self.c[k].omega + c.torque * dt / iw[k];
                 w_root -= c.torque * dt / i_root as f32;
                 c.lock = c.ctrl.step(&inp).max(0.0);
-                let dw = w_root - w_k;
+                let dw = if dbg == "sim" { w_root0 - w_k } else { w_root - w_k };
                 let target = c.lock * dw / (dw.abs() + 1.0);
                 c.torque = if awd_clutch_sept() {
                     target
@@ -4467,6 +4484,10 @@ impl RigCar {
             match df.kind {
                 crate::evophys::DiffKind::Spool => f32::INFINITY,
                 crate::evophys::DiffKind::Tbr => (ta.abs().min(tb.abs()) * if t > 0.0 { df.tbr_power } else { df.tbr_coast }).min((ta - tb).abs()),
+                // TorqueVectoring: open but for the left / right lock
+                // controllers' clutches (none in the data); as a centre the
+                // game's FUN_1422e8720 has no case for it at all
+                crate::evophys::DiffKind::Vector if !crate::evophys::diff_types_old() => 0.0,
                 _ => match pre {
                     Some(c) if own => c,
                     Some(c) => ramp(df, t) + c,
@@ -4476,7 +4497,10 @@ impl RigCar {
         };
         let rear_out = if ty == 4 { None } else { lo[2].map(|c| if maxb { c.max(ramp(&self.diff, t_axle)) } else { c }) };
         let front_out = if ty == 3 { None } else { lo[0] };
-        let tw: [f32; 4] = std::array::from_fn(|k| tau[k] as f32);
+        // what the Torsens read: each tyre's feedback torque (tyre+0x410,
+        // 20261209 +0x460), brake and rolling resistance included;
+        // EVOVIEW_TORSEN_FX=1: the ground torque alone, as first ported
+        let tw: [f32; 4] = std::array::from_fn(|k| if crate::evophys::torsen_fx() { tau[k] as f32 } else { self.c[k].t_ground });
         // the centre's front_share: what the axle diffs' ramps see
         let s = if ty == 2 && epi.is_some() { awd.front_share } else if ty == 4 { 1.0 } else { 0.0 };
         if ty != 4 {
