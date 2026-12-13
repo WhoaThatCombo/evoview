@@ -1321,7 +1321,7 @@ fn run(addr: &str, user: &str, name: &str, fs: &[u8], mech: &str, sh: &Mutex<Sha
     let log = crate::envc::var_os("EVOVIEW_MP_LOG").is_some();
     let mut tcp = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
     tcp.set_nodelay(true).ok();
-    let udp = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    let udp = UdpSocket::bind((evonet::BIND_IP, 0)).map_err(|e| e.to_string())?;
     udp.connect(addr).map_err(|e| e.to_string())?;
     udp.set_nonblocking(true).ok();
     let send = |tcp: &mut TcpStream, name: &str, msg: &[u8]| -> Result<(), String> {

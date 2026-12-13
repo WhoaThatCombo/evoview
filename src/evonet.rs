@@ -398,7 +398,7 @@ pub(super) fn run(addr: &str, name: &str, car: &str, look: &[u8], sh: &Arc<Mutex
         *gone2.lock().unwrap() = Some(why);
     }).map_err(|e| e.to_string())?;
 
-    let udp = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    let udp = UdpSocket::bind((BIND_IP, 0)).map_err(|e| e.to_string())?;
     udp.connect(sa).map_err(|e| e.to_string())?;
     udp.set_nonblocking(true).ok();
     let epoch = *sh.lock().unwrap().epoch.get_or_insert_with(Instant::now);
@@ -675,6 +675,13 @@ pub fn host(args: &[String]) {
     }
 }
 
+/// Listen address. Tests stay on loopback: a socket on every interface
+/// makes Windows Firewall prompt for each new test exe path.
+#[cfg(not(test))]
+pub(crate) const BIND_IP: &str = "0.0.0.0";
+#[cfg(test)]
+pub(crate) const BIND_IP: &str = "127.0.0.1";
+
 pub fn serve(cfg: HostCfg) -> Result<(), String> {
     if !content_ok(&cfg.track) {
         return Err(format!("--track {:?}: give an EVO track id or ac1:<folder>[/<layout>]", cfg.track));
@@ -682,8 +689,8 @@ pub fn serve(cfg: HostCfg) -> Result<(), String> {
     if let Some(l) = cfg.layout.as_deref().filter(|l| !ident_ok(l)) {
         return Err(format!("--layout {l:?} is not a layout id"));
     }
-    let tcp = TcpListener::bind(("0.0.0.0", cfg.port)).map_err(|e| format!("TCP port {}: {e}", cfg.port))?;
-    let udp = UdpSocket::bind(("0.0.0.0", cfg.port)).map_err(|e| format!("UDP port {}: {e}", cfg.port))?;
+    let tcp = TcpListener::bind((BIND_IP, cfg.port)).map_err(|e| format!("TCP port {}: {e}", cfg.port))?;
+    let udp = UdpSocket::bind((BIND_IP, cfg.port)).map_err(|e| format!("UDP port {}: {e}", cfg.port))?;
     println!("evonet server {:?}: port {} (TCP+UDP), track {}{}, up to {} players, {} Hz",
              cfg.name, cfg.port, cfg.track, cfg.layout.as_deref().map_or(String::new(), |l| format!(" layout {l}")), cfg.max, cfg.rate);
     let srv = Arc::new(Mutex::new(Srv { players: HashMap::new(), t0: Instant::now() }));
