@@ -268,6 +268,9 @@ pub struct RigCar {
     boxes: Vec<crate::carphys::BoxCollider>,
     /// floor contacts solved so far
     pub floor_hits: u32,
+    /// the undertray's wear from those contacts (damage::Undertray: a
+    /// counter - nothing in the game reads it back into the car)
+    pub undertray: crate::damage::Undertray,
     pub lock_out: [Option<f32>; 3],
     /// each turbo's boost controller, stepped (EVOVIEW_TURBO_STATIC: the
     /// old static estimate)
@@ -620,6 +623,7 @@ impl RigCar {
             torsion: p.torsion.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_TORSION").is_none()),
             boxes: if crate::envc::var_os("EVOVIEW_NO_BOXES").is_none() { p.box_colliders.clone() } else { Vec::new() },
             floor_hits: 0,
+            undertray: crate::damage::Undertray::new(if p.mass_dry > 0.0 { p.mass_dry } else { p.mass }),
             lock_out: [None; 3],
             turbo_ctrl: p.turbos.iter().map(|t| Some(t.dyn_ctrl.clone()).filter(|c| !c.is_empty() && crate::envc::var_os("EVOVIEW_TURBO_STATIC").is_none())).collect(),
             turbo_target: vec![None; p.turbos.len()],
@@ -740,6 +744,7 @@ impl RigCar {
         self.missed = false;
         // back to the pits / a reset: repaired
         self.damage.reset();
+        self.undertray.reset();
         self.drs_open = false;
         self.running = true;
         self.crank = 0.0;
@@ -2395,6 +2400,7 @@ impl RigCar {
         let rt = r.transpose();
         let i_inv = (r * Mat3::from_diagonal(self.inertia) * rt).inverse();
         let pts = self.floor_points();
+        let mass_all = self.mass + 2.0 * (self.m_unsprung[0] + self.m_unsprung[1]);
         let mut hits: Vec<(f32, Vec3, Vec3)> = Vec::new();
         for i in 0..self.boxes.len() {
             hits.clear();
@@ -2417,12 +2423,15 @@ impl RigCar {
                 let vn = vp.dot(n);
                 let rn = arm.cross(n);
                 let k = 1.0 / self.mass + rn.dot(i_inv * rn);
+                let vt = vp - n * vn;
+                // the game books every contact the collider makes
+                let at = rt * arm;
+                self.undertray.contact(at.x, at.z, vt.length(), vn, mass_all, dt);
                 // J v' = erp depth / h - cfm lambda, lambda >= 0
                 let j = (ERP * pen / dt - vn) / (k + CFM / dt);
                 if j <= 0.0 {
                     continue;
                 }
-                let vt = vp - n * vn;
                 let t = vt.normalize_or_zero();
                 let rtan = arm.cross(t);
                 let jt = (vt.length() / (1.0 / self.mass + rtan.dot(i_inv * rtan))).min(MU * j);
@@ -2945,7 +2954,8 @@ pub fn pad_test(rc: &mut RigCar) {
     println!("PAD braking: {:.0} km/h -> 0 in {:.1} m, {:.2} s, peak {:.2} g ({})", v0, (rc.origin() - p0).length(), tb, peak,
         rc.abs.as_ref().map_or("no ABS".to_string(), |a| format!("ABS level {} of {}", a.level, a.levels.len())));
     if !rc.boxes.is_empty() {
-        println!("PAD floor contacts through the launch and the stop: {}", rc.floor_hits);
+        println!("PAD floor contacts through the launch and the stop: {}; undertray wear FR FL RR RL {:?} %, health {:?}", rc.floor_hits,
+            rc.undertray.wear.map(|w| (w * 1000.0).round() / 1000.0), rc.undertray.health);
     }
     if rc.brake_heat.iter().any(|b| b.is_some()) {
         println!("PAD brakes after the stop FR FL RR RL: disc {:?} C, core {:?} C, pad grip {:?}, pad {:?} mm",
