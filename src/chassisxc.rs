@@ -285,7 +285,7 @@ fn ground_of(f: impl Fn(f32, f32) -> f32) -> Ground {
 /// The chassis at rest on synthetic grounds - flat (static), a 4 % bank
 /// (roll), a warp lifting the front-left and rear-right wheels and
 /// dropping the others (twist: the axles rolled opposite ways), the
-/// front axle on a 25 mm plateau (bump) - brakes on, 4 s: the twist, its
+/// front axle on a 25 mm plateau (bump) - brakes on, 4 s (the last second averaged): the twist, its
 /// torque by the game's law, and the rear axle's moment about the hinge
 /// axis from the rear tyres' loads and hub weights, which the second body
 /// must carry through the hinge (the game's equilibrium: T + tau_rear = 0;
@@ -324,31 +324,50 @@ fn chassisxc_torsion_states() {
             rc.place(Vec3::ZERO, 0.0);
             let mut acc = 0.0;
             let ctl = Controls { brake: 1.0, ..Default::default() };
-            for _ in 0..((4.0 / DT) as usize) {
-                rc.step(&ctl, DT, &ground, &mut acc);
-            }
-            let (angle, rate) = match (rc.links.as_ref().and_then(|l| l.twist()), rc.twist) {
-                (Some((a, r, _)), _) => (a as f64, r as f64),
-                (None, Some(t)) => (-t.phi.to_degrees() as f64, -t.rate.to_degrees() as f64),
-                _ => (0.0, 0.0),
-            };
-            let t_game = game_torque(g.k, g.c, angle.to_radians(), rate.to_radians());
-            // the rear axle's moment about the hinge axis (world -> body z)
-            let r = rc.rot();
-            let zb = r * Vec3::Z;
-            let h = rc.cg + r * rc.origin_off;
-            let mut tau = 0.0f64;
-            for k in 2..4 {
-                let c = &rc.c[k];
-                // the tyre's force: the load along the ground's normal (flat
-                // enough here to be up), Fx / Fy along the car's forward /
-                // left (the rear wheels unsteered)
-                if let Some(cp) = c.contact {
-                    let f = Vec3::Y * c.fz + r * Vec3::Z * c.fx + r * Vec3::X * c.fy;
-                    tau += zb.dot((cp - h).cross(f)) as f64;
+            // the twist, its torque and the rear axle's moment, averaged
+            // over the last second: some cars never come to rest on the
+            // warp with the brakes held (the Purosangue keeps a +-0.2 rad/s
+            // yaw jiggle at 7 Hz, its twist 0 .. 0.24 deg - before the
+            // inertia change too), so one sample at 4 s caught any phase
+            // of it; over whole cycles the second body's own angular
+            // acceleration averages out and T + tau_rear = 0 holds
+            let measure = |rc: &RigCar| {
+                let (angle, rate) = match (rc.links.as_ref().and_then(|l| l.twist()), rc.twist) {
+                    (Some((a, r, _)), _) => (a as f64, r as f64),
+                    (None, Some(t)) => (-t.phi.to_degrees() as f64, -t.rate.to_degrees() as f64),
+                    _ => (0.0, 0.0),
+                };
+                let t_game = game_torque(g.k, g.c, angle.to_radians(), rate.to_radians());
+                // the rear axle's moment about the hinge axis (world -> body z)
+                let r = rc.rot();
+                let zb = r * Vec3::Z;
+                let h = rc.cg + r * rc.origin_off;
+                let mut tau = 0.0f64;
+                for k in 2..4 {
+                    let c = &rc.c[k];
+                    // the tyre's force: the load along the ground's normal (flat
+                    // enough here to be up), Fx / Fy along the car's forward /
+                    // left (the rear wheels unsteered)
+                    if let Some(cp) = c.contact {
+                        let f = Vec3::Y * c.fz + r * Vec3::Z * c.fx + r * Vec3::X * c.fy;
+                        tau += zb.dot((cp - h).cross(f)) as f64;
+                    }
+                    tau += zb.dot((c.hub - h).cross(Vec3::Y * (-rc.m_unsprung[1] * 9.806))) as f64;
                 }
-                tau += zb.dot((c.hub - h).cross(Vec3::Y * (-rc.m_unsprung[1] * 9.806))) as f64;
+                [angle, t_game, tau]
+            };
+            let (steps, avg_from) = ((4.0 / DT) as usize, (3.0 / DT) as usize);
+            let mut sum = [0.0f64; 3];
+            for i in 0..steps {
+                rc.step(&ctl, DT, &ground, &mut acc);
+                if i >= avg_from {
+                    let m = measure(&rc);
+                    for j in 0..3 {
+                        sum[j] += m[j] / (steps - avg_from) as f64;
+                    }
+                }
             }
+            let [angle, t_game, tau] = sum;
             let res = t_game + tau;
             let rel = (res.abs() / tau.abs().max(1000.0)) as f32;
             let loads: Vec<String> = rc.c.iter().map(|c| format!("{:.0}", c.fz)).collect();
