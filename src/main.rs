@@ -132,6 +132,7 @@ mod cams;
 mod headcam;
 mod clouds;
 mod trackdrive;
+mod wheeldraw;
 mod terrainsplat;
 mod aids;
 mod pits;
@@ -1813,7 +1814,24 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
                 mpcollide::test_run(online.unwrap(), r, &mut td, d, secs, lane.as_ref());
             }
             (Some(r), Some(d)) => race::test_run(r, &mut td, d, secs),
-            (_, driver) => trackdrive::test_run(&mut td, secs, driver, laps.as_mut()),
+            (_, driver) => {
+                // EVOVIEW_PRINT_WHEELS=1 with a rig: the player's drawn
+                // wheels against the physics every frame (wheeldraw.rs)
+                let rig = scene.skeleton.as_ref().and_then(|s| s.rig.as_deref())
+                    .filter(|_| crate::envc::var("EVOVIEW_PRINT_WHEELS").is_ok_and(|v| v == "1"));
+                let mut chk = rig.map(wheeldraw::Check::new);
+                let mut f = |td: &trackdrive::TrackDrive, dt: f32| {
+                    if let (Some(c), Some(r)) = (chk.as_mut(), rig) {
+                        c.frame(r, td, dt);
+                    }
+                };
+                trackdrive::test_run(&mut td, secs, driver, laps.as_mut(), rig.is_some().then_some(&mut f as &mut dyn FnMut(&trackdrive::TrackDrive, f32)));
+                if let Some(c) = chk.as_ref() {
+                    if let Some(r) = rig {
+                        c.report(r, &td);
+                    }
+                }
+            }
         }
         // EVOVIEW_PRINT_WHEELS=1 (diagnostic): each drawn wheel's matrix
         // (TrackDrive::matrices) in the body's frame and in the world

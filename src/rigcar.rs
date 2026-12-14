@@ -1861,6 +1861,41 @@ impl RigCar {
         self.left() * self.draw_dx[k]
     }
 
+    /// Each corner's wheel frame without its spin (x the axle toward the
+    /// car's left, y up, z forward), against the chassis body (drawing:
+    /// the player's wheel bones, wheeldraw.rs). On the rods the hub body's
+    /// own (Links::kin rot: the steer and toe from the tie rods, the camber
+    /// and caster the joints give through travel, the axle's roll; at the
+    /// design point it is the chassis'); off them the steer + toe the tyre
+    /// step uses (steer_of) and the camber's change from the setup's
+    /// static (as wheel_pose: the linkage table's, else the first-order
+    /// gain and the axle's roll), top outboard +.
+    pub fn wheel_frames_rel(&self) -> [Mat3; 4] {
+        if let Some(l) = self.links.as_ref() {
+            let rt = self.rot().transpose();
+            let kin = l.kin();
+            return [0usize, 1, 2, 3].map(|k| rt * kin[k].rot);
+        }
+        [0usize, 1, 2, 3].map(|k| {
+            let ax = k / 2;
+            let yaw = self.steer_of(k);
+            let dcb = match self.kin_pose(k, self.c[k].x - self.x_ref[k]) {
+                Some((_, cb)) => cb - self.kin_camber[ax],
+                None => {
+                    let x = self.c[k].x - self.x_static[k];
+                    let roll = match self.axle_x.filter(|_| k >= 2) {
+                        Some((_, track)) => ((self.c[k].x - self.c[5 - k].x) / track).atan(),
+                        None => 0.0,
+                    };
+                    self.camber_gain[ax] * x - roll
+                }
+            };
+            // top outboard: toward -x on a right wheel (k even), +x on a left
+            let side = if k % 2 == 1 { -1.0 } else { 1.0 };
+            Mat3::from_rotation_y(yaw) * Mat3::from_rotation_z(side * dcb)
+        })
+    }
+
     /// Put the mesh origin at `origin` (on the ground) facing `yaw`, at rest
     /// on its static ride.
     pub fn place(&mut self, origin: Vec3, yaw: f32) {
