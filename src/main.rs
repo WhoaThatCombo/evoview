@@ -132,6 +132,7 @@ mod cams;
 mod headcam;
 mod clouds;
 mod trackdrive;
+mod terrainsplat;
 mod aids;
 mod pits;
 mod laps;

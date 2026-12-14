@@ -669,10 +669,10 @@ fn sctm_dbg() -> (bool, bool, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    pub(super) fn tyre() -> Sctm {
+    pub(crate) fn tyre() -> Sctm {
         let fy = Falloff { mu0t: 0.9, sens: 0.01, t_sens: 0.4, t_ref: 70.0, ref_speed: 2.0 };
         Sctm {
             ky: 1.5 * 4000f32 / 4000f32.powf(0.85), ls_y: 0.85, kx: 1.6 * 4000f32 / 4000f32.powf(0.85), ls_x: 0.85,

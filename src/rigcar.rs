@@ -283,6 +283,10 @@ pub struct RigCar {
     /// the probes on the ODE rods' hub lean by the setup's static camber
     /// too (EVOVIEW_PROBE_HUB_CAMBER=old: the bare hub frame)
     probe_cb: bool,
+    /// EVOVIEW_PROBES_OLD=1: the probes as first ported (tyre_probes' `old`;
+    /// the load and the aligning moment along the unit normal, the tyre
+    /// gated per probe instead of on the hub's lean)
+    probes_old: bool,
     /// the tyre step's surface terms (road_noise / road_features, the
     /// surface damping's drag, the soft-ground branch); EVOVIEW_SURFACE_OLD=1
     /// leaves them out
@@ -1235,6 +1239,7 @@ impl RigCar {
             old_contact: crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() == Ok("old"),
             probes: crate::envc::var_os("EVOVIEW_NO_TYRE_PROBES").is_none() && crate::envc::var("EVOVIEW_TYRE_CONTACT").as_deref() != Ok("old"),
             probe_cb: crate::envc::var("EVOVIEW_PROBE_HUB_CAMBER").as_deref() != Ok("old"),
+            probes_old: crate::envc::var_os("EVOVIEW_PROBES_OLD").is_some(),
             surface: crate::envc::var_os("EVOVIEW_SURFACE_OLD").is_none(),
             flex_depth: crate::envc::var_os("EVOVIEW_NO_FLEX_DEPTH").is_none(),
             last_tc_log: -1.0,
@@ -3285,7 +3290,7 @@ impl RigCar {
                     _ => 0.0,
                 };
                 let tilt = t.carcass.flex_depth_gain * lat_defl / side;
-                let g = tyre_probes(ground, hub, axes, t.radius, self.surface.then_some(r0), width, side, tilt, self.c[k].surf);
+                let g = tyre_probes(ground, hub, axes, t.radius, self.surface.then_some(r0), width, side, tilt, self.c[k].surf, self.probes_old);
                 // the rate at the last step's deflection and the camber to
                 // the middle probe's ground (the game: the last step's)
                 let (mut k_tot, mut c0) = self.tyre_rates(k, &t, camber_to(g.n[1]), self.c[k].defl);
@@ -3297,9 +3302,17 @@ impl RigCar {
                     k_tot *= 0.75;
                     c0 *= 5.0;
                 }
-                let p = g.load(&t, rim, k_tot, c0, self.c[k].pen, self.damp_mode, self.m_unsprung[ax], dt);
+                let mut p = g.load(&t, rim, k_tot, c0, self.c[k].pen, self.damp_mode, self.m_unsprung[ax], dt);
                 self.c[k].pen = g.pen;
+                // the tyre's main step (FUN_142624350) puts the load on the
+                // hub, and runs the force step, only while the hub's up has a
+                // world y over 0.35 (DAT_146049fd0); leaned further over the
+                // tyre gives nothing (its slip and force state zeroed)
                 self.c[k].defl = p.defl;
+                if !self.probes_old && axes[1].y <= 0.35 {
+                    p.fz = 0.0;
+                    p.defl = 0.0;
+                }
                 Some(p)
             } else {
                 None
@@ -3559,7 +3572,10 @@ impl RigCar {
                     } else {
                         (o0.fx, o0.fy)
                     };
-                    let f = n * fz + wf * hub_fx + wl * hub_fy;
+                    // the load along the probes' weighted normal as the game
+                    // has it (not renormalised: |n| < 1 where they disagree)
+                    let nf = pc.as_ref().map_or(n, |p| p.n_raw);
+                    let f = nf * fz + wf * hub_fx + wl * hub_fy;
                     self.f_tyres += wf * hub_fx + wl * hub_fy;
                     if ax == 0 {
                         // what the rack feels: the tyre's whole force about the
@@ -3629,9 +3645,9 @@ impl RigCar {
                     // EVOVIEW_TYRE_MZ=0: no aligning moment on the car
                     if self.tyre_mz {
                         if ode_on {
-                            t_hub[k] += n * o0.mz;
+                            t_hub[k] += nf * o0.mz;
                         } else {
-                            t_body += n * o0.mz;
+                            t_body += nf * o0.mz;
                         }
                     }
                     // the surface's damping (FUN_142624350 after the force
@@ -4091,34 +4107,56 @@ pub fn tyre_envelope(ground: &Ground, hub: Vec3, fw: Vec3, up: Vec3, steer: f32,
 /// In the hub's frame (x its left, y up, z its nose) the probes start at
 ///   x = 0.85 x width / 2 x (-1, 0, +1),  z = 0.1 R x (+1, -1, +1)
 /// - the outer two ahead of the axle, the middle one behind it - and the
-/// ray runs from R above that point down the hub's -y. A probe's depth is
-/// how far its tip (R_i down the ray; R_i = R but for the carcass's tilt,
-/// `tilt` per metre across) stands under the plane it hit:
+/// ray runs from R above that point down the hub's -y (Ground::ray: the
+/// first ground on it - the triangle under it and the ray's point on its
+/// plane). A probe's depth is how far its tip (R_i down the ray; R_i = R
+/// but for the carcass's tilt, `tilt` per metre across) stands under the
+/// plane it hit:
 ///   depth = (hit - tip) . normal,  clamped to 0 .. the sidewall's height
-/// after the surface's ripple came off the hit's height (Ground::ripple).
-/// No hit: depth 0, normal = the hub's up.
+/// after the surface's ripple and road noise moved the hit's height
+/// (Ground::ripple / road_noise at the hit's x, z, on the record the tyre
+/// holds at that moment: the left probe is cast before the middle one
+/// picks this step's surface, so it reads the last step's). No hit:
+/// depth 0, normal = the hub's up. Every probe counts whatever its
+/// ground's normal; the whole tyre stands down when the hub's up has a
+/// world y of 0.35 or less (FUN_142624350: the caller).
 ///
-/// Here the ground is a height field, not the game's ray collider: the
-/// probe is the triangle under the tip (the game's ray hits the same one
-/// unless the hub leans far over a triangle's edge), and nothing above the
-/// probe's start counts (the game starts R higher; here the body's walls
-/// take what stands that tall). 3 ground queries a tyre, where
-/// tyre_envelope takes 14.
-pub fn tyre_probes(ground: &Ground, hub: Vec3, axes: [Vec3; 3], r: f32, r0: Option<f32>, width: f32, sidewall: f32, tilt: f32, last_surf: u16) -> Probes {
+/// `old` (EVOVIEW_PROBES_OLD=1): as first ported - the ground straight
+/// under each tip, nothing above the probe's start (+2 cm), a ground the
+/// hub's up meets at over 75 deg ignored, the ripple at the tip on the
+/// middle probe's surface for all three.
+pub fn tyre_probes(ground: &Ground, hub: Vec3, axes: [Vec3; 3], r: f32, r0: Option<f32>, width: f32, sidewall: f32, tilt: f32, last_surf: u16, old: bool) -> Probes {
     let [left, up, nose] = axes;
-    let mut p = Probes { pen: [0.0; 3], n: [up; 3], reach: [r; 3], hit: false, soft: false, surf: last_surf, mid: hub - nose * (0.1 * r), down: -up, r, sidewall };
-    let mut hits: [Option<(Hit, Vec3)>; 3] = [None; 3];
+    let mut p = Probes { pen: [0.0; 3], n: [up; 3], at: [hub; 3], hits: [false; 3], reach: [r; 3], hit: false, soft: false, surf: last_surf,
+                         mid: hub - nose * (0.1 * r), down: -up, r, sidewall, old };
+    let mut hits: [Option<(Hit, Vec3, Vec3)>; 3] = [None; 3];
+    // the surface record each probe's ripple reads
+    let mut rec = [last_surf; 3];
     for i in 0..3 {
         let s = i as f32 - 1.0;
         let o = hub + left * (0.425 * width * s) + nose * (if i == 1 { -0.1 } else { 0.1 } * r);
         let tip = o - up * (r - tilt * 0.5 * width * s);
-        // (a ground the hub's up points away from is not under the tyre:
-        // rolled over, the roof takes it)
-        hits[i] = ground.probe(tip.x, tip.z, o.y + 0.02).filter(|h| h.n.dot(up) > 0.25).map(|h| (h, o));
+        if old {
+            // (a ground the hub's up points away from is not under the tyre:
+            // rolled over, the roof takes it)
+            hits[i] = ground.probe(tip.x, tip.z, o.y + 0.02).filter(|h| h.n.dot(up) > 0.25).map(|h| (h, o, Vec3::new(tip.x, h.y, tip.z)));
+        } else {
+            // from R above the start, down the hub's -y
+            hits[i] = ground.ray(o + up * r, -up, 0.0).map(|(q, h)| (h, o, q));
+            if i == 1 {
+                if let Some((h, _, _)) = hits[1] {
+                    rec[1] = h.surf;
+                    rec[2] = h.surf;
+                }
+            }
+        }
     }
     // the surface is the middle probe's (the last one's while it has none)
-    if let Some((h, _)) = hits[1] {
+    if let Some((h, _, _)) = hits[1] {
         p.surf = h.surf;
+        if old {
+            rec = [h.surf; 3];
+        }
     }
     // soft ground (FUN_1426236f0, after the casts: `r0` the data's radius,
     // tyre+0x3c; None with EVOVIEW_SURFACE_OLD=1): the loads' radius,
@@ -4130,14 +4168,17 @@ pub fn tyre_probes(ground: &Ground, hub: Vec3, axes: [Vec3; 3], r: f32, r0: Opti
     }
     for i in 0..3 {
         p.reach[i] = p.r - tilt * 0.5 * width * (i as f32 - 1.0);
-        let Some((h, o)) = hits[i] else { continue };
+        let Some((h, o, q)) = hits[i] else { continue };
         let tip = o - up * p.reach[i];
         p.hit = true;
+        p.hits[i] = true;
         p.n[i] = h.n;
         // the hit's height less the ripple, plus road_noise / road_features
         // (the same step, FUN_142b4e520)
-        let gy = h.y - ground.ripple(p.surf, tip.x, tip.z) + ground.road_noise(p.surf, tip.x, tip.z);
-        p.pen[i] = ((gy - tip.y) * h.n.y).clamp(0.0, sidewall);
+        let (x, z) = if old { (tip.x, tip.z) } else { (q.x, q.z) };
+        let dy = ground.road_noise(rec[i], x, z) - ground.ripple(rec[i], x, z);
+        p.at[i] = Vec3::new(q.x, q.y + dy, q.z);
+        p.pen[i] = if old { (h.y + dy - tip.y) * h.n.y } else { (p.at[i] - tip).dot(h.n) }.clamp(0.0, sidewall);
     }
     p
 }
@@ -4147,6 +4188,9 @@ pub fn tyre_probes(ground: &Ground, hub: Vec3, axes: [Vec3; 3], r: f32, r0: Opti
 pub struct Probes {
     pub pen: [f32; 3],
     pub n: [Vec3; 3],
+    /// where each ray hit (moved by the ripple), and whether it did
+    at: [Vec3; 3],
+    hits: [bool; 3],
     reach: [f32; 3],
     /// any probe has ground under it
     pub hit: bool,
@@ -4159,6 +4203,8 @@ pub struct Probes {
     down: Vec3,
     r: f32,
     sidewall: f32,
+    /// EVOVIEW_PROBES_OLD=1 (tyre_probes)
+    old: bool,
 }
 
 /// EVOVIEW_SURF_STATS (see RigCar::surf_stat).
@@ -4181,7 +4227,12 @@ pub struct SurfStat {
 /// The three probes as one contact.
 pub struct Patch {
     pub hit: bool,
+    /// the contact's normal, unit length
     pub n: Vec3,
+    /// as the game hands it on (FUN_142623d90 -> tyre+0x6a8): the probes'
+    /// load-weighted mean of their normals, not renormalised - the load
+    /// (FUN_142624350) and the aligning moment (FUN_14261ca80) go along it
+    pub n_raw: Vec3,
     pub surf: u16,
     /// hub to the ground along the ray (R - the depth), the contact point
     pub dist: f32,
@@ -4237,12 +4288,35 @@ impl Probes {
             }
         }
         let sum = f[0] + f[1] + f[2];
-        let mut p = Patch { hit: self.hit, n: (self.n[0] + self.n[1] + self.n[2]).normalize_or_zero(), surf: self.surf, dist: self.r,
+        let mut p = Patch { hit: self.hit, n: (self.n[0] + self.n[1] + self.n[2]).normalize_or_zero(), n_raw: Vec3::ZERO, surf: self.surf, dist: self.r,
                             at: self.mid + self.down * self.r, fz: 0.0, defl: 0.0, imo: self.pen[2] - self.pen[0], conc: 1.0, k_tot, c0 };
+        // no load (FUN_142623d90, sum <= 10 N): the mean of the probes that
+        // hit - their points and normals - or, none hitting, R down the
+        // middle ray and the hub's up
+        if !self.old {
+            let k = self.hits.iter().filter(|&&h| h).count();
+            if k > 0 {
+                let (mut n, mut at) = (Vec3::ZERO, Vec3::ZERO);
+                for i in (0..3).filter(|&i| self.hits[i]) {
+                    n += self.n[i];
+                    at += self.at[i];
+                }
+                p.n_raw = n / k as f32;
+                p.n = p.n_raw.normalize_or_zero();
+                p.at = at / k as f32;
+            } else {
+                p.n_raw = -self.down;
+                p.n = p.n_raw;
+            }
+        } else {
+            p.n_raw = p.n;
+        }
         if sum > 10.0 {
             let w = f.map(|x| x / sum);
             let depth = w[0] * self.pen[0] + w[1] * self.pen[1] + w[2] * self.pen[2];
-            p.n = (self.n[0] * w[0] + self.n[1] * w[1] + self.n[2] * w[2]).normalize_or_zero();
+            let n = self.n[0] * w[0] + self.n[1] * w[1] + self.n[2] * w[2];
+            p.n = n.normalize_or_zero();
+            p.n_raw = if self.old { p.n } else { n };
             p.dist = self.r - depth;
             p.at = self.mid + self.down * p.dist;
             p.fz = sum / 3.0;
@@ -7914,6 +7988,10 @@ mod drivexc;
 #[cfg(test)]
 #[path = "aeroxc.rs"]
 mod aeroxc;
+
+#[cfg(test)]
+#[path = "contactxc.rs"]
+mod contactxc;
 
 /// how often the rig runs the wing controllers a 3 ms step (aeroxc)
 #[cfg(test)]

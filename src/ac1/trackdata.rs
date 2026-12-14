@@ -336,6 +336,7 @@ impl Track {
             walls: c.walls.clone(),
             wall_src: c.wall_src.clone(),
             wall_surf: c.wall_surf.clone(),
+            terrain: c.terrain.clone(),
         }
     }
 
