@@ -573,6 +573,52 @@ impl Ground {
         h
     }
 
+    /// The ground triangles (walls and near-vertical faces are never in
+    /// the grid) whose cells overlap the XZ rectangle [x0, x1] x [z0, z1]:
+    /// (corners, tagged), each once. For the box colliders' trimesh.
+    pub fn tris_near(&self, x0: f32, z0: f32, x1: f32, z1: f32) -> Vec<([Vec3; 3], bool)> {
+        let mut ids: Vec<u32> = Vec::new();
+        let (gx0, gx1) = ((x0 / CELL).floor() as i32, (x1 / CELL).floor() as i32);
+        let (gz0, gz1) = ((z0 / CELL).floor() as i32, (z1 / CELL).floor() as i32);
+        for gz in gz0..=gz1 {
+            for gx in gx0..=gx1 {
+                match self.fine.as_ref() {
+                    Some(f) => {
+                        if let Some(&(a, b)) = f.cell.get(&(gx, gz)) {
+                            if b != u32::MAX {
+                                ids.extend_from_slice(&f.idx[a as usize..b as usize]);
+                            } else {
+                                let (s, e) = (f.off[a as usize], f.off[a as usize + SUB * SUB]);
+                                ids.extend_from_slice(&f.idx[s as usize..e as usize]);
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(l) = self.grid.get(&(gx, gz)) {
+                            ids.extend_from_slice(l);
+                        }
+                    }
+                }
+            }
+        }
+        let (cx0, cx1) = ((x0 / COARSE).floor() as i32, (x1 / COARSE).floor() as i32);
+        let (cz0, cz1) = ((z0 / COARSE).floor() as i32, (z1 / COARSE).floor() as i32);
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                if let Some(l) = self.coarse.get(&(cx, cz)) {
+                    ids.extend_from_slice(l);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter().map(|ti| {
+            let t = self.tris[ti as usize];
+            let s = self.surf[ti as usize];
+            (t.map(|i| Vec3::from(self.verts[i as usize])), self.tagged.get(s as usize).copied().unwrap_or(false))
+        }).collect()
+    }
+
     /// How many triangles a probe at (x, z) tries (a debug print).
     pub fn probe_tris(&self, x: f32, z: f32) -> usize {
         match self.fine.as_ref() {
