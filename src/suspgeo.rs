@@ -7,7 +7,7 @@ fn pkg_path() -> std::path::PathBuf {
     crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
 }
 
-fn fleet() -> (std::path::PathBuf, Vec<String>) {
+pub(super) fn fleet() -> (std::path::PathBuf, Vec<String>) {
     let pkg = pkg_path();
     let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
     let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
@@ -16,7 +16,7 @@ fn fleet() -> (std::path::PathBuf, Vec<String>) {
     (pkg, cars)
 }
 
-fn kind_name(g: &crate::carphys::Geometry) -> String {
+pub(super) fn kind_name(g: &crate::carphys::Geometry) -> String {
     match (g.kind, g.layout.as_deref()) {
         (SuspKind::DoubleWishbone, _) => if g.coil.is_some() { "dw_coil(8)".into() } else { "dw(2)".into() },
         (SuspKind::Strut, _) => if g.thrust.is_some() { "strut_ml(9)".into() } else { "strut(3)".into() },
@@ -44,7 +44,7 @@ fn suspgeo_inventory() {
     }
 }
 
-fn new_rig(p: &crate::carphys::Physics) -> RigCar {
+pub(super) fn new_rig(p: &crate::carphys::Physics) -> RigCar {
     let (wb, tf, tr) = (p.wheelbase.max(2.0), p.track[0].max(1.2), p.track[1].max(1.2));
     let r = 0.33;
     let c = [glam::Vec3::new(-tf / 2.0, r, wb / 2.0), glam::Vec3::new(tf / 2.0, r, wb / 2.0), glam::Vec3::new(-tr / 2.0, r, -wb / 2.0), glam::Vec3::new(tr / 2.0, r, -wb / 2.0)];
@@ -63,7 +63,7 @@ fn new_rig(p: &crate::carphys::Physics) -> RigCar {
 /// the trailing arm's hinges) put the hub where they close; the tyre's
 /// camber is static_camber on that hub's lean. Returns (yaw, camber) in
 /// RigCar::kin_pose's terms.
-fn game_pose(p: &crate::carphys::Physics, href: glam::Vec3, k: usize, y: f32, cmd: f32, rpr0: f32) -> Option<(f32, f32)> {
+pub(super) fn game_pose(p: &crate::carphys::Physics, href: glam::Vec3, k: usize, y: f32, cmd: f32, rpr0: f32) -> Option<(f32, f32)> {
     let ax = k / 2;
     let def = p.geo[ax].kin.as_deref()?;
     let def = if href.x > 0.0 { def.mirrored() } else { def.clone() };
@@ -82,7 +82,7 @@ fn game_pose(p: &crate::carphys::Physics, href: glam::Vec3, k: usize, y: f32, cm
 }
 
 /// the rack's m per yaw radian at the design point, by the game's pose
-fn game_rpr(p: &crate::carphys::Physics, href: glam::Vec3, k: usize) -> Option<f32> {
+pub(super) fn game_rpr(p: &crate::carphys::Physics, href: glam::Vec3, k: usize) -> Option<f32> {
     let ax = k / 2;
     let def = p.geo[ax].kin.as_deref()?;
     let def = if href.x > 0.0 { def.mirrored() } else { def.clone() };
@@ -226,6 +226,10 @@ fn suspgeo_links() {
         let mut arbw = [false; 4];
         let mut coil = [false; 4];
         let dt = 0.0015;
+        // the chassis' turn: the hubs are measured in its frame (the 1e7 kg
+        // body still turns slowly under the joints' reactions - the strut
+        // bodies' weight - over the sweep's 30 s)
+        let mut cq = Quat::IDENTITY;
         for &cmd in &[0.0f32, -0.5, 0.5, -1.0, 1.0, 0.1, -0.1] {
             let cmd = cmd * lock;
             l.set_wheel_angles([cmd * rc.rack_gain[0], cmd * rc.rack_gain[1], 0.0, 0.0]);
@@ -245,13 +249,15 @@ fn suspgeo_links() {
                         Some(s) => [up * s, up * (1.0 - s)],
                         None => [up, Vec3::ZERO],
                     };
-                    l.step(fb, [Vec3::ZERO; 2], &f_hub, &[Vec3::ZERO; 4], dt);
+                    cq = l.step(fb, [Vec3::ZERO; 2], &f_hub, &[Vec3::ZERO; 4], dt).1;
                 }
                 let kin = l.kin();
+                let ci = cq.inverse();
                 for k in 0..4 {
                     let ax = k / 2;
                     let href = rc.anchor[k] - rc.cg_local;
-                    let y = (kin[k].hub - kin[k].href).y;
+                    let y = (ci * (kin[k].hub - kin[k].href)).y;
+                    let rot = glam::Mat3::from_quat(ci) * kin[k].rot;
                     let Some(rpr) = game_rpr(&p, href, k) else { continue };
                     let Some((yg, cg)) = game_pose(&p, href, k, y, if ax == 0 { cmd } else { 0.0 }, rpr) else { continue };
                     if cmd == 0.0 {
@@ -260,9 +266,9 @@ fn suspgeo_links() {
                         arbw[k] = kin[k].arb_wheel;
                         coil[k] = kin[k].per_wheel != 1.0;
                     }
-                    let f = kin[k].rot * Vec3::Z;
+                    let f = rot * Vec3::Z;
                     let yaw = f.x.atan2(f.z);
-                    let roll = (kin[k].rot * Vec3::X).y.clamp(-1.0, 1.0).asin();
+                    let roll = (rot * Vec3::X).y.clamp(-1.0, 1.0).asin();
                     let cam = rc.camber[ax] + if k % 2 == 1 { -roll } else { roll };
                     if crate::envc::var_os("SUSPGEO_TRACE").is_some() && k == 0 {
                         println!("TRACE cmd {:+.2} y {:+.1} mm: ODE yaw {:+.3} cam {:+.3} game {:+.3} {:+.3}", cmd.to_degrees(), y * 1000.0, yaw.to_degrees(), cam.to_degrees(), yg.to_degrees(), cg.to_degrees());

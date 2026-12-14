@@ -314,11 +314,30 @@ fn inertiaxc_bodies() {
             // evoview's are
             let hung = |n: &str| n.starts_with("hub") || n.starts_with("arm") || n == "axle";
             let mut droop = 0.0f64;
+            let design = gb.clone();
             let gb: Vec<Body> = gb.iter().map(|x| {
                 let mut x = x.clone();
                 if let Some(b) = ev.iter().find(|b| b.0 == x.0 && hung(&b.0)) {
                     droop = droop.max((b.2.y - x.2.y).abs());
                     x.2.y = b.2.y;
+                }
+                // a strut body rides its hub: on the line from the top
+                // mount to the hub's tyreStrut where the hub stands at rest
+                // (the rods rig, EVOVIEW_RODS_ALL)
+                if let Some(k) = x.0.strip_prefix("strut ") {
+                    let hub = format!("hub {k}");
+                    if let (Some(h), Some(b)) = (design.iter().find(|d| d.0 == hub), ev.iter().find(|b| b.0 == hub)) {
+                        let ax = k.parse::<usize>().unwrap_or(0) / 2;
+                        if let Some(sl) = slider(&p.geo[ax]) {
+                            // the top mount stays on the chassis, the hub's
+                            // tyreStrut moves with the hub
+                            let dy = b.2.y - h.2.y;
+                            let (top, bot) = (sl.0, sl.1 + glam::Vec3::Y * dy as f32);
+                            let (c, i) = game_strut_body(x.1, h.2, (top, bot));
+                            x.2 = c;
+                            x.3 = i;
+                        }
+                    }
                 }
                 x
             }).collect();

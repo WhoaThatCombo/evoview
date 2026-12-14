@@ -105,6 +105,15 @@ pub struct Geometry {
     /// the wheel's yaw and camber against travel and rack for the cars the
     /// rig runs without its ODE rods); None for the axle
     pub kin: Option<Box<crate::suspkin::Def>>,
+    /// the spring's line as the game measures it, for the strut, the strut
+    /// multilink and the new multilink (wheel-relative, rim-shifted like
+    /// the rest): the body mount and where the bottom rides - the hub
+    /// (strut: f1 carStrut -> f2 tyreStrut, 20260907 FUN_14241d0a0 / Dec
+    /// FUN_1426adab0; new multilink without an attached link: car_coilover
+    /// -> bottom_coilover on the hub, FUN_142432410 / Dec FUN_1426c2c40) or
+    /// a link / arm (has_coilover_attached: FUN_1424306d0 / Dec
+    /// FUN_1426c0af0). rigwish.rs builds the coilover on it.
+    pub coil_line: Option<(Vec3, crate::suspkin::Bottom)>,
 }
 
 /// The points of the layouts the plain fields above do not carry.
@@ -200,7 +209,7 @@ impl Geometry {
     }
 
     fn empty() -> Self {
-        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, rim_applied: false, spring: None, thrust: None, ml_new: None, ml_new_pts: None, layout: None, kin: None }
+        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, rim_applied: false, spring: None, thrust: None, ml_new: None, ml_new_pts: None, layout: None, kin: None, coil_line: None }
     }
     /// Kingpin (steering) axis at rest, left-wheel convention: lower ball
     /// joint -> upper ball joint / strut top. None for a rigid or unknown
@@ -788,7 +797,8 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
     }
     let sh = |p: Vec3| if shifted { mv(p) } else { p };
     if let Some((f, m)) = body {
-        g.spring = spring_table(d, f, m, sh);
+        g.spring = spring_table(d, f, m, &sh);
+        g.coil_line = spring_def(d, f, m, &sh).map(|(_, top, b)| (top, b));
     }
     g.kin = kin_def(d, &g, body.filter(|b| b.0 != 7).map(|b| b.1), ml_new_body, sh).map(Box::new);
     g
@@ -880,7 +890,14 @@ fn kin_def(d: &[u8], g: &Geometry, strut: Option<(usize, usize)>, ml_new: Option
 /// a rod per link, two per arm, spring = car_coilover to bottom_coilover on
 /// the hub or riding the link / arm marked has_coilover_attached
 /// (FUN_142431..., FUN_142432410).
-fn spring_table(d: &[u8], f: u32, m: (usize, usize), sh: impl Fn(Vec3) -> Vec3) -> Option<Vec<(f32, f32)>> {
+fn spring_table(d: &[u8], f: u32, m: (usize, usize), sh: &impl Fn(Vec3) -> Vec3) -> Option<Vec<(f32, f32)>> {
+    let (l, top, bottom) = spring_def(d, f, m, sh)?;
+    l.spring_table(top, bottom, 0.01, 15)
+}
+
+/// The linkage spring_table moves and the spring's line on it: (rods,
+/// body mount, bottom).
+fn spring_def(d: &[u8], f: u32, m: (usize, usize), sh: &impl Fn(Vec3) -> Vec3) -> Option<(crate::suspkin::Linkage, Vec3, crate::suspkin::Bottom)> {
     use crate::suspkin::{Bottom, Linkage};
     let pt = |m: (usize, usize), k: u32| sub(d, m.0, m.1, k).map(|r| sh(v3(d, r.0, r.1)));
     let mut l = Linkage::default();
@@ -942,7 +959,7 @@ fn spring_table(d: &[u8], f: u32, m: (usize, usize), sh: impl Fn(Vec3) -> Vec3) 
         }
         _ => return None,
     };
-    l.spring_table(top, bottom, 0.01, 15)
+    Some((l, top, bottom))
 }
 
 /// EVOVIEW_RIDE_OLD=1: the car at rest as before this port - no rim

@@ -45,6 +45,44 @@
 //!   half track along it against the same point on the chassis
 //!   (0x142428630), and the anti-roll bar on the wheels' heights
 //!   (0x142406040 via vt+0x8).
+//!
+//! With EVOVIEW_RODS_ALL (the default) the front may also be, and either
+//! axle may be, one of the layouts below - every stock car then runs on
+//! the rods, as the game builds every car from ODE bodies and joints
+//! (EVOVIEW_RODS_ALL=0: those cars take the explicit integrator as before;
+//! a list "strut,mlnew,rear" turns on only those):
+//!
+//! - strut (SuspensionStrut: 20260907 ctor FUN_142419fd0, joints
+//!   FUN_14241af50, strut body FUN_14241cbe0, spring FUN_14241d0a0 (vt+0xb8),
+//!   force FUN_14241a7b0 (vt+0xe0); 20261209 ctor FUN_1426aac20, joints
+//!   FUN_1426ab9e0, body FUN_1426ad5f0, spring FUN_1426adab0, force
+//!   FUN_1426ab410): the hub body (0.8 hubMass, 20 kg without one; box 0.2 x
+//!   0.6 x 0.6) on DBall rods carBottomWBR -> tyreBottomWB, carBottomWBF ->
+//!   tyreBottomWB and the tie rod carSteer -> tyreSteer; a strut body (0.2
+//!   hubMass, box 0.05 x 0.5 x 0.2 with its y along the strut) placed 0.1 m
+//!   (0.5 x susp+0x538 = 0.2) down the strut from carStrut, on a slider to
+//!   the hub along carStrut -> tyreStrut (world slot 0xd0, Dec 0xd8:
+//!   SliderJointODE) and a ball to the chassis at carStrut (slot 0xe0, Dec
+//!   0xe8: BallJointODE); all five joints take the suspension's ERP / CFM
+//!   (FUN_14241cb60). The spring's travel is the length carStrut (chassis)
+//!   -> tyreStrut (hub) against its design length, its rate the two
+//!   points' closing speed along that line, and the force (spring +
+//!   damping) pushes the hub at tyreStrut and the chassis at carStrut along
+//!   it - on the hub body, not the strut body;
+//! - strut multilink (SuspensionStrutMultilink: ctor FUN_142421550, joints
+//!   FUN_1424223a0, spring FUN_142424d80): the same, carBottomWBF's rod only
+//!   when it differs from carBottomWBR, and carThrustBall1 (and 2 when it
+//!   differs) -> tyreThrustArm rods after the ball;
+//! - new multilink (SuspensionMLNew: ctor FUN_14242d840, loader
+//!   FUN_1424308f0, coilover FUN_142432410 / attach FUN_1424306d0;
+//!   20261209 loader FUN_1426c0d10, coilover FUN_1426c2c40, attach
+//!   FUN_1426c0af0, force FUN_1426bec10): the hub body (hubMass) on one DBall
+//!   rod per link (ball_car -> ball_Tyre) and two per arm (ball_car_1 / _2
+//!   -> ball_tyre), the is_toe link the rack's; the coilover from
+//!   car_coilover (chassis) to bottom_coilover on the hub, or - when a link
+//!   or arm has has_coilover_attached - to the point riding that link at
+//!   its design fraction along it and offset sideways (as the wishbone
+//!   coilover's), the force on the hub at that point.
 
 use crate::carphys::{Geometry, Layout, SuspKind};
 use crate::ode::joints::{JointKind, PARAM_CFM, PARAM_ERP};
@@ -81,6 +119,10 @@ enum Spring {
     /// the axle's: from `at` on the axle body (its frame) to `base` on the
     /// chassis (CG frame), along the chassis' up
     Axle { at: Vec3, base: Vec3 },
+    /// from `top` (body) to `bot` on the hub (its frame): the strut's
+    /// carStrut -> tyreStrut, the new multilink's car_coilover ->
+    /// bottom_coilover; `rest` the design length
+    Hub { top: Vec3, bot: Vec3, rest: f32 },
 }
 
 struct Link {
@@ -108,6 +150,10 @@ struct Link {
     yaw: Option<f32>,
     /// the anti-roll bar works on the wheel centres, not the spring line
     arb_wheel: bool,
+    /// the steering axis' upper end on the chassis (its frame): the
+    /// strut's top mount (vt+0xb0, 20260907 FUN_14241c0b0: the hub's
+    /// tyreBottomWB -> the chassis' carStrut); None: ball_up on the hub
+    kp_top: Option<Vec3>,
 }
 
 /// One corner as the tyre and spring code need it this substep.
@@ -192,6 +238,57 @@ pub fn torsion_split_old() -> bool {
     crate::envc::var_os("EVOVIEW_TORSION_SPLIT_OLD").is_some()
 }
 
+/// EVOVIEW_RODS_ALL: which of the layouts the rods rig did not build
+/// before it builds now - "strut" (strut and strut multilink), "mlnew"
+/// (the new multilink), "rear" (a trailing arm, old multilink or axle rear
+/// behind a strut / new multilink front). Unset or 1: all; 0: none (the
+/// cars take the explicit integrator as before); else a comma list.
+pub fn rods_all(kind: &str) -> bool {
+    match crate::envc::var("EVOVIEW_RODS_ALL") {
+        Err(_) => true,
+        Ok(v) => v == "1" || (v != "0" && v.split(',').any(|x| x.trim() == kind)),
+    }
+}
+
+/// The steering axis' upper end: on the chassis (the strut's top mount) or
+/// on the hub (the new multilink's upper virtual ball), wheel-relative.
+#[derive(Clone, Copy)]
+enum KpUp {
+    Body(Vec3),
+    Hub(Vec3),
+}
+
+/// A strut, strut multilink or new multilink the rods can build (see the
+/// module doc): its linkage (rods body -> hub, the strut's slider, the
+/// rack's rod), the spring's line, the steering axis' lower point (hub)
+/// and upper end. None for the other layouts, without their points, or
+/// with that kind switched off (EVOVIEW_RODS_ALL).
+fn generic(g: &Geometry) -> Option<(&crate::suspkin::Linkage, Vec3, crate::suspkin::Bottom, Vec3, KpUp)> {
+    let Some(crate::suspkin::Def::Rods(l)) = g.kin.as_deref() else { return None };
+    let (top, bot) = g.coil_line?;
+    if !l.ok() || l.tie.is_none() {
+        return None;
+    }
+    match g.kind {
+        SuspKind::Strut if rods_all("strut") => {
+            let (st, _) = l.slider?;
+            // the steering axis (vt+0xb0): tyreBottomWB -> carStrut; the
+            // strut multilink's from the two lower links' closest approach
+            // (20260907 0x142423b40)
+            let low = match g.thrust {
+                Some([(a0, a1), (b0, b1)]) => crate::carphys::closest_mid(a0, a1, b0, b1),
+                None => g.low?.2,
+            };
+            Some((l, top, bot, low, KpUp::Body(st)))
+        }
+        SuspKind::MultiLink if g.layout.is_none() && rods_all("mlnew") => {
+            let (lo, up) = g.ml_new?;
+            Some((l, top, bot, lo, KpUp::Hub(up)))
+        }
+        _ => None,
+    }
+}
+
 pub struct Links {
     w: World,
     body: BodyId,
@@ -204,6 +301,9 @@ pub struct Links {
     /// taken off the chassis body)
     arms: Vec<BodyId>,
     arm_mass: f32,
+    /// the strut bodies: (body, corner, carStrut on the chassis, tyreStrut
+    /// on the hub, its rotation against the chassis at build)
+    struts: Vec<(BodyId, usize, Vec3, Vec3, Quat)>,
     /// the axle's torque reaction (AxleSuspensionData f7) when the rear is
     /// one
     torque_reaction: Option<f32>,
@@ -246,6 +346,20 @@ impl Links {
     /// runs on the explicit integrator.
     pub fn layouts_ok(geo: [&Geometry; 2]) -> bool {
         let dw = |g: &Geometry| g.kind == SuspKind::DoubleWishbone && g.low.is_some() && g.up.is_some() && g.steer.is_some();
+        if !dw(geo[0]) {
+            // a strut or new multilink front (EVOVIEW_RODS_ALL), and behind
+            // it anything the rods build
+            let rear_ok = |g: &Geometry| match g.layout.as_deref() {
+                Some(Layout::Trailing { top, bottom, .. }) => g.kind == SuspKind::TrailingArm && g.hinge.is_some() && (*top - *bottom).length() > 1e-4,
+                Some(Layout::MultiLink(l)) => g.kind == SuspKind::MultiLink && l.len() >= 5,
+                Some(Layout::Axle { links, .. }) => g.kind == SuspKind::Axle && links.len() >= 4,
+                None => false,
+            };
+            return generic(geo[0]).is_some() && (dw(geo[1]) || generic(geo[1]).is_some() || (rods_all("rear") && rear_ok(geo[1])));
+        }
+        if generic(geo[1]).is_some() {
+            return true;
+        }
         let rear_ok = |g: &Geometry| match g.layout.as_deref() {
             Some(Layout::Trailing { top, bottom, .. }) => g.kind == SuspKind::TrailingArm && g.hinge.is_some() && (*top - *bottom).length() > 1e-4,
             Some(Layout::MultiLink(l)) => g.kind == SuspKind::MultiLink && l.len() >= 5,
@@ -341,6 +455,7 @@ impl Links {
             b
         };
         let (mut arms, mut arm_mass) = (Vec::new(), 0.0f32);
+        let mut struts: Vec<(BodyId, usize, Vec3, Vec3, Quat)> = Vec::new();
         // the axle body, shared by both rear wheels
         let axle = match geo[1].layout.as_deref().filter(|_| !dw(geo[1])) {
             Some(Layout::Axle { mass, links, .. }) => {
@@ -370,7 +485,7 @@ impl Links {
             // trailing arm 0x142428b90, the multilink 0x14241eaf0, the
             // wishbone 0x142421550 ..)
             let chassis = if k >= 2 { rear_body } else { body };
-            let mut l = Link { hub: body, off: Vec3::ZERO, tie: None, href, tie_body: Vec3::ZERO, rack_per_rad: 0.0, ball_up: Vec3::Y * 0.1, ball_low: -Vec3::Y * 0.1, spring: Spring::Wheel, x_static: x_static[k], mr: mr[k / 2].max(1e-3), toe_x: 0.0, tie_side: 1.0, yaw: None, arb_wheel: false };
+            let mut l = Link { hub: body, off: Vec3::ZERO, tie: None, href, tie_body: Vec3::ZERO, rack_per_rad: 0.0, ball_up: Vec3::Y * 0.1, ball_low: -Vec3::Y * 0.1, spring: Spring::Wheel, x_static: x_static[k], mr: mr[k / 2].max(1e-3), toe_x: 0.0, tie_side: 1.0, yaw: None, arb_wheel: false, kp_top: None };
             // rack per radian: turning the hub by dθ about the axis K..kd
             // moves the toe rod's hub end by dθ kd x (P8 - K); its body end
             // slides on x to keep the rod's length
@@ -378,6 +493,90 @@ impl Links {
                 let rod_v = p8 - p6;
                 if rod_v.x.abs() > 1e-4 { rod_v.dot(kd.cross(p8 - kb)) / rod_v.x } else { 0.0 }
             };
+            if let Some((lk, top, bot, kp_low, kp_up)) = generic(g).filter(|_| !dw(g)) {
+                let hub = box_body(&mut w, m_unsprung[k / 2], Vec3::new(0.2, 0.6, 0.6), href);
+                let tie_i = lk.tie.unwrap();
+                // the game's order: the rods up to the tie rod, the strut's
+                // slider and ball, then the rest (the strut multilink's
+                // thrust rods; the new multilink's links and arms in order)
+                let mut tie = None;
+                let mut after = Vec::new();
+                for (i, &(car, tyre)) in lk.rods.iter().enumerate() {
+                    if lk.slider.is_some() && i > tie_i {
+                        after.push((car, tyre));
+                        continue;
+                    }
+                    let j = rod(&mut w, chassis, hub, pt(car), pt(tyre));
+                    if i == tie_i {
+                        tie = Some(j);
+                    }
+                }
+                if let Some((st, hp)) = lk.slider {
+                    // the strut body (FUN_14241cbe0): 0.2 hubMass (20 kg
+                    // without one), box (0.05, 0.5, 0.2) with its y along
+                    // the strut, 0.1 m down it from the top mount
+                    let (tw, hw) = (pt(st), pt(hp));
+                    let u = (hw - tw).normalize_or_zero();
+                    let zx = u.cross(Vec3::X).normalize_or_zero();
+                    let rot = Quat::from_mat3(&Mat3::from_cols(u.cross(zx), u, zx)).normalize();
+                    let m = 0.2 * if g.hub_mass > 0.0 { g.hub_mass } else { 20.0 };
+                    let sb = box_body(&mut w, m, Vec3::new(0.05, 0.5, 0.2), tw + u * 0.1);
+                    w.body_set_quaternion(sb, &[rot.w as f64, rot.x as f64, rot.y as f64, rot.z as f64]);
+                    arm_mass += m;
+                    struts.push((sb, k, tw, mir(hp), rot));
+                    let sl = w.joint_create_slider(None);
+                    w.joint_attach(sl, Some(sb), Some(hub));
+                    let a = d3(hw - tw);
+                    w.joint_set_slider_axis(sl, a[0], a[1], a[2]);
+                    w.joint_set_slider_param(sl, PARAM_ERP, ERP);
+                    w.joint_set_slider_param(sl, PARAM_CFM, CFM);
+                    let ba = w.joint_create_ball(None);
+                    w.joint_attach(ba, Some(chassis), Some(sb));
+                    let t = d3(tw);
+                    w.joint_set_ball_anchor(ba, t[0], t[1], t[2]);
+                    w.joint_set_erp_cfm_param(ba, PARAM_ERP, ERP);
+                    w.joint_set_erp_cfm_param(ba, PARAM_CFM, CFM);
+                    for (car, tyre) in after {
+                        rod(&mut w, chassis, hub, pt(car), pt(tyre));
+                    }
+                }
+                let (t0, t1) = lk.rods[tie_i];
+                let kb = pt(kp_low);
+                let ku = match kp_up {
+                    KpUp::Body(p) | KpUp::Hub(p) => pt(p),
+                };
+                let spring = match bot {
+                    crate::suspkin::Bottom::Hub(p) => Spring::Hub { top: pt(top), bot: mir(p), rest: (pt(top) - pt(p)).length() },
+                    crate::suspkin::Bottom::OnRod { a, h, p } => arm_spring(pt(top), pt(a), pt(h), mir(h), pt(p)),
+                };
+                return Link {
+                    hub,
+                    off: Vec3::ZERO,
+                    tie,
+                    href,
+                    tie_body: pt(t0),
+                    rack_per_rad: rpr(kb, (ku - kb).normalize_or_zero(), pt(t0), pt(t1)),
+                    ball_up: match kp_up {
+                        KpUp::Body(p) | KpUp::Hub(p) => mir(p),
+                    },
+                    ball_low: mir(kp_low),
+                    spring,
+                    x_static: x_static[k],
+                    mr: mr[k / 2].max(1e-3),
+                    toe_x: 0.0,
+                    // FUN_14241cea0 / FUN_142432290: sign of the rack rod's
+                    // hub end z (0 at 0)
+                    tie_side: sign0(t1.z),
+                    yaw: None,
+                    // the bar on the wheel centres for every layout
+                    // (FUN_142406040 reads each suspension's wheel frame)
+                    arb_wheel: true,
+                    kp_top: match kp_up {
+                        KpUp::Body(p) => Some(pt(p)),
+                        KpUp::Hub(_) => None,
+                    },
+                };
+            }
             if k >= 2 && !dw(g) {
                 match g.layout.as_deref() {
                     Some(Layout::Trailing { top, bottom, car_steer, tyre_steer, steer_to_body }) => {
@@ -452,18 +651,7 @@ impl Links {
             let rack_per_rad = rpr(kb, kd, p6, p8);
             let spring = match g.coil {
                 None => Spring::Wheel,
-                Some((top, bot)) => {
-                    let a = 0.5 * (pt(l0) + pt(l1));
-                    let b = pt(lb);
-                    let p9 = pt(bot);
-                    let ab = b - a;
-                    let len = ab.length().max(1e-4);
-                    let t = (p9 - a).dot(ab) / (len * len);
-                    let r = (p9 - a) - ab * t;
-                    let d = r.length();
-                    let (d, perp) = if d <= 1e-5 { (0.0, Vec3::ZERO) } else { (d, r / d) };
-                    Spring::Arm { top: pt(top), a, b: mir(lb), t, d, perp, len, rest: (pt(top) - p9).length() }
-                }
+                Some((top, bot)) => arm_spring(pt(top), 0.5 * (pt(l0) + pt(l1)), pt(lb), mir(lb), pt(bot)),
             };
             // the anti-roll bar (FUN_142406040, Dec FUN_142697a20) pushes
             // k x the wheel centres' height difference on each hub at its
@@ -471,7 +659,7 @@ impl Links {
             // the coilover corners too (EVOVIEW_ARB_COIL_OLD=1: k x the
             // coilover travel difference on the spring's line)
             let arb_wheel = matches!(spring, Spring::Arm { .. }) && !Links::arb_coil_old();
-            Link { hub, off: Vec3::ZERO, tie: Some(tie), href, tie_body: p6, rack_per_rad, ball_up: mir(ub), ball_low: mir(lb), spring, x_static: x_static[k], mr: mr[k / 2].max(1e-3), toe_x: 0.0, tie_side: if t1.z < 0.0 { -1.0 } else { 1.0 }, yaw: None, arb_wheel }
+            Link { hub, off: Vec3::ZERO, tie: Some(tie), href, tie_body: p6, rack_per_rad, ball_up: mir(ub), ball_low: mir(lb), spring, x_static: x_static[k], mr: mr[k / 2].max(1e-3), toe_x: 0.0, tie_side: if t1.z < 0.0 { -1.0 } else { 1.0 }, yaw: None, arb_wheel, kp_top: None }
         });
         // the chassis weighs the car less the hubs (rigcar); the arms hang
         // on it as their own bodies
@@ -513,7 +701,7 @@ impl Links {
                 println!("LINK geometry {}: roll centre {:.3} m over the ground, instant centre {:?}", ["front", "rear"][ax], roll_centre(geo[ax], anchor[ax * 2] - cg_local, radius[ax]).0, roll_centre(geo[ax], anchor[ax * 2] - cg_local, radius[ax]).1);
             }
         }
-        Some(Links { w, body, torsion, fuel, link, arms, arm_mass, torque_reaction, drive_torque: 0.0, last: (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO) })
+        Some(Links { w, body, torsion, fuel, link, arms, arm_mass, struts, torque_reaction, drive_torque: 0.0, last: (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO) })
     }
 
     /// The chassis body corner k's linkage hangs on.
@@ -534,6 +722,26 @@ impl Links {
     /// "fuel" / "hub k" / "axle" / "arm k", mass, centre (world), inertia
     /// about it in the world frame); the main body first.
     #[cfg(test)]
+    /// The strut joints' errors (test): per strut, the hub's turn off the
+    /// strut body's as built (deg), the hub's tyreStrut off the strut's line
+    /// (mm), and the strut ball's gap (mm).
+    #[cfg(test)]
+    pub fn strut_test(&self) -> Vec<(usize, f32, f32, f32)> {
+        self.struts.iter().map(|&(sb, k, top, hp, rot)| {
+            let (cg, q, ..) = self.get(self.chassis(k));
+            let (sp, sq, ..) = self.get(sb);
+            let (bp, hq, ..) = self.get(self.link[k].hub);
+            let rel = (sq * rot.inverse()).inverse() * hq;
+            let ang = 2.0 * rel.xyz().length().min(1.0).asin();
+            let u = sq * Vec3::Y;
+            let h = bp + hq * hp;
+            let off = (h - sp) - u * (h - sp).dot(u);
+            let top_w = cg + q * top;
+            let ball = sp + sq * (rot.inverse() * (top - (top + (hp + self.link[k].href - top).normalize_or_zero() * 0.1)));
+            (k, ang.to_degrees(), off.length() * 1e3, (ball - top_w).length() * 1e3)
+        }).collect()
+    }
+
     pub fn bodies_test(&self) -> Vec<(String, f64, glam::DVec3, glam::DMat3)> {
         let one = |name: String, b: BodyId| {
             let bb = &self.w.bodies[b];
@@ -559,6 +767,9 @@ impl Links {
         }
         for (k, &a) in self.arms.iter().enumerate() {
             v.push(one(format!("arm {}", k + 2), a));
+        }
+        for &(b, k, ..) in &self.struts {
+            v.push(one(format!("strut {k}"), b));
         }
         v
     }
@@ -620,6 +831,15 @@ impl Links {
             let k = 2 + i.min(1);
             self.put(arm, cg + q * (self.link[k].href + Vec3::Y * up[k]), q, Vec3::ZERO, Vec3::ZERO);
         }
+        // each strut body on its line from the top mount to the hub's
+        // tyreStrut, 0.1 m down it, turned from its build by the least turn
+        // that brings its y onto that line
+        for (sb, k, top, hp, rot) in self.struts.clone() {
+            let hw = self.link[k].href + Vec3::Y * up[k] + hp;
+            let u = (hw - top).normalize_or_zero();
+            let turn = Quat::from_rotation_arc(rot * Vec3::Y, u);
+            self.put(sb, cg + q * (top + u * 0.1), q * (turn * rot), Vec3::ZERO, Vec3::ZERO);
+        }
         self.put(self.body, cg, q, Vec3::ZERO, Vec3::ZERO);
         if let Some(r) = self.torsion.as_ref().map(|t| t.rear) {
             self.put(r, cg, q, Vec3::ZERO, Vec3::ZERO);
@@ -639,7 +859,7 @@ impl Links {
     /// every body but the main chassis body, once each
     fn others(&self) -> Vec<BodyId> {
         let mut v: Vec<BodyId> = Vec::new();
-        for b in self.link.iter().map(|l| l.hub).chain(self.arms.iter().copied()).chain(self.torsion.as_ref().map(|t| t.rear)).chain(self.fuel.map(|f| f.0)) {
+        for b in self.link.iter().map(|l| l.hub).chain(self.arms.iter().copied()).chain(self.struts.iter().map(|s| s.0)).chain(self.torsion.as_ref().map(|t| t.rear)).chain(self.fuel.map(|f| f.0)) {
             if !v.contains(&b) {
                 v.push(b);
             }
@@ -771,7 +991,10 @@ impl Links {
             let rot = l.yaw.map_or(hr, |y| hr * Mat3::from_rotation_y(y));
             let href = cg + r * l.href;
             let kb = bp + hr * l.ball_low;
-            let kd = (hr * (l.ball_up - l.ball_low)).normalize_or_zero();
+            let kd = match l.kp_top {
+                Some(t) => (cg + r * t - kb).normalize_or_zero(),
+                None => (hr * (l.ball_up - l.ball_low)).normalize_or_zero(),
+            };
             let mut kn = Kin {
                 hub: hp,
                 rot,
@@ -822,6 +1045,21 @@ impl Links {
                         // the whole force on the hub body at the arm point
                         kn.bottom = bot;
                     }
+                    kn.per_wheel = 1.0 / l.mr;
+                }
+                Spring::Hub { top, bot, rest } => {
+                    // the strut / new multilink coilover (FUN_14241d0a0 /
+                    // FUN_142432410): rest - |top - bottom|, its closing
+                    // speed along the line
+                    let tw = cg + r * top;
+                    let bw = hp + hr * bot;
+                    let ax = (tw - bw).normalize_or_zero();
+                    kn.travel = l.x_static + (rest - (tw - bw).length()) / l.mr;
+                    kn.rate = (pv(bw, bp, bv, hw) - pv(tw, cg, v, w)).dot(ax) / l.mr;
+                    kn.top = tw;
+                    kn.bottom = bw;
+                    kn.axis = ax;
+                    kn.pivot = tw;
                     kn.per_wheel = 1.0 / l.mr;
                 }
                 Spring::Axle { at, base } => {
@@ -891,6 +1129,21 @@ impl Links {
         self.last = self.get(self.body);
         self.last
     }
+}
+
+/// A coilover from `top` (body) to the point riding the line `a` (body) ->
+/// `b` (its hub end; `b_hub` in the hub's frame) at its design place `p9`:
+/// the fraction t along the line and the offset d off it, in a direction
+/// fixed in the body (20260907 FUN_142432410 / FUN_1424306d0, the wishbone
+/// coilover's FUN_1424362e0).
+fn arm_spring(top: Vec3, a: Vec3, b: Vec3, b_hub: Vec3, p9: Vec3) -> Spring {
+    let ab = b - a;
+    let len = ab.length().max(1e-4);
+    let t = (p9 - a).dot(ab) / (len * len);
+    let r = (p9 - a) - ab * t;
+    let d = r.length();
+    let (d, perp) = if d <= 1e-5 { (0.0, Vec3::ZERO) } else { (d, r / d) };
+    Spring::Arm { top, a, b: b_hub, t, d, perp, len, rest: (top - p9).length() }
 }
 
 /// the fuel body's box side (m) and its least mass (kg): 20261209
