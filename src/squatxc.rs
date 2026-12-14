@@ -57,7 +57,7 @@ fn cars() -> Vec<String> {
         .unwrap_or_else(|_| ["ks_porsche_718_cayman_gt4_rs", "ks_porsche_718_cayman_gt4_cs_mr", "ks_bmw_m4_gt3", "ks_mazda_mx5_na"].map(str::to_string).to_vec())
 }
 
-fn d3(v: Vec3) -> DVec3 {
+pub(super) fn d3(v: Vec3) -> DVec3 {
     DVec3::new(v.x as f64, v.y as f64, v.z as f64)
 }
 
@@ -67,7 +67,7 @@ fn d3(v: Vec3) -> DVec3 {
 /// the mode (tyre+0xaa8) and the driven flag (tyre+0x8d8). Returns the
 /// hub's torque (torque1) and the chassis' (torque2); the force itself goes
 /// on the hub's centre either way.
-fn game_split(rot: DMat3, a: f64, hub: DVec3, at: DVec3, f: DVec3, mode: i32, driven: bool) -> (DVec3, DVec3) {
+pub(super) fn game_split(rot: DMat3, a: f64, hub: DVec3, at: DVec3, f: DVec3, mode: i32, driven: bool) -> (DVec3, DVec3) {
     // vt+8: the hub's transform times a rotation by +0xa8 about (0, 0, 1)
     let (s, c) = a.sin_cos();
     let rz = DMat3::from_cols(DVec3::new(c, s, 0.0), DVec3::new(-s, c, 0.0), DVec3::new(0.0, 0.0, 1.0));
