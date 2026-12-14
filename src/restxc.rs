@@ -127,8 +127,24 @@ fn restxc_diag() {
         let k_env = (0.25 / DT).round() as usize;
         let (mut ev, mut ew, mut exv, mut ewl, mut last_sign, mut flips) = (0.0f32, 0.0f32, [0.0f32; 4], Vec3::ZERO, [0i8; 3], [0u32; 3]);
         let env = crate::envc::var_os("EVOVIEW_REST_ENV").is_some();
+        // EVOVIEW_REST_TRACE=k,t0,t1: corner k every step between t0 and t1
+        let trace: Option<(usize, f32, f32)> = crate::envc::var("EVOVIEW_REST_TRACE").ok().and_then(|s| {
+            let v: Vec<f32> = s.split(',').filter_map(|x| x.parse().ok()).collect();
+            (v.len() == 3).then(|| (v[0] as usize, v[1], v[2]))
+        });
         run(&p, name, &g, secs, |t, rc| {
             i += 1;
+            if let Some((k, t0, t1)) = trace.filter(|tr| t >= tr.1 && t <= tr.2) {
+                let c = &rc.c[k];
+                let rt = rc.rot().transpose();
+                let (rel, relw, vcp) = rc.links.as_ref().map_or((Vec3::ZERO, Vec3::ZERO, Vec3::ZERO), |l| {
+                    let kk = l.kin();
+                    let cp = c.contact.unwrap_or(kk[k].hub);
+                    (rt * (kk[k].v - (rc.v + rc.w.cross(kk[k].hub - rc.cg))), rt * (kk[k].w - rc.w), rt * (kk[k].v + kk[k].w.cross(cp - kk[k].hub)))
+                });
+                let _ = (t0, t1);
+                println!("TR t {t:.4} x {:+.5} xv {:+.4} s {:+.0} fz {:.0} d {:.5} fx {:+.0} fy {:+.0} ta {:+.5} sr {:+.5} om {:+.3} rel {:+.4} {:+.4} {:+.4} w {:+.3} {:+.3} {:+.3} vc {:+.4} {:+.4} {:+.4} | v {:+.4} {:+.4} {:+.4}", c.x, c.xv, c.dbg_susp[0], c.fz, c.defl, c.fx, c.fy, c.relax_ta, c.relax_sr, c.omega, rel.x, rel.y, rel.z, relw.x, relw.y, relw.z, vcp.x, vcp.y, vcp.z, rc.v.x, rc.v.y, rc.v.z);
+            }
             if env {
                 let wl = rc.rot().transpose() * rc.w;
                 ev = ev.max(rc.v.length());
@@ -157,7 +173,15 @@ fn restxc_diag() {
                             Some(kk) => ((rc.v + rc.w.cross(kk[k].href - rc.cg)).y, kk[k].v.y),
                             None => (0.0, 0.0),
                         };
-                        cs += &format!(" [x {:+.4} s {:.0} c {:.0} fz {:.0} d {:.4} vb {:+.4} vh {:+.4}]", c.x, c.dbg_susp[0], c.dbg_susp[1], c.fz, c.defl, bv, hv);
+                        // the spring side's slope at the wheel (coil +
+                        // helper + stops; N/m) and the hub's mass
+                        let ax = k / 2;
+                        let fw = |x: f32| {
+                            let (cx, m) = rc.spring_tab[ax].as_deref().map_or((x * rc.mr[ax], rc.mr[ax]), |t| crate::suspkin::comp_at(t, x));
+                            rc.coil[ax].force(cx, 0.0).0 * m
+                        };
+                        let ks = (fw(c.x + 1e-4) - fw(c.x - 1e-4)) / 2e-4;
+                        cs += &format!(" [x {:+.4} s {:.0} ks {:.0} kt {:.0} mh {:.1} c {:.0} fz {:.0} d {:.4} vb {:+.4} vh {:+.4}]", c.x, c.dbg_susp[0], ks, c.tyre_k, rc.m_unsprung[ax], c.dbg_susp[1], c.fz, c.defl, bv, hv);
                     }
                     let (f, u) = (rc.rot() * Vec3::Z, rc.rot() * Vec3::Y);
                     println!("ENVC{cs} cg {:+.5} {:+.5} {:+.5} fw {:+.6} {:+.6} {:+.6} up {:+.6} {:+.6} {:+.6}", rc.cg.x, rc.cg.y, rc.cg.z, f.x, f.y, f.z, u.x, u.y, u.z);

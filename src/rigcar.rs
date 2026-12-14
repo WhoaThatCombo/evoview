@@ -3603,6 +3603,9 @@ impl RigCar {
         // time without the engine's share, and the speeds the step started at
         let pair_new = !axle_diff_old() && self.awd.is_none();
         let mut om_tyre = [0.0f32; 4];
+        // which wheels the brake held at a standstill this step (the game's
+        // lock latch, tyre+0x3f8)
+        let mut held = [false; 4];
         let om_start: [f32; 4] = std::array::from_fn(|k| self.c[k].omega);
         let mut t_drive = [0.0f32; 4];
         for k in 0..4 {
@@ -4195,6 +4198,7 @@ impl RigCar {
                     let tb = (brakes[k] + rr) * dt / iw;
                     let om_free = om;
                     om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
+                    held[k] = om == 0.0;
                     if pair_new && shares[k] > 0.0 {
                         // the same step on the tyre's inertia alone
                         let it = t.inertia;
@@ -4408,6 +4412,27 @@ impl RigCar {
                 let (wl, wr) = axle_pair(self.diff.kind, lock, m, om_tyre[lk] - om_tyre[rk], d0, tl, tr, tl_inertia, dt);
                 self.c[lk].omega = wl;
                 self.c[rk].omega = wr;
+                // After the diff the game checks the driven pair (20261209
+                // FUN_1425464e0, 20260907 FUN_1422e4930, both called from the
+                // driveline step right after the diff): with both wheels
+                // latched by their brakes, the torque into the axle (the
+                // clutch's slip torque with the engine let go, drivetrain
+                // +0x2d8 set) no more than the two brakes hold
+                // (max(handbrake, ABS x brake) each) and the car at 1 m/s or
+                // less (car+0x8f2c), it zeroes the box input and both wheel
+                // shafts; with the engine coupled it leaves them. Without it
+                // the diff's lock, taken at the speed difference the step
+                // started with, kicks the held pair apart each step and back
+                // the next - a limit cycle at the step rate once one 3 ms
+                // kick passes the diff's 0.1 rad/s snap band (the Dallaras at
+                // EVOVIEW_RIG_SUB=1). EVOVIEW_PAIR_HOLD_OLD=1: no zeroing.
+                if held[lk] && held[rk] && !locked_now && !pair_hold_old() && self.v.length() <= 1.0 && t_axle.abs() <= brakes[lk] + brakes[rk] {
+                    self.c[lk].omega = 0.0;
+                    self.c[rk].omega = 0.0;
+                    if let Some(t) = self.torsion.as_mut() {
+                        t.offset = 0.0;
+                    }
+                }
             } else {
                 let lock = elsd(if lk < 2 { 0 } else { 2 }, &self.diff, t_axle, self.diff.lock_dw(t_axle, tl, tr, dw)) * diff_scale();
                 if self.diff.kind == crate::evophys::DiffKind::Lsd && crate::evophys::diff_thermal_on() {
@@ -8315,6 +8340,13 @@ pub fn wake_factor(wakes: &[Wake], at: Vec3) -> f32 {
 pub fn axle_diff_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_AXLE_DIFF_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_PAIR_HOLD_OLD=1: the driven pair keeps the diff's kick while
+/// both brakes hold it at a standstill (the game zeroes it, FUN_1425464e0).
+pub fn pair_hold_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_PAIR_HOLD_OLD").is_ok_and(|v| v != "0"))
 }
 
 /// evoview's old 2WD axle diff: `om_l` / `om_r` the wheels after their own
