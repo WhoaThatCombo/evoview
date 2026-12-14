@@ -328,6 +328,12 @@ pub struct Inputs {
     pub fuel_l: f32,
     pub water_c: f32,
     pub oil_c: f32,
+    /// per corner (LF RF LR RR), the wheel drawn from the physics instead
+    /// of the travel / steer model (wheeldraw.rs): the car-space transform,
+    /// in the drawn body's frame (inp.body is taken back out), that carries
+    /// the wheel from where the mesh has it to where it is drawn - HUB_xx
+    /// and everything under it (rim, tyre, disc, caliper) go with it
+    pub wheel_frames: [Option<Mat4>; 4],
 }
 
 impl Inputs {
@@ -349,6 +355,7 @@ impl Inputs {
             fuel_l: 30.0,
             water_c: 85.0,
             oil_c: 95.0,
+            wheel_frames: [None; 4],
         }
     }
 }
@@ -1285,7 +1292,13 @@ impl Rig {
             let (kp, ka) = c.kingpin;
             let sk = Mat4::from_translation(kp) * Mat4::from_quat(Quat::from_axis_angle(ka, -steer))
                 * Mat4::from_translation(-kp);
-            let hub_w = if c.clip.is_some() {
+            let hub_w = if let Some(d) = inp.wheel_frames.get(ci).copied().flatten() {
+                // from the physics: the hub at its bind (where the mesh's
+                // vertices are), carried to the drawn wheel, the body's
+                // lean taken back out (it goes on every bone at the end):
+                // the hub's skinning matrix is then `d`
+                inp.body.inverse() * d * self.bind[h]
+            } else if c.clip.is_some() {
                 sk * world[h]
             } else {
                 let (d, q) = sample_lut(&c.lut, inp.travel[ci]);

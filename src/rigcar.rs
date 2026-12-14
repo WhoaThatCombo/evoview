@@ -462,9 +462,12 @@ pub struct RigCar {
     /// EVOVIEW_FFBXC_DUMP=<file> records it for the FFB curves)
     pub(crate) rack_rec: Option<Vec<RackRec>>,
     /// a driven wheel's hub takes the whole moment of its road-plane force,
-    /// as main (the default; EVOVIEW_HUB_TORQUE_GAME=1: the game's split,
+    /// as before (EVOVIEW_HUB_TORQUE_GAME=0; default: the game's split,
     /// `hub_moment_split`)
     pub(crate) hub_torque_old: bool,
+    /// a held driven wheel keeps its moment on the hub (default;
+    /// EVOVIEW_M2_HELD=game: the game's split for it too; `m2_held_hub`)
+    pub(crate) m2_held_hub: bool,
     /// the wheel frame's turn about the hub's nose, radians per axle: the
     /// game's susp+0xa8 (20261209 FUN_1426ac6c0 / DW FUN_1426a2860: minus
     /// basic_data staticCamber; the setup's static_camber f5 overwrites it,
@@ -1683,6 +1686,7 @@ impl RigCar {
             ffb_flat_old: crate::envc::var("EVOVIEW_FFB_FLAT_OLD").map_or(false, |v| v == "1"),
             rack_rec: crate::envc::var_os("EVOVIEW_FFBXC_DUMP").map(|_| Vec::new()),
             hub_torque_old: hub_torque_old(),
+            m2_held_hub: m2_held_hub(),
             frame_camber: [0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians()),
             split_rec: None,
             tr_rec: None,
@@ -1879,6 +1883,41 @@ impl RigCar {
     /// on the physics hub.
     pub fn wheel_draw_offset(&self, k: usize) -> Vec3 {
         self.left() * self.draw_dx[k]
+    }
+
+    /// Each corner's wheel frame without its spin (x the axle toward the
+    /// car's left, y up, z forward), against the chassis body (drawing:
+    /// the player's wheel bones, wheeldraw.rs). On the rods the hub body's
+    /// own (Links::kin rot: the steer and toe from the tie rods, the camber
+    /// and caster the joints give through travel, the axle's roll; at the
+    /// design point it is the chassis'); off them the steer + toe the tyre
+    /// step uses (steer_of) and the camber's change from the setup's
+    /// static (as wheel_pose: the linkage table's, else the first-order
+    /// gain and the axle's roll), top outboard +.
+    pub fn wheel_frames_rel(&self) -> [Mat3; 4] {
+        if let Some(l) = self.links.as_ref() {
+            let rt = self.rot().transpose();
+            let kin = l.kin();
+            return [0usize, 1, 2, 3].map(|k| rt * kin[k].rot);
+        }
+        [0usize, 1, 2, 3].map(|k| {
+            let ax = k / 2;
+            let yaw = self.steer_of(k);
+            let dcb = match self.kin_pose(k, self.c[k].x - self.x_ref[k]) {
+                Some((_, cb)) => cb - self.kin_camber[ax],
+                None => {
+                    let x = self.c[k].x - self.x_static[k];
+                    let roll = match self.axle_x.filter(|_| k >= 2) {
+                        Some((_, track)) => ((self.c[k].x - self.c[5 - k].x) / track).atan(),
+                        None => 0.0,
+                    };
+                    self.camber_gain[ax] * x - roll
+                }
+            };
+            // top outboard: toward -x on a right wheel (k even), +x on a left
+            let side = if k % 2 == 1 { -1.0 } else { 1.0 };
+            Mat3::from_rotation_y(yaw) * Mat3::from_rotation_z(side * dcb)
+        })
     }
 
     /// Put the mesh origin at `origin` (on the ground) facing `yaw`, at rest
@@ -4028,7 +4067,12 @@ impl RigCar {
                     // (the probes: under the middle one, which sits 0.1 R
                     // behind the axle)
                     let contact = pc.as_ref().map_or(hub - n * dist, |p| p.at);
-                    let vc = kn.map_or(self.v + self.w.cross(contact - self.cg), |kn| kn.v + kn.w.cross(contact - kn.hub));
+                    let vc = kn.map_or(self.v + self.w.cross(contact - self.cg), |kn| {
+                        // (diagnostic) EVOVIEW_M2_DIAG=vc: a mode-2 driven
+                        // hub's spin-axis rate taken from the chassis
+                        let wv = if m2_diag_vc() && shares[k] > 0.0 && !self.hub_torque_old { kn.w - spin_ax * spin_ax.dot(kn.w - self.w) } else { kn.w };
+                        kn.v + wv.cross(contact - kn.hub)
+                    });
                     let (vl, vt) = (vc.dot(wf), vc.dot(wl));
                     // the rolling radius the slip and the tyre's torque on
                     // the wheel use (tyre+0x470, set in the tyre's main step
@@ -4304,10 +4348,17 @@ impl RigCar {
                         // (the force at the contact). So a driven wheel's
                         // Fx x R is reacted inboard, as through a drive
                         // shaft, and never reaches the linkage.
-                        // Opt-in (EVOVIEW_HUB_TORQUE_GAME=1, see
-                        // hub_torque_old); by default all on the hub
+                        // The default (EVOVIEW_HUB_TORQUE_GAME=0: all on
+                        // the hub, as before). One departure: a driven wheel
+                        // its brake holds at a standstill (braked, spin
+                        // exactly 0 at the step's start, the car at 1 m/s
+                        // or less) keeps the moment on its hub, as an undriven
+                        // one does (EVOVIEW_M2_HELD=game: the game's
+                        // routing for it too; see m2_held_hub)
                         let f_road = wf * hub_fx + wl * hub_fy;
-                        let driven = shares[k] > 0.0 && !self.hub_torque_old;
+                        let held = brakes[k] > 0.0 && self.c[k].omega == 0.0 && v_car <= 1.0;
+                        let held_hub = self.m2_held_hub && held;
+                        let driven = shares[k] > 0.0 && !self.hub_torque_old && !held_hub;
                         let (th, tc) = hub_moment_split(at - hub, f_road, nf * fz, spin_ax, driven);
                         t_hub[k] += th;
                         if k >= 2 && two_bodies {
@@ -4316,7 +4367,7 @@ impl RigCar {
                             t_body += tc;
                         }
                         if let Some(rec) = self.split_rec.as_mut() {
-                            rec.push(SplitRec { k, hub, rot: kn.map_or(r, |kn| kn.rot), spin: spin_ax, at, f_road, f_load: nf * fz, driven, t_hub: th, t_chassis: tc });
+                            rec.push(SplitRec { k, hub, rot: kn.map_or(r, |kn| kn.rot), spin: spin_ax, at, f_road, f_load: nf * fz, driven, game_driven: shares[k] > 0.0, held, brake: brakes[k], fx: o0.fx * re, t_hub: th, t_chassis: tc });
                         }
                     } else {
                         let along = f.dot(up);
@@ -8845,21 +8896,73 @@ pub(crate) struct SplitRec {
     pub at: Vec3,
     pub f_road: Vec3,
     pub f_load: Vec3,
+    /// the split taken as driven (after hub_torque_old and m2_held_hub)
     pub driven: bool,
+    /// the game's driven flag (tyre+0x8d8: the drivetrain drives it)
+    pub game_driven: bool,
+    /// braked, its spin exactly 0 at the step's start, the car at 1 m/s or less
+    /// (held at a standstill)
+    pub held: bool,
+    /// the wheel's brake torque (max(handbrake, ABS x brake)) and the
+    /// patch's Fx x the rolling radius (N m)
+    pub brake: f32,
+    pub fx: f32,
     pub t_hub: Vec3,
     pub t_chassis: Vec3,
 }
 
-/// EVOVIEW_HUB_TORQUE_GAME=1: the game's split (tyre force mode 2,
-/// FUN_14261c810): a driven wheel's moment about its spin axis goes on the
-/// chassis. Off by default (the hub takes the whole
-/// moment - the force at the contact - as main): with it the Mini JCW 1990
-/// held on its brakes on restxc's bank / warp / slope never comes to rest
-/// (the slope oscillation grows, tau -3 s), so something in evoview's held
-/// driven wheel at rest is not yet the game's (see PHYSICS_PARITY.md)
+/// EVOVIEW_HUB_TORQUE_GAME=0: the hub takes a driven wheel's whole moment
+/// (the force at the contact), as before. Default: the game's split (tyre
+/// force mode 2, FUN_14261c810): a driven wheel's moment about its spin
+/// axis goes on the chassis (but see m2_held_hub)
 fn hub_torque_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| !crate::envc::var("EVOVIEW_HUB_TORQUE_GAME").is_ok_and(|v| v != "0"))
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_HUB_TORQUE_GAME").is_ok_and(|v| v == "0"))
+}
+
+/// (diagnostic) EVOVIEW_M2_DIAG=vc: a driven hub's patch speed with the
+/// hub's own rate about its spin axis replaced by the chassis' (the moment
+/// about that axis goes on the chassis in mode 2): the Mini JCW 1990 then
+/// settles on its brakes with the game's routing (see m2_held_hub)
+fn m2_diag_vc() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_M2_DIAG").is_ok_and(|v| v == "vc"))
+}
+
+/// A driven wheel held at a standstill (braked - max(handbrake, ABS x
+/// brake) > 0 - with its spin exactly 0 at the step's start, the car's
+/// speed 1 m/s or less, the bound the game's driven-pair hold FUN_1425464e0
+/// uses: the brake holds it - the implicit spin's Coulomb hold, the game
+/// spin's latch, or the driven pair zeroed) keeps its road force's whole
+/// moment on its hub, as an undriven wheel does (default); EVOVIEW_M2_HELD
+/// =game: the game's mode-2 routing for it too (the part about the spin
+/// axis on the chassis).
+///
+/// NOT the game's: the game's split (20261209 FUN_14261c810, 20260907
+/// FUN_14236b1e0) asks only tyre+0xaa8 (mode, 2 from the Car ctor) and
+/// tyre+0x8d8 (driven, written only by the drivetrain init FUN_1422e3430
+/// from the traction type), never the brake or the latch, and the game
+/// puts the brake torque on no body at all - it lives in the scalar spin
+/// (FUN_142624350 / FUN_14261ca80 call the suspension only for the load,
+/// vt+0x20, the aligning moment, vt+0x28, and this split, vt+0xc8). Why
+/// the departure: the patch's speed is the hub body's point velocity at the
+/// contact (susp vt+0x18), so it includes the hub's own rotation about the
+/// spin axis, while in mode 2 the patch force's moment about that axis
+/// goes on the chassis - the low-speed hold's viscous force no longer
+/// damps that rotation. The rods leave a small solver residual there
+/// (QuickStep at the game's 30 iterations: on the Mini's held front hubs
+/// rms 0.0032 rad/s against the chassis, 0.00065 with the moment on the
+/// hub; 0.00033 at 100 iterations), and through the patch it drives an
+/// 11.5 Hz mode of the held car (body surge and yaw, the rear trailing
+/// arms fore-aft) on the Mini JCW 1990 - the shortest upright of the
+/// fleet's double wishbone fronts, 122 mm between its ball joints (next
+/// SF-25 199) - that grows (restxc: slope tau -3 s). EVOVIEW_RIG_QS_ITERS=100, EVOVIEW_M2_DIAG=vc or this rule each
+/// settle it. Only a car at a standstill on its brakes is affected; a
+/// rolling wheel, or one locked by its brake while the car moves, is the
+/// game's.
+fn m2_held_hub() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !crate::envc::var("EVOVIEW_M2_HELD").is_ok_and(|v| v == "game"))
 }
 
 /// EVOVIEW_DRIVEN_LATCH_OLD=1: a driven wheel keeps its lock latch on the
@@ -9474,3 +9577,6 @@ mod hubtrackxc;
 #[cfg(test)]
 #[path = "toe718xc.rs"]
 mod toe718xc;
+#[cfg(test)]
+#[path = "mode2xc.rs"]
+mod mode2xc;

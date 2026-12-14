@@ -5269,7 +5269,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                             eprintln!("attitude pitch {p:6.2} roll {r:6.2} a_long {:6.2} kmh {:5.1}", td.rig_feed().a_long, td.speed_kmh());
                                         }
                                     }
-                                    let inp = d.inputs(rig);
+                                    let mut inp = d.inputs(rig);
+                                    // the wheels where the physics has them
+                                    // (wheeldraw.rs; EVOVIEW_WHEEL_DRAW_COSMETIC=1:
+                                    // the cosmetic travel / steer model)
+                                    if let Some(td) = opts.track_drive.as_ref() {
+                                        crate::wheeldraw::apply(&mut inp, rig, td, td.body_flat());
+                                    }
                                     Some(rig.pose(&inp))
                                 }
                                 (Some(d), Some(rig)) if drive_mode > 0 => {
