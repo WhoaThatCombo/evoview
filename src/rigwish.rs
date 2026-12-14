@@ -466,9 +466,20 @@ impl Links {
         let mut struts: Vec<(BodyId, usize, Vec3, Vec3, Quat)> = Vec::new();
         // the axle body, shared by both rear wheels
         let axle = match geo[1].layout.as_deref().filter(|_| !dw(geo[1])) {
-            Some(Layout::Axle { mass, links, .. }) => {
-                let c = 0.5 * ((anchor[2] - cg_local) + (anchor[3] - cg_local));
-                let track = (anchor[2].x - anchor[3].x).abs();
+            Some(Layout::Axle { mass, links, half_track, .. }) => {
+                let mut c = 0.5 * ((anchor[2] - cg_local) + (anchor[3] - cg_local));
+                let mut track = (anchor[2].x - anchor[3].x).abs();
+                // the game's axle sits on the centre line, (0, base_y, the
+                // rear axle's z) from the chassis origin, and is as wide as
+                // the data's track (20260907 0x142425e50 / 20261209
+                // FUN_1426b6600: param 0x88 = SuspensionsData track_rear x
+                // 0.5), not the mesh's wheels (AE86 1.385 m against 1.35;
+                // the G 63's mesh rear wheels sit 16 mm off to one side).
+                // EVOVIEW_AXLE_MESH_TRACK=1: the mesh's, as before
+                if !Self::axle_mesh_track() && *half_track > 0.0 {
+                    c.x = 0.0;
+                    track = 2.0 * *half_track;
+                }
                 let b = box_body(&mut w, if *mass > 0.0 { *mass } else { 2.0 * m_unsprung[1] }, Vec3::new(track, 0.2, 0.5), c);
                 // on the rear chassis body when there are two (the axle's
                 // ctor takes car+0x368, else +0x360)
@@ -628,9 +639,19 @@ impl Links {
                         l.tie_side = sign0(tyre.z);
                         return l;
                     }
-                    Some(Layout::Axle { attach, .. }) => {
+                    Some(Layout::Axle { attach, half_track, .. }) => {
                         let (b, c) = axle.unwrap();
-                        let off = Vec3::new(href.x - c.x, 0.0, 0.0);
+                        // the wheels at +-the half track on the axle (vt+0x8,
+                        // 20261209 FUN_1426b8370), the springs at attach x it
+                        let off = if !Self::axle_mesh_track() && *half_track > 0.0 {
+                            // (its design point too: vt+0x60, 20261209
+                            // FUN_1426b7d10, (+-half track, base_y, z))
+                            let off = Vec3::new(half_track.copysign(href.x - c.x), 0.0, 0.0);
+                            l.href = Vec3::new(c.x + off.x, href.y, href.z);
+                            off
+                        } else {
+                            Vec3::new(href.x - c.x, 0.0, 0.0)
+                        };
                         l.hub = b;
                         l.off = off;
                         l.yaw = Some(0.0);
@@ -984,6 +1005,30 @@ impl Links {
     /// corner k's tie-rod travel per radian of wheel angle, m
     pub fn rack_per_rad(&self, k: usize) -> f32 {
         self.link[k].rack_per_rad
+    }
+
+    /// EVOVIEW_AXLE_MESH_TRACK=1: the rear axle centred between the mesh's
+    /// wheels and as wide as they are (before: the data's track)
+    pub fn axle_mesh_track() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| crate::envc::var("EVOVIEW_AXLE_MESH_TRACK").is_ok_and(|v| v == "1"))
+    }
+
+    /// (tests) the pose of the chassis body corner k hangs on
+    pub fn corner_body_pose(&self, k: usize) -> (Vec3, Quat) {
+        let (p, q, _, _) = self.get(self.chassis(k));
+        (p, q)
+    }
+
+    /// (tests) the pose of the body corner k's wheel rides (the axle's)
+    pub fn corner_hub_pose(&self, k: usize) -> (Vec3, Quat) {
+        let (p, q, _, _) = self.get(self.link[k].hub);
+        (p, q)
+    }
+
+    /// whether corner k's wheel rides the rear axle body
+    pub fn on_axle(&self, k: usize) -> bool {
+        self.link[k].yaw.is_some()
     }
 
     /// toe_out_linear per axle (m, toe-out +): the game moves the tie rod's
