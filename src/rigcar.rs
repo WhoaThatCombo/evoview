@@ -454,6 +454,11 @@ pub struct RigCar {
     /// what the rack is made of at each front tyre evaluation (ffbxc;
     /// EVOVIEW_FFBXC_DUMP=<file> records it for the FFB curves)
     pub(crate) rack_rec: Option<Vec<RackRec>>,
+    /// EVOVIEW_HUB_TORQUE_OLD=1: a driven wheel's hub takes the whole moment
+    /// of its road-plane force, as before (see `hub_moment_split`)
+    pub(crate) hub_torque_old: bool,
+    /// each rods / ODE corner's road-plane force split (squatxc), when Some
+    pub(crate) split_rec: Option<Vec<SplitRec>>,
     brakes: Brakes,
     /// each brake's disc and its temperature / wear, ours FR FL RR RL
     /// (EVOVIEW_BRAKE_HEAT=0: off); the session's wear rate
@@ -1633,6 +1638,8 @@ impl RigCar {
             ffb_nraw_old: crate::envc::var("EVOVIEW_FFB_NRAW_OLD").map_or(false, |v| v == "1"),
             ffb_flat_old: crate::envc::var("EVOVIEW_FFB_FLAT_OLD").map_or(false, |v| v == "1"),
             rack_rec: crate::envc::var_os("EVOVIEW_FFBXC_DUMP").map(|_| Vec::new()),
+            hub_torque_old: hub_torque_old(),
+            split_rec: None,
             brake_heat: {
                 let air = env_t("EVOVIEW_AIR_T", 25.0);
                 let on = crate::envc::var("EVOVIEW_BRAKE_HEAT").map_or(true, |v| v != "0");
@@ -3723,6 +3730,15 @@ impl RigCar {
                 None => 0.0,
             };
             let lat = kn.map_or(r * Vec3::X, |kn| kn.rot * Vec3::X);
+            // the wheel frame's spin axis (the game's suspension vt+8: the
+            // hub body turned by its static camber about its nose)
+            let spin_ax = match kn {
+                Some(kn) => {
+                    let (sc, cc) = (if k % 2 == 1 { cb } else { -cb }).sin_cos();
+                    kn.rot * Vec3::X * cc - kn.rot * Vec3::Y * sc
+                }
+                None => lat,
+            };
             let camber_to = |n: Vec3| if k % 2 == 1 { cb } else { -cb } - lat.dot(n).clamp(-1.0, 1.0).asin();
             // the game's contact: three probes across the tread
             let pc = if self.probes {
@@ -4135,7 +4151,39 @@ impl RigCar {
                         // (the rods: at the patch itself, no roll centre)
                         let at = if kn.is_some() { contact } else { contact + n * self.rc_height };
                         f_hub[k] += f;
-                        t_hub[k] += (at - hub).cross(f);
+                        // The game's Car ctor sets car+0x8af8 = 2 (20261209
+                        // 0x14244b0b7; 20260907 car+0x8cf0 = 2 at
+                        // 0x14220a03b, never written again) and the tyre
+                        // copies it (tyre+0xaa8, init FUN_142620920). With
+                        // it the tyre force step (FUN_14261ca80 ->
+                        // FUN_14261c810; 20260907 FUN_14236b450 ->
+                        // FUN_14236b1e0) hands the road-plane force
+                        // (Fx + Fy, not the load) to the suspension's
+                        // vt+0xc8 (DW FUN_1426a17a0, strut FUN_1426ab850,
+                        // axle FUN_1426b7ad0, new multilink FUN_1426befa0:
+                        // all alike) as a force at the hub body's centre
+                        // plus its moment about it (in the wheel frame, vt+8:
+                        // the hub turned by its static camber): on a driven
+                        // wheel (tyre+0x8d8, 20260907 +0x870) the moment's
+                        // part about the frame's x - the spin axis - goes on
+                        // the CHASSIS (susp+8, addTorque vt+0x180), the rest
+                        // on the hub; an undriven wheel's hub takes it all
+                        // (the force at the contact). So a driven wheel's
+                        // Fx x R is reacted inboard, as through a drive
+                        // shaft, and never reaches the linkage.
+                        // EVOVIEW_HUB_TORQUE_OLD=1: all on the hub
+                        let f_road = wf * hub_fx + wl * hub_fy;
+                        let driven = shares[k] > 0.0 && !self.hub_torque_old;
+                        let (th, tc) = hub_moment_split(at - hub, f_road, nf * fz, spin_ax, driven);
+                        t_hub[k] += th;
+                        if k >= 2 && two_bodies {
+                            t_rear += tc;
+                        } else {
+                            t_body += tc;
+                        }
+                        if let Some(rec) = self.split_rec.as_mut() {
+                            rec.push(SplitRec { k, hub, rot: kn.map_or(r, |kn| kn.rot), spin: spin_ax, at, f_road, f_load: nf * fz, driven, t_hub: th, t_chassis: tc });
+                        }
                     } else {
                         let along = f.dot(up);
                         f_hub_u += along;
@@ -8042,9 +8090,9 @@ pub fn steady_test(rc: &mut RigCar) {
                 up = -up;
             }
             let pitch = (rc.rot() * Vec3::Z).y.asin().to_degrees();
-            println!("STEADYAERO {kmh:.0} km/h v {:.1} | body over wheel lines F {:.1} R {:.1} mm | map h F {:.1} R {:.1} mm | aero F {:.0} R {:.0} drag {:.0} N | pitch {:+.3} deg | Fz F {:.0} R {:.0} | hub y F {:.1} R {:.1} mm | rho {:.4} | drag arm {:.3?}",
+            println!("STEADYAERO {kmh:.0} km/h v {:.1} | body over wheel lines F {:.1} R {:.1} mm | map h F {:.1} R {:.1} mm | aero F {:.0} R {:.0} drag {:.0} N | pitch {:+.3} deg | Fz F {:.0} R {:.0} | hub y F {:.1} R {:.1} mm | rho {:.4} | drag arm {:.3?} | wheel-centre track F {:.1} R {:.1} mm",
                 rc.speed() * 3.6, (rc.cg - fm).dot(up) * 1e3, (rc.cg - rm).dot(up) * 1e3, rc.aero_dbg[0], rc.aero_dbg[1], ka[0], ka[1], ka[2], pitch,
-                c[0].fz + c[1].fz, c[2].fz + c[3].fz, fm.y * 1e3, rm.y * 1e3, rc.rho, rc.drag_arm);
+                c[0].fz + c[1].fz, c[2].fz + c[3].fz, fm.y * 1e3, rm.y * 1e3, rc.rho, rc.drag_arm, (c[0].hub - c[1].hub).length() * 1e3, (c[2].hub - c[3].hub).length() * 1e3);
             println!("STEADYRIDE {kmh:.0} km/h {}", ride_fmt(&rc.ride_diag_full()));
             println!("STEADYCOIL {kmh:.0} km/h {} | k {:.0} / {:.0} N/m collar {:.1} / {:.1} mm", rc.coil_diag(), rc.coil[0].k, rc.coil[1].k, rc.coil[0].collar * 1e3, rc.coil[1].collar * 1e3);
         }
@@ -8560,6 +8608,48 @@ pub fn spin_game() -> bool {
 fn ctrl_substep_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_CTRL_SUBSTEP_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// One corner's tyre force on the hub: the moment about the hub's centre of
+/// the road-plane force `f_road` and the load `f_load`, both at `r` from it,
+/// split between the hub and the chassis as the game's tyre force mode 2
+/// does (FUN_14261c810): on a `driven` wheel the road force's moment about
+/// the wheel frame's x (`spin`, unit) goes on the chassis, the rest (and
+/// all of an undriven wheel's) on the hub. Returns (hub, chassis).
+pub(crate) fn hub_moment_split(r: Vec3, f_road: Vec3, f_load: Vec3, spin: Vec3, driven: bool) -> (Vec3, Vec3) {
+    let t_road = r.cross(f_road);
+    let t_load = r.cross(f_load);
+    if driven {
+        let mx = spin * spin.dot(t_road);
+        (t_load + t_road - mx, mx)
+    } else {
+        (t_load + t_road, Vec3::ZERO)
+    }
+}
+
+/// What `hub_moment_split` was given and gave on one corner (squatxc).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SplitRec {
+    pub k: usize,
+    pub hub: Vec3,
+    /// the hub body's rotation (the rods' hub; the chassis' off them)
+    pub rot: Mat3,
+    pub spin: Vec3,
+    pub at: Vec3,
+    pub f_road: Vec3,
+    pub f_load: Vec3,
+    pub driven: bool,
+    pub t_hub: Vec3,
+    pub t_chassis: Vec3,
+}
+
+/// EVOVIEW_HUB_TORQUE_OLD=1: a driven wheel's hub takes the whole moment of
+/// its tyre's road-plane force (the force at the contact), as before; the
+/// game (tyre force mode 2, FUN_14261c810) puts the part about the spin
+/// axis on the chassis
+fn hub_torque_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_HUB_TORQUE_OLD").is_ok_and(|v| v != "0"))
 }
 
 /// EVOVIEW_DRIVEN_LATCH_OLD=1: a driven wheel keeps its lock latch on the
@@ -9159,3 +9249,7 @@ mod suspgeo;
 #[cfg(test)]
 #[path = "rodsall.rs"]
 mod rodsall;
+
+#[cfg(test)]
+#[path = "squatxc.rs"]
+mod squatxc;
