@@ -7926,5 +7926,9 @@ fn wing_calls_per_step() -> usize {
 mod suspxc;
 
 #[cfg(test)]
+#[path = "chassisxc.rs"]
+mod chassisxc;
+
+#[cfg(test)]
 #[path = "suspgeo.rs"]
 mod suspgeo;
