@@ -578,6 +578,15 @@ pub struct FlexBar {
     a: Vec3,
     /// the wheel centre's rise per radian of the arm
     lever: f32,
+    /// the wheel centre from the inner hinge point (data geometry)
+    arm: Vec3,
+}
+
+/// EVOVIEW_FLEXBAR_LINEAR=1: the arm's angle as travel / lever (the
+/// linearised arc), as before
+fn flexbar_linear() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_FLEXBAR_LINEAR").is_some())
 }
 
 impl FlexBar {
@@ -588,13 +597,36 @@ impl FlexBar {
         let (i, e) = g.hinge?;
         let a = (e - i).normalize_or_zero();
         let lever = a.cross(-i).y;
-        (a != Vec3::ZERO && lever.abs() > 0.02).then_some(FlexBar { k, a, lever })
+        (a != Vec3::ZERO && lever.abs() > 0.02).then_some(FlexBar { k, a, lever, arm: -i })
+    }
+
+    /// The arm's angle that lifts the wheel centre by x along the chassis'
+    /// up: on the arc about the hinge (Newton from the linear guess; the
+    /// game's arm is an ODE body hinged there, Sept FUN_142428b90)
+    fn angle(&self, x: f32) -> f32 {
+        let mut phi = x / self.lever;
+        if flexbar_linear() {
+            return phi;
+        }
+        let (a, v) = (self.a, self.arm);
+        // rise(phi) = (a x v).y sin phi + (a (a . v) - v).y (1 - cos phi)
+        let (s1, s2) = (a.cross(v).y, (a * a.dot(v) - v).y);
+        for _ in 0..6 {
+            let (s, c) = phi.sin_cos();
+            let f = s1 * s + s2 * (1.0 - c) - x;
+            let d = s1 * c + s2 * s;
+            if d.abs() < 1e-6 {
+                break;
+            }
+            phi -= f / d;
+        }
+        phi
     }
 
     /// the hub's up axis at travel x (m, + bump), body frame, left side
     /// (body +x) or right
     fn up(&self, x: f32, left: bool) -> Vec3 {
-        let u = Quat::from_axis_angle(self.a, x / self.lever) * Vec3::Y;
+        let u = Quat::from_axis_angle(self.a, self.angle(x)) * Vec3::Y;
         if left { Vec3::new(-u.x, u.y, u.z) } else { u }
     }
 
