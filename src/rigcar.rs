@@ -3720,7 +3720,18 @@ impl RigCar {
                         // % front against 48.2 with its hubs and contacts).
                         // EVOVIEW_EXPL_PATCH_OLD=1: no couple, as before
                         if !expl_patch_old() {
-                            t_body += (contact - hub).cross(up * along);
+                            // EVOVIEW_EXPL_PATCH_AXIS=lon / lat (diagnostic):
+                            // only the contact's offset along the hub's
+                            // forward / sideways axis (the pitch / roll part)
+                            let d = match expl_patch_axis() {
+                                1 => fw * fw.dot(contact - hub),
+                                2 => {
+                                    let s = up.cross(fw);
+                                    s * s.dot(contact - hub)
+                                }
+                                _ => contact - hub,
+                            };
+                            t_body += d.cross(up * along);
                         }
                     }
                     // the aligning moment on the car: the tyre step adds the
@@ -5547,6 +5558,18 @@ impl RigCar {
         }
         Some([0.5 * (h[0] + h[1]), 0.5 * (h[2] + h[3])])
     }
+}
+
+/// EVOVIEW_EXPL_PATCH_AXIS=lon / lat: a diagnostic keeping only the pitch
+/// part (contact ahead of / behind the hub) or the roll part (contact
+/// outboard of it) of the explicit couple; unset = the whole couple.
+fn expl_patch_axis() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match crate::envc::var("EVOVIEW_EXPL_PATCH_AXIS").as_deref() {
+        Ok("lon") => 1,
+        Ok("lat") => 2,
+        _ => 0,
+    })
 }
 
 /// EVOVIEW_EXPL_PATCH_OLD=1: the explicit integrator's tyre load enters the
