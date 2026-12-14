@@ -1274,8 +1274,17 @@ impl TrackDrive {
         self.r = 0.0;
         self.gear = 1;
         self.settle(0.0);
+        // the rigid-body car square to the ground under its corners, as
+        // the game's Car::forcePosition (EVOVIEW_PLACE_OLD=1: level)
+        let tilt = if place_old() { None } else { ground_frame(&self.ground, self.pos, yaw, self.footprint(), self.slot.centres.map(|c| (c.x, c.z))) };
         if let Some((rc, acc)) = self.rig.as_mut() {
-            rc.place(self.pos, yaw);
+            match tilt {
+                Some((o, q)) => {
+                    self.pos = o;
+                    rc.place_q(o, q);
+                }
+                None => rc.place(self.pos, yaw),
+            }
             *acc = 0.0;
         }
         self.sync_rig();
@@ -2052,6 +2061,83 @@ pub fn racing_line_layout(pkg: &std::path::Path, track: &str, layout: Option<&st
         });
     });
     pts
+}
+
+/// EVOVIEW_PLACE_OLD=1: a placed car stands level at the probe height
+/// under its origin (evoview's old placement) instead of square to the
+/// ground under its corners (ground_frame).
+pub fn place_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_PLACE_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// How the game sets a car down (Car::forcePosition, 20261209
+/// FUN_14247ceb0, 20260907 0x142239590 - every teleport, back-to-track
+/// and the end of the forced flat plane go through it): four rays
+/// straight down (0, -1, 0) from the bottom corners of the car's bounds
+/// (car+0x8abc..0x8ad0, the collision hull's box: "Car bounds L: W:",
+/// FUN_14246ac60), started twice the box's height above them. When all
+/// four hit, the body's axes come from the hits (FUN_142465490 /
+/// 20260907 FUN_142223370): side = the mean of (left - right) over the
+/// front and rear pairs, forward = the mean of (front - rear) over the two
+/// sides, up = their cross product - so the car stands square to the
+/// plane of its four corners, keeping its heading. Its centre of mass goes
+/// to the hits' centroid plus, along the new up, the larger of the front
+/// left and rear left hubs' (radius - hub height) in the body
+/// (FUN_142693790): the tyres at the suspension's reference position just
+/// touching. (20260907 used fixed corners (+-1.3, +-2) from 5 m up and put
+/// the body 0.15 m higher, along world y.) A missed ray keeps the
+/// orientation ("Raycast failed using org pos.y").
+///
+/// evoview's version: the corners of `footprint` (half width, front and
+/// rear overhang - the wheel centres plus the bodywork, TrackDrive::
+/// footprint), turned by `yaw` about `at`, probed from 2.4 m over `at`'s
+/// ground height (twice a car's height); the origin goes onto the corners'
+/// plane under `at` (the car keeps its spot; the game's centroid move is
+/// up to the bounds' offset from the centre of mass), moved up or down
+/// until the wheel (`wheels`: their x, z in the car) whose ground stands
+/// highest over that plane touches, and RigCar::place_q stands the static
+/// ride square to it. None when a corner misses: the level placement then.
+pub fn ground_frame(ground: &Ground, at: Vec3, yaw: f32, footprint: (f32, f32, f32), wheels: [(f32, f32); 4]) -> Option<(Vec3, glam::Quat)> {
+    let (hw, zf, zr) = footprint;
+    let qy = glam::Quat::from_rotation_y(yaw);
+    let top = at.y + 2.4;
+    // front left, front right, rear left, rear right (+x is the car's left)
+    let mut p = [Vec3::ZERO; 4];
+    for (k, (x, z)) in [(hw, zf), (-hw, zf), (hw, zr), (-hw, zr)].into_iter().enumerate() {
+        let c = at + qy * Vec3::new(x, 0.0, z);
+        p[k] = Vec3::new(c.x, ground.probe(c.x, c.z, top)?.y, c.z);
+    }
+    let side = ((p[0] - p[1]) + (p[2] - p[3])).normalize_or_zero();
+    let fwd = ((p[0] - p[2]) + (p[1] - p[3])).normalize_or_zero();
+    let up = fwd.cross(side).normalize_or_zero();
+    if up.y < 0.3 {
+        return None;
+    }
+    // square up keeping forward (it holds the heading: front - rear is
+    // along it in plan)
+    let side = up.cross(fwd).normalize();
+    let q = glam::Quat::from_mat3(&glam::Mat3::from_cols(side, up, fwd)).normalize();
+    let c = (p[0] + p[1] + p[2] + p[3]) * 0.25;
+    let plane = |x: f32, z: f32| c.y - (up.x * (x - c.x) + up.z * (z - c.z)) / up.y;
+    let mut y = plane(at.x, at.z);
+    // evoview's own step: the corners' plane cuts under a crest (a 25 m
+    // radius crest buried an M4 GT3's wheels 0.15 m and threw it, 10.7 x
+    // its static load) and floats over a dip, so the car moves along y until
+    // the wheel whose ground stands highest over the plane touches (0 on a
+    // plane)
+    let mut lift = f32::NEG_INFINITY;
+    for (x, z) in wheels {
+        let w = at + q * Vec3::new(x, 0.0, z);
+        let py = plane(w.x, w.z);
+        if let Some(h) = ground.probe(w.x, w.z, py + 1.0) {
+            lift = lift.max(h.y - py);
+        }
+    }
+    if lift.is_finite() {
+        y += lift;
+    }
+    Some((Vec3::new(at.x, y, at.z), q))
 }
 
 /// Where to start: the racing line's first point, heading along it.
@@ -2888,6 +2974,18 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
     let mut trace = crate::envc::var("EVOVIEW_TRACE").ok().filter(|p| !p.is_empty())
         .and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
     let mut trace_next = 0.0f32;
+    // EVOVIEW_DRIVE_RESET_EVERY=<s>: back to the track every s seconds - the
+    // car put down at rest on the line where the driver is (as the game's
+    // reset to track), to test the placement mid-run
+    let reset_every = crate::envc::var("EVOVIEW_DRIVE_RESET_EVERY").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.0);
+    let mut next_reset = reset_every.unwrap_or(f32::INFINITY);
+    // EVOVIEW_PLACE_LOG=1: for 4 s after each placement (the start, a
+    // reset): the peak wheel load against the car's static share m g / 4,
+    // the time any wheel was off the ground, when the body last moved
+    // (|v| or |w| over 0.005) - one PLACE line each, a summary at the end
+    let place_log = crate::envc::var_os("EVOVIEW_PLACE_LOG").is_some();
+    let (mut pl_seen, mut pl_t0, mut pl_peak, mut pl_air, mut pl_rest) = (u32::MAX, -1.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (mut pl_n, mut pl_worst, mut pl_air_sum) = (0u32, 0.0f32, 0.0f32);
     while t < secs {
         let mut c = match driver.as_mut() {
             Some(d) => d.controls(td, dt),
@@ -2898,6 +2996,12 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                 brake: 0.0,
                 steer: if (8.0..9.0).contains(&t) { 1.0 } else { 0.0 },
                 handbrake: (8.0..8.6).contains(&t),
+                analog: false,
+                ..Default::default()
+            },
+            // EVOVIEW_DRIVE_BRAKE: parked on the brakes (where it was put)
+            None if crate::envc::var_os("EVOVIEW_DRIVE_BRAKE").is_some() => Controls {
+                brake: 1.0,
                 analog: false,
                 ..Default::default()
             },
@@ -2919,6 +3023,10 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
         };
         // a scripted drive shifts for itself (EVOVIEW_AUTO_SHIFT=0: not)
         c.auto_box = crate::envc::var("EVOVIEW_AUTO_SHIFT").map_or(true, |v| v != "0");
+        // (not parked: a held brake at rest would select reverse)
+        if driver.is_none() && crate::envc::var_os("EVOVIEW_DRIVE_BRAKE").is_some() {
+            c.auto_box = false;
+        }
         if let Some(p) = probe.as_mut() {
             p.controls(td, t, &mut c);
         }
@@ -2978,6 +3086,41 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                 let yaw = (q.x - p.x).atan2(q.z - p.z);
                 println!("FELL t {t:.1} at ({:.1}, {:.1}, {:.1}): back on the line at ({:.1}, {:.1}, {:.1})", td.pos.x, td.pos.y, td.pos.z, p.x, p.y, p.z);
                 td.place_from(p, yaw, 3.0);
+            }
+            if t >= next_reset {
+                next_reset += reset_every.unwrap_or(f32::INFINITY);
+                let q = d.line[(d.i + 3) % d.line.len()];
+                println!("RESET t {t:.1} at ({:.1}, {:.1}, {:.1}) {:.0} km/h: back on the line at ({:.1}, {:.1}, {:.1})", td.pos.x, td.pos.y, td.pos.z, td.speed_kmh(), p.x, p.y, p.z);
+                td.place_from(p, (q.x - p.x).atan2(q.z - p.z), 3.0);
+            }
+        }
+        if place_log {
+            if let Some((rc, _)) = td.rig.as_ref() {
+                let stat = td.mass_kg() * 9.81 / 4.0;
+                // a new placement cuts the last window short
+                let new = pl_seen != td.placed;
+                if pl_t0 >= 0.0 && (new || t - pl_t0 >= 4.0 || t + dt >= secs) {
+                    let f = rc.forward();
+                    println!("PLACE at t {pl_t0:.1}: peak wheel load {pl_peak:.0} N = {:.2} x m g / 4, off the ground {pl_air:.3} s, last moved {pl_rest:.2} s after (pitch {:.1} roll {:.1} deg)",
+                        pl_peak / stat, f.y.asin().to_degrees(), (-rc.left().y).asin().to_degrees());
+                    pl_n += 1;
+                    pl_worst = pl_worst.max(pl_peak / stat);
+                    pl_air_sum += pl_air;
+                    pl_t0 = -1.0;
+                }
+                if new {
+                    pl_seen = td.placed;
+                    (pl_t0, pl_peak, pl_air, pl_rest) = (t, 0.0, 0.0, 0.0);
+                }
+                if pl_t0 >= 0.0 {
+                    pl_peak = rc.c.iter().map(|c| c.fz).fold(pl_peak, f32::max);
+                    if rc.c.iter().any(|c| !c.on_ground) {
+                        pl_air += dt;
+                    }
+                    if rc.v.length() >= 0.005 || rc.w.length() >= 0.005 {
+                        pl_rest = t - pl_t0;
+                    }
+                }
             }
         }
         if let Some(l) = laps.as_deref_mut() {
@@ -3059,6 +3202,9 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
             fxpk = [0.0; 6];
         }
         t += dt;
+    }
+    if place_log {
+        println!("PLACES {pl_n}: worst peak wheel load {pl_worst:.2} x m g / 4, off the ground {pl_air_sum:.3} s in all");
     }
     crate::simprof::report(sim_steps, sim_allocs);
     if driver.is_some() {
@@ -3281,6 +3427,10 @@ fn recover() -> bool {
     static R: OnceLock<bool> = OnceLock::new();
     *R.get_or_init(|| crate::envc::var("EVOVIEW_LINE_RECOVER").map_or(true, |v| v != "0"))
 }
+
+#[cfg(test)]
+#[path = "placexc.rs"]
+mod placexc;
 
 #[cfg(test)]
 mod tests {
