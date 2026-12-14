@@ -202,6 +202,45 @@ pub struct Ground {
     tagged: Vec<bool>,
     /// EVOVIEW_GROUND_ODE=1: probes through the ODE ray collider
     ode: Option<crate::groundode::OdeGround>,
+    /// the terrain's splat lookup and the surface index of its material 0
+    splat: Option<(std::sync::Arc<crate::terrainsplat::TerrainSplat>, usize)>,
+}
+
+/// The triangle index a heightfield hit reports (no triangle of the meshes).
+const TERRAIN_TI: u32 = u32::MAX;
+
+/// EVOVIEW_SPLAT_CHECK=1: the splat heightfield's height against the
+/// level triangles' (every 997th, at its centre, up to 400), under the
+/// mapping used and mirrored ones - the game's quadrant grid lines up with
+/// evoview's world where the first column is near zero.
+fn splat_check(c: &Collision, t: &crate::terrainsplat::TerrainSplat) {
+    let mut d: [Vec<f32>; 3] = Default::default();
+    let mut n = 0;
+    for (ti, tri) in c.tris.iter().enumerate().step_by(997) {
+        let p = tri.map(|i| Vec3::from(c.verts[i as usize]));
+        let nn = (p[1] - p[0]).cross(p[2] - p[0]);
+        if nn.length_squared() < 1e-9 || nn.y.abs() / nn.length() < 0.9 {
+            continue;
+        }
+        let m = (p[0] + p[1] + p[2]) / 3.0;
+        for (k, (x, z)) in [(m.x, m.z), (m.x, -m.z), (-m.x, m.z)].into_iter().enumerate() {
+            if let Some(h) = t.height(x, z) {
+                d[k].push(h - m.y);
+            }
+        }
+        n += 1;
+        if n >= 400 {
+            break;
+        }
+    }
+    for (k, name) in ["as is", "z mirrored", "x mirrored"].iter().enumerate() {
+        let v = &mut d[k];
+        v.sort_by(|a, b| a.total_cmp(b));
+        let med = v.get(v.len() / 2).copied().unwrap_or(f32::NAN);
+        let within = v.iter().filter(|e| e.abs() < 0.5).count();
+        println!("SPLATCHECK {name}: {} samples, median height - mesh {med:.3} m, {within} within 0.5 m, p10 {:.3} p90 {:.3}",
+                 v.len(), v.get(v.len() / 10).copied().unwrap_or(f32::NAN), v.get(v.len() * 9 / 10).copied().unwrap_or(f32::NAN));
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -270,7 +309,7 @@ impl Ground {
         // untagged ground (no surface_id: terrain tiles, verges) grips like
         // grass (strict DRV2) - unless the track's terrain gave it a record
         // (load.rs: the terrain's main splat surface, Eifel)
-        let grip = c.surfaces.iter().map(|s| {
+        let mut grip: Vec<f32> = c.surfaces.iter().map(|s| {
             if s.is_empty() && def(s).is_none() {
                 return 0.7;
             }
@@ -280,15 +319,15 @@ impl Ground {
         // mix to no grip at all: stock surfaces all carry it, a mod's that
         // does not keeps its dry grip here
         let no_rain = crate::envc::var_os("EVOVIEW_NO_FRICTION_RAIN").is_some();
-        let rain = c.surfaces.iter().map(|s| def(s).filter(|d| !no_rain && (d.friction_rain != 0.0 || d.friction_rain_gamma != 0.0))
+        let mut rain: Vec<(f32, f32)> = c.surfaces.iter().map(|s| def(s).filter(|d| !no_rain && (d.friction_rain != 0.0 || d.friction_rain_gamma != 0.0))
             .map_or((-1.0, 1.0), |d| (d.friction_rain, d.friction_rain_gamma))).collect();
-        let bump = c.surfaces.iter().map(|s| def(s).map_or((0.0, 1.0), |d| (d.sin_height, d.sin_length.max(0.05)))).collect();
-        let ripple = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0, 0.0), |d| (d.sin_height, d.sin_length, d.granularity))).collect();
-        let kind = c.surfaces.iter().map(|s| def(s).map_or(0, |d| d.kind)).collect();
+        let mut bump: Vec<(f32, f32)> = c.surfaces.iter().map(|s| def(s).map_or((0.0, 1.0), |d| (d.sin_height, d.sin_length.max(0.05)))).collect();
+        let mut ripple: Vec<(f32, f32, f32)> = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0, 0.0), |d| (d.sin_height, d.sin_length, d.granularity))).collect();
+        let mut kind: Vec<u32> = c.surfaces.iter().map(|s| def(s).map_or(0, |d| d.kind)).collect();
         let surf_old = crate::envc::var_os("EVOVIEW_SURFACE_OLD").is_some();
-        let noise = c.surfaces.iter().map(|s| def(s).filter(|_| !surf_old).map_or((0.0, 0.0), |d| (d.road_noise, d.road_features))).collect();
-        let soft = c.surfaces.iter().map(|s| def(s).map_or((0.0, false), |d| (d.damping, d.free_roam))).collect();
-        let vib = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0), |d| (d.vibration_gain, d.vibration_length))).collect();
+        let mut noise: Vec<(f32, f32)> = c.surfaces.iter().map(|s| def(s).filter(|_| !surf_old).map_or((0.0, 0.0), |d| (d.road_noise, d.road_features))).collect();
+        let mut soft: Vec<(f32, bool)> = c.surfaces.iter().map(|s| def(s).map_or((0.0, false), |d| (d.damping, d.free_roam))).collect();
+        let mut vib: Vec<(f32, f32)> = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0), |d| (d.vibration_gain, d.vibration_length))).collect();
         if crate::envc::var_os("EVOVIEW_SURF_LIST").is_some() {
             let grip_v: &Vec<f32> = &grip;
             // a few flat spots of each surface (every 5000th level
@@ -402,7 +441,7 @@ impl Ground {
         }
         crate::perf::add("ground: grids", t_grid.elapsed().as_secs_f64());
         let t_ode = std::time::Instant::now();
-        let tagged = if crate::envc::var_os("EVOVIEW_UNTAGGED_GROUND").is_some() { vec![false; c.surfaces.len()] } else { c.surfaces.iter().map(|s| !s.is_empty()).collect() };
+        let mut tagged: Vec<bool> = if crate::envc::var_os("EVOVIEW_UNTAGGED_GROUND").is_some() { vec![false; c.surfaces.len()] } else { c.surfaces.iter().map(|s| !s.is_empty()).collect() };
         // the same triangles the grid keeps (no walls, nothing steep)
         let ode = crate::groundode::OdeGround::enabled().then(|| {
             let keep = |ti: usize| {
@@ -436,8 +475,36 @@ impl Ground {
         if crate::simprof::on() {
             println!("ground: {} coarse cells, {} big-triangle entries", coarse.len(), coarse.values().map(|l| l.len()).sum::<usize>());
         }
+        // the terrain's splat materials (terrainsplat.rs) follow the
+        // collision's surfaces in every table; EVOVIEW_SPLAT_OLD=1: none
+        let mut names = c.surfaces.clone();
+        let splat = c.terrain.clone()
+            .filter(|t| !t.mats.is_empty() && crate::envc::var_os("EVOVIEW_SPLAT_OLD").is_none())
+            .map(|t| (t, c.surfaces.len()));
+        if let Some((t, _)) = &splat {
+            for (_, d) in &t.mats {
+                grip.push(if d.grip > 0.0 { d.grip } else { 1.0 });
+                rain.push(if !no_rain && (d.friction_rain != 0.0 || d.friction_rain_gamma != 0.0) {
+                    (d.friction_rain, d.friction_rain_gamma)
+                } else {
+                    (-1.0, 1.0)
+                });
+                bump.push((d.sin_height, d.sin_length.max(0.05)));
+                ripple.push((d.sin_height, d.sin_length, d.granularity));
+                kind.push(d.kind);
+                noise.push(if surf_old { (0.0, 0.0) } else { (d.road_noise, d.road_features) });
+                soft.push((d.damping, d.free_roam));
+                vib.push((d.vibration_gain, d.vibration_length));
+                names.push(d.id.clone());
+                tagged.push(false);
+            }
+            println!("ground: terrain splat lookup over {} quadrant(s), {} material(s) (EVOVIEW_SPLAT_OLD=1: off)", t.quadrants(), t.mats.len());
+            if crate::envc::var_os("EVOVIEW_SPLAT_CHECK").is_some() {
+                splat_check(c, t);
+            }
+        }
         Ground { coarse, walls: c.walls.clone(), wall_src: c.wall_src.clone(), wall_grid, verts: c.verts.clone(), tris: c.tris.clone(),
-                 surf: c.tri_surf.clone(), grid, fine, fine_check, grip, bump, ripple, rain, kind, noise, soft, vib, names: c.surfaces.clone(), tagged, ode }
+                 surf: c.tri_surf.clone(), grid, fine, fine_check, grip, bump, ripple, rain, kind, noise, soft, vib, names, tagged, ode, splat }
     }
 
     /// Walls near `p` (XZ) whose height range overlaps [y0, y1]: each as
@@ -554,12 +621,47 @@ impl Ground {
     /// still counts where nothing tagged is near (terrain beyond the run-off).
     /// EVOVIEW_UNTAGGED_GROUND=1: the highest of either, as before.
     pub fn probe(&self, x: f32, z: f32, top: f32) -> Option<Hit> {
-        self.probe_ti(x, z, top, 1e-4).map(|(h, _)| h)
+        self.probe_ti(x, z, top, 1e-4).map(|(h, _)| self.splat_hit(h, x, z))
+    }
+
+    /// An untagged hit at (x, z) on the free roam terrain takes the surface
+    /// of the splat material there (the game's terrain heightfield's
+    /// surface lookup FUN_1427e3da0 / FUN_1419279a0, terrainsplat.rs).
+    fn splat_hit(&self, mut h: Hit, x: f32, z: f32) -> Hit {
+        if let Some((t, base)) = &self.splat {
+            if (h.surf as usize) < *base && self.names.get(h.surf as usize).map_or(false, |n| n.is_empty()) {
+                if let Some(m) = t.material(x, z) {
+                    h.surf = (base + m) as u16;
+                }
+            }
+        }
+        h
     }
 
     /// `probe` and the triangle it found; `tol` how far past a triangle's
     /// edge (in barycentrics) still counts as on it (probe: 1e-4).
     fn probe_ti(&self, x: f32, z: f32, top: f32, tol: f32) -> Option<(Hit, u32)> {
+        let h = self.probe_mesh(x, z, top, tol);
+        self.with_terrain(h, x, z, top)
+    }
+
+    /// The free roam terrain's heightfield (terrainsplat.rs) beside the
+    /// meshes' hit: it is a collider of the game's, so like tagged ground it
+    /// wins over an untagged mesh up to 0.5 m above it, else the higher.
+    fn with_terrain(&self, h: Option<(Hit, u32)>, x: f32, z: f32, top: f32) -> Option<(Hit, u32)> {
+        let Some((t, base)) = &self.splat else { return h };
+        let Some((y, n, m)) = t.ground(x, z) else { return h };
+        if y > top {
+            return h;
+        }
+        let hf = (Hit { y, n, surf: (base + m) as u16 }, TERRAIN_TI);
+        match h {
+            Some((mh, ti)) if mh.y > y && (self.tagged.get(mh.surf as usize).copied().unwrap_or(false) || mh.y > y + 0.5) => Some((mh, ti)),
+            _ => Some(hf),
+        }
+    }
+
+    fn probe_mesh(&self, x: f32, z: f32, top: f32, tol: f32) -> Option<(Hit, u32)> {
         let _t = crate::simprof::scope(crate::simprof::Id::Probe);
         if let Some(o) = self.ode.as_ref() {
             return o.probe(x, z, top).map(|(y, n, ti)| (Hit { y, n, surf: self.surf[ti as usize] }, ti));
@@ -606,7 +708,7 @@ impl Ground {
                 break;
             }
             let p = o + d * tn;
-            out = Some((p, h));
+            out = Some((p, self.splat_hit(h, p.x, p.z)));
             if (tn - t).abs() < 1e-6 || self.tri_holds(ti, p.x, p.z) {
                 break;
             }

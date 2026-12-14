@@ -145,6 +145,9 @@ pub struct Collision {
     /// each wall's collider surface (index into `surfaces`), u16::MAX for
     /// an instance's box
     pub wall_surf: Vec<u16>,
+    /// the free roam terrain's splat materials, for contacts on untagged
+    /// ground (terrainsplat.rs)
+    pub terrain: Option<std::sync::Arc<crate::terrainsplat::TerrainSplat>>,
 }
 
 /// LogicScene.proto SurfaceDefinitionData.
@@ -265,6 +268,28 @@ pub fn terrain_surfaces(d: &[u8]) -> Vec<(String, SurfaceDef)> {
             if let Some(sd) = surf {
                 out.push((name, sd));
             }
+        });
+    });
+    out
+}
+
+/// Every splat material of a TerrainDataNew in order, the default record
+/// where one has none: the game's per-material SurfaceDef list, indexed by
+/// a splatmap texel's material (FUN_141576470, FUN_1419279a0).
+pub fn terrain_surfaces_indexed(d: &[u8]) -> Vec<(String, SurfaceDef)> {
+    let mut out = Vec::new();
+    fields(d, 0, d.len(), |f, v| {
+        let (4, Some((s, e))) = (f, v.range()) else { return };
+        fields(d, s, e, |mf, mv| {
+            let (6, Some((a, b))) = (mf, mv.range()) else { return };
+            let mut name = String::new();
+            let mut surf = SurfaceDef::default();
+            fields(d, a, b, |kf, kv| match (kf, kv.range()) {
+                (1, Some(r)) => name = text(d, r),
+                (5, Some((i, j))) => surf = surface_def(d, i, j),
+                _ => {}
+            });
+            out.push((name, surf));
         });
     });
     out

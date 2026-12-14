@@ -2083,6 +2083,17 @@ impl Vfs {
         }
     }
 
+    /// A plain entry (a `.texturemips`, a loose file) readable in parts
+    /// later without the Vfs (the terrain's splat quadrants).
+    pub fn plain_slice(&self, key: &str) -> Option<crate::pkg::PlainSlice> {
+        match self.entries.get(key)? {
+            Src::File(p) => crate::pkg::PlainSlice::open_file(p),
+            Src::Pkg(e, 0) => self.pkg.as_ref()?.plain_slice(*e),
+            Src::Pkg(e, k) => self.extra.get(k - 1)?.plain_slice(*e),
+            _ => None,
+        }
+    }
+
     /// A texture's `.texturemips` for header `hdr` at `skip_mips`: only from
     /// the first level kept (the top ones are the front of the file and are
     /// skipped unread - most of the bytes of a car on the grid), the rest
@@ -3942,6 +3953,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     }
 
     let mut world_uv_scale = 0.0f32;
+    let mut terrain_splat: Option<std::sync::Arc<crate::terrainsplat::TerrainSplat>> = None;
     for t in &terrain_paths {
         if let Some(k) = vfs.find(t, None) {
             let d = vfs.read(&k);
@@ -3951,6 +3963,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             }
             if terrain_surfs.is_empty() && !surfdef_old {
                 terrain_surfs = crate::track::terrain_surfaces(&d);
+            }
+            if terrain_splat.is_none() {
+                terrain_splat = crate::terrainsplat::TerrainSplat::load(vfs, &k, &d).map(std::sync::Arc::new);
             }
         }
     }
@@ -4799,6 +4814,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         }
     }
     env.collision = build_collision(vfs, &colliders, &wall_insts);
+    if let Some(c) = env.collision.as_mut() {
+        c.terrain = terrain_splat;
+    }
     env.anim = build_track_anim(vfs, &meshes, anim_meshes).map(std::sync::Arc::new);
     env.n_materials = materials.len();
     if !carpet.is_empty() {

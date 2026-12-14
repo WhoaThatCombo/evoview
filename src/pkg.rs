@@ -42,6 +42,31 @@ pub struct Package {
     pub by_path: HashMap<String, Entry>,
 }
 
+/// A plain (unencrypted) entry's bytes, readable in parts after the archive
+/// it came from is gone (its own handle on the file).
+pub struct PlainSlice {
+    file: File,
+    offset: u64,
+    size: u64,
+}
+
+impl PlainSlice {
+    pub fn open_file(p: &std::path::Path) -> Option<PlainSlice> {
+        let file = File::open(p).ok()?;
+        let size = file.metadata().ok()?.len();
+        Some(PlainSlice { file, offset: 0, size })
+    }
+
+    /// bytes `start..start + len`, None past the end or on a failed read
+    pub fn read(&self, start: u64, len: usize) -> Option<Vec<u8>> {
+        if start.checked_add(len as u64)? > self.size {
+            return None;
+        }
+        let mut v = vec![0u8; len];
+        read_at(&self.file, &mut v, self.offset + start).then_some(v)
+    }
+}
+
 /// Fill `buf` from `offset` without moving a shared file cursor.
 fn read_at(f: &File, buf: &mut [u8], offset: u64) -> bool {
     #[cfg(windows)]
@@ -203,6 +228,14 @@ impl Package {
             crate::perf::add("pkg dexor", t.elapsed().as_secs_f64());
         }
         v
+    }
+
+    /// A plain entry as a slice of its own (None for an encrypted one).
+    pub fn plain_slice(&self, e: Entry) -> Option<PlainSlice> {
+        if !e.plain {
+            return None;
+        }
+        Some(PlainSlice { file: self.file.try_clone().ok()?, offset: e.offset, size: e.size as u64 })
     }
 
     /// `read`, but only bytes `start..` of a plain (unencrypted) entry are
