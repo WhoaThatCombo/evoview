@@ -39,21 +39,21 @@ fn steps_x() -> usize {
 
 /// The game's axle: centre and rods from its design centre `a0` (chassis
 /// frame), half track, attach.
-struct GameAxle {
-    a0: DVec3,
-    ht: f64,
-    attach: f64,
-    rods: Vec<(DVec3, DVec3)>,
-    mass: f64,
+pub(super) struct GameAxle {
+    pub(super) a0: DVec3,
+    pub(super) ht: f64,
+    pub(super) attach: f64,
+    pub(super) rods: Vec<(DVec3, DVec3)>,
+    pub(super) mass: f64,
 }
 
 /// axle rotation: yaw (y) x pitch (x) x roll (z)
-fn rot(p: f64, y: f64, r: f64) -> DMat3 {
+pub(super) fn rot(p: f64, y: f64, r: f64) -> DMat3 {
     DMat3::from_rotation_y(y) * DMat3::from_rotation_x(p) * DMat3::from_rotation_z(r)
 }
 
 impl GameAxle {
-    fn wheel(&self, a: DVec3, r: &DMat3, s: f64) -> DVec3 {
+    pub(super) fn wheel(&self, a: DVec3, r: &DMat3, s: f64) -> DVec3 {
         a + *r * DVec3::new(s * self.ht, 0.0, 0.0)
     }
     /// vt+0xb8: the seat against the chassis point, along the chassis' up
@@ -69,7 +69,7 @@ impl GameAxle {
     /// locate the axle sideways - the G 63: four near-parallel rods, no
     /// Panhard rod - takes it from ODE's soft joints there; the rods then
     /// hold to their lengths within `rod_err`)
-    fn pose(&self, yw: [f64; 2], x: Option<f64>) -> (DVec3, f64, f64, f64) {
+    pub(super) fn pose(&self, yw: [f64; 2], x: Option<f64>) -> (DVec3, f64, f64, f64) {
         let len: Vec<f64> = self.rods.iter().map(|(c, a)| (*c - *a).length()).collect();
         let res = |q: &[f64; 6], yw: [f64; 2]| -> Vec<f64> {
             let a = self.a0 + DVec3::new(q[0], q[1], q[2]);
@@ -151,7 +151,7 @@ fn solve6(mut a: [[f64; 7]; 6]) -> [f64; 6] {
 /// centres off them as a car's mesh puts them: `wide` m further out a side
 /// and `shift` m to one side (the AE86's mesh rear is 17 mm a side wider
 /// than its track, the G 63's sits 16 mm to one side).
-fn rig(p: &crate::carphys::Physics, wide: f32, shift: f32) -> super::RigCar {
+pub(super) fn rig(p: &crate::carphys::Physics, wide: f32, shift: f32) -> super::RigCar {
     let (wb, tf, tr) = (p.wheelbase.max(2.0), p.track[0].max(1.2), p.track[1].max(1.2));
     let r = 0.33;
     let c = [
