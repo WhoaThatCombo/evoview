@@ -172,6 +172,27 @@ impl Coilover {
         }
     }
 
+    /// The stops' solid part at travel `x` (m, + compression): what the
+    /// coilover step leaves in coil+0x2e8 (bump) / +0x2ec (droop)
+    /// (20261209 FUN_1426892f0; 20260907 FUN_1423f7540 +0x1d8 / +0x1dc):
+    /// -1, or past a stop's range the travel beyond range + length - the
+    /// depth of the contact the suspension makes when it is > 0.0001
+    /// (rigwish::Links::set_stops). In f64 as the game, kept as f32.
+    pub fn stop_depths(&self, x: f32) -> (f32, f32) {
+        let x = x as f64;
+        let (mut up, mut down) = (-1.0f32, -1.0f32);
+        let r = self.stop_up.range as f64;
+        if r < x {
+            up = ((x - r) - self.stop_up.length as f64) as f32;
+        }
+        // (the loader keeps the droop range negated: coil+0x150 = -range)
+        let r = -(self.stop_down.range as f64);
+        if x < r {
+            down = (-((x - r) + self.stop_down.length as f64)) as f32;
+        }
+        (up, down)
+    }
+
     /// (spring, damping) force at travel `x` and speed `v` (fn 0x1421f2d20).
     /// The spring part never pulls; the bump stops add to both.
     pub fn force(&self, x: f32, v: f32) -> (f32, f32) {
