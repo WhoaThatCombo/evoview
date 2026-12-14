@@ -266,6 +266,10 @@ pub struct RigCar {
     /// spring compression against wheel travel where the spring is not
     /// vertical at the hub (Geometry::spring, suspkin.rs); None: travel x mr
     spring_tab: [Option<Vec<(f32, f32)>>; 2],
+    /// EVOVIEW_TOE_LOG: each hub's toe at the first logged substep, and
+    /// whether a rear hub has gone 5 deg from it yet
+    toe_ref: Option<[f32; 4]>,
+    toe_hit: bool,
     tyre: [Option<Sctm>; 2],
     /// tyre temperatures (tyretherm.rs): each axle's data, each wheel's
     /// state; the air and road temperatures; whether the tyre model reads
@@ -947,6 +951,20 @@ fn damp_step_mean(c: &Coilover, heave: Option<&Coilover>, mut st: [(f32, f32); 2
 /// EVOVIEW_DAMP_SUBSTEP_OLD=1: the damper as a rate at each substep's
 /// speed, not the game's three-sub-step mean held over the step
 /// EVOVIEW_SPRING_SUBSTEP_OLD=1: the spring and the bars each substep
+/// the least stop depth that makes a contact (20261209 DAT_1434b15e4,
+/// 20260907 the literal 0.0001)
+pub const STOP_MIN: f32 = 9.999999747378752e-05;
+
+/// EVOVIEW_TOE_LOG=t0,t1 (diagnostic): the per-substep hub log's window, s
+fn toe_log() -> Option<(f32, f32)> {
+    static V: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let v = crate::envc::var("EVOVIEW_TOE_LOG").ok()?;
+        let mut it = v.split(',').map(|s| s.trim().parse::<f32>().ok());
+        Some((it.next().flatten().unwrap_or(0.0), it.next().flatten().unwrap_or(f32::MAX)))
+    })
+}
+
 fn spring_substep_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var_os("EVOVIEW_SPRING_SUBSTEP_OLD").is_some())
@@ -1540,6 +1558,8 @@ impl RigCar {
             adamp_f: [0.0; 4],
             adamp_pk: [0.0; 4],
             spring_tab,
+            toe_ref: None,
+            toe_hit: false,
             tyre,
             therm_data: p.thermal.clone(),
             // EVOVIEW_NO_TYRE_T=1: no thermal model (grip as at temperature)
@@ -2510,6 +2530,11 @@ impl RigCar {
         let spin = nd > self.gb.as_slip && v > 5.0;
         let oversteering = self.oversteer.to_degrees() > 5.0 && v > 5.0;
         let mut went_up = false;
+        // (diagnostic) EVOVIEW_AUTOGEAR_LOG=1: why it holds a gear at the
+        // limiter, once a second there
+        if crate::envc::var_os("EVOVIEW_AUTOGEAR_LOG").is_some() && self.rpm > self.limiter * 0.97 && (self.t / 1.0).floor() != ((self.t - DT) / 1.0).floor() {
+            println!("AUTOGEAR t {:.2} gear {} v {v:.1} up at {:.1} gas {gas:.2} clutch {clutch:.3} oversteer {:.1} deg cut {:.3} slip {nd:.3} (max {:.3}) shift {:?}", self.t, self.gear, to_v(up), self.oversteer.to_degrees(), self.cut_left, self.gb.as_slip, self.shift.map(|s| s.0));
+        }
         if clutch > 0.99 {
             if gi < n - 1 && gas > 0.2 && !oversteering && self.cut_left <= 0.0 && to_v(up) < v && !spin {
                 self.request(self.gear + 1);
@@ -3392,6 +3417,47 @@ impl RigCar {
                 }).collect();
                 println!("LINK t {:.2} steer {:+.2} | {}", self.t, self.steer.to_degrees(), a.join(" | "));
             }
+            // EVOVIEW_TOE_LOG=t0,t1 (diagnostic): each substep from t0 to
+            // t1 s every hub's toe and camber in its chassis body's frame
+            // (deg, + toe-in), wheel travel and coilover compression (mm),
+            // which bump / droop stop is on, and its joints (joint_diag);
+            // and once, the first substep any rear hub is more than 5 deg
+            // of toe from its toe at the first logged substep
+            if let Some((t0, t1)) = toe_log() {
+                if let Some(l) = self.links.as_ref() {
+                    let rt = Mat3::from_quat(self.q).transpose();
+                    let toe_cam = |k: usize| {
+                        let (f, s) = (rt * (kin[k].rot * Vec3::Z), rt * (kin[k].rot * Vec3::X));
+                        // ours FR FL RR RL: the right wheels' (x < 0) toe-in is + yaw
+                        let side = if k % 2 == 0 { 1.0 } else { -1.0 };
+                        (side * f.x.atan2(f.z).to_degrees(), side * s.y.asin().to_degrees())
+                    };
+                    if self.toe_ref.is_none() {
+                        self.toe_ref = Some([0, 1, 2, 3].map(|k| toe_cam(k).0));
+                    }
+                    let r0 = self.toe_ref.unwrap();
+                    for k in 2..4 {
+                        let d = toe_cam(k).0 - r0[k];
+                        if d.abs() > 5.0 && !self.toe_hit {
+                            self.toe_hit = true;
+                            println!("TOE5 first at t {:.4}: corner {k} toe {:+.2} deg (from {:+.2}), travel {:+.1} mm, v {:.1} km/h", self.t, r0[k] + d, r0[k], kin[k].travel * 1e3, self.speed() * 3.6);
+                        }
+                    }
+                    if self.t >= t0 && self.t <= t1 {
+                        let a: Vec<String> = (0..4).map(|k| {
+                            let ax = k / 2;
+                            let (cx, _) = self.spring_tab[ax].as_deref().map_or((kin[k].travel * self.mr[ax], self.mr[ax]), |t| crate::suspkin::comp_at(t, kin[k].travel));
+                            let co = &self.coil[ax];
+                            let st = if cx > co.stop_up.range { "B" } else if cx < -co.stop_down.range { "D" } else { "-" };
+                            let (tc, cm) = toe_cam(k);
+                            let (we, wi, te, lev, off, ang, gap) = l.joint_diag(k, kin[k].kp);
+                            format!("[toe {:+6.2} cam {:+6.2} x {:+6.1} c {:+6.1}{} fz {:5.0} fy {:+5.0} rod {:+.2}#{} tie {:+.2} lev {:+.2} sl {:.2}/{:.2} ball {:.2}]",
+                                tc, cm, kin[k].travel * 1e3, cx * 1e3, st, self.c[k].fz, self.c[k].fy, we, if wi == usize::MAX { 9 } else { wi }, te, lev, off, ang, gap)
+                        }).collect();
+                        println!("TOE t {:.4} v {:5.1} st {:+.2} | {}", self.t, self.speed() * 3.6, self.steer.to_degrees(), a.join(" "));
+                    }
+                }
+            }
             for k in 0..4 {
                 self.c[k].x = kin[k].travel;
                 self.c[k].xv = kin[k].rate;
@@ -3569,11 +3635,27 @@ impl RigCar {
             xin[3] = at(l, r);
             xin[2] = at(r, l);
         }
+        // the solid ends of the bump / droop stops (Links::set_stops): the
+        // coilover's travel past range + length, at its point on the hub
+        // along its line (EVOVIEW_STOP_CONTACT=0: none)
+        let mut stops = [(0usize, Vec3::ZERO, Vec3::ZERO, 0.0f32); 8];
+        let mut n_stops = 0;
         for k in 0..4 {
             let ax = k / 2;
             let (x_k, xv_k) = xin[k];
             let (cx, m) = self.spring_tab[ax].as_deref().map_or((x_k * self.mr[ax], self.mr[ax]), |t| crate::suspkin::comp_at(t, x_k));
             let (sp, dmp) = self.coil[ax].force(cx, xv_k * m);
+            if let Some(kn) = kin.as_ref().map(|kk| kk[k]).filter(|_| crate::rigwish::Links::stop_contact()) {
+                let (up, down) = self.coil[ax].stop_depths(cx);
+                if up > STOP_MIN {
+                    stops[n_stops] = (k, kn.bottom, kn.axis, up);
+                    n_stops += 1;
+                }
+                if down > STOP_MIN {
+                    stops[n_stops] = (k, kn.bottom, -kn.axis, down);
+                    n_stops += 1;
+                }
+            }
             // the spring at the wheel, once a game step
             let spm = if spring_held {
                 if self.sub_i == 0 {
@@ -3608,6 +3690,9 @@ impl RigCar {
             let stop_d = dmp + d.force(v);
             susp[k] = spm + stop_d * m;
             c_eff[k] = if v.abs() > 1e-4 { (d.force(v) / v).abs() } else { d.slow_bump.max(d.slow_rebound) } * m * m;
+        }
+        if let Some(l) = self.links.as_mut() {
+            l.set_stops(&stops[..n_stops]);
         }
         // The game's damping (FUN_1426a99e0, passive cars): once per game
         // step, from each coilover's travel and speed, three sub-steps of dt
@@ -9489,6 +9574,9 @@ mod axledriftxc;
 #[cfg(test)]
 #[path = "hubtrackxc.rs"]
 mod hubtrackxc;
+#[cfg(test)]
+#[path = "toe718xc.rs"]
+mod toe718xc;
 #[cfg(test)]
 #[path = "mode2xc.rs"]
 mod mode2xc;

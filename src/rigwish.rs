@@ -323,6 +323,11 @@ pub struct Links {
     pub(crate) tr_rec: Option<Vec<(f32, Quat, Quat, Vec3, Vec3)>>,
     /// the chassis state last handed back (to see the rig move it itself)
     last: (Vec3, Quat, Vec3, Vec3),
+    /// the solid bump / droop stops (see `set_stops`): the contact group
+    /// they are made in for one world step, and this step's (corner, point
+    /// on the hub, normal, depth)
+    stop_group: crate::ode::GroupId,
+    stops: Vec<(usize, Vec3, Vec3, f32)>,
 }
 
 impl Links {
@@ -737,7 +742,41 @@ impl Links {
                 println!("LINK geometry {}: roll centre {:.3} m over the ground, instant centre {:?}", ["front", "rear"][ax], roll_centre(geo[ax], anchor[ax * 2] - cg_local, radius[ax]).0, roll_centre(geo[ax], anchor[ax * 2] - cg_local, radius[ax]).1);
             }
         }
-        Some(Links { w, body, torsion, fuel, link, arms, arm_mass, struts, torque_reaction, drive_torque: 0.0, tr_rec: None, last: (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO) })
+        let stop_group = w.joint_group_create();
+        Some(Links { w, body, torsion, fuel, link, arms, arm_mass, struts, torque_reaction, drive_torque: 0.0, tr_rec: None, last: (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO), stop_group, stops: Vec::new() })
+    }
+
+    /// EVOVIEW_STOP_CONTACT=0: no solid bump / droop stops (the stops'
+    /// springs only, as before)
+    pub fn stop_contact() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| crate::envc::var("EVOVIEW_STOP_CONTACT").map_or(true, |v| v != "0"))
+    }
+
+    /// The solid end of each bump / droop stop for the next world step.
+    /// The game: the coilover (20260907 FUN_1423f7540, 20261209
+    /// FUN_1426892f0) writes, past a stop's range, the travel beyond range
+    /// + BumpStopData length (bump coil+0x1d8 / Dec +0x2e8; droop +0x1dc /
+    /// +0x2ec, else -1); every suspension's force step (20260907 strut
+    /// FUN_14241a7b0, double wishbone FUN_1424106e0, the multilinks,
+    /// trailing arm, axle, wishbone coilover; 20261209 strut FUN_1426ab410
+    /// -> FUN_142688ff0) queues, for each above 0.0001, (the coilover's
+    /// point on the hub susp+0x38 / Dec +0x48, its unit line toward the
+    /// chassis mount +0x50 / +0x60 - negated for the droop stop - that
+    /// value, the chassis body, the hub body), and after each car's step
+    /// the physics step (20260907 FUN_1422a0c10) makes each one an ODE
+    /// contact joint between those two bodies (PhysicsCore vt+0x120,
+    /// 20260907 FUN_1425127f0 / 20261209 FUN_1427d2ef0): depth = the
+    /// value, mode 0x701c (bounce, soft ERP, soft CFM, friction
+    /// approximation 1), mu 0.15, bounce 0.3 (from 0 m/s), soft ERP 0.9,
+    /// soft CFM 1e-5, in a group emptied after the world step. So the
+    /// stop's spring caps at its length (evophys BumpStop::push) and past
+    /// that the stop is solid. `s`: (corner, point on the hub in the
+    /// world, unit normal toward the chassis' side (bump) or away from it
+    /// (droop), depth m).
+    pub fn set_stops(&mut self, s: &[(usize, Vec3, Vec3, f32)]) {
+        self.stops.clear();
+        self.stops.extend_from_slice(s);
     }
 
     /// The chassis body corner k's linkage hangs on.
@@ -776,6 +815,56 @@ impl Links {
             let ball = sp + sq * (rot.inverse() * (top - (top + (hp + self.link[k].href - top).normalize_or_zero() * 0.1)));
             (k, ang.to_degrees(), off.length() * 1e3, (ball - top_w).length() * 1e3)
         }).collect()
+    }
+
+    /// (diagnostic, EVOVIEW_TOE_LOG) corner k's joints as they stand: the
+    /// worst rod's length error (mm, + long) and its index, the tie rod's
+    /// error (mm) and its lever (the rod's direction against the path its
+    /// hub end takes as the hub turns about the steering axis `kp`: 1 =
+    /// the rod holds the toe fully, 0 = a dead point), the strut's slider
+    /// (the hub's tyreStrut off the strut body's line, mm; the hub's turn
+    /// off the strut body's, deg) and the ball's gap (mm).
+    pub fn joint_diag(&self, k: usize, kp: (Vec3, Vec3)) -> (f32, usize, f32, f32, f32, f32, f32) {
+        use crate::ode::joints::JointKind as K;
+        let l = &self.link[k];
+        let mut worst = (0.0f32, usize::MAX);
+        let (mut tie_e, mut lever) = (0.0f32, f32::NAN);
+        let mut n = 0;
+        for j in 0..self.w.joints.len() {
+            let jt = &self.w.joints[j];
+            if !jt.node.iter().flatten().any(|&b| b == l.hub) || l.hub == self.body {
+                continue;
+            }
+            if let K::DBall(d) = &jt.kind {
+                let (a, b) = (f3(&self.w.joint_get_dball_anchor1(j)), f3(&self.w.joint_get_dball_anchor2(j)));
+                let e = ((a - b).length() as f64 - d.target_distance) as f32 * 1e3;
+                if Some(j) == l.tie {
+                    tie_e = e;
+                    let (kb, kd) = kp;
+                    let path = kd.cross(b - kb).normalize_or_zero();
+                    lever = (b - a).normalize_or_zero().dot(path);
+                }
+                if e.abs() > worst.0.abs() {
+                    worst = (e, n);
+                }
+                n += 1;
+            }
+        }
+        let (mut off, mut ang, mut gap) = (0.0f32, 0.0f32, 0.0f32);
+        if let Some(&(sb, _, top, hp, rot)) = self.struts.iter().find(|s| s.1 == k) {
+            let (cg, q, ..) = self.get(self.chassis(k));
+            let (sp, sq, ..) = self.get(sb);
+            let (bp, hq, ..) = self.get(l.hub);
+            let rel = (sq * rot.inverse()).inverse() * hq;
+            ang = (2.0 * rel.xyz().length().min(1.0).asin()).to_degrees();
+            let u = sq * Vec3::Y;
+            let h = bp + hq * hp;
+            off = ((h - sp) - u * (h - sp).dot(u)).length() * 1e3;
+            // the ball: the strut body's point that was at the top mount
+            let ball = sp - u * 0.1;
+            gap = (ball - (cg + q * top)).length() * 1e3;
+        }
+        (worst.0, worst.1, tie_e, lever, off, ang, gap)
     }
 
     /// (tests) every joint the rods build, with the corner whose bodies it
@@ -1275,7 +1364,28 @@ impl Links {
             let arm = Mat3::from_quat(hq) * l.off;
             add(&mut self.w, l.hub, f_hub[k], t_hub[k] + arm.cross(f_hub[k]));
         }
+        // the solid stops (set_stops): one contact joint each, chassis
+        // first, for this world step
+        for i in 0..self.stops.len() {
+            let (k, p, n, depth) = self.stops[i];
+            let c = crate::ode::joints::Contact {
+                surface: crate::ode::joints::Surface {
+                    mode: 0x701c,
+                    mu: 0.15,
+                    bounce: 0.30000001192092896,
+                    soft_erp: 0.8999999761581421,
+                    soft_cfm: 9.999999747378752e-06,
+                    ..Default::default()
+                },
+                geom: crate::ode::joints::ContactGeom { pos: [p.x as f64, p.y as f64, p.z as f64, 0.0], normal: [n.x as f64, n.y as f64, n.z as f64, 0.0], depth: depth as f64, ..Default::default() },
+                fdir1: [0.0; 4],
+            };
+            let j = self.w.joint_create_contact(Some(self.stop_group), &c);
+            let (b1, b2) = (self.chassis(k), self.link[k].hub);
+            self.w.joint_attach(j, Some(b1), Some(b2));
+        }
         self.w.quick_step(dt as f64);
+        self.w.joint_group_empty(self.stop_group);
         self.last = self.get(self.body);
         self.last
     }
