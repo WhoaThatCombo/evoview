@@ -785,7 +785,9 @@ fn ev_rig(p: &crate::carphys::Physics, vfs: &mut crate::load::Vfs) -> RigCar {
 /// RL RR)
 fn pose(rc: &mut RigCar, st: &GState) {
     rc.q = Quat::from_mat3(&st.rot.as_mat3());
-    rc.cg = st.cg.as_vec3();
+    // the state's cg is the game's chassis body origin; evoview's body
+    // centre sits origin_off from it (fuel, corner bodies)
+    rc.cg = st.cg.as_vec3() - rc.rot() * rc.origin_off;
     rc.v = st.v.as_vec3();
     rc.w = st.w.as_vec3();
     for (ours, game) in [(0, 1), (1, 0), (2, 3), (3, 2)] {
@@ -823,7 +825,10 @@ fn ev_wrench(rc: &mut RigCar) -> (DVec3, DVec3) {
         (a.0 + b.0, a.1 + b.1)
     };
     let rt = rc.rot().transpose();
-    ((rt * f).as_dvec3(), (rt * t).as_dvec3())
+    // the torque about the game's chassis origin, as the mirror's
+    let (fb, tb) = (rt * f, rt * t);
+    let tb = tb - rc.origin_off.cross(fb);
+    (fb.as_dvec3(), tb.as_dvec3())
 }
 
 /// the car's reference geometry: the points (or the axle lines at -0.3 m)
@@ -838,7 +843,8 @@ struct Geo {
 
 fn geo(p: &crate::carphys::Physics, g: &GAero) -> Geo {
     let wb = p.wheelbase.max(1.0) as f64;
-    let cgf = p.cg_front.clamp(0.3, 0.7) as f64;
+    // (as RigCar::new: unclamped within the data's 0.2..0.8)
+    let cgf = p.cg_front.clamp(0.2, 0.8) as f64;
     let (zf, zr) = (wb * (1.0 - cgf), -wb * cgf);
     let (front, rear) = if g.pts.len() >= 4 {
         let m = |a: usize, b: usize| ((g.pts[a].pos.y + g.pts[b].pos.y) * 0.5, (g.pts[a].pos.z + g.pts[b].pos.z) * 0.5);

@@ -196,6 +196,11 @@ pub struct RigCar {
     /// the CG, relative to the mesh origin
     anchor: [Vec3; 4],
     cg_local: Vec3,
+    /// The game's chassis body origin from this body's centre of mass (body
+    /// frame): the points the game hangs on its chassis body - the aero
+    /// points and wings, the pickups, the box colliders - are from there,
+    /// and evoview's one body also carries the fuel and the corner bodies
+    pub(crate) origin_off: Vec3,
     /// the springs' travel with the car at rest on its wheels
     x_static: [f32; 4],
     /// the travel with the hub on its anchor: 0 with the anchors at the
@@ -734,7 +739,14 @@ impl RigCar {
         let zf = (centres[0].z + centres[1].z) * 0.5;
         let zr = (centres[2].z + centres[3].z) * 0.5;
         let wb = (zf - zr).abs().max(1.0);
-        let cgf = p.cg_front.clamp(0.3, 0.7);
+        // the centre of mass at longitudinal_cg_location of the wheelbase,
+        // as the data has it: the game hangs the hubs' design points from it
+        // with no clamp (20260907 FUN_1424123d0: front z (1 - it) x
+        // wheelbase, rear -it x wheelbase); the data's own
+        // range check (carphys) keeps 0.2..0.8. EVOVIEW_CG_CLAMP_OLD=1:
+        // clamped to 0.3..0.7, as before (moved the 935's and the 911 GT2
+        // RS Clubsport's 0.285 37 mm back)
+        let cgf = if cg_clamp_old() { p.cg_front.clamp(0.3, 0.7) } else { p.cg_front.clamp(0.2, 0.8) };
         // the CG height: the suspension's base_y is the wheel centre against
         // the CG (Kunos' BASEY), so h = tyre radius - base_y (M4 0.43 m,
         // F2004 0.27); the caller's guess only without the data
@@ -834,6 +846,36 @@ impl RigCar {
         let flexbar = [0, 1].map(|ax| FlexBar::new(p.flexbar[ax], &p.geo[ax]).filter(|_| crate::envc::var_os("EVOVIEW_NO_FLEXBAR").is_none() && p.ac1.is_none()));
         // the data's mass is the whole car: the body carries it less the hubs
         let mass = mass - 2.0 * (m_unsprung[0] + m_unsprung[1]) + m_strut;
+        // Where the chassis carries the strut bodies and the trailing arms.
+        // The game's are bodies at the corners: the strut body (0.2 hubMass)
+        // slides on the hub between its points (20260907 FUN_14241af50),
+        // the trailing arm (0.25) hangs on the body at the wheel
+        // (FUN_142428b90). Only the explicit
+        // integrator folds them into the chassis (the rods make the arms
+        // bodies of their own, and a car with a strut is never on the rods),
+        // so its centre of mass moves toward the corners by their share: a
+        // shift like the tank's, with the parallel axes on the inertia.
+        // EVOVIEW_STRUT_MASS_CG=1: at the chassis' centre of mass, as before
+        // (the 935's and the 964's fronts 1 % of the weight light)
+        let explicit = !crate::rigwish::Links::enabled() || p.geo.iter().any(|g| g.kind == crate::carphys::SuspKind::Strut);
+        let corner_shift = if explicit && !hub_old && m_strut > 0.0 && !strut_mass_cg_old() {
+            let extra = [0, 1].map(|ax| match p.geo[ax].kind {
+                crate::carphys::SuspKind::Strut => 0.2 * hub_data(ax),
+                crate::carphys::SuspKind::TrailingArm if !layout_old => 0.25 * hub_data(ax),
+                _ => 0.0,
+            });
+            let mut sum = Vec3::ZERO;
+            for k in 0..4 {
+                let d = Vec3::new(centres[k].x - cg_local.x, p.base_y[k / 2], centres[k].z - cg_local.z);
+                sum += d * extra[k / 2];
+                inertia += extra[k / 2] * Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y);
+            }
+            let sh = sum / mass;
+            inertia -= mass * Vec3::new(sh.y * sh.y + sh.z * sh.z, sh.x * sh.x + sh.z * sh.z, sh.x * sh.x + sh.y * sh.y);
+            sh
+        } else {
+            Vec3::ZERO
+        };
         // the tank welded on: the chassis + fuel's centre of mass moves
         // m_fuel / mass of the way to it; each body's own box about its
         // centre plus the offsets (the parallel axes; the y-z product of
@@ -844,8 +886,9 @@ impl RigCar {
             let mu = (mass - m_fuel) * m_fuel / mass;
             inertia += Vec3::splat(m_fuel / 24.0) + mu * Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y);
         }
-        // the front's share of the sprung weight with the tank in
-        let cgf_w = (cgf + tank_shift.z / wb).clamp(0.2, 0.8);
+        // the front's share of the sprung weight with the tank (and the
+        // corner bodies) in
+        let cgf_w = (cgf + (tank_shift.z + corner_shift.z) / wb).clamp(0.2, 0.8);
         // static compression: spring force = the corner's sprung weight
         let mut x_static = [0.0; 4];
         for k in 0..4 {
@@ -907,8 +950,14 @@ impl RigCar {
         }
         // the design points hang from the chassis origin; the body's centre
         // of mass is the chassis + tank one
-        cg_local += tank_shift;
-        rest_h += tank_shift.y;
+        cg_local += tank_shift + corner_shift;
+        rest_h += tank_shift.y + corner_shift.y;
+        if corner_shift != Vec3::ZERO {
+            println!("RIG corner bodies: strut / trailing arm mass at the corners -> centre of mass moved {corner_shift:?} m");
+        }
+        // the game's chassis body origin (its own centre of mass, without
+        // the fuel body or the corner bodies) from this body's centre of mass
+        let origin_off = if chassis_origin_old() { Vec3::ZERO } else { -(tank_shift + corner_shift) };
         if m_fuel > 0.0 {
             println!("RIG fuel tank: {m_fuel:.1} kg at {:?} -> centre of mass moved {:?} m, inertia {inertia:?}", p.tank, tank_shift);
         }
@@ -1008,6 +1057,7 @@ impl RigCar {
             inertia,
             anchor: centres,
             cg_local,
+            origin_off,
             x_static,
             x_ref,
             design,
@@ -3407,6 +3457,23 @@ impl RigCar {
                         f_hub_u += along;
                         let rest = f - up * along;
                         apply(&mut f_body, &mut t_body, rest, contact + n * self.rc_height, self.cg);
+                        // The game's tyre puts its load on the hub body at
+                        // the contact (tyre step 20261209 FUN_142624350:
+                        // hub slot 0x20, addForceAtPos, load x normal at the
+                        // probes' point), which trails the axle by 0.1 R and
+                        // sits off it with the camber; the linkage hands
+                        // that moment to the chassis. Here the hub only
+                        // slides along up through the hub's point, so the
+                        // part along up enters the body there through the
+                        // spring - its moment about that line goes on the
+                        // body as a couple (all a rigid slider passes on).
+                        // Without it the explicit cars stood 1.1-1.5 % of
+                        // their weight rearward of their data (M4 GT3 47.0
+                        // % front against 48.2 with its hubs and contacts).
+                        // EVOVIEW_EXPL_PATCH_OLD=1: no couple, as before
+                        if !expl_patch_old() {
+                            t_body += (contact - hub).cross(up * along);
+                        }
                     }
                     // the aligning moment on the car: the tyre step adds the
                     // model's raw Mz (out[2]) about the contact normal to
@@ -4089,7 +4156,7 @@ impl RigCar {
             for sx in [-1.0f32, 0.0, 1.0] {
                 for sz in [-1.0f32, 0.0, 1.0] {
                     let (y, z) = (-h.y, sz * h.z);
-                    out.push((i, self.cg + r * (b.center + Vec3::new(sx * h.x, y * c - z * s, y * s + z * c))));
+                    out.push((i, self.cg + r * (b.center + self.origin_off + Vec3::new(sx * h.x, y * c - z * s, y * s + z * c))));
                 }
             }
         }
@@ -4126,7 +4193,8 @@ impl RigCar {
         let mut out = [0.0; 2];
         for ax in 0..2 {
             let z = 0.5 * (self.anchor[ax * 2].z + self.anchor[ax * 2 + 1].z) - self.cg_local.z;
-            let p = self.cg + r * Vec3::new(0.0, self.phys.pickup_h[ax], z);
+            // (x 0 and the pickup's height from the chassis body origin)
+            let p = self.cg + r * Vec3::new(self.origin_off.x, self.phys.pickup_h[ax] + self.origin_off.y, z);
             let g = ground.probe(p.x, p.z, p.y + 0.5)?;
             out[ax] = (p.y - g.y) * g.n.y;
         }
@@ -4691,7 +4759,9 @@ impl RigCar {
         self.slip = 0.75 + 0.25 * wake;
         let rho = self.rho * self.slip;
         let (v, w) = (self.v, self.w);
-        let vb_at = move |p: Vec3| rt * (v + w.cross(r * p));
+        // (p from the game's chassis body origin)
+        let off = self.origin_off;
+        let vb_at = move |p: Vec3| rt * (v + w.cross(r * (p + off)));
         // the game's wheels FL FR RL RR <- ours FR FL RR RL; a missing
         // contact (or one a teleport left behind) keeps the last heights
         let cp = match (self.c[1].contact, self.c[0].contact, self.c[3].contact, self.c[2].contact) {
@@ -4727,7 +4797,7 @@ impl RigCar {
                 eprintln!("AEROGAME t {:.3} wing {} angle {angle:.2} drs {drs} h {:.4} lift {l:.2?} drag {d:.2?}", self.t, w.name, self.aero_hs[i]);
             }
             out[0].0 += l + d;
-            out[0].1 += w.pos.cross(l + d);
+            out[0].1 += (w.pos + off).cross(l + d);
         }
         if np > 0 {
             // heights, mm, less 4 x the standing water at the point's wheel;
@@ -4795,7 +4865,7 @@ impl RigCar {
                 }
                 let b = if i >= 2 { 1 } else { 0 };
                 out[b].0 += lift + drag;
-                out[b].1 += m.pts[i].cross(lift + drag);
+                out[b].1 += (m.pts[i] + off).cross(lift + drag);
             }
         }
         out.map(|(f, t)| (r * f, r * t))
@@ -4940,7 +5010,8 @@ impl RigCar {
     /// through the FL, FR, RL contacts and one through FL, FR, RR (`cp`, the
     /// game's wheel order), and the two heights averaged.
     fn over_contacts(&self, cp: &[Vec3; 4], local: Vec3) -> Option<f32> {
-        let p = self.cg + self.rot() * local;
+        // (local: from the game's chassis body origin)
+        let p = self.cg + self.rot() * (local + self.origin_off);
         let plane_y = |a: Vec3, b: Vec3, c: Vec3| -> Option<f32> {
             let n = (b - a).cross(c - a);
             (n.y.abs() > 1e-9).then(|| a.y - (n.x * (p.x - a.x) + n.z * (p.z - a.z)) / n.y)
@@ -4971,6 +5042,31 @@ impl RigCar {
         }
         Some([0.5 * (h[0] + h[1]), 0.5 * (h[2] + h[3])])
     }
+}
+
+/// EVOVIEW_EXPL_PATCH_OLD=1: the explicit integrator's tyre load enters the
+/// body at the hub's slide line with no moment from where the contact sits.
+fn expl_patch_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_EXPL_PATCH_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_CG_CLAMP_OLD=1: longitudinal_cg_location clamped to 0.3..0.7.
+fn cg_clamp_old() -> bool {
+    crate::envc::var("EVOVIEW_CG_CLAMP_OLD").is_ok_and(|v| v != "0")
+}
+
+/// EVOVIEW_STRUT_MASS_CG=1: the explicit integrator's strut bodies and
+/// trailing arms at the chassis' centre of mass.
+fn strut_mass_cg_old() -> bool {
+    crate::envc::var("EVOVIEW_STRUT_MASS_CG").is_ok_and(|v| v != "0")
+}
+
+/// EVOVIEW_CHASSIS_ORIGIN_OLD=1: the chassis-hung points (aero points,
+/// wings, pickups, box colliders) from evoview's body's centre of mass
+/// (fuel and corner bodies in), not the game's chassis body origin.
+fn chassis_origin_old() -> bool {
+    crate::envc::var("EVOVIEW_CHASSIS_ORIGIN_OLD").is_ok_and(|v| v != "0")
 }
 
 /// EVOVIEW_FUEL_TANK=0: the fuel at the chassis' centre of mass, inside its
@@ -5250,6 +5346,22 @@ pub fn pad_test(rc: &mut RigCar) {
             let ct = c.contact.map(|p| rt * (p - rc.cg));
             println!("PAD static corner {k}: fz {:.0} fx {:+.0} fy {:+.0} | hub {:+.4} {:+.4} {:+.4} | contact {:?}", c.fz, c.fx, c.fy, hub.x, hub.y, hub.z, ct);
         }
+        // every body's mass and centre (body frame, from the chassis'
+        // centre of mass): the rods' bodies, or the chassis and the hubs
+        // on the explicit path
+        let bodies = match rc.links.as_ref() {
+            Some(l) => l.bodies(),
+            None => std::iter::once((rc.mass, rc.cg)).chain(rc.c.iter().enumerate().map(|(k, c)| (rc.m_unsprung[k / 2], c.hub))).collect(),
+        };
+        for (m, p) in bodies {
+            let p = rt * (p - rc.cg);
+            println!("PAD static body: {m:.2} kg at {:+.4} {:+.4} {:+.4}", p.x, p.y, p.z);
+        }
+        let (fw, up) = (rc.rot() * Vec3::Z, rc.rot() * Vec3::Y);
+        println!("PAD static tilt: pitch {:+.4} roll {:+.4}", fw.y.asin().to_degrees(), (rc.rot() * Vec3::X).y.asin().to_degrees());
+        let kind = |ax: usize| format!("{:?}{}", rc.phys.geo[ax].kind, if rc.phys.geo[ax].coil.is_some() { "+coil" } else { "" });
+        println!("PAD static susp: {} / {} {} up {:.3}", kind(0), kind(1), if rc.links.is_some() { "rods" } else { "explicit" }, up.y);
+        println!("PAD static align: setup (camber, toe-in) {:?} / {:?}, design (static_camber, toe_out_linear) {:?} / {:?}", rc.phys.align[0], rc.phys.align[1], rc.phys.align_design[0], rc.phys.align_design[1]);
     }
     match rc.links.as_ref().map(|l| (l.torsion_params(), l.twist())) {
         Some((Some((k, c, s)), tw)) => println!("PAD chassis torsion: {k:.0} N m/deg, damping {c:.0} N m s/deg, main body {:.1} % of the mass, twist at rest {:+.4} deg", s * 100.0, tw.map_or(0.0, |t| t.0)),
@@ -5272,6 +5384,42 @@ pub fn pad_test(rc: &mut RigCar) {
     }
     if let Some(gap) = rc.floor_clearance(&g) {
         println!("PAD floor: {} box collider(s), least gap to the ground at rest {:.3} m", rc.boxes.len(), gap);
+    }
+    // EVOVIEW_PAD_STATIC_ROLL=<m/s>: then let the car roll from that speed
+    // (no throttle) for 3 s and print the loads, the tyres' side forces and
+    // the heights over its last 0.5 s - the side forces the settle locked
+    // into the patches at a standstill relax once the wheels turn
+    // (diagnostics)
+    if let Some(vr) = crate::envc::var("EVOVIEW_PAD_STATIC_ROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+        let f = (rc.rot() * Vec3::Z * Vec3::new(1.0, 0.0, 1.0)).normalize_or_zero();
+        rc.v = f * vr;
+        for k in 0..4 {
+            let r = rc.tyre[k / 2].map_or(0.33, |t| t.radius);
+            rc.c[k].omega = vr / r;
+        }
+        let n = (3.0 / DT) as usize;
+        let (mut fz, mut fy, mut ride, mut solve, mut cnt) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 2], [0.0f32; 2], 0.0f32);
+        for i in 0..n {
+            rc.step(&Controls::default(), DT, &g, &mut acc);
+            if i >= n - (0.5 / DT) as usize {
+                for k in 0..4 {
+                    fz[k] += rc.c[k].fz;
+                    fy[k] += rc.c[k].fy;
+                }
+                let h = rc.ride_heights(&g).unwrap_or([f32::NAN; 2]);
+                let s = rc.solve_heights().unwrap_or([f32::NAN; 2]);
+                for a in 0..2 {
+                    ride[a] += h[a];
+                    solve[a] += s[a];
+                }
+                cnt += 1.0;
+            }
+        }
+        let tot: f32 = fz.iter().sum();
+        println!("PAD roll: {:.1} m/s after 3 s from {vr:.1}: loads FR FL RR RL {:.0} {:.0} {:.0} {:.0} N ({:.2} % front), side force / load {:+.2} {:+.2} {:+.2} {:+.2}, ride {:.1} / {:.1} mm at the pickups, solve {:.1} / {:.1} mm",
+            rc.v.length(), fz[0] / cnt, fz[1] / cnt, fz[2] / cnt, fz[3] / cnt, 100.0 * (fz[0] + fz[1]) / tot,
+            fy[0] / fz[0], fy[1] / fz[1], fy[2] / fz[2], fy[3] / fz[3], ride[0] / cnt * 1000.0, ride[1] / cnt * 1000.0, solve[0] / cnt * 1000.0, solve[1] / cnt * 1000.0);
+        println!("PAD roll wheels FR FL RR RL (travel mm, camber deg, toe-in deg): {}", fmt_pose(rc.wheel_pose()));
     }
     // EVOVIEW_PAD_STATIC=1: the car at rest only
     if crate::envc::var_os("EVOVIEW_PAD_STATIC").is_some() {
