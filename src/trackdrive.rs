@@ -2985,6 +2985,8 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
     // (|v| or |w| over 0.005) - one PLACE line each, a summary at the end
     let place_log = crate::envc::var_os("EVOVIEW_PLACE_LOG").is_some();
     let (mut pl_seen, mut pl_t0, mut pl_peak, mut pl_air, mut pl_rest) = (u32::MAX, -1.0f32, 0.0f32, 0.0f32, 0.0f32);
+    // the same over the first 0.3 s (the set-down itself, before the car drives off)
+    let (mut pl_peak0, mut pl_air0, mut pl_worst0) = (0.0f32, 0.0f32, 0.0f32);
     let (mut pl_n, mut pl_worst, mut pl_air_sum) = (0u32, 0.0f32, 0.0f32);
     while t < secs {
         let mut c = match driver.as_mut() {
@@ -3101,8 +3103,9 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                 let new = pl_seen != td.placed;
                 if pl_t0 >= 0.0 && (new || t - pl_t0 >= 4.0 || t + dt >= secs) {
                     let f = rc.forward();
-                    println!("PLACE at t {pl_t0:.1}: peak wheel load {pl_peak:.0} N = {:.2} x m g / 4, off the ground {pl_air:.3} s, last moved {pl_rest:.2} s after (pitch {:.1} roll {:.1} deg)",
-                        pl_peak / stat, f.y.asin().to_degrees(), (-rc.left().y).asin().to_degrees());
+                    println!("PLACE at t {pl_t0:.1}: peak wheel load {pl_peak:.0} N = {:.2} x m g / 4 (first 0.3 s {:.2}), off the ground {pl_air:.3} s (first 0.3 s {pl_air0:.3}), last moved {pl_rest:.2} s after (pitch {:.1} roll {:.1} deg)",
+                        pl_peak / stat, pl_peak0 / stat, f.y.asin().to_degrees(), (-rc.left().y).asin().to_degrees());
+                    pl_worst0 = pl_worst0.max(pl_peak0 / stat);
                     pl_n += 1;
                     pl_worst = pl_worst.max(pl_peak / stat);
                     pl_air_sum += pl_air;
@@ -3110,12 +3113,18 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                 }
                 if new {
                     pl_seen = td.placed;
-                    (pl_t0, pl_peak, pl_air, pl_rest) = (t, 0.0, 0.0, 0.0);
+                    (pl_t0, pl_peak, pl_air, pl_rest, pl_peak0, pl_air0) = (t, 0.0, 0.0, 0.0, 0.0, 0.0);
                 }
                 if pl_t0 >= 0.0 {
                     pl_peak = rc.c.iter().map(|c| c.fz).fold(pl_peak, f32::max);
                     if rc.c.iter().any(|c| !c.on_ground) {
                         pl_air += dt;
+                        if t - pl_t0 < 0.3 {
+                            pl_air0 += dt;
+                        }
+                    }
+                    if t - pl_t0 < 0.3 {
+                        pl_peak0 = rc.c.iter().map(|c| c.fz).fold(pl_peak0, f32::max);
                     }
                     if rc.v.length() >= 0.005 || rc.w.length() >= 0.005 {
                         pl_rest = t - pl_t0;
@@ -3204,7 +3213,7 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
         t += dt;
     }
     if place_log {
-        println!("PLACES {pl_n}: worst peak wheel load {pl_worst:.2} x m g / 4, off the ground {pl_air_sum:.3} s in all");
+        println!("PLACES {pl_n}: worst peak wheel load {pl_worst:.2} x m g / 4 (first 0.3 s {pl_worst0:.2}), off the ground {pl_air_sum:.3} s in all");
     }
     crate::simprof::report(sim_steps, sim_allocs);
     if driver.is_some() {
