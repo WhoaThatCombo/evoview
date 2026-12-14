@@ -240,6 +240,21 @@ impl Links {
         crate::envc::var("EVOVIEW_RIG_ODE").map_or(true, |v| v == "links")
     }
 
+    /// Whether `new` can build the rods for these layouts (the front a
+    /// double wishbone with its tie rod, the rear one too or a trailing
+    /// arm, old multilink or axle with their points); otherwise the car
+    /// runs on the explicit integrator.
+    pub fn layouts_ok(geo: [&Geometry; 2]) -> bool {
+        let dw = |g: &Geometry| g.kind == SuspKind::DoubleWishbone && g.low.is_some() && g.up.is_some() && g.steer.is_some();
+        let rear_ok = |g: &Geometry| match g.layout.as_deref() {
+            Some(Layout::Trailing { top, bottom, .. }) => g.kind == SuspKind::TrailingArm && g.hinge.is_some() && (*top - *bottom).length() > 1e-4,
+            Some(Layout::MultiLink(l)) => g.kind == SuspKind::MultiLink && l.len() >= 5,
+            Some(Layout::Axle { links, .. }) => g.kind == SuspKind::Axle && links.len() >= 4,
+            None => false,
+        };
+        dw(geo[0]) && (dw(geo[1]) || rear_ok(geo[1]))
+    }
+
     /// None unless the front is a double wishbone with tie rods and the
     /// rear one too, or (unless EVOVIEW_REAR_LAYOUT_OLD=1) a trailing arm,
     /// an old multilink or an axle with their points.
@@ -260,16 +275,10 @@ impl Links {
     /// folded into the main body, `inertia` its parallel-axis sum (the
     /// load-time tank, EVOVIEW_FUEL_TANK_OLD=1).
     pub fn new(mass: f32, inertia: Vec3, m_unsprung: [f32; 2], geo: [&Geometry; 2], anchor: &[Vec3; 4], cg_local: Vec3, x_static: [f32; 4], mr: [f32; 2], radius: [f32; 2], torsion: (f32, f32), origin: Vec3, m_fuel: f32, i_box: Vec3, tank: Option<Vec3>) -> Option<Links> {
-        let dw = |g: &Geometry| g.kind == SuspKind::DoubleWishbone && g.low.is_some() && g.up.is_some() && g.steer.is_some();
-        let rear_ok = |g: &Geometry| match g.layout.as_deref() {
-            Some(Layout::Trailing { top, bottom, .. }) => g.kind == SuspKind::TrailingArm && g.hinge.is_some() && (*top - *bottom).length() > 1e-4,
-            Some(Layout::MultiLink(l)) => g.kind == SuspKind::MultiLink && l.len() >= 5,
-            Some(Layout::Axle { links, .. }) => g.kind == SuspKind::Axle && links.len() >= 4,
-            None => false,
-        };
-        if !dw(geo[0]) || !(dw(geo[1]) || rear_ok(geo[1])) {
+        if !Self::layouts_ok(geo) {
             return None;
         }
+        let dw = |g: &Geometry| g.kind == SuspKind::DoubleWishbone && g.low.is_some() && g.up.is_some() && g.steer.is_some();
         let mut w = evo_world();
         let body = w.body_create();
         // the chassis' twist: a second body for the rear axle (see Torsion);

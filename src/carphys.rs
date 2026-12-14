@@ -174,6 +174,27 @@ impl Geometry {
         if (0.2..=1.5).contains(&mr) { mr } else { 1.0 }
     }
 
+    /// The double wishbone coilover's spring compression against HUB
+    /// travel (m, m), the linkage moved as the game's joints hold it
+    /// (suspkin: the four arm rods and the tie rod) with the coilover's
+    /// bottom riding the lower arm. The game's coilover step (20260907
+    /// FUN_1424362e0) measures the coilover from its body mount to the point
+    /// at the fraction +0x298 along the lower arm's line (the midpoint of
+    /// its two body pivots to the ball joint) and +0x2a0 off it, against
+    /// that length at the design point (susp+0x290 - length -> +0x20).
+    /// motion_ratio() takes the first-order rate per lower BALL JOINT
+    /// height, which is not the hub's (M4 GT3 front 0.760 against 0.731 at
+    /// rest). None unless a double wishbone with its coilover, both arms and
+    /// the tie rod.
+    pub fn dw_coil_table(&self) -> Option<Vec<(f32, f32)>> {
+        if self.kind != SuspKind::DoubleWishbone {
+            return None;
+        }
+        let ((top, bot), (pf, pr, ball), (uf, ur, uball), (sb, sh)) = (self.coil?, self.low?, self.up?, self.steer?);
+        let l = crate::suspkin::Linkage { rods: vec![(pf, ball), (pr, ball), (uf, uball), (ur, uball), (sb, sh)], slider: None, tie: Some(4) };
+        l.spring_table(top, crate::suspkin::Bottom::OnRod { a: (pf + pr) * 0.5, h: ball, p: bot }, 0.01, 15)
+    }
+
     fn empty() -> Self {
         Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, rim_applied: false, spring: None, thrust: None, ml_new: None, layout: None, kin: None }
     }

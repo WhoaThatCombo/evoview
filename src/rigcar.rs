@@ -1017,7 +1017,20 @@ impl RigCar {
         let mut inertia_box = inertia;
         let mr_env: Option<f32> = crate::envc::var("EVOVIEW_RIG_MR").ok().and_then(|v| v.parse().ok());
         let mr = [0, 1].map(|ax| mr_env.unwrap_or_else(|| p.geo[ax].motion_ratio()));
-        let spring_tab = [0, 1].map(|ax| p.geo[ax].spring.clone().filter(|_| mr_env.is_none()));
+        // On the explicit integrator a double wishbone coilover's spring
+        // runs on the linkage's travel per hub travel (Geometry::
+        // dw_coil_table, as the game's coilover step 20260907 FUN_1424362e0
+        // measures it), not motion_ratio()'s first-order rate at the lower
+        // ball joint (M4 GT3 / M2 CS Racing front 0.760 against 0.731 at
+        // rest: an 8 % stiffer wheel rate; 992 GT3 RS 0.668 against 0.637,
+        // 10 %). The rods rig moves its own links. EVOVIEW_DWCOIL_MR_OLD=1:
+        // motion_ratio() as before
+        let on_rods = crate::rigwish::Links::enabled() && crate::rigwish::Links::layouts_ok([&p.geo[0], &p.geo[1]]);
+        let spring_tab = [0, 1].map(|ax| {
+            p.geo[ax].spring.clone()
+                .or_else(|| if on_rods || dwcoil_mr_old() || p.ac1.is_some() { None } else { p.geo[ax].dw_coil_table() })
+                .filter(|_| mr_env.is_none())
+        });
         // (spring compression, its rate against the wheel) at wheel travel x
         let comp = |ax: usize, x: f32| spring_tab[ax].as_deref().map_or((x * mr[ax], mr[ax]), |t| crate::suspkin::comp_at(t, x));
         let tyre = [p.tyres[0].and_then(|t| t.sctm), p.tyres[1].and_then(|t| t.sctm)];
@@ -1664,6 +1677,56 @@ impl RigCar {
     /// mesh origin in the world (what the renderer places)
     pub fn origin(&self) -> Vec3 {
         self.cg - self.rot() * self.cg_local
+    }
+
+    /// The ride as the replays record it (diagnostic only; the replay's
+    /// frame holds the body's position - the centre of mass - its rotation
+    /// and the four wheel centres in world space): the centre of mass's
+    /// height over the wheel-centre plane, the body's height over each
+    /// axle's wheel-centre line at that axle (h0 +- pitch x the axle's
+    /// distance from the centre of mass), the body's pitch over the
+    /// wheel-centre line (the chassis body's and the mesh's, which hangs at
+    /// bodyMeshOffset) and its roll over the wheel-centre plane (right side
+    /// up), the aero map heights, the axle loads and the wheel centres'
+    /// height (front / rear means; mm, deg, N).
+    pub fn ride_diag_full(&self) -> [f32; 12] {
+        let c = &self.c;
+        let (fm, rm) = ((c[0].hub + c[1].hub) * 0.5, (c[2].hub + c[3].hub) * 0.5);
+        let wb = (fm - rm).length().max(0.1);
+        let fwd = (fm - rm) / wb;
+        // FR - FL: toward the car's right
+        let side = c[0].hub - c[1].hub;
+        let trk = side.length().max(0.1);
+        let mut up = fwd.cross(side).normalize_or_zero();
+        if up.y < 0.0 {
+            up = -up;
+        }
+        let h0 = (self.cg - (fm + rm) * 0.5).dot(up);
+        let xb = (self.cg - rm).dot(fwd);
+        let wp = fwd.y.clamp(-1.0, 1.0).asin();
+        let body = (self.rot() * Vec3::Z).y.clamp(-1.0, 1.0).asin() - wp;
+        let mesh = self.forward().y.clamp(-1.0, 1.0).asin() - wp;
+        let roll = (-self.left().y).clamp(-1.0, 1.0).asin() - (side.y / trk).clamp(-1.0, 1.0).asin();
+        [h0 * 1e3, (h0 + body * (wb - xb)) * 1e3, (h0 - body * xb) * 1e3, body.to_degrees(), mesh.to_degrees(), roll.to_degrees(),
+         self.aero_dbg[0], self.aero_dbg[1], c[0].fz + c[1].fz, c[2].fz + c[3].fz, fm.y * 1e3, rm.y * 1e3]
+    }
+
+    /// Each corner's coilover (diagnostic): wheel travel mm, coilover
+    /// compression mm, motion ratio, the spring's and the bump stops' force
+    /// at the wheel (N), the stops' ranges (mm of compression)
+    pub fn coil_diag(&self) -> String {
+        (0..4).map(|k| {
+            let ax = k / 2;
+            let x = self.c[k].x;
+            let (cx, m) = self.spring_tab[ax].as_deref().map_or((x * self.mr[ax], self.mr[ax]), |t| crate::suspkin::comp_at(t, x));
+            let co = self.coil[ax];
+            let mut bare = co;
+            bare.stop_up.force = 0.0;
+            bare.stop_down.force = 0.0;
+            let (sp, _) = co.force(cx, 0.0);
+            let (sb, _) = bare.force(cx, 0.0);
+            format!("k{k} x {:.1} c {:.1} mr {:.3} spring {:.0} stops {:.0} (up at {:.1}, down at {:.1})", x * 1e3, cx * 1e3, m, sb * m, (sp - sb) * m, co.stop_up.range * 1e3, -co.stop_down.range * 1e3)
+        }).collect::<Vec<_>>().join(" | ")
     }
 
     /// The body mesh's axes: the chassis body's, pitched by bodyMeshOffset.
@@ -5765,6 +5828,14 @@ fn expl_patch_axis() -> u8 {
     })
 }
 
+/// EVOVIEW_DWCOIL_MR_OLD=1: the explicit integrator's double wishbone
+/// coilover on motion_ratio() (the lower ball joint's first-order rate), not
+/// the linkage's travel per hub travel
+fn dwcoil_mr_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_DWCOIL_MR_OLD").is_some())
+}
+
 /// EVOVIEW_EXPL_PATCH_OLD=1: the explicit integrator's tyre load enters the
 /// body at the hub's slide line with no moment from where the contact sits.
 fn expl_patch_old() -> bool {
@@ -6646,7 +6717,7 @@ fn pad_roll(rc: &mut RigCar, v: f32, wy: f32) {
 
 /// One 1 s window of the circle run (means over it).
 #[derive(Clone, Copy)]
-struct CircleS { ay: f32, ay_acc: f32, steer: f32, beta: f32, af: f32, ar: f32, d: f32, kmh: f32, gear: i32, dfz: [f32; 2], twist: f32, chat: [f32; 2] }
+struct CircleS { ay: f32, ay_acc: f32, steer: f32, beta: f32, af: f32, ar: f32, d: f32, kmh: f32, gear: i32, dfz: [f32; 2], twist: f32, chat: [f32; 2], ride: [f32; 12] }
 
 /// What one circle run found: the best steady window (means, |radius
 /// error| max, time), when and why it ended, the top speed reached (km/h)
@@ -6684,6 +6755,11 @@ fn pad_circle(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32) {
             m.ay, m.kmh, m.steer, m.beta, m.af, m.ar, m.af.abs() - m.ar.abs(), m.ay_acc, m.gear, m.d, dmax, m.dfz[0], m.dfz[1], 100.0 * m.dfz[0] / (m.dfz[0] + m.dfz[1]).max(1.0), m.twist, o.t, o.why, m.chat[0], m.chat[1]),
         None => println!("PAD circle R={radius:.0} m{tag}: never steady ({} at {:.0} s)", o.why, o.t),
     };
+    // EVOVIEW_PAD_RIDE=1: the ride over the best window, as the replays
+    // record it (RigCar::ride_diag)
+    let ride_line = |o: &CircleOut, tag: &str| if let (Some((m, _, _)), true) = (o.best, crate::envc::var_os("EVOVIEW_PAD_RIDE").is_some()) {
+        println!("PAD ride at the circle R={radius:.0} m{tag}: {:.0} km/h {:.2} g {}", m.kmh, m.ay, ride_fmt(&m.ride));
+    };
     // the tyres as the circle finds them (the launch and the skidpads
     // before it heat and wear them)
     let tyres: Vec<String> = (0..4).filter_map(|k| {
@@ -6708,12 +6784,19 @@ fn pad_circle(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32) {
         held = circle_run(rc, g, acc, radius, Some(gear + 1));
     }
     line(&held, "");
+    ride_line(&held, "");
     if rc.diff.mu_temp.n + rc.diff.mu_rpm.n > 0 {
         println!("PAD diff plates after circle R={radius:.0} m: {:.1} C", rc.diff.temp);
     }
 }
 
 const LIMITER: &str = "at the limiter in the held gear";
+
+/// RigCar::ride_diag_full as one line
+fn ride_fmt(r: &[f32; 12]) -> String {
+    format!("| h0 {:.1} mm, body over the wheel lines F {:.1} R {:.1} mm | pitch over the wheel line {:+.3} deg (mesh {:+.3}), roll over the wheel plane {:+.3} deg | map h F {:.1} R {:.1} mm | Fz F {:.0} R {:.0} N | wheel centres F {:.1} R {:.1} mm",
+            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11])
+}
 
 /// EVOVIEW_PAD_CIRCLE_END_OLD=1: every held-gear run that reaches 97 % of
 /// the limiter ends "at the limiter", wheelspin or not, and no retry a
@@ -6845,6 +6928,7 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
             dfz: [(rc.c[0].fz - rc.c[1].fz).abs(), (rc.c[2].fz - rc.c[3].fz).abs()],
             twist: rc.links.as_ref().and_then(|l| l.twist()).map_or(rc.twist.map_or(0.0, |t| -t.phi.to_degrees()), |t| t.0),
             chat,
+            ride: rc.ride_diag_full(),
         };
         if trace && k % (n_sub * 10) == 0 {
             println!("CIRCLETRACE R {radius:.0}{} t {t:.1} target {:.0} km/h at {a_t:.2} g | {:.1} km/h gear {} rpm {:.0} thr {thr:.2} brk {brk:.2} | d {d:+.2} m psi {:+.2} deg kappa {kappa:.4} / {kappa_t:.4} steer {:.2} deg beta {beta:+.1} | ay {:.2} acc {:.2} g alpha F {:+.1} R {:+.1} chatter {:.3} / {:.3} g",
@@ -6866,11 +6950,12 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
         }
         if win.len() == 20 {
             let n = win.len() as f32;
-            let m = win.iter().fold(CircleS { ay: 0.0, ay_acc: 0.0, steer: 0.0, beta: 0.0, af: 0.0, ar: 0.0, d: 0.0, kmh: 0.0, gear: s.gear, dfz: [0.0; 2], twist: 0.0, chat: [0.0; 2] }, |a, w| CircleS {
+            let m = win.iter().fold(CircleS { ay: 0.0, ay_acc: 0.0, steer: 0.0, beta: 0.0, af: 0.0, ar: 0.0, d: 0.0, kmh: 0.0, gear: s.gear, dfz: [0.0; 2], twist: 0.0, chat: [0.0; 2], ride: [0.0; 12] }, |a, w| CircleS {
                 ay: a.ay + w.ay / n, ay_acc: a.ay_acc + w.ay_acc / n, steer: a.steer + w.steer / n, beta: a.beta + w.beta / n,
                 af: a.af + w.af / n, ar: a.ar + w.ar / n, d: a.d + w.d / n, kmh: a.kmh + w.kmh / n, gear: a.gear,
                 dfz: [a.dfz[0] + w.dfz[0] / n, a.dfz[1] + w.dfz[1] / n], twist: a.twist + w.twist / n,
                 chat: [a.chat[0] + w.chat[0] / n, a.chat[1] + w.chat[1] / n],
+                ride: std::array::from_fn(|i| a.ride[i] + w.ride[i] / n),
             });
             let dmax = win.iter().map(|w| w.d.abs()).fold(0.0, f32::max);
             let (blo, bhi) = win.iter().fold((f32::MAX, f32::MIN), |(lo, hi), w| (lo.min(w.beta), hi.max(w.beta)));
@@ -7582,6 +7667,8 @@ pub fn steady_test(rc: &mut RigCar) {
             println!("STEADYAERO {kmh:.0} km/h v {:.1} | body over wheel lines F {:.1} R {:.1} mm | map h F {:.1} R {:.1} mm | aero F {:.0} R {:.0} drag {:.0} N | pitch {:+.3} deg | Fz F {:.0} R {:.0} | hub y F {:.1} R {:.1} mm | rho {:.4} | drag arm {:.3?}",
                 rc.speed() * 3.6, (rc.cg - fm).dot(up) * 1e3, (rc.cg - rm).dot(up) * 1e3, rc.aero_dbg[0], rc.aero_dbg[1], ka[0], ka[1], ka[2], pitch,
                 c[0].fz + c[1].fz, c[2].fz + c[3].fz, fm.y * 1e3, rm.y * 1e3, rc.rho, rc.drag_arm);
+            println!("STEADYRIDE {kmh:.0} km/h {}", ride_fmt(&rc.ride_diag_full()));
+            println!("STEADYCOIL {kmh:.0} km/h {} | k {:.0} / {:.0} N/m collar {:.1} / {:.1} mm", rc.coil_diag(), rc.coil[0].k, rc.coil[1].k, rc.coil[0].collar * 1e3, rc.coil[1].collar * 1e3);
         }
         // full throttle for 1.5 s from there
         let mut peak = (0.0f32, 0.0f32, 0.0f32);
