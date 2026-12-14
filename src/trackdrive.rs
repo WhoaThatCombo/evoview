@@ -554,23 +554,80 @@ impl Ground {
     /// still counts where nothing tagged is near (terrain beyond the run-off).
     /// EVOVIEW_UNTAGGED_GROUND=1: the highest of either, as before.
     pub fn probe(&self, x: f32, z: f32, top: f32) -> Option<Hit> {
+        self.probe_ti(x, z, top, 1e-4).map(|(h, _)| h)
+    }
+
+    /// `probe` and the triangle it found; `tol` how far past a triangle's
+    /// edge (in barycentrics) still counts as on it (probe: 1e-4).
+    fn probe_ti(&self, x: f32, z: f32, top: f32, tol: f32) -> Option<(Hit, u32)> {
         let _t = crate::simprof::scope(crate::simprof::Id::Probe);
         if let Some(o) = self.ode.as_ref() {
-            return o.probe(x, z, top).map(|(y, n, ti)| Hit { y, n, surf: self.surf[ti as usize] });
+            return o.probe(x, z, top).map(|(y, n, ti)| (Hit { y, n, surf: self.surf[ti as usize] }, ti));
         }
         let big: &[u32] = self.coarse.get(&((x / COARSE).floor() as i32, (z / COARSE).floor() as i32)).map_or(&[], |l| l.as_slice());
         let Some(f) = self.fine.as_ref() else {
             let cell = ((x / CELL).floor() as i32, (z / CELL).floor() as i32);
-            return self.probe_list(&[self.grid.get(&cell).map_or(&[][..], |l| l.as_slice()), big], x, z, top);
+            return self.probe_list(&[self.grid.get(&cell).map_or(&[][..], |l| l.as_slice()), big], x, z, top, tol);
         };
-        let h = self.probe_list(&[f.list(x, z).unwrap_or(&[]), big], x, z, top);
+        let h = self.probe_list(&[f.list(x, z).unwrap_or(&[]), big], x, z, top, tol);
         if self.fine_check {
             let cell = ((x / CELL).floor() as i32, (z / CELL).floor() as i32);
-            let o = self.probe_list(&[self.grid.get(&cell).map_or(&[][..], |l| l.as_slice()), big], x, z, top);
-            let bits = |h: Option<Hit>| h.map(|h| (h.y.to_bits(), h.n.to_array().map(f32::to_bits), h.surf));
+            let o = self.probe_list(&[self.grid.get(&cell).map_or(&[][..], |l| l.as_slice()), big], x, z, top, tol);
+            let bits = |h: Option<(Hit, u32)>| h.map(|(h, _)| (h.y.to_bits(), h.n.to_array().map(f32::to_bits), h.surf));
             assert!(bits(h) == bits(o), "ground probe ({x}, {z}, {top}): sub-cells {h:?}, whole cell {o:?}");
         }
         h
+    }
+
+    /// The game's contact-probe ray (the tyre's cast FUN_142622d10, 20261209:
+    /// RayCaster vtable 0x14605c9e8 from `o` along `d`, the hub's -y): the
+    /// first ground the ray meets at t >= 0, as (point, hit). Here: the
+    /// plane of the triangle under the ray at `t0` (where to look first;
+    /// nothing higher than `o` counts), the ray's point on that plane, and
+    /// again from there while that point leaves the triangle (a tilted ray
+    /// over an edge) - mostly one ground query. Faces the ground does not hold
+    /// (steeper than ~70 deg, walls) are not hit here.
+    pub fn ray(&self, o: Vec3, d: Vec3, t0: f32) -> Option<(Vec3, Hit)> {
+        let mut t = t0;
+        let mut out = None;
+        for _ in 0..4 {
+            let q = o + d * t;
+            // the triangle strictly under the point (probe's 1e-4 reaches
+            // 4 mm past a 40 m triangle's edge: over a kerb's foot), the
+            // loose one only where that finds nothing (a crack)
+            let Some((h, ti)) = self.probe_ti(q.x, q.z, o.y, 1e-6).or_else(|| self.probe_ti(q.x, q.z, o.y, 1e-4)) else { break };
+            // the plane through (q.x, h.y, q.z) with normal h.n
+            let den = d.dot(h.n);
+            if den.abs() < 1e-6 {
+                break;
+            }
+            let tn = (Vec3::new(q.x, h.y, q.z) - o).dot(h.n) / den;
+            if tn < 0.0 {
+                break;
+            }
+            let p = o + d * tn;
+            out = Some((p, h));
+            if (tn - t).abs() < 1e-6 || self.tri_holds(ti, p.x, p.z) {
+                break;
+            }
+            t = tn;
+        }
+        out
+    }
+
+    /// Does triangle `ti`'s XZ shadow hold (x, z)? (Tighter than
+    /// probe_list's -1e-4, which on a 40 m triangle reaches 4 mm past its
+    /// edge - past a kerb face's foot.)
+    fn tri_holds(&self, ti: u32, x: f32, z: f32) -> bool {
+        let Some(t) = self.tris.get(ti as usize) else { return false };
+        let [a, b, c] = t.map(|i| Vec3::from(self.verts[i as usize]));
+        let d = (b.z - c.z) * (a.x - c.x) + (c.x - b.x) * (a.z - c.z);
+        if d.abs() < 1e-9 {
+            return false;
+        }
+        let l1 = ((b.z - c.z) * (x - c.x) + (c.x - b.x) * (z - c.z)) / d;
+        let l2 = ((c.z - a.z) * (x - c.x) + (a.x - c.x) * (z - c.z)) / d;
+        l1 >= -1e-6 && l2 >= -1e-6 && 1.0 - l1 - l2 >= -1e-6
     }
 
     /// How many triangles a probe at (x, z) tries (a debug print).
@@ -582,8 +639,8 @@ impl Ground {
     }
 
     /// The best hit over these triangle lists (the cell's, the coarse cell's).
-    fn probe_list(&self, lists: &[&[u32]], x: f32, z: f32, top: f32) -> Option<Hit> {
-        let (mut best, mut best_t): (Option<Hit>, Option<Hit>) = (None, None);
+    fn probe_list(&self, lists: &[&[u32]], x: f32, z: f32, top: f32, tol: f32) -> Option<(Hit, u32)> {
+        let (mut best, mut best_t): (Option<(Hit, u32)>, Option<(Hit, u32)>) = (None, None);
         for &ti in lists.iter().flat_map(|l| l.iter()) {
             let t = self.tris[ti as usize];
             let a = Vec3::from(self.verts[t[0] as usize]);
@@ -597,7 +654,7 @@ impl Ground {
             let l1 = ((b.z - c.z) * (x - c.x) + (c.x - b.x) * (z - c.z)) / d;
             let l2 = ((c.z - a.z) * (x - c.x) + (a.x - c.x) * (z - c.z)) / d;
             let l3 = 1.0 - l1 - l2;
-            if l1 < -1e-4 || l2 < -1e-4 || l3 < -1e-4 {
+            if l1 < -tol || l2 < -tol || l3 < -tol {
                 continue;
             }
             let y = l1 * a.y + l2 * b.y + l3 * c.y;
@@ -606,16 +663,16 @@ impl Ground {
             }
             let s = self.surf[ti as usize];
             let slot = if self.tagged.get(s as usize).copied().unwrap_or(false) { &mut best_t } else { &mut best };
-            if slot.map_or(true, |h| y > h.y) {
+            if slot.map_or(true, |(h, _)| y > h.y) {
                 let mut n = (b - a).cross(c - a).normalize_or_zero();
                 if n.y < 0.0 {
                     n = -n;
                 }
-                *slot = Some(Hit { y, n, surf: s });
+                *slot = Some((Hit { y, n, surf: s }, ti));
             }
         }
         match (best_t, best) {
-            (Some(t), Some(u)) if u.y > t.y + 0.5 => Some(u),
+            (Some(t), Some(u)) if u.0.y > t.0.y + 0.5 => Some(u),
             (Some(t), _) => Some(t),
             (None, u) => u,
         }
