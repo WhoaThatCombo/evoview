@@ -381,3 +381,67 @@ fn fueltankxc_timer() {
     assert!(t > 1.0 && t < 1.0 + 2.0 * DT, "re-mass at {t} s");
     assert!((rc.fuel_tank.unwrap().kg - 0.1).abs() < 1e-6);
 }
+
+/// (diagnostic) the chassisxc warp state's time series on one car (the
+/// M4 CSL; EVOVIEW_XCHECK_CARS picks another): the twist, its torque and
+/// the rear axle's moment, the body's speed every 0.25 s - the explicit
+/// cars shudder there with the brake held, never at rest
+#[test]
+#[ignore]
+fn fueltankxc_twist_diag() {
+    let (pkg, cars) = fleet();
+    let car = cars.iter().find(|c| c.as_str() == "ks_bmw_m4_csl").or(cars.first()).unwrap();
+    let mut vfs = crate::load::package_vfs(&pkg, car, None).unwrap();
+    let p = crate::carphys::Physics::read(&mut vfs).unwrap();
+    let (wb, tf) = (p.wheelbase.max(2.0), p.track[0].max(1.2));
+    let a = 0.03 / (0.25 * tf * wb);
+    let ground = {
+        let (n, s) = (96usize, 0.25f32);
+        let mut c = crate::track::Collision { surfaces: vec!["xc_asphalt".into()], ..Default::default() };
+        let o = -(n as f32) * s * 0.5;
+        for j in 0..=n {
+            for i in 0..=n {
+                let (x, z) = (o + i as f32 * s, o + j as f32 * s);
+                c.verts.push([x, a * x * z, z]);
+            }
+        }
+        for j in 0..n {
+            for i in 0..n {
+                let q = (j * (n + 1) + i) as u32;
+                let (b, d, e) = (q + 1, q + n as u32 + 1, q + n as u32 + 2);
+                c.tris.push([q, d, b]);
+                c.tris.push([b, d, e]);
+                c.tri_surf.push(0);
+                c.tri_surf.push(0);
+            }
+        }
+        Ground::new(&c, &[])
+    };
+    let mut rc = new_rig(&p);
+    rc.auto_box = false;
+    rc.place(Vec3::ZERO, 0.0);
+    let mut acc = 0.0;
+    let ctl = Controls { brake: 1.0, ..Default::default() };
+    let n = (4.0 / DT) as usize;
+    for i in 0..n {
+        rc.step(&ctl, DT, &ground, &mut acc);
+        if (i + 1) % ((0.25 / DT) as usize) == 0 || i + 1 == n {
+            let t = rc.twist.unwrap_or_default();
+            let r = rc.rot();
+            let zb = r * Vec3::Z;
+            let h = rc.cg + r * rc.origin_off;
+            let mut tau = 0.0f64;
+            for k in 2..4 {
+                let c = &rc.c[k];
+                if let Some(cp) = c.contact {
+                    let f = Vec3::Y * c.fz + r * Vec3::Z * c.fx + r * Vec3::X * c.fy;
+                    tau += zb.dot((cp - h).cross(f)) as f64;
+                }
+                tau += zb.dot((c.hub - h).cross(Vec3::Y * (-rc.m_unsprung[1] * 9.806))) as f64;
+            }
+            let tq = -(t.k * super::TORSION_DEG * t.phi + t.c * super::TORSION_DEG * t.rate);
+            println!("DIAG t {:.2} phi {:+.4} deg rate {:+.4} T {tq:+.0} tau_rear {tau:+.0} | v {:.4} w {:.4} | cg {:+.4} {:+.4} {:+.4} | fz {:?} fx {:?} fy {:?}", (i + 1) as f32 * DT, -t.phi.to_degrees(), -t.rate.to_degrees(), rc.v.length(), rc.w.length(), rc.cg.x, rc.cg.y, rc.cg.z,
+                rc.c.iter().map(|c| c.fz as i32).collect::<Vec<_>>(), rc.c.iter().map(|c| c.fx as i32).collect::<Vec<_>>(), rc.c.iter().map(|c| c.fy as i32).collect::<Vec<_>>());
+        }
+    }
+}
