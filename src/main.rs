@@ -1841,6 +1841,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
                 let rel = b.inverse() * wm[k];
                 println!("WHEELMAT {k} body {:?} | world {:?}", rel.to_cols_array(), wm[k].to_cols_array());
             }
+            wheeldraw::ground_report(&scene.car, &td);
         }
         if let Some(out) = flag("--shot") {
             let (w, h) = flag("--size").and_then(|s| {
