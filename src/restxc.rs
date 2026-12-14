@@ -300,3 +300,274 @@ fn restxc_settle() {
     println!("RESTXC settle: {n} cars, worst peak after 3 s {:.4} ({}); ring-downs at rest by 4 s: {slow:?}; not at rest: {bad:?}", worst.0, worst.1);
     assert!(bad.is_empty(), "not at rest: {bad:?}");
 }
+
+/// The dominant line of a signal sampled once a 3 ms step: (frequency Hz,
+/// amplitude) of the DFT's largest bin above 0.3 Hz (mean removed), and the
+/// amplitude at the step's Nyquist frequency (166.7 Hz: the sample-to-sample
+/// alternation, |mean of (-1)^n x_n|)
+fn line(x: &[f32]) -> (f32, f32, f32) {
+    let n = x.len();
+    let m = x.iter().sum::<f32>() / n as f32;
+    let (mut best, mut bf) = (0.0f32, 0.0f32);
+    for k in 1..=n / 2 {
+        let f = k as f32 / (n as f32 * DT);
+        if f < 0.3 {
+            continue;
+        }
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (i, &v) in x.iter().enumerate() {
+            let a = std::f64::consts::TAU * (k * i) as f64 / n as f64;
+            re += (v - m) as f64 * a.cos();
+            im += (v - m) as f64 * a.sin();
+        }
+        let amp = ((re * re + im * im).sqrt() * if 2 * k == n { 1.0 } else { 2.0 } / n as f64) as f32;
+        if amp > best {
+            (best, bf) = (amp, f);
+        }
+    }
+    let nyq = (x.iter().enumerate().map(|(i, &v)| if i % 2 == 0 { v - m } else { m - v }).sum::<f32>() / n as f32).abs();
+    (bf, best, nyq)
+}
+
+/// (survey) every car held on its brakes on the bank, the warp and the flat
+/// for EVOVIEW_REST_SECS (6) s: over the last 2 s the steady residual - the
+/// body's peak |v| (m/s) and |w| (rad/s) - the body's dominant line (its
+/// largest body-frame velocity component's frequency and amplitude), and
+/// the hubs' motion against the chassis (each hub's velocity less the
+/// chassis' at that point, body frame): its dominant line, the component
+/// and corner it is on, and the largest step-Nyquist (166.7 Hz) amplitude;
+/// with each axle's damper step map g at rest (damp_gain). Printed, not
+/// asserted. EVOVIEW_XCHECK_CARS limits the cars.
+#[test]
+#[ignore]
+fn restxc_buzz() {
+    let (pkg, cars) = fleet();
+    let secs = crate::envc::var("EVOVIEW_REST_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(6.0f32);
+    let tail = (2.0 / DT).round() as usize;
+    let (mut worst_v, mut worst_w, mut worst_n) = ((0.0f32, String::new()), (0.0f32, String::new()), (0.0f32, String::new()));
+    for car in &cars {
+        let Ok(mut vfs) = crate::load::package_vfs(&pkg, car, None) else { continue };
+        let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
+        let mut gs = grounds(&p);
+        gs.retain(|g| g.0 != "slope");
+        gs.push(("flat", ground_of(|_x, _z| 0.0)));
+        let mut line_s = Vec::new();
+        for (name, g) in gs {
+            let n = (secs / DT).round() as usize;
+            let (mut pv, mut pw) = (0.0f32, 0.0f32);
+            let mut body: [Vec<f32>; 6] = Default::default();
+            let mut hub: Vec<[f32; 12]> = Vec::new();
+            let mut i = 0usize;
+            run(&p, name, &g, secs, |_t, rc| {
+                i += 1;
+                if i + tail <= n {
+                    return;
+                }
+                let rt = rc.rot().transpose();
+                let (vl, wl) = (rt * rc.v, rt * rc.w);
+                pv = pv.max(rc.v.length());
+                pw = pw.max(rc.w.length());
+                for a in 0..3 {
+                    body[a].push(vl[a]);
+                    body[3 + a].push(wl[a]);
+                }
+                let mut h = [0.0f32; 12];
+                if let Some(kk) = rc.links.as_ref().map(|l| l.kin()) {
+                    for k in 0..4 {
+                        let rel = rt * (kk[k].v - (rc.v + rc.w.cross(kk[k].hub - rc.cg)));
+                        h[3 * k..3 * k + 3].copy_from_slice(&rel.to_array());
+                    }
+                } else {
+                    for k in 0..4 {
+                        h[3 * k + 1] = rc.c[k].xv;
+                    }
+                }
+                hub.push(h);
+            });
+            // the body's largest component
+            let bi = (0..6).max_by(|&a, &b| {
+                let pa = body[a].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let pb = body[b].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                pa.total_cmp(&pb)
+            }).unwrap();
+            let (bf, ba, bn) = line(&body[bi]);
+            let mut hb = (0.0f32, 0.0f32, 0usize, 0.0f32, 0usize);
+            for j in 0..12 {
+                let s: Vec<f32> = hub.iter().map(|h| h[j]).collect();
+                let (f, a, ny) = line(&s);
+                if a > hb.1 {
+                    hb.0 = f;
+                    hb.1 = a;
+                    hb.2 = j;
+                }
+                if ny > hb.3 {
+                    hb.3 = ny;
+                    hb.4 = j;
+                }
+            }
+            let comp = |j: usize| format!("{}{}", ["FR", "FL", "RR", "RL"][j / 3], ["x", "y", "z"][j % 3]);
+            let bname = ["vx", "vy", "vz", "wx", "wy", "wz"][bi];
+            let mean = |a: &Vec<f32>| a.iter().sum::<f32>() / a.len().max(1) as f32;
+            let dc = Vec3::new(mean(&body[0]), mean(&body[1]), mean(&body[2]));
+            let dcw = Vec3::new(mean(&body[3]), mean(&body[4]), mean(&body[5]));
+            line_s.push(format!("{name} |v| {pv:.5} |w| {pw:.5} mean v {:.5} w {:.5} body {bname} {bf:.1} Hz {ba:.5} (nyq {bn:.5}) hub {} {:.1} Hz {:.5} nyq {} {:.5}", dc.length(), dcw.length(), comp(hb.2), hb.0, hb.1, comp(hb.4), hb.3));
+            let tag = format!("{car} {name}");
+            if pv > worst_v.0 {
+                worst_v = (pv, tag.clone());
+            }
+            if pw > worst_w.0 {
+                worst_w = (pw, tag.clone());
+            }
+            if hb.3 > worst_n.0 {
+                worst_n = (hb.3, tag);
+            }
+        }
+        // the step map of the game's held damping at zero speed, per axle
+        let gs: Vec<String> = (0..2).map(|ax| format!("{:+.2}", damp_gain(&new_rig(&p), ax))).collect();
+        println!("BUZZ {car} ({}) g {}: {}", if new_rig(&p).links.is_some() { "rods" } else { "explicit" }, gs.join(" / "), line_s.join(" | "));
+    }
+    println!("BUZZ worst |v| {:.5} ({}), |w| {:.5} ({}), hub nyquist {:.5} ({})", worst_v.0, worst_v.1, worst_w.0, worst_w.1, worst_n.0, worst_n.1);
+}
+
+/// The game's held damping (FUN_1426a99e0) as a map of one 3 ms step at
+/// zero shaft speed on axle `ax`, linearised: the damper's slope c at 0
+/// (the steeper of bump / rebound: the LUT's first segment or the slow
+/// rate), the three dt / 3 sub-steps' a = c dt / 3 (1 / m_h - 1 / m_s)
+/// give the mean force c v0 (1 + (1 - a) + (1 - a)^2) / 3, and that force
+/// held for dt on the hub and chassis (at the wheel x the motion ratio m)
+/// takes the shaft speed to g v0, g = 1 - c M m^2 dt (1 / m_h + 1 / m_s).
+/// |g| > 1: the step's alternation grows until the speed leaves the steep
+/// segment (a limit cycle at 166.7 Hz).
+fn damp_gain(rc: &RigCar, ax: usize) -> f32 {
+    let d = &rc.coil[ax].damper;
+    let (ms, mh) = rc.damp_mass[ax];
+    let x = rc.x_static[ax * 2];
+    let m = rc.spring_tab[ax].as_deref().map_or(rc.mr[ax], |t| crate::suspkin::comp_at(t, x).1);
+    let e = 1e-5;
+    let c = (d.force(e) / e).abs().max((d.force(-e) / e).abs());
+    let a = c * DT / 3.0 * (1.0 / mh - 1.0 / ms);
+    let mean = (1.0 + (1.0 - a) + (1.0 - a).powi(2)) / 3.0;
+    1.0 - c * mean * m * m * DT * (1.0 / mh + 1.0 / ms)
+}
+
+/// The game's own step on one corner, transcribed: a chassis share m_s
+/// (susp+0x398) and the hub m_h (susp+0x3a0) on the coilover (spring + the
+/// stops once a step from the step's travel, FUN_1426892f0; the damping's
+/// mean over three dt / 3 sub-steps, FUN_1426a99e0 = rigcar
+/// damp_step_mean, suspxc-checked) at the motion ratio m, the hub on the
+/// tyre's radial spring and damper, all forces from the state at the
+/// step's start and held while ODE's QuickStep integrates the bodies one
+/// 3 ms step (v += F / m dt, x += v dt: the game calls dWorldQuickStep once
+/// per physics step - 20260907 FUN_1422a0c10 -> core vt+0x10 FUN_1425162d0
+/// -> FUN_14252ba50; 20261209 FUN_1425025c0 -> FUN_1427d7080 ->
+/// FUN_1427eec30, the car step FUN_142235790 / FUN_142478b20 once before
+/// it). Released from 1 mm of travel off its rest; returns, over the last
+/// 2 of `secs` s, the step-Nyquist amplitude of the hub's speed against
+/// the chassis and the chassis share's dominant line (Hz, m/s).
+fn game_corner(rc: &RigCar, k: usize, secs: f32) -> (f32, f32, f32) {
+    let ax = k / 2;
+    let (ms, mh) = rc.damp_mass[ax];
+    let coil = rc.coil[ax];
+    let tab = rc.spring_tab[ax].clone();
+    let shaft = |x: f32| tab.as_deref().map_or((x * rc.mr[ax], rc.mr[ax]), |t| crate::suspkin::comp_at(t, x));
+    let x0 = rc.c[k].x;
+    let (kt, ct) = (rc.c[k].tyre_k.max(1.0), rc.c[k].tyre_c);
+    // rest: the coilover's force at x0 carries the chassis share, the tyre
+    // carries both
+    let (cx0, m0) = shaft(x0);
+    let f0 = coil.force(cx0, 0.0).0 * m0;
+    let (mut ys, mut vs, mut yh, mut vh) = (0.0f32, 0.0f32, 1e-3f32, 0.0f32);
+    let n = (secs / DT).round() as usize;
+    let tail = (2.0 / DT).round() as usize;
+    let (mut sig, mut sch) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let x = x0 + (yh - ys);
+        let (cx, m) = shaft(x);
+        let v = (vh - vs) * m;
+        let sp = coil.force(cx, v).0 * m - f0;
+        let (d, _) = super::damp_step_mean(&coil, None, [(cx, v), (cx, v)], (cx, v), ms, mh, DT);
+        let fc = sp + d[0] * m;
+        let fh = -fc - kt * yh - ct * vh;
+        vs += fc / ms * DT;
+        vh += fh / mh * DT;
+        ys += vs * DT;
+        yh += vh * DT;
+        if i + tail >= n {
+            sig.push(vh - vs);
+            sch.push(vs);
+        }
+    }
+    let (f, a, _) = line(&sch);
+    (line(&sig).2, f, a)
+}
+
+/// The rig's hubs' speed along the chassis' up against the chassis at
+/// their points, per corner: the step-Nyquist amplitude over the last 2 s
+/// of a `secs` s brake-held run on `g`
+fn rig_nyq(p: &crate::carphys::Physics, name: &str, g: &Ground, secs: f32) -> [f32; 4] {
+    let n = (secs / DT).round() as usize;
+    let tail = (2.0 / DT).round() as usize;
+    let mut s: [Vec<f32>; 4] = Default::default();
+    let mut sx: [Vec<f32>; 4] = Default::default();
+    let mut i = 0usize;
+    let dbg = crate::envc::var_os("EVOVIEW_BUZZ_DBG").is_some();
+    run(p, name, g, secs, |_t, rc| {
+        i += 1;
+        if i + tail <= n {
+            return;
+        }
+        let up = rc.rot() * Vec3::Y;
+        for k in 0..4 {
+            let v = match rc.links.as_ref().map(|l| l.kin()) {
+                Some(kk) => (kk[k].v - (rc.v + rc.w.cross(kk[k].hub - rc.cg))).dot(up),
+                None => rc.c[k].xv,
+            };
+            s[k].push(v);
+            sx[k].push(rc.c[k].xv);
+        }
+    });
+    if dbg {
+        println!("BUZZDBG {name} travel-rate nyquist {:?} hub {:?}", [0, 1, 2, 3].map(|k| line(&sx[k]).2), [0, 1, 2, 3].map(|k| line(&s[k]).2));
+    }
+    [0, 1, 2, 3].map(|k| line(&s[k]).2)
+}
+
+/// (survey) game_corner on every car's four corners against the rig's
+/// own hub Nyquist (restxc_buzz): the game's step alone, transcribed,
+/// carries the same limit cycle where the damper's slope at 0 makes the
+/// step's map |g| > 1 (damp_gain).
+#[test]
+#[ignore]
+fn restxc_buzz_game() {
+    let (pkg, cars) = fleet();
+    let (mut n_cyc, mut bad) = (0, Vec::new());
+    for car in &cars {
+        let Ok(mut vfs) = crate::load::package_vfs(&pkg, car, None) else { continue };
+        let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
+        let g = ground_of(|_x, _z| 0.0);
+        let rc = run(&p, "flat", &g, 2.0, |_t, _rc| {});
+        let gm: Vec<(f32, f32, f32)> = (0..4).map(|k| game_corner(&rc, k, 6.0)).collect();
+        let rig = rig_nyq(&p, "flat", &g, 6.0);
+        let gs = [damp_gain(&rc, 0), damp_gain(&rc, 1)];
+        if gm.iter().any(|c| c.0 > 1e-3) {
+            n_cyc += 1;
+        }
+        // the rig buzzes only where the game's damper step is unstable at
+        // rest (g < -1), and on the rear (plain wishbones, no rack, the
+        // single-corner model's case) as much as the game's step does
+        for k in 0..4 {
+            let (a, b) = (gm[k].0, rig[k]);
+            let name = ["FR", "FL", "RR", "RL"][k];
+            if b > 1e-3 && gs[k / 2] >= -1.0 {
+                bad.push(format!("{car} {name} rig {b:.5} with a stable damper step (g {:+.2})", gs[k / 2]));
+            }
+            if k >= 2 && (a > 1e-3 || b > 1e-3) && (b / a.max(1e-6) - 1.0).abs() > 0.35 {
+                bad.push(format!("{car} {name} game {a:.5} rig {b:.5}"));
+            }
+        }
+        let c = |k: usize| format!("{:.5} / {:.5}", gm[k].0, rig[k]);
+        println!("BUZZGAME {car} g {:+.2} / {:+.2} hub nyquist game / rig FR {} FL {} RR {} RL {}; game chassis share F {:.1} Hz {:.5} R {:.1} Hz {:.5}", gs[0], gs[1], c(0), c(1), c(2), c(3), gm[0].1, gm[0].2, gm[2].1, gm[2].2);
+    }
+    println!("BUZZGAME {n_cyc} cars where the game's step has a limit cycle over 0.001 m/s; mismatches {bad:?}");
+    assert!(bad.is_empty(), "{bad:?}");
+}
