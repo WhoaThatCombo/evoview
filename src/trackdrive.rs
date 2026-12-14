@@ -1004,6 +1004,8 @@ pub struct TrackDrive {
     /// how many times the car has been placed (place_from): the force
     /// feedback fades back in after each (ffb::Ffb::start_fade_in)
     pub placed: u32,
+    /// after a placement: no contacts with other cars (carreset::ResetGhost)
+    pub reset_ghost: crate::carreset::ResetGhost,
     // state
     pub pos: Vec3,
     pub yaw: f32,
@@ -1135,6 +1137,7 @@ impl TrackDrive {
             snd: SoundState::default(),
             mz_front: 0.0,
             placed: 0,
+            reset_ghost: Default::default(),
             rig: None,
             phys,
         };
@@ -1277,7 +1280,9 @@ impl TrackDrive {
         // the rigid-body car square to the ground under its corners, as
         // the game's Car::forcePosition (EVOVIEW_PLACE_OLD=1: level)
         let tilt = if place_old() { None } else { ground_frame(&self.ground, self.pos, yaw, self.footprint(), self.slot.centres.map(|c| (c.x, c.z))) };
+        let first = self.placed == 0;
         if let Some((rc, acc)) = self.rig.as_mut() {
+            let live = rc.engine_live();
             match tilt {
                 Some((o, q)) => {
                     self.pos = o;
@@ -1285,8 +1290,13 @@ impl TrackDrive {
                 }
                 None => rc.place(self.pos, yaw),
             }
+            // the rest of the game's reset wrapper (carreset.rs): neutral,
+            // brakes and tyres, the engine, the chassis boxes' hold
+            rc.reset_wrapper((!first).then_some(live));
             *acc = 0.0;
         }
+        // a ghost to the other cars for 2 s (carreset::ResetGhost)
+        self.reset_ghost.reset();
         self.sync_rig();
         self.placed = self.placed.wrapping_add(1);
         true
@@ -1475,6 +1485,8 @@ impl TrackDrive {
         let dp = Vec3::new(dp.x, 0.0, dp.z);
         let dv = Vec3::new(dv.x, 0.0, dv.z);
         if let Some((rc, _)) = self.rig.as_mut() {
+            // a chassis contact (carreset::BoxGate)
+            rc.chassis_contact();
             rc.cg += dp;
             rc.v += dv;
             rc.w += Vec3::Y * dr;
@@ -1539,6 +1551,8 @@ impl TrackDrive {
     }
 
     pub fn step(&mut self, c: &Controls, dt: f32) {
+        let speed = self.vel().length();
+        self.reset_ghost.tick(dt, speed);
         if let Some((rc, acc)) = self.rig.as_mut() {
             rc.step(c, dt, &self.ground, acc);
             self.sync_rig();
@@ -2748,8 +2762,11 @@ impl LineDriver {
         if td.vx.abs() < 2.0 && td.gear >= 0 && c.throttle > 0.25 && c.brake == 0.0 && self.vcap > 8.0 {
             c.throttle = c.throttle.max(0.8);
         }
-        // pushing but not moving (nose in a wall, beached): back out
-        if c.throttle > 0.25 && td.vx.abs() < 1.0 {
+        // pushing but not moving (nose in a wall, beached): back out. Not
+        // while the engine is dead (a reset stops it and the starter takes
+        // ~0.8 s to bring it back: carreset.rs)
+        let live = td.rig.as_ref().map_or(true, |(rc, _)| rc.engine_live());
+        if c.throttle > 0.25 && td.vx.abs() < 1.0 && live {
             self.stuck += dt;
             if self.stuck > 1.0 {
                 self.stuck = 0.0;
@@ -2979,6 +2996,8 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
     // reset to track), to test the placement mid-run
     let reset_every = crate::envc::var("EVOVIEW_DRIVE_RESET_EVERY").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.0);
     let mut next_reset = reset_every.unwrap_or(f32::INFINITY);
+    // (no driver, e.g. EVOVIEW_DRIVE_BRAKE: back where the car started)
+    let start_at = (td.pos, td.yaw);
     // EVOVIEW_PLACE_LOG=1: for 4 s after each placement (the start, a
     // reset): the peak wheel load against the car's static share m g / 4,
     // the time any wheel was off the ground, when the body last moved
@@ -2988,6 +3007,9 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
     // the same over the first 0.3 s (the set-down itself, before the car drives off)
     let (mut pl_peak0, mut pl_air0, mut pl_worst0) = (0.0f32, 0.0f32, 0.0f32);
     let (mut pl_n, mut pl_worst, mut pl_air_sum) = (0u32, 0.0f32, 0.0f32);
+    // the reset wrapper's (carreset.rs): the gear at the set-down, when the
+    // car was first in gear, when the engine was live again, the boxes
+    let (mut pl_gear0, mut pl_in_gear, mut pl_live) = (0i32, -1.0f32, -1.0f32);
     while t < secs {
         let mut c = match driver.as_mut() {
             Some(d) => d.controls(td, dt),
@@ -3095,6 +3117,10 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                 println!("RESET t {t:.1} at ({:.1}, {:.1}, {:.1}) {:.0} km/h: back on the line at ({:.1}, {:.1}, {:.1})", td.pos.x, td.pos.y, td.pos.z, td.speed_kmh(), p.x, p.y, p.z);
                 td.place_from(p, (q.x - p.x).atan2(q.z - p.z), 3.0);
             }
+        } else if t >= next_reset {
+            next_reset += reset_every.unwrap_or(f32::INFINITY);
+            println!("RESET t {t:.1} at ({:.1}, {:.1}, {:.1}) {:.0} km/h: back to the start ({:.1}, {:.1}, {:.1})", td.pos.x, td.pos.y, td.pos.z, td.speed_kmh(), start_at.0.x, start_at.0.y, start_at.0.z);
+            td.place_from(start_at.0, start_at.1, 3.0);
         }
         if place_log {
             if let Some((rc, _)) = td.rig.as_ref() {
@@ -3105,6 +3131,9 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                     let f = rc.forward();
                     println!("PLACE at t {pl_t0:.1}: peak wheel load {pl_peak:.0} N = {:.2} x m g / 4 (first 0.3 s {:.2}), off the ground {pl_air:.3} s (first 0.3 s {pl_air0:.3}), last moved {pl_rest:.2} s after (pitch {:.1} roll {:.1} deg)",
                         pl_peak / stat, pl_peak0 / stat, f.y.asin().to_degrees(), (-rc.left().y).asin().to_degrees());
+                    let (bx, hold) = rc.box_gate.status();
+                    println!("PLACE   gear at set-down {pl_gear0}, in gear after {pl_in_gear:.2} s, engine live after {pl_live:.2} s, {:.0} km/h at {:.1} s, gear {}, boxes {} (hold {hold:.1} s), ghost {}",
+                        td.speed_kmh(), t - pl_t0, rc.gear, match bx { None => "as built", Some(true) => "on", Some(false) => "off" }, td.reset_ghost.on());
                     pl_worst0 = pl_worst0.max(pl_peak0 / stat);
                     pl_n += 1;
                     pl_worst = pl_worst.max(pl_peak / stat);
@@ -3114,6 +3143,7 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                 if new {
                     pl_seen = td.placed;
                     (pl_t0, pl_peak, pl_air, pl_rest, pl_peak0, pl_air0) = (t, 0.0, 0.0, 0.0, 0.0, 0.0);
+                    (pl_gear0, pl_in_gear, pl_live) = (rc.gear, -1.0, -1.0);
                 }
                 if pl_t0 >= 0.0 {
                     pl_peak = rc.c.iter().map(|c| c.fz).fold(pl_peak, f32::max);
@@ -3128,6 +3158,12 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                     }
                     if rc.v.length() >= 0.005 || rc.w.length() >= 0.005 {
                         pl_rest = t - pl_t0;
+                    }
+                    if pl_in_gear < 0.0 && rc.gear > 0 {
+                        pl_in_gear = t - pl_t0;
+                    }
+                    if pl_live < 0.0 && rc.engine_live() {
+                        pl_live = t - pl_t0;
                     }
                 }
             }

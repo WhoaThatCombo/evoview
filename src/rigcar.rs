@@ -374,6 +374,9 @@ pub struct RigCar {
     pub floor_hits: u32,
     /// floor contacts found so far (the collider's, before the solve)
     pub floor_contacts: u32,
+    /// whether the boxes collide (the game's collide mask on them, set by
+    /// the car step; carreset::BoxGate)
+    pub box_gate: crate::carreset::BoxGate,
     /// the undertray's wear from those contacts (damage::Undertray: a
     /// counter - nothing in the game reads it back into the car)
     pub undertray: crate::damage::Undertray,
@@ -1554,6 +1557,7 @@ impl RigCar {
             boxes: if crate::envc::var_os("EVOVIEW_NO_BOXES").is_none() { p.box_colliders.clone() } else { Vec::new() },
             floor_hits: 0,
             floor_contacts: 0,
+            box_gate: Default::default(),
             box_mesh: None,
             undertray: crate::damage::Undertray::new(if p.mass_dry > 0.0 { p.mass_dry } else { p.mass }),
             lock_out: [None; 3],
@@ -1835,6 +1839,62 @@ impl RigCar {
         if let Some(l) = self.links.as_mut() {
             l.reset(cg, q, [0, 1, 2, 3].map(|k| self.x_static[k] - self.x_ref[k]));
         }
+    }
+
+    /// Whether the engine is live (the game's: ignition on and rpm over
+    /// EngineData minimum) - read before a reset (reset_wrapper).
+    pub fn engine_live(&self) -> bool {
+        self.ign_on && self.engine_w * 60.0 / std::f32::consts::TAU > self.minimum
+    }
+
+    /// Another car or a traffic car touched the body (TrackDrive::nudge):
+    /// a chassis contact for the boxes' gate.
+    pub fn chassis_contact(&mut self) {
+        self.box_gate.contact(self.t);
+    }
+
+    /// The rest of the game's reset wrapper after the placement (see
+    /// carreset.rs; 20261209 FUN_142464000, 20260907 0x142222090):
+    /// TrackDrive::place_from calls it after place_q on every placement.
+    /// `live`: engine_live() before the reset; None at the car's first
+    /// placement, which keeps evoview's spawn with the engine at idle.
+    pub fn reset_wrapper(&mut self, live: Option<bool>) {
+        // gearbox index 1 at once: neutral (EVOVIEW_RESET_GEAR_OLD=1: first)
+        if !crate::carreset::gear_old() {
+            self.gear = 0;
+        }
+        if !crate::carreset::parts_old() {
+            // the discs to the ambient, pads and discs as new (FUN_142534b90)
+            let air = self.air_t;
+            for (d, h) in self.brake_heat.iter_mut().flatten() {
+                h.t = air;
+                h.core = air;
+                h.pad = d.pad_mm as f64;
+                h.disc = d.disc_mm as f64;
+            }
+            // each tyre's inflation back to 1 (FUN_142621630: +0x4a0)
+            for th in self.therm.iter_mut().flatten() {
+                th.blown = false;
+            }
+        }
+        // the drivetrain's speeds zeroed and the engine reset, the ignition
+        // put back; a live engine gets the starter held 6 x 0.3 s (20261209)
+        if let Some(live) = live.filter(|_| !crate::carreset::engine_old()) {
+            // the driveline's twist state zeroed with the shaft speeds
+            if let Some(t) = self.torsion.as_mut() {
+                t.reset();
+            }
+            self.engine_w = 0.0;
+            self.running = false;
+            self.stalled_for = 0.0;
+            self.ign_timer = -1.0;
+            self.st_state = 0;
+            self.st_crank = false;
+            self.st_off = false;
+            self.st_hold = if live { 0.3 * 6.0 } else { 0.0 };
+        }
+        // the chassis boxes off for 10 s (car+0x92a8)
+        self.box_gate.reset();
     }
 
     /// After `place`: rolling straight ahead at `v` m/s, wheels turning with
@@ -4954,6 +5014,14 @@ impl RigCar {
         if self.boxes.is_empty() {
             return;
         }
+        // the car step's collide mask on the boxes (carreset::BoxGate,
+        // 20261209 FUN_142479bb0): off after a reset and whenever the car
+        // stands on its tyres; EVOVIEW_BOX_GATE_OLD=1: always on
+        let unloaded = self.c.iter().filter(|c| c.fz <= 0.0).count();
+        let deflated = self.therm.iter().flatten().any(|th| th.blown);
+        if !self.box_gate.step(self.t, dt, unloaded, deflated) {
+            return;
+        }
         const ERP: f32 = 0.6;
         const CFM: f32 = 1e-4;
         const MU: f32 = 0.1;
@@ -4994,6 +5062,9 @@ impl RigCar {
             hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             hits.truncate(4);
             self.floor_contacts += hits.len() as u32;
+            if !hits.is_empty() {
+                self.box_gate.contact(self.t);
+            }
             for &(pen, p, n) in hits.iter() {
                 let arm = p - self.cg;
                 let vp = self.v + self.w.cross(arm);
@@ -5076,6 +5147,7 @@ impl RigCar {
                 if pen > out.0 {
                     out = (pen, n);
                 }
+                self.box_gate.contact(self.t);
                 let arm = p - self.cg;
                 let vp = self.v + self.w.cross(arm);
                 let vn = vp.dot(n);
@@ -5118,6 +5190,8 @@ impl RigCar {
                     eprintln!("WALL t {:.3} z {z:.2} c ({:.1} {:.1} {:.1}) q ({:.1} {:.1} {:.1}) d {d:.3} n {n:?} v {:.1}", self.t, c.x, c.y, c.z, q.x, q.y, q.z, self.speed());
                 }
                 self.cg += n * (half_w - d);
+                // a chassis contact (carreset::BoxGate)
+                self.box_gate.contact(self.t);
                 let arm = Vec3::new(q.x, c.y, q.z) - self.cg;
                 let vp = self.v + self.w.cross(arm);
                 let vn = vp.dot(n);

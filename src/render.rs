@@ -4801,7 +4801,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     tr.step(dt, td.pos, Some(&pl), Some(&td.ground));
                                     // the player's car against the traffic (traffic.rs
                                     // collide): pushed out, speed traded, a yaw kick
-                                    if let Some(pu) = tr.collide(&pl, traffic_t) {
+                                    // (none while we are a ghost after a reset:
+                                    // carreset::ResetGhost)
+                                    if td.reset_ghost.on() {
+                                        if tr.player_depth(&pl) > 0.0 {
+                                            td.reset_ghost.overlapping();
+                                        }
+                                    } else if let Some(pu) = tr.collide(&pl, traffic_t) {
                                         td.nudge(pu.dp, pu.dv, pu.dr);
                                         // a traffic car is a prop: the speed change ~ 1.1 x closing
                                         td.impact(td.pos + pu.dp.normalize_or_zero() * -1.0, pu.dv, pu.dv.length() * 3.6 / 1.1);
