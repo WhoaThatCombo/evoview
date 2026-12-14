@@ -1347,10 +1347,30 @@ impl TrackDrive {
             self.wheels[k] = rc.hub(k) + ahead;
             // the drawn tyre stands on the road: the physics squashes the
             // tyre (and a mod's mesh can be bigger than its data, RX-8 drift
-            // 0.302 vs 0.29 m), the mesh does not
+            // 0.302 vs 0.29 m), the mesh does not. Each wheel by its own
+            // tyre mesh's radius (Slot::tyre_radius): with the one largest
+            // radius a staggered car's fronts floated by the rear tyre's
+            // extra size. The hub's height is measured to the collision
+            // road under it, not taken as the physics' hub-to-contact
+            // distance: the contact point lies R less the probes'
+            // load-weighted depth down the middle ray (rigcar Probes::load,
+            // the game's FUN_142623d90), 3-6 mm over the road at rest on
+            // the M4 GT3 (the weights favour the deeper, cambered side),
+            // and the drawn tyre floated by that much.
+            // EVOVIEW_WHEEL_LIFT_ONE=1: the one radius over c.gap, as before
             let c = &rc.c[k];
-            if c.on_ground && c.gap < self.slot.radius {
-                self.wheels[k] += c.gn * (self.slot.radius - c.gap);
+            let r = self.slot.tyre_radius(k, rc.radius(k));
+            let w = self.wheels[k];
+            let (h, n) = if crate::replayscene::wheel_lift_one() {
+                (c.gap, c.gn)
+            } else {
+                self.ground.probe(w.x, w.z, w.y + 0.5)
+                    .map(|g| ((w - Vec3::new(w.x, g.y, w.z)).dot(g.n), g.n))
+                    .filter(|&(h, _)| h > 0.0)
+                    .unwrap_or((c.gap, c.gn))
+            };
+            if c.on_ground && h < r {
+                self.wheels[k] += n * (r - h);
             }
         }
         let s = &mut self.snd;
@@ -1915,7 +1935,7 @@ impl TrackDrive {
         }
         self.up = up;
         for k in 0..4 {
-            self.wheels[k] = hits[k] + up * self.slot.radius;
+            self.wheels[k] = hits[k] + up * self.slot.tyre_radius(k, self.radius);
         }
     }
 
