@@ -47,6 +47,20 @@ fn env_t(k: &str, d: f32) -> f32 {
     crate::envc::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 const SUB: usize = 2;
+/// Substeps per 3 ms game step: SUB, or EVOVIEW_RIG_SUB (an experiment).
+/// The game runs its car step once and ODE's dWorldQuickStep once per 3 ms
+/// physics step (20260907 FUN_1422a0c10: the cars' FUN_142235790, then
+/// the core's vt+0x10 FUN_1425162d0 -> FUN_14252ba50; 20261209
+/// FUN_1425025c0: FUN_142478b20, then FUN_1427d7080 -> FUN_1427eec30), so
+/// EVOVIEW_RIG_SUB=1 is the game's stepping; the rig keeps 2 because at 1
+/// nine brake-held runs no longer come to rest (restxc_settle; SF-25 on
+/// the warp 0.094 m/s) - something evaluated per substep here is not yet
+/// the game's at 3 ms (see docs/PHYSICS_PARITY.md, "Damper step limit
+/// cycle at rest")
+fn sub_n() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_RIG_SUB").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n >= 1).unwrap_or(SUB))
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Corner {
@@ -2101,12 +2115,13 @@ impl RigCar {
                 self.step_wings();
                 self.aero_hold = self.aero_game();
             }
-            for si in 0..SUB {
+            let ns = sub_n();
+            for si in 0..ns {
                 if let Some(st) = self.surf_stat.as_mut() {
                     st.v_prev = self.v.length();
                 }
                 self.sub_i = si;
-                self.substep(ground, DT / SUB as f32);
+                self.substep(ground, DT / ns as f32);
                 // the car's speed change over the substep, a quarter to each
                 // tyre on the ground's surface
                 if let Some(st) = self.surf_stat.as_mut() {
