@@ -534,7 +534,20 @@ pub fn car_final_state(pkg: &std::path::Path, car: &str) -> Option<(Vec<u8>, Str
     };
     let want = crate::envc::var("EVOVIEW_MP_PRESET").ok();
     let mut keys: Vec<&String> = p.by_path.keys().filter(|k| k.ends_with(".carfinalstate")).collect();
-    keys.sort_by_key(|k| (!k.contains("mech_1"), !k.contains("visual_1"), k.len()));
+    if crate::load::mech_pick_old() {
+        // EVOVIEW_MECH_PICK_OLD=1: as before (mech_1 / visual_1 first, then
+        // the shortest name - the Abarth's dummycar_ copy, and a hash-map
+        // order among the 992 GT3 Cup's visual_3..8)
+        keys.sort_by_key(|k| (!k.contains("mech_1"), !k.contains("visual_1"), k.len()));
+    } else {
+        // The game joins with the player's garage car of that model, and the
+        // garage car it makes by itself is the car's first final state by
+        // file name (load::default_final_pair); the dummycar_ copy skipped.
+        keys.sort_by_key(|k| {
+            let b = crate::load::base_name_lower(k);
+            (b.starts_with("dummycar"), b)
+        });
+    }
     let key = match want.as_deref() {
         Some(w) => match keys.iter().find(|k| k.contains(w)) {
             Some(k) => *k,

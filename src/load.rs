@@ -6209,9 +6209,75 @@ fn read_varint(d: &[u8], mut i: usize) -> Option<(u64, usize)> {
     }
 }
 
+/// EVOVIEW_MECH_PICK_OLD=1: evoview's own default pick as before (the first
+/// visual preset by name, then the first mech preset that lists it) instead
+/// of the game's default car (`default_final_pair`).
+pub(crate) fn mech_pick_old() -> bool {
+    crate::envc::var("EVOVIEW_MECH_PICK_OLD").is_ok_and(|v| v.trim() != "0")
+}
+
+/// The car the game hands a player who has not chosen a preset: the car's
+/// first `.carfinalstate` by file name, i.e. its body (CarFinalStateData
+/// f10: CarFinalStates f1 the `.mechanicalcarpreset`, f2 the
+/// `.visualcarpreset`). Returns the (mech, visual) vfs keys.
+///
+/// Each car select tile is one car model; the UI (uiresources/js/
+/// components.js getModels / showPresets) keeps the FIRST CarModel the
+/// native "Models" reply holds for a model name and opens on it
+/// (`VEHICLES.setCurrent(selected ?? presets.items[0])`), the native side
+/// fills the reply from the garage (CarSelectionClientCommunication
+/// requestModels, 20260907 0x141589b10, the car map at DAT_146709f68 that
+/// the SavedCars loader 0x1413b07e0 fills), and the cars the game puts in a
+/// garage by itself are this pair: all 95 game-made garage cars in the
+/// player's Saved Games (66 made by the 20261209 build, 29 with the
+/// 00000000-..-0000000000xx ids) wear their car's first final state - the
+/// 992 GT3 Cup's is mech_1 + visual_3, its visual_1 / visual_2 have none.
+/// The player's own choice is stored per car in Saved Games/ACE/ProfileData/
+/// <id>/OpenData/SavedCars/<car>_<guid>.carfinalstatewithconsumable
+/// (CarFinalStateWithConsumable f2, its own f10 pair), and a multiplayer
+/// join sends that car (CarSpawnData car_final_state). The Abarth's
+/// `dummycar_` copy (the same pair) is skipped. On the stock cars this is the
+/// car's first mech preset in name order and the first visual it lists, and
+/// the actor's own list order (CarActorData f13 Customization f10 / f11)
+/// agrees.
+pub(crate) fn default_final_pair(vfs: &mut Vfs) -> Option<(String, String)> {
+    let mechs = vfs.list("presets", "mechanicalcarpreset");
+    let visuals = vfs.list("presets", "visualcarpreset");
+    let mut states = vfs.list("presets", "carfinalstate");
+    states.sort_by_key(|k| base_name_lower(k));
+    for k in states {
+        if base_name_lower(&k).starts_with("dummycar") {
+            continue;
+        }
+        let d = vfs.read(&k);
+        let (mut m, mut v) = (String::new(), String::new());
+        fields(&d, 0, d.len(), |f, val| {
+            if let (10, Some((a, b))) = (f, val.range()) {
+                fields(&d, a, b, |sf, sv| match (sf, sv.range()) {
+                    (1, Some(r)) => m = base_name_lower(&text(&d, r)),
+                    (2, Some(r)) => v = base_name_lower(&text(&d, r)),
+                    _ => {}
+                });
+            }
+        });
+        let mk = mechs.iter().find(|k| base_name_lower(k) == m);
+        let vk = visuals.iter().find(|k| base_name_lower(k) == v);
+        if let (Some(mk), Some(vk)) = (mk, vk) {
+            return Some((mk.clone(), vk.clone()));
+        }
+    }
+    None
+}
+
 /// ACECM names the trim it wants in EVOVIEW_VISUAL (e.g. preset_ae86_visual_2);
 /// honour that, and fall back to the first only when nothing matches.
 pub(crate) fn pick_visual_preset(vfs: &mut Vfs) -> Option<String> {
+    pick_visual_preset_with(vfs, mech_pick_old())
+}
+
+/// `pick_visual_preset` with the default pick chosen by `old`
+/// (EVOVIEW_MECH_PICK_OLD).
+pub(crate) fn pick_visual_preset_with(vfs: &mut Vfs, old: bool) -> Option<String> {
     let all = vfs.list("presets", "visualcarpreset");
     let wanted = crate::envc::var("EVOVIEW_VISUAL")
         .unwrap_or_default()
@@ -6254,6 +6320,12 @@ pub(crate) fn pick_visual_preset(vfs: &mut Vfs) -> Option<String> {
             if first.is_some() {
                 return first;
             }
+        }
+    }
+    // Nothing chosen: the game's default car's trim.
+    if mech.is_empty() && !old {
+        if let Some((_, v)) = default_final_pair(vfs) {
+            return Some(v);
         }
     }
     all.into_iter().next()
@@ -6541,9 +6613,17 @@ fn preset_rim_design(vfs: &mut Vfs) -> Option<String> {
 ///
 /// A thumbnail is named `<mech preset>-<visual preset>`, and it is the mech
 /// preset that names the `.compatiblerim`. EVOVIEW_MECH picks one by file
-/// stem; otherwise take the first mech preset that offers the chosen visual
-/// preset (its field 8 lists them), else the first one.
+/// stem; with nothing chosen the game's default car (`default_final_pair`);
+/// with a chosen trim (EVOVIEW_VISUAL), or EVOVIEW_MECH_PICK_OLD=1, the first
+/// mech preset that offers the visual preset (its field 8 lists them), else
+/// the first one.
 pub(crate) fn pick_mech_preset(vfs: &mut Vfs) -> Option<String> {
+    pick_mech_preset_with(vfs, mech_pick_old())
+}
+
+/// `pick_mech_preset` with the default pick chosen by `old`
+/// (EVOVIEW_MECH_PICK_OLD).
+pub(crate) fn pick_mech_preset_with(vfs: &mut Vfs, old: bool) -> Option<String> {
     let all = vfs.list("presets", "mechanicalcarpreset");
     let stem = |k: &str| base_name_lower(k).trim_end_matches(".mechanicalcarpreset").to_string();
     let wanted = crate::envc::var("EVOVIEW_MECH").unwrap_or_default().to_lowercase();
@@ -6555,7 +6635,15 @@ pub(crate) fn pick_mech_preset(vfs: &mut Vfs) -> Option<String> {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| println!("EVOVIEW_MECH {wanted}: no such mechanical preset"));
     }
-    if let Some(vis) = pick_visual_preset(vfs).map(|v| base_name_lower(&v)) {
+    // Nothing chosen: the game's default car (its first final state). A
+    // chosen trim (EVOVIEW_VISUAL) keeps the rule below.
+    let visual_set = crate::envc::var("EVOVIEW_VISUAL").is_ok_and(|v| !v.trim().is_empty());
+    if !old && !visual_set {
+        if let Some((m, _)) = default_final_pair(vfs) {
+            return Some(m);
+        }
+    }
+    if let Some(vis) = pick_visual_preset_with(vfs, old).map(|v| base_name_lower(&v)) {
         for k in &all {
             let d = vfs.read(k);
             let mut hit = false;
@@ -8024,3 +8112,7 @@ fn perturb_hooks(key: &str, r: &mut Vec<u8>) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+#[path = "mechpresetxc.rs"]
+mod mechpresetxc;
