@@ -1219,6 +1219,15 @@ impl RigCar {
         let cgf_w = (cgf + (tank_shift.z + corner_shift.z) / wb).clamp(0.2, 0.8);
         // static compression: spring force = the corner's sprung weight
         let mut x_static = [0.0; 4];
+        // EVOVIEW_RODS_START=table: on the rods the guess takes the
+        // linkage's own spring table (the strut's / multilink's line, the
+        // wishbone coilover's) where there is one, not motion_ratio()
+        let tab_xs = [0, 1].map(|ax| {
+            (on_rods && rods_start() == RodsStart::Table && mr_env.is_none())
+                .then(|| p.geo[ax].spring.clone().or_else(|| p.geo[ax].dw_coil_table()))
+                .flatten()
+        });
+        let comp_xs = |ax: usize, x: f32| tab_xs[ax].as_deref().map_or_else(|| comp(ax, x), |t| crate::suspkin::comp_at(t, x));
         for k in 0..4 {
             let ax = k / 2;
             let share = if ax == 0 { cgf_w } else { 1.0 - cgf_w };
@@ -1226,7 +1235,7 @@ impl RigCar {
             let (mut lo, mut hi) = (-0.3f32, 0.5f32);
             for _ in 0..40 {
                 let mid = 0.5 * (lo + hi);
-                let (c, m) = comp(ax, mid);
+                let (c, m) = comp_xs(ax, mid);
                 let extra = heave[ax].map_or(0.0, |h| heave_force(&h, &coil[ax], mid, 0.0).0)
                     + flexbar[ax].map_or(0.0, |f| f.force(mid, mid));
                 if coil[ax].force(c, 0.0).0 * m + extra < load {
@@ -1402,7 +1411,10 @@ impl RigCar {
         let (kin, kin_toe_x, kin_rack, kin_camber) = kin_tables(p, &centres, cg_local, [0, 1, 2, 3].map(|k| x_static[k] - x_ref[k]), links_none && design);
         let (camber, toe) = match links.as_mut().filter(|_| design) {
             Some(l) => {
-                l.set_toe_linear([0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].toe_out_linear, |a| a.1)));
+                // EVOVIEW_TOE_LIN_ADD="front,rear" (m, diagnostic): added to
+                // each axle's toe_out_linear on the rods
+                let add: Vec<f32> = crate::envc::var("EVOVIEW_TOE_LIN_ADD").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+                l.set_toe_linear([0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].toe_out_linear, |a| a.1) + add.get(ax).copied().unwrap_or(0.0)));
                 ([0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians()), [0.0; 2])
             }
             None => (camber, toe),
@@ -1850,8 +1862,32 @@ impl RigCar {
             t.rate = 0.0;
         }
         let (cg, q) = (self.cg, self.q);
+        let design_start = self.design && rods_start() == RodsStart::Design;
         if let Some(l) = self.links.as_mut() {
-            l.reset(cg, q, [0, 1, 2, 3].map(|k| self.x_static[k] - self.x_ref[k]));
+            if design_start {
+                // the game's set-down (Car::forcePosition, 20261209
+                // FUN_14247ceb0): the body square to the ground (its axes
+                // from the corner hits, no rest pitch), every hub back at
+                // its design point in the body (vt+0x50, the strut's
+                // FUN_14241af50 -> FUN_14241cbe0; the joints as built), and
+                // the body raised along its up by max over the axles of
+                // (radius - the hub's design height), FUN_142693790: the
+                // tyres at the reference geometry, the lowest just touching
+                let q = ground;
+                l.reset(cg, q, [0.0; 4]);
+                let up = q * Vec3::Y;
+                let kin = l.kin();
+                let low = (0..4).map(|k| (kin[k].hub - origin).dot(up) - self.tyre[k / 2].map_or(0.0, |t| t.radius)).fold(f32::INFINITY, f32::min);
+                let cg = cg - up * low;
+                l.reset(cg, q, [0.0; 4]);
+                self.cg = cg;
+                self.q = q;
+                for k in 0..4 {
+                    self.c[k].x = self.x_ref[k];
+                }
+            } else {
+                l.reset(cg, q, [0, 1, 2, 3].map(|k| self.x_static[k] - self.x_ref[k]));
+            }
         }
     }
 
@@ -6039,6 +6075,37 @@ pub(crate) fn strut_body_at_hub() -> bool {
     crate::envc::var("EVOVIEW_STRUT_BODY_AT_HUB").is_ok_and(|v| v != "0")
 }
 
+/// How a car on the ODE rods is set down (EVOVIEW_RODS_START). The
+/// default stays the old start: the game's set-down (=design) drops the
+/// car from its design travel, which only changes the scrub the low-speed
+/// hold locks at a standstill (rolling ride heights agree within 0.1 mm
+/// fleet-wide) and leaves three stiff cars (R8 LMS GT3 Evo 2, 296 GT3,
+/// Mini JCS) still rocking on restxc's warped ground after 3 s.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum RodsStart {
+    /// as before: the hubs lifted straight up by x_static, solved with the
+    /// constant motion_ratio(), the body at its static ride (=old / 0)
+    Old,
+    /// the hubs as before, x_static solved with the linkage's own spring
+    /// table (=table)
+    Table,
+    /// the game's set-down (Car::forcePosition, 20261209 FUN_14247ceb0 /
+    /// 20260907 0x142239590): body square to the ground, every hub at its
+    /// design point (suspension vt+0x50: the strut's FUN_14241af50 ->
+    /// FUN_14241cbe0), raised until the lowest tyre just touches (=design)
+    Design,
+}
+
+pub(crate) fn rods_start() -> RodsStart {
+    static V: std::sync::OnceLock<RodsStart> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match crate::envc::var("EVOVIEW_RODS_START").as_deref() {
+        Ok("old") | Ok("0") => RodsStart::Old,
+        Ok("table") => RodsStart::Table,
+        Ok("design") => RodsStart::Design,
+        _ => RodsStart::Old,
+    })
+}
+
 /// EVOVIEW_CHASSIS_ORIGIN_OLD=1: the chassis-hung points (aero points,
 /// wings, pickups, box colliders) from evoview's body's centre of mass
 /// (fuel and corner bodies in), not the game's chassis body origin.
@@ -7098,8 +7165,8 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
                     let c = &rc.c[k];
                     let dy = rc.tyre[k / 2].as_ref().map_or(f32::NAN, |t| t.d_y(c.fz));
                     let core = rc.therm[k].as_ref().map_or(f64::NAN, |th| th.core);
-                    format!("k{k} fz {:.0} fy {:.0} fx {:.0} D {:.3} grip {:.3} util {:.2} a {:+.2} T {:.0}", c.fz, c.fy, c.fx, dy, c.grip,
-                        (c.fy * c.fy + c.fx * c.fx).sqrt() / (dy * c.fz * c.grip).max(1.0), c.alpha.to_degrees(), core)
+                    format!("k{k} fz {:.0} fy {:.0} fx {:.0} D {:.3} grip {:.3} util {:.2} a {:+.2} T {:.0} x {:.1} mm", c.fz, c.fy, c.fx, dy, c.grip,
+                        (c.fy * c.fy + c.fx * c.fx).sqrt() / (dy * c.fz * c.grip).max(1.0), c.alpha.to_degrees(), core, c.x * 1e3)
                 }).collect();
                 let rt = rc.rot().transpose();
                 let (af, at) = (rt * (rc.aero_hold[0].0 + rc.aero_hold[1].0), rt * (rc.aero_hold[0].1 + rc.aero_hold[1].1));
