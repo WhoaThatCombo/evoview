@@ -865,6 +865,8 @@ pub fn test_run(race: &mut Race, player: &mut TrackDrive, mut drv: LineDriver, s
     // per AI: the most tyre smoke and seconds with some (> 0.2)
     let mut smoke = vec![(0.0f32, 0.0f32); race.ai.len()];
     let (mut sim_dump, mut sim_steps, mut sim_allocs) = (crate::simprof::Dump::from_env(), 0u64, crate::simprof::allocs());
+    let reset_onto = crate::envc::var("EVOVIEW_RACE_RESET_ONTO").ok().and_then(|v| v.parse::<f32>().ok());
+    let mut onto: Option<(usize, f32, f32)> = None;
     while t < secs {
         if race.held() {
             drv.rest();
@@ -886,6 +888,29 @@ pub fn test_run(race: &mut Race, player: &mut TrackDrive, mut drv: LineDriver, s
             crate::simprof::reset();
         }
         t += dt;
+        // EVOVIEW_RACE_RESET_ONTO=<s>: at s seconds the player is put back
+        // on top of the nearest AI car (the reset ghost, carreset.rs), and
+        // the two are logged every 0.25 s for 4 s
+        if let Some(at) = reset_onto {
+            if t >= at && onto.is_none() {
+                if let Some((k, a)) = race.ai.iter().enumerate().min_by(|x, y| x.1.td.pos.distance(player.pos).total_cmp(&y.1.td.pos.distance(player.pos))) {
+                    let (p, yaw) = (a.td.pos, a.td.yaw);
+                    player.place_from(p, yaw, 2.0);
+                    drv.snap(player.pos);
+                    println!("RESETONTO t {t:6.2}  player put on {} at ({:.1} {:.1} {:.1}) ({:.0} km/h)", race.name(k + 1), p.x, p.y, p.z, a.td.speed_kmh());
+                    onto = Some((k, t, t));
+                }
+            }
+            if let Some((k, t0, next_log)) = onto.as_mut() {
+                if t >= *next_log && t - *t0 <= 4.0 {
+                    *next_log += 0.25;
+                    let a = &race.ai[*k];
+                    let depth = overlap(player, &a.td).map_or(0.0, |o| o.1);
+                    println!("RESETONTO t {:5.2}  overlap {depth:.2} m, player {:.1} km/h gear {} ghost {}, {} {:.1} km/h ghost {}, gap {:.1} m",
+                             t - *t0, player.speed_kmh(), player.gear, player.reset_ghost.on(), race.name(*k + 1), a.td.speed_kmh(), a.td.reset_ghost.on(), player.pos.distance(a.td.pos));
+                }
+            }
+        }
         // a car going up fast is a launch (walls, contacts)
         for (k, td) in std::iter::once(&*player).chain(race.ai.iter().map(|a| &a.td)).enumerate() {
             let vy = (td.pos.y - prev_y.get(k).copied().unwrap_or(td.pos.y)) / dt;

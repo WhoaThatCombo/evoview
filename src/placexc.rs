@@ -171,3 +171,112 @@ fn placexc_slopes() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+
+/// A flat ground with a wall along x = `wx` (from z -12 to 12, 0 to 2 m up).
+fn ground_wall(wx: f32) -> Ground {
+    let (n, s) = (96usize, 0.25f32);
+    let mut c = crate::track::Collision { surfaces: vec!["xc_asphalt".into()], ..Default::default() };
+    let o = -(n as f32) * s * 0.5;
+    for j in 0..=n {
+        for i in 0..=n {
+            c.verts.push([o + i as f32 * s, 0.0, o + j as f32 * s]);
+        }
+    }
+    for j in 0..n {
+        for i in 0..n {
+            let a = (j * (n + 1) + i) as u32;
+            let (b, d, e) = (a + 1, a + n as u32 + 1, a + n as u32 + 2);
+            c.tris.push([a, d, b]);
+            c.tris.push([b, d, e]);
+            c.tri_surf.push(0);
+            c.tri_surf.push(0);
+        }
+    }
+    c.walls.push([wx, -12.0, wx, 12.0, 0.0, 2.0]);
+    c.wall_src.push("xc_wall".into());
+    Ground::new(&c, &[])
+}
+
+/// The rest of the game's reset wrapper (carreset.rs, 20261209
+/// FUN_142464000) after a placement: neutral, the engine stopped and cranked
+/// back up by the held starter, the chassis boxes off, and the car pulls
+/// away again on the auto box. Then a reset put 0.3 m into a wall: pushed
+/// out sideways, not thrown.
+#[test]
+#[ignore]
+fn placexc_reset_wrapper() {
+    let pkg: std::path::PathBuf = crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into());
+    let cars: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect())
+        .unwrap_or_else(|_| vec!["ks_bmw_m4_gt3".into(), "ks_mazda_mx5_na".into()]);
+    let mut bad = Vec::new();
+    for car in &cars {
+        let mut vfs = crate::load::package_vfs(&pkg, car, None).expect("content.kspkg (set EVOVIEW_PKG)");
+        let p = crate::carphys::Physics::read(&mut vfs).unwrap();
+        // flat: the wrapper, then 6 s at 40 % gas on the auto box
+        let g = ground_of(|_x, _z| 0.0);
+        let (mut rc, fp, wh) = new_rig(&p);
+        let live = rc.engine_live();
+        let (o, q) = ground_frame(&g, Vec3::ZERO, 0.0, fp, wh).unwrap();
+        rc.place_q(o, q);
+        rc.reset_wrapper(Some(live));
+        let (gear0, live0) = (rc.gear, rc.engine_live());
+        let mut boxes0 = None;
+        let ctl = Controls { throttle: 0.4, auto_box: true, ..Default::default() };
+        let mut acc = 0.0;
+        let (mut t_live, mut t_gear, mut t_move, mut peak) = (-1.0f32, -1.0f32, -1.0f32, 0.0f32);
+        let n = (6.0 / DT).round() as usize;
+        for i in 0..n {
+            rc.step(&ctl, DT, &g, &mut acc);
+            let t = (i + 1) as f32 * DT;
+            // the gate as the first step after the reset left it
+            if i == 0 {
+                boxes0 = rc.box_gate.status().0;
+            }
+            if t_live < 0.0 && rc.engine_live() {
+                t_live = t;
+            }
+            if t_gear < 0.0 && rc.gear > 0 {
+                t_gear = t;
+            }
+            if t_move < 0.0 && rc.speed() > 1.0 {
+                t_move = t;
+            }
+            peak = rc.c.iter().map(|c| c.fz).fold(peak, f32::max);
+        }
+        let stat = p.mass * 9.81 / 4.0;
+        let s = format!("{car} flat: gear after the reset {gear0}, engine live {live0} -> live again at {t_live:.2} s, in gear at {t_gear:.2} s, moving at {t_move:.2} s, {:.1} km/h at 6 s; boxes {boxes0:?} -> {:?}; peak wheel load {:.2} x m g / 4",
+            rc.speed() * 3.6, rc.box_gate.status(), peak / stat);
+        println!("PLACEXC {s}");
+        let gear_ok = crate::carreset::gear_old() || gear0 == 0;
+        let eng_ok = crate::carreset::engine_old() || (!live0 && t_live > 0.0 && t_live < 1.8);
+        if !gear_ok || !eng_ok || t_move < 0.0 || rc.speed() < 2.0 || (!crate::carreset::box_gate_old() && boxes0 != Some(false)) {
+            bad.push(s);
+        }
+        // a reset 0.3 m into a wall on the car's left (+x)
+        let (hw, _, _) = fp;
+        let g = ground_wall(hw - 0.3);
+        let (mut rc, fp, wh) = new_rig(&p);
+        let live = rc.engine_live();
+        let (o, q) = ground_frame(&g, Vec3::ZERO, 0.0, fp, wh).unwrap();
+        rc.place_q(o, q);
+        rc.reset_wrapper(Some(live));
+        let ctl = Controls { brake: 1.0, ..Default::default() };
+        let x0 = rc.origin().x;
+        let (mut vmax, mut vy, mut wmax, mut acc) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for _ in 0..(2.0 / DT) as usize {
+            rc.step(&ctl, DT, &g, &mut acc);
+            vmax = vmax.max(Vec3::new(rc.v.x, 0.0, rc.v.z).length());
+            vy = vy.max(rc.v.y.abs());
+            wmax = wmax.max(rc.w.length());
+        }
+        // (evoview's walls push the body out by position, no impulse)
+        let s = format!("{car} wall 0.3 m in: pushed out {:.2} m sideways, peak speed {vmax:.2} m/s (vertical {vy:.2}), peak turn rate {wmax:.2} rad/s",
+            rc.origin().x - x0);
+        println!("PLACEXC {s}");
+        if vmax > 3.0 || vy > 1.0 || wmax > 2.0 {
+            bad.push(s);
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
