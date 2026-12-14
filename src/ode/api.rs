@@ -275,6 +275,24 @@ impl World {
         }
         jt.set_relative_values(bodies);
     }
+    /// dJointGetDBallAnchor1 / 2: the anchors on the first / second body,
+    /// world frame
+    pub fn joint_get_dball_anchor1(&self, j: JointId) -> V3 {
+        let jt = &self.joints[j];
+        match &jt.kind {
+            JointKind::DBall(d) if jt.reverse => get_anchor2(jt.node, &self.bodies, &d.anchor2),
+            JointKind::DBall(d) => get_anchor(jt.node, &self.bodies, &d.anchor1),
+            _ => [0.0; 4],
+        }
+    }
+    pub fn joint_get_dball_anchor2(&self, j: JointId) -> V3 {
+        let jt = &self.joints[j];
+        match &jt.kind {
+            JointKind::DBall(d) if jt.reverse => get_anchor(jt.node, &self.bodies, &d.anchor1),
+            JointKind::DBall(d) => get_anchor2(jt.node, &self.bodies, &d.anchor2),
+            _ => [0.0; 4],
+        }
+    }
     pub fn joint_set_dball_distance(&mut self, j: JointId, dist: Real) {
         if let JointKind::DBall(d) = &mut self.joints[j].kind {
             d.target_distance = dist;
