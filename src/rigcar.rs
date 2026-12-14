@@ -465,6 +465,10 @@ pub struct RigCar {
     pub(crate) frame_camber: [f32; 2],
     /// each rods / ODE corner's road-plane force split (squatxc), when Some
     pub(crate) split_rec: Option<Vec<SplitRec>>,
+    /// each step's driveline inputs to the live axle's torque reaction
+    /// (axledriftxc), when Some: (engine torque, clutch engagement, the
+    /// ratio without the final drive, gear, the torque handed to the rods)
+    pub(crate) tr_rec: Option<Vec<(f32, f32, f32, i32, f32)>>,
     brakes: Brakes,
     /// each brake's disc and its temperature / wear, ours FR FL RR RL
     /// (EVOVIEW_BRAKE_HEAT=0: off); the session's wear rate
@@ -1647,6 +1651,7 @@ impl RigCar {
             hub_torque_old: hub_torque_old(),
             frame_camber: [0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians()),
             split_rec: None,
+            tr_rec: None,
             brake_heat: {
                 let air = env_t("EVOVIEW_AIR_T", 25.0);
                 let on = crate::envc::var("EVOVIEW_BRAKE_HEAT").map_or(true, |v| v != "0");
@@ -3300,6 +3305,9 @@ impl RigCar {
         // (FUN_142547d40: car+0x11f8 x +0x728 x +0x111c, the gearbox's
         // ratio without the final drive: +0x2e0 = +0x111c x +0x4)
         let t_box = te * e * ratio / self.final_drive.max(1e-3);
+        if let Some(r) = self.tr_rec.as_mut() {
+            r.push((te, e, ratio / self.final_drive.max(1e-3), self.gear, t_box));
+        }
 
         // ---- per corner: hub, tyre contact, forces
         // with ODE the world's gravity pulls the chassis and the hubs
@@ -6750,6 +6758,18 @@ pub fn pad_test(rc: &mut RigCar) {
             if let Some(e) = rc.ers.as_ref() {
                 println!("PADTRACE   ers out {:.2} front {:.2} torque {:.0} front {:?} soc {:.3}", e.out, e.out_front, e.torque, e.front_torque, e.soc());
             }
+            // a live axle: its yaw (rear steer, + = its nose to the car's
+            // left), roll (+ = left end up) and pitch against the main body,
+            // the torque reaction on the chassis' z and the rear wheels
+            if let Some(l) = rc.links.as_ref().filter(|l| l.on_axle(2)) {
+                let (_, qa) = l.corner_hub_pose(2);
+                let rel = Mat3::from_quat(rc.q.inverse() * qa);
+                let (x, z) = (rel * Vec3::X, rel * Vec3::Z);
+                println!("PADTRACE   axle yaw {:+.4} roll {:+.4} pitch {:+.4} deg | reaction {:+.0} N m | Fx RR RL {:+.0} {:+.0} Fz RR RL {:.0} {:.0} omega {:.2} {:.2} | drift L {:+.3} m/s",
+                         (-x.z).atan2(x.x).to_degrees(), x.y.asin().to_degrees(), z.y.asin().to_degrees(), l.torque_reaction_now().unwrap_or(0.0),
+                         rc.c[2].fx, rc.c[3].fx, rc.c[2].fz, rc.c[3].fz, rc.c[2].omega, rc.c[3].omega,
+                         rc.v.dot(Vec3::new(yaw0.cos(), 0.0, -yaw0.sin())));
+            }
         }
         t += 0.05;
         let kmh = rc.speed() * 3.6;
@@ -9274,3 +9294,6 @@ mod axlexc;
 #[cfg(test)]
 #[path = "squatxc.rs"]
 mod squatxc;
+#[cfg(test)]
+#[path = "axledriftxc.rs"]
+mod axledriftxc;

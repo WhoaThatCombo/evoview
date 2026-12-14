@@ -317,6 +317,10 @@ pub struct Links {
     torque_reaction: Option<f32>,
     /// the gearbox's output torque this step (engine x clutch x ratio), N m
     drive_torque: f32,
+    /// (axledriftxc) each step's torque reaction as applied: the drive
+    /// torque, the chassis' and the axle's rotation, the world torques on
+    /// the chassis and on the axle
+    pub(crate) tr_rec: Option<Vec<(f32, Quat, Quat, Vec3, Vec3)>>,
     /// the chassis state last handed back (to see the rig move it itself)
     last: (Vec3, Quat, Vec3, Vec3),
 }
@@ -483,8 +487,8 @@ impl Links {
                 let b = box_body(&mut w, if *mass > 0.0 { *mass } else { 2.0 * m_unsprung[1] }, Vec3::new(track, 0.2, 0.5), c);
                 // on the rear chassis body when there are two (the axle's
                 // ctor takes car+0x368, else +0x360)
-                for (car, ax) in links {
-                    rod(&mut w, rear_body, b, c + *car, c + *ax);
+                for (car, ax) in axle_links_diag(links) {
+                    rod(&mut w, rear_body, b, c + car, c + ax);
                 }
                 Some((b, c))
             }
@@ -722,7 +726,7 @@ impl Links {
         // EVOVIEW_AXLE_TORQUE_REACTION=0: none (the axle's other parts stay)
         let tr_on = crate::envc::var("EVOVIEW_AXLE_TORQUE_REACTION").map_or(true, |v| v != "0");
         let torque_reaction = match geo[1].layout.as_deref().filter(|_| axle.is_some() && tr_on) {
-            Some(Layout::Axle { torque_reaction, .. }) => Some(*torque_reaction),
+            Some(Layout::Axle { torque_reaction, .. }) => Some(if axle_links_diag_mode() == "mirror" { -*torque_reaction } else { *torque_reaction }),
             _ => None,
         };
         if crate::envc::var_os("EVOVIEW_RIG_LINKLOG").is_some() {
@@ -733,7 +737,7 @@ impl Links {
                 println!("LINK geometry {}: roll centre {:.3} m over the ground, instant centre {:?}", ["front", "rear"][ax], roll_centre(geo[ax], anchor[ax * 2] - cg_local, radius[ax]).0, roll_centre(geo[ax], anchor[ax * 2] - cg_local, radius[ax]).1);
             }
         }
-        Some(Links { w, body, torsion, fuel, link, arms, arm_mass, struts, torque_reaction, drive_torque: 0.0, last: (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO) })
+        Some(Links { w, body, torsion, fuel, link, arms, arm_mass, struts, torque_reaction, drive_torque: 0.0, tr_rec: None, last: (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO) })
     }
 
     /// The chassis body corner k's linkage hangs on.
@@ -1001,6 +1005,13 @@ impl Links {
         self.drive_torque = t;
     }
 
+    /// (diagnostics) the axle's torque reaction this step: torquereaction
+    /// x the gearbox's output torque, N m about the chassis' z (None: no
+    /// live axle or EVOVIEW_AXLE_TORQUE_REACTION=0)
+    pub fn torque_reaction_now(&self) -> Option<f32> {
+        self.torque_reaction.map(|tr| tr * self.drive_torque)
+    }
+
     /// Each wheel's yaw (steer + toe), rad, as rack travel.
     /// corner k's tie-rod travel per radian of wheel angle, m
     pub fn rack_per_rad(&self, k: usize) -> f32 {
@@ -1215,6 +1226,9 @@ impl Links {
             let (_, qa, _, _) = self.get(ax);
             add(&mut self.w, self.body, Vec3::ZERO, qc * Vec3::Z * t);
             add(&mut self.w, ax, Vec3::ZERO, qa * Vec3::Z * -t);
+            if let Some(r) = self.tr_rec.as_mut() {
+                r.push((self.drive_torque, qc, qa, qc * Vec3::Z * t, qa * Vec3::Z * -t));
+            }
         }
         // the torques come about each wheel centre: on the axle that is
         // off its body's centre
@@ -1227,6 +1241,40 @@ impl Links {
         self.w.quick_step(dt as f64);
         self.last = self.get(self.body);
         self.last
+    }
+}
+
+/// EVOVIEW_AXLE_LINKS_DIAG (diagnostic, the launch drift's left / right
+/// symmetry): "mirror" builds the live axle's rods as their mirror image
+/// (x -> -x) and turns the torque reaction round, so the whole car is its
+/// own mirror image; "sym" replaces every rod on the right (car end x < 0)
+/// with the mirror of its left partner (x > 0), "symr" the other way round.
+/// Unset: the data's rods, as the game builds them (20261209 FUN_1426b6600)
+pub(crate) fn axle_links_diag_mode() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| crate::envc::var("EVOVIEW_AXLE_LINKS_DIAG").unwrap_or_default()).as_str()
+}
+
+/// The live axle's rods (body end, axle end; both from the axle's centre)
+/// after the EVOVIEW_AXLE_LINKS_DIAG switch.
+pub(crate) fn axle_links_diag(links: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
+    let m = |p: Vec3| Vec3::new(-p.x, p.y, p.z);
+    match axle_links_diag_mode() {
+        "mirror" => links.iter().map(|&(a, b)| (m(a), m(b))).collect(),
+        mode @ ("sym" | "symr") => {
+            let keep = |x: f32| if mode == "sym" { x > 1e-4 } else { x < -1e-4 };
+            links.iter().map(|&(a, b)| {
+                if a.x.abs() <= 1e-4 || keep(a.x) {
+                    return (a, b);
+                }
+                // its partner: the kept rod whose mirrored body end is nearest
+                // (within 5 cm; a Panhard rod has none and stays)
+                links.iter().filter(|(p, _)| keep(p.x) && (m(*p) - a).length() < 0.05)
+                    .min_by(|x, y| (m(x.0) - a).length().total_cmp(&(m(y.0) - a).length()))
+                    .map_or((a, b), |&(p, q)| (m(p), m(q)))
+            }).collect()
+        }
+        _ => links.to_vec(),
     }
 }
 
