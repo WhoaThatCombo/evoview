@@ -259,6 +259,9 @@ pub struct RigCar {
     sctm_grip_out: bool,
     /// EVOVIEW_TYRE_SPEED3D=1: SCTM p[4] = the contact's 3-D speed (old)
     tyre_speed3d: bool,
+    /// the tyre force step's low-speed hold below 2 m/s (FUN_14261ca80;
+    /// EVOVIEW_TYRE_LOWSPEED_OLD=1: off, the slip model alone as before)
+    pub(crate) low_hold: bool,
     /// the tyres' aligning moment acts on the car (EVOVIEW_TYRE_MZ=0: off)
     tyre_mz: bool,
     /// EVOVIEW_NO_RR=1: no rolling resistance on the wheels
@@ -1465,6 +1468,7 @@ impl RigCar {
             therm_model: crate::envc::var("EVOVIEW_TYRE_T_MODEL").map_or(false, |v| v != "0"),
             sctm_grip_out: crate::envc::var_os("EVOVIEW_SCTM_GRIP_OUT").is_some(),
             tyre_speed3d: crate::envc::var_os("EVOVIEW_TYRE_SPEED3D").is_some(),
+            low_hold: crate::envc::var("EVOVIEW_TYRE_LOWSPEED_OLD").map_or(true, |v| v == "0"),
             tyre_mz: crate::envc::var("EVOVIEW_TYRE_MZ").map_or(true, |v| v != "0"),
             no_rr: crate::envc::var_os("EVOVIEW_NO_RR").is_some(),
             relax: crate::envc::var_os("EVOVIEW_NO_RELAX").is_none(),
@@ -3766,13 +3770,39 @@ impl RigCar {
                         o
                     };
                     let sr = relaxed.map_or(((self.c[k].omega * re - vl) / den).clamp(-3.0, 3.0), |r| r.1);
-                    let o0 = solve(sr);
+                    let mut o0 = solve(sr);
                     if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() && o0.fy.abs() > 3000.0 && alpha.abs() < 0.01 {
                         eprintln!("DBG k {k} fz {fz:.0} alpha {alpha:.5} sr {sr:.4} speed {:.2} grip {grip:.2} -> fx {:.0} fy {:.0}", vc.length(), o0.fx, o0.fy);
                     }
                     // slip stiffness for the implicit spin update
                     let ds = 0.002;
                     let kx = ((solve(sr + ds).fx - o0.fx) / ds).abs();
+                    // The low-speed hold (20261209 FUN_14261ca80 right after
+                    // the model, 20260907 str__TYRE_GENERATED_NAN_FORCE_14236b450
+                    // the same): below 2 m/s of the patch's speed along the
+                    // wheel (|tyre+0x6d0|) the model's forces are blended,
+                    // b = clamp(0.3 + 0.5 x 0.7 |v|, 0, 1), with a viscous
+                    // friction 0.035 x the radial rate (tyre+0x4d8) x the slip
+                    // velocity - along the wheel w R - v (+0x6c8), across it
+                    // the patch's sideways speed (+0x6c0) - each held within
+                    // the model's peak x the load (out[7] Dx, out[6] Dy x
+                    // +0x398): F = b F_model + (1 - b) F_viscous. At rest
+                    // that is 70 % a damper on the patch, which is what holds
+                    // a braked car still on a slope; the slip stiffnesses
+                    // (+0x590 / +0x598) are taken before it.
+                    // (EVOVIEW_TYRE_LOWSPEED_OLD=1: the model alone)
+                    let mut g_visc = None;
+                    if self.low_hold && vl.abs() < 2.0 {
+                        let b = (vl.abs() * 0.5 * 0.7 + 0.3).clamp(0.0, 1.0);
+                        let kd = self.c[k].tyre_k * 0.035;
+                        let (lx, ly) = (o0.dx * fz, o0.dy * fz);
+                        let vx = kd * (self.c[k].omega * re - vl);
+                        let vy = kd * vt;
+                        o0.fx = b * o0.fx + (1.0 - b) * vx.clamp(-lx, lx);
+                        o0.fy = b * o0.fy - (1.0 - b) * vy.clamp(-ly, ly);
+                        // d(F) / d(w) of the viscous part, for the implicit spin
+                        g_visc = Some((b, if vx.abs() < lx { kd * re * re } else { 0.0 }));
+                    }
                     self.c[k].fz = fz;
                     if let Some(st) = self.surf_stat.as_mut() {
                         let e = st.by_surf.entry(h.surf).or_default();
@@ -3936,6 +3966,7 @@ impl RigCar {
                     // wheel spin: drive - Fx R - brake, implicit in kx
                     let iw = t.inertia + ie * shares[k] * if shares[k] > 0.0 { 1.0 } else { 0.0 };
                     let g = kx * re * relaxed.map_or(re / den, |r| r.2);
+                    let g = g_visc.map_or(g, |(b, gv)| b * g + (1.0 - b) * gv);
                     self.c[k].spin_g = g;
                     if awd_new {
                         let rr = match (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
@@ -8388,6 +8419,10 @@ mod fueltankxc;
 #[cfg(test)]
 #[path = "inertiaxc.rs"]
 mod inertiaxc;
+
+#[cfg(test)]
+#[path = "restxc.rs"]
+mod restxc;
 
 #[cfg(test)]
 #[path = "suspgeo.rs"]

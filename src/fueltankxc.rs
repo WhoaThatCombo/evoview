@@ -412,8 +412,9 @@ fn fueltankxc_timer() {
 
 /// (diagnostic) the chassisxc warp state's time series on one car (the
 /// M4 CSL; EVOVIEW_XCHECK_CARS picks another): the twist, its torque and
-/// the rear axle's moment, the body's speed every 0.25 s - the explicit
-/// cars shudder there with the brake held, never at rest
+/// the rear axle's moment, the body's speed every 0.25 s - with
+/// EVOVIEW_TYRE_LOWSPEED_OLD=1 the explicit cars shudder there with the
+/// brake held, never at rest; with the tyre's low-speed hold they rest
 #[test]
 #[ignore]
 fn fueltankxc_twist_diag() {

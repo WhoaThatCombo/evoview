@@ -324,16 +324,17 @@ fn chassisxc_torsion_states() {
             rc.place(Vec3::ZERO, 0.0);
             let mut acc = 0.0;
             let ctl = Controls { brake: 1.0, ..Default::default() };
-            // The car does not always come to rest: on the warp and the
-            // bank a held brake with a lightly loaded wheel leaves the
-            // explicit cars shuddering (M4 CSL: 0.03-0.3 m/s, 0.05-0.3
-            // rad/s through all 4 s, the twist swinging 0.075-0.14 deg in
-            // the last half second), so a snapshot at 4 s is a chaotic
-            // sample - a 0.02 % change of the inertia moved it from 0.136
-            // to 0.076 deg. The equilibrium is held on the means over the
-            // last second (3-4 s): for a bounded motion the mean of the
-            // rear body's moment about the hinge axis, T + tau_rear, is the
-            // change of its angular momentum over that second, ~0.
+            // Without the tyre's low-speed hold (EVOVIEW_TYRE_LOWSPEED_OLD=1)
+            // the car does not come to rest: on the warp and the bank a
+            // held brake with a lightly loaded wheel leaves the cars
+            // shuddering (M4 CSL: 0.03-0.3 m/s, 0.05-0.3 rad/s through all
+            // 4 s, the twist swinging 0.075-0.14 deg in the last half
+            // second), so a snapshot at 4 s is a chaotic sample. With it
+            // every car is at rest by 3 s (restxc_settle). The equilibrium
+            // is held on the means over the last second (3-4 s): for a
+            // bounded motion the mean of the rear body's moment about the
+            // hinge axis, T + tau_rear, is the change of its angular
+            // momentum over that second, ~0.
             let n_steps = (4.0 / DT) as usize;
             let n_avg = (1.0 / DT) as usize;
             let (mut s_angle, mut s_rate, mut s_t, mut s_tau, mut vmax) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f32);
