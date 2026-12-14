@@ -7120,8 +7120,8 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
                     let c = &rc.c[k];
                     let dy = rc.tyre[k / 2].as_ref().map_or(f32::NAN, |t| t.d_y(c.fz));
                     let core = rc.therm[k].as_ref().map_or(f64::NAN, |th| th.core);
-                    format!("k{k} fz {:.0} fy {:.0} fx {:.0} D {:.3} grip {:.3} util {:.2} a {:+.2} T {:.0}", c.fz, c.fy, c.fx, dy, c.grip,
-                        (c.fy * c.fy + c.fx * c.fx).sqrt() / (dy * c.fz * c.grip).max(1.0), c.alpha.to_degrees(), core)
+                    format!("k{k} fz {:.0} fy {:.0} fx {:.0} D {:.3} grip {:.3} util {:.2} a {:+.2} T {:.0} x {:.1} mm", c.fz, c.fy, c.fx, dy, c.grip,
+                        (c.fy * c.fy + c.fx * c.fx).sqrt() / (dy * c.fz * c.grip).max(1.0), c.alpha.to_degrees(), core, c.x * 1e3)
                 }).collect();
                 let rt = rc.rot().transpose();
                 let (af, at) = (rt * (rc.aero_hold[0].0 + rc.aero_hold[1].0), rt * (rc.aero_hold[0].1 + rc.aero_hold[1].1));
