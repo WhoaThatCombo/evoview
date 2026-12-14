@@ -198,13 +198,13 @@ fn chassisxc_torsion_build() {
                     if (s - share).abs() > 2e-5 {
                         diffs.push(format!("share {s:.6} for {share:.6}"));
                     }
-                    // the second body: the game's chassis share; evoview's
-                    // chassis leaves out the trailing arms' 0.25 hubMass
-                    // bodies, which the game counts in the chassis too
-                    let arms = if p.geo[1].kind == SuspKind::TrailingArm { 2.0 * 0.25 * if p.geo[1].hub_mass > 0.0 { p.geo[1].hub_mass } else { 20.0 } } else { 0.0 };
-                    let gr_ev = gr - arms * (1.0 - share);
-                    if (br.0 - gr_ev).abs() > 0.02 * gr_ev.max(1.0) {
-                        diffs.push(format!("second body {:.1} kg for {:.1} (game {:.1} less the arms' share)", br.0, gr_ev, gr));
+                    // the second body: the game's chassis share (the rig's
+                    // chassis mass takes the strut bodies and trailing arms
+                    // back off after adding them: rigcar m_strut, rigwish
+                    // arm_mass - the strut-front trailing-arm cars, on the
+                    // rods since EVOVIEW_RODS_ALL, give the game's value)
+                    if (br.0 - gr).abs() > 0.02 * gr.max(1.0) {
+                        diffs.push(format!("second body {:.1} kg for {:.1}", br.0, gr));
                     }
                     let _ = (bm, gm);
                     // the torque law: the second body turned 0.2 deg, 3 deg/s

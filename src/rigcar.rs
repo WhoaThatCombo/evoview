@@ -1027,7 +1027,9 @@ impl RigCar {
         // motion_ratio() as before
         let on_rods = crate::rigwish::Links::enabled() && crate::rigwish::Links::layouts_ok([&p.geo[0], &p.geo[1]]);
         let spring_tab = [0, 1].map(|ax| {
-            p.geo[ax].spring.clone()
+            // (on the rods the strut's and new multilink's coilover is
+            // measured on its own line: rigwish Spring::Hub / Arm)
+            p.geo[ax].spring.clone().filter(|_| !on_rods)
                 .or_else(|| if on_rods || dwcoil_mr_old() || p.ac1.is_some() { None } else { p.geo[ax].dw_coil_table() })
                 .filter(|_| mr_env.is_none())
         });
@@ -1118,7 +1120,9 @@ impl RigCar {
         // shift like the tank's, with the parallel axes on the inertia.
         // EVOVIEW_STRUT_MASS_CG=1: at the chassis' centre of mass, as before
         // (the 935's and the 964's fronts 1 % of the weight light)
-        let explicit = !crate::rigwish::Links::enabled() || p.geo.iter().any(|g| g.kind == crate::carphys::SuspKind::Strut);
+        // (a strut car on the rods - EVOVIEW_RODS_ALL - has its strut
+        // bodies as ODE bodies of their own)
+        let explicit = !crate::rigwish::Links::enabled() || (p.geo.iter().any(|g| g.kind == crate::carphys::SuspKind::Strut) && !on_rods);
         // (the corner bodies' first and second moments about the chassis
         // origin, for the tank's re-mass: FuelTank)
         let (mut s1, mut s2, mut s2m) = (Vec3::ZERO, Vec3::ZERO, Mat3::ZERO);
@@ -8514,3 +8518,7 @@ mod restxc;
 #[cfg(test)]
 #[path = "suspgeo.rs"]
 mod suspgeo;
+
+#[cfg(test)]
+#[path = "rodsall.rs"]
+mod rodsall;
