@@ -238,6 +238,9 @@ pub struct RigCar {
     rest_pitch: f32,
     /// the body mesh's pitch on the chassis body (bodyMeshOffset), rad
     mesh_pitch: f32,
+    /// per corner, the wheel mesh's x less the hub's design x (body frame,
+    /// m): where the wheel is drawn from the physics hub (wheel_draw_offset)
+    draw_dx: [f32; 4],
     coil: [Coilover; 2],
     arb: [f32; 2],
     /// the heave springs (SuspensionsData f17) per axle: a coilover on the
@@ -1025,6 +1028,16 @@ impl RigCar {
             _ => front_share,
         };
         let mass = p.mass.max(400.0);
+        let mesh_centres = centres;
+        let centres = game_track_centres(p, centres);
+        if p.ac1.is_none() {
+            // (hubtrack's fleet table: the wheel meshes against the game's
+            // design points)
+            let mz = 0.5 * (mesh_centres[0].z + mesh_centres[1].z) - 0.5 * (mesh_centres[2].z + mesh_centres[3].z);
+            println!("RIG hub track: mesh x FR FL RR RL {:.4} {:.4} {:.4} {:.4} z {:.4} {:.4} {:.4} {:.4} | rig x {:.4} {:.4} {:.4} {:.4} | data track {:.4} / {:.4} wheelbase {:.4} (mesh {:.4}) cg {:.4} | {:?} / {:?} rim {:.4} / {:.4}",
+                mesh_centres[0].x, mesh_centres[1].x, mesh_centres[2].x, mesh_centres[3].x, mesh_centres[0].z, mesh_centres[1].z, mesh_centres[2].z, mesh_centres[3].z,
+                centres[0].x, centres[1].x, centres[2].x, centres[3].x, p.track[0], p.track[1], p.wheelbase, mz, p.cg_front, p.geo[0].kind, p.geo[1].kind, p.geo[0].rim_offset, p.geo[1].rim_offset);
+        }
         let zf = (centres[0].z + centres[1].z) * 0.5;
         let zr = (centres[2].z + centres[3].z) * 0.5;
         let wb = (zf - zr).abs().max(1.0);
@@ -1509,6 +1522,7 @@ impl RigCar {
             rest_h,
             rest_pitch,
             mesh_pitch,
+            draw_dx: if wheel_draw_physics() { [0.0; 4] } else { [0, 1, 2, 3].map(|k| mesh_centres[k].x - centres[k].x) },
             coil,
             heave,
             flexbar,
@@ -1834,6 +1848,17 @@ impl RigCar {
 
     pub fn left(&self) -> Vec3 {
         self.rot() * Vec3::X
+    }
+
+    /// Where corner k's wheel is drawn from its physics hub (world): the
+    /// hub's design point is at the data's +-track / 2 (game_track_centres)
+    /// while the wheel mesh keeps its own x, and how the game draws a wheel
+    /// whose hub sits off its mesh is not known - so the drawn wheel keeps
+    /// the mesh's offset across the chassis (it stands where it did before
+    /// the hubs moved). EVOVIEW_WHEEL_DRAW_PHYSICS=1: zero, the wheel drawn
+    /// on the physics hub.
+    pub fn wheel_draw_offset(&self, k: usize) -> Vec3 {
+        self.left() * self.draw_dx[k]
     }
 
     /// Put the mesh origin at `origin` (on the ground) facing `yaw`, at rest
@@ -6233,6 +6258,67 @@ fn expl_patch_old() -> bool {
     *V.get_or_init(|| crate::envc::var("EVOVIEW_EXPL_PATCH_OLD").is_ok_and(|v| v != "0"))
 }
 
+/// EVOVIEW_HUB_MESH_TRACK=1: each independent hub's design point sideways
+/// where the wheel mesh has its centre, as before (not the data's +-track /
+/// 2).
+pub fn hub_mesh_track() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_HUB_MESH_TRACK").is_ok_and(|v| v == "1"))
+}
+
+/// The wheel centres the rig hangs its hubs' design points on, in the mesh
+/// frame (0 FR at -x, 1 FL, 2 RR, 3 RL). Every independent layout's ctor
+/// places its design point from the same table (20260907 double wishbone
+/// FUN_1424123d0, strut FUN_14241c290, strut multilink FUN_142423e40,
+/// trailing arm FUN_14242b210, old multilink FUN_142420410, new multilink
+/// FUN_1424308f0, wishbone coilover FUN_142435430; 20261209 strut
+/// FUN_1426accb0, new multilink FUN_1426c0d10 the same): suspension i at
+/// (+-SuspensionsData track_front / 2 for i < 2, +-track_rear / 2 for the
+/// rear, base_y front / rear, (1 - cg) x wheelbase front, -cg x wheelbase
+/// rear) from the centre of mass, +x for the even index, -x for the odd -
+/// whatever the wheel meshes say. The pickups hang off that point: each
+/// is the data's point (less rimOffset in x on the five layouts that take
+/// it), x negated when the design point's x is > 0, in the hub body put
+/// at the design point (FUN_142420ef0 / FUN_1424134f0) - rigwish's
+/// `pt`. So only the x of the design point moves here; the axle places
+/// its own (rigwish, EVOVIEW_AXLE_MESH_TRACK) and keeps the mesh's here,
+/// and AC1 cars and EVOVIEW_RIG_DESIGN=0 keep the mesh's as before.
+/// (The z stays the mesh's wheelbase split: see PHYSICS_PARITY.md.)
+fn game_track_centres(p: &crate::carphys::Physics, mut c: [Vec3; 4]) -> [Vec3; 4] {
+    let design = crate::carphys::design_ride() && p.ac1.is_none() && p.base_y.iter().any(|b| *b != 0.0);
+    if hub_mesh_track() || !design {
+        return c;
+    }
+    for k in 0..4 {
+        let ax = k / 2;
+        let axle = p.geo[ax].kind == crate::carphys::SuspKind::Axle && matches!(p.geo[ax].layout.as_deref(), Some(crate::carphys::Layout::Axle { .. }));
+        let t = p.track[ax];
+        // (a track of 0 is the game's too: the Morgan's one rear wheel on
+        // the centre line; taken only when the meshes agree, so a car
+        // without the field keeps its meshes')
+        let on_line = t >= 0.0 && mesh_on_line(c, ax);
+        if axle || !(t > 0.3 || on_line) {
+            continue;
+        }
+        // the side the mesh has the wheel on (FR, RR at -x)
+        let s = if c[k].x != 0.0 { c[k].x.signum() } else if k % 2 == 0 { -1.0 } else { 1.0 };
+        c[k].x = s * 0.5 * t;
+    }
+    c
+}
+
+/// EVOVIEW_WHEEL_DRAW_PHYSICS=1: each wheel drawn on its physics hub, not
+/// at the mesh's offset from it (RigCar::wheel_draw_offset)
+pub fn wheel_draw_physics() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_WHEEL_DRAW_PHYSICS").is_ok_and(|v| v == "1"))
+}
+
+/// both of the axle's wheel meshes within 0.15 m of the centre line
+fn mesh_on_line(c: [Vec3; 4], ax: usize) -> bool {
+    c[2 * ax].x.abs() < 0.15 && c[2 * ax + 1].x.abs() < 0.15
+}
+
 /// EVOVIEW_CG_CLAMP_OLD=1: longitudinal_cg_location clamped to 0.3..0.7.
 fn cg_clamp_old() -> bool {
     crate::envc::var("EVOVIEW_CG_CLAMP_OLD").is_ok_and(|v| v != "0")
@@ -9297,3 +9383,6 @@ mod squatxc;
 #[cfg(test)]
 #[path = "axledriftxc.rs"]
 mod axledriftxc;
+#[cfg(test)]
+#[path = "hubtrackxc.rs"]
+mod hubtrackxc;

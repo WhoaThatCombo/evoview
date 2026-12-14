@@ -2001,7 +2001,15 @@ impl TrackDrive {
     }
 
     pub fn matrices(&self) -> (Mat4, [Mat4; 4]) {
-        let p = self.pose();
+        let mut p = self.pose();
+        // on the rig the wheels are drawn at the mesh's offset from the
+        // physics hubs (RigCar::wheel_draw_offset; EVOVIEW_WHEEL_DRAW_PHYSICS=1:
+        // on the hubs)
+        if let Some((rc, _)) = self.rig.as_ref() {
+            for k in 0..4 {
+                p.wheels[k] += rc.wheel_draw_offset(k);
+            }
+        }
         let mut wm = [Mat4::ZERO; 4];
         for k in 0..4 {
             wm[k] = crate::replayscene::wheel_matrix(&p, k, self.slot.centres[k], self.slot.axles[k], self.spin, self.steer);

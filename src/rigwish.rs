@@ -778,6 +778,43 @@ impl Links {
         }).collect()
     }
 
+    /// (tests) every joint the rods build, with the corner whose bodies it
+    /// holds (a hub, its strut body or its trailing arm): (corner, kind,
+    /// anchors in the world, the joint's other end is the hub-arm hinge,
+    /// the wheel centre of that corner's hub body in the world). Rods give
+    /// both ends, a ball and a hinge the one anchor; a slider none.
+    #[cfg(test)]
+    pub fn joints_test(&self) -> Vec<(usize, &'static str, Vec<glam::DVec3>, bool, glam::DVec3)> {
+        use crate::ode::joints::JointKind as K;
+        let dv = |a: [f64; 4]| glam::DVec3::new(a[0], a[1], a[2]);
+        let corner = |b: BodyId| -> Option<usize> {
+            if let Some(k) = (0..4).find(|&k| self.link[k].hub == b && self.link[k].hub != self.body && self.link[k].yaw.is_none()) {
+                return Some(k);
+            }
+            if let Some(s) = self.struts.iter().find(|s| s.0 == b) {
+                return Some(s.1);
+            }
+            self.arms.iter().position(|&a| a == b).map(|i| i + 2)
+        };
+        let mut out = Vec::new();
+        for j in 0..self.w.joints.len() {
+            let jt = &self.w.joints[j];
+            let Some(k) = jt.node.iter().flatten().find_map(|&b| corner(b)) else { continue };
+            let hub_arm = jt.node.iter().flatten().all(|&b| corner(b).is_some()) && jt.node.iter().flatten().any(|&b| self.arms.contains(&b));
+            let hp = self.w.bodies[self.link[k].hub].pos;
+            let hub = glam::DVec3::new(hp[0], hp[1], hp[2]);
+            let (kind, pts) = match &jt.kind {
+                K::DBall(_) => ("rod", vec![dv(self.w.joint_get_dball_anchor1(j)), dv(self.w.joint_get_dball_anchor2(j))]),
+                K::Ball(_) => ("ball", vec![dv(self.w.joint_get_ball_anchor(j))]),
+                K::Hinge(_) => ("hinge", vec![dv(self.w.joint_get_hinge_anchor(j))]),
+                K::Slider(_) => ("slider", Vec::new()),
+                _ => ("other", Vec::new()),
+            };
+            out.push((k, kind, pts, hub_arm, hub));
+        }
+        out
+    }
+
     pub fn bodies_test(&self) -> Vec<(String, f64, glam::DVec3, glam::DMat3)> {
         let one = |name: String, b: BodyId| {
             let bb = &self.w.bodies[b];
