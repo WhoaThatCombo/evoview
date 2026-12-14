@@ -1017,7 +1017,20 @@ impl RigCar {
         let mut inertia_box = inertia;
         let mr_env: Option<f32> = crate::envc::var("EVOVIEW_RIG_MR").ok().and_then(|v| v.parse().ok());
         let mr = [0, 1].map(|ax| mr_env.unwrap_or_else(|| p.geo[ax].motion_ratio()));
-        let spring_tab = [0, 1].map(|ax| p.geo[ax].spring.clone().filter(|_| mr_env.is_none()));
+        // On the explicit integrator a double wishbone coilover's spring
+        // runs on the linkage's travel per hub travel (Geometry::
+        // dw_coil_table, as the game's coilover step 20260907 FUN_1424362e0
+        // measures it), not motion_ratio()'s first-order rate at the lower
+        // ball joint (M4 GT3 / M2 CS Racing front 0.760 against 0.731 at
+        // rest: an 8 % stiffer wheel rate; 992 GT3 RS 0.668 against 0.637,
+        // 10 %). The rods rig moves its own links. EVOVIEW_DWCOIL_MR_OLD=1:
+        // motion_ratio() as before
+        let on_rods = crate::rigwish::Links::enabled() && crate::rigwish::Links::layouts_ok([&p.geo[0], &p.geo[1]]);
+        let spring_tab = [0, 1].map(|ax| {
+            p.geo[ax].spring.clone()
+                .or_else(|| if on_rods || dwcoil_mr_old() || p.ac1.is_some() { None } else { p.geo[ax].dw_coil_table() })
+                .filter(|_| mr_env.is_none())
+        });
         // (spring compression, its rate against the wheel) at wheel travel x
         let comp = |ax: usize, x: f32| spring_tab[ax].as_deref().map_or((x * mr[ax], mr[ax]), |t| crate::suspkin::comp_at(t, x));
         let tyre = [p.tyres[0].and_then(|t| t.sctm), p.tyres[1].and_then(|t| t.sctm)];
@@ -5813,6 +5826,14 @@ fn expl_patch_axis() -> u8 {
         Ok("lat") => 2,
         _ => 0,
     })
+}
+
+/// EVOVIEW_DWCOIL_MR_OLD=1: the explicit integrator's double wishbone
+/// coilover on motion_ratio() (the lower ball joint's first-order rate), not
+/// the linkage's travel per hub travel
+fn dwcoil_mr_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_DWCOIL_MR_OLD").is_some())
 }
 
 /// EVOVIEW_EXPL_PATCH_OLD=1: the explicit integrator's tyre load enters the
