@@ -1772,7 +1772,14 @@ impl RigCar {
     /// Put the mesh origin at `origin` (on the ground) facing `yaw`, at rest
     /// on its static ride.
     pub fn place(&mut self, origin: Vec3, yaw: f32) {
-        self.q = Quat::from_rotation_y(yaw);
+        self.place_q(origin, Quat::from_rotation_y(yaw));
+    }
+
+    /// `place` with the body's axes `ground` (its yaw and the ground's
+    /// tilt: trackdrive::ground_frame, after the game's Car::forcePosition)
+    /// instead of level: the static ride is taken square to that ground.
+    pub fn place_q(&mut self, origin: Vec3, ground: Quat) {
+        self.q = ground;
         self.cg = origin + self.rot() * Vec3::new(self.cg_local.x, self.rest_h, self.cg_local.z);
         self.q = self.q * Quat::from_rotation_x(self.rest_pitch);
         self.v = Vec3::ZERO;
