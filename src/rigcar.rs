@@ -5241,6 +5241,16 @@ pub fn pad_test(rc: &mut RigCar) {
     let tot: f32 = rc.c.iter().map(|c| c.fz).sum();
     println!("PAD static: corner loads FR FL RR RL {} N (sum {:.0} = {:.0} kg), travel {:?}, body y {:.3}",
         fz.join(" "), tot, tot / G, rc.c.iter().map(|c| (c.x * 1000.0).round() / 1000.0).collect::<Vec<_>>(), rc.origin().y);
+    // EVOVIEW_PAD_STATIC_DBG=1: each corner's forces and where the wheel
+    // centre and the contact sit against the centre of mass (body frame)
+    if crate::envc::var_os("EVOVIEW_PAD_STATIC_DBG").is_some() {
+        let rt = rc.rot().transpose();
+        for (k, c) in rc.c.iter().enumerate() {
+            let hub = rt * (c.hub - rc.cg);
+            let ct = c.contact.map(|p| rt * (p - rc.cg));
+            println!("PAD static corner {k}: fz {:.0} fx {:+.0} fy {:+.0} | hub {:+.4} {:+.4} {:+.4} | contact {:?}", c.fz, c.fx, c.fy, hub.x, hub.y, hub.z, ct);
+        }
+    }
     match rc.links.as_ref().map(|l| (l.torsion_params(), l.twist())) {
         Some((Some((k, c, s)), tw)) => println!("PAD chassis torsion: {k:.0} N m/deg, damping {c:.0} N m s/deg, main body {:.1} % of the mass, twist at rest {:+.4} deg", s * 100.0, tw.map_or(0.0, |t| t.0)),
         Some((None, _)) => println!("PAD chassis torsion: rigid (GeneralCarData f14 {:.0}, EVOVIEW_RIG_TORSION {:?})", rc.phys.chassis_torsion.0, crate::envc::var("EVOVIEW_RIG_TORSION").ok()),

@@ -124,7 +124,8 @@ pub struct Kin {
     pub rate: f32,
     /// the spring's line (top on the chassis, bottom on the hub side), its
     /// unit axis bottom -> top, and the share of the bottom force the hub
-    /// takes (the rest goes into the arm's body pivot `pivot`)
+    /// takes at `bottom` (the rest goes into the arm's body pivot `pivot`;
+    /// 1 unless EVOVIEW_COIL_SHARE_OLD=1)
     pub top: Vec3,
     pub bottom: Vec3,
     pub axis: Vec3,
@@ -197,6 +198,24 @@ pub struct Links {
 }
 
 impl Links {
+    /// EVOVIEW_COIL_SHARE_OLD=1: the wishbone coilover's bottom force split
+    /// as a lever - its fraction t on the hub at the lower ball joint, the
+    /// rest into the chassis at the arm's body pivot - as before. The game
+    /// (SuspensionWishboneCoil slot 0xe0, 20260907 FUN_142433150, 20261209
+    /// FUN_1426c3a70) pushes (spring + damping) x the unit line on the
+    /// chassis at the top mount (body vt+0x150 / Dec +0x178,
+    /// dBodyAddForceAtPos) and all of it, negated, on the hub body at the
+    /// virtual-arm point itself (slot 0x20, FUN_142433440 / FUN_1426c3b60:
+    /// the hub's addForceAtPos at susp+0x38 / Dec +0x48, the point
+    /// FUN_142432410 puts at fraction t along the arm and d off it). The
+    /// lever split lost the d x F couple whenever the mount sits off the
+    /// arm's line (the 296 GT3: a pitch couple that stood the car 50 / 50
+    /// on its wheels instead of its data's 45 / 55).
+    pub fn coil_share_old() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| crate::envc::var("EVOVIEW_COIL_SHARE_OLD").is_ok_and(|v| v != "0"))
+    }
+
     pub fn arb_coil_old() -> bool {
         crate::envc::var_os("EVOVIEW_ARB_COIL_OLD").is_some()
     }
@@ -627,10 +646,15 @@ impl Links {
                     kn.travel = l.x_static + (rest - (tw - bot).length()) / l.mr;
                     kn.rate = (vbot - vt).dot(ax) / l.mr;
                     kn.top = tw;
-                    kn.bottom = bw;
                     kn.axis = ax;
-                    kn.hub_share = t;
                     kn.pivot = aw;
+                    if Links::coil_share_old() {
+                        kn.bottom = bw;
+                        kn.hub_share = t;
+                    } else {
+                        // the whole force on the hub body at the arm point
+                        kn.bottom = bot;
+                    }
                     kn.per_wheel = 1.0 / l.mr;
                 }
                 Spring::Axle { at, base } => {
