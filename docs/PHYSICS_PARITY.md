@@ -325,6 +325,39 @@ full-throttle accel (within 1-2 % of the morning). The M4's Imola lap went
 1:57.66 -> 1:57.97: EVOVIEW_TURBO_LAG_OLD=1 1:57.71, EVOVIEW_TYRE_MZ=0
 1:57.90, EVOVIEW_AUTOSHIFT_OLD=1 1:58.05. 296 Imola 1:58.52, Laguna 1:42.73.
 
+Re-run on main b274301 (2026-12-13 night, revalid2; GRIP_GAP_2026-12-13.md
+top section). The main figure is now the closed-loop circle (held gear) at R
+= 20 / 55 / 95 / 150 / 210 m. Since the rack and kinematic-table ports the
+steady sweep's fixed steer command is not the road-wheel angle, and the 296
+GT3 spins at every fixed angle from 140 km/h up.
+
+| Car | circle R20 / 55 / 95 / 150 / 210 now (1cec617), g | what moved it |
+|---|---|---|
+| M4 GT3 | 1.38 / 1.46 / 1.58 / 1.72 / 1.86 (1.29 / 1.37 / 1.50 / 1.64 / 1.78); vs latest p95 -3 / -3 / +1 / +6 / +11 % | LSD heat -0.04 and kinematic tables -0.04 at R20 (toward the game); aero at its points +0.05 / +0.08 at R150 / R210 (away from p95, at the game's p99) |
+| 296 GT3 | 1.48 / 1.61 / 1.78 / 1.94 / 2.14 (1.45 / 1.52 / 1.67 / 1.82 / 1.96) | aero at its points +0.04..+0.16, LSD heat +0.03 at R20, suspension cross-check +0.03 at R55; the excess over the replays predates them |
+| Mustang GT3 / MC20 GT2 | +0.00..+0.08 / +0.03..+0.10 | aero at its points |
+| 992 GT3 RS / F40 LM | -0.07..+0.02 / -0.08..+0.02 (toward the game) | aero at its points (wings above the CG) |
+| R8 V10 | unchanged | - |
+
+- "Aero at its points" is aerohigh (drag at the points) plus the aero-step
+  port. Both switches are needed to get the old aero back:
+  EVOVIEW_AERO_XC_OLD=1 EVOVIEW_AERO_DRAG_CG=1 EVOVIEW_AERO_LIFT_BODYUP=1.
+- All of today's restore switches together reproduce 1cec617 within
+  0.03 g.
+- No porting error found; no physics change. Braking and per-gear accel
+  are within 3 points of the morning.
+- Laps:
+  - Imola: M4 1:57.69, 296 1:58.08, MC20 1:57.85.
+  - Laguna: 296 1:41.61.
+- Steady-test harness (`EVOVIEW_RIG_STEADY`): each corner now starts from
+  the pads' clean rolling start (`pad_roll`).
+  - The old start kept the driveline twist from the settle, which the
+    keyboard automatic drives in reverse on the brake key. A DCT's first
+    change read that twist through the forward ratio, and the anti-stall
+    left the engine off for the whole corner (MC20 GT2 and 992 GT3 RS at
+    140-220 km/h).
+  - EVOVIEW_STEADY_ROLL_OLD=1 restores RigCar::roll. Test code only.
+
 ## The audit
 
 `tools/parity.py run` nudges every one of the M4's 809 data fields and
