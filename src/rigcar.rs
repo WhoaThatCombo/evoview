@@ -6035,7 +6035,12 @@ pub(crate) fn strut_body_at_hub() -> bool {
     crate::envc::var("EVOVIEW_STRUT_BODY_AT_HUB").is_ok_and(|v| v != "0")
 }
 
-/// How a car on the ODE rods is set down (EVOVIEW_RODS_START):
+/// How a car on the ODE rods is set down (EVOVIEW_RODS_START). The
+/// default stays the old start: the game's set-down (=design) drops the
+/// car from its design travel, which only changes the scrub the low-speed
+/// hold locks at a standstill (rolling ride heights agree within 0.1 mm
+/// fleet-wide) and leaves three stiff cars (R8 LMS GT3 Evo 2, 296 GT3,
+/// Mini JCS) still rocking on restxc's warped ground after 3 s.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum RodsStart {
     /// as before: the hubs lifted straight up by x_static, solved with the
@@ -6057,7 +6062,7 @@ pub(crate) fn rods_start() -> RodsStart {
         Ok("old") | Ok("0") => RodsStart::Old,
         Ok("table") => RodsStart::Table,
         Ok("design") => RodsStart::Design,
-        _ => RodsStart::Design,
+        _ => RodsStart::Old,
     })
 }
 
