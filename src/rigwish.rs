@@ -498,6 +498,12 @@ impl Links {
         self.last = (cg, q, Vec3::ZERO, Vec3::ZERO);
     }
 
+    /// Every body's mass and world centre of mass, the main chassis body
+    /// first (diagnostics: EVOVIEW_PAD_STATIC_DBG)
+    pub fn bodies(&self) -> Vec<(f32, Vec3)> {
+        std::iter::once(self.body).chain(self.others()).map(|b| (self.w.bodies[b].mass.mass as f32, self.get(b).0)).collect()
+    }
+
     /// every body but the main chassis body, once each
     fn others(&self) -> Vec<BodyId> {
         let mut v: Vec<BodyId> = Vec::new();

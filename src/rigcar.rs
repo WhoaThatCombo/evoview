@@ -5250,6 +5250,22 @@ pub fn pad_test(rc: &mut RigCar) {
             let ct = c.contact.map(|p| rt * (p - rc.cg));
             println!("PAD static corner {k}: fz {:.0} fx {:+.0} fy {:+.0} | hub {:+.4} {:+.4} {:+.4} | contact {:?}", c.fz, c.fx, c.fy, hub.x, hub.y, hub.z, ct);
         }
+        // every body's mass and centre (body frame, from the chassis'
+        // centre of mass): the rods' bodies, or the chassis and the hubs
+        // on the explicit path
+        let bodies = match rc.links.as_ref() {
+            Some(l) => l.bodies(),
+            None => std::iter::once((rc.mass, rc.cg)).chain(rc.c.iter().enumerate().map(|(k, c)| (rc.m_unsprung[k / 2], c.hub))).collect(),
+        };
+        for (m, p) in bodies {
+            let p = rt * (p - rc.cg);
+            println!("PAD static body: {m:.2} kg at {:+.4} {:+.4} {:+.4}", p.x, p.y, p.z);
+        }
+        let (fw, up) = (rc.rot() * Vec3::Z, rc.rot() * Vec3::Y);
+        println!("PAD static tilt: pitch {:+.4} roll {:+.4}", fw.y.asin().to_degrees(), (rc.rot() * Vec3::X).y.asin().to_degrees());
+        let kind = |ax: usize| format!("{:?}{}", rc.phys.geo[ax].kind, if rc.phys.geo[ax].coil.is_some() { "+coil" } else { "" });
+        println!("PAD static susp: {} / {} {} up {:.3}", kind(0), kind(1), if rc.links.is_some() { "rods" } else { "explicit" }, up.y);
+        println!("PAD static align: setup (camber, toe-in) {:?} / {:?}, design (static_camber, toe_out_linear) {:?} / {:?}", rc.phys.align[0], rc.phys.align[1], rc.phys.align_design[0], rc.phys.align_design[1]);
     }
     match rc.links.as_ref().map(|l| (l.torsion_params(), l.twist())) {
         Some((Some((k, c, s)), tw)) => println!("PAD chassis torsion: {k:.0} N m/deg, damping {c:.0} N m s/deg, main body {:.1} % of the mass, twist at rest {:+.4} deg", s * 100.0, tw.map_or(0.0, |t| t.0)),
