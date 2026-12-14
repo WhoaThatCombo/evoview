@@ -1815,6 +1815,15 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             (Some(r), Some(d)) => race::test_run(r, &mut td, d, secs),
             (_, driver) => trackdrive::test_run(&mut td, secs, driver, laps.as_mut()),
         }
+        // EVOVIEW_PRINT_WHEELS=1 (diagnostic): each drawn wheel's matrix
+        // (TrackDrive::matrices) in the body's frame and in the world
+        if crate::envc::var("EVOVIEW_PRINT_WHEELS").is_ok_and(|v| v == "1") {
+            let (b, wm) = td.matrices();
+            for k in 0..4 {
+                let rel = b.inverse() * wm[k];
+                println!("WHEELMAT {k} body {:?} | world {:?}", rel.to_cols_array(), wm[k].to_cols_array());
+            }
+        }
         if let Some(out) = flag("--shot") {
             let (w, h) = flag("--size").and_then(|s| {
                 let (a, b) = s.split_once('x')?;

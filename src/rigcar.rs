@@ -238,6 +238,9 @@ pub struct RigCar {
     rest_pitch: f32,
     /// the body mesh's pitch on the chassis body (bodyMeshOffset), rad
     mesh_pitch: f32,
+    /// per corner, the wheel mesh's x less the hub's design x (body frame,
+    /// m): where the wheel is drawn from the physics hub (wheel_draw_offset)
+    draw_dx: [f32; 4],
     coil: [Coilover; 2],
     arb: [f32; 2],
     /// the heave springs (SuspensionsData f17) per axle: a coilover on the
@@ -1515,6 +1518,7 @@ impl RigCar {
             rest_h,
             rest_pitch,
             mesh_pitch,
+            draw_dx: if wheel_draw_physics() { [0.0; 4] } else { [0, 1, 2, 3].map(|k| mesh_centres[k].x - centres[k].x) },
             coil,
             heave,
             flexbar,
@@ -1839,6 +1843,17 @@ impl RigCar {
 
     pub fn left(&self) -> Vec3 {
         self.rot() * Vec3::X
+    }
+
+    /// Where corner k's wheel is drawn from its physics hub (world): the
+    /// hub's design point is at the data's +-track / 2 (game_track_centres)
+    /// while the wheel mesh keeps its own x, and how the game draws a wheel
+    /// whose hub sits off its mesh is not known - so the drawn wheel keeps
+    /// the mesh's offset across the chassis (it stands where it did before
+    /// the hubs moved). EVOVIEW_WHEEL_DRAW_PHYSICS=1: zero, the wheel drawn
+    /// on the physics hub.
+    pub fn wheel_draw_offset(&self, k: usize) -> Vec3 {
+        self.left() * self.draw_dx[k]
     }
 
     /// Put the mesh origin at `origin` (on the ground) facing `yaw`, at rest
@@ -6282,6 +6297,13 @@ fn game_track_centres(p: &crate::carphys::Physics, mut c: [Vec3; 4]) -> [Vec3; 4
         c[k].x = s * 0.5 * t;
     }
     c
+}
+
+/// EVOVIEW_WHEEL_DRAW_PHYSICS=1: each wheel drawn on its physics hub, not
+/// at the mesh's offset from it (RigCar::wheel_draw_offset)
+pub fn wheel_draw_physics() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_WHEEL_DRAW_PHYSICS").is_ok_and(|v| v == "1"))
 }
 
 /// both of the axle's wheel meshes within 0.15 m of the centre line
