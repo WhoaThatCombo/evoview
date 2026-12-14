@@ -415,6 +415,23 @@ pub struct RigCar {
     /// front corner (Geometry::rim_offset; 0 with EVOVIEW_FFB_OLD=1): the
     /// links' rods are built at the data's points, so their axis moves here
     kp_shift: [Vec3; 2],
+    /// the explicit rig's front steering axis the game's way (KpDef, per
+    /// front corner, x mirrored per side): the chassis-side points ride the
+    /// chassis, the hub's the hub (each suspension's vt+0xb0)
+    kp_game: [Option<KpDef>; 2],
+    /// EVOVIEW_FFB_AXIS_OLD=1 (or EVOVIEW_FFB_OLD=1): the explicit rig's
+    /// axis fixed to the hub, its chassis-side points moving with the
+    /// wheel's travel too, as before
+    pub(crate) ffb_axis_old: bool,
+    /// EVOVIEW_FFB_NRAW_OLD=1: the aligning moment taken along the unit
+    /// contact normal, as before (the game: the probes' raw weighted one)
+    pub(crate) ffb_nraw_old: bool,
+    /// EVOVIEW_FFB_FLAT_OLD=1: the flat-spot thump as before (|wFR + wFL|,
+    /// no blister term, a 4 pi period)
+    pub(crate) ffb_flat_old: bool,
+    /// what the rack is made of at each front tyre evaluation (ffbxc;
+    /// EVOVIEW_FFBXC_DUMP=<file> records it for the FFB curves)
+    pub(crate) rack_rec: Option<Vec<RackRec>>,
     brakes: Brakes,
     /// each brake's disc and its temperature / wear, ours FR FL RR RL
     /// (EVOVIEW_BRAKE_HEAT=0: off); the session's wear rate
@@ -1550,6 +1567,14 @@ impl RigCar {
                 let rim = if crate::envc::var("EVOVIEW_FFB_OLD").map_or(false, |v| v == "1") || p.geo[0].rim_applied { 0.0 } else { p.geo[0].rim_offset };
                 [Vec3::new(-rim, 0.0, 0.0), Vec3::new(rim, 0.0, 0.0)]
             },
+            kp_game: {
+                let d = KpDef::of(&p.geo[0]);
+                [d, d.map(|d| d.mirrored())]
+            },
+            ffb_axis_old: ["EVOVIEW_FFB_AXIS_OLD", "EVOVIEW_FFB_OLD"].iter().any(|k| crate::envc::var(k).map_or(false, |v| v == "1")),
+            ffb_nraw_old: crate::envc::var("EVOVIEW_FFB_NRAW_OLD").map_or(false, |v| v == "1"),
+            ffb_flat_old: crate::envc::var("EVOVIEW_FFB_FLAT_OLD").map_or(false, |v| v == "1"),
+            rack_rec: crate::envc::var_os("EVOVIEW_FFBXC_DUMP").map(|_| Vec::new()),
             brake_heat: {
                 let air = env_t("EVOVIEW_AIR_T", 25.0);
                 let on = crate::envc::var("EVOVIEW_BRAKE_HEAT").map_or(true, |v| v != "0");
@@ -1999,21 +2024,9 @@ impl RigCar {
             // the strongest kerb and the most slip under a loaded tyre
             let up_g = ((self.v - self.fx_v) / DT / 9.806).dot(self.up());
             self.fx_v = self.v;
-            let mut fi = crate::ffb::FxIn {
-                speed: self.v.length(),
-                up_g,
-                abs: self.abs_on && self.abs.as_ref().map_or(false, |a| a.active),
-                ..Default::default()
-            };
-            for c in &self.c {
-                if c.fz > 0.0 {
-                    let (g, l) = ground.vibration(c.surf);
-                    if fi.kerb.0 < g {
-                        fi.kerb = (g, l);
-                    }
-                    fi.nd = fi.nd.max(c.nd);
-                }
-            }
+            let abs = self.abs_on && self.abs.as_ref().map_or(false, |a| a.active);
+            let tyres = self.c.map(|c| (c.fz, ground.vibration(c.surf), c.nd));
+            let fi = crate::ffb::FxIn::from_tyres(self.v.length(), up_g, abs, &tyres);
             self.ffb_fx.step(&fi, DT);
             self.fx_in = fi;
         }
@@ -3863,21 +3876,33 @@ impl RigCar {
                         let kp = match (kn, self.kingpin[k]) {
                             // the rods' steering axis, lower ball up to the upper
                             (Some(kn), _) => Some((kn.kp.0 + kn.rot * self.kp_shift[k], kn.kp.1)),
-                            (None, Some((pt, dir))) => Some((hub + r * pt, (r * dir).normalize_or_zero())),
+                            // the explicit rig: the game's points on their
+                            // bodies - the hub's at the hub, the chassis'
+                            // at the wheel's design point on the chassis
+                            // (KpDef); EVOVIEW_FFB_AXIS_OLD=1: all at the hub
+                            (None, Some((pt, dir))) => match self.kp_game[k].filter(|_| !self.ffb_axis_old) {
+                                Some(def) => def.axis(hub, r, anchor_w, r),
+                                None => Some((hub + r * pt, (r * dir).normalize_or_zero())),
+                            },
                             _ => None,
                         };
-                        mz_front += match kp {
-                            Some((a, kd)) => {
-                                // the game's (tyre step 0x1421820b0 -> hub
-                                // addForceAtPos flag 1, 0x14222cd40): only
-                                // the road-plane force Fx + Fy at the contact,
-                                // plus Mz about the normal - the load is not
-                                // in it (EVOVIEW_FFB_FZ=1 puts it back)
-                                let fs = if self.ffb_fz { f } else { wf * hub_fx + wl * hub_fy };
-                                (contact - a).cross(fs).dot(kd) + o0.mz * kd.dot(n)
-                            }
+                        // the game's (tyre force step 20261209 FUN_14261ca80
+                        // -> the suspension's vt+0x20 addForceAtPos flag 1,
+                        // e.g. DW 0x1426a1500): only the road-plane force
+                        // Fx + Fy at the contact (EVOVIEW_FFB_FZ=1 puts the
+                        // load back), and vt+0x28 addTorque(Mz x the normal
+                        // the tyre hands on, tyre+0x6a8: the probes' raw
+                        // weighted one; EVOVIEW_FFB_NRAW_OLD=1: the unit one)
+                        let fs = if self.ffb_fz { f } else { wf * hub_fx + wl * hub_fy };
+                        let nm = if self.ffb_nraw_old { n } else { nf };
+                        let contrib = match kp {
+                            Some((a, kd)) => (contact - a).cross(fs).dot(kd) + o0.mz * kd.dot(nm),
                             None => o0.mz,
                         };
+                        mz_front += contrib;
+                        if let Some(rec) = self.rack_rec.as_mut() {
+                            rec.push(RackRec { t: self.t, k, links: kn.is_some(), p: contact, f: fs, mz: o0.mz, n, n_raw: nf, hub, hub_rot: kn.map_or(r, |kn| kn.rot), base: anchor_w, body_rot: r, steer: self.steer, axis: kp, contrib });
+                        }
                     }
                     // the part along the hub's slide goes to the hub; the rest
                     // straight into the body at the roll centre
@@ -4096,21 +4121,11 @@ impl RigCar {
             t_rear += t_body;
             (f_body, t_body, self.q, self.v, self.w) = front_hold;
         }
-        // Flat spots thump the rack once a wheel turn (getFFB, above
-        // 7 rad/s): saw(phase, 4 pi) x max(flat FL, FR) x gain x the mean
-        // front load, added after the game's -(rack) x 0.9 - so here
-        // taken off the rack / 0.9. (The game's other term, its blister
-        // percent x 0.003, is not modelled.)
-        let w_sum = (self.c[0].omega + self.c[1].omega).abs();
-        self.vib_phase = (self.vib_phase + w_sum * dt) % (4.0 * std::f32::consts::PI);
-        if w_sum > 7.0 {
-            let flat = self.therm[0].as_ref().map_or(0.0, |t| t.flat).max(self.therm[1].as_ref().map_or(0.0, |t| t.flat));
-            if flat > 0.0 {
-                let p = 2.0 * std::f32::consts::PI;
-                let saw = (self.vib_phase % (2.0 * p) - p) / p;
-                mz_front -= saw * flat * self.vib_gain * (self.c[0].fz + self.c[1].fz) * 0.5 / 0.9;
-            }
-        }
+        // Flat spots (and blisters) thump the rack once a wheel turn
+        // (getFFB 0x142467ef0, flat_spot_rack)
+        let flat = self.therm[0].as_ref().map_or(0.0, |t| t.flat).max(self.therm[1].as_ref().map_or(0.0, |t| t.flat));
+        let blister = self.therm.iter().flatten().map(|t| t.blister).fold(0.0f32, f32::max);
+        mz_front -= flat_spot_rack(&mut self.vib_phase, [self.c[0].omega, self.c[1].omega], flat, blister, self.vib_gain, [self.c[0].fz, self.c[1].fz], dt, self.ffb_flat_old);
         self.mz_front = mz_front;
         self.mz_sum += mz_front;
         self.mz_n += 1;
@@ -7151,6 +7166,19 @@ pub fn ffb_curves(rc: &mut RigCar) {
     }
     println!("FFBC circle R {r0:.0} m peak force {:+.3} at {:.2} g; first at full scale at {}", pk.1, pk.0,
         if clip_g.is_nan() { "never".to_string() } else { format!("{clip_g:.2} g") });
+    // EVOVIEW_FFBXC_DUMP=<file>: every front tyre evaluation of the runs
+    // above, as the rack took it (RackRec; the ffbxc cross-check reads it)
+    if let (Some(rec), Some(path)) = (rc.rack_rec.as_ref(), crate::envc::var_os("EVOVIEW_FFBXC_DUMP")) {
+        let mut s = String::from(RackRec::csv_head());
+        for r in rec {
+            s.push('\n');
+            s += &r.csv();
+        }
+        match std::fs::write(&path, s) {
+            Ok(()) => println!("FFBC rack records: {} -> {:?}", rec.len(), path),
+            Err(e) => println!("FFBC rack records: {e}"),
+        }
+    }
 }
 
 /// `EVOVIEW_RIG_DONUT=1 --drive-test 1`: full lock and full throttle from
@@ -8345,6 +8373,154 @@ fn four_ws_rear_rpr(p: &crate::carphys::Physics) -> f32 {
     if v > 0.0 { -mag } else { mag }
 }
 
+/// A front suspension's steering axis as the game takes it each step
+/// (vt+0xb0, 20261209): two points, each on its own body - hub points in
+/// the hub's frame about the wheel centre, chassis points in the chassis'
+/// about the wheel's design point - the axis through their midpoint, unit
+/// direction from the lower to the upper. Left-wheel data convention (x
+/// inboard), the rim offset applied where the game's loader applies it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum KpDef {
+    /// double wishbone (0x1426a2c70) and its coilover form (0x1426c5990):
+    /// tyreBottom -> tyreTop, both on the hub
+    Hub { low: Vec3, top: Vec3 },
+    /// strut (0x1426acad0): tyreBottomWB on the hub -> carStrut on the chassis
+    Strut { low: Vec3, top: Vec3 },
+    /// strut multilink (0x1426b4210): the closest approach (0x142695e40)
+    /// of the two lower links - (tyre end on the hub, mid of the two body
+    /// ends on the chassis): tyreBottomWB / carBottomWBF+R, tyreThrustArm /
+    /// carThrustBall1+2 - up to carStrut on the chassis
+    StrutMl { links: [(Vec3, Vec3); 2], top: Vec3 },
+    /// multilink-new (0x1426c0750): the lower list's virtual ball up to the
+    /// upper list's, each the closest approach of its first two links
+    /// (tyre ball on the hub, body ball on the chassis); no rim offset
+    MlNew { lo: [(Vec3, Vec3); 2], up: [(Vec3, Vec3); 2] },
+}
+
+impl KpDef {
+    /// From the front geometry (None for the old multilink, whose vt+0xb0
+    /// is empty, the axle and the trailing arm).
+    pub(crate) fn of(g: &crate::carphys::Geometry) -> Option<KpDef> {
+        if let Some(p) = g.ml_new_pts {
+            return Some(KpDef::MlNew { lo: [p[0], p[1]], up: [p[2], p[3]] });
+        }
+        let rim = if g.rim_applied { 0.0 } else { g.rim_offset };
+        let mv = |p: Vec3| Vec3::new(p.x - rim, p.y, p.z);
+        match (g.thrust, g.strut_top, g.low, g.up) {
+            (Some(t), Some(top), _, _) => Some(KpDef::StrutMl { links: t.map(|(a, b)| (mv(a), mv(b))), top: mv(top) }),
+            (None, Some(top), Some(low), _) => Some(KpDef::Strut { low: mv(low.2), top: mv(top) }),
+            (None, None, Some(low), Some(up)) => Some(KpDef::Hub { low: mv(low.2), top: mv(up.2) }),
+            _ => None,
+        }
+    }
+
+    /// the other side's: x mirrored
+    pub(crate) fn mirrored(self) -> KpDef {
+        let m = |p: Vec3| Vec3::new(-p.x, p.y, p.z);
+        let mp = |(a, b): (Vec3, Vec3)| (m(a), m(b));
+        match self {
+            KpDef::Hub { low, top } => KpDef::Hub { low: m(low), top: m(top) },
+            KpDef::Strut { low, top } => KpDef::Strut { low: m(low), top: m(top) },
+            KpDef::StrutMl { links, top } => KpDef::StrutMl { links: links.map(mp), top: m(top) },
+            KpDef::MlNew { lo, up } => KpDef::MlNew { lo: lo.map(mp), up: up.map(mp) },
+        }
+    }
+
+    /// (point, unit direction) in the world: the hub at `hub` turned by
+    /// `rh`, the chassis' design wheel centre at `base` turned by `rb`
+    pub(crate) fn axis(&self, hub: Vec3, rh: Mat3, base: Vec3, rb: Mat3) -> Option<(Vec3, Vec3)> {
+        let h = |p: Vec3| hub + rh * p;
+        let b = |p: Vec3| base + rb * p;
+        let ball = |l: &[(Vec3, Vec3); 2]| crate::carphys::closest_mid(h(l[0].0), b(l[0].1), h(l[1].0), b(l[1].1));
+        let (lo, hi) = match self {
+            KpDef::Hub { low, top } => (h(*low), h(*top)),
+            KpDef::Strut { low, top } => (h(*low), b(*top)),
+            KpDef::StrutMl { links, top } => (ball(links), b(*top)),
+            KpDef::MlNew { lo, up } => (ball(lo), ball(up)),
+        };
+        let d = hi - lo;
+        (d.length() > 1e-6).then(|| ((lo + hi) * 0.5, d.normalize()))
+    }
+}
+
+/// One front tyre evaluation as the rack takes it (ffbxc): the contact
+/// point, the road-plane force on the hub and the aligning moment, the
+/// normals, the hub's and the chassis' poses (`base` the wheel's design
+/// point on the chassis), the axis evoview used and what it added.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RackRec {
+    pub t: f32,
+    pub k: usize,
+    pub links: bool,
+    pub p: Vec3,
+    pub f: Vec3,
+    pub mz: f32,
+    pub n: Vec3,
+    pub n_raw: Vec3,
+    pub hub: Vec3,
+    pub hub_rot: Mat3,
+    pub base: Vec3,
+    pub body_rot: Mat3,
+    pub steer: f32,
+    pub axis: Option<(Vec3, Vec3)>,
+    pub contrib: f32,
+}
+
+impl RackRec {
+    pub(crate) fn csv_head() -> &'static str {
+        "t,k,links,px,py,pz,fx,fy,fz,mz,nx,ny,nz,nrx,nry,nrz,hx,hy,hz,hq0,hq1,hq2,hq3,bx,by,bz,bq0,bq1,bq2,bq3,steer,ax,ay,az,dx,dy,dz,contrib"
+    }
+    pub(crate) fn csv(&self) -> String {
+        let hq = Quat::from_mat3(&self.hub_rot);
+        let bq = Quat::from_mat3(&self.body_rot);
+        let (a, d) = self.axis.unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        let v = [self.p, self.f];
+        let mut s = format!("{},{},{}", self.t, self.k, self.links as u8);
+        for x in v.iter().flat_map(|v| v.to_array()) {
+            s += &format!(",{x}");
+        }
+        s += &format!(",{}", self.mz);
+        for x in [self.n, self.n_raw, self.hub].iter().flat_map(|v| v.to_array()).chain(hq.to_array()).chain(self.base.to_array()).chain(bq.to_array()) {
+            s += &format!(",{x}");
+        }
+        s += &format!(",{}", self.steer);
+        for x in a.to_array().into_iter().chain(d.to_array()) {
+            s += &format!(",{x}");
+        }
+        s + &format!(",{}", self.contrib)
+    }
+}
+
+/// getFFB's flat-spot thump (20261209 0x142467ef0; 20260907 0x142225f30),
+/// as N m to take off the rack (the game adds it after -(rack) x 0.9, so
+/// here / 0.9): the phase runs on |wFL| + |wFR| (car+0x907c); above 7
+/// rad/s, saw(phase, 12.56636) (FUN_142a580f0, DAT_146035960) x the larger
+/// of the worst blister on any tyre (tyre+0x518) x 0.003 and the worse
+/// front flat spot (tyre+0x528), x PhysicsEngine+0x430 x the front loads'
+/// mean. `old` (EVOVIEW_FFB_FLAT_OLD=1): the phase on |wFL + wFR|, a 4 pi
+/// period, no blister term.
+pub(crate) fn flat_spot_rack(phase: &mut f32, w: [f32; 2], flat: f32, blister: f32, gain: f32, fz: [f32; 2], dt: f32, old: bool) -> f32 {
+    if old {
+        let w_sum = (w[0] + w[1]).abs();
+        *phase = (*phase + w_sum * dt) % (4.0 * std::f32::consts::PI);
+        if w_sum > 7.0 && flat > 0.0 {
+            let p = 2.0 * std::f32::consts::PI;
+            let saw = (*phase % (2.0 * p) - p) / p;
+            return saw * flat * gain * (fz[0] + fz[1]) * 0.5 / 0.9;
+        }
+        return 0.0;
+    }
+    const P: f32 = 12.566_36;
+    let w_sum = w[0].abs() + w[1].abs();
+    *phase = (*phase + w_sum * dt) % P;
+    if w_sum > 7.0 {
+        let m = (blister * 0.003).max(flat);
+        let saw = (*phase - P * 0.5) / (P * 0.5);
+        return saw * m * gain * (fz[0] + fz[1]) * 0.5 / 0.9;
+    }
+    0.0
+}
+
 #[cfg(test)]
 mod slip_tests {
     use super::{wake_factor, Wake};
@@ -8423,6 +8599,10 @@ mod inertiaxc;
 #[cfg(test)]
 #[path = "restxc.rs"]
 mod restxc;
+
+#[cfg(test)]
+#[path = "ffbxc.rs"]
+mod ffbxc;
 
 #[cfg(test)]
 #[path = "suspgeo.rs"]

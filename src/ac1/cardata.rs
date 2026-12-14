@@ -143,6 +143,7 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
         rim_offset: 0.0,
         thrust: None,
         ml_new: None,
+        ml_new_pts: None,
         rim_applied: false,
         spring: None,
         layout: None,

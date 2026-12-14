@@ -93,6 +93,9 @@ pub struct Settings {
     /// EVOVIEW_FFB_SPEED_OLD=1 (or EVOVIEW_FFB_OLD=1): the fades on the
     /// forward speed and the damping on 2 v / r, as before
     pub speed_old: bool,
+    /// EVOVIEW_FFB_STOP_OLD=1 (or EVOVIEW_FFB_OLD=1): the rack stop added
+    /// to the already clamped force (with_stop), as before
+    pub stop_old: bool,
 }
 
 /// The 20261209 build's reverse fade (updateFFB 0x14246f6f0, switch
@@ -127,6 +130,7 @@ impl Default for Settings {
             damp_old: false,
             slew_old: false,
             speed_old: false,
+            stop_old: false,
         }
     }
 }
@@ -176,6 +180,7 @@ impl Settings {
         s.damp_old = s.old || on("EVOVIEW_FFB_DAMP_OLD");
         s.slew_old = s.old || on("EVOVIEW_FFB_SLEW");
         s.speed_old = s.old || on("EVOVIEW_FFB_SPEED_OLD");
+        s.stop_old = s.old || on("EVOVIEW_FFB_STOP_OLD");
         s
     }
 }
@@ -238,6 +243,24 @@ pub struct FxIn {
     pub up_g: f32,
     /// the car has ABS and it is working this step (car+0x1978 && +0x1979)
     pub abs: bool,
+}
+
+impl FxIn {
+    /// From the four tyres' (load N, the surface's (vibrationGain,
+    /// vibrationLength), normalised slip): the largest gain and the most
+    /// slip under a loaded tyre (20261209 FUN_14246fd20's tyre loop).
+    pub fn from_tyres(speed: f32, up_g: f32, abs: bool, tyres: &[(f32, (f32, f32), f32)]) -> FxIn {
+        let mut fi = FxIn { speed, up_g, abs, ..Default::default() };
+        for &(fz, (g, l), nd) in tyres {
+            if fz > 0.0 {
+                if fi.kerb.0 < g {
+                    fi.kerb = (g, l);
+                }
+                fi.nd = fi.nd.max(nd);
+            }
+        }
+        fi
+    }
 }
 
 /// The five road-effect values (car+0x3ec..0x3fc), from fn 0x14222d4f0.
@@ -345,6 +368,25 @@ pub fn soft_clip(f: f32, knee: f32) -> f32 {
     }
     let room = 1.0 - knee;
     f.signum() * (knee + room * ((a - knee) / room).tanh())
+}
+
+/// The device force with the rack stop: updateFFB (0x14246f6f0) adds the
+/// stop to the car's force before the fade-in and InputManager::setFF's
+/// gain and its +-1 clamp, so a stop pushing against a clipped force takes
+/// it off the unclipped sum (`o.raw`). `lock` is soft_lock's, `fade_k` the
+/// fade-in's share (Ffb::fade_k). EVOVIEW_FFB_STOP_OLD=1: added to the
+/// already clamped force, as before.
+pub fn with_stop(s: &Settings, o: &Out, lock: f32, fade_k: f32) -> f32 {
+    let stop = lock * if s.old { 1.0 } else { s.gain * fade_k } * if s.invert { -1.0 } else { 1.0 };
+    let base = if s.stop_old { o.force } else { o.raw };
+    (base + stop).clamp(-1.0, 1.0)
+}
+
+/// The DirectInput constant force's lMagnitude for a -1..1 force: the
+/// game's DirectInputDevice::setFF (0x14236e8f0) truncates force x 10000
+/// to an int and clamps it to +-10000.
+pub fn di_magnitude(force: f32) -> i32 {
+    (force * 10000.0).clamp(-10000.0, 10000.0) as i32
 }
 
 pub fn soft_lock(wheel_deg: f32, stop_deg: f32, rate: f32) -> f32 {

@@ -667,7 +667,7 @@ impl Wheel {
         // stale input: no force from a car driven by frozen inputs
         let force = if d.stale || !force.is_finite() { 0.0 } else { force };
         unsafe {
-            let magnitude = (force * 10000.0).clamp(-10000.0, 10000.0) as i32;
+            let magnitude = crate::ffb::di_magnitude(force);
             let axes = [0u32];
             let dir = [0i32];
             let mut eff = Effect {
