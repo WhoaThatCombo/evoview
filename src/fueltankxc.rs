@@ -166,6 +166,32 @@ fn composite(parts: &[(f64, DVec3, DMat3)]) -> (f64, DVec3, DMat3) {
     (m, c, i)
 }
 
+/// The game's corner bodies (the strut bodies, the trailing arms) from the
+/// chassis origin: (mass, centre, own inertia). EVOVIEW_STRUT_BODY_AT_HUB=1
+/// (the rig's old places): at the hub design points, no own box.
+fn corner_bodies(p: &crate::carphys::Physics, g: &Raw) -> Vec<(f64, DVec3, DMat3)> {
+    let gr = super::inertiaxc::Raw { total_mass: g.total_mass, kpl: g.kpl, tank: g.tank, body_box: g.body_box, wb: g.wb, cg: g.cg };
+    (0..4).filter_map(|k| {
+        let ax = k / 2;
+        let m = game_hub(&p.geo[ax]).1;
+        let at = super::inertiaxc::design_point(p, &gr, k);
+        if m <= 0.0 {
+            return None;
+        }
+        if super::strut_body_at_hub() {
+            return Some((m, at, DMat3::ZERO));
+        }
+        Some(match (p.geo[ax].kind, super::inertiaxc::slider(&p.geo[ax])) {
+            (SuspKind::Strut, Some(s)) => {
+                let (c, i) = super::inertiaxc::game_strut_body(m, at, s);
+                (m, c, i)
+            }
+            (SuspKind::Strut, None) => (m, at, DMat3::ZERO),
+            _ => (m, at, box_i(m, DVec3::new(0.2, 0.6, 0.6))),
+        })
+    }).collect()
+}
+
 // ------------------------------------------------------------ the check
 
 /// A flat ground of 0.25 m triangles over 24 x 24 m around the origin.
@@ -221,7 +247,12 @@ fn static_split(p: &crate::carphys::Physics, g: &Raw, fuel: f32, m_ch: f64, hub:
     let kg = (fuel * g.kpl).max(0.1) as f64;
     let mut mm = vec![(m_ch, at(origin)), (kg, at(origin + r * g.tank))];
     for (k, c) in rc.c.iter().enumerate() {
-        mm.push((hub[k / 2].0 + hub[k / 2].1, at(c.hub)));
+        mm.push((hub[k / 2].0, at(c.hub)));
+    }
+    // the corner bodies at their places on the chassis (the strut body
+    // below its top mount, the arm at the wheel)
+    for c in corner_bodies(p, g) {
+        mm.push((c.0, at(origin + r * c.1.as_vec3())));
     }
     let m: f64 = mm.iter().map(|x| x.0).sum();
     let zc = mm.iter().map(|x| x.0 * x.1).sum::<f64>() / m;
@@ -260,15 +291,12 @@ fn fueltankxc_remass() {
         }
         // the corner bodies the explicit integrator folds into its body,
         // at the hubs' design points from the chassis origin
-        let corner: Vec<(f64, DVec3)> = if rods {
+        // (the strut bodies 0.1 m below their top mounts, the trailing arms
+        // at the wheels, each with its own box: inertiaxc's transcription)
+        let corner: Vec<(f64, DVec3, DMat3)> = if rods {
             Vec::new()
         } else {
-            (0..4).map(|k| {
-                let ax = k / 2;
-                let x = if k % 2 == 0 { -0.5 } else { 0.5 } * p.track[ax].max(1.2) as f64;
-                let z = if ax == 0 { (1.0 - g.cg as f64) * g.wb as f64 } else { -(g.cg as f64) * g.wb as f64 };
-                (hub[ax].1, DVec3::new(x, p.base_y[ax] as f64, z))
-            }).filter(|c| c.0 > 0.0).collect()
+            corner_bodies(&p, &g)
         };
         let mut line = Vec::new();
         let mut splits = Vec::new();
@@ -279,7 +307,7 @@ fn fueltankxc_remass() {
             // the game's chassis: its box at the origin, the tank, (off
             // the rods) the corner bodies evoview folds in
             let mut parts = vec![(gm + gs, DVec3::ZERO, box_i(gm + gs, g.body_box.as_dvec3())), (gf as f64, tank, box_i(gf as f64, DVec3::splat(0.5)))];
-            parts.extend(corner.iter().map(|c| (c.0, c.1, DMat3::ZERO)));
+            parts.extend(corner.iter().copied());
             let (m, c, i) = composite(&parts);
             let i_rest = i - box_i(gm + gs, g.body_box.as_dvec3());
             let (cm, cm_m) = rc.chassis_cm();

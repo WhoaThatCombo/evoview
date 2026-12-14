@@ -191,7 +191,12 @@ pub struct RigCar {
     next_log: f32,
     // constants
     mass: f32,
+    /// the body's principal moments (the diagonal of i_full)
     inertia: Vec3,
+    /// the body's inertia tensor about its centre of mass, body frame: off
+    /// the rods the whole one (FuelTank::tensor, hub_tensor), on them the
+    /// principal moments (the ODE bodies carry the rest)
+    i_full: Mat3,
     /// body-frame (x left, y up, z forward) hub anchor at design ride, and
     /// the CG, relative to the mesh origin
     anchor: [Vec3; 4],
@@ -701,6 +706,12 @@ pub(crate) struct FuelTank {
     /// the tank's mass now (kg) and seconds since it was set
     pub kg: f32,
     timer: f32,
+    /// the corner bodies' full second-moment tensor about the origin
+    /// (their parallel axes and own boxes) and the hubs the explicit
+    /// integrator turns with the body (mass, place from the origin, own
+    /// box): see ExplInertia
+    pub s2m: Mat3,
+    pub hubs: [(f32, Vec3, Mat3); 4],
 }
 
 impl FuelTank {
@@ -716,6 +727,81 @@ impl FuelTank {
         let i = self.i_box + self.s2 + Vec3::splat(kg / 12.0 * 2.0 * b * b) + kg * t2(self.tank) - m * t2(c);
         (c, i)
     }
+
+    /// The explicit integrator's whole tensor with `kg` in the tank: (centre
+    /// of mass from the chassis origin, inertia about it, body frame) - the
+    /// chassis box, the corner bodies and the tank as one rigid body with
+    /// the products of inertia, plus the hubs it carries across its up
+    /// (hub_tensor). EVOVIEW_EXPL_INERTIA_DIAG=1: the principal moments of
+    /// `composite` (as before) plus the hubs' diagonal.
+    pub fn tensor(&self, kg: f32) -> (Vec3, Mat3) {
+        let (c, iv) = self.composite(kg);
+        let i = if expl_inertia_diag() {
+            Mat3::from_diagonal(iv)
+        } else {
+            let m = self.m_rest + kg;
+            let b = crate::rigwish::FUEL_BOX;
+            Mat3::from_diagonal(self.i_box) + self.s2m + Mat3::from_diagonal(Vec3::splat(kg / 12.0 * 2.0 * b * b)) + pa_tensor(kg, self.tank) - pa_tensor(m, c)
+        };
+        (c, i + hub_tensor(&self.hubs, c))
+    }
+}
+
+/// The parallel-axis tensor of a point mass `m` at `d` from the reference:
+/// m (|d|^2 E - d d^T).
+pub(crate) fn pa_tensor(m: f32, d: Vec3) -> Mat3 {
+    (Mat3::IDENTITY * d.length_squared() - Mat3::from_cols(d * d.x, d * d.y, d * d.z)) * m
+}
+
+/// The hubs' share of the explicit integrator's body inertia about its
+/// centre of mass `c` (body frame). The game's hubs are ODE bodies of their
+/// own (each suspension's ctor: setMassBox(hub mass, 0.2, 0.6, 0.6),
+/// 20260907 FUN_14240fae0 .. / 20261209 0x1426a0dcb ..) held to the
+/// chassis by the linkage, so the chassis drags them round when it yaws.
+/// The explicit integrator's hubs slide on the body's up only: across up
+/// they move with it (the linear sum already takes them: hub_ride), so
+/// for the rotation they are point masses held in the body's x and z, free
+/// along y - the kinetic energy m/2 ((w x r)_x^2 + (w x r)_z^2) - plus
+/// their own boxes (turned with the body). EVOVIEW_EXPL_HUB_INERTIA=0:
+/// none (as before); EVOVIEW_EXPL_INERTIA_DIAG=1: the diagonal only.
+pub(crate) fn hub_tensor(hubs: &[(f32, Vec3, Mat3); 4], c: Vec3) -> Mat3 {
+    if !expl_hub_inertia_on() {
+        return Mat3::ZERO;
+    }
+    let mut i = Mat3::ZERO;
+    for &(m, at, own) in hubs {
+        let r = at - c;
+        i += own + Mat3::from_cols(Vec3::new(r.y * r.y, -r.x * r.y, 0.0), Vec3::new(-r.x * r.y, r.x * r.x + r.z * r.z, -r.y * r.z), Vec3::new(0.0, -r.y * r.z, r.y * r.y)) * m;
+    }
+    if expl_inertia_diag() {
+        Mat3::from_diagonal(Vec3::new(i.x_axis.x, i.y_axis.y, i.z_axis.z))
+    } else {
+        i
+    }
+}
+
+/// An ODE box's inertia (dMassSetBoxTotal, 20260907 FUN_14252e180): m / 12
+/// (ly^2 + lz^2, lx^2 + lz^2, lx^2 + ly^2), in the box's frame.
+pub(crate) fn box_tensor(m: f32, s: Vec3) -> Mat3 {
+    Mat3::from_diagonal(Vec3::new(s.y * s.y + s.z * s.z, s.x * s.x + s.z * s.z, s.x * s.x + s.y * s.y) * (m / 12.0))
+}
+
+/// Where the game's strut body sits and its inertia there (body frame,
+/// from the hub's design point `hub`): SuspensionStrut's placement
+/// (20260907 FUN_14241cbe0, from the build FUN_14241af50; the strut
+/// multilink's alike) turns the body (car+0x4e8, setMassBox(0.2 hubMass,
+/// 0.05, 0.5, 0.2) in the ctor FUN_142419fd0 / 20261209 0x1426ab180) so its
+/// y runs along the strut, from the top mount (carStrut on the chassis) to
+/// tyreStrut on the hub, and puts it 0.5 x susp+0x538 (0.2, set in the
+/// ctor) = 0.1 m down that line from the top mount. `slider`: (carStrut,
+/// tyreStrut) as the data has them (rigwish's mirror on x when hub.x > 0).
+pub(crate) fn strut_body(m: f32, hub: Vec3, slider: (Vec3, Vec3)) -> (Vec3, Mat3) {
+    let mir = |q: Vec3| if hub.x > 0.0 { Vec3::new(-q.x, q.y, q.z) } else { q };
+    let (top, bot) = (hub + mir(slider.0), hub + mir(slider.1));
+    let u = (bot - top).normalize_or(Vec3::NEG_Y);
+    let ex = (Vec3::X - u * u.x).normalize_or(Vec3::X);
+    let r = Mat3::from_cols(ex, u, ex.cross(u));
+    (top + u * 0.1, r * box_tensor(m, Vec3::new(0.05, 0.5, 0.2)) * r.transpose())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -898,8 +984,16 @@ impl RigCar {
         };
         let cg_local = Vec3::new(0.0, cg_h, zr + wb * cgf);
         let bx = if p.body_box.min_element() > 0.1 { p.body_box } else { Vec3::new(1.9, 1.2, 4.5) };
-        // a solid box is too lazy in yaw for a car with its mass between
-        // the axles; 0.8 of it
+        // The chassis is a solid box of body_box_sizes: the builder and the
+        // once-a-second re-mass (20260907 0x14221e010 / FUN_14223b220,
+        // 20261209 FUN_14245f610 / FUN_14247ebd0) set each chassis body with
+        // RigidBodyODE vt+0x50 (20260907 FUN_14250f0e0, 20261209
+        // FUN_1427cf590): dMassSetZero, dMassSetBoxTotal(mass, x, y, z)
+        // (FUN_14252e180: m / 12 (y^2 + z^2, x^2 + z^2, x^2 + y^2)),
+        // dBodySetMass - no scale on it, the sizes the data's (car+0x9120
+        // as read by FUN_142228810). EVOVIEW_BOX_INERTIA_OLD=1: 0.8 of it,
+        // evoview's old guess ("a solid box is too lazy in yaw").
+        let kbox = if box_inertia_old() { 0.8 } else { 1.0 };
         // The fuel is its own body (20260907: built in FUN_14221e010 ->
         // car+0x370, placed at the chassis origin + GeneralCarData f4
         // tankPosition (car+0x91f0) and welded to the chassis with a fixed
@@ -912,12 +1006,12 @@ impl RigCar {
         // of mass, as before.
         let m_fuel = if fuel_tank_on() && p.ac1.is_none() && p.mass_dry > 0.0 { (p.mass - p.mass_dry).clamp(0.0, 0.5 * mass) } else { 0.0 };
         let mut inertia = Vec3::new(
-            (mass - m_fuel) / 12.0 * (bx.y * bx.y + bx.z * bx.z) * 0.8,
-            (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.z * bx.z) * 0.8,
-            (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.y * bx.y) * 0.8,
+            (mass - m_fuel) / 12.0 * (bx.y * bx.y + bx.z * bx.z) * kbox,
+            (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.z * bx.z) * kbox,
+            (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.y * bx.y) * kbox,
         );
         // the chassis box alone (the two chassis bodies' split, rigwish)
-        let inertia_box = inertia;
+        let mut inertia_box = inertia;
         let mr_env: Option<f32> = crate::envc::var("EVOVIEW_RIG_MR").ok().and_then(|v| v.parse().ok());
         let mr = [0, 1].map(|ax| mr_env.unwrap_or_else(|| p.geo[ax].motion_ratio()));
         let spring_tab = [0, 1].map(|ax| p.geo[ax].spring.clone().filter(|_| mr_env.is_none()));
@@ -987,6 +1081,15 @@ impl RigCar {
         }
         let flexbar = [0, 1].map(|ax| FlexBar::new(p.flexbar[ax], &p.geo[ax]).filter(|_| crate::envc::var_os("EVOVIEW_NO_FLEXBAR").is_none() && p.ac1.is_none()));
         // the data's mass is the whole car: the body carries it less the hubs
+        // The box's mass is the chassis bodies' (FUN_142460d60: totalMass
+        // less the hub bodies), not the whole car's: the hubs are bodies
+        // of their own (EVOVIEW_BOX_INERTIA_OLD=1: the whole car less the
+        // fuel, as before)
+        if !box_inertia_old() && !hub_old {
+            let m_ch = mass - m_fuel - 2.0 * (m_unsprung[0] + m_unsprung[1]);
+            inertia = Vec3::new(m_ch / 12.0 * (bx.y * bx.y + bx.z * bx.z), m_ch / 12.0 * (bx.x * bx.x + bx.z * bx.z), m_ch / 12.0 * (bx.x * bx.x + bx.y * bx.y));
+            inertia_box = inertia;
+        }
         let mass = mass - 2.0 * (m_unsprung[0] + m_unsprung[1]) + m_strut;
         // Where the chassis carries the strut bodies and the trailing arms.
         // The game's are bodies at the corners: the strut body (0.2 hubMass)
@@ -1002,7 +1105,7 @@ impl RigCar {
         let explicit = !crate::rigwish::Links::enabled() || p.geo.iter().any(|g| g.kind == crate::carphys::SuspKind::Strut);
         // (the corner bodies' first and second moments about the chassis
         // origin, for the tank's re-mass: FuelTank)
-        let (mut s1, mut s2) = (Vec3::ZERO, Vec3::ZERO);
+        let (mut s1, mut s2, mut s2m) = (Vec3::ZERO, Vec3::ZERO, Mat3::ZERO);
         let corner_shift = if explicit && !hub_old && m_strut > 0.0 && !strut_mass_cg_old() {
             let extra = [0, 1].map(|ax| match p.geo[ax].kind {
                 crate::carphys::SuspKind::Strut => 0.2 * hub_data(ax),
@@ -1011,10 +1114,26 @@ impl RigCar {
             });
             let mut sum = Vec3::ZERO;
             for k in 0..4 {
-                let d = Vec3::new(centres[k].x - cg_local.x, p.base_y[k / 2], centres[k].z - cg_local.z);
-                sum += d * extra[k / 2];
-                inertia += extra[k / 2] * Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y);
-                s2 += extra[k / 2] * Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y);
+                let ax = k / 2;
+                let hub = Vec3::new(centres[k].x - cg_local.x, p.base_y[ax], centres[k].z - cg_local.z);
+                // the strut body 0.1 m below its top mount, turned along
+                // the strut (strut_body); the trailing arm at the wheel
+                // with its own box (0.2, 0.6, 0.6: the ctor's, FUN_142428b90)
+                let slider = match p.geo[ax].kin.as_deref() {
+                    Some(crate::suspkin::Def::Rods(l)) => l.slider,
+                    _ => None,
+                };
+                let (d, own) = match (p.geo[ax].kind, slider) {
+                    _ if strut_body_at_hub() || extra[ax] == 0.0 => (hub, Mat3::ZERO),
+                    (crate::carphys::SuspKind::Strut, Some(sl)) => strut_body(extra[ax], hub, sl),
+                    (crate::carphys::SuspKind::Strut, None) => (hub, Mat3::ZERO),
+                    _ => (hub, box_tensor(extra[ax], Vec3::new(0.2, 0.6, 0.6))),
+                };
+                let own_d = Vec3::new(own.x_axis.x, own.y_axis.y, own.z_axis.z);
+                sum += d * extra[ax];
+                inertia += extra[ax] * Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y) + own_d;
+                s2 += extra[ax] * Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y) + own_d;
+                s2m += pa_tensor(extra[ax], d) + own;
             }
             s1 = sum;
             let sh = sum / mass;
@@ -1037,7 +1156,7 @@ impl RigCar {
         // load, its inertia from the one composite formula (the old sum
         // above leaves out the corner bodies' and tank's cross term)
         let tank_live = fuel_tank_on() && !fuel_tank_old() && p.ac1.is_none() && p.mass_dry > 0.0 && !crate::rigode::OdeRig::enabled();
-        let mut fuel_tank = tank_live.then(|| FuelTank { origin: Vec3::ZERO, tank: p.tank, m_rest: mass - m_fuel, s1, s2, i_box: inertia_box, kg: m_fuel, timer: 0.0 });
+        let mut fuel_tank = tank_live.then(|| FuelTank { origin: Vec3::ZERO, tank: p.tank, m_rest: mass - m_fuel, s1, s2, i_box: inertia_box, kg: m_fuel, timer: 0.0, s2m, hubs: [(0.0, Vec3::ZERO, Mat3::ZERO); 4] });
         if let Some(ft) = fuel_tank.as_ref() {
             inertia = ft.composite(m_fuel).1;
         }
@@ -1165,6 +1284,44 @@ impl RigCar {
             rest_h -= tank_shift.y;
             origin_off = if chassis_origin_old() { Vec3::ZERO } else { -corner_shift };
         }
+        // Off the rods the one body turns with the whole tensor: the chassis
+        // box, the corner bodies and the tank with their products of
+        // inertia (FuelTank::tensor), and the hubs it carries across its up
+        // (hub_tensor): the game's hub bodies at the design points with
+        // their own boxes (0.2, 0.6, 0.6), the axle one body of
+        // AxleSuspensionData hubMass at the axle's middle, a box of (track,
+        // 0.2, 0.5) (20260907 FUN_142425930: setMassBox(hubMass, 2 x half
+        // track, 0.2, 0.5)). On the rods the hubs are bodies of their own
+        // and the rig's tensor stays the principal moments (the ODE bodies
+        // carry the rest).
+        let hubs: [(f32, Vec3, Mat3); 4] = if links_none && !hub_old && p.ac1.is_none() {
+            let at = |k: usize| Vec3::new(centres[k].x - origin_local.x, p.base_y[k / 2], centres[k].z - origin_local.z);
+            let axle = matches!(p.geo[1].layout.as_deref(), Some(crate::carphys::Layout::Axle { .. })) && !layout_old;
+            std::array::from_fn(|k| {
+                let m = m_unsprung[k / 2];
+                match k {
+                    2 if axle => {
+                        let track = (centres[2].x - centres[3].x).abs();
+                        (2.0 * m, 0.5 * (at(2) + at(3)), box_tensor(2.0 * m, Vec3::new(track, 0.2, 0.5)))
+                    }
+                    3 if axle => (0.0, at(3), Mat3::ZERO),
+                    _ => (m, at(k), box_tensor(m, Vec3::new(0.2, 0.6, 0.6))),
+                }
+            })
+        } else {
+            [(0.0, Vec3::ZERO, Mat3::ZERO); 4]
+        };
+        if let Some(ft) = fuel_tank.as_mut().filter(|_| links_none) {
+            ft.hubs = hubs;
+        }
+        let i_full = match fuel_tank.as_ref() {
+            _ if !links_none => Mat3::from_diagonal(inertia),
+            Some(ft) => ft.tensor(m_fuel).1,
+            None => Mat3::from_diagonal(inertia) + hub_tensor(&hubs, tank_shift + corner_shift),
+        };
+        if links_none {
+            inertia = Vec3::new(i_full.x_axis.x, i_full.y_axis.y, i_full.z_axis.z);
+        }
         // off the rods: the chassis' twist (ExplTwist) - the main body's
         // share from the design points' z against the chassis origin, the
         // second body's roll inertia (1 - share) of the chassis box plus
@@ -1250,6 +1407,7 @@ impl RigCar {
             next_log: 0.0,
             mass,
             inertia,
+            i_full,
             anchor: centres,
             cg_local,
             origin_off,
@@ -4111,7 +4269,7 @@ impl RigCar {
         self.v += acc * dt;
         self.acc_prev = acc;
         self.cg += self.v * dt;
-        let i_world = r * Mat3::from_diagonal(self.inertia) * r.transpose();
+        let i_world = r * self.i_full * r.transpose();
         let gyro = self.w.cross(i_world * self.w);
         self.w += i_world.inverse() * (t_body - gyro) * dt;
         let wq = Quat::from_xyzw(self.w.x, self.w.y, self.w.z, 0.0);
@@ -4670,7 +4828,7 @@ impl RigCar {
         const MU: f32 = 0.1;
         let r = self.rot();
         let rt = r.transpose();
-        let i_inv = (r * Mat3::from_diagonal(self.inertia) * rt).inverse();
+        let i_inv = (r * self.i_full * rt).inverse();
         let pts = self.floor_points();
         let mass_all = self.mass + 2.0 * (self.m_unsprung[0] + self.m_unsprung[1]);
         let mut hits: Vec<(f32, Vec3, Vec3)> = Vec::new();
@@ -4763,7 +4921,7 @@ impl RigCar {
         let mid = 0.5 * (af + ar);
         let half = (0.5 * self.body_len).max(0.5 * (af - ar) + 0.5);
         let (zf, zr) = (mid + half, mid - half);
-        let i_world = r * Mat3::from_diagonal(self.inertia) * r.transpose();
+        let i_world = r * self.i_full * r.transpose();
         let i_inv = i_world.inverse();
         let h = self.body_h;
         // the deepest point's push-out, once: summed over the 25 points a
@@ -4814,7 +4972,7 @@ impl RigCar {
         let half_w = self.anchor.iter().map(|c| c.x.abs()).fold(0.6f32, f32::max) + 0.12;
         let zf = self.anchor.iter().map(|c| c.z).fold(f32::MIN, f32::max) + 0.55;
         let zr = self.anchor.iter().map(|c| c.z).fold(f32::MAX, f32::min) - 0.55;
-        let i_world = r * Mat3::from_diagonal(self.inertia) * r.transpose();
+        let i_world = r * self.i_full * r.transpose();
         let i_inv = i_world.inverse();
         let mut hits = Vec::new();
         let mut hard = None;
@@ -5062,6 +5220,7 @@ impl RigCar {
         }
         let m = (self.mass_full - (self.fuel0 - self.fuel_l) * self.phys.kg_per_l.max(0.3)).max(100.0);
         self.inertia = self.inertia_full * (m / self.mass_full);
+        self.i_full = Mat3::from_diagonal(self.inertia);
         self.mass = m;
         if let Some(l) = self.links.as_mut() {
             l.set_mass(m, self.inertia);
@@ -5078,6 +5237,8 @@ impl RigCar {
         let kg = (self.fuel_l * self.phys.kg_per_l).max(crate::rigwish::FUEL_MIN);
         ft.kg = kg;
         let (c, i) = ft.composite(kg);
+        let i_full = if self.links.is_some() { Mat3::from_diagonal(i) } else { ft.tensor(kg).1 };
+        let i = Vec3::new(i_full.x_axis.x, i_full.y_axis.y, i_full.z_axis.z);
         match self.links.as_mut().filter(|l| l.fuel_body().is_some()) {
             Some(l) => l.set_fuel(kg),
             _ => {
@@ -5097,6 +5258,7 @@ impl RigCar {
             }
         }
         self.mass = ft.m_rest + kg;
+        self.i_full = i_full;
         self.inertia = i;
         self.fuel_tank = Some(ft);
         if crate::envc::var_os("EVOVIEW_FUEL_LOG").is_some() {
@@ -5565,6 +5727,34 @@ fn cg_clamp_old() -> bool {
 /// trailing arms at the chassis' centre of mass.
 fn strut_mass_cg_old() -> bool {
     crate::envc::var("EVOVIEW_STRUT_MASS_CG").is_ok_and(|v| v != "0")
+}
+
+/// EVOVIEW_BOX_INERTIA_OLD=1: the chassis box's inertia 0.8 of the solid
+/// box of body_box_sizes (evoview's old guess); the game's is the solid
+/// box (setMassBox -> dMassSetBoxTotal, see RigCar::new)
+pub(crate) fn box_inertia_old() -> bool {
+    crate::envc::var("EVOVIEW_BOX_INERTIA_OLD").is_ok_and(|v| v != "0")
+}
+
+/// EVOVIEW_EXPL_INERTIA_DIAG=1: the explicit integrator's body inertia as
+/// its principal moments only (no products of inertia), as before
+pub(crate) fn expl_inertia_diag() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_EXPL_INERTIA_DIAG").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_EXPL_HUB_INERTIA=0: the explicit integrator's body turns
+/// without its hubs (hub_tensor), as before
+pub(crate) fn expl_hub_inertia_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_EXPL_HUB_INERTIA").map_or(true, |v| v != "0"))
+}
+
+/// EVOVIEW_STRUT_BODY_AT_HUB=1: the explicit integrator's strut bodies
+/// at the hubs, without their own boxes (as before); the game's hang 0.1 m
+/// below the top mounts (strut_body)
+pub(crate) fn strut_body_at_hub() -> bool {
+    crate::envc::var("EVOVIEW_STRUT_BODY_AT_HUB").is_ok_and(|v| v != "0")
 }
 
 /// EVOVIEW_CHASSIS_ORIGIN_OLD=1: the chassis-hung points (aero points,
@@ -8171,6 +8361,10 @@ mod chassisxc;
 #[cfg(test)]
 #[path = "fueltankxc.rs"]
 mod fueltankxc;
+
+#[cfg(test)]
+#[path = "inertiaxc.rs"]
+mod inertiaxc;
 
 #[cfg(test)]
 #[path = "suspgeo.rs"]
