@@ -4235,8 +4235,14 @@ impl RigCar {
                         let t_fb = -o0.fx * re - (brakes[k] + rr) * sgn0(w0);
                         rec.rr = rr;
                         // FUN_1426274f0: the latch holds while the brake
-                        // holds the patch's torque and the wheel is slow
-                        if self.c[k].latch && !((o0.fx * re).abs() <= brakes[k] && w0.abs() < 1.0) {
+                        // holds the patch's torque and the wheel is slow -
+                        // on an undriven wheel only: its keep test also asks
+                        // tyre+0x8d8 (driven) == 0, so a driven wheel's latch
+                        // is cleared every step and set again only by a sign
+                        // change (EVOVIEW_DRIVEN_LATCH_OLD=1: kept as an
+                        // undriven wheel's)
+                        let driven = pair_new && shares[k] > 0.0;
+                        if self.c[k].latch && (!((o0.fx * re).abs() <= brakes[k] && w0.abs() < 1.0) || (driven && !driven_latch_old())) {
                             self.c[k].latch = false;
                         }
                         om = w0 + dt / iw * (t_drive[k] + t_fb);
@@ -4325,11 +4331,17 @@ impl RigCar {
                     // the same explicit step with no patch force
                     let w0 = self.c[k].omega;
                     let t_fb = -brakes[k] * sgn0(w0);
-                    if self.c[k].latch && w0.abs() >= 1.0 {
+                    let driven = pair_new && shares[k] > 0.0;
+                    if self.c[k].latch && (w0.abs() >= 1.0 || (driven && !driven_latch_old())) {
                         self.c[k].latch = false;
                     }
                     om = w0 + dt / iw * (t_drive[k] + t_fb);
-                    if pair_new && shares[k] > 0.0 {
+                    if driven {
+                        // (off the ground the patch's speed reads 0: a sign
+                        // change latches, FUN_142624350's driven branch)
+                        if sgn0(w0) != sgn0(self.c[k].w_prev) && !driven_latch_old() {
+                            self.c[k].latch = true;
+                        }
                         self.c[k].w_prev = w0;
                     } else {
                         if sgn0(om) != sgn0(self.c[k].w_prev) {
@@ -8548,6 +8560,14 @@ pub fn spin_game() -> bool {
 fn ctrl_substep_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_CTRL_SUBSTEP_OLD").is_ok_and(|v| v != "0"))
+}
+
+/// EVOVIEW_DRIVEN_LATCH_OLD=1: a driven wheel keeps its lock latch on the
+/// undriven wheel's test (the brake holds |Fx R|, |w| < 1) as before; the
+/// game's keep test (FUN_1426274f0) clears it on a driven wheel
+fn driven_latch_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_DRIVEN_LATCH_OLD").is_ok_and(|v| v != "0"))
 }
 
 pub fn pair_hold_old() -> bool {

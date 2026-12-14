@@ -25,8 +25,9 @@
 //!     kept while |Fx R| <= the brake and |w| < 1 rad/s, else cleared),
 //!     then w += dt T / I, a sign change against the last integrated spin
 //!     (+0x9d8) latches, a latched wheel is zeroed; a driven wheel's latch
-//!     is set when its spin changed sign since the last step with the
-//!     patch under 1 m/s and its shafts move in the drivetrain's rigid
+//!     is cleared by the same check every step (its keep test asks
+//!     tyre+0x8d8, driven, == 0), set again only when its spin changed
+//!     sign since the last step with the patch under 1 m/s, and its shafts move in the drivetrain's rigid
 //!     update FUN_142540a90 (w += dt (T_in + T_l + T_r) / I_all; drivexc)
 //!     and diff FUN_142548dc0.
 //!
@@ -120,7 +121,10 @@ fn game_step(r: &TyreRec, latch0: bool, w_prev0: f32, dt: f32) -> Game {
         fy = b * fy - (1.0 - b) * (kd * r.vt).clamp(-dy, dy);
     }
     let t_fb = -fx * r.re - (r.brake + r.rr) * sgn0(r.w0);
-    let mut latch = latch0 && (fx * r.re).abs() <= r.brake && r.w0.abs() < 1.0;
+    // FUN_1426274f0 keeps the latch on an undriven wheel only (tyre+0x8d8
+    // == 0); a driven wheel's is set again by a sign change alone
+    let keep = !r.driven || crate::envc::var("EVOVIEW_DRIVEN_LATCH_OLD").is_ok_and(|v| v != "0");
+    let mut latch = latch0 && keep && (fx * r.re).abs() <= r.brake && r.w0.abs() < 1.0;
     let mut w = r.w0 + dt / r.iw * (r.drive + t_fb);
     let w_prev;
     if r.driven {
