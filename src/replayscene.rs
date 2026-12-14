@@ -32,8 +32,14 @@ pub struct Slot {
     /// direction. ⚠ Not always X: the F1 cars' wheels carry 3 deg of static
     /// camber, and spinning them about X wobbled them once a turn.
     pub axles: [Vec3; 4],
-    /// Rolling radius, from the tyre mesh, used to turn distance into spin.
+    /// Rolling radius, from the tyre mesh, used to turn distance into spin:
+    /// the largest over the car's tyre meshes (one value for all four).
     pub radius: f32,
+    /// Each corner's own tyre mesh radius (half its height, the largest if
+    /// the corner has several tyre meshes; 0 = no tyre mesh): what the
+    /// drawn wheel is lifted by (Slot::tyre_radius). On a staggered car the
+    /// fronts are smaller than `radius`.
+    pub radii: [f32; 4],
     /// Mesh-space shift that lines the body up with its own wheels.
     pub offset: Vec3,
     /// Which replay cars are drawn with this model, in instance order.
@@ -388,6 +394,31 @@ fn mesh_bounds(car: &Car, m: &MeshEntry) -> (Vec3, Vec3) {
     if lo.x > hi.x { (Vec3::ZERO, Vec3::ZERO) } else { (lo, hi) }
 }
 
+/// EVOVIEW_WHEEL_LIFT_ONE=1: every drawn wheel lifted by the one largest
+/// tyre mesh radius (Slot::radius), as before - the fronts of a staggered
+/// car then floated over the road by the rear tyre's extra size
+pub fn wheel_lift_one() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_WHEEL_LIFT_ONE").is_ok_and(|v| v == "1"))
+}
+
+impl Slot {
+    /// The tyre radius corner k's drawn wheel stands on: its own tyre
+    /// mesh's (Slot::radii), else `phys` (the physics tyre's radius, when
+    /// over 5 cm), else the largest mesh's. EVOVIEW_WHEEL_LIFT_ONE=1: the
+    /// largest mesh's for every corner (Slot::radius), as before.
+    pub fn tyre_radius(&self, k: usize, phys: f32) -> f32 {
+        if wheel_lift_one() {
+            return self.radius;
+        }
+        match self.radii.get(k).copied() {
+            Some(r) if r > 0.05 => r,
+            _ if phys > 0.05 => phys,
+            _ => self.radius,
+        }
+    }
+}
+
 /// A tyre mesh's axle: the direction of least spread of its vertices (the
 /// smallest eigenvector of their covariance), turned to +X. Falls back to X
 /// when it is not near X (EVOVIEW_SPIN_AXIS=car: always X).
@@ -555,6 +586,7 @@ impl Scene {
                     // measured below (0.33 if no tyre): starting at 0.33 and
                     // only growing, small wheels never got their own radius
                     radius: 0.0,
+                    radii: [0.0; 4],
                     offset: Vec3::ZERO,
                     cars: vec![i],
                     skel: None,
@@ -684,6 +716,7 @@ impl Scene {
                                 s.centres[k] = (lo + hi) * 0.5;
                                 if meshes[i].name.starts_with("tyre_") {
                                     s.radius = s.radius.max((hi.y - lo.y) * 0.5);
+                                    s.radii[k] = s.radii[k].max((hi.y - lo.y) * 0.5);
                                     s.axles[k] = tyre_axle(&loaded.car, &loaded.car.meshes[i - range.start]);
                                 }
                                 s.wheels[k].push(i);
@@ -1328,6 +1361,7 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
         centres: [Vec3::ZERO; 4],
         axles: [Vec3::X; 4],
         radius: 0.0,
+        radii: [0.0; 4],
         offset: Vec3::ZERO,
         cars: (0..n).collect(),
         skel: None,
@@ -1350,6 +1384,7 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
                 s.centres[k] = (lo + hi) * 0.5;
                 if meshes[i].name.starts_with("tyre_") {
                     s.radius = s.radius.max((hi.y - lo.y) * 0.5);
+                    s.radii[k] = s.radii[k].max((hi.y - lo.y) * 0.5);
                     s.axles[k] = tyre_axle(src, &src.meshes[i - range.start]);
                 }
                 s.wheels[k].push(i);

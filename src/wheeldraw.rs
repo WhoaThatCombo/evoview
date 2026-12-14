@@ -248,3 +248,61 @@ impl Check {
         }
     }
 }
+
+/// EVOVIEW_PRINT_WHEELS=1 (diagnostic): each drawn tyre's lowest point
+/// against the road under its centre (mm along the road's normal, + over
+/// the road, - sunk into it), drawn as TrackDrive::matrices draws it (AI,
+/// multiplayer, traffic) and, with the rig, as the player's skeleton draws
+/// it (TrackDrive::wheel_draw); with the corner's tyre mesh radius, the
+/// physics tyre radius and the physics hub's height over its contact.
+pub fn ground_report(car: &crate::asset::Car, td: &TrackDrive) {
+    let (_, wm) = td.matrices();
+    let wd = td.wheel_draw();
+    let body = td.body_flat();
+    let inv = body.inverse();
+    // the body is drawn at the physics origin plus the slot's offset (the
+    // largest tyre radius less the mesh wheel centres' mean height)
+    let c = td.slot.centres;
+    println!("WHEELGROUND body offset {:+.4} m; mesh wheel centres y {:.4} {:.4} {:.4} {:.4}", td.slot.offset.y, c[0].y, c[1].y, c[2].y, c[3].y);
+    for k in 0..4 {
+        let tyres: Vec<&crate::asset::MeshEntry> = td.slot.wheels[k].iter()
+            .filter_map(|&i| car.meshes.get(i))
+            .filter(|m| m.name.starts_with("tyre_"))
+            .collect();
+        if tyres.is_empty() {
+            println!("WHEELGROUND {k}: no tyre mesh");
+            continue;
+        }
+        // m: mesh -> world; the road probed under the drawn wheel centre
+        let low = |m: Mat4, centre: Vec3| -> Option<f32> {
+            let c = m.transform_point3(centre);
+            let h = td.ground.probe(c.x, c.z, c.y + 1.0)?;
+            let p = Vec3::new(c.x, h.y, c.z);
+            let mut lo = f32::MAX;
+            for t in &tyres {
+                for v in car.floats(t.positions).chunks_exact(3) {
+                    lo = lo.min((m.transform_point3(Vec3::new(v[0], v[1], v[2])) - p).dot(h.n));
+                }
+            }
+            Some(lo * 1000.0)
+        };
+        let mat = low(wm[k], td.slot.centres[k]);
+        let drawn = wd.as_ref().and_then(|w| {
+            let d = &w[k];
+            low(body * frame(d, inv.transform_point3(d.at)), d.centre)
+        });
+        let (gap, r_phys) = td.rig.as_ref().map_or((f32::NAN, f32::NAN), |(rc, _)| (rc.c[k].gap, rc.radius(k)));
+        // the physics' contact point against the collision mesh under it
+        // (the contact probes take the surface's ripple off and add its
+        // road noise, FUN_142622d10), and that noise + ripple term there
+        let cp = td.rig.as_ref().and_then(|(rc, _)| {
+            let c = rc.c[k].contact?;
+            let h = td.ground.probe(c.x, c.z, c.y + 0.5)?;
+            let dy = td.ground.road_noise(h.surf, c.x, c.z) - td.ground.ripple(h.surf, c.x, c.z);
+            Some(((c - Vec3::new(c.x, h.y, c.z)).dot(h.n) * 1000.0, dy * 1000.0))
+        });
+        let f = |v: Option<f32>| v.map_or("-".to_string(), |v| format!("{v:+.1}"));
+        println!("WHEELGROUND {k}: drawn tyre bottom - road (mm): matrices {} | player rig {} ; physics contact - road {} (noise - ripple there {}) ; tyre mesh radius {:.4} (lift radius {:.4}), physics R {:.4}, hub over contact {:.4} (squash {:.1} mm)",
+                 f(mat), f(drawn), f(cp.map(|c| c.0)), f(cp.map(|c| c.1)), td.slot.radii[k], td.slot.tyre_radius(k, r_phys), r_phys, gap, (r_phys - gap) * 1000.0);
+    }
+}

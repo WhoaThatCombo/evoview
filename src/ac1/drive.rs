@@ -58,6 +58,7 @@ fn bare_slot(model: &str, centres: [Vec3; 4], radius: f32) -> Slot {
         centres,
         axles: [Vec3::X; 4],
         radius,
+        radii: [0.0; 4],
         offset: Vec3::ZERO,
         cars: Vec::new(),
         skel: None,
