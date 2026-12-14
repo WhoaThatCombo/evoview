@@ -3737,9 +3737,16 @@ impl RigCar {
                     // on the loaded tyre. EVOVIEW_PROBE_HUB_CAMBER=old: the
                     // bare hub frame, as before
                     Some(kn) if self.probe_cb => {
-                        let (l, u) = (kn.rot * Vec3::X, kn.rot * Vec3::Y);
+                        let (l, mut u, mut nz) = (kn.rot * Vec3::X, kn.rot * Vec3::Y, kn.rot * Vec3::Z);
+                        // (diagnostic) EVOVIEW_AXLE_PROBE_DEPITCH=1: an axle
+                        // wheel's probes square to the chassis' forward
+                        // about the spin axis, not pitched with the axle
+                        if crate::envc::var_os("EVOVIEW_AXLE_PROBE_DEPITCH").is_some() && self.links.as_ref().is_some_and(|l| l.on_axle(k)) {
+                            nz = (fw - l * l.dot(fw)).normalize_or_zero();
+                            u = nz.cross(l);
+                        }
                         let (sc, cc) = (if k % 2 == 1 { cb } else { -cb }).sin_cos();
-                        [l * cc - u * sc, u * cc + l * sc, kn.rot * Vec3::Z]
+                        [l * cc - u * sc, u * cc + l * sc, nz]
                     }
                     Some(kn) => [kn.rot * Vec3::X, kn.rot * Vec3::Y, kn.rot * Vec3::Z],
                     None => {
@@ -9159,3 +9166,6 @@ mod suspgeo;
 #[cfg(test)]
 #[path = "rodsall.rs"]
 mod rodsall;
+#[cfg(test)]
+#[path = "axlexc.rs"]
+mod axlexc;

@@ -134,8 +134,10 @@ pub enum Layout {
     /// relative to the axle's centre (x 0, base_y, the rear axle's z) and
     /// not mirrored; f1 attachRelativePos (0 -> 1: the springs sit at that
     /// share of the half track), f5 hubMass (the one axle body's mass),
-    /// f6 leafSpringLatK, f7 torquereaction
-    Axle { attach: f32, links: Vec<(Vec3, Vec3)>, mass: f32, lat_k: f32, torque_reaction: f32 },
+    /// f6 leafSpringLatK, f7 torquereaction; `half_track`: SuspensionsData
+    /// track (rear) / 2, where the ctor puts the wheels and the springs
+    /// (param 0x88; 0 when the data has none)
+    Axle { attach: f32, links: Vec<(Vec3, Vec3)>, mass: f32, lat_k: f32, torque_reaction: f32, half_track: f32 },
 }
 
 /// EVOVIEW_REAR_LAYOUT_OLD=1: the trailing arm, old multilink and axle as
@@ -712,6 +714,7 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
                     mass: f32_of(d, m.0, m.1, 5).unwrap_or(0.0),
                     lat_k: f32_of(d, m.0, m.1, 6).unwrap_or(0.0),
                     torque_reaction: f32_of(d, m.0, m.1, 7).unwrap_or(0.0),
+                    half_track: 0.0,
                 }));
             }
             7 => {
@@ -3370,6 +3373,15 @@ impl Physics {
         // before). GUESS that totalMass excludes it, as AC1's TOTALMASS does
         if crate::envc::var("EVOVIEW_FUEL_MASS").map_or(true, |v| v != "0") {
             p.mass = p.mass_dry + p.fuel_mass();
+        }
+        // the axle's half track: the SuspensionsData track, as its ctor
+        // reads it (20260907 0x142425e50 / 20261209 FUN_1426b6600:
+        // param 0x88 = SuspensionsData+0xb0 track_rear x 0.5)
+        for ax in 0..2 {
+            let t = p.track[ax];
+            if let Some(Layout::Axle { half_track, .. }) = p.geo[ax].layout.as_deref_mut() {
+                *half_track = 0.5 * t;
+            }
         }
         p.limiter_raw = p.limiter_rpm;
         p.sanitise();
