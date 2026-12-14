@@ -355,8 +355,13 @@ pub struct RigCar {
     /// the car data's box colliders (the floor on the ground,
     /// floor_ground()); EVOVIEW_NO_BOXES=1 drops them
     boxes: Vec<crate::carphys::BoxCollider>,
+    /// the ground around the car as an ODE trimesh for the boxes
+    /// (BoxMesh; None until the first step, and with EVOVIEW_FLOOR_SAMPLED=1)
+    box_mesh: Option<Box<BoxMesh>>,
     /// floor contacts solved so far
     pub floor_hits: u32,
+    /// floor contacts found so far (the collider's, before the solve)
+    pub floor_contacts: u32,
     /// the undertray's wear from those contacts (damage::Undertray: a
     /// counter - nothing in the game reads it back into the car)
     pub undertray: crate::damage::Undertray,
@@ -1266,6 +1271,8 @@ impl RigCar {
             torsion: p.torsion.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_TORSION").is_none()),
             boxes: if crate::envc::var_os("EVOVIEW_NO_BOXES").is_none() { p.box_colliders.clone() } else { Vec::new() },
             floor_hits: 0,
+            floor_contacts: 0,
+            box_mesh: None,
             undertray: crate::damage::Undertray::new(if p.mass_dry > 0.0 { p.mass_dry } else { p.mass }),
             lock_out: [None; 3],
             turbo_ctrl: p.turbos.iter().map(|t| Some(t.dyn_ctrl.clone()).filter(|c| !c.is_empty() && crate::envc::var_os("EVOVIEW_TURBO_STATIC").is_none())).collect(),
@@ -4297,6 +4304,92 @@ fn lc_torsion() -> bool {
     *V.get_or_init(|| crate::envc::var_os("EVOVIEW_LC_TORSION").is_some())
 }
 
+/// EVOVIEW_FLOOR_SAMPLED=1: the box colliders' bottoms sampled 3 x 3 against
+/// the ground, as before, not ODE's box-trimesh collider (BoxMesh)
+pub fn floor_sampled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_FLOOR_SAMPLED").is_some())
+}
+
+/// The box colliders against the track the game's way: ODE's box-trimesh
+/// collider (dCollideBTL, collision_trimesh_box.cpp - the port in
+/// ode/collision.rs collide_box_trimesh, OPCODE's OBB query picking the
+/// triangles), at most 4 contacts a box (the game's dCollide flags). The
+/// track here is the ground triangles within BOX_MESH_R of the car (the
+/// tagged ones - the game's physics surfaces; the untagged drawn meshes
+/// only where none is tagged), each turned to face up, rebuilt into one
+/// trimesh when the car has moved BOX_MESH_MOVE.
+pub struct BoxMesh {
+    w: crate::ode::World,
+    mesh: Option<crate::ode::collision::GeomId>,
+    geoms: Vec<crate::ode::collision::GeomId>,
+    at: Vec3,
+    /// rebuilds so far
+    pub builds: u32,
+}
+
+const BOX_MESH_R: f32 = 8.0;
+const BOX_MESH_MOVE: f32 = 3.0;
+
+impl BoxMesh {
+    pub fn new(boxes: &[crate::carphys::BoxCollider]) -> BoxMesh {
+        let mut w = crate::ode::World::new();
+        let geoms = boxes.iter().map(|b| w.create_box(None, b.size.x as f64, b.size.y as f64, b.size.z as f64)).collect();
+        BoxMesh { w, mesh: None, geoms, at: Vec3::splat(f32::MAX), builds: 0 }
+    }
+
+    /// the trimesh around `at` (world), rebuilt when the car has moved
+    pub fn update(&mut self, ground: &Ground, at: Vec3) {
+        let moved = Vec2::new(at.x - self.at.x, at.z - self.at.z).length();
+        if self.mesh.is_some() && moved < BOX_MESH_MOVE {
+            return;
+        }
+        if let Some(m) = self.mesh.take() {
+            self.w.geom_destroy(m);
+        }
+        self.at = at;
+        let r = BOX_MESH_R;
+        let tris = ground.tris_near(at.x - r, at.z - r, at.x + r, at.z + r);
+        let any_tagged = tris.iter().any(|t| t.1);
+        let (mut v, mut t): (Vec<[f64; 3]>, Vec<[u32; 3]>) = (Vec::new(), Vec::new());
+        for (mut c, tagged) in tris {
+            if any_tagged && !tagged {
+                continue;
+            }
+            if (c[1] - c[0]).cross(c[2] - c[0]).y < 0.0 {
+                c.swap(1, 2);
+            }
+            let i = v.len() as u32;
+            v.extend(c.iter().map(|p| [p.x as f64, p.y as f64, p.z as f64]));
+            t.push([i, i + 1, i + 2]);
+        }
+        if !t.is_empty() {
+            self.mesh = Some(self.w.create_trimesh(None, crate::ode::collision::TriMeshData::build(v, t)));
+        }
+        self.builds += 1;
+    }
+
+    /// Box `i` (world centre, rotation) against the trimesh: each contact's
+    /// (point, normal out of the track into the box, depth).
+    pub fn contacts(&mut self, i: usize, centre: Vec3, rot: Mat3) -> Vec<(Vec3, Vec3, f32)> {
+        let Some(mesh) = self.mesh else { return Vec::new() };
+        let g = self.geoms[i];
+        self.w.geom_set_position(g, centre.x as f64, centre.y as f64, centre.z as f64);
+        let mut m = [0.0f64; 12];
+        for row in 0..3 {
+            for col in 0..3 {
+                m[row * 4 + col] = rot.col(col)[row] as f64;
+            }
+        }
+        self.w.geom_set_rotation(g, &m);
+        // (trimesh, box): ODE's normal points out of the box toward the
+        // mesh; turned around to push the box out
+        self.w.collide(mesh, g, 4).iter().map(|c| {
+            (Vec3::new(c.pos[0] as f32, c.pos[1] as f32, c.pos[2] as f32), -Vec3::new(c.normal[0] as f32, c.normal[1] as f32, c.normal[2] as f32), c.depth as f32)
+        }).collect()
+    }
+}
+
 /// EVOVIEW_TORSION_OLD=1 EVOVIEW_TORSION_EXPLICIT=1: the first port with the
 /// game's explicit tyre feedback.
 fn explicit_torsion() -> bool {
@@ -4309,6 +4402,14 @@ impl RigCar {
     /// (box, world point). The boxes hang on the chassis body, their centres
     /// from its centre of mass, turned about the car's X by their pitch
     /// (FUN_14250cd30: y' = y cos - z sin, z' = y sin + z cos).
+    /// Box collider i's world centre and rotation (the chassis' turned
+    /// about X by its pitch), as floor_points places it.
+    pub fn box_pose(&self, i: usize) -> (Vec3, Mat3) {
+        let r = self.rot();
+        let b = &self.boxes[i];
+        (self.cg + r * (b.center + self.origin_off), r * Mat3::from_rotation_x(b.pitch))
+    }
+
     fn floor_points(&self) -> Vec<(usize, Vec3)> {
         let r = self.rot();
         let mut out = Vec::with_capacity(self.boxes.len() * 9);
@@ -4409,10 +4510,25 @@ impl RigCar {
         let pts = self.floor_points();
         let mass_all = self.mass + 2.0 * (self.m_unsprung[0] + self.m_unsprung[1]);
         let mut hits: Vec<(f32, Vec3, Vec3)> = Vec::new();
+        if !floor_sampled() {
+            let mut bm = self.box_mesh.take().unwrap_or_else(|| Box::new(BoxMesh::new(&self.boxes)));
+            bm.update(ground, self.cg);
+            self.box_mesh = Some(bm);
+        }
         for i in 0..self.boxes.len() {
             hits.clear();
             let thick = self.boxes[i].size.y;
-            for &(_, p) in pts.iter().filter(|q| q.0 == i) {
+            let (c, rot) = self.box_pose(i);
+            if let Some(bm) = self.box_mesh.as_mut() {
+                // the game's: the collider's contacts where the normal is
+                // within 41 deg of the car's up (FUN_142514b50)
+                for (p, n, d) in bm.contacts(i, c, rot) {
+                    if d > 0.0 && (rt * n).y >= 0.75 {
+                        hits.push((d, p, n));
+                    }
+                }
+            }
+            for &(_, p) in pts.iter().filter(|q| q.0 == i && self.box_mesh.is_none()) {
                 let Some(g) = ground.probe(p.x, p.z, p.y + thick.max(0.05)) else { continue };
                 let pen = (g.y - p.y) * g.n.y;
                 // deeper than the box is thick: a surface over the box (a
@@ -4424,6 +4540,7 @@ impl RigCar {
             }
             hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             hits.truncate(4);
+            self.floor_contacts += hits.len() as u32;
             for &(pen, p, n) in hits.iter() {
                 let arm = p - self.cg;
                 let vp = self.v + self.w.cross(arm);
