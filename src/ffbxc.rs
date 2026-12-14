@@ -1130,7 +1130,7 @@ fn ffbxc_circle() {
     let class = |c: &str| {
         if c.contains("f2004") || c.contains("sf_25") {
             "open-wheel"
-        } else if ["gt3", "gt2", "gt4", "_cup", "challenge", "lms", "rennsport", "clubsport", "cs_racing", "academy", "dallara_exp", "huracan_st_evo2"].iter().any(|k| c.contains(k)) {
+        } else if ["gt3", "gt2", "gt4", "_cup", "challenge", "lms", "rennsport", "clubsport", "cs_racing", "academy", "dallara_exp", "huracan_st_evo2", "porsche_935"].iter().any(|k| c.contains(k)) {
             "race"
         } else {
             "road"
