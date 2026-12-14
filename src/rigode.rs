@@ -37,7 +37,8 @@ pub fn evo_world() -> World {
     w.set_gravity(0.0, -9.806, 0.0);
     w.set_erp(ERP);
     w.set_cfm(CFM);
-    w.set_quickstep_iterations(30);
+    // (diagnostic) EVOVIEW_RIG_QS_ITERS: another iteration count
+    w.set_quickstep_iterations(crate::envc::var("EVOVIEW_RIG_QS_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(30));
     w.set_quickstep_w(1.4);
     w.set_contact_max_correcting_vel(3.0);
     w.set_contact_surface_layer(0.0);

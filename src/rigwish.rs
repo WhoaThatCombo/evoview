@@ -1095,6 +1095,17 @@ impl Links {
     /// [the main body's, the rear axle's] (torques about the main body's
     /// centre); one rigid body takes both.
     pub fn step(&mut self, f_body: [Vec3; 2], t_body: [Vec3; 2], f_hub: &[Vec3; 4], t_hub: &[Vec3; 4], dt: f32) -> (Vec3, Quat, Vec3, Vec3) {
+        // (diagnostic) EVOVIEW_RIG_ODE_SUB=n: the same forces into n world
+        // steps of dt / n
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let n = *N.get_or_init(|| crate::envc::var("EVOVIEW_RIG_ODE_SUB").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n >= 1).unwrap_or(1));
+        for _ in 1..n {
+            self.step1(f_body, t_body, f_hub, t_hub, dt / n as f32);
+        }
+        self.step1(f_body, t_body, f_hub, t_hub, dt / n as f32)
+    }
+
+    fn step1(&mut self, f_body: [Vec3; 2], t_body: [Vec3; 2], f_hub: &[Vec3; 4], t_hub: &[Vec3; 4], dt: f32) -> (Vec3, Quat, Vec3, Vec3) {
         let add = |w: &mut World, b: BodyId, f: Vec3, t: Vec3| {
             let (f, t) = (d3(f), d3(t));
             w.body_add_force(b, f[0], f[1], f[2]);
