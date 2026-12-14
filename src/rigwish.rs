@@ -154,6 +154,13 @@ struct Link {
     /// strut's top mount (vt+0xb0, 20260907 FUN_14241c0b0: the hub's
     /// tyreBottomWB -> the chassis' carStrut); None: ball_up on the hub
     kp_top: Option<Vec3>,
+    /// the steering axis' lower / upper end as a virtual ball, live: the
+    /// closest approach of two links, each (its end on the hub, its end on
+    /// the chassis) in those bodies' frames. The game takes these from the
+    /// live bodies every call (vt+0xb0: strut multilink 20261209
+    /// 0x1426b4210 the lower one, multilink-new 0x1426c0750 both, through
+    /// 0x142695e40); None: ball_low / ball_up (or kp_top) as they are
+    kp_balls: [Option<[(Vec3, Vec3); 2]>; 2],
 }
 
 /// One corner as the tyre and spring code need it this substep.
@@ -263,7 +270,7 @@ enum KpUp {
 /// rack's rod), the spring's line, the steering axis' lower point (hub)
 /// and upper end. None for the other layouts, without their points, or
 /// with that kind switched off (EVOVIEW_RODS_ALL).
-fn generic(g: &Geometry) -> Option<(&crate::suspkin::Linkage, Vec3, crate::suspkin::Bottom, Vec3, KpUp)> {
+fn generic(g: &Geometry) -> Option<(&crate::suspkin::Linkage, Vec3, crate::suspkin::Bottom, Vec3, KpUp, [Option<[(Vec3, Vec3); 2]>; 2])> {
     let Some(crate::suspkin::Def::Rods(l)) = g.kin.as_deref() else { return None };
     let (top, bot) = g.coil_line?;
     if !l.ok() || l.tie.is_none() {
@@ -279,11 +286,12 @@ fn generic(g: &Geometry) -> Option<(&crate::suspkin::Linkage, Vec3, crate::suspk
                 Some([(a0, a1), (b0, b1)]) => crate::carphys::closest_mid(a0, a1, b0, b1),
                 None => g.low?.2,
             };
-            Some((l, top, bot, low, KpUp::Body(st)))
+            Some((l, top, bot, low, KpUp::Body(st), [g.thrust, None]))
         }
         SuspKind::MultiLink if g.layout.is_none() && rods_all("mlnew") => {
             let (lo, up) = g.ml_new?;
-            Some((l, top, bot, lo, KpUp::Hub(up)))
+            let b = g.ml_new_pts.map(|p| ([p[0], p[1]], [p[2], p[3]]));
+            Some((l, top, bot, lo, KpUp::Hub(up), [b.map(|b| b.0), b.map(|b| b.1)]))
         }
         _ => None,
     }
@@ -485,7 +493,7 @@ impl Links {
             // trailing arm 0x142428b90, the multilink 0x14241eaf0, the
             // wishbone 0x142421550 ..)
             let chassis = if k >= 2 { rear_body } else { body };
-            let mut l = Link { hub: body, off: Vec3::ZERO, tie: None, href, tie_body: Vec3::ZERO, rack_per_rad: 0.0, ball_up: Vec3::Y * 0.1, ball_low: -Vec3::Y * 0.1, spring: Spring::Wheel, x_static: x_static[k], mr: mr[k / 2].max(1e-3), toe_x: 0.0, tie_side: 1.0, yaw: None, arb_wheel: false, kp_top: None };
+            let mut l = Link { hub: body, off: Vec3::ZERO, tie: None, href, tie_body: Vec3::ZERO, rack_per_rad: 0.0, ball_up: Vec3::Y * 0.1, ball_low: -Vec3::Y * 0.1, spring: Spring::Wheel, x_static: x_static[k], mr: mr[k / 2].max(1e-3), toe_x: 0.0, tie_side: 1.0, yaw: None, arb_wheel: false, kp_top: None, kp_balls: [None; 2] };
             // rack per radian: turning the hub by dθ about the axis K..kd
             // moves the toe rod's hub end by dθ kd x (P8 - K); its body end
             // slides on x to keep the rod's length
@@ -493,7 +501,7 @@ impl Links {
                 let rod_v = p8 - p6;
                 if rod_v.x.abs() > 1e-4 { rod_v.dot(kd.cross(p8 - kb)) / rod_v.x } else { 0.0 }
             };
-            if let Some((lk, top, bot, kp_low, kp_up)) = generic(g).filter(|_| !dw(g)) {
+            if let Some((lk, top, bot, kp_low, kp_up, balls)) = generic(g).filter(|_| !dw(g)) {
                 let hub = box_body(&mut w, m_unsprung[k / 2], Vec3::new(0.2, 0.6, 0.6), href);
                 let tie_i = lk.tie.unwrap();
                 // the game's order: the rods up to the tie rod, the strut's
@@ -575,6 +583,9 @@ impl Links {
                         KpUp::Body(p) => Some(pt(p)),
                         KpUp::Hub(_) => None,
                     },
+                    // (hub end in the hub's frame, chassis end in the chassis')
+                    // (EVOVIEW_RODS_KP_FIXED=1: frozen on the hub at the design pose)
+                    kp_balls: if crate::envc::var("EVOVIEW_RODS_KP_FIXED").map_or(false, |v| v == "1") { [None; 2] } else { balls.map(|b| b.map(|l| l.map(|(h, c)| (mir(h), pt(c))))) },
                 };
             }
             if k >= 2 && !dw(g) {
@@ -659,7 +670,7 @@ impl Links {
             // the coilover corners too (EVOVIEW_ARB_COIL_OLD=1: k x the
             // coilover travel difference on the spring's line)
             let arb_wheel = matches!(spring, Spring::Arm { .. }) && !Links::arb_coil_old();
-            Link { hub, off: Vec3::ZERO, tie: Some(tie), href, tie_body: p6, rack_per_rad, ball_up: mir(ub), ball_low: mir(lb), spring, x_static: x_static[k], mr: mr[k / 2].max(1e-3), toe_x: 0.0, tie_side: if t1.z < 0.0 { -1.0 } else { 1.0 }, yaw: None, arb_wheel, kp_top: None }
+            Link { hub, off: Vec3::ZERO, tie: Some(tie), href, tie_body: p6, rack_per_rad, ball_up: mir(ub), ball_low: mir(lb), spring, x_static: x_static[k], mr: mr[k / 2].max(1e-3), toe_x: 0.0, tie_side: if t1.z < 0.0 { -1.0 } else { 1.0 }, yaw: None, arb_wheel, kp_top: None, kp_balls: [None; 2] }
         });
         // the chassis weighs the car less the hubs (rigcar); the arms hang
         // on it as their own bodies
@@ -990,11 +1001,14 @@ impl Links {
             let hv = bv + hw.cross(hr * l.off);
             let rot = l.yaw.map_or(hr, |y| hr * Mat3::from_rotation_y(y));
             let href = cg + r * l.href;
-            let kb = bp + hr * l.ball_low;
-            let kd = match l.kp_top {
-                Some(t) => (cg + r * t - kb).normalize_or_zero(),
-                None => (hr * (l.ball_up - l.ball_low)).normalize_or_zero(),
+            let ball = |b: &[(Vec3, Vec3); 2]| crate::carphys::closest_mid(bp + hr * b[0].0, cg + r * b[0].1, bp + hr * b[1].0, cg + r * b[1].1);
+            let kb = l.kp_balls[0].as_ref().map_or(bp + hr * l.ball_low, ball);
+            let ku = match (&l.kp_balls[1], l.kp_top) {
+                (Some(b), _) => ball(b),
+                (None, Some(t)) => cg + r * t,
+                (None, None) => bp + hr * l.ball_up,
             };
+            let kd = (ku - kb).normalize_or_zero();
             let mut kn = Kin {
                 hub: hp,
                 rot,
