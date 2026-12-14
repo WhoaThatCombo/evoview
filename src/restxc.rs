@@ -15,7 +15,7 @@ fn pkg_path() -> std::path::PathBuf {
     crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
 }
 
-fn fleet() -> (std::path::PathBuf, Vec<String>) {
+pub(super) fn fleet() -> (std::path::PathBuf, Vec<String>) {
     let pkg = pkg_path();
     let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
     let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
@@ -24,7 +24,7 @@ fn fleet() -> (std::path::PathBuf, Vec<String>) {
     (pkg, cars)
 }
 
-fn new_rig(p: &crate::carphys::Physics) -> RigCar {
+pub(super) fn new_rig(p: &crate::carphys::Physics) -> RigCar {
     let (wb, tf, tr) = (p.wheelbase.max(2.0), p.track[0].max(1.2), p.track[1].max(1.2));
     let r = 0.33;
     let centres = [Vec3::new(-tf / 2.0, r, wb / 2.0), Vec3::new(tf / 2.0, r, wb / 2.0), Vec3::new(-tr / 2.0, r, -wb / 2.0), Vec3::new(tr / 2.0, r, -wb / 2.0)];
@@ -58,7 +58,7 @@ fn ground_of(f: impl Fn(f32, f32) -> f32) -> Ground {
 
 /// the grounds: chassisxc's 4 % bank and 30 mm warp, and a 10 % slope
 /// (nose up)
-fn grounds(p: &crate::carphys::Physics) -> Vec<(&'static str, Ground)> {
+pub(super) fn grounds(p: &crate::carphys::Physics) -> Vec<(&'static str, Ground)> {
     let (wb, tf) = (p.wheelbase.max(2.0), p.track[0].max(1.2));
     let a = 0.03 / (0.25 * tf * wb);
     vec![("bank", ground_of(|x, _z| 0.04 * x)), ("warp", ground_of(move |x, z| a * x * z)), ("slope", ground_of(|_x, z| SLOPE * z))]
@@ -69,7 +69,7 @@ const SLOPE: f32 = 0.1;
 
 /// `place` at the origin, turned onto the ground's grade (the slope: nose
 /// up about the origin, which lies on it; the bank and warp start level)
-fn place_on(rc: &mut RigCar, ground: &str) {
+pub(super) fn place_on(rc: &mut RigCar, ground: &str) {
     rc.place(Vec3::ZERO, 0.0);
     if ground != "slope" {
         return;
