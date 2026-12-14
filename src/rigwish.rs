@@ -177,6 +177,19 @@ struct Torsion {
     c: f64,
     /// the main (front) body's share of the chassis mass
     share: f32,
+    /// the second body's mass and inertia: (1 - share) of the chassis
+    /// alone - the fuel is a body welded to the main one (Sept
+    /// 0x14221e010: car+0x370 fixed to car+0x360), so the main body takes
+    /// it and its burn (EVOVIEW_TORSION_SPLIT_OLD=1: the share of
+    /// everything, fuel in, as before - then None)
+    rear_mass: Option<(f32, Vec3)>,
+}
+
+/// EVOVIEW_TORSION_SPLIT_OLD=1: the two chassis bodies' split as before -
+/// the share from the design points against the centre of mass with the
+/// fuel and corner bodies in, and that share of the fuel on the main body
+pub fn torsion_split_old() -> bool {
+    crate::envc::var_os("EVOVIEW_TORSION_SPLIT_OLD").is_some()
 }
 
 pub struct Links {
@@ -228,7 +241,11 @@ impl Links {
     /// rear one too, or (unless EVOVIEW_REAR_LAYOUT_OLD=1) a trailing arm,
     /// an old multilink or an axle with their points.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(mass: f32, inertia: Vec3, m_unsprung: [f32; 2], geo: [&Geometry; 2], anchor: &[Vec3; 4], cg_local: Vec3, x_static: [f32; 4], mr: [f32; 2], radius: [f32; 2], torsion: (f32, f32)) -> Option<Links> {
+    /// `origin`: the game's chassis origin (the chassis' own centre of
+    /// mass, without the fuel body) from `cg_local`; `m_fuel` / `i_box`:
+    /// the fuel's mass and the chassis box's own inertia (for the two
+    /// bodies' split).
+    pub fn new(mass: f32, inertia: Vec3, m_unsprung: [f32; 2], geo: [&Geometry; 2], anchor: &[Vec3; 4], cg_local: Vec3, x_static: [f32; 4], mr: [f32; 2], radius: [f32; 2], torsion: (f32, f32), origin: Vec3, m_fuel: f32, i_box: Vec3) -> Option<Links> {
         let dw = |g: &Geometry| g.kind == SuspKind::DoubleWishbone && g.low.is_some() && g.up.is_some() && g.steer.is_some();
         let rear_ok = |g: &Geometry| match g.layout.as_deref() {
             Some(Layout::Trailing { top, bottom, .. }) => g.kind == SuspKind::TrailingArm && g.hinge.is_some() && (*top - *bottom).length() > 1e-4,
@@ -244,16 +261,22 @@ impl Links {
         // the chassis' twist: a second body for the rear axle (see Torsion);
         // AC1 cars carry no torsion data and stay one body
         let torsion = (crate::envc::var("EVOVIEW_RIG_TORSION").map_or(true, |v| v != "0") && torsion.0 != 0.0).then(|| {
-            let (zf, zr) = ((anchor[0] - cg_local).z, (anchor[2] - cg_local).z);
+            // the game's (FUN_14223b220, Dec FUN_14247ebd0): suspension 0's
+            // and 2's design points (susp vt+0x60, f32), which hang from
+            // the chassis origin
+            let o = if torsion_split_old() { cg_local } else { cg_local + origin };
+            let (zf, zr) = ((anchor[0] - o).z, (anchor[2] - o).z);
             let r = -zr / zf;
             let share = if r.is_finite() && r > 0.0 { r / (r + 1.0) } else { 0.5 };
             let rear = w.body_create();
             let hinge = (torsion.0 > 0.0).then(|| {
                 // both bodies at the origin, unrotated: the main body's
-                // centre and forward axis
+                // centre and forward axis - the game's main body centre is
+                // the chassis origin (no fuel in it), `origin` from ours
                 let j = w.joint_create_hinge(None);
                 w.joint_attach(j, Some(body), Some(rear));
-                w.joint_set_hinge_anchor(j, 0.0, 0.0, 0.0);
+                let h = if torsion_split_old() { [0.0; 3] } else { d3(origin) };
+                w.joint_set_hinge_anchor(j, h[0], h[1], h[2]);
                 w.joint_set_hinge_axis(j, 0.0, 0.0, 1.0);
                 j
             });
@@ -262,7 +285,7 @@ impl Links {
                 w.joint_attach(j, Some(body), Some(rear));
                 w.joint_set_fixed(j);
             }
-            Torsion { rear, hinge, k: torsion.0 as f64, c: torsion.1 as f64, share }
+            Torsion { rear, hinge, k: torsion.0 as f64, c: torsion.1 as f64, share, rear_mass: None }
         });
         let rear_body = torsion.as_ref().map_or(body, |t| t.rear);
         let rod = |w: &mut World, b1: BodyId, b2: BodyId, a: Vec3, b: Vec3| {
@@ -429,6 +452,14 @@ impl Links {
         });
         // the chassis weighs the car less the hubs (rigcar); the arms hang
         // on it as their own bodies
+        // the second body: (1 - share) of the chassis without the fuel (and
+        // without the arms, which are bodies of their own here); fixed
+        // from now on - the burn goes on the main body with the fuel
+        let mut torsion = torsion;
+        if let Some(t) = torsion.as_mut().filter(|_| !torsion_split_old()) {
+            let s = 1.0 - t.share;
+            t.rear_mass = Some(((mass - arm_mass - m_fuel).max(1.0) * s, i_box * s));
+        }
         chassis_mass(&mut w, body, torsion.as_ref(), mass - arm_mass, inertia);
         // EVOVIEW_AXLE_TORQUE_REACTION=0: none (the axle's other parts stay)
         let tr_on = crate::envc::var("EVOVIEW_AXLE_TORQUE_REACTION").map_or(true, |v| v != "0");
@@ -459,6 +490,33 @@ impl Links {
     /// share) when the chassis is two bodies
     pub fn torsion_params(&self) -> Option<(f32, f32, f32)> {
         self.torsion.as_ref().map(|t| (t.k as f32, t.c as f32, t.share))
+    }
+
+    /// The two chassis bodies' (mass, principal inertia): [main, second].
+    pub fn torsion_bodies(&self) -> Option<[(f32, Vec3); 2]> {
+        let t = self.torsion.as_ref()?;
+        let mi = |b: BodyId| {
+            let m = &self.w.bodies[b].mass;
+            (m.mass as f32, Vec3::new(m.i[0] as f32, m.i[5] as f32, m.i[10] as f32))
+        };
+        Some([mi(self.body), mi(t.rear)])
+    }
+
+    /// (tests) the second body turned by `phi` (rad) against the main one
+    /// about the hinge, `rate` rad/s faster about it
+    #[cfg(test)]
+    pub fn set_twist_test(&mut self, phi: f32, rate: f32) {
+        let Some(t) = self.torsion.as_ref() else { return };
+        let (rear, hinge) = (t.rear, t.hinge);
+        let (c, q, v, wv) = self.get(self.body);
+        let h = hinge.map_or(c, |j| {
+            let a = self.w.joint_get_hinge_anchor(j);
+            Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32)
+        });
+        let qr = q * Quat::from_rotation_z(phi);
+        let p = h + qr * (q.inverse() * (c - h));
+        let wr = wv + q * Vec3::Z * rate;
+        self.put(rear, p, qr, v + wv.cross(h - c) + wr.cross(p - h), wr);
     }
 
     /// The chassis' twist now: (hinge angle deg, its rate deg/s, the
@@ -743,6 +801,17 @@ fn chassis_mass(w: &mut World, body: BodyId, torsion: Option<&Torsion>, mass: f3
         w.body_set_mass(b, &m);
     };
     match torsion {
+        Some(Torsion { rear_mass: Some((m, i)), rear, .. }) => {
+            let mut set_abs = |b: BodyId, m: f32, i: Vec3| {
+                let mut ms = Mass { mass: m as f64, ..Default::default() };
+                ms.i[0] = i.x as f64;
+                ms.i[5] = i.y as f64;
+                ms.i[10] = i.z as f64;
+                w.body_set_mass(b, &ms);
+            };
+            set_abs(body, (mass - m).max(1.0), (inertia - *i).max(Vec3::splat(1.0)));
+            set_abs(*rear, *m, *i);
+        }
         Some(t) => {
             set(body, t.share);
             set(t.rear, 1.0 - t.share);

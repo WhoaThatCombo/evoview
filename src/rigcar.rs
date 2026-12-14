@@ -222,6 +222,9 @@ pub struct RigCar {
     /// the flex bars (SuspensionsData f24 / f25) on trailing-arm axles
     /// (EVOVIEW_NO_FLEXBAR=1: off)
     flexbar: [Option<FlexBar>; 2],
+    /// the chassis' twist off the rods (ExplTwist; None on the rods, whose
+    /// second body is rigwish's)
+    pub twist: Option<ExplTwist>,
     /// coilover motion ratio per axle (spring compression per m of wheel
     /// travel, carphys Geometry::motion_ratio); the corner state is wheel travel
     mr: [f32; 2],
@@ -604,6 +607,51 @@ impl FlexBar {
     }
 }
 
+/// The chassis' twist on the explicit integrator (the cars off the rods).
+/// The game builds every car's chassis as two ODE bodies (rigwish::Torsion:
+/// car ctor flag Dec +0x8aba, suspension build Dec FUN_14245f610): the main
+/// one carries the front suspensions and the welded fuel body, the second
+/// one the rear suspensions, rear anti-roll bar and flex bar; both centred
+/// at the chassis origin, (1 - share) of the chassis' mass on the second
+/// (Dec FUN_14247ebd0, share from suspension 0's / 2's design z), a hinge
+/// (Dec 0x1427d4180) between them on the main body's forward axis when
+/// GeneralCarData f14 > 0, and each car step (Dec 0x142479088) the hinge's
+/// angle and rate x 57.29582595825195 x stiffness / damping as a
+/// body-relative torque (0, 0, -T) on the main body, (0, 0, +T) on the
+/// second. Here the rear corners hang on a rear frame turned by `phi`
+/// about that axis (the hinge's one degree of freedom) and take their
+/// forces there; the two bodies' z equations about the hinge axis,
+/// I_f w_f' = tau_f + T, I_r (w_f' + phi'') = tau_r - T, with
+/// T = 57.29582595825195 (k phi + c phi') (phi: the second body against
+/// the main one, the game's hinge angle negated), the spring and damper
+/// implicit. Gyroscopic coupling of the twist is left out.
+/// EVOVIEW_EXPL_TORSION=0: one rigid chassis, as before.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExplTwist {
+    /// N m / deg, N m s / deg
+    pub k: f32,
+    pub c: f32,
+    /// the main body's share of the chassis
+    pub share: f32,
+    /// each body's moment of inertia about the hinge axis, kg m^2
+    pub i_f: f32,
+    pub i_r: f32,
+    /// the hinge point (the chassis origin) from the centre of mass, body
+    /// frame
+    pub h: Vec3,
+    /// the twist (rad) and its rate
+    pub phi: f32,
+    pub rate: f32,
+}
+
+/// EVOVIEW_EXPL_TORSION=0: the explicit integrator's chassis rigid
+pub fn expl_torsion_on() -> bool {
+    crate::envc::var("EVOVIEW_EXPL_TORSION").map_or(true, |v| v != "0")
+}
+
+/// the game's degrees-per-radian factor in the torsion step
+pub const TORSION_DEG: f32 = 57.29582595825195;
+
 /// The heave spring's force on each hub of the axle, + as a spring's: the
 /// game (FUN_1423f7fe0 after each step, Dec FUN_142689f70) measures the
 /// mean of the two hubs' heights in the chassis frame against the left
@@ -776,6 +824,8 @@ impl RigCar {
             (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.z * bx.z) * 0.8,
             (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.y * bx.y) * 0.8,
         );
+        // the chassis box alone (the two chassis bodies' split, rigwish)
+        let inertia_box = inertia;
         let mr_env: Option<f32> = crate::envc::var("EVOVIEW_RIG_MR").ok().and_then(|v| v.parse().ok());
         let mr = [0, 1].map(|ax| mr_env.unwrap_or_else(|| p.geo[ax].motion_ratio()));
         let spring_tab = [0, 1].map(|ax| p.geo[ax].spring.clone().filter(|_| mr_env.is_none()));
@@ -974,7 +1024,7 @@ impl RigCar {
         let gears = if p.gears.is_empty() { vec![3.2, 2.1, 1.5, 1.2, 1.0, 0.85] } else { p.gears.clone() };
         let mut links = crate::rigwish::Links::enabled()
             .then(|| {
-                let l = crate::rigwish::Links::new(mass, inertia, m_unsprung, [&p.geo[0], &p.geo[1]], &centres, cg_local, x_ref, mr, radius, p.chassis_torsion);
+                let l = crate::rigwish::Links::new(mass, inertia, m_unsprung, [&p.geo[0], &p.geo[1]], &centres, cg_local, x_ref, mr, radius, p.chassis_torsion, -(tank_shift + corner_shift), m_fuel, inertia_box);
                 if l.is_none() {
                     println!("RIG links: not double wishbones front and rear ({:?} / {:?}, rear points {}): the explicit integrator", p.geo[0].kind, p.geo[1].kind, match p.geo[1].layout.as_deref() {
                         Some(crate::carphys::Layout::MultiLink(r)) => format!("{} rods", r.len()),
@@ -993,6 +1043,29 @@ impl RigCar {
         // height. (Without the rods: the setup's own, at rest, with the
         // geometry's first-order gains about it.)
         let links_none = links.is_none();
+        // off the rods: the chassis' twist (ExplTwist) - the main body's
+        // share from the design points' z against the chassis origin, the
+        // second body's roll inertia (1 - share) of the chassis box plus
+        // the rear corner bodies (struts 0.2, trailing arms 0.25 hubMass)
+        // about the hinge axis; the main one the rest (fuel in)
+        let twist = (links_none && p.ac1.is_none() && p.chassis_torsion.0 > 0.0 && expl_torsion_on() && crate::envc::var("EVOVIEW_RIG_ODE").map_or(true, |v| v != "1")).then(|| {
+            let h = -(tank_shift + corner_shift);
+            let o = cg_local + h;
+            let (zf, zr) = ((centres[0] - o).z, (centres[2] - o).z);
+            let rr = -zr / zf;
+            let share = if rr.is_finite() && rr > 0.0 { rr / (rr + 1.0) } else { 0.5 };
+            let corner = match p.geo[1].kind {
+                crate::carphys::SuspKind::Strut if !hub_old => 0.2 * hub_data(1),
+                crate::carphys::SuspKind::TrailingArm if !hub_old && !layout_old => 0.25 * hub_data(1),
+                _ => 0.0,
+            };
+            let i_r = (1.0 - share) * inertia_box.z + (2..4).map(|k| {
+                let d = Vec3::new(centres[k].x - o.x, p.base_y[1] + cg_local.y - o.y, 0.0);
+                corner * (d.x * d.x + d.y * d.y)
+            }).sum::<f32>();
+            let i_f = (inertia.z - i_r).max(0.1 * inertia.z);
+            ExplTwist { k: p.chassis_torsion.0, c: p.chassis_torsion.1, share, i_f, i_r, h, phi: 0.0, rate: 0.0 }
+        });
         let (kin, kin_toe_x, kin_rack, kin_camber) = kin_tables(p, &centres, cg_local, [0, 1, 2, 3].map(|k| x_static[k] - x_ref[k]), links_none && design);
         let (camber, toe) = match links.as_mut().filter(|_| design) {
             Some(l) => {
@@ -1067,6 +1140,7 @@ impl RigCar {
             coil,
             heave,
             flexbar,
+            twist,
             // EVOVIEW_RIG_ARB_SCALE="front,rear": diagnostic multipliers
             arb: {
                 let s: Vec<f32> = crate::envc::var("EVOVIEW_RIG_ARB_SCALE").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
@@ -1366,6 +1440,10 @@ impl RigCar {
         self.st_off = false;
         self.st_hold = 0.0;
         self.engine_w = self.idle_start * std::f32::consts::TAU / 60.0;
+        if let Some(t) = self.twist.as_mut() {
+            t.phi = 0.0;
+            t.rate = 0.0;
+        }
         let (cg, q) = (self.cg, self.q);
         if let Some(l) = self.links.as_mut() {
             l.reset(cg, q, [0, 1, 2, 3].map(|k| self.x_static[k] - self.x_ref[k]));
@@ -2740,6 +2818,19 @@ impl RigCar {
             *t_body += (at - cg).cross(f);
         };
         let o = self.cg - r * self.cg_local;
+        // off the rods, the chassis' second body (ExplTwist): its frame
+        // turned by phi about the forward axis through the chassis origin -
+        // (rotation, its matrix, the mesh origin as it sees it, its spin,
+        // the velocity it gives the centre of mass' point)
+        let rear_frame = self.twist.filter(|_| !ode_on).map(|t| {
+            let qr = self.q * Quat::from_rotation_z(t.phi);
+            let rr = Mat3::from_quat(qr);
+            let hw = self.cg + r * t.h;
+            let o_r = hw - rr * (self.cg_local + t.h);
+            let w_r = self.w + r * Vec3::Z * t.rate;
+            let v_r = self.v + self.w.cross(hw - self.cg) + w_r.cross(self.cg - hw);
+            (qr, rr, o_r, w_r, v_r)
+        });
         // aero (aero_game, held from step; EVOVIEW_AERO_XC_OLD=1: the old
         // aero_wrench here)
         let [a0, a1] = if crate::lapsim::aero_xc_old() {
@@ -2750,7 +2841,7 @@ impl RigCar {
         };
         f_body += a0.0;
         t_body += a0.1;
-        if two_bodies {
+        if two_bodies || rear_frame.is_some() {
             f_rear += a1.0;
             t_rear += a1.1;
         } else {
@@ -3034,7 +3125,19 @@ impl RigCar {
         self.f_tyres = Vec3::ZERO;
         // the car's speed, for the blankets' 10 km/h (FUN_142626df0)
         let v_car = self.v.length();
+        // the main body's sums and state while the rear corners take the
+        // second body's (ExplTwist)
+        let mut front_hold = (Vec3::ZERO, Vec3::ZERO, self.q, self.v, self.w);
         for k in 0..4 {
+            if let (2, Some((qr, _, _, wr, vr))) = (k, rear_frame) {
+                front_hold = (f_body, t_body, self.q, self.v, self.w);
+                (f_body, t_body) = (Vec3::ZERO, Vec3::ZERO);
+                (self.q, self.v, self.w) = (qr, vr, wr);
+            }
+            let (r, fw, up, o) = match rear_frame {
+                Some((_, rr, o_r, _, _)) if k >= 2 => (rr, rr * Vec3::Z, rr * Vec3::Y, o_r),
+                _ => (r, fw, up, o),
+            };
             let ax = k / 2;
             let kn = kin.as_ref().map(|kk| kk[k]);
             let anchor_w = kn.map_or(o + r * self.anchor[k], |kn| kn.href);
@@ -3643,6 +3746,11 @@ impl RigCar {
             // the body feels spring + damper at the anchor (equal, opposite)
             apply(&mut f_body, &mut t_body, up * (susp[k] + c * xv), anchor_w, self.cg);
         }
+        if rear_frame.is_some() {
+            f_rear += f_body;
+            t_rear += t_body;
+            (f_body, t_body, self.q, self.v, self.w) = front_hold;
+        }
         // Flat spots thump the rack once a wheel turn (getFFB, above
         // 7 rad/s): saw(phase, 4 pi) x max(flat FL, FR) x gain x the mean
         // front load, added after the game's -(rack) x 0.9 - so here
@@ -3816,6 +3924,28 @@ impl RigCar {
                 self.c[k].xv = hubs[k].xv;
             }
             return;
+        }
+        // the chassis' twist (ExplTwist): the hinge's degree of freedom,
+        // then the main body's spin about the hinge axis from its own
+        // torque and the twist's
+        if let Some(mut tw) = self.twist.filter(|_| rear_frame.is_some()) {
+            let zb = r * Vec3::Z;
+            let hw = self.cg + r * tw.h;
+            let grav = Vec3::new(0.0, -self.mass * G, 0.0);
+            let tau_f = zb.dot(t_body + (self.cg - hw).cross(f_body - grav));
+            let tau_r = zb.dot(t_rear + (self.cg - hw).cross(f_rear));
+            let (kk, cc) = (tw.k * TORSION_DEG, tw.c * TORSION_DEG);
+            let inv = 1.0 / tw.i_f + 1.0 / tw.i_r;
+            let a0 = tau_r / tw.i_r - tau_f / tw.i_f;
+            let rate = (tw.rate + dt * (a0 - inv * kk * tw.phi)) / (1.0 + dt * inv * (cc + dt * kk));
+            let phi = tw.phi + dt * rate;
+            let tq = kk * phi + cc * rate;
+            f_body += f_rear;
+            t_body += t_rear;
+            let tz = zb.dot(t_body);
+            t_body += zb * (self.inertia.z * (tau_f + tq) / tw.i_f - tz);
+            (tw.phi, tw.rate) = (phi, rate);
+            self.twist = Some(tw);
         }
         // ---- body integration (semi-implicit Euler)
         // The hubs slide only along up, so across up they move with the
@@ -5366,7 +5496,10 @@ pub fn pad_test(rc: &mut RigCar) {
     match rc.links.as_ref().map(|l| (l.torsion_params(), l.twist())) {
         Some((Some((k, c, s)), tw)) => println!("PAD chassis torsion: {k:.0} N m/deg, damping {c:.0} N m s/deg, main body {:.1} % of the mass, twist at rest {:+.4} deg", s * 100.0, tw.map_or(0.0, |t| t.0)),
         Some((None, _)) => println!("PAD chassis torsion: rigid (GeneralCarData f14 {:.0}, EVOVIEW_RIG_TORSION {:?})", rc.phys.chassis_torsion.0, crate::envc::var("EVOVIEW_RIG_TORSION").ok()),
-        None => println!("PAD chassis torsion: rigid (no rods: the explicit / slider integrator)"),
+        None => match rc.twist {
+            Some(t) => println!("PAD chassis torsion: {:.0} N m/deg, damping {:.0} N m s/deg, main body {:.1} % of the chassis, roll inertia main / second {:.1} / {:.1} kg m^2, twist at rest {:+.4} deg (explicit integrator)", t.k, t.c, t.share * 100.0, t.i_f, t.i_r, -t.phi.to_degrees()),
+            None => println!("PAD chassis torsion: rigid (no rods: the explicit / slider integrator; GeneralCarData f14 {:.0}, EVOVIEW_EXPL_TORSION {:?})", rc.phys.chassis_torsion.0, crate::envc::var("EVOVIEW_EXPL_TORSION").ok()),
+        },
     }
     if let Some(h) = rc.ride_heights(&g) {
         let tg = rc.phys.ride_h.map(|v| v.map_or("-".to_string(), |v| format!("{:.0}", v * 1000.0)));
@@ -6082,7 +6215,7 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
             // each axle's load transfer (outer - inner, N) and the chassis'
             // twist (deg)
             dfz: [(rc.c[0].fz - rc.c[1].fz).abs(), (rc.c[2].fz - rc.c[3].fz).abs()],
-            twist: rc.links.as_ref().and_then(|l| l.twist()).map_or(0.0, |t| t.0),
+            twist: rc.links.as_ref().and_then(|l| l.twist()).map_or(rc.twist.map_or(0.0, |t| -t.phi.to_degrees()), |t| t.0),
             chat,
         };
         if trace && k % (n_sub * 10) == 0 {
