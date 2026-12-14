@@ -99,6 +99,10 @@ pub struct Check {
     /// the drawn centre off the raw physics hub (rig corners; body frame,
     /// mm): across, up (the tyre lift), along - min and max
     off: [[(f32, f32); 3]; 4],
+    /// wheel-frames whose tyre lift passed 30 mm, and the largest (t, mm,
+    /// rig corner, the contact gap mm)
+    lift30: u32,
+    lift_top: (f32, f32, usize, f32),
     rest_done: bool,
     /// summed CPU seconds: apply (wheel_draw + the frames), the rig's pose
     cost: [f64; 2],
@@ -106,7 +110,7 @@ pub struct Check {
 
 impl Check {
     pub fn new(rig: &Rig) -> Check {
-        Check { drive: crate::drive::Drive::new(rig), n: 0, err: [0.0; 3], travel: [(f32::MAX, f32::MIN); 4], steer: [0.0; 4], camber: [0.0; 4], off: [[(f32::MAX, f32::MIN); 3]; 4], rest_done: false, cost: [0.0; 2] }
+        Check { drive: crate::drive::Drive::new(rig), n: 0, err: [0.0; 3], travel: [(f32::MAX, f32::MIN); 4], steer: [0.0; 4], camber: [0.0; 4], off: [[(f32::MAX, f32::MIN); 3]; 4], lift30: 0, lift_top: (0.0, 0.0, 0, 0.0), rest_done: false, cost: [0.0; 2] }
     }
 
     /// One frame (after td.step).
@@ -158,7 +162,15 @@ impl Check {
             let x = d.rot * Vec3::X;
             self.camber[k] = self.camber[k].max(x.y.asin().to_degrees().abs());
             if let Some((rc, _)) = td.rig.as_ref() {
-                let o = d.at - rc.hub(k);
+                // (the hub carried on by the leftover time as the body is)
+                let o = d.at - (rc.hub(k) + td.pos - rc.origin());
+                let lift = o.dot(rc.up()) * 1000.0;
+                if lift > 30.0 {
+                    self.lift30 += 1;
+                    if lift > self.lift_top.1 {
+                        self.lift_top = (self.n as f32 * dt, lift, k, rc.c[k].gap * 1000.0);
+                    }
+                }
                 for (i, v) in [o.dot(rc.left()), o.dot(rc.up()), o.dot(rc.forward())].into_iter().enumerate() {
                     let m = &mut self.off[k][i];
                     *m = (m.0.min(v * 1000.0), m.1.max(v * 1000.0));
@@ -227,6 +239,8 @@ impl Check {
         }
         // where the drawn wheel stood off the raw physics hub (the mesh's
         // offset, the scrub to the first rest, the tyre lift)
+        println!("WHEELDRAW tyre lift (drawn centre over the physics hub) > 30 mm in {} wheel-frames of {}; the most {:.1} mm at t {:.2} s, rig {} (contact gap {:.1} mm)",
+                 self.lift30, self.n * 4, self.lift_top.1, self.lift_top.0, self.lift_top.2, self.lift_top.3);
         for k in 0..4 {
             let o = &self.off[k];
             println!("WHEELDRAW rig {k}: drawn centre - physics hub (mm, body frame): across {:+.1}..{:+.1}, up {:+.1}..{:+.1}, along {:+.1}..{:+.1}",
