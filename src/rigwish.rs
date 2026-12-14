@@ -878,6 +878,35 @@ impl Links {
         v
     }
 
+    /// (diagnostic, restxc) one world step of `dt` with `f` added at the
+    /// world point `at` on hub `k` and `iters` QuickStep iterations, the
+    /// bodies' states and ODE's random seed put back after: the change it
+    /// makes in the hub's velocity at `at` and its spin, each against the
+    /// chassis (the same step without `f` subtracted)
+    pub fn leak_test(&mut self, k: usize, at: Vec3, f: Vec3, dt: f32, iters: u32) -> (Vec3, Vec3) {
+        let saved = self.w.bodies.clone();
+        let seed = crate::ode::math::rand_get_seed();
+        let it0 = self.w.qs.num_iterations;
+        let (hub, body) = (self.link[k].hub, self.body);
+        let rel = |w: &mut World, force: Vec3| {
+            w.bodies = saved.clone();
+            crate::ode::math::rand_set_seed(seed);
+            w.set_quickstep_iterations(iters);
+            let (fd, pd) = (d3(force), d3(at));
+            w.body_add_force_at_pos(hub, fd[0], fd[1], fd[2], pd[0], pd[1], pd[2]);
+            w.quick_step(dt as f64);
+            let (h, c) = (&w.bodies[hub], &w.bodies[body]);
+            let pv = |b: &crate::ode::world::Body| f3(&b.lvel) + f3(&b.avel).cross(at - f3(&b.pos));
+            (pv(h) - pv(c), f3(&h.avel) - f3(&c.avel))
+        };
+        let (v1, w1) = rel(&mut self.w, f);
+        let (v0, w0) = rel(&mut self.w, Vec3::ZERO);
+        self.w.bodies = saved;
+        crate::ode::math::rand_set_seed(seed);
+        self.w.set_quickstep_iterations(it0);
+        (v1 - v0, w1 - w0)
+    }
+
     fn get(&self, b: BodyId) -> (Vec3, Quat, Vec3, Vec3) {
         let b = &self.w.bodies[b];
         (f3(&b.pos), Quat::from_xyzw(b.q[1] as f32, b.q[2] as f32, b.q[3] as f32, b.q[0] as f32).normalize(), f3(&b.lvel), f3(&b.avel))
