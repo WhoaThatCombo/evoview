@@ -5145,8 +5145,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     // the game adds the stop to the car's force before
                                     // InputManager::setFF's ffb_gain (updateFFB 0x14246f6f0)
                                     // (and fades in with it after a reset)
-                                    let lock = crate::ffb::soft_lock(wd, stop, rate) * if ffb_set.old { 1.0 } else { ffb_set.gain * ffb.fade_k };
-                                    o.force = (o.force + lock * if ffb_set.invert { -1.0 } else { 1.0 }).clamp(-1.0, 1.0);
+                                    o.force = crate::ffb::with_stop(&ffb_set, &o, crate::ffb::soft_lock(wd, stop, rate), ffb.fade_k);
                                 }
                                 w.send(o.force, o.damper);
                             }

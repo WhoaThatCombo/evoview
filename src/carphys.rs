@@ -93,6 +93,10 @@ pub struct Geometry {
     /// 0x142404490 / 0x142695e40), lower -> upper. That loader applies no
     /// rim offset.
     pub ml_new: Option<(Vec3, Vec3)>,
+    /// the multilink-new's four links behind `ml_new`, (tyre ball, body
+    /// ball): lower 0 / 1, upper 0 / 1 - the game takes the virtual balls
+    /// each step from the hub's and the chassis' live poses (vt+0xb0)
+    pub ml_new_pts: Option<[(Vec3, Vec3); 4]>,
     /// the rest of the trailing arm's, the old multilink's and the axle's
     /// points (rigwish.rs builds them as the game does); None for the
     /// other layouts, and with EVOVIEW_REAR_LAYOUT_OLD=1
@@ -196,7 +200,7 @@ impl Geometry {
     }
 
     fn empty() -> Self {
-        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, rim_applied: false, spring: None, thrust: None, ml_new: None, layout: None, kin: None }
+        Geometry { kind: SuspKind::None, low: None, up: None, strut_top: None, hinge: None, steer: None, coil: None, hub_mass: 0.0, static_camber: 0.0, toe_out_linear: 0.0, rim_offset: 0.0, rim_applied: false, spring: None, thrust: None, ml_new: None, ml_new_pts: None, layout: None, kin: None }
     }
     /// Kingpin (steering) axis at rest, left-wheel convention: lower ball
     /// joint -> upper ball joint / strut top. None for a rigid or unknown
@@ -729,6 +733,7 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
                 }
                 if lo.len() >= 2 && up.len() >= 2 {
                     g.ml_new = Some((closest_mid(lo[0].0, lo[0].1, lo[1].0, lo[1].1), closest_mid(up[0].0, up[0].1, up[1].0, up[1].1)));
+                    g.ml_new_pts = Some([lo[0], lo[1], up[0], up[1]]);
                 }
             }
             5 => {
