@@ -5690,6 +5690,13 @@ impl RigCar {
                 h[2] = (h[3] + h[2]) * 0.5;
                 h[3] = h[2];
             }
+            // EVOVIEW_AERO_DH="df,dr" (diagnostic): mm added to the front /
+            // rear points' map heights (the maps read at another ride)
+            if let Some(dh) = aero_dh() {
+                for (i, hi) in h.iter_mut().enumerate() {
+                    *hi += if i < np.div_ceil(2) && np > 1 { dh[0] } else { dh[1] };
+                }
+            }
             self.aero_dbg = [h[0], h[if np > 2 { 2 } else { np - 1 }]];
             if self.aero_pt.len() != np {
                 self.aero_pt = vec![[0.0; 2]; np];
@@ -5914,6 +5921,16 @@ impl RigCar {
         }
         Some([0.5 * (h[0] + h[1]), 0.5 * (h[2] + h[3])])
     }
+}
+
+/// EVOVIEW_AERO_DH="df,dr": a diagnostic, mm added to the body maps' front /
+/// rear heights (aero_game); unset = none
+fn aero_dh() -> Option<[f32; 2]> {
+    static V: std::sync::OnceLock<Option<[f32; 2]>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let v: Vec<f32> = crate::envc::var("EVOVIEW_AERO_DH").ok()?.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (v.len() == 2).then(|| [v[0], v[1]])
+    })
 }
 
 /// EVOVIEW_EXPL_PATCH_AXIS=lon / lat: a diagnostic keeping only the pitch
@@ -7033,6 +7050,22 @@ fn circle_run(rc: &mut RigCar, g: &Ground, acc: &mut f32, radius: f32, hold: Opt
         if trace && k % (n_sub * 10) == 0 {
             println!("CIRCLETRACE R {radius:.0}{} t {t:.1} target {:.0} km/h at {a_t:.2} g | {:.1} km/h gear {} rpm {:.0} thr {thr:.2} brk {brk:.2} | d {d:+.2} m psi {:+.2} deg kappa {kappa:.4} / {kappa_t:.4} steer {:.2} deg beta {beta:+.1} | ay {:.2} acc {:.2} g alpha F {:+.1} R {:+.1} chatter {:.3} / {:.3} g",
                 if hold.is_some() { " held" } else { "" }, v_t * 3.6, s.kmh, rc.gear, rc.rpm, psi.to_degrees(), s.steer, s.ay, s.ay_acc, s.af, s.ar, s.chat[0], s.chat[1]);
+            // EVOVIEW_PAD_CIRCLE_TYRES=1 (diagnostic): each tyre's load, side
+            // force, peak friction D(Fz), grip chain, use of D x grip, slip
+            // angle and core temperature, and the aero loads / map heights
+            if crate::envc::var_os("EVOVIEW_PAD_CIRCLE_TYRES").is_some() {
+                let u: Vec<String> = (0..4).map(|k| {
+                    let c = &rc.c[k];
+                    let dy = rc.tyre[k / 2].as_ref().map_or(f32::NAN, |t| t.d_y(c.fz));
+                    let core = rc.therm[k].as_ref().map_or(f64::NAN, |th| th.core);
+                    format!("k{k} fz {:.0} fy {:.0} fx {:.0} D {:.3} grip {:.3} util {:.2} a {:+.2} T {:.0}", c.fz, c.fy, c.fx, dy, c.grip,
+                        (c.fy * c.fy + c.fx * c.fx).sqrt() / (dy * c.fz * c.grip).max(1.0), c.alpha.to_degrees(), core)
+                }).collect();
+                let rt = rc.rot().transpose();
+                let (af, at) = (rt * (rc.aero_hold[0].0 + rc.aero_hold[1].0), rt * (rc.aero_hold[0].1 + rc.aero_hold[1].1));
+                println!("CIRCLETYRES R {radius:.0}{} t {t:.1} {:.1} km/h ay {:.2} | {} | aero down {:.0} drag {:.0} N pitch {:+.0} N m at map {:.1} / {:.1} mm",
+                    if hold.is_some() { " held" } else { "" }, s.kmh, s.ay, u.join(" | "), -af.y, af.z, at.x, rc.aero_dbg[0], rc.aero_dbg[1]);
+            }
         }
         win.push_back(s);
         if win.len() > 20 {

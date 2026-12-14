@@ -352,3 +352,39 @@ fn rodsall_bodies() {
     }
     println!("RODSALL-BODIES: {n} strut cars checked");
 }
+
+/// `cargo test --release rodsall_toe_table -- --ignored --nocapture`
+/// (diagnostic): each car's right-hand wheels' toe-in and camber (deg) by
+/// the game's joints (game_pose) at travel -90..+90 mm from the design
+/// point, the rack straight - to set the setup's toe / camber against the
+/// design pose and the rest pose (the static audit's travel).
+#[test]
+#[ignore]
+fn rodsall_toe_table() {
+    let (pkg, cars) = fleet();
+    for car in &cars {
+        let Ok(mut vfs) = crate::load::package_vfs(&pkg, car, None) else { continue };
+        let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
+        let rc = new_rig(&p);
+        for k in [0usize, 2] {
+            let href = rc.anchor[k] - rc.cg_local;
+            let Some(rpr) = game_rpr(&p, href, k) else { continue };
+            let side = if href.x > 0.0 { -1.0 } else { 1.0 };
+            let row: Vec<String> = (-9..=9).map(|i| {
+                let y = i as f32 * 0.01;
+                game_pose(&p, href, k, y, 0.0, rpr).map_or("nan,nan".into(), |(yaw, cam)| format!("{:.3},{:.3}", (side * yaw).to_degrees(), cam.to_degrees()))
+            }).collect();
+            println!("TOETAB {car} {k} {}", row.join(" "));
+            // the toe at the design point with toe_out_linear as set, 0, negated
+            let ax = k / 2;
+            let lin = p.align_design[ax].map_or(p.geo[ax].toe_out_linear, |a| a.1);
+            let cam = p.align_design[ax].map_or(p.geo[ax].static_camber, |a| a.0);
+            let at = |l: f32| {
+                let mut q = p.clone();
+                q.align_design[ax] = Some((cam, l));
+                game_pose(&q, href, k, 0.0, 0.0, rpr).map_or(f32::NAN, |(yaw, _)| (side * yaw).to_degrees())
+            };
+            println!("TOELIN {car} {k} lin {lin:.6} toe {:.3} / {:.3} / {:.3} (as set / 0 / negated)", at(lin), at(0.0), at(-lin));
+        }
+    }
+}
