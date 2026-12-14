@@ -386,6 +386,15 @@ impl Collider {
                 p.touching = false;
                 continue;
             }
+            // we were just put back: a ghost to every car until the hold is
+            // out and none overlaps us (carreset::ResetGhost)
+            if me.reset_ghost.on() {
+                if sat(&mine.obb(0.0), &b.obb(0.0), 0.0).is_some() {
+                    me.reset_ghost.overlapping();
+                }
+                p.touching = false;
+                continue;
+            }
             if p.ghost.is_some() {
                 if sat(&mine.obb(0.3), &b.obb(0.3), 0.0).is_some() {
                     p.clear = 0.0;
@@ -466,7 +475,7 @@ impl Collider {
                 let stale = now_s.map_or(true, |n| (n - h.t).abs() > 1.0);
                 // we saw this contact ourselves: our own push stands
                 let own = p.as_ref().and_then(|p| p.own).map_or(false, |t| self.t - t < OWN_WINDOW);
-                let ghost = p.as_ref().map_or(true, |p| p.ghost.is_some() || (me_pits && p.pits));
+                let ghost = me.reset_ghost.on() || p.as_ref().map_or(true, |p| p.ghost.is_some() || (me_pits && p.pits));
                 let eff = (!stale && !own && !ghost).then(|| hit_effect(&mine, p.as_ref().and_then(|p| p.body.as_ref()), &h)).flatten();
                 match (eff, p) {
                     (Some((dv, dr)), Some(p)) => {

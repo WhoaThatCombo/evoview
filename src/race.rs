@@ -598,6 +598,13 @@ impl Race {
                     continue;
                 }
                 let Some((nrm, depth, cp)) = overlap(a, b) else { continue };
+                // a car just put back is a ghost to the others until clear
+                // of them (carreset::ResetGhost, 20261209 collision mode 1)
+                if a.reset_ghost.on() || b.reset_ghost.on() {
+                    a.reset_ghost.overlapping();
+                    b.reset_ghost.overlapping();
+                    continue;
+                }
                 let (ma, mb) = (a.mass_kg(), b.mass_kg());
                 let (wa, wb) = (mb / (ma + mb), ma / (ma + mb));
                 let rel = b.vel() - a.vel();

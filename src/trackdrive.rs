@@ -1004,6 +1004,8 @@ pub struct TrackDrive {
     /// how many times the car has been placed (place_from): the force
     /// feedback fades back in after each (ffb::Ffb::start_fade_in)
     pub placed: u32,
+    /// after a placement: no contacts with other cars (carreset::ResetGhost)
+    pub reset_ghost: crate::carreset::ResetGhost,
     // state
     pub pos: Vec3,
     pub yaw: f32,
@@ -1135,6 +1137,7 @@ impl TrackDrive {
             snd: SoundState::default(),
             mz_front: 0.0,
             placed: 0,
+            reset_ghost: Default::default(),
             rig: None,
             phys,
         };
@@ -1277,7 +1280,9 @@ impl TrackDrive {
         // the rigid-body car square to the ground under its corners, as
         // the game's Car::forcePosition (EVOVIEW_PLACE_OLD=1: level)
         let tilt = if place_old() { None } else { ground_frame(&self.ground, self.pos, yaw, self.footprint(), self.slot.centres.map(|c| (c.x, c.z))) };
+        let first = self.placed == 0;
         if let Some((rc, acc)) = self.rig.as_mut() {
+            let live = rc.engine_live();
             match tilt {
                 Some((o, q)) => {
                     self.pos = o;
@@ -1285,8 +1290,13 @@ impl TrackDrive {
                 }
                 None => rc.place(self.pos, yaw),
             }
+            // the rest of the game's reset wrapper (carreset.rs): neutral,
+            // brakes and tyres, the engine, the chassis boxes' hold
+            rc.reset_wrapper((!first).then_some(live));
             *acc = 0.0;
         }
+        // a ghost to the other cars for 2 s (carreset::ResetGhost)
+        self.reset_ghost.reset();
         self.sync_rig();
         self.placed = self.placed.wrapping_add(1);
         true
@@ -1475,6 +1485,8 @@ impl TrackDrive {
         let dp = Vec3::new(dp.x, 0.0, dp.z);
         let dv = Vec3::new(dv.x, 0.0, dv.z);
         if let Some((rc, _)) = self.rig.as_mut() {
+            // a chassis contact (carreset::BoxGate)
+            rc.chassis_contact();
             rc.cg += dp;
             rc.v += dv;
             rc.w += Vec3::Y * dr;
@@ -1539,6 +1551,8 @@ impl TrackDrive {
     }
 
     pub fn step(&mut self, c: &Controls, dt: f32) {
+        let speed = self.vel().length();
+        self.reset_ghost.tick(dt, speed);
         if let Some((rc, acc)) = self.rig.as_mut() {
             rc.step(c, dt, &self.ground, acc);
             self.sync_rig();
@@ -2748,8 +2762,11 @@ impl LineDriver {
         if td.vx.abs() < 2.0 && td.gear >= 0 && c.throttle > 0.25 && c.brake == 0.0 && self.vcap > 8.0 {
             c.throttle = c.throttle.max(0.8);
         }
-        // pushing but not moving (nose in a wall, beached): back out
-        if c.throttle > 0.25 && td.vx.abs() < 1.0 {
+        // pushing but not moving (nose in a wall, beached): back out. Not
+        // while the engine is dead (a reset stops it and the starter takes
+        // ~0.8 s to bring it back: carreset.rs)
+        let live = td.rig.as_ref().map_or(true, |(rc, _)| rc.engine_live());
+        if c.throttle > 0.25 && td.vx.abs() < 1.0 && live {
             self.stuck += dt;
             if self.stuck > 1.0 {
                 self.stuck = 0.0;

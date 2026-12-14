@@ -158,6 +158,7 @@ mod traffic;
 mod evophys;
 mod damage;
 mod rigcar;
+mod carreset;
 mod rigode;
 mod rigwish;
 mod groundode;
