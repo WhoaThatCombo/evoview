@@ -454,8 +454,9 @@ pub struct RigCar {
     /// what the rack is made of at each front tyre evaluation (ffbxc;
     /// EVOVIEW_FFBXC_DUMP=<file> records it for the FFB curves)
     pub(crate) rack_rec: Option<Vec<RackRec>>,
-    /// EVOVIEW_HUB_TORQUE_OLD=1: a driven wheel's hub takes the whole moment
-    /// of its road-plane force, as before (see `hub_moment_split`)
+    /// a driven wheel's hub takes the whole moment of its road-plane force,
+    /// as main (the default; EVOVIEW_HUB_TORQUE_GAME=1: the game's split,
+    /// `hub_moment_split`)
     pub(crate) hub_torque_old: bool,
     /// the wheel frame's turn about the hub's nose, radians per axle: the
     /// game's susp+0xa8 (20261209 FUN_1426ac6c0 / DW FUN_1426a2860: minus
@@ -4178,7 +4179,8 @@ impl RigCar {
                         // (the force at the contact). So a driven wheel's
                         // Fx x R is reacted inboard, as through a drive
                         // shaft, and never reaches the linkage.
-                        // EVOVIEW_HUB_TORQUE_OLD=1: all on the hub
+                        // Opt-in (EVOVIEW_HUB_TORQUE_GAME=1, see
+                        // hub_torque_old); by default all on the hub
                         let f_road = wf * hub_fx + wl * hub_fy;
                         let driven = shares[k] > 0.0 && !self.hub_torque_old;
                         let (th, tc) = hub_moment_split(at - hub, f_road, nf * fz, spin_ax, driven);
@@ -8650,13 +8652,16 @@ pub(crate) struct SplitRec {
     pub t_chassis: Vec3,
 }
 
-/// EVOVIEW_HUB_TORQUE_OLD=1: a driven wheel's hub takes the whole moment of
-/// its tyre's road-plane force (the force at the contact), as before; the
-/// game (tyre force mode 2, FUN_14261c810) puts the part about the spin
-/// axis on the chassis
+/// EVOVIEW_HUB_TORQUE_GAME=1: the game's split (tyre force mode 2,
+/// FUN_14261c810): a driven wheel's moment about its spin axis goes on the
+/// chassis. Off by default (the hub takes the whole
+/// moment - the force at the contact - as main): with it the Mini JCW 1990
+/// held on its brakes on restxc's bank / warp / slope never comes to rest
+/// (the slope oscillation grows, tau -3 s), so something in evoview's held
+/// driven wheel at rest is not yet the game's (see PHYSICS_PARITY.md)
 fn hub_torque_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_HUB_TORQUE_OLD").is_ok_and(|v| v != "0"))
+    *V.get_or_init(|| !crate::envc::var("EVOVIEW_HUB_TORQUE_GAME").is_ok_and(|v| v != "0"))
 }
 
 /// EVOVIEW_DRIVEN_LATCH_OLD=1: a driven wheel keeps its lock latch on the
