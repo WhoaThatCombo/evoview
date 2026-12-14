@@ -457,6 +457,11 @@ pub struct RigCar {
     /// EVOVIEW_HUB_TORQUE_OLD=1: a driven wheel's hub takes the whole moment
     /// of its road-plane force, as before (see `hub_moment_split`)
     pub(crate) hub_torque_old: bool,
+    /// the wheel frame's turn about the hub's nose, radians per axle: the
+    /// game's susp+0xa8 (20261209 FUN_1426ac6c0 / DW FUN_1426a2860: minus
+    /// basic_data staticCamber; the setup's static_camber f5 overwrites it,
+    /// FUN_142231810 -> Sept susp+0x98)
+    pub(crate) frame_camber: [f32; 2],
     /// each rods / ODE corner's road-plane force split (squatxc), when Some
     pub(crate) split_rec: Option<Vec<SplitRec>>,
     brakes: Brakes,
@@ -1639,6 +1644,7 @@ impl RigCar {
             ffb_flat_old: crate::envc::var("EVOVIEW_FFB_FLAT_OLD").map_or(false, |v| v == "1"),
             rack_rec: crate::envc::var_os("EVOVIEW_FFBXC_DUMP").map(|_| Vec::new()),
             hub_torque_old: hub_torque_old(),
+            frame_camber: [0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians()),
             split_rec: None,
             brake_heat: {
                 let air = env_t("EVOVIEW_AIR_T", 25.0);
@@ -3734,7 +3740,8 @@ impl RigCar {
             // hub body turned by its static camber about its nose)
             let spin_ax = match kn {
                 Some(kn) => {
-                    let (sc, cc) = (if k % 2 == 1 { cb } else { -cb }).sin_cos();
+                    let fc = self.frame_camber[ax];
+                    let (sc, cc) = (if k % 2 == 1 { fc } else { -fc }).sin_cos();
                     kn.rot * Vec3::X * cc - kn.rot * Vec3::Y * sc
                 }
                 None => lat,
