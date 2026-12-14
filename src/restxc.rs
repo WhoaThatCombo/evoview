@@ -90,6 +90,10 @@ fn run(p: &crate::carphys::Physics, name: &str, ground: &Ground, secs: f32, mut 
     // (no auto box: a held brake at rest would select reverse)
     rc.auto_box = false;
     place_on(&mut rc, name);
+    // (diagnostic) EVOVIEW_REST_REC=1: keep the tyre steps' records
+    if crate::envc::var_os("EVOVIEW_REST_REC").is_some() {
+        rc.tyre_rec = Some(Vec::new());
+    }
     let mut acc = 0.0;
     let ctl = Controls { brake: 1.0, ..Default::default() };
     let n = (secs / DT).round() as usize;
@@ -191,6 +195,11 @@ fn restxc_diag() {
             }
             if i % k_every != 0 {
                 return;
+            }
+            if let Some(recs) = rc.tyre_rec.as_ref() {
+                for r in recs.iter().filter(|r| r.t > t - DT * 0.999 - 1e-4) {
+                    println!("REC t {:.4} k {} vl {:+.4} vt {:+.4} w0 {:+.3} w1 {:+.3} L {}{} fz {:.0} fx_m {:+.0} fx {:+.0} brake {:.0} iw {:.2} k_rad {:.0} sr0 {:+.5} sr1 {:+.5}", r.t, r.k, r.vl, r.vt, r.w0, r.w1, r.latch0 as u8, r.latch1 as u8, r.fz, r.fx_m, r.fx, r.brake, r.iw, r.k_rad, r.sr0, r.sr1);
+                }
             }
             let r = rc.rot();
             let vl = r.transpose() * rc.v;
@@ -594,4 +603,54 @@ fn restxc_buzz_game() {
     }
     println!("BUZZGAME {n_cyc} cars where the game's step has a limit cycle over 0.001 m/s; mismatches {bad:?}");
     assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// (diagnostic) how much of a force on a hub's patch the 30-iteration
+/// QuickStep leaves in the hub's own motion against the chassis: each car
+/// (EVOVIEW_XCHECK_CARS) parked on the flat on its brakes for 2 s, then per
+/// corner one 3 ms world step with 1 kN along the car at the patch, at 30
+/// iterations (the game's) and at 2000 (converged); prints the hub's speed
+/// at the patch against the chassis along the force (m/s per kN) and the
+/// low-speed hold's loop gain on it, 0.7 x 0.035 x radial rate x that
+#[test]
+#[ignore]
+fn restxc_leak() {
+    let (pkg, cars) = fleet();
+    for car in &cars {
+        let Ok(mut vfs) = crate::load::package_vfs(&pkg, car, None) else { continue };
+        let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
+        let g = ground_of(|_x, _z| 0.0);
+        let mut rc = run(&p, "flat", &g, 2.0, |_t, _rc| {});
+        let fw = rc.rot() * Vec3::Z;
+        let mut s = String::new();
+        for k in 0..4 {
+            let Some(at) = rc.c[k].contact else { continue };
+            let kt = rc.c[k].tyre_k;
+            let Some(l) = rc.links.as_mut() else { continue };
+            let f = fw * 1000.0;
+            let (v30, w30) = l.leak_test(k, at, f, DT, 30);
+            let (vc, wc) = l.leak_test(k, at, f, DT, 2000);
+            let r = rc.rot().transpose();
+            s += &format!(" [{} along {:+.4} / {:+.4} gain {:.2} / {:.2} | v {:+.4} {:+.4} {:+.4} w {:+.3} {:+.3} {:+.3}]",
+                ["FR", "FL", "RR", "RL"][k], v30.dot(fw), vc.dot(fw), 0.7 * 0.035 * kt * v30.dot(fw) / 1000.0, 0.7 * 0.035 * kt * vc.dot(fw) / 1000.0,
+                (r * v30).x, (r * v30).y, (r * v30).z, (r * w30).x, (r * w30).y, (r * w30).z);
+            let _ = wc;
+        }
+        println!("LEAK {car}{s}");
+        if crate::envc::var_os("EVOVIEW_LEAK_GEO").is_some() {
+            for ax in 0..2 {
+                let ge = &p.geo[ax];
+                println!("LEAKGEO {car} axle {ax} {:?} low {:?} up {:?} steer {:?} coil {:?} hub {:.1} kg", ge.kind, ge.low, ge.up, ge.steer, ge.coil, ge.hub_mass);
+            }
+            // the travel mode: an upward kN at each hub centre, converged
+            let up = rc.rot() * Vec3::Y;
+            for k in 0..4 {
+                let hub = rc.links.as_ref().map(|l| l.kin()[k].hub).unwrap();
+                let l = rc.links.as_mut().unwrap();
+                let (v, w) = l.leak_test(k, hub, up * 1000.0, DT, 2000);
+                let r = rc.rot().transpose();
+                println!("LEAKUP {car} {k} hub v {:+.4} {:+.4} {:+.4} w {:+.3} {:+.3} {:+.3} (pitch per travel {:+.2} rad/m)", (r * v).x, (r * v).y, (r * v).z, (r * w).x, (r * w).y, (r * w).z, (r * w).x / (r * v).y);
+            }
+        }
+    }
 }
