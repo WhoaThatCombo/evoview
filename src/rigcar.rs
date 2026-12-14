@@ -465,6 +465,10 @@ pub struct RigCar {
     mass_full: f32,
     inertia_full: Vec3,
     fuel_mass_set: f32,
+    /// the fuel body's once-a-second re-mass (FuelTank); None: the tank's
+    /// load-time mass and place only (EVOVIEW_FUEL_TANK_OLD=1, AC1 cars,
+    /// EVOVIEW_FUEL_TANK=0, the EVOVIEW_RIG_ODE=1 rig)
+    pub(crate) fuel_tank: Option<FuelTank>,
     /// the steer-brake controller's torque last step (+ RR, - RL)
     pub steer_brake_t: f32,
     /// rear-wheel steer (rad, ours: + as the fronts' +) from the 4WS
@@ -663,6 +667,53 @@ impl FlexBar {
 /// the main one, the game's hinge angle negated), the spring and damper
 /// implicit. Gyroscopic coupling of the twist is left out.
 /// EVOVIEW_EXPL_TORSION=0: one rigid chassis, as before.
+/// The fuel tank as the game keeps it: a body of its own (a 0.5 m box at
+/// the chassis origin + GeneralCarData tankPosition, welded to the main
+/// chassis body; 20260907 0x14221e010, 20261209 car+0x358) whose mass the
+/// car sets once a second (20261209 FUN_14247ebd0, 20260907 FUN_14223b220:
+/// when the session clock is more than 1000 ms past the last update - the
+/// chassis bodies to totalMass less the hubs (+ car+0x9218 / Dec +0x9088,
+/// the server's ballast, 0 here), the tank to max(fuel L x kgPerLiter,
+/// 0.1) kg). So the car's centre of mass and inertia follow the fuel.
+/// On the rods (rigwish) the tank is that welded ODE body (Links::set_fuel);
+/// off them the one body's centre of mass, mass and inertia are the
+/// chassis + corner bodies + tank recomputed (composite), the body's frame
+/// moved with its centre of mass. EVOVIEW_FUEL_TANK_OLD=1: the tank's
+/// load-time mass at its place, the burn taking mass and inertia off in
+/// proportion (as before).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FuelTank {
+    /// the chassis origin (mesh frame) and the tank from it (body frame)
+    pub origin: Vec3,
+    pub tank: Vec3,
+    /// what the body carries besides the fuel, kg, and the corner bodies'
+    /// first moment (kg m) and per-axis second moments (y^2 + z^2, x^2 +
+    /// z^2, x^2 + y^2; kg m^2) about the origin (explicit integrator)
+    pub m_rest: f32,
+    pub s1: Vec3,
+    pub s2: Vec3,
+    /// the chassis box's own principal inertia (about the origin)
+    pub i_box: Vec3,
+    /// the tank's mass now (kg) and seconds since it was set
+    pub kg: f32,
+    timer: f32,
+}
+
+impl FuelTank {
+    /// The body with `kg` in the tank: (centre of mass from the chassis
+    /// origin, principal inertia about it). The products of inertia (the
+    /// tank's y-z offset) are left out: evoview's chassis takes principal
+    /// moments.
+    pub fn composite(&self, kg: f32) -> (Vec3, Vec3) {
+        let t2 = |d: Vec3| Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y);
+        let m = self.m_rest + kg;
+        let c = (self.s1 + self.tank * kg) / m;
+        let b = crate::rigwish::FUEL_BOX;
+        let i = self.i_box + self.s2 + Vec3::splat(kg / 12.0 * 2.0 * b * b) + kg * t2(self.tank) - m * t2(c);
+        (c, i)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExplTwist {
     /// N m / deg, N m s / deg
@@ -945,6 +996,9 @@ impl RigCar {
         // EVOVIEW_STRUT_MASS_CG=1: at the chassis' centre of mass, as before
         // (the 935's and the 964's fronts 1 % of the weight light)
         let explicit = !crate::rigwish::Links::enabled() || p.geo.iter().any(|g| g.kind == crate::carphys::SuspKind::Strut);
+        // (the corner bodies' first and second moments about the chassis
+        // origin, for the tank's re-mass: FuelTank)
+        let (mut s1, mut s2) = (Vec3::ZERO, Vec3::ZERO);
         let corner_shift = if explicit && !hub_old && m_strut > 0.0 && !strut_mass_cg_old() {
             let extra = [0, 1].map(|ax| match p.geo[ax].kind {
                 crate::carphys::SuspKind::Strut => 0.2 * hub_data(ax),
@@ -956,7 +1010,9 @@ impl RigCar {
                 let d = Vec3::new(centres[k].x - cg_local.x, p.base_y[k / 2], centres[k].z - cg_local.z);
                 sum += d * extra[k / 2];
                 inertia += extra[k / 2] * Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y);
+                s2 += extra[k / 2] * Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y);
             }
+            s1 = sum;
             let sh = sum / mass;
             inertia -= mass * Vec3::new(sh.y * sh.y + sh.z * sh.z, sh.x * sh.x + sh.z * sh.z, sh.x * sh.x + sh.y * sh.y);
             sh
@@ -972,6 +1028,14 @@ impl RigCar {
             let d = p.tank;
             let mu = (mass - m_fuel) * m_fuel / mass;
             inertia += Vec3::splat(m_fuel / 24.0) + mu * Vec3::new(d.y * d.y + d.z * d.z, d.x * d.x + d.z * d.z, d.x * d.x + d.y * d.y);
+        }
+        // the tank re-massed once a second (FuelTank): the same body at
+        // load, its inertia from the one composite formula (the old sum
+        // above leaves out the corner bodies' and tank's cross term)
+        let tank_live = fuel_tank_on() && !fuel_tank_old() && p.ac1.is_none() && p.mass_dry > 0.0 && !crate::rigode::OdeRig::enabled();
+        let mut fuel_tank = tank_live.then(|| FuelTank { origin: Vec3::ZERO, tank: p.tank, m_rest: mass - m_fuel, s1, s2, i_box: inertia_box, kg: m_fuel, timer: 0.0 });
+        if let Some(ft) = fuel_tank.as_ref() {
+            inertia = ft.composite(m_fuel).1;
         }
         // the front's share of the sprung weight with the tank (and the
         // corner bodies) in
@@ -1037,6 +1101,10 @@ impl RigCar {
         }
         // the design points hang from the chassis origin; the body's centre
         // of mass is the chassis + tank one
+        let origin_local = cg_local;
+        if let Some(ft) = fuel_tank.as_mut() {
+            ft.origin = origin_local;
+        }
         cg_local += tank_shift + corner_shift;
         rest_h += tank_shift.y + corner_shift.y;
         if corner_shift != Vec3::ZERO {
@@ -1044,7 +1112,7 @@ impl RigCar {
         }
         // the game's chassis body origin (its own centre of mass, without
         // the fuel body or the corner bodies) from this body's centre of mass
-        let origin_off = if chassis_origin_old() { Vec3::ZERO } else { -(tank_shift + corner_shift) };
+        let mut origin_off = if chassis_origin_old() { Vec3::ZERO } else { -(tank_shift + corner_shift) };
         if m_fuel > 0.0 {
             println!("RIG fuel tank: {m_fuel:.1} kg at {:?} -> centre of mass moved {:?} m, inertia {inertia:?}", p.tank, tank_shift);
         }
@@ -1061,7 +1129,12 @@ impl RigCar {
         let gears = if p.gears.is_empty() { vec![3.2, 2.1, 1.5, 1.2, 1.0, 0.85] } else { p.gears.clone() };
         let mut links = crate::rigwish::Links::enabled()
             .then(|| {
-                let l = crate::rigwish::Links::new(mass, inertia, m_unsprung, [&p.geo[0], &p.geo[1]], &centres, cg_local, x_ref, mr, radius, p.chassis_torsion, -(tank_shift + corner_shift), m_fuel, inertia_box);
+                // with the live tank the fuel is a welded body of its own
+                // and the main body sits at the chassis origin
+                let l = match fuel_tank {
+                    Some(_) => crate::rigwish::Links::new(mass, inertia, m_unsprung, [&p.geo[0], &p.geo[1]], &centres, origin_local + corner_shift, x_ref, mr, radius, p.chassis_torsion, -corner_shift, m_fuel, inertia_box, Some(p.tank)),
+                    None => crate::rigwish::Links::new(mass, inertia, m_unsprung, [&p.geo[0], &p.geo[1]], &centres, cg_local, x_ref, mr, radius, p.chassis_torsion, -(tank_shift + corner_shift), m_fuel, inertia_box, None),
+                };
                 if l.is_none() {
                     println!("RIG links: not double wishbones front and rear ({:?} / {:?}, rear points {}): the explicit integrator", p.geo[0].kind, p.geo[1].kind, match p.geo[1].layout.as_deref() {
                         Some(crate::carphys::Layout::MultiLink(r)) => format!("{} rods", r.len()),
@@ -1080,6 +1153,14 @@ impl RigCar {
         // height. (Without the rods: the setup's own, at rest, with the
         // geometry's first-order gains about it.)
         let links_none = links.is_none();
+        // on the rods with the live tank the rig's body is the main chassis
+        // body: its centre is the chassis origin (the fuel body carries the
+        // tank's mass and place)
+        if !links_none && fuel_tank.is_some() {
+            cg_local -= tank_shift;
+            rest_h -= tank_shift.y;
+            origin_off = if chassis_origin_old() { Vec3::ZERO } else { -corner_shift };
+        }
         // off the rods: the chassis' twist (ExplTwist) - the main body's
         // share from the design points' z against the chassis origin, the
         // second body's roll inertia (1 - share) of the chassis box plus
@@ -1368,6 +1449,7 @@ impl RigCar {
             mass_full: mass,
             inertia_full: inertia,
             fuel_mass_set: p.fuel_l,
+            fuel_tank,
             steer_brake_t: 0.0,
             rear_steer: 0.0,
             rear_steer_pk: [0.0; 2],
@@ -1607,6 +1689,14 @@ impl RigCar {
             *acc -= DT;
             self.controls(ctl, DT);
             self.t += DT;
+            // the tank's re-mass, once a second (FuelTank)
+            if let Some(ft) = self.fuel_tank.as_mut() {
+                ft.timer += DT;
+                if ft.timer > 1.0 {
+                    ft.timer = 0.0;
+                    self.fuel_remass();
+                }
+            }
             if crate::envc::var_os("EVOVIEW_RIG_LOG").is_some() && self.t >= self.next_log {
                 self.next_log = self.t + crate::envc::var("EVOVIEW_RIG_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1f32);
                 let c = &self.c;
@@ -4790,7 +4880,7 @@ impl RigCar {
         let kpl = self.phys.kg_per_l.max(0.3);
         let burn = rate as f64 * (rpm as f64 * 0.1407).abs() * cm as f64 * torque as f64 * dt as f64 * 0.001 / kpl as f64 / 32000.0;
         self.fuel_l = (self.fuel_l as f64 - burn).max(0.0) as f32;
-        if self.fuel_mass_set - self.fuel_l >= 0.1 {
+        if self.fuel_tank.is_none() && self.fuel_mass_set - self.fuel_l >= 0.1 {
             self.refuel(0.0);
         }
     }
@@ -4892,11 +4982,73 @@ impl RigCar {
     pub fn refuel(&mut self, l: f32) {
         self.fuel_l = (self.fuel_l + l).max(0.0);
         self.fuel_mass_set = self.fuel_l;
+        // the live tank takes it at its next once-a-second update
+        if self.fuel_tank.is_some() {
+            return;
+        }
         let m = (self.mass_full - (self.fuel0 - self.fuel_l) * self.phys.kg_per_l.max(0.3)).max(100.0);
         self.inertia = self.inertia_full * (m / self.mass_full);
         self.mass = m;
         if let Some(l) = self.links.as_mut() {
             l.set_mass(m, self.inertia);
+        }
+    }
+
+    /// The tank's update (FuelTank; 20261209 FUN_14247ebd0): its mass to
+    /// max(fuel L x kgPerLiter, 0.1) kg - on the rods the welded fuel
+    /// body's, off them the one body's centre of mass, mass and inertia,
+    /// its frame moved with the centre of mass (the mesh origin, the hubs'
+    /// anchors and the chassis origin stay where they are).
+    pub(crate) fn fuel_remass(&mut self) {
+        let Some(mut ft) = self.fuel_tank else { return };
+        let kg = (self.fuel_l * self.phys.kg_per_l).max(crate::rigwish::FUEL_MIN);
+        ft.kg = kg;
+        let (c, i) = ft.composite(kg);
+        match self.links.as_mut().filter(|l| l.fuel_body().is_some()) {
+            Some(l) => l.set_fuel(kg),
+            _ => {
+                let delta = ft.origin + c - self.cg_local;
+                let dw = self.rot() * delta;
+                self.cg += dw;
+                self.v += self.w.cross(dw);
+                self.cg_local += delta;
+                self.rest_h += delta.y;
+                if !chassis_origin_old() {
+                    self.origin_off -= delta;
+                }
+                if let Some(t) = self.twist.as_mut() {
+                    t.h -= delta;
+                    t.i_f = (i.z - t.i_r).max(0.1 * i.z);
+                }
+            }
+        }
+        self.mass = ft.m_rest + kg;
+        self.inertia = i;
+        self.fuel_tank = Some(ft);
+        if crate::envc::var_os("EVOVIEW_FUEL_LOG").is_some() {
+            let (cm, m) = self.chassis_cm();
+            println!("FUEL t {:.1} fuel {:.2} L {kg:.2} kg | chassis {m:.1} kg, centre of mass from the chassis origin {:+.1} {:+.1} {:+.1} mm, inertia {:.0} {:.0} {:.0} kg m^2", self.t, self.fuel_l, cm.x * 1000.0, cm.y * 1000.0, cm.z * 1000.0, i.x, i.y, i.z);
+        }
+    }
+
+    /// (tests, pits) the tank set to `l` litres and re-massed now
+    pub(crate) fn set_fuel_now(&mut self, l: f32) {
+        self.fuel_l = l.max(0.0);
+        self.fuel_mass_set = self.fuel_l;
+        self.fuel_remass();
+    }
+
+    /// The chassis' centre of mass (body frame, from the game's chassis
+    /// origin) and mass: on the rods the main, second and fuel bodies, off
+    /// them the one body (with the corner bodies it carries).
+    pub(crate) fn chassis_cm(&self) -> (Vec3, f32) {
+        match (self.links.as_ref(), self.fuel_tank.as_ref()) {
+            (Some(l), Some(_)) if l.fuel_body().is_some() => {
+                let (m, p) = l.chassis_centre();
+                (self.rot().transpose() * (p - self.cg) - self.origin_off, m)
+            }
+            (_, Some(ft)) => (self.cg_local - ft.origin, self.mass),
+            _ => (-self.origin_off, self.mass),
         }
     }
 
@@ -5346,6 +5498,13 @@ fn strut_mass_cg_old() -> bool {
 /// (fuel and corner bodies in), not the game's chassis body origin.
 fn chassis_origin_old() -> bool {
     crate::envc::var("EVOVIEW_CHASSIS_ORIGIN_OLD").is_ok_and(|v| v != "0")
+}
+
+/// EVOVIEW_FUEL_TANK_OLD=1: the tank's mass and place at load only, the
+/// burn taking mass and inertia off the body in proportion (no re-mass of
+/// the tank: the centre of mass stays at the load-time fuel)
+fn fuel_tank_old() -> bool {
+    crate::envc::var("EVOVIEW_FUEL_TANK_OLD").is_ok_and(|v| v != "0")
 }
 
 /// EVOVIEW_FUEL_TANK=0: the fuel at the chassis' centre of mass, inside its
@@ -5821,7 +5980,9 @@ pub fn pad_test(rc: &mut RigCar) {
     if let Some(b) = rc.battery.as_ref() {
         println!("PAD battery: {:.3} of {:.1} kWh used by the end of the launch, pack {:.1} C", b.capacity - b.charge, b.capacity, b.temp);
     }
-    println!("PAD fuel: {:.2} of {:.1} L burnt by the end of the launch ({:.1} s)", rc.fuel0 - rc.fuel_l, rc.fuel0, rc.t);
+    let (cm, cm_m) = rc.chassis_cm();
+    println!("PAD fuel: {:.2} of {:.1} L burnt by the end of the launch ({:.1} s); chassis {cm_m:.1} kg, centre of mass from the chassis origin {:+.1} {:+.1} {:+.1} mm ({})", rc.fuel0 - rc.fuel_l, rc.fuel0, rc.t, cm.x * 1e3, cm.y * 1e3, cm.z * 1e3,
+        rc.fuel_tank.map_or("load-time tank".to_string(), |f| format!("tank {:.2} kg live", f.kg)));
     if rc.diff.mu_temp.n + rc.diff.mu_rpm.n > 0 {
         println!("PAD diff plates after the launch: {:.1} C (thermal mu x {:.3})", rc.diff.temp, if rc.diff.mu_temp.n > 0 { rc.diff.mu_temp.at(rc.diff.temp) } else { 1.0 });
     }
@@ -7928,6 +8089,10 @@ mod suspxc;
 #[cfg(test)]
 #[path = "chassisxc.rs"]
 mod chassisxc;
+
+#[cfg(test)]
+#[path = "fueltankxc.rs"]
+mod fueltankxc;
 
 #[cfg(test)]
 #[path = "suspgeo.rs"]

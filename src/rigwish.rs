@@ -196,6 +196,9 @@ pub struct Links {
     w: World,
     body: BodyId,
     torsion: Option<Torsion>,
+    /// the fuel tank: its own body welded to the main chassis body, and
+    /// where it sits on the main body (its frame) - see Links::new's `tank`
+    fuel: Option<(BodyId, Vec3)>,
     link: [Link; 4],
     /// the trailing arms' bodies (they hang on the chassis; their mass is
     /// taken off the chassis body)
@@ -245,7 +248,18 @@ impl Links {
     /// mass, without the fuel body) from `cg_local`; `m_fuel` / `i_box`:
     /// the fuel's mass and the chassis box's own inertia (for the two
     /// bodies' split).
-    pub fn new(mass: f32, inertia: Vec3, m_unsprung: [f32; 2], geo: [&Geometry; 2], anchor: &[Vec3; 4], cg_local: Vec3, x_static: [f32; 4], mr: [f32; 2], radius: [f32; 2], torsion: (f32, f32), origin: Vec3, m_fuel: f32, i_box: Vec3) -> Option<Links> {
+    ///
+    /// `tank`: Some(GeneralCarData tankPosition) makes the fuel a body of
+    /// its own, as the game's builder does (20260907 0x14221e010: car+0x370,
+    /// a 0.5 m box, fixed to the main chassis body car+0x360 with a joint
+    /// at car+0x380; 20261209 car+0x358 on +0x348): `cg_local` is then the
+    /// chassis origin (the chassis bodies' own centre, no fuel in them),
+    /// the fuel body sits at origin + tank, `m_fuel` on it, and the chassis
+    /// bodies carry `mass` less the fuel on the box's inertia `i_box`. Its
+    /// mass follows the tank once a second (set_fuel). None: the fuel
+    /// folded into the main body, `inertia` its parallel-axis sum (the
+    /// load-time tank, EVOVIEW_FUEL_TANK_OLD=1).
+    pub fn new(mass: f32, inertia: Vec3, m_unsprung: [f32; 2], geo: [&Geometry; 2], anchor: &[Vec3; 4], cg_local: Vec3, x_static: [f32; 4], mr: [f32; 2], radius: [f32; 2], torsion: (f32, f32), origin: Vec3, m_fuel: f32, i_box: Vec3, tank: Option<Vec3>) -> Option<Links> {
         let dw = |g: &Geometry| g.kind == SuspKind::DoubleWishbone && g.low.is_some() && g.up.is_some() && g.steer.is_some();
         let rear_ok = |g: &Geometry| match g.layout.as_deref() {
             Some(Layout::Trailing { top, bottom, .. }) => g.kind == SuspKind::TrailingArm && g.hinge.is_some() && (*top - *bottom).length() > 1e-4,
@@ -460,7 +474,22 @@ impl Links {
             let s = 1.0 - t.share;
             t.rear_mass = Some(((mass - arm_mass - m_fuel).max(1.0) * s, i_box * s));
         }
-        chassis_mass(&mut w, body, torsion.as_ref(), mass - arm_mass, inertia);
+        let fuel = tank.map(|t| {
+            // the fuel body: a 0.5 m box at the chassis origin + tankPosition,
+            // welded to the main body (the fixed joint takes the world's ERP
+            // / CFM, as the torsion's fixed joint)
+            let at = origin + t;
+            let f = box_body(&mut w, m_fuel.max(FUEL_MIN), Vec3::splat(FUEL_BOX), at);
+            let j = w.joint_create_fixed(None);
+            w.joint_attach(j, Some(body), Some(f));
+            w.joint_set_fixed(j);
+            (f, at)
+        });
+        if fuel.is_some() {
+            chassis_mass(&mut w, body, torsion.as_ref(), mass - arm_mass - m_fuel, i_box);
+        } else {
+            chassis_mass(&mut w, body, torsion.as_ref(), mass - arm_mass, inertia);
+        }
         // EVOVIEW_AXLE_TORQUE_REACTION=0: none (the axle's other parts stay)
         let tr_on = crate::envc::var("EVOVIEW_AXLE_TORQUE_REACTION").map_or(true, |v| v != "0");
         let torque_reaction = match geo[1].layout.as_deref().filter(|_| axle.is_some() && tr_on) {
@@ -475,7 +504,7 @@ impl Links {
                 println!("LINK geometry {}: roll centre {:.3} m over the ground, instant centre {:?}", ["front", "rear"][ax], roll_centre(geo[ax], anchor[ax * 2] - cg_local, radius[ax]).0, roll_centre(geo[ax], anchor[ax * 2] - cg_local, radius[ax]).1);
             }
         }
-        Some(Links { w, body, torsion, link, arms, arm_mass, torque_reaction, drive_torque: 0.0, last: (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO) })
+        Some(Links { w, body, torsion, fuel, link, arms, arm_mass, torque_reaction, drive_torque: 0.0, last: (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO) })
     }
 
     /// The chassis body corner k's linkage hangs on.
@@ -553,6 +582,9 @@ impl Links {
         if let Some(r) = self.torsion.as_ref().map(|t| t.rear) {
             self.put(r, cg, q, Vec3::ZERO, Vec3::ZERO);
         }
+        if let Some((f, at)) = self.fuel {
+            self.put(f, cg + q * at, q, Vec3::ZERO, Vec3::ZERO);
+        }
         self.last = (cg, q, Vec3::ZERO, Vec3::ZERO);
     }
 
@@ -565,7 +597,7 @@ impl Links {
     /// every body but the main chassis body, once each
     fn others(&self) -> Vec<BodyId> {
         let mut v: Vec<BodyId> = Vec::new();
-        for b in self.link.iter().map(|l| l.hub).chain(self.arms.iter().copied()).chain(self.torsion.as_ref().map(|t| t.rear)) {
+        for b in self.link.iter().map(|l| l.hub).chain(self.arms.iter().copied()).chain(self.torsion.as_ref().map(|t| t.rear)).chain(self.fuel.map(|f| f.0)) {
             if !v.contains(&b) {
                 v.push(b);
             }
@@ -591,6 +623,35 @@ impl Links {
     /// (the game's two boxes of the same sizes).
     pub fn set_mass(&mut self, mass: f32, inertia: Vec3) {
         chassis_mass(&mut self.w, self.body, self.torsion.as_ref(), mass - self.arm_mass, inertia);
+    }
+
+    /// The fuel body's mass now (the once-a-second update, 20261209
+    /// FUN_14247ebd0 / 20260907 FUN_14223b220: max(fuel L x kgPerLiter,
+    /// 0.1) kg on the 0.5 m box, car+0x358 / +0x370 vt+0x50); the chassis
+    /// bodies keep theirs. No-op without the fuel body.
+    pub fn set_fuel(&mut self, kg: f32) {
+        if let Some((f, _)) = self.fuel {
+            let b = FUEL_BOX as f64;
+            self.w.body_set_mass(f, &Mass::box_total(kg.max(FUEL_MIN) as f64, b, b, b));
+        }
+    }
+
+    /// The fuel body: (its mass, where it sits on the main body, that
+    /// body's frame); None when the fuel is folded into the main body.
+    pub fn fuel_body(&self) -> Option<(f32, Vec3)> {
+        self.fuel.map(|(f, at)| (self.w.bodies[f].mass.mass as f32, at))
+    }
+
+    /// The chassis' centre of mass in the world: the main body, the second
+    /// one and the fuel body (the hubs and arms left out); mass, point.
+    pub fn chassis_centre(&self) -> (f32, Vec3) {
+        let (mut m, mut s) = (0.0f64, glam::DVec3::ZERO);
+        for b in std::iter::once(self.body).chain(self.torsion.as_ref().map(|t| t.rear)).chain(self.fuel.map(|f| f.0)) {
+            let bb = &self.w.bodies[b];
+            m += bb.mass.mass;
+            s += glam::DVec3::new(bb.pos[0], bb.pos[1], bb.pos[2]) * bb.mass.mass;
+        }
+        (m as f32, (s / m.max(1e-9)).as_vec3())
     }
 
     /// The rig's chassis state: when the rig moved it (placing the car, an
@@ -789,6 +850,11 @@ impl Links {
         self.last
     }
 }
+
+/// the fuel body's box side (m) and its least mass (kg): 20261209
+/// FUN_14247ebd0 (DAT_1434916f8 0.5, DAT_143481004 0.1f)
+pub const FUEL_BOX: f32 = 0.5;
+pub const FUEL_MIN: f32 = 0.1;
 
 /// The chassis' mass and inertia on its one body, or split over the two
 /// (see Links::set_mass).

@@ -3319,6 +3319,10 @@ impl Physics {
                 apply_perf_mode(vfs, &mut p, m as usize);
             }
         }
+        // EVOVIEW_FUEL_L=<litres>: a test override of the starting fuel
+        if let Some(v) = crate::envc::var("EVOVIEW_FUEL_L").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| (0.0..=300.0).contains(v)) {
+            p.fuel_l = v;
+        }
         // the fuel the setup carries (EVOVIEW_FUEL_MASS=0: the dry mass, as
         // before). GUESS that totalMass excludes it, as AC1's TOTALMASS does
         if crate::envc::var("EVOVIEW_FUEL_MASS").map_or(true, |v| v != "0") {
