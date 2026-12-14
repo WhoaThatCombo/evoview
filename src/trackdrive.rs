@@ -1004,6 +1004,14 @@ pub struct TrackDrive {
     /// how many times the car has been placed (place_from): the force
     /// feedback fades back in after each (ffb::Ffb::start_fade_in)
     pub placed: u32,
+    /// the rig's wheels at their first rest (two physics steps after the
+    /// first placement, the rods' hubs pulled onto their joints at the
+    /// placement's static travel): each one's frame against the chassis,
+    /// and the mesh's centre less the drawn centre there along the body's
+    /// x and z (mesh space) - wheel_draw draws from them
+    wheel_ref: Option<[(glam::Mat3, Vec3); 4]>,
+    /// the time the rig has been stepped for until then (s)
+    wheel_ref_t: f32,
     /// after a placement: no contacts with other cars (carreset::ResetGhost)
     pub reset_ghost: crate::carreset::ResetGhost,
     // state
@@ -1137,6 +1145,8 @@ impl TrackDrive {
             snd: SoundState::default(),
             mz_front: 0.0,
             placed: 0,
+            wheel_ref: None,
+            wheel_ref_t: 0.0,
             reset_ghost: Default::default(),
             rig: None,
             phys,
@@ -1556,6 +1566,14 @@ impl TrackDrive {
         if let Some((rc, acc)) = self.rig.as_mut() {
             rc.step(c, dt, &self.ground, acc);
             self.sync_rig();
+            // (two physics steps: the rods have pulled the hubs from where
+            // the placement put them onto their joints)
+            if self.wheel_ref.is_none() {
+                self.wheel_ref_t += dt.min(0.1);
+                if self.wheel_ref_t >= 0.006 {
+                    self.wheel_ref = self.wheel_rest();
+                }
+            }
             return;
         }
         let dt = dt.clamp(0.0, 1.0 / 30.0);
@@ -2000,6 +2018,39 @@ impl TrackDrive {
         crate::replayscene::car_matrix(&p, self.slot.offset)
     }
 
+    /// The rig's wheels now as wheel_ref holds them (None without the rig).
+    fn wheel_rest(&self) -> Option<[(glam::Mat3, Vec3); 4]> {
+        let (rc, _) = self.rig.as_ref()?;
+        let rel = rc.wheel_frames_rel();
+        let inv = self.body_flat().inverse();
+        Some([0usize, 1, 2, 3].map(|k| {
+            let d = self.slot.centres[k] - inv.transform_point3(self.wheels[k] + rc.wheel_draw_offset(k));
+            (rel[k], Vec3::new(d.x, 0.0, d.z))
+        }))
+    }
+
+    /// The rig's wheels as the player's car draws them (wheeldraw.rs), in
+    /// our corner order FR FL RR RL. None without the rig.
+    /// EVOVIEW_WHEEL_DRAW_REST=0: no rest reference - each centre where
+    /// TrackDrive::matrices puts it, each frame as it is against the chassis.
+    pub fn wheel_draw(&self) -> Option<[WheelDraw; 4]> {
+        let (rc, acc) = self.rig.as_ref()?;
+        let rel = rc.wheel_frames_rel();
+        let r0 = self.wheel_ref.filter(|_| !crate::wheeldraw::no_rest()).unwrap_or([(glam::Mat3::IDENTITY, Vec3::ZERO); 4]);
+        let b = self.body_flat();
+        Some([0usize, 1, 2, 3].map(|k| {
+            let c = &rc.c[k];
+            WheelDraw {
+                at: self.wheels[k] + rc.wheel_draw_offset(k) + b.transform_vector3(r0[k].1),
+                rot: rel[k] * r0[k].0.transpose(),
+                rot_abs: rel[k],
+                centre: self.slot.centres[k],
+                spin: (c.angle + c.omega * *acc).rem_euclid(std::f32::consts::TAU),
+                squash: rc.blown_squash(k).unwrap_or(1.0),
+            }
+        }))
+    }
+
     pub fn matrices(&self) -> (Mat4, [Mat4; 4]) {
         let mut p = self.pose();
         // on the rig the wheels are drawn at the mesh's offset from the
@@ -2022,6 +2073,37 @@ impl TrackDrive {
         }
         (crate::replayscene::car_matrix(&p, self.slot.offset), wm)
     }
+}
+
+/// One rig wheel as it is drawn (TrackDrive::wheel_draw).
+#[derive(Clone, Copy, Debug)]
+pub struct WheelDraw {
+    /// the wheel centre in the world: where TrackDrive::matrices puts it
+    /// (the physics hub carried on by the frame's leftover time as the
+    /// body is, sync_rig, lifted so the unsquashed mesh tyre stands on the
+    /// road, at the mesh's offset across the chassis, wheel_draw_offset),
+    /// moved along the body's x and z so that at the car's first rest it
+    /// stood on the mesh's centre (the hub at rest is off its design point
+    /// by the static travel's scrub: AE86 front 14 mm out, 718 GT4 RS rear
+    /// 16 mm in; the AE86's axle wheels at the data's half track, 17 mm
+    /// inside the mesh, which wheel_draw_offset leaves alone, and 25 mm
+    /// back) - its height stays the physics'
+    pub at: Vec3,
+    /// the wheel's turn from its frame at the car's first rest, against
+    /// the chassis: what the drawn wheel turns by from the mesh (the mesh
+    /// is modelled at rest; the hub frames at rest are off the as-built
+    /// chassis-square frame by the static travel from the design point -
+    /// AE86 front 5.4 deg of camber, its axle 6.9 deg of pitch, SF-25 rear
+    /// 2.7 deg)
+    pub rot: glam::Mat3,
+    /// the wheel's frame against the chassis (RigCar::wheel_frames_rel)
+    pub rot_abs: glam::Mat3,
+    /// the wheel mesh's centre, mesh space (what lands on `at`)
+    pub centre: Vec3,
+    /// spin angle, rad, + rolling forward (carried on by the leftover time)
+    pub spin: f32,
+    /// a blown tyre's squash (1 whole)
+    pub squash: f32,
 }
 
 /// The layout's racing line (`layouts/*.ideal_line.aisplinedata`, a GP
@@ -2858,7 +2940,9 @@ fn foot_slow() -> bool {
 /// `--drive-test SECONDS`: drive a scripted run headless (full throttle,
 /// a gentle weave, a stop) and print the state every half second - a check
 /// of the physics without a keyboard.
-pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, mut laps: Option<&mut crate::laps::Session>) {
+/// `each`: called after every frame's step with the frame's dt (a
+/// diagnostic's hook: wheeldraw::Check)
+pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, mut laps: Option<&mut crate::laps::Session>, mut each: Option<&mut dyn FnMut(&TrackDrive, f32)>) {
     if crate::envc::var_os("EVOVIEW_RIG_PAD").is_some() {
         if let Some((rc, _)) = td.rig.as_mut() {
             if crate::envc::var_os("EVOVIEW_RIG_STEADY").is_some() {
@@ -3092,6 +3176,9 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
         {
             let _t = crate::simprof::scope(crate::simprof::Id::Player);
             td.step(&c, dt);
+        }
+        if let Some(f) = each.as_mut() {
+            f(td, dt);
         }
         sim_dump.tick(td, std::iter::empty());
         sim_steps += 1;
