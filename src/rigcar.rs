@@ -6519,6 +6519,13 @@ fn dct_neutral() -> bool {
     crate::envc::var_os("EVOVIEW_DCT_NEUTRAL").is_some()
 }
 
+/// EVOVIEW_STEADY_ROLL_OLD=1: the steady test's corners start from
+/// `RigCar::roll` (twist and any pending change kept), as before.
+fn steady_roll_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_STEADY_ROLL_OLD").is_ok_and(|v| v != "0"))
+}
+
 fn trace_period() -> Option<f32> {
     static V: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_STEADY_TRACE").ok().and_then(|s| s.parse().ok()))
@@ -6540,7 +6547,20 @@ pub fn steady_test(rc: &mut RigCar) {
         for _ in 0..(1.0 / DT) as usize {
             rc.step(&Controls { brake: 1.0, ..Default::default() }, DT, &g, &mut acc);
         }
-        rc.roll(kmh / 3.6);
+        // the pads' clean rolling start (the gear the automatic box holds,
+        // no shift pending, the driveline's twist at rest): the 1 s settle
+        // above runs the keyboard automatic into reverse on the brake key,
+        // and `roll` kept that twist (MC20 GT2 ~34 deg) - a DCT finishing
+        // the first change out of `roll`'s gear then read it through the
+        // new forward ratio, the box input fell ~5400 rpm in one step, the
+        // anti-stall opened the clutch and the engine stayed off for the
+        // whole corner (MC20 / 992 GT3 RS could not hold 140-220 km/h).
+        // A test-harness fix only. EVOVIEW_STEADY_ROLL_OLD=1: `roll`.
+        if steady_roll_old() {
+            rc.roll(kmh / 3.6);
+        } else {
+            pad_roll(rc, kmh / 3.6, 0.0);
+        }
         let n = (10.0 / DT) as usize;
         let mut sum = [0.0f64; 21];
         let mut cnt = 0.0f64;
