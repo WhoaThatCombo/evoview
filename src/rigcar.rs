@@ -120,6 +120,11 @@ pub struct Corner {
     /// the spring side's force (spring, stops, bar) and the damper's rate
     /// this step (diagnostics: EVOVIEW_PAD_CIRCLE_DUMP)
     pub dbg_susp: [f32; 2],
+    /// the game's lock latch (tyre+0x3f8) and the spin it last compared
+    /// signs with (+0x9d8; a driven wheel's the spin the step started
+    /// with): the explicit spin step only (`spin_game`)
+    pub latch: bool,
+    pub w_prev: f32,
 }
 
 pub struct RigCar {
@@ -606,6 +611,12 @@ pub struct RigCar {
     spring_hold: [f32; 4],
     arb_hold: [f32; 2],
     sub_i: usize,
+    /// substeps per 3 ms step (sub_n) and the spin step (spin_game), per
+    /// car so a test can run both
+    pub sub_n: usize,
+    pub spin_game: bool,
+    /// (onestepxc) every corner's tyre step, when Some
+    pub tyre_rec: Option<Vec<TyreRec>>,
     /// the suspension step's two masses per axle: susp+0x398 (total mass x
     /// 0.5 x the axle's longitudinal_cg_location share - the hub) and
     /// +0x3a0 (the hub body)
@@ -1719,6 +1730,9 @@ impl RigCar {
             spring_hold: [0.0; 4],
             arb_hold: [0.0; 2],
             sub_i: 0,
+            sub_n: sub_n(),
+            spin_game: spin_game(),
+            tyre_rec: None,
             damp_mass: [0, 1].map(|ax| {
                 let share = if ax == 0 { p.cg_front } else { 1.0 - p.cg_front };
                 let total = p.mass.max(400.0);
@@ -2151,7 +2165,7 @@ impl RigCar {
                 self.step_wings();
                 self.aero_hold = self.aero_game();
             }
-            let ns = sub_n();
+            let ns = self.sub_n;
             for si in 0..ns {
                 if let Some(st) = self.surf_stat.as_mut() {
                     st.v_prev = self.v.length();
@@ -3343,8 +3357,15 @@ impl RigCar {
             t_body += a1.1;
         }
 
+        // The controllers below (DynCtrl: a fixed 0.003 s filter per call)
+        // run once per 3 ms step, as the game's car step runs them (the
+        // rear steer FUN_1423fab20, the steer brake FUN_1422d3410, the
+        // brakes' EBB in FUN_142535110, the eLSD in the drivetrain step);
+        // on the rig's later substeps their outputs hold.
+        // EVOVIEW_CTRL_SUBSTEP_OLD=1: every substep (filtered twice as fast)
+        let ctrl_tick = self.sub_i == 0 || ctrl_substep_old();
         // the EBB moves the front share from the setup's (ebb_base)
-        if self.brakes.ebb_mode != 0 && crate::envc::var_os("EVOVIEW_NO_EBB").is_none() {
+        if ctrl_tick && self.brakes.ebb_mode != 0 && crate::envc::var_os("EVOVIEW_NO_EBB").is_none() {
             let inp = self.ctrl_inputs();
             let (ff, ft) = (self.c[0].fz + self.c[1].fz, self.c.iter().map(|c| c.fz).sum::<f32>());
             let kmh = self.speed().abs() * 3.6;
@@ -3364,7 +3385,7 @@ impl RigCar {
         // phase at low speed and in phase at high, as sold.
         // EVOVIEW_CTRL_STEER_OLD=1: our + left steer in, -output out (the
         // same on curves odd in steer; a latG curve - the RX-7's - mirrored)
-        if self.four_ws.is_some() {
+        if ctrl_tick && self.four_ws.is_some() {
             let inp = self.ctrl_inputs();
             let v = self.four_ws.as_mut().unwrap().step(&inp);
             let rpr = self.links.as_ref().map_or(self.kin[2].as_ref().map_or(self.rear_rpr, |t| t.rpr), |l| l.rack_per_rad(2));
@@ -3375,7 +3396,9 @@ impl RigCar {
         // brake torque vectoring (BrakesData f9 steerBrakeController,
         // FUN_1422d3410): >= 0 on the game's RR (ours 2), < 0 its RL (ours 3)
         let mut steer_brake = None;
-        if self.brakes.steer_brake.is_some() && crate::envc::var_os("EVOVIEW_NO_STEER_BRAKE").is_none() {
+        if !ctrl_tick && self.brakes.steer_brake.is_some() && crate::envc::var_os("EVOVIEW_NO_STEER_BRAKE").is_none() {
+            steer_brake = Some(self.steer_brake_t);
+        } else if self.brakes.steer_brake.is_some() && crate::envc::var_os("EVOVIEW_NO_STEER_BRAKE").is_none() {
             let inp = self.ctrl_inputs();
             let v = self.brakes.steer_brake.as_mut().unwrap().step(&inp);
             steer_brake = Some(v);
@@ -3602,6 +3625,8 @@ impl RigCar {
         // inertia (axle_pair): each driven wheel's spin worked out a second
         // time without the engine's share, and the speeds the step started at
         let pair_new = !axle_diff_old() && self.awd.is_none();
+        // the game's explicit spin step (spin_game)
+        let game_spin = self.spin_game;
         let mut om_tyre = [0.0f32; 4];
         // which wheels the brake held at a standstill this step (the game's
         // lock latch, tyre+0x3f8)
@@ -3887,6 +3912,8 @@ impl RigCar {
                     //   Ly = max(Cy / (lateralFlexK + radial rate), 0.05)
                     //   Lx = max(Cx / (longitudinalFlexK + radial rate), 0.05)
                     // (the data's lengths only until there is a stiffness).
+                    let mut rec = TyreRec { t: self.t, sub: self.sub_i, k, on_ground: true, driven: shares[k] > 0.0, w0: self.c[k].omega, ta0: self.c[k].relax_ta, sr0: self.c[k].relax_sr,
+                        latch0: self.c[k].latch, w_prev0: self.c[k].w_prev, vl, vt, re, fz, k_rad: self.c[k].tyre_k, brake: brakes[k], drive: t_drive[k], dt, ..Default::default() };
                     let flex_k = (self.flex == 1).then(|| (t.carcass.lat_flex_k + self.c[k].tyre_k, t.carcass.lon_flex_k + self.c[k].tyre_k));
                     let relaxed = (self.relax && (flex_k.is_some() || (t.relax_x > 0.0 && t.relax_y > 0.0))).then(|| {
                         let kn = self.c[k].nd.clamp(0.0, 1.0);
@@ -3911,8 +3938,11 @@ impl RigCar {
                         self.c[k].relax_sr = s;
                         // d(slip ratio) / d(omega) this step, for the implicit spin
                         let dsr = if v > 1e-4 { re * (1.0 - (-dt * v / lx).exp()) / v } else { re * dt / lx };
-                        (ta.atan(), s, dsr)
+                        (ta.atan(), s, dsr, lx, ly)
                     });
+                    if let Some(r) = relaxed {
+                        (rec.lx, rec.ly) = (r.3, r.4);
+                    }
                     let alpha = relaxed.map_or((-vt).atan2(den), |r| r.0);
                     // water under the patch: the tyre model's wet input, and
                     // the rain washing out the rubbered line's grip bonus
@@ -3972,6 +4002,7 @@ impl RigCar {
                     };
                     let sr = relaxed.map_or(((self.c[k].omega * re - vl) / den).clamp(-3.0, 3.0), |r| r.1);
                     let mut o0 = solve(sr);
+                    (rec.fx_m, rec.fy_m, rec.dx, rec.dy) = (o0.fx, o0.fy, o0.dx, o0.dy);
                     if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() && o0.fy.abs() > 3000.0 && alpha.abs() < 0.01 {
                         eprintln!("DBG k {k} fz {fz:.0} alpha {alpha:.5} sr {sr:.4} speed {:.2} grip {grip:.2} -> fx {:.0} fy {:.0}", vc.length(), o0.fx, o0.fy);
                     }
@@ -4027,7 +4058,11 @@ impl RigCar {
                     if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
                         let v_slip = Vec2::new(self.c[k].omega * re - vl, vt).length();
                         let road = if !self.road_t.is_nan() { self.road_t } else if self.env_old { self.air_t + 8.0 * (1.0 - wet.min(1.0)) } else { 30.0 };
-                        th.rr_update(d, fz, self.c[k].omega);
+                        // (its load low-pass is per 3 ms step: once a step;
+                        // EVOVIEW_CTRL_SUBSTEP_OLD=1 every substep)
+                        if self.sub_i == 0 || ctrl_substep_old() {
+                            th.rr_update(d, fz, self.c[k].omega);
+                        }
                         // the friction heat reads D_y(Fz) x the surface's
                         // grip (FUN_142626af0), the old way the whole grip
                         let soft = matches!(ground.kind(h.surf), 3 | 4);
@@ -4186,32 +4221,78 @@ impl RigCar {
                             (Some(d), Some(th)) if !self.no_rr => th.rr_torque(d, fz, self.c[k].omega) * rr_k,
                             _ => 0.0,
                         };
-                        spin[k] = Spin { tau: -o0.fx * re, g, brake: brakes[k] + rr, flat: Some((sr, vl.abs(), fz, surf_grip)) };
+                        spin[k] = Spin { tau: -o0.fx * re, g: if game_spin { 0.0 } else { g }, brake: brakes[k] + rr, flat: Some((sr, vl.abs(), fz, surf_grip)) };
                     }
-                    let mut om = self.c[k].omega + dt / iw * (t_drive[k] - o0.fx * re) / (1.0 + dt * g / iw);
-                    // rolling resistance (the tyre's own, tyre+0x400; x10 in
-                    // sand) stops the wheel like a brake does
-                    let rr = match (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
-                        (Some(d), Some(th)) if !self.no_rr => th.rr_torque(d, fz, om) * rr_k,
-                        _ => 0.0,
-                    };
-                    let tb = (brakes[k] + rr) * dt / iw;
-                    let om_free = om;
-                    om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
-                    held[k] = om == 0.0;
-                    if pair_new && shares[k] > 0.0 {
-                        // the same step on the tyre's inertia alone
-                        let it = t.inertia;
-                        let o = self.c[k].omega + dt / it * (t_drive[k] - o0.fx * re) / (1.0 + dt * g / it);
-                        let tb = (brakes[k] + rr) * dt / it;
-                        om_tyre[k] = if o.abs() <= tb { 0.0 } else { o - o.signum() * tb };
+                    let mut om;
+                    if game_spin {
+                        // the game's explicit step (spin_game): the feedback
+                        // torque at the spin the step started with
+                        let w0 = self.c[k].omega;
+                        let rr = match (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
+                            (Some(d), Some(th)) if !self.no_rr => th.rr_torque(d, fz, w0) * rr_k,
+                            _ => 0.0,
+                        };
+                        let t_fb = -o0.fx * re - (brakes[k] + rr) * sgn0(w0);
+                        rec.rr = rr;
+                        // FUN_1426274f0: the latch holds while the brake
+                        // holds the patch's torque and the wheel is slow
+                        if self.c[k].latch && !((o0.fx * re).abs() <= brakes[k] && w0.abs() < 1.0) {
+                            self.c[k].latch = false;
+                        }
+                        om = w0 + dt / iw * (t_drive[k] + t_fb);
+                        if pair_new && shares[k] > 0.0 {
+                            // a driven wheel: latched when its spin has
+                            // changed sign since the last step with the
+                            // patch under 1 m/s; never zeroed alone
+                            if sgn0(w0) != sgn0(self.c[k].w_prev) && tyre_speed < 1.0 {
+                                self.c[k].latch = true;
+                            }
+                            self.c[k].w_prev = w0;
+                            om_tyre[k] = w0 + dt / t.inertia * (t_drive[k] + t_fb);
+                        } else {
+                            // FUN_1426273f0: a sign change over the step
+                            // latches and zeroes the wheel
+                            if sgn0(om) != sgn0(self.c[k].w_prev) {
+                                self.c[k].latch = true;
+                            }
+                            self.c[k].w_prev = om;
+                            if self.c[k].latch {
+                                om = 0.0;
+                            }
+                        }
+                        held[k] = self.c[k].latch;
+                        self.c[k].t_ground = t_fb;
+                    } else {
+                        om = self.c[k].omega + dt / iw * (t_drive[k] - o0.fx * re) / (1.0 + dt * g / iw);
+                        // rolling resistance (the tyre's own, tyre+0x400; x10 in
+                        // sand) stops the wheel like a brake does
+                        let rr = match (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
+                            (Some(d), Some(th)) if !self.no_rr => th.rr_torque(d, fz, om) * rr_k,
+                            _ => 0.0,
+                        };
+                        rec.rr = rr;
+                        let tb = (brakes[k] + rr) * dt / iw;
+                        let om_free = om;
+                        om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
+                        held[k] = om == 0.0;
+                        if pair_new && shares[k] > 0.0 {
+                            // the same step on the tyre's inertia alone
+                            let it = t.inertia;
+                            let o = self.c[k].omega + dt / it * (t_drive[k] - o0.fx * re) / (1.0 + dt * g / it);
+                            let tb = (brakes[k] + rr) * dt / it;
+                            om_tyre[k] = if o.abs() <= tb { 0.0 } else { o - o.signum() * tb };
+                        }
+                        // what the road and the brake put on the wheel: the
+                        // patch's Fx at the spin it was solved at, and the brake
+                        // and rolling torque as applied (a held wheel's brake
+                        // only as much as it took to hold it)
+                        self.c[k].t_ground = -o0.fx * re + (om - om_free) * iw / dt;
                     }
-                    // what the road and the brake put on the wheel: the
-                    // patch's Fx at the spin it was solved at, and the brake
-                    // and rolling torque as applied (a held wheel's brake
-                    // only as much as it took to hold it)
-                    self.c[k].t_ground = -o0.fx * re + (om - om_free) * iw / dt;
                     self.c[k].om_ground = self.c[k].omega;
+                    if let Some(v) = self.tyre_rec.as_mut() {
+                        (rec.fx, rec.fy, rec.ta1, rec.sr1, rec.w1, rec.latch1, rec.t_fb, rec.iw) = (o0.fx, o0.fy, self.c[k].relax_ta, self.c[k].relax_sr, om, self.c[k].latch, self.c[k].t_ground, iw);
+                        v.push(rec);
+                    }
                     if !awd_new {
                         self.c[k].omega = om;
                         if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_mut()) {
@@ -4239,12 +4320,36 @@ impl RigCar {
                 self.c[k].relax_sr = 0.0;
                 self.c[k].spin_g = 0.0;
                 let iw = t.inertia;
-                let tb = brakes[k] * dt / iw;
-                let mut om = self.c[k].omega + dt / iw * t_drive[k];
-                let om_free = om;
-                om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
+                let mut om;
+                if game_spin {
+                    // the same explicit step with no patch force
+                    let w0 = self.c[k].omega;
+                    let t_fb = -brakes[k] * sgn0(w0);
+                    if self.c[k].latch && w0.abs() >= 1.0 {
+                        self.c[k].latch = false;
+                    }
+                    om = w0 + dt / iw * (t_drive[k] + t_fb);
+                    if pair_new && shares[k] > 0.0 {
+                        self.c[k].w_prev = w0;
+                    } else {
+                        if sgn0(om) != sgn0(self.c[k].w_prev) {
+                            self.c[k].latch = true;
+                        }
+                        self.c[k].w_prev = om;
+                        if self.c[k].latch {
+                            om = 0.0;
+                        }
+                    }
+                    held[k] = self.c[k].latch;
+                    self.c[k].t_ground = t_fb;
+                } else {
+                    let tb = brakes[k] * dt / iw;
+                    om = self.c[k].omega + dt / iw * t_drive[k];
+                    let om_free = om;
+                    om = if om.abs() <= tb { 0.0 } else { om - om.signum() * tb };
+                    self.c[k].t_ground = (om - om_free) * iw / dt;
+                }
                 om_tyre[k] = om;
-                self.c[k].t_ground = (om - om_free) * iw / dt;
                 self.c[k].om_ground = self.c[k].omega;
                 if awd_new {
                     spin[k] = Spin { brake: brakes[k], ..Default::default() };
@@ -4319,7 +4424,7 @@ impl RigCar {
         self.mz_sum += mz_front;
         self.mz_n += 1;
         // eLSD lock controllers (FUN_1422e9300)
-        if self.lock_ctrl.iter().any(|c| c.is_some()) {
+        if ctrl_tick && self.lock_ctrl.iter().any(|c| c.is_some()) {
             let inp = self.ctrl_inputs();
             for i in 0..3 {
                 self.lock_out[i] = self.lock_ctrl[i].as_mut().map(|c| c.step(&inp));
@@ -4426,11 +4531,19 @@ impl RigCar {
                 // the next - a limit cycle at the step rate once one 3 ms
                 // kick passes the diff's 0.1 rad/s snap band (the Dallaras at
                 // EVOVIEW_RIG_SUB=1). EVOVIEW_PAIR_HOLD_OLD=1: no zeroing.
-                if held[lk] && held[rk] && !locked_now && !pair_hold_old() && self.v.length() <= 1.0 && t_axle.abs() <= brakes[lk] + brakes[rk] {
-                    self.c[lk].omega = 0.0;
-                    self.c[rk].omega = 0.0;
-                    if let Some(t) = self.torsion.as_mut() {
-                        t.offset = 0.0;
+                if held[lk] && held[rk] && !pair_hold_old() {
+                    if self.v.length() <= 1.0 && t_axle.abs() <= brakes[lk] + brakes[rk] {
+                        if !locked_now {
+                            self.c[lk].omega = 0.0;
+                            self.c[rk].omega = 0.0;
+                            if let Some(t) = self.torsion.as_mut() {
+                                t.offset = 0.0;
+                            }
+                        }
+                    } else if game_spin {
+                        // (the explicit step's latches: let go)
+                        self.c[lk].latch = false;
+                        self.c[rk].latch = false;
                     }
                 }
             } else {
@@ -8344,6 +8457,99 @@ pub fn axle_diff_old() -> bool {
 
 /// EVOVIEW_PAIR_HOLD_OLD=1: the driven pair keeps the diff's kick while
 /// both brakes hold it at a standstill (the game zeroes it, FUN_1425464e0).
+/// The wheel spin step. The game's is explicit (20261209: the undriven
+/// wheel's FUN_1426273f0, the driven pair's rigid update FUN_142540a90 and
+/// diff FUN_142548dc0; 20260907 FUN_142375a50 / FUN_1422dee80 /
+/// FUN_1422e7180): w += dt x feedbackTorque / I, the feedback torque
+/// (tyre+0x460, 20260907 +0x410, written by the tyre step FUN_142624350 /
+/// FUN_142372970) -Fx R - max(handbrake, ABS x brake) x sign(w) + the
+/// rolling resistance (against the spin) + the motor's, sign(0) = 0, all
+/// at the spin the step started with. An undriven wheel latches when its
+/// spin changes sign over the step (tyre+0x3f8) and is then zeroed; the
+/// latch is checked first each step (FUN_1426274f0) and kept while
+/// |Fx R| <= max(handbrake, ABS x brake) and |w| < 1 rad/s. A driven
+/// wheel latches when its spin has changed sign since the last step and
+/// the patch's speed is under 1 m/s (20260907 FUN_142372970's driven
+/// branch), is never zeroed alone, and the pair is zeroed or let go after
+/// the diff (FUN_1425464e0). evoview's own step (EVOVIEW_SPIN=implicit):
+/// the tyre's slope d(Fx R)/dw taken implicitly, the brake as a Coulomb
+/// hold after the tyre's torque. Default: the game's at the game's 3 ms
+/// step (EVOVIEW_RIG_SUB=1), evoview's at its 1.5 ms substeps.
+/// sign with sign(0) = 0, as the game's spin step takes it
+fn sgn0(w: f32) -> f32 {
+    if w > 0.0 {
+        1.0
+    } else if w < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+/// One corner's tyre and wheel step as the rig took it (onestepxc): the
+/// state it started from, what it read and what it wrote.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TyreRec {
+    pub t: f32,
+    pub sub: usize,
+    pub k: usize,
+    pub on_ground: bool,
+    pub driven: bool,
+    /// start: spin, relaxed slip (tan alpha, ratio), latch, the spin the
+    /// latch compares with
+    pub w0: f32,
+    pub ta0: f32,
+    pub sr0: f32,
+    pub latch0: bool,
+    pub w_prev0: f32,
+    /// read: the patch's speed along / across the wheel, the rolling
+    /// radius, the load, the relaxation lengths, the radial rate, the
+    /// brake (max(handbrake, ABS x brake)), rolling resistance, drive
+    /// torque, the wheel's inertia (with the engine's share), dt
+    pub vl: f32,
+    pub vt: f32,
+    pub re: f32,
+    pub fz: f32,
+    pub lx: f32,
+    pub ly: f32,
+    pub k_rad: f32,
+    pub brake: f32,
+    pub rr: f32,
+    pub drive: f32,
+    pub iw: f32,
+    pub dt: f32,
+    /// the model's forces and peaks (Dx, Dy per N) before the low-speed
+    /// blend, and after it
+    pub fx_m: f32,
+    pub fy_m: f32,
+    pub dx: f32,
+    pub dy: f32,
+    pub fx: f32,
+    pub fy: f32,
+    /// written: relaxed slip, the spin before the diff (an undriven wheel's
+    /// final), the latch, the feedback torque
+    pub ta1: f32,
+    pub sr1: f32,
+    pub w1: f32,
+    pub latch1: bool,
+    pub t_fb: f32,
+}
+
+pub fn spin_game() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match crate::envc::var("EVOVIEW_SPIN").ok().as_deref() {
+        Some("game") => true,
+        Some("implicit") => false,
+        _ => sub_n() == 1,
+    })
+}
+
+/// EVOVIEW_CTRL_SUBSTEP_OLD=1: the DynCtrl controllers on every substep
+fn ctrl_substep_old() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_CTRL_SUBSTEP_OLD").is_ok_and(|v| v != "0"))
+}
+
 pub fn pair_hold_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_PAIR_HOLD_OLD").is_ok_and(|v| v != "0"))
@@ -8918,6 +9124,9 @@ mod inertiaxc;
 #[cfg(test)]
 #[path = "restxc.rs"]
 mod restxc;
+#[cfg(test)]
+#[path = "onestepxc.rs"]
+mod onestepxc;
 
 #[cfg(test)]
 #[path = "ffbxc.rs"]
