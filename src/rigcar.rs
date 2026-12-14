@@ -4206,8 +4206,8 @@ impl RigCar {
                         // The default (EVOVIEW_HUB_TORQUE_GAME=0: all on
                         // the hub, as before). One departure: a driven wheel
                         // its brake holds at a standstill (braked, spin
-                        // exactly 0 at the step's start, the car under 1
-                        // m/s) keeps the moment on its hub, as an undriven
+                        // exactly 0 at the step's start, the car at 1 m/s
+                        // or less) keeps the moment on its hub, as an undriven
                         // one does (EVOVIEW_M2_HELD=game: the game's
                         // routing for it too; see m2_held_hub)
                         let f_road = wf * hub_fx + wl * hub_fy;
@@ -8694,7 +8694,7 @@ pub(crate) struct SplitRec {
     pub driven: bool,
     /// the game's driven flag (tyre+0x8d8: the drivetrain drives it)
     pub game_driven: bool,
-    /// braked, its spin exactly 0 at the step's start, the car under 1 m/s
+    /// braked, its spin exactly 0 at the step's start, the car at 1 m/s or less
     /// (held at a standstill)
     pub held: bool,
     /// the wheel's brake torque (max(handbrake, ABS x brake)) and the

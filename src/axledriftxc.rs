@@ -243,6 +243,14 @@ fn variant(p: &Physics, v: Variant) -> Physics {
     p
 }
 
+/// every axle rod has a mirror partner (x -> -x, within 1 mm) or lies on
+/// the car's middle (both ends within 1 cm of x = 0)
+fn sym_complete(p: &Physics) -> bool {
+    let Some(Layout::Axle { links, .. }) = p.geo[1].layout.as_deref() else { return true };
+    let m = |x: Vec3| Vec3::new(-x.x, x.y, x.z);
+    links.iter().all(|&(c, a)| (c.x.abs() < 0.01 && a.x.abs() < 0.01) || links.iter().any(|&(q, b)| (q - m(c)).length() < 1e-3 && (b - m(a)).length() < 1e-3))
+}
+
 /// A 20 s full-throttle launch: (signed drift to the start's left, m;
 /// heading change, deg; distance along the start's heading, m).
 fn launch(p: &Physics, v: Variant) -> (f32, f32, f32) {
@@ -282,7 +290,12 @@ fn axledriftxc_launch() {
         if (get(Variant::Pose).0 - d.0).abs() > tol {
             bad.push(format!("{car}: start pose {:+.2} against {:+.2}", get(Variant::Pose).0, d.0));
         }
-        if get(Variant::SymNoReaction).0.abs() > 1.0 {
+        // (only when the symmetric variant is symmetric: a rod with no
+        // mirror partner - the Giulia GTA Sprint's Panhard rod, car end x
+        // -0.535 to axle end +0.535 - stays as it is and steers the axle a
+        // little under drive: -0.47 m with the drive's moment on the axle,
+        // +1.73 m with tyre force mode 2's on the chassis)
+        if get(Variant::SymNoReaction).0.abs() > 1.0 && sym_complete(&variant(&p, Variant::SymNoReaction)) {
             bad.push(format!("{car}: symmetric, no reaction {:+.2} m", get(Variant::SymNoReaction).0));
         }
     }
