@@ -521,6 +521,39 @@ impl Links {
         self.torsion.as_ref().map(|t| (t.k as f32, t.c as f32, t.share))
     }
 
+    /// (tests) every body the rods build, by role: ("main" / "second" /
+    /// "fuel" / "hub k" / "axle" / "arm k", mass, centre (world), inertia
+    /// about it in the world frame); the main body first.
+    #[cfg(test)]
+    pub fn bodies_test(&self) -> Vec<(String, f64, glam::DVec3, glam::DMat3)> {
+        let one = |name: String, b: BodyId| {
+            let bb = &self.w.bodies[b];
+            let i = &bb.mass.i;
+            let il = glam::DMat3::from_cols(glam::DVec3::new(i[0], i[4], i[8]), glam::DVec3::new(i[1], i[5], i[9]), glam::DVec3::new(i[2], i[6], i[10]));
+            let q = glam::DQuat::from_xyzw(bb.q[1], bb.q[2], bb.q[3], bb.q[0]).normalize();
+            let r = glam::DMat3::from_quat(q);
+            (name, bb.mass.mass, glam::DVec3::new(bb.pos[0], bb.pos[1], bb.pos[2]), r * il * r.transpose())
+        };
+        let mut v = vec![one("main".into(), self.body)];
+        if let Some(t) = &self.torsion {
+            v.push(one("second".into(), t.rear));
+        }
+        if let Some((f, _)) = self.fuel {
+            v.push(one("fuel".into(), f));
+        }
+        let mut seen = Vec::new();
+        for (k, l) in self.link.iter().enumerate() {
+            if l.hub != self.body && !seen.contains(&l.hub) {
+                seen.push(l.hub);
+                v.push(one(if l.off != Vec3::ZERO || l.yaw.is_some() { "axle".into() } else { format!("hub {k}") }, l.hub));
+            }
+        }
+        for (k, &a) in self.arms.iter().enumerate() {
+            v.push(one(format!("arm {}", k + 2), a));
+        }
+        v
+    }
+
     /// The two chassis bodies' (mass, principal inertia): [main, second].
     pub fn torsion_bodies(&self) -> Option<[(f32, Vec3); 2]> {
         let t = self.torsion.as_ref()?;
