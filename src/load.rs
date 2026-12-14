@@ -6599,7 +6599,11 @@ struct WheelPlan {
     label: String,
 }
 
-fn wheel_plan(vfs: &mut Vfs) -> Option<WheelPlan> {
+/// The fitted `.compatiblerim` (vfs key) and the mech preset it came from:
+/// the final state's wheel set, else the mech preset's f5 (MechanicalCarPresetData
+/// compatible_rim). Shared by the renderer (wheel_plan) and the physics'
+/// tyre list (carphys::setup_tyres: the rim's f7 compatible_tyre_compounds).
+pub(crate) fn fitted_compatible_rim(vfs: &mut Vfs) -> Option<(String, String)> {
     let mech = pick_mech_preset(vfs)?;
     let md = vfs.read(&mech);
     let mut crim_ref = None;
@@ -6615,6 +6619,11 @@ fn wheel_plan(vfs: &mut Vfs) -> Option<WheelPlan> {
         Some(k) => k,
         None => vfs.find(&crim_ref?, None)?,
     };
+    Some((mech, crim))
+}
+
+fn wheel_plan(vfs: &mut Vfs) -> Option<WheelPlan> {
+    let (mech, crim) = fitted_compatible_rim(vfs)?;
     let cd = vfs.read(&crim);
     let mut refs: [Option<String>; 7] = Default::default();
     let mut track = [0.0f32; 2];

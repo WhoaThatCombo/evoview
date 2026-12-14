@@ -1499,6 +1499,24 @@ fn chosen_setup_dry(cd: &[u8]) -> Option<String> {
 /// a stock setup without f7 fits list entry 0: HYPERCAR on the R8 V10 and
 /// the 992 GT3 RS (their .car lists ROAD), SUPERCAR on the MX-5 NA (ECO).
 /// EVOVIEW_COMPOUND0=cardata: compound 0 = the .car's own f10 / f11 (old).
+///
+/// Which .compatibletyres: the fitted rim's own (CompatibleRimData f7
+/// compatible_tyre_compounds, a package path; the rim is the mech preset's
+/// f5 or the final state's wheel set, load::fitted_compatible_rim - the
+/// same rim the renderer fits). That list need not be the first in the
+/// car's presets folder, nor in it at all: the RS6's rim names its 22"
+/// list (the folder sorts the 21" first; 2 mm of radius), the GR86's its
+/// 18" (17" first), the Dallara Stradale's its 18" (17" first), the X-Bow
+/// GT2's the MC20 GT2's (325/660 slicks; its own list fits 285/645), the
+/// 991 GT2 RS Clubsport's the 935's (285/645; its own 305/660), the Golf R
+/// Mk8's the Golf GTI Mk8's (it has none). The radius is the list entry's
+/// TyresData radius as it is (tyre+0x3c, copied by setCompound
+/// FUN_142622250 from the compound record the loader FUN_14261b140 fills;
+/// FUN_142620580 adds only the speed raise and the blown-tyre lerp).
+/// A compound index past the list's end: setCompound refuses it ("warning
+/// tyre compound requested : {}  of : {}") and the tyre keeps entry 0.
+/// EVOVIEW_TYRE_LIST_OWN=1: the old pick - the first list in the car's own
+/// presets folder that has an entry at the index, else the .car's f10 / f11.
 fn setup_tyres(vfs: &mut Vfs, setup: &[u8]) -> Option<[String; 2]> {
     let mut idx = 0usize;
     fields(setup, 0, setup.len(), |f, v| {
@@ -1511,24 +1529,61 @@ fn setup_tyres(vfs: &mut Vfs, setup: &[u8]) -> Option<[String; 2]> {
     if idx == 0 && crate::envc::var("EVOVIEW_COMPOUND0").is_ok_and(|v| v == "cardata") {
         return None;
     }
+    if let Some(list) = rim_tyre_list(vfs) {
+        let ok = |t: &&[String; 2]| !t[0].is_empty() && !t[1].is_empty();
+        return list.get(idx).filter(ok).or_else(|| list.first().filter(ok)).cloned();
+    }
     for k in vfs.list("presets", "compatibletyres") {
         let d = vfs.read(&k);
-        let mut list: Vec<[String; 2]> = Vec::new();
-        fields(&d, 0, d.len(), |f, v| {
-            let (2, Some((a, b))) = (f, v.range()) else { return };
-            let mut t = [String::new(), String::new()];
-            fields(&d, a, b, |g, w| match (g, w.range()) {
-                (2, Some(r)) => t[0] = text(&d, r),
-                (3, Some(r)) => t[1] = text(&d, r),
-                _ => {}
-            });
-            list.push(t);
-        });
+        let list: Vec<[String; 2]> = compound_list(&d).into_iter().map(|(_, t)| t).collect();
         if let Some(t) = list.get(idx).filter(|t| !t[0].is_empty() && !t[1].is_empty()) {
             return Some(t.clone());
         }
     }
     None
+}
+
+/// CompatibleTyresData f2 physic_compounds: {1 compound, 2 front .tyre, 3
+/// rear .tyre} in order.
+fn compound_list(d: &[u8]) -> Vec<(u32, [String; 2])> {
+    let mut out = Vec::new();
+    fields(d, 0, d.len(), |f, v| {
+        let (2, Some((a, b))) = (f, v.range()) else { return };
+        let (mut kind, mut t) = (0u32, [String::new(), String::new()]);
+        fields(d, a, b, |g, w| match (g, w) {
+            (1, Val::Varint(x)) => kind = x as u32,
+            (2, Val::Bytes(x, y)) => t[0] = text(d, (x, y)),
+            (3, Val::Bytes(x, y)) => t[1] = text(d, (x, y)),
+            _ => {}
+        });
+        out.push((kind, t));
+    });
+    out
+}
+
+/// The fitted rim's .compatibletyres (vfs key), None with
+/// EVOVIEW_TYRE_LIST_OWN=1 or when the car has no rim chain.
+pub(crate) fn rim_tyre_list_key(vfs: &mut Vfs) -> Option<String> {
+    if crate::envc::var_os("EVOVIEW_TYRE_LIST_OWN").is_some() {
+        return None;
+    }
+    let (_, crim) = crate::load::fitted_compatible_rim(vfs)?;
+    let cd = vfs.read(&crim);
+    let mut path = None;
+    fields(&cd, 0, cd.len(), |f, v| {
+        if let (7, Some(r)) = (f, v.range()) {
+            path.get_or_insert_with(|| text(&cd, r));
+        }
+    });
+    vfs.find(&path?, None)
+}
+
+/// The fitted rim's compound list (setup_tyres), front / rear .tyre paths.
+fn rim_tyre_list(vfs: &mut Vfs) -> Option<Vec<[String; 2]>> {
+    let k = rim_tyre_list_key(vfs)?;
+    let d = vfs.read(&k);
+    let list: Vec<[String; 2]> = compound_list(&d).into_iter().map(|(_, t)| t).collect();
+    (!list.is_empty()).then_some(list)
 }
 
 /// CarSetupData (CarSetup.proto, embedded in the exe): what a .carsetup
@@ -3541,6 +3596,15 @@ pub fn read_tyre(vfs: &mut Vfs, path: &str) -> Option<(TyreModel, Option<crate::
 /// the CarData's own f10 / f11.
 pub fn compatible_tyres(vfs: &mut Vfs, car_data: &str) -> Vec<(u32, [String; 2])> {
     let mut out = Vec::new();
+    // the fitted rim's list (setup_tyres; EVOVIEW_TYRE_LIST_OWN=1: the old
+    // first own list)
+    if let Some(k) = rim_tyre_list_key(vfs) {
+        let d = vfs.read(&k);
+        out = compound_list(&d).into_iter().filter(|(_, t)| !t[0].is_empty() && !t[1].is_empty()).collect();
+        if !out.is_empty() {
+            return out;
+        }
+    }
     for k in vfs.list("presets", "compatibletyres") {
         let d = vfs.read(&k);
         fields(&d, 0, d.len(), |f, v| {
@@ -3572,6 +3636,10 @@ pub fn compatible_tyres(vfs: &mut Vfs, car_data: &str) -> Vec<(u32, [String; 2])
     }
     out
 }
+
+#[cfg(test)]
+#[path = "tyreradxc.rs"]
+mod tyreradxc;
 
 /// Schema-coverage harness: which data fields change anything evoview loads.
 ///
