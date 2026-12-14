@@ -430,3 +430,80 @@ fn suspgeo_spring() {
     }
     println!("SUSPGEO-SPRING: worst before {worst_b:.2}% of the static load ({worst_car}), now {worst_n:.3} N");
 }
+
+/// `cargo test --release suspgeo_dwcoil_mr -- --ignored --nocapture`: the
+/// double wishbone coilover's motion ratio on the explicit integrator
+/// (Geometry::motion_ratio: the lower ball joint's vertical motion, first
+/// order at the design point) against the linkage moved through its travel
+/// as the game's joints hold it (suspkin: the four arm rods and the tie
+/// rod, the coilover's bottom riding the lower arm), per wheel (hub)
+/// travel, at the design point and at the car's rest.
+#[test]
+#[ignore]
+fn suspgeo_dwcoil_mr() {
+    let (pkg, cars) = fleet();
+    for car in &cars {
+        let Ok(mut vfs) = crate::load::package_vfs(&pkg, car, None) else { continue };
+        let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
+        let rc = new_rig(&p);
+        let mut line = Vec::new();
+        for ax in 0..2 {
+            let g = &p.geo[ax];
+            if g.coil.is_none() || g.kind != SuspKind::DoubleWishbone {
+                continue;
+            }
+            let t = g.dw_coil_table();
+            let k = ax * 2;
+            let xs = rc.x_static[k];
+            match t {
+                Some(t) => {
+                    let (_, m0) = crate::suspkin::comp_at(&t, 0.0);
+                    let (_, ms) = crate::suspkin::comp_at(&t, xs);
+                    let (_, mb) = crate::suspkin::comp_at(&t, xs + 0.02);
+                    let rig = rc.spring_tab[ax].as_deref().map_or(rc.mr[ax], |t| crate::suspkin::comp_at(t, xs).1);
+                    line.push(format!("{} motion_ratio() {:.3}, rig at rest {:.3} (explicit {}) | linkage dl/dy at design {:.3}, at rest ({:+.1} mm) {:.3}, 20 mm into bump {:.3} | wheel rate motion_ratio()/linkage {:.3}, rig/linkage {:.3}",
+                        ["front", "rear"][ax], g.motion_ratio(), rig, rc.links.is_none(), m0, xs * 1e3, ms, mb, (g.motion_ratio() / ms).powi(2), (rig / ms).powi(2)));
+                }
+                None => line.push(format!("{} linkage did not close", ["front", "rear"][ax])),
+            }
+        }
+        if !line.is_empty() {
+            println!("DWCOIL-MR {car} {} / {} | {}", kind_name(&p.geo[0]), kind_name(&p.geo[1]), line.join(" | "));
+        }
+    }
+}
+
+/// `cargo test --release aeroheight_map -- --ignored --nocapture`: the body
+/// aero maps' response to the ride (diagnostic): the axle loads and drag
+/// (N at 230 km/h, the live change from the setup's heights, lapsim
+/// AeroMaps::delta, no yaw / pitch terms) on a grid of front / rear map
+/// heights (mm), and the slopes per mm about EVOVIEW_AEROMAP_AT=fh,rh.
+#[test]
+#[ignore]
+fn aeroheight_map() {
+    let (pkg, cars) = fleet();
+    let v2 = (230.0f32 / 3.6).powi(2);
+    let at: Vec<f32> = crate::envc::var("EVOVIEW_AEROMAP_AT").ok().map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+    for car in &cars {
+        let Ok(mut vfs) = crate::load::package_vfs(&pkg, car, None) else { continue };
+        let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
+        let Some(m) = crate::lapsim::aero_maps(&mut vfs, &p) else { continue };
+        let n = m.gains.len();
+        let z = vec![0.0f32; n];
+        let d = |fh: f32, rh: f32| m.delta(fh, rh, &z, &z).map(|x| x * v2);
+        println!("AEROMAP {car}: setup heights {:?} mm, {} points, at 230 km/h, N (front axle, rear axle, drag) less the setup heights':", m.h0, n);
+        for fh in [30.0f32, 35.0, 40.0, 45.0, 50.0, 55.0] {
+            let row: Vec<String> = [35.0f32, 40.0, 45.0, 50.0, 55.0, 60.0, 70.0].iter().map(|&rh| {
+                let x = d(fh, rh);
+                format!("r{rh:.0}: {:+.0}/{:+.0}/{:+.0}", x[0], x[1], x[2])
+            }).collect();
+            println!("  f{fh:.0} | {}", row.join(" | "));
+        }
+        if at.len() == 2 {
+            let (fh, rh) = (at[0], at[1]);
+            let (a, bf, br) = (d(fh, rh), d(fh + 1.0, rh), d(fh, rh + 1.0));
+            println!("  about f {fh} r {rh}: front +1 mm -> {:+.1} / {:+.1} / {:+.1} N, rear +1 mm -> {:+.1} / {:+.1} / {:+.1} N",
+                bf[0] - a[0], bf[1] - a[1], bf[2] - a[2], br[0] - a[0], br[1] - a[1], br[2] - a[2]);
+        }
+    }
+}
