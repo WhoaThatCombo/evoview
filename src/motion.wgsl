@@ -79,6 +79,7 @@ fn fs_cam(in: FsVs) -> MvOut {
 
 struct VsIn {
     @location(0) position: vec3<f32>,
+    @location(2) uv: vec2<f32>,
     @location(4) bone_idx: vec4<f32>,
     @location(5) bone_wgt: vec4<f32>,
     @location(6) inst0: vec4<f32>,
@@ -133,8 +134,23 @@ fn vs_obj(in: VsIn) -> ObjVs {
     var o: ObjVs;
     let world = mat4x4<f32>(in.inst0, in.inst1, in.inst2, in.inst3);
     let prev = mat4x4<f32>(in.prev0, in.prev1, in.prev2, in.prev3);
-    o.world = (world * vec4<f32>(skin(in, false), 1.0)).xyz;
-    o.prev_world = (prev * vec4<f32>(skin(in, true), 1.0)).xyz;
+    var now = skin(in, false);
+    var was = skin(in, true);
+    // a tyre flexed as drawn (tyreflex.wgsl; off with EVOVIEW_TYRE_FLEX_MV=0),
+    // last frame's pose with this frame's V and L: the player's skinned
+    // tyres, then an opponent's in its wheel instance
+    let b0 = u32(max(in.bone_idx.x, 0.0));
+    if (FLEX_MV && in.bone_idx.w > FLEX_TAG - 0.5 && in.bone_wgt.w == 0.0 && bone_base(in) == 0u && b0 < 256u
+        && in.bone_wgt.x > 0.0) {
+        now = tyre_flex(now, in.bone_idx.w, bones[b0], in.uv.y);
+        was = tyre_flex(was, in.bone_idx.w, prev_bones[b0], in.uv.y);
+    }
+    o.world = (world * vec4<f32>(now, 1.0)).xyz;
+    o.prev_world = (prev * vec4<f32>(was, 1.0)).xyz;
+    if (FLEX_MV && is_flex_inst(in.bone_idx, in.bone_wgt, in.facing)) {
+        o.world = tyre_flex_inst(o.world, in.bone_idx.w, world, in.uv.y, flex_vl(in.facing));
+        o.prev_world = tyre_flex_inst(o.prev_world, in.bone_idx.w, prev, in.uv.y, flex_vl(in.facing));
+    }
     o.prev_free = o.prev_world;
     o.wheel = 0.0;
     // a wheel (rigidly on one spinning bone): the surface moved with the
