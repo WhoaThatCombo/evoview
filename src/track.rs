@@ -3965,7 +3965,9 @@ impl TrackRender {
                    env_f32("EVOVIEW_SKY", 1.0) * sky_k],
             iv_origin: self.iv_origin,
             iv_elev: self.iv_elev,
-            misc: [self.ambient * sky_k, if lit && self.lit { 1.0 } else { 0.0 },
+            // negative: the game's lighting (its irradiance x1 x the time of
+            // day's sky; EVOVIEW_GAME_AMBIENT scales it for A/B)
+            misc: [if crate::grade::track_uses_game_grade() { -env_f32("EVOVIEW_GAME_AMBIENT", 1.0) * sky_k } else { self.ambient * sky_k }, if lit && self.lit { 1.0 } else { 0.0 },
                    env_f32("EVOVIEW_GRASS_FADE0", self.grass_fade(view_proj)[0]),
                    env_f32("EVOVIEW_GRASS_FADE1", self.grass_fade(view_proj)[1])],
             light_vp: cam.light_vp,

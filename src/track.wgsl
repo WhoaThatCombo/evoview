@@ -1164,6 +1164,38 @@ fn iv_rows(p: vec3<f32>, n: vec3<f32>, row0: f32) -> vec3<f32> {
     return max(e_, vec3<f32>(0.0)) * (1.0 / PI);
 }
 
+/// The game's irradiance (track shader 03870fb0, irradianceDetailBoost != 1):
+/// signed L1 for the vertex normal and the final normal, the final one's
+/// difference pushed by the boost (2.2; frameData.irradianceDetailBoost):
+/// E = E(ng) + boost (E(n) - E(ng)), max 0, / pi. No per-lobe clamp.
+fn iv_irradiance_game(p: vec3<f32>, ng: vec3<f32>, n: vec3<f32>, boost: f32) -> vec3<f32> {
+    if (frame.iv_elev.w < 0.5) {
+        return vec3<f32>(-1.0);
+    }
+    let u = (p.x - frame.iv_origin.x) * frame.iv_origin.z;
+    let w = (p.z - frame.iv_origin.y) * frame.iv_origin.w;
+    if (u < 0.0 || u > 1.0 || w < 0.0 || w > 1.0) {
+        return vec3<f32>(-1.0);
+    }
+    let rows = 24.0;
+    let g = textureSampleLevel(t_iv, s_clamp, vec3<f32>(u, 0.5 / rows, w), 0.0).a;
+    let h = p.y - g;
+    let e = frame.iv_elev.xyz;
+    var t = 0.0;
+    if (h > e.x) {
+        t = select(1.0 + clamp((h - e.y) / max(e.z - e.y, 0.01), 0.0, 1.0),
+                   clamp((h - e.x) / max(e.y - e.x, 0.01), 0.0, 1.0), h < e.y);
+    }
+    var c: array<vec3<f32>, 4>;
+    for (var k = 0; k < 4; k = k + 1) {
+        c[k] = textureSampleLevel(t_iv, s_clamp, vec3<f32>(u, (f32(k) * 3.0 + 0.5 + t) / rows, w), 0.0).rgb;
+    }
+    let l0 = c[0] * 0.886227;
+    let eb = l0 + (c[1] * -ng.y + c[2] * ng.z + c[3] * -ng.x) * 1.0233;
+    let ed = l0 + (c[1] * -n.y + c[2] * n.z + c[3] * -n.x) * 1.0233;
+    return max(eb + (ed - eb) * boost, vec3<f32>(0.0)) * (1.0 / PI);
+}
+
 // ------------------------------------------------------------- lamps ----
 
 /// The track's own lamps near `p` (LightData: point / spot, UE-style falloff).
@@ -2058,7 +2090,13 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         }
 
         // ambient: irradiance volumes, or a sky/ground hemisphere without them
+        // frame.misc.x < 0: the game's lighting (EVOVIEW_GRADE_TRACK=game):
+        // its irradiance as is, x1, and its shadow floors
+        let game_l = frame.misc.x < 0.0;
         var irr = iv_irradiance(in.world, n);
+        if (game_l) {
+            irr = iv_irradiance_game(in.world, ng, n, 2.2);
+        }
         if (irr.x < 0.0) {
             let sky_up = sky_radiance(vec3<f32>(0.0, 1.0, 0.0));
             let gnd = vec3<f32>(0.10, 0.11, 0.07);
@@ -2074,7 +2112,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         // x1.8: the shade side of a sunlit scene was ~11:1 darker than the lit side
         // (clear sky is ~5-6:1 on a level surface) and shaded tarmac went black
         // next to the game's own previews, where it keeps its texture
-        let amb = irr * frame.misc.x * 1.8;
+        let amb = select(irr * frame.misc.x * 1.8, irr * -frame.misc.x, game_l);
         let fss = env_brdf(f0, r, nov);
         // Jimenez multi-bounce AO on the diffuse
         let ka = 2.0404 * s.albedo - 0.3324;
@@ -2082,7 +2120,8 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         let kc = 2.7552 * s.albedo + 0.6903;
         let mb = max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao);
         // shadowed ground loses a little of its sky too (IblDiffuseShadowFloor)
-        let diff_shadow = mix(0.9, 1.0, shadow);
+        // the game's frameData: envIblDiffuseShadowFloor 1, Specular 0.75
+        let diff_shadow = select(mix(0.9, 1.0, shadow), 1.0, game_l);
         color += s.albedo * amb * (vec3<f32>(1.0) - fss) * mb * diff_shadow;
         // ambient specular: the sky, occluded by how much sky the volume sees
         let rr = reflect(-v, n);
@@ -2107,7 +2146,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         }
         // the sun's shadow blocks the sun, hardly the sky: shaded asphalt still
         // shows the sky's sheen at a grazing view
-        color += env_c * fss * so * sky_occ * mix(0.9, 1.0, shadow) * ks_ibl;
+        color += env_c * fss * so * sky_occ * mix(select(0.9, 0.75, game_l), 1.0, shadow) * ks_ibl;
         // what SSR swaps out; a hit on screen is occluded by AO only (the sky
         // occlusion is what the hit replaces)
         g_env = vec4<f32>(env_c * fss * so * sky_occ * mix(0.9, 1.0, shadow) * ks_ibl,
