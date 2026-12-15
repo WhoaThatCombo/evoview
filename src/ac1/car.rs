@@ -226,6 +226,22 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             }
         }
     }
+    // ---- the driver (driver.rs): his nodes as bones, when they fit ----
+    let driver = super::driver::load(dir);
+    let drv_bone: Option<Vec<usize>> = driver.as_ref().and_then(|d| {
+        let n = d.kn5.nodes.len();
+        if bones.len() + n > crate::render::MAX_BONES {
+            println!("ac1 car {folder}: the driver's {n} bones do not fit beside {}; he sits still", bones.len());
+            return None;
+        }
+        let names = d.bone_names();
+        let base = bones.len();
+        for (i, nd) in d.kn5.nodes.iter().enumerate() {
+            let parent = nd.parent.filter(|p| *p < i).map_or(0, |p| base + p);
+            bones.push(Bone { name: names[i].clone(), parent: Some(parent), local: d.local[i] });
+        }
+        Some((0..n).map(|i| base + i).collect())
+    });
     if bones.len() > crate::render::MAX_BONES {
         return Err(format!("{folder}: {} bones (the renderer takes {})", bones.len(), crate::render::MAX_BONES));
     }
@@ -319,9 +335,106 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         });
     }
 
+    // ---- the driver's meshes: posed in his seat, skinned to his bones ----
+    if crate::envc::var_os("EVOVIEW_AC1_DRIVER_LOG").is_some() {
+        let ci = data_file(dir, "car.ini").unwrap_or_default();
+        let st = k.nodes.iter().position(|n| n.name.display().eq_ignore_ascii_case("STEER_HR")).map(|i| [world[i][12], world[i][13], world[i][14]]);
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for (i, n) in k.nodes.iter().enumerate() {
+            if n.mesh.is_some() && shown[i] {
+                for a in 0..3 {
+                    lo[a] = lo[a].min(world[i][12 + a]);
+                    hi[a] = hi[a].max(world[i][12 + a]);
+                }
+            }
+        }
+        println!("  car: DRIVEREYES {:?} GRAPHICS_OFFSET {:?} STEER_HR {st:?} mesh origins {lo:.2?} .. {hi:.2?}",
+            ini_get(&ci, "GRAPHICS", "DRIVEREYES"), ini_get(&ci, "BASIC", "GRAPHICS_OFFSET"));
+    }
+    let mut drv_mats: Vec<u32> = Vec::new();
+    if let Some(d) = driver.as_ref() {
+        let dfolder = format!("{folder}/driver");
+        match d.kn5.reader() {
+            Ok(mut dr) => {
+                let shown_d: Vec<bool> = {
+                    let mut s: Vec<bool> = Vec::with_capacity(d.kn5.nodes.len());
+                    for n in &d.kn5.nodes {
+                        let parent_ok = n.parent.map_or(true, |p| s.get(p).copied().unwrap_or(true));
+                        let mesh_ok = n.mesh.as_ref().map_or(true, |m| m.is_visible && m.is_renderable);
+                        s.push(parent_ok && n.active && mesh_ok && !d.hidden[s.len()]);
+                    }
+                    s
+                };
+                let mut tris = 0usize;
+                for (i, n) in d.kn5.nodes.iter().enumerate() {
+                    let Some(mi) = n.mesh.as_ref() else { continue };
+                    if !shown_d[i] || mi.index_count == 0 || mi.vertex_count == 0 {
+                        continue;
+                    }
+                    let Some(mat) = d.kn5.materials.get(mi.material_id as usize) else { continue };
+                    let (md, wts) = match super::driver::mesh_data(d, &mut dr, i, mi) {
+                        Ok(m) if !m.0.indices.is_empty() => m,
+                        Ok(_) => continue,
+                        Err(e) => {
+                            eprintln!("ac1 driver: mesh {}: {e}", n.name);
+                            continue;
+                        }
+                    };
+                    let nv = md.verts();
+                    tris += md.indices.len() / 3;
+                    if crate::envc::var_os("EVOVIEW_AC1_DRIVER_LOG").is_some() {
+                        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                        for p in md.positions.chunks_exact(3) {
+                            for a in 0..3 {
+                                lo[a] = lo[a].min(p[a]);
+                                hi[a] = hi[a].max(p[a]);
+                            }
+                        }
+                        println!("  driver mesh {} {:?} {} verts, {} bones: {lo:.2?} .. {hi:.2?}", n.name, n.class, nv, mi.bones.len());
+                    }
+                    if !drv_mats.contains(&mi.material_id) {
+                        drv_mats.push(mi.material_id);
+                    }
+                    let name = format!("{}{}", crate::driver::PREFIX, n.name);
+                    let (bidx, bwgt): (Vec<f32>, Vec<f32>) = match drv_bone.as_ref() {
+                        Some(db) => (
+                            wts.iter().flat_map(|w| w.map(|(nd, _)| db[nd] as f32)).collect(),
+                            wts.iter().flat_map(|w| w.map(|(_, x)| x)).collect(),
+                        ),
+                        None => ((0..nv).flat_map(|_| [0.0f32; 4]).collect(), (0..nv).flat_map(|_| [1.0f32, 0.0, 0.0, 0.0]).collect()),
+                    };
+                    meshes.push(MeshEntry {
+                        name: name.clone(),
+                        vertices: nv as u32,
+                        batches: vec![Batch { name, material: mat_path(&dfolder, &format!("driver_{}", mat.name.display())), start: 0, count: md.indices.len() as u32 }],
+                        positions: Some(push(&mut blob, kn5scene::bytes_f32(&md.positions))),
+                        normals: Some(push(&mut blob, kn5scene::bytes_f32(&md.normals))),
+                        uvs: Some(push(&mut blob, kn5scene::bytes_f32(&md.uvs))),
+                        tangents: Some(push(&mut blob, kn5scene::bytes_f32(&md.tangents))),
+                        bone_idx: Some(push(&mut blob, kn5scene::bytes_f32(&bidx))),
+                        bone_wgt: Some(push(&mut blob, kn5scene::bytes_f32(&bwgt))),
+                        indices: Some(push(&mut blob, kn5scene::bytes_u32(&md.indices))),
+                        xforms: Vec::new(),
+                        facing: 0,
+                        lod: None,
+                        lod_fade: [0.0; 4],
+                        shadow_mesh: None,
+                        colors: None,
+                        uv1: None,
+                    });
+                }
+                println!("ac1 car {folder}: driver {} ({tris} triangles)", d.path.file_name().unwrap_or_default().to_string_lossy());
+            }
+            Err(e) => eprintln!("ac1 driver: {}: {e}", d.path.display()),
+        }
+    }
+
     // ---- materials and their textures ----
     let mut texs = Textures::new();
     texs.add_kn5(0, &k);
+    if let Some(d) = driver.as_ref() {
+        texs.add_kn5(1, &d.kn5);
+    }
     if let Some(s) = skin.as_ref() {
         texs.add_folder(s);
     }
@@ -330,6 +443,10 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             .filter_map(|&m| k.materials.get(m as usize))
             .flat_map(|m| m.textures.iter().map(|t| t.texture.display().to_lowercase()))
             .collect();
+        if let Some(d) = driver.as_ref() {
+            w.extend(drv_mats.iter().filter_map(|&m| d.kn5.materials.get(m as usize))
+                .flat_map(|m| m.textures.iter().map(|t| t.texture.display().to_lowercase())));
+        }
         w.sort();
         w.dedup();
         w
@@ -338,7 +455,8 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     let mut tex_src = Vec::new();
     let tag = format!("ac1:{folder}/{}", skin.as_ref().and_then(|s| s.file_name()).map_or(String::new(), |n| n.to_string_lossy().into_owned()));
     let max_dim = crate::envc::var("EVOVIEW_AC1_TEX_MAX").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-    kn5scene::load_textures(&mut texs, &wanted, &[kpath.clone()], max_dim, &tag,
+    let kn5_paths: Vec<PathBuf> = std::iter::once(kpath.clone()).chain(driver.as_ref().map(|d| d.path.clone())).collect();
+    kn5scene::load_textures(&mut texs, &wanted, &kn5_paths, max_dim, &tag,
         &mut |d: Vec<u8>| push(&mut blob, &d), &mut textures, &mut tex_src);
     if !texs.missing.is_empty() {
         println!("ac1: {} texture(s) not found: {}", texs.missing.len(), texs.missing.join(", "));
@@ -348,6 +466,21 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         let m = &k.materials[mi as usize];
         let mut lookup = |n: &str| texs.by_name.get(&n.to_lowercase()).copied();
         materials.push(super::material::map(m, &mat_path(&folder, &m.name.display()), &mut lookup, super::material::For::Car));
+    }
+    if let Some(d) = driver.as_ref() {
+        let dfolder = format!("{folder}/driver");
+        for &mi in &drv_mats {
+            let m = &d.kn5.materials[mi as usize];
+            let mut lookup = |n: &str| texs.by_name.get(&n.to_lowercase()).copied();
+            // (a merged car binds by the file's base name: driver_ keeps
+            // it apart from the car's own materials of the same name)
+            let mut e = super::material::map(m, &mat_path(&dfolder, &format!("driver_{}", m.name.display())), &mut lookup, super::material::For::Car);
+            e.file = format!("driver_{}.material", m.name.display());
+            if crate::envc::var_os("EVOVIEW_AC1_DRIVER_LOG").is_some() {
+                println!("  driver material {} shader {} blend {} alpha_tested {} -> {:?} slots {:?} params {:?}", m.name, m.shader, m.alpha_blend_mode, m.alpha_tested, e.shader, e.slots, e.params);
+            }
+            materials.push(e);
+        }
     }
     for &(mi, li) in &lamp_mats {
         let m = &k.materials[mi as usize];
@@ -384,6 +517,33 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         let bone_name = format!("NEEDLE_{}", nd.node.to_ascii_uppercase());
         if let Some(&b) = skeleton.index.get(&bone_name) {
             rig.needles.push(crate::carrig::Needle { gauge: nd.gauge, bone_name, bone: Some(b), axis: 2, lut: nd.lut.clone() });
+        }
+    }
+    // the driver's hands on the wheel: steer.ksanim as the DrvSteer slot
+    if let (Some(d), Some(_)) = (driver.as_ref(), drv_bone.as_ref()) {
+        if let Some(a) = d.steer_anim() {
+            rig.push_driver_slot(crate::carrig::Kind::DrvSteer, a, &skeleton, d.steer_lock);
+        }
+        // EVOVIEW_AC1_DRIVER_LOG: does the left hand go round with the rim?
+        let hand = skeleton.index.iter().find(|(k, _)| k.to_ascii_uppercase().ends_with("RIG_HAND_L")).map(|(_, v)| *v);
+        if let (true, Some(h), Some(sb)) = (crate::envc::var_os("EVOVIEW_AC1_DRIVER_LOG").is_some(), hand, rig.steer_bone) {
+            let rest_h = {
+                let mut m = kn5scene::ID;
+                let mut b = Some(h);
+                while let Some(bi) = b {
+                    m = kn5scene::mul(&m, &skeleton.bones[bi].local);
+                    b = skeleton.bones[bi].parent;
+                }
+                glam::Vec3::new(m[12], m[13], m[14])
+            };
+            for deg in [-90.0f32, -30.0, 0.0, 30.0, 90.0] {
+                let mut inp = crate::carrig::Inputs::rest(rig.slots.len());
+                inp.wheel_deg = deg;
+                let sk = rig.pose(&inp);
+                let hp = glam::Mat4::from_cols_array(&sk[h]).transform_point3(rest_h);
+                let rp = glam::Mat4::from_cols_array(&sk[sb]).transform_point3(rest_h);
+                println!("  steer {deg:+.0} deg: hand {:.3?} rim point {:.3?} gap {:.3} m", hp.to_array(), rp.to_array(), (hp - rp).length());
+            }
         }
     }
     skeleton.rig = Some(Box::new(rig));

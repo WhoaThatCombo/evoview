@@ -110,7 +110,15 @@ pub fn mesh_data(r: &mut Kn5Reader, mesh: &MeshInfo, m: &M16) -> std::io::Result
         uv.push(Vec2::new(f32_at(v, 24), f32_at(v, 28)));
         tan.push((g3 * t).normalize_or_zero());
     }
-    let mut indices: Vec<u32> = idx16.iter().map(|&i| i as u32).filter(|_| true).collect();
+    Ok(finish(pos, nrm, uv, tan, idx16, det < 0.0))
+}
+
+/// Posed vertices to evoview's streams: indices checked (and turned round
+/// when `flip`, a mirroring matrix), the tangents' handedness from the
+/// triangles.
+pub fn finish(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec2>, tan: Vec<Vec3>, idx16: Vec<u16>, flip: bool) -> MeshData {
+    let n = pos.len();
+    let mut indices: Vec<u32> = idx16.iter().map(|&i| i as u32).collect();
     // drop triangles that index past the vertices (a broken file must not
     // reach the GPU)
     let ok = |t: &[u32]| t.iter().all(|&i| (i as usize) < n);
@@ -118,7 +126,7 @@ pub fn mesh_data(r: &mut Kn5Reader, mesh: &MeshInfo, m: &M16) -> std::io::Result
         indices = indices.chunks_exact(3).filter(|t| ok(t)).flatten().copied().collect();
     }
     indices.truncate(indices.len() / 3 * 3);
-    if det < 0.0 {
+    if flip {
         for t in indices.chunks_exact_mut(3) {
             t.swap(1, 2);
         }
@@ -153,7 +161,7 @@ pub fn mesh_data(r: &mut Kn5Reader, mesh: &MeshInfo, m: &M16) -> std::io::Result
         let w = if nrm[i].cross(t).dot(bit[i]) < 0.0 { -1.0 } else { 1.0 };
         out.tangents.extend_from_slice(&[t.x, t.y, t.z, w]);
     }
-    Ok(out)
+    out
 }
 
 /// `a * b`, row-vector (first a, then b).

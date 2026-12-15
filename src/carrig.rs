@@ -1025,6 +1025,30 @@ impl Rig {
         self.aims.sort_by_key(|a| pos[a.bone]);
     }
 
+    /// A driver clip from outside the actor - an AC1 car's steer.ksanim
+    /// (ac1/driver.rs) - whose tracks already name skeleton bones.
+    /// `range_deg`: the wheel degrees from its middle frame to its last.
+    pub fn push_driver_slot(&mut self, kind: Kind, anim: Animation, skel: &Skeleton, range_deg: f32) {
+        let track_bone: Vec<Option<usize>> = anim.tracks.iter().map(|t| skel.index.get(&t.bone).copied()).collect();
+        let orphan_tracks = anim.tracks.iter().zip(&track_bone).filter(|(_, b)| b.is_none()).map(|(t, _)| t.bone.clone()).collect();
+        if kind == Kind::DrvSteer && range_deg > 1.0 {
+            self.drv_steer_range_deg = range_deg;
+        }
+        self.slots.push(Slot {
+            kind,
+            play: Play::SequentialSimple,
+            speed: 1.0,
+            lut: Vec::new(),
+            opt: None,
+            paths: Vec::new(),
+            missing: Vec::new(),
+            orphan_tracks,
+            anim: Some(anim),
+            track_bone,
+            hub_y: Vec::new(),
+        });
+    }
+
     /// How many steering-wheel degrees the driver's steer clip spans from its
     /// middle frame to its last, measured from the hands orbiting the column.
     fn measure_driver_steer(&mut self, skel: &Skeleton) {
