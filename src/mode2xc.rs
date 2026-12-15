@@ -89,10 +89,10 @@ struct Tally {
 fn tally(p: &crate::carphys::Physics, recs: &[SplitRec], held_hub: bool) -> Tally {
     let mut t = Tally::default();
     for r in recs {
-        let ax = r.k / 2;
-        // susp+0xa8: minus the car data's staticCamber, negated on the right
-        // (the game's odd suspensions; evoview's even k), as squatxc
-        let sc = p.align_design[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians() as f64;
+        // susp+0xa8: minus the wheel's own staticCamber (the setup apply
+        // writes it per wheel), negated on the right (the game's odd
+        // suspensions; evoview's even k), as squatxc
+        let sc = p.design_align(r.k).0.to_radians() as f64;
         let a = if r.k % 2 == 0 { sc } else { -sc };
         let rot = DMat3::from_cols(d3(r.rot.x_axis), d3(r.rot.y_axis), d3(r.rot.z_axis));
         let (hub, at, f, fl) = (d3(r.hub), d3(r.at), d3(r.f_road), d3(r.f_load));
