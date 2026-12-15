@@ -2741,6 +2741,9 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
     }
     if let Some(c) = coast {
         p.coast = read_curve_path(vfs, &c);
+        if crate::envc::var_os("EVOVIEW_COAST_LOG").is_some() {
+            println!("coast curve (rpm, N m): {:?}", p.coast);
+        }
     }
     p.power_mult = map_mult.filter(|m| *m > 0.05 && *m < 5.0).unwrap_or(1.0);
     // the loader's default record when there are no maps: type 0, x1, no

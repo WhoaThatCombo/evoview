@@ -376,7 +376,28 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
     }
     let coast_rpm = eng.f32_or("COAST_REF", "RPM", limiter);
     let coast_t = eng.f32_or("COAST_REF", "TORQUE", 0.0).abs();
-    let coast = if coast_t > 0.0 && coast_rpm > 0.0 { vec![(0.0, 0.0), (coast_rpm, coast_t), (coast_rpm * 2.0, coast_t * 2.0)] } else { Vec::new() };
+    // ⚠ EVO's engine takes the coast curve SIGNED (rigcar: coast_signed):
+    // positive below idle - that hump is what holds the idle, the zero
+    // crossing is the idle - and a drag above it. The old positive ramp
+    // (0, 0) -> (COAST_REF rpm, +torque) drove the engine: an AC1 car left
+    // alone revved to its limiter in 2 s (and stalled once the clutch bit).
+    // Now EVO's shape: a hump of a quarter of the peak torque (30..90 N m,
+    // the MX-5 NA has 35, the M4 GT3 80) under AC1's MINIMUM, zero there,
+    // then AC1's own linear coast (COAST_REF: torque x rpm / ref rpm).
+    let peak = torque.iter().map(|p| p.1).fold(0.0f32, f32::max);
+    let (c_rpm, c_t) = if coast_t > 0.0 && coast_rpm > 0.0 { (coast_rpm, coast_t) } else { (limiter.max(3000.0), 0.1 * peak) };
+    let k = c_t / c_rpm;
+    let hump = (0.25 * peak).clamp(30.0, 90.0);
+    let coast = vec![
+        (0.0, 0.0),
+        (0.3 * idle, 0.6 * hump),
+        (0.6 * idle, hump),
+        (0.85 * idle, 0.6 * hump),
+        (idle, 0.0),
+        (idle * 1.5, -k * idle * 1.5),
+        (c_rpm.max(idle * 2.0), -k * c_rpm.max(idle * 2.0)),
+        (c_rpm.max(idle * 2.0) * 2.0, -k * c_rpm.max(idle * 2.0) * 2.0),
+    ];
     let mut turbos = Vec::new();
     for n in 0..8 {
         let s = format!("TURBO_{n}");
@@ -543,7 +564,10 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         rod_ratio: 0.0,
         four_ws: None,
         ff_gamma: 0.0,
-        idle_rpm: idle,
+        // EVO's EngineData `minimum`: no power under it. AC1's MINIMUM is the
+        // idle itself, which EVO cars hold well above theirs (MX-5 NA 500
+        // under a 1050 idle): half of it
+        idle_rpm: 0.5 * idle,
         limiter_rpm: limiter,
         limiter_raw: limiter,
         torque,
