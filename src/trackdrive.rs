@@ -2472,6 +2472,9 @@ pub struct LineDriver {
     pub offset_target: f32,
     /// a speed cap, m/s (a car ahead, the rolling start); INFINITY = none
     pub vcap: f32,
+    /// race.rs's racecraft for the game's AI: the car ahead to slow for
+    /// (distance to be at its speed by, its speed; aidrv `GameAi::ahead`)
+    pub ahead: Option<(f32, f32)>,
     /// the line has been moved off the walls beside it (clear_walls)
     cleared: bool,
     /// the line as the file has it, before keep_off_grass / clear_walls
@@ -2496,7 +2499,7 @@ impl LineDriver {
             (None, None) => line,
             (m, w) => kerb_attack(line, m.unwrap_or(0.0), w.unwrap_or(0.0)),
         };
-        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, cleared: false, raw: Vec::new(), dbg: [0.0; 3], plan: Vec::new(), game: None }
+        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, ahead: None, cleared: false, raw: Vec::new(), dbg: [0.0; 3], plan: Vec::new(), game: None }
     }
 
     /// The racing line moved off solid things beside it: the game's ideal
@@ -2704,9 +2707,14 @@ impl LineDriver {
             let lost = n > 0 && self.line[self.i % n].distance(td.pos) > 6.0 + self.offset.abs();
             if self.backing <= 0.0 && self.rejoin <= 0.0 && !lost {
                 let line = if crate::aidrv::fixes().raw_line && self.raw.len() == n { &self.raw } else { &self.line };
+                // race.rs's offset, speed cap and car ahead go into the
+                // game AI (aidrv::Race; each switch off: as before)
+                let rf = crate::aidrv::race_fixes();
+                g.lat = if rf.offset { self.offset } else { 0.0 };
+                (g.cap, g.ahead) = if rf.follow { (self.vcap, self.ahead) } else { (f32::INFINITY, None) };
                 let mut c = g.controls(td, line, dt);
                 // a speed cap (race.rs: a car ahead, the rolling start)
-                if self.vcap.is_finite() && td.vx > self.vcap - 2.0 {
+                if !rf.follow && self.vcap.is_finite() && td.vx > self.vcap - 2.0 {
                     c.throttle = c.throttle.min(line_c.throttle);
                     c.brake = c.brake.max(line_c.brake);
                 }

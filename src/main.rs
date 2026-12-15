@@ -135,6 +135,7 @@ mod headcam;
 mod clouds;
 mod trackdrive;
 mod aidrv;
+mod racecraft;
 mod wheeldraw;
 mod tyreflex;
 mod terrainsplat;
