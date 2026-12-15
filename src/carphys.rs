@@ -2981,6 +2981,9 @@ impl Physics {
             notes: Vec::new(),
             ac1: None,
         };
+        // what the final state's tuning parts changed (the bytes `d` are
+        // already the assembled car: Vfs::read, tuning.rs)
+        p.notes.extend(crate::tuning::summary(vfs, &key));
         let n = d.len();
         let mut geo_paths: [Option<String>; 2] = [None, None];
         let mut active_axle = [false; 2];

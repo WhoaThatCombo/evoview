@@ -2025,6 +2025,18 @@ impl Vfs {
     }
 
     pub fn read(&mut self, key: &str) -> Vec<u8> {
+        let r = self.read_raw(key);
+        // a `.car` is handed out as the game assembles it: the active final
+        // state's tuning parts applied (tuning.rs; EVOVIEW_TUNING_PARTS=0:
+        // the file as shipped)
+        if key.ends_with(".car") {
+            return crate::tuning::assembled(self, key, r);
+        }
+        r
+    }
+
+    /// The file's bytes as shipped (no tuning-part assembly).
+    pub(crate) fn read_raw(&mut self, key: &str) -> Vec<u8> {
         if let Some(b) = self.kept_files.get(key) {
             return b.clone();
         }
