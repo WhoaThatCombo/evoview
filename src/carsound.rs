@@ -662,6 +662,193 @@ fn walk_pb<'a>(d: &'a [u8], mut f: impl FnMut(u32, u8, &'a [u8])) {
     }
 }
 
+/// The game's backfire state machine (the CarExhaustBackFireData runtime
+/// object, ctor 20260907 0x141b90d00; 20261209 FUN_141d63d00 and on, the
+/// same code), which decides the backfire event's "backfire_type" (its +0x60,
+/// read into CarAudio +0x228 by FUN_140c99b10). The driver FUN_141b91cb0:
+/// gear change (+0x58) = gear index - last (+0x54), the current state's
+/// update, then the timer FUN_141b92280. States (FUN_141b915c0): 0 onResting
+/// FUN_141b92090, 1 onGas FUN_141b91f50, 2 onCoast FUN_141b91e20, 3
+/// onWaiting FUN_141b92220, 4 onTimeBlip FUN_141b92140. A launch
+/// (str__BackFireLog_launch_KO_141b916b0): type 1..5 rolls rand() / 32767 x
+/// 100 against audio_backfire_type_N_probability, a miss resets (KO,
+/// FUN_141b916a0) and launches 0; either way back to onResting. The inputs
+/// (VehicleSystem fill FUN_142223700): rpm (state +0x288, max(rpm, 0)), the
+/// gas pedal (+0x2ac = car +0x3d4), the gear index (+700) and a flag that
+/// holds the rpm rate (+0x294, car +0xb78 vtable +0x10: not identified,
+/// taken as clear). The constructor zeroes everything, the multiplier +0x48
+/// included (so the first lift-off waits 0 s). rand() is the MSVC LCG
+/// (seed 1: the game never seeds it on the path read).
+#[derive(Clone, Copy, Debug)]
+pub struct BackfireState {
+    pub st: u8,
+    /// +0x30 the rpm-rate clock, +0x34 the wait clock, +0x3c the rpm rate,
+    /// +0x40 the rpm last on the gas, +0x44 the rate's first rpm, +0x48 the
+    /// multiplier, +0x4c the blip clock, +0x50 the blip's gas seen
+    t30: f32,
+    t34: f32,
+    rate: f32,
+    rpm40: f32,
+    rpm44: f32,
+    mult: f32,
+    t4c: f32,
+    gas_seen: bool,
+    /// +0x54 last gear index, +0x58 its change
+    prev_gear: i32,
+    gd: i32,
+    /// +0x5c launched, +0x60 playing (the event's backfire_type), +0x64 timer
+    launched: i32,
+    pub playing: i32,
+    timer: f32,
+    rng: u32,
+    pub launches: u32,
+}
+
+impl Default for BackfireState {
+    fn default() -> Self {
+        BackfireState { st: 0, t30: 0.0, t34: 0.0, rate: 0.0, rpm40: 0.0, rpm44: 0.0, mult: 0.0, t4c: 0.0, gas_seen: false,
+                        prev_gear: 0, gd: 0, launched: 0, playing: 0, timer: 0.0, rng: 1, launches: 0 }
+    }
+}
+
+impl BackfireState {
+    fn rand(&mut self) -> f32 {
+        self.rng = self.rng.wrapping_mul(214013).wrapping_add(2531011);
+        ((self.rng >> 16) & 0x7fff) as f32
+    }
+
+    /// FUN_141b916a0
+    fn reset(&mut self) {
+        self.t30 = 0.0;
+        self.launched = 0;
+        self.playing = 0;
+    }
+
+    fn launch(&mut self, c: &crate::fxdata::Backfire, ty: i32) {
+        let mut ty = ty;
+        if ty != 0 {
+            let roll = self.rand() / 32767.0 * 100.0;
+            let p = if (1..=5).contains(&ty) { c.audio_prob[ty as usize - 1] } else { 0.0 };
+            if p < roll {
+                self.reset();
+                ty = 0;
+            }
+        }
+        if ty > 0 {
+            self.launches += 1;
+        }
+        self.launched = ty;
+        self.st = 0;
+    }
+
+    /// FUN_141b91350: the rpm's rate of change since the clock started.
+    fn rpm_rate(&mut self, rpm: f32, dt: f32) -> f32 {
+        let t0 = self.t30;
+        self.t30 += dt;
+        if t0 == 0.0 {
+            self.rpm44 = rpm;
+            0.0
+        } else {
+            (rpm - self.rpm44) / self.t30
+        }
+    }
+
+    pub fn step(&mut self, c: &crate::fxdata::Backfire, rpm: f32, gas: f32, gear: i32, dt: f32) {
+        let rpm = rpm.max(0.0);
+        self.gd = gear - self.prev_gear;
+        self.prev_gear = gear;
+        match self.st {
+            0 => {
+                if gas > 0.0 {
+                    self.t30 = 0.0;
+                    self.st = 1;
+                }
+                if self.gd < 0 && c.low_rpms < rpm {
+                    self.st = 4;
+                }
+            }
+            1 => {
+                if gas > 0.04 {
+                    self.rpm40 = rpm;
+                    self.rate = self.rpm_rate(rpm, dt);
+                    if gas >= 0.9 && c.high_rpms < self.rpm40 && self.gd > 0 {
+                        self.launch(c, 4);
+                    }
+                } else {
+                    self.st = 2;
+                }
+                if self.gd < 0 && c.low_rpms < rpm {
+                    self.st = 4;
+                }
+            }
+            2 => {
+                if gas > 0.1 {
+                    self.st = 0;
+                }
+                if self.gd >= 0 || rpm <= c.low_rpms {
+                    let r = self.rpm40;
+                    if r <= self.mult * c.high_rpms {
+                        if !(r <= c.min_rpms || c.low_rpms <= r) {
+                            self.rpm40 = 0.0;
+                            self.launch(c, 3);
+                        }
+                    } else {
+                        self.rpm40 = 0.0;
+                        if self.rate <= self.mult * c.high_rate {
+                            self.st = 3;
+                        } else {
+                            self.launch(c, 1);
+                        }
+                    }
+                } else {
+                    self.st = 4;
+                }
+            }
+            3 => {
+                if self.mult * c.delay < self.t34 {
+                    self.launch(c, 2);
+                    self.t34 = 0.0;
+                } else {
+                    self.t34 += dt;
+                }
+            }
+            _ => {
+                if self.t4c < self.mult * c.blip_time {
+                    if gas > 0.0 {
+                        self.gas_seen = true;
+                    }
+                    let mut t = self.t4c;
+                    if self.gas_seen && gas <= 0.1 {
+                        self.launch(c, 5);
+                        t = 0.0;
+                    }
+                    self.t4c = t + dt;
+                } else {
+                    self.st = 0;
+                    self.t4c = dt;
+                }
+            }
+        }
+        // FUN_141b92280: a launched type starts playing for `time` (x the
+        // new multiplier's clock); the clock runs 3x on the gas (onGas's
+        // rate, vtable +0x18); idle, everything resets each frame
+        if self.timer <= 0.0 && self.launched != 0 {
+            self.playing = self.launched;
+            let v = c.variation;
+            self.mult = self.rand() / 32767.0 * (v - -v) + -v + 1.0;
+            self.launched = 0;
+            self.timer = c.time;
+            return;
+        }
+        if self.timer > 0.0 {
+            let k = if self.st == 1 { 3.0 } else { 1.0 };
+            self.timer -= (dt * self.mult * k).max(0.0);
+            return;
+        }
+        self.reset();
+    }
+}
+
 pub struct CarSound {
     pub fmod: Fmod,
     engine_ext: Option<Inst>,
@@ -717,6 +904,36 @@ pub struct CarSound {
     pub hits_started: u32,
     /// the last contact number taken (`contacts_from`)
     contact_seen: u64,
+    /// EVOVIEW_SND_ZONES: the track's sound zones (soundzone.rs), each with
+    /// its event instance (created, started by the volume law); the global
+    /// parameters snapshot kinds 7 / 8 drive; the player's zone flag this
+    /// frame (its volume); the 0.4 s zone mute after the engine comes to
+    /// life and last frame's running (CarAudio +0x184 / +0x18c, S)
+    zones: Vec<(crate::soundzone::Zone, Option<Inst>)>,
+    snap_params: [Option<String>; 2],
+    pub zone_vol: Option<f32>,
+    zone_mute: f32,
+    was_running: bool,
+    pub snap_levels: [f32; 2],
+    /// EVOVIEW_SND_BACKFIRE: the car's CarExhaustBackFireData and the game's
+    /// state machine over it
+    backfire: Option<(crate::fxdata::Backfire, BackfireState)>,
+    /// EVOVIEW_SND_REFLECT: the two reflection instances (CarAudio +0x10 /
+    /// +0x20, S), their smoothed volumes (+0x1e0 / +0x1e8) and this frame's
+    /// rays (direction, hit distance) from `reflections_from`
+    refl: [Option<Inst>; 2],
+    pub refl_v: [f32; 2],
+    refl_ray: [([f32; 3], Option<f32>); 2],
+    /// the player's car last update (the AI gate's distance rank)
+    player_pos: [f32; 3],
+}
+
+/// The game's wall-reflection rays' reach (m). The audio raycast (S
+/// FUN_142258e80 / D FUN_14249f0b0) casts a RayCaster whose ray length was
+/// not found; 5 m is where the volume law 1 - d / 5 reaches 0 (past it a
+/// hit only adds the 0.1 floor). EVOVIEW_SND_REFLECT_LEN overrides.
+fn reflect_len() -> f32 {
+    crate::envc::var("EVOVIEW_SND_REFLECT_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(5.0)
 }
 
 /// The engine's inputs on one instance (the player's ext / int, an AI's).
@@ -1015,7 +1232,7 @@ impl CarSound {
             trace: crate::envc::var("EVOVIEW_SND_TRACE").ok().and_then(|p| std::fs::File::create(p).ok()).map(|f| {
                 use std::io::Write;
                 let mut w = std::io::BufWriter::new(f);
-                let _ = writeln!(w, "t,rpms,throttle,gear,up,dn,limiter,boost,bov,tc,speed,brake,w0_omega,w0_sr,w0_nd,w0_load,w0_surf,susp,w0_disc,ignition,starter,torque,drivetrain_speed,bot_f,bot_r,hits");
+                let _ = writeln!(w, "t,rpms,throttle,gear,up,dn,limiter,boost,bov,tc,speed,brake,w0_omega,w0_sr,w0_nd,w0_load,w0_surf,susp,w0_disc,ignition,starter,torque,drivetrain_speed,bot_f,bot_r,hits,zone,snap_reverb,snap_underpass,backfire_type,refl_0,refl_1");
                 w
             }),
             t: 0.0,
@@ -1031,7 +1248,26 @@ impl CarSound {
             bottoming: snd_on("EVOVIEW_SND_BOTTOMING"),
             hits_started: 0,
             contact_seen: 0,
+            zones: Vec::new(),
+            snap_params: [None, None],
+            zone_vol: None,
+            zone_mute: 0.0,
+            was_running: false,
+            snap_levels: [0.0; 2],
+            backfire: None,
+            refl: [None, None],
+            refl_v: [0.0; 2],
+            refl_ray: [([0.0; 3], None); 2],
+            player_pos: [0.0; 3],
         };
+        // EVOVIEW_SND_REFLECT=0: no wall reflections (as before). Two more
+        // exterior engine instances (created, started while their volume is
+        // above 0, FUN_141b9e120)
+        if snd_on("EVOVIEW_SND_REFLECT") {
+            if let Some(e) = ev(1, pick("engine_ext")) {
+                s.refl = [s.fmod.create(&e), s.fmod.create(&e)];
+            }
+        }
         // the hit pool: six instances (the AudioManager's car setup makes
         // six, 20260907 near "event:/damage/hit" in its car-audio init)
         if snd_on("EVOVIEW_SND_HITS") {
@@ -1051,6 +1287,108 @@ impl CarSound {
                  if s.engine_ext.is_some() { "ext" } else { "-" },
                  if s.engine_int.is_some() { " + int" } else { "" });
         Ok(s)
+    }
+
+    /// The track's sound zones (EVOVIEW_SND_ZONES=0: none, the 2D
+    /// track_ambience bed as before). With zones the ambience is the
+    /// track's own track_ambience zone (and the crowds, swooshes and
+    /// reverb / underpass snapshots around the track).
+    pub fn set_track(&mut self, pkg: &Path, track: &str) {
+        if !snd_on("EVOVIEW_SND_ZONES") {
+            return;
+        }
+        let zones = crate::soundzone::load(pkg, track);
+        if zones.is_empty() {
+            println!("car sound: no sound zones on {track}");
+            return;
+        }
+        let names: Vec<String> = self.fmod.global_params().into_iter().map(|p| p.0).collect();
+        let find = |k: &str| names.iter().find(|n| n.to_lowercase().contains(k)).cloned();
+        // (the master bank's names, snap_reverb_level / snap_underpass_level:
+        // FMOD lists no global parameter descriptions for it here)
+        self.snap_params = [find("reverb").or(Some("snap_reverb_level".into())), find("underpass").or(Some("snap_underpass_level".into()))];
+        for p in self.snap_params.iter().flatten() {
+            if !self.fmod.set_global(p, 0.0) {
+                println!("car sound: global parameter {p} refused by FMOD");
+            }
+        }
+        let mut made = 0;
+        for z in zones {
+            let inst = if z.event.is_empty() || z.trigger { None } else { self.fmod.create(&z.event) };
+            if let Some(i) = inst {
+                made += 1;
+                if z.event.ends_with("track_ambience") {
+                    self.fmod.pset(i, "sunny", 1.0);
+                }
+            }
+            self.zones.push((z, inst));
+        }
+        if self.zones.iter().any(|(z, i)| i.is_some() && z.event.ends_with("track_ambience")) {
+            if let Some(a) = self.ambience.take() {
+                self.fmod.stop_release(a);
+            }
+        }
+        let n = |k: u32| self.zones.iter().filter(|(z, i)| z.kind == k && i.is_some()).count();
+        println!("car sound: {} sound zone(s) on {track} ({made} with an event: {} ambient, {} snapshot; global {:?} / {:?})",
+                 self.zones.len(), n(0), n(1), self.snap_params[0], self.snap_params[1]);
+    }
+
+    /// The car's CarExhaustBackFireData for the backfire's state machine
+    /// (EVOVIEW_SND_BACKFIRE=0: backfire_type 1 always, as before).
+    pub fn set_backfire(&mut self, b: Option<crate::fxdata::Backfire>) {
+        if snd_on("EVOVIEW_SND_BACKFIRE") {
+            self.backfire = b.map(|b| (b, BackfireState::default()));
+        }
+    }
+
+    /// The backfires launched so far (the render's count).
+    pub fn backfires(&self) -> u32 {
+        self.backfire.as_ref().map_or(0, |b| b.1.launches)
+    }
+
+    /// The wall-reflection rays of the driven car (S FUN_141b9fea0, D
+    /// FUN_141d799b0): from the car along its x axis and against it
+    /// (FUN_142866770 / D FUN_142b35170: the matrix's first row), the
+    /// nearest wall within reach (evoview's wall outlines whose height
+    /// overlaps the car's), taken in the next `update`.
+    pub fn reflections_from(&mut self, td: &crate::trackdrive::TrackDrive) {
+        if self.refl[0].is_none() {
+            return;
+        }
+        let p = td.pose();
+        let len = reflect_len();
+        let o = p.pos;
+        let mut near = Vec::new();
+        td.ground.walls_near(o, len, o.y - 0.5, o.y + 1.5, &mut near);
+        for (k, dir) in [p.right, -p.right].into_iter().enumerate() {
+            let d2 = glam::Vec2::new(dir.x, dir.z);
+            let l2 = d2.length();
+            let mut best: Option<f32> = None;
+            if l2 > 1e-4 {
+                let u = d2 / l2;
+                for &(_, _, wi) in &near {
+                    let (_, w) = td.ground.wall(wi);
+                    let (a, b) = (glam::Vec2::new(w[0], w[1]), glam::Vec2::new(w[2], w[3]));
+                    let e = b - a;
+                    let den = u.perp_dot(e);
+                    if den.abs() < 1e-9 {
+                        continue;
+                    }
+                    let ao = a - glam::Vec2::new(o.x, o.z);
+                    let t = ao.perp_dot(e) / den;
+                    let s = ao.perp_dot(u) / den;
+                    if (0.0..=1.0).contains(&s) && t >= 0.0 && t <= len * l2 {
+                        // the distance from the car to the hit point (3D:
+                        // along the ray)
+                        let d = t / l2;
+                        if best.map_or(true, |b| d < b) {
+                            best = Some(d);
+                        }
+                    }
+                }
+            }
+            self.refl_ray[k] = (dir.to_array(), best);
+        }
     }
 
     /// The driven car's new contacts (TrackDrive::sound_contacts), taken in
@@ -1143,10 +1481,105 @@ impl CarSound {
         let master = if self.muted { 0.0 } else { self.volume };
         let solo = |l: &str| self.solo.as_deref().map_or(1.0, |s| if s == l { 1.0 } else { 0.0 });
         let b = |x: bool| if x { 1.0 } else { 0.0 };
+        self.player_pos = f.car_pos;
+        // the track's sound zones (S FUN_141b8f550 / D FUN_141d60f10):
+        // ambient ones at the listener, the snapshots at the car (the
+        // listener's car is the focused one; evoview has no hood camera).
+        // The game keeps the last zone's volume in the car's flag (its map
+        // order); here the largest (Imola's two copies of one underpass)
+        self.zone_vol = None;
+        if !self.zones.is_empty() {
+            let (ear, car) = (glam::Vec3::from(f.cam_pos), glam::Vec3::from(f.car_pos));
+            let mut lv = [0.0f32; 2];
+            for (z, inst) in &self.zones {
+                let v = z.volume(if z.kind == 1 { car } else { ear });
+                if z.kind == 1 {
+                    if v > 0.0 {
+                        self.zone_vol = Some(self.zone_vol.map_or(v, |o| o.max(v)));
+                    }
+                    if let Some(k) = crate::soundzone::snap_kind(&z.event) {
+                        lv[k as usize - 7] = lv[k as usize - 7].max(v);
+                    }
+                }
+                let Some(i) = *inst else { continue };
+                if v > 0.0 && !z.trigger && !fm.playing(i) {
+                    fm.start(i);
+                }
+                let (zf, zu) = (z.m.z_axis.truncate().normalize_or_zero(), z.m.y_axis.truncate().normalize_or_zero());
+                let (zf, zu) = if zf.length_squared() > 0.5 && zu.length_squared() > 0.5 { (zf, zu) } else { (glam::Vec3::Z, glam::Vec3::Y) };
+                fm.p3d(i, z.pos().to_array(), [0.0; 3], zf.to_array(), zu.to_array());
+                if z.kind == 0 {
+                    if z.speed_update {
+                        fm.pset(i, "speed", f.speed_kmh.abs());
+                    }
+                    fm.pvol(i, v * master * solo("ambience"));
+                }
+            }
+            for (k, p) in self.snap_params.iter().enumerate() {
+                if let Some(p) = p {
+                    fm.set_global(p, lv[k]);
+                }
+            }
+            self.snap_levels = lv;
+        }
+        // the zone's hold on the cockpit (S FUN_141b9f5b0 / D FUN_141d785e0):
+        // the flag is dropped for 0.4 s after the engine comes to life, and
+        // in the cockpit until ignition and starter both read 2
+        let running = f.eng.map_or(true, |x| x.running || x.live);
+        if running && !self.was_running {
+            self.zone_mute = 0.4;
+        }
+        self.was_running = running;
+        let mut mute = false;
+        if self.zone_mute > 0.0 {
+            self.zone_mute -= dt;
+            mute = true;
+        }
+        let ign_hold = f.onboard && e.start.is_some_and(|s| s != (2, 2));
+        if mute || ign_hold {
+            self.zone_vol = None;
+        }
+        // in a zone the cockpit also hears the exterior engine, at the
+        // zone's volume (unsmoothed)
+        let ext_in = if f.onboard { self.zone_vol.unwrap_or(0.0) } else { 1.0 };
         for (inst, inside) in [(self.engine_ext, false), (self.engine_int, true)] {
             let Some(i) = inst else { continue };
-            engine_params(fm, i, f, &e, d, master * solo("engine") * if inside == f.onboard { 1.0 } else { 0.0 });
+            let on = if inside { b(f.onboard) } else { ext_in };
+            engine_params(fm, i, f, &e, d, master * solo("engine") * on);
         }
+        // the wall reflections (S FUN_141b9fea0): for the listener's car on
+        // the cockpit camera, a hit at d metres takes its instance to
+        // max(clamp(1 - d / 5) x 0.7, 0.1), a miss to 0, at 0.9 /s
+        // (FUN_141b9e340, rate CarAudio +0x1dc / +0x1e4); each at the car +
+        // d along its ray. Off the cockpit the volumes hold.
+        for k in 0..2 {
+            let Some(i) = self.refl[k] else { continue };
+            if f.onboard {
+                let (dir, hit) = self.refl_ray[k];
+                let target = match hit {
+                    Some(dd) => ((1.0 - dd / 5.0).clamp(0.0, 1.0) * 0.7).max(0.1),
+                    None => 0.0,
+                };
+                let r = 0.9 * dt;
+                self.refl_v[k] = if r < 1.0 { self.refl_v[k] + (target - self.refl_v[k]) * r } else { target };
+                if let Some(dd) = hit {
+                    engine_params(fm, i, f, &e, d, 0.0);
+                    let at = [f.car_pos[0] + dir[0] * dd, f.car_pos[1] + dir[1] * dd, f.car_pos[2] + dir[2] * dd];
+                    fm.p3d(i, at, f.car_vel, f.car_fwd, f.car_up);
+                }
+            }
+            fm.pvol(i, self.refl_v[k] * master * solo("engine"));
+            let play = fm.playing(i);
+            if self.refl_v[k] > 0.0 && !play {
+                fm.start(i);
+            } else if self.refl_v[k] <= 0.0 && play {
+                fm.stop(i);
+            }
+        }
+        if let Some((c, bs)) = self.backfire.as_mut() {
+            bs.step(c, f.rpm, f.throttle, f.gear, dt);
+        }
+        let bf_type = self.backfire.as_ref().map_or(1.0, |b| b.1.playing as f32);
         let ang = if f.wheel_radius > 0.05 { f.speed_kmh.abs() / 3.6 / f.wheel_radius } else { 0.0 };
         for (inst, inside) in [(self.wheel_ext, false), (self.wheel_int, true)] {
             let Some(i) = inst else { continue };
@@ -1291,7 +1724,9 @@ impl CarSound {
                     fm.pset(i, "engine_distance", d);
                 }
                 9 => {
-                    fm.pset(i, "backfire_type", 1.0);
+                    // the state machine's playing type (BackfireState;
+                    // EVOVIEW_SND_BACKFIRE=0 or no data: 1, as before)
+                    fm.pset(i, "backfire_type", bf_type);
                     fm.pset(i, "rpms", e.rpms);
                     fm.pset(i, "throttle_position", e.throttle);
                     fm.pset(i, "limiter", b(e.limiter));
@@ -1337,10 +1772,11 @@ impl CarSound {
             use std::io::Write;
             let (ig, st) = e.start.map_or((-1, -1), |(a, b)| (a as i32, b as i32));
             let (dts, tq) = driveline(f);
-            let _ = writeln!(w, "{:.4},{:.0},{:.3},{},{},{},{},{:.3},{},{},{:.1},{:.3},{:.1},{:.3},{:.2},{:.3},{},{:.3},{:.0},{},{},{:.1},{:.2},{},{},{}",
+            let _ = writeln!(w, "{:.4},{:.0},{:.3},{},{},{},{},{:.3},{},{},{:.1},{:.3},{:.1},{:.3},{:.2},{:.3},{},{:.3},{:.0},{},{},{:.1},{:.2},{},{},{},{:.3},{:.3},{:.3},{},{:.3},{:.3}",
                 self.t, e.rpms, e.throttle, e.gear, b(e.up), b(e.dn), b(e.limiter), e.boost, bov, b(e.tc), e.speed, e.brake,
                 w0.0, w0.1, w0.2, w0.3, w0.4, susp, w0_disc, ig, st, tq, dts,
-                b(self.hits.bottom[0] > 0.0), b(self.hits.bottom[1] > 0.0), self.hits_started);
+                b(self.hits.bottom[0] > 0.0), b(self.hits.bottom[1] > 0.0), self.hits_started,
+                self.zone_vol.unwrap_or(0.0), self.snap_levels[0], self.snap_levels[1], bf_type, self.refl_v[0], self.refl_v[1]);
         }
         let fm = &self.fmod;
         fm.listener(f.cam_pos, f.car_vel, f.cam_fwd, f.cam_up);
@@ -1475,13 +1911,34 @@ impl CarSound {
             let p = c.pos;
             ((p[0] - ear[0]).powi(2) + (p[1] - ear[1]).powi(2) + (p[2] - ear[2]).powi(2)).sqrt()
         };
-        // the nearest n, a playing car counted 20% nearer (hysteresis)
-        let mut rank: Vec<(f32, usize)> = cars.iter().enumerate()
-            .map(|(k, c)| (dist(c) * if self.ai.voices[k].inst.is_some() { 0.8 } else { 1.0 }, k))
-            .filter(|(d, _)| *d < r_max)
-            .collect();
-        rank.sort_by(|a, b| a.0.total_cmp(&b.0));
-        rank.truncate(n_max);
+        // EVOVIEW_SND_AI_GATE (default on): the game's gate (S FUN_141b9f5b0
+        // / D FUN_141d785e0): a car plays while it is under 2000 m from the
+        // listener and its rank (+0x210 S / +0x220 D, FUN_140b50790: every
+        // car, the listener's own included, by distance from the listener,
+        // 0 nearest) is 6 or less; stopped as soon as it is not. (The 35 %
+        // fade by +0x16c is dead code: nothing but the constructor writes
+        // it.) =0: the nearest EVOVIEW_AI_SOUND_N (5) within
+        // EVOVIEW_AI_SOUND_M (300 m), a playing car counted 20% nearer, a
+        // second's grace, as before
+        let gate = snd_on("EVOVIEW_SND_AI_GATE");
+        let rank: Vec<(f32, usize)> = if gate {
+            let pp = self.player_pos;
+            let pd = ((pp[0] - ear[0]).powi(2) + (pp[1] - ear[1]).powi(2) + (pp[2] - ear[2]).powi(2)).sqrt();
+            let mut all: Vec<(f32, Option<usize>)> = cars.iter().enumerate().map(|(k, c)| (dist(c), Some(k))).collect();
+            all.push((pd, None));
+            all.sort_by(|a, b| a.0.total_cmp(&b.0));
+            all.into_iter().take(7).filter_map(|(d, k)| k.filter(|_| d < 2000.0).map(|k| (d, k))).collect()
+        } else {
+            // the nearest n, a playing car counted 20% nearer (hysteresis)
+            let mut rank: Vec<(f32, usize)> = cars.iter().enumerate()
+                .map(|(k, c)| (dist(c) * if self.ai.voices[k].inst.is_some() { 0.8 } else { 1.0 }, k))
+                .filter(|(d, _)| *d < r_max)
+                .collect();
+            rank.sort_by(|a, b| a.0.total_cmp(&b.0));
+            rank.truncate(n_max);
+            rank
+        };
+        let grace = if gate { 0.0 } else { 1.0 };
         // EVOVIEW_AI_VOLUME: the opponents against the player's car (1 = the game's mix)
         // (default: the game's mix, `ai_gain`; 1 with EVOVIEW_SND_MIX=0)
         let gain = crate::envc::var("EVOVIEW_AI_VOLUME").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(self.ai_gain);
@@ -1491,7 +1948,7 @@ impl CarSound {
             let v = &mut self.ai.voices[k];
             let want = rank.iter().any(|r| r.1 == k);
             v.out_t = if want { 0.0 } else { v.out_t + dt };
-            if v.out_t > 1.0 {
+            if v.out_t > grace {
                 if let Some(i) = v.inst.take() {
                     fm.stop_release(i);
                     self.ai.stops += 1;
@@ -1528,7 +1985,8 @@ impl CarSound {
     pub fn stop_all(&self) {
         for i in [self.engine_ext, self.engine_int, self.wheel_ext, self.wheel_int, self.brakes, self.wind, self.ambience]
             .into_iter().flatten().chain(self.parts.iter().map(|p| p.1)).chain(self.ai.voices.iter().filter_map(|v| v.inst))
-            .chain(self.wheels4.iter().flat_map(|w| w.iter().flatten().copied())).chain(self.hit_inst.iter().copied()) {
+            .chain(self.wheels4.iter().flat_map(|w| w.iter().flatten().copied())).chain(self.hit_inst.iter().copied())
+            .chain(self.zones.iter().filter_map(|z| z.1)).chain(self.refl.iter().flatten().copied()) {
             self.fmod.stop(i);
         }
         self.fmod.update();
@@ -1963,5 +2421,55 @@ mod soundxc {
         h.slots[4].timer = 1.5;
         h.cool = 0.0;
         assert_eq!(h.contact(&wall([0.0; 3], [0.0, 0.0, -1.0], 400.0), [9.0, 0.0, 2.0], v), Some(4));
+    }
+
+    fn bf_cfg(prob: f32) -> crate::fxdata::Backfire {
+        crate::fxdata::Backfire { high_rpms: 6000.0, low_rpms: 3000.0, min_rpms: 1500.0, high_rate: 1000.0, blip_time: 0.3,
+                                  delay: 0.2, variation: 0.0, time: 0.5, audio_prob: [prob; 5], ..Default::default() }
+    }
+
+    /// The backfire state machine (FUN_141b91cb0 and its states) against a
+    /// hand trace: on the gas, a lift: onCoast (the rpm rate is 0 - the idle
+    /// reset clears its clock every frame - and the multiplier still the
+    /// constructor's 0) -> onWaiting -> a type 2 launch the frame its clock
+    /// passes 0 x delay; it plays `time` (multiplier 1 with no variation),
+    /// then resets. A probability of 0 never launches (KO).
+    #[test]
+    fn soundxc_backfire_lift_off() {
+        let c = bf_cfg(100.0);
+        let mut b = BackfireState::default();
+        let dt = 0.01;
+        let mut seen = Vec::new();
+        for k in 0..100 {
+            let gas = if k < 20 { 1.0 } else { 0.0 };
+            b.step(&c, 7000.0, gas, 3, dt);
+            seen.push((b.st, b.playing));
+        }
+        // k 0 resting -> gas; 20 lift (gas -> coast); 21 coast -> waiting;
+        // 22 the wait clock to dt; 23 launch 2 -> playing
+        assert_eq!(seen[0].0, 1);
+        assert_eq!(seen[20], (2, 0));
+        assert_eq!(seen[21], (3, 0));
+        assert_eq!(seen[22], (3, 0));
+        assert_eq!(seen[23], (0, 2));
+        // 0.5 s at x1 (resting): ~50 frames, then the reset
+        let last = seen.iter().rposition(|s| s.1 == 2).unwrap();
+        assert!((72..=74).contains(&last), "{last}");
+        assert_eq!(seen[99].1, 0);
+        assert_eq!(b.launches, 1);
+        // KO: no launch at 0 %
+        let c0 = bf_cfg(0.0);
+        let mut b = BackfireState::default();
+        for k in 0..100 {
+            b.step(&c0, 7000.0, if k < 20 { 1.0 } else { 0.0 }, 3, dt);
+            assert_eq!(b.playing, 0);
+        }
+        assert_eq!(b.launches, 0);
+        // the upshift at full gas over high_rpms: type 4 (onGas)
+        let mut b = BackfireState::default();
+        b.step(&c, 7000.0, 1.0, 3, dt);
+        b.step(&c, 7000.0, 1.0, 3, dt);
+        b.step(&c, 7000.0, 1.0, 4, dt);
+        assert_eq!(b.playing, 4);
     }
 }
