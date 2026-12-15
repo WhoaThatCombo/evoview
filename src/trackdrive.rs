@@ -2405,6 +2405,9 @@ pub struct LineDriver {
     /// EVOVIEW_SPIN_TRACE: the last call's speed target (m/s), whether the
     /// slide catch capped the steering, whether the understeer lift cut it
     pub dbg: [f32; 3],
+    /// the friction-circle plan's points (distance, corner speed, braking),
+    /// kept from call to call (line_circle)
+    plan: Vec<[f32; 3]>,
 }
 
 impl LineDriver {
@@ -2414,7 +2417,7 @@ impl LineDriver {
             (None, None) => line,
             (m, w) => kerb_attack(line, m.unwrap_or(0.0), w.unwrap_or(0.0)),
         };
-        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, cleared: false, dbg: [0.0; 3] }
+        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, cleared: false, dbg: [0.0; 3], plan: Vec::new() }
     }
 
     /// The racing line moved off solid things beside it: the game's ideal
@@ -2489,6 +2492,45 @@ impl LineDriver {
         if moved > 0 {
             println!("racing line: {moved} of {n} points moved {why} (up to {most:.2} m)");
         }
+    }
+
+    /// The racing line kept off the grass beside the road: the game's ideal
+    /// line runs within a hand's width of the edge where nothing but grass
+    /// lies past it (Imola's Piratella turn-in: the tarmac ends 1.0-1.5 m
+    /// right of the line), and a driver ~0.5 m off it dropped both right
+    /// wheels onto the grass at 160 km/h, braking, and spun (718 GT4 CS MR,
+    /// Giulia GTAm, 288 GTO every lap). Each point with grass or sand
+    /// (SurfaceDefinitionData type 3 / 4) or no ground closer sideways than
+    /// the car's half width plus 0.8 m moves away from it (at most 1 m),
+    /// spread smoothly along the line; a point with it on both sides is
+    /// left. A wall is clear_walls' business. EVOVIEW_LINE_GRASS=0: off.
+    pub fn keep_off_grass(&mut self, ground: &Ground, half_w: f32) {
+        if crate::envc::var("EVOVIEW_LINE_GRASS").map_or(false, |v| v == "0") {
+            return;
+        }
+        let n = self.line.len();
+        if n < 3 {
+            return;
+        }
+        let need = half_w + 0.8;
+        let soft = |p: Vec3| match ground.probe(p.x, p.z, p.y + 2.0) {
+            Some(h) if (h.y - p.y).abs() < 1.5 => matches!(ground.kind(h.surf), 3 | 4),
+            _ => true,
+        };
+        let mut push = vec![0.0f32; n];
+        for i in 0..n {
+            let c = self.line[i];
+            let left = self.line_left(i);
+            // the first soft ground each side, in 0.25 m steps
+            let first = |s: f32| (1..=((need + 0.25) / 0.25) as i32).map(|k| k as f32 * 0.25).find(|&d| soft(c + left * (s * d)));
+            let (l, r) = (first(1.0), first(-1.0));
+            let (pl, pr) = (l.map_or(0.0, |d| (need - d).max(0.0)), r.map_or(0.0, |d| (need - d).max(0.0)));
+            if pl > 0.0 && pr > 0.0 {
+                continue;
+            }
+            push[i] = (pr - pl).clamp(-1.0, 1.0);
+        }
+        self.apply_push(&push, "off the grass beside them");
     }
 
     /// The racing line kept inside the track limits: the ideal line runs the
@@ -2567,6 +2609,7 @@ impl LineDriver {
         if !self.cleared {
             self.cleared = true;
             let half_w = td.slot.centres.iter().map(|c| c.x.abs()).fold(0.6f32, f32::max) + 0.12;
+            self.keep_off_grass(&td.ground, half_w);
             self.clear_walls(&td.ground, half_w);
         }
         // stalled: the starter, as the race AI does (src/race.rs) - the
@@ -2751,8 +2794,14 @@ impl LineDriver {
         } else {
             (0..20usize).map(|k| turn((self.i + n - k) % n)).fold(0.0f32, |m, t| if t.abs() > m.abs() { t } else { m })
         };
+        let circle = td.rig.is_some() && line_circle();
+        self.plan.clear();
         let (mut j, mut d) = (self.i, 0.0);
         while d < look {
+            if circle {
+                // (a straight point: no corner speed; its braking below)
+                self.plan.push([d, f32::INFINITY, 6.5 * self.brake_k]);
+            }
             let (p0, p1, p2) = (self.line[j], self.line[(j + 4) % n], self.line[(j + 8) % n]);
             let (a, b) = ((p1 - p0) * Vec3::new(1.0, 0.0, 1.0), (p2 - p1) * Vec3::new(1.0, 0.0, 1.0));
             let ang = a.normalize_or_zero().dot(b.normalize_or_zero()).clamp(-1.0, 1.0).acos();
@@ -2805,10 +2854,43 @@ impl LineDriver {
                     brake_g = (brake_g - G * drop.max(0.0)).max(2.0);
                 }
                 let reach = (vr * vr + 2.0 * brake_g * d).sqrt();
-                vmax = vmax.min(reach);
+                if let Some(q) = self.plan.last_mut().filter(|_| circle) {
+                    *q = [d, vr, brake_g];
+                } else {
+                    vmax = vmax.min(reach);
+                }
             }
             d += self.line[j].distance(self.line[(j + 1) % n]);
             j = (j + 1) % n;
+        }
+        // The friction circle: braking shares the tyres with the corner the
+        // car is in. Planned at a flat 6.5 m/s^2 wherever the line went, the
+        // speed target had the road cars braking through Imola's fast right
+        // before Rivazza at 1.1-1.5 g lateral (0.3-0.45 of the pedal on top)
+        // - past what the 718 GT4 CS MR, Giulia GTAm, NSX-R and 288 GTO
+        // hold on the pad (1.0-1.4 g) - and the rear let go every lap. Back
+        // from the end of the look-ahead: each point's speed is its corner
+        // speed or what braking from the next point's allows, the braking
+        // scaled by what the lateral leaves, sqrt(1 - (v / v_corner)^4)
+        // (the lateral share is (v / v_corner)^2 of the corner's), at least
+        // half of it. A driver brakes before the sweeper, not in it.
+        // EVOVIEW_LINE_CIRCLE=0: the flat braking, as before
+        if circle {
+            let mut v_next = f32::INFINITY;
+            let mut d_next = 0.0f32;
+            for (k, q) in self.plan.iter().enumerate().rev() {
+                let [dq, vr, bg] = *q;
+                let v_here = if k + 1 == self.plan.len() || !v_next.is_finite() {
+                    vr
+                } else {
+                    let share = if vr.is_finite() { (v_next / vr).powi(4).min(1.0) } else { 0.0 };
+                    let avail = bg * (1.0 - share).max(0.25).sqrt();
+                    vr.min((v_next * v_next + 2.0 * avail * (d_next - dq)).sqrt())
+                };
+                v_next = v_here;
+                d_next = dq;
+            }
+            vmax = vmax.min(v_next);
         }
         let mut vmax = vmax.min(self.vcap);
         // off the line or off the road: slow down to get back. A car wide of
@@ -2826,8 +2908,19 @@ impl LineDriver {
                 vmax *= (1.0 - 0.06 * (err - 2.5)).max(0.4);
             }
             if td.snd.grip_f.min(td.snd.grip_r) < 0.85 {
-                vmax = vmax.min(18.0);
-                thr_max = 0.5;
+                // a wheel or two over the edge at speed: lift and hold the
+                // line's speed - braking to 65 km/h there (0.84 of the pedal
+                // at 166 km/h, two wheels on Imola's grass at Piratella)
+                // swung the 718 GT4 CS MR round. Three or four off, or
+                // slow: the gravel-trap crawl as before
+                // (EVOVIEW_LINE_GRASS_LIFT=0: always the crawl)
+                let off = td.rig.as_ref().map_or(4, |(rc, _)| rc.c.iter().filter(|c| c.grip < 0.85).count());
+                if off <= 2 && v > 20.0 && grass_lift() {
+                    thr_max = 0.0;
+                } else {
+                    vmax = vmax.min(18.0);
+                    thr_max = 0.5;
+                }
             }
         }
         // understeer: the fronts saturated (past ~9 deg and 3 more than
@@ -2884,6 +2977,18 @@ impl LineDriver {
                 let slide_b = ((10.0 - ar) / 6.0).clamp(0.3, 1.0);
                 let circle_b = (1.0 - ay * ay).max(0.0).sqrt().max(0.3);
                 c.brake = c.brake.min(slide_b.min(circle_b).max(if c.brake > 0.0 { 0.3 } else { 0.0 }));
+                // and off the brake altogether while the rears are past
+                // their peak and sliding more than the fronts (2 deg): the
+                // 0.3 floor kept the NSX-R and 288 GTO trail-braking with the
+                // rears at 8-10 deg into Rivazza and Piratella until they
+                // spun; a driver lets the pedal go and the load comes back
+                // onto the rear (EVOVIEW_LINE_BRAKE_CATCH=0: the floor holds)
+                if brake_catch() && v > 8.0 {
+                    let af = rc.c[0].alpha.abs().max(rc.c[1].alpha.abs()).to_degrees();
+                    if ar > rc.axle_peak_slip(1).to_degrees() + 1.0 && ar > af + 2.0 {
+                        c.brake = 0.0;
+                    }
+                }
             }
         }
         // a spun car going backwards: stop first (it held full throttle at
@@ -3667,6 +3772,27 @@ fn walls_stack() -> bool {
 fn line_hoist() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envc::var("EVOVIEW_LINE_HOIST").map_or(true, |v| v != "0"))
+}
+
+/// EVOVIEW_LINE_BRAKE_CATCH=0: the line driver keeps its 0.3 brake floor
+/// with the rears sliding past their peak, as before
+fn brake_catch() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_LINE_BRAKE_CATCH").map_or(true, |v| v != "0"))
+}
+
+/// EVOVIEW_LINE_CIRCLE=0: the line driver plans its braking at a flat
+/// 6.5 m/s^2 whatever the corner it brakes in, as before
+fn line_circle() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_LINE_CIRCLE").map_or(true, |v| v != "0"))
+}
+
+/// EVOVIEW_LINE_GRASS_LIFT=0: one or two wheels on the grass at speed send
+/// the line driver into its gravel-trap crawl (65 km/h), as before
+fn grass_lift() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_LINE_GRASS_LIFT").map_or(true, |v| v != "0"))
 }
 
 fn recover() -> bool {
