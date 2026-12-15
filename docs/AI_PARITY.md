@@ -85,7 +85,10 @@ clamp(+0xa08, -1, 1), clutch 1.
   / steerRatio) x 0.028)| = 1 / (0.028 W), W the road-wheel lock in degrees
   (car+0x408 / +0x40c).
 - The aim point ([FUN_14226e440], race mode - this+0x144 != 1, G+0x12c
-  [G+300] = 1): not the line point L on but a point on the **cubic
+  [G+300] = 1; correction: in 20261209 the G ctor FUN_14255f800 writes the
+  dword 0x10100 at +0x12c, so the byte +0x12c is 0 and +0x12d / +0x12e
+  are 1 - in AIDriverEvoNext +0x12c gates the plan's lateral offset,
+  off): not the line point L on but a point on the **cubic
   Hermite curve** [FUN_1423b26d0] (20261209 FUN_142664cd0, nine callers)
   from the car (P0, the body position) to the line point L on (P1, with
   the lateral offset: the avoid offset +0xde4 + +0x2a0 + a slow pull f +=
@@ -253,9 +256,26 @@ own switch (`aidrv::Fixes`; "0" restores the earlier port):
 | EVOVIEW_AI_GAS_SLIP | **off** | that gain also / the largest wheel slip over 1.5 (car+0x8e28.., wheel+0x3c8 smoothed at 8 / s); wheel+0x3c8 is not identified, taken as the tyre's normalised slip |
 | EVOVIEW_AI_PAY_RADIUS | **off** | the corner radius from the payload (min(9999, R), the 20261209 planners) instead of the 20260907 three-point circle |
 
+20261209 behaviour added 2026-12-15 (branch parity-aidrv3; AIDriverEvoNext,
+see below), each on by default and "0" restoring the aidrv2 port:
+
+| switch | default | what |
+|---|---|---|
+| EVOVIEW_AI_SLIP_CAP | on | the wheelspin cap of FUN_1424d06a0: the driven axle's load-weighted relaxed slip ratio (tyre+0x3b0 x v / max(v, 10), clamp01; 20 ms rise / 80 ms fall) past 0.06 caps the gas at clamp01(1 - (s - 0.06) x 30) |
+| EVOVIEW_AI_SS_FF | on | FUN_1424c9e10, the steady-state steering term added to the target (FUN_1424c6b40): (wheelbase x curvature + front slip angle - rear slip angle) in steer units, less the aim angle a car on the line would see (the Hermite from the line point, + the rear axle's offset and slip), x clamp01((v - 10) / 10); the slip angles from steer.front_slip_deg_per_g / rear_slip_deg_per_g (3.65 / 2.41 when absent), the rear's smoothed |
+| EVOVIEW_AI_YAW | on | FUN_1424cc2a0, the yaw-rate term added to the PID output |
+| EVOVIEW_AI_NO_RATE | on | FUN_1424c85d0's limiter: no rate limit, the clamp 0.9 opening to 1 at 0.11 / s on one side (=0: the 20260907 rate limit and +-0.9) |
+| EVOVIEW_AI_GAS_FF | on | a hold-throttle feedforward added to the P term (FUN_142693250's bisection against the static aero drag; the game's resistance figure FUN_14253a800 and its accel-demand PID are not ported) |
+
+The race's AI opponents (src/race.rs, set up in main.rs) now drive on the
+game's AI by default (`aidrv::race_game_ai`); EVOVIEW_AI=line restores
+evoview's line driver. The pad / test bots and `--drive-test` keep
+EVOVIEW_AI=game as the switch.
+
 Simplified / left out (and why):
 
-- the throttle feedforward ([FUN_1424018a0]) is 0; the understeer
+- the throttle feedforward ([FUN_1424018a0]) is 0 with EVOVIEW_AI_GAS_FF=0
+  (else the hold throttle against the aero drag); the understeer
   limiter (front wheels' slip over the rears' > 1 while steering above
   30 km/h caps the target at the present speed x (1 - 0.1 x excess),
   +0xc18 / +0xc2c) is not ported (its slip quantity is the unidentified
@@ -307,6 +327,120 @@ Simplified / left out (and why):
   no confirmed 20261209 twin; the port stays on the 20260907 drive with
   the 20261209 constants where they are known.
 
+## The 20261209 driver: AIDriverEvoNext (2026-12-15, branch parity-aidrv3)
+
+The shipped build has no AIDriverEvo any more: its RTTI holds only
+AIDriverEvoBase and **AIDriverEvoNext** ("Creating AIDriverEvoNext for car
+{}", source ksPhysicsAC\ai\AIDriverEvoNext.cpp), vtable 0x146038990, ctor
+FUN_1424c2110, AI car data loader FUN_1424cb710. 20260907 carries the
+class name too but no vtable for it. `this` below is the
+AIDriverEvoNext, car = this+0x128, G = the settings object
+(FUN_1412fdec0 -> ctor FUN_14255f800).
+
+**The step** (vtable slot 1, FUN_1424c5e70) runs every physics step with
+the step's own dt (20260907: every 3rd step with dt x 3): FUN_1424d7750,
+vt +0xb8 / +0xc0 / +0xc8 (FUN_1424bb6e0 the spline position and
+look-ahead), FUN_1424cea50, a 3-step counter (+0xb1c) only for the
+spline re-match FUN_1424d6a10 / FUN_1424c66a0, then FUN_1424d4260
+(overtake state), **FUN_1424d85d0 the steering**, FUN_1424d3c90 (gears,
+pit / launch), the stance (0: brake 0.95; 1 / 2: brake 0.2; 0x3e:
+launch; else **FUN_1424d06a0 the drive**), the controls: steer =
+clamp(+0xa30, -1, 1), gas = clamp01(+0xc84), brake = clamp01(+0xc88),
+clutch = clamp01(FUN_1424d4680). Every car on track needs a **plan**:
+the session's per-car corridor plans (FUN_1424feb90(session) + 0xdf38,
+FUN_142435da0 by car; plans at +0x2c8 (race), +0x448 (an alternative
+taken when +0x448 / +0x518 are set and +0x5cc is not), +0x5d0 (hot lap)),
+built by the session's planner FUN_1426f5380 -> FUN_1426f7850 per car;
+each plan is a path along the spline from +0x10 (spline fraction), +4
+its spline id, sampled by FUN_1427369b0 (position, direction, a valid
+flag at +0x60) and carrying speed channels at +0xd0 (FUN_142746040 /
+050 / 060 = channels +0x10 / +0xc / +0x4, FUN_140028e57 also +0x44 /
++0x4c). Without a plan the race drive gives gas 0, brake 0.25
+(FUN_1424d06a0 LAB_1424d30f2) and the steering keeps its last value;
+the hot lap falls back to FUN_1424d5320 ("[PITPLAN] ... legacy curvature
+fallback").
+
+### The 20261209 steering (FUN_1424d85d0)
+
+- Under 5 km/h (DAT_14349a694 against v x 3.6) the PID (+0xb38) resets.
+- The plan's curvature at the car: FUN_1424cca80 samples the plan at the
+  car (0) and 4 m on (DAT_1434b22bc); +0xbd0 = atan2(cross, dot) of the
+  two directions / their distance (valid flag +0xbd4). A plan change
+  (+0xb78) sets +0xb7c (the PID's derivative reset).
+- The aim (FUN_1424cc940 -> FUN_1424cca80): the plan point the look-ahead
+  (+0x258, FUN_1424bb6e0's max(0.665 v, 5)) on; when the plan has no
+  point there nothing is steered (+0xb7c set). G+0x12c (lateral offset
+  from the plan, FUN_14248e0c0) is 0 in the ctor: off.
+- The target (FUN_1424c6b40, race: last argument 1): the Hermite point
+  (FUN_142664cd0) from the car (tangent this+0x278) to the aim, t = G+0x94
+  0.666, scale G+0x98 0.45 - as ported; the point's nearest spline point
+  and payload (G+0x12d = 1: FUN_1425d8070) and FUN_1424cd130 the push
+  back inside the corridor (the payload's sides, the other cars' plans);
+  then asin(x / |(x, z)|) in the car's frame x K (FUN_1424ce5d0 = G+0x70
+  7.0, or the car's (car+400)+0x24 when positive, x FUN_1424b6b20); plus
+  FUN_1424c9e10, a lateral-offset term from the plan (curvature,
+  the front / rear slip angle gradients, the load factor, decaying at
+  exp(-dt / max(DAT_146745c00 / 1000, 0.01))) - not ported. +0x330 = the target.
+- The target jump smoother: on a plan change +0xb88 += clamp(previous
+  target - target, -0.06, 0.06), decaying x exp(-dt / 0.05).
+- **The PID** (FUN_1424cc850): kp = FUN_1424ce5a0 = G+0x6c 0.67 x +0xb54
+  (steer.steer_gain), kd +0xb40 = 0.03, run (0, target, dt); on a mode
+  change its previous error is set to -target. **Plus the yaw-rate term
+  FUN_1424cc2a0** (G+0x1d4 = 1 in the ctor): blend = clamp01((v - 10) /
+  10); r_des = v x the plan curvature, or (|d|^2 > 1 and |v| > 1) the arc
+  from the axles' midpoint through the aim, (d . perp(v)) x 2 v / |d|^2;
+  delta = (wheelbase / v + 0.017453 x +0xb58 / (max(0.1, +0xbdc) x 9.806)
+  x v) x (r_des - r), clamped to the road-wheel lock (car+0x3f0 / |car+0x3f4|
+  in rad); out = delta x 57.2958 / W x blend. +0xb58 / +0xb5c =
+  steer.front_slip_deg_per_g / rear_slip_deg_per_g when both are positive,
+  else 3.65 / 2.41 (loader 0x1424cb88f..0x1424cb904); +0xbdc = the sum of
+  the four loads / (m g) smoothed at 1 - exp(-dt / 0.05) (FUN_1424c9e10).
+- **The limiter** (FUN_1424c85d0, writes +0xa30): no rate limit; the
+  clamp is clamp(|s|, 0.9, 1) opening at 0.11 / s (DAT_146038ff0) while
+  the steer keeps its side, back to 0.9 when it changes (+0xb6c / +0xb70);
+  the slip window as in 20260907 (the more loaded front tyre's slip angle
+  tyre+0x3a8 against 1.05 x its peak FUN_142620640, above 30 km/h) but
+  centred on that wheel's actual angle in steer units (FUN_142467b00, the
+  steering ratio learned from the actual / commanded wheel angles +0xb74
+  when G+0x12e) and divided by lock x that ratio; window first, then the
+  clamp; with a plan flag (+0x620) x clamp01(v / G+0x22c).
+
+### The 20261209 drive (FUN_1424d06a0)
+
+An acceleration-demand controller on the plan:
+
+- Per wheel (tyres at car+0x1c40, stride 0x1178): A = tyre+0x418 (the
+  normalised slip, 1 = the peak; the launch PID FUN_1424d4680 aims it at
+  1.2) and B = tyre+0x3b0 (the relaxed slip ratio, written by the tyre
+  step FUN_14261ca80 at 0x14261cef2; negative braking). B x v / max(v, 10)
+  (and x cap / A when A passes the cap +0x101c, FLT_MAX from the ctor).
+  Smoothed with a 20 ms rise / 80 ms fall: A per wheel (+0xc50..+0xc5c),
+  the load-weighted clamp01(B) per axle (+0xc60 front / +0xc64 rear),
+  the wheels' lock clamp01(-B) x min(1, Fz / mean axle Fz) (+0xc68 /
+  +0xc6c), the driven axle's A (+0xf50; drive type car+0x100 -> +0x68: 0
+  rear, 1 front, 2 both).
+- **The wheelspin cap**: the driven axle's +0xc60 / +0xc64 (the larger on
+  AWD) past 0.06 caps the gas at clamp01(1 - (s - 0.06) x 30)
+  (DAT_14603581c, DAT_143481074): full gas to 6 % slip ratio, none from
+  9.3 %. This is how a car without traction control is kept from spinning
+  out of a corner. (20260907 [FUN_142274df0] instead divided the gain by
+  the worst smoothed wheel+0x3c8 over 1.5.)
+- The demand: the plan's speed la = max(v x G+0x140 0.1, 2) m on, as the
+  acceleration to reach it there (FUN_14265f650 x 9.806), between the
+  braking limit and the car's forward acceleration at v (FUN_142663ef0:
+  the .aicardata acceleration table / curve, g x 9.806); a brake mode
+  with a 0.3 m/s^2 hysteresis about the coasting deceleration.
+- The throttle: feedforward f0 = the hold throttle (FUN_142693250: five
+  bisection steps for the throttle whose drive force (FUN_1426963b0)
+  reaches the resistance FUN_14253a800(car+0x1b08) x 9.806) scaled
+  linearly to 1 at the car's acceleration (to 0 at the coasting
+  deceleration below), plus a PID on the acceleration (+0xc18: kp
+  0.05036, ki 0.00328, ctor 0x1424c2d2e) with output limits [-ff, cap -
+  ff]; braking through a second PID (+0xc20, same gains); launch PID
+  +0xc30 (0.5 / 2).
+- Then the 20260907 tail: gas <= clutch above 10 km/h, wheel brake
+  multipliers, stance 0x41 caps.
+
 ## Open questions in the transcription
 
 - (Resolved 2026-12-15) The braking g: [FUN_1423b1740] returns g in both
@@ -326,6 +460,43 @@ Simplified / left out (and why):
 - The lateral / braking tables at caps +0xa0 / +0xb8 (per 1 m/s): who
   fills them was not found; the port uses the curves (M4 GT3) or the
   plateaus (the other five).
+
+## Results with the 20261209 terms (2026-12-15, branch parity-aidrv3)
+
+`EVOVIEW_AI=game EVOVIEW_RIGCAR=1 --drive-test 360` (GP +40 s), every
+default switch on (the aidrv2 switches as before + the five above).
+Every lap valid:
+
+| | Imola | Nurburgring GP |
+|---|---|---|
+| M4 GT3 | 1:52.184 / 1:45.956 / 1:45.953 | 2:06.126 / 2:00.994 / 2:00.898 |
+| MX-5 NA | 2:44.788 / 2:35.242 | 2:59.424 / 2:51.858 |
+| 288 GTO | 2:14.139 / 2:06.032 | 2:31.277 / 2:24.519 |
+| 718 GT4 CS MR | 2:01.930 / 1:51.944 / 1:51.899 | 2:14.974 / 2:05.996 / 2:06.003 |
+| Giulia GTAm | 2:07.421 / 2:00.091 | 2:22.263 / 2:16.579 |
+| 992 GT3 RS | 2:01.669 / 1:54.911 / 1:54.965 | 2:18.177 / 2:09.581 / 2:09.722 |
+
+Nordschleife (260 s, EVOVIEW_DRIVE_LOG=1): no wall contact on any of the
+six cars; largest slide above 20 km/h 16 deg (M4 GT3 at 29.5 s), largest
+distance from the line after the first 10 s 3.6 m.
+
+Which term did what (300 s runs on the two cases still failing after
+the first four terms; one switch off at a time, SS_FF not yet in):
+
+| | aidrv2 (all new off) | all four | no SLIP_CAP | no YAW | no NO_RATE | no GAS_FF | SLIP_CAP only |
+|---|---|---|---|---|---|---|---|
+| 288 Imola | off 3461 (spin) | valid | off 3470 | valid | valid | valid | valid |
+| 718 Imola | lap 2 off 3479 | off 3449 / 3436 | off 3445 | off 3444 | off 3453 | off 3452 | off 3474 |
+| 288 GP | off 3045 | off 3057 | off 3058 | off 3046 | off 3057 | off 3059 | off 3046 |
+| Giulia GP | off 1277 | valid | | | | | |
+
+The wheelspin cap stops the power slides (288 / Giulia at Variante
+Alta). The 718 (Rivazza, a trail-braked entry 20 km/h over the target
+that snaps into a spin) and the 288 at the GP (2 m wide at 150 km/h
+through the long right before 3045 m with the steering at only 0.1)
+needed the steady-state term: without it the aim PID has to hold a
+steady error to hold any steering in a long corner, so the cars ran
+wide; with it the 718 laps Imola 8-10 s quicker (1:51.9).
 
 ## Results after the porting fixes (2026-12-15, branch parity-aidrv2)
 
@@ -372,7 +543,7 @@ What it shows:
   better default (7 of 12 car / track pairs clean vs 5). Not ported and
   candidates: the throttle feedforward, the understeer limiter, the
   20261209 plan-table drive (the 20261209 steering itself is not
-  located).
+  located - since found: AIDriverEvoNext FUN_1424d85d0, see above).
 - Nordschleife (EVOVIEW_LAYOUT=nordschleife, 260 s from the line, every
   default switch on, EVOVIEW_DRIVE_LOG=1): no wall contact on any of the
   six cars (before: M4 GT3 16 hits, 288 GTO 9, 718 2). Largest moments:
