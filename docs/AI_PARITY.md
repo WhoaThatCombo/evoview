@@ -274,8 +274,9 @@ EVOVIEW_AI=game as the switch. A 200 s race at Imola (M4 GT3, `--ai 5`,
 the simple car model): game AI - every opponent completes a lap (1.21-1.30
 laps), 3 stuck / 5 resets, 93 car contacts; line driver - 1.04 laps for
 the leader, one car with none, 7 stuck / 7 resets, 59 contacts (race.rs's
-passing offsets are not applied to the game AI's line, so the cars run
-closer together).
+passing offsets were not applied to the game AI's line, so the cars ran
+closer together; since branch parity-aipass the racecraft below steers
+and brakes the game-AI cars round each other - see "Racecraft").
 
 Simplified / left out (and why):
 
@@ -288,8 +289,7 @@ Simplified / left out (and why):
 - the aero factor on the brake run's radius, the understeer factor (the
   target / (1 + 0.15 f) when f > 0.7, [FUN_14226e350]);
 - mistakes, push drift, opponents, slipstream, pits, launch stance:
-  documented above, not ported; race.rs still does the passing (lateral
-  offsets are not applied to the game AI's line) and its speed caps;
+  documented above, not ported (the racecraft: see "Racecraft" below);
 - the payloads are matched to the line by index;
 - recovery: the game retires a car stuck for 5 s; here evoview's line
   driver takes over to back out / rejoin / when 6 m off the line.
@@ -445,6 +445,176 @@ An acceleration-demand controller on the plan:
   +0xc30 (0.5 / 2).
 - Then the 20260907 tail: gas <= clutch above 10 km/h, wheel brake
   multipliers, stance 0x41 caps.
+
+## Racecraft: the 20261209 driver and the other cars (2026-12-15, branch parity-aipass)
+
+How AIDriverEvoNext races other cars. It is not in the driver: the
+session's planner builds, per car and per step, a **corridor plan**
+(FUN_1426f5380 -> FUN_1426f7850 per car; the plan object at the car's
++0xdf38 / +0xdf40, struct +0x750) and the driver follows that plan's path
+and speed (steering FUN_1424d85d0 -> FUN_1424cca80 samples it; the drive
+FUN_1424d06a0 reads its speed channels). The pieces read:
+
+- **Perception** (FUN_1426f7850): every other car of the session (the
+  session's car list `*param_1`, 0x10 per entry; none when the car's
+  +0x116d flag is set) as a snapshot (FUN_1426fef20, 0x80 bytes): the
+  spline position (double, +0x20; < 0 = not on the spline), speed +0x28,
+  front / rear half lengths +0x2c / +0x30 (2.0 / 2.0 by default), half
+  width +0x34, lateral offset from the line +0x3c, a lateral grip +0x40
+  (FUN_142663d40 on the car's capabilities, 1.0 without), two per-driver
+  0..1 values +0x14 / +0x18 (against a human / against the AI, chosen by
+  the other car's +0x11 human flag, FUN_14279ad20), flags +0x1d (limping /
+  told to let by) and +0x1e (ignore: FUN_14279ae40 returns true), the
+  other car's own plan (+0x48 / +0x58 / +0x60, its speed profile). There
+  is no range cut-off in the list: every car is classed, and the classing
+  drops the far ones. One record per other car (0x1d8 bytes, plan +0x768;
+  FUN_1427923b0 builds it from the last step's).
+- **Classing** (FUN_1427923b0; "focClass(0ig,1fo,2at,3al)" in the AI's
+  debug dump FUN_14256a580): d = the spline distance (FUN_14279fbd0,
+  wrapped to +-half a lap) x the spline length; **gap** = |d| - (the rear
+  car's front half + the front car's rear half). **Side by side** (G+0x1f5
+  = 1): the lateral offsets apart by (hw_a + hw_b) x min(0.98, G+0x1fc
+  0.9). **Alongside (3)** when gap <= 0 and (apart or alongside already),
+  or alongside already, apart and gap < 0.2 s (0.05 s when the driver value
+  < 0.5, FUN_14279ad40) x the front car's speed; the side kept is +0x88
+  (FUN_142793b50: set once, + unless my offset < his). A car behind and
+  not alongside stays **ignored (0)**. A car ahead: the **horizon** T =
+  1.2 v / max(mu x 9.81, 1) clamped to 2.5..4.5 s; the closing speed c =
+  max(v - his speed (min with his plan's, FUN_14279cf10), 0); the **reach**
+  (FUN_14279f5f0) = (max(0.1 v, 5) + c) x 4 m, x 2 while attacking, at
+  least 20 m (+0x84). Past the reach the record holds for 0.5 s (+0x114)
+  then is dropped (+0x6c out of range); past 20 m it is also dropped when
+  the plans' meeting time (FUN_142799970: where my speed profile reaches
+  his along the spline) is over (0.2 + T) x (2 attacking / 1) s. Else
+  **follow (1)**; the minimum of his plan's speed over the gap in 0.25 m
+  steps goes to +0x11c.
+- **Clearance** (FUN_14279b510): the flank gap a driver keeps = G+0x1d8 0.3
+  + (G+0x1dc 0.65 - 0.3) x clamp01(driver value) m. The flank gap itself
+  (FUN_14279bbb0) = |lat_a - lat_b| - (hw_a + hw_b).
+- **Alongside gates** (FUN_142793b50 -> FUN_142791090): over the stretch
+  the two overlap (both plans, FUN_142799970 run both ways), a type-3
+  restriction (0x50 bytes, plan +0x48) that keeps my corridor on my side of
+  his predicted lateral (FUN_14279b040: his plan's lateral at that time,
+  between the restrictions of others): his offset + side x (his hw +
+  clearance + my hw).
+- **Attack** (the corridor solver FUN_1427a07b0, ~3000 lines, its state
+  per opponent at plan +0xd0, 0x200 each, +0x18 = 1 follow / 2 attack,
+  +0x1c the side +-1): both sides are priced (a corridor solved left and
+  right, the time it costs) against staying behind; follow -> attack
+  (FUN_142799180) when a side is cheaper and its **room** (FUN_14279bbe0:
+  from his flank to the corridor's edge on that side, FUN_1427a05d0, less
+  any car overlapping him there) is at least 2 x my hw + clearance; back to
+  follow when staying behind is cheaper ("aborted"), the room closes
+  ("side closed"), he leaves the reach ("gone"); the side switches when
+  the other side becomes cheaper (+0xd4 counts the switches, "re-decision"
+  within a window counts as a flaw in the race metrics). An attack adds
+  gates beside him (FUN_142790c80 -> FUN_142798550). The "phantom attack"
+  events (FUN_1427a6ae0, logged by FUN_1426f7850) are a debug feature.
+- **Following / braking for a car ahead**: the plan's speed profile is
+  solved with the car ahead's predicted place as a constraint (the
+  corridor binding enum: InitialValue, TrackLimit, UpcomingTrackLimit,
+  UpcomingWall, EngagedOpponent, OpponentPredicted, OpponentAttack,
+  PlayerOpponent, Pitlane, RequiredGap); "held up = the car's speed plan
+  slows for a car ahead". The required gap's value was not read.
+- **Blue flags / yielding**: the game mode sets an engagement per pair
+  (ENGAGEMENT_RACE_HARD, RACE, RACE_ALLOWS_PASS, PASS_WHEN_FREE,
+  PASS_WHEN_FREE_BUILD_GAP, B_ALLOWS_PASS, B_MOVES_ASIDE,
+  B_MOVES_ASIDE_NO_CROSSING, B_MOVES_ASIDE_LIMPING; the matrices
+  FUN_141ccde10 (race) / FUN_141cd63c0 (practice / qualifying)); the
+  planner turns B_MOVES_ASIDE into gates on the yielding car (FUN_1427968c0,
+  engagement 0x14 with +0x1c = 3, G+0x1e1 = 1, G+0x1e4 4 / +0x1e8 0.5).
+- **Into the steering / speed**: the plan's path carries the offset (the
+  steering aims along it, FUN_1424cca80, and its curvature feeds the
+  yaw-rate and steady-state terms); its speed channels carry the follow
+  braking (FUN_1424d06a0 at d and d + max(0.1 v, 2) m).
+
+Values (20261209 G ctor FUN_14255f800): +0x1d8 0.3, +0x1dc 0.65, +0x1e0 /
++0x1e1 1, +0x1e4 4.0, +0x1e8 0.5, +0x1f4 / +0x1f5 1, +0x1f8 0.5, +0x1fc 0.9,
++0x200 400, +0x208 0.3, +0x20c 2.6, +0x214 4, +0x218 2, +0x220 0.3, +0x224
+0.33, +0x228 3, +0x22c 4.
+
+### The port (src/racecraft.rs; race.rs `racecraft_one`)
+
+Ported for the race's game-AI opponents (`--ai N`, EVOVIEW_AI unset):
+the snapshot (place along the line, speed along it, offset, footprint,
+the lateral g; the track edges from the line payloads' side widths), the
+classing (gap, side by side, alongside with the hysteresis and the kept
+side, horizon, reach, the 0.5 s hold, the 20 m always-engaged; the meeting
+time is taken at constant speeds, gap / closing speed, not from the two
+plans), the clearance (driver value 0.5: 0.475 m; the source of the
+per-driver values was not traced), the alongside gates, the room beside a
+car. **evoview's own** (labelled in the code): the attack decision (attack
+when catching by more than 1 m/s and a side has the room; keep the side
+1.5 s; abort when the side closes or no longer faster) in place of the
+solver's time pricing, the attack line (his offset + side x (both hw +
+clearance), the gate he would make alongside), and the follow gap 2 + 0.3
+v m (bumper to bumper) in place of the unread RequiredGap. Not ported:
+yielding / blue flags, defending, slipstream, the phantom attacks, the
+plans' own speed profiles for the other cars.
+
+How it reaches the driver (aidrv.rs `GameAi`): `lat` moves the line the
+game AI steers along (the aim's Hermite end point, the slow pull's
+reference, the steady-state and yaw terms' line points) and the
+three-point radius is taken through the moved points with the offset in
+its spacing ([FUN_14233fa20]); `ahead` (the distance to be at the car's
+speed by, its speed) is a brake target for the braking run's brake when
+a straight-line stop there needs half the planned braking or more, and
+the target speed closes on it at 0.5 / s; `cap` (race.rs's rolling-start
+cap) caps the target speed.
+
+| switch | default | what |
+|---|---|---|
+| EVOVIEW_AI_OFFSET | on | the game AI steers along the line moved by race.rs's offset (=0: the line itself, as before) |
+| EVOVIEW_AI_FOLLOW | on | the speed cap / car ahead enter the game AI's target speed and brake target (=0: the line driver's pedals mixed in over the cap, as before) |
+| EVOVIEW_AI_RACECRAFT | on | the classing / gates / attack above decide the offset and the car ahead (=0: race.rs's own passing and following rules) |
+| EVOVIEW_AI_SEED | 0 | measuring only: another set of drivers' paces / braking / own lines / start lights (race.rs hash01) and the EVOVIEW_AI_CARS list rotated by the seed (another car in each grid slot) |
+
+### Results (200 s races, branch parity-aipass)
+
+Player M4 GT3 (drive-test bot), AI on the simple car model, mixed grid
+(EVOVIEW_AI_CARS = M4 GT3, 992 GT3 RS, 718 GT4 CS MR, 288 GTO, Giulia
+GTAm, MX-5 NA, rotated per seed), Imola and the Nurburgring GP
+(EVOVIEW_LAYOUT=gp_strecke), 5 and 12 AI, seeds 0 / 1 / 2: 12 races per
+column. AI-AI contacts (contact events not involving the player) per AI
+car-lap; stuck / resets summed; laps = the leader's / the field's mean in
+200 s (pace); swaps = position changes between AI after 20 s.
+Harness: L:/evoview_work/q/agents/aipass/tools/race.sh, rsum.py, cmp.py.
+
+| config | AI-AI contacts | per car-lap | with player | stuck | resets | laps lead / mean | swaps |
+|---|---|---|---|---|---|---|---|
+| EVOVIEW_AI=line (line driver) | 1009 | 11.15 | 229 | 44 | 64 | 1.01 / 0.89 | 780 |
+| game AI, all three switches =0 (main before) | 1081 | 7.91 | 235 | 16 | 20 | 1.55 / 1.35 | 324 |
+| game AI, EVOVIEW_AI_RACECRAFT=0 (race.rs offsets + follow) | 369 | 2.69 | 147 | 14 | 11 | 1.54 / 1.36 | 333 |
+| **game AI + racecraft (default)** | **177** | **1.29** | **142** | **7** | **5** | **1.56 / 1.36** | 211 |
+
+The all-off column is main's behaviour: main 09751bb's own build gives
+the same races to the contact (Imola 5 AI 43 contacts / 0 stuck / 1
+reset; GP 12 AI 182 / 2 / 2, seed 0, against 43 / 0 / 1 and 182 / 2 / 2).
+Every race of the racecraft column has fewer AI-AI contacts per car-lap
+than the line driver's (worst: Imola 5 AI seed 0, 1.70 vs 6.60) at the
+game AI's pace. The player's contacts are mostly the drive-test bot (the
+line driver, no racecraft) running into the cars.
+
+All-M4 GT3 grid (5 races: Imola 5 AI seeds 0 / 1, 12 AI seed 0, GP 5 and
+12 AI seed 0): line 427 AI-AI contacts (11.8 / car-lap), 27 stuck, 33
+resets, laps 1.02 / 0.94; main 680 (14.3), 16, 31, 1.27 / 1.23;
+racecraft 230 (4.55), 18, 21, 1.38 / 1.31. A same-car field bunches more;
+most of its stuck / resets are cars going off together at Imola's
+Variante Alta / Rivazza and the GP's first chicane (sand) - the racecraft
+does not price the line's curvature into the attack (a variant limiting
+the attack offset by race.rs's curvature room ahead changed nothing:
+1.35 / car-lap mixed; not kept).
+
+Rig car opponents (EVOVIEW_AI_RIG=1, mixed grid, Imola and GP 5 AI seeds
+0 / 1): line 11 AI-AI contacts (0.42 / car-lap), 1 stuck, 5 resets, laps
+1.43 / 1.30; main 98 (3.52), 0, 0, 1.57 / 1.39; racecraft 21 (0.74), 0,
+0, 1.58 / 1.41. On the rig car the racecraft is at the line driver's
+contact level (21 vs 11 in four races, most of them one car pair touching
+at low speed while alongside) without its resets, at the game AI's pace.
+The rig car costs 5x the AI step (0.67 ms vs 0.13 ms per 120 Hz step for
+5 cars) and the simple model keeps the field valid, so race opponents stay
+on the simple model by default; the simple model's cars run the same
+racecraft with the game AI's slip terms off (aidrv.rs, `td.rig` None).
 
 ## Open questions in the transcription
 
