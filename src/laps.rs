@@ -139,14 +139,14 @@ impl Poly {
 
 /// A track's (or a mod folder's) files, keys relative to the track folder,
 /// lowercase with '\'.
-struct Src {
+pub(crate) struct Src {
     pkg: Option<crate::pkg::Package>,
     pre: String,
     loose: HashMap<String, std::path::PathBuf>,
 }
 
 impl Src {
-    fn open(pkg: &std::path::Path, track: &str) -> Option<Src> {
+    pub(crate) fn open(pkg: &std::path::Path, track: &str) -> Option<Src> {
         let pre = format!("content\\tracks\\{}\\", track.to_lowercase());
         if let Ok(p) = crate::pkg::Package::open_filtered(pkg, &[pre.as_str()]) {
             if !p.by_path.is_empty() {
@@ -175,7 +175,7 @@ impl Src {
         (!loose.is_empty()).then_some(Src { pkg: None, pre, loose })
     }
 
-    fn keys(&self) -> Vec<String> {
+    pub(crate) fn keys(&self) -> Vec<String> {
         let mut k: Vec<String> = match &self.pkg {
             Some(p) => p.by_path.keys().filter_map(|k| k.strip_prefix(&self.pre)).map(str::to_string).collect(),
             None => self.loose.keys().cloned().collect(),
@@ -184,7 +184,7 @@ impl Src {
         k
     }
 
-    fn read(&self, k: &str) -> Option<Vec<u8>> {
+    pub(crate) fn read(&self, k: &str) -> Option<Vec<u8>> {
         match &self.pkg {
             Some(p) => p.by_path.get(&format!("{}{k}", self.pre)).map(|e| p.read(*e)),
             None => std::fs::read(self.loose.get(k)?).ok(),
@@ -193,7 +193,7 @@ impl Src {
 }
 
 /// Each actor of a scene: its name, node matrix and ActorData (f50) range.
-fn actors(d: &[u8], mut f: impl FnMut(&str, Mat4, (usize, usize))) {
+pub(crate) fn actors(d: &[u8], mut f: impl FnMut(&str, Mat4, (usize, usize))) {
     fields(d, 0, d.len(), |fno, v| {
         let (2, Some((s, e))) = (fno, v.range()) else { return };
         let (mut name, mut node, mut body) = (String::new(), Mat4::IDENTITY, None);
@@ -212,7 +212,7 @@ fn actors(d: &[u8], mut f: impl FnMut(&str, Mat4, (usize, usize))) {
     });
 }
 
-fn sub(d: &[u8], (a, b): (usize, usize), want: u32) -> Vec<(usize, usize)> {
+pub(crate) fn sub(d: &[u8], (a, b): (usize, usize), want: u32) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     fields(d, a, b, |f, v| {
         if let (true, Some(r)) = (f == want, v.range()) {

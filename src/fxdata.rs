@@ -414,6 +414,9 @@ pub struct Backfire {
     pub time: f32,
     /// visual_backfire_type_1..5_probability (percent)
     pub visual_prob: [f32; 5],
+    /// audio_backfire_type_1..5_probability (percent, uint32 fields 10..14:
+    /// the sound's launch roll, carsound.rs BackfireState)
+    pub audio_prob: [f32; 5],
 }
 
 pub fn read_backfire(d: &[u8]) -> Backfire {
@@ -427,6 +430,7 @@ pub fn read_backfire(d: &[u8]) -> Backfire {
         6 => b.delay = v.f32(),
         7 => b.variation = v.f32(),
         8 => b.time = v.f32(),
+        10..=14 => b.audio_prob[(f - 10) as usize] = v.f32(),
         20..=24 => b.visual_prob[(f - 20) as usize] = v.f32(),
         _ => {}
     });

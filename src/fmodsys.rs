@@ -597,14 +597,16 @@ impl Fmod {
     }
 
     /// Set a global (system-scope) parameter.
-    pub fn set_global(&self, name: &str, value: f32) {
+    /// A global parameter by name; false when FMOD refuses it.
+    pub fn set_global(&self, name: &str, value: f32) -> bool {
         if let (Ok(f), Ok(c)) = (
             unsafe { self.studio.get::<unsafe extern "C" fn(Sys, *const c_char, f32, c_int) -> c_int>(
                 b"FMOD_Studio_System_SetParameterByName") },
             CString::new(name),
         ) {
-            unsafe { f(self.system, c.as_ptr(), value, 0) };
+            return unsafe { f(self.system, c.as_ptr(), value, 0) } == 0;
         }
+        false
     }
 
     /// Set a VCA's volume by path ("vca:/vca_main" ...); false if the
