@@ -400,6 +400,10 @@ pub struct RigCar {
     pub floor_hits: u32,
     /// floor contacts found so far (the collider's, before the solve)
     pub floor_contacts: u32,
+    /// the last contacts for the car sound (carsound.rs Hits), numbered:
+    /// written here, only read by the sound
+    pub snd_contacts: std::collections::VecDeque<(u64, crate::carsound::Contact)>,
+    pub snd_seq: u64,
     /// whether the boxes collide (the game's collide mask on them, set by
     /// the car step; carreset::BoxGate)
     pub box_gate: crate::carreset::BoxGate,
@@ -1646,6 +1650,8 @@ impl RigCar {
             boxes: if crate::envc::var_os("EVOVIEW_NO_BOXES").is_none() { p.box_colliders.clone() } else { Vec::new() },
             floor_hits: 0,
             floor_contacts: 0,
+            snd_contacts: std::collections::VecDeque::new(),
+            snd_seq: 0,
             box_gate: Default::default(),
             box_mesh: None,
             undertray: crate::damage::Undertray::new(if p.mass_dry > 0.0 { p.mass_dry } else { p.mass }),
@@ -5509,6 +5515,10 @@ impl RigCar {
                 // the game books every contact the collider makes
                 let at = rt * arm;
                 self.undertray.contact(at.x, at.z, vt.length(), vn, mass_all, dt);
+                // (the car sound's bottoming: a floor contact closing in)
+                if vn < 0.0 {
+                    self.snd_contact(crate::carsound::Contact { group: 1, body: false, at: p.to_array(), n: n.to_array(), kmh: -vn * 3.6 });
+                }
                 // J v' = erp depth / h - cfm lambda, lambda >= 0
                 let j = (ERP * pen / dt - vn) / (k + CFM / dt);
                 if j <= 0.0 {
@@ -5632,6 +5642,8 @@ impl RigCar {
                 if vn >= 0.0 {
                     continue;
                 }
+                // (the car sound's hits and scrapes: a track contact)
+                self.snd_contact(crate::carsound::Contact { group: 2, body: true, at: [q.x, c.y, q.z], n: n.to_array(), kmh: -vn * 3.6 });
                 if let Some(ev) = self.ev.as_mut() {
                     ev.wall(self.t, ground, wi, Vec3::new(q.x, c.y, q.z), n, vn, self.v.length() * 3.6);
                 }
@@ -5996,6 +6008,30 @@ impl RigCar {
     /// cutting, and whether the ignition is on.
     pub fn sound_engine(&self) -> (f32, bool, bool, bool) {
         (self.thr_state, self.tc_mult < 0.999, self.lc_cut > 1e-6, self.ign_on)
+    }
+
+    /// What the car sound reads of the driveline (read only): the twist's
+    /// torque on the engine side (drivetrain +0x1250, FUN_1422dff90; 0
+    /// without a torsion) and the gearbox output shaft's speed, rad/s
+    /// (|FUN_1422e1cf0|, shaft 1: the driven wheels' mean spin).
+    pub fn sound_driveline(&self) -> (f32, f32) {
+        (self.torsion.as_ref().map_or(0.0, |t| t.torque as f32), self.driven_omega().abs())
+    }
+
+    /// The start flags the car sound reads (read only; 20260907
+    /// FUN_142223700 into state+0x2c0): the starter cranking (engine
+    /// +0x380), the engine live, the ignition on.
+    pub fn sound_start(&self) -> (bool, bool, bool) {
+        (self.st_crank, self.engine_live(), self.ign_on)
+    }
+
+    /// One contact for the car sound: kept with a number (the last 64).
+    pub fn snd_contact(&mut self, c: crate::carsound::Contact) {
+        self.snd_seq += 1;
+        if self.snd_contacts.len() >= 64 {
+            self.snd_contacts.pop_front();
+        }
+        self.snd_contacts.push_back((self.snd_seq, c));
     }
 
     pub fn arb(&self) -> [f32; 2] {

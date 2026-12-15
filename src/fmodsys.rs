@@ -458,6 +458,41 @@ impl Fmod {
         Some(i)
     }
 
+    /// An instance of an event, not started (a one-shot the game starts on
+    /// demand: the hit pool).
+    pub fn create(&self, event: &str) -> Option<Inst> {
+        let get: Symbol<unsafe extern "C" fn(Sys, *const c_char, *mut Desc) -> c_int> =
+            unsafe { self.studio.get(b"FMOD_Studio_System_GetEvent") }.ok()?;
+        let mk: Symbol<unsafe extern "C" fn(Desc, *mut Inst) -> c_int> =
+            unsafe { self.studio.get(b"FMOD_Studio_EventDescription_CreateInstance") }.ok()?;
+        let c = CString::new(event).ok()?;
+        let mut d: Desc = std::ptr::null_mut();
+        if unsafe { get(self.system, c.as_ptr(), &mut d) } != 0 {
+            return None;
+        }
+        let mut i: Inst = std::ptr::null_mut();
+        if unsafe { mk(d, &mut i) } != 0 {
+            return None;
+        }
+        Some(i)
+    }
+
+    /// (Re)start an instance from the top.
+    pub fn start(&self, i: Inst) {
+        if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Inst) -> c_int>(b"FMOD_Studio_EventInstance_Start") } {
+            unsafe { f(i) };
+        }
+    }
+
+    /// Whether an instance still plays (its playback state is not
+    /// FMOD_STUDIO_PLAYBACK_STOPPED, 2).
+    pub fn playing(&self, i: Inst) -> bool {
+        let Ok(f) = (unsafe { self.studio.get::<unsafe extern "C" fn(Inst, *mut c_int) -> c_int>(b"FMOD_Studio_EventInstance_GetPlaybackState") }) else { return false };
+        let mut st: c_int = 2;
+        let r = unsafe { f(i, &mut st) };
+        r == 0 && st != 2
+    }
+
     /// Set a parameter on one instance; false if the event has no such name.
     pub fn pset(&self, i: Inst, name: &str, value: f32) -> bool {
         let mut value = value;

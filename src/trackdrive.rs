@@ -1465,6 +1465,8 @@ impl TrackDrive {
         let (rc, _) = self.rig.as_ref()?;
         let p = self.phys.as_ref()?;
         let (gas, tc, lc, ign) = rc.sound_engine();
+        let (drive_torque, shaft_speed) = rc.sound_driveline();
+        let (cranking, live, ign_on) = rc.sound_start();
         Some(crate::carsound::EngSnd {
             gas,
             running: ign && rc.running,
@@ -1479,6 +1481,11 @@ impl TrackDrive {
             tc,
             lc,
             susp_speed: 0.5 * rc.c.iter().map(|c| c.xv.abs()).sum::<f32>(),
+            drive_torque,
+            shaft_speed,
+            cranking,
+            live,
+            ign_on,
         })
     }
 
@@ -1565,6 +1572,21 @@ impl TrackDrive {
     pub fn impact(&mut self, cp: Vec3, n: Vec3, kmh: f32) {
         if let Some((rc, _)) = self.rig.as_mut() {
             rc.impact(cp, n, kmh);
+            // (the car sound's car-to-car hit)
+            rc.snd_contact(crate::carsound::Contact { group: 4, body: true, at: cp.to_array(), n: n.normalize_or_zero().to_array(), kmh });
+        }
+    }
+
+    /// The contacts the car sound has not seen yet (those numbered over
+    /// `seen`) and the last number.
+    pub fn sound_contacts(&self, seen: u64) -> (Vec<crate::carsound::Contact>, u64) {
+        match self.rig.as_ref() {
+            Some((rc, _)) => {
+                // (a new rig numbers from 0 again)
+                let seen = if rc.snd_seq < seen { 0 } else { seen };
+                (rc.snd_contacts.iter().filter(|c| c.0 > seen).map(|c| c.1).collect(), rc.snd_seq)
+            }
+            None => (Vec::new(), seen),
         }
     }
 

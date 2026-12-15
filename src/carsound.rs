@@ -96,6 +96,220 @@ pub struct EngSnd {
     /// half the sum of the four suspensions' travel speeds, m/s (state
     /// +0x74c: 0.5 x the sum of |hub velocity - body velocity| along up)
     pub susp_speed: f32,
+    /// the driveline twist's torque on the engine side, N m (state +0x290
+    /// = car +0x1928 = drivetrain +0x1250, 20260907 FUN_1422dff90), and the
+    /// gearbox output shaft's speed, rad/s (state +0x724, |FUN_1422e1cf0|:
+    /// drivetrain shaft 1, which turns at the driven wheels' mean spin)
+    pub drive_torque: f32,
+    pub shaft_speed: f32,
+    /// the start flags (state +0x2c0, filled by FUN_142223700's lambdas):
+    /// bit 0 the starter cranking (engine +0x380), bit 1 the engine live
+    /// (ignition on and rpm over EngineData minimum), bit 2 the ignition on
+    /// (engine +0x468; 20261209 +0x46c)
+    pub cranking: bool,
+    pub live: bool,
+    pub ign_on: bool,
+}
+
+/// One contact as the game's car sound takes it (20260907 FUN_141b9cd10,
+/// fed per physics contact through AudioManager FUN_141b87c40 from
+/// VehicleSystem's collision event): the collider group bit (1 a floor
+/// box, 2 the track, 4 / 8 another car, 0x10 an object - FUN_141b9bdf0),
+/// whether it was the body's own collider (false: a floor contact, which
+/// only sets the bottoming), the point and normal (world, right-handed)
+/// and the closing speed along the normal, km/h.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Contact {
+    pub group: u32,
+    pub body: bool,
+    pub at: [f32; 3],
+    pub n: [f32; 3],
+    pub kmh: f32,
+}
+
+/// The game's ignition / starter inputs (20261209 FUN_141d730b0, 20260907
+/// thunk_FUN_141b9ba50 - the same; the 0.1 s is DAT_143481004), run once a
+/// frame from the engine update (D FUN_141d785e0 / S FUN_141b9f5b0) on the
+/// start flags (EngSnd cranking / live / ign_on). `prev` is last frame's
+/// flags (CarAudio +0x190 D / +0x180 S, stored at the end of the engine
+/// update), `last_ign` the ignition sent last (+0x191), the timers +0x194
+/// / +0x198. The constructor zeroes them all.
+///   starter:  2 live; else 1 while cranking, 3 for 0.1 s after the engine
+///             died or the starter let go, then 0
+///   ignition: 0 off; 1 for 0.1 s after it goes on, then 2
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IgnState {
+    prev: u8,
+    last_ign: u8,
+    st_t: f32,
+    ig_t: f32,
+}
+
+impl IgnState {
+    /// (ignition, starter) for this frame's flags (bit 0 cranking, 1 live,
+    /// 2 ignition on).
+    pub fn step(&mut self, flags: u8, dt: f32) -> (u8, u8) {
+        const T: f32 = 0.1;
+        let live = flags & 2 != 0;
+        let ign = flags & 4 != 0;
+        let mut st = if live { 2 } else { 3 };
+        if !live {
+            if flags & 1 != 0 {
+                st = 1;
+                self.st_t = 0.0;
+            }
+            if self.prev & 2 != 0 {
+                st = 3;
+                self.st_t = 0.0;
+            }
+            if self.st_t < T {
+                self.st_t += dt;
+            } else {
+                st = 0;
+            }
+        }
+        let mut ig = if ign { 2 } else { 0 };
+        if self.last_ign == 1 {
+            if self.ig_t < T {
+                ig = 1;
+            }
+            self.ig_t += dt;
+        }
+        if ign && self.prev & 4 == 0 {
+            ig = 1;
+            self.ig_t = 0.0;
+        }
+        self.last_ign = ig;
+        self.prev = flags;
+        (ig, st)
+    }
+}
+
+/// One slot of the game's hit pool (CarAudio +0x138 S / +0x148 D: six
+/// event:/damage/hit instances, made in the AudioManager's car setup,
+/// 20260907 around FUN_141b87c40's caller): the type (0 free, 2 track,
+/// 3 car, 4 object), scraping, its age, the closing speed it started
+/// with and the contact point in the car's frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HitSlot {
+    pub ty: u8,
+    pub scraping: bool,
+    pub timer: f32,
+    pub value: f32,
+    pub local: [f32; 3],
+}
+
+/// The game's hits, scrapes and bottoming (20260907 FUN_141b9cd10 the
+/// trigger, FUN_141b9fd10 the inputs, FUN_141b9e3f0 the per-frame loop;
+/// 20261209 the same in FUN_141d78f80).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Hits {
+    pub slots: [HitSlot; 6],
+    /// the last hit's point (x, 0, z in the car's frame, +0x2c0) and the
+    /// 0.3 s cooldown (+0x2dc)
+    last: [f32; 3],
+    cool: f32,
+    /// the bottoming timers, front and rear (+0x24c / +0x250)
+    pub bottom: [f32; 2],
+}
+
+impl Hits {
+    /// One contact (FUN_141b9cd10): `local` the point in the car's frame
+    /// (x side, y up, z forward), `n` the normal and `vel` the car's
+    /// velocity (world). Returns the slot to (re)start, if any.
+    pub fn contact(&mut self, c: &Contact, local: [f32; 3], vel: [f32; 3]) -> Option<usize> {
+        let ty: u8 = match c.group {
+            1 => 1,
+            2 => 2,
+            4 | 8 => 3,
+            0x10 => 4,
+            _ => 0,
+        };
+        // a floor (or a wheel's) contact: the bottoming, front when the
+        // point is ahead of the car's origin; a track one is dropped
+        if !c.body && (ty == 1 || ty == 2) {
+            if ty == 1 {
+                self.bottom[if local[2] >= 0.0 { 0 } else { 1 }] = 1.0;
+            }
+            return None;
+        }
+        if ty == 1 {
+            return None;
+        }
+        let p = [local[0], 0.0, local[2]];
+        let v = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
+        let cosa = (vel[0] * c.n[0] + vel[1] * c.n[1] + vel[2] * c.n[2]) / v;
+        let ang = (cosa.acos() * 57.29578).abs();
+        let scraping = ang > 75.0 && ang < 120.0 && c.kmh.abs() < 20.0 && ty == 2;
+        if scraping {
+            // a scrape already playing goes on
+            if let Some(s) = self.slots.iter_mut().find(|s| s.scraping) {
+                s.timer = 0.0;
+                return None;
+            }
+        } else {
+            if !(c.kmh >= 0.1) {
+                return None;
+            }
+            let d = ((p[0] - self.last[0]).powi(2) + (p[2] - self.last[2]).powi(2)).sqrt();
+            if !(d >= 0.5 || self.cool <= 0.0) {
+                return None;
+            }
+        }
+        self.last = p;
+        self.cool = 0.3;
+        let set = |s: &mut HitSlot| *s = HitSlot { ty, scraping, timer: 0.0, value: c.kmh, local };
+        // a young slot near this point with a like speed takes it; the
+        // oldest past 1 s (or a longer-running softer one) is the fallback
+        let mut cand = None;
+        let mut best = 0.0f32;
+        for k in 0..6 {
+            let s = self.slots[k];
+            if s.ty == 0 {
+                continue;
+            }
+            let dv = s.value - c.kmh;
+            if s.timer < 0.2 && dv.abs() < 20.0 {
+                let d = ((s.local[0] - p[0]).powi(2) + (s.local[2] - p[2]).powi(2)).sqrt();
+                if d < 0.5 {
+                    set(&mut self.slots[k]);
+                    return Some(k);
+                }
+            }
+            if s.timer > 1.0 || (best < s.timer && dv < 0.0) {
+                best = s.timer;
+                cand = Some(k);
+            }
+        }
+        let k = self.slots.iter().position(|s| s.ty == 0).or(cand)?;
+        set(&mut self.slots[k]);
+        Some(k)
+    }
+
+    /// The frame's ageing (FUN_141b9e3f0): each slot's timer, freed past
+    /// 0.2 s (a hit) / 0.3 s (a scrape) or when its event has stopped
+    /// (`playing`); the cooldown; the bottoming timers at 15 /s
+    /// (FUN_141ba0ca0). Returns the slots freed this frame.
+    pub fn step(&mut self, dt: f32, playing: impl Fn(usize) -> bool) -> Vec<usize> {
+        let mut freed = Vec::new();
+        for k in 0..6 {
+            let s = &mut self.slots[k];
+            if s.ty == 0 {
+                continue;
+            }
+            s.timer += dt;
+            let lim = if s.scraping { 0.3 } else { 0.2 };
+            if s.timer > lim || !playing(k) {
+                *s = HitSlot::default();
+                freed.push(k);
+            }
+        }
+        self.cool -= dt;
+        for b in self.bottom.iter_mut() {
+            *b = (*b - 15.0 * dt).max(0.0);
+        }
+        freed
+    }
 }
 
 /// One wheel as the game's wheel / brake sounds read it (20260907
@@ -119,6 +333,20 @@ pub struct WheelSnd {
 /// An EVOVIEW_SND_<x> switch: on unless set to 0 (0 = the old behaviour).
 fn snd_on(name: &str) -> bool {
     crate::envc::var(name).map_or(true, |v| v != "0")
+}
+
+/// EVOVIEW_SND_START=0: ignition fixed at 1 (EVOVIEW_SND_IGN), no starter,
+/// no gear gate - the old inputs
+fn start_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| snd_on("EVOVIEW_SND_START"))
+}
+
+/// EVOVIEW_SND_DRIVELINE=0: torque = the engine's load %, drivetrain_speed
+/// = km/h - the old inputs
+fn driveline_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| snd_on("EVOVIEW_SND_DRIVELINE"))
 }
 
 /// rpm to rad/s as the game rounds it (0x3dd67750)
@@ -204,11 +432,18 @@ pub struct GearPulse {
 
 impl GearPulse {
     pub fn step(&mut self, gear: i32, dt: f32) -> (bool, bool) {
+        self.step_gated(gear, dt, true)
+    }
+
+    /// `open` false: no pulse starts this frame (20261209 FUN_141d78f80
+    /// starts one only once the ignition and the starter both read 2), the
+    /// gear still noted.
+    pub fn step_gated(&mut self, gear: i32, dt: f32, open: bool) -> (bool, bool) {
         if self.last.is_none() {
             self.t = -1.0;
         }
         if let Some(l) = self.last {
-            if gear != l && self.t < 0.0 {
+            if open && gear != l && self.t < 0.0 {
                 self.t = 0.1;
                 self.up = l < gear;
             }
@@ -235,6 +470,9 @@ pub struct EngVals {
     pub lc: bool,
     pub speed: f32,
     pub brake: f32,
+    /// (ignition, starter) as the game sends them (IgnState); None: the
+    /// old fixed ignition (EVOVIEW_SND_START=0, or no engine state)
+    pub start: Option<(u8, u8)>,
 }
 
 /// One engine's sound state: the game's audio throttle and gear pulse,
@@ -243,6 +481,7 @@ pub struct EngVals {
 pub struct EngState {
     pub at: AudioThrottle,
     pub pulse: GearPulse,
+    pub ign: IgnState,
     old_last: i32,
     old_t: f32,
     old_up: bool,
@@ -250,7 +489,7 @@ pub struct EngState {
 
 impl Default for EngState {
     fn default() -> Self {
-        EngState { at: AudioThrottle::default(), pulse: GearPulse::default(), old_last: 1, old_t: 9.0, old_up: true }
+        EngState { at: AudioThrottle::default(), pulse: GearPulse::default(), ign: IgnState::default(), old_last: 1, old_t: 9.0, old_up: true }
     }
 }
 
@@ -294,10 +533,20 @@ pub fn engine_vals(f: &Feed, st: &mut EngState, dt: f32, game: bool) -> EngVals 
             lc: false,
             speed,
             brake: f.brake,
+            start: None,
         };
     }
-    let (up, dn) = st.pulse.step(f.gear + 1, dt);
-    let gear = (f.gear + 1).max(0) as f32;
+    // the ignition and starter (IgnState); the 20261209 build sends gear 0
+    // and starts no gear pulse until both read 2 (FUN_141d782a0 /
+    // FUN_141d78f80: CarAudio +0x1ffc, the other way through, is only ever
+    // cleared). EVOVIEW_SND_START=0: the old fixed ignition, no gate.
+    let start = f.eng.filter(|_| start_on()).map(|e| {
+        let flags = e.cranking as u8 | (e.live as u8) << 1 | (e.ign_on as u8) << 2;
+        st.ign.step(flags, dt)
+    });
+    let open = start.map_or(true, |s| s == (2, 2));
+    let (up, dn) = st.pulse.step_gated(f.gear + 1, dt, open);
+    let gear = if open { (f.gear + 1).max(0) as f32 } else { 0.0 };
     match f.eng {
         Some(e) => {
             let (thr, lim) = st.at.step(f.rpm, e.gas, &e, dt);
@@ -317,6 +566,7 @@ pub fn engine_vals(f: &Feed, st: &mut EngState, dt: f32, game: bool) -> EngVals 
                 lc: e.lc,
                 speed,
                 brake: f.brake,
+                start,
             }
         }
         // (no engine state: a replay's recorded car, the simple model)
@@ -333,6 +583,7 @@ pub fn engine_vals(f: &Feed, st: &mut EngState, dt: f32, game: bool) -> EngVals 
             lc: false,
             speed,
             brake: f.brake,
+            start: None,
         },
     }
 }
@@ -454,6 +705,18 @@ pub struct CarSound {
     model: String,
     /// the player's model's exterior engine event
     engine_event: Option<String>,
+    /// the hit pool's six event:/damage/hit instances (not started) and
+    /// its state; the contacts not yet taken (`contacts`); empty with
+    /// EVOVIEW_SND_HITS=0
+    hit_inst: Vec<Inst>,
+    pub hits: Hits,
+    pending: Vec<Contact>,
+    /// EVOVIEW_SND_BOTTOMING=0: no bottoming input (as before)
+    bottoming: bool,
+    /// hits started so far (the render's count)
+    pub hits_started: u32,
+    /// the last contact number taken (`contacts_from`)
+    contact_seen: u64,
 }
 
 /// The engine's inputs on one instance (the player's ext / int, an AI's).
@@ -463,25 +726,41 @@ fn engine_params(fm: &Fmod, i: Inst, f: &Feed, e: &EngVals, d: f32, vol: f32) {
     fm.pset(i, "throttle_position", e.throttle);
     fm.pset(i, "gear", e.gear);
     fm.pset(i, "speed", e.speed);
-    // ⚠ open (SOUND_PARITY.md): the game's drivetrain_speed is the
-    // current gear's shaft speed (FUN_1422e1cf0) and its torque the
-    // driveline twist's reaction (drivetrain+0x1250, FUN_1422dff90)
-    fm.pset(i, "drivetrain_speed", f.speed_kmh.abs());
-    // torque is the engine's load in % (-200..200: the overrun is
-    // negative), not N m - in N m every car sat pinned at 200
-    fm.pset(i, "torque", f.load_pct.clamp(-200.0, 200.0));
+    // the game's (S FUN_141b9f290 / D FUN_141d782a0, raw): the driveline
+    // twist's torque on the engine side and the gearbox output shaft's
+    // speed in rad/s; EVOVIEW_SND_DRIVELINE=0 (or no engine state): the
+    // engine's load % and the road speed in km/h, as before
+    let (dts, tq) = driveline(f);
+    fm.pset(i, "drivetrain_speed", dts);
+    fm.pset(i, "torque", tq);
     fm.pset(i, "limiter", b(e.limiter));
     fm.pset(i, "boost", e.boost);
     fm.pset(i, "bov", b(e.bov));
     fm.pset(i, "gear_up", b(e.up));
     fm.pset(i, "gear_dn", b(e.dn));
-    fm.pset(i, "ignition", crate::envc::var("EVOVIEW_SND_IGN").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0));
+    match e.start {
+        Some((ig, st)) => {
+            fm.pset(i, "ignition", ig as f32);
+            fm.pset(i, "starter", st as f32);
+        }
+        None => {
+            fm.pset(i, "ignition", crate::envc::var("EVOVIEW_SND_IGN").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0));
+        }
+    }
     fm.pset(i, "traction_control", b(e.tc));
     fm.pset(i, "launch_control", b(e.lc));
     fm.pset(i, "brake_position", e.brake);
     fm.pset(i, "engine_distance", d);
     fm.p3d(i, f.car_pos, f.car_vel, f.car_fwd, f.car_up);
     fm.pvol(i, vol);
+}
+
+/// (drivetrain_speed, torque) for the engine and transmission events.
+fn driveline(f: &Feed) -> (f32, f32) {
+    match f.eng.filter(|_| driveline_on()) {
+        Some(e) => (e.shaft_speed, e.drive_torque),
+        None => (f.speed_kmh.abs(), f.load_pct.clamp(-200.0, 200.0)),
+    }
 }
 
 /// Where the car banks are in the game's package (<model>.bank).
@@ -736,7 +1015,7 @@ impl CarSound {
             trace: crate::envc::var("EVOVIEW_SND_TRACE").ok().and_then(|p| std::fs::File::create(p).ok()).map(|f| {
                 use std::io::Write;
                 let mut w = std::io::BufWriter::new(f);
-                let _ = writeln!(w, "t,rpms,throttle,gear,up,dn,limiter,boost,bov,tc,speed,brake,w0_omega,w0_sr,w0_nd,w0_load,w0_surf,susp,w0_disc");
+                let _ = writeln!(w, "t,rpms,throttle,gear,up,dn,limiter,boost,bov,tc,speed,brake,w0_omega,w0_sr,w0_nd,w0_load,w0_surf,susp,w0_disc,ignition,starter,torque,drivetrain_speed,bot_f,bot_r,hits");
                 w
             }),
             t: 0.0,
@@ -746,7 +1025,21 @@ impl CarSound {
             pkg: pkg.to_path_buf(),
             model: model.to_ascii_lowercase(),
             engine_event: None,
+            hit_inst: Vec::new(),
+            hits: Hits::default(),
+            pending: Vec::new(),
+            bottoming: snd_on("EVOVIEW_SND_BOTTOMING"),
+            hits_started: 0,
+            contact_seen: 0,
         };
+        // the hit pool: six instances (the AudioManager's car setup makes
+        // six, 20260907 near "event:/damage/hit" in its car-audio init)
+        if snd_on("EVOVIEW_SND_HITS") {
+            s.hit_inst = (0..6).filter_map(|_| s.fmod.create("event:/damage/hit")).collect();
+            if s.hit_inst.len() != 6 {
+                s.hit_inst.clear();
+            }
+        }
         s.engine_event = ev(1, pick("engine_ext"));
         if let Some(a) = s.ambience {
             s.fmod.pset(a, "sunny", 1.0);
@@ -760,9 +1053,87 @@ impl CarSound {
         Ok(s)
     }
 
+    /// The driven car's new contacts (TrackDrive::sound_contacts), taken in
+    /// the next `update`.
+    pub fn contacts_from(&mut self, td: &crate::trackdrive::TrackDrive) {
+        let (cs, seq) = td.sound_contacts(self.contact_seen);
+        self.contact_seen = seq;
+        self.contacts(&cs);
+    }
+
+    /// The car's contacts since the last frame, taken in the next `update`.
+    pub fn contacts(&mut self, cs: &[Contact]) {
+        if self.hit_inst.is_empty() && !self.bottoming {
+            return;
+        }
+        self.pending.extend_from_slice(cs);
+    }
+
+    /// The hits, scrapes and bottoming this frame (FUN_141b9cd10 per
+    /// contact, FUN_141b9fd10 the inputs, FUN_141b9e3f0 the ageing).
+    fn hits_update(&mut self, f: &Feed, dt: f32, vol: f32) {
+        let fw = f.car_fwd;
+        let up = f.car_up;
+        // the car's side axis, x = up x forward
+        let sd = [up[1] * fw[2] - up[2] * fw[1], up[2] * fw[0] - up[0] * fw[2], up[0] * fw[1] - up[1] * fw[0]];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let speed = (dot(f.car_vel, f.car_vel)).sqrt() * 3.6;
+        let world = |l: [f32; 3]| std::array::from_fn::<f32, 3, _>(|k| f.car_pos[k] + sd[k] * l[0] + up[k] * l[1] + fw[k] * l[2]);
+        let pend = std::mem::take(&mut self.pending);
+        for c in &pend {
+            let d = [c.at[0] - f.car_pos[0], c.at[1] - f.car_pos[1], c.at[2] - f.car_pos[2]];
+            let local = [dot(d, sd), dot(d, up), dot(d, fw)];
+            if !c.body && !self.bottoming {
+                continue;
+            }
+            if c.body && self.hit_inst.is_empty() {
+                continue;
+            }
+            let Some(k) = self.hits.contact(c, local, f.car_vel) else { continue };
+            let i = self.hit_inst[k];
+            let s = self.hits.slots[k];
+            let fm = &self.fmod;
+            let v = |t: u8| if s.ty == t { s.value } else { 0.0 };
+            fm.pset(i, "car_to_car", v(3));
+            fm.pset(i, "car_to_obj", v(4));
+            fm.pset(i, "car_to_track", v(2));
+            fm.pset(i, "scraping", if s.scraping { 1.0 } else { 0.0 });
+            fm.pset(i, "speed", speed);
+            fm.p3d(i, world(s.local), f.car_vel, f.car_fwd, f.car_up);
+            fm.start(i);
+            self.hits_started += 1;
+        }
+        if self.hit_inst.is_empty() {
+            self.hits.step(dt, |_| true);
+            return;
+        }
+        let fm = &self.fmod;
+        let inst = &self.hit_inst;
+        for k in self.hits.step(dt, |k| fm.playing(inst[k])) {
+            for p in ["car_to_car", "car_to_obj", "car_to_track", "scraping"] {
+                fm.pset(inst[k], p, 0.0);
+            }
+        }
+        for (k, s) in self.hits.slots.iter().enumerate() {
+            if s.ty != 0 && s.scraping {
+                fm.pset(inst[k], "speed", speed);
+            }
+            fm.p3d(inst[k], world(s.local), f.car_vel, f.car_fwd, f.car_up);
+            fm.pvol(inst[k], vol);
+        }
+    }
+
     /// Feed one frame and let FMOD mix. `dt` seconds since the last call.
     pub fn update(&mut self, f: &Feed, dt: f32) {
         let e = engine_vals(f, &mut self.eng, dt, self.game_eng);
+        {
+            let master = if self.muted { 0.0 } else { self.volume };
+            let solo = self.solo.as_deref().map_or(1.0, |s| if s == "hits" { 1.0 } else { 0.0 });
+            self.hits_update(f, dt, master * solo);
+        }
+        // the bottoming input, front wheels / rear wheels (FUN_141ba0810)
+        let bot_v = self.hits.bottom.map(|t| if t > 0.0 { 1.0 } else { 0.0 });
+        let bot = |k: usize| bot_v[k / 2];
         self.t += dt;
         let fm = &self.fmod;
         let d = {
@@ -854,6 +1225,9 @@ impl CarSound {
                             fm.pset(i, "inflation", 1.0);
                             fm.pset(i, "puddle_level", 0.0);
                             fm.pset(i, "wheel_ext_distance", d);
+                            if self.bottoming {
+                                fm.pset(i, "bottoming", bot(k));
+                            }
                         } else {
                             // FUN_141b9f170: brake_wear 0; disc_temp (state
                             // +0x9b0[i]) and abs for the listener's car
@@ -940,8 +1314,11 @@ impl CarSound {
                 13 => {
                     fm.pset(i, "rpms", e.rpms);
                     fm.pset(i, "throttle_position", e.throttle);
-                    fm.pset(i, "torque", f.load_pct.clamp(-200.0, 200.0));
-                    fm.pset(i, "drivetrain_speed", f.speed_kmh.abs().min(300.0));
+                    // FUN_141ba06c0: the engine's two (EVOVIEW_SND_DRIVELINE=0:
+                    // load %, km/h to 300)
+                    let (dts, tq) = driveline(f);
+                    fm.pset(i, "torque", tq);
+                    fm.pset(i, "drivetrain_speed", if driveline_on() { dts } else { dts.min(300.0) });
                     fm.pset(i, "gear", e.gear);
                     fm.pset(i, "gear_up", up);
                     fm.pset(i, "gear_dn", dn);
@@ -958,9 +1335,12 @@ impl CarSound {
         }
         if let Some(w) = self.trace.as_mut() {
             use std::io::Write;
-            let _ = writeln!(w, "{:.4},{:.0},{:.3},{},{},{},{},{:.3},{},{},{:.1},{:.3},{:.1},{:.3},{:.2},{:.3},{},{:.3},{:.0}",
+            let (ig, st) = e.start.map_or((-1, -1), |(a, b)| (a as i32, b as i32));
+            let (dts, tq) = driveline(f);
+            let _ = writeln!(w, "{:.4},{:.0},{:.3},{},{},{},{},{:.3},{},{},{:.1},{:.3},{:.1},{:.3},{:.2},{:.3},{},{:.3},{:.0},{},{},{:.1},{:.2},{},{},{}",
                 self.t, e.rpms, e.throttle, e.gear, b(e.up), b(e.dn), b(e.limiter), e.boost, bov, b(e.tc), e.speed, e.brake,
-                w0.0, w0.1, w0.2, w0.3, w0.4, susp, w0_disc);
+                w0.0, w0.1, w0.2, w0.3, w0.4, susp, w0_disc, ig, st, tq, dts,
+                b(self.hits.bottom[0] > 0.0), b(self.hits.bottom[1] > 0.0), self.hits_started);
         }
         let fm = &self.fmod;
         fm.listener(f.cam_pos, f.car_vel, f.cam_fwd, f.cam_up);
@@ -1148,7 +1528,7 @@ impl CarSound {
     pub fn stop_all(&self) {
         for i in [self.engine_ext, self.engine_int, self.wheel_ext, self.wheel_int, self.brakes, self.wind, self.ambience]
             .into_iter().flatten().chain(self.parts.iter().map(|p| p.1)).chain(self.ai.voices.iter().filter_map(|v| v.inst))
-            .chain(self.wheels4.iter().flat_map(|w| w.iter().flatten().copied())) {
+            .chain(self.wheels4.iter().flat_map(|w| w.iter().flatten().copied())).chain(self.hit_inst.iter().copied()) {
             self.fmod.stop(i);
         }
         self.fmod.update();
@@ -1275,7 +1655,7 @@ mod soundxc {
     use super::*;
 
     fn eng(limiter_rpm: f32) -> EngSnd {
-        EngSnd { gas: 0.7, running: true, limiter_rpm, cycles: 60, ..Default::default() }
+        EngSnd { gas: 0.7, running: true, limiter_rpm, cycles: 60, live: true, ign_on: true, ..Default::default() }
     }
 
     /// FUN_141b9f290: GEAR = (float) state+700, the gear index (0 R, 1 N,
@@ -1283,6 +1663,10 @@ mod soundxc {
     #[test]
     fn gear_is_the_game_index() {
         let mut st = EngState::default();
+        // (past the ignition's 0.1 s at 1: the 20261209 gear gate)
+        for _ in 0..20 {
+            engine_vals(&Feed { eng: Some(eng(7000.0)), ..Default::default() }, &mut st, 0.01, true);
+        }
         for (g, want) in [(-1, 0.0), (0, 1.0), (1, 2.0), (6, 7.0)] {
             let f = Feed { gear: g, eng: Some(eng(7000.0)), ..Default::default() };
             assert_eq!(engine_vals(&f, &mut st, 0.01, true).gear, want);
@@ -1419,5 +1803,165 @@ mod soundxc {
         // the main volume is not a VCA
         assert!(v.iter().all(|x| x.0 != "vca:/vca_main"));
         assert!(game_volumes(&[0xff]).is_none());
+    }
+
+    /// 20261209 FUN_141d730b0 (= 20260907 FUN_141b9ba50), worked through
+    /// by hand at 1/32 s a frame (exact in binary): flags bit 0 cranking,
+    /// bit 1 live, bit 2 ignition on
+    #[test]
+    fn ignition_and_starter() {
+        let dt = 1.0 / 32.0;
+        // a session start with the engine running: ignition 1 for frames
+        // 0..4 (its timer 0, 1/32 .. 4/32 when checked < 0.1), then 2;
+        // the starter 2 throughout
+        let mut s = IgnState::default();
+        let seq: Vec<(u8, u8)> = (0..7).map(|_| s.step(6, dt)).collect();
+        assert_eq!(seq, vec![(1, 2), (1, 2), (1, 2), (1, 2), (1, 2), (2, 2), (2, 2)]);
+        // a cold start: the key on, engine down - starter 3 for 4 frames
+        // (0.1 s) then 0
+        let mut s = IgnState::default();
+        let st: Vec<u8> = (0..6).map(|_| s.step(4, dt).1).collect();
+        assert_eq!(st, vec![3, 3, 3, 3, 0, 0]);
+        // cranking: 1; let go without a start: 3 for 0.1 s from the last
+        // cranking frame's reset (its timer then at 1/32), then 0
+        let st: Vec<u8> = (0..3).map(|_| s.step(5, dt).1).collect();
+        assert_eq!(st, vec![1, 1, 1]);
+        let st: Vec<u8> = (0..5).map(|_| s.step(4, dt).1).collect();
+        assert_eq!(st, vec![3, 3, 3, 0, 0]);
+        // cranks, catches: 2; dies: 3 (timer reset by the last frame's
+        // live) for 0.1 s, then 0; the ignition stays 2
+        s.step(5, dt);
+        assert_eq!(s.step(6, dt), (2, 2));
+        let st: Vec<(u8, u8)> = (0..6).map(|_| s.step(4, dt)).collect();
+        assert_eq!(st, vec![(2, 3), (2, 3), (2, 3), (2, 3), (2, 0), (2, 0)]);
+        // the key off: 0; on again: 1 for 0.1 s
+        assert_eq!(s.step(0, dt).0, 0);
+        assert_eq!(s.step(4, dt).0, 1);
+    }
+
+    /// FUN_141d782a0: gear 0 (and no gear pulse, FUN_141d78f80) until the
+    /// ignition and the starter both read 2
+    #[test]
+    fn gear_gated_until_started() {
+        let mut st = EngState::default();
+        let cold = EngSnd { live: false, ign_on: true, running: false, ..eng(7000.0) };
+        let f = Feed { gear: 1, eng: Some(cold), ..Default::default() };
+        let v = engine_vals(&f, &mut st, 0.01, true);
+        assert_eq!((v.gear, v.start), (0.0, Some((1, 3))));
+        // a change while gated starts no pulse
+        let f2 = Feed { gear: 2, ..f };
+        let v = engine_vals(&f2, &mut st, 0.01, true);
+        assert!(!v.up && !v.dn && v.gear == 0.0);
+        // started: past the ignition's 0.1 s the gear reads through
+        let run = Feed { gear: 2, eng: Some(eng(7000.0)), ..Default::default() };
+        for _ in 0..15 {
+            engine_vals(&run, &mut st, 0.01, true);
+        }
+        let v = engine_vals(&run, &mut st, 0.01, true);
+        assert_eq!((v.gear, v.start), (3.0, Some((2, 2))));
+        // no engine state (a replay): the old fixed ignition, no gate
+        let v = engine_vals(&Feed { gear: 1, ..Default::default() }, &mut EngState::default(), 0.01, true);
+        assert_eq!((v.gear, v.start), (2.0, None));
+    }
+
+    /// FUN_1422dff90: +0x1250 = (w_e - w_e') (i_eng gear^2) / dt x gear,
+    /// i.e. the engine side's speed step (the step's d_eng) over dt times
+    /// its inertia through the gear; FUN_141b9f290 sends it and the shaft
+    /// speed raw
+    #[test]
+    fn driveline_torque_and_shaft_speed() {
+        let mut t = crate::evophys::Torsion::default();
+        t.stiffness = 3000.0;
+        t.damping = 0.2;
+        let (dt, i_eng, gear) = (0.003f64, 0.25f64, 3.1f32);
+        for k in 0..20 {
+            let (d_eng, _) = t.step(dt, false, 400.0, 100.0 * k as f64, 2.0, i_eng, gear, 3.5, 0.0, false);
+            let want = d_eng / dt * i_eng * (gear * gear) as f64;
+            assert!((t.torque - want).abs() <= 1e-9 * want.abs().max(1.0), "{k}: {} vs {want}", t.torque);
+        }
+        assert!(t.torque != 0.0);
+        t.reset();
+        assert_eq!(t.torque, 0.0);
+        let e = EngSnd { drive_torque: -35.0, shaft_speed: 120.0, ..eng(7000.0) };
+        let f = Feed { speed_kmh: 150.0, load_pct: 80.0, eng: Some(e), ..Default::default() };
+        if driveline_on() {
+            assert_eq!(driveline(&f), (120.0, -35.0));
+        }
+        assert_eq!(driveline(&Feed { eng: None, ..f }), (150.0, 80.0));
+    }
+
+    fn wall(at: [f32; 3], n: [f32; 3], kmh: f32) -> Contact {
+        Contact { group: 2, body: true, at, n, kmh }
+    }
+
+    /// FUN_141b9cd10 / FUN_141b9e3f0: hits, scrapes and the bottoming
+    #[test]
+    fn hits_scrapes_bottoming() {
+        let v = [0.0, 0.0, 30.0];
+        let mut h = Hits::default();
+        // head on into a wall (normal against the velocity: 180 deg)
+        let c = wall([0.0; 3], [0.0, 0.0, -1.0], 40.0);
+        assert_eq!(h.contact(&c, [0.0, 0.3, 2.0], v), Some(0));
+        assert_eq!(h.slots[0], HitSlot { ty: 2, scraping: false, timer: 0.0, value: 40.0, local: [0.0, 0.3, 2.0] });
+        // the same spot inside the 0.3 s cooldown: dropped; 0.6 m along:
+        // a young slot with a like speed is not within 0.5 m - a new one
+        assert_eq!(h.contact(&c, [0.2, 0.3, 2.0], v), None);
+        assert_eq!(h.contact(&c, [0.6, 0.3, 2.0], v), Some(1));
+        // under 0.1 km/h: nothing
+        assert_eq!(h.contact(&wall([0.0; 3], [0.0, 0.0, -1.0], 0.05), [3.0, 0.0, 0.0], v), None);
+        // glancing (normal across the velocity: 90 deg, < 20 km/h, track):
+        // a scrape; while it plays another only keeps it going
+        let g = wall([0.0; 3], [1.0, 0.0, 0.0], 3.0);
+        assert_eq!(h.contact(&g, [0.9, 0.3, 0.0], v), Some(2));
+        assert!(h.slots[2].scraping);
+        h.slots[2].timer = 0.25;
+        assert_eq!(h.contact(&g, [0.9, 0.3, -1.0], v), None);
+        assert_eq!(h.slots[2].timer, 0.0);
+        // a car (group 4 / 8 -> type 3), a glancing one is a hit, not a scrape
+        let car = Contact { group: 4, body: true, at: [0.0; 3], n: [1.0, 0.0, 0.0], kmh: 5.0 };
+        h.cool = 0.0;
+        assert_eq!(h.contact(&car, [-0.9, 0.3, -1.5], v).map(|k| h.slots[k].ty), Some(3));
+        // the floor: bottoming only, front for a point ahead of the origin
+        let fl = Contact { group: 1, body: false, at: [0.0; 3], n: [0.0, 1.0, 0.0], kmh: 1.0 };
+        assert_eq!(h.contact(&fl, [0.0, -0.1, 1.2], v), None);
+        assert_eq!(h.bottom, [1.0, 0.0]);
+        assert_eq!(h.contact(&fl, [0.0, -0.1, -1.2], v), None);
+        assert_eq!(h.bottom, [1.0, 1.0]);
+        // a track contact off the body: dropped
+        assert_eq!(h.contact(&Contact { body: false, ..c }, [5.0, 0.0, 5.0], v), None);
+        // ageing: hits go after 0.2 s, the scrape after 0.3 s; the
+        // bottoming at 15 /s (on for under 1/15 s)
+        // (1/16 s a frame, exact in binary)
+        let mut freed = Vec::new();
+        for _ in 0..4 {
+            freed.extend(h.step(0.0625, |_| true));
+        }
+        assert_eq!(h.bottom, [0.0, 0.0]);
+        freed.sort();
+        assert_eq!(freed, vec![0, 1, 3]);
+        assert_eq!(h.step(0.0625, |_| true), vec![2]);
+        assert!(h.slots.iter().all(|s| s.ty == 0));
+        // an event that has stopped frees its slot at once
+        h.cool = 0.0;
+        let k = h.contact(&c, [0.0, 0.3, 2.0], v).unwrap();
+        assert_eq!(h.step(0.01, |_| false), vec![k]);
+    }
+
+    /// the pool is six: all young, a seventh distinct hit has no slot
+    #[test]
+    fn hit_pool_of_six() {
+        let mut h = Hits::default();
+        let v = [0.0, 0.0, 30.0];
+        for k in 0..6 {
+            h.cool = 0.0;
+            let c = wall([0.0; 3], [0.0, 0.0, -1.0], 30.0 + 25.0 * k as f32);
+            assert_eq!(h.contact(&c, [k as f32, 0.0, 2.0], v), Some(k));
+        }
+        h.cool = 0.0;
+        assert_eq!(h.contact(&wall([0.0; 3], [0.0, 0.0, -1.0], 400.0), [9.0, 0.0, 2.0], v), None);
+        // one older than 1 s is taken over
+        h.slots[4].timer = 1.5;
+        h.cool = 0.0;
+        assert_eq!(h.contact(&wall([0.0; 3], [0.0, 0.0, -1.0], 400.0), [9.0, 0.0, 2.0], v), Some(4));
     }
 }
