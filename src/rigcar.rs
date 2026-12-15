@@ -675,6 +675,11 @@ pub struct RigCar {
     /// 0.5 x the axle's longitudinal_cg_location share - the hub) and
     /// +0x3a0 (the hub body)
     damp_mass: [(f32, f32); 2],
+    /// The setup screen's dampers (the pad's static phase, EVOVIEW_PAD_SETUP_DAMP):
+    /// on the forced flat plane every coilover's damper is linear at 2
+    /// sqrt(k m_s), the spring's slope at its travel on susp+0x398 (see
+    /// evophys `Damper::setup_c`)
+    pub setup_damp: bool,
     /// the four tyres' road forces (world, summed) in the last substep
     f_tyres: Vec3,
 }
@@ -1844,6 +1849,7 @@ impl RigCar {
                 ((total * 0.5 * share - m_unsprung[ax]).max(1.0), m_unsprung[ax].max(1.0))
             }),
             links,
+            setup_damp: false,
             f_tyres: Vec3::ZERO,
         }
     }
@@ -3767,6 +3773,25 @@ impl RigCar {
         // along its line (EVOVIEW_STOP_CONTACT=0: none)
         let mut stops = [(0usize, Vec3::ZERO, Vec3::ZERO, 0.0f32); 8];
         let mut n_stops = 0;
+        // the setup screen's dampers (setup_damp): each step the coilover's
+        // spring slope k = |F(x + 0.005, v + 0.01) - F(x, v)| / 0.005 and c
+        // = 2 sqrt(k m_s) (20260907 FUN_1423f7970, called by the suspension
+        // step FUN_142418da0 for every coilover; 20261209 FUN_142689c60),
+        // the damper then -c v (FUN_1423f6210 / FUN_142686c40 with
+        // coil+0x118 set). evoview's coilover is the axle's: k at the mean
+        // of its two wheels' travel (the same at rest)
+        for ax in 0..2 {
+            let c = self.setup_damp.then(|| {
+                let x = 0.5 * (xin[ax * 2].0 + xin[ax * 2 + 1].0);
+                let v = 0.5 * (xin[ax * 2].1 + xin[ax * 2 + 1].1);
+                let (cx, m) = self.spring_tab[ax].as_deref().map_or((x * self.mr[ax], self.mr[ax]), |t| crate::suspkin::comp_at(t, x));
+                let mut co = self.coil[ax];
+                co.damper.setup_c = Some(0.0);
+                let k = ((co.force(cx + 0.005, v * m + 0.01).0 - co.force(cx, v * m).0) / 0.005).abs();
+                2.0 * (k * self.damp_mass[ax].0).sqrt()
+            });
+            self.coil[ax].damper.setup_c = c;
+        }
         for k in 0..4 {
             let ax = k / 2;
             let (x_k, xv_k) = xin[k];
@@ -3820,7 +3845,7 @@ impl RigCar {
             let d = &self.coil[ax].damper;
             let stop_d = dmp + d.force(v);
             susp[k] = spm + stop_d * m;
-            c_eff[k] = if v.abs() > 1e-4 { (d.force(v) / v).abs() } else { d.slow_bump.max(d.slow_rebound) } * m * m;
+            c_eff[k] = if v.abs() > 1e-4 { (d.force(v) / v).abs() } else { d.setup_c.unwrap_or(d.slow_bump.max(d.slow_rebound)) } * m * m;
         }
         if let Some(l) = self.links.as_mut() {
             l.set_stops(&stops[..n_stops]);
@@ -7029,6 +7054,13 @@ pub fn idle_hold_old() -> bool {
     *V.get_or_init(|| crate::envc::var("EVOVIEW_IDLE_HOLD_OLD").is_ok_and(|v| v != "0"))
 }
 
+/// EVOVIEW_PAD_SETUP_DAMP=0: the pad's static phase on the data's dampers,
+/// not the setup screen's (see RigCar::setup_damp)
+fn pad_setup_damp() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_PAD_SETUP_DAMP").map_or(true, |v| v != "0"))
+}
+
 /// `EVOVIEW_RIG_PAD=1 --drive-test N`: the car's numbers on a flat pad -
 /// static loads, 0-100 / 0-200, 200-0 braking, steady-state cornering.
 pub fn pad_test(rc: &mut RigCar) {
@@ -7062,6 +7094,11 @@ pub fn pad_test(rc: &mut RigCar) {
     rc.place(Vec3::new(start[0], 0.0, start[1]), yaw0);
     // 2 s at rest; over the second the body's acceleration (rms, g: a body
     // that chatters on its rods shows here)
+    // the static phase as the game's setup screen holds the car (the
+    // stock setups' collars and alignment were solved there): every
+    // coilover's damper linear at 2 sqrt(k m_s) (RigCar::setup_damp).
+    // EVOVIEW_PAD_SETUP_DAMP=0: the data's dampers, as before
+    rc.setup_damp = pad_setup_damp();
     let mut rest = [0.0f64; 3];
     let n_rest = (2.0 / DT) as usize;
     for i in 0..n_rest {
@@ -7137,6 +7174,9 @@ pub fn pad_test(rc: &mut RigCar) {
     if let Some(gap) = rc.floor_clearance(&g) {
         println!("PAD floor: {} box collider(s), least gap to the ground at rest {:.3} m", rc.boxes.len(), gap);
     }
+    // the setup screen's dampers end with the static phase (the game's car
+    // on track drives on the data's)
+    rc.setup_damp = false;
     // EVOVIEW_PAD_STATIC_ROLL=<m/s>: then let the car roll from that speed
     // (no throttle) for 3 s and print the loads, the tyres' side forces and
     // the heights over its last 0.5 s - the side forces the settle locked
@@ -9885,3 +9925,6 @@ mod blipxc;
 #[cfg(test)]
 #[path = "rest5xc.rs"]
 mod rest5xc;
+#[cfg(test)]
+#[path = "rest6xc.rs"]
+mod rest6xc;
