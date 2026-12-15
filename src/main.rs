@@ -134,6 +134,7 @@ mod cams;
 mod headcam;
 mod clouds;
 mod trackdrive;
+mod aidrv;
 mod wheeldraw;
 mod tyreflex;
 mod terrainsplat;
@@ -1572,6 +1573,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     slot.flex = scene.car.tyre_flex.clone();
     // the opponents: each its own physics on its model's data
     let ai_rig = crate::envc::var("EVOVIEW_AI_RIG").map_or(crate::envc::var_os("EVOVIEW_RIGCAR").is_some(), |v| v != "0");
+    let ai_ids: Vec<String> = ai_vfs.iter().map(|(id, _)| id.clone()).collect();
     let phys_ai: Vec<_> = ai_vfs.into_iter().map(|(_, mut vfs)| {
         let ph = carphys::Physics::read(&mut vfs);
         let (aero, dmg, drs) = ph.as_ref().map(|p| lapsim::aero_full(&mut vfs, p)).unwrap_or_default();
@@ -1738,6 +1740,14 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
         }
         let mut r = race::Race::new(line, ai_cars, &grid, &mut td);
         r.net = mp.is_some();
+        // EVOVIEW_AI=game: the opponents on the game's AI driver (aidrv.rs)
+        if aidrv::game_ai_on() && !r.net {
+            for (k, &(mi, _, _)) in ai_place.iter().enumerate() {
+                if let (Some(a), Some(id)) = (r.ai.get_mut(k), ai_ids.get(mi)) {
+                    a.drv.game = aidrv::GameAi::load(pkg, track, id).map(Box::new);
+                }
+            }
+        }
         // online the server runs the session: no lights, no hold, no banner
         if r.net {
             r.go = Some(-10.0);
@@ -1781,8 +1791,13 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
         if line.len() < 3 {
             println!("drive-test: {track} has no racing line; the scripted weave instead");
         }
-        let driver = (flag("--drive-script").as_deref() != Some("weave") && line.len() >= 3)
+        let mut driver = (flag("--drive-script").as_deref() != Some("weave") && line.len() >= 3)
             .then(|| trackdrive::LineDriver::new(line));
+        // EVOVIEW_AI=game: the game's AI driver (aidrv.rs) drives
+        if let Some(d) = driver.as_mut().filter(|_| aidrv::game_ai_on()) {
+            d.game = aidrv::GameAi::load(pkg, track, car_id).map(Box::new);
+            println!("drive-test: the game's AI driver {}", if d.game.is_some() { "on" } else { "unavailable (no line payloads)" });
+        }
         // --wav out.wav: the racing-line drive through the car's sound,
         // rendered offline with a chase-camera listener
         if let Some(wav) = flag("--wav") {
