@@ -2256,6 +2256,21 @@ pub fn racing_line(pkg: &std::path::Path, track: &str) -> Vec<Vec3> {
     racing_line_layout(pkg, track, None)
 }
 
+/// The ideal line's .aisplinedata of `layout` (or the track's GP one): its
+/// path in the package and its bytes (racing_line_layout reads the points,
+/// aidrv.rs the per-point payloads).
+pub fn ideal_line_file(pkg: &std::path::Path, track: &str, layout: Option<&str>) -> Option<(String, Vec<u8>)> {
+    let p = crate::pkg::Package::open_filtered(pkg, &[&format!("content\\tracks\\{}\\", track.to_lowercase())]).ok()?;
+    let mut keys: Vec<&String> = p.by_path.keys()
+        .filter(|k| k.ends_with(".ideal_line.aisplinedata") && !k.contains("pit"))
+        .filter(|k| layout.map_or(true, |l| k.to_lowercase().ends_with(&format!("layout_{}.ideal_line.aisplinedata", l.to_lowercase()))))
+        .collect();
+    keys.sort_by_key(|k| (!k.contains("gp"), k.len()));
+    let k = keys.first()?;
+    let e = p.by_path.get(*k)?;
+    Some((k.to_string(), p.read(*e)))
+}
+
 /// The racing line of `layout` (e.g. "nordschleife"), or the track's GP one.
 pub fn racing_line_layout(pkg: &std::path::Path, track: &str, layout: Option<&str>) -> Vec<Vec3> {
     use crate::proto::fields;
@@ -2263,17 +2278,8 @@ pub fn racing_line_layout(pkg: &std::path::Path, track: &str, layout: Option<&st
     if crate::ac1::is_ac1(track) {
         return racing_line(pkg, track);
     }
-    let Ok(p) = crate::pkg::Package::open_filtered(pkg, &[&format!("content\\tracks\\{}\\", track.to_lowercase())]) else {
-        return Vec::new();
-    };
-    let mut keys: Vec<&String> = p.by_path.keys()
-        .filter(|k| k.ends_with(".ideal_line.aisplinedata") && !k.contains("pit"))
-        .filter(|k| layout.map_or(true, |l| k.to_lowercase().ends_with(&format!("layout_{}.ideal_line.aisplinedata", l.to_lowercase()))))
-        .collect();
-    keys.sort_by_key(|k| (!k.contains("gp"), k.len()));
-    let Some(e) = keys.first().and_then(|k| p.by_path.get(*k)) else { return Vec::new() };
-    println!("racing line: {}", keys[0]);
-    let d = p.read(*e);
+    let Some((key, d)) = ideal_line_file(pkg, track, layout) else { return Vec::new() };
+    println!("racing line: {key}");
     // 1 { 1 { 1 { x y z } ... } ... }
     let mut pts: Vec<Vec3> = Vec::new();
     fields(&d, 0, d.len(), |f, v| {
@@ -2474,6 +2480,9 @@ pub struct LineDriver {
     /// the friction-circle plan's points (distance, corner speed, braking),
     /// kept from call to call (line_circle)
     plan: Vec<[f32; 3]>,
+    /// EVOVIEW_AI=game: the game's AI driver (aidrv.rs) steers and works
+    /// the pedals; this driver only backs out of walls and rejoins
+    pub game: Option<Box<crate::aidrv::GameAi>>,
 }
 
 impl LineDriver {
@@ -2483,7 +2492,7 @@ impl LineDriver {
             (None, None) => line,
             (m, w) => kerb_attack(line, m.unwrap_or(0.0), w.unwrap_or(0.0)),
         };
-        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, cleared: false, dbg: [0.0; 3], plan: Vec::new() }
+        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, cleared: false, dbg: [0.0; 3], plan: Vec::new(), game: None }
     }
 
     /// The racing line moved off solid things beside it: the game's ideal
@@ -2681,7 +2690,25 @@ impl LineDriver {
         // stalled: the starter, as the race AI does (src/race.rs) - the
         // game restarts nothing by itself (rigcar.rs `starter`)
         let starter = td.rig.as_ref().map_or(false, |(rc, _)| rc.needs_starter());
-        Controls { auto_box: true, starter, ..self.controls_line(td, dt) }
+        let line_c = self.controls_line(td, dt);
+        // the game's AI (EVOVIEW_AI=game) unless backing out of a wall,
+        // rejoining, or lost (6 m off the line): the game has no recovery
+        // of its own past retiring the car
+        if let Some(g) = self.game.as_mut() {
+            let n = self.line.len();
+            let lost = n > 0 && self.line[self.i % n].distance(td.pos) > 6.0 + self.offset.abs();
+            if self.backing <= 0.0 && self.rejoin <= 0.0 && !lost {
+                let mut c = g.controls(td, &self.line, dt);
+                // a speed cap (race.rs: a car ahead, the rolling start)
+                if self.vcap.is_finite() && td.vx > self.vcap - 2.0 {
+                    c.throttle = c.throttle.min(line_c.throttle);
+                    c.brake = c.brake.max(line_c.brake);
+                }
+                self.dbg[0] = g.dbg[0];
+                return Controls { starter, ..c };
+            }
+        }
+        Controls { auto_box: true, starter, ..line_c }
     }
 
     fn controls_line(&mut self, td: &TrackDrive, dt: f32) -> Controls {

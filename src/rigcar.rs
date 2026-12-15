@@ -2206,6 +2206,12 @@ impl RigCar {
         self.ebb_base = self.brakes.front_bias;
     }
 
+    /// Each wheel's brake torque at full pedal, N m (the game AI's lock
+    /// pedal, aidrv.rs).
+    pub fn brake_torques_full(&self) -> [f32; 4] {
+        self.brakes.torques(1.0, 0.0)
+    }
+
     /// The car's setup limits (.carsetuplimits), for the cockpit aids.
     pub fn limits(&self) -> &crate::aids::Limits {
         &self.phys.limits
