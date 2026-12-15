@@ -1799,9 +1799,10 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             // a scripted start for the sound (the rigid-body car):
             // EVOVIEW_DRIVE_COLD=1 the engine off at the start; and
             // EVOVIEW_DRIVE_STALL=t the key off at t s. Either way the car
-            // is held on the brakes until it stands and 1 s has passed, the
-            // key goes on and the line driver cranks it (it presses the
-            // starter while the engine is down); held until it runs.
+            // is held on the brakes until it stands, its engine is down and
+            // 1 s has passed, the key goes on and the line driver cranks it
+            // (it presses the starter while the engine is down); held until
+            // it runs.
             // EVOVIEW_DRIVE_OFF=t0,t1,m: the driver m metres off the line
             // (+ left) from t0 to t1 s (a kerb / gravel / wall excursion).
             let stall_at = crate::envc::var("EVOVIEW_DRIVE_STALL").ok().and_then(|v| v.parse::<f32>().ok());
@@ -1841,7 +1842,10 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
                     c.throttle = 0.0;
                     c.brake = 1.0;
                     c.starter = false;
-                    if t - t0 >= 1.0 && td.speed_kmh().abs() < 1.0 {
+                    // (and the engine down under its minimum, so the
+                    // starter has to bring it back - 8 s at most)
+                    let down = td.rig.as_ref().map_or(true, |(rc, _)| rc.needs_starter());
+                    if t - t0 >= 1.0 && td.speed_kmh().abs() < 1.0 && (down || t - t0 > 8.0) {
                         if let Some((rc, _)) = td.rig.as_mut() {
                             rc.ignition(true);
                         }
