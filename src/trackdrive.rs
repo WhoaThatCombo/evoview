@@ -2402,6 +2402,9 @@ pub struct LineDriver {
     pub vcap: f32,
     /// the line has been moved off the walls beside it (clear_walls)
     cleared: bool,
+    /// EVOVIEW_SPIN_TRACE: the last call's speed target (m/s), whether the
+    /// slide catch capped the steering, whether the understeer lift cut it
+    pub dbg: [f32; 3],
 }
 
 impl LineDriver {
@@ -2411,7 +2414,7 @@ impl LineDriver {
             (None, None) => line,
             (m, w) => kerb_attack(line, m.unwrap_or(0.0), w.unwrap_or(0.0)),
         };
-        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, cleared: false }
+        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, cleared: false, dbg: [0.0; 3] }
     }
 
     /// The racing line moved off solid things beside it: the game's ideal
@@ -2710,6 +2713,7 @@ impl LineDriver {
                 let af0 = 0.5 * (rc.c[0].alpha + rc.c[1].alpha) - rc.steer;
                 s = s.clamp(-fpeak - af0, fpeak - af0);
             }
+            self.dbg[1] = if cap.is_some() { 1.0 } else { 0.0 };
             match cap {
                 Some((sg, c)) if sg > 0.0 => s.min(c),
                 Some((_, c)) => s.max(c),
@@ -2833,11 +2837,14 @@ impl LineDriver {
             if let Some((rc, _)) = td.rig.as_ref().filter(|_| v > 8.0) {
                 let af = (0.5 * (rc.c[0].alpha + rc.c[1].alpha)).abs().to_degrees();
                 let ar = (0.5 * (rc.c[2].alpha + rc.c[3].alpha)).abs().to_degrees();
+                self.dbg[2] = 0.0;
                 if af > 9.0 && af > ar + 3.0 {
+                    self.dbg[2] = 1.0;
                     vmax = vmax.min(v - 0.5 - 0.5 * (af - 11.0).max(0.0));
                 }
             }
         }
+        self.dbg[0] = vmax;
         let over = v - vmax;
         let c = Controls {
             throttle: if over < -2.0 { thr_max } else if over < 0.0 { 0.4f32.min(thr_max) } else { 0.0 },
@@ -3145,6 +3152,23 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
     let mut trace = crate::envc::var("EVOVIEW_TRACE").ok().filter(|p| !p.is_empty())
         .and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
     let mut trace_next = 0.0f32;
+    // EVOVIEW_SPIN_TRACE=<file>: every frame (1/120 s) the rig car's state
+    // for a spin's post-mortem - pedals asked and applied, the body slip and
+    // yaw rate, the aids, and per wheel (FR FL RR RL) load, slip, forces,
+    // surface, travel, camber, toe and the stops (diagnostic only)
+    let mut spin_trace = crate::envc::var("EVOVIEW_SPIN_TRACE").ok().filter(|p| !p.is_empty())
+        .and_then(|p| std::fs::File::create(p).ok()).map(std::io::BufWriter::new);
+    let mut spin_v_prev = Vec3::ZERO;
+    if let Some(f) = spin_trace.as_mut() {
+        use std::io::Write;
+        let mut h = String::from("t,x,y,z,vkmh,beta,r_dps,ax_g,ay_g,thr_in,brk_in,steer_in,thr,brk,steer_deg,gear,rpm,tc,abs,vtgt_kmh,catch,lift,line_i");
+        for w in ["fr", "fl", "rr", "rl"] {
+            for q in ["fz", "a", "sr", "fx", "fy", "gnd", "surf", "trav", "cam", "toe", "stop", "grip"] {
+                h.push_str(&format!(",{w}_{q}"));
+            }
+        }
+        let _ = writeln!(f, "{h}");
+    }
     // EVOVIEW_DRIVE_RESET_EVERY=<s>: back to the track every s seconds - the
     // car put down at rest on the line where the driver is (as the game's
     // reset to track), to test the placement mid-run
@@ -3255,6 +3279,27 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                 let _ = writeln!(f, "{t:.3},{:.4},{:.4},{:.4},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{},{:.3},{:.3},{:.0}",
                     p.x, p.y, p.z, fw.x, fw.y, fw.z, l.x, l.y, l.z, u.x, u.y, u.z, rc.gear, c.throttle, c.brake, rc.rpm);
             }
+        }
+        if let (Some(f), Some((rc, _))) = (spin_trace.as_mut(), td.rig.as_ref()) {
+            use std::io::Write;
+            let (fw, l) = (rc.forward(), rc.left());
+            let acc = (rc.v - spin_v_prev) / dt;
+            spin_v_prev = rc.v;
+            let (vx, vy) = (rc.v.dot(fw), rc.v.dot(l));
+            let dbg = driver.as_ref().map_or([0.0; 3], |d| d.dbg);
+            let mut s = format!("{t:.4},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.2},{},{:.0},{:.3},{},{:.1},{},{},{}",
+                rc.cg.x, rc.cg.y, rc.cg.z, rc.v.length() * 3.6, vy.atan2(vx.abs().max(0.1)).to_degrees(), rc.w.dot(rc.up()).to_degrees(),
+                acc.dot(fw) / G, acc.dot(l) / G, c.throttle, c.brake, c.steer, rc.thr, rc.brk, rc.steer.to_degrees(), rc.gear, rc.rpm,
+                rc.tc_cut(), rc.abs.as_ref().map_or(0, |a| a.active as i32), dbg[0] * 3.6, dbg[1], dbg[2], driver.as_ref().map_or(0, |d| d.i));
+            let pose = rc.wheel_pose();
+            for k in 0..4 {
+                let w = &rc.c[k];
+                let sn = td.ground.surf_name(w.surf);
+                let sn: String = sn.chars().filter(|ch| *ch != ',').take(14).collect();
+                s.push_str(&format!(",{:.0},{:.2},{:.3},{:.0},{:.0},{},{},{:.1},{:.2},{:.2},{:.1},{:.2}",
+                    w.fz, w.alpha.to_degrees(), w.sr, w.fx, w.fy, w.on_ground as i32, sn, pose[k].0, pose[k].1, pose[k].2, rc.dbg_stop[k] * 1000.0, w.grip));
+            }
+            let _ = writeln!(f, "{s}");
         }
         // out of the world (Mount Panorama: a car slid off a bank under a
         // wall's height band, past the collision mesh's edge, fell for

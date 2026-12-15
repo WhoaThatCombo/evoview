@@ -263,6 +263,9 @@ pub struct RigCar {
     pub adamp_f: [f32; 4],
     /// their largest size since the car was built (the pad test prints it)
     pub adamp_pk: [f32; 4],
+    /// EVOVIEW_SPIN_TRACE: each coilover's travel past its bump stop's free
+    /// range (+, m) or past its droop stop's (-), 0 inside both (diagnostic)
+    pub dbg_stop: [f32; 4],
     /// spring compression against wheel travel where the spring is not
     /// vertical at the hub (Geometry::spring, suspkin.rs); None: travel x mr
     spring_tab: [Option<Vec<(f32, f32)>>; 2],
@@ -1557,6 +1560,7 @@ impl RigCar {
             adamp: p.active_dampers.filter(|_| crate::envc::var_os("EVOVIEW_NO_ACTIVE_DAMPER").is_none()),
             adamp_f: [0.0; 4],
             adamp_pk: [0.0; 4],
+            dbg_stop: [0.0; 4],
             spring_tab,
             toe_ref: None,
             toe_hit: false,
@@ -3645,6 +3649,10 @@ impl RigCar {
             let (x_k, xv_k) = xin[k];
             let (cx, m) = self.spring_tab[ax].as_deref().map_or((x_k * self.mr[ax], self.mr[ax]), |t| crate::suspkin::comp_at(t, x_k));
             let (sp, dmp) = self.coil[ax].force(cx, xv_k * m);
+            {
+                let co = &self.coil[ax];
+                self.dbg_stop[k] = if cx > co.stop_up.range { cx - co.stop_up.range } else if cx < -co.stop_down.range { cx + co.stop_down.range } else { 0.0 };
+            }
             if let Some(kn) = kin.as_ref().map(|kk| kk[k]).filter(|_| crate::rigwish::Links::stop_contact()) {
                 let (up, down) = self.coil[ax].stop_depths(cx);
                 if up > STOP_MIN {
