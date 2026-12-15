@@ -252,10 +252,13 @@ impl Check {
 /// EVOVIEW_PRINT_WHEELS=1 (diagnostic): each drawn tyre's lowest point
 /// against the road under its centre (mm along the road's normal, + over
 /// the road, - sunk into it), drawn as TrackDrive::matrices draws it (AI,
-/// multiplayer, traffic) and, with the rig, as the player's skeleton draws
-/// it (TrackDrive::wheel_draw); with the corner's tyre mesh radius, the
-/// physics tyre radius and the physics hub's height over its contact.
-pub fn ground_report(car: &crate::asset::Car, td: &TrackDrive) {
+/// multiplayer, traffic; an opponent's flexed in the world as shader.wgsl
+/// tyre_flex_inst does it) and, with the rig, as the player's skeleton
+/// draws it (TrackDrive::wheel_draw); with the corner's tyre mesh radius,
+/// the physics tyre radius and the physics hub's height over its contact.
+/// `who`: the lines' tag after WHEELGROUND ("" the player, "ai0 " ..).
+/// `scales`: the car shading settings' flex scales (tyreflex::scales).
+pub fn ground_report(car: &crate::asset::Car, td: &TrackDrive, who: &str, scales: [f32; 3]) {
     let (_, wm) = td.matrices();
     let wd = td.wheel_draw();
     let body = td.body_flat();
@@ -263,39 +266,59 @@ pub fn ground_report(car: &crate::asset::Car, td: &TrackDrive) {
     // the body is drawn at the physics origin plus the slot's offset (the
     // largest tyre radius less the mesh wheel centres' mean height)
     let c = td.slot.centres;
-    // the drawn tyres flexed (tyreflex.rs): each corner's (V, L)
-    let flex_on = td.slot.tyre_flex && car.tyre_flex.is_some();
-    let scales = crate::tyreflex::scales(car);
-    let vl = if flex_on { crate::tyreflex::corner_values(td, scales) } else { [None; 4] };
-    if flex_on {
+    // the drawn tyres flexed (tyreflex.rs): each corner's (V, L) - the
+    // player's rig (wheel_draw) or an opponent's (matrices)
+    let flex = td.slot.flex.as_ref();
+    let flex_on = td.slot.tyre_flex && flex.is_some();
+    let flex_mat = td.flex_drawn() && flex.is_some();
+    let vl = if flex_on || flex_mat { crate::tyreflex::corner_values(td, scales) } else { [None; 4] };
+    if flex_on || flex_mat {
         let v = vl.map(|x| x.map_or(0.0, |x| x.0));
-        println!("WHEELGROUND tyre flex on: V (LF RF LR RR) {:.3} {:.3} {:.3} {:.3}; bubble {:.2} scales {:.0} / {:.0}", v[0], v[1], v[2], v[3], scales[0], scales[1], scales[2]);
+        let l = vl.map(|x| x.map_or(0.0, |x| x.1));
+        println!("WHEELGROUND {who}tyre flex on ({}): V (LF RF LR RR) {:.3} {:.3} {:.3} {:.3}; L {:+.3} {:+.3} {:+.3} {:+.3}; bubble {:.2} scales {:.0} / {:.0}",
+                 if flex_mat { "matrices" } else { "player rig" }, v[0], v[1], v[2], v[3], l[0], l[1], l[2], l[3], scales[0], scales[1], scales[2]);
     }
-    println!("WHEELGROUND body offset {:+.4} m; mesh wheel centres y {:.4} {:.4} {:.4} {:.4}", td.slot.offset.y, c[0].y, c[1].y, c[2].y, c[3].y);
+    // the car's turn: yaw rate (+ to the left), lateral acceleration (+ left)
+    if let Some((rc, _)) = td.rig.as_ref() {
+        let up = rc.up();
+        let lat_g = rc.c.iter().map(|c| c.fy).sum::<f32>() / (td.mass_kg() * 9.81).max(1.0);
+        println!("WHEELGROUND {who}turn: {:.0} km/h, yaw rate {:+.3} rad/s (+ left), tyre lateral force {:+.2} g (+ left)",
+                 td.speed_kmh(), rc.w.dot(up), lat_g);
+    }
+    println!("WHEELGROUND {who}body offset {:+.4} m; mesh wheel centres y {:.4} {:.4} {:.4} {:.4}", td.slot.offset.y, c[0].y, c[1].y, c[2].y, c[3].y);
     for k in 0..4 {
         let tyres: Vec<&crate::asset::MeshEntry> = td.slot.wheels[k].iter()
             .filter_map(|&i| car.meshes.get(i))
             .filter(|m| m.name.starts_with("tyre_"))
             .collect();
         if tyres.is_empty() {
-            println!("WHEELGROUND {k}: no tyre mesh");
+            println!("WHEELGROUND {who}{k}: no tyre mesh");
             continue;
         }
         // m: mesh -> world; the road probed under the drawn wheel centre.
-        // `flex`: (body, the wheel's frame) - each vertex flexed in between
-        // as shader.wgsl tyre_flex does it (tyreflex.rs)
-        let low = |m: Mat4, centre: Vec3, flex: Option<(Mat4, Mat4)>| -> Option<f32> {
+        // `fl`: (body, the wheel's frame) - each vertex flexed in between
+        // as shader.wgsl tyre_flex does it (the player's rig; tyreflex.rs) -
+        // or (world, m) for the matrices path flexed in the world
+        // (tyre_flex_inst). Back: the lowest point (mm over the road) and,
+        // flexed, where the tread's bottom moved across the car (mm, + the
+        // car's left) by L
+        let low = |m: Mat4, centre: Vec3, fl: Option<(Mat4, Mat4)>| -> Option<(f32, f32)> {
             let c = m.transform_point3(centre);
             let h = td.ground.probe(c.x, c.z, c.y + 1.0)?;
             let p = Vec3::new(c.x, h.y, c.z);
             let mut lo = f32::MAX;
+            let mut across = 0.0f32;
             for t in &tyres {
                 let ci = crate::carrig::CORNERS.iter().position(|c| t.name == format!("tyre_{c}"));
-                let fc = flex.zip(car.tyre_flex.as_ref()).zip(ci).and_then(|((fm, f), ci)| {
+                let fc = fl.zip(flex).zip(ci).and_then(|((fm, f), ci)| {
                     let c = f.corners[ci]?;
                     let (v, l) = vl[ci]?;
                     Some((fm, f, c, v, l))
                 });
+                if let Some(((fm, fr), _, c, _, l)) = fc {
+                    let ax = fm.transform_vector3(fr.transform_vector3(c.axle)).normalize_or_zero();
+                    across = ax.dot(body.transform_vector3(Vec3::X).normalize_or_zero()) * l / 100.0 * 1000.0;
+                }
                 let uvs = car.floats(t.uvs);
                 for (i, v) in car.floats(t.positions).chunks_exact(3).enumerate() {
                     let q = Vec3::new(v[0], v[1], v[2]);
@@ -308,21 +331,30 @@ pub fn ground_report(car: &crate::asset::Car, td: &TrackDrive) {
                     lo = lo.min((w - p).dot(h.n));
                 }
             }
-            Some(lo * 1000.0)
+            Some((lo * 1000.0, across))
         };
-        let mat = low(wm[k], td.slot.centres[k], None);
+        let mat = low(wm[k], td.slot.centres[k], flex_mat.then_some((Mat4::IDENTITY, wm[k])));
         let drawn = wd.as_ref().and_then(|w| {
             let d = &w[k];
             let fr = frame(d, inv.transform_point3(d.at));
             low(body * fr, d.centre, flex_on.then_some((body, fr)))
         });
         // flexed: the same wheel drawn rigid (what the flex has to make up)
-        if flex_on {
-            let rigid = wd.as_ref().and_then(|w| low(body * frame(&w[k], inv.transform_point3(w[k].at)), w[k].centre, None));
-            let v = vl.get(RIG_OF.iter().position(|&r| r == k).unwrap_or(0)).copied().flatten().map_or(0.0, |x| x.0);
-            println!("WHEELGROUND {k}: flexed {} vs rigid at the hub {} mm; flex V {:.3} (contact patch up {:.1} mm)",
-                     drawn.map_or("-".into(), |x| format!("{x:+.1}")), rigid.map_or("-".into(), |x| format!("{x:+.1}")), v, v * 10.0);
+        if flex_on || flex_mat {
+            let rigid = if flex_mat {
+                low(wm[k], td.slot.centres[k], None)
+            } else {
+                wd.as_ref().and_then(|w| low(body * frame(&w[k], inv.transform_point3(w[k].at)), w[k].centre, None))
+            };
+            let ci = RIG_OF[k];
+            let (v, l) = vl[ci].unwrap_or((0.0, 0.0));
+            let (fy, lf) = td.rig.as_ref().map_or((0.0, 0.0), |(rc, _)| (rc.c[k].fy, rc.lat_flex(k)));
+            let flexed = if flex_mat { mat } else { drawn };
+            println!("WHEELGROUND {who}{k} ({}): flexed {} vs rigid at the hub {} mm; flex V {:.3} (contact patch up {:.1} mm); L {:+.3}: tread bottom {} mm across (+ the car's left); tyre Fy {:+.0} N, carcass lateral {:+.1} mm (+ left)",
+                     crate::carrig::CORNERS[ci], flexed.map_or("-".into(), |x| format!("{:+.1}", x.0)), rigid.map_or("-".into(), |x| format!("{:+.1}", x.0)), v, v * 10.0,
+                     l, flexed.map_or("-".into(), |x| format!("{:+.1}", x.1)), fy, lf * 1000.0);
         }
+        let (mat, drawn) = (mat.map(|x| x.0), drawn.map(|x| x.0));
         let (gap, r_phys) = td.rig.as_ref().map_or((f32::NAN, f32::NAN), |(rc, _)| (rc.c[k].gap, rc.radius(k)));
         // the physics' contact point against the collision mesh under it
         // (the contact probes take the surface's ripple off and add its
@@ -334,7 +366,7 @@ pub fn ground_report(car: &crate::asset::Car, td: &TrackDrive) {
             Some(((c - Vec3::new(c.x, h.y, c.z)).dot(h.n) * 1000.0, dy * 1000.0))
         });
         let f = |v: Option<f32>| v.map_or("-".to_string(), |v| format!("{v:+.1}"));
-        println!("WHEELGROUND {k}: drawn tyre bottom - road (mm): matrices {} | player rig {} ; physics contact - road {} (noise - ripple there {}) ; tyre mesh radius {:.4} (lift radius {:.4}), physics R {:.4}, hub over contact {:.4} (squash {:.1} mm)",
+        println!("WHEELGROUND {who}{k}: drawn tyre bottom - road (mm): matrices {} | player rig {} ; physics contact - road {} (noise - ripple there {}) ; tyre mesh radius {:.4} (lift radius {:.4}), physics R {:.4}, hub over contact {:.4} (squash {:.1} mm)",
                  f(mat), f(drawn), f(cp.map(|c| c.0)), f(cp.map(|c| c.1)), td.slot.radii[k], td.slot.tyre_radius(k, r_phys), r_phys, gap, (r_phys - gap) * 1000.0);
     }
 }

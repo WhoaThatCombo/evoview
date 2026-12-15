@@ -211,65 +211,8 @@ const MAX_BONES: u32 = 256u;
 // 1 + i replay car i (its instance's facing.x = -(1 + i))
 @group(2) @binding(0) var<storage, read> bones: array<mat4x4<f32>>;
 
-// The game's tyre flex (its VehicleTyre vertex shader, exe blob 0x03451970;
-// tyreflex.rs): after the bone blocks, 4 corner matrices (col 0 centre +
-// on, col 1 axle + V, col 2 bubble, L, u offset) and the 512 x 512 flex mask
-// packed 16 texels a matrix as 0x40RRGGBB. A tyre vertex carries bone index
-// lane 3 = 4096 + its corner (weight 0).
-const FLEX_TAG: f32 = 4096.0;
-const FLEX_MASK: u32 = 512u;
-const FLEX_MATS: u32 = 16388u; // 4 + 512 * 512 / 16
-
-fn flex_texel(base: u32, x: u32, y: u32) -> vec3<f32> {
-    let i = y * FLEX_MASK + x;
-    let b = bitcast<u32>(bones[base + 4u + i / 16u][(i / 4u) % 4u][i % 4u]);
-    return vec3<f32>(f32((b >> 16u) & 255u), f32((b >> 8u) & 255u), f32(b & 255u)) / 255.0;
-}
-
-// bilinear, u wrapping and v clamped (tyreflex::sample)
-fn flex_mask(base: u32, uv: vec2<f32>) -> vec3<f32> {
-    let n = f32(FLEX_MASK);
-    let x = fract(uv.x) * n - 0.5;
-    let y = clamp(uv.y * n - 0.5, 0.0, n - 1.0);
-    let x0 = floor(x);
-    let y0 = floor(y);
-    let f = vec2<f32>(x - x0, y - y0);
-    let m = i32(FLEX_MASK);
-    let xa = u32((i32(x0) % m + m) % m);
-    let xb = u32((i32(x0) + 1 + m) % m);
-    let ya = u32(clamp(i32(y0), 0, m - 1));
-    let yb = u32(clamp(i32(y0) + 1, 0, m - 1));
-    let top = mix(flex_texel(base, xa, ya), flex_texel(base, xb, ya), f.x);
-    let bot = mix(flex_texel(base, xa, yb), flex_texel(base, xb, yb), f.x);
-    return mix(top, bot, f.y);
-}
-
-// A skinned tyre point flexed: `sk` its skin matrix, `v` its own uv v. The
-// game samples at the vertex's own u (its tyre mesh does not spin); ours
-// spins, so u is where the point now is about the hub (tyreflex::flex_point).
-fn tyre_flex(p: vec3<f32>, tag: f32, sk: mat4x4<f32>, v: f32) -> vec3<f32> {
-    let n = arrayLength(&bones);
-    if (n < MAX_BONES + FLEX_MATS) { return p; }
-    let base = n - FLEX_MATS;
-    let ci = u32(tag - FLEX_TAG + 0.5);
-    if (ci > 3u) { return p; }
-    let c = bones[base + ci];
-    if (c[0].w < 0.5) { return p; }
-    let ctr = (sk * vec4<f32>(c[0].xyz, 1.0)).xyz;
-    let ax = normalize((sk * vec4<f32>(c[1].xyz, 0.0)).xyz);
-    var up = vec3<f32>(0.0, 1.0, 0.0) - ax * ax.y;
-    if (dot(up, up) < 1e-6) { return p; }
-    up = normalize(up);
-    let fz = cross(ax, up);
-    let d = p - ctr;
-    let u = atan2(dot(d, fz), dot(d, up)) / 6.28318530718 + c[2].z;
-    let m = flex_mask(base, vec2<f32>(u, v));
-    let vd = c[1].w;
-    let bub = c[2].x;
-    let s = clamp(vd / 10.0, 0.0, 1.0);
-    let dx = m.z * c[2].y + vd * (m.y * mix(bub, 0.1, s) + m.x * mix(1.0 - bub, -0.1, s));
-    return p + ax * (dx / 100.0) + up * (m.z * vd / 100.0);
-}
+// The game's tyre flex: tyre_flex / tyre_flex_inst (tyreflex.wgsl, added
+// to this source by render.rs car_wgsl).
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -334,8 +277,9 @@ fn vs_main(in: VsIn) -> VsOut {
         pos = p * inv;
         nrm = n * inv;
         tan = t * inv;
-        // a tyre: squashed onto the road and its sidewalls bulged
-        if (in.bone_idx.w > FLEX_TAG - 0.5 && in.bone_wgt.w == 0.0) {
+        // a tyre: squashed onto the road and its sidewalls bulged (the
+        // player's car only: a replay car's block has no flex entries)
+        if (in.bone_idx.w > FLEX_TAG - 0.5 && in.bone_wgt.w == 0.0 && bone_base == 0u) {
             let b0 = u32(max(in.bone_idx.x, 0.0));
             if (b0 < MAX_BONES) {
                 pos = tyre_flex(pos, in.bone_idx.w, bones[bone_base + b0], in.uv.y);
@@ -344,7 +288,10 @@ fn vs_main(in: VsIn) -> VsOut {
     }
 
     out.obj = pos;
-    out.ai = in.facing.zw;
+    // an opponent's flexed tyre: facing zw carry its V and L (flex_vl),
+    // not the AI brake lamp's
+    let flex_inst = is_flex_inst(in.bone_idx, in.bone_wgt, in.facing);
+    out.ai = select(in.facing.zw, vec2<f32>(0.0), flex_inst);
     // Instance matrix is uploaded column-major (see inst_matrix in load.rs).
     let world = mat4x4<f32>(in.inst0, in.inst1, in.inst2, in.inst3);
     let face = in.facing.x;
@@ -385,6 +332,9 @@ fn vs_main(in: VsIn) -> VsOut {
         tan = tan;
     } else {
         pos = (world * vec4<f32>(pos, 1.0)).xyz;
+        if (flex_inst) {
+            pos = tyre_flex_inst(pos, in.bone_idx.w, world, in.uv.y, flex_vl(in.facing));
+        }
         let m3 = mat3x3<f32>(world[0].xyz, world[1].xyz, world[2].xyz);
         nrm = normal_to_world(m3, nrm);
         tan = m3 * tan;

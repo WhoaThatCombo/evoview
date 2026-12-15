@@ -56,6 +56,22 @@ pub struct Motion {
     primed: bool,
 }
 
+/// motion.wgsl as built: with the tyre flex functions (tyreflex.wgsl;
+/// `flex` false = EVOVIEW_TYRE_FLEX_MV=0)
+fn source(wheel_px: f32, samples: u32, rg: bool, flex: bool) -> String {
+    format!("{}\n{}", include_str!("motion.wgsl"), crate::tyreflex::WGSL)
+        .replace("FLEX_MV", if flex { "true" } else { "false" })
+        .replace("WHEEL_MV_PX", &format!("{wheel_px:.3}"))
+        .replace("DEPTH_TEXTURE", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
+        .replace("MV_OUT", if rg {
+            "struct MvOut { @location(0) mv: vec4<f32>, @location(1) rg: vec2<f32> };
+             fn mv_out(v: vec4<f32>) -> MvOut { return MvOut(v, v.xy); }"
+        } else {
+            "struct MvOut { @location(0) mv: vec4<f32> };
+             fn mv_out(v: vec4<f32>) -> MvOut { return MvOut(v); }"
+        })
+}
+
 impl Motion {
     /// `rg`: also write the RG16F copy DLSS reads.
     /// `bone_bytes`: the size of the renderer's bone buffer (all its blocks)
@@ -64,16 +80,7 @@ impl Motion {
         // px a frame moves with its centre only (0 / EVOVIEW_WHEEL_MV=0: off)
         let wheel_px = if crate::envc::var("EVOVIEW_WHEEL_MV").map_or(false, |v| v == "0") { 0.0 }
             else { crate::envc::var("EVOVIEW_WHEEL_MV_PX").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(3.0) };
-        let src = include_str!("motion.wgsl")
-            .replace("WHEEL_MV_PX", &format!("{wheel_px:.3}"))
-            .replace("DEPTH_TEXTURE", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
-            .replace("MV_OUT", if rg {
-                "struct MvOut { @location(0) mv: vec4<f32>, @location(1) rg: vec2<f32> };
-                 fn mv_out(v: vec4<f32>) -> MvOut { return MvOut(v, v.xy); }"
-            } else {
-                "struct MvOut { @location(0) mv: vec4<f32> };
-                 fn mv_out(v: vec4<f32>) -> MvOut { return MvOut(v); }"
-            });
+        let src = source(wheel_px, samples, rg, crate::tyreflex::mv_on());
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("motion"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -140,6 +147,7 @@ impl Motion {
                         // render.rs's vertex: pos3 nrm3 uv2 tan4 boneidx4 bonewgt4
                         attributes: &[
                             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 24, shader_location: 2 },
                             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 48, shader_location: 4 },
                             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 64, shader_location: 5 },
                         ],
@@ -434,6 +442,23 @@ impl Motion {
             if let Some(p) = self.prev_inst[i].as_ref() {
                 enc.copy_buffer_to_buffer(&meshes[i].instances, 0, p, 0, p.size());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The motion shader as built parses and validates (naga, as wgpu does
+    /// at pipeline creation), its tyre flex on and off
+    #[test]
+    fn motion_shader_validates() {
+        use wgpu::naga;
+        for (samples, rg, flex) in [(1, false, true), (4, true, true), (1, false, false)] {
+            let src = super::source(3.0, samples, rg, flex);
+            let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
         }
     }
 }

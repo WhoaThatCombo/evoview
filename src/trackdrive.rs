@@ -1036,6 +1036,11 @@ pub struct TrackDrive {
     /// normal it lifted along: a flexed tyre (tyreflex.rs) is drawn without it
     wheel_lift: [Vec3; 4],
     wheel_n: [Vec3; 4],
+    /// An opponent whose tyres are drawn flexed from its rig (tyreflex.rs,
+    /// render.rs: V and L in its wheel instances): `matrices` then puts
+    /// each wheel at the physics hub plus the mesh-fit shift, not lifted
+    /// (main.rs sets it; EVOVIEW_TYRE_FLEX_AI=0: never)
+    pub flex_inst: bool,
     ax: f32,
     ay: f32,
     /// smoothed longitudinal acceleration, for load transfer
@@ -1116,6 +1121,7 @@ impl TrackDrive {
             wheels: [Vec3::ZERO; 4],
             wheel_lift: [Vec3::ZERO; 4],
             wheel_n: [Vec3::Y; 4],
+            flex_inst: false,
             ax: 0.0,
             ay: 0.0,
             ax_lt: 0.0,
@@ -2073,12 +2079,7 @@ impl TrackDrive {
             // wheel at the physics hub, not lifted, shifted only by its mesh
             // radius less the physics radius (a mod's or the F40 LM's mesh
             // is bigger than its tyre data; EVOVIEW_TYRE_FLEX_MESHFIT=0: not)
-            let hub = if self.slot.tyre_flex {
-                let fit = if crate::tyreflex::meshfit() { self.slot.tyre_radius(k, rc.radius(k)) - rc.radius(k) } else { 0.0 };
-                self.wheels[k] - self.wheel_lift[k] + self.wheel_n[k] * fit
-            } else {
-                self.wheels[k]
-            };
+            let hub = if self.slot.tyre_flex { self.flex_hub(k) } else { self.wheels[k] };
             WheelDraw {
                 at: hub + rc.wheel_draw_offset(k) + b.transform_vector3(r0[k].1),
                 rot: rel[k] * r0[k].0.transpose(),
@@ -2090,8 +2091,30 @@ impl TrackDrive {
         }))
     }
 
+    /// Wheel k's centre drawn with a flexed tyre (tyreflex.rs): it squashes
+    /// onto the road itself, so the wheel stands at the physics hub, not
+    /// lifted, shifted only by its mesh radius less the physics radius (a
+    /// mod's or the F40 LM's mesh is bigger than its tyre data;
+    /// EVOVIEW_TYRE_FLEX_MESHFIT=0: not). The hub without the rig.
+    fn flex_hub(&self, k: usize) -> Vec3 {
+        let Some((rc, _)) = self.rig.as_ref() else { return self.wheels[k] };
+        let fit = if crate::tyreflex::meshfit() { self.slot.tyre_radius(k, rc.radius(k)) - rc.radius(k) } else { 0.0 };
+        self.wheels[k] - self.wheel_lift[k] + self.wheel_n[k] * fit
+    }
+
+    /// Whether `matrices` draws this car's tyres flexed (flex_inst with the rig)
+    pub fn flex_drawn(&self) -> bool {
+        self.flex_inst && self.rig.is_some()
+    }
+
     pub fn matrices(&self) -> (Mat4, [Mat4; 4]) {
         let mut p = self.pose();
+        // an opponent's flexed tyres: each wheel at its physics hub
+        if self.flex_drawn() {
+            for k in 0..4 {
+                p.wheels[k] = self.flex_hub(k);
+            }
+        }
         // on the rig the wheels are drawn at the mesh's offset from the
         // physics hubs (RigCar::wheel_draw_offset; EVOVIEW_WHEEL_DRAW_PHYSICS=1:
         // on the hubs)
