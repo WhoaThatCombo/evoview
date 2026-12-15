@@ -232,7 +232,7 @@ fn hubtrackxc() {
         let mut pmax = 0.0f64;
         let mut nj = 0;
         if let Some(mut l) = rc.links.take() {
-            l.set_toe_linear([0.0; 2]);
+            l.set_toe_linear([0.0; 4]);
             l.set_wheel_angles([0.0; 4]);
             l.reset(Vec3::ZERO, Quat::IDENTITY, [0.0; 4]);
             for (k, kind, pts, hub_arm, hub) in l.joints_test() {

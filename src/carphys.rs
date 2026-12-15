@@ -512,6 +512,15 @@ pub struct Physics {
     /// metres of tie-rod travel (toe-out +). `align` is where the linkage
     /// takes them at ride height
     pub align_design: [Option<(f32, f32)>; 2],
+    /// `align_design` per wheel (FR FL RR RL, evoview's corner order): the
+    /// game's setup apply (20261209 FUN_1424747c0, 20260907 FUN_142231810)
+    /// writes every suspension's static_camber / toe_out_linear from its own
+    /// TyreAlignment entry (setup order FL FR RL RR), and the setup screen's
+    /// controller (20261209 FUN_14252a5a0, 20260907 FUN_1423bb1f0) solves
+    /// them wheel by wheel, so the stock setups carry left / right values
+    /// that differ (the AE86's rear toe_out_linear -0.00033 / +0.00033
+    /// squares its yawed axle). None: the per-axle value (EVOVIEW_ALIGN_PER_WHEEL=0)
+    pub align_wheel: [Option<(f32, f32)>; 4],
     /// GeneralCarData f10 / f11 pickupFrontHeight / pickupRearHeight: the
     /// ride-height points' y from the centre of mass (at x 0, the axle's z)
     pub pickup_h: [f32; 2],
@@ -652,6 +661,14 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
 
 /// EVOVIEW_SETUP_CASTER=0: the setup's caster is not applied (the car
 /// data's front top points, as before)
+/// EVOVIEW_ALIGN_PER_WHEEL=0: every wheel takes its axle's left wheel's
+/// static_camber / toe_out_linear (as before); default: each wheel its own
+/// setup entry, as the game's setup apply does.
+pub fn align_per_wheel_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_ALIGN_PER_WHEEL").map_or(true, |v| v != "0"))
+}
+
 pub fn setup_caster_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_SETUP_CASTER").map_or(true, |v| v.trim() != "0"))
@@ -2064,6 +2081,18 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             p.wing[ax] = Some(v);
         }
     }
+    // static_camber / toe_out_linear wheel by wheel, as the game's setup
+    // apply writes them (setup order FL FR RL RR -> corners FR FL RR RL)
+    if align_per_wheel_on() {
+        for k in 0..4 {
+            let i = [1usize, 0, 3, 2][k];
+            let ax = k / 2;
+            p.align_wheel[k] = s.align.get(i).and_then(|u| {
+                let c = ok(u[5], -12.0, 6.0, "static camber")?;
+                Some((c, ok(u[6], -0.05, 0.05, "toe out linear").unwrap_or(p.geo[ax].toe_out_linear)))
+            });
+        }
+    }
     // The heave springs take entries 4 / 5 of the setup's suspensions and
     // dampers when the setup has six (FUN_142231810, Dec at 0x14247530a):
     // the bump stops' ranges and rates, wheel_rate as the spring,
@@ -2780,6 +2809,12 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
 }
 
 impl Physics {
+    /// Corner k's design alignment (static_camber deg, toe_out_linear m):
+    /// its own setup entry, else its axle's, else the car data's.
+    pub fn design_align(&self, k: usize) -> (f32, f32) {
+        let ax = k / 2;
+        self.align_wheel[k].or(self.align_design[ax]).unwrap_or((self.geo[ax].static_camber, self.geo[ax].toe_out_linear))
+    }
     /// Full-throttle-scaled engine torque at the crank, N m: power curve x
     /// (1 + boost) x the engine map's power multiplier. None when the car
     /// has no power curve.
@@ -3029,6 +3064,7 @@ impl Physics {
             pressure: [None; 2],
             ride_h: [None; 2],
             align_design: [None; 2],
+            align_wheel: [None; 4],
             geo_raw: [None, None],
             pickup_h: [0.0; 2],
             aero_pts: Vec::new(),

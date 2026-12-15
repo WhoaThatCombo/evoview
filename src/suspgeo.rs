@@ -69,7 +69,7 @@ pub(super) fn game_pose(p: &crate::carphys::Physics, href: glam::Vec3, k: usize,
     let def = if href.x > 0.0 { def.mirrored() } else { def.clone() };
     let hub_z = def.tie_hub()?.z;
     let s0 = |v: f32| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 };
-    let lin = p.align_design[ax].map_or(p.geo[ax].toe_out_linear, |a| a.1);
+    let lin = p.design_align(k).1;
     let toe = s0(href.x) * (if hub_z < 0.0 { -1.0 } else { 1.0 }) * lin;
     let rod = if p.rod_ratio == 0.0 { 0.003 } else { p.rod_ratio.abs() };
     let steer = if ax == 0 { rod * cmd.to_degrees() * s0(rpr0) } else { 0.0 };
@@ -77,7 +77,7 @@ pub(super) fn game_pose(p: &crate::carphys::Physics, href: glam::Vec3, k: usize,
     def.pose(0.0, (toe + steer) as f64, -href, &mut u)?;
     let q = def.pose(y as f64, (toe + steer) as f64, -href, &mut u)?;
     let (yaw, roll) = crate::suspkin::yaw_roll(q);
-    let cam = p.align_design[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians();
+    let cam = p.design_align(k).0.to_radians();
     Some((yaw as f32, cam + if k % 2 == 1 { -roll as f32 } else { roll as f32 }))
 }
 
@@ -269,7 +269,7 @@ fn suspgeo_links() {
                     let f = rot * Vec3::Z;
                     let yaw = f.x.atan2(f.z);
                     let roll = (rot * Vec3::X).y.clamp(-1.0, 1.0).asin();
-                    let cam = rc.camber[ax] + if k % 2 == 1 { -roll } else { roll };
+                    let cam = rc.camber_w[k] + if k % 2 == 1 { -roll } else { roll };
                     if crate::envc::var_os("SUSPGEO_TRACE").is_some() && k == 0 {
                         println!("TRACE cmd {:+.2} y {:+.1} mm: ODE yaw {:+.3} cam {:+.3} game {:+.3} {:+.3}", cmd.to_degrees(), y * 1000.0, yaw.to_degrees(), cam.to_degrees(), yg.to_degrees(), cg.to_degrees());
                     }

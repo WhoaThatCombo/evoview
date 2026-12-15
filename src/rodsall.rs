@@ -143,7 +143,7 @@ fn rodsall_links() {
                     let f = rot * Vec3::Z;
                     let yaw = f.x.atan2(f.z);
                     let roll = (rot * Vec3::X).y.clamp(-1.0, 1.0).asin();
-                    let cam = rc.camber[ax] + if k % 2 == 1 { -roll } else { roll };
+                    let cam = rc.camber_w[k] + if k % 2 == 1 { -roll } else { roll };
                     if crate::envc::var("EVOVIEW_RODSALL_TRACE").is_ok_and(|v| v == *car) {
                         println!("TRACE {car} k{k} cmd {cmd:+.3} y {:+.4} yaw ODE {:+.3} game {:+.3} camber ODE {:+.3} game {:+.3}", y, yaw.to_degrees(), yg.to_degrees(), cam.to_degrees(), cg.to_degrees());
                     }
@@ -236,7 +236,7 @@ fn rodsall_links() {
             let Some(def) = p.geo[ax].kin.as_deref() else { continue };
             let def = if href.x > 0.0 { def.mirrored() } else { def.clone() };
             let s0 = |v: f32| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 };
-            let lin = p.align_design[ax].map_or(p.geo[ax].toe_out_linear, |a| a.1);
+            let lin = p.design_align(k).1;
             let toe = s0(href.x) * s0(def.tie_hub().map_or(1.0, |h| h.z)) * lin;
             let gx = |y: f32| -> Option<f64> {
                 let mut u = [0.0; 6];
@@ -377,11 +377,11 @@ fn rodsall_toe_table() {
             println!("TOETAB {car} {k} {}", row.join(" "));
             // the toe at the design point with toe_out_linear as set, 0, negated
             let ax = k / 2;
-            let lin = p.align_design[ax].map_or(p.geo[ax].toe_out_linear, |a| a.1);
-            let cam = p.align_design[ax].map_or(p.geo[ax].static_camber, |a| a.0);
+            let (cam, lin) = p.design_align(k);
             let at = |l: f32| {
                 let mut q = p.clone();
                 q.align_design[ax] = Some((cam, l));
+                q.align_wheel = [None; 4];
                 game_pose(&q, href, k, 0.0, 0.0, rpr).map_or(f32::NAN, |(yaw, _)| (side * yaw).to_degrees())
             };
             println!("TOELIN {car} {k} lin {lin:.6} toe {:.3} / {:.3} / {:.3} (as set / 0 / negated)", at(lin), at(0.0), at(-lin));

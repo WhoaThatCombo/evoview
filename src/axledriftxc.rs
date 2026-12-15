@@ -240,6 +240,14 @@ fn variant(p: &Physics, v: Variant) -> Physics {
             Variant::Data | Variant::Pose => {}
         }
     }
+    // the setup's per-wheel static camber / toe_out_linear (FR FL RR RL)
+    // go with the car: swapped left / right for the mirror image, the
+    // left wheel's on both sides for the symmetric variant
+    match v {
+        Variant::Mirror => p.align_wheel = [p.align_wheel[1], p.align_wheel[0], p.align_wheel[3], p.align_wheel[2]],
+        Variant::SymNoReaction => p.align_wheel = [p.align_wheel[1], p.align_wheel[1], p.align_wheel[3], p.align_wheel[3]],
+        _ => {}
+    }
     p
 }
 
