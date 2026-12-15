@@ -5484,6 +5484,10 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
             tyre_files.get(1).or_else(|| tyre_files.first()).cloned(),
         ))
     };
+    // each corner's tyre for the drawn flex (tyreflex.rs), and the tyre
+    // material whose FlexMask it samples
+    let mut flex_corners: [Option<crate::tyreflex::Corner>; 4] = [None; 4];
+    let mut flex_mat: Option<String> = None;
     if let Some((front, rear)) = chosen_tyres {
         // (in corner order: wheel_pos is a HashMap, and walked as it comes
         // the four tyre meshes changed places in the mesh list run to run)
@@ -5501,13 +5505,33 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
             // face has to point outward, so the tyre is turned 180 degrees
             // about the vertical axis. A mirror in X gets the face out too but
             // flips handedness: the sidewall lettering read backwards.
-            if pos[0] < 0.0 {
+            use glam::Vec3;
+            // the raw mesh's centre and u offset (tyreflex.rs), before placing
+            let floats = |b: &[u8]| -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+            let raw = floats(&lod.positions);
+            let u_off = crate::tyreflex::u_offset(&raw, &floats(&lod.uvs));
+            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            for v in raw.chunks_exact(3) {
+                lo = lo.min(Vec3::new(v[0], v[1], v[2]));
+                hi = hi.max(Vec3::new(v[0], v[1], v[2]));
+            }
+            let turned = pos[0] < 0.0;
+            if turned {
                 turn_about_y(&mut lod);
             }
-            match tyre_xf.get(corner) {
-                Some(m) => transform_lod(&mut lod, m),
-                None => place_tyre(&mut lod, *pos, false),
-            }
+            let turn = |v: Vec3| if turned { Vec3::new(-v.x, v.y, -v.z) } else { v };
+            let raw_c = turn((lo + hi) * 0.5);
+            let (fc, fa) = match tyre_xf.get(corner) {
+                Some(m) => {
+                    transform_lod(&mut lod, m);
+                    let mm = glam::Mat4::from_cols_array(m);
+                    (mm.transform_point3(raw_c), mm.transform_vector3(turn(Vec3::X)).normalize_or_zero())
+                }
+                None => {
+                    place_tyre(&mut lod, *pos, false);
+                    (Vec3::from(*pos), turn(Vec3::X))
+                }
+            };
             for b in &lod.batches {
                 if !b.material.is_empty() {
                     shared_materials.push(b.material.clone());
@@ -5516,7 +5540,21 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
             let verts = lod.positions.len() / 12;
             let tb = skel_now.index.get(&format!("TYRE_{corner}"))
                 .or_else(|| skel_now.index.get(&format!("WHEEL_{corner}")));
-            let skin = tb.map(|&b| rigid_skin(verts, b));
+            let mut skin = tb.map(|&b| rigid_skin(verts, b));
+            // tagged for the drawn flex: bone index lane 3 = TAG + corner,
+            // weight 0 (tyreflex.rs; skinning skips it)
+            let ci = crate::carrig::CORNERS.iter().position(|c| c == corner);
+            if let (Some(s), Some(ci)) = (skin.as_mut(), ci) {
+                if tb.is_some_and(|&b| b < crate::render::MAX_BONES) {
+                    for v in 0..verts {
+                        s.0[v * 16 + 12..v * 16 + 16].copy_from_slice(&(crate::tyreflex::TAG + ci as f32).to_le_bytes());
+                    }
+                    flex_corners[ci] = Some(crate::tyreflex::Corner { centre: fc, axle: fa, u_off });
+                    if flex_mat.is_none() {
+                        flex_mat = lod.batches.iter().map(|b| b.material.clone()).find(|m| !m.is_empty());
+                    }
+                }
+            }
             meshes.push(MeshEntry {
                 name: format!("tyre_{corner}"),
                 vertices: verts as u32,
@@ -5888,6 +5926,10 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     car.brdf = brdf_lut(vfs);
     car.rain_tex = rain_tex;
     car.rain_streaks = rain_streaks;
+    if flex_corners.iter().any(Option::is_some) {
+        car.tyre_flex = flex_mask(vfs, flex_mat.as_deref())
+            .map(|mask| std::sync::Arc::new(crate::tyreflex::TyreFlex { mask, corners: flex_corners }));
+    }
     if let Ok(mode) = crate::envc::var("EVOVIEW_RENDER_AUDIT") {
         render_audit(vfs, &car, &mesh_audit, &unresolved);
         if mode == "exit" {
@@ -7025,6 +7067,30 @@ fn turn_about_y(lod: &mut Lod) {
 /// Put a tyre on a wheel. ⚠ Mirroring flips winding: without reversing the
 /// indices the mirrored tyres are back-face culled and the car looks like it
 /// has two wheels.
+/// The tyre material's FlexMask (the shared Tyre_Flex_Mask when it names
+/// none), decoded and packed for the bone buffer (tyreflex.rs)
+fn flex_mask(vfs: &mut Vfs, material: Option<&str>) -> Option<Vec<u32>> {
+    let from_mat = material.and_then(|p| {
+        let key = vfs.find(p, None)?;
+        let d = vfs.read(&key);
+        read_material_vfs(vfs, &d, &base_of(&key))?.slots.get("FlexMask").cloned()
+    });
+    let path = from_mat.unwrap_or_else(|| "content/cars/common_assets/parts/tyres/textures/common/Tyre_Flex_Mask.texture".into());
+    let key = vfs.find(&path, None)?;
+    let hdr = vfs.read(&key);
+    let mips = vfs.read(&mips_key(&key));
+    let t = read_texture(&hdr, &mips)?;
+    let (w, h) = (t.width as usize, t.height as usize);
+    let bytes = t.levels.first().map_or(t.data.len(), |l| l.bytes as usize).min(t.data.len());
+    let mut px = vec![0u32; w * h];
+    match t.format.as_str() {
+        "bc7" => texture2ddecoder::decode_bc7(&t.data[..bytes], w, h, &mut px).ok()?,
+        "bc1" => texture2ddecoder::decode_bc1(&t.data[..bytes], w, h, &mut px).ok()?,
+        _ => return None,
+    }
+    crate::tyreflex::pack_mask(w, h, &px)
+}
+
 fn place_tyre(lod: &mut Lod, centre: [f32; 3], mirror: bool) {
     let n = lod.positions.len() / 12;
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);

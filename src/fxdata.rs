@@ -959,6 +959,16 @@ pub struct Shading {
     pub dirt_rubber_rough: f32,
     pub tyre_min_blur_speed: f32,
     pub tyre_max_blur_speed: f32,
+    /// tyre_flex_bubble_effect (305): the tyre vertex shader's sidewall
+    /// split, set per wheel as Code_BubbleEffect (car presenter 0x140c39460
+    /// Dec / 0x140c9c980 Sept, config +0x370). 0.25 in the shipped file.
+    pub tyre_flex_bubble: f32,
+    /// tyre_flex_vertical_scale (306): physics vertical tyre deflection (m)
+    /// x this = Code_VerticalDeformation (config +0x374). 110 shipped.
+    pub tyre_flex_vertical_scale: f32,
+    /// tyre_flex_lateral_scale (307): the tyre's lateral deflection x this =
+    /// Code_LateralDeformation (config +0x378). 80 shipped.
+    pub tyre_flex_lateral_scale: f32,
     pub disc_emissive_mult: f32,
     pub disc_curve: Vec<Curve>,
     pub light_front: LampProps,
@@ -1004,6 +1014,9 @@ pub fn read_shading(d: &[u8], load: &mut dyn FnMut(&str) -> Vec<Curve>) -> Shadi
             300 => sh.tyre_min_blur_speed = v.f32(),
             301 => sh.tyre_max_blur_speed = v.f32(),
             302 => sh.disc_emissive_mult = v.f32(),
+            305 => sh.tyre_flex_bubble = v.f32(),
+            306 => sh.tyre_flex_vertical_scale = v.f32(),
+            307 => sh.tyre_flex_lateral_scale = v.f32(),
             303 => sh.disc_curve = load(&s(d, v)),
             1100 => if let Some(r) = v.range() { sh.light_front = lamp(d, r) },
             1101 => if let Some(r) = v.range() { sh.light_rear = lamp(d, r) },

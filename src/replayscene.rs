@@ -42,6 +42,10 @@ pub struct Slot {
     pub radii: [f32; 4],
     /// Mesh-space shift that lines the body up with its own wheels.
     pub offset: Vec3,
+    /// The player's car draws its tyres flexed by the physics (tyreflex.rs;
+    /// render.rs drive mode 4): each wheel then stands at the physics hub,
+    /// not lifted onto the road (TrackDrive::wheel_draw).
+    pub tyre_flex: bool,
     /// Which replay cars are drawn with this model, in instance order.
     pub cars: Vec<usize>,
     /// The model's skeleton with its rig (replays): each car's rig is posed
@@ -595,6 +599,7 @@ impl Scene {
                     audio: Vec::new(),
                     slip: None,
                     lods: Vec::new(),
+                    tyre_flex: false,
                 }),
             }
         }
@@ -1061,6 +1066,7 @@ impl Scene {
         car.fx = loaded.car.fx.map(|fx| shift_fx_textures(fx, car_tex_base));
         car.rain_tex = loaded.car.rain_tex.map(|t| t.map(|i| i + car_tex_base));
         car.rain_streaks = loaded.car.rain_streaks.clone();
+        car.tyre_flex = loaded.car.tyre_flex.clone();
         let has_rig = loaded.skeleton.rig.is_some();
         Ok((Scene { car, slots, track_meshes,
                     skeleton: has_rig.then_some(loaded.skeleton), animations: loaded.animations, ground }, vfs, ai_vfs, place))
@@ -1370,6 +1376,7 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
         audio: Vec::new(),
         lods: Vec::new(),
         slip: None,
+        tyre_flex: false,
     };
     let ident = Mat4::IDENTITY.to_cols_array();
     collect_lods(meshes, range.clone(), &mut s.lods);
