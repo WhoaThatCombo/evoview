@@ -293,7 +293,10 @@ impl GSusp {
 
 /// The car's raw front geometry, read as the game's loaders read it
 /// (independent of carphys::read_geometry).
-fn game_front(d: &[u8]) -> Result<GSusp, String> {
+/// `caster`: the setup's front caster (m), which the setup apply
+/// (20261209 FUN_1424747c0) writes over the top point's z: tyreTop on the
+/// double wishbones, carStrut on the struts (see squatxc_caster)
+fn game_front(d: &[u8], caster: Option<f64>) -> Result<GSusp, String> {
     let sub = |a: usize, b: usize, want: u32| {
         let mut out = None;
         fields(d, a, b, |f, x| {
@@ -322,13 +325,14 @@ fn game_front(d: &[u8]) -> Result<GSusp, String> {
     // "APPLYING RIM OFFSET": x -= rimOffset on every point of these
     let mv = |p: D3| [p[0] - rim, p[1], p[2]];
     let pt = |m: (usize, usize), f: u32| v3(sub(m.0, m.1, f));
+    let top = |p: D3| caster.map_or(p, |z| [p[0], p[1], z]);
     if let Some(m) = sub(ga, gb, 2).map(|m| (m, false)).or_else(|| sub(ga, gb, 8).map(|m| (m, true))) {
         let (m, coil) = m;
-        return Ok(GSusp::Dw { coil, top: mv(pt(m, 5)), bottom: mv(pt(m, 6)) });
+        return Ok(GSusp::Dw { coil, top: top(mv(pt(m, 5))), bottom: mv(pt(m, 6)) });
     }
     if let Some(m) = sub(ga, gb, 9) {
         return Ok(GSusp::StrutMl {
-            car_strut: mv(pt(m, 1)),
+            car_strut: top(mv(pt(m, 1))),
             tyre_bottom: mv(pt(m, 5)),
             wbf: mv(pt(m, 3)),
             wbr: mv(pt(m, 4)),
@@ -338,7 +342,7 @@ fn game_front(d: &[u8]) -> Result<GSusp, String> {
         });
     }
     if let Some(m) = sub(ga, gb, 3) {
-        return Ok(GSusp::Strut { car_strut: mv(pt(m, 1)), tyre_bottom: mv(pt(m, 5)) });
+        return Ok(GSusp::Strut { car_strut: top(mv(pt(m, 1))), tyre_bottom: mv(pt(m, 5)) });
     }
     if let Some((ma, mb)) = sub(ga, gb, 7) {
         // the loader: links (not the toe link) then arms, each filed by its
@@ -537,7 +541,8 @@ fn ffbxc_rack() {
         let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
         let Some(key) = crate::carphys::Physics::car_data_key(&mut vfs) else { continue };
         let d = vfs.read(&key);
-        let gs = match game_front(&d) {
+        let caster = (crate::carphys::setup_caster_on() && !p.setup_source.is_empty()).then(|| super::squatxc::setup_caster(&vfs.read(&p.setup_source))).flatten();
+        let gs = match game_front(&d, caster) {
             Ok(g) => g,
             Err(e) => {
                 println!("FFBXC {car}: {e}");

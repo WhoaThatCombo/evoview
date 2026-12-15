@@ -96,7 +96,9 @@ struct Raw {
     axle: [Option<RawAxle>; 2],
 }
 
-fn geometry(d: &[u8], a: usize, b: usize) -> Option<RawAxle> {
+/// `caster`: the setup's front caster, the top point's z (the setup apply
+/// FUN_1424747c0; see squatxc_caster)
+fn geometry(d: &[u8], a: usize, b: usize, caster: Option<f64>) -> Option<RawAxle> {
     let mut rim = 0.0;
     let mut lay = None;
     fields(d, a, b, |f, v| {
@@ -111,24 +113,35 @@ fn geometry(d: &[u8], a: usize, b: usize) -> Option<RawAxle> {
     let mut pts = Vec::new();
     points(d, r.0, r.1, &mut pts);
     let pt = |k: u32| sub1(d, r.0, r.1, k).and_then(|q| as_vec3(d, q.0, q.1));
+    let top = match layout {
+        2 | 8 => pt(5),
+        3 | 9 => pt(1),
+        _ => None,
+    };
+    if let (Some(z), Some(t)) = (caster, top) {
+        for q in pts.iter_mut().filter(|q| **q == t) {
+            q.z = z;
+        }
+    }
     let hinge = (layout == 6).then(|| (pt(1).unwrap_or(DVec3::ZERO), pt(2).unwrap_or(DVec3::ZERO)));
     Some(RawAxle { layout, rim, pts, hinge })
 }
 
-fn raw(vfs: &mut crate::load::Vfs) -> Option<Raw> {
+fn raw(vfs: &mut crate::load::Vfs, setup: &str) -> Option<Raw> {
+    let caster = (crate::carphys::setup_caster_on() && !setup.is_empty()).then(|| super::squatxc::setup_caster(&vfs.read(setup))).flatten();
     let key = crate::carphys::Physics::car_data_key(vfs)?;
     let d = vfs.read(&key);
     let (sa, sb) = sub1(&d, 0, d.len(), 2)?;
     let mut axle = [None, None];
     for ax in 0..2 {
         axle[ax] = match sub1(&d, sa, sb, 40 + ax as u32) {
-            Some(r) => geometry(&d, r.0, r.1),
+            Some(r) => geometry(&d, r.0, r.1, caster.filter(|_| ax == 0)),
             // the geometry in a file of its own (front / rear_suspension_path)
             None => {
                 let path = sub1(&d, sa, sb, 22 + ax as u32).map(|r| String::from_utf8_lossy(&d[r.0..r.1]).to_string());
                 path.and_then(|p| vfs.find(&p, None)).and_then(|k| {
                     let g = vfs.read(&k);
-                    geometry(&g, 0, g.len())
+                    geometry(&g, 0, g.len(), caster.filter(|_| ax == 0))
                 })
             }
         };
@@ -185,7 +198,7 @@ fn hubtrackxc() {
     for car in &cars {
         let Ok(mut vfs) = crate::load::package_vfs(&pkg, car, None) else { continue };
         let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
-        let Some(r) = raw(&mut vfs) else {
+        let Some(r) = raw(&mut vfs, &p.setup_source) else {
             println!("HUBTRACKXC {car}: no raw SuspensionsData");
             bad += 1;
             continue;
