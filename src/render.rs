@@ -2394,9 +2394,21 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // ...and one more block of MAX_BONES per replay car (shader.wgsl), each
     // car's own rig posed from its recording
     let bone_blocks = 1 + opts.playback.as_ref().map_or(0, |pb| pb.replay.cars.len());
+    // ...then the tyre flex block (tyreflex.rs: four corners, off until the
+    // drive writes them, and the flex mask), where shader.wgsl finds it from
+    // the buffer's end
+    let flex_data = car.tyre_flex.clone();
+    let flex_scales = crate::tyreflex::scales(&car);
+    let flex_off = (MAX_BONES * bone_blocks * 64) as u64;
+    let mut bone_init = vec![identity; MAX_BONES * bone_blocks];
+    bone_init.resize(MAX_BONES * bone_blocks + crate::tyreflex::MATS, [0.0; 16]);
+    if let Some(f) = flex_data.as_ref() {
+        let mask: &[[f32; 16]] = bytemuck::cast_slice(&f.mask);
+        bone_init[MAX_BONES * bone_blocks + 4..].copy_from_slice(mask);
+    }
     let bone_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("bones"),
-        contents: bytemuck::cast_slice(&vec![identity; MAX_BONES * bone_blocks]),
+        contents: bytemuck::cast_slice(&bone_init),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
     });
     // Tracks used to run without MSAA: every foliage card, fence and kerb edge
@@ -5323,6 +5335,15 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             pose.resize(MAX_BONES, identity);
                             crate::bench::det("bones", bytemuck::cast_slice(&pose));
                             queue.write_buffer(&bone_buf, 0, bytemuck::cast_slice(&pose));
+                            // the tyres' flex from the physics (tyreflex.rs),
+                            // the player's rig only
+                            if let Some(f) = flex_data.as_ref() {
+                                let vl = opts.track_drive.as_ref()
+                                    .filter(|td| drive_mode == 4 && td.slot.tyre_flex)
+                                    .map_or([None; 4], |td| crate::tyreflex::corner_values(td, flex_scales));
+                                let mats = crate::tyreflex::corner_mats(f, vl, flex_scales[0]);
+                                queue.write_buffer(&bone_buf, flex_off, bytemuck::cast_slice(&mats));
+                            }
                             if let Some(mr) = mirrors.as_mut() {
                                 mr.set_pose(&pose);
                             }
@@ -7795,4 +7816,19 @@ fn pause_cmd(cmd: crate::pause::Cmd, pause: &mut crate::pause::Pause, opts: &mut
         Cmd::Quit => return true,
     }
     false
+}
+
+#[cfg(test)]
+mod shader_tests {
+    /// The car shader as the renderer builds it parses and validates (naga,
+    /// as wgpu does at pipeline creation) - its tyre flex included.
+    #[test]
+    fn car_shader_validates() {
+        use wgpu::naga;
+        let src = super::prepass_invariant(&super::car_wgsl(include_str!("shader.wgsl")));
+        let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+    }
 }

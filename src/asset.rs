@@ -266,6 +266,8 @@ pub struct Car {
     pub rain_tex: [Option<usize>; 3],
     /// the side windows' streak maps, packed (rain::pack_streaks)
     pub rain_streaks: Option<std::sync::Arc<Vec<u8>>>,
+    /// the tyres' flex mask and corners (tyreflex.rs); None without them
+    pub tyre_flex: Option<std::sync::Arc<crate::tyreflex::TyreFlex>>,
     /// Built to be appended to a running scene (online: a late joiner's
     /// car, replayscene::load_net_car): its materials are taken on by the
     /// scene's (`Materials::append`), so they need no environment, BRDF or
@@ -295,6 +297,7 @@ impl Car {
             fx: None,
             rain_tex: [None; 3],
             rain_streaks: None,
+            tyre_flex: None,
             appended: false,
         }
     }
@@ -324,6 +327,7 @@ impl Car {
             fx: None,
             rain_tex: [None; 3],
             rain_streaks: None,
+            tyre_flex: None,
             appended: false,
         })
     }

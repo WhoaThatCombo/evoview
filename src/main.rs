@@ -133,6 +133,7 @@ mod headcam;
 mod clouds;
 mod trackdrive;
 mod wheeldraw;
+mod tyreflex;
 mod terrainsplat;
 mod aids;
 mod pits;
@@ -1550,7 +1551,9 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
         None => std::sync::Arc::new(trackdrive::Ground::new(coll, &env.map(|e| e.surface_defs.clone()).unwrap_or_default())),
     };
     crate::perf::stamp("player physics + ground");
-    let slot = scene.slots[0].clone();
+    let mut slot = scene.slots[0].clone();
+    // the player's tyres flex (tyreflex.rs; EVOVIEW_TYRE_FLEX=0: rigid, lifted)
+    slot.tyre_flex = crate::tyreflex::on() && scene.car.tyre_flex.is_some();
     // the opponents: each its own physics on its model's data
     let ai_rig = crate::envc::var("EVOVIEW_AI_RIG").map_or(crate::envc::var_os("EVOVIEW_RIGCAR").is_some(), |v| v != "0");
     let phys_ai: Vec<_> = ai_vfs.into_iter().map(|(_, mut vfs)| {

@@ -1032,6 +1032,10 @@ pub struct TrackDrive {
     roll_v: f32,
     up: Vec3,
     wheels: [Vec3; 4],
+    /// what sync_rig lifted each wheel by onto the road, and the road's
+    /// normal it lifted along: a flexed tyre (tyreflex.rs) is drawn without it
+    wheel_lift: [Vec3; 4],
+    wheel_n: [Vec3; 4],
     ax: f32,
     ay: f32,
     /// smoothed longitudinal acceleration, for load transfer
@@ -1110,6 +1114,8 @@ impl TrackDrive {
             roll_v: 0.0,
             up: Vec3::Y,
             wheels: [Vec3::ZERO; 4],
+            wheel_lift: [Vec3::ZERO; 4],
+            wheel_n: [Vec3::Y; 4],
             ax: 0.0,
             ay: 0.0,
             ax_lt: 0.0,
@@ -1369,8 +1375,11 @@ impl TrackDrive {
                     .filter(|&(h, _)| h > 0.0)
                     .unwrap_or((c.gap, c.gn))
             };
+            self.wheel_lift[k] = Vec3::ZERO;
+            self.wheel_n[k] = n;
             if c.on_ground && h < r {
-                self.wheels[k] += n * (r - h);
+                self.wheel_lift[k] = n * (r - h);
+                self.wheels[k] += self.wheel_lift[k];
             }
         }
         let s = &mut self.snd;
@@ -2060,8 +2069,18 @@ impl TrackDrive {
         let b = self.body_flat();
         Some([0usize, 1, 2, 3].map(|k| {
             let c = &rc.c[k];
+            // a flexed tyre (tyreflex.rs) squashes onto the road itself: the
+            // wheel at the physics hub, not lifted, shifted only by its mesh
+            // radius less the physics radius (a mod's or the F40 LM's mesh
+            // is bigger than its tyre data; EVOVIEW_TYRE_FLEX_MESHFIT=0: not)
+            let hub = if self.slot.tyre_flex {
+                let fit = if crate::tyreflex::meshfit() { self.slot.tyre_radius(k, rc.radius(k)) - rc.radius(k) } else { 0.0 };
+                self.wheels[k] - self.wheel_lift[k] + self.wheel_n[k] * fit
+            } else {
+                self.wheels[k]
+            };
             WheelDraw {
-                at: self.wheels[k] + rc.wheel_draw_offset(k) + b.transform_vector3(r0[k].1),
+                at: hub + rc.wheel_draw_offset(k) + b.transform_vector3(r0[k].1),
                 rot: rel[k] * r0[k].0.transpose(),
                 rot_abs: rel[k],
                 centre: self.slot.centres[k],
