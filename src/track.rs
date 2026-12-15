@@ -167,6 +167,11 @@ pub struct SurfaceDef {
     pub granularity: f32,
     /// f8 isValidTrack
     pub valid: bool,
+    /// f7 dirtAdditiveK: how fast a tyre picks up dirt on the surface (the
+    /// physics copy's +0x18, read by the tyre's dirt step 20260907
+    /// FUN_1423740c0 / 20261209 0x142625cf0); 1 on grass, sand and gravel,
+    /// 0 on the road
+    pub dirt_k: f32,
     /// f20 surface_type: 0 asphalt, 1 extra turf, 2 kerb, 3 grass, 4 sand, 5 flat kerb
     pub kind: u32,
     /// f14 vibrationGain / f15 vibrationLength (m): the kerb buzz the
@@ -193,6 +198,7 @@ pub fn surface_def(d: &[u8], i: usize, j: usize) -> SurfaceDef {
         (1, Val::Bytes(p, q)) => s.id = text(d, (p, q)),
         (2, Val::Varint(n)) => s.category = n as u32,
         (3, v) => s.grip = v.f32(),
+        (7, v) => s.dirt_k = v.f32(),
         (8, Val::Varint(n)) => s.valid = n != 0,
         (10, v) => s.sin_height = v.f32(),
         (11, v) => s.sin_length = v.f32(),
