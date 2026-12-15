@@ -2474,6 +2474,10 @@ pub struct LineDriver {
     pub vcap: f32,
     /// the line has been moved off the walls beside it (clear_walls)
     cleared: bool,
+    /// the line as the file has it, before keep_off_grass / clear_walls
+    /// move it (the game's AI drives its ideal line itself: aidrv.rs
+    /// `Fixes::raw_line`)
+    raw: Vec<Vec3>,
     /// EVOVIEW_SPIN_TRACE: the last call's speed target (m/s), whether the
     /// slide catch capped the steering, whether the understeer lift cut it
     pub dbg: [f32; 3],
@@ -2492,7 +2496,7 @@ impl LineDriver {
             (None, None) => line,
             (m, w) => kerb_attack(line, m.unwrap_or(0.0), w.unwrap_or(0.0)),
         };
-        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, cleared: false, dbg: [0.0; 3], plan: Vec::new(), game: None }
+        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, cleared: false, raw: Vec::new(), dbg: [0.0; 3], plan: Vec::new(), game: None }
     }
 
     /// The racing line moved off solid things beside it: the game's ideal
@@ -2684,6 +2688,7 @@ impl LineDriver {
         if !self.cleared {
             self.cleared = true;
             let half_w = td.slot.centres.iter().map(|c| c.x.abs()).fold(0.6f32, f32::max) + 0.12;
+            self.raw = self.line.clone();
             self.keep_off_grass(&td.ground, half_w);
             self.clear_walls(&td.ground, half_w);
         }
@@ -2698,7 +2703,8 @@ impl LineDriver {
             let n = self.line.len();
             let lost = n > 0 && self.line[self.i % n].distance(td.pos) > 6.0 + self.offset.abs();
             if self.backing <= 0.0 && self.rejoin <= 0.0 && !lost {
-                let mut c = g.controls(td, &self.line, dt);
+                let line = if crate::aidrv::fixes().raw_line && self.raw.len() == n { &self.raw } else { &self.line };
+                let mut c = g.controls(td, line, dt);
                 // a speed cap (race.rs: a car ahead, the rolling start)
                 if self.vcap.is_finite() && td.vx > self.vcap - 2.0 {
                     c.throttle = c.throttle.min(line_c.throttle);
