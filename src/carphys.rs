@@ -468,6 +468,15 @@ pub struct Physics {
     pub limiter_hysteretic: bool,
     pub limiter_hysteresis: f32,
     pub limiter_cycles: u32,
+    /// what the car sound reads of EngineData (carsound.rs): f63
+    /// audio_throttle_limiter_tau_ms (the audio throttle's smoothing, 0 =
+    /// none), f34 max_turbo_boost (the boost parameter is the turbos' boost
+    /// over it: 20260907 FUN_142223700, car+0xe10 / car+0xdf0) and f12
+    /// bovThreshold (the blow-off valve opens when (1 - gas) x boost is
+    /// over it, engine+0x150 in FUN_14237cf20)
+    pub audio_tau_ms: f32,
+    pub max_turbo_boost: f32,
+    pub bov_threshold: f32,
     /// rolling radius of the driven (rear) tyre, from its .tyre file
     pub tyre_radius: Option<f32>,
     /// the front / rear tyres' grip model (.tyre f4 TyresModelData)
@@ -2594,6 +2603,9 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
     p.limiter_hysteretic = g0(61) as u32 == 1;
     p.limiter_hysteresis = g0(62);
     p.limiter_cycles = g0(7).max(0.0) as u32;
+    p.audio_tau_ms = g0(63);
+    p.max_turbo_boost = g0(34);
+    p.bov_threshold = g0(12);
     if g0(20) > 0.0 {
         p.starter_torque = g0(20);
         p.ignition_time = if g0(18) <= 0.0001 { 0.1 } else { g0(18) };
@@ -2925,6 +2937,9 @@ impl Physics {
             limiter_hysteretic: false,
             limiter_hysteresis: 0.0,
             limiter_cycles: 0,
+            audio_tau_ms: 0.0,
+            max_turbo_boost: 0.0,
+            bov_threshold: 0.0,
             tyre_radius: None,
             tyres: [None, None],
             thermal: [None, None],

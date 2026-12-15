@@ -1453,8 +1453,52 @@ impl TrackDrive {
             wheel_radius: self.radius,
             tc_active: self.tc && s.spin > 0.95,
             abs_active: self.brk > 0.9 && s.spin > 0.95 && self.vx.abs() > 5.0,
+            eng: self.sound_engine(),
+            wheels: self.sound_wheels(),
             ..Default::default()
         }
+    }
+
+    /// What the game's car sound reads of the engine (carsound.rs EngSnd),
+    /// from the rigid-body car; None for the simple model.
+    fn sound_engine(&self) -> Option<crate::carsound::EngSnd> {
+        let (rc, _) = self.rig.as_ref()?;
+        let p = self.phys.as_ref()?;
+        let (gas, tc, lc, ign) = rc.sound_engine();
+        Some(crate::carsound::EngSnd {
+            gas,
+            running: ign && rc.running,
+            limiter_rpm: rc.limiter_rpm(),
+            hysteretic: p.limiter_hysteretic,
+            hyst_rpm: p.limiter_hysteresis,
+            cycles: p.limiter_cycles,
+            tau_ms: p.audio_tau_ms,
+            boost: rc.turbo_boost,
+            max_boost: p.max_turbo_boost,
+            bov_threshold: p.bov_threshold,
+            tc,
+            lc,
+            susp_speed: 0.5 * rc.c.iter().map(|c| c.xv.abs()).sum::<f32>(),
+        })
+    }
+
+    /// Each wheel as the game's wheel / brake sounds read it (carsound.rs
+    /// WheelSnd), from the rigid-body car's corners; None for the simple
+    /// model.
+    fn sound_wheels(&self) -> Option<[crate::carsound::WheelSnd; 4]> {
+        let (rc, _) = self.rig.as_ref()?;
+        Some(std::array::from_fn(|i| {
+            let c = &rc.c[i];
+            crate::carsound::WheelSnd {
+                omega: c.omega,
+                sr: c.sr,
+                nd: c.nd,
+                fz: if c.on_ground { c.fz } else { 0.0 },
+                kind: if c.on_ground { self.ground.kind(c.surf) } else { 0 },
+                pos: c.hub.to_array(),
+                disc_t: rc.brake_heat[i].as_ref().map_or(0.0, |(_, h)| h.t),
+            }
+        }))
     }
 
     /// The rev limiter, rpm (the rigid-body car's own when it drives).

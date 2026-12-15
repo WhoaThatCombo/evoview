@@ -467,7 +467,10 @@ fn main() {
         let master = grab("master_bank.bank");
         let strings = grab("master_bank.strings.bank");
         let car = grab(&format!("{}.bank", model.to_ascii_lowercase()));
-        let mut f = fmodsys::Fmod::new(&dir).expect("FMOD");
+        // EVOVIEW_PROBE_WAV=<file>: FMOD on its offline WAV writer, so the
+        // probe opens no sound device
+        let wavp = crate::envc::var("EVOVIEW_PROBE_WAV").ok().map(PathBuf::from);
+        let mut f = fmodsys::Fmod::new_opts(&dir, wavp.as_deref()).expect("FMOD");
         let mut all: Vec<(String, Vec<String>)> = vec![(model.clone(), f.load_banks(&master, &strings, &car).expect("banks"))];
         for b in ["wheel", "wheel_hub", "turbo", "transmission", "gearbox", "brakes", "backfire", "bodywork",
                   "damage", "environment", "horn", "indicators", "effect_chain"] {
@@ -480,13 +483,23 @@ fn main() {
         for (b, evs) in all {
             println!("== {b}: {} event(s)", evs.len());
             for e in evs {
-                match f.event_info(&e) {
+                // (kind: FMOD_STUDIO_PARAMETER_TYPE, 0 = game controlled,
+                // 1.. = automatic, set by FMOD itself)
+                match f.event_info_kind(&e) {
                     Some((ps, d3)) => println!("   {e}{}  {}", if d3 { " [3D]" } else { "" },
-                        ps.iter().map(|(n, lo, hi, d)| format!("{n}({lo}..{hi} ={d})")).collect::<Vec<_>>().join(" ")),
+                        ps.iter().map(|(n, lo, hi, d, k, _)| format!("{n}({lo}..{hi} ={d}{})", if *k != 0 { format!(" auto{k}") } else { String::new() }))
+                            .collect::<Vec<_>>().join(" ")),
                     None => println!("   {e}  (no description)"),
                 }
             }
         }
+        println!("== global parameters: {:?}", f.global_params());
+        // the VCAs the game's AudioManager drives (20260907 strings at
+        // the AudioManager's VCA table) - set to 1 to see which exist
+        for v in carsound::GAME_VCAS {
+            println!("== {v}: {}", if f.vca_volume(v, 1.0) { "present" } else { "absent" });
+        }
+        f.release();
         return;
     }
     if let Some(model) = flag("--fmodprobe") {
@@ -1777,6 +1790,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             let mut s = carsound::CarSound::new(pkg, car_id, &evs, Some(std::path::Path::new(&wav))).expect("sound");
             let dt = s.fmod.block_seconds();
             let mut t = 0.0f32;
+            let onboard_ear = crate::envc::var("EVOVIEW_DRIVE_WAV_ONBOARD").map_or(false, |v| v == "1");
             // with --ai the race runs too and its nearest engines play
             if let Some(r) = race.as_ref() {
                 driver.snap(td.pos);
@@ -1801,6 +1815,12 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
                 f.car_fwd = p.forward.to_array();
                 f.car_up = p.up.to_array();
                 f.cam_pos = (p.pos - p.forward * 6.0 + p.up * 2.0).to_array();
+                // EVOVIEW_DRIVE_WAV_ONBOARD=1: the listener in the cockpit
+                // (the interior mix: engine_int, wheel_int, wind)
+                if onboard_ear {
+                    f.cam_pos = (p.pos + p.up * 1.0).to_array();
+                    f.onboard = true;
+                }
                 f.cam_fwd = p.forward.to_array();
                 f.cam_up = p.up.to_array();
                 if let Some(r) = race.as_ref() {

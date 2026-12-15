@@ -61,6 +61,354 @@ pub struct Feed {
     /// engine load, % of the torque curve's peak (negative on the overrun)
     pub load_pct: f32,
     pub horn: bool,
+    /// the engine as the game's sound reads it (the rigid-body car; None:
+    /// the inputs above stand in)
+    pub eng: Option<EngSnd>,
+    /// each wheel as the game's wheel and brake sounds read it (the
+    /// rigid-body car; None: one wheel sound from the inputs above)
+    pub wheels: Option<[WheelSnd; 4]>,
+}
+
+/// What the game's car sound reads of the engine each frame (20260907
+/// VehicleSystem fill FUN_142223700 into the car-audio state, read by
+/// CarAudio FUN_141b9f290 / FUN_141b9fb30; 20261209 FUN_141d782a0).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EngSnd {
+    /// the engine's own gas after its lag, the limiter's cut and the
+    /// aids (engine+0x37c, state+0x754)
+    pub gas: f32,
+    pub running: bool,
+    /// EngineData limiter (rpm), f61 limiter_type == hysteretic, f62
+    /// hysteresis_RPM, f7 limiterCycles, f63 audio_throttle_limiter_tau_ms
+    pub limiter_rpm: f32,
+    pub hysteretic: bool,
+    pub hyst_rpm: f32,
+    pub cycles: u32,
+    pub tau_ms: f32,
+    /// the turbos' boost summed (bar), EngineData f34 max_turbo_boost and
+    /// f12 bovThreshold
+    pub boost: f32,
+    pub max_boost: f32,
+    pub bov_threshold: f32,
+    /// the traction control / launch control cutting
+    pub tc: bool,
+    pub lc: bool,
+    /// half the sum of the four suspensions' travel speeds, m/s (state
+    /// +0x74c: 0.5 x the sum of |hub velocity - body velocity| along up)
+    pub susp_speed: f32,
+}
+
+/// One wheel as the game's wheel / brake sounds read it (20260907
+/// FUN_141ba0810, 20261209 FUN_141d7a410).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WheelSnd {
+    /// spin rad/s, slip ratio, the tyre's normalised slip, load (N; 0 in
+    /// the air), the surface's SurfaceDefinitionData surface_type, and the
+    /// wheel centre (world, right-handed)
+    pub omega: f32,
+    pub sr: f32,
+    pub nd: f32,
+    pub fz: f32,
+    pub kind: u32,
+    pub pos: [f32; 3],
+    /// the brake disc's temperature, C (the brake event's disc_temp: its
+    /// hot-disc layer only sounds with it)
+    pub disc_t: f32,
+}
+
+/// An EVOVIEW_SND_<x> switch: on unless set to 0 (0 = the old behaviour).
+fn snd_on(name: &str) -> bool {
+    crate::envc::var(name).map_or(true, |v| v != "0")
+}
+
+/// rpm to rad/s as the game rounds it (0x3dd67750)
+const RPM_W: f32 = 0.10471967;
+
+/// The game's audio throttle and limiter flag (20260907 FUN_141b9fb30,
+/// CarAudio +0x318 / +0x388): the engine's gas, but at the limiter the
+/// throttle follows the rev needle - 1 while it climbs, 0 while it falls -
+/// inside a 300 rpm window under the limit, then smoothed with
+/// audio_throttle_limiter_tau_ms. The limiter flag latches at the limit
+/// and lets go after 1 / limiterCycles s (timed) or once the revs are
+/// hysteresis_RPM under it (hysteretic). (FUN_141b9c7b0 / FUN_141b9bec0
+/// load the defaults: 0.02 s, 300 rpm.)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AudioThrottle {
+    pub out: f32,
+    lim: bool,
+    latch: bool,
+    /// +0x38a: came up from under the window, no forced 1 until it falls
+    below: bool,
+    timer: f32,
+    last_w: f32,
+}
+
+impl AudioThrottle {
+    /// (throttle, limiter) for this frame.
+    pub fn step(&mut self, rpm: f32, gas: f32, e: &EngSnd, dt: f32) -> (f32, bool) {
+        let w = rpm * RPM_W;
+        let lim_w = e.limiter_rpm * RPM_W;
+        let mut target = gas;
+        let latched = if w >= lim_w {
+            self.lim = true;
+            self.latch = true;
+            true
+        } else {
+            self.latch
+        };
+        let timed = !e.hysteretic;
+        if self.lim && timed {
+            self.timer += dt;
+        }
+        if timed {
+            let hold = if e.cycles == 0 { 0.02 } else { 1.0 / e.cycles as f32 };
+            if self.timer >= hold {
+                self.timer = 0.0;
+                self.lim = false;
+            }
+        } else {
+            let hyst = if e.hyst_rpm > 0.0 { e.hyst_rpm } else { 300.0 };
+            if w < lim_w - hyst * RPM_W {
+                self.lim = false;
+            }
+        }
+        if w >= lim_w - 300.0 * RPM_W {
+            if latched {
+                if w - self.last_w <= 0.0 {
+                    self.below = false;
+                    target = 0.0;
+                } else if !self.below {
+                    target = 1.0;
+                }
+            }
+        } else {
+            self.latch = false;
+            self.below = true;
+        }
+        let tau = e.tau_ms.max(0.0) / 1000.0;
+        self.out = if dt + tau > 0.0 { self.out + dt / (dt + tau) * (target - self.out) } else { target };
+        self.last_w = w;
+        (self.out, self.lim)
+    }
+}
+
+/// The game's gear-change pulse (20260907 FUN_141b9e3f0, CarAudio
+/// +0x2e8): when the gear index changes and no pulse runs, gear_up or
+/// gear_dn is 1 for 0.1 s - any change, into and out of neutral too.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GearPulse {
+    last: Option<i32>,
+    t: f32,
+    up: bool,
+}
+
+impl GearPulse {
+    pub fn step(&mut self, gear: i32, dt: f32) -> (bool, bool) {
+        if self.last.is_none() {
+            self.t = -1.0;
+        }
+        if let Some(l) = self.last {
+            if gear != l && self.t < 0.0 {
+                self.t = 0.1;
+                self.up = l < gear;
+            }
+        }
+        self.last = Some(gear);
+        let r = (self.t > 0.0 && self.up, self.t > 0.0 && !self.up);
+        self.t -= dt;
+        r
+    }
+}
+
+/// The engine event's inputs this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EngVals {
+    pub rpms: f32,
+    pub throttle: f32,
+    pub gear: f32,
+    pub up: bool,
+    pub dn: bool,
+    pub limiter: bool,
+    pub boost: f32,
+    pub bov: bool,
+    pub tc: bool,
+    pub lc: bool,
+    pub speed: f32,
+    pub brake: f32,
+}
+
+/// One engine's sound state: the game's audio throttle and gear pulse,
+/// and the old gear pulse (EVOVIEW_SND_ENGINE=0).
+#[derive(Clone, Copy, Debug)]
+pub struct EngState {
+    pub at: AudioThrottle,
+    pub pulse: GearPulse,
+    old_last: i32,
+    old_t: f32,
+    old_up: bool,
+}
+
+impl Default for EngState {
+    fn default() -> Self {
+        EngState { at: AudioThrottle::default(), pulse: GearPulse::default(), old_last: 1, old_t: 9.0, old_up: true }
+    }
+}
+
+/// The engine's inputs as the game sets them (EngineEnum order, 20260907
+/// FUN_141b9f290 / 20261209 FUN_141d782a0):
+///   rpms              the engine's rpm, at least 500 while it runs
+///   throttle_position the audio throttle (AudioThrottle), 0 when off
+///   gear              the gear index: 0 reverse, 1 neutral, 2 first ...
+///                     (the 20261209 build sends 0 until the engine runs)
+///   gear_up / gear_dn the 0.1 s pulse (GearPulse)
+///   limiter           the audio limiter flag (AudioThrottle)
+///   boost             the turbos' boost over max_turbo_boost
+///   bov               (1 - gas) x boost over bovThreshold (FUN_14237cf20)
+///   traction_control / launch_control  the aid cutting
+///   speed             km/h; brake_position the brake
+/// `game` false (EVOVIEW_SND_ENGINE=0): the old inputs - the pedal, the
+/// gear number, a 0.18 s pulse not into or out of neutral, the boost in
+/// bar, the bov when the pedal is up with 0.3 bar.
+pub fn engine_vals(f: &Feed, st: &mut EngState, dt: f32, game: bool) -> EngVals {
+    if f.gear != st.old_last {
+        if st.old_last != 0 && f.gear > 0 {
+            st.old_up = f.gear > st.old_last;
+            st.old_t = 0.0;
+        }
+        st.old_last = f.gear;
+    }
+    st.old_t += dt;
+    let speed = f.speed_kmh.abs();
+    if !game {
+        let sh = st.old_t < 0.18;
+        return EngVals {
+            rpms: f.rpm,
+            throttle: f.throttle,
+            gear: f.gear.max(0) as f32,
+            up: sh && st.old_up,
+            dn: sh && !st.old_up,
+            limiter: f.limiter,
+            boost: f.boost.clamp(0.0, 3.0),
+            bov: f.throttle < 0.1 && f.boost > 0.3,
+            tc: f.tc_active,
+            lc: false,
+            speed,
+            brake: f.brake,
+        };
+    }
+    let (up, dn) = st.pulse.step(f.gear + 1, dt);
+    let gear = (f.gear + 1).max(0) as f32;
+    match f.eng {
+        Some(e) => {
+            let (thr, lim) = st.at.step(f.rpm, e.gas, &e, dt);
+            EngVals {
+                rpms: if e.running { f.rpm.max(500.0) } else { f.rpm.max(0.0) },
+                throttle: if e.running { thr } else { 0.0 },
+                gear,
+                up,
+                dn,
+                limiter: lim,
+                boost: if e.max_boost > 0.0 { (e.boost / e.max_boost).max(0.0) } else { 0.0 },
+                // (the 1e-3 floor: the rig's gas lag stalls a few 1e-7 under
+                // 1 in f32, which with bovThreshold 0 - all three audit
+                // cars - held the valve open at full throttle)
+                bov: (1.0 - e.gas) * e.boost > e.bov_threshold.max(1e-3),
+                tc: e.tc,
+                lc: e.lc,
+                speed,
+                brake: f.brake,
+            }
+        }
+        // (no engine state: a replay's recorded car, the simple model)
+        None => EngVals {
+            rpms: f.rpm,
+            throttle: f.throttle,
+            gear,
+            up,
+            dn,
+            limiter: f.limiter,
+            boost: f.boost.clamp(0.0, 3.0),
+            bov: f.throttle < 0.1 && f.boost > 0.3,
+            tc: f.tc_active,
+            lc: false,
+            speed,
+            brake: f.brake,
+        },
+    }
+}
+
+/// One wheel's inputs as the game sets them (20260907 FUN_141ba0810):
+/// (wheel_angular_speed |rad/s|, slip_ratio |sr| to 1, nd_slip to 10 -
+/// 0 below 1 m/s and 8 rad/s -, tyre_load = its share of the four loads,
+/// surface_type).
+pub fn wheel_vals(w: &[WheelSnd; 4], i: usize, speed_kmh: f32) -> (f32, f32, f32, f32, f32) {
+    let c = &w[i];
+    let total: f32 = w.iter().map(|w| w.fz.max(0.0)).sum();
+    let nd = if speed_kmh.abs() / 3.6 > 1.0 || c.omega.abs() > 8.0 { c.nd.clamp(0.0, 10.0) } else { 0.0 };
+    (c.omega.abs(), c.sr.abs().clamp(0.0, 1.0), nd, (c.fz.max(0.0) / total.max(0.01)).clamp(0.0, 1.0), c.kind as f32)
+}
+
+/// The VCAs the game's AudioManager sets from the audio settings
+/// (20260907 FUN_141b82410: volume type -> VCA; AudioVolumeType 0 main
+/// and 8 opponent are kept by the manager, not VCAs).
+pub const GAME_VCAS: [&str; 13] = ["vca:/vca_main", "vca:/vca_engineEXT", "vca:/vca_engineINT", "vca:/vca_wheel", "vca:/vca_wind",
+    "vca:/vca_parts", "vca:/vca_damage", "vca:/vca_comms", "vca:/vca_environment", "vca:/vca_gui", "vca:/vca_music",
+    "vca:/vca_bodywork", "vca:/vca_traffic"];
+
+/// The player's in-game volumes (Saved Games/ACE/audio.audiosettings,
+/// AudioSettingsData f2 VolumesData), read-only: (VCA, volume) for the
+/// VCAs, and the opponent volume. None without the file.
+pub fn game_volumes(d: &[u8]) -> Option<(Vec<(&'static str, f32)>, f32)> {
+    // f2 VolumesData
+    let mut vols: Option<&[u8]> = None;
+    walk_pb(d, |f, wt, v| if f == 2 && wt == 2 { vols = Some(v) });
+    let v = vols?;
+    let mut x = [0.0f32; 17];
+    walk_pb(v, |f, wt, b| if wt == 5 && (f as usize) < x.len() && b.len() == 4 {
+        x[f as usize] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    });
+    // VolumesData field -> VCA (FUN_141b82410's volume types)
+    let map: [(usize, &'static str); 10] = [(2, "vca:/vca_engineEXT"), (3, "vca:/vca_engineINT"), (4, "vca:/vca_wheel"),
+        (5, "vca:/vca_wind"), (6, "vca:/vca_parts"), (9, "vca:/vca_environment"), (10, "vca:/vca_gui"),
+        (11, "vca:/vca_music"), (13, "vca:/vca_bodywork"), (14, "vca:/vca_damage")];
+    let mut out: Vec<(&'static str, f32)> = map.iter().map(|&(k, n)| (n, x[k].clamp(0.0, 2.0))).collect();
+    out.push(("vca:/vca_traffic", x[16].clamp(0.0, 2.0)));
+    Some((out, x[12].clamp(0.0, 2.0)))
+}
+
+/// A protobuf message's top-level fields: (field, wire type, payload)
+/// (varints as their bytes).
+fn walk_pb<'a>(d: &'a [u8], mut f: impl FnMut(u32, u8, &'a [u8])) {
+    let var = |d: &[u8], i: &mut usize| -> Option<u64> {
+        let mut v = 0u64;
+        for sh in (0..64).step_by(7) {
+            let b = *d.get(*i)?;
+            *i += 1;
+            v |= ((b & 0x7f) as u64) << sh;
+            if b < 0x80 {
+                return Some(v);
+            }
+        }
+        None
+    };
+    let mut i = 0;
+    while i < d.len() {
+        let Some(k) = var(d, &mut i) else { return };
+        let (field, wt) = ((k >> 3) as u32, (k & 7) as u8);
+        let st = i;
+        let end = match wt {
+            0 => { if var(d, &mut i).is_none() { return } i }
+            1 => i + 8,
+            2 => { let Some(n) = var(d, &mut i) else { return }; let s2 = i; i = s2 + n as usize; f(field, wt, d.get(s2..i).unwrap_or(&[])); continue }
+            5 => i + 4,
+            _ => return,
+        };
+        if end > d.len() {
+            return;
+        }
+        f(field, wt, &d[st..end]);
+        i = end;
+    }
 }
 
 pub struct CarSound {
@@ -76,9 +424,28 @@ pub struct CarSound {
     /// turbo 8, backfire 9, wheel hub 11, gearbox 12, transmission 13,
     /// horn 14, indicators 16
     parts: Vec<(u32, Inst)>,
-    last_gear: i32,
-    shift_t: f32,
-    shift_up: bool,
+    /// the player's engine sound state (audio throttle, gear pulse)
+    eng: EngState,
+    /// one wheel_ext / wheel_int / brakes instance per wheel (the game's
+    /// lists at CarAudio +0xd8 / +0xc0 / +0xf0, each at its wheel; empty
+    /// with EVOVIEW_SND_WHEELS=0: one of each at the car, as before), and
+    /// the wheel the round robin updates next (+0x2f0)
+    wheels4: Vec<[Option<Inst>; 3]>,
+    rr: usize,
+    /// the bodywork's smoothed suspension speed (CarAudio +0x1a4)
+    susp: f32,
+    /// EVOVIEW_SND_ENGINE / _PARTS switches (0 = the old inputs)
+    game_eng: bool,
+    game_parts: bool,
+    /// the opponents' engines' gain: the game's 0.85 for a car that is not
+    /// the listener's (FUN_141b9bc60) x the player's opponent volume
+    ai_gain: f32,
+    /// EVOVIEW_SND_SOLO=engine|wheels|brakes|wind|parts|ambience: only that
+    /// layer heard (measuring one layer of a render)
+    solo: Option<String>,
+    /// EVOVIEW_SND_TRACE=<file.csv>: the inputs set each update, and the time
+    trace: Option<std::io::BufWriter<std::fs::File>>,
+    t: f32,
     pub muted: bool,
     pub volume: f32,
     /// the opponents' engines (race.rs)
@@ -90,24 +457,28 @@ pub struct CarSound {
 }
 
 /// The engine's inputs on one instance (the player's ext / int, an AI's).
-fn engine_params(fm: &Fmod, i: Inst, f: &Feed, shift: Option<bool>, d: f32, vol: f32) {
-    let gear = f.gear.max(0) as f32;
-    fm.pset(i, "rpms", f.rpm);
-    fm.pset(i, "throttle_position", f.throttle);
-    fm.pset(i, "gear", gear);
-    fm.pset(i, "speed", f.speed_kmh.abs());
+fn engine_params(fm: &Fmod, i: Inst, f: &Feed, e: &EngVals, d: f32, vol: f32) {
+    let b = |x: bool| if x { 1.0 } else { 0.0 };
+    fm.pset(i, "rpms", e.rpms);
+    fm.pset(i, "throttle_position", e.throttle);
+    fm.pset(i, "gear", e.gear);
+    fm.pset(i, "speed", e.speed);
+    // ⚠ open (SOUND_PARITY.md): the game's drivetrain_speed is the
+    // current gear's shaft speed (FUN_1422e1cf0) and its torque the
+    // driveline twist's reaction (drivetrain+0x1250, FUN_1422dff90)
     fm.pset(i, "drivetrain_speed", f.speed_kmh.abs());
     // torque is the engine's load in % (-200..200: the overrun is
     // negative), not N m - in N m every car sat pinned at 200
     fm.pset(i, "torque", f.load_pct.clamp(-200.0, 200.0));
-    fm.pset(i, "limiter", if f.limiter { 1.0 } else { 0.0 });
-    fm.pset(i, "boost", f.boost.clamp(0.0, 3.0));
-    fm.pset(i, "bov", if f.throttle < 0.1 && f.boost > 0.3 { 1.0 } else { 0.0 });
-    fm.pset(i, "gear_up", if shift == Some(true) { 1.0 } else { 0.0 });
-    fm.pset(i, "gear_dn", if shift == Some(false) { 1.0 } else { 0.0 });
+    fm.pset(i, "limiter", b(e.limiter));
+    fm.pset(i, "boost", e.boost);
+    fm.pset(i, "bov", b(e.bov));
+    fm.pset(i, "gear_up", b(e.up));
+    fm.pset(i, "gear_dn", b(e.dn));
     fm.pset(i, "ignition", crate::envc::var("EVOVIEW_SND_IGN").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0));
-    fm.pset(i, "traction_control", if f.tc_active { 1.0 } else { 0.0 });
-    fm.pset(i, "brake_position", f.brake);
+    fm.pset(i, "traction_control", b(e.tc));
+    fm.pset(i, "launch_control", b(e.lc));
+    fm.pset(i, "brake_position", e.brake);
     fm.pset(i, "engine_distance", d);
     fm.p3d(i, f.car_pos, f.car_vel, f.car_fwd, f.car_up);
     fm.pvol(i, vol);
@@ -125,9 +496,7 @@ struct AiVoice {
     inst: Option<Inst>,
     /// seconds it has been out of the nearest set
     out_t: f32,
-    last_gear: i32,
-    shift_t: f32,
-    shift_up: bool,
+    eng: EngState,
 }
 
 #[derive(Default)]
@@ -313,19 +682,64 @@ impl CarSound {
                 }
             }
         }
+        // EVOVIEW_SND_WHEELS=0: one wheel / brake sound at the car, as before
+        let (ev_we, ev_wi, ev_br) = (ev(3, Some("event:/wheel/wheel_ext".into())), ev(2, Some("event:/wheel/wheel_int".into())),
+                                     ev(10, Some("event:/parts/brakes/brakes_street".into())));
+        let per_wheel = snd_on("EVOVIEW_SND_WHEELS");
+        let wheels4: Vec<[Option<Inst>; 3]> = if per_wheel {
+            (0..4).map(|_| [ev_we.as_deref().and_then(|e| fmod.spawn(e)), ev_wi.as_deref().and_then(|e| fmod.spawn(e)),
+                            ev_br.as_deref().and_then(|e| fmod.spawn(e))]).collect()
+        } else {
+            Vec::new()
+        };
+        let one = |e: &Option<String>, fmod: &Fmod| if per_wheel { None } else { e.as_deref().and_then(|e| fmod.spawn(e)) };
+        // EVOVIEW_SND_MIX=0: no game mix (VCAs at 1, opponents at 1)
+        let mut ai_gain = 1.0;
+        if snd_on("EVOVIEW_SND_MIX") {
+            // the player's settings, else the game's defaults (the package's
+            // system/audio.audiosettings: main 1, engines / tyres / wind /
+            // environment 0.8, parts / bodywork 0.7, opponent 0.65)
+            let set = crate::envc::var_os("USERPROFILE").map(|h| Path::new(&h).join("Saved Games").join("ACE").join("audio.audiosettings"))
+                .and_then(|p| std::fs::read(p).ok()).and_then(|d| game_volumes(&d))
+                .or_else(|| crate::pkg::Package::open_filtered(pkg, &[r"system\"]).ok()
+                    .and_then(|p| p.by_path.get(r"system\audio.audiosettings").copied().map(|e| p.read(e)))
+                    .and_then(|d| game_volumes(&d)));
+            match set {
+                Some((vcas, opp)) => {
+                    for (v, x) in &vcas {
+                        fmod.vca_volume(v, *x);
+                    }
+                    ai_gain = 0.85 * opp;
+                    println!("car sound: the game's volumes ({})", vcas.iter().map(|(v, x)| format!("{} {x:.2}", v.trim_start_matches("vca:/vca_"))).collect::<Vec<_>>().join(", "));
+                }
+                None => ai_gain = 0.85,
+            }
+        }
         let mut s = CarSound {
             engine_ext: ev(1, pick("engine_ext")).and_then(|e| fmod.spawn(&e)),
             engine_int: ev(0, pick("engine_int")).and_then(|e| fmod.spawn(&e)),
-            wheel_ext: ev(3, Some("event:/wheel/wheel_ext".into())).and_then(|e| fmod.spawn(&e)),
-            wheel_int: ev(2, Some("event:/wheel/wheel_int".into())).and_then(|e| fmod.spawn(&e)),
-            brakes: ev(10, Some("event:/parts/brakes/brakes_street".into())).and_then(|e| fmod.spawn(&e)),
+            wheel_ext: one(&ev_we, &fmod),
+            wheel_int: one(&ev_wi, &fmod),
+            brakes: one(&ev_br, &fmod),
             wind: ev(6, Some("event:/environment/wind".into())).and_then(|e| fmod.spawn(&e)),
             ambience: fmod.spawn("event:/environment/track_ambience"),
             parts,
             fmod,
-            last_gear: 1,
-            shift_t: 9.0,
-            shift_up: true,
+            eng: EngState::default(),
+            wheels4,
+            rr: 0,
+            susp: 0.0,
+            game_eng: snd_on("EVOVIEW_SND_ENGINE"),
+            game_parts: snd_on("EVOVIEW_SND_PARTS"),
+            ai_gain,
+            solo: crate::envc::var("EVOVIEW_SND_SOLO").ok(),
+            trace: crate::envc::var("EVOVIEW_SND_TRACE").ok().and_then(|p| std::fs::File::create(p).ok()).map(|f| {
+                use std::io::Write;
+                let mut w = std::io::BufWriter::new(f);
+                let _ = writeln!(w, "t,rpms,throttle,gear,up,dn,limiter,boost,bov,tc,speed,brake,w0_omega,w0_sr,w0_nd,w0_load,w0_surf,susp,w0_disc");
+                w
+            }),
+            t: 0.0,
             muted: false,
             volume: 1.0,
             ai: AiEngines::default(),
@@ -348,26 +762,19 @@ impl CarSound {
 
     /// Feed one frame and let FMOD mix. `dt` seconds since the last call.
     pub fn update(&mut self, f: &Feed, dt: f32) {
+        let e = engine_vals(f, &mut self.eng, dt, self.game_eng);
+        self.t += dt;
         let fm = &self.fmod;
-        // gear changes: gear_up / gear_dn are held for a short pulse
-        if f.gear != self.last_gear {
-            if self.last_gear != 0 && f.gear > 0 {
-                self.shift_up = f.gear > self.last_gear;
-                self.shift_t = 0.0;
-            }
-            self.last_gear = f.gear;
-        }
-        self.shift_t += dt;
-        let shifting = self.shift_t < 0.18;
-        let gear = f.gear.max(0) as f32;
         let d = {
             let v = [f.car_pos[0] - f.cam_pos[0], f.car_pos[1] - f.cam_pos[1], f.car_pos[2] - f.cam_pos[2]];
             (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
         };
         let master = if self.muted { 0.0 } else { self.volume };
+        let solo = |l: &str| self.solo.as_deref().map_or(1.0, |s| if s == l { 1.0 } else { 0.0 });
+        let b = |x: bool| if x { 1.0 } else { 0.0 };
         for (inst, inside) in [(self.engine_ext, false), (self.engine_int, true)] {
             let Some(i) = inst else { continue };
-            engine_params(fm, i, f, shifting.then_some(self.shift_up), d, master * if inside == f.onboard { 1.0 } else { 0.0 });
+            engine_params(fm, i, f, &e, d, master * solo("engine") * if inside == f.onboard { 1.0 } else { 0.0 });
         }
         let ang = if f.wheel_radius > 0.05 { f.speed_kmh.abs() / 3.6 / f.wheel_radius } else { 0.0 };
         for (inst, inside) in [(self.wheel_ext, false), (self.wheel_int, true)] {
@@ -381,7 +788,7 @@ impl CarSound {
             fm.pset(i, "surface_type", if f.grip > 0.85 { 0.0 } else if f.grip > 0.65 { 2.0 } else { 3.0 });
             fm.pset(i, "wheel_ext_distance", d);
             fm.p3d(i, f.car_pos, f.car_vel, f.car_fwd, f.car_up);
-            fm.pvol(i, master * if inside == f.onboard { 1.0 } else { 0.0 });
+            fm.pvol(i, master * solo("wheels") * if inside == f.onboard { 1.0 } else { 0.0 });
         }
         if let Some(i) = self.brakes {
             fm.pset(i, "brake_position", f.brake);
@@ -389,62 +796,153 @@ impl CarSound {
             fm.pset(i, "wheel_angular_speed", ang.min(500.0));
             fm.pset(i, "abs", if f.abs_active { 1.0 } else { 0.0 });
             fm.p3d(i, f.car_pos, f.car_vel, f.car_fwd, f.car_up);
-            fm.pvol(i, master);
+            fm.pvol(i, master * solo("brakes"));
+        }
+        // a wheel / brake sound per wheel (20260907 FUN_141ba0ca0, 20261209
+        // FUN_141d7a8a0): each at its wheel, one wheel's inputs per frame
+        // (round robin; EVOVIEW_SND_WHEEL_RR=0: all four each frame)
+        let mut w0 = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let w0_disc = f.wheels.map_or(0.0, |w| w[0].disc_t);
+        if !self.wheels4.is_empty() {
+            let rr_all = !snd_on("EVOVIEW_SND_WHEEL_RR");
+            let k_now = self.rr;
+            self.rr = (self.rr + 1) % 4;
+            for (k, ins) in self.wheels4.iter().enumerate() {
+                let Some(ws) = f.wheels.as_ref() else {
+                    // no per-wheel state (the simple model): wheel 0 plays the
+                    // car's single wheel inputs, the others are quiet
+                    for (j, i) in ins.iter().enumerate() {
+                        let Some(i) = *i else { continue };
+                        let on = k == 0 && (j == 2 || (j == 1) == f.onboard);
+                        if j < 2 {
+                            fm.pset(i, "speed", f.speed_kmh.abs());
+                            fm.pset(i, "wheel_angular_speed", ang.min(500.0));
+                            fm.pset(i, "slip_ratio", (f.spin - 0.9).clamp(0.0, 1.0));
+                            fm.pset(i, "nd_slip", (f.slip.abs() / 0.14 + (f.spin - 0.9).max(0.0) * 4.0).clamp(0.0, 10.0));
+                            fm.pset(i, "tyre_load", 0.25);
+                            fm.pset(i, "inflation", 1.0);
+                            fm.pset(i, "puddle_level", 0.0);
+                        } else {
+                            fm.pset(i, "brake_position", f.brake);
+                            fm.pset(i, "speed", f.speed_kmh.abs());
+                            fm.pset(i, "wheel_angular_speed", ang.min(500.0));
+                        }
+                        fm.p3d(i, f.car_pos, f.car_vel, f.car_fwd, f.car_up);
+                        fm.pvol(i, if on { master * solo(if j == 2 { "brakes" } else { "wheels" }) } else { 0.0 });
+                    }
+                    continue;
+                };
+                let (om, sr, nd, load, surf) = wheel_vals(ws, k, f.speed_kmh);
+                if k == 0 {
+                    w0 = (om, sr, nd, load, surf);
+                }
+                let fresh = rr_all || k == k_now;
+                for (j, i) in ins.iter().enumerate() {
+                    let Some(i) = *i else { continue };
+                    if fresh {
+                        if j < 2 {
+                            fm.pset(i, "speed", f.speed_kmh.abs());
+                            fm.pset(i, "wheel_angular_speed", om);
+                            fm.pset(i, "slip_ratio", sr);
+                            fm.pset(i, "nd_slip", nd);
+                            fm.pset(i, "tyre_load", load);
+                            fm.pset(i, "surface_type", surf);
+                            fm.pset(i, "brake_position", f.brake);
+                            // a whole tyre (1 - puncture) and a dry track
+                            // (rain - its smoothed self): the event's own
+                            // defaults are 0 and -1
+                            fm.pset(i, "inflation", 1.0);
+                            fm.pset(i, "puddle_level", 0.0);
+                            fm.pset(i, "wheel_ext_distance", d);
+                        } else {
+                            // FUN_141b9f170: brake_wear 0; disc_temp (state
+                            // +0x9b0[i]) and abs for the listener's car
+                            fm.pset(i, "brake_position", f.brake);
+                            fm.pset(i, "wheel_angular_speed", om);
+                            fm.pset(i, "speed", f.speed_kmh.abs());
+                            fm.pset(i, "abs", b(f.abs_active));
+                            fm.pset(i, "disc_temp", ws[k].disc_t);
+                        }
+                        fm.p3d(i, ws[k].pos, f.car_vel, f.car_fwd, f.car_up);
+                    }
+                    let on = j == 2 || (j == 1) == f.onboard;
+                    fm.pvol(i, if on { master * solo(if j == 2 { "brakes" } else { "wheels" }) } else { 0.0 });
+                }
+            }
         }
         if let Some(i) = self.wind {
             fm.pset(i, "speed", f.speed_kmh.abs());
             fm.pset(i, "Distance", d);
-            fm.pset(i, "air_pressure", 1.0);
+            // the game: the air density, 1.2102 when there is none
+            // (FUN_141ba1190), and the wind only for the listener's car on an
+            // interior camera (view [2] && [3]); EVOVIEW_SND_PARTS=0: 1.0, always
+            fm.pset(i, "air_pressure", if self.game_parts { 1.2102 } else { 1.0 });
             fm.p3d(i, f.car_pos, f.car_vel, f.car_fwd, f.car_up);
-            fm.pvol(i, master);
+            fm.pvol(i, master * solo("wind") * if self.game_parts && !f.onboard { 0.0 } else { 1.0 });
         }
         if let Some(i) = self.ambience {
-            fm.pvol(i, master);
+            fm.pvol(i, master * solo("ambience"));
         }
+        // the bodywork's suspension speed: 0.5 x the summed travel speeds,
+        // smoothed at 3.2 /s (FUN_141b9e340, rate set at CarAudio +0x1a0),
+        // only on an interior camera (FUN_141b9ef20)
+        let susp = match (self.game_parts, f.eng) {
+            (true, Some(en)) => {
+                if f.onboard {
+                    let k = 3.2 * dt;
+                    self.susp = if k < 1.0 { self.susp + (en.susp_speed - self.susp) * k } else { en.susp_speed };
+                    self.susp.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            _ => (f.slip.abs() * 2.0 + f.speed_kmh.abs() / 400.0).clamp(0.0, 1.0),
+        };
         // the parts, each with the inputs its AudioData enum lists
-        let up = if shifting && self.shift_up { 1.0 } else { 0.0 };
-        let dn = if shifting && !self.shift_up { 1.0 } else { 0.0 };
-        let bov = if f.throttle < 0.1 && f.boost > 0.3 { 1.0 } else { 0.0 };
+        let up = b(e.up);
+        let dn = b(e.dn);
+        let bov = b(e.bov);
         for &(ty, i) in &self.parts {
             match ty {
                 7 => {
                     fm.pset(i, "speed", f.speed_kmh.abs());
                     fm.pset(i, "Distance", d);
-                    fm.pset(i, "susp_travel_speed", (f.slip.abs() * 2.0 + f.speed_kmh.abs() / 400.0).clamp(0.0, 1.0));
+                    fm.pset(i, "susp_travel_speed", susp);
                 }
                 8 => {
-                    fm.pset(i, "boost", f.boost.clamp(0.0, 3.0));
+                    fm.pset(i, "boost", e.boost);
                     fm.pset(i, "bov", bov);
-                    fm.pset(i, "throttle_position", f.throttle);
-                    fm.pset(i, "rpms", f.rpm);
+                    fm.pset(i, "throttle_position", e.throttle);
+                    fm.pset(i, "rpms", e.rpms);
                     fm.pset(i, "engine_distance", d);
                 }
                 9 => {
                     fm.pset(i, "backfire_type", 1.0);
-                    fm.pset(i, "rpms", f.rpm);
-                    fm.pset(i, "throttle_position", f.throttle);
-                    fm.pset(i, "limiter", if f.limiter { 1.0 } else { 0.0 });
-                    fm.pset(i, "boost", f.boost.clamp(0.0, 3.0));
+                    fm.pset(i, "rpms", e.rpms);
+                    fm.pset(i, "throttle_position", e.throttle);
+                    fm.pset(i, "limiter", b(e.limiter));
+                    fm.pset(i, "boost", e.boost);
                     fm.pset(i, "gear_up", up);
+                    fm.pset(i, "launch_control", b(e.lc));
                     fm.pset(i, "engine_distance", d);
                 }
                 11 => {
                     fm.pset(i, "wheel_hub_state", if f.speed_kmh.abs() > 1.0 { 1.0 } else { 0.0 });
                 }
                 12 => {
-                    fm.pset(i, "throttle_position", f.throttle);
-                    fm.pset(i, "gear", gear);
+                    fm.pset(i, "throttle_position", e.throttle);
+                    fm.pset(i, "gear", e.gear);
                     fm.pset(i, "gear_up", up);
                     fm.pset(i, "gear_dn", dn);
-                    fm.pset(i, "rpms", f.rpm);
+                    fm.pset(i, "rpms", e.rpms);
                     fm.pset(i, "engine_distance", d);
                 }
                 13 => {
-                    fm.pset(i, "rpms", f.rpm);
-                    fm.pset(i, "throttle_position", f.throttle);
+                    fm.pset(i, "rpms", e.rpms);
+                    fm.pset(i, "throttle_position", e.throttle);
                     fm.pset(i, "torque", f.load_pct.clamp(-200.0, 200.0));
                     fm.pset(i, "drivetrain_speed", f.speed_kmh.abs().min(300.0));
-                    fm.pset(i, "gear", gear);
+                    fm.pset(i, "gear", e.gear);
                     fm.pset(i, "gear_up", up);
                     fm.pset(i, "gear_dn", dn);
                     fm.pset(i, "engine_distance", d);
@@ -456,8 +954,15 @@ impl CarSound {
                 _ => {}
             }
             fm.p3d(i, f.car_pos, f.car_vel, f.car_fwd, f.car_up);
-            fm.pvol(i, master);
+            fm.pvol(i, master * solo("parts"));
         }
+        if let Some(w) = self.trace.as_mut() {
+            use std::io::Write;
+            let _ = writeln!(w, "{:.4},{:.0},{:.3},{},{},{},{},{:.3},{},{},{:.1},{:.3},{:.1},{:.3},{:.2},{:.3},{},{:.3},{:.0}",
+                self.t, e.rpms, e.throttle, e.gear, b(e.up), b(e.dn), b(e.limiter), e.boost, bov, b(e.tc), e.speed, e.brake,
+                w0.0, w0.1, w0.2, w0.3, w0.4, susp, w0_disc);
+        }
+        let fm = &self.fmod;
         fm.listener(f.cam_pos, f.car_vel, f.cam_fwd, f.cam_up);
         fm.update();
     }
@@ -598,7 +1103,8 @@ impl CarSound {
         rank.sort_by(|a, b| a.0.total_cmp(&b.0));
         rank.truncate(n_max);
         // EVOVIEW_AI_VOLUME: the opponents against the player's car (1 = the game's mix)
-        let gain = crate::envc::var("EVOVIEW_AI_VOLUME").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0);
+        // (default: the game's mix, `ai_gain`; 1 with EVOVIEW_SND_MIX=0)
+        let gain = crate::envc::var("EVOVIEW_AI_VOLUME").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(self.ai_gain);
         let master = if self.muted { 0.0 } else { self.volume * gain };
         let fm = &self.fmod;
         for (k, c) in cars.iter().enumerate() {
@@ -614,22 +1120,14 @@ impl CarSound {
             if want && v.inst.is_none() {
                 if let Some(e) = self.ai.events.iter().find(|e| e.0.eq_ignore_ascii_case(c.model)).and_then(|e| e.1.as_deref()) {
                     v.inst = fm.spawn(e);
-                    v.last_gear = c.gear();
-                    v.shift_t = 9.0;
+                    v.eng = EngState { old_last: c.gear(), ..EngState::default() };
                     self.ai.starts += 1;
                 }
             }
             let Some(i) = v.inst else { continue };
             let f = &feed(k);
-            if f.gear != v.last_gear {
-                if v.last_gear != 0 && f.gear > 0 {
-                    v.shift_up = f.gear > v.last_gear;
-                    v.shift_t = 0.0;
-                }
-                v.last_gear = f.gear;
-            }
-            v.shift_t += dt;
-            engine_params(fm, i, f, (v.shift_t < 0.18).then_some(v.shift_up), dist(c), master);
+            let e = engine_vals(f, &mut v.eng, dt, self.game_eng);
+            engine_params(fm, i, f, &e, dist(c), master);
         }
         // EVOVIEW_AI_SND_LOG=1: the live voices twice a second
         if crate::envc::var_os("EVOVIEW_AI_SND_LOG").is_some() {
@@ -649,7 +1147,8 @@ impl CarSound {
 
     pub fn stop_all(&self) {
         for i in [self.engine_ext, self.engine_int, self.wheel_ext, self.wheel_int, self.brakes, self.wind, self.ambience]
-            .into_iter().flatten().chain(self.parts.iter().map(|p| p.1)).chain(self.ai.voices.iter().filter_map(|v| v.inst)) {
+            .into_iter().flatten().chain(self.parts.iter().map(|p| p.1)).chain(self.ai.voices.iter().filter_map(|v| v.inst))
+            .chain(self.wheels4.iter().flat_map(|w| w.iter().flatten().copied())) {
             self.fmod.stop(i);
         }
         self.fmod.update();
@@ -766,4 +1265,159 @@ pub fn replay_sound_test(pkg: &Path, rep: &crate::replay::Replay, car: usize, t0
     s.stop_all();
     s.fmod.release();
     println!("replay sound: {} written", out.display());
+}
+
+/// Numeric cross-checks of the car sound's inputs against the game's
+/// functions, transcribed by hand from the 20260907 decompile (addresses in
+/// each test) - SOUND_PARITY.md has the table.
+#[cfg(test)]
+mod soundxc {
+    use super::*;
+
+    fn eng(limiter_rpm: f32) -> EngSnd {
+        EngSnd { gas: 0.7, running: true, limiter_rpm, cycles: 60, ..Default::default() }
+    }
+
+    /// FUN_141b9f290: GEAR = (float) state+700, the gear index (0 R, 1 N,
+    /// 2 first; the FMOD parameter runs 0..8)
+    #[test]
+    fn gear_is_the_game_index() {
+        let mut st = EngState::default();
+        for (g, want) in [(-1, 0.0), (0, 1.0), (1, 2.0), (6, 7.0)] {
+            let f = Feed { gear: g, eng: Some(eng(7000.0)), ..Default::default() };
+            assert_eq!(engine_vals(&f, &mut st, 0.01, true).gear, want);
+        }
+        // the old input: the gear number, neutral and reverse at 0
+        let f = Feed { gear: -1, ..Default::default() };
+        assert_eq!(engine_vals(&f, &mut EngState::default(), 0.01, false).gear, 0.0);
+    }
+
+    /// FUN_141b9e3f0: a change starts a 0.1 s pulse (+0x2e8) when none runs;
+    /// up = old < new; into neutral counts
+    #[test]
+    fn gear_pulse() {
+        let mut p = GearPulse::default();
+        assert_eq!(p.step(2, 0.01), (false, false));
+        let mut n = 0;
+        for k in 0..30 {
+            let (u, d) = p.step(if k < 5 { 3 } else { 4 }, 0.01);
+            assert!(!d);
+            n += u as i32;
+        }
+        // 0.1 s at 0.01 s a frame (the change to 4 at k = 5 falls inside
+        // the pulse and is dropped)
+        assert!((10..=11).contains(&n), "{n}");
+        let (u, d) = p.step(1, 0.01);
+        assert!(!u && d);
+    }
+
+    /// FUN_141b9fb30, worked through by hand: lim 7000 rpm, timed, 60
+    /// cycles (hold 1/60 s), tau 0, gas 0.7
+    #[test]
+    fn audio_throttle_at_the_limiter() {
+        let e = eng(7000.0);
+        let mut a = AudioThrottle::default();
+        let dt = 0.01;
+        // under the 300 rpm window: the gas
+        assert_eq!(a.step(5000.0, 0.7, &e, dt), (0.7, false));
+        // in the window, not latched: the gas
+        assert_eq!(a.step(6800.0, 0.7, &e, dt), (0.7, false));
+        // at the limit, rising, but came up from under the window (+0x38a):
+        // still the gas; the flag latches; the timer runs 0.01 s
+        assert_eq!(a.step(7000.0, 0.7, &e, dt), (0.7, true));
+        // falling inside the window: 0, and the timer reaches the hold
+        assert_eq!(a.step(6950.0, 0.7, &e, dt), (0.0, false));
+        // rising again inside the window: 1
+        assert_eq!(a.step(6990.0, 0.7, &e, dt), (1.0, false));
+        // under the window: the latch lets go, the gas again
+        assert_eq!(a.step(6500.0, 0.7, &e, dt), (0.7, false));
+    }
+
+    /// FUN_141b9fb30 hysteretic: the flag holds until hysteresis_RPM under
+    #[test]
+    fn audio_limiter_hysteretic() {
+        let e = EngSnd { hysteretic: true, hyst_rpm: 200.0, ..eng(7000.0) };
+        let mut a = AudioThrottle::default();
+        assert!(a.step(7001.0, 1.0, &e, 0.01).1);
+        assert!(a.step(6850.0, 1.0, &e, 0.01).1);
+        assert!(!a.step(6790.0, 1.0, &e, 0.01).1);
+    }
+
+    /// FUN_141b9fb30: f += dt / (dt + tau) (target - f), tau = f63 / 1000
+    #[test]
+    fn audio_throttle_smoothing() {
+        let e = EngSnd { tau_ms: 100.0, ..eng(7000.0) };
+        let mut a = AudioThrottle::default();
+        let (t, _) = a.step(3000.0, 1.0, &e, 0.01);
+        assert!((t - 0.01 / 0.11).abs() < 1e-6, "{t}");
+        assert!((RPM_W - std::f32::consts::PI / 30.0).abs() < 1e-6);
+    }
+
+    /// FUN_142223700: boost = car+0xe10 / car+0xdf0 (the summed boost over
+    /// max_turbo_boost); FUN_14237cf20: bov = (1 - gas) x boost > bovThreshold;
+    /// FUN_141b9f290: rpms at least 500 while running, throttle 0 when not
+    #[test]
+    fn boost_bov_rpm() {
+        let mut st = EngState::default();
+        let e = EngSnd { boost: 0.8, max_boost: 1.6, gas: 0.2, bov_threshold: 0.3, ..eng(7000.0) };
+        let v = engine_vals(&Feed { rpm: 300.0, eng: Some(e), ..Default::default() }, &mut st, 0.01, true);
+        assert_eq!(v.boost, 0.5);
+        assert!(v.bov);
+        assert_eq!(v.rpms, 500.0);
+        let e2 = EngSnd { gas: 0.7, max_boost: 0.0, running: false, ..e };
+        let v = engine_vals(&Feed { rpm: 300.0, eng: Some(e2), ..Default::default() }, &mut st, 0.01, true);
+        assert_eq!(v.boost, 0.0);
+        assert!(!v.bov);
+        assert_eq!((v.rpms, v.throttle), (300.0, 0.0));
+    }
+
+    /// FUN_141ba0810: tyre_load = Fz_i / max(sum Fz, 0.01); slip_ratio =
+    /// |sr| to 1; nd_slip to 10, 0 under 1 m/s and 8 rad/s
+    #[test]
+    fn wheel_inputs() {
+        let w = |fz: f32, om: f32, sr: f32, nd: f32| WheelSnd { fz, omega: om, sr, nd, kind: 2, pos: [0.0; 3], disc_t: 400.0 };
+        let ws = [w(3000.0, -50.0, -1.4, 12.0), w(3000.0, 50.0, 0.1, 0.5), w(2000.0, 5.0, 0.0, 3.0), w(2000.0, 50.0, 0.0, 0.0)];
+        let (om, sr, nd, load, surf) = wheel_vals(&ws, 0, 100.0);
+        assert_eq!((om, sr, nd, surf), (50.0, 1.0, 10.0, 2.0));
+        assert!((load - 0.3).abs() < 1e-6);
+        // parked: no slip noise from a still wheel
+        assert_eq!(wheel_vals(&ws, 2, 2.0).2, 0.0);
+        // a moving wheel at walking pace still counts
+        assert_eq!(wheel_vals(&ws, 1, 2.0).2, 0.5);
+        let none = [WheelSnd::default(); 4];
+        assert_eq!(wheel_vals(&none, 0, 0.0).3, 0.0);
+    }
+
+    /// AudioSettingsData f2 VolumesData -> VCAs (FUN_141b82410), opponent
+    #[test]
+    fn game_volume_settings() {
+        let mut vols = Vec::new();
+        for (f, x) in [(1u8, 0.15f32), (2, 0.8), (4, 0.6), (6, 0.7), (12, 0.65), (13, 0.5), (16, 1.0)] {
+            // (the tag as a varint: field 16 takes two bytes)
+            let tag = (f as u16) << 3 | 5;
+            if tag < 0x80 {
+                vols.push(tag as u8);
+            } else {
+                vols.extend_from_slice(&[(tag & 0x7f) as u8 | 0x80, (tag >> 7) as u8]);
+            }
+            vols.extend_from_slice(&x.to_le_bytes());
+        }
+        // f15 opponent_horn (a varint)
+        vols.extend_from_slice(&[15 << 3, 1]);
+        let mut d = vec![0x0a, 3, b'a', b'b', b'c', 0x12, vols.len() as u8];
+        d.extend_from_slice(&vols);
+        d.extend_from_slice(&[0xa0, 0x06, 0x03]);
+        let (v, opp) = game_volumes(&d).unwrap();
+        let get = |n: &str| v.iter().find(|x| x.0 == n).unwrap().1;
+        assert_eq!(get("vca:/vca_engineEXT"), 0.8);
+        assert_eq!(get("vca:/vca_engineINT"), 0.0);
+        assert_eq!(get("vca:/vca_wheel"), 0.6);
+        assert_eq!(get("vca:/vca_parts"), 0.7);
+        assert_eq!(get("vca:/vca_bodywork"), 0.5);
+        assert_eq!(get("vca:/vca_traffic"), 1.0);
+        assert_eq!(opp, 0.65);
+        // the main volume is not a VCA
+        assert!(v.iter().all(|x| x.0 != "vca:/vca_main"));
+        assert!(game_volumes(&[0xff]).is_none());
+    }
 }
