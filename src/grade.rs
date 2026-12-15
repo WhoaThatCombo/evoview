@@ -481,10 +481,14 @@ fn gt_curve_p(x: f32, p: f32, a: f32, m: f32, l: f32, black: f32) -> f32 {
     toe * (1.0 - t) + linear * (t - w_shoulder) + shoulder * w_shoulder
 }
 
-/// EVOVIEW_GRADE_TRACK=game: the game's own grade for the outdoor LUT.
+/// The game's own grade, auto exposure and ambient for tracks: the default
+/// since 2026-12-15. EVOVIEW_GRADE_TRACK=<preset> (vivid, natural7, ...)
+/// goes back to evoview's own look.
 pub fn track_uses_game_grade() -> bool {
-    matches!(crate::envc::var("EVOVIEW_GRADE_TRACK").as_deref().map(|s| s.to_lowercase()).as_deref(),
-             Ok("game") | Ok("game_natural"))
+    match crate::envc::var("EVOVIEW_GRADE_TRACK") {
+        Ok(v) => matches!(v.trim().to_lowercase().as_str(), "game" | "game_natural" | ""),
+        Err(_) => true,
+    }
 }
 
 /// The LUT's log2 shaper: linear HDR <-> 0..1 LUT coordinate over 16 stops
@@ -581,9 +585,8 @@ pub fn presets() -> (Preset, Preset) {
     }
     // the track grade is the player's VideoSettings post_processing_preset;
     // Josh's is "Natural 7"
-    // evoview's vivid look by default; EVOVIEW_GRADE_TRACK=natural7 is the
-    // game's own grade (flatter: the user found it 'too bright, not
-    // saturated enough, dead')
+    // the game's own look by default (bake_pair: track_uses_game_grade);
+    // EVOVIEW_GRADE_TRACK=vivid is evoview's earlier look
     (s, pick("EVOVIEW_GRADE_TRACK", by_name("vivid").unwrap()))  // "game": bake_pair
 }
 
