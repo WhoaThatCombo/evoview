@@ -46,6 +46,10 @@ pub struct Slot {
     /// render.rs drive mode 4): each wheel then stands at the physics hub,
     /// not lifted onto the road (TrackDrive::wheel_draw).
     pub tyre_flex: bool,
+    /// The model's tyre flex data (tyreflex.rs: its corners and the mask)
+    /// where its tyres are tagged for it: the player's car, and an
+    /// opponent's model in race slots 1..63 (race_cars tag_flex_tyres)
+    pub flex: Option<std::sync::Arc<crate::tyreflex::TyreFlex>>,
     /// Which replay cars are drawn with this model, in instance order.
     pub cars: Vec<usize>,
     /// The model's skeleton with its rig (replays): each car's rig is posed
@@ -363,6 +367,51 @@ fn merge_shared(
     start..meshes.len()
 }
 
+/// An opponent model's tyres for the drawn flex (tyreflex.rs): its source
+/// tyre meshes carry bone index lane 3 = TAG + corner (load.rs; the merge
+/// dropped their skin): each gets an unskinned bone stream - lane 3 = TAG +
+/// 4 x race slot + corner, every weight 0 - so shader.wgsl flexes it with
+/// its wheel instance's V and L. Its flex data back (None: no tagged tyres,
+/// EVOVIEW_TYRE_FLEX_AI=0 or past slot 63).
+fn tag_flex_tyres(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &Car, blob: &mut Vec<u8>, si: usize)
+        -> Option<std::sync::Arc<crate::tyreflex::TyreFlex>> {
+    let f = src.tyre_flex.clone()?;
+    if !crate::tyreflex::ai_on() || !crate::tyreflex::slot_ok(si) {
+        return None;
+    }
+    let tag = crate::tyreflex::TAG;
+    let mut any = false;
+    for (j, i) in range.enumerate() {
+        let Some(sm) = src.meshes.get(j) else { break };
+        let (bi, bw) = (src.floats(sm.bone_idx), src.floats(sm.bone_wgt));
+        let n = sm.vertices as usize;
+        if n == 0 || bi.len() < n * 4 || bw.len() < n * 4 || bw[3] != 0.0 {
+            continue;
+        }
+        let ci = (bi[3] - tag).round();
+        if !(0.0..4.0).contains(&ci) || f.corners[ci as usize].is_none() {
+            continue;
+        }
+        let t = tag + (4 * si) as f32 + ci;
+        let mut idx = vec![0f32; n * 4];
+        for v in 0..n {
+            idx[v * 4 + 3] = t;
+        }
+        let mut put = |b: &[u8]| -> [u64; 2] {
+            while blob.len() % 16 != 0 {
+                blob.push(0);
+            }
+            let off = blob.len() as u64;
+            blob.extend_from_slice(b);
+            [off, b.len() as u64]
+        };
+        meshes[i].bone_idx = Some(put(bytemuck::cast_slice(&idx)));
+        meshes[i].bone_wgt = Some(put(&vec![0u8; n * 16]));
+        any = true;
+    }
+    any.then_some(f)
+}
+
 /// Room for `n` more bytes in the scene blob. ⚠ Not plain `extend`: its
 /// doubling turned a 3 GB track blob plus one car into a 6 GB allocation
 /// (and a copy). 25 % headroom keeps the reallocations few without that.
@@ -600,6 +649,7 @@ impl Scene {
                     slip: None,
                     lods: Vec::new(),
                     tyre_flex: false,
+                    flex: None,
                 }),
             }
         }
@@ -1251,7 +1301,9 @@ fn race_cars(pkg: &Path, base: Option<&Path>, model: &str, ai: &[String], own: &
                 }
                 r
             };
-            slots.push(measure_slot(&mut meshes, range, &l.car, m, mine.len()));
+            let mut slot = measure_slot(&mut meshes, range.clone(), &l.car, m, mine.len());
+            slot.flex = tag_flex_tyres(&mut meshes, range, &l.car, &mut blob, si);
+            slots.push(slot);
             ram_log(&format!("look {} {m}", si - 1), Some(&blob));
             for (inst, &c) in mine.iter().enumerate() {
                 place[c] = (mi, si, inst);
@@ -1377,6 +1429,7 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
         lods: Vec::new(),
         slip: None,
         tyre_flex: false,
+        flex: None,
     };
     let ident = Mat4::IDENTITY.to_cols_array();
     collect_lods(meshes, range.clone(), &mut s.lods);

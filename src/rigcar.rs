@@ -5838,6 +5838,29 @@ impl RigCar {
     pub fn hub(&self, k: usize) -> Vec3 {
         self.c[k].hub
     }
+
+    /// corner k's carcass lateral deflection (m, + along the car's left, as
+    /// the force): what the game hands its tyre shader's lateral term
+    /// (tyreflex.rs). The shipped static carcass's (20261209 FUN_142622ab0:
+    /// tyre+0x5a8 = the last step's lateral force over lateralFlexK + the
+    /// radial rate, as the step's own depth gain reads it); the moving
+    /// carcass's state with EVOVIEW_TYRE_FLEX=dyn (FUN_142626e50 /
+    /// 20260907 tyre+0x550); 0 off the ground or with EVOVIEW_NO_TYRE_FLEX.
+    /// Read only: drawing.
+    pub fn lat_flex(&self, k: usize) -> f32 {
+        let c = &self.c[k];
+        if !c.on_ground {
+            return 0.0;
+        }
+        match self.flex {
+            1 => {
+                let kk = self.tyre[k / 2].as_ref().map_or(0.0, |t| t.carcass.lat_flex_k) + c.tyre_k;
+                if kk > 0.0 { c.fy / kk } else { 0.0 }
+            }
+            2 => c.flex[0][0],
+            _ => 0.0,
+        }
+    }
 }
 
 // ---- pit stop / garage changes: pits.rs `apply` is the only caller ----

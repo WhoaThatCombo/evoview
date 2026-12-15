@@ -1374,7 +1374,8 @@ pub fn shading_wgsl() -> String {
 /// The car shader as built: the cloud functions appended, and on a track
 /// (HDR, where TAA resolves) the TAA texture LOD bias.
 fn car_wgsl(src: &str) -> String {
-    let s = crate::clouds::car_source(src);
+    // (with the tyre flex functions, tyreflex.wgsl)
+    let s = crate::clouds::car_source(&format!("{src}\n{}", crate::tyreflex::WGSL));
     if HDR.load(std::sync::atomic::Ordering::Relaxed) {
         crate::taa::with_mip_bias(&s, crate::taa::mip_bias())
     } else {
@@ -2394,17 +2395,26 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // ...and one more block of MAX_BONES per replay car (shader.wgsl), each
     // car's own rig posed from its recording
     let bone_blocks = 1 + opts.playback.as_ref().map_or(0, |pb| pb.replay.cars.len());
-    // ...then the tyre flex block (tyreflex.rs: four corners, off until the
-    // drive writes them, and the flex mask), where shader.wgsl finds it from
-    // the buffer's end
+    // ...then the tyre flex block (tyreflex.rs: the player's four corners,
+    // off until the drive writes them; each opponent model's four; the flex
+    // mask), where shader.wgsl finds it from the buffer's end
     let flex_data = car.tyre_flex.clone();
     let flex_scales = crate::tyreflex::scales(&car);
     let flex_off = (MAX_BONES * bone_blocks * 64) as u64;
     let mut bone_init = vec![identity; MAX_BONES * bone_blocks];
     bone_init.resize(MAX_BONES * bone_blocks + crate::tyreflex::MATS, [0.0; 16]);
-    if let Some(f) = flex_data.as_ref() {
+    // (the mask is the shared Tyre_Flex_Mask: the player's, else an opponent's)
+    if let Some(f) = flex_data.as_ref().or_else(|| opts.ai_slots.iter().find_map(|s| s.flex.as_ref())) {
         let mask: &[[f32; 16]] = bytemuck::cast_slice(&f.mask);
-        bone_init[MAX_BONES * bone_blocks + 4..].copy_from_slice(mask);
+        bone_init[MAX_BONES * bone_blocks + crate::tyreflex::CORNERS..].copy_from_slice(mask);
+    }
+    // an opponent model's corners (race slot si: entries 4 si ..): fixed;
+    // its wheel instances carry each car's V and L
+    for (i, s) in opts.ai_slots.iter().enumerate() {
+        if let (Some(f), true) = (s.flex.as_ref(), crate::tyreflex::slot_ok(i + 1)) {
+            let at = MAX_BONES * bone_blocks + 4 * (i + 1);
+            bone_init[at..at + 4].copy_from_slice(&crate::tyreflex::corner_mats(f, [Some((0.0, 0.0)); 4], flex_scales[0]));
+        }
     }
     let bone_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("bones"),
@@ -5075,6 +5085,19 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     }
                                     for k in 0..4 {
                                         put(&mut w[k], a.inst, wm[k]);
+                                    }
+                                    // its tyres flexed from its rig (tyreflex.rs): each
+                                    // wheel instance's facing z / w = -1 - its corner's V,
+                                    // and L (negative z: still no AI lamp state for the
+                                    // rim and disc meshes on the same instance)
+                                    if a.td.flex_drawn() {
+                                        let vl = crate::tyreflex::corner_values(&a.td, flex_scales);
+                                        for k in 0..4 {
+                                            let (v, l) = vl[crate::wheeldraw::RIG_OF[k]].unwrap_or((0.0, 0.0));
+                                            if let Some(o) = w[k].get_mut(a.inst * 20 + 18..a.inst * 20 + 20) {
+                                                o.copy_from_slice(&[-1.0 - v, l]);
+                                            }
+                                        }
                                     }
                                 }
                                 // the near cars' rows, packed first, for the detail meshes

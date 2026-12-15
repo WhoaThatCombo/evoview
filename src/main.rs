@@ -1555,6 +1555,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     let mut slot = scene.slots[0].clone();
     // the player's tyres flex (tyreflex.rs; EVOVIEW_TYRE_FLEX=0: rigid, lifted)
     slot.tyre_flex = crate::tyreflex::on() && scene.car.tyre_flex.is_some();
+    slot.flex = scene.car.tyre_flex.clone();
     // the opponents: each its own physics on its model's data
     let ai_rig = crate::envc::var("EVOVIEW_AI_RIG").map_or(crate::envc::var_os("EVOVIEW_RIGCAR").is_some(), |v| v != "0");
     let phys_ai: Vec<_> = ai_vfs.into_iter().map(|(_, mut vfs)| {
@@ -1567,6 +1568,9 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     for &(mi, si, inst) in &ai_place {
         let (ph, aero) = &phys_ai[mi];
         let mut t = trackdrive::TrackDrive::with_model(ground.clone(), scene.slots[si].clone(), ph.clone(), ai_rig, false);
+        // its tyres flexed from its own rig (tyreflex.rs; its model's tyres
+        // tagged in replayscene tag_flex_tyres; EVOVIEW_TYRE_FLEX_AI=0: rigid)
+        t.flex_inst = crate::tyreflex::ai_on() && t.slot.flex.is_some() && t.rig.is_some();
         if let Some((rc, _)) = t.rig.as_mut() {
             rc.aero = aero.0;
             rc.aero_maps = aero.1.clone();
@@ -1845,7 +1849,15 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
                 let rel = b.inverse() * wm[k];
                 println!("WHEELMAT {k} body {:?} | world {:?}", rel.to_cols_array(), wm[k].to_cols_array());
             }
-            wheeldraw::ground_report(&scene.car, &td);
+            let scales = crate::tyreflex::scales(&scene.car);
+            wheeldraw::ground_report(&scene.car, &td, "", scales);
+            // and the opponents' (EVOVIEW_PRINT_WHEELS_AI=n: the first n, 2)
+            if let Some(r) = race.as_ref() {
+                let n = crate::envc::var("EVOVIEW_PRINT_WHEELS_AI").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+                for (i, a) in r.ai.iter().enumerate().take(n) {
+                    wheeldraw::ground_report(&scene.car, &a.td, &format!("ai{i} "), scales);
+                }
+            }
         }
         if let Some(out) = flag("--shot") {
             let (w, h) = flag("--size").and_then(|s| {
