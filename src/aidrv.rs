@@ -7,7 +7,7 @@
 //!
 //! Per AI tick (the game: every 3rd physics step with dt x 3, about the
 //! rate test_run asks for controls at, 1/120 s):
-//!   - steering FUN_142846e00 [FUN_142278940]: the line point L = max(0.665
+//!   - steering [FUN_142278940] (20261209 not located): the line point L = max(0.665
 //!     v, 5) m on (FUN_1424bb6e0 [FUN_14247b920], global +0x90 [+0x8c]),
 //!     its bearing in the car's frame asin(x / |(x, z)|) times K = 7 /
 //!     (0.028 W), W the road-wheel lock in degrees (steer_lock /
@@ -222,7 +222,7 @@ impl Pid {
     }
 }
 
-/// The steering's slip window (FUN_142846e00 [FUN_142278940], above 30
+/// The steering's slip window ([FUN_142278940], above 30
 /// km/h): the front tyre's slip `alpha_deg` (+ along the steer) within
 /// 1.05 x its peak `peak_deg` either side, k = 1 / (0.028 W^2) per degree,
 /// around the last tick's steer. Returns (lo, hi).

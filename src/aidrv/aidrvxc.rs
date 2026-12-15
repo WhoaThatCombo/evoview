@@ -327,9 +327,12 @@ fn aidrvxc_hermite() {
         assert!((hermite(v(p0), v(p1), v(t0), v(t1), d, 0.0, HERMITE_K) - v(p0)).length() < 1e-4);
         assert!((hermite(v(p0), v(p1), v(t0), v(t1), d, 1.0, HERMITE_K) - v(p1)).length() < 1e-3);
     }
-    // straight ahead on a straight line: 2/3 of the way, no sideways
+    // straight ahead on a straight line: no sideways, and with the tangent
+    // scales 0.45 / (1 / 0.45) the point at t = 0.666 is only 44.4 % of the
+    // way (h01 + 0.45 h10 + h11 / 0.45 = 0.44407): the game steers at a
+    // point well short of the look-ahead
     let a = hermite(Vec3::ZERO, Vec3::new(0.0, 0.0, 30.0), Vec3::Z, Vec3::Z, 30.0, HERMITE_T, HERMITE_K);
-    assert!(a.x.abs() < 1e-4 && a.z > 15.0 && a.z < 25.0, "{a:?}");
+    assert!(a.x.abs() < 1e-4 && (a.z - 13.322).abs() < 0.01, "{a:?}");
 }
 
 fn pkg_path() -> std::path::PathBuf {
