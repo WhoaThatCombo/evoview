@@ -595,6 +595,11 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         limiter_hysteresis: 0.0,
         // AC1 cuts for 1 / LIMITER_HZ s
         limiter_cycles: (1.0 / eng.f32_or("ENGINE_DATA", "LIMITER_HZ", 30.0).max(1.0) / 0.003) as u32,
+        // (an AC1 car has no audio throttle smoothing, max_turbo_boost or
+        // bov threshold: the car sound sends no boost for it)
+        audio_tau_ms: 0.0,
+        max_turbo_boost: 0.0,
+        bov_threshold: 0.0,
         esp: None,
         susp_damage: None,
         edl: None,

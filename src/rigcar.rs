@@ -5989,6 +5989,15 @@ impl RigCar {
         self.limiter
     }
 
+    /// What the car sound reads of the engine (carsound.rs): the engine's
+    /// own gas after its lag and the limiter's cut (the game's engine+0x37c,
+    /// 20260907 FUN_14237cf20, which the car-state copy takes to +0x754 for
+    /// the audio's throttle), whether the TC and the launch control are
+    /// cutting, and whether the ignition is on.
+    pub fn sound_engine(&self) -> (f32, bool, bool, bool) {
+        (self.thr_state, self.tc_mult < 0.999, self.lc_cut > 1e-6, self.ign_on)
+    }
+
     pub fn arb(&self) -> [f32; 2] {
         self.arb
     }
