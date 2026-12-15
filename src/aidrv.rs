@@ -49,6 +49,80 @@ pub fn speed_k() -> f32 {
     *V.get_or_init(|| crate::envc::var("EVOVIEW_AI_SPEED_K").ok().and_then(|v| v.parse().ok()).unwrap_or(0.95))
 }
 
+/// The second pass's transcription fixes (2026-12-15), each with its
+/// switch; `=0` restores the first port.
+#[derive(Clone, Copy, Debug)]
+pub struct Fixes {
+    /// EVOVIEW_AI_HINT_CAP: pedals.brake_hint capped at 0.93 (20261209 AI
+    /// car data loader at 0x1424cb86e: min(0.93, hint) when the global byte
+    /// +0x160 is set, which its ctor FUN_14255f800 sets; 20260907's twin
+    /// +0x1c8 is 0)
+    pub hint_cap: bool,
+    /// EVOVIEW_AI_BRAKE_SCALE: the capabilities' braking multiplier caps[7]
+    /// = push x 0.9 for a car with a braking curve, push x 1.5 (global
+    /// +0xd4) without (loader 0x1424cb90a..0x1424cb99b [0x14226ff51]), and
+    /// the braking g's own sqrt(push) ([FUN_142475d10]) and payload grip
+    /// ([FUN_1423b1740] p3 / p4)
+    pub brake_scale: bool,
+    /// EVOVIEW_AI_DECEL_CAP: the braking run's deceleration at most 2.1 x
+    /// (front + rear wheel's brake force at full pedal) / mass ([FUN_14226cc70]
+    /// local_14c = [FUN_1424034e0] / [FUN_142226990])
+    pub decel_cap: bool,
+    /// EVOVIEW_AI_LOCK_MU: the lock pedal from the tyre's peak friction at
+    /// its load ([FUN_142403680] -> [FUN_14236e570] D(Fz)), not the car's
+    /// low-speed lateral g
+    pub lock_mu: bool,
+    /// EVOVIEW_AI_HERMITE: the steering aims at a point on the cubic
+    /// Hermite curve from the car (along its velocity, turned on by the
+    /// yaw rate x 0.443 s) to the look-ahead point (along the line), at t =
+    /// 0.666, with a slow pull back toward the line ([FUN_14226e440] ->
+    /// [FUN_1423b26d0], 20261209 FUN_142664cd0; tangent scales 0.45 /
+    /// 1 / 0.45; direction from [FUN_1424781e0]) - not the look-ahead
+    /// point itself
+    pub hermite: bool,
+    /// EVOVIEW_AI_AIM_EDGE: that aim kept inside the track's edge less half
+    /// the car's width ([FUN_14226e440], DAT_145c94400 = 1: the aim's
+    /// nearest line point, its payload's side widths, the excess pushed back
+    /// along up x tangent)
+    pub aim_edge: bool,
+    /// EVOVIEW_AI_RAW_LINE: the AI drives the ideal line as the file has it
+    /// (the game's spline, the one its payloads describe), not evoview's
+    /// line moved off grass and walls for its own line driver
+    pub raw_line: bool,
+    /// EVOVIEW_AI_GAS_GAIN: the throttle's gain 1.5 / the traction ratio
+    /// ([FUN_142274df0] -> [FUN_142403f50]: full-throttle drive force over
+    /// the driven tyres' grip)
+    pub gas_gain: bool,
+    /// EVOVIEW_AI_GAS_SLIP=1 (off by default): that gain also / the largest
+    /// wheel slip when over 1.5 (car+0x8e28..0x8e40: each wheel's +0x3c8
+    /// smoothed at dt x 8 - taken here as the tyre's normalised slip, an
+    /// identification not checked in the exe)
+    pub gas_slip: bool,
+    /// EVOVIEW_AI_PAY_RADIUS: the line's own per-point radius (payload f2,
+    /// capped at 9999 m) instead of the three-point circle, as the
+    /// 20261209 reference lap FUN_1426748a0 builds its corner speeds
+    pub pay_radius: bool,
+}
+
+pub fn fixes() -> Fixes {
+    static F: std::sync::OnceLock<Fixes> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let on = |k: &str, dflt: bool| crate::envc::var(k).map_or(dflt, |v| v != "0");
+        Fixes {
+            hint_cap: on("EVOVIEW_AI_HINT_CAP", true),
+            brake_scale: on("EVOVIEW_AI_BRAKE_SCALE", true),
+            decel_cap: on("EVOVIEW_AI_DECEL_CAP", true),
+            lock_mu: on("EVOVIEW_AI_LOCK_MU", true),
+            hermite: on("EVOVIEW_AI_HERMITE", true),
+            aim_edge: on("EVOVIEW_AI_AIM_EDGE", true),
+            raw_line: on("EVOVIEW_AI_RAW_LINE", true),
+            gas_gain: on("EVOVIEW_AI_GAS_GAIN", true),
+            gas_slip: on("EVOVIEW_AI_GAS_SLIP", false),
+            pay_radius: on("EVOVIEW_AI_PAY_RADIUS", false),
+        }
+    })
+}
+
 /// FUN_142b4f260 [FUN_14287d7e0]: the speed on radius `r` with lateral grip
 /// `mu` (g) and the road's camber (rad): sqrt(R g (tan camber + mu)), 0 when
 /// the sum is not positive.
@@ -106,6 +180,22 @@ pub fn steer_target(pos: Vec3, fwd: Vec3, left: Vec3, at: Vec3, lock_deg: f32) -
     bearing * steer_k(lock_deg) * STEER_K
 }
 
+/// G+0x94 [G+0x90]: where on the aim curve the steering looks (0.666)
+pub const HERMITE_T: f32 = 0.666;
+/// G+0x98 [G+0x94]: the car end's tangent scale (0.45; the line end 1 / 0.45)
+pub const HERMITE_K: f32 = 0.45;
+
+/// [FUN_1423b26d0] (20261209 FUN_142664cd0): the cubic Hermite point at `t`
+/// from `p0` (tangent `t0` x k x `dist`) to `p1` (tangent `t1` / k x `dist`).
+pub fn hermite(p0: Vec3, p1: Vec3, t0: Vec3, t1: Vec3, dist: f32, t: f32, k: f32) -> Vec3 {
+    let (t2, t3) = (t * t, t * t * t);
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h01 = 3.0 * t2 - 2.0 * t3;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h11 = t3 - t2;
+    p0 * h00 + p1 * h01 + t0.normalize_or_zero() * (k * dist * h10) + t1.normalize_or_zero() * (dist / k * h11)
+}
+
 /// The PID [FUN_1427659e0]: err = set - measured; i += err dt; out = kp err
 /// + ki i + kd (err - prev) / dt; a NaN resets it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -158,6 +248,8 @@ pub struct CarAi {
     pub tyres_hint: f32,
     /// pedals.brake_hint, else 0.7
     pub brake_mult: f32,
+    /// the .aicardata had a brake_hint
+    pub hint: bool,
     /// steer.steer_gain, else 1
     pub steer_gain: f32,
     /// acc_lateral_curve / acc_braking_curve (m/s against m/s^2)
@@ -192,7 +284,10 @@ impl CarAi {
         fields(d, 0, d.len(), |f, v| {
             let Some((a, b)) = v.range() else { return };
             match f {
-                2 => fields(d, a, b, |f2, v2| if f2 == 2 && v2.f32() > 0.0 { c.brake_mult = v2.f32() }),
+                2 => fields(d, a, b, |f2, v2| if f2 == 2 && v2.f32() > 0.0 {
+                    c.brake_mult = v2.f32();
+                    c.hint = true;
+                }),
                 4 => fields(d, a, b, |f2, v2| if f2 == 1 && v2.f32() > 0.0 { c.steer_gain = v2.f32() }),
                 5 => fields(d, a, b, |f2, v2| match (f2, v2.range()) {
                     (3, None) if v2.f32() > 0.0 => c.tyres_hint = v2.f32(),
@@ -238,12 +333,31 @@ impl CarAi {
     }
 
     /// [FUN_1423b1740]: the braking deceleration at `v`, m/s^2: the braking
-    /// curve when there is one, else acceleration_G_braking.
+    /// curve when there is one, else acceleration_G_braking (before
+    /// `brake_k`).
     pub fn brake_decel(&self, v: f32) -> f32 {
         if !self.brake_curve.is_empty() {
             return curve_at(&self.brake_curve, v);
         }
         self.brake_g * G
+    }
+
+    /// [FUN_1423b1740]'s multipliers on `brake_decel` at push `push` and
+    /// payload grip `grip`: sqrt(push) ([FUN_142475d10]) x caps[7] (push x
+    /// 0.9 with a braking curve, push x 1.5 without) x grip. 1 with
+    /// EVOVIEW_AI_BRAKE_SCALE=0.
+    pub fn brake_k(&self, push: f32, grip: f32) -> f32 {
+        if !fixes().brake_scale {
+            return 1.0;
+        }
+        let caps7 = push * if self.brake_curve.is_empty() { 1.5 } else { 0.9 };
+        push.max(0.0).sqrt() * caps7 * grip
+    }
+
+    /// The brake multiplier +0x20: brake_hint (capped at 0.93, see
+    /// `Fixes::hint_cap`) or 0.7.
+    pub fn brake_mult_eff(&self) -> f32 {
+        if self.hint && fixes().hint_cap { self.brake_mult.min(0.93) } else { self.brake_mult }
     }
 }
 
@@ -267,6 +381,12 @@ pub struct Payload {
     pub camber: Vec<f32>,
     pub grade: Vec<f32>,
     pub grip: Vec<f32>,
+    /// the track's width either side of the line, floored at the recorded
+    /// half car width (f24 on the up x tangent side, f25 the other; f3 / f4
+    /// are the raw widths - the inside of a corner is the small one, < 0
+    /// where the line runs over the kerb - and f27 / f28 repeat them)
+    pub side_n: Vec<f32>,
+    pub side_m: Vec<f32>,
 }
 
 impl Payload {
@@ -276,8 +396,13 @@ impl Payload {
         fields(d, 0, d.len(), |f, v| {
             let (2, Some((a, b))) = (f, v.range()) else { return };
             let (mut r, mut c, mut g, mut gr) = (0.0f32, 0.0f32, 0.0f32, 1.0f32);
+            let (mut sn, mut sm, mut bn, mut bm) = (99.0f32, 99.0f32, f32::NAN, f32::NAN);
             fields(d, a, b, |f2, v2| match f2 {
                 2 => r = v2.f32(),
+                3 => sn = v2.f32(),
+                4 => sm = v2.f32(),
+                24 => bn = v2.f32(),
+                25 => bm = v2.f32(),
                 7 => c = v2.f32(),
                 14 => g = v2.f32(),
                 15 => gr = v2.f32(),
@@ -287,6 +412,8 @@ impl Payload {
             p.camber.push(c);
             p.grade.push(g);
             p.grip.push(if gr > 0.0 { gr } else { 1.0 });
+            p.side_n.push(if bn.is_nan() { sn } else { bn });
+            p.side_m.push(if bm.is_nan() { sm } else { bm });
         });
         p
     }
@@ -321,12 +448,32 @@ pub struct GameAi {
     steer: f32,
     /// diagnostics: target speed, brake target (-1 none), distance to it
     pub dbg: [f32; 3],
+    /// the braking run's deceleration cap, m/s^2 (`Fixes::decel_cap`)
+    pub decel_cap: f32,
+    /// the smoothed angular velocity (+0x288) and the aim's slow lateral
+    /// pull (+0xfb0) (`Fixes::hermite`)
+    w_s: Vec3,
+    pull: f32,
+    /// the wheels' smoothed normalised slip (car+0x8e28..) (`Fixes::gas_gain`)
+    nd_s: [f32; 4],
+    /// EVOVIEW_GAMEAI_TRACE=<csv>: one row per tick (diagnostic only)
+    trace: Option<std::io::BufWriter<std::fs::File>>,
+    tick: u32,
+    vprev: Vec3,
 }
 
 impl GameAi {
     pub fn new(car: CarAi, pay: Payload) -> GameAi {
         let push = crate::envc::var("EVOVIEW_AI_PUSH").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.8, 1.0);
-        GameAi { car, pay, s: Vec::new(), len: 0.0, i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3] }
+        GameAi { car, pay, s: Vec::new(), len: 0.0, i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO }
+    }
+
+    fn trace_open() -> Option<std::io::BufWriter<std::fs::File>> {
+        use std::io::Write;
+        let p = crate::envc::var("EVOVIEW_GAMEAI_TRACE").ok().filter(|p| !p.is_empty())?;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(p).ok()?);
+        let _ = writeln!(f, "tick,d,vkmh,vt_kmh,vb_kmh,db,excess,brake,gas,steer,r3,rpay,rpay_min60,ax_g,ay_g,beta,off,lockp,brk_app,thr_app");
+        Some(f)
     }
 
     /// From the package: the car's .aicardata (a GT fallback without one)
@@ -381,8 +528,18 @@ impl GameAi {
         (m(&self.pay.radius, 10000.0), m(&self.pay.camber, 0.0), m(&self.pay.grade, 0.0), m(&self.pay.grip, 1.0))
     }
 
-    /// [FUN_14233fa20] at distance `d`: the three-point radius.
+    /// [FUN_14233fa20] at distance `d`: the three-point radius (with
+    /// EVOVIEW_AI_PAY_RADIUS=1 the line's own radius, see `Fixes`).
     pub fn radius(&self, line: &[Vec3], d: f32) -> f32 {
+        if fixes().pay_radius && !self.pay.radius.is_empty() {
+            let r = self.payload(line, d).0;
+            return if r > 1e-5 { r.min(9999.0) } else { 9999.0 };
+        }
+        self.radius3(line, d)
+    }
+
+    /// [FUN_14233fa20]: the circle through the line 8..20 m either side.
+    pub fn radius3(&self, line: &[Vec3], d: f32) -> f32 {
         let sp = radius_spacing(self.payload(line, d).0, 0.0);
         circum_radius(self.at(line, d - sp).0, self.at(line, d).0, self.at(line, d + sp).0)
     }
@@ -421,7 +578,8 @@ impl GameAi {
             let mu_a = mu * grip * self.car.tyres_hint;
             let r = self.radius(line, d0 + d) * speed_k();
             let lat = lat_used(r, vs, camber);
-            let dec = if mu_a <= lat { 0.0 } else { (mu_a * mu_a - lat * lat).max(0.0).sqrt() / mu_a * self.car.brake_decel(vs) * self.car.brake_mult };
+            let bg = self.car.brake_decel(vs) * self.car.brake_k(self.push, grip);
+            let dec = if mu_a <= lat { 0.0 } else { ((mu_a * mu_a - lat * lat).max(0.0).sqrt() / mu_a * bg).min(self.decel_cap) * self.car.brake_mult_eff() };
             let next = vs - (grade * G + dec).max(0.0) * (ds / vs);
             d += ds;
             // the target speed's point passed in this step
@@ -476,7 +634,8 @@ impl GameAi {
             self.pid.reset();
         }
         let la = (v * LOOKAHEAD_K).max(LOOKAHEAD_MIN);
-        let target = steer_target(td.pos, fwd, left, self.at(line, d0 + la).0, lock);
+        let aim = if fixes().hermite { self.aim(td, line, d0, la, vel, fwd, dt) } else { self.at(line, d0 + la).0 };
+        let target = steer_target(td.pos, fwd, left, aim, lock);
         self.pid.kp = STEER_KP * self.car.steer_gain;
         // set 0, measured -target: the output turns toward the point
         let mut st = self.pid.step(0.0, -target, dt).clamp(-0.9, 0.9);
@@ -505,6 +664,7 @@ impl GameAi {
         let l_ts = 0.1 * v + 2.0;
         let mut vt = self.corner(line, d0 + l_ts, self.car.lat_g(v), false);
         // the braking point
+        self.decel_cap = if fixes().decel_cap { Self::brake_cap(td) } else { f32::INFINITY };
         let bt = self.brake_run(line, d0, v, vt, l_ts);
         let mut brake = 0.0f32;
         if let Some((vb, db, excess)) = bt {
@@ -518,9 +678,23 @@ impl GameAi {
             vt = vt.min(vb);
         }
         brake *= self.lock_pedal(td) * 0.99;
-        // the throttle: 1.5 x the speed error (the traction ratio as 1)
+        // the throttle: 1.5 / the traction ratio x the speed error
         let lerp = ((self.push - 0.8) / 0.2).clamp(0.0, 1.0);
-        let gain = 1.5 * (0.4 + 0.6 * lerp);
+        let mut g15 = 1.5f32;
+        if fixes().gas_gain {
+            if let Some((rc, _)) = td.rig.as_ref() {
+                let k = (dt * 8.0).min(1.0);
+                for w in 0..4 {
+                    self.nd_s[w] += (rc.c[w].nd.abs() - self.nd_s[w]) * k;
+                }
+                g15 /= rc.ai_traction_ratio().max(1e-3);
+                let worst = self.nd_s.iter().cloned().fold(0.0f32, f32::max);
+                if fixes().gas_slip && worst > 1.5 {
+                    g15 /= worst;
+                }
+            }
+        }
+        let gain = g15 * (0.4 + 0.6 * lerp);
         let mut gas = (gain * (vt - v) * self.push).clamp(0.0, 1.0);
         if bt.is_some() {
             gas = 0.0;
@@ -531,6 +705,9 @@ impl GameAi {
             }
         }
         self.dbg = [vt, bt.map_or(-1.0, |b| b.0), bt.map_or(-1.0, |b| b.1)];
+        if self.trace.is_some() {
+            self.trace_row(td, line, d0, v, vt, bt, brake, gas, st, l_ts, dt);
+        }
         crate::trackdrive::Controls {
             throttle: gas,
             brake,
@@ -542,23 +719,129 @@ impl GameAi {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn trace_row(&mut self, td: &crate::trackdrive::TrackDrive, line: &[Vec3], d0: f32, v: f32, vt: f32, bt: Option<(f32, f32, f32)>, brake: f32, gas: f32, st: f32, l_ts: f32, dt: f32) {
+        use std::io::Write;
+        self.tick += 1;
+        let Some((rc, _)) = td.rig.as_ref() else { return };
+        let (fw, l) = (rc.forward(), rc.left());
+        let acc = if self.tick > 1 { (rc.v - self.vprev) / dt.max(1e-4) } else { Vec3::ZERO };
+        self.vprev = rc.v;
+        let (vx, vy) = (rc.v.dot(fw), rc.v.dot(l));
+        let r3 = self.radius(line, d0 + l_ts);
+        let rpay = self.payload(line, d0 + l_ts).0;
+        let mut rmin = f32::MAX;
+        let mut k = 0.0;
+        while k <= 60.0 {
+            rmin = rmin.min(self.payload(line, d0 + k).0);
+            k += 2.0;
+        }
+        let (p, _, _) = self.at(line, d0);
+        let off = (td.pos - p).dot(l);
+        let lp = self.lock_pedal(td);
+        let (vb, db, ex) = bt.unwrap_or((-1.0, -1.0, -1.0));
+        let d = d0.rem_euclid(self.len.max(1.0));
+        let row = format!("{},{:.1},{:.1},{:.1},{:.1},{:.1},{:.2},{:.3},{:.3},{:.3},{:.1},{:.1},{:.1},{:.3},{:.3},{:.2},{:.2},{:.3},{:.3},{:.3}",
+            self.tick, d, v * 3.6, vt * 3.6, if vb >= 0.0 { vb * 3.6 } else { -1.0 }, db, ex, brake, gas, st, r3, rpay, rmin,
+            acc.dot(fw) / G, acc.dot(l) / G, vy.atan2(vx.abs().max(0.1)).to_degrees(), off, lp, rc.brk, rc.thr);
+        if let Some(f) = self.trace.as_mut() {
+            let _ = writeln!(f, "{row}");
+        }
+    }
+
+    /// [FUN_14226e440]'s aim point (race mode, not the hot lap): P0 the
+    /// car, P1 the line `la` on; T0 the velocity's direction (the car's
+    /// forward under 1 m/s), turned about the smoothed angular velocity by
+    /// |w| x G+0x8c x G+0x90 (0.665 x 0.666 s) ([FUN_1424781e0], the flag
+    /// DAT_145c98ac9 set, smoothing dt x 2.0); T1 the line's direction at
+    /// P1; the Hermite point ([FUN_1423b26d0]) at t = G+0x90 (0.666) with
+    /// the tangents T0 x 0.45 x |P1 - P0| and T1 x (1 / 0.45) x |P1 - P0|
+    /// (G+0x94). P1 carries the slow pull toward the line (G+0x98 = 0.2:
+    /// f += (clamp(-offset, +-0.5) x 0.5 - f) x 0.2 dt). Not ported: the
+    /// clamp of the aim inside the track edges less half the car's width
+    /// (DAT_145c94400; the payload's side widths are not read).
+    fn aim(&mut self, td: &crate::trackdrive::TrackDrive, line: &[Vec3], d0: f32, la: f32, vel: Vec3, fwd: Vec3, dt: f32) -> Vec3 {
+        let p0 = td.pos;
+        let (pl, _, _) = self.at(line, d0);
+        let tl = (self.at(line, d0 + 1.0).0 - self.at(line, d0 - 1.0).0).normalize_or_zero();
+        let lat = Vec3::Y.cross(tl).normalize_or_zero();
+        // the car's offset from the line (+0x8620) and the slow pull
+        let off = (p0 - pl).dot(lat);
+        self.pull += ((-off).clamp(-0.5, 0.5) * 0.5 - self.pull) * 0.2 * dt;
+        let p1 = self.at(line, d0 + la).0 + lat * self.pull;
+        let t1 = (self.at(line, d0 + la + 1.0).0 - self.at(line, d0 + la - 1.0).0).normalize_or_zero();
+        let w = td.rig.as_ref().map_or(Vec3::ZERO, |(rc, _)| rc.w);
+        let k = (dt * 2.0).min(1.0);
+        self.w_s = self.w_s * (1.0 - k) + w * k;
+        let mut t0 = if vel.length() > 1.0 { vel.normalize() } else { fwd };
+        let wl = self.w_s.length();
+        if wl > 1e-9 {
+            let (axis, ang) = (self.w_s / wl, wl * LOOKAHEAD_K * HERMITE_T);
+            t0 = t0 * ang.cos() + axis.cross(t0) * ang.sin() + axis * axis.dot(t0) * (1.0 - ang.cos());
+        }
+        let mut a = hermite(p0, p1, t0, t1, (p1 - p0).length(), HERMITE_T, HERMITE_K);
+        if fixes().aim_edge && !self.pay.side_n.is_empty() {
+            // the aim's nearest line point (1 m search from the car on)
+            let mut best = (f32::MAX, d0);
+            let mut k = -2.0f32;
+            while k <= la + 4.0 {
+                let q = self.at(line, d0 + k).0.distance_squared(a);
+                if q < best.0 {
+                    best = (q, d0 + k);
+                }
+                k += 1.0;
+            }
+            let (pa, j, f) = self.at(line, best.1);
+            let n = line.len();
+            let ix = self.pj(if f < 0.5 { j } else { (j + 1) % n }, n);
+            let ta = (self.at(line, best.1 + 1.0).0 - self.at(line, best.1 - 1.0).0).normalize_or_zero();
+            let na = Vec3::Y.cross(ta).normalize_or_zero();
+            let lat = (a - pa).dot(na);
+            let hw = td.footprint().0;
+            if lat > 0.0 {
+                let ex = (self.pay.side_n[ix] - hw) - lat;
+                if ex < 0.0 {
+                    a += na * ex;
+                }
+            } else {
+                let ex = (self.pay.side_m[ix] - hw) + lat;
+                if ex < 0.0 {
+                    a -= na * ex;
+                }
+            }
+        }
+        a
+    }
+
     /// [FUN_142403680]: the pedal at which an axle's brakes reach its
     /// tyres' grip (mu x load x radius over the wheel's brake torque at
     /// full pedal), the lower of the two; 1 without the rigid-body car.
     fn lock_pedal(&self, td: &crate::trackdrive::TrackDrive) -> f32 {
         let Some((rc, _)) = td.rig.as_ref() else { return 1.0 };
         let tq = rc.brake_torques_full();
-        let mu = self.car.lat_lo.max(0.5);
+        let mu0 = self.car.lat_lo.max(0.5);
+        let mu = |k: usize| if fixes().lock_mu { rc.tyre_mu(k).unwrap_or(mu0) } else { mu0 };
         let mut m = 1.0f32;
         for ax in 0..2 {
             let (a, b) = (ax * 2, ax * 2 + 1);
-            let grip = (rc.c[a].fz.max(0.0) * rc.radius(a) + rc.c[b].fz.max(0.0) * rc.radius(b)) * 0.5 * mu;
+            let grip = (rc.c[a].fz.max(0.0) * rc.radius(a) * mu(a) + rc.c[b].fz.max(0.0) * rc.radius(b) * mu(b)) * 0.5;
             let t = (tq[a] + tq[b]) * 0.5;
             if t > 1.0 {
                 m = m.min(grip / t);
             }
         }
         m.clamp(0.05, 1.0)
+    }
+
+    /// [FUN_14226cc70] local_14c: [FUN_1424034e0] 2.1 x (a front wheel's
+    /// brake force at full pedal + a rear wheel's) over the car's mass
+    /// ([FUN_142226990], with fuel), m/s^2 - here 1.05 x the four wheels'.
+    fn brake_cap(td: &crate::trackdrive::TrackDrive) -> f32 {
+        let Some((rc, _)) = td.rig.as_ref() else { return f32::INFINITY };
+        let tq = rc.brake_torques_full();
+        let f: f32 = (0..4).map(|k| if rc.radius(k) > 0.05 { tq[k] / rc.radius(k) } else { 0.0 }).sum();
+        let m = td.mass_kg();
+        if f > 0.0 && m > 1.0 { 1.05 * f / m } else { f32::INFINITY }
     }
 }
 

@@ -179,7 +179,7 @@ fn line(straight: f32, r: f32, arc: f32) -> Vec<Vec3> {
 
 fn ai_on(line: &[Vec3], camber: f32, car: CarAi) -> GameAi {
     let n = line.len();
-    let pay = Payload { radius: vec![100.0; n], camber: vec![camber; n], grade: vec![0.0; n], grip: vec![1.0; n] };
+    let pay = Payload { radius: vec![100.0; n], camber: vec![camber; n], grade: vec![0.0; n], grip: vec![1.0; n], side_n: vec![99.0; n], side_m: vec![99.0; n] };
     let mut g = GameAi::new(car, pay);
     g.push = 1.0;
     g.index(line);
@@ -194,8 +194,10 @@ fn aidrvxc_target_speed() {
         let g = ai_on(&l, cam, car.clone());
         // mid-arc
         let d = 400.0 + r * 1.0;
-        let rr = g.radius(&l, d);
+        let rr = g.radius3(&l, d);
         assert!((rr - r).abs() < 0.01 * r, "radius {rr} vs {r}");
+        // what the corner speed reads (the payload's 100 m with EVOVIEW_AI_PAY_RADIUS)
+        let rr = g.radius(&l, d);
         let v = 30.0;
         let want = g_push(g_corner(rr as f64, car.lat_g(v) as f64, cam as f64), 1.0, speed_k() as f64);
         close(g.corner(&l, d, car.lat_g(v), false), want, "target speed");
@@ -228,7 +230,11 @@ fn aidrvxc_brake_run() {
                 best = Some((vc, d));
             }
             let lat = g_lat(rr, vs, 0.0);
-            let dec = if mu <= lat { 0.0 } else { (mu * mu - lat * lat).sqrt() / mu * car.brake_g as f64 * 9.806 * 0.7 };
+            // [FUN_1423b1740] without a curve: sqrt(push) x caps[7] (push x
+            // 1.5, the loader's global +0xd4) x grip x acceleration_G_braking;
+            // x 9.806 x the brake multiplier 0.7 (no brake_hint)
+            let caps7 = if fixes().brake_scale { 1.5 } else { 1.0 };
+            let dec = if mu <= lat { 0.0 } else { (mu * mu - lat * lat).sqrt() / mu * caps7 * car.brake_g as f64 * 9.806 * 0.7 };
             vs -= dec.max(0.0) * (ds / vs);
             d += ds;
         }
@@ -257,6 +263,75 @@ fn aidrvxc_brake_run() {
     assert!(b.0 < 40.0, "{b:?}");
 }
 
+/// The capabilities' braking multipliers and the brake multiplier as the
+/// 20261209 loader sets them (0x1424cb84d..0x1424cb99b).
+#[test]
+fn aidrvxc_brake_factors() {
+    let f = fixes();
+    // no hint: 0.7, never capped
+    let c = CarAi { brake_mult: 0.7, hint: false, ..CarAi::fallback() };
+    assert_eq!(c.brake_mult_eff(), 0.7);
+    // a hint above 0.93 (the M4 GT3's 1.142) is capped; one below is kept
+    let m4 = CarAi { brake_mult: 1.142, hint: true, brake_curve: vec![(26.0, 7.6), (60.0, 28.0)], ..CarAi::fallback() };
+    assert_eq!(m4.brake_mult_eff(), if f.hint_cap { 0.93 } else { 1.142 });
+    let low = CarAi { brake_mult: 0.8, hint: true, ..CarAi::fallback() };
+    assert_eq!(low.brake_mult_eff(), 0.8);
+    // caps[7]: push x 0.9 with the curve, push x 1.5 without; x sqrt(push) x grip
+    for &(push, grip) in &[(1.0f32, 1.0f32), (0.9, 0.98), (0.8, 1.02)] {
+        let want = |k: f64| if f.brake_scale { (push as f64).sqrt() * push as f64 * k * grip as f64 } else { 1.0 };
+        close(m4.brake_k(push, grip), want(0.9), "caps[7] with a curve");
+        close(c.brake_k(push, grip), want(1.5), "caps[7] without");
+    }
+    println!("brake factors: {f:?}; M4 GT3 at 53 m/s plans {:.2} g (curve {:.2} g)",
+        m4.brake_decel(53.0) * m4.brake_k(1.0, 1.0) * m4.brake_mult_eff() / G, m4.brake_decel(53.0) / G);
+}
+
+/// The steering's aim curve [FUN_1423b26d0], as the decompile writes it
+/// (f64): h00 = (2t^3 - 3t^2) + 1, h01 = 3t^2 - 2t^3, h10 = (t^3 - 2t^2) +
+/// t, h11 = t^3 - t^2; tangents normalised x k x |P1 - P0| and x (1 / k)
+/// x |P1 - P0|.
+#[test]
+fn aidrvxc_hermite() {
+    let game = |p0: [f64; 3], p1: [f64; 3], t0: [f64; 3], t1: [f64; 3], t: f64, k: f64| -> [f64; 3] {
+        let d = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt();
+        let n0 = 1.0 / (t0[0] * t0[0] + t0[1] * t0[1] + t0[2] * t0[2]).sqrt();
+        let n1 = 1.0 / (t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]).sqrt();
+        let a = t * 3.0 * t;
+        let b = (t + t) * t;
+        let c = t * t * t;
+        let h11 = c - t * t;
+        let bt = b * t;
+        let h01 = a - bt;
+        let h00 = (bt - a) + 1.0;
+        let h10 = (c - b) + t;
+        let mut o = [0.0; 3];
+        for i in 0..3 {
+            o[i] = t0[i] * n0 * k * d * h10 + h00 * p0[i] + h01 * p1[i] + n1 * t1[i] * (1.0 / k) * d * h11;
+        }
+        o
+    };
+    let v = |a: [f64; 3]| Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32);
+    let cases = [
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 20.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
+        ([1.0, 0.5, -2.0], [8.0, 0.2, 17.0], [0.1, 0.0, 1.0], [0.6, 0.0, 0.8]),
+        ([100.0, 3.0, 50.0], [90.0, 3.5, 75.0], [0.0, 0.0, 2.0], [-0.9, 0.05, 0.4]),
+    ];
+    for (p0, p1, t0, t1) in cases {
+        let d = (v(p1) - v(p0)).length();
+        let got = hermite(v(p0), v(p1), v(t0), v(t1), d, HERMITE_T, HERMITE_K);
+        let want = game(p0, p1, t0, t1, HERMITE_T as f64, HERMITE_K as f64);
+        for i in 0..3 {
+            close(got[i], want[i], "hermite aim");
+        }
+        // the ends: t = 0 the car, t = 1 the line point
+        assert!((hermite(v(p0), v(p1), v(t0), v(t1), d, 0.0, HERMITE_K) - v(p0)).length() < 1e-4);
+        assert!((hermite(v(p0), v(p1), v(t0), v(t1), d, 1.0, HERMITE_K) - v(p1)).length() < 1e-3);
+    }
+    // straight ahead on a straight line: 2/3 of the way, no sideways
+    let a = hermite(Vec3::ZERO, Vec3::new(0.0, 0.0, 30.0), Vec3::Z, Vec3::Z, 30.0, HERMITE_T, HERMITE_K);
+    assert!(a.x.abs() < 1e-4 && a.z > 15.0 && a.z < 25.0, "{a:?}");
+}
+
 fn pkg_path() -> std::path::PathBuf {
     crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
 }
@@ -277,7 +352,7 @@ fn aidrvxc_pkg() {
     g.index(&pts);
     // the three-point radius against the payload's own where the line turns
     let mut ratios: Vec<f32> = (0..pts.len()).step_by(5).filter(|&j| pay.radius[j] < 300.0)
-        .map(|j| g.radius(&pts, g.s[j]) / pay.radius[j]).collect();
+        .map(|j| g.radius3(&pts, g.s[j]) / pay.radius[j]).collect();
     ratios.sort_by(|a, b| a.total_cmp(b));
     let med = ratios[ratios.len() / 2];
     println!("  three-point / payload radius (payload < 300 m, {} points): median {med:.3}, 10% {:.3}, 90% {:.3}",
