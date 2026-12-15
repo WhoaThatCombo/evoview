@@ -219,6 +219,12 @@ Earlier curves (EVO player settings: gain 1.0, damper gain 0.1; force = device f
 
 The aligning torque builds linearly, peaks at the front tyres' peak slip (MX-5 ~5.5 deg) and falls ~20 % by 9 deg (60 km/h) / ~35 % (120 km/h); in a power slide the rack follows the front slip angle's sign, so as the rear steps out it pulls toward counter-steer and lightens as the fronts saturate; spun past 90 deg body slip the forward velocity turns negative and the Dec reverse fade drops it to a quarter (the game would too). The rim offset barely moves the cornering curves (it shifts the Fx arm: MX-5 rack under throttle -211 vs -279 N m at the slide's start). Needs a real wheel: the AMG GT 63's weight against its DW peers now that its axis is the game's, the 1 s fade-in after a reset, the absolute level (most cars clip at the peak with ffb_gain 1.0, as players report; the chain's normalisation is the game's, so this stands or falls with the rack torque), kerb and impact edges now unslewed as in the game, the damping now resisting the wheel (x3-4 stronger), and the reverse fade's feel. Added 2026-12-14 (ffbxc): the strut / strut multilink / multilink-new cars over bumps and kerbs with the axis now on the right bodies (the steady force barely moves, the transients do), a blistered tyre's new thump, and the rack stop held against a sliding car at full lock.
 
+## AI driver
+
+| System | Status | Notes |
+|---|---|---|
+| Offline AI driver (AIDriverEvo) | partial | The game's steering (FUN_142846e00 [FUN_142278940]: look-ahead max(0.665 v, 5) m, asin bearing x 7 / (0.028 W), PID kp 0.67 x steer_gain / kd 0.03, +-0.9, the front tyres' slip window, rate limit), target speed ([FUN_14226f070]: three-point radius 0.1 v + 2 m on, sqrt(R g (mu(v) grip + tan camber)) x sqrt(push^1.7 x 0.95)), braking run ([FUN_14226cc70]: brake = (v - target) x 0.55) and throttle ([FUN_142274df0]: 1.5 x speed error, 0 while braking) from the car's .aicardata and the line's payloads: src/aidrv.rs, on with EVOVIEW_AI=game (default: evoview's line driver, unchanged). Full transcription, simplifications and lap times: docs/AI_PARITY.md. Cross-check `cargo test --release aidrvxc -- --include-ignored --nocapture` |
+
 ## Checks (M4 GT3, Imola pad test)
 
 | | before | after |
