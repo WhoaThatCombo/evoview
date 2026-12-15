@@ -6122,7 +6122,9 @@ impl RigCar {
         let zones = [z[0], z[1], z[2], z[3]];
         let mut out = [(Vec3::ZERO, Vec3::ZERO); 2];
         for (i, w) in m.wings.iter().enumerate() {
-            if w.has_gh() {
+            // EVOVIEW_RIG_AERO_LIVE=0 (diagnostic): every height stays at the
+            // setup's (h0), the maps read as if the car never moved
+            if w.has_gh() && !aero_static() {
                 if let Some(h) = cp.as_ref().and_then(|cp| self.over_contacts(cp, w.pos)) {
                     self.aero_hs[i] = h;
                 }
@@ -6149,7 +6151,7 @@ impl RigCar {
             // heights, mm, less 4 x the standing water at the point's wheel;
             // with four points each pair averaged
             let wet = crate::rain::track_wetness() > 0.0;
-            if let Some(cp) = cp.as_ref() {
+            if let Some(cp) = cp.as_ref().filter(|_| !aero_static()) {
                 for i in 0..np {
                     if let Some(h) = self.over_contacts(cp, m.pts[i]) {
                         let water = if wet && i < 4 { crate::rain::patch_wetness(cp[i].x, cp[i].z).clamp(0.0, 1.0) } else { 0.0 };
@@ -6586,9 +6588,6 @@ fn fuel_tank_on() -> bool {
     *V.get_or_init(|| crate::envc::var("EVOVIEW_FUEL_TANK").map_or(true, |v| v != "0"))
 }
 
-/// The body maps at the setup's ride heights only, with
-/// EVOVIEW_RIG_AERO_LIVE=0. The game samples them at the live heights
-/// (aero_heights, above) every step.
 fn hub_mass_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::carphys::ride_old() || crate::envc::var("EVOVIEW_RIDE_HUB_OLD").is_ok_and(|v| v != "0"))
@@ -6614,6 +6613,10 @@ fn aero_game_log() -> bool {
     *V.get_or_init(|| crate::envc::var_os("EVOVIEW_AERO_GAME_LOG").is_some())
 }
 
+/// EVOVIEW_RIG_AERO_LIVE=0 (diagnostic): the wings' and body maps' heights
+/// held at the setup's (h0) in the aero step (aero_game), and in the old
+/// path (EVOVIEW_AERO_XC_OLD=1) the static figures. The game reads them at
+/// the live heights over the contacts every step (FUN_14253c350).
 fn aero_static() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_RIG_AERO_LIVE").is_ok_and(|v| v == "0"))
