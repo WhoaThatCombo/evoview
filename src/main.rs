@@ -78,6 +78,7 @@ mod bench;
 mod submit;
 mod perf;
 mod carsound;
+mod soundzone;
 mod load;
 mod parts;
 mod numbers;
@@ -1788,6 +1789,8 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             let mut driver = driver.expect("--wav needs the racing-line driver");
             let evs = scene.car.fx.as_ref().map_or(Vec::new(), |f| f.actor.audio_events.clone());
             let mut s = carsound::CarSound::new(pkg, car_id, &evs, Some(std::path::Path::new(&wav))).expect("sound");
+            s.set_track(pkg, track);
+            s.set_backfire(scene.car.fx.as_ref().and_then(|f| f.backfire.clone()));
             let dt = s.fmod.block_seconds();
             let mut t = 0.0f32;
             let onboard_ear = crate::envc::var("EVOVIEW_DRIVE_WAV_ONBOARD").map_or(false, |v| v == "1");
@@ -1888,10 +1891,12 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
                     s.update_ai(&r.sound_cars(), f.cam_pos, dt);
                 }
                 s.contacts_from(&td);
+                s.reflections_from(&td);
                 s.update(&f, dt);
                 t += dt;
             }
             println!("drive sound: {} hit / scrape event(s) started", s.hits_started);
+            println!("drive sound: {} backfire(s) launched", s.backfires());
             s.stop_all();
             s.fmod.release();
             println!("drive sound: {wav} ({secs:.0} s)");

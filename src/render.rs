@@ -2836,9 +2836,17 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut car_snd_job = match (opts.track_drive.as_ref(), opts.pkg.as_ref()) {
         (Some(td), Some(pkg)) if crate::envc::var_os("EVOVIEW_NO_SOUND").is_none() => {
             let evs = car.fx.as_ref().map_or(Vec::new(), |f| f.actor.audio_events.clone());
-            let (pkg, model) = (pkg.clone(), td.slot.model.clone());
+            let bf = car.fx.as_ref().and_then(|f| f.backfire.clone());
+            let (pkg, model, track) = (pkg.clone(), td.slot.model.clone(), opts.track_id.clone());
             std::thread::Builder::new().name("car sound".into()).spawn(move || {
-                SendSnd(crate::perf::time("init: car sound", || crate::carsound::CarSound::new(&pkg, &model, &evs, None)))
+                SendSnd(crate::perf::time("init: car sound", || crate::carsound::CarSound::new(&pkg, &model, &evs, None)).map(|mut s| {
+                    // the track's sound zones, the backfire's state machine
+                    if let Some(t) = track.as_deref() {
+                        s.set_track(&pkg, t);
+                    }
+                    s.set_backfire(bf);
+                    s
+                }))
             }).ok()
         }
         _ => None,
@@ -5533,6 +5541,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                             let _t = crate::bench::cpu("car sound");
                             s.contacts_from(td);
+                            s.reflections_from(td);
                             s.update(&f, dt);
                         }
                         // A follow camera overrides the fly camera rather than

@@ -27,6 +27,10 @@ Switches (each `=0` restores the old behaviour):
 | EVOVIEW_SND_START | `ignition` / `starter` from the game's state machine on the rig's start flags, and the 20261209 gear gate (gear 0, no gear pulse until both read 2); 0 = ignition 1 (EVOVIEW_SND_IGN), no starter, no gate |
 | EVOVIEW_SND_HITS | the six-slot event:/damage/hit pool fed from the rig's wall and car contacts (hits and scrapes) |
 | EVOVIEW_SND_BOTTOMING | the wheels' `bottoming` input from the rig's floor-box contacts (front / rear, 1 / 15 s) |
+| EVOVIEW_SND_ZONES | the track's sound zones (soundzone.rs): ambient zone events (track_ambience, crowds, swooshes) at the listener by the game's volume law, the reverb / underpass snapshots at the car with snap_reverb_level / snap_underpass_level, and in the cockpit the exterior engine at the zone's volume (after a 0.4 s hold once the engine runs, and only with ignition and starter at 2); 0 = the 2D track_ambience bed, no snapshots |
+| EVOVIEW_SND_REFLECT | two more exterior engine instances at the wall the car's left / right ray meets (cockpit only), volume max(clamp(1 - d / 5) x 0.7, 0.1) smoothed at 0.9 /s; reach EVOVIEW_SND_REFLECT_LEN (5 m) |
+| EVOVIEW_SND_BACKFIRE | the backfire event's backfire_type from the game's BackFireLog state machine and the car's audio_backfire_type_N_probability; 0 = type 1 always |
+| EVOVIEW_SND_AI_GATE | opponents' engines: the game's gate (rank <= 6 among all cars by distance from the listener, under 2000 m, stopped at once); 0 = nearest 5 within 300 m with hysteresis |
 
 Measuring aids (no effect unless set): EVOVIEW_SND_SOLO=engine|wheels|
 brakes|wind|parts|ambience|hits (one layer heard), EVOVIEW_SND_SET=name=value,
@@ -50,7 +54,7 @@ AudioManager S FUN_141b8ee90) holds:
 
 | event | game | evoview before | evoview after | status | evidence |
 |---|---|---|---|---|---|
-| engine_ext, engine_int | 2 instances (+0x00 / +0x30) plus 2 more engine instances (+0x10 / +0x20) placed at the left / right wall reflection when onboard | ext + int | same | reflections not ported (open: the ray's length - the physics world's ray query, vtable+8 with 0x20 - is not known, and evoview has wall segments but no ray query of the game's) | S FUN_141b9fea0 / D FUN_141d799b0: only for the listener's car on an interior or hood camera, rays from the body (state+0x2d4) along the car's right axis and its negation (S FUN_142258e80 / D FUN_14249f0b0); per side hit at distance d the instance gets the engine's inputs, a local offset of +-d, volume max(clamp(1 - d/5, 0, 1) x 0.7, 0.1) smoothed (FUN_141b9e340), and the exterior engine x 0.7; D adds a path-length / speed-of-sound delay (FUN_141d78ba0, DAT_14671c9bc) and the fade-in; audioengine.audioenginedata raycastVolumeFactor 0.7 |
+| engine_ext, engine_int | 2 instances (+0x00 / +0x30) plus 2 more engine instances (+0x10 / +0x20) placed at the left / right wall reflection when onboard | ext + int | same | ported (EVOVIEW_SND_REFLECT): the two instances, the rays against evoview's wall outlines (2D segments with a height range) whose height overlaps the car's, the volume law and the 0.9 /s smoothing (rate CarAudio +0x1dc / +0x1e4 = 0x3f666666 from the ctor thunk_FUN_141b98ea0), the instance at the car + d along its ray. Open: the ray's length (the audio RayCaster's own; 5 m here, EVOVIEW_SND_REFLECT_LEN), the ray mask 0x20 (which colliders count), the exterior engine x 0.7 (only reached on a hood camera, which evoview has not), D's delay and fade-in, and the instances' event (taken as engine_ext: they get the engine's inputs, FUN_141b9f290) | S FUN_141b9fea0 / D FUN_141d799b0: only for the listener's car on an interior or hood camera, rays from the body (state+0x2d4) along the car's right axis and its negation (S FUN_142258e80 / D FUN_14249f0b0); per side hit at distance d the instance gets the engine's inputs, a local offset of +-d, volume max(clamp(1 - d/5, 0, 1) x 0.7, 0.1) smoothed (FUN_141b9e340), and the exterior engine x 0.7; D adds a path-length / speed-of-sound delay (FUN_141d78ba0, DAT_14671c9bc) and the fade-in; audioengine.audioenginedata raycastVolumeFactor 0.7 |
 | wheel_ext, wheel_int | one per wheel (lists +0xd8 / +0xc0, index at event+0x90 / D +0x98), each at its wheel matrix | one each, at the car | one per wheel at its hub | ported | S FUN_141ba0ca0 / D FUN_141d7a8a0 |
 | brakes | one per wheel (list +0xf0) at its wheel | one at the car | one per wheel | ported | same |
 | wind (+0x60) | one; active only for the listener's car on an interior camera | always on | interior only | ported | S FUN_141ba1190 / D FUN_141d7add0: active = view[2] && view[3] |
@@ -60,10 +64,10 @@ AudioManager S FUN_141b8ee90) holds:
 | hit / scrape (pool +0x138, D +0x148, event:/damage/hit) | six instances (the car-audio init loops 6 times on "event:/damage/hit"); each physics contact goes through VehicleSystem's collision event (S 0x1409ecec0, D FUN_140a67950) to AudioManager S FUN_141b87c40 to S FUN_141b9cd10 (see 2. Hits) | none | the pool, fed from the rig's wall contacts (walls()), car contacts (TrackDrive::impact) and floor contacts | ported (EVOVIEW_SND_HITS) | S FUN_141b9cd10, FUN_141b9fd10, FUN_141b9e3f0; D FUN_141d78f80 |
 | gear_damage | event:/damage/gear_damage, gear_damage_level | none | none | not ported (no gear damage) | |
 | track_ambience | global, 2D (sunny / storm / rain_intensity / car_distance) | sunny = 1 | same | approximate | |
-| zone sounds (crowd_*, pitlane_alarm_*, swoosh, airport, heli, garage) | ZoneSoundData actors (actor component f125: zoneType 1 Ambient 0 / Reverb 1, bank 6, event 7, areaType 10 Sphere / Polygon, radius 11, scale 12, offset 13, maxVolume 14, zone 15, onlyFocusedCar 22, speedUpdate 23, useFading 24, isTrigger 27) in every shipped track's scene; AudioManager S FUN_141b8f550 runs them each frame: type 0 at the listener (volume S FUN_141ba2ea0, applied by FUN_141ba3b50), type 1 per car (or only the focused car) through FUN_141b9dab0 | none | none | not ported (open: FUN_141ba2ea0's volume law not transcribed; the zones need the scene's actor transforms) | scan of the kspkg scenes, see 8. |
+| zone sounds (crowd_*, pitlane_alarm_*, swoosh, airport, heli, garage) | ZoneSoundData actors (actor component f125: zoneType 1 Ambient 0 / Reverb 1, bank 6, event 7, areaType 10 Sphere / Polygon, radius 11, scale 12, offset 13, maxVolume 14, zone 15, onlyFocusedCar 22, speedUpdate 23, useFading 24, isTrigger 27) in every shipped track's scene; AudioManager S FUN_141b8f550 runs them each frame: type 0 at the listener (volume S FUN_141ba2ea0, applied by FUN_141ba3b50), type 1 per car (or only the focused car) through FUN_141b9dab0 | none | none | ported (EVOVIEW_SND_ZONES, soundzone.rs): every zone of the track's root scenes and the containers they place (one level; Eifel's Nurburgring ambience container in another track's folder is not read), the volume law transcribed (S FUN_141ba2ea0 / D FUN_141d80ed0 -> FUN_141d7f2f0: same law, zone frame), events created and started at the first volume > 0, never stopped, placed at the zone matrix, swoosh "speed" = car km/h. isTrigger zones (pitlane alarms) are not started (their trigger is elsewhere). The game keeps the last zone's volume in the car's flag (map order); here the largest | scan of the kspkg scenes, see 8. |
 | weather (rain / thunder / wind_intensity) | global event | none | none | not ported (dry only) | |
 | traffic engines | event:/traffic/traffic_cars/engine_cyl4/5/6/8/truck, TrafficEngineEnum | none | none | not ported (free roam only) | D FUN_141d7d480 |
-| opponents | each car its own CarAudio: engine played when it is the listener's car or within 2000 m (+0x214 S / +0x224 D < DAT_1434c2804 = 2000.0) and not (+0x210 S / +0x220 D > 6 and no hood view); wheel_ext for a car that is not the listener's only within 1000 m (2 x +0x214 < 2000) and with +0x210 <= 0; engine gain 0.85 on an interior camera (x 0.5 hood) x volume type 4, on an exterior camera x (1 - min(max(+0x16c - 1, 0), 6) / 6 x 0.35); smoothed with +0x218 / +0x21c | nearest 5 within 300 m, engine_ext only | same set, x 0.85 x opponent volume | partly (open: who writes +0x210 / +0x16c - a rank or a count - not found, so the 6-car and 35 % rules are not ported) | S FUN_141b9f5b0, FUN_141ba0ca0, FUN_141b9bc60, FUN_141b9a990; D FUN_141d785e0 |
+| opponents | each car its own CarAudio: engine played when it is the listener's car or within 2000 m (+0x214 S / +0x224 D < DAT_1434c2804 = 2000.0) and not (+0x210 S / +0x220 D > 6 and no hood view); wheel_ext for a car that is not the listener's only within 1000 m (2 x +0x214 < 2000) and with +0x210 <= 0; engine gain 0.85 on an interior camera (x 0.5 hood) x volume type 4, on an exterior camera x (1 - min(max(+0x16c - 1, 0), 6) / 6 x 0.35); smoothed with +0x218 / +0x21c | nearest 5 within 300 m, engine_ext only | same set, x 0.85 x opponent volume | ported (EVOVIEW_SND_AI_GATE): +0x210 is a distance rank - FUN_140b50790 (setters S FUN_141b8bed0 distance, FUN_141b8bfc0 rank) sorts every car by distance from the listener and numbers them 0, 1, 2 ... (cars of the focused car's group first; the others 0, 1, 2 then 100 - all one group here). +0x16c (D +0x17c) is written only by the CarAudio ctor (0 at S 0x141b98fbf / D 0x141d6ea55): the 35 % term is 1 - max(-1, 0) / 6 x 0.35 = 1, dead code. Open: the volume smoothing FUN_141b9a990 (+0x218 / +0x21c) and the wheel_ext gate for opponents | S FUN_141b9f5b0, FUN_141ba0ca0, FUN_141b9bc60, FUN_141b9a990; D FUN_141d785e0 |
 | GUI, music, comms | gui bank, music VCA | none | none | not needed | |
 
 ## 2. Parameters
@@ -89,7 +93,7 @@ physics car (S FUN_142223700). Units as sent.
 | ignition / starter | view bytes [5] / [6], written only by the state machine D FUN_141d730b0 = S thunk_FUN_141b9ba50 (a whole-exe store scan of D finds no other writer), run each frame from the engine update on state+0x2c0's flags (bit 0 starter cranking engine+0x380, bit 1 live = ignition on && rpm > EngineData minimum, bit 2 ignition on engine+0x468 / D +0x46c; S FUN_142223700's lambdas, _Do_call 142219120 / 110 / 130) and last frame's flags (+0x180 S / +0x190 D): starter 2 live, 1 cranking, 3 for 0.1 s after a death or a let-go, then 0; ignition 0 off, 1 for 0.1 s after on, 2 | ignition 1 (EVOVIEW_SND_IGN), starter unset | the state machine on the rig's flags (RigCar::sound_start) | ported (EVOVIEW_SND_START) | D FUN_141d730b0, FUN_141d785e0 (0.1 = DAT_143481004) |
 | torque | state+0x290 = car+0x1928 = drivetrain+0x1250 = (w_e - w_e') x (engine + clutch inertia) gear^2 / dt x gear, sent raw (no clamp in code; FMOD's range -200..200 clamps). Zeroed out of gear (S FUN_1422df260 / FUN_1422dee80), held while the step is skipped, 0 without a torsion | engine load % | the rig's Torsion::torque (the same expression in the same step) | ported (EVOVIEW_SND_DRIVELINE) | S FUN_1422dff90, FUN_141b9f290; D FUN_141d782a0 (+0x2234) |
 | drivetrain_speed | state+0x724 = abs(FUN_1422e1cf0(drivetrain)) = abs(shaft +0x2b0 speed, the double at +0x70 + 0x60 idx); the ctor S FUN_1422e2160 sets +0x2b0 = 1, the gearbox output shaft (inertia at the driven wheels' speed), rad/s raw (FMOD 0..300, default 150) | km/h | abs(the driven wheels' drive-weighted mean spin), rad/s | ported (EVOVIEW_SND_DRIVELINE) | S FUN_1422e1cf0, FUN_141b9f290 (+0x550); D +0x223c = state+0x6bc |
-| backfire_type | (float) int CarAudio +0x228 (D +0x238): S thunk_FUN_141b9e930 copies it from its config +0xc, filled by S thunk_FUN_1409f69e0 from the car presenter's backfire state (presenter+0x10 -> +0x4c8 -> +0x60, S thunk_FUN_140c99b10) through AudioManager S FUN_141b8efa0. The backfire state machine ("BackFireLog: launch OK / KO", S 0x141b916b0) stores the type it launched (1..5, 0 when the per-type probability roll knocks it out) at +0x5c | 1 | 1 | open: the presenter's +0x60 is not traced to a writer; evoview runs the backfire state only in the particle path | S FUN_1409f69e0, FUN_141b9e930, 0x141b916b0 |
+| backfire_type | (float) int CarAudio +0x228 (D +0x238) = the CarExhaustBackFireData runtime object's +0x60, the type playing: written only by S FUN_141b92280 (D FUN_141d65160) - when its timer +0x64 is out and a type is launched (+0x5c): +0x60 = it, +0x48 = 1 + U(-variation, variation), +0x64 = time; the timer runs down at dt x +0x48 x the state's rate (3 on the gas, else 1); idle, FUN_141b916a0 resets +0x30, +0x5c, +0x60 every frame. Launches by the state machine (see 8b.) | 1 | 1 | ported (EVOVIEW_SND_BACKFIRE) | S FUN_1409f69e0, FUN_141b9e930, 0x141b916b0 |
 | gearbox_compressor, current_gear_ratio | 0 | unset (0) | same | done | |
 | step | set apart on the 4 engine events (S FUN_141b9cc70) | unset | same | open | |
 | engine_distance, Distance, wheel_ext_distance | not in EngineEnum: FMOD's own distance | set to the camera distance | same | harmless | probe |
@@ -120,7 +124,7 @@ stock car of the three sets it, so the target directly).
 | inflation | 1 - puncture (2 for a pulse on a jump >= 0.5) | unset (event default 0) | 1 | ported |
 | puddle_level | rain - smoothed rain (0 dry) | unset (default -1) | 0 | ported |
 | bottoming | 1 while CarAudio +0x24c (wheels 0 / 1) / +0x250 (2 / 3) > 0: S FUN_141b9cd10 sets the front one (contact point z >= 0 in the car's frame) or the rear one to 1 on a floor contact (collider group 1, not the body's collider); they fall at 15 /s (FUN_141ba0ca0), so 1 for 1/15 s | unset (0) | from the rig's floor-box contacts closing in | ported (EVOVIEW_SND_BOTTOMING) |
-| wheel_dirt, susp_damage_level, rain_level, marbles_level, is_on_marbles, surface_status | state +0x3a4[i] (filled from the wheel object's double at tyre+0x2d8, Sept car+0x2020 + i x 0x1248; meaning not identified), +0xa60[i] (suspension damage, vtable+0x90), +0x9f0[i], +0x7e8 + 0x38 i, +0xa00[i], 0 | unset (0) | same | open (dirt: its source field is not identified; the others need rain / marbles / damage models) |
+| wheel_dirt, susp_damage_level, rain_level, marbles_level, is_on_marbles, surface_status | state +0x3a4[i] (filled from the wheel object's double at tyre+0x2d8, Sept car+0x2020 + i x 0x1248; meaning not identified), +0xa60[i] (suspension damage, vtable+0x90), +0x9f0[i], +0x7e8 + 0x38 i, +0xa00[i], 0 | unset (0) | same | open (dirt: state +0x3a4[i] has no writer in the audio fill that reads a tyre field we could map; the doubles at tyre+0x2d8 found by store scans are ODE joint code, and the game's dirt is a separate system - GameCar sendDirtStatusUpdate, CarShadingGlobalSetting tyre_dirt_curve - not traced to the sound; the others need rain / marbles / damage models) |
 | brakes: brake_position, wheel_angular_speed, speed, abs, disc_temp | per wheel; abs (state+0xaf5) and disc_temp (state+0x9b0[i], C) only for the listener's car | one event, car speed / radius, no disc_temp | per wheel abs(w_i), disc_temp from the rig's brake heat model | ported: the brake events are silent at disc_temp 0 (before: -180 dBFS solo; EVOVIEW_SND_SET=disc_temp=600: -44 dBFS, 91 % of it 2.5-8 kHz) |
 
 Round robin: the game updates one wheel's three events per frame (+0x2f0
@@ -139,7 +143,7 @@ wheel_ext otherwise.
 | gearbox | throttle (audio), gear index, up, dn, compressor 0, gear damage (state+0x748) | pedal, gear number | audio throttle, index | ported (damage open) |
 | transmission | throttle, torque, drivetrain_speed, rpms, gear, up, dn (S FUN_141ba06c0: torque = state+0x290, drivetrain_speed = state+0x724, as the engine) | pedal, load %, km/h | audio throttle, index; torque / drivetrain_speed the engine's (EVOVIEW_SND_DRIVELINE) | ported |
 | turbo | boost, bov, throttle, step 0, rpms | bar, pedal | ratio, game bov, audio throttle | ported |
-| backfire | backfire_type, rpms, throttle, limiter, boost, launch_control (+ the BackFireLog state machine) | type 1, pedal | audio throttle / limiter, LC | partly |
+| backfire | backfire_type, rpms, throttle, limiter, boost, launch_control (+ the BackFireLog state machine) | type 1, pedal | audio throttle / limiter, LC | type ported (EVOVIEW_SND_BACKFIRE); the visual launch (+0x68) still evoview's own particle trigger |
 | horn / indicators | byte +0x244 / +0x247 | horn key | same | done |
 
 ### Globals (GlobalParametersEnum; AudioManager S FUN_141b8fc00)
@@ -148,7 +152,7 @@ wheel_ext otherwise.
 |---|---|---|---|
 | time_of_day, rain_intensity, wind_intensity | weather (S FUN_141b90970) | none | not ported |
 | scale_global | camera / pause scale (S FUN_141b8fda0 / FUN_141b90470) | none | open |
-| snap_reverb_level, snap_underpass_level | GlobalParametersEnum 7 / 8, set by S FUN_141b8f550 to the largest volume of the zones of kind (node +0xcc) 7 / 8 this frame (AudioManager_141b8fc00); the snapshots snapshot:/snap_reverb / snap_underpass follow them. Zones of those kinds ship in every track (imola: 1 reverb, 2 underpass; eifel 6 underpass) | none | not ported (with the zones) |
+| snap_reverb_level, snap_underpass_level | GlobalParametersEnum 7 / 8, set by S FUN_141b8f550 to the largest volume of the zones of kind (node +0xcc) 7 / 8 this frame (AudioManager_141b8fc00); the snapshots snapshot:/snap_reverb / snap_underpass follow them. Zones of those kinds ship in every track (imola: 1 reverb, 2 underpass; eifel 6 underpass) | none | ported (EVOVIEW_SND_ZONES; the names from master_bank.bank - FMOD lists no global parameter descriptions here, set by name) |
 
 ## 3. 3D
 
@@ -158,7 +162,7 @@ wheel_ext otherwise.
 | event attributes | car matrix (state+0x14) with car velocity (state+0x2c8); wheels at their wheel matrices | car (+0.5 m up) | wheels at hubs | ported |
 | interior / exterior | view: [2] listener's car, [3] interior camera (mode not 3, 5, 6, 12), [4] hood (mode 2, sub 2); engine_int when [2] && [3] && ![4]; engine_ext otherwise, x 0.5 on the hood | onboard follow / cockpit cams | same | hood factor open |
 | exterior engine volume | rise / fall smoothed (+0x21c = 5, +0x218) of 0.85 when not the listener's car x opponents factor (up to -35 % with few cars) x 0.7 per wall hit | 1 | player 1, opponents 0.85 | partly |
-| attenuation | the events' own (FMOD distance); opponents gated at 2000 m (DAT_1434c2804) and by +0x210 > 6 (see 1. opponents) | events' own; 5 nearest in 300 m | same | open (+0x210's writer) |
+| attenuation | the events' own (FMOD distance); opponents gated at 2000 m (DAT_1434c2804) and by +0x210 > 6 (see 1. opponents) | events' own; 5 nearest in 300 m | same | ported (EVOVIEW_SND_AI_GATE) |
 | fade-in | every setVolume x +0x268 (smoothstep fade on spawn) | none | none | open (cosmetic) |
 
 ## 4. Mixer
@@ -170,7 +174,7 @@ wheel_ext otherwise.
 | main volume | kept at AudioManager +0x284, not a VCA | EVOVIEW_VOLUME 0.25 (live), 1 (renders) | same | evoview's own master |
 | opponent volume | kept at +0x288 | 1 | x opponent setting | ported by name (reader of +0x288 not traced) |
 | pause / menu | mute flag +0x290 zeroes tyres, parts, wind, engineINT, engineEXT, environment, bodywork, damage VCAs | none | none | not needed |
-| buses / snapshots | bus:/reverbs/, snapshot:/snap_reverb, snapshot:/snap_underpass | none | none | not ported (zones) |
+| buses / snapshots | bus:/reverbs/, snapshot:/snap_reverb, snapshot:/snap_underpass | none | none | ported (EVOVIEW_SND_ZONES: the snapshots started by their zones, driven by the two globals) |
 | system | audioengine.audioenginedata: max_channel 256 -> setSoftwareChannels(256); Studio initialize(2048, LIVEUPDATE, 3D_RIGHTHANDED + VOL0_BECOMES_VIRTUAL 0x20004); studio update period = update_interval 10 ms; software format from the device; raycastVolumeFactor 0.7 (S near line 6874828) | 512 virtual, 64 real voices, no vol0 flag | 256 real, 2048 virtual, vol0 virtual (EVOVIEW_SND_SYS) | ported (LIVEUPDATE and the 10 ms period not: evoview updates per frame / per offline block) |
 | output | the player's device, FMOD's default mixer | default device / WAV writer | same | done |
 
@@ -432,3 +436,145 @@ and a-newob_ / b-oldob_ (cockpit) for the three cars - the first 3 s and
 game's?), 11-15 s (the wall hits and the grass: hit level against the
 game's, and the M4's bottoming in a-newob-wheels_), and the whole drive
 for the torque input's effect on the engine (a-new-engine_ / b-old-engine_).
+
+## 9. Round 3: zones, snapshots, reflections, backfire type, opponents (branch parity-sound3)
+
+### Zones (soundzone.rs; S FUN_141b8f550, D FUN_141d60f10)
+
+Each frame the AudioManager update (S ksAudio__AudioManager_141b8e4c0)
+clears every car's zone flag (FUN_141b9dab0(car, 0, 0), D FUN_141d76140)
+and walks the zone map (manager +0x60):
+- type 0 (ambient): volume at the listener, set on the event (S
+  FUN_141ba3b50 / D FUN_141d81070); every zone event is placed at its
+  zone's matrix each frame with zero velocity (S FUN_141ba3b90).
+- type 1 (snapshot): onlyFocusedCar -> the focused car only (CarAudio
+  +0x22c), else every car; volume at the car's position; > 0 and no hood
+  camera (FUN_141b9ca90: +0x230 == 2 && +0x234 == 2) sets the flag with
+  that volume (+0x2d8 S, +0x2f0 D). Kind (zone node +0xcc) 7 for
+  "snapshot:/snap_reverb", 8 for "snapshot:/snap_underpass" (S
+  FUN_141b8deb0); the largest volume of each kind goes to globals 7 / 8
+  (AudioManager_141b8fc00, D FUN_141d61880, which also keeps them at
+  manager +0x5e0 / +0x5e4) - in the bank snap_reverb_level and
+  snap_underpass_level. D adds: with no focused car (+0x198 == 0) and
+  +0x5dc set the zones are evaluated at the listener.
+- the volume law (S FUN_141ba2ea0, D FUN_141d80ed0 / FUN_141d7f2f0, the
+  same in the zone's frame) is in soundzone.rs's header; cross-checked
+  in `soundxc_zone_volume`. The function also starts the event (timeline
+  0, FUN_141b94960) when the volume is > 0, the zone is not a trigger
+  and it is not playing; nothing stops it.
+- swoosh zones (speedUpdate) get "speed" = the focused car's speed x 3.6
+  (S FUN_141ba3be0 via FUN_141b90470, 0x14096aeef) when the session state
+  (+0x670 -> +0x24) is 2, else 0 - taken as always 2 here.
+
+The car's flag and the engine (S FUN_141b9f5b0 / D FUN_141d785e0):
+running = live flag || (state +0x10 == 0 && +0xc1c S / +0xaec D == 0);
+on its rising edge (last frame's at +0x18c S / +0x19c D) a timer (+0x184
+S / +0x194 D) = 0.4 s; while it runs the zone and reflection flags are
+cleared, and in the cockpit until ignition == 2 and starter == 2. With
+the flag set on an interior camera (no hood) the EXTERIOR engine is
+active and its volume is the zone's volume, unsmoothed: in a reverb or
+underpass zone the cockpit hears the outside engine as well. That is the
+"0.4 s mute": not a fade on entering the cockpit, but the zone's outside
+engine held off for 0.4 s after the engine catches.
+
+Data: 18 tracks, 18-79 zone actors each (all in the fmod_* container
+except Imola's and Fuji's root scenes, which add one each - Imola's a
+second copy of an underpass, maxVolume 1.0 vs 0.7). Zones without an
+event (Imola 25 of 56) are skipped; pitlane_alarm_N zones are triggers.
+Imola: 17 ambient zones with an event (track_ambience radius 1500, crowd
+spheres 50-100 m with fading, swooshes 15 m), 1 reverb polygon over the
+pit straight (770 x 140 m, height 30, maxVolume 0.8), 2 underpass
+polygons (one at 699.9 29.4 -304.9, reached at 101 s of the 130 s drive).
+
+### Reflections (S FUN_141b9fea0, D FUN_141d799b0)
+
+Rays from the car (state +0x2d4) along the matrix's first row
+(FUN_142866770; D FUN_142b35170 copies the row) and its negation, through
+S FUN_142258e80 / D FUN_14249f0b0 (the world's RayCaster, vtable +8,
+mask 0x20; its +8 forwards to the physics core's vtable +0x150,
+FUN_1427e4260). The ray object's length was not found (the tyre's
+RayCaster sets 1.3 m after creating its ray, FUN_142620920 reading
+0x14604a010; the audio one is made elsewhere): evoview uses 5 m.
+
+### Backfire state machine (8b.)
+
+States, launch, timer: carsound.rs BackfireState (transcribed whole,
+cross-checked in `soundxc_backfire_lift_off`). Quirks kept: the idle
+reset clears the rpm-rate clock every frame, so the rate is 0 unless a
+backfire is still playing; the multiplier starts at 0 (the first lift
+off waits 0 s and launches type 2); the blip's gas flag +0x50 is never
+cleared once set. +0x294 (holds the rpm rate; car +0xb78 vtable +0x10)
+is not identified and taken as clear. The game seeds nothing on this
+path: rand() is the MSVC LCG from seed 1.
+
+### Opponents
+
++0x210 is a rank, +0x214 a distance (FUN_140b50790, see 1.); the 2000 m /
+rank 6 gate is ported; +0x16c has no writer but the ctor - the 35 % fade
+never acts.
+
+### Renders (L:/evoview_work/q/agents/sound3/wav/)
+
+Before = this build with EVOVIEW_SND_ZONES=0 EVOVIEW_SND_REFLECT=0
+EVOVIEW_SND_BACKFIRE=0 EVOVIEW_SND_AI_GATE=0 (the drive is identical).
+`before-<tag>_<track>_<car>.wav` / `after-...`; traces `.csv` carry zone,
+snap_reverb, snap_underpass, backfire_type, refl_0, refl_1. RMS dBFS;
+decay = median fall rate of the 5 ms envelope over frames falling more
+than 1 dB in 20 ms (meas3.py; slower falls = more tail). FMOD's
+run-to-run spread is about +-0.6 dB a window.
+
+| render | window (trace) | RMS before / after | decay before / after dB/s |
+|---|---|---|---|
+| Imola M4 GT3 chase, mix | reverb zone 0.4-11.8 s (0.8) | -18.7 / -18.5 | -119 / -121 |
+| Imola M4 GT3 cockpit, mix | reverb zone 0.4-11.8 s | -19.9 / -13.7 | -121 / -111 |
+| Imola M4 GT3 cockpit, engine only | reverb zone 0.4-11.8 s | -20.9 / -13.9 | -104 / -109 |
+| Imola M4 GT3 chase, ambience only | reverb zone 0.4-11.8 s | -41.8 / -39.1 | -192 / -152 |
+| Imola MX-5 NA chase, mix | reverb zone 0.4-18.0 s | -17.3 / -16.9 | -111 / -113 |
+| Imola MX-5 NA cockpit, mix | reverb zone 0.4-18.0 s | -21.7 / -16.5 | -112 / -104 |
+| Imola M4 GT3 cockpit 130 s, mix | underpass 101.1-102.0 s (1.0) | -24.6 / -21.0 | -178 / -152 |
+| Imola M4 GT3 cockpit 130 s, mix | reverb zone 119.0-130.0 s | -20.6 / -15.0 | -112 / -106 |
+| Brands Hatch M4 GT3 cockpit 120 s, mix | underpass 51.9-52.5 s (1.0) | -20.2 / -17.7 | -111 / -100 |
+| Brands Hatch M4 GT3 cockpit 120 s, mix | underpass 92.4-93.4 s (1.0) | -24.2 / -17.6 | -151 / -175 |
+| Brands Hatch M4 GT3 cockpit 120 s, mix | reverb 101.3-109.3 s (0.7) | -20.5 / -16.5 | -115 / -106 |
+| Brands Hatch M4 GT3 chase 120 s, mix | underpass 92.4-93.4 s | -21.6 / -18.5 | -152 / -169 |
+| Brands Hatch M4 GT3 chase 120 s, mix | reverb 101.3-109.3 s | -18.6 / -18.5 | -109 / -110 |
+
+Whole drives: Imola M4 chase -18.8 / -18.7, cockpit -18.8 / -16.7; MX-5
+chase -17.7 / -17.6, cockpit -19.6 / -17.7; Brands cockpit -19.7 /
+-19.0, chase -19.2 / -19.1. Out of the zones every 5 s window is within
+the spread.
+
+- zones, cockpit: the zone flag sets the outside engine on at the zone
+  volume - +5 to +7 dB on the engine layer across Imola's pit straight
+  (0.8) and both cars; the flag comes on at 0.42 s (the 0.4 s hold after
+  the engine catches at the first frame). Falls slow by 4-10 dB/s in the
+  long zones. Off the zones the cockpit mix is unchanged.
+- zones, chase: the reverb snapshot alone moves the chase mix by under
+  the spread (-18.7 / -18.5) and leaves the decay measure where it was;
+  the underpasses add 3.1 dB (Brands, 92 s). The ambience layer (2D bed
+  before, the zones after) is +0.9 dB over the drive, +4.5 dB at 5-10 s
+  (the pit-straight crowds), and its falls slow from -192 to -152 dB/s
+  in the reverb zone.
+- reflections: Imola M4 cockpit, the right ray meets the pit wall 3.0 -
+  11.0 s (refl_0 up to 0.13), the left never within 5 m; the engine
+  layer moves +0.1 dB (zones off, reflections on vs off) - inside the
+  spread.
+- backfire_type: before 1 every frame; after 0 except while a type plays
+  (Imola M4 45 s: 2 at 12.46 s, 3 at 19.35 and 35.63 s, each 0.06-0.18
+  s; MX-5: 4 at 4.84 s; Brands M4 120 s: 25 launches). The parts layer
+  (chase, M4) is silent after 5 s before (-180 dBFS: type 1 never fires
+  the event's sound on its own) and -51.6 to -54.8 dBFS in the 5 s
+  windows with backfires after.
+- opponents (Imola, 12 AI, chase, EVOVIEW_AI_SND_LOG): before 5 voices
+  (6 for 11 of 90 log lines, the 1 s grace), after 6 for 89 of 90 lines
+  (7 once: a car dropping out stops the next frame) - 7 ranks, the
+  player's car one of them. Mix within the spread (5 s windows -0.3 to +0.5 dB).
+
+Needs listening: after-onb_imola_<car>.wav against before-onb_ for the
+first 12 s (the outside engine in the cockpit across the pit straight -
+is the game's cockpit this loud there?), after-onb120_brands_hatch_ at
+51.9 and 92.4 s (the underpass snapshot), after-chase-amb_imola_ at 5-10 s
+(the crowds placed in 3D), after-chase-parts_imola_ at 12.5, 19.4 and
+35.6 s (the backfire types). Reflections need a wall-lined straight in
+the cockpit with a longer reach (EVOVIEW_SND_REFLECT_LEN) once the real
+ray length is known.
