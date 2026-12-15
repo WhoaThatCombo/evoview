@@ -12,7 +12,7 @@
 //!   k = |F(x + 0.005, v + 0.01) - F(x, v)| / 0.005   (spring part, FUN_1423f7540)
 //!   c = 2 sqrt(k m_s) when k > 0 and m_s > 0,
 //! m_s = coil+0x1c8 (susp+0x278) = totalMass x 0.5 x the axle's cg share -
-//! the hub body's mass (the car builder, 20260907 ~0x14221e010; 20261209
+//! the hub body's mass (the car builder, 20260907 FUN_14221e010; 20261209
 //! FUN_142689c60 with m_s at coil+0x2d8 = susp+0x398) - a critically damped
 //! spring, so the car settles onto its springs without bouncing and the
 //! tyres' standstill hold locks less scrub in than a drop on the data's
