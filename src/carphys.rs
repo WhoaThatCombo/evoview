@@ -435,6 +435,10 @@ pub struct Physics {
     pub base_y: [f32; 2],
     pub coil: [Coilover; 2],
     pub geo: [Geometry; 2],
+    /// each axle's SuspensionGeometryData as read (inline or its file), so
+    /// the setup's caster can read the front again with its top point
+    /// moved (`read_geometry_cast`)
+    pub geo_raw: [Option<std::sync::Arc<[u8]>>; 2],
     /// steering wheel degrees from centre to full lock
     pub steer_lock_deg: f32,
     pub steer_ratio: f32,
@@ -634,8 +638,33 @@ fn f32_of(d: &[u8], s: usize, e: usize, want: u32) -> Option<f32> {
 }
 
 fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
+    read_geometry_cast(d, s, e, None)
+}
+
+/// EVOVIEW_SETUP_CASTER=0: the setup's caster is not applied (the car
+/// data's front top points, as before)
+pub fn setup_caster_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_SETUP_CASTER").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `read_geometry` with the setup's caster: the setup apply (20261209
+/// FUN_1424747c0, 20260907 FUN_142231810) writes the front suspensions'
+/// alignment f4 `caster` (m) over one point's z - the double wishbone's and
+/// the wishbone coilover's f5 tyreTop (Dec susp+0x4b8, Sept +0x3a0), the
+/// strut's f1 carStrut (Dec +0x458, Sept +0x338) and the strut multilink's
+/// f1 carStrut (Dec +0x468, Sept +0x348) - and when that changes it
+/// rebuilds the joints (vt+0xd8: the strut's 20260907 FUN_14241ca50 drops
+/// them and runs the joint build and the tie-rod setter again). So the
+/// upper ball joint / strut top mount moves fore and aft; every joint,
+/// the strut's spring line and the kinematic tables come from the moved
+/// point. The other layouts have no such point and keep theirs.
+fn read_geometry_cast(d: &[u8], s: usize, e: usize, caster: Option<f32>) -> Geometry {
     let mut g = Geometry::empty();
     let pt = |m: (usize, usize), f: u32| sub(d, m.0, m.1, f).map(|r| v3(d, r.0, r.1));
+    // the strut top as the data has it, before the caster: the spring's
+    // table and line below read it again from `d`
+    let mut raw_top: Option<Vec3> = None;
     // the type's own message (field, range) for the spring's table below
     let mut body: Option<(u32, (usize, usize))> = None;
     let mut ml_new_body: Option<(usize, usize)> = None;
@@ -652,7 +681,7 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
             2 | 8 => {
                 g.kind = SuspKind::DoubleWishbone;
                 if let (Some(a), Some(b), Some(c)) = (pt(m, 1), pt(m, 2), pt(m, 5)) {
-                    g.up = Some((a, b, c));
+                    g.up = Some((a, b, caster.map_or(c, |z| Vec3::new(c.x, c.y, z))));
                 }
                 if let (Some(a), Some(b), Some(c)) = (pt(m, 3), pt(m, 4), pt(m, 6)) {
                     g.low = Some((a, b, c));
@@ -669,7 +698,8 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
             // strut (3) and strut multilink (9): 1 top, 2 strut-on-hub, 3/4 lower pivots, 5 ball
             3 | 9 => {
                 g.kind = SuspKind::Strut;
-                g.strut_top = pt(m, 1);
+                raw_top = pt(m, 1);
+                g.strut_top = raw_top.map(|t| caster.map_or(t, |z| Vec3::new(t.x, t.y, z)));
                 if let (Some(a), Some(b), Some(c)) = (pt(m, 3), pt(m, 4), pt(m, 5)) {
                     g.low = Some((a, b, c));
                 }
@@ -798,7 +828,13 @@ fn read_geometry(d: &[u8], s: usize, e: usize) -> Geometry {
             }
         }
     }
-    let sh = |p: Vec3| if shifted { mv(p) } else { p };
+    // the spring's table and line read the strut's points from `d` again:
+    // its top takes the setup's caster there too
+    let cast = |p: Vec3| match (caster, raw_top) {
+        (Some(z), Some(t)) if p == t => Vec3::new(p.x, p.y, z),
+        _ => p,
+    };
+    let sh = |p: Vec3| if shifted { mv(cast(p)) } else { cast(p) };
     if let Some((f, m)) = body {
         g.spring = spring_table(d, f, m, &sh);
         g.coil_line = spring_def(d, f, m, &sh).map(|(_, top, b)| (top, b));
@@ -1992,6 +2028,17 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             if let Some(v) = ok(u[1], 5.0, 60.0, "tyre pressure") {
                 p.pressure[ax] = Some(v);
             }
+            // caster (f4, m): the front's top point z (`read_geometry_cast`;
+            // FUN_1424747c0 reads the field, so one the file leaves out is
+            // 0). The rear's is not touched.
+            if ax == 0 && setup_caster_on() {
+                if let (Some(z), Some(raw)) = (ok(Some(u[4].unwrap_or(0.0)), -0.5, 0.5, "caster"), p.geo_raw[0].clone()) {
+                    let g = read_geometry_cast(&raw, 0, raw.len(), Some(z));
+                    if g.kind == p.geo[0].kind {
+                        p.geo[0] = g;
+                    }
+                }
+            }
         }
         // the game: coilover collar = collar_positions_mm / 1000, the collar
         // its ride-height solve picked for the target heights
@@ -2967,6 +3014,7 @@ impl Physics {
             pressure: [None; 2],
             ride_h: [None; 2],
             align_design: [None; 2],
+            geo_raw: [None, None],
             pickup_h: [0.0; 2],
             aero_pts: Vec::new(),
             mesh_offset: None,
@@ -3076,7 +3124,10 @@ impl Physics {
                         }
                     }
                     (24 | 25, Val::Bytes(a, b)) => p.flexbar[(g - 24) as usize] = f32_of(&d, a, b, 1).unwrap_or(0.0),
-                    (40 | 41, Val::Bytes(a, b)) => p.geo[(g - 40) as usize] = read_geometry(&d, a, b),
+                    (40 | 41, Val::Bytes(a, b)) => {
+                        p.geo[(g - 40) as usize] = read_geometry(&d, a, b);
+                        p.geo_raw[(g - 40) as usize] = Some(d[a..b].into());
+                    }
                     (22 | 23, Val::Bytes(a, b)) => geo_paths[(g - 22) as usize] = Some(text(&d, (a, b))),
                     _ => {}
                 }),
@@ -3135,6 +3186,7 @@ impl Physics {
                 if let Some(k) = geo_paths[a].as_ref().and_then(|g| vfs.find(g, None)) {
                     let gd = vfs.read(&k);
                     p.geo[a] = read_geometry(&gd, 0, gd.len());
+                    p.geo_raw[a] = Some(gd[..].into());
                 }
             }
         }

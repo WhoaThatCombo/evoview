@@ -42,6 +42,17 @@
 //!     beside it. The 718 GT4 RS replay (Sept 4, Nurburgring, three
 //!     streams) gives the game's rear 173.4 - 18.6 (v / 100 m/s)^2 mm over
 //!     its wheel line on straights; the fit is printed against it.
+//!   - squatxc_caster (needs content.kspkg; EVOVIEW_PKG, EVOVIEW_XCHECK_CARS):
+//!     the setup's caster. The setup apply (20261209 FUN_1424747c0;
+//!     20260907 FUN_142231810, there only with car+0x9300 set) writes each
+//!     front suspension's alignment f4 over one point's z - the double
+//!     wishbone's / wishbone coilover's tyreTop (susp+0x4b8; Sept +0x3a0),
+//!     the strut's carStrut (+0x458; Sept +0x338), the strut multilink's
+//!     carStrut (+0x468; Sept +0x348) - and rebuilds that corner's joints
+//!     when it changed (vt+0xd8). Transcribed here from the raw setup (the
+//!     one Physics::read applied) and the raw geometry: every car's front
+//!     top point and, on the struts, the spring line's top, against what
+//!     evoview built; the rear's top point is the data's.
 //!
 //! `cargo test --release squatxc -- --include-ignored --nocapture`
 
@@ -283,4 +294,112 @@ fn squatxc_rig() {
         }
     }
     assert!(bad.is_empty(), "the rig's split differs from the game's: {bad:?}");
+}
+
+fn fleet_all() -> (std::path::PathBuf, Vec<String>) {
+    let pkg = pkg_path();
+    let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
+    let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
+    cars.retain(|c| c.starts_with("ks_") && (only.is_empty() || only.contains(c)));
+    cars.sort();
+    (pkg, cars)
+}
+
+/// the first message `want` under d[a..b]
+fn msg(d: &[u8], a: usize, b: usize, want: u32) -> Option<(usize, usize)> {
+    let mut out = None;
+    crate::proto::fields(d, a, b, |f, v| {
+        if f == want && out.is_none() {
+            out = v.range();
+        }
+    });
+    out
+}
+
+/// a float field; absent = 0 (the proto3 default the game reads)
+fn float(d: &[u8], a: usize, b: usize, want: u32) -> f64 {
+    let mut out = 0.0;
+    crate::proto::fields(d, a, b, |f, v| {
+        if f == want {
+            if let crate::proto::Val::F32(x) = v {
+                out = x as f64;
+            }
+        }
+    });
+    out
+}
+
+/// The setup's front-left alignment f4 caster: CarSetupData f4 alignments
+/// (entry 0 = suspension 0, front left) -> TyreAlignment f4; None when the
+/// setup has no alignment (FUN_1424747c0 indexes the list by suspension).
+pub(super) fn setup_caster(setup: &[u8]) -> Option<f64> {
+    let r = msg(setup, 0, setup.len(), 4)?;
+    Some(float(setup, r.0, r.1, 4))
+}
+
+/// The front top point the setup's caster moves, as the game loads it:
+/// SuspensionGeometryData f2 / f8 (double wishbone, wishbone coilover) ->
+/// f5 tyreTop, f3 / f9 (strut, strut multilink) -> f1 carStrut; x less f1
+/// basic_data f6 rimOffset (every one of these layouts takes it). Returns
+/// (layout, point).
+pub(super) fn top_point(geo: &[u8]) -> Option<(u32, DVec3)> {
+    let rim = msg(geo, 0, geo.len(), 1).map_or(0.0, |r| float(geo, r.0, r.1, 6));
+    for (lay, f) in [(2, 5), (8, 5), (3, 1), (9, 1)] {
+        if let Some(r) = msg(geo, 0, geo.len(), lay) {
+            let q = msg(geo, r.0, r.1, f)?;
+            let v = DVec3::new(float(geo, q.0, q.1, 1), float(geo, q.0, q.1, 2), float(geo, q.0, q.1, 3));
+            return Some((lay, v - DVec3::X * rim));
+        }
+    }
+    None
+}
+
+/// `cargo test --release squatxc_caster -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn squatxc_caster() {
+    let (pkg, cars) = fleet_all();
+    let on = crate::carphys::setup_caster_on();
+    let (mut n, mut moved, mut worst) = (0, 0, 0.0f64);
+    let mut bad = Vec::new();
+    for car in &cars {
+        let Ok(mut vfs) = crate::load::package_vfs(&pkg, car, None) else { continue };
+        let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
+        let setup = (!p.setup_source.is_empty()).then(|| vfs.read(&p.setup_source));
+        let caster = setup.as_deref().and_then(setup_caster);
+        for ax in 0..2 {
+            let Some(raw) = p.geo_raw[ax].clone() else { continue };
+            let Some((lay, data)) = top_point(&raw) else { continue };
+            let g = &p.geo[ax];
+            let got = match lay {
+                3 | 9 => g.strut_top,
+                _ => g.up.map(|u| u.2),
+            };
+            let Some(got) = got.map(|v| v.as_dvec3()) else { continue };
+            // the game: the front's z is the setup's caster; the rear's the data's
+            let want = match (ax, caster, on) {
+                (0, Some(c), true) => DVec3::new(data.x, data.y, c),
+                _ => data,
+            };
+            let mut e = (got - want).length();
+            // the strut's spring line starts at the same point
+            if let (3 | 9, Some((top, _))) = (lay, g.coil_line.as_ref()) {
+                e = e.max((top.as_dvec3() - want).length());
+            }
+            worst = worst.max(e);
+            n += 1;
+            if ax == 0 && (want.z - data.z).abs() > 5e-4 {
+                moved += 1;
+            }
+            if ax == 0 || e > 1e-6 {
+                println!("SQUATXC-CASTER {car} {} layout {lay}: data top z {:+.4} m, setup caster {}, evoview {:+.4} (want {:+.4}) | {}",
+                    ["front", "rear"][ax], data.z, caster.map_or("-".into(), |c| format!("{c:+.4}")), got.z, want.z, p.setup_source);
+            }
+            if e > 1e-6 {
+                bad.push(format!("{car} axle {ax}: {e:e}"));
+            }
+        }
+    }
+    println!("SQUATXC-CASTER: {n} axles, {moved} fronts moved by the setup's caster (EVOVIEW_SETUP_CASTER {}), worst |evoview - game| {worst:e} m", if on { "on" } else { "=0" });
+    assert!(n > 0 && bad.is_empty(), "{bad:?}");
 }
