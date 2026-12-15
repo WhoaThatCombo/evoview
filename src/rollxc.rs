@@ -210,6 +210,10 @@ impl Axle {
         let ty = self.t * self.t * 0.5 * self.kt;
         if ty > 0.0 { 1.0 / (1.0 / s + 1.0 / ty) } else { s }
     }
+    /// the suspension's own (springs and bar, no tyres)
+    fn k_susp(&self) -> f32 {
+        self.t * self.t * (0.5 * self.kw + self.k_bar)
+    }
 }
 
 fn axle(p: &crate::carphys::Physics, rc: &RigCar, ax: usize) -> Axle {
@@ -249,7 +253,11 @@ fn axle(p: &crate::carphys::Physics, rc: &RigCar, ax: usize) -> Axle {
         let (a, b, c) = (gx(y0 - 0.005)?, gx(y0 + 0.005)?, gx(y0)?);
         let s = (b.x - a.x) / (b.y - a.y);
         Some((c.x * s) as f32)
-    }).unwrap_or(f32::NAN);
+    })
+    // (the trailing arm's pose gives no usable contact path here: its
+    // roll centre is left out, taken at the ground)
+    .filter(|h| h.abs() < 1.0)
+    .unwrap_or(f32::NAN);
     Axle { t, kw, k_bar: rc.arb[ax], kt, h_rc, to_stop }
 }
 
@@ -259,7 +267,8 @@ fn axle(p: &crate::carphys::Physics, rc: &RigCar, ax: usize) -> Axle {
 /// chassis, the twist hinge: main body share s of it on the front, the
 /// rest on the rear), geometric (each axle's sprung load x its roll
 /// centre) and unsprung (the hubs at the wheel centre). Returns (front
-/// share, elastic-only share, roll deg/g, twist deg/g).
+/// share, elastic-only share, body roll over the wheels deg/g (the
+/// suspensions alone), twist deg/g).
 fn lltd(rc: &RigCar, a: [Axle; 2], torsion: Option<(f32, f32)>) -> (f32, f32, f32, f32) {
     let g = 9.806f32;
     let ms = rc.mass;
@@ -287,7 +296,7 @@ fn lltd(rc: &RigCar, a: [Axle; 2], torsion: Option<(f32, f32)>) -> (f32, f32, f3
     let un = [2.0 * rc.m_unsprung[0] * g * rc.radius(0) / a[0].t, 2.0 * rc.m_unsprung[1] * g * rc.radius(2) / a[1].t];
     let (f, r) = (el[0] + geo[0] + un[0], el[1] + geo[1] + un[1]);
     let el_only = kf / (kf + kr);
-    (f / (f + r), el_only, (ms * g * (h_cg - h_ra) / (kf + kr)).to_degrees(), (p1 - p2).to_degrees())
+    (f / (f + r), el_only, (m / (a[0].k_susp() + a[1].k_susp())).to_degrees(), (p1 - p2).to_degrees())
 }
 
 /// `cargo test --release rollxc_lltd -- --ignored --nocapture`: per car the
@@ -312,11 +321,11 @@ fn rollxc_lltd() {
         let (front, el, roll, twist) = lltd(&rc, a, tor);
         let (front_rigid, _, _, _) = lltd(&rc, a, None);
         let bar_share = |x: &Axle| x.k_bar / (0.5 * x.kw + x.k_bar);
-        // the outer wheel's travel at 1 g: roll x half track (series tyre
-        // ignored), against the travel left to its bump stop
+        // the outer wheel's travel at 1 g: the body's roll over the wheels x
+        // half the track, against the travel left to its bump stop
         let stop = |x: &Axle| if (roll.to_radians() * 0.5 * x.t) > x.to_stop { "on the stop" } else { "clear" };
         println!(
-            "ROLLXC-LLTD {car} {} / {} | front share at 1 g {:.1} % (rigid chassis {:.1} %, roll stiffness alone {:.1} %) | roll {:.2} deg/g, twist {:.3} deg/g | F: t {:.3} m, spring {:.0} N/m, bar {:.0} N/m ({:.0} % of the axle's), tyre {:.0} N/m, roll centre {:+.0} mm, {:.0} mm to the stop ({}) | R: t {:.3}, spring {:.0}, bar {:.0} ({:.0} %), tyre {:.0}, roll centre {:+.0} mm, {:.0} mm to the stop ({}) | cg {:.3} m, front weight {:.1} %",
+            "ROLLXC-LLTD {car} {} / {} | front share at 1 g {:.1} % (rigid chassis {:.1} %, roll stiffness alone {:.1} %) | roll over the wheels {:.2} deg/g, twist {:.3} deg/g | F: t {:.3} m, spring {:.0} N/m, bar {:.0} N/m ({:.0} % of the axle's), tyre {:.0} N/m, roll centre {:+.0} mm, {:.0} mm to the stop ({}) | R: t {:.3}, spring {:.0}, bar {:.0} ({:.0} %), tyre {:.0}, roll centre {:+.0} mm, {:.0} mm to the stop ({}) | cg {:.3} m, front weight {:.1} %",
             kind_name(&p.geo[0]),
             kind_name(&p.geo[1]),
             front * 100.0,
