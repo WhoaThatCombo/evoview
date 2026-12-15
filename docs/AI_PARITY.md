@@ -306,3 +306,8 @@ chicane entries too (watch an offline race at Imola: the cut may be the
 grip gap or the look-ahead geometry - L = 0.665 v aims 20-25 m on through
 the chicane), and the steering's feel (it is a high-gain PID: ~2.9 x the
 bearing in road-wheel angle, damped by kd).
+
+Tests: `cargo test --release` 200 passed / 67 ignored; every xc suite with
+`--include-ignored` (tcxc ... blipxc, 90 tests) passed; aidrvxc 4/4
+(formulas, target speed, braking run, Imola payload: three-point /
+payload radius median 0.980, 10%..90% 0.871..1.124).
