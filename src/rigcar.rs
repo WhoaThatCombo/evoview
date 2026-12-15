@@ -359,6 +359,9 @@ pub struct RigCar {
     /// static camber per axle, rad (BasicSuspensionData; no camber gain
     /// with travel yet)
     camber: [f32; 2],
+    /// on the rods: each wheel's static camber, rad - its own setup entry
+    /// (CarParams::align_wheel), else its axle's `camber`
+    camber_w: [f32; 4],
     /// body height (CarData body box), for the roof / sides on the ground
     body_h: f32,
     /// the body's length (CarData body_box z), for the roll-over contacts
@@ -479,7 +482,7 @@ pub struct RigCar {
     /// game's susp+0xa8 (20261209 FUN_1426ac6c0 / DW FUN_1426a2860: minus
     /// basic_data staticCamber; the setup's static_camber f5 overwrites it,
     /// FUN_142231810 -> Sept susp+0x98)
-    pub(crate) frame_camber: [f32; 2],
+    pub(crate) frame_camber: [f32; 4],
     /// each rods / ODE corner's road-plane force split (squatxc), when Some
     pub(crate) split_rec: Option<Vec<SplitRec>>,
     /// each step's driveline inputs to the live axle's torque reaction
@@ -1481,11 +1484,19 @@ impl RigCar {
                 // EVOVIEW_TOE_LIN_ADD="front,rear" (m, diagnostic): added to
                 // each axle's toe_out_linear on the rods
                 let add: Vec<f32> = crate::envc::var("EVOVIEW_TOE_LIN_ADD").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
-                l.set_toe_linear([0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].toe_out_linear, |a| a.1) + add.get(ax).copied().unwrap_or(0.0)));
+                // each wheel its own toe_out_linear (the game's setup apply
+                // writes susp+0xa0 per suspension; EVOVIEW_ALIGN_PER_WHEEL=0:
+                // the axle's left wheel's, as before)
+                l.set_toe_linear([0usize, 1, 2, 3].map(|k| p.align_wheel[k].or(p.align_design[k / 2]).map_or(p.geo[k / 2].toe_out_linear, |a| a.1) + add.get(k / 2).copied().unwrap_or(0.0)));
                 ([0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians()), [0.0; 2])
             }
             None => (camber, toe),
         };
+        let on_rods = links.is_some() && design;
+        let camber_w = [0usize, 1, 2, 3].map(|k| match p.align_wheel[k] {
+            Some(a) if on_rods => a.0.to_radians(),
+            _ => camber[k / 2],
+        });
         RigCar {
             cg: Vec3::ZERO,
             q: Quat::IDENTITY,
@@ -1627,6 +1638,7 @@ impl RigCar {
             m_unsprung,
             hub_ride: crate::envc::var("EVOVIEW_RIG_HUBRIDE").map_or(true, |v| v != "0"),
             drive_eff: env_t("EVOVIEW_RIG_DRIVE_EFF", 1.0),
+            camber_w,
             camber,
             toe,
             toe_gain: [0, 1].map(|ax| if crate::envc::var_os("EVOVIEW_RIG_NOBUMPSTEER").is_some() { 0.0 } else { p.geo[ax].toe_gain().clamp(-0.5, 0.5) }),
@@ -1697,7 +1709,7 @@ impl RigCar {
             rack_rec: crate::envc::var_os("EVOVIEW_FFBXC_DUMP").map(|_| Vec::new()),
             hub_torque_old: hub_torque_old(),
             m2_held_hub: m2_held_hub(),
-            frame_camber: [0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians()),
+            frame_camber: [0usize, 1, 2, 3].map(|k| p.align_wheel[k].or(p.align_design[k / 2]).map_or(p.geo[k / 2].static_camber, |a| a.0).to_radians()),
             split_rec: None,
             tr_rec: None,
             brake_heat: {
@@ -3899,7 +3911,7 @@ impl RigCar {
             let kp = if kn.is_none() { self.kin_pose(k, self.c[k].x - self.x_ref[k]) } else { None };
             let cb = match kp {
                 Some((_, cb)) => cb,
-                None => self.camber[ax] + if kn.is_some() { 0.0 } else { self.camber_gain[ax] * (self.c[k].x - self.x_static[k]) },
+                None => if kn.is_some() { self.camber_w[k] } else { self.camber[ax] + self.camber_gain[ax] * (self.c[k].x - self.x_static[k]) },
             };
             // a rear axle: both wheels square to it, so each leans in as
             // it rises against the other
@@ -3912,7 +3924,7 @@ impl RigCar {
             // hub body turned by its static camber about its nose)
             let spin_ax = match kn {
                 Some(kn) => {
-                    let fc = self.frame_camber[ax];
+                    let fc = self.frame_camber[k];
                     let (sc, cc) = (if k % 2 == 1 { fc } else { -fc }).sin_cos();
                     kn.rot * Vec3::X * cc - kn.rot * Vec3::Y * sc
                 }
@@ -5412,6 +5424,22 @@ impl RigCar {
         Some([0.5 * (h[0]? + h[1]?), 0.5 * (h[2]? + h[3]?)])
     }
 
+    /// The pickups' heights over the contacts' plane (as solve_heights reads
+    /// the aero points), metres: front, rear.
+    pub fn pickup_over_contacts(&self) -> Option<[f32; 2]> {
+        if self.phys.pickup_h == [0.0; 2] {
+            return None;
+        }
+        let (Some(c0), Some(c1), Some(c2), Some(c3)) = (self.c[1].contact, self.c[0].contact, self.c[3].contact, self.c[2].contact) else { return None };
+        let cp = [c0, c1, c2, c3];
+        let mut out = [0.0; 2];
+        for ax in 0..2 {
+            let z = 0.5 * (self.anchor[ax * 2].z + self.anchor[ax * 2 + 1].z) - self.cg_local.z;
+            out[ax] = self.over_contacts(&cp, Vec3::new(0.0, self.phys.pickup_h[ax], z - self.origin_off.z))?;
+        }
+        Some(out)
+    }
+
     pub fn ride_heights(&self, ground: &Ground) -> Option<[f32; 2]> {
         if self.phys.pickup_h == [0.0; 2] {
             return None;
@@ -5435,7 +5463,7 @@ impl RigCar {
         let r = self.rot();
         Some([0usize, 1, 2, 3].map(|k| {
             let roll = (kin[k].rot * Vec3::X).dot(r * Vec3::Y).clamp(-1.0, 1.0).asin();
-            (if k % 2 == 1 { self.camber[k / 2] } else { -self.camber[k / 2] } - roll).to_degrees() * if k % 2 == 1 { 1.0 } else { -1.0 }
+            (if k % 2 == 1 { self.camber_w[k] } else { -self.camber_w[k] } - roll).to_degrees() * if k % 2 == 1 { 1.0 } else { -1.0 }
         }))
     }
 
@@ -6936,6 +6964,13 @@ pub fn pad_test(rc: &mut RigCar) {
                 rc.phys.align[0].map_or(f32::NAN, |a| a.0), rc.phys.align[1].map_or(f32::NAN, |a| a.0))));
     }
     println!("PAD wheels at rest FR FL RR RL (travel mm, camber deg, toe-in deg): {}", fmt_pose(rc.wheel_pose()));
+    // the pickups' heights over the tyres' contact plane (the game measures
+    // both the pickups, FUN_142461750 -> FUN_142403910, and the aero points
+    // over the contacts) and each contact's height over the ground
+    if let Some(h) = rc.pickup_over_contacts() {
+        let cy: Vec<String> = rc.c.iter().map(|c| c.contact.map_or("-".into(), |p| format!("{:+.1}", (p.y - g.probe(p.x, p.z, p.y + 0.5).map_or(0.0, |q| q.y)) * 1000.0))).collect();
+        println!("PAD ride over contacts: {:.1} / {:.1} mm at the pickups; contacts over the ground FR FL RR RL {} mm; coilover past a stop's range FR FL RR RL {:?} mm", h[0] * 1000.0, h[1] * 1000.0, cy.join(" "), rc.dbg_stop.map(|v| (v * 10000.0).round() / 10.0));
+    }
     // what the setup's target heights are: the aero points' heights when
     // the car has them, else the pickups' (solve_heights)
     if let Some(h) = rc.solve_heights() {
@@ -9368,7 +9403,7 @@ fn kin_tables(p: &crate::carphys::Physics, centres: &[Vec3; 4], cg_local: Vec3, 
         let def = if href.x > 0.0 { def.mirrored() } else { def.clone() };
         let side = def.tie_hub().map_or(1.0, |h| if h.z < 0.0 { -1.0 } else { 1.0 });
         let sgn = |x: f32| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 };
-        let lin = p.align_design[ax].map_or(p.geo[ax].toe_out_linear, |a| a.1);
+        let lin = p.design_align(k).1;
         let toe_x = sgn(href.x) * side * lin;
         // the front racks reach the lock; the rears the toe and a bent rod
         let lock = p.steer_lock_deg.max(1.0) / p.steer_ratio.abs().max(1.0);
@@ -9669,3 +9704,6 @@ mod mode2xc;
 #[cfg(test)]
 #[path = "rollxc.rs"]
 mod rollxc;
+#[cfg(test)]
+#[path = "rest5xc.rs"]
+mod rest5xc;

@@ -242,7 +242,7 @@ fn axle(p: &crate::carphys::Physics, rc: &RigCar, ax: usize) -> Axle {
     let h_rc = p.geo[ax].kin.as_deref().and_then(|def| {
         let def = if href.x > 0.0 { def.mirrored() } else { def.clone() };
         let s0 = |v: f32| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 };
-        let lin = p.align_design[ax].map_or(p.geo[ax].toe_out_linear, |a| a.1);
+        let lin = p.design_align(k).1;
         let toe = s0(href.x) * s0(def.tie_hub().map_or(1.0, |h| h.z)) * lin;
         let gx = |y: f32| -> Option<DVec3> {
             let mut u = [0.0; 6];

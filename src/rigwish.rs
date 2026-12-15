@@ -1186,13 +1186,15 @@ impl Links {
         self.link[k].yaw.is_some()
     }
 
-    /// toe_out_linear per axle (m, toe-out +): the game moves the tie rod's
+    /// toe_out_linear per wheel (m, toe-out +): the game moves the tie rod's
     /// body end by sign(hub x) x sign(the rod's hub end z) x it
-    /// (FUN_142413050), outboard with the rod ahead of the axle.
-    pub fn set_toe_linear(&mut self, lin: [f32; 2]) {
+    /// (FUN_142413050), outboard with the rod ahead of the axle; the axle
+    /// turns side 0's wheel by +10 x it and side 1's by -10 x it (20260907
+    /// FUN_142427de0).
+    pub fn set_toe_linear(&mut self, lin: [f32; 4]) {
         for k in 0..4 {
             let l = &mut self.link[k];
-            l.toe_x = sign0(l.href.x) * l.tie_side * lin[k / 2];
+            l.toe_x = sign0(l.href.x) * l.tie_side * lin[k];
         }
     }
 
