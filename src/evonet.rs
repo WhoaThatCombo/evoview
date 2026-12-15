@@ -29,6 +29,17 @@
 //!   contact itself. Older clients and servers ignore the packet kind, so
 //!   PROTO stays 1 (contacts are then one-sided).
 //!
+//! - Outside a session: a TCP `info` (instead of hello) gets the server's
+//!   name, track, allowed cars and players with their laps, and the
+//!   connection closes; a UDP INFO_Q datagram (`EVONET?`, padded to
+//!   INFO_Q_BYTES) gets the short form back, never larger than the question
+//!   (no amplification) - LAN discovery by broadcast. `admin` (from loopback
+//!   only, with the key the host was started with in EVOVIEW_EVONET_ADMIN)
+//!   kicks a player or says something to everyone.
+//! - Players report their laps (`lap`: ms, valid); the server keeps each
+//!   one's count, last and best, announces personal bests in chat and lists
+//!   them in `info` (the host's leaderboard).
+//!
 //! Address form for the client: EVOVIEW_MP=evonet://host:port (or evonet:host:port).
 
 use super::*;
@@ -54,6 +65,21 @@ const HIT_BYTES: usize = 41;
 /// one state on the wire: t f64, pos/ypr/vel 9 f32, rpm u16, gear u8,
 /// throttle u8, brake u8, steer i16, wheel f32
 const STATE_BYTES: usize = 55;
+/// LAN discovery: the question (`EVONET?` + zero padding to INFO_Q_BYTES)
+/// and the answer (INFO_R + compact JSON, at most INFO_Q_BYTES in all)
+const K_INFO_Q: u8 = 0x20;
+const K_INFO_R: u8 = 0x21;
+pub const INFO_Q_BYTES: usize = 512;
+/// laps reported outside 10 s .. 2 h are not laps
+const LAP_MS: std::ops::RangeInclusive<u64> = 10_000..=7_200_000;
+
+/// The UDP discovery question.
+pub fn info_query() -> Vec<u8> {
+    let mut b = vec![0u8; INFO_Q_BYTES];
+    b[0] = K_INFO_Q;
+    b[1..8].copy_from_slice(b"EVONET?");
+    b
+}
 
 /// The server address of an evonet EVOVIEW_MP value, None for a game server.
 pub fn addr_of(mp: &str) -> Option<&str> {
@@ -389,6 +415,7 @@ pub(super) fn run(addr: &str, name: &str, car: &str, look: &[u8], sh: &Arc<Mutex
                             }
                         }
                         Some("bye") => break format!("the server closed: {}", m["why"].as_str().unwrap_or("")),
+                        Some("kicked") => break clean(m["why"].as_str().unwrap_or("kicked by the host"), 200),
                         _ => {}
                     }
                 }
@@ -521,10 +548,13 @@ pub(super) fn run(addr: &str, name: &str, car: &str, look: &[u8], sh: &Arc<Mutex
                 udp.send(&hit_packet(&h)).ok();
             }
         }
-        // chat out, keepalive
+        // chat out, laps out, keepalive
         let said: Vec<String> = std::mem::take(&mut sh.lock().unwrap().say);
         for t in said {
             write_msg(&mut tcp, &json!({"t": "chat", "text": t})).map_err(|e| format!("chat: {e}"))?;
+        }
+        for (ms, valid) in crate::laps::take_reports() {
+            write_msg(&mut tcp, &json!({"t": "lap", "ms": ms, "valid": valid})).map_err(|e| format!("lap: {e}"))?;
         }
         if last_keep.elapsed() > Duration::from_secs(5) {
             last_keep = Instant::now();
@@ -608,16 +638,60 @@ struct Player {
     udp: Option<SocketAddr>,
     token: u32,
     pit: usize,
+    joined: Instant,
+    /// laps reported, the last one and the best valid one (ms)
+    laps: u32,
+    last_ms: Option<u64>,
+    best_ms: Option<u64>,
+}
+
+/// A player's best lap kept after he leaves (the board survives a rejoin).
+#[derive(Clone)]
+struct Best {
+    name: String,
+    car: String,
+    ms: u64,
 }
 
 struct Srv {
     players: HashMap<u16, Player>,
     t0: Instant,
+    /// best valid lap per driver name, this server's run
+    board: Vec<Best>,
 }
 
 impl Srv {
     fn now(&self) -> f64 {
         self.t0.elapsed().as_secs_f64()
+    }
+
+    /// The `info` answer: what a browser lists and the host's panel shows.
+    fn info(&self, cfg: &HostCfg) -> Value {
+        let mut players: Vec<Value> = self.players.iter().map(|(id, p)| json!({"id": id, "name": p.name, "car": p.car,
+            "laps": p.laps, "last_ms": p.last_ms, "best_ms": p.best_ms, "secs": p.joined.elapsed().as_secs()})).collect();
+        players.sort_by_key(|p| p["id"].as_u64());
+        let mut board = self.board.clone();
+        board.sort_by_key(|b| b.ms);
+        json!({"t": "info", "proto": PROTO, "name": cfg.name, "track": cfg.track, "layout": cfg.layout,
+            "max": cfg.max, "password": !cfg.password.is_empty(), "cars": cfg.cars, "motd": cfg.motd,
+            "tod": [cfg.tod.0, cfg.tod.1], "rate": cfg.rate, "uptime": self.t0.elapsed().as_secs(), "players": players,
+            "board": board.iter().take(50).map(|b| json!({"name": b.name, "car": b.car, "ms": b.ms})).collect::<Vec<_>>()})
+    }
+
+    /// The UDP discovery answer: no player list, cut to fit the question.
+    fn short_info(&self, cfg: &HostCfg) -> Vec<u8> {
+        let mut name: String = cfg.name.chars().take(48).collect();
+        loop {
+            let v = json!({"name": name, "track": cfg.track, "layout": cfg.layout, "port": cfg.port,
+                "players": self.players.len(), "max": cfg.max, "password": !cfg.password.is_empty(), "proto": PROTO});
+            let mut b = vec![K_INFO_R];
+            b.extend_from_slice(v.to_string().as_bytes());
+            if b.len() <= INFO_Q_BYTES || name.is_empty() {
+                b.truncate(INFO_Q_BYTES);
+                return b;
+            }
+            name.pop();
+        }
     }
 
     /// Send to every player but `except`; a write that fails is left to that
@@ -645,6 +719,8 @@ pub struct HostCfg {
     /// allowed cars (empty: any)
     pub cars: Vec<String>,
     pub motd: String,
+    /// EVOVIEW_EVONET_ADMIN: the key `admin` messages need (empty: none)
+    pub admin_key: String,
 }
 
 /// `evoview --host [--port N] --track T [--layout L] [--server-name S]
@@ -668,6 +744,7 @@ pub fn host(args: &[String]) {
         tod: (tod.clamp(0.0, 1439.0), flag("--time-mult").and_then(|v| v.parse().ok()).unwrap_or(1.0f64).clamp(0.0, 100.0)),
         cars: flag("--cars").map(|c| c.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
         motd: flag("--motd").unwrap_or_default(),
+        admin_key: crate::envc::var("EVOVIEW_EVONET_ADMIN").unwrap_or_default(),
     };
     if let Err(e) = serve(cfg) {
         eprintln!("evonet server: {e}");
@@ -693,11 +770,12 @@ pub fn serve(cfg: HostCfg) -> Result<(), String> {
     let udp = UdpSocket::bind((BIND_IP, cfg.port)).map_err(|e| format!("UDP port {}: {e}", cfg.port))?;
     println!("evonet server {:?}: port {} (TCP+UDP), track {}{}, up to {} players, {} Hz",
              cfg.name, cfg.port, cfg.track, cfg.layout.as_deref().map_or(String::new(), |l| format!(" layout {l}")), cfg.max, cfg.rate);
-    let srv = Arc::new(Mutex::new(Srv { players: HashMap::new(), t0: Instant::now() }));
+    let srv = Arc::new(Mutex::new(Srv { players: HashMap::new(), t0: Instant::now(), board: Vec::new() }));
     {
         let srv = srv.clone();
         let udp = udp.try_clone().map_err(|e| e.to_string())?;
-        std::thread::Builder::new().name("evonet-udp".into()).spawn(move || udp_loop(&udp, &srv)).map_err(|e| e.to_string())?;
+        let cfg = cfg.clone();
+        std::thread::Builder::new().name("evonet-udp".into()).spawn(move || udp_loop(&udp, &srv, &cfg)).map_err(|e| e.to_string())?;
     }
     for s in tcp.incoming() {
         let Ok(s) = s else { continue };
@@ -712,7 +790,7 @@ pub fn serve(cfg: HostCfg) -> Result<(), String> {
     Ok(())
 }
 
-fn udp_loop(udp: &UdpSocket, srv: &Mutex<Srv>) {
+fn udp_loop(udp: &UdpSocket, srv: &Mutex<Srv>, cfg: &HostCfg) {
     let mut buf = [0u8; 2048];
     loop {
         let (n, from) = match udp.recv_from(&mut buf) {
@@ -722,6 +800,11 @@ fn udp_loop(udp: &UdpSocket, srv: &Mutex<Srv>) {
         };
         let p = &buf[..n];
         match p.first() {
+            // LAN discovery: answered no larger than asked
+            Some(&K_INFO_Q) if n >= INFO_Q_BYTES && &p[1..8] == b"EVONET?" => {
+                let b = srv.lock().unwrap().short_info(cfg);
+                let _ = udp.send_to(&b, from);
+            }
             Some(&K_BIND) if n >= 7 => {
                 let id = u16::from_le_bytes([p[1], p[2]]);
                 let token = u32::from_le_bytes([p[3], p[4], p[5], p[6]]);
@@ -782,6 +865,21 @@ fn client(mut s: TcpStream, srv: &Mutex<Srv>, cfg: &HostCfg) -> Result<(), Strin
         let _ = write_msg(s, &json!({"t": "refused", "why": why}));
         Err(format!("refused: {why}"))
     };
+    // a browser's question, outside any session
+    if hello["t"] == "info" {
+        let v = srv.lock().unwrap().info(cfg);
+        let _ = write_msg(&mut s, &v);
+        return Ok(());
+    }
+    if hello["t"] == "admin" {
+        let local = s.peer_addr().map_or(false, |a| a.ip().is_loopback());
+        if cfg.admin_key.is_empty() || !local || hello["key"].as_str() != Some(cfg.admin_key.as_str()) {
+            return refuse(&mut s, "not allowed");
+        }
+        let r = admin(&hello, srv, cfg);
+        let _ = write_msg(&mut s, &r);
+        return Ok(());
+    }
     if hello["t"] != "hello" {
         return refuse(&mut s, "expected a hello");
     }
@@ -806,7 +904,7 @@ fn client(mut s: TcpStream, srv: &Mutex<Srv>, cfg: &HostCfg) -> Result<(), Strin
     if !cfg.password.is_empty() && hello["password"].as_str() != Some(cfg.password.as_str()) {
         return refuse(&mut s, "wrong password");
     }
-    let id = {
+    let (id, token) = {
         let mut g = srv.lock().unwrap();
         if g.players.len() >= cfg.max {
             drop(g);
@@ -832,9 +930,10 @@ fn client(mut s: TcpStream, srv: &Mutex<Srv>, cfg: &HostCfg) -> Result<(), Strin
         g.broadcast(&json!({"t": "join", "player": me}), None);
         g.broadcast(&json!({"t": "chat", "name": "", "text": format!("{name} joined in {car}"), "kind": 4}), None);
         let w = s.try_clone().map_err(|e| e.to_string())?;
-        g.players.insert(id, Player { name: name.clone(), car: car.clone(), look, tcp: w, udp: None, token, pit });
+        g.players.insert(id, Player { name: name.clone(), car: car.clone(), look, tcp: w, udp: None, token, pit,
+                                      joined: Instant::now(), laps: 0, last_ms: None, best_ms: None });
         println!("evonet: #{id} {name:?} joined in {car} (pit {pit}); {} player(s)", g.players.len());
-        id
+        (id, token)
     };
     let r = (|| -> Result<(), String> {
         // the client pings every 5 s
@@ -862,16 +961,83 @@ fn client(mut s: TcpStream, srv: &Mutex<Srv>, cfg: &HostCfg) -> Result<(), Strin
                         let _ = write_msg(&mut p.tcp, &json!({"t": "pong"}));
                     }
                 }
+                // a lap the player's own timer finished (laps.rs)
+                Some("lap") => {
+                    let Some(ms) = m["ms"].as_u64().filter(|ms| LAP_MS.contains(ms)) else { continue };
+                    let valid = m["valid"].as_bool().unwrap_or(false);
+                    let mut g = srv.lock().unwrap();
+                    let Some(p) = g.players.get_mut(&id) else { continue };
+                    p.laps += 1;
+                    p.last_ms = Some(ms);
+                    let pb = valid && p.best_ms.map_or(true, |b| ms < b);
+                    if pb {
+                        p.best_ms = Some(ms);
+                    }
+                    let car = p.car.clone();
+                    println!("evonet: #{id} {name:?} lap {} {}{}", p.laps, fmt_ms(ms), if valid { "" } else { " (invalid)" });
+                    if pb {
+                        let fastest = g.board.iter().all(|b| ms < b.ms || b.name == name);
+                        match g.board.iter_mut().find(|b| b.name == name) {
+                            Some(b) if ms < b.ms => { b.ms = ms; b.car = car; }
+                            Some(_) => {}
+                            None => g.board.push(Best { name: name.clone(), car, ms }),
+                        }
+                        let text = if fastest { format!("{name} set the fastest lap: {}", fmt_ms(ms)) }
+                                   else { format!("{name}: personal best {}", fmt_ms(ms)) };
+                        g.broadcast(&json!({"t": "chat", "name": "", "text": text, "kind": 4}), None);
+                    }
+                }
                 Some("bye") => return Ok(()),
                 _ => {}
             }
         }
     })();
     let mut g = srv.lock().unwrap();
+    // ⚠ only our own entry: a kick removed us already, and the id may be a
+    // newcomer's by now
+    if g.players.get(&id).map_or(true, |p| p.token != token) {
+        return Ok(());
+    }
     g.players.remove(&id);
     g.broadcast(&json!({"t": "leave", "id": id}), None);
     println!("evonet: #{id} {name:?} left ({}); {} player(s)", r.as_ref().err().map_or("quit", |e| e.as_str()), g.players.len());
     Ok(())
+}
+
+/// 1:45.320
+fn fmt_ms(ms: u64) -> String {
+    format!("{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+}
+
+/// An `admin` message from the host's own PC (ACECM): `kick` {id, text}
+/// drops a player (told why first), `say` {text} speaks to everyone.
+fn admin(m: &Value, srv: &Mutex<Srv>, cfg: &HostCfg) -> Value {
+    let mut g = srv.lock().unwrap();
+    let text = clean(m["text"].as_str().unwrap_or("").trim(), 200);
+    match m["cmd"].as_str() {
+        Some("kick") => {
+            let id = m["id"].as_u64().unwrap_or(0) as u16;
+            let Some(p) = g.players.get_mut(&id) else { return json!({"ok": false, "error": "no such player"}) };
+            let why = if text.is_empty() { "kicked by the host".to_string() } else { format!("kicked by the host: {text}") };
+            let _ = write_msg(&mut p.tcp, &json!({"t": "chat", "name": "", "text": why, "kind": 4}));
+            let _ = write_msg(&mut p.tcp, &json!({"t": "kicked", "why": why}));
+            let _ = p.tcp.shutdown(std::net::Shutdown::Both);
+            let name = p.name.clone();
+            // gone now, not when his read thread notices (a blocked read on
+            // Windows does not wake for the shutdown of another handle)
+            g.players.remove(&id);
+            println!("evonet: #{id} {name:?} kicked; {} player(s)", g.players.len());
+            g.broadcast(&json!({"t": "leave", "id": id}), None);
+            g.broadcast(&json!({"t": "chat", "name": "", "text": format!("{name} was kicked"), "kind": 4}), None);
+            json!({"ok": true})
+        }
+        Some("say") if !text.is_empty() => {
+            println!("evonet: host says {text:?}");
+            g.broadcast(&json!({"t": "chat", "name": cfg.name.clone(), "text": text, "kind": 0}), None);
+            json!({"ok": true})
+        }
+        _ => json!({"ok": false, "error": "unknown command"}),
+    }
 }
 
 /// `evoview --evonet-bot <host:port> [--car C] [--name N] [--speed M/S]
@@ -1057,13 +1223,74 @@ mod tests {
         assert!(n.delay > 0.1 && n.delay < 0.13, "{}", n.delay);
     }
 
+    /// info, LAN discovery, lap reports and the board, admin kick and say.
+    #[test]
+    fn info_discovery_laps_admin() {
+        let port = 39950 + (std::process::id() % 40) as u16;
+        let cfg = HostCfg { port, track: "ac1:magione".into(), layout: None, name: "board test".into(), password: "pw".into(),
+                            max: 4, rate: 30.0, tod: (600.0, 1.0), cars: vec!["ac1:abarth500".into()], motd: "hi".into(),
+                            admin_key: "k3y".into() };
+        std::thread::spawn(move || serve(cfg));
+        std::thread::sleep(Duration::from_millis(200));
+        let addr = format!("127.0.0.1:{port}");
+        let ask = |v: Value| -> Value {
+            let mut t = TcpStream::connect(&addr).unwrap();
+            write_msg(&mut t, &v).unwrap();
+            read_msg(&mut t).unwrap()
+        };
+        let i = ask(json!({"t": "info"}));
+        assert_eq!(i["name"], "board test");
+        assert_eq!(i["password"], true);
+        assert_eq!(i["cars"][0], "ac1:abarth500");
+        // discovery: answered, never larger than the question; a short
+        // question gets nothing
+        let u = UdpSocket::bind("127.0.0.1:0").unwrap();
+        u.set_read_timeout(Some(Duration::from_millis(500))).ok();
+        u.send_to(&info_query(), &addr).unwrap();
+        let mut b = [0u8; 2048];
+        let n = u.recv(&mut b).unwrap();
+        assert!(n <= INFO_Q_BYTES && b[0] == K_INFO_R);
+        let j: Value = serde_json::from_slice(&b[1..n]).unwrap();
+        assert_eq!(j["port"], port);
+        u.send_to(&info_query()[..64], &addr).unwrap();
+        assert!(u.recv(&mut b).is_err());
+        // a player: laps, the board
+        let mut p = TcpStream::connect(&addr).unwrap();
+        write_msg(&mut p, &json!({"t": "hello", "proto": PROTO, "name": "Ann", "car": "ac1:abarth500", "look": "", "password": "pw"})).unwrap();
+        let w = read_msg(&mut p).unwrap();
+        assert_eq!(w["t"], "welcome");
+        let id = w["id"].as_u64().unwrap();
+        for (ms, valid) in [(95_000u64, true), (93_500, false), (94_250, true), (5, true)] {
+            write_msg(&mut p, &json!({"t": "lap", "ms": ms, "valid": valid})).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let i = ask(json!({"t": "info"}));
+        assert_eq!(i["players"][0]["laps"], 3);
+        assert_eq!(i["players"][0]["best_ms"], 94_250);
+        assert_eq!(i["board"][0]["ms"], 94_250);
+        // admin: refused without the key, then a kick
+        assert_eq!(ask(json!({"t": "admin", "key": "no", "cmd": "say", "text": "x"}))["t"], "refused");
+        assert_eq!(ask(json!({"t": "admin", "key": "k3y", "cmd": "say", "text": "hello"}))["ok"], true);
+        assert_eq!(ask(json!({"t": "admin", "key": "k3y", "cmd": "kick", "id": id}))["ok"], true);
+        p.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let mut kicked = false;
+        while let Ok(m) = read_msg(&mut p) {
+            kicked |= m["t"] == "kicked";
+        }
+        assert!(kicked);
+        std::thread::sleep(Duration::from_millis(200));
+        let i = ask(json!({"t": "info"}));
+        assert_eq!(i["players"].as_array().unwrap().len(), 0);
+        assert_eq!(i["board"][0]["name"], "Ann");
+    }
+
     /// A server and two clients on loopback: the welcome, the roster, and a
     /// state relayed from one to the other with server-time stamps.
     #[test]
     fn loopback_session() {
         let port = 39750 + (std::process::id() % 200) as u16;
         let cfg = HostCfg { port, track: "ac1:magione".into(), layout: None, name: "t".into(), password: String::new(),
-                            max: 4, rate: 30.0, tod: (600.0, 1.0), cars: Vec::new(), motd: String::new() };
+                            max: 4, rate: 30.0, tod: (600.0, 1.0), cars: Vec::new(), motd: String::new(), admin_key: String::new() };
         std::thread::spawn(move || serve(cfg));
         std::thread::sleep(Duration::from_millis(200));
         let addr = format!("127.0.0.1:{port}");
@@ -1117,7 +1344,7 @@ mod tests {
     fn hit_relayed_to_its_car_only() {
         let port = 39700 + (std::process::id() % 40) as u16;
         let cfg = HostCfg { port, track: "x".into(), layout: None, name: "t".into(), password: String::new(),
-                            max: 4, rate: 30.0, tod: (600.0, 1.0), cars: Vec::new(), motd: String::new() };
+                            max: 4, rate: 30.0, tod: (600.0, 1.0), cars: Vec::new(), motd: String::new(), admin_key: String::new() };
         std::thread::spawn(move || serve(cfg));
         std::thread::sleep(Duration::from_millis(200));
         let addr = format!("127.0.0.1:{port}");
@@ -1158,7 +1385,7 @@ mod tests {
     fn impaired_route() {
         let port = 39950 + (std::process::id() % 40) as u16;
         let cfg = HostCfg { port, track: "x".into(), layout: None, name: "t".into(), password: String::new(),
-                            max: 4, rate: 30.0, tod: (600.0, 1.0), cars: Vec::new(), motd: String::new() };
+                            max: 4, rate: 30.0, tod: (600.0, 1.0), cars: Vec::new(), motd: String::new(), admin_key: String::new() };
         std::thread::spawn(move || serve(cfg));
         std::thread::sleep(Duration::from_millis(200));
         let addr = format!("127.0.0.1:{port}");

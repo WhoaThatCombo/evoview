@@ -993,6 +993,9 @@ impl Session {
             println!("LAPTIME lap {} {}  S1 {} S2 {} S3 {}{}{}", lap.n, fmt(lap.time, 3), s(lap.sectors[0]), s(lap.sectors[1]),
                      s(lap.sectors[2]), if lap.valid { "" } else { "  (invalid)" }, if lap.pit { "  (pit)" } else { "" });
             self.board_t = 0.0;
+            if !lap.pit {
+                report(lap.time, lap.valid);
+            }
             if lap.valid {
                 self.record(&lap);
             }
@@ -1403,4 +1406,26 @@ mod tests {
         assert_eq!(fmt(61.05, 1), "1:01.1");
         assert_eq!(fmt_delta(-0.316), "-0.32");
     }
+}
+
+/// The player's finished laps (ms, valid) for an evonet server's
+/// leaderboard: queued here, sent by the network thread (evonet.rs). Kept
+/// only while a session drains it; at most the 32 newest.
+static REPORTS: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
+
+fn report(time: f32, valid: bool) {
+    if !(time.is_finite() && time > 0.0) {
+        return;
+    }
+    let mut q = REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+    q.push(((time as f64 * 1000.0).round() as u64, valid));
+    let n = q.len();
+    if n > 32 {
+        q.drain(..n - 32);
+    }
+}
+
+/// Everything queued since the last call.
+pub fn take_reports() -> Vec<(u64, bool)> {
+    std::mem::take(&mut *REPORTS.lock().unwrap_or_else(|e| e.into_inner()))
 }
