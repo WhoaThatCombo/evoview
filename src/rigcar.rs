@@ -4632,15 +4632,18 @@ impl RigCar {
                 // the rear coilovers push on the rear axle's body
                 let (fb, tb) = if k >= 2 && two_bodies { (&mut f_rear, &mut t_rear) } else { (&mut f_body, &mut t_body) };
                 apply(fb, tb, kn.axis * fs, kn.top, self.cg);
-                // the axle's anti-roll bar at the wheel centres (kn.axis:
-                // the up of the body the corner hangs on)
+                // the anti-roll bar at the wheel centres, along the up of
+                // the body the corner hangs on (FUN_142697a20; on a strut or
+                // coilover corner kn.axis is the spring's line, which
+                // EVOVIEW_ARB_AXIS_OLD=1 keeps)
                 // (the chassis' share at the wheel centre, as the game's
                 // bar pushes it; EVOVIEW_ARB_COIL_OLD=1: at the hub's
                 // reference point)
                 if arb_wheel[k] != 0.0 {
-                    f_hub[k] -= kn.axis * arb_wheel[k];
+                    let dir = crate::rigwish::Links::arb_dir(&kn);
+                    f_hub[k] -= dir * arb_wheel[k];
                     let at = if crate::rigwish::Links::arb_coil_old() { kn.href } else { hub };
-                    apply(fb, tb, kn.axis * arb_wheel[k], at, self.cg);
+                    apply(fb, tb, dir * arb_wheel[k], at, self.cg);
                 }
                 if kn.hub_share < 1.0 {
                     apply(fb, tb, -kn.axis * fs * (1.0 - kn.hub_share), kn.pivot, self.cg);
@@ -9663,3 +9666,6 @@ mod toe718xc;
 #[cfg(test)]
 #[path = "mode2xc.rs"]
 mod mode2xc;
+#[cfg(test)]
+#[path = "rollxc.rs"]
+mod rollxc;

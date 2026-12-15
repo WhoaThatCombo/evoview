@@ -193,6 +193,9 @@ pub struct Kin {
     /// than `travel` (the axle)
     pub wheel_x: f32,
     pub arb_wheel: bool,
+    /// the up axis of the body this corner hangs on (the second body at
+    /// the rear when there is one): the anti-roll bar's line
+    pub up: Vec3,
 }
 
 /// The chassis' twist between the axles, as the game builds it (Sept
@@ -351,6 +354,21 @@ impl Links {
 
     pub fn arb_coil_old() -> bool {
         crate::envc::var_os("EVOVIEW_ARB_COIL_OLD").is_some()
+    }
+
+    /// EVOVIEW_ARB_AXIS_OLD=1: the bar on a coilover or strut corner pushes
+    /// along the spring's line, as before. Default: along the up axis of
+    /// the body the corner hangs on, as the game's bar step does (20261209
+    /// FUN_142697a20, 20260907 FUN_142406040: the body's matrix from vt+0x68,
+    /// its y column, normalised)
+    pub fn arb_axis_old() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| crate::envc::var_os("EVOVIEW_ARB_AXIS_OLD").is_some())
+    }
+
+    /// The line the anti-roll bar pushes a hub along (unit, world)
+    pub fn arb_dir(kn: &Kin) -> Vec3 {
+        if Self::arb_axis_old() { kn.axis } else { kn.up }
     }
 
     pub fn enabled() -> bool {
@@ -1237,6 +1255,7 @@ impl Links {
                 kp: (kb, kd),
                 wheel_x: l.x_static + (hp - href).dot(up),
                 arb_wheel: l.arb_wheel,
+                up,
             };
             match l.spring {
                 Spring::Wheel => {
