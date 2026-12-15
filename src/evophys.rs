@@ -96,6 +96,15 @@ pub struct Damper {
     /// DampersData f14 damper_lut_scale. GUESS: a force multiplier (where the
     /// game applies it is not decoded; 1.3 on the 296 GT3, 1.0 the Mustang)
     pub lut_scale: f32,
+    /// The setup screen's damper (rigcar.rs `setup_damp`): on the forced
+    /// flat plane the game flags every coilover (20260907
+    /// str__Forced_flat_plane_set_at_Y_142230060 -> suspension vt+0x70 ->
+    /// coil+0x118 = 1) and its damper (20260907 FUN_1423f6210, 20261209
+    /// FUN_142686c40) is then linear, -c v, c = coil+0x120 (Dec +0x11c):
+    /// 2 sqrt(k m_s), the spring's slope at the travel on the sprung mass
+    /// share (20260907 FUN_1423f7970, 20261209 FUN_142689c60). None: the
+    /// data's damper.
+    pub setup_c: Option<f32>,
 }
 
 impl Damper {
@@ -111,12 +120,16 @@ impl Damper {
             fast_threshold_rebound: f32_at(d, a, b, 4).unwrap_or(0.0),
             lut: None,
             lut_scale: f32_at(d, a, b, 14).filter(|s| *s > 0.0).unwrap_or(1.0),
+            setup_c: None,
         }
     }
 
     /// Damping force at shaft speed `v` (positive = bump), opposing the
     /// motion (fn 0x1421f1a00, without the LUT / active-damper paths).
     pub fn force(&self, v: f32) -> f32 {
+        if let Some(c) = self.setup_c {
+            return -c * v;
+        }
         if let Some(l) = self.lut.filter(|l| l.len() >= 2) {
             let x = v.clamp(l[0].0, l[l.len() - 1].0);
             let i = l.partition_point(|p| p.0 < x).clamp(1, l.len() - 1);
@@ -2382,7 +2395,7 @@ mod tests {
             helper_range: 0.0,
             stop_up: BumpStop { range: 0.05, reference: 0.01, force: 5000.0, gamma: 2.0, length: 0.02, damping: 0.0 },
             stop_down: BumpStop::default(),
-            damper: Damper { slow_bump: 4000.0, slow_rebound: 8000.0, fast_bump: 2000.0, fast_rebound: 4000.0, fast_threshold_bump: 0.1, fast_threshold_rebound: 0.1, lut: None, lut_scale: 1.0 },
+            damper: Damper { slow_bump: 4000.0, slow_rebound: 8000.0, fast_bump: 2000.0, fast_rebound: 4000.0, fast_threshold_bump: 0.1, fast_threshold_rebound: 0.1, lut: None, lut_scale: 1.0, setup_c: None },
         }
     }
 

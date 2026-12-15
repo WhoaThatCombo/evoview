@@ -224,6 +224,7 @@ fn coilover(s: &Ini, sec: &str) -> crate::evophys::Coilover {
             fast_threshold_rebound: nz(s.f32_or(sec, "DAMP_FAST_REBOUNDTHRESHOLD", 0.0), 0.2),
             lut: None,
             lut_scale: 1.0,
+            setup_c: None,
         },
     }
 }
