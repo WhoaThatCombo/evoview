@@ -2212,6 +2212,28 @@ impl RigCar {
         self.brakes.torques(1.0, 0.0)
     }
 
+    /// The game AI's traction ratio [FUN_142403f50]: the drive force at
+    /// full throttle in the present gear and rpm ([FUN_1424049c0]: engine
+    /// torque x (1 + boost) x the total ratio / the driven wheel's radius)
+    /// over the driven tyres' grip (sum of D(Fz) Fz); 1 when either is 0.
+    pub fn ai_traction_ratio(&self) -> f32 {
+        let Some(t) = self.phys.engine_torque(self.rpm, 1.0) else { return 1.0 };
+        let sh = self.driven();
+        let k = if sh[2] > 0.0 { 2 } else { 0 };
+        let f = t * self.ratio().abs() / self.radius(k).max(0.1);
+        let grip: f32 = (0..4).filter(|&k| sh[k] > 0.0).map(|k| self.tyre_mu(k).unwrap_or(0.0) * self.c[k].fz.max(0.0)).sum();
+        if f > 0.0 && grip > 0.0 { f / grip } else { 1.0 }
+    }
+
+    /// Corner k's tyre peak friction at its present load, D(Fz) = K Fz^ls /
+    /// Fz (the game AI's lock pedal reads the tyre's, FUN_14236e570); None
+    /// without a tyre model.
+    pub fn tyre_mu(&self, k: usize) -> Option<f32> {
+        let t = self.tyre[k / 2].as_ref()?;
+        let fz = self.c[k].fz;
+        (fz > 0.0).then(|| t.d_y(fz))
+    }
+
     /// The car's setup limits (.carsetuplimits), for the cockpit aids.
     pub fn limits(&self) -> &crate::aids::Limits {
         &self.phys.limits
