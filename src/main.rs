@@ -1796,11 +1796,72 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
                 driver.snap(td.pos);
                 driver.offset = race::lateral(&r.line, td.pos);
             }
+            // a scripted start for the sound (the rigid-body car):
+            // EVOVIEW_DRIVE_COLD=1 the engine off at the start; and
+            // EVOVIEW_DRIVE_STALL=t the key off at t s. Either way the car
+            // is held on the brakes until it stands, its engine is down and
+            // 1 s has passed, the key goes on and the line driver cranks it
+            // (it presses the starter while the engine is down); held until
+            // it runs.
+            // EVOVIEW_DRIVE_OFF=t0,t1,m: the driver m metres off the line
+            // (+ left) from t0 to t1 s (a kerb / gravel / wall excursion).
+            let stall_at = crate::envc::var("EVOVIEW_DRIVE_STALL").ok().and_then(|v| v.parse::<f32>().ok());
+            let off_win: Option<(f32, f32, f32)> = crate::envc::var("EVOVIEW_DRIVE_OFF").ok().and_then(|v| {
+                let x: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                (x.len() == 3).then(|| (x[0], x[1], x[2]))
+            });
+            let mut key_off: Option<f32> = None;
+            let mut cranking = false;
+            if crate::envc::var("EVOVIEW_DRIVE_COLD").is_ok_and(|v| v == "1") {
+                if let Some((rc, _)) = td.rig.as_mut() {
+                    rc.ignition(false);
+                    rc.running = false;
+                    rc.engine_w = 0.0;
+                    key_off = Some(0.0);
+                }
+            }
+            let mut stalled = false;
             while t < secs {
                 if race.as_ref().map_or(false, |r| r.held()) {
                     driver.rest();
                 }
+                if let Some((t0, t1, m)) = off_win {
+                    driver.offset_target = if t >= t0 && t < t1 { m } else { 0.0 };
+                }
+                if stall_at.is_some_and(|s| t >= s) && !stalled {
+                    stalled = true;
+                    if let Some((rc, _)) = td.rig.as_mut() {
+                        rc.ignition(false);
+                        key_off = Some(t);
+                        println!("drive sound: key off at {t:.2} s");
+                    }
+                }
                 let mut c = driver.controls(&td, dt);
+                if let Some(t0) = key_off {
+                    driver.rest();
+                    c.throttle = 0.0;
+                    c.brake = 1.0;
+                    c.starter = false;
+                    // (and the engine down under its minimum, so the
+                    // starter has to bring it back - 8 s at most)
+                    let down = td.rig.as_ref().map_or(true, |(rc, _)| rc.needs_starter());
+                    if t - t0 >= 1.0 && td.speed_kmh().abs() < 1.0 && (down || t - t0 > 8.0) {
+                        if let Some((rc, _)) = td.rig.as_mut() {
+                            rc.ignition(true);
+                        }
+                        key_off = None;
+                        cranking = true;
+                        println!("drive sound: key on at {t:.2} s");
+                    }
+                } else if cranking {
+                    driver.rest();
+                    c.throttle = 0.0;
+                    c.brake = 1.0;
+                    if td.rig.as_ref().map_or(true, |(rc, _)| rc.running) {
+                        cranking = false;
+                        println!("drive sound: running at {t:.2} s");
+                    }
+                }
                 if let Some(r) = race.as_ref() {
                     r.filter_player(&mut c, td.speed_kmh());
                 }
@@ -1826,9 +1887,11 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
                 if let Some(r) = race.as_ref() {
                     s.update_ai(&r.sound_cars(), f.cam_pos, dt);
                 }
+                s.contacts_from(&td);
                 s.update(&f, dt);
                 t += dt;
             }
+            println!("drive sound: {} hit / scrape event(s) started", s.hits_started);
             s.stop_all();
             s.fmod.release();
             println!("drive sound: {wav} ({secs:.0} s)");

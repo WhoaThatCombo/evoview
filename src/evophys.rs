@@ -1914,6 +1914,11 @@ pub struct Torsion {
     ke: f64,
     /// the largest twist (rad) and box-input offset (rad/s) seen, for the pad test
     pub peak: (f64, f64),
+    /// the twist's torque on the engine side (drivetrain +0x1250), N m:
+    /// the engine side's change of speed over the step times its inertia
+    /// through the gear, times the gear. The game's car sound sends it
+    /// raw as the engine event's `torque` (read only by carsound.rs).
+    pub torque: f64,
 }
 
 impl Torsion {
@@ -1939,6 +1944,7 @@ impl Torsion {
         self.w_e = 0.0;
         self.timer = 0.0;
         self.offset = 0.0;
+        self.torque = 0.0;
     }
 
     /// The box input's speed over the driven wheels' through the ratio,
@@ -2049,6 +2055,8 @@ impl Torsion {
         let th_e = iw / ie * -x;
         let w_e = (th_e - self.th_e) / dt;
         let d_eng = (w_e - self.w_e) * gear as f64;
+        // FUN_1422dff90: +0x1250 = (w_e - w_e') x (i_eng gear^2) / dt x gear
+        self.torque = (w_e - self.w_e) * ie / dt * gear as f64;
         let d_wheel = (v - v0) / fin as f64;
         self.x = x;
         self.v = v;

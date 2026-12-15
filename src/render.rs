@@ -5532,6 +5532,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 s.update_ai(&r.sound_cars(), f.cam_pos, dt);
                             }
                             let _t = crate::bench::cpu("car sound");
+                            s.contacts_from(td);
                             s.update(&f, dt);
                         }
                         // A follow camera overrides the fly camera rather than
