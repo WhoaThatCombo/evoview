@@ -59,6 +59,9 @@ pub struct Fmod {
     base_loaded: bool,
     /// Studio_System_Release has run (`release`, or Drop)
     released: std::sync::atomic::AtomicBool,
+    /// EVOVIEW_SND_SET=name=value,name=skip,...: a parameter forced to a
+    /// value or never set (measuring what one input does to a render)
+    over: Vec<(String, Option<f32>)>,
     pub event: String,
     pub params: Vec<String>,
 }
@@ -142,6 +145,10 @@ impl Fmod {
             car_bank: None,
             base_loaded: false,
             released: std::sync::atomic::AtomicBool::new(false),
+            over: crate::envc::var("EVOVIEW_SND_SET").ok().map_or(Vec::new(), |v| v.split(',').filter_map(|kv| {
+                let (k, x) = kv.split_once('=')?;
+                Some((k.trim().to_string(), x.trim().parse::<f32>().ok()))
+            }).collect()),
             event: String::new(),
             params: Vec::new(),
         };
@@ -164,7 +171,26 @@ impl Fmod {
             Some(c) => (4, 2, c.as_ptr() as *mut c_void),
             None => (0, 0, std::ptr::null_mut()),
         };
-        ck(unsafe { init(system, 512, sf, cf, extra) }, "System_Initialize")?;
+        // The game's system (20260907 AudioManager init near line 6874828):
+        // setSoftwareChannels(AudioEngineData max_channel = 256), Studio
+        // initialize with 2048 virtual channels and FMOD_INIT_VOL0_BECOMES_
+        // VIRTUAL (0x20000; with 3D_RIGHTHANDED, 0x20004). FMOD's default is
+        // 64 real voices: with a wheel and brake sound per wheel the lowest
+        // went virtual - the wind fell silent. EVOVIEW_SND_SYS=0: 512
+        // virtual, 64 real, no vol0 flag, as before.
+        let game_sys = crate::envc::var("EVOVIEW_SND_SYS").map_or(true, |v| v != "0");
+        let (max_ch, cf) = if game_sys {
+            let core_of = sym!(studio, b"FMOD_Studio_System_GetCoreSystem",
+                               unsafe extern "C" fn(Sys, *mut Sys) -> c_int);
+            let soft = sym!(core, b"FMOD_System_SetSoftwareChannels", unsafe extern "C" fn(Sys, c_int) -> c_int);
+            let mut cs: Sys = std::ptr::null_mut();
+            ck(unsafe { core_of(system, &mut cs) }, "GetCoreSystem")?;
+            ck(unsafe { soft(cs, 256) }, "SetSoftwareChannels")?;
+            (2048, cf | 0x20000)
+        } else {
+            (512, cf)
+        };
+        ck(unsafe { init(system, max_ch, sf, cf, extra) }, "System_Initialize")?;
 
         // ⚠ The banks reference the game's own DSP plugins, and loading one
         // without them fails with FMOD_ERR_PLUGIN_MISSING (54). They have to be
@@ -247,6 +273,13 @@ impl Fmod {
     /// whether the event is 3D. Uses the 2.3.13 description layout
     /// (verified: ranges read back sane, see ParamDesc).
     pub fn event_info(&self, event: &str) -> Option<(Vec<(String, f32, f32, f32)>, bool)> {
+        self.event_info_kind(event).map(|(ps, d3)| (ps.into_iter().map(|p| (p.0, p.1, p.2, p.3)).collect(), d3))
+    }
+
+    /// `event_info` with each parameter's FMOD_STUDIO_PARAMETER_TYPE (0 game
+    /// controlled; 1.. automatic - distance, cone angle, orientation, ... -
+    /// which FMOD sets itself and SetParameterByName refuses) and flags.
+    pub fn event_info_kind(&self, event: &str) -> Option<(Vec<(String, f32, f32, f32, i32, u32)>, bool)> {
         let get: Symbol<unsafe extern "C" fn(Sys, *const c_char, *mut Desc) -> c_int> =
             unsafe { self.studio.get(b"FMOD_Studio_System_GetEvent") }.ok()?;
         let count: Symbol<unsafe extern "C" fn(Desc, *mut c_int) -> c_int> =
@@ -267,7 +300,7 @@ impl Fmod {
             let mut pd: ParamDesc = unsafe { std::mem::zeroed() };
             if unsafe { byidx(d, i, &mut pd) } == 0 && !pd.name.is_null() {
                 let nm = unsafe { CStr::from_ptr(pd.name) }.to_string_lossy().into_owned();
-                out.push((nm, pd.minimum, pd.maximum, pd.defaultvalue));
+                out.push((nm, pd.minimum, pd.maximum, pd.defaultvalue, pd.kind, pd.flags));
             }
         }
         let mut t: c_int = 0;
@@ -427,6 +460,13 @@ impl Fmod {
 
     /// Set a parameter on one instance; false if the event has no such name.
     pub fn pset(&self, i: Inst, name: &str, value: f32) -> bool {
+        let mut value = value;
+        if let Some((_, o)) = self.over.iter().find(|o| o.0 == name) {
+            match o {
+                Some(x) => value = *x,
+                None => return false,
+            }
+        }
         let (Ok(f), Ok(c)) = (unsafe { self.studio.get::<unsafe extern "C" fn(Inst, *const c_char, f32, c_int) -> c_int>(
             b"FMOD_Studio_EventInstance_SetParameterByName") }, CString::new(name)) else { return false };
         unsafe { f(i, c.as_ptr(), value, 0) == 0 }
@@ -530,6 +570,23 @@ impl Fmod {
         ) {
             unsafe { f(self.system, c.as_ptr(), value, 0) };
         }
+    }
+
+    /// Set a VCA's volume by path ("vca:/vca_main" ...); false if the
+    /// loaded banks have no such VCA. The game's AudioManager applies its
+    /// audio settings this way (20260907 FUN_141b8c2c0 / FUN_141b88810,
+    /// "set vca from {} to {}").
+    pub fn vca_volume(&self, path: &str, v: f32) -> bool {
+        let (Ok(get), Ok(set), Ok(c)) = (
+            unsafe { self.studio.get::<unsafe extern "C" fn(Sys, *const c_char, *mut *mut c_void) -> c_int>(b"FMOD_Studio_System_GetVCA") },
+            unsafe { self.studio.get::<unsafe extern "C" fn(*mut c_void, f32) -> c_int>(b"FMOD_Studio_VCA_SetVolume") },
+            CString::new(path),
+        ) else { return false };
+        let mut vca: *mut c_void = std::ptr::null_mut();
+        if unsafe { get(self.system, c.as_ptr(), &mut vca) } != 0 || vca.is_null() {
+            return false;
+        }
+        unsafe { set(vca, v) == 0 }
     }
 
     pub fn set(&self, name: &str, value: f32) {
