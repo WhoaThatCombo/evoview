@@ -175,8 +175,25 @@ pub struct RigCar {
     /// when the automatic box last went up a gear (rig time, s)
     auto_up_t: f32,
     cut_left: f32,
-    /// seconds into a downshift's throttle blip (AutoBlip, car+0x78e8)
+    /// seconds since the last downshift request that started the throttle
+    /// blip (AutoBlip, 20260907 car+0x78e8: its event time +0x90 against
+    /// the car's millisecond clock); with EVOVIEW_BLIP_OLD=1 seconds into
+    /// the downshift's own blip, ended with that change
     blip_t: Option<f32>,
+    /// EVOVIEW_BLIP_OLD=1: the blip plays only through the downshift that
+    /// started it (evoview's first form)
+    pub(crate) blip_old: bool,
+    /// a bot drives (Controls::auto_box or the rig's auto_box, not the
+    /// player's auto-gear assist): the game's AI driver assists, auto-blip
+    /// on (AIDriverHybrid); EVOVIEW_BOT_BLIP=0: the player's assist only
+    bot_now: bool,
+    pub(crate) bot_blip: bool,
+    /// the downshift protection's look-ahead (20261209 FUN_1425430d0):
+    /// each wheel's spin at the last gearbox step and its change over the
+    /// step since (rad/s, rad/s^2); EVOVIEW_DSP_OLD=1: today's revs only
+    dsp_w: [f32; 4],
+    dsp_dw: [f32; 4],
+    pub(crate) dsp_old: bool,
     /// the clutch input (car+0x3e0, 1 engaged) after the auto-clutch
     pub clutch_in: f32,
     /// the box shifts itself regardless of the assists (tests); the
@@ -482,6 +499,8 @@ pub struct RigCar {
     pub(crate) frame_camber: [f32; 2],
     /// each rods / ODE corner's road-plane force split (squatxc), when Some
     pub(crate) split_rec: Option<Vec<SplitRec>>,
+    /// each engine step's auto-blip inputs and result (blipxc), when Some
+    pub(crate) blip_rec: Option<Vec<BlipRec>>,
     /// each step's driveline inputs to the live axle's torque reaction
     /// (axledriftxc), when Some: (engine torque, clutch engagement, the
     /// ratio without the final drive, gear, the torque handed to the rods)
@@ -1521,6 +1540,12 @@ impl RigCar {
             shift_len: 0.0,
             cut_left: 0.0,
             blip_t: None,
+            blip_old: env_on("EVOVIEW_BLIP_OLD"),
+            bot_now: false,
+            bot_blip: crate::envc::var("EVOVIEW_BOT_BLIP").map_or(true, |v| v != "0"),
+            dsp_w: [0.0; 4],
+            dsp_dw: [0.0; 4],
+            dsp_old: env_on("EVOVIEW_DSP_OLD"),
             clutch_in: 1.0,
             auto_box: false,
             water_flow: true,
@@ -1699,6 +1724,7 @@ impl RigCar {
             m2_held_hub: m2_held_hub(),
             frame_camber: [0, 1].map(|ax| p.align_design[ax].map_or(p.geo[ax].static_camber, |a| a.0).to_radians()),
             split_rec: None,
+            blip_rec: None,
             tr_rec: None,
             brake_heat: {
                 let air = env_t("EVOVIEW_AIR_T", 25.0);
@@ -1963,6 +1989,8 @@ impl RigCar {
         self.shift = None;
         self.cut_left = 0.0;
         self.blip_t = None;
+        self.dsp_w = [0.0; 4];
+        self.dsp_dw = [0.0; 4];
         // the auto-clutch starts open, as on the grid
         self.ac_value = 0.0;
         self.ac_prof = None;
@@ -2471,8 +2499,12 @@ impl RigCar {
         let up = to > self.gear;
         let protect = !self.gb.shifter && (!self.gb.protect_msg || self.gb.protect);
         if !up && to > 0 && protect {
-            let rpm = (self.driven_omega() * self.gear_ratio(to)).abs() * 60.0 / std::f32::consts::TAU;
-            if rpm > self.limiter + self.gb.protect_overrev.max(0.0) {
+            if self.dsp_old {
+                let rpm = (self.driven_omega() * self.gear_ratio(to)).abs() * 60.0 / std::f32::consts::TAU;
+                if rpm > self.limiter + self.gb.protect_overrev.max(0.0) {
+                    return;
+                }
+            } else if self.dsp_refuses(to) {
                 return;
             }
         }
@@ -2496,9 +2528,29 @@ impl RigCar {
         if up {
             self.cut_left = self.gb.cut_time.max(0.0) * 0.001;
         } else if self.clutch_in > 0.1 {
-            // AutoBlip's OnGearRequestEvent: a downshift with the clutch up
+            // AutoBlip's OnGearRequestEvent (20261209 FUN_14268f0b0): a
+            // downshift with the clutch above 0.1 sets the blip's clock
             self.blip_t = Some(0.0);
         }
+    }
+
+    /// The downshift protection's refusal (`game_dsp_rpm`, 20261209
+    /// FUN_1425430d0): the lower gear's revs at the end of the change, on
+    /// the driven pair's spin projected along its deceleration, past the
+    /// limiter + the data's overrev (both ints in the game).
+    fn dsp_refuses(&self, to: i32) -> bool {
+        let (a, b) = if self.front_share >= 0.999 { (0, 1) } else { (2, 3) };
+        let t = if self.gb.dn_time > 0.0 { self.gb.dn_time } else { 150.0 } * 0.001;
+        let rpm = game_dsp_rpm([self.c[a].omega, self.c[b].omega], [self.dsp_dw[a], self.dsp_dw[b]], t, self.gear_ratio(to));
+        rpm > (self.limiter as i32 + self.gb.protect_overrev as i32) as f32
+    }
+
+    /// Whether the auto-blip works for this car now: the box electronic, or
+    /// the player's assist (car+0x78e8) - a bot driving the car has the
+    /// game AI driver's, which is on (AIDriverHybrid, 20260907 FUN_142261c30
+    /// sets car+0x78e8 = 1; so does every assist preset but PRO)
+    fn blip_assist(&self) -> bool {
+        self.assists.blip || (self.bot_now && self.bot_blip)
     }
 
     /// Whether the automatic box shifts as the game's auto-gear assist does
@@ -2718,16 +2770,31 @@ impl RigCar {
             }
         }
         self.cut_left = (self.cut_left - dt).max(0.0);
-        // the blip profile's x is in ms (its length tracks gear_dn_time)
+        // the blip profile's x is in ms, as is the car clock the game times
+        // it on (its length tracks gear_dn_time). The game's clock runs on
+        // past the change (`game_blip`); EVOVIEW_BLIP_OLD=1 ends it with
+        // the change
         if let Some(t) = self.blip_t {
             let end = self.gb.blip.last().map_or(0.0, |p| p.0) * 0.001;
-            self.blip_t = (self.shift.is_some() && t + dt <= end).then_some(t + dt);
+            self.blip_t = if self.blip_old {
+                (self.shift.is_some() && t + dt <= end).then_some(t + dt)
+            } else {
+                (t + dt < end).then_some(t + dt)
+            };
+        }
+        // the driven pair's spin and its change over the last step, for
+        // the downshift protection (the drivetrain keeps the previous
+        // step's spin per wheel, 20260907 FUN_1422e7c20)
+        for k in 0..4 {
+            self.dsp_dw[k] = (self.c[k].omega - self.dsp_w[k]) / dt.max(1e-6);
+            self.dsp_w[k] = self.c[k].omega;
         }
         let vx = self.speed();
         // the gear is the player's unless the auto-gear assist is on (Josh's
         // is off); the autopilot shifts for itself, as the game's AI does
         let automatic = (self.auto_box || self.assists.gear || c.auto_box) && !self.manual;
         self.auto_now = automatic;
+        self.bot_now = self.auto_box || c.auto_box;
         // an H lever only on a car that has a gate (is_shifter_supported,
         // FUN_142405a40); any other takes the paddles
         match (automatic, c.h_gear.filter(|_| self.gb.shifter)) {
@@ -3001,11 +3068,21 @@ impl RigCar {
         // runs above 5 km/h. Both go through the map and its lag below.
         // EVOVIEW_GAS_PIPE_OLD=1: both on the lagged throttle, as before
         let pipe = !gas_pipe_old();
-        let blip = match (self.shift, self.blip_t) {
-            (Some((to, _, false)), Some(t)) if to > 0 && kmh >= 5.0 && (self.gb.blip_electronic || self.assists.blip) && !self.gb.blip.is_empty() =>
-                Some(rate_curve(&self.gb.blip, t * 1000.0).clamp(0.0, 1.0)),
-            _ => None,
+        let blip = if self.blip_old {
+            match (self.shift, self.blip_t) {
+                (Some((to, _, false)), Some(t)) if to > 0 && kmh >= 5.0 && (self.gb.blip_electronic || self.assists.blip) && !self.gb.blip.is_empty() =>
+                    Some(rate_curve(&self.gb.blip, t * 1000.0).clamp(0.0, 1.0)),
+                _ => None,
+            }
+        } else {
+            // the game's step (`game_blip`) as a raise of the gas: 0 = none
+            let b = game_blip(0.0, kmh, self.shift.map(|s| s.0), self.blip_assist(), self.gb.blip_electronic, self.blip_t.map(|t| t * 1000.0), &self.gb.blip);
+            (b > 0.0).then_some(b)
         };
+        if self.blip_rec.is_some() {
+            let rec = BlipRec { kmh, change_to: self.shift.map(|s| s.0), since_ms: self.blip_t.map(|t| t * 1000.0), assist: self.blip_assist(), gas: drive_in.clamp(0.0, 1.0), blip };
+            self.blip_rec.as_mut().unwrap().push(rec);
+        }
         let cut = (self.cut_left > 0.0 && kmh > 5.0).then(|| self.gb.gas_cut.max(0.0));
         let mut pedal = drive_in.clamp(0.0, 1.0);
         if pipe {
@@ -6697,6 +6774,59 @@ fn gas_pipe_old() -> bool {
     *V.get_or_init(|| crate::envc::var("EVOVIEW_GAS_PIPE_OLD").is_ok_and(|v| v != "0"))
 }
 
+/// an env switch that is on when set to anything but 0
+fn env_on(k: &str) -> bool {
+    crate::envc::var(k).is_ok_and(|v| v != "0")
+}
+
+/// The game's auto-blip, one step (AutoBlip: 20261209 FUN_14268f300,
+/// 20260907 FUN_1423fd2c0; init 20261209 FUN_14268ef80 / 20260907
+/// FUN_1423fcf40, gear event 20261209 FUN_14268f0b0 / 20260907
+/// FUN_1423fd070). Returns the car's gas after it.
+///
+/// The object sits in the car (20260907 car+0x78e8): +0 the player's
+/// auto-blip assist (CarAssistsValues f8; the player controller sets it to
+/// 1 when it is made, the assists command then to the preset's value, the
+/// AI driver to 1), +0x10 the profile (AutoBlipData f1, x in ms), +0x98
+/// isElectronic (f2), +0xa0 the profile's last x, +0x90 the clock (the
+/// car's millisecond clock, 20260907 *(car+0x3b0)+0x80) at the last
+/// downshift request (OnGearRequestEvent kind 2) made with the clutch
+/// (car+0x3e0 / Dec +0x3c8) above 0.1. Each step, unless the car is held
+/// (car+0x90a4) or slower than 5 km/h (car+0x8f2c x 3.6): with a change
+/// running (gearbox+0x1170) into a forward gear (target index +0x1188 > 1)
+/// and the assist on or the box electronic, t = now - event; while 0 <= t
+/// < the last x: gas = clamp01(max(profile(t), gas)). Nothing ties the
+/// blip to the change that started it: any change running inside that
+/// window is blipped.
+///
+/// `change_to`: the gear the running change goes into (None: no change);
+/// `since_ms`: ms since the last such downshift request (None: none yet).
+pub(crate) fn game_blip(gas: f32, kmh: f32, change_to: Option<i32>, assist: bool, electronic: bool, since_ms: Option<f32>, profile: &[(f32, f32)]) -> f32 {
+    let (Some(to), Some(t)) = (change_to, since_ms) else { return gas };
+    let end = profile.last().map_or(0.0, |p| p.0);
+    if kmh < 5.0 || to < 1 || !(assist || electronic) || profile.is_empty() || !(0.0..end).contains(&t) {
+        return gas;
+    }
+    rate_curve(profile, t).max(gas).clamp(0.0, 1.0)
+}
+
+/// The game's downshift protection (DownshiftProtectionData; 20261209
+/// FUN_1425430d0, 20260907 FUN_1422e1510): with it active (+0xeb8: the
+/// data's isActive, or with no data any box without an H gate) a
+/// downshift from a forward gear into a geared one is refused when the
+/// revs the lower gear would give AT THE END OF THE CHANGE pass the
+/// limiter + overrev: each of the two driven wheels' spin (drivetrain
+/// wheel records +0x130, indices +0x2a8 / +0x2ac: the fronts on a
+/// front-driven car, else the rears) plus the down time (+0x1198, s) x its
+/// deceleration over the last step (min(0, (w - w_prev) / 0.003)), the
+/// mean of the two x the lower gear's ratio x the final drive -> rpm. A
+/// wheel speeding up counts as steady; one slowing (braking, locking) is
+/// projected slower. Returns the predicted rpm.
+pub(crate) fn game_dsp_rpm(w: [f32; 2], dw: [f32; 2], dn_time: f32, ratio_with_final: f32) -> f32 {
+    let p = |k: usize| w[k] + dn_time * dw[k].min(0.0);
+    ((p(0) + p(1)) * 0.5 * ratio_with_final).abs() * 60.0 / std::f32::consts::TAU
+}
+
 /// The TC's wheel inputs as the 20261209 car step gathers them
 /// (FUN_14247a350, 0x14247a6e8..0x14247aa4c, after each tyre's step): the
 /// largest slip ratio (signed, from 0: braking slips never count) and the
@@ -7447,6 +7577,8 @@ fn pad_roll(rc: &mut RigCar, v: f32, wy: f32) {
     rc.shift = None;
     rc.cut_left = 0.0;
     rc.blip_t = None;
+    rc.dsp_w = std::array::from_fn(|k| rc.c[k].omega);
+    rc.dsp_dw = [0.0; 4];
     rc.ac_prof = None;
     rc.ac_value = 1.0;
     rc.auto_up_t = rc.t - 10.0;
@@ -8971,6 +9103,21 @@ pub(crate) fn hub_moment_split(r: Vec3, f_road: Vec3, f_load: Vec3, spin: Vec3, 
     }
 }
 
+/// One engine step's auto-blip, as the rig worked it out (blipxc).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlipRec {
+    pub kmh: f32,
+    /// the running change's target gear
+    pub change_to: Option<i32>,
+    /// ms since the downshift request that set the blip's clock
+    pub since_ms: Option<f32>,
+    /// the auto-blip assist as the car had it (the player's, or a bot's)
+    pub assist: bool,
+    /// the car's gas before the blip, and the blip's raise (None: none)
+    pub gas: f32,
+    pub blip: Option<f32>,
+}
+
 /// What `hub_moment_split` was given and gave on one corner (squatxc).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SplitRec {
@@ -9669,3 +9816,6 @@ mod mode2xc;
 #[cfg(test)]
 #[path = "rollxc.rs"]
 mod rollxc;
+#[cfg(test)]
+#[path = "blipxc.rs"]
+mod blipxc;
