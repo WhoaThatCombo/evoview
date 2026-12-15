@@ -67,7 +67,8 @@ step** (counter this+0xe1c, staggered per car mod 3) with dt x 3:
    max(0.2 v, 3) + 5, / 2); a second short point at L / 5.
 2. Opponent awareness [FUN_142272fe0]: lateral avoid offsets (+0x2a0,
    smoothed +0xde4) - zero for a lone car.
-3. Steering (FUN_142846e00 [FUN_142278940]).
+3. Steering ([FUN_142278940]; its 20261209 twin is not located - the
+   earlier FUN_142846e00 is a triangle / capsule collision test).
 4. Gears [FUN_142277740].
 5. By stance: 0 -> brake 0.95 gas 0; 1 / 2 -> brake 0.2; 0x3e (launch) ->
    gas from a PID (+0xb2c) toward an rpm; else the drive [FUN_142274df0].
@@ -75,15 +76,34 @@ step** (counter this+0xe1c, staggered per car mod 3) with dt x 3:
 Controls out: gas = clamp01(+0xe84), brake = clamp01(+0xe88), steer =
 clamp(+0xa08, -1, 1), clutch 1.
 
-### Steering (FUN_142846e00 [FUN_142278940])
+### Steering ([FUN_142278940])
 
 - Under 5 km/h the PID resets.
-- target = [FUN_14226e440](pos + L, offset, K): the line point L on (plus
-  the lateral offset), in the car's frame, **asin(x / sqrt(x^2 + z^2)) x
-  K**, K = [FUN_1424776f0] x G+0x70 [G+0x54] (7.0) - or the car's own
+- target = [FUN_14226e440](L, spline, dt, K): **the aim point** (below), in
+  the car's frame, **asin(x / sqrt(x^2 + z^2)) x K**, K = [FUN_1424776f0] x G+0x70 [G+0x54] (7.0) - or the car's own
   value at (car+400)+0x24 when positive. [FUN_1424776f0] = |1 / ((steer_lock
   / steerRatio) x 0.028)| = 1 / (0.028 W), W the road-wheel lock in degrees
   (car+0x408 / +0x40c).
+- The aim point ([FUN_14226e440], race mode - this+0x144 != 1, G+0x12c
+  [G+300] = 1): not the line point L on but a point on the **cubic
+  Hermite curve** [FUN_1423b26d0] (20261209 FUN_142664cd0, nine callers)
+  from the car (P0, the body position) to the line point L on (P1, with
+  the lateral offset: the avoid offset +0xde4 + +0x2a0 + a slow pull f +=
+  (clamp(+0x2a0 - car offset +0x8620, +-0.5) x 0.5 - f) x G+0x98 [G+0x94]
+  0.2 x dt), at **t = G+0x94 [G+0x90] = 0.666**; the tangents T0 x 0.45 x
+  |P1 - P0| and T1 x (1 / 0.45) x |P1 - P0| (G+0x98 [G+0x94] = 0.45). T0
+  (+0x270, [FUN_1424781e0]) = the car's velocity direction (its forward
+  under 1 m/s), turned about the smoothed angular velocity (+0x288: w_s
+  += (w - w_s) x 2 dt, DAT_145c98ac0 = 2.0) by |w_s| x G+0x8c x G+0x90
+  (0.665 x 0.666 s; on while DAT_145c98ac9 = 1); T1 (+0x208) = the line's
+  direction at P1 (its payload). Then (DAT_145c94400 = 1) the aim's
+  nearest line point and its payload's side widths (+0x10 / +0x14):
+  past width - the car's half width (car+0x338) on its side, the aim is
+  pushed back along up x tangent by the excess. On a hot lap (+0x144 = 1)
+  the line point itself is the aim. The curve aims at ~2/3 of L, along
+  where the car is already going, so a high-gain PID cuts a corner by
+  far less than aiming at the line point L on (Imola's line runs 0.1 m
+  from the inside edge at Tamburello: a 2 m cut is all four wheels off).
 - PID [FUN_1427659e0] (err = set - measured; i += err dt; kp err + ki i +
   kd (err - prev) / dt; NaN resets) run as (0, target, dt x 3) with **kp =
   G+0x6c [G+0x50] 0.67 x steer_gain** (+0xb40: 1.0, or aicardata
@@ -134,10 +154,25 @@ speed reaches 0. At each point:
   distance);
 - the deceleration: 0 when the lateral g used (FUN_14287d770: v^2 / R / g -
   tan camber) is at or past mu, else **min(cap, sqrt(mu^2 - lat^2) / mu x
-  braking g) x the brake multiplier** (+0x20: pedals.brake_hint, else 0.7)
-  + grade x g, floored at 0; braking g [FUN_1423b1740] = the braking curve
-  (m/s^2) or acceleration_G_braking, x sqrt(push) - 0.003 x distance
-  terms;
+  braking g x 9.806) x the brake multiplier** + grade x g, floored at 0.
+  - braking g [FUN_1423b1740] (g in both paths): **p3 x caps[7] x p4 x
+    (the braking curve(v) / 9.806, or acceleration_G_braking)** + p5; p3 =
+    sqrt(push) ([FUN_142475d10] = pow(push, 0.5)) less a 0.003 x distance
+    term (0 here), p4 = the payload grip, p5 = 0; caps[7] = the
+    capabilities ctor's last argument = push x **0.9 with a braking
+    curve, push x 1.5 (G+0xd4 [G+0x108]) without** (the AI car data
+    loader, 20261209 0x1424cb90a..0x1424cb99b [0x14226ff51..]: param_5 =
+    push x 0.2 / x G+0xdc 0.01, param_6 = push x G+0xd4 1.5, / 1.5 x 0.9
+    with the curve; caps = [hi/lo, lo, acc_fwd, acc_brk, top/3.6, param_4 x
+    lo, acc_brk x param_5, param_6]);
+  - cap (local_14c) = [FUN_1424034e0]((T - T bias) / r_rear + T bias /
+    r_front) x 2.1 over the mass with fuel [FUN_142226990]: 1.05 x the
+    four wheels' brake force at full pedal / m;
+  - the brake multiplier +0x20 (= +0xb44) = 0.7, or pedals.brake_hint when
+    > 0 - **capped at 0.93 in 20261209** (loader 0x1424cb865..0x1424cb88c:
+    min(0.93, hint) when the global byte G+0x160 is set, which the G ctor
+    FUN_14255f800 sets (word 0x0101 at 0x14255fa98); 20260907's twin
+    G+0x1c8 is 0, the hint uncapped). The M4 GT3's 1.142 -> 0.93;
 - v -= dec x ds / v; the target speed's point (0.1 v + 2 m) is checked
   when the run passes it (interpolated).
 
@@ -145,7 +180,15 @@ speed reaches 0. At each point:
 at a full brake with an excess under 5 m/s, a light brake (excess / 5)
 if the deceleration needed is >= 0.2 g, else none; x 0.99 x the lock
 pedal ([FUN_142403680]: per axle mu(Fz) Fz r over the axle's brake torque
-at full pedal, the lower); with a target the target speed drops to it.
+at full pedal, the lower; mu(Fz) the tyre's peak friction at its load,
+[FUN_14236e570] K Fz^ls / Fz / (1 + 0.2 wear) then [FUN_14236e470]'s
+thermal / pressure factors); with a target the target speed drops to it.
+
+What the M4 GT3 plans at 53 m/s (190 km/h): the curve's 29.5 m/s^2 x 0.9
+x 0.93 = 2.51 g, against 3.44 g in the first port (curve x 1.142) - it
+braked ~30 m late for Tamburello and slid wide at 2.4 g lateral. The five
+cars without a curve plan acceleration_G_braking x 1.5 x 0.7 (1.05 x)
+instead of x 0.7.
 
 ### Throttle ([FUN_142274df0])
 
@@ -194,21 +237,35 @@ brake near the target and the lock pedal), the throttle's P term, the
 limiter halving, the autoshifter (evoview's auto box). Push 1.0
 (EVOVIEW_AI_PUSH, 0.8..1).
 
+Porting errors fixed 2026-12-15 (branch parity-aidrv2), each behind its
+own switch (`aidrv::Fixes`; "0" restores the earlier port):
+
+| switch | default | what |
+|---|---|---|
+| EVOVIEW_AI_BRAKE_SCALE | on | the braking g x sqrt(push) x caps[7] (push x 0.9 with a braking curve, push x 1.5 without) x the tyre grip ([FUN_14226cc70] -> [FUN_1423b1740]); the port used the curve's g as is |
+| EVOVIEW_AI_DECEL_CAP | on | the run's deceleration capped at 1.05 x the brakes' full torque / radius / mass (local_14c) |
+| EVOVIEW_AI_HINT_CAP | on | the brake multiplier min(0.93, brake hint) (20261209, G+0x160) |
+| EVOVIEW_AI_LOCK_MU | on | the lock pedal's mu = the tyre's D(Fz) at the wheel's load ([FUN_142403680]) instead of the plateau g |
+| EVOVIEW_AI_HERMITE | on | the steering aims at the cubic Hermite point t = 0.666 from the car (tangent: velocity rotated by the smoothed yaw rate x 0.665 x 0.666, scale 0.45) to the look-ahead point (tangent: the line's, scale 1 / 0.45), shifted by the slow pull ([FUN_14226e440] -> [FUN_1423b26d0]); the port aimed at the look-ahead point |
+| EVOVIEW_AI_AIM_EDGE | on | that aim pulled back inside the payload's side widths less the car's half width (DAT_145c94400 = 1) |
+| EVOVIEW_AI_RAW_LINE | on | the AI drives the ideal line as the file has it (the one its payloads describe), not evoview's line moved off grass / walls for the line driver |
+| EVOVIEW_AI_GAS_GAIN | on | the throttle gain 1.5 / the traction ratio (full-throttle drive force in gear over the driven tyres' D(Fz) Fz, [FUN_142403f50] / [FUN_1424049c0]) instead of 1.5 |
+| EVOVIEW_AI_GAS_SLIP | **off** | that gain also / the largest wheel slip over 1.5 (car+0x8e28.., wheel+0x3c8 smoothed at 8 / s); wheel+0x3c8 is not identified, taken as the tyre's normalised slip |
+| EVOVIEW_AI_PAY_RADIUS | **off** | the corner radius from the payload (min(9999, R), the 20261209 planners) instead of the 20260907 three-point circle |
+
 Simplified / left out (and why):
 
-- the throttle gain's drive-to-grip ratio is taken as 1 (gain 1.5 per
-  m/s) and the feedforward as 0: both need the game's drivetrain / tyre
-  objects; with a gain this high the throttle saturates within 0.7 m/s;
-- the lock pedal uses the car's low-plateau lateral g as the tyre mu
-  (the game asks the tyre model at the wheel's load);
-- the aero factor on the brake run's radius, the understeer factor, the
-  braking g's push / distance terms (1 at push 1), local_14c (cap);
+- the throttle feedforward ([FUN_1424018a0]) is 0; the understeer
+  limiter (front wheels' slip over the rears' > 1 while steering above
+  30 km/h caps the target at the present speed x (1 - 0.1 x excess),
+  +0xc18 / +0xc2c) is not ported (its slip quantity is the unidentified
+  wheel+0x3c8);
+- the aero factor on the brake run's radius, the understeer factor (the
+  target / (1 + 0.15 f) when f > 0.7, [FUN_14226e350]);
 - mistakes, push drift, opponents, slipstream, pits, launch stance:
   documented above, not ported; race.rs still does the passing (lateral
   offsets are not applied to the game AI's line) and its speed caps;
-- the line: the AI follows evoview's racing line (the game's ideal line,
-  moved off walls / grass / track limits by trackdrive.rs) linearly
-  between points; the payloads are the file's, matched by index;
+- the payloads are matched to the line by index;
 - recovery: the game retires a car stuck for 5 s; here evoview's line
   driver takes over to back out / rejoin / when 6 m off the line.
 
@@ -219,27 +276,112 @@ Simplified / left out (and why):
   -> +0x90 (FUN_14255f800 vs FUN_1423cb310). The push scaling reads
   +0x74 in 20261209 (FUN_1424b66a0 disassembly: `vmulss xmm2, xmm6,
   [rax+0x74]`).
-- 20261209 twins located: FUN_142846e00 (steering, called from
-  0x1428443f9), FUN_1424bb6e0 (look-ahead), FUN_142664550 (lateral g),
-  FUN_142b4f260 (corner speed), FUN_1424b66a0 (push), FUN_14255f800 (G
-  ctor), FUN_1426748a0 (reference simulator). The rest by the 20260907
-  decompile only.
+- 20261209 twins located: FUN_1424bb6e0 (look-ahead), FUN_142664550
+  (lateral g), FUN_142b4f260 (corner speed), FUN_1424b66a0 (push),
+  FUN_14255f800 (G ctor), FUN_1426748a0 (reference simulator),
+  FUN_142664cd0 (the steering's Hermite aim curve, byte signature), the
+  AI car data loader at 0x1424cb780.. (found through the capabilities
+  ctor's caller 0x1424cb99b; the earlier signature match FUN_142547d40 is
+  a car step). **Not** twins: FUN_142846e00 (a triangle / capsule
+  separating-axis collision test, not the steering) - the 20261209
+  steering is not located. The rest by the 20260907 decompile only.
+- The brake multiplier: min(0.93, pedals.brake_hint) in 20261209 (G+0x160
+  set), the hint as is in 20260907 (G+0x1c8 = 0).
+- The G constants the steering reads kept their values one slot on:
+  look-ahead 0.665 (+0x90 [+0x8c]), Hermite t 0.666 (+0x94 [+0x90]),
+  tangent scale 0.45 (+0x98 [+0x94]), pull rate 0.2 (+0x9c [+0x98]).
+- **The 20261209 race drive is rewritten**: FUN_1424d06a0 (it calls the
+  braking g at 0x1424d101c) drives from a per-car plan table (the
+  session's FUN_1424feb90(session+0x398, car)+0xdf38; plans at +0x2c8 /
+  +0x448 / +0x5d0, fields +0x4 / +0xc / +0x10 / +0x44 / +0x4c read at d
+  and d + max(v x G+0x140 (0.1), c) through FUN_140028e57) with an
+  acceleration-demand controller (PIDs FUN_142a58200); the hot-lap path
+  without a plan goes to FUN_1424d5320 ("[PITPLAN] legacy curvature
+  fallback"); with neither: gas 0, brake 0.25. Its planners use the
+  payload's own radius (the reference simulator FUN_1426748a0: R =
+  min(9999, payload radius); braking passes FUN_142674ea0 (budget 1 -
+  lat / (mu / (tan camber + 1)) - margin), FUN_1426753c0 (ellipse
+  sqrt(max(0, (caps[5]^2 - lat^2) x grip x p3) x caps[7]), min with the
+  braking g), FUN_1427223b0 (super-ellipse (1 - r^n)^(1/n), n = max(1, 2
+  caps[7]))). The 20260907 online braking run this port transcribes has
+  no confirmed 20261209 twin; the port stays on the 20260907 drive with
+  the 20261209 constants where they are known.
 
 ## Open questions in the transcription
 
-- The braking g without a curve: [FUN_1423b1740] returns (p3 x caps[7] x
-  p4 x caps[3] + p5 x g) / g with caps[3] = acceleration_G_braking as
-  read (g), p4 the payload grip - which would plan ~0.13 g. Either a
-  per-1-m/s table (+0xb8, filled elsewhere) replaces it in practice or the
-  value is scaled where not traced. The port uses acceleration_G_braking x
-  g (m/s^2), the curve's units. caps[7] is the ctor's last argument (the
-  caller's struct holds 0.95 there before the call; the argument itself
-  was not recovered) - taken as 1.
+- (Resolved 2026-12-15) The braking g: [FUN_1423b1740] returns g in both
+  paths (the curve's m/s^2 / 9.806, or acceleration_G_braking), and the
+  braking run multiplies by 9.806; caps[7] is push x 0.9 (with a braking
+  curve) or push x 1.5 (see the braking point).
+- The payload's side widths: the aim clamp reads payload +0x10 / +0x14.
+  The file's f3 / f4 are the raw widths either side (f3 on the up x
+  tangent side; checked on Imola's apexes: the inside is the small one,
+  -0.9 m at Variante Alta where the line is on the kerb), f24 / f25 the
+  same floored at recorded_half_car_width (1.121), f27 / f28 repeat f3 /
+  f4. Which pair the game loads into +0x10 / +0x14 was not traced; the
+  port takes the floored f24 / f25 (the raw pair shoves the aim 1.9 m
+  sideways the moment it crosses the line at a negative width).
+- car+0x8e28..0x8e40 (the throttle gain's slip divisor) = each wheel's
+  +0x3c8 smoothed at dt x 8; taken as the tyre's normalised slip (nd).
 - The lateral / braking tables at caps +0xa0 / +0xb8 (per 1 m/s): who
   fills them was not found; the port uses the curves (M4 GT3) or the
   plateaus (the other five).
 
-## Results (2026-12-15, branch parity-aidrv)
+## Results after the porting fixes (2026-12-15, branch parity-aidrv2)
+
+Same runs (`EVOVIEW_AI=game EVOVIEW_RIGCAR=1`, 260 s / GP 300 s). `*` =
+invalid, with the lap distance (centre spline) where all four wheels
+left the track. "before" = the table below; "after" = every default
+switch on; "no Hermite" = the same with EVOVIEW_AI_HERMITE=0.
+
+| Imola | before | after | no Hermite |
+|---|---|---|---|
+| M4 GT3 | 2:00.919* / 1:55.227* (740) | 1:51.591 / 1:45.110 | 1:51.438* / 1:45.259* (1432, 712) |
+| MX-5 NA | 2:45.472 | 2:44.742 | 2:44.287 |
+| 288 GTO | 2:14.248 | 2:29.369* (3461, spin) | 2:11.178 / 2:03.163 |
+| 718 GT4 CS MR | 1:59.403* / 1:53.429* | 2:12.876 / 2:00.056* (3479) | 1:57.678* / 1:51.670* (3410) |
+| Giulia GTAm | 2:10.344* / 2:03.777* (2917) | 2:19.834* (3446, spin) | 2:08.348* / 2:01.756* (2916) |
+| 992 GT3 RS | 2:02.587* / 1:56.212* | 2:01.763 / 1:55.206 | 2:00.944 / 1:54.547* (3410) |
+
+| Nurburgring GP | before | after | no Hermite |
+|---|---|---|---|
+| M4 GT3 | 2:39.121* (660, 3 wall hits) | 2:05.554 / 2:00.340 | no lap (662) |
+| MX-5 NA | 3:00.306 | 2:59.532 | 2:58.393 |
+| 288 GTO | 2:29.590 / 2:23.319 | 2:28.004* / 2:21.146* (3045) | 2:26.280 / 2:19.861 |
+| 718 GT4 CS MR | 2:15.340 / 2:11.937* | 2:11.125 / 2:06.003 | 2:10.667 / 2:05.409 |
+| Giulia GTAm | 2:25.205* / 2:19.899* (1259) | 2:22.481* / 2:16.988* (1277) | 2:22.299* / 2:17.031* (1259) |
+| 992 GT3 RS | 2:31.925* / 2:19.059* | 2:14.711 / 2:09.529 | 2:14.262* / 2:15.469* (664) |
+
+What it shows:
+
+- The chicane overshoots were the braking planner, not a grip gap: the
+  port planned with the braking curve's g unscaled (M4 GT3 ~3.4 g at the
+  Tamburello entry, achieved ~1.8 g) where the game scales it by caps[7]
+  and the tyre grip (2.5 g). With the braking fixes the M4 GT3 brakes
+  28 m earlier and makes Tamburello; the Hermite aim stops it cutting
+  the apex there (the line is 0.14 m from the inside edge). M4 GT3, 718
+  (GP), 992 and MX-5 are now valid on both tracks, 5-13 s a lap quicker
+  than before at the GP.
+- Still invalid: the 288 GTO and Giulia GTAm (both without traction
+  control) at Imola's Variante Alta exit (a power slide after running
+  ~2 m wide through the first part: beta to -50 deg at full throttle),
+  the 718's flying lap there, the 288 at GP 3045 m and the Giulia at GP
+  1277 m. With the aim on the look-ahead point (no Hermite) the 288 is
+  clean but the M4 / 718 / 992 / Giulia cut Tamburello / Variante Alta /
+  Acque Minerali again: the Hermite (the transcribed behaviour) is the
+  better default (7 of 12 car / track pairs clean vs 5). Not ported and
+  candidates: the throttle feedforward, the understeer limiter, the
+  20261209 plan-table drive (the 20261209 steering itself is not
+  located).
+- Nordschleife (EVOVIEW_LAYOUT=nordschleife, 260 s from the line, every
+  default switch on, EVOVIEW_DRIVE_LOG=1): no wall contact on any of the
+  six cars (before: M4 GT3 16 hits, 288 GTO 9, 718 2). Largest moments:
+  M4 GT3 a 22 deg slide at 105 s (3.3 m off the line, caught), 718 a 25
+  deg slide at 172 s; nothing else past 20 deg or 5 m above 20 km/h.
+- Not proposed as the race default: two cars still go off at Imola and the
+  GP.
+
+## Results before the fixes (2026-12-15, branch parity-aidrv)
 
 `EVOVIEW_RIGCAR=1 --drive-test 260` (GP: `EVOVIEW_LAYOUT=gp_strecke`, 300
 s), standing start; lap 1 from the line, later laps flying. `*` = the lap
@@ -280,7 +422,8 @@ What it shows:
   still braking, 13 deg of body slip, 11.7 m off the line. The AI plans
   with the game's grip (the M4's braking curve x brake_hint 1.142 is 2.6-
   3.0 g at 220+ km/h, its lateral curve x 0.89 ~1.6 g) and evoview's cars
-  have ~15 % less (memory: evoview grip gap); EVOVIEW_AI_SPEED_K=0.85
+  have ~15 % less (memory: evoview grip gap) [superseded: the friction
+  matches; the braking planner was mis-ported, see the results above]; EVOVIEW_AI_SPEED_K=0.85
   makes the 992 GT3 RS's laps valid (2:00.2, 5.6 s quicker than the line
   driver) but the M4 GT3 still cuts Tamburello (its braking planning is
   not scaled by it).
