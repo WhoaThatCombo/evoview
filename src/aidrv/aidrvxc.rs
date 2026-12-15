@@ -335,6 +335,125 @@ fn aidrvxc_hermite() {
     assert!(a.x.abs() < 1e-4 && (a.z - 13.322).abs() < 0.01, "{a:?}");
 }
 
+/// The 20261209 drive's wheelspin cap (FUN_1424d06a0 0x1424d0944..
+/// 0x1424d0c7c and 0x1424d271c..), transcribed again in f64: per wheel B =
+/// tyre+0x3b0 x (v / max(10, v)), non-finite -> 0, min(1, max(0, B)); per
+/// axle the load-weighted mean (max(0, Fz) weights; the larger when they
+/// sum to <= 1); the smoothing old + k (new - old), k = 1 - exp(-dt / 0.02)
+/// when old < new else 1 - exp(-dt / 0.08); the cap 1 - (s - 0.06) x 30
+/// clamped 0..1 past s = 0.06.
+#[test]
+fn aidrvxc_slip_cap() {
+    let game_axle = |fz: [f64; 2], b: [f64; 2], v: f64| -> f64 {
+        let vf = v / v.max(10.0);
+        let c = |x: f64| { let y = x * vf; if y.is_finite() { y.max(0.0).min(1.0) } else { 0.0 } };
+        let (a, bb) = (fz[0].max(0.0), fz[1].max(0.0));
+        let s = a + bb;
+        if s <= 1.0 { c(b[0]).max(c(b[1])) } else { (a * c(b[0]) + bb * c(b[1])) / s }
+    };
+    let game_smooth = |old: f64, new: f64, dt: f64| -> f64 {
+        let k = if old < new { 1.0 - (-dt / 0.02).exp() } else { 1.0 - (-dt / 0.08).exp() };
+        k * (new - old) + old
+    };
+    let game_cap = |s: f64| -> f64 { if 0.0 < s - 0.06 { (1.0 - (s - 0.06) * 30.0).max(0.0).min(1.0) } else { 1.0 } };
+    for &(fz, b, v) in &[([3000.0, 3500.0], [0.05, 0.12], 30.0), ([0.2, 0.3], [0.4, -0.1], 25.0), ([4000.0, 100.0], [-0.3, 2.0], 6.0), ([2500.0, 2500.0], [f64::NAN, 0.08], 40.0)] {
+        let got = axle_slip([fz[0] as f32, fz[1] as f32], [b[0] as f32, b[1] as f32], v as f32);
+        close(got, game_axle(fz, b, v), "axle slip");
+    }
+    for &(o, n, dt) in &[(0.0, 0.1, 1.0 / 120.0), (0.1, 0.0, 1.0 / 120.0), (0.05, 0.05, 0.01), (0.3, 0.02, 1.0 / 360.0)] {
+        close(slip_smooth(o as f32, n as f32, dt as f32), game_smooth(o, n, dt), "slip smoothing");
+    }
+    for s in [0.0, 0.05, 0.06, 0.07, 0.08, 0.0933, 0.1, 0.5] {
+        close(slip_gas_cap(s as f32), game_cap(s), "gas cap");
+    }
+    // 6 % slip ratio leaves the gas alone, 9.33 % shuts it
+    assert_eq!(slip_gas_cap(0.06), 1.0);
+    assert!(slip_gas_cap(0.0934) < 1e-3);
+}
+
+/// The 20261209 yaw-rate steering term (FUN_1424cc2a0), transcribed again
+/// in f64: blend = clamp01((v - 10) / 10); W = lock / |ratio| (degrees),
+/// off unless blend > 0 and W > 0; r_des = v x the plan curvature, or (|d|^2
+/// > 1 and |v| > 1) (d . perp(v)) x 2 v / |d|^2; delta = (|front mid - rear
+/// mid| / v + (0.017453 x +0xb58) / (max(0.1, +0xbdc) x 9.806) x v) x (r_des
+/// - r), clamped to +-W x 0.017453; returned delta x 57.2958 / W x blend.
+#[test]
+fn aidrvxc_yaw_term() {
+    let game = |v: f64, lat: f64, d2: f64, rp: f64, r: f64, wb: f64, fs: f64, lf: f64, w: f64| -> f64 {
+        let blend = ((v - 10.0) / 10.0).max(0.0).min(1.0);
+        if !(0.0 < blend && 0.0 < w) {
+            return 0.0;
+        }
+        let mut rd = rp;
+        if 1.0 < d2 && 1.0 < v {
+            rd = (lat * (v + v)) / d2;
+        }
+        let lim = w * 0.017453;
+        let mut d = (wb / v + ((0.017453 * fs) / (lf.max(0.1) * 9.806)) * v) * (rd - r);
+        if d < -lim {
+            d = -lim;
+        }
+        if lim < d {
+            d = lim;
+        }
+        ((d * 57.2958) / w) * blend
+    };
+    for &(v, lat, d2, rp, r, wb, fs, lf, w) in &[
+        (40.0, 2.0, 700.0, 0.1, 0.05, 2.6, 3.65, 1.0, 17.0),
+        (15.0, -1.5, 120.0, -0.2, -0.1, 2.4, 1.87, 1.3, 30.0),
+        (25.0, 0.5, 0.5, 0.08, 0.0, 2.5, 3.88, 0.05, 34.0),
+        (60.0, 30.0, 900.0, 0.0, -0.5, 2.6, 2.35, 1.6, 31.9),
+        (8.0, 3.0, 50.0, 0.3, 0.0, 2.5, 3.65, 1.0, 30.0),
+    ] {
+        let got = yaw_term(v as f32, lat as f32, d2 as f32, rp as f32, r as f32, wb as f32, fs as f32, lf as f32, w as f32);
+        close(got, game(v, lat, d2, rp, r, wb, fs, lf, w), "yaw term");
+    }
+    // a car already turning at the arc's rate gets nothing; under 10 m/s
+    // the term is off
+    assert!(yaw_term(30.0, 2.0, 400.0, 0.0, 2.0 * 60.0 / 400.0, 2.6, 3.65, 1.0, 17.0).abs() < 1e-5);
+    assert_eq!(yaw_term(9.9, 2.0, 400.0, 0.0, 0.0, 2.6, 3.65, 1.0, 17.0), 0.0);
+}
+
+/// The 20261209 steady-state steering term (FUN_1424c9e10), transcribed
+/// again in f64 in the game's own signs (curvature against the angles):
+/// alpha_f = clamp(0.017453 x +0xb58 / (max(0.1, +0xbdc) x 9.806) x v x v x
+/// k, +-peak_f); likewise alpha_r (+0xb5c, smoothed into +0xbd8); x = alpha_r
+/// - L k; out = ((x - alpha_f) x 57.2958 / W - (theta + d_f k + x) x K) x
+/// clamp((v - 10) / 10, 0, 1), W = kp x lock / |ratio|. Ours takes the
+/// angles + = left with the curvature, so the game's theta = -ours and its
+/// output = -ours (its steer is -PID).
+#[test]
+fn aidrvxc_ss_term() {
+    let game_slip = |grad: f64, lf: f64, v: f64, k: f64, peak: f64| -> f64 {
+        let a = ((0.017453 * grad) / (lf.max(0.1) * 9.806)) * v * v * k;
+        let lo = if -peak <= a { a } else { -peak };
+        if a <= peak { lo } else { peak }
+    };
+    let game = |v: f64, k: f64, l: f64, df: f64, theta_g: f64, ar: f64, af: f64, lock: f64, kp: f64, kk: f64| -> f64 {
+        let w = kp * lock;
+        if !(1.0 < v && 0.0 < w) {
+            return 0.0;
+        }
+        let x = ar - l * k;
+        let first = ((x - af) * 57.2958) / w;
+        let blend = ((v - 10.0) / 10.0).min(1.0).max(0.0);
+        (first - (theta_g + df * k + x) * kk) * blend
+    };
+    for &(grad, lf, v, k, peak) in &[(3.65, 1.0, 30.0, 0.01, 0.15), (1.87, 1.4, 50.0, -0.004, 0.1), (3.88, 0.05, 20.0, 0.05, 0.12), (2.41, 1.0, 40.0, -0.03, 0.08)] {
+        close(ss_slip(grad as f32, lf as f32, v as f32, k as f32, peak as f32), game_slip(grad, lf, v, k, peak), "ss slip angle");
+    }
+    for &(v, k, l, df, th, ar, af, lock, kp, kk) in &[
+        (30.0, 0.01, 2.6, 1.2, 0.05, 0.02, 0.03, 17.0, 0.67, 14.7),
+        (45.0, -0.004, 2.45, 1.0, -0.02, -0.01, -0.015, 30.0, 0.8, 8.3),
+        (15.0, 0.03, 2.5, 1.3, 0.2, 0.04, 0.05, 34.0, 0.6, 7.4),
+        (8.0, 0.03, 2.5, 1.3, 0.2, 0.04, 0.05, 34.0, 0.6, 7.4),
+    ] {
+        let ours = ss_term(v as f32, k as f32, l as f32, df as f32, th as f32, ar as f32, af as f32, lock as f32, kp as f32, kk as f32);
+        let g = game(v, k, l, df, -th, ar, af, lock, kp, kk);
+        assert!((ours as f64 + g).abs() <= 1e-4 * g.abs().max(1.0), "ss term: ours {ours} game {g}");
+    }
+}
+
 fn pkg_path() -> std::path::PathBuf {
     crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
 }
@@ -371,6 +490,17 @@ fn aidrvxc_pkg() {
         println!("  {car}: lat g {:.3}/{:.3} (curve {}), brake {:.2} g x {:.3}, steer gain {:.2}; planned km/h {}",
             c.lat_lo, c.lat_hi, !c.lat_curve.is_empty(), c.brake_decel(40.0) / G, c.brake_mult, c.steer_gain, row.join(", "));
         assert!(c.lat_lo > 0.3 && c.brake_decel(40.0) > 5.0);
+        // steer.front_slip_deg_per_g / rear_slip_deg_per_g (AI +0xb58 /
+        // +0xb5c), 3.65 / 2.41 when the file has none (288 GTO, 718)
+        let want = match car {
+            "ks_bmw_m4_gt3" => (1.87, 1.39),
+            "ks_mazda_mx5_na" => (3.35, 2.48),
+            "ks_alfa_romeo_giulia_gtam" => (3.88, 2.88),
+            "ks_porsche_992_gt3_rs" => (2.35, 1.59),
+            _ => (3.65, 2.41),
+        };
+        println!("    slip deg / g front {:.2} rear {:.2}", c.front_slip, c.rear_slip);
+        assert!((c.front_slip - want.0).abs() < 1e-3 && (c.rear_slip - want.1).abs() < 1e-3, "{car}");
         drop(g);
     }
 }

@@ -2231,6 +2231,37 @@ impl RigCar {
         if f > 0.0 && grip > 0.0 { f / grip } else { 1.0 }
     }
 
+    /// The game AI's hold throttle (20261209 FUN_142693250, 20260907
+    /// [FUN_1424018a0]): five bisection steps on 0..1 for the throttle whose
+    /// drive force in the present gear and rpm (FUN_1426963b0: engine
+    /// torque x the total ratio / the driven wheel's radius) reaches the
+    /// resistance - here the static aero drag at the present speed (the
+    /// game's resistance figure FUN_14253a800(car+0x1b08) x 9.806 was not
+    /// traced further).
+    pub fn ai_hold_throttle(&self) -> f32 {
+        let drag = self.aero[2] * self.rho * self.slip / 1.22 * self.v.length_squared();
+        let sh = self.driven();
+        let k = if sh[2] > 0.0 { 2 } else { 0 };
+        let (g, r) = (self.ratio().abs(), self.radius(k).max(0.1));
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..5 {
+            let t = (lo + hi) * 0.5;
+            let f = self.phys.engine_torque(self.rpm, t).unwrap_or(0.0) * g / r;
+            if f < drag {
+                lo = t;
+            } else {
+                hi = t;
+            }
+        }
+        (lo + hi) * 0.5
+    }
+
+    /// Each wheel's share of the drive torque (front_share split evenly
+    /// per axle): the game AI's driven-axle test (aidrv.rs).
+    pub fn drive_shares(&self) -> [f32; 4] {
+        self.driven()
+    }
+
     /// Corner k's tyre peak friction at its present load, D(Fz) = K Fz^ls /
     /// Fz (the game AI's lock pedal reads the tyre's, FUN_14236e570); None
     /// without a tyre model.
