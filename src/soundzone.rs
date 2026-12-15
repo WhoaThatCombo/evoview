@@ -34,8 +34,9 @@
 //!     from 0 (FUN_141b94960). Nothing stops it again.
 //!   - speedUpdate zones get "speed" = the focused car's speed in km/h
 //!     (S FUN_141ba3be0 via FUN_141b90470, the HUD speed x 3.6 at
-//!     0x14096aeef) when the game's state +0x24 is 2, else 0 (taken here
-//!     as always 2: driving).
+//!     0x14096aeef) when the CameraManager's mode (client +0x670 -> +0x24,
+//!     setMode FUN_1408a9d60) is 2, the drivable car cameras, else 0
+//!     (replay / TV / free cameras); evoview's views are all car cameras.
 
 use crate::proto::{fields, text, Val};
 use glam::{Mat4, Vec2, Vec3};
@@ -58,6 +59,10 @@ pub struct Zone {
     pub trigger: bool,
     /// the zone's world matrix (container x node)
     pub m: Mat4,
+    /// the actor's guid as the game's world holds it (`world_guid`): the
+    /// key of the AudioManager's zone map, whose order the car's zone flag
+    /// follows (0 from the old loader)
+    pub guid: u64,
     /// the points as placed (outer polygon), the inner polygon, both XZ;
     /// the points' world height range
     outer: Vec<Vec2>,
@@ -172,7 +177,7 @@ impl Zone {
 fn parse(d: &[u8], (a, b): (usize, usize), name: &str, m: Mat4) -> Zone {
     let mut z = Zone {
         name: name.to_string(), kind: 0, event: String::new(), polygon: false, radius: 0.0, scale: [0.0; 2], offset: [0.0; 2],
-        max_vol: 0.0, render_h: 0.0, focused_only: false, speed_update: false, fading: false, trigger: false, m,
+        max_vol: 0.0, render_h: 0.0, focused_only: false, speed_update: false, fading: false, trigger: false, m, guid: 0,
         outer: Vec::new(), inner: Vec::new(), ymin: 0.0, ymax: 0.0,
     };
     let v2 = |r: (usize, usize)| {
@@ -219,10 +224,150 @@ fn parse(d: &[u8], (a, b): (usize, usize), name: &str, m: Mat4) -> Zone {
     z
 }
 
-/// Every sound zone of a track: its top-level scenes' and the containers
-/// they place (one level, like laps.rs; a container of another track's
-/// folder - Eifel's Nurburgring ambience - is not read).
+/// MD5 of a message under 56 bytes (one block; RFC 1321).
+fn md5_short(msg: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        6, 10, 15, 21];
+    assert!(msg.len() < 56);
+    let mut blk = [0u8; 64];
+    blk[..msg.len()].copy_from_slice(msg);
+    blk[msg.len()] = 0x80;
+    blk[56..].copy_from_slice(&((msg.len() as u64) * 8).to_le_bytes());
+    let m: Vec<u32> = blk.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let h0 = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+    let [mut a, mut b, mut c, mut d] = h0;
+    for i in 0..64 {
+        let (f, g) = match i / 16 {
+            0 => ((b & c) | (!b & d), i),
+            1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+            2 => (b ^ c ^ d, (3 * i + 5) % 16),
+            _ => (c ^ (b | !d), (7 * i) % 16),
+        };
+        let k = ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32;
+        let t = d;
+        d = c;
+        c = b;
+        b = b.wrapping_add(a.wrapping_add(f).wrapping_add(k).wrapping_add(m[g]).rotate_left(S[i]));
+        a = t;
+    }
+    let mut out = [0u8; 16];
+    for (j, v) in [a, b, c, d].iter().zip(h0).map(|(x, y)| x.wrapping_add(y)).enumerate() {
+        out[j * 4..j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// The guid a container's child gets in the game's world (20260907
+/// container loader FUN_142759020, 20261209 0x142a216e0, through
+/// FUN_142740900): the first 8 bytes (little-endian) of the MD5 of the
+/// container actor's guid and the child's guid, both little-endian u64;
+/// the child keeps its own guid as its local guid (+0x78) and the
+/// container's as its parent (+0x68). A root scene's actors keep their
+/// guid (SceneActorData f12, +0x60).
+pub fn world_guid(container: Option<u64>, guid: u64) -> u64 {
+    let Some(cg) = container else { return guid };
+    let mut msg = [0u8; 16];
+    msg[..8].copy_from_slice(&cg.to_le_bytes());
+    msg[8..].copy_from_slice(&guid.to_le_bytes());
+    let h = md5_short(&msg);
+    u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
+}
+
+/// EVOVIEW_SND_ZONE_ORDER=0: the old loader (`load_old`): one level of
+/// containers inside the track's own folder, each container once, the
+/// zones in file order (the car's zone flag then takes the largest volume)
+pub fn order_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::envc::var("EVOVIEW_SND_ZONE_ORDER").map_or(true, |v| v != "0"))
+}
+
+/// Each actor of a scene: name, node matrix, guid (f12) and ActorData
+/// (f50) range.
+fn scene_actors(d: &[u8], mut f: impl FnMut(&str, Mat4, u64, (usize, usize))) {
+    fields(d, 0, d.len(), |fno, v| {
+        let (2, Some((s, e))) = (fno, v.range()) else { return };
+        let (mut name, mut node, mut guid, mut body) = (String::new(), Mat4::IDENTITY, 0u64, None);
+        fields(d, s, e, |g, w| match (g, w) {
+            (1, Val::Bytes(a, b)) => name = text(d, (a, b)),
+            (4, Val::Bytes(a, b)) => {
+                let (p, r, sc) = crate::load::parse_transform(d, a, b);
+                node = crate::load::trs(p, r, sc);
+            }
+            (12, Val::F64(x)) => guid = x.to_bits(),
+            (50, Val::Bytes(a, b)) => body = Some((a, b)),
+            _ => {}
+        });
+        if let Some(r) = body {
+            f(&name, node, guid, r);
+        }
+    });
+}
+
+/// Every sound zone of a track as the game's world places them: its
+/// top-level scenes' actors and, recursively, the containers they place
+/// (each placement its own copy, its actors' guids mixed with the
+/// container actor's, `world_guid`), wherever the container's scene lives
+/// - Eifel's ambience is a Nurburgring container. An actor whose guid is
+/// already in the world is not added (the world throws "Trying to add an
+/// actor that is already in the world"; the zone map FUN_141b87110 only
+/// inserts a new key). The zones come back in ascending guid order, the
+/// order the game's zone map (a std::map keyed by the guid, AudioManager
+/// +0x60) walks them each frame. EVOVIEW_SND_ZONE_ORDER=0: `load_old`.
 pub fn load(pkg: &std::path::Path, track: &str) -> Vec<Zone> {
+    if !order_on() {
+        return load_old(pkg, track);
+    }
+    let mut out: Vec<Zone> = Vec::new();
+    let Some(src) = crate::laps::Src::open(pkg, track) else { return out };
+    let pre = format!("content\\tracks\\{}\\", track.to_lowercase());
+    // other tracks' folders a container points into, opened when needed
+    let mut others: std::collections::HashMap<String, Option<crate::laps::Src>> = Default::default();
+    let mut seen = std::collections::HashSet::new();
+    // (scene key in its track, the track (None: this one), the container
+    // actor's world guid, its world matrix, depth)
+    let mut todo: Vec<(String, Option<String>, Option<u64>, Mat4, u32)> = src.keys().into_iter()
+        .filter(|k| !k.contains('\\') && k.ends_with(".scene")).map(|k| (k, None, None, Mat4::IDENTITY, 0)).collect();
+    todo.reverse();
+    while let Some((k, other, cg, cm, depth)) = todo.pop() {
+        let d = match &other {
+            None => src.read(&k),
+            Some(t) => others.entry(t.clone()).or_insert_with(|| crate::laps::Src::open(pkg, t)).as_ref().and_then(|s| s.read(&k)),
+        };
+        let Some(d) = d else { continue };
+        let mut kids = Vec::new();
+        scene_actors(&d, |name, node, guid, r| {
+            let g = world_guid(cg, guid);
+            if !seen.insert(g) {
+                return;
+            }
+            for z in crate::laps::sub(&d, r, 125) {
+                let mut z = parse(&d, z, name, cm * node);
+                z.guid = g;
+                out.push(z);
+            }
+            for c in crate::laps::sub(&d, r, 121) {
+                let Some(p) = crate::laps::sub(&d, c, 1).first().copied() else { continue };
+                let p = text(&d, p).to_lowercase().replace('/', "\\");
+                let Some(rest) = p.strip_prefix("content\\tracks\\") else { continue };
+                let Some((t, rel)) = rest.split_once('\\') else { continue };
+                let other = if p.starts_with(&pre) { None } else { Some(t.to_string()) };
+                if depth < 8 {
+                    kids.push((rel.to_string(), other, Some(g), cm * node, depth + 1));
+                }
+            }
+        });
+        // depth first, in file order (the guids decide the order anyway)
+        todo.extend(kids.into_iter().rev());
+    }
+    out.sort_by_key(|z| z.guid);
+    out
+}
+
+/// The loader before EVOVIEW_SND_ZONE_ORDER: a track's top-level scenes'
+/// zones and the containers they place (one level, like laps.rs; a
+/// container of another track's folder is not read).
+pub fn load_old(pkg: &std::path::Path, track: &str) -> Vec<Zone> {
     let mut out = Vec::new();
     let Some(src) = crate::laps::Src::open(pkg, track) else { return out };
     let pre = format!("content\\tracks\\{}\\", track.to_lowercase());
@@ -265,7 +410,7 @@ mod tests {
         let m = Mat4::from_translation(Vec3::new(100.0, 5.0, 0.0));
         let mut z = Zone {
             name: String::new(), kind: 1, event: "snapshot:/snap_underpass".into(), polygon, radius: 10.0, scale: [0.5, 0.5],
-            offset: [0.0, 0.0], max_vol: 0.8, render_h: 4.0, focused_only: true, speed_update: false, fading, trigger: false, m,
+            offset: [0.0, 0.0], max_vol: 0.8, render_h: 4.0, focused_only: true, speed_update: false, fading, trigger: false, m, guid: 0,
             outer: Vec::new(), inner: Vec::new(), ymin: 0.0, ymax: 0.0,
         };
         let world: Vec<Vec3> = local.iter().map(|p| m.transform_point3(*p)).collect();
@@ -274,6 +419,21 @@ mod tests {
         z.outer = world.iter().map(|p| Vec2::new(p.x, p.z)).collect();
         z.inner = local.iter().map(|p| { let w = m.transform_point3(*p * Vec3::new(0.5, 1.0, 0.5)); Vec2::new(w.x, w.z) }).collect();
         z
+    }
+
+    /// The container guid mix (S FUN_142740900 via FUN_142759020) against
+    /// MD5 test vectors and a value from Python's hashlib: Imola's
+    /// fmod_track_container (guid 9517fd3e9f54ba47) placing the
+    /// underpass zone whose own guid (1d871d7dda14dde8) is also the root
+    /// scene's "New zone_sound 1": the copy lands at 546441c54a293d42,
+    /// after the root one - so its 0.7 is the car's flag under both.
+    #[test]
+    fn soundxc_zone_guid_order() {
+        let hex = |h: [u8; 16]| h.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(md5_short(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(md5_short(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(world_guid(None, 0x1d871d7dda14dde8), 0x1d871d7dda14dde8);
+        assert_eq!(world_guid(Some(0x9517fd3e9f54ba47), 0x1d871d7dda14dde8), 0x546441c54a293d42);
     }
 
     /// The volume law against hand values of S FUN_141ba2ea0.

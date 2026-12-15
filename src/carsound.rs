@@ -328,6 +328,47 @@ pub struct WheelSnd {
     /// the brake disc's temperature, C (the brake event's disc_temp: its
     /// hot-disc layer only sounds with it)
     pub disc_t: f32,
+    /// the surface's dirtAdditiveK (SurfaceDefinitionData f7) and the
+    /// tread's speed |radius x spin|, m/s: the inputs of the tyre's dirt
+    /// step (`WheelDirt`)
+    pub dirt_k: f32,
+    pub tread: f32,
+}
+
+/// The tyre's dirt (20260907 tyre+0x3f8, stepped by FUN_1423740c0 from the
+/// tyre step FUN_14236b1e0; 20261209 tyre+0x448, 0x142625cf0, the same
+/// code), which the car-state fill copies per wheel to state+0x3a4[i]
+/// (FUN_142223700: car+0x2020 + i x 0x1248, the tyres at car+0x1c28) and
+/// the wheel event reads as wheel_dirt (FUN_141ba0810 -> CarAudio +0x430).
+/// Each tyre step, with k the surface's dirtAdditiveK and v = |tyre+0x420
+/// (effective radius) x tyre+0x388 (spin)|: under 5 the dirt grows by
+/// k v 0.01 dt; on a surface with k <= 0 it falls by v 0.009 dt, down to
+/// 0. The rates are the tyre ctor's constants (S FUN_14220d2e0 +0xa98 /
+/// +0xaa0, D FUN_14244e390 +0xaf0 / +0xaf8); the tyre starts clean and is
+/// cleaned by a reset or a compound change. The same step scales the
+/// tyre's grip by max(0.98, 1 - 0.05 dirt) (physics, not ported here).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WheelDirt(pub [f64; 4]);
+
+impl WheelDirt {
+    pub fn step(&mut self, w: &[WheelSnd; 4], dt: f32) {
+        for (d, w) in self.0.iter_mut().zip(w) {
+            let (k, v, dt) = (w.dirt_k as f64, w.tread.abs() as f64, dt as f64);
+            if *d < 5.0 {
+                *d += k * v * 0.009999999776482582 * dt;
+            }
+            if k <= 0.0 && *d > 0.0 {
+                *d = (*d - v * 0.008999999612569809 * dt).max(0.0);
+            }
+        }
+    }
+}
+
+/// EVOVIEW_SND_DIRT=0: wheel_dirt left unset (the event's default 0), as
+/// before
+fn dirt_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| snd_on("EVOVIEW_SND_DIRT"))
 }
 
 /// An EVOVIEW_SND_<x> switch: on unless set to 0 (0 = the old behaviour).
@@ -675,8 +716,14 @@ fn walk_pb<'a>(d: &'a [u8], mut f: impl FnMut(u32, u8, &'a [u8])) {
 /// FUN_141b916a0) and launches 0; either way back to onResting. The inputs
 /// (VehicleSystem fill FUN_142223700): rpm (state +0x288, max(rpm, 0)), the
 /// gas pedal (+0x2ac = car +0x3d4), the gear index (+700) and a flag that
-/// holds the rpm rate (+0x294, car +0xb78 vtable +0x10: not identified,
-/// taken as clear). The constructor zeroes everything, the multiplier +0x48
+/// holds the rpm rate (+0x294 = car +0xb78 vtable +0x10, the Engine's
+/// FUN_14237c7d0: engine+0x430 == 1, the rev limiter's cut, which the
+/// engine step FUN_14237cf20 sets when the revs pass the limiter and holds
+/// for limiterCycles steps or, hysteretic, until the revs fall
+/// hysteresis_RPM under it; 20261209 onGas 0x141d64e30 reads the same
+/// +0x294). While the limiter cuts, onGas keeps the rpm last on the gas
+/// but not the rate (EVOVIEW_SND_BF_CUT=0: taken as clear, as before).
+/// The constructor zeroes everything, the multiplier +0x48
 /// included (so the first lift-off waits 0 s). rand() is the MSVC LCG
 /// (seed 1: the game never seeds it on the path read).
 #[derive(Clone, Copy, Debug)]
@@ -753,7 +800,7 @@ impl BackfireState {
         }
     }
 
-    pub fn step(&mut self, c: &crate::fxdata::Backfire, rpm: f32, gas: f32, gear: i32, dt: f32) {
+    pub fn step(&mut self, c: &crate::fxdata::Backfire, rpm: f32, gas: f32, gear: i32, cut: bool, dt: f32) {
         let rpm = rpm.max(0.0);
         self.gd = gear - self.prev_gear;
         self.prev_gear = gear;
@@ -770,7 +817,9 @@ impl BackfireState {
             1 => {
                 if gas > 0.04 {
                     self.rpm40 = rpm;
-                    self.rate = self.rpm_rate(rpm, dt);
+                    if !cut {
+                        self.rate = self.rpm_rate(rpm, dt);
+                    }
                     if gas >= 0.9 && c.high_rpms < self.rpm40 && self.gd > 0 {
                         self.launch(c, 4);
                     }
@@ -918,6 +967,8 @@ pub struct CarSound {
     /// EVOVIEW_SND_BACKFIRE: the car's CarExhaustBackFireData and the game's
     /// state machine over it
     backfire: Option<(crate::fxdata::Backfire, BackfireState)>,
+    /// the four tyres' dirt (wheel_dirt; EVOVIEW_SND_DIRT)
+    dirt: WheelDirt,
     /// EVOVIEW_SND_REFLECT: the two reflection instances (CarAudio +0x10 /
     /// +0x20, S), their smoothed volumes (+0x1e0 / +0x1e8) and this frame's
     /// rays (direction, hit distance) from `reflections_from`
@@ -1232,7 +1283,7 @@ impl CarSound {
             trace: crate::envc::var("EVOVIEW_SND_TRACE").ok().and_then(|p| std::fs::File::create(p).ok()).map(|f| {
                 use std::io::Write;
                 let mut w = std::io::BufWriter::new(f);
-                let _ = writeln!(w, "t,rpms,throttle,gear,up,dn,limiter,boost,bov,tc,speed,brake,w0_omega,w0_sr,w0_nd,w0_load,w0_surf,susp,w0_disc,ignition,starter,torque,drivetrain_speed,bot_f,bot_r,hits,zone,snap_reverb,snap_underpass,backfire_type,refl_0,refl_1");
+                let _ = writeln!(w, "t,rpms,throttle,gear,up,dn,limiter,boost,bov,tc,speed,brake,w0_omega,w0_sr,w0_nd,w0_load,w0_surf,susp,w0_disc,ignition,starter,torque,drivetrain_speed,bot_f,bot_r,hits,zone,snap_reverb,snap_underpass,backfire_type,refl_0,refl_1,dirt_0,dirt_2");
                 w
             }),
             t: 0.0,
@@ -1255,6 +1306,7 @@ impl CarSound {
             was_running: false,
             snap_levels: [0.0; 2],
             backfire: None,
+            dirt: WheelDirt::default(),
             refl: [None, None],
             refl_v: [0.0; 2],
             refl_ray: [([0.0; 3], None); 2],
@@ -1485,9 +1537,13 @@ impl CarSound {
         // the track's sound zones (S FUN_141b8f550 / D FUN_141d60f10):
         // ambient ones at the listener, the snapshots at the car (the
         // listener's car is the focused one; evoview has no hood camera).
-        // The game keeps the last zone's volume in the car's flag (its map
-        // order); here the largest (Imola's two copies of one underpass)
+        // The car's flag keeps the last zone's volume over 0 in the zone
+        // map's order (ascending world guid: soundzone::load sorts them so;
+        // D FUN_141d60f10 sets it through FUN_141d76140 for each zone over
+        // 0). EVOVIEW_SND_ZONE_ORDER=0: the largest, as before (Imola's two
+        // copies of one underpass: the container's copy, 0.7, comes last)
         self.zone_vol = None;
+        let last_wins = crate::soundzone::order_on();
         if !self.zones.is_empty() {
             let (ear, car) = (glam::Vec3::from(f.cam_pos), glam::Vec3::from(f.car_pos));
             let mut lv = [0.0f32; 2];
@@ -1495,7 +1551,7 @@ impl CarSound {
                 let v = z.volume(if z.kind == 1 { car } else { ear });
                 if z.kind == 1 {
                     if v > 0.0 {
-                        self.zone_vol = Some(self.zone_vol.map_or(v, |o| o.max(v)));
+                        self.zone_vol = Some(if last_wins { v } else { self.zone_vol.map_or(v, |o| o.max(v)) });
                     }
                     if let Some(k) = crate::soundzone::snap_kind(&z.event) {
                         lv[k as usize - 7] = lv[k as usize - 7].max(v);
@@ -1577,7 +1633,9 @@ impl CarSound {
             }
         }
         if let Some((c, bs)) = self.backfire.as_mut() {
-            bs.step(c, f.rpm, f.throttle, f.gear, dt);
+            // the engine's limiter cut (Feed.limiter: the rig's lim_cut)
+            let cut = f.limiter && snd_on("EVOVIEW_SND_BF_CUT");
+            bs.step(c, f.rpm, f.throttle, f.gear, cut, dt);
         }
         let bf_type = self.backfire.as_ref().map_or(1.0, |b| b.1.playing as f32);
         let ang = if f.wheel_radius > 0.05 { f.speed_kmh.abs() / 3.6 / f.wheel_radius } else { 0.0 };
@@ -1637,6 +1695,9 @@ impl CarSound {
                     continue;
                 };
                 let (om, sr, nd, load, surf) = wheel_vals(ws, k, f.speed_kmh);
+                if k == 0 && dirt_on() {
+                    self.dirt.step(ws, dt);
+                }
                 if k == 0 {
                     w0 = (om, sr, nd, load, surf);
                 }
@@ -1658,6 +1719,9 @@ impl CarSound {
                             fm.pset(i, "inflation", 1.0);
                             fm.pset(i, "puddle_level", 0.0);
                             fm.pset(i, "wheel_ext_distance", d);
+                            if dirt_on() {
+                                fm.pset(i, "wheel_dirt", self.dirt.0[k] as f32);
+                            }
                             if self.bottoming {
                                 fm.pset(i, "bottoming", bot(k));
                             }
@@ -1772,11 +1836,12 @@ impl CarSound {
             use std::io::Write;
             let (ig, st) = e.start.map_or((-1, -1), |(a, b)| (a as i32, b as i32));
             let (dts, tq) = driveline(f);
-            let _ = writeln!(w, "{:.4},{:.0},{:.3},{},{},{},{},{:.3},{},{},{:.1},{:.3},{:.1},{:.3},{:.2},{:.3},{},{:.3},{:.0},{},{},{:.1},{:.2},{},{},{},{:.3},{:.3},{:.3},{},{:.3},{:.3}",
+            let _ = writeln!(w, "{:.4},{:.0},{:.3},{},{},{},{},{:.3},{},{},{:.1},{:.3},{:.1},{:.3},{:.2},{:.3},{},{:.3},{:.0},{},{},{:.1},{:.2},{},{},{},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.4},{:.4}",
                 self.t, e.rpms, e.throttle, e.gear, b(e.up), b(e.dn), b(e.limiter), e.boost, bov, b(e.tc), e.speed, e.brake,
                 w0.0, w0.1, w0.2, w0.3, w0.4, susp, w0_disc, ig, st, tq, dts,
                 b(self.hits.bottom[0] > 0.0), b(self.hits.bottom[1] > 0.0), self.hits_started,
-                self.zone_vol.unwrap_or(0.0), self.snap_levels[0], self.snap_levels[1], bf_type, self.refl_v[0], self.refl_v[1]);
+                self.zone_vol.unwrap_or(0.0), self.snap_levels[0], self.snap_levels[1], bf_type, self.refl_v[0], self.refl_v[1],
+                self.dirt.0[0], self.dirt.0[2]);
         }
         let fm = &self.fmod;
         fm.listener(f.cam_pos, f.car_vel, f.cam_fwd, f.cam_up);
@@ -2217,7 +2282,7 @@ mod soundxc {
     /// |sr| to 1; nd_slip to 10, 0 under 1 m/s and 8 rad/s
     #[test]
     fn wheel_inputs() {
-        let w = |fz: f32, om: f32, sr: f32, nd: f32| WheelSnd { fz, omega: om, sr, nd, kind: 2, pos: [0.0; 3], disc_t: 400.0 };
+        let w = |fz: f32, om: f32, sr: f32, nd: f32| WheelSnd { fz, omega: om, sr, nd, kind: 2, pos: [0.0; 3], disc_t: 400.0, ..Default::default() };
         let ws = [w(3000.0, -50.0, -1.4, 12.0), w(3000.0, 50.0, 0.1, 0.5), w(2000.0, 5.0, 0.0, 3.0), w(2000.0, 50.0, 0.0, 0.0)];
         let (om, sr, nd, load, surf) = wheel_vals(&ws, 0, 100.0);
         assert_eq!((om, sr, nd, surf), (50.0, 1.0, 10.0, 2.0));
@@ -2442,7 +2507,7 @@ mod soundxc {
         let mut seen = Vec::new();
         for k in 0..100 {
             let gas = if k < 20 { 1.0 } else { 0.0 };
-            b.step(&c, 7000.0, gas, 3, dt);
+            b.step(&c, 7000.0, gas, 3, false, dt);
             seen.push((b.st, b.playing));
         }
         // k 0 resting -> gas; 20 lift (gas -> coast); 21 coast -> waiting;
@@ -2461,15 +2526,76 @@ mod soundxc {
         let c0 = bf_cfg(0.0);
         let mut b = BackfireState::default();
         for k in 0..100 {
-            b.step(&c0, 7000.0, if k < 20 { 1.0 } else { 0.0 }, 3, dt);
+            b.step(&c0, 7000.0, if k < 20 { 1.0 } else { 0.0 }, 3, false, dt);
             assert_eq!(b.playing, 0);
         }
         assert_eq!(b.launches, 0);
         // the upshift at full gas over high_rpms: type 4 (onGas)
         let mut b = BackfireState::default();
-        b.step(&c, 7000.0, 1.0, 3, dt);
-        b.step(&c, 7000.0, 1.0, 3, dt);
-        b.step(&c, 7000.0, 1.0, 4, dt);
+        b.step(&c, 7000.0, 1.0, 3, false, dt);
+        b.step(&c, 7000.0, 1.0, 3, false, dt);
+        b.step(&c, 7000.0, 1.0, 4, false, dt);
         assert_eq!(b.playing, 4);
+    }
+
+    /// onGas (S FUN_141b91f50, D 0x141d64e30) with the limiter cutting
+    /// (+0x294 set): the rpm on the gas follows, the rpm rate holds; hand
+    /// values: gas from rest at 5000 rpm, +100 rpm a 0.01 s frame
+    #[test]
+    fn soundxc_backfire_rate_holds_on_cut() {
+        let c = bf_cfg(100.0);
+        let mut b = BackfireState::default();
+        let dt = 0.01;
+        // a backfire still playing (else the idle reset clears the rate's
+        // clock every frame, FUN_141b92280)
+        b.timer = 10.0;
+        b.mult = 1.0;
+        // frame 0: resting -> onGas; frame 1: the rate clock starts (0);
+        // frame 2: (5200 - 5100) / 0.02 = 5000 rpm/s
+        b.step(&c, 5000.0, 1.0, 3, false, dt);
+        b.step(&c, 5100.0, 1.0, 3, false, dt);
+        assert_eq!(b.rate, 0.0);
+        b.step(&c, 5200.0, 1.0, 3, false, dt);
+        assert!((b.rate - 5000.0).abs() < 1.0, "{}", b.rate);
+        // the cut: rpm40 moves, the rate and its clock stay
+        b.step(&c, 5250.0, 1.0, 3, true, dt);
+        assert_eq!(b.rpm40, 5250.0);
+        assert!((b.rate - 5000.0).abs() < 1.0, "{}", b.rate);
+        assert!((b.t30 - 0.02).abs() < 1e-6, "{}", b.t30);
+        // the cut off again: the clock resumes from where it stopped,
+        // (5400 - 5100) / 0.03 = 10000 rpm/s
+        b.step(&c, 5400.0, 1.0, 3, false, dt);
+        assert!((b.rate - 10000.0).abs() < 1.0, "{}", b.rate);
+    }
+
+    /// The tyre's dirt step (S FUN_1423740c0, D 0x142625cf0) by hand:
+    /// grass (dirtAdditiveK 1) at 30 m/s for 1 s: 30 x 0.01 = 0.3; the road
+    /// (k 0) cleans 30 x 0.009 = 0.27 a second, down to 0; the 5 cap is
+    /// tested before the add (one step may pass it); k > 0 never cleans
+    #[test]
+    fn soundxc_wheel_dirt() {
+        let w = |k: f32, v: f32| WheelSnd { dirt_k: k, tread: v, ..Default::default() };
+        let mut d = WheelDirt::default();
+        let grass = [w(1.0, 30.0), w(1.0, 30.0), w(0.0, 30.0), w(0.5, 30.0)];
+        for _ in 0..100 {
+            d.step(&grass, 0.01);
+        }
+        assert!((d.0[0] - 0.3).abs() < 1e-6, "{}", d.0[0]);
+        assert_eq!(d.0[2], 0.0);
+        assert!((d.0[3] - 0.15).abs() < 1e-6, "{}", d.0[3]);
+        let road = [w(0.0, 30.0); 4];
+        for _ in 0..100 {
+            d.step(&road, 0.01);
+        }
+        assert!((d.0[0] - 0.03).abs() < 1e-6, "{}", d.0[0]);
+        for _ in 0..100 {
+            d.step(&road, 0.01);
+        }
+        assert_eq!(d.0[0], 0.0);
+        let mut d = WheelDirt([4.999, 5.0, 6.0, 0.0]);
+        d.step(&grass, 0.01);
+        assert!((d.0[0] - 5.002).abs() < 1e-6, "{}", d.0[0]);
+        assert_eq!(d.0[1], 5.0);
+        assert!((d.0[2] - (6.0 - 30.0 * 0.009 * 0.01)).abs() < 1e-9, "{}", d.0[2]);
     }
 }

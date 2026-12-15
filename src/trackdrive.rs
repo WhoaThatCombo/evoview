@@ -188,6 +188,9 @@ pub struct Ground {
     rain: Vec<(f32, f32)>,
     /// per surface: SurfaceDefinitionData f20 surface_type (4 = sand)
     kind: Vec<u32>,
+    /// per surface: f7 dirtAdditiveK (the tyre's dirt pick-up rate; the
+    /// car sound's wheel_dirt, carsound.rs `WheelDirt`)
+    dirt: Vec<f32>,
     /// per surface: road_noise, road_features (f22/f23; the tiled noise
     /// the tyre's probes add, `road_noise`); zero with EVOVIEW_SURFACE_OLD=1
     noise: Vec<(f32, f32)>,
@@ -324,6 +327,7 @@ impl Ground {
         let mut bump: Vec<(f32, f32)> = c.surfaces.iter().map(|s| def(s).map_or((0.0, 1.0), |d| (d.sin_height, d.sin_length.max(0.05)))).collect();
         let mut ripple: Vec<(f32, f32, f32)> = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0, 0.0), |d| (d.sin_height, d.sin_length, d.granularity))).collect();
         let mut kind: Vec<u32> = c.surfaces.iter().map(|s| def(s).map_or(0, |d| d.kind)).collect();
+        let mut dirt: Vec<f32> = c.surfaces.iter().map(|s| def(s).map_or(0.0, |d| d.dirt_k)).collect();
         let surf_old = crate::envc::var_os("EVOVIEW_SURFACE_OLD").is_some();
         let mut noise: Vec<(f32, f32)> = c.surfaces.iter().map(|s| def(s).filter(|_| !surf_old).map_or((0.0, 0.0), |d| (d.road_noise, d.road_features))).collect();
         let mut soft: Vec<(f32, bool)> = c.surfaces.iter().map(|s| def(s).map_or((0.0, false), |d| (d.damping, d.free_roam))).collect();
@@ -492,6 +496,7 @@ impl Ground {
                 bump.push((d.sin_height, d.sin_length.max(0.05)));
                 ripple.push((d.sin_height, d.sin_length, d.granularity));
                 kind.push(d.kind);
+                dirt.push(d.dirt_k);
                 noise.push(if surf_old { (0.0, 0.0) } else { (d.road_noise, d.road_features) });
                 soft.push((d.damping, d.free_roam));
                 vib.push((d.vibration_gain, d.vibration_length));
@@ -504,7 +509,7 @@ impl Ground {
             }
         }
         Ground { coarse, walls: c.walls.clone(), wall_src: c.wall_src.clone(), wall_grid, verts: c.verts.clone(), tris: c.tris.clone(),
-                 surf: c.tri_surf.clone(), grid, fine, fine_check, grip, bump, ripple, rain, kind, noise, soft, vib, names, tagged, ode, splat }
+                 surf: c.tri_surf.clone(), grid, fine, fine_check, grip, bump, ripple, rain, kind, dirt, noise, soft, vib, names, tagged, ode, splat }
     }
 
     /// Walls near `p` (XZ) whose height range overlaps [y0, y1]: each as
@@ -834,6 +839,12 @@ impl Ground {
     /// 3 grass, 4 sand, 5 flat kerb.
     pub fn kind(&self, s: u16) -> u32 {
         self.kind.get(s as usize).copied().unwrap_or(0)
+    }
+
+    /// SurfaceDefinitionData dirtAdditiveK (f7): the tyre's dirt pick-up
+    /// rate on the surface (0 on the road, which then cleans the tyre).
+    pub fn dirt_k(&self, s: u16) -> f32 {
+        self.dirt.get(s as usize).copied().unwrap_or(0.0)
     }
 
     /// The surface's FFB kerb buzz: (vibrationGain, vibrationLength m).
@@ -1504,6 +1515,11 @@ impl TrackDrive {
                 kind: if c.on_ground { self.ground.kind(c.surf) } else { 0 },
                 pos: c.hub.to_array(),
                 disc_t: rc.brake_heat[i].as_ref().map_or(0.0, |(_, h)| h.t),
+                // the corner's surface index, which stays at its last
+                // contact's in the air (whether the game's tyre keeps its
+                // surface record in the air was not checked)
+                dirt_k: self.ground.dirt_k(c.surf),
+                tread: (c.omega * rc.radius(i)).abs(),
             }
         }))
     }
