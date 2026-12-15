@@ -3260,7 +3260,22 @@ impl Physics {
                 p.esp = Some(esp);
             }
         }
-        if let Some(k) = brakes_path.as_ref().and_then(|t| vfs.find(t, None)) {
+        // The game's car assembler (tuning.rs game_load; 20261209
+        // FUN_1418cd280) copies the brake system file over the inline brakes,
+        // then clears the disc compounds and refills them ONLY from the
+        // compound paths (f12 / f13): a brake system file's own disc
+        // records are never driven (75 Turbo Evo, Giulia GTA, 288 GTO, F40
+        // LM, 718 GT4 RS, 992 GT3 RS carry some and no path: the brakes keep
+        // the default record). EVOVIEW_TUNING_ASSEMBLE_ALL=0: the inline
+        // discs, else the file's, as before.
+        let game_discs = crate::tuning::enabled() && crate::tuning::assemble_all();
+        if game_discs {
+            if let Some(k) = brakes_path.as_ref().and_then(|t| vfs.find(t, None)) {
+                let bd = vfs.read(&k);
+                p.brakes = crate::evophys::Brakes::read(&bd, 0, bd.len());
+            }
+            p.brakes.discs = [None, None];
+        } else if let Some(k) = brakes_path.as_ref().and_then(|t| vfs.find(t, None)) {
             let bd = vfs.read(&k);
             let inline = std::mem::replace(&mut p.brakes, crate::evophys::Brakes::read(&bd, 0, bd.len()));
             // the disc compounds: the car's own copy is the one the build

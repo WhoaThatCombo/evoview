@@ -46,24 +46,25 @@
 //! 4. The car assembler (20261209 FUN_1418cd280 / twin FUN_1418ce630;
 //!    20260907 FUN_14177daa0 / FUN_14177ee50, "loadMessage in car
 //!    assembler") then loads every non-empty path's file over the inline
-//!    sub-message with CopyFrom (a whole replacement): engine (then its
-//!    turbos from turbos_to_load), drivetrain, gearbox, clutch, electronics,
-//!    brakes (then the disc compounds from the compound paths), the two
-//!    coilovers, the two geometries (20260907 FUN_141767e80 clears every
-//!    oneof arm and sets the loaded one), and it CLEARS AeroData's wings (f3)
-//!    and fins (f4) and refills them from wings_path, a WingData with
-//!    vertical (f1) set going to the fins.
+//!    sub-message with CopyFrom (a whole replacement): general, engine
+//!    (then its turbos from turbos_to_load), drivetrain, gearbox, clutch,
+//!    electronics, brakes (then the disc compounds from the compound
+//!    paths), the two coilovers, the two geometries (20260907 FUN_141767e80
+//!    clears every oneof arm and sets the loaded one), and it CLEARS
+//!    AeroData's wings (f3) and fins (f4) and refills them from wings_path,
+//!    a WingData with vertical (f1) set going to the fins. The turbo, disc
+//!    compound and wing lists are cleared whatever the paths say (see
+//!    `game_load`).
 //!
 //! evoview: `assembled` does steps 2-4 on the CarData bytes as they are
 //! read (Vfs::read hands every reader the assembled `.car`), for the
 //! final state of the active mech + visual pair (load::final_state_bytes).
-//! Step 4 is done for the sub-messages a part touched (the parts' own files
-//! are what the game drives); the inline copies of everything else stay
-//! what evoview read before. EVOVIEW_TUNING_ASSEMBLE_ALL=1 loads EVERY
-//! path's file as the game's assembler does, untouched ones too (many
-//! stock cars' inline copies differ from their files: see
-//! docs/PHYSICS_PARITY.md). EVOVIEW_TUNING_PARTS=0: the base data alone, as
-//! before.
+//! Step 4 is the game's whole assembler: on 71 of 77 stock cars some
+//! inline copy in the shipped `.car` differs from its file (drivetrain,
+//! brakes, coilovers, clutch, gearbox, geometry, two cars' wings), and the
+//! game drives the files. EVOVIEW_TUNING_ASSEMBLE_ALL=0: step 4 only for
+//! the sub-messages a part touched, the inline copies of the rest as
+//! before. EVOVIEW_TUNING_PARTS=0: the base data alone (no assembly).
 
 use crate::load::Vfs;
 use crate::proto::{fields, text, Val};
@@ -74,10 +75,13 @@ pub fn enabled() -> bool {
     crate::envc::var("EVOVIEW_TUNING_PARTS").map_or(true, |v| v.trim() != "0")
 }
 
-/// EVOVIEW_TUNING_ASSEMBLE_ALL=1: load every path's file over its inline
-/// copy, as the game's assembler does, not only those a part set.
+/// Load every path's file over its inline copy, as the game's assembler
+/// does, not only those a part set (the default).
+/// EVOVIEW_TUNING_ASSEMBLE_ALL=0: only the sub-messages a part touched, as
+/// before (the inline copies of the rest stay, and the brake disc
+/// compounds, engine turbos and wings are not rebuilt).
 pub fn assemble_all() -> bool {
-    crate::envc::var("EVOVIEW_TUNING_ASSEMBLE_ALL").is_ok_and(|v| v.trim() != "0" && !v.trim().is_empty())
+    crate::envc::var("EVOVIEW_TUNING_ASSEMBLE_ALL").map_or(true, |v| v.trim() != "0")
 }
 
 // ---------------------------------------------------------------- raw protobuf
@@ -300,6 +304,21 @@ struct Touched {
 
 /// Steps 3 + 4 on a CarData: the assembled bytes and one line per change.
 pub(crate) fn apply(vfs: &mut Vfs, cardata: &[u8], parts: &[Part], all: bool) -> (Vec<u8>, Vec<String>) {
+    let (mut cd, t, mut log) = edit_paths(cardata, parts);
+    load_files(vfs, &mut cd, t, all, &mut log);
+    (cd.encode(), log)
+}
+
+/// Step 3 alone: the CarData with the parts' path edits, nothing loaded.
+#[cfg(test)]
+pub(crate) fn path_edits(_vfs: &mut Vfs, cardata: &[u8], parts: &[Part]) -> Vec<u8> {
+    edit_paths(cardata, parts).0.encode()
+}
+
+/// Step 3: the parts applied in order (paths replaced, the brake compound
+/// paths added, the wing list edited, an aero package copied in), and what
+/// they touched.
+fn edit_paths(cardata: &[u8], parts: &[Part]) -> (Msg, Touched, Vec<String>) {
     let mut cd = Msg::parse(cardata);
     let mut log = Vec::new();
     let mut t = Touched::default();
@@ -379,32 +398,22 @@ pub(crate) fn apply(vfs: &mut Vfs, cardata: &[u8], parts: &[Part], all: bool) ->
         }
         log.push(format!("{} {}: {} {did}", p.part, p.file, kind_name(p.kind)));
     }
-    if all {
-        t = Touched { engine: true, gearbox: true, drivetrain: true, clutch: true, brakes: true, electronics: true, coil: [true; 2], geo: [true; 2], wings: true };
-    }
-    load_files(vfs, &mut cd, t, &mut log);
-    (cd.encode(), log)
+    (cd, t, log)
 }
 
 /// Step 4 for the touched sub-messages: the path's file over the inline
-/// copy (CopyFrom), the wings and fins rebuilt from wings_path.
-fn load_files(vfs: &mut Vfs, cd: &mut Msg, t: Touched, log: &mut Vec<String>) {
-    let load = |vfs: &mut Vfs, m: &Msg, path_field: u32, log: &mut Vec<String>| -> Option<Vec<u8>> {
-        let p = m.string(path_field).filter(|s| !s.is_empty())?;
-        match vfs.find(&p, None) {
-            Some(k) => Some(vfs.read(&k)),
-            None => {
-                log.push(format!("{}: file missing, the inline copy stays", base_name(&p)));
-                None
-            }
-        }
-    };
+/// copy (CopyFrom), the wings and fins rebuilt from wings_path. `all`: the
+/// game's whole assembler (every path, see `game_load`).
+fn load_files(vfs: &mut Vfs, cd: &mut Msg, t: Touched, all: bool, log: &mut Vec<String>) {
+    if all {
+        return game_load(vfs, cd, log);
+    }
     for (on, path_field, inline) in [
         (t.engine, 20, 4), (t.drivetrain, 22, 3), (t.gearbox, 24, 23), (t.clutch, 26, 25),
         (t.electronics, 77, 7), (t.brakes, 27, 5),
     ] {
         if on {
-            if let Some(b) = load(vfs, cd, path_field, log) {
+            if let Some(b) = load_path(vfs, cd, path_field, log) {
                 cd.set(inline, b);
             }
         }
@@ -413,12 +422,12 @@ fn load_files(vfs: &mut Vfs, cd: &mut Msg, t: Touched, log: &mut Vec<String>) {
         let mut sus = Msg::parse(&cd.sub(2).unwrap_or_default());
         for ax in 0..2 {
             if t.coil[ax] {
-                if let Some(b) = load(vfs, &sus, 20 + ax as u32, log) {
+                if let Some(b) = load_path(vfs, &sus, 20 + ax as u32, log) {
                     sus.set(8 + ax as u32, b);
                 }
             }
             if t.geo[ax] {
-                if let Some(b) = load(vfs, &sus, 22 + ax as u32, log) {
+                if let Some(b) = load_path(vfs, &sus, 22 + ax as u32, log) {
                     sus.set(40 + ax as u32, b);
                 }
             }
@@ -426,25 +435,138 @@ fn load_files(vfs: &mut Vfs, cd: &mut Msg, t: Touched, log: &mut Vec<String>) {
         cd.set(2, sus.encode());
     }
     if t.wings && cd.has(12) {
-        let mut aero = Msg::parse(&cd.sub(12).unwrap_or_default());
-        let (mut wings, mut fins) = (Vec::new(), Vec::new());
-        for p in aero.strings(10) {
-            let Some(k) = vfs.find(&p, None) else {
-                log.push(format!("{}: wing file missing, skipped", base_name(&p)));
-                continue;
-            };
-            let w = vfs.read(&k);
-            if Msg::parse(&w).varint(1).unwrap_or(0) != 0 {
-                fins.push(w);
-            } else {
-                wings.push(w);
+        rebuild_wings(vfs, cd, log);
+    }
+}
+
+/// The file a path field names (None: the path is empty, or no such file -
+/// the game's loader would retry forever, evoview keeps the inline copy).
+fn load_path(vfs: &mut Vfs, m: &Msg, path_field: u32, log: &mut Vec<String>) -> Option<Vec<u8>> {
+    let p = m.string(path_field).filter(|s| !s.is_empty())?;
+    match vfs.find(&p, None) {
+        Some(k) => Some(vfs.read(&k)),
+        None => {
+            log.push(format!("{}: file missing, the inline copy stays", base_name(&p)));
+            None
+        }
+    }
+}
+
+/// Every file a repeated path field lists, in order (a missing one is
+/// skipped and logged).
+fn load_list(vfs: &mut Vfs, m: &Msg, path_field: u32, what: &str, log: &mut Vec<String>) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for p in m.strings(path_field) {
+        match vfs.find(&p, None) {
+            Some(k) => out.push(vfs.read(&k)),
+            None => log.push(format!("{}: {what} file missing, skipped", base_name(&p))),
+        }
+    }
+    out
+}
+
+/// AeroData's wings (f3) and fins (f4) cleared and refilled from wings_path
+/// (f10): a WingData with vertical (f1) set is a fin.
+fn rebuild_wings(vfs: &mut Vfs, cd: &mut Msg, log: &mut Vec<String>) {
+    let mut aero = Msg::parse(&cd.sub(12).unwrap_or_default());
+    let (mut wings, mut fins) = (Vec::new(), Vec::new());
+    for w in load_list(vfs, &aero, 10, "wing", log) {
+        if Msg::parse(&w).varint(1).unwrap_or(0) != 0 {
+            fins.push(w);
+        } else {
+            wings.push(w);
+        }
+    }
+    log.push(format!("aero: {} wings + {} fins from wings_path", wings.len(), fins.len()));
+    aero.set_repeated(3, wings);
+    aero.set_repeated(4, fins);
+    cd.set(12, aero.encode());
+}
+
+/// The game's car assembler in full (20261209 FUN_1418cd280 and its twin
+/// FUN_1418ce630, which only differs in the loader it calls; 20260907
+/// FUN_14177daa0 / FUN_14177ee50), in its order. Each step whose path
+/// string is non-empty loads that file (FUN_1418527e0 and siblings: they
+/// retry until the file loads, "Warning loadMessage in car assembler had
+/// to loop", so an empty path is the only way to keep the inline copy) and
+/// CopyFrom's it over the inline sub-message:
+///   general_path f201 -> general f1 (no stock car sets it)
+///   engine_path f20 -> engine f4; then EngineData.turbos (f24) is CLEARED
+///     whatever the path said (RepeatedPtrField clear FUN_14182f920 /
+///     20260907 FUN_1416e0380) and refilled from turbos_to_load (f29)
+///   drivetrain_path f22 -> f3, gearbox_path f24 -> f23, clutch_path f26 ->
+///     f25
+///   AeroData (f12): wings (f3) and fins (f4) CLEARED and rebuilt from
+///     wings_path (f10) - also unconditional
+///   electronics_path f77 -> f7
+///   brakes_path f27 -> f5; then the disc compounds front (f6) / rear (f7)
+///     are CLEARED (FUN_14182f8a0 / 20260907 FUN_1416e0300) and refilled
+///     only from the compound paths (f12 / f13): a car whose brake system
+///     file carries disc records but no compound path ends with none, and
+///     the brake system keeps its constructor's default record (the setter
+///     20260907 FUN_1422d3150 / FUN_1422d32c0 ignores an index past the
+///     list)
+///   SuspensionsData (f2): coilover_front_path f20 -> f8, rear f21 -> f9
+///     (CopyFrom FUN_1423c65a0), front_suspension_path f22 -> f40, rear f23
+///     -> f41 (FUN_1418b7870 clears every geometry arm, then MergeFrom).
+/// The CarData field <-> member map: the C++ layout puts the string and
+/// message members in field-number order (CarData+0x80 engine_path ..
+/// +0xa8 brakes_path, +0xd0 general_path; +0xe0 general .. +0x148 clutch),
+/// and each target's clears match its message's repeated fields (EngineData
+/// +0x28 turbos / +0x70 turbos_to_load, BrakesData +0x10 / +0x28 compounds
+/// / +0x40 / +0x58 compound paths, AeroData +0x10 wings / +0x28 fins /
+/// +0x58 wings_path).
+fn game_load(vfs: &mut Vfs, cd: &mut Msg, log: &mut Vec<String>) {
+    let mut n = 0;
+    for (path_field, inline) in [(201, 1), (20, 4), (22, 3), (24, 23), (26, 25)] {
+        if let Some(b) = load_path(vfs, cd, path_field, log) {
+            cd.set(inline, b);
+            n += 1;
+        }
+    }
+    if cd.has(4) {
+        let mut eng = Msg::parse(&cd.sub(4).unwrap_or_default());
+        let turbos = load_list(vfs, &eng, 29, "turbo", log);
+        if !turbos.is_empty() || eng.has(24) {
+            log.push(format!("engine: {} turbos from turbos_to_load (inline {} dropped)", turbos.len(), eng.subs(24).len()));
+        }
+        eng.set_repeated(24, turbos);
+        cd.set(4, eng.encode());
+    }
+    if cd.has(12) {
+        rebuild_wings(vfs, cd, log);
+    }
+    if let Some(b) = load_path(vfs, cd, 77, log) {
+        cd.set(7, b);
+        n += 1;
+    }
+    if let Some(b) = load_path(vfs, cd, 27, log) {
+        cd.set(5, b);
+        n += 1;
+    }
+    if cd.has(5) {
+        let mut br = Msg::parse(&cd.sub(5).unwrap_or_default());
+        let had = (br.subs(6).len(), br.subs(7).len());
+        let front = load_list(vfs, &br, 12, "brake compound", log);
+        let rear = load_list(vfs, &br, 13, "brake compound", log);
+        if had != (0, 0) || !front.is_empty() || !rear.is_empty() {
+            log.push(format!("brakes: disc compounds {}/{} from the compound paths (the brake data's own {}/{} dropped)", front.len(), rear.len(), had.0, had.1));
+        }
+        br.set_repeated(6, front);
+        br.set_repeated(7, rear);
+        cd.set(5, br.encode());
+    }
+    if cd.has(2) {
+        let mut sus = Msg::parse(&cd.sub(2).unwrap_or_default());
+        for (path_field, inline) in [(20, 8), (21, 9), (22, 40), (23, 41)] {
+            if let Some(b) = load_path(vfs, &sus, path_field, log) {
+                sus.set(inline, b);
+                n += 1;
             }
         }
-        log.push(format!("aero: {} wings + {} fins from wings_path", wings.len(), fins.len()));
-        aero.set_repeated(3, wings);
-        aero.set_repeated(4, fins);
-        cd.set(12, aero.encode());
+        cd.set(2, sus.encode());
     }
+    log.push(format!("assembler: {n} sub-messages loaded from their files"));
 }
 
 thread_local! {
@@ -453,7 +575,7 @@ thread_local! {
 
 /// The `.car` at `key` as the game assembles it for the active final state
 /// (or `raw` itself: switched off, no final state, the final state names
-/// another `.car`, no part and no EVOVIEW_TUNING_ASSEMBLE_ALL).
+/// another `.car`, or no part with EVOVIEW_TUNING_ASSEMBLE_ALL=0).
 pub(crate) fn assembled(vfs: &mut Vfs, key: &str, raw: Vec<u8>) -> Vec<u8> {
     if raw.is_empty() || !enabled() || BUSY.with(|b| b.get()) {
         return raw;
