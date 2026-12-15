@@ -603,12 +603,47 @@ pub struct GameAi {
     trace: Option<std::io::BufWriter<std::fs::File>>,
     tick: u32,
     vprev: Vec3,
+    /// race.rs: the lateral offset from the line the racecraft wants, m (+
+    /// left; the game's corridor plan path, racecraft.rs), a speed cap
+    /// (m/s; the rolling start, race.rs's own following) and the car ahead
+    /// to slow for (distance to be at its speed by, its speed)
+    pub lat: f32,
+    pub cap: f32,
+    pub ahead: Option<(f32, f32)>,
+}
+
+/// The race opponents' racecraft on the game's AI (2026-12-15, branch
+/// parity-aipass); each `=0` restores the earlier behaviour.
+#[derive(Clone, Copy, Debug)]
+pub struct Race {
+    /// EVOVIEW_AI_OFFSET: the game AI steers along the line moved sideways by
+    /// race.rs's offset (passing, room for a car alongside; the game drives
+    /// its corridor plan's path, FUN_1424d85d0 -> FUN_1424cca80), and its
+    /// three-point radius is taken through the moved points ([FUN_14233fa20]
+    /// reads the points with the offset). =0: the line itself
+    pub offset: bool,
+    /// EVOVIEW_AI_FOLLOW: race.rs's speed cap and car ahead go into the game
+    /// AI's own target speed and braking (the 20260907 braking run takes a
+    /// slower car's speed as a target, +0xabc); =0: the line driver's
+    /// pedals mixed in over the cap
+    pub follow: bool,
+    /// EVOVIEW_AI_RACECRAFT: the game-AI cars class the cars round them
+    /// (racecraft.rs, FUN_1427923b0) instead of race.rs's own rules
+    pub racecraft: bool,
+}
+
+pub fn race_fixes() -> Race {
+    static F: std::sync::OnceLock<Race> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let on = |k: &str| crate::envc::var(k).map_or(true, |v| v != "0");
+        Race { offset: on("EVOVIEW_AI_OFFSET"), follow: on("EVOVIEW_AI_FOLLOW"), racecraft: on("EVOVIEW_AI_RACECRAFT") }
+    })
 }
 
 impl GameAi {
     pub fn new(car: CarAi, pay: Payload) -> GameAi {
         let push = crate::envc::var("EVOVIEW_AI_PUSH").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.8, 1.0);
-        GameAi { car, pay, s: Vec::new(), len: 0.0, i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO }
+        GameAi { car, pay, s: Vec::new(), len: 0.0, i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO, lat: 0.0, cap: f32::INFINITY, ahead: None }
     }
 
     fn trace_open() -> Option<std::io::BufWriter<std::fs::File>> {
@@ -663,6 +698,31 @@ impl GameAi {
         (line[j].lerp(line[(j + 1) % n], f), j, f)
     }
 
+    /// The line's left (horizontal unit) at distance `d`.
+    fn left_at(&self, line: &[Vec3], d: f32) -> Vec3 {
+        let t = self.at(line, d + 1.0).0 - self.at(line, d - 1.0).0;
+        Vec3::Y.cross(Vec3::new(t.x, 0.0, t.z)).normalize_or_zero()
+    }
+
+    /// The line at `d` moved sideways by the racecraft's offset `lat`.
+    fn atl(&self, line: &[Vec3], d: f32) -> Vec3 {
+        let p = self.at(line, d).0;
+        if self.lat == 0.0 { p } else { p + self.left_at(line, d) * self.lat }
+    }
+
+    /// The room from the line to the track edge at `d`, left / right, m (the
+    /// payload's side widths floored at half a car, see `aim`); 6 m when the
+    /// line has no payloads.
+    pub fn edges(&self, line: &[Vec3], d: f32) -> (f32, f32) {
+        if self.pay.side_n.is_empty() || line.len() < 2 || self.s.len() != line.len() {
+            return (6.0, 6.0);
+        }
+        let (_, j, f) = self.at(line, d);
+        let n = line.len();
+        let ix = self.pj(if f < 0.5 { j } else { (j + 1) % n }, n);
+        (self.pay.side_n[ix], self.pay.side_m[ix])
+    }
+
     fn payload(&self, line: &[Vec3], d: f32) -> (f32, f32, f32, f32) {
         let (_, j, f) = self.at(line, d);
         let n = line.len();
@@ -683,6 +743,11 @@ impl GameAi {
 
     /// [FUN_14233fa20]: the circle through the line 8..20 m either side.
     pub fn radius3(&self, line: &[Vec3], d: f32) -> f32 {
+        if self.lat != 0.0 {
+            // the points with the offset (`Race::offset`)
+            let sp = radius_spacing(self.payload(line, d).0, self.lat);
+            return circum_radius(self.atl(line, d - sp), self.atl(line, d), self.atl(line, d + sp));
+        }
         let sp = radius_spacing(self.payload(line, d).0, 0.0);
         circum_radius(self.at(line, d - sp).0, self.at(line, d).0, self.at(line, d + sp).0)
     }
@@ -777,7 +842,7 @@ impl GameAi {
             self.pid.reset();
         }
         let la = (v * LOOKAHEAD_K).max(LOOKAHEAD_MIN);
-        let aim = if fixes().hermite { self.aim(td, line, d0, la, vel, fwd, dt) } else { self.at(line, d0 + la).0 };
+        let aim = if fixes().hermite { self.aim(td, line, d0, la, vel, fwd, dt) } else { self.atl(line, d0 + la) };
         let mut target = steer_target(td.pos, fwd, left, aim, lock);
         if fixes().ss_ff {
             target += self.ss_ff(td, line, d0, la, aim, v, lock, dt);
@@ -834,7 +899,29 @@ impl GameAi {
         let mut vt = self.corner(line, d0 + l_ts, self.car.lat_g(v), false);
         // the braking point
         self.decel_cap = if fixes().decel_cap { Self::brake_cap(td) } else { f32::INFINITY };
-        let bt = self.brake_run(line, d0, v, vt, l_ts);
+        let mut bt = self.brake_run(line, d0, v, vt, l_ts);
+        if self.cap < vt {
+            vt = self.cap;
+        }
+        // the car ahead (race.rs racecraft): a brake target at its speed
+        // where the gap is to be kept when a straight-line stop there asks
+        // half the braking the run plans with or more; else the speed
+        // target closes on it at 0.5 / s (evoview's own)
+        if let Some((dist, vb)) = self.ahead {
+            if v > vb {
+                let avail = (self.car.brake_decel(v) * self.car.brake_k(self.push, 1.0)).min(self.decel_cap) * self.car.brake_mult_eff();
+                let need = (v * v - vb * vb) / (2.0 * dist.max(0.1));
+                if dist <= 0.0 || need >= 0.5 * avail {
+                    if bt.map_or(true, |b| vb < b.0) {
+                        bt = Some((vb, dist.max(0.0), v - vb));
+                    }
+                }
+            }
+            vt = vt.min(vb + dist.max(0.0) * 0.5);
+        }
+        if self.cap.is_finite() && v > self.cap + 1.0 && bt.map_or(true, |b| self.cap < b.0) {
+            bt = Some((self.cap, 0.0, v - self.cap));
+        }
         let mut brake = 0.0f32;
         if let Some((vb, db, excess)) = bt {
             brake = ((v - vb) * 0.55).clamp(0.0, 1.0);
@@ -956,13 +1043,14 @@ impl GameAi {
     /// (DAT_145c94400; the payload's side widths are not read).
     fn aim(&mut self, td: &crate::trackdrive::TrackDrive, line: &[Vec3], d0: f32, la: f32, vel: Vec3, fwd: Vec3, dt: f32) -> Vec3 {
         let p0 = td.pos;
-        let (pl, _, _) = self.at(line, d0);
+        let pl = self.atl(line, d0);
         let tl = (self.at(line, d0 + 1.0).0 - self.at(line, d0 - 1.0).0).normalize_or_zero();
         let lat = Vec3::Y.cross(tl).normalize_or_zero();
-        // the car's offset from the line (+0x8620) and the slow pull
+        // the car's offset from the line (+0x8620) and the slow pull (from
+        // the moved line with the racecraft's offset, `Race::offset`)
         let off = (p0 - pl).dot(lat);
         self.pull += ((-off).clamp(-0.5, 0.5) * 0.5 - self.pull) * 0.2 * dt;
-        let p1 = self.at(line, d0 + la).0 + lat * self.pull;
+        let p1 = self.atl(line, d0 + la) + lat * self.pull;
         let t1 = (self.at(line, d0 + la + 1.0).0 - self.at(line, d0 + la - 1.0).0).normalize_or_zero();
         let w = td.rig.as_ref().map_or(Vec3::ZERO, |(rc, _)| rc.w);
         let k = (dt * 2.0).min(1.0);
@@ -1030,7 +1118,7 @@ impl GameAi {
         // the line's curvature over the aim's distance ahead (+0xefc)
         let dz = (aim - td.pos).dot(fwd).max(1.0);
         let (t0, t1) = (tan(d0), tan(d0 + dz));
-        let pl = self.at(line, d0).0;
+        let pl = self.atl(line, d0);
         let ts = tan(d0 + HERMITE_T * LOOKAHEAD_K * v);
         let ta = tan(d0 + la);
         let kappa = t0.cross(t1).dot(up).atan2(t0.dot(t1)) / dz;
@@ -1071,7 +1159,7 @@ impl GameAi {
         let rm = (rc.c[2].hub + rc.c[3].hub) * 0.5;
         let wb = flat(fm - rm).length();
         let centre = (fm + rm) * 0.5;
-        let aim = self.at(line, d0 + la).0;
+        let aim = self.atl(line, d0 + la);
         let d = flat(aim - centre);
         let vh = flat(vel);
         let up = Vec3::Y;

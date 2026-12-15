@@ -45,7 +45,9 @@ pub fn models(player: &str, n: usize) -> Vec<String> {
         .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
         .filter(|l: &Vec<String>| !l.is_empty())
         .unwrap_or_else(|| vec![player.to_string()]);
-    (0..n).map(|i| list[i % list.len()].clone()).collect()
+    // EVOVIEW_AI_SEED: the list starts further on (another car per slot)
+    let rot = crate::envc::var("EVOVIEW_AI_SEED").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    (0..n).map(|i| list[(i + rot) % list.len()].clone()).collect()
 }
 
 /// The racing line with its running distance, for progress.
@@ -191,6 +193,9 @@ pub struct Ai {
     owed: f32,
     /// tyre smoke 0..1, eased toward TrackDrive::smoke_target
     pub smoke: f32,
+    /// the game AI's records of the other cars (racecraft.rs), by car (0
+    /// the player)
+    recs: Vec<crate::racecraft::Rec>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -245,7 +250,12 @@ pub struct Race {
 }
 
 /// A value in 0..1 from an index and a salt, the same every run.
+/// EVOVIEW_AI_SEED=<n> (default 0, the old values) draws another set: the
+/// drivers' paces, braking points, own lines and the start lights move -
+/// for measuring over several races.
 fn hash01(i: usize, salt: u32) -> f32 {
+    let seed = crate::envc::var("EVOVIEW_AI_SEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let salt = salt.wrapping_add(seed.wrapping_mul(16));
     let mut x = (i as u32).wrapping_mul(0x9E37_79B9) ^ salt.wrapping_mul(0x85EB_CA6B);
     x ^= x >> 15;
     x = x.wrapping_mul(0x2C1B_3C6D);
@@ -282,7 +292,7 @@ impl Race {
             let base_off = (hash01(i, 3) - 0.5) * 1.2 * vary;
             drv.offset = base_off;
             drv.offset_target = base_off;
-            Ai { td, drv, name: NAMES[i % NAMES.len()], slot, inst, base_off, pass: None, slow: 0.0, best: f32::MIN, far: 0.0, ctl: Controls::default(), owed: 0.0, smoke: 0.0 }
+            Ai { td, drv, name: NAMES[i % NAMES.len()], slot, inst, base_off, pass: None, slow: 0.0, best: f32::MIN, far: 0.0, ctl: Controls::default(), owed: 0.0, smoke: 0.0, recs: Vec::new() }
         }).collect();
         // the player's slot on the grid, 0-based (default: the middle)
         let pp = crate::envc::var("EVOVIEW_AI_GRID_POS").ok().and_then(|v| v.parse::<usize>().ok())
@@ -383,7 +393,7 @@ impl Race {
         let p = Progress::start(&self.line, td.pos);
         let drv = LineDriver::new(self.line.pts.clone());
         self.ai.push(Ai { td, drv, name: NAMES[i % NAMES.len()], slot, inst, base_off: 0.0, pass: None, slow: 0.0,
-                          best: f32::MIN, far: 0.0, ctl: Controls::default(), owed: 0.0, smoke: 0.0 });
+                          best: f32::MIN, far: 0.0, ctl: Controls::default(), owed: 0.0, smoke: 0.0, recs: Vec::new() });
         self.prog.push(p);
         i
     }
@@ -574,12 +584,41 @@ impl Race {
             .collect();
         let rolling = self.go.is_none() && self.start == Start::Rolling;
         let line = &self.line;
+        // the game-AI cars' racecraft (racecraft.rs; EVOVIEW_AI_RACECRAFT=0:
+        // race.rs's own rules below for them too)
+        let rc = crate::aidrv::race_fixes().racecraft && self.ai.iter().any(|a| a.drv.game.is_some());
+        let snaps = if rc { self.snaps(player) } else { Vec::new() };
         // each car reads the snapshot and writes its own driver: in parallel
-        let one = |k: usize, a: &mut Ai| traffic_one(line, &cars, k, a, rolling, dt);
+        let one = |k: usize, a: &mut Ai| if rc && a.drv.game.is_some() {
+            racecraft_one(line, &snaps, k, a, rolling, dt)
+        } else {
+            traffic_one(line, &cars, k, a, rolling, dt)
+        };
         match self.pool.as_ref() {
             Some(p) => p.for_each_mut(&mut self.ai, one),
             None => self.ai.iter_mut().enumerate().for_each(|(k, a)| one(k, a)),
         }
+    }
+
+    /// Every car (0 the player) as the game's AI sees it (racecraft::Snap):
+    /// place and offset on the line, speed along it, footprint, the track's
+    /// edges there.
+    fn snaps(&self, player: &TrackDrive) -> Vec<crate::racecraft::Snap> {
+        let g = self.ai.iter().find_map(|a| a.drv.game.as_deref());
+        std::iter::once(player).chain(self.ai.iter().map(|a| &a.td)).zip(self.prog.iter()).map(|(td, p)| {
+            let n = self.line.pts.len();
+            let j = p.i;
+            let t = self.line.pts[(j + 1) % n] - self.line.pts[j];
+            let seg = t.length().max(1e-4);
+            let along = ((td.pos - self.line.pts[j]).dot(t) / seg).clamp(-seg, seg);
+            let s = (self.line.cum[j] + along).rem_euclid(self.line.len);
+            let left = self.line.left(j);
+            let tan = Vec3::new(-left.z, 0.0, left.x);
+            let v = td.vel().dot(tan);
+            let (hw, zf, zr) = td.footprint();
+            let (edge_l, edge_r) = g.map_or((6.0, 6.0), |g| g.edges(&self.line.pts, s));
+            crate::racecraft::Snap { pos: td.pos, s, v, lat: (td.pos - self.line.pts[j]).dot(left), hw, front: zf, rear: -zr, mu: 1.0, edge_l, edge_r }
+        }).collect()
     }
 
     /// Cars as boxes: push overlapping pairs apart and trade speed.
@@ -825,6 +864,21 @@ fn traffic_one(line: &Line, cars: &[(Vec3, Vec3, f32, f32)], k: usize, a: &mut A
     a.pass = pass;
     a.drv.offset_target = want;
     a.drv.vcap = cap;
+}
+
+/// A game-AI car's offset and car ahead from its racecraft
+/// (racecraft::decide; its own lateral g at its speed as the snapshot's
+/// grip, FUN_1426fef20 +0x40).
+fn racecraft_one(line: &Line, snaps: &[crate::racecraft::Snap], k: usize, a: &mut Ai, rolling: bool, dt: f32) {
+    let mut cars = snaps.to_vec();
+    if let Some(g) = a.drv.game.as_deref() {
+        cars[k + 1].mu = g.car.lat_g(cars[k + 1].v.max(0.0));
+    }
+    let out = crate::racecraft::decide(&cars, k + 1, 0.0, line.len, &mut a.recs, dt);
+    a.pass = None;
+    a.drv.offset_target = out.lat;
+    a.drv.ahead = out.ahead;
+    a.drv.vcap = if rolling { 25.0 } else { f32::INFINITY };
 }
 
 /// Asphalt (or kerb) at `off` m beside line point `j`, under the car's level.
