@@ -6766,6 +6766,10 @@ pub fn idle_hold_old() -> bool {
 pub fn pad_test(rc: &mut RigCar) {
     let g = flat_pad();
     rc.auto_box = true;
+    // the final state's tuning parts the car was assembled with (tuning.rs)
+    for n in rc.phys.notes.iter().filter(|n| n.starts_with("tuning")) {
+        println!("PAD {n}");
+    }
     // EVOVIEW_GRIP_WET=0..1: the track's wetness for the run
     if crate::rain::track_wetness() > 0.0 {
         crate::rain::set_weather(1.0, 1.0);
