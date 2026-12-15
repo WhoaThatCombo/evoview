@@ -270,7 +270,12 @@ see below), each on by default and "0" restoring the aidrv2 port:
 The race's AI opponents (src/race.rs, set up in main.rs) now drive on the
 game's AI by default (`aidrv::race_game_ai`); EVOVIEW_AI=line restores
 evoview's line driver. The pad / test bots and `--drive-test` keep
-EVOVIEW_AI=game as the switch.
+EVOVIEW_AI=game as the switch. A 200 s race at Imola (M4 GT3, `--ai 5`,
+the simple car model): game AI - every opponent completes a lap (1.21-1.30
+laps), 3 stuck / 5 resets, 93 car contacts; line driver - 1.04 laps for
+the leader, one car with none, 7 stuck / 7 resets, 59 contacts (race.rs's
+passing offsets are not applied to the game AI's line, so the cars run
+closer together).
 
 Simplified / left out (and why):
 

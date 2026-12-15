@@ -1740,8 +1740,9 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
         }
         let mut r = race::Race::new(line, ai_cars, &grid, &mut td);
         r.net = mp.is_some();
-        // EVOVIEW_AI=game: the opponents on the game's AI driver (aidrv.rs)
-        if aidrv::game_ai_on() && !r.net {
+        // the opponents on the game's AI driver (aidrv.rs); EVOVIEW_AI=line:
+        // evoview's line driver
+        if aidrv::race_game_ai() && !r.net {
             for (k, &(mi, _, _)) in ai_place.iter().enumerate() {
                 if let (Some(a), Some(id)) = (r.ai.get_mut(k), ai_ids.get(mi)) {
                     a.drv.game = aidrv::GameAi::load(pkg, track, id).map(Box::new);
