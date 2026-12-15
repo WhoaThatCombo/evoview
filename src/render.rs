@@ -448,7 +448,10 @@ fn grade_uniform(outdoor: bool) -> [f32; 4] {
     let ck = if INTERIOR.load(std::sync::atomic::Ordering::Relaxed) {
         *COCKPIT.get_or_init(|| crate::envc::var("EVOVIEW_EV_COCKPIT").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.75).exp2())
     } else { 1.0 };
-    [if outdoor { o * ck * crate::sky::exposure() * crate::post::ae_mult() } else { s },
+    // the game's grade + auto exposure (EVOVIEW_GRADE_TRACK=game): its
+    // key / adapted average is the whole outdoor exposure
+    let game = if hdr { crate::post::game_exposure() } else { None };
+    [if outdoor { game.unwrap_or_else(|| o * ck * crate::sky::exposure() * crate::post::ae_mult()) } else { s },
      if hdr { 2.0 } else if lut { 1.0 } else { 0.0 },
      if outdoor { 1.0 } else { 0.0 }, rig]
 }
@@ -2953,6 +2956,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
             f.pos = glam::Vec3::new(v[0], v[1], v[2]);
             f.yaw = d.z.atan2(d.x);
             f.pitch = d.y.clamp(-1.0, 1.0).asin();
+        }
+        // EVOVIEW_FLY_FOV: vertical field of view in degrees (matching a
+        // game frame capture's camera)
+        if let Some(fov) = crate::envc::var("EVOVIEW_FLY_FOV").ok().and_then(|v| v.parse::<f32>().ok()) {
+            f.fov_y = fov.to_radians();
         }
     }
     // the ground under replay cars' wheels, for their grass / dirt effects:

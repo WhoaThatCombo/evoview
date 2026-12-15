@@ -568,7 +568,15 @@ pub fn now() -> Sky {
             return s;
         }
     }
-    let s = Sky::at(clock());
+    let mut s = Sky::at(clock());
+    // EVOVIEW_SUN_DIR="x,y,z": toward the sun, world space (a game frame
+    // capture's lightDirection, for matched comparisons)
+    if let Ok(v) = crate::envc::var("EVOVIEW_SUN_DIR") {
+        let p: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if p.len() == 3 {
+            s.sun = Vec3::new(p[0], p[1], p[2]).normalize();
+        }
+    }
     *CACHE.write().unwrap() = Some((g, s));
     s
 }

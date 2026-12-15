@@ -3349,6 +3349,9 @@ fn layout_table_containers(vfs: &mut Vfs, layout: &str) -> Vec<String> {
                 // plus the hotlap mode's set (what a lone car drives): its
                 // gates and parks closed, the hotlap spawn
                 let base = base || mode.contains("hotstint");
+                if crate::envc::var_os("EVOVIEW_CONTAINER_LOG").is_some() && paths.iter().any(|p| p.starts_with(&root)) {
+                    println!("track_containers.table: layout {name:?} mode {mode:?} base {base}: {} path(s)", paths.len());
+                }
                 if base && squash(&name) == want && paths.iter().any(|p| p.starts_with(&root)) {
                     out.extend(paths);
                 }
@@ -3923,6 +3926,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         insts.extend(g.instances);
         terrain_paths.extend(g.terrains);
         for ((c, on_demand), cxf) in g.containers.into_iter().zip(g.container_xf) {
+            if crate::envc::var_os("EVOVIEW_CONTAINER_LOG").is_some() {
+                println!("container {c} on_demand={on_demand} in_set={}", layout_set.iter().any(|p| *p == c.to_lowercase()));
+            }
             // the layout's own set (track_containers.table) first: its
             // variants win over the world's open parks and the name rules
             let in_set = layout_set.iter().any(|p| *p == c.to_lowercase());

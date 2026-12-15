@@ -355,6 +355,138 @@ pub fn grade(p: &Preset, lin: [f32; 3]) -> [f32; 3] {
     path_to_white(t, p.cross_talk, p.cross_sat)
 }
 
+// ------------------------------------------------------ the game's grade --
+// The game's grading-LUT builder (compute shader at exe offset 0x515f790 in
+// the 2026-12-11 build, read from its DXIL and checked texel for texel
+// against a frame capture): UE-style. White balance as a diagonal in an LMS
+// space (GAME_TO_LMS / its inverse), then per range saturation about the
+// AP1 luma, contrast about 0.18, 1/gamma, gain and offset, blended by
+// smoothsteps (shadows below maxShadows, highlights above minHighlights),
+// a 0.001 floor, Uchimura's GT curve per channel and Lottes' crosstalk.
+// The CPU side hands the shader master x range already combined; these are
+// the combined values. Output is linear 0..1 (the swapchain encodes sRGB).
+
+/// Linear sRGB -> the LMS space the game white-balances in.
+const GAME_TO_LMS: [[f32; 3]; 3] = [
+    [0.390404985, 0.549941003, 0.00892631989],
+    [0.0708416024, 0.963172019, 0.00135775004],
+    [0.0231081999, 0.128021002, 0.936245024],
+];
+/// Its inverse (the shader's own constants).
+const GAME_FROM_LMS: [[f32; 3]; 3] = [
+    [2.85846996, -1.62879002, -0.0248910002],
+    [-0.210181996, 1.15820003, 0.000324280991],
+    [-0.0418119989, -0.118169002, 1.06867003],
+];
+
+/// One grading range as the shader receives it (rgb only; the CPU folded
+/// master and the range's scalar in).
+#[derive(Clone, Copy, Debug)]
+pub struct GameRange {
+    pub sat: [f32; 3],
+    pub con: [f32; 3],
+    pub gam: [f32; 3],
+    pub gain: [f32; 3],
+    pub off: [f32; 3],
+}
+
+/// The grade the game's LUT builder was handed (lutParam cbuffer).
+#[derive(Clone, Copy, Debug)]
+pub struct GameGrade {
+    pub max_brightness: f32,
+    pub contrast: f32,
+    pub linear_start: f32,
+    pub linear_len: f32,
+    pub black: f32,
+    pub cross_talk: f32,
+    pub cross_sat: f32,
+    pub shadows: GameRange,
+    pub mid: GameRange,
+    pub high: GameRange,
+    pub wb: [f32; 3],
+    pub max_shadows: f32,
+    pub min_highlights: f32,
+}
+
+const fn grange(sat: f32, gam: f32, gain: f32) -> GameRange {
+    GameRange { sat: [sat; 3], con: [1.0; 3], gam: [gam; 3], gain: [gain; 3], off: [0.0; 3] }
+}
+
+/// The in-game "Natural" post-processing preset at 13:00, clear: Imola pit
+/// lane, 2026-12-15 capture (evocap session 20261215-132319). The master
+/// gamma moves with the sun (0.927 here, 0.917 at the drift track's 13:00);
+/// the rest matched in both.
+pub const GAME_NATURAL_NOON: GameGrade = GameGrade {
+    max_brightness: 1.0,
+    contrast: 1.2,
+    linear_start: 0.4,
+    linear_len: 0.1,
+    black: 1.2,
+    cross_talk: 50.0,
+    cross_sat: 1.0,
+    shadows: grange(0.92, 0.880608559, 1.0),
+    mid: grange(0.92, 0.899147749, 1.2),
+    high: grange(0.92, 0.926956415, 1.0),
+    wb: [1.00000167, 0.999997377, 1.00000823],
+    max_shadows: 0.1,
+    min_highlights: 0.5,
+};
+
+fn game_correct(c: [f32; 3], luma: f32, r: &GameRange) -> [f32; 3] {
+    let mut o = [0.0f32; 3];
+    for i in 0..3 {
+        let s = (luma + r.sat[i] * (c[i] - luma)).max(0.0);
+        let s = (s / GREY).powf(r.con[i]) * GREY;
+        o[i] = s.powf(r.gam[i].recip()) * r.gain[i] + r.off[i];
+    }
+    o
+}
+
+/// One texel of the game's LUT for linear (exposed) colour `lin`.
+pub fn grade_game(g: &GameGrade, lin: [f32; 3]) -> [f32; 3] {
+    let lms = mat3(&GAME_TO_LMS, lin);
+    let c = mat3(&GAME_FROM_LMS, [lms[0] * g.wb[0], lms[1] * g.wb[1], lms[2] * g.wb[2]]);
+    let luma = c[0] * LUMA[0] + c[1] * LUMA[1] + c[2] * LUMA[2];
+    let s = game_correct(c, luma, &g.shadows);
+    let m = game_correct(c, luma, &g.mid);
+    let h = game_correct(c, luma, &g.high);
+    let t_sh = smoothstep(0.0, g.max_shadows, luma);
+    let w_hi = smoothstep(g.min_highlights, 1.0, luma);
+    let (w_sh, w_mid) = (1.0 - t_sh, t_sh - w_hi);
+    let mut x = [0.0f32; 3];
+    for i in 0..3 {
+        let v = (w_sh * s[i] + w_hi * h[i] + w_mid * m[i]).max(0.001);
+        x[i] = gt_curve_p(v, g.max_brightness, g.contrast, g.linear_start, g.linear_len, g.black);
+    }
+    let peak = x[0].max(x[1]).max(x[2]);
+    let pull = ((peak - 0.05).clamp(0.0, 1.0).log2() * g.cross_talk).exp2().clamp(0.0, 1.0);
+    x.map(|v| {
+        let r = ((v / peak).log2() / g.cross_sat).exp2();
+        let r = r + pull * (1.0 - r);
+        ((r.log2() * g.cross_sat).exp2() * peak).clamp(0.0, 1.0)
+    })
+}
+
+/// Uchimura's curve with the peak `p` (the game's maxBrightness).
+fn gt_curve_p(x: f32, p: f32, a: f32, m: f32, l: f32, black: f32) -> f32 {
+    let l0 = (p - m) * l / a;
+    let s0 = m + l0;
+    let s1 = m + a * l0;
+    let c2 = a * p / (p - s1);
+    let toe = m * (x / m).powf(black);
+    let linear = m + a * (x - m);
+    let shoulder = p - (p - s1) * (-c2 * (x - s0) / p).exp();
+    let t = smoothstep(0.0, m, x);
+    let w_shoulder = if x > s0 { 1.0 } else { 0.0 };
+    toe * (1.0 - t) + linear * (t - w_shoulder) + shoulder * w_shoulder
+}
+
+/// EVOVIEW_GRADE_TRACK=game: the game's own grade for the outdoor LUT.
+pub fn track_uses_game_grade() -> bool {
+    matches!(crate::envc::var("EVOVIEW_GRADE_TRACK").as_deref().map(|s| s.to_lowercase()).as_deref(),
+             Ok("game") | Ok("game_natural"))
+}
+
 /// The LUT's log2 shaper: linear HDR <-> 0..1 LUT coordinate over 16 stops
 /// (2^-10 .. 64). The WGSL side (shader / track / post / fx) does the same:
 /// `(log2(x + 1/1024) + 10) / 16`.
@@ -398,11 +530,20 @@ fn f16_bits(v: f32) -> u16 {
 pub fn bake_pair(studio: &Preset, outdoor: &Preset) -> Vec<u8> {
     let n = EDGE as usize;
     let mut out = Vec::with_capacity(n * n * n * 2 * 8);
-    for p in [studio, outdoor] {
+    let game = track_uses_game_grade();
+    for (half, p) in [studio, outdoor].into_iter().enumerate() {
         for b in 0..EDGE {
             for g in 0..EDGE {
                 for r in 0..EDGE {
-                    let c = grade(p, [texel_to_linear(r), texel_to_linear(g), texel_to_linear(b)]);
+                    let lin = [texel_to_linear(r), texel_to_linear(g), texel_to_linear(b)];
+                    let c = if half == 1 && game {
+                        // linear, like ours: the game writes its swapchain through an
+                        // sRGB view (its UNORM bytes = sRGB-encode(LUT); checked on
+                        // the Imola capture to 0.14 of a level on average)
+                        grade_game(&GAME_NATURAL_NOON, lin)
+                    } else {
+                        grade(p, lin)
+                    };
                     for v in [c[0], c[1], c[2], 1.0] {
                         out.extend_from_slice(&f16_bits(v).to_le_bytes());
                     }
@@ -443,7 +584,7 @@ pub fn presets() -> (Preset, Preset) {
     // evoview's vivid look by default; EVOVIEW_GRADE_TRACK=natural7 is the
     // game's own grade (flatter: the user found it 'too bright, not
     // saturated enough, dead')
-    (s, pick("EVOVIEW_GRADE_TRACK", by_name("vivid").unwrap()))
+    (s, pick("EVOVIEW_GRADE_TRACK", by_name("vivid").unwrap()))  // "game": bake_pair
 }
 
 pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
@@ -584,6 +725,42 @@ mod tests {
             let y = grade(&NATURAL1, [x, x, x])[1];
             assert!(y >= last - 1e-5 && (0.0..=1.0).contains(&y), "{i} {x} {y}");
             last = y;
+        }
+    }
+
+    /// generated by evocap/dxil_run.py
+    const GAME_TEXELS: &[([u32; 3], [f32; 3])] = &[
+        ([0, 0, 0], [0.000300228, 0.000300228, 0.000300228]),
+        ([4, 4, 4], [0.00129041, 0.0012904, 0.00129043]),
+        ([8, 8, 8], [0.0104043, 0.0104042, 0.0104044]),
+        ([12, 12, 12], [0.07416, 0.0741591, 0.0741607]),
+        ([16, 16, 16], [0.434915, 0.434909, 0.434919]),
+        ([20, 20, 20], [0.938968, 0.938966, 0.93897]),
+        ([24, 24, 24], [0.999993, 0.999993, 0.999993]),
+        ([28, 28, 28], [1.0, 1.0, 1.0]),
+        ([31, 31, 31], [1.0, 1.0, 1.0]),
+        ([31, 0, 0], [1.0, 0.835228, 0.835237]),
+        ([0, 31, 0], [0.99501, 1.0, 0.995009]),
+        ([0, 0, 31], [0.197192, 0.197196, 1.0]),
+        ([24, 12, 6], [0.999986, 0.221758, 0.147294]),
+        ([6, 12, 24], [0.0951643, 0.161284, 0.999999]),
+        ([20, 20, 8], [0.938082, 0.93808, 0.0843742]),
+        ([28, 26, 10], [1.0, 1.0, 0.82168]),
+        ([16, 8, 30], [0.540019, 0.186307, 1.0]),
+        ([10, 22, 14], [0.194137, 0.996656, 0.336893]),
+        ([31, 31, 0], [1.0, 1.0, 0.99958]),
+        ([2, 9, 5], [0.000821564, 0.0156969, 0.00295027]),
+    ];
+    /// Texels of the game's LUT builder (evocap dxil_run on the captured
+    /// lutParam, exe shader 0x515f790): (index, rgb) on the game's shaper.
+    #[test]
+    fn game_grade_matches_the_shader() {
+        let lin = |i: u32| 0.18 * ((i as f32) * (14.451_612_472_534_18 / 32.0) - 6.076_246_261_596_68).exp2() - 0.002_667_719_265_446;
+        for (ijk, want) in GAME_TEXELS {
+            let got = grade_game(&GAME_NATURAL_NOON, [lin(ijk[0]), lin(ijk[1]), lin(ijk[2])]);
+            for c in 0..3 {
+                assert!((got[c] - want[c]).abs() < 2e-4, "{ijk:?} {got:?} {want:?}");
+            }
         }
     }
     #[test]

@@ -79,6 +79,101 @@ pub fn ae_mult() -> f32 {
     f32::from_bits(AE_LOG2.load(Ordering::Relaxed)).exp2()
 }
 
+// ------------------------------------------------- the game's auto exposure --
+// (exe compute shaders 0x51d36f0 histogram / 0x51d4c70 average, 2026-12-11
+// build; numbers from the Imola 13:00 pit-lane capture.) Per frame: a
+// 256-bin histogram of log2 Rec.709 luminance over the HDR scene at 1/8
+// size (bin 0 below 0.005, else 1 + saturate((log2 L - minLog) / range) x
+// 254); the average of the bins between the lowPercent and highPercent
+// pixel counts, each bin worth 2^(i / 256 x range + minLog); clamped to
+// [minAvg, maxAvg]; eased toward at speedUp / speedDown; the tonemap then
+// multiplies the scene by key / adapted. Here the 64 x 36 readback stands
+// in for the 1/8 image, and GAME_UNITS turns our radiance into the game's.
+
+/// The total multiplier on the scene in game-AE mode (f32 bits; 0 = unset).
+static GAME_EXP: AtomicU32 = AtomicU32::new(0);
+
+/// Game-AE mode: the multiplier the scene shaders apply outdoors, replacing
+/// the calibrated exposure chain. None when off or not adapted yet.
+pub fn game_exposure() -> Option<f32> {
+    if !game_ae_on() {
+        return None;
+    }
+    // EVOVIEW_GAME_EXPOSURE: a fixed multiplier (a capture's exposureOutput,
+    // for like-for-like comparisons)
+    static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    if let Some(f) = *FIXED.get_or_init(|| crate::envc::var("EVOVIEW_GAME_EXPOSURE").ok().and_then(|v| v.parse().ok())) {
+        return Some(f);
+    }
+    let v = f32::from_bits(GAME_EXP.load(Ordering::Relaxed));
+    // before the first readback: a mid-range average
+    Some(if v > 0.0 { v } else { game_units() * GAME_AE_NOON.key / 0.15 })
+}
+
+pub struct GameAe {
+    pub min_log: f32,
+    pub range: f32,
+    pub low: f32,
+    pub high: f32,
+    pub min_avg: f32,
+    pub max_avg: f32,
+    /// key ("exposure" in the shader's cbuffer)
+    pub key: f32,
+    /// per-second rates; the shader's per-frame factors are 1 - exp(-rate dt)
+    pub up: f32,
+    pub down: f32,
+}
+
+pub const GAME_AE_NOON: GameAe = GameAe {
+    min_log: -4.5, range: 9.5, low: 0.7, high: 0.97, min_avg: 0.036, max_avg: 0.27, key: 0.3275,
+    // the capture's factors 0.0952 / 0.1219 are 1 - exp(-0.1) / 1 - exp(-0.13)
+    // per frame; at the 60 fps the game ran at here: 6 / 7.8 per second
+    up: 6.0, down: 7.8,
+};
+
+/// The game's percentile average of a set of luminances (game units),
+/// before the [minAvg, maxAvg] clamp.
+pub fn game_ae_average(ae: &GameAe, lums: &[f32]) -> f32 {
+    let mut hist = [0u32; 256];
+    for &l in lums {
+        let bin = if !(l >= 0.005) {
+            0
+        } else {
+            (((l.log2() - ae.min_log) / ae.range).clamp(0.0, 1.0) * 254.0 + 1.0) as usize
+        };
+        hist[bin.min(255)] += 1;
+    }
+    let n = lums.len().max(1) as f32;
+    let (mut low, mut high) = (ae.low * n, ae.high * n);
+    let (mut sum, mut weight) = (0.0f32, 0.0f32);
+    for (i, &c) in hist.iter().enumerate() {
+        let c = c as f32;
+        let skip = low.min(c);
+        low -= skip;
+        high -= skip;
+        let take = high.min(c - skip);
+        high -= take;
+        sum += (i as f32 / 256.0 * ae.range + ae.min_log).exp2() * take;
+        weight += take;
+    }
+    sum / weight.max(0.005)
+}
+
+/// EVOVIEW_GAME_UNITS: our scene radiance x this = the game's (measured on
+/// matched Imola frames; see docs/LOOK_PARITY.md).
+pub fn game_units() -> f32 {
+    static K: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| env_f("EVOVIEW_GAME_UNITS", 1.0))
+}
+
+/// The game's auto exposure drives the outdoor exposure (with the game's
+/// grade: EVOVIEW_GRADE_TRACK=game; EVOVIEW_GAME_AE=0 keeps ours).
+pub fn game_ae_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::grade::track_uses_game_grade()
+        && crate::envc::var("EVOVIEW_GAME_AE").map_or(true, |v| v != "0"))
+}
+
 fn env_f(name: &str, d: f32) -> f32 {
     crate::envc::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
@@ -134,6 +229,10 @@ pub struct Post {
     pub clarity: f32,
     pub shafts: f32,
     ae_log2: f32,
+    /// game-AE mode: adapted average (game units) and the multiplier the
+    /// luminance image in flight was exposed with
+    game_adapted: f32,
+    game_mult_copied: f32,
     /// the game's [min, max] brightness clamp on the adapted average
     ae_clamp: bool,
     /// time since the last luminance readback arrived (auto exposure steps
@@ -311,6 +410,8 @@ impl Post {
             clarity: env_f("EVOVIEW_CLARITY", 0.0),
             shafts: env_f("EVOVIEW_SHAFTS", 0.0),
             ae_log2: 0.0,
+            game_adapted: 0.0,
+            game_mult_copied: 0.0,
             ae_clamp: crate::envc::var("EVOVIEW_AE_CLAMP").map_or(true, |v| v != "0"),
             ae_dt: 0.0,
             last: std::time::Instant::now(),
@@ -425,6 +526,7 @@ impl Post {
         let dt = std::mem::take(&mut self.ae_dt);
         let mut sum = 0.0f32;
         let mut n = 0u32;
+        let mut samples: Vec<f32> = Vec::with_capacity((LUM_W * LUM_H) as usize);
         {
             let data = self.readback.slice(..).get_mapped_range();
             for y in 0..LUM_H as usize {
@@ -438,6 +540,7 @@ impl Post {
                     if v.is_finite() {
                         sum += v * w as f32;
                         n += w;
+                        samples.push(v);
                     }
                 }
             }
@@ -447,6 +550,28 @@ impl Post {
         REQUESTED.store(false, Ordering::Release);
         self.pending.store(false, Ordering::Release);
         if n == 0 {
+            return;
+        }
+        if game_ae_on() {
+            // the samples are log2 of the exposed scene: back to game units
+            let m = if self.game_mult_copied > 0.0 { self.game_mult_copied } else { 1.0 };
+            let k = game_units();
+            let lums: Vec<f32> = samples.iter().map(|l| l.exp2() / m * k).collect();
+            let ae = &GAME_AE_NOON;
+            let raw = game_ae_average(ae, &lums);
+            let avg = raw.clamp(ae.min_avg, ae.max_avg);
+            if self.game_adapted <= 0.0 {
+                self.game_adapted = avg;
+            } else {
+                let rate = if avg > self.game_adapted { ae.up } else { ae.down };
+                self.game_adapted += (avg - self.game_adapted) * (1.0 - (-rate * dt).exp());
+            }
+            let mult = k * ae.key / self.game_adapted.max(0.005);
+            GAME_EXP.store(mult.to_bits(), Ordering::Relaxed);
+            if crate::envc::var_os("EVOVIEW_AE_LOG").is_some() {
+                eprintln!("game auto exposure: average {raw:.4} -> {avg:.4} (game units, x{k} ours), adapted {:.4}, scene x{mult:.4}",
+                          self.game_adapted);
+            }
             return;
         }
         let avg = sum / n as f32;
@@ -699,6 +824,7 @@ impl Post {
                 wgpu::Extent3d { width: LUM_W, height: LUM_H, depth_or_array_layers: 1 },
             );
             self.pending.store(true, Ordering::Release);
+            self.game_mult_copied = game_exposure().unwrap_or(0.0);  // what this frame was exposed with
         }
         self.prev_vp = Some(vp);
         self.prev_eye = Some(self.eye);
@@ -738,5 +864,28 @@ fn f16_to_f32(h: u16) -> f32 {
         0 => s * m * (2f32).powi(-24),
         31 => if m == 0.0 { s * f32::INFINITY } else { f32::NAN },
         _ => s * (1.0 + m / 1024.0) * (2f32).powi(e - 15),
+    }
+}
+
+#[cfg(test)]
+mod game_ae_tests {
+    use super::*;
+
+    /// A flat frame averages to its own luminance (to the bin width), and
+    /// the percentile window drops the darkest 70 % and the top 3 %.
+    #[test]
+    fn game_ae_average_percentile_window() {
+        let ae = &GAME_AE_NOON;
+        let bin = ae.range / 254.0; // log2 width of one bin
+        for l in [0.05f32, 0.2, 1.0] {
+            let a = game_ae_average(ae, &vec![l; 1000]);
+            assert!((a.log2() - l.log2()).abs() < bin * 2.0, "{l} -> {a}");
+        }
+        // 70 % black, 27 % at 0.3, 3 % blinding: the window sees only 0.3
+        let mut v = vec![0.0f32; 700];
+        v.extend(std::iter::repeat(0.3).take(270));
+        v.extend(std::iter::repeat(500.0).take(30));
+        let a = game_ae_average(ae, &v);
+        assert!((a.log2() - 0.3f32.log2()).abs() < bin * 2.0, "{a}");
     }
 }
