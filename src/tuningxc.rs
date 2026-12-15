@@ -111,9 +111,15 @@ fn tuningxc_fleet() {
             let fs = vfs.read(&fk);
             let (out, log) = assemble_with(&mut vfs, &fs, &raw);
             if want.len() == 1 && want[0].2 == '=' {
-                // no part (or the final state names another .car): untouched
+                // no part (or the final state names another .car): with the
+                // parts-only assembly (EVOVIEW_TUNING_ASSEMBLE_ALL=0) the
+                // CarData is untouched; the game's whole assembler (the
+                // default) loads every path's file, checked by assemblexc
                 let named = Msg::parse(&fs).string(1).and_then(|s| vfs.find(&s, None));
-                if named.as_deref() == Some(key.as_str()) && out != raw {
+                let mut skipped = Vec::new();
+                let parts = parts_of(&mut vfs, &fs, &mut skipped);
+                let (old, _) = apply(&mut vfs, &raw, &parts, false);
+                if named.as_deref() == Some(key.as_str()) && old != raw {
                     bad.push(format!("{car} {stem}: no part, yet the CarData changed ({log:?})"));
                 }
                 continue;
@@ -183,4 +189,202 @@ fn tuning_msg_roundtrip() {
     assert_eq!(m2.0[1].num, 2);
     m2.set_repeated(9, vec![b"p".to_vec(), b"q".to_vec()]);
     assert_eq!(m2.strings(9), vec!["p".to_string(), "q".to_string()]);
+}
+
+// ------------------------------------------------- the game's whole assembler
+
+/// One field as (number, payload) with a bit-exact payload, read by the
+/// proto.rs walker (not the Msg editor the assembly uses).
+fn items(d: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    fields(d, 0, d.len(), |f, v| {
+        let p = match v {
+            Val::Varint(x) => x.to_le_bytes().to_vec(),
+            Val::F32(x) => x.to_bits().to_le_bytes().to_vec(),
+            Val::F64(x) => x.to_bits().to_le_bytes().to_vec(),
+            Val::Bytes(a, b) => d[a..b].to_vec(),
+        };
+        out.push((f, p));
+    });
+    out
+}
+
+fn without(d: &[u8], drop: &[u32]) -> Vec<(u32, Vec<u8>)> {
+    items(d).into_iter().filter(|(f, _)| !drop.contains(f)).collect()
+}
+
+fn list(d: &[u8], f: u32) -> Vec<Vec<u8>> {
+    items(d).into_iter().filter(|(g, _)| *g == f).map(|(_, p)| p).collect()
+}
+
+fn one(d: &[u8], f: u32) -> Option<Vec<u8>> {
+    let l = list(d, f);
+    (!l.is_empty()).then(|| l.concat())
+}
+
+fn path_of(d: &[u8], f: u32) -> Option<String> {
+    list(d, f).last().map(|p| String::from_utf8_lossy(p).into_owned()).filter(|s| !s.is_empty())
+}
+
+fn file(vfs: &mut Vfs, p: &str) -> Vec<u8> {
+    let k = vfs.find(p, None).unwrap_or_else(|| panic!("{p}: no such file"));
+    vfs.read(&k)
+}
+
+/// The assembled CarData `out` (from `pre`, the CarData after the parts'
+/// path edits) against what the game's assembler (20261209 FUN_1418cd280)
+/// makes of it, checked field by field: every non-empty path's sub-message
+/// is its file (the engine's turbos the turbos_to_load files, the brakes'
+/// disc compounds the compound files, the wings / fins the wings_path files,
+/// split by WingData f1 vertical), and everything else is `pre` unchanged.
+fn assemble_check(vfs: &mut Vfs, pre: &[u8], out: &[u8], loaded: &mut usize) -> Vec<String> {
+    let mut bad = Vec::new();
+    let mut eq = |what: &str, got: Vec<(u32, Vec<u8>)>, want: Vec<(u32, Vec<u8>)>, bad: &mut Vec<String>| {
+        if got != want {
+            bad.push(format!("{what}: {} fields, want {}", got.len(), want.len()));
+        }
+    };
+    // top level: (path, inline, the inline's fields rebuilt from lists)
+    for (pf, inl, rebuilt) in [(201u32, 1u32, &[][..]), (20, 4, &[24][..]), (22, 3, &[]), (24, 23, &[]), (26, 25, &[]), (77, 7, &[]), (27, 5, &[6, 7])] {
+        let want = match path_of(pre, pf) {
+            Some(p) => {
+                *loaded += 1;
+                file(vfs, &p)
+            }
+            None => one(pre, inl).unwrap_or_default(),
+        };
+        let got = one(out, inl).unwrap_or_default();
+        eq(&format!("CarData f{inl} (path f{pf})"), without(&got, rebuilt), without(&want, rebuilt), &mut bad);
+    }
+    if let Some(eng) = one(out, 4) {
+        let want: Vec<Vec<u8>> = list(&eng, 29).iter().map(|p| file(vfs, &String::from_utf8_lossy(p))).collect();
+        if list(&eng, 24) != want {
+            bad.push(format!("engine turbos: {} records, want the {} turbos_to_load files", list(&eng, 24).len(), want.len()));
+        }
+    }
+    if let Some(br) = one(out, 5) {
+        for (c, pth) in [(6, 12), (7, 13)] {
+            let want: Vec<Vec<u8>> = list(&br, pth).iter().map(|p| file(vfs, &String::from_utf8_lossy(p))).collect();
+            if list(&br, c) != want {
+                bad.push(format!("brakes f{c}: {} disc compounds, want the {} compound files", list(&br, c).len(), want.len()));
+            }
+        }
+    }
+    // suspensions: coilovers and geometries
+    let (sp, so) = (one(pre, 2).unwrap_or_default(), one(out, 2).unwrap_or_default());
+    for (pf, inl) in [(20u32, 8u32), (21, 9), (22, 40), (23, 41)] {
+        let want = match path_of(&sp, pf) {
+            Some(p) => {
+                *loaded += 1;
+                file(vfs, &p)
+            }
+            None => one(&sp, inl).unwrap_or_default(),
+        };
+        eq(&format!("SuspensionsData f{inl} (path f{pf})"), items(&one(&so, inl).unwrap_or_default()), items(&want), &mut bad);
+    }
+    eq("SuspensionsData (the rest)", without(&so, &[8, 9, 40, 41]), without(&sp, &[8, 9, 40, 41]), &mut bad);
+    // aero: wings / fins from wings_path
+    if let (Some(ap), Some(ao)) = (one(pre, 12), one(out, 12)) {
+        let (mut w, mut f) = (Vec::new(), Vec::new());
+        for p in list(&ap, 10) {
+            let d = file(vfs, &String::from_utf8_lossy(&p));
+            let vertical = items(&d).iter().any(|(n, v)| *n == 1 && v.iter().any(|b| *b != 0));
+            if vertical { f.push(d) } else { w.push(d) }
+        }
+        if list(&ao, 3) != w || list(&ao, 4) != f {
+            bad.push(format!("aero: {} wings + {} fins, want {} + {} from wings_path", list(&ao, 3).len(), list(&ao, 4).len(), w.len(), f.len()));
+        }
+        eq("AeroData (the rest)", without(&ao, &[3, 4]), without(&ap, &[3, 4]), &mut bad);
+    }
+    // nothing else moves
+    eq("CarData (the rest)", without(out, &[1, 2, 3, 4, 5, 7, 12, 23, 25]), without(pre, &[1, 2, 3, 4, 5, 7, 12, 23, 25]), &mut bad);
+    bad
+}
+
+/// `cargo test --release assemblexc -- --ignored --nocapture`: every car,
+/// every final state, the assembled CarData equals the game's assembler
+/// output (assemble_check); the default final state's driven Physics takes
+/// the files (clutch torque, gearbox ratios, brake system torque / bias,
+/// disc compounds only from compound paths, coilover springs).
+#[test]
+#[ignore]
+fn assemblexc_fleet() {
+    for v in ["EVOVIEW_MECH", "EVOVIEW_VISUAL", "EVOVIEW_TUNING_PARTS", "EVOVIEW_TUNING_ASSEMBLE_ALL", "EVOVIEW_MECH_PICK_OLD"] {
+        assert!(crate::envc::var(v).map_or(true, |s| s.trim().is_empty()), "unset {v} for this test");
+    }
+    let pkg = crate::envc::var("EVOVIEW_PKG").map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into());
+    let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
+    let mut cars: Vec<&str> = expect::EXPECT.iter().map(|e| e.0).collect();
+    cars.dedup();
+    cars.retain(|c| only.is_empty() || only.iter().any(|o| o == c));
+    let (mut states, mut loaded, mut changed, mut phys, mut control, mut bad) = (0, 0, 0, 0, 0, Vec::new());
+    for car in &cars {
+        let mut vfs = crate::load::package_vfs(&pkg, car, None).expect("content.kspkg (set EVOVIEW_PKG)");
+        let key = crate::carphys::Physics::car_data_key(&mut vfs).expect("CarData");
+        let raw = vfs.read_raw(&key);
+        let mut fs_keys = vfs.list("presets", "carfinalstate");
+        fs_keys.sort_by_key(|k| base_name(k));
+        for fk in fs_keys {
+            let stem = base_name(&fk).trim_end_matches(".carfinalstate").to_string();
+            let fs = vfs.read(&fk);
+            let named = Msg::parse(&fs).string(1).and_then(|s| vfs.find(&s, None));
+            if named.as_deref() != Some(key.as_str()) {
+                continue;
+            }
+            states += 1;
+            let mut skipped = Vec::new();
+            let parts = parts_of(&mut vfs, &fs, &mut skipped);
+            // the parts' path edits alone (an empty file list loads nothing:
+            // apply with no files to load is the edit step)
+            let (out, _) = assemble_with(&mut vfs, &fs, &raw);
+            let (old, _) = apply(&mut vfs, &raw, &parts, false);
+            let pre = path_edits(&mut vfs, &raw, &parts);
+            if out != old {
+                changed += 1;
+            }
+            for b in assemble_check(&mut vfs, &pre, &out, &mut loaded) {
+                bad.push(format!("{car} {stem}: {b}"));
+            }
+            // negative control: the parts-only assembly must fail the check
+            // wherever an inline copy differs from its file
+            let mut n = 0;
+            if !assemble_check(&mut vfs, &pre, &old, &mut n).is_empty() {
+                control += 1;
+            }
+        }
+        // the driven car (default final state) reads the files
+        let p = crate::carphys::Physics::read(&mut vfs).expect("physics");
+        let cd = vfs.read(&key);
+        let mut why = Vec::new();
+        if let Some(c) = one(&cd, 25) {
+            let want = f32s(&c, &[2]).first().copied().unwrap_or(0.0);
+            if want > 0.0 && !close(p.clutch.max_torque, want) {
+                why.push(format!("clutch {} Nm, file {want}", p.clutch.max_torque));
+            }
+        }
+        if let Some(b) = one(&cd, 5) {
+            if let Some(t) = f32s(&b, &[1]).first().copied() {
+                if !close(p.brakes.data_total, t) {
+                    why.push(format!("brake torque {} N m, file {t}", p.brakes.data_total));
+                }
+            }
+            for ax in 0..2 {
+                let n = list(&b, 6 + ax as u32).len();
+                if p.brakes.discs[ax].is_some() != (n > 0) {
+                    why.push(format!("axle {ax} disc compound {} but {n} after assembly", p.brakes.discs[ax].is_some()));
+                }
+            }
+        }
+        phys += 1;
+        if !why.is_empty() {
+            bad.push(format!("physics {car}: {}", why.join("; ")));
+        }
+    }
+    println!("ASSEMBLEXC {} cars, {states} final states, {loaded} path loads, {changed} differ from the parts-only assembly ({control} of them caught by the check: the negative control), {phys} physics checks, {} differ", cars.len(), bad.len());
+    for b in &bad {
+        println!("ASSEMBLEXC DIFF {b}");
+    }
+    assert!(states > 0 && bad.is_empty(), "{} differ", bad.len());
+    assert!(changed == 0 || control == changed, "the check missed {} parts-only assemblies", changed - control);
 }
