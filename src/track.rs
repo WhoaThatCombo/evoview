@@ -1785,6 +1785,22 @@ impl TrackMatUniform {
                 u.detail[0] = 0.0;
             }
         }
+        // EVOVIEW_TRACKMAT_CLASSMAP=<file>: lines "<substring>\t<r>,<g>,<b>";
+        // each track material is drawn flat in the colour of the first line
+        // whose substring its file name (last path part) contains, the rest flat grey - a
+        // per-class mask render for colour measurements
+        if let Some(map) = classmap() {
+            let f = m.file.to_lowercase().replace('/', "\\");
+            let f = f.rsplit('\\').next().unwrap_or("").to_string();
+            let c = map.iter().find(|(k, _)| f.contains(k.as_str())).map(|x| x.1).unwrap_or([0.5, 0.5, 0.5]);
+            u.base = [c[0], c[1], c[2], u.base[3]];
+            u.base_uv[3] = 0.0;
+            u.red[3] = 0.0;
+            u.green[3] = 0.0;
+            u.blue[3] = 0.0;
+            u.splat[0] = 0.0;
+            u.detail[0] = 0.0;
+        }
         (u, blend)
     }
 }
@@ -4383,4 +4399,18 @@ impl TrackRender {
         u.lod = [0.0; 4];
         queue.write_buffer(&self.probe_buf, 0, bytemuck::bytes_of(&u));
     }
+}
+
+/// EVOVIEW_TRACKMAT_CLASSMAP (see its use): (lower-case substring, colour).
+fn classmap() -> Option<&'static Vec<(String, [f32; 3])>> {
+    static MAP: std::sync::OnceLock<Option<Vec<(String, [f32; 3])>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let p = crate::envc::var("EVOVIEW_TRACKMAT_CLASSMAP").ok()?;
+        let t = std::fs::read_to_string(p).ok()?;
+        Some(t.lines().filter_map(|l| {
+            let (k, v) = l.split_once('\t')?;
+            let c: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (c.len() == 3 && !k.is_empty()).then(|| (k.to_lowercase().replace('/', "\\"), [c[0], c[1], c[2]]))
+        }).collect())
+    }).as_ref()
 }

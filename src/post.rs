@@ -568,6 +568,11 @@ impl Post {
             }
             let mult = k * ae.key / self.game_adapted.max(0.005);
             GAME_EXP.store(mult.to_bits(), Ordering::Relaxed);
+            // EVOVIEW_GAME_EXPOSURE_LOG=1: the adapted multiplier, to fix
+            // one with EVOVIEW_GAME_EXPOSURE for like-for-like comparisons
+            if crate::envc::var_os("EVOVIEW_GAME_EXPOSURE_LOG").is_some() {
+                println!("game exposure {mult:.4} (adapted {:.4})", self.game_adapted);
+            }
             if crate::envc::var_os("EVOVIEW_AE_LOG").is_some() {
                 eprintln!("game auto exposure: average {raw:.4} -> {avg:.4} (game units, x{k} ours), adapted {:.4}, scene x{mult:.4}",
                           self.game_adapted);
