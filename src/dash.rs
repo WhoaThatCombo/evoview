@@ -957,7 +957,12 @@ fn node(cx: &mut Ctx, path: &[&Node], parent: (f32, f32, f32, f32), inh: &Inheri
     let (left, right, top, bottom) = (g("left", pw), g("right", pw), g("top", ph), g("bottom", ph));
     let mut w = g("width", pw);
     let mut h = g("height", ph);
-    let text = node_text(cx, n);
+    // bare inline spans (an AC1 value + its postfix): one run of text with
+    // the parent's alignment - drawn each on its own, a right-aligned
+    // postfix landed on top of the value's last digit
+    let inline = n.attr("data-bind-value").is_none() && n.text.trim().is_empty() && !n.children.is_empty()
+        && n.children.iter().all(|c| c.tag == "span" && c.children.is_empty() && c.id.is_empty() && c.classes.is_empty() && c.attr("style").is_none());
+    let text = if inline { Some(n.children.iter().filter_map(|c| node_text(cx, c)).collect::<String>()) } else { node_text(cx, n) };
     let auto_w = text.as_ref().map_or(0.0, |t| text_width(t, em, me.spacing));
     let x = if abs {
         match (left, right, w) {
@@ -1046,7 +1051,7 @@ fn node(cx: &mut Ctx, path: &[&Node], parent: (f32, f32, f32, f32), inh: &Inheri
     let mut p = path.to_vec();
     for c in &n.children {
         // AC1 fields: the hidden source span is drawn by its parent
-        if c.classes.iter().any(|k| k == "ac1src" || k == "ac1out") {
+        if inline || c.classes.iter().any(|k| k == "ac1src" || k == "ac1out") {
             continue;
         }
         p.push(c);
