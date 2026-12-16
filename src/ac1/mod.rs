@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 // visuals (kn5 -> evoview scene)
 pub mod car;
 pub mod driver;
+pub mod instruments;
 pub mod kn5scene;
 pub mod material;
 pub mod texture;

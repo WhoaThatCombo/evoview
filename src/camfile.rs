@@ -49,9 +49,21 @@ fn entry(spec: &str) -> Result<Value, String> {
 
 /// (view_proj, eye) for `spec` at the given aspect ratio.
 pub fn view(spec: &str, aspect: f32) -> Result<(Mat4, Vec3), String> {
+    view_from(spec, aspect, None)
+}
+
+/// As `view`; an entry with `"cockpit": true` has its eye and target
+/// relative to `cockpit` (the car's cockpit camera), so one camera frames
+/// the same dash on an AC1 car and on its conversion.
+pub fn view_from(spec: &str, aspect: f32, cockpit: Option<Vec3>) -> Result<(Mat4, Vec3), String> {
     let v = entry(spec)?;
-    let eye = v.get("eye").and_then(vec3).ok_or("--cam: missing \"eye\"")?;
-    let target = v.get("target").and_then(vec3).ok_or("--cam: missing \"target\"")?;
+    let mut eye = v.get("eye").and_then(vec3).ok_or("--cam: missing \"eye\"")?;
+    let mut target = v.get("target").and_then(vec3).ok_or("--cam: missing \"target\"")?;
+    if v.get("cockpit").and_then(Value::as_bool).unwrap_or(false) {
+        let o = cockpit.ok_or("--cam: \"cockpit\" but the car has no cockpit camera")?;
+        eye += o;
+        target += o;
+    }
     let up = v.get("up").and_then(vec3).unwrap_or(Vec3::Y);
     let fov = v.get("fov").and_then(Value::as_f64).unwrap_or(45.0) as f32;
     let near = v.get("near").and_then(Value::as_f64).unwrap_or(0.05) as f32;

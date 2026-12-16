@@ -487,6 +487,21 @@ pub fn eval_binding(expr: &str, st: &FxState) -> Option<String> {
     if let Some(v) = eval_call(expr.trim(), st) {
         return Some(v);
     }
+    // the helpers converted AC1 pages define (aceconv display_ac1.js)
+    if let Some(a) = call_args(expr.trim(), "CarDisplay.ac1Time") {
+        let ms = a.first().and_then(|x| eval_number(x, st)).unwrap_or(0.0);
+        if !(ms > 0.0) {
+            return Some("-:--.---".into());
+        }
+        let t = ms.floor() as i64;
+        return Some(format!("{}:{:02}.{:03}", t / 60000, (t / 1000) % 60, t % 1000));
+    }
+    if let Some(a) = call_args(expr.trim(), "CarDisplay.ac1Signed") {
+        let v = a.first().and_then(|x| eval_number(x, st)).unwrap_or(0.0);
+        let d: usize = a.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+        let sign = a.get(2).is_some_and(|x| *x == "true");
+        return Some(format!("{}{:.*}", if sign && v >= 0.0 { "+" } else { "" }, d, v));
+    }
     if expr.contains(".gear}}") || expr.trim_end().ends_with(".gear") {
         return Some(match st.gear { g if g < 0 => "R".into(), 0 => "N".into(), g => g.to_string() });
     }
@@ -534,9 +549,13 @@ pub fn eval_binding(expr: &str, st: &FxState) -> Option<String> {
         Some(0.0)
     } else if e.contains("tyre_pression") {
         // which wheel: the binding names it (fl / fr / rl / rr, or 0..3)
-        let i = ["fl", "fr", "rl", "rr"].iter().position(|w| e.to_lowercase().contains(w))
+        let el = e.to_lowercase();
+        let i = ["fl", "fr", "rl", "rr"].iter().position(|w| el.contains(w))
+            .or_else(|| ["_lf", "_rf", "_lr", "_rr"].iter().position(|w| el.contains(w)))
             .or_else(|| (0..4).find(|i| e.contains(&format!("[{i}]"))));
-        Some(st.tyre_bar.map_or(1.85, |b| b[i.unwrap_or(0)]) as f64)
+        let bar = st.tyre_bar.map_or(1.85, |b| b[i.unwrap_or(0)]) as f64;
+        // the model field is psi (stock pages: psiToBar(tyre_pression))
+        Some(if e.contains("psiToBar") { bar } else { bar * 14.5038 })
     } else if e.contains("brake_pressure") {
         Some(st.brake as f64 * 80.0)
     } else if e.contains("air_temperature") {
@@ -581,6 +600,8 @@ pub enum Draw {
     /// `x`, `w`: the box the text is aligned in (0 left, 1 centre, 2 right);
     /// `y`: baseline. The renderer measures with the real font.
     Text { x: f32, y: f32, w: f32, align: u8, size: f32, font: usize, text: String, color: [f32; 4], spacing: f32 },
+    /// an image times a colour (an AC1 bitmap-font glyph, ac1/instruments.rs)
+    Tinted { x: f32, y: f32, w: f32, h: f32, img: usize, uv: [f32; 4], color: [f32; 4] },
 }
 
 /// A page image: a car texture index (BC, uploaded through TexCache) or
@@ -632,6 +653,9 @@ pub struct Page {
     /// rule for every node was most of a redraw, and redrawing every frame
     /// (no 10 Hz lag) made it ~0.7 ms of CPU a frame
     style_cache: std::sync::Arc<std::sync::Mutex<HashMap<u64, Style>>>,
+    /// an AC1 car's digital instruments (ac1/instruments.rs): drawn from
+    /// these instead of an HTML tree, over a transparent page
+    pub ac1: Option<std::sync::Arc<crate::ac1::instruments::Ac1Page>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -796,8 +820,21 @@ impl Page {
         s
     }
 
+    /// A page of an AC1 car's digital instruments on `material`.
+    pub fn ac1(material: String, width: u32, height: u32, images: Vec<Image>, page: crate::ac1::instruments::Ac1Page) -> Page {
+        Page {
+            html_path: String::new(), material, width, height, root: Node::default(), rules: Vec::new(),
+            font_names: HashMap::new(), fonts: Vec::new(), image_ix: HashMap::new(), images,
+            sprite_fonts: HashMap::new(), default_page: "race".into(), bindings: Vec::new(), missing: Vec::new(),
+            style_cache: Default::default(), ac1: Some(std::sync::Arc::new(page)),
+        }
+    }
+
     /// The page's own background (body background-color), sRGB.
     pub fn background(&self, body: &BodyState) -> [f32; 4] {
+        if self.ac1.is_some() {
+            return [0.0; 4];
+        }
         let root = &self.root;
         let html = root.children.iter().find(|n| n.tag == "html").unwrap_or(root);
         let Some(b) = find_tag(html, "body") else { return [0.0, 0.0, 0.0, 1.0] };
@@ -807,6 +844,15 @@ impl Page {
 
     /// Lay the page out for this car state.
     pub fn draw_list(&self, st: &FxState, body: &BodyState) -> Vec<Draw> {
+        if let Some(a) = &self.ac1 {
+            let on = st.rpm > 0.0;
+            let r = crate::ac1::instruments::Readout {
+                rpm: st.rpm, kmh: st.speed_mps.abs() * 3.6, gear: st.gear,
+                boost: if on { (st.throttle * st.rpm / 7000.0 * 1.2 - 0.6).max(0.0) } else { 0.0 },
+                fuel: 42.0, water: if on { 88.0 } else { 20.0 }, time: st.time,
+            };
+            return a.draws(&r);
+        }
         let mut cx = Ctx { page: self, st, body, out: Vec::new(), clip: (-1e9, -1e9, 1e9, 1e9) };
         let dynamic = apply_dynamics(&self.root, st);
         let root = &dynamic;
@@ -1099,7 +1145,7 @@ fn ac1_fonts(js: &str) -> Vec<(String, String, f32, f32, Vec<Option<(f32, f32)>>
     out
 }
 
-fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+pub fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut r = dec.read_info().ok()?;
@@ -1294,6 +1340,7 @@ pub fn load(vfs: &mut Vfs, displays: &[crate::fxdata::DisplayDef], blob: &mut Ve
             bindings,
             missing,
             style_cache: Default::default(),
+            ac1: None,
         });
     }
     pages

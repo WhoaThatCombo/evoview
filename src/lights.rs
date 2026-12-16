@@ -81,7 +81,13 @@ pub enum Class {
     Ac1Lamp,
     /// ac1: txDiffuse x ksEmissive, always lit
     Ac1Emissive,
+    /// ac1: an AC1 dash LED / bar-graph step (digital_instruments.ini): its
+    /// EMISSIVE while on, or the mesh shown only while on
+    Ac1Led,
 }
+
+/// How many AC1 LEDs the fx block carries: 7 x 4 floats of 20 bits each.
+pub const AC1_LEDS: usize = 560;
 
 /// AC1 emissive units (ksEmissive, lights.ini COLOR) to ours: AC1 draws
 /// `txDiffuse x COLOR` over a surface its sun lights to ~1, and a lamp's
@@ -121,6 +127,9 @@ pub fn classify(m: &MaterialEntry, fx: Option<&CarFx>) -> Class {
             && m.slots.contains_key("Base_EmissiveMap") {
             return Class::MechGlow;
         }
+    }
+    if m.colors.contains_key("ac1Led") {
+        return Class::Ac1Led;
     }
     if m.colors.contains_key("ac1LightColor") || m.colors.contains_key("ac1BrakeColor") {
         return Class::Ac1Lamp;
@@ -167,7 +176,7 @@ pub fn emissive_slot(m: &MaterialEntry, fx: Option<&CarFx>) -> Option<(usize, bo
         Class::Disc => m.slot(&["Base_EmissiveMap"]).map(|i| (i, false)),
         Class::Led => m.slot(&["Base_EmissiveMap"]).map(|i| (i, true)),
         // no txDiffuse: a white stand-in (material.rs) - the colour alone
-        Class::Ac1Lamp | Class::Ac1Emissive => m.slot(&["txDiffuse"]).map(|i| (i, true)),
+        Class::Ac1Lamp | Class::Ac1Emissive | Class::Ac1Led => m.slot(&["txDiffuse"]).map(|i| (i, true)),
         Class::Display(_) | Class::None => None,
     }
 }
@@ -214,10 +223,14 @@ pub fn source(m: &MaterialEntry, fx: Option<&CarFx>) -> LightSrc {
         _ => [e[0] * k, e[1] * k, e[2] * k],
     };
     let mut ac1 = std::collections::HashMap::new();
-    for k in ["ac1LightColor", "ac1BrakeColor", "ac1Emissive"] {
+    for k in ["ac1LightColor", "ac1BrakeColor", "ac1Emissive", "ac1Overlay"] {
         if let Some(v) = m.colors.get(k).filter(|v| v.len() >= 3) {
             ac1.insert(k, [v[0], v[1], v[2]]);
         }
+    }
+    if let Some(v) = m.colors.get("ac1Led").filter(|v| v.len() >= 4) {
+        ac1.insert("ac1Led", [v[0], v[1], v[2]]);
+        ac1.insert("ac1LedIndex", [v[3], m.param(&["ac1LedHide"], 0.0), 0.0]);
     }
     LightSrc { class, colors, emissive, ac1 }
 }
@@ -264,7 +277,20 @@ pub fn uniforms(src: &LightSrc) -> (f32, [[f32; 4]; 6], [[f32; 4]; 7], [f32; 4])
             out[0] = c4(src.emissive);
             (5.0, out, x, [0.0; 4])
         }
-        Class::Display(_) => (6.0, out, x, [0.0; 4]),
+        Class::Display(_) => {
+            // an AC1 overlay page (ac1/instruments.rs): x its emission
+            // scale, y 1 = blended over the screen beneath
+            if let Some(v) = src.ac1.get("ac1Overlay") {
+                out[0] = [v[0] * AC1_EMISSIVE_GAIN, 1.0, 0.0, 0.0];
+            }
+            (6.0, out, x, [0.0; 4])
+        }
+        Class::Ac1Led => {
+            out[0] = c4(src.ac1.get("ac1Led").copied().unwrap_or([0.0; 3]).map(|x| x * AC1_EMISSIVE_GAIN));
+            let ix = src.ac1.get("ac1LedIndex").copied().unwrap_or([0.0; 3]);
+            out[1] = [ix[0], ix[1], 0.0, 0.0];
+            (9.0, out, x, [0.0; 4])
+        }
         Class::Ac1Lamp => {
             let c = |k: &str| {
                 let v = src.ac1.get(k).copied().unwrap_or([0.0; 3]);
@@ -544,6 +570,24 @@ pub fn fx_block(fx: Option<&CarFx>, st: &FxState, outdoor: bool) -> [[f32; 4]; F
     for (i, (v, c)) in leds.iter().enumerate() {
         b[14 + i / 4][i % 4] = *v;
         b[21 + i] = [c[0], c[1], c[2], 1.0];
+    }
+    // an AC1 car's LEDs: on / off bits, 20 to a float (shader.wgsl mode 9)
+    if let Some(l) = fx.map(|f| &f.ac1_leds).filter(|l| !l.is_empty()) {
+        let on = st.rpm > 0.0;
+        let v = crate::ac1::instruments::Values {
+            rpm: st.rpm, kmh: st.speed_mps.abs() * 3.6,
+            boost: if on { (st.throttle * st.rpm / 7000.0 * 1.2 - 0.6).max(0.0) } else { 0.0 },
+            fuel: 42.0, water: if on { 88.0 } else { 20.0 }, time: st.time,
+        };
+        let mut words = [0u32; 28];
+        for (i, d) in l.iter().enumerate().take(AC1_LEDS) {
+            if d.cond.on(&v) {
+                words[i / 20] |= 1 << (i % 20);
+            }
+        }
+        for (k, w) in words.iter().enumerate() {
+            b[14 + k / 4][k % 4] = *w as f32;
+        }
     }
     // ---- spots ----
     let mut n = 0;

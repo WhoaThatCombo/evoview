@@ -934,11 +934,38 @@ fn run_or_shot(
             Some(skel.pose(Some(a), t))
         });
         // --cam: an absolute car-space camera (see camfile.rs) instead of the orbit
-        let view = flag("--cam").map(|spec| camfile::view(&spec, w as f32 / h as f32)
+        let cockpit = car.fx.as_ref().and_then(|f| f.actor.cockpit_cam).map(|(p, _)| glam::Vec3::from(p));
+        if let Some(c) = cockpit {
+            println!("cockpit camera at ({:.3}, {:.3}, {:.3})", c.x, c.y, c.z);
+        }
+        let view = flag("--cam").map(|spec| camfile::view_from(&spec, w as f32 / h as f32, cockpit)
             .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) }));
         // --demo T: the scripted drive at T seconds; --frames N --fps F turns
         // it into a numbered sequence (out-0000.png ...) from one upload
         let rig = skeleton.as_ref().and_then(|s| s.rig.as_deref());
+        // a still with EVOVIEW_RPM / _SPEED / _GEAR set: the rig (needles,
+        // shifter) posed for that state too, not only the effects and dash
+        let pose = pose.or_else(|| {
+            let rig = rig?;
+            let st = fxstate::FxState::from_env();
+            let set = ["EVOVIEW_RPM", "EVOVIEW_SPEED", "EVOVIEW_GEAR"].iter().any(|k| crate::envc::var_os(k).is_some());
+            if !set {
+                return None;
+            }
+            let mut inp = crate::carrig::Inputs::rest(rig.slots.len());
+            inp.cs.rpm = st.rpm;
+            inp.cs.speed_mps = st.speed_mps;
+            inp.cs.gear = st.gear;
+            inp.cs.throttle = st.throttle;
+            inp.cs.brake = st.brake;
+            inp.cs.rpm_limit = 7000.0;
+            // the dash's stand-ins (dash.rs eval_binding, ac1 instruments)
+            inp.fuel_l = 42.0;
+            inp.water_c = 88.0;
+            inp.oil_c = 102.0;
+            println!("rig posed at {:.0} rpm, {:.0} km/h, gear {}", st.rpm, st.speed_mps * 3.6, st.gear);
+            Some(rig.pose(&inp))
+        });
         if let (Some(t), Some(rig)) = (flag("--demo").and_then(|v| v.parse::<f32>().ok()), rig) {
             let n: usize = flag("--frames").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
             let fps: f32 = flag("--fps").and_then(|v| v.parse().ok()).unwrap_or(30.0);

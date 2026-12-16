@@ -207,7 +207,11 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         println!("ac1 car {folder}: model turned {pitch:+.2} deg about x (GRAPHICS_PITCH_ROTATION {:+.2})", graphics_pitch(dir));
     }
     // analog_instruments.ini: the needle nodes become bones the rig turns
-    let needles = data_file(dir, "analog_instruments.ini").map(|t| needle_list(&t)).unwrap_or_default();
+    let needles = super::instruments::needles(dir);
+    // digital_instruments.ini: the screens' parent nulls become bones too
+    // when they sit on a moving part (a steering-wheel display)
+    let screens = super::instruments::screens(dir);
+    let leds = super::instruments::leds(dir);
 
     // ---- the skeleton ----
     let mut bones: Vec<Bone> = vec![Bone { name: "CAR_BODY".into(), parent: None, local: kn5scene::ID }];
@@ -381,8 +385,10 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         if !used_mats.contains(&mi.material_id) {
             used_mats.push(mi.material_id);
         }
-        let lamp = kn5scene::ancestor(&k, i, &|nm| lamps.iter().any(|l| l.name.eq_ignore_ascii_case(nm)))
-            .and_then(|a| lamps.iter().position(|l| l.name.eq_ignore_ascii_case(&k.nodes[a].name.display())))
+        let led = kn5scene::ancestor(&k, i, &|nm| leds.iter().any(|l| l.node.eq_ignore_ascii_case(nm)))
+            .and_then(|a| leds.iter().position(|l| l.node.eq_ignore_ascii_case(&k.nodes[a].name.display())));
+        let lamp = led.map(|x| LED_BASE - x).or_else(|| kn5scene::ancestor(&k, i, &|nm| lamps.iter().any(|l| l.name.eq_ignore_ascii_case(nm)))
+            .and_then(|a| lamps.iter().position(|l| l.name.eq_ignore_ascii_case(&k.nodes[a].name.display()))))
             .or_else(|| rim_of(i));
         let mref = match lamp {
             Some(li) => {
@@ -412,6 +418,104 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             colors: None,
             uv1: None,
         });
+    }
+
+    // ---- digital instruments (instruments.rs): one quad per screen, its
+    // page blended over the screen beneath ----
+    let mut dash_pages: Vec<crate::dash::Page> = Vec::new();
+    let mut dash_mats: Vec<crate::asset::MaterialEntry> = Vec::new();
+    {
+        let mut font_cache = Vec::new();
+        for s in &screens {
+            let Some(pi) = k.nodes.iter().position(|n| n.name.display().eq_ignore_ascii_case(&s.parent)) else {
+                println!("ac1 car {folder}: display parent {} not in the kn5", s.parent);
+                continue;
+            };
+            let Some((w, h, quads, mut page)) = super::instruments::layout(dir, s, &mut font_cache) else { continue };
+            let pw = glam::Mat4::from_cols_array(&world[pi]);
+            let mut bone = 0usize;
+            let mut p = Some(pi);
+            while let Some(x) = p {
+                if let Some(&b) = node_bone.get(&x) {
+                    bone = b;
+                    break;
+                }
+                p = k.nodes[x].parent;
+            }
+            let (mut positions, mut normals, mut uvs, mut tangents, mut indices) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for (q, r) in &quads {
+                let corners: Vec<glam::Vec3> = q.iter().map(|c| pw.transform_point3(glam::Vec3::from(*c))).collect();
+                let n = (corners[1] - corners[0]).cross(corners[3] - corners[0]).normalize_or_zero();
+                let t = (corners[1] - corners[0]).normalize_or_zero();
+                let b = (positions.len() / 3) as u32;
+                positions.extend(corners.iter().flat_map(|c| c.to_array()));
+                normals.extend((0..4).flat_map(|_| n.to_array()));
+                uvs.extend([r[0], r[1], r[2], r[1], r[2], r[3], r[0], r[3]]);
+                tangents.extend((0..4).flat_map(|_| [t.x, t.y, t.z, 1.0]));
+                // both faces
+                indices.extend([0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2].map(|i| b + i));
+            }
+            let nv = positions.len() / 3;
+            let bidx: Vec<f32> = (0..nv).flat_map(|_| [bone as f32, 0.0, 0.0, 0.0]).collect();
+            let bwgt: Vec<f32> = (0..nv).flat_map(|_| [1.0f32, 0.0, 0.0, 0.0]).collect();
+            let di = dash_pages.len();
+            let name = format!("ac1_display_{di}");
+            let mpath = mat_path(&folder, &format!("__ac1_display_{di}"));
+            // the page's images: the fonts, then the RPM_GRAPH textures
+            let mut images = Vec::new();
+            for f in &page.fonts {
+                page.font_img.push(images.len());
+                images.push(crate::dash::Image::Rgba(f.w, f.h, f.rgba.clone()));
+            }
+            for (ii, it) in page.items.iter().enumerate() {
+                for (j, t) in it.tex.iter().enumerate() {
+                    let Some(t) = t else { continue };
+                    let cands = [dir.join("texture").join(t), dir.join(t)];
+                    if let Some((iw, ih, px)) = cands.iter().find_map(|p| std::fs::read(p).ok()).and_then(|b| crate::dash::decode_png(&b)) {
+                        page.tex_of[ii][j] = Some(images.len());
+                        images.push(crate::dash::Image::Rgba(iw, ih, std::sync::Arc::new(px)));
+                    }
+                }
+            }
+            println!("ac1 car {folder}: display {} - {} item(s), {w}x{h} page, {:.0} x {:.0} mm", s.parent, s.items.len(),
+                w as f32 / page.ppm * 1000.0, h as f32 / page.ppm * 1000.0);
+            let norm = page.norm;
+            meshes.push(MeshEntry {
+                name: name.clone(),
+                vertices: nv as u32,
+                batches: vec![Batch { name, material: mpath.clone(), start: 0, count: indices.len() as u32 }],
+                positions: Some(push(&mut blob, kn5scene::bytes_f32(&positions))),
+                normals: Some(push(&mut blob, kn5scene::bytes_f32(&normals))),
+                uvs: Some(push(&mut blob, kn5scene::bytes_f32(&uvs))),
+                tangents: Some(push(&mut blob, kn5scene::bytes_f32(&tangents))),
+                bone_idx: Some(push(&mut blob, kn5scene::bytes_f32(&bidx))),
+                bone_wgt: Some(push(&mut blob, kn5scene::bytes_f32(&bwgt))),
+                indices: Some(push(&mut blob, kn5scene::bytes_u32(&indices))),
+                xforms: Vec::new(),
+                facing: 0,
+                lod: None,
+                lod_fade: [0.0; 4],
+                shadow_mesh: None,
+                colors: None,
+                uv1: None,
+            });
+            let mut params = HashMap::new();
+            params.insert("blendMode".to_string(), 1.0);
+            params.insert("ac1F0".to_string(), 1.0);
+            params.insert("Reflectance".to_string(), 0.0);
+            let mut colors = HashMap::new();
+            colors.insert("Basecolor".to_string(), vec![0.0, 0.0, 0.0, 1.0]);
+            colors.insert("ac1Overlay".to_string(), vec![norm, 1.0, 0.0, 1.0]);
+            dash_mats.push(crate::asset::MaterialEntry {
+                file: format!("__ac1_display_{di}.material"),
+                path: mpath.clone(),
+                shader: Some("ac1_overlay".into()),
+                slots: HashMap::new(),
+                params,
+                colors,
+            });
+            dash_pages.push(crate::dash::Page::ac1(mpath, w, h, images, page));
+        }
     }
 
     // ---- the driver's meshes: posed in his seat, skinned to his bones ----
@@ -561,6 +665,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             materials.push(e);
         }
     }
+    materials.extend(dash_mats);
     for &(mi, li) in &lamp_mats {
         let m = &k.materials[mi as usize];
         let mut lookup = |n: &str| texs.by_name.get(&n.to_lowercase()).copied();
@@ -570,6 +675,24 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         e.file = format!("{}{sfx}.material", m.name.display());
         if li == RIM_BLUR || li == RIM_STATIC {
             e.params.insert("ac1RimBlur".into(), if li == RIM_BLUR { 1.0 } else { 2.0 });
+            materials.push(e);
+            continue;
+        }
+        if li > LED_BASE - 4096 {
+            // an AC1 LED (instruments.rs): its EMISSIVE while on, or shown
+            // only while on (lights.rs Class::Ac1Led)
+            let d = &leds[LED_BASE - li];
+            let x = (LED_BASE - li).min(crate::lights::AC1_LEDS - 1) as f32;
+            let em = d.emissive.unwrap_or([0.0; 3]);
+            e.colors.insert("ac1Led".into(), vec![em[0], em[1], em[2], x]);
+            e.params.insert("ac1LedHide".into(), if d.hides() { 1.0 } else { 0.0 });
+            // a hidden-when-off mesh glows with its own ksEmissive
+            e.colors.remove("ac1Emissive");
+            if d.hides() {
+                if let Some(v) = m.property("ksEmissive").map(|p| p.value3).filter(|v| v.iter().any(|x| *x > 0.0)) {
+                    e.colors.insert("ac1Led".into(), vec![v[0], v[1], v[2], x]);
+                }
+            }
             materials.push(e);
             continue;
         }
@@ -586,7 +709,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         let unmatched: Vec<&str> = lamps.iter().enumerate()
             .filter(|(li, _)| !lamp_mats.iter().any(|m| m.1 == *li)).map(|(_, l)| l.name.as_str()).collect();
         println!("ac1 car {folder}: {} lamp(s) from lights.ini on {} material(s){}", lamps.len(),
-            lamp_mats.iter().filter(|m| m.1 < RIM_STATIC).count(),
+            lamp_mats.iter().filter(|m| m.1 < LED_BASE - 4096).count(),
             if unmatched.is_empty() { String::new() } else { format!("; no drawn mesh: {}", unmatched.join(", ")) });
     }
 
@@ -596,6 +719,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         let bone_name = format!("NEEDLE_{}", nd.node.to_ascii_uppercase());
         if let Some(&b) = skeleton.index.get(&bone_name) {
             rig.needles.push(crate::carrig::Needle { gauge: nd.gauge, bone_name, bone: Some(b), axis: 2, lut: nd.lut.clone() });
+            println!("ac1 car {folder}: needle {} ({:?}) {:?}", nd.node, nd.gauge, nd.lut.iter().map(|(v, d)| format!("{v}={d:.0}")).collect::<Vec<_>>());
         }
     }
     // the driver's hands on the wheel: steer.ksanim as the DrvSteer slot
@@ -654,6 +778,11 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     // the tyres' blurred tread from 15 km/h, all of it by 60 (fx_block)
     fx.shading.tyre_min_blur_speed = 15.0;
     fx.shading.tyre_max_blur_speed = 60.0;
+    fx.dash = dash_pages;
+    if !leds.is_empty() {
+        println!("ac1 car {folder}: {} LED(s) / bar step(s) ({} shown only while on)", leds.len(), leds.iter().filter(|l| l.hides()).count());
+    }
+    fx.ac1_leds = leds;
     car.fx = Some(Box::new(fx));
     println!("ac1 car {folder}: {} mesh(es), {} bone(s), {} material(s), {} texture(s) in {:.2}s",
         car.meshes.len(), skeleton.bones.len(), car.materials.len(), car.textures.len(), t0.elapsed().as_secs_f32());
@@ -663,11 +792,14 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
 /// Material variants past the lamps: the blurred rim / the plain rim.
 const RIM_BLUR: usize = usize::MAX;
 const RIM_STATIC: usize = usize::MAX - 1;
+/// LED variants count down from here (`LED_BASE - led index`)
+const LED_BASE: usize = usize::MAX - 2;
 
 fn variant_suffix(v: usize) -> String {
     match v {
         RIM_BLUR => "#rimblur".into(),
         RIM_STATIC => "#rimstatic".into(),
+        li if li > LED_BASE - 4096 => format!("#led{}", LED_BASE - li),
         li => format!("#lamp{li}"),
     }
 }
