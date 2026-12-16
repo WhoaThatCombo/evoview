@@ -300,19 +300,31 @@ impl TimingTrack {
             // a RaceTimingLines zone (only Imola's unplaced sro.scene has one)
             if crate::envc::var_os("EVOVIEW_TIMING_GATES").is_some() {
                 for k in keys.iter().filter(|k| k.starts_with("containers\\") && k.ends_with(".scene")) {
+                    // a converted track's per-layout gates: the running layout's only
+                    if let (Some(l), true) = (lay.as_ref(), k.starts_with("containers\\timelines_")) {
+                        if **k != format!("containers\\timelines_{l}.scene") {
+                            continue;
+                        }
+                    }
                     let Some(d) = src.read(k) else { continue };
-                    if !d.windows(6).any(|w| w == b"Timing") {
+                    // the game's own kind for them is `timelines` (converted tracks)
+                    if !d.windows(6).any(|w| w == b"Timing") && !d.windows(9).any(|w| w == b"timelines") {
                         continue;
                     }
                     let cont = placed.get(&base(k)).copied().unwrap_or(Mat4::IDENTITY);
                     actors(&d, |name, node, r| {
-                        if !name.contains("Timing") {
+                        if !name.contains("Timing") && !name.contains("timelines") {
                             return;
                         }
                         for z in sub(&d, r, 112) {
                             for zd in sub(&d, z, 1000) {
                                 for g in sub(&d, zd, 1) {
-                                    gates.push(points(&d, &sub(&d, g, 1), cont * node));
+                                    // each corner IS a transform (stock road_atlanta
+                                    // timelines_gp), not a {f1 transform} spline point
+                                    let m = cont * node;
+                                    gates.push(sub(&d, g, 1).iter()
+                                        .map(|&(a, b)| m.transform_point3(Vec3::from(crate::load::parse_transform(&d, a, b).0)))
+                                        .collect());
                                 }
                             }
                         }
@@ -375,6 +387,11 @@ impl TimingTrack {
         let mut at: Vec<f32> = gates.iter()
             .filter_map(|g| g.windows(2).find_map(|w| center.crossing(w[0], w[1])))
             .collect();
+        if !gates.is_empty() && at.len() != 3 && crate::envc::var_os("EVOVIEW_LAPS_LOG").is_some() {
+            for g in &gates {
+                println!("LAPSLOG gate missed the centre: {:?}", g.iter().map(|p| (p.x.round(), p.y.round(), p.z.round())).collect::<Vec<_>>());
+            }
+        }
         if at.len() == 3 {
             at.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!("laps: gates at {:.0} / {:.0} / {:.0} m of {len:.0}", at[0], at[1], at[2]);

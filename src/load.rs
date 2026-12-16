@@ -3822,7 +3822,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let all_scenes = vfs.own_keys("scene");
     let mut queue: Vec<(String, glam::Mat4)> = all_scenes
         .iter()
-        .filter(|k| !k.contains("/containers/"))
+        // a loose mod folder's keys have no root ("containers/x.scene"):
+        // without this every layout's containers (and walls) loaded
+        .filter(|k| !k.contains("/containers/") && !k.starts_with("containers/"))
         .map(|k| (k.clone(), glam::Mat4::IDENTITY))
         .collect();
     if queue.is_empty() {
