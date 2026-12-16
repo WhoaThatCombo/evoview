@@ -1442,6 +1442,9 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
             Some(k) => {
                 let (lo, hi) = mesh_bounds(src, &src.meshes[i - range.start]);
                 s.centres[k] = (lo + hi) * 0.5;
+                if crate::envc::var_os("EVOVIEW_AC1_WHEEL_LOG").is_some() {
+                    println!("  wheel mesh {} corner {k}: bounds {lo:.3} .. {hi:.3}", meshes[i].name);
+                }
                 if meshes[i].name.starts_with("tyre_") {
                     s.radius = s.radius.max((hi.y - lo.y) * 0.5);
                     s.radii[k] = s.radii[k].max((hi.y - lo.y) * 0.5);
@@ -1457,6 +1460,17 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
     }
     let mean_y = s.centres.iter().map(|c| c.y).sum::<f32>() / 4.0;
     s.offset = Vec3::new(0.0, s.radius - mean_y, 0.0);
+    // an AC1 car: its wheels on the physics' wheels at rest (cardata::
+    // rest_hubs; ac1/car.rs turned the model to their line)
+    if crate::ac1::is_ac1(model) && crate::envc::var("EVOVIEW_AC1_WHEEL_FIT").map_or(true, |v| v != "1") {
+        if let Some(h) = crate::ac1::cardata::car_folder(model).ok().and_then(|d| crate::ac1::cardata::rest_hubs(&d)) {
+            let mesh = |a: usize, b: usize| (s.centres[a] + s.centres[b]) * 0.5;
+            let (mf, mr) = (mesh(0, 1), mesh(2, 3));
+            let o = Vec3::new(0.0, (h[0].1 + h[1].1 - mf.y - mr.y) * 0.5, (h[0].0 + h[1].0 - mf.z - mr.z) * 0.5);
+            println!("  {model}: model on its wheels at rest, offset {o:.3} (the mean-wheel fit had y {:+.3})", s.offset.y);
+            s.offset = o;
+        }
+    }
     if s.wheels.iter().any(|w| w.is_empty()) {
         eprintln!("  {model}: only {} wheel corner(s) found",
                   s.wheels.iter().filter(|w| !w.is_empty()).count());

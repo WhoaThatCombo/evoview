@@ -251,6 +251,47 @@ fn profile(d: &Ini, sec: &str, from: f32, to: f32, scale_s: bool) -> Vec<(f32, f
     vec![(0.0, from), (t(a), to), (t(b), to), (t(c), from)]
 }
 
+/// tyres.ini's default compound's sections (front, rear) and its index.
+fn tyre_sections(tyres: &Ini) -> (String, String, usize) {
+    let ci = tyres.f32("COMPOUND_DEFAULT", "INDEX").map_or(0, |v| v.max(0.0) as usize);
+    let ci = crate::envc::var("EVOVIEW_AC1_COMPOUND").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(ci);
+    let sec_of = |base: &str, n: usize| if n == 0 { base.to_string() } else { format!("{base}_{n}") };
+    if tyres.has(&sec_of("FRONT", ci)) { (sec_of("FRONT", ci), sec_of("REAR", ci), ci) } else { ("FRONT".to_string(), "REAR".to_string(), 0) }
+}
+
+/// AC1's CG height at design ride: the mean of radius - BASEY front and rear.
+fn cg_height(radius: [f32; 2], base_y: [f32; 2]) -> f32 {
+    (0.5 * ((radius[0] - base_y[0]) + (radius[1] - base_y[1]))).clamp(0.15, 0.8)
+}
+
+
+/// The wheel centres at rest (front and rear axle: z along, y up) in the
+/// car frame (origin on the ground under the CG at design ride): the design
+/// points (CG height + BASEY) plus the spring's static travel under the
+/// corner's share of the sprung weight - where the physics settles, so
+/// where the model's wheels belong (ac1/car.rs turns the model to that
+/// line, replayscene places it on it).
+pub fn rest_hubs(dir: &Path) -> Option<[(f32, f32); 2]> {
+    let f = Files::open(dir).ok()?;
+    let (car, susp, tyres) = (f.ini("car.ini"), f.ini("suspensions.ini"), f.ini("tyres.ini"));
+    let (tf, tr, _) = tyre_sections(&tyres);
+    let radius = [tyres.f32_or(&tf, "RADIUS", 0.31), tyres.f32_or(&tr, "RADIUS", 0.31)];
+    let secs = ["FRONT", "REAR"];
+    let base_y = secs.map(|s| susp.f32_or(s, "BASEY", -0.1));
+    let cg_h = cg_height(radius, base_y);
+    let wb = susp.f32_or("BASIC", "WHEELBASE", 2.6);
+    let cgf = susp.f32_or("BASIC", "CG_LOCATION", 0.5);
+    let sv = susp.f32_or("HEADER", "VERSION", 1.0);
+    let total = car.f32_or("BASIC", "TOTALMASS", 1200.0) + car.f32_or("FUEL", "FUEL", 0.0).max(0.0) * 0.75;
+    let hub = secs.map(|s| geometry(&susp, s, sv).hub_mass).map(|m| if m > 0.0 { m } else { 25.0 });
+    let sprung = (total - 2.0 * (hub[0] + hub[1])).max(100.0);
+    let z = [(1.0 - cgf) * wb, -cgf * wb];
+    Some([0, 1].map(|ax| {
+        let x = static_travel(&coilover(&susp, secs[ax]), sprung * G * if ax == 0 { cgf } else { 1.0 - cgf } * 0.5);
+        (z[ax], cg_h + base_y[ax] + x)
+    }))
+}
+
 /// The physics of `ac1:<folder>`, its aero (front lift, rear lift, drag)
 /// per (m/s)^2, and the AC1 extras. `pkg`: content.kspkg (the EVO tyres).
 pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String> {
@@ -288,10 +329,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
     }
 
     // ---- tyres: the default compound's size + carcass, EVO grip ----
-    let ci = tyres.f32("COMPOUND_DEFAULT", "INDEX").map_or(0, |v| v.max(0.0) as usize);
-    let ci = crate::envc::var("EVOVIEW_AC1_COMPOUND").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(ci);
-    let sec_of = |base: &str, n: usize| if n == 0 { base.to_string() } else { format!("{base}_{n}") };
-    let (tf, tr, ci) = if tyres.has(&sec_of("FRONT", ci)) { (sec_of("FRONT", ci), sec_of("REAR", ci), ci) } else { ("FRONT".to_string(), "REAR".to_string(), 0) };
+    let (tf, tr, ci) = tyre_sections(&tyres);
     let radius = [tyres.f32_or(&tf, "RADIUS", 0.31), tyres.f32_or(&tr, "RADIUS", 0.31)];
     let width = [tyres.f32_or(&tf, "WIDTH", 0.22), tyres.f32_or(&tr, "WIDTH", 0.22)];
     let total = mass_dry + fuel_l * 0.75;
@@ -347,7 +385,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
     notes.push(format!("tyre compound {ci}: {} / {}", tyres.str_or(&tf, "NAME", "?"), tyres.str_or(&tr, "NAME", "?")));
 
     // ---- the car frame ----
-    let cg_h = (0.5 * ((radius[0] - base_y[0]) + (radius[1] - base_y[1]))).clamp(0.15, 0.8);
+    let cg_h = cg_height(radius, base_y);
     let zf = (1.0 - cgf) * wb;
     let zr = -cgf * wb;
     let anchors = [
@@ -359,6 +397,8 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
     let go = car.vec3("BASIC", "GRAPHICS_OFFSET").map(Vec3::from).unwrap_or(Vec3::ZERO);
     let pitch = car.f32_or("BASIC", "GRAPHICS_PITCH_ROTATION", 0.0).to_radians();
     let kn5_to_car = Mat4::from_translation(Vec3::new(0.0, cg_h, 0.0) + go) * Mat4::from_rotation_x(pitch);
+    notes.push(format!("BASEY {:.3}/{:.3}, wheel radius {:.3}/{:.3}, GRAPHICS_OFFSET {:?}, GRAPHICS_PITCH_ROTATION {:.2} deg",
+        base_y[0], base_y[1], radius[0], radius[1], go, pitch.to_degrees()));
 
     // ---- engine ----
     let power_file = eng.str_or("HEADER", "POWER_CURVE", "power.lut");

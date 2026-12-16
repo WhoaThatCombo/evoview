@@ -1108,7 +1108,11 @@ impl RigCar {
         // the CG (Kunos' BASEY), so h = tyre radius - base_y (M4 0.43 m,
         // F2004 0.27); the caller's guess only without the data
         let radius = [0, 1].map(|ax| p.tyres[ax].and_then(|t| t.sctm).map_or(0.33, |t| t.radius));
-        let cg_h = if p.base_y.iter().any(|b| *b != 0.0) {
+        // an AC1 car: its own (BASEY 0 front and rear is real data there -
+        // the 312T's hubs sit level with its CG - not "no data")
+        let cg_h = if let Some(x) = p.ac1.as_ref() {
+            x.cg_h
+        } else if p.base_y.iter().any(|b| *b != 0.0) {
             (0.5 * ((radius[0] - p.base_y[0]) + (radius[1] - p.base_y[1]))).clamp(0.15, 0.8)
         } else {
             cg_h
@@ -1377,6 +1381,17 @@ impl RigCar {
             for k in 0..4 {
                 centres[k].y = cg_local.y + p.base_y[k / 2];
             }
+            x_ref = [0.0; 4];
+        }
+        // an AC1 car: its anchors ARE the design points (the hub reference
+        // points at CG height + BASEY, AC1 Suspension::loadINI) and its springs
+        // count travel from there (Suspension::step: dy from the reference
+        // point + ROD_LENGTH), so the car settles x_static off them - the GT3
+        // cars 40-74 mm down, the 312T 16-27 mm up. Hung at rest on them
+        // (x_ref = x_static) every AC1 car rode at its design height: GT3s 4-7
+        // cm high, the 312T low and with the wrong rake.
+        // EVOVIEW_AC1_REST_ANCHORS=1: as before.
+        if p.ac1.is_some() && crate::envc::var("EVOVIEW_AC1_REST_ANCHORS").map_or(true, |v| v != "1") {
             x_ref = [0.0; 4];
         }
         // the design points hang from the chassis origin; the body's centre
@@ -2308,6 +2323,12 @@ impl RigCar {
             if crate::envc::var_os("EVOVIEW_RIG_LOG").is_some() && self.t >= self.next_log {
                 self.next_log = self.t + crate::envc::var("EVOVIEW_RIG_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1f32);
                 let c = &self.c;
+                if crate::envc::var_os("EVOVIEW_RIG_POSE").is_some() {
+                    let (f, o) = (self.forward(), self.origin());
+                    let inv = self.rot().inverse();
+                    println!("RIGPOSE pitch {:+.3} deg (+ nose up) origin y {:.4} hubs (body frame z, y) {:?}", f.y.asin().to_degrees(), o.y,
+                        (0..4).map(|k| { let l = inv * (self.hub(k) - o); format!("({:.3}, {:.4})", l.z, l.y) }).collect::<Vec<_>>());
+                }
                 println!("RIG t {:6.2} v {:5.1} thr {:.2} brk {:.2} st {:+.3} g {} rpm {:.0} run {} ce {:.2}{} sh {:?} r {:+.2} | {}", self.t, self.speed() * 3.6, self.thr, self.brk, self.steer, self.gear, self.engine_w * 60.0 / std::f32::consts::TAU, self.running, self.clutch_e, if self.clutch_locked { "L" } else { "" }, self.shift.map(|s| s.0),
                     self.w.dot(self.up()),
                     (0..4).map(|k| format!("[fz {:5.0} a {:+5.1} sr {:+.2} fx {:+5.0} fy {:+5.0} x {:+.3} g {:.2}]", c[k].fz, c[k].alpha.to_degrees(), c[k].sr, c[k].fx, c[k].fy, c[k].x, c[k].grip)).collect::<Vec<_>>().join(" "));

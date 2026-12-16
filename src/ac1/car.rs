@@ -60,6 +60,32 @@ pub fn data_file(dir: &Path, name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&b).into_owned())
 }
 
+/// The angle (deg, about x, + nose down as glam turns it) that lays the
+/// model's wheel centres (WHEEL_xx nodes, front and rear pairs) on the line
+/// the physics' wheels rest on.
+fn model_pitch(k: &Kn5, world: &[M16], dir: &Path) -> f32 {
+    if crate::envc::var("EVOVIEW_AC1_PITCH").is_ok_and(|v| v == "data") {
+        return graphics_pitch(dir);
+    }
+    let at = |c: &str| k.nodes.iter().position(|n| n.name.display().eq_ignore_ascii_case(&format!("WHEEL_{c}"))).map(|i| (world[i][14], world[i][13]));
+    let pair = |a: &str, b: &str| Some({
+        let (p, q) = (at(a)?, at(b)?);
+        ((p.0 + q.0) * 0.5, (p.1 + q.1) * 0.5)
+    });
+    let (Some(f), Some(r), Some(h)) = (pair("LF", "RF"), pair("LR", "RR"), super::cardata::rest_hubs(dir)) else { return graphics_pitch(dir) };
+    // nose-up angles of the rear -> front lines
+    let model = (f.1 - r.1).atan2(f.0 - r.0);
+    let phys = (h[0].1 - h[1].1).atan2(h[0].0 - h[1].0);
+    let deg = (model - phys).to_degrees();
+    if deg.abs() > 8.0 { 0.0 } else { deg }
+}
+
+/// car.ini [BASIC] GRAPHICS_PITCH_ROTATION, degrees (0 without it).
+pub fn graphics_pitch(dir: &Path) -> f32 {
+    data_file(dir, "car.ini").and_then(|t| ini_get(&t, "BASIC", "GRAPHICS_PITCH_ROTATION"))
+        .and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && v.abs() < 30.0).unwrap_or(0.0)
+}
+
 /// The kn5 the game draws close up.
 pub fn main_kn5(dir: &Path) -> Option<PathBuf> {
     if let Some(f) = data_file(dir, "lods.ini").and_then(|t| ini_get(&t, "LOD_0", "FILE")) {
@@ -167,7 +193,19 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         })?;
         Some(if upper[a].starts_with("RIM_BLUR_") { RIM_BLUR } else { RIM_STATIC })
     };
-    let world = kn5scene::worlds(&k);
+    // the model turned about x so its wheels lie on the line the physics'
+    // wheels rest on (cardata::rest_hubs; replayscene puts it on that line).
+    // AC1's own GRAPHICS_PITCH_ROTATION does this job in the game, but the
+    // model then sat up to 8 cm off its wheels in evoview (the 312T: nose on
+    // the road, rear wheels hanging; -2.8 deg there, the fit -1.4).
+    // EVOVIEW_AC1_PITCH=data: AC1's angle instead.
+    let raw = kn5scene::worlds(&k);
+    let pitch = model_pitch(&k, &raw, dir);
+    let g: M16 = glam::Mat4::from_rotation_x(pitch.to_radians()).to_cols_array();
+    let world: Vec<M16> = raw.iter().map(|w| kn5scene::mul(w, &g)).collect();
+    if pitch.abs() > 0.01 {
+        println!("ac1 car {folder}: model turned {pitch:+.2} deg about x (GRAPHICS_PITCH_ROTATION {:+.2})", graphics_pitch(dir));
+    }
     // analog_instruments.ini: the needle nodes become bones the rig turns
     let needles = data_file(dir, "analog_instruments.ini").map(|t| needle_list(&t)).unwrap_or_default();
 
@@ -214,6 +252,9 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         hw[12] = t[12];
         hw[13] = t[13];
         hw[14] = t[14];
+        if crate::envc::var_os("EVOVIEW_AC1_WHEEL_LOG").is_some() {
+            println!("  ac1 wheel node WHEEL_{c} at ({:.3}, {:.3}, {:.3})", t[12], t[13], t[14]);
+        }
         bones.push(Bone { name: format!("HUB_{c}"), parent: Some(0), local: hw });
         bone_world.push(hw);
         let hub = bones.len() - 1;
@@ -227,7 +268,18 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         }
     }
     // ---- the driver (driver.rs): his nodes as bones, when they fit ----
-    let driver = super::driver::load(dir);
+    let mut driver = super::driver::load(dir);
+    // the driver sits in the model's frame: turned with it
+    if let Some(d) = driver.as_mut().filter(|_| pitch != 0.0) {
+        for w in d.world.iter_mut() {
+            *w = kn5scene::mul(w, &g);
+        }
+        for (i, nd) in d.kn5.nodes.iter().enumerate() {
+            if nd.parent.filter(|p| *p < i).is_none() {
+                d.local[i] = kn5scene::mul(&d.local[i], &g);
+            }
+        }
+    }
     let drv_bone: Option<Vec<usize>> = driver.as_ref().and_then(|d| {
         let n = d.kn5.nodes.len();
         if bones.len() + n > crate::render::MAX_BONES {
@@ -554,8 +606,10 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     // the cockpit camera at the driver's eyes (car.ini [GRAPHICS] DRIVEREYES)
     let mut fx = crate::fxdata::CarFx::default();
     if let Some(e) = data_file(dir, "car.ini").and_then(|t| ini_get(&t, "GRAPHICS", "DRIVEREYES")) {
-        let v: Vec<f32> = e.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let mut v: Vec<f32> = e.split(',').filter_map(|x| x.trim().parse().ok()).collect();
         if v.len() == 3 {
+            let p = glam::Mat4::from_rotation_x(pitch.to_radians()).transform_point3(glam::Vec3::new(v[0], v[1], v[2]));
+            v = vec![p.x, p.y, p.z];
             fx.actor.cockpit_cam = Some(([v[0], v[1], v[2]], [0.0, 180.0, 0.0]));
             fx.actor.cameras.push(crate::fxdata::CarCam { name: "cockpit".into(), pos: [v[0], v[1], v[2]], rot: [0.0, 180.0, 0.0], fov: 56.0, mode: 1, drivable: true });
         }

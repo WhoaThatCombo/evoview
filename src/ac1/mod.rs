@@ -45,6 +45,15 @@ pub fn diag(pkg: &Path, args: &[String], flag: &dyn Fn(&str) -> Option<String>) 
         cardata::print_check(pkg, &car);
         return true;
     }
+    // `--ac1-file <ac1 car> <file>`: one of its data files as evoview reads it
+    if let Some(car) = flag("--ac1-file") {
+        let file = args.iter().position(|a| a == "--ac1-file").and_then(|i| args.get(i + 2)).cloned().unwrap_or_default();
+        match cardata::car_folder(&car).ok().and_then(|d| car::data_file(&d, &file)) {
+            Some(t) => println!("{t}"),
+            None => eprintln!("ac1-file: {car} {file}: not found"),
+        }
+        return true;
+    }
     if let Some(track) = flag("--ac1-track") {
         trackdata::print_check(&track);
         return true;
