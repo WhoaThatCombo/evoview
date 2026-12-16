@@ -36,9 +36,18 @@
 //!   (no amplification) - LAN discovery by broadcast. `admin` (from loopback
 //!   only, with the key the host was started with in EVOVIEW_EVONET_ADMIN)
 //!   kicks a player or says something to everyone.
-//! - Players report their laps (`lap`: ms, valid); the server keeps each
-//!   one's count, last and best, announces personal bests in chat and lists
-//!   them in `info` (the host's leaderboard).
+//! - Players report their laps (`lap`: ms, valid, pit); the server keeps
+//!   each one's count, last and best, announces personal bests in chat and
+//!   lists them in `info` (the host's leaderboard).
+//! - Sessions (`--race-laps N`, with `--practice MIN` / `--qualify MIN`
+//!   before it): practice -> qualifying -> race -> results, then round
+//!   again. The server sends `session` on every change (and in the welcome):
+//!   kind, start / end / lights-out in server time, race laps, the grid (ids
+//!   in order, from qualifying's best laps) and, in a race, the order (laps
+//!   done, when the last one was) and at the end the results. Clients put
+//!   themselves on their grid slot and hold until lights out on the shared
+//!   clock. Older clients ignore the message (PROTO stays 1). An empty
+//!   server waits at the start of the first session.
 //!
 //! Address form for the client: EVOVIEW_MP=evonet://host:port (or evonet:host:port).
 
@@ -365,6 +374,10 @@ pub(super) fn run(addr: &str, name: &str, car: &str, look: &[u8], sh: &Arc<Mutex
         }
         g.listed = g.roster.keys().copied().collect();
         g.status = format!("driving: evonet #{id}");
+        if w["session"].is_object() {
+            g.session = Some(w["session"].clone());
+            g.session_seq = g.session_seq.wrapping_add(1);
+        }
         if let Some(m) = w["motd"].as_str().filter(|m| !m.is_empty()) {
             g.chat.push_back((Instant::now(), String::new(), clean(m, 200), 4));
         }
@@ -413,6 +426,10 @@ pub(super) fn run(addr: &str, name: &str, car: &str, look: &[u8], sh: &Arc<Mutex
                             while g.chat.len() > 50 {
                                 g.chat.pop_front();
                             }
+                        }
+                        Some("session") => {
+                            g.session = Some(m);
+                            g.session_seq = g.session_seq.wrapping_add(1);
                         }
                         Some("bye") => break format!("the server closed: {}", m["why"].as_str().unwrap_or("")),
                         Some("kicked") => break clean(m["why"].as_str().unwrap_or("kicked by the host"), 200),
@@ -553,8 +570,8 @@ pub(super) fn run(addr: &str, name: &str, car: &str, look: &[u8], sh: &Arc<Mutex
         for t in said {
             write_msg(&mut tcp, &json!({"t": "chat", "text": t})).map_err(|e| format!("chat: {e}"))?;
         }
-        for (ms, valid) in crate::laps::take_reports() {
-            write_msg(&mut tcp, &json!({"t": "lap", "ms": ms, "valid": valid})).map_err(|e| format!("lap: {e}"))?;
+        for (ms, valid, pit) in crate::laps::take_reports() {
+            write_msg(&mut tcp, &json!({"t": "lap", "ms": ms, "valid": valid, "pit": pit})).map_err(|e| format!("lap: {e}"))?;
         }
         if last_keep.elapsed() > Duration::from_secs(5) {
             last_keep = Instant::now();
@@ -653,11 +670,121 @@ struct Best {
     ms: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Practice,
+    Qualify,
+    Race,
+    Results,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Practice => "practice",
+            Kind::Qualify => "qualify",
+            Kind::Race => "race",
+            Kind::Results => "results",
+        }
+    }
+}
+
+/// A car on the race's grid.
+#[derive(Clone, Debug)]
+struct Racer {
+    id: u16,
+    /// the player's token: the id may be a newcomer's once he has gone
+    token: u32,
+    name: String,
+    car: String,
+    laps: u32,
+    /// server time of his last lap (the race's start before the first)
+    at: f64,
+    best: Option<u64>,
+    finished: bool,
+    gone: bool,
+}
+
+/// The session the server is in (sessions on: `--race-laps`).
+struct Sess {
+    kind: Kind,
+    start: f64,
+    /// practice / qualifying / results: when it ends
+    end: Option<f64>,
+    /// a race's lights out
+    go: Option<f64>,
+    /// a race: the grid, in grid order
+    racers: Vec<Racer>,
+    /// when the winner crossed the line
+    won: Option<f64>,
+    /// qualifying: best valid lap per player id (+ token)
+    qual: HashMap<u16, (u32, u64)>,
+    results: Vec<Value>,
+}
+
+impl Sess {
+    fn new(kind: Kind, now: f64, sc: &Sched) -> Sess {
+        let end = match kind {
+            Kind::Practice => Some(now + sc.practice_min * 60.0),
+            Kind::Qualify => Some(now + sc.qualify_min * 60.0),
+            Kind::Results => Some(now + sc.results_secs),
+            Kind::Race => None,
+        };
+        Sess { kind, start: now, end, go: None, racers: Vec::new(), won: None, qual: HashMap::new(), results: Vec::new() }
+    }
+}
+
+/// The race order: laps done (more first), then who did his last one
+/// first; cars that left at the back.
+fn order_of(racers: &[Racer]) -> Vec<Racer> {
+    let mut v = racers.to_vec();
+    v.sort_by(|a, b| a.gone.cmp(&b.gone).then(b.laps.cmp(&a.laps)).then(a.at.total_cmp(&b.at)));
+    v
+}
+
+/// Session lengths (HostCfg). Off unless race_laps > 0.
+#[derive(Clone, Debug)]
+pub struct Sched {
+    pub practice_min: f64,
+    pub qualify_min: f64,
+    pub race_laps: u32,
+    /// results on screen before the next round
+    pub results_secs: f64,
+    /// a race's lights: the first red this long after the grid is called
+    pub grid_secs: f64,
+}
+
+impl Default for Sched {
+    fn default() -> Sched {
+        Sched { practice_min: 0.0, qualify_min: 0.0, race_laps: 0, results_secs: 45.0, grid_secs: 8.0 }
+    }
+}
+
+impl Sched {
+    fn on(&self) -> bool {
+        self.race_laps > 0
+    }
+
+    fn first(&self) -> Kind {
+        if self.practice_min > 0.0 { Kind::Practice } else if self.qualify_min > 0.0 { Kind::Qualify } else { Kind::Race }
+    }
+
+    fn after(&self, k: Kind) -> Kind {
+        match k {
+            Kind::Practice if self.qualify_min > 0.0 => Kind::Qualify,
+            Kind::Practice | Kind::Qualify => Kind::Race,
+            Kind::Race => Kind::Results,
+            Kind::Results => self.first(),
+        }
+    }
+}
+
 struct Srv {
     players: HashMap<u16, Player>,
     t0: Instant,
     /// best valid lap per driver name, this server's run
     board: Vec<Best>,
+    sess: Option<Sess>,
 }
 
 impl Srv {
@@ -675,7 +802,174 @@ impl Srv {
         json!({"t": "info", "proto": PROTO, "name": cfg.name, "track": cfg.track, "layout": cfg.layout,
             "max": cfg.max, "password": !cfg.password.is_empty(), "cars": cfg.cars, "motd": cfg.motd,
             "tod": [cfg.tod.0, cfg.tod.1], "rate": cfg.rate, "uptime": self.t0.elapsed().as_secs(), "players": players,
-            "board": board.iter().take(50).map(|b| json!({"name": b.name, "car": b.car, "ms": b.ms})).collect::<Vec<_>>()})
+            "board": board.iter().take(50).map(|b| json!({"name": b.name, "car": b.car, "ms": b.ms})).collect::<Vec<_>>(),
+            "sessions": cfg.sched.on().then(|| json!({"practice_min": cfg.sched.practice_min, "qualify_min": cfg.sched.qualify_min,
+                "race_laps": cfg.sched.race_laps})),
+            "session": self.session_msg(cfg)})
+    }
+
+    /// The `session` message: null with sessions off. Times are server time
+    /// (`now` too, for a browser without a synced clock).
+    fn session_msg(&self, cfg: &HostCfg) -> Value {
+        let Some(s) = self.sess.as_ref() else { return Value::Null };
+        let order: Vec<Value> = self.order().iter().map(|r| json!({"id": r.id, "name": r.name, "car": r.car, "laps": r.laps,
+            "at": r.at, "best_ms": r.best, "done": r.finished, "gone": r.gone})).collect();
+        json!({"t": "session", "kind": s.kind.name(), "start": s.start, "end": s.end, "go": s.go, "red": s.go.map(|_| s.start + cfg.sched.grid_secs), "now": self.now(),
+            "laps": cfg.sched.race_laps, "grid": s.racers.iter().map(|r| r.id).collect::<Vec<_>>(),
+            "order": order, "results": s.results, "won": s.won})
+    }
+
+    fn order(&self) -> Vec<Racer> {
+        self.sess.as_ref().map_or(Vec::new(), |s| order_of(&s.racers))
+    }
+
+    /// Into session `kind`, now: told to everyone.
+    fn begin(&mut self, kind: Kind, cfg: &HostCfg) {
+        let now = self.now();
+        let sc = &cfg.sched;
+        let mut s = Sess::new(kind, now, sc);
+        let old = self.sess.take();
+        let mut say = String::new();
+        match kind {
+            Kind::Practice => {
+                say = format!("Practice: {}", mins(sc.practice_min));
+            }
+            Kind::Qualify => {
+                say = format!("Qualifying: {} - your best lap sets your grid slot", mins(sc.qualify_min));
+            }
+            Kind::Race => {
+                // the grid: qualifying's best laps, then the board's, then
+                // who joined first
+                let qual = old.as_ref().map(|o| &o.qual);
+                let mut ids: Vec<(u16, &Player)> = self.players.iter().map(|(i, p)| (*i, p)).collect();
+                let key = |id: u16, p: &Player| -> (u64, u64, u64) {
+                    let q = qual.and_then(|q| q.get(&id)).filter(|q| q.0 == p.token).map_or(u64::MAX, |q| q.1);
+                    let b = self.board.iter().find(|b| b.name == p.name).map_or(u64::MAX, |b| b.ms);
+                    (q, b, u64::MAX - p.joined.elapsed().as_millis() as u64)
+                };
+                ids.sort_by_key(|(i, p)| key(*i, p));
+                s.racers = ids.iter().map(|(i, p)| Racer { id: *i, token: p.token, name: p.name.clone(), car: p.car.clone(), laps: 0,
+                    at: 0.0, best: None, finished: false, gone: false }).collect();
+                // the first red after grid_secs, one a second, out 0.4..2.4 s after the fifth
+                let r = (self.t0.elapsed().subsec_nanos() % 1000) as f64 / 1000.0;
+                let go = now + sc.grid_secs + 4.0 + 0.4 + 2.0 * r;
+                s.go = Some(go);
+                for r in s.racers.iter_mut() {
+                    r.at = go;
+                }
+                say = format!("Race: {} lap{} - to the grid", sc.race_laps, if sc.race_laps == 1 { "" } else { "s" });
+            }
+            Kind::Results => {
+                if let Some(o) = old.as_ref() {
+                    let go = o.go.unwrap_or(now);
+                    s.racers = o.racers.clone();
+                    s.won = o.won;
+                    s.go = o.go;
+                    s.results = order_of(&s.racers).iter().enumerate().map(|(k, r)| json!({"pos": k + 1, "id": r.id, "name": r.name, "car": r.car,
+                        "laps": r.laps, "ms": r.finished.then(|| ((r.at - go) * 1000.0).round() as u64), "best_ms": r.best,
+                        "status": if r.finished { "finished" } else if r.gone { "left" } else { "not finished" }})).collect();
+                }
+                let top: Vec<String> = s.results.iter().take(3).map(|r| format!("{}. {}", r["pos"], r["name"].as_str().unwrap_or(""))).collect();
+                say = if top.is_empty() { "Results".into() } else { format!("Results: {}", top.join("  ")) };
+            }
+        }
+        println!("evonet: session {} ({} player(s))", kind.name(), self.players.len());
+        self.sess = Some(s);
+        let m = self.session_msg(cfg);
+        self.broadcast(&m, None);
+        self.broadcast(&json!({"t": "chat", "name": "", "text": say, "kind": 4}), None);
+    }
+
+    /// The session clock: ends, the race's finish, an empty server.
+    fn tick(&mut self, cfg: &HostCfg) {
+        if !cfg.sched.on() {
+            return;
+        }
+        let now = self.now();
+        let first = cfg.sched.first();
+        // nobody here: wait at the start of the first session (a race-only
+        // server: none until someone joins)
+        if self.players.is_empty() {
+            self.sess = (first != Kind::Race).then(|| Sess::new(first, now, &cfg.sched));
+            return;
+        }
+        let Some(s) = self.sess.as_mut() else {
+            self.begin(first, cfg);
+            return;
+        };
+        match s.kind {
+            Kind::Practice | Kind::Qualify | Kind::Results => {
+                if s.end.map_or(false, |e| now >= e) {
+                    let next = cfg.sched.after(s.kind);
+                    self.begin(next, cfg);
+                }
+            }
+            Kind::Race => {
+                let mut changed = false;
+                for r in s.racers.iter_mut() {
+                    let here = self.players.get(&r.id).map_or(false, |p| p.token == r.token);
+                    if !here && !r.gone && !r.finished {
+                        r.gone = true;
+                        changed = true;
+                    }
+                }
+                let go = s.go.unwrap_or(s.start);
+                let all_in = s.racers.iter().all(|r| r.finished || r.gone);
+                // after the winner: 1.5 of his average lap, at least a minute
+                let grace = s.won.map(|w| ((w - go) / cfg.sched.race_laps.max(1) as f64 * 1.5).max(60.0));
+                let late = s.won.zip(grace).map_or(false, |(w, g)| now > w + g);
+                let stuck = now > go + cfg.sched.race_laps as f64 * 900.0 + 60.0;
+                if changed {
+                    let m = self.session_msg(cfg);
+                    self.broadcast(&m, None);
+                }
+                if all_in || late || stuck {
+                    self.begin(Kind::Results, cfg);
+                }
+            }
+        }
+    }
+
+    /// A lap in the session: qualifying's best, the race's count.
+    fn session_lap(&mut self, id: u16, token: u32, ms: u64, valid: bool, pit: bool, cfg: &HostCfg) {
+        let now = self.now();
+        let Some(s) = self.sess.as_mut() else { return };
+        match s.kind {
+            Kind::Qualify if valid && !pit => {
+                let e = s.qual.entry(id).or_insert((token, u64::MAX));
+                if e.0 != token {
+                    *e = (token, u64::MAX);
+                }
+                e.1 = e.1.min(ms);
+            }
+            Kind::Race if s.go.map_or(false, |g| now > g) => {
+                let laps = cfg.sched.race_laps;
+                let won = s.won;
+                let most = s.racers.iter().map(|o| o.laps).max().unwrap_or(0);
+                let Some(r) = s.racers.iter_mut().find(|r| r.id == id && r.token == token && !r.finished && !r.gone) else { return };
+                r.laps += 1;
+                r.at = now;
+                if valid && !pit {
+                    r.best = Some(r.best.map_or(ms, |b| b.min(ms)));
+                }
+                let mut say = None;
+                if r.laps >= laps || won.is_some() {
+                    r.finished = true;
+                    if won.is_none() {
+                        s.won = Some(now);
+                        say = Some(format!("{} wins!", r.name));
+                    }
+                } else if r.laps + 1 == laps && won.is_none() && most < r.laps {
+                    say = Some("Last lap".to_string());
+                }
+                let m = self.session_msg(cfg);
+                self.broadcast(&m, None);
+                if let Some(t) = say {
+                    self.broadcast(&json!({"t": "chat", "name": "", "text": t, "kind": 4}), None);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The UDP discovery answer: no player list, cut to fit the question.
@@ -721,11 +1015,14 @@ pub struct HostCfg {
     pub motd: String,
     /// EVOVIEW_EVONET_ADMIN: the key `admin` messages need (empty: none)
     pub admin_key: String,
+    /// practice / qualifying / race (off unless race laps are set)
+    pub sched: Sched,
 }
 
 /// `evoview --host [--port N] --track T [--layout L] [--server-name S]
 /// [--password P] [--max N] [--rate HZ] [--tod HH:MM] [--time-mult X]
-/// [--cars a,b,...] [--motd TEXT]`: run an evonet server (no window, no
+/// [--cars a,b,...] [--motd TEXT] [--race-laps N [--practice MIN]
+/// [--qualify MIN] [--results SECS]]`: run an evonet server (no window, no
 /// game install needed) until killed.
 pub fn host(args: &[String]) {
     let flag = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
@@ -745,6 +1042,13 @@ pub fn host(args: &[String]) {
         cars: flag("--cars").map(|c| c.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
         motd: flag("--motd").unwrap_or_default(),
         admin_key: crate::envc::var("EVOVIEW_EVONET_ADMIN").unwrap_or_default(),
+        sched: Sched {
+            practice_min: flag("--practice").and_then(|v| v.parse().ok()).unwrap_or(0.0f64).clamp(0.0, 600.0),
+            qualify_min: flag("--qualify").and_then(|v| v.parse().ok()).unwrap_or(0.0f64).clamp(0.0, 600.0),
+            race_laps: flag("--race-laps").and_then(|v| v.parse().ok()).unwrap_or(0u32).min(500),
+            results_secs: flag("--results").and_then(|v| v.parse().ok()).unwrap_or(45.0f64).clamp(5.0, 600.0),
+            ..Sched::default()
+        },
     };
     if let Err(e) = serve(cfg) {
         eprintln!("evonet server: {e}");
@@ -770,7 +1074,16 @@ pub fn serve(cfg: HostCfg) -> Result<(), String> {
     let udp = UdpSocket::bind((BIND_IP, cfg.port)).map_err(|e| format!("UDP port {}: {e}", cfg.port))?;
     println!("evonet server {:?}: port {} (TCP+UDP), track {}{}, up to {} players, {} Hz",
              cfg.name, cfg.port, cfg.track, cfg.layout.as_deref().map_or(String::new(), |l| format!(" layout {l}")), cfg.max, cfg.rate);
-    let srv = Arc::new(Mutex::new(Srv { players: HashMap::new(), t0: Instant::now(), board: Vec::new() }));
+    let first = (cfg.sched.on() && cfg.sched.first() != Kind::Race).then(|| Sess::new(cfg.sched.first(), 0.0, &cfg.sched));
+    let srv = Arc::new(Mutex::new(Srv { players: HashMap::new(), t0: Instant::now(), board: Vec::new(), sess: first }));
+    if cfg.sched.on() {
+        println!("evonet: sessions: practice {} min, qualifying {} min, race {} laps", cfg.sched.practice_min, cfg.sched.qualify_min, cfg.sched.race_laps);
+        let (srv, cfg) = (srv.clone(), cfg.clone());
+        std::thread::Builder::new().name("evonet-session".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(200));
+            srv.lock().unwrap().tick(&cfg);
+        }).map_err(|e| e.to_string())?;
+    }
     {
         let srv = srv.clone();
         let udp = udp.try_clone().map_err(|e| e.to_string())?;
@@ -922,7 +1235,7 @@ fn client(mut s: TcpStream, srv: &Mutex<Srv>, cfg: &HostCfg) -> Result<(), Strin
         let others: Vec<Value> = g.players.iter().map(|(i, p)| json!({"id": i, "name": p.name, "car": p.car, "look": p.look})).collect();
         let welcome = json!({"t": "welcome", "id": id, "token": token, "name": cfg.name, "track": cfg.track,
             "layout": cfg.layout, "rate": cfg.rate, "pit": pit, "tod": [cfg.tod.0, cfg.tod.1], "date": [2024, 8, 15],
-            "time": g.now(), "players": others, "motd": cfg.motd});
+            "time": g.now(), "players": others, "motd": cfg.motd, "session": g.session_msg(cfg)});
         // the welcome first, under the lock: nothing (another join) can reach
         // this client before it
         write_msg(&mut s, &welcome).map_err(|e| format!("welcome: {e}"))?;
@@ -964,8 +1277,13 @@ fn client(mut s: TcpStream, srv: &Mutex<Srv>, cfg: &HostCfg) -> Result<(), Strin
                 // a lap the player's own timer finished (laps.rs)
                 Some("lap") => {
                     let Some(ms) = m["ms"].as_u64().filter(|ms| LAP_MS.contains(ms)) else { continue };
-                    let valid = m["valid"].as_bool().unwrap_or(false);
+                    let pit = m["pit"].as_bool().unwrap_or(false);
+                    let valid = m["valid"].as_bool().unwrap_or(false) && !pit;
                     let mut g = srv.lock().unwrap();
+                    if g.players.get(&id).map_or(true, |p| p.token != token) {
+                        continue;
+                    }
+                    g.session_lap(id, token, ms, valid, pit, cfg);
                     let Some(p) = g.players.get_mut(&id) else { continue };
                     p.laps += 1;
                     p.last_ms = Some(ms);
@@ -1002,6 +1320,11 @@ fn client(mut s: TcpStream, srv: &Mutex<Srv>, cfg: &HostCfg) -> Result<(), Strin
     g.broadcast(&json!({"t": "leave", "id": id}), None);
     println!("evonet: #{id} {name:?} left ({}); {} player(s)", r.as_ref().err().map_or("quit", |e| e.as_str()), g.players.len());
     Ok(())
+}
+
+/// "10 minutes"
+fn mins(m: f64) -> String {
+    if m == m.round() { format!("{} minute{}", m, if m == 1.0 { "" } else { "s" }) } else { format!("{m:.1} minutes") }
 }
 
 /// 1:45.320
@@ -1227,7 +1550,7 @@ mod tests {
     #[test]
     fn info_discovery_laps_admin() {
         let port = 39950 + (std::process::id() % 40) as u16;
-        let cfg = HostCfg { port, track: "ac1:magione".into(), layout: None, name: "board test".into(), password: "pw".into(),
+        let cfg = HostCfg { port, track: "ac1:magione".into(), layout: None, name: "board test".into(), password: "pw".into(), sched: Sched::default(),
                             max: 4, rate: 30.0, tod: (600.0, 1.0), cars: vec!["ac1:abarth500".into()], motd: "hi".into(),
                             admin_key: "k3y".into() };
         std::thread::spawn(move || serve(cfg));
@@ -1284,12 +1607,88 @@ mod tests {
         assert_eq!(i["board"][0]["name"], "Ann");
     }
 
+    /// Sessions: practice -> qualifying (sets the grid) -> race (laps after
+    /// lights out count, the winner, the rest finish their lap) -> results
+    /// -> practice again.
+    #[test]
+    fn sessions_round() {
+        let port = 39990 + (std::process::id() % 5) as u16;
+        let sched = Sched { practice_min: 0.01, qualify_min: 0.02, race_laps: 2, results_secs: 5.0, grid_secs: 0.3 };
+        let cfg = HostCfg { port, track: "ac1:magione".into(), layout: None, name: "s".into(), password: String::new(), sched,
+                            max: 4, rate: 30.0, tod: (600.0, 1.0), cars: vec![], motd: String::new(), admin_key: String::new() };
+        std::thread::spawn(move || serve(cfg));
+        std::thread::sleep(Duration::from_millis(200));
+        let addr = format!("127.0.0.1:{port}");
+        // a player: its messages gathered on a thread
+        let join = |name: &str| {
+            let mut t = TcpStream::connect(&addr).unwrap();
+            write_msg(&mut t, &json!({"t": "hello", "proto": PROTO, "name": name, "car": "ac1:abarth500", "look": ""})).unwrap();
+            let w = read_msg(&mut t).unwrap();
+            assert_eq!(w["t"], "welcome");
+            let got = Arc::new(Mutex::new(vec![w["session"].clone()]));
+            let (mut rd, g2) = (t.try_clone().unwrap(), got.clone());
+            std::thread::spawn(move || while let Ok(m) = read_msg(&mut rd) {
+                if m["t"] == "session" {
+                    g2.lock().unwrap().push(m);
+                }
+            });
+            (t, w["id"].as_u64().unwrap(), got)
+        };
+        let (mut a, ida, ga) = join("Ann");
+        let (mut b, idb, _gb) = join("Bob");
+        let latest = |g: &Arc<Mutex<Vec<Value>>>| g.lock().unwrap().last().cloned().unwrap_or(Value::Null);
+        let wait = |g: &Arc<Mutex<Vec<Value>>>, kind: &str| {
+            for _ in 0..200 {
+                if latest(g)["kind"] == kind {
+                    return latest(g);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("no {kind} session: {}", latest(g));
+        };
+        assert_eq!(latest(&ga)["kind"], "practice");
+        let lap = |t: &mut TcpStream, ms: u64, valid: bool| write_msg(t, &json!({"t": "lap", "ms": ms, "valid": valid, "pit": false})).unwrap();
+        // qualifying: Bob quicker
+        wait(&ga, "qualify");
+        lap(&mut a, 61_000, true);
+        lap(&mut b, 60_000, true);
+        lap(&mut a, 59_000, false);
+        let r = wait(&ga, "race");
+        assert_eq!(r["grid"], json!([idb, ida]));
+        assert_eq!(r["laps"], 2);
+        // a lap before lights out does not count
+        lap(&mut a, 60_000, true);
+        let go = r["go"].as_f64().unwrap();
+        while latest(&ga)["now"].as_f64().unwrap_or(0.0) < 0.0 {}
+        std::thread::sleep(Duration::from_secs_f64((go - r["now"].as_f64().unwrap()).max(0.0) + 0.2));
+        lap(&mut a, 62_000, true);
+        lap(&mut a, 61_500, true);
+        std::thread::sleep(Duration::from_millis(150));
+        let s = latest(&ga);
+        assert!(s["won"].is_number(), "{s}");
+        assert_eq!(s["order"][0]["id"], ida);
+        assert_eq!(s["order"][0]["laps"], 2);
+        lap(&mut b, 63_000, true);
+        let res = wait(&ga, "results");
+        let rs = res["results"].as_array().unwrap();
+        assert_eq!(rs[0]["name"], "Ann");
+        assert_eq!(rs[0]["status"], "finished");
+        assert_eq!(rs[0]["best_ms"], 61_500);
+        assert_eq!(rs[1]["name"], "Bob");
+        assert_eq!(rs[1]["laps"], 1);
+        assert_eq!(rs[1]["status"], "finished");
+        let (rows, you) = crate::netrace::results_rows(rs, idb as u16);
+        assert_eq!(you, Some(1));
+        assert_eq!(rows[1][4], "+1 lap");
+        wait(&ga, "practice");
+    }
+
     /// A server and two clients on loopback: the welcome, the roster, and a
     /// state relayed from one to the other with server-time stamps.
     #[test]
     fn loopback_session() {
         let port = 39750 + (std::process::id() % 200) as u16;
-        let cfg = HostCfg { port, track: "ac1:magione".into(), layout: None, name: "t".into(), password: String::new(),
+        let cfg = HostCfg { port, track: "ac1:magione".into(), layout: None, name: "t".into(), password: String::new(), sched: Sched::default(),
                             max: 4, rate: 30.0, tod: (600.0, 1.0), cars: Vec::new(), motd: String::new(), admin_key: String::new() };
         std::thread::spawn(move || serve(cfg));
         std::thread::sleep(Duration::from_millis(200));
@@ -1343,7 +1742,7 @@ mod tests {
     #[test]
     fn hit_relayed_to_its_car_only() {
         let port = 39700 + (std::process::id() % 40) as u16;
-        let cfg = HostCfg { port, track: "x".into(), layout: None, name: "t".into(), password: String::new(),
+        let cfg = HostCfg { port, track: "x".into(), layout: None, name: "t".into(), password: String::new(), sched: Sched::default(),
                             max: 4, rate: 30.0, tod: (600.0, 1.0), cars: Vec::new(), motd: String::new(), admin_key: String::new() };
         std::thread::spawn(move || serve(cfg));
         std::thread::sleep(Duration::from_millis(200));
@@ -1384,7 +1783,7 @@ mod tests {
     #[ignore]
     fn impaired_route() {
         let port = 39950 + (std::process::id() % 40) as u16;
-        let cfg = HostCfg { port, track: "x".into(), layout: None, name: "t".into(), password: String::new(),
+        let cfg = HostCfg { port, track: "x".into(), layout: None, name: "t".into(), password: String::new(), sched: Sched::default(),
                             max: 4, rate: 30.0, tod: (600.0, 1.0), cars: Vec::new(), motd: String::new(), admin_key: String::new() };
         std::thread::spawn(move || serve(cfg));
         std::thread::sleep(Duration::from_millis(200));

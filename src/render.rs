@@ -3285,6 +3285,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut traffic_rammed = false;
     // online: our car against the other players' (mpcollide.rs)
     let mut mp_collide = crate::mpcollide::Collider::new();
+    let mut net_race = crate::netrace::NetRace::default();
     let (mut traffic_ram_log, mut traffic_ram_dt) = (0u32, 0.0f32);
     let traffic_gi: Vec<(usize, usize, usize)> = meshes.iter().enumerate().filter_map(|(gi, m)| {
         let n = car.meshes.get(m.src)?.name.strip_prefix("traffic:")?;
@@ -5059,6 +5060,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                             crate::sky::set(c);
                                             crate::sky::activate();
                                         }
+                                    }
+                                    // an evonet server's sessions: the grid, the lights,
+                                    // the race's laps and results (netrace.rs)
+                                    {
+                                        let grid: &[crate::pits::Spot] = opts.pits.as_ref().and_then(|p| p.lane.as_ref()).map_or(&[], |l| l.grid.as_slice());
+                                        net_race.frame(m, r, td, opts.laps.as_mut(), grid);
                                     }
                                 }
                                 // their wakes thin our air (the game's slipstream,

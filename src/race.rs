@@ -247,6 +247,22 @@ pub struct Race {
     /// online (mp.rs): the cars are other players, placed from the server
     /// each frame - nothing here drives them
     pub net: bool,
+    /// an evonet server's session on the HUD (netrace.rs)
+    pub net_hud: Option<NetHud>,
+}
+
+/// What an evonet session shows (netrace.rs fills it, draw_hud draws it).
+#[derive(Clone, Default, Debug)]
+pub struct NetHud {
+    /// top centre: the session and its clock / our lap and place
+    pub banner: String,
+    /// 0 plain, 1 gold (last lap, waiting), 2 green (finished)
+    pub tone: u8,
+    pub title: String,
+    /// the results: place, driver, car, laps, time / gap, best
+    pub results: Vec<[String; 6]>,
+    /// our row in it
+    pub you: Option<usize>,
 }
 
 /// A value in 0..1 from an index and a salt, the same every run.
@@ -355,6 +371,7 @@ impl Race {
             quiet: Default::default(),
             radar: None,
             net: false,
+            net_hud: None,
         }
     }
 
@@ -384,6 +401,36 @@ impl Race {
             let d = line.pts[(j + 3) % np] - line.pts[j];
             (p, d.x.atan2(d.z))
         }).collect()
+    }
+
+    /// Grid slot `k` (0 = pole) of `n`: the track's grid, else slots off
+    /// the racing line (online races, netrace.rs).
+    pub fn grid_spot(&self, grid: &[crate::pits::Spot], k: usize, n: usize) -> (Vec3, f32) {
+        let s = Self::slots(&self.line, grid, n.max(k + 1), Start::Standing);
+        s.get(k).copied().unwrap_or((self.line.pts[0], 0.0))
+    }
+
+    /// An online race's start on the server's clock: `red` the first red
+    /// light, `go` lights out, `now` (all server time). Held until then;
+    /// true on the frame the lights go out.
+    pub fn net_race(&mut self, red: f64, go: f64, now: f64) -> bool {
+        self.start = Start::Standing;
+        // lights() counts the reds from t = 2
+        let t0 = red - 2.0;
+        self.t = (now - t0) as f32;
+        self.lights_out = (go - t0) as f32;
+        if self.go.is_none() && now >= go {
+            self.go = Some(self.t);
+            return true;
+        }
+        false
+    }
+
+    /// Online outside a race start: nobody held, no lights.
+    pub fn net_free(&mut self) {
+        if self.go.is_none() {
+            self.go = Some(self.t - 10.0);
+        }
     }
 
     /// Online (mp.rs): one more car (a late joiner's), drawn from render
@@ -1069,6 +1116,9 @@ impl Race {
     pub fn draw_hud(&self, hud: &mut crate::hud::Hud, player: &TrackDrive, view: Option<usize>, aspect: f32) {
         use crate::hud::{theme as t, Weight};
         let u = |v: f32| v / aspect;
+        if let Some(n) = self.net_hud.as_ref() {
+            draw_net(hud, n, aspect);
+        }
         // the start lights, top centre: five reds, then all out
         if let Some((lit, out)) = self.lights() {
             let (d, gap, pad) = (0.045, 0.012, 0.014);
@@ -1151,6 +1201,45 @@ impl Race {
             let (_, y0) = to(Vec2::new(0.0, b));
             let (_, y1) = to(Vec2::new(0.0, a));
             hud.round_rect(bx, y0, u(0.006), (y1 - y0).max(0.01), 3.0, t::red(1.0));
+        }
+    }
+}
+
+/// An evonet session: the banner, top centre, and the results table.
+fn draw_net(hud: &mut crate::hud::Hud, n: &NetHud, aspect: f32) {
+    use crate::hud::{theme as t, Weight};
+    let u = |v: f32| v / aspect;
+    if !n.banner.is_empty() {
+        let sz = 0.022;
+        let tw = hud.label_w(&n.banner, sz, Weight::Semibold);
+        let c = match n.tone { 1 => t::gold(1.0), 2 => t::ok(1.0), _ => t::fg(1.0) };
+        hud.panel(0.5 - tw * 0.5 - u(0.012), 0.004, tw + u(0.024), sz * 1.5, 8.0, t::panel(0.6), t::line(0.5));
+        hud.label(&n.banner, 0.5 - tw * 0.5, 0.004 + sz * 0.25, sz, Weight::Semibold, c);
+    }
+    if n.results.is_empty() {
+        return;
+    }
+    // columns, in height units from the panel's left edge
+    let cols = [0.025, 0.07, 0.30, 0.50, 0.56, 0.70];
+    let (w, row, sz) = (u(0.80), 0.032, 0.02);
+    let rows = n.results.len().min(20);
+    let h = 0.07 + row * (rows as f32 + 1.0) + 0.015;
+    let (x, y) = (0.5 - w * 0.5, 0.16);
+    hud.panel(x, y, w, h, 12.0, t::panel(0.82), t::line(0.6));
+    hud.label(&n.title, x + u(0.025), y + 0.018, 0.028, Weight::Semibold, t::fg(1.0));
+    let head = ["", "Driver", "Car", "Laps", "Time", "Best lap"];
+    let y0 = y + 0.07;
+    for (c, s) in head.iter().enumerate() {
+        hud.label(s, x + u(cols[c]), y0, sz * 0.85, Weight::Semibold, t::dim(1.0));
+    }
+    for (i, r) in n.results.iter().take(rows).enumerate() {
+        let ry = y0 + row * (i as f32 + 1.0);
+        if n.you == Some(i) {
+            hud.round_rect(x + u(0.012), ry - row * 0.2, w - u(0.024), row * 0.95, 6.0, t::panel2(1.0));
+        }
+        for (c, s) in r.iter().enumerate() {
+            let col = if c == 0 && i == 0 { t::gold(1.0) } else if c == 5 { t::dim(1.0) } else { t::fg(1.0) };
+            hud.label(s, x + u(cols[c]), ry, sz, if c <= 1 { Weight::Semibold } else { Weight::Regular }, col);
         }
     }
 }

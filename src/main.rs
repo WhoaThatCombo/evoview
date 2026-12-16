@@ -142,6 +142,7 @@ mod terrainsplat;
 mod aids;
 mod pits;
 mod laps;
+mod netrace;
 mod lapsim;
 mod sctm;
 #[cfg(test)]

@@ -307,6 +307,10 @@ struct Shared {
     /// evonet car-to-car contacts: ours to send, the others' for us
     hits_out: Vec<evonet::Hit>,
     hits_in: Vec<evonet::Hit>,
+    /// an evonet server's latest `session` message (practice / qualifying /
+    /// race / results) and how many have come
+    session: Option<serde_json::Value>,
+    session_seq: u32,
 }
 
 /// EVOVIEW_STRESS `join=N,join_at=s,join_gap=s`: an offline session whose
@@ -953,6 +957,17 @@ impl Mp {
         if g.net.is_some() && g.hits_out.len() < 64 {
             g.hits_out.push(h);
         }
+    }
+
+    /// How many session messages an evonet server has sent (cheap: poll it,
+    /// fetch `session` when it moves).
+    pub fn session_seq(&self) -> u32 {
+        self.sh.lock().unwrap().session_seq
+    }
+
+    /// An evonet server's session message, if it runs sessions.
+    pub fn session(&self) -> Option<serde_json::Value> {
+        self.sh.lock().unwrap().session.clone()
     }
 
     /// Contacts other evonet players had with our car since the last call.

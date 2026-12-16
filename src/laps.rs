@@ -993,9 +993,8 @@ impl Session {
             println!("LAPTIME lap {} {}  S1 {} S2 {} S3 {}{}{}", lap.n, fmt(lap.time, 3), s(lap.sectors[0]), s(lap.sectors[1]),
                      s(lap.sectors[2]), if lap.valid { "" } else { "  (invalid)" }, if lap.pit { "  (pit)" } else { "" });
             self.board_t = 0.0;
-            if !lap.pit {
-                report(lap.time, lap.valid);
-            }
+            // every lap: an online race counts the ones through the pits too
+            report(lap.time, lap.valid, lap.pit);
             if lap.valid {
                 self.record(&lap);
             }
@@ -1408,17 +1407,17 @@ mod tests {
     }
 }
 
-/// The player's finished laps (ms, valid) for an evonet server's
+/// The player's finished laps (ms, valid, through the pits) for an evonet server's
 /// leaderboard: queued here, sent by the network thread (evonet.rs). Kept
 /// only while a session drains it; at most the 32 newest.
-static REPORTS: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
+static REPORTS: std::sync::Mutex<Vec<(u64, bool, bool)>> = std::sync::Mutex::new(Vec::new());
 
-fn report(time: f32, valid: bool) {
+fn report(time: f32, valid: bool, pit: bool) {
     if !(time.is_finite() && time > 0.0) {
         return;
     }
     let mut q = REPORTS.lock().unwrap_or_else(|e| e.into_inner());
-    q.push(((time as f64 * 1000.0).round() as u64, valid));
+    q.push(((time as f64 * 1000.0).round() as u64, valid, pit));
     let n = q.len();
     if n > 32 {
         q.drain(..n - 32);
@@ -1426,6 +1425,6 @@ fn report(time: f32, valid: bool) {
 }
 
 /// Everything queued since the last call.
-pub fn take_reports() -> Vec<(u64, bool)> {
+pub fn take_reports() -> Vec<(u64, bool, bool)> {
     std::mem::take(&mut *REPORTS.lock().unwrap_or_else(|e| e.into_inner()))
 }
