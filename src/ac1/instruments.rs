@@ -403,7 +403,9 @@ pub fn text_of(it: &Item, r: &Readout) -> String {
         "CURRENT_LAP" | "TOTAL_LAPS" | "POSITION" => "1".into(),
         "PRESSURE" => fixed(26.0, it.decimals, 1),
         "GFORCES" => fixed(0.0, it.decimals, 1),
-        "FUEL_CONS" | "EST_LAPS" | "KERS_CHARGE" => fixed(0.0, it.decimals, 1),
+        // the EVO page's stand-ins (dash.rs): 42 l at 3.1 l a lap
+        "EST_LAPS" => fixed(42.0 / 3.1, it.decimals, 1),
+        "FUEL_CONS" | "KERS_CHARGE" => fixed(0.0, it.decimals, 1),
         "PERF" => "+0.00".into(),
         "PLACE_HOLDER" => return it.text.clone(),
         _ => String::new(),

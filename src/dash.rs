@@ -533,6 +533,8 @@ pub fn eval_binding(expr: &str, st: &FxState) -> Option<String> {
         Some(42.0)
     } else if e.contains("fuel_liter_per_lap") {
         Some(3.1)
+    } else if e.contains("laps_possible_with_fuel") {
+        Some(42.0 / 3.1)
     } else if e.contains("fuel_liter_used") {
         Some(0.0)
     } else if e.contains("total_lap_count") {
@@ -1368,6 +1370,8 @@ fn field(name: &str, st: &FxState) -> Option<f64> {
         "oil_temperature" | "oil_temperature_c" => if st.rpm > 0.0 { 102.0 } else { 20.0 },
         "fuel_liter_current_quantity" => 42.0,
         "km_per_fuel_liter" => 9.5,
+        "fuel_liter_per_lap" => 3.1,
+        "laps_possible_with_fuel" => 42.0 / 3.1,
         "current_lap_time_ms" => st.lap.map_or(0.0, |l| l.current_ms),
         "last_laptime_ms" => st.lap.map_or(0.0, |l| l.last_ms),
         "best_laptime_ms" => st.lap.map_or(0.0, |l| l.best_ms),

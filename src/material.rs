@@ -2053,6 +2053,13 @@ impl Materials {
                     .and_then(|(i, srgb)| upload_view(device, queue, car, i, srgb))
                     .unwrap_or_else(|| solid_view(device, queue, [0, 0, 0, 255]))
             };
+            if crate::envc::var_os("EVOVIEW_LED_LOG").is_some() {
+                if let Some(i) = crate::lights::mask2_slot(m, car_fx) {
+                    let t = &car.textures[i];
+                    eprintln!("LEDMAT {} mask {} {} {}x{} levels {:?}", m.file, t.name, t.format, t.width, t.height,
+                        t.levels.iter().map(|l| (l.width, l.height, l.bytes)).collect::<Vec<_>>());
+                }
+            }
             let mask2_tex = crate::lights::mask2_slot(m, car_fx)
                 .and_then(|i| upload_view(device, queue, car, i, false))
                 .unwrap_or_else(|| solid_view(device, queue, [0, 0, 0, 255]));
