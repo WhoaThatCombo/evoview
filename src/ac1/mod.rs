@@ -54,6 +54,12 @@ pub fn diag(pkg: &Path, args: &[String], flag: &dyn Fn(&str) -> Option<String>) 
         }
         return true;
     }
+    if let Some(track) = flag("--ac1-probe") {
+        let i = args.iter().position(|a| a == "--ac1-probe").unwrap_or(0);
+        let f = |k: usize| args.get(i + k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        track::probe(track.strip_prefix(PREFIX).unwrap_or(&track), f(2), f(3));
+        return true;
+    }
     if let Some(track) = flag("--ac1-track") {
         trackdata::print_check(&track);
         return true;

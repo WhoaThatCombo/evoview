@@ -243,8 +243,24 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     // so the suspension and the steering move all three and only the wheel
     // and the disc spin
     for c in CORNERS {
-        if bones.iter().any(|b| b.name == format!("HUB_{c}")) {
-            continue;
+        // the model's own HUB_xx carries the wheel only when WHEEL_xx hangs
+        // under it; the 312T's rear has HUB_xx, WHEEL_xx and DISC_xx side by
+        // side under SUSP_xx, so the rig moved a hub with nothing on it and
+        // the rear wheels rode on the body (9 mm into the road at rest,
+        // lifted with it). Such a hub stays a plain node bone (AC1HUB_xx)
+        // and one is made at the wheel centre as for a model without one.
+        if let Some(h) = bones.iter().position(|b| b.name == format!("HUB_{c}")) {
+            let carries = bones.iter().position(|b| b.name == format!("WHEEL_{c}")).map_or(true, |mut i| loop {
+                match bones[i].parent {
+                    Some(p) if p == h => break true,
+                    Some(p) => i = p,
+                    None => break false,
+                }
+            });
+            if carries {
+                continue;
+            }
+            bones[h].name = format!("AC1HUB_{c}");
         }
         let Some(wi) = bones.iter().position(|b| b.name == format!("WHEEL_{c}")) else { continue };
         let t = bone_world[wi];
@@ -264,6 +280,17 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
                     bones[b].parent = Some(hub);
                     bones[b].local = kn5scene::mul(&bone_world[b], &kn5scene::inverse(&hw));
                 }
+            }
+        }
+    }
+    if crate::envc::var_os("EVOVIEW_AC1_WHEEL_LOG").is_some() {
+        for (i, b) in bones.iter().enumerate() {
+            println!("  ac1 bone {i} {} parent {:?}", b.name, b.parent.map(|p| bones[p].name.clone()));
+        }
+        for (i, n) in k.nodes.iter().enumerate() {
+            let u = &upper[i];
+            if u.contains("_LR") || u.contains("_RR") || u.contains("_LF") {
+                println!("  ac1 node {} parent {:?} shown {} mesh {}", n.name.display(), n.parent.map(|p| k.nodes[p].name.display().into_owned()), shown[i], kn5scene::is_mesh(n.class));
             }
         }
     }

@@ -3339,6 +3339,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     if !driver_meshes.is_empty() {
         println!("B toggles the driver");
     }
+    let dbg_tyres: Vec<(String, Vec<f32>, Vec<f32>, Vec<f32>)> = if crate::envc::var_os("EVOVIEW_RENDER_WHEEL_LOG").is_some() {
+        car.meshes.iter().filter(|m| m.name.starts_with("tyre_")).map(|m| (m.name.clone(), car.floats(m.positions), car.floats(m.bone_idx), car.floats(m.bone_wgt))).collect()
+    } else { Vec::new() };
     drop(car);
     crate::material::FIRST_LOAD.store(false, std::sync::atomic::Ordering::Relaxed);
     // light matrix the shadow map was last drawn with
@@ -5333,6 +5336,31 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     // the cosmetic travel / steer model)
                                     if let Some(td) = opts.track_drive.as_ref() {
                                         crate::wheeldraw::apply(&mut inp, rig, td, td.body_flat());
+                                        // EVOVIEW_RENDER_WHEEL_LOG=1 (diagnostic): each tyre's lowest
+                                        // vertex as the GPU skins it (this frame's bones) over the
+                                        // road under it - the skeleton's own check; wheeldraw's
+                                        // WHEELGROUND checks the rig's frames, not the bone tree
+                                        // (the 312T's rear wheels hung beside their hubs)
+                                        if crate::envc::var_os("EVOVIEW_RENDER_WHEEL_LOG").is_some() {
+                                            let b = td.body_flat();
+                                            let sk = rig.pose(&inp);
+                                            for (name, pos, bi, bw) in dbg_tyres.iter() {
+                                                let mut lo = (f32::MAX, glam::Vec3::ZERO);
+                                                for i in 0..pos.len() / 3 {
+                                                    let v = glam::Vec3::new(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
+                                                    let mut w = glam::Vec3::ZERO;
+                                                    let mut tot = 0.0;
+                                                    for j in 0..4 {
+                                                        let (ix, wt) = (bi.get(i * 4 + j).copied().unwrap_or(0.0) as usize, bw.get(i * 4 + j).copied().unwrap_or(0.0));
+                                                        if wt > 0.0 { w += glam::Mat4::from_cols_array(&sk[ix]).transform_point3(v) * wt; tot += wt; }
+                                                    }
+                                                    let w = b.transform_point3(if tot > 0.0 { w / tot } else { v });
+                                                    if w.y < lo.0 { lo = (w.y, w); }
+                                                }
+                                                let road = td.ground.probe(lo.1.x, lo.1.z, lo.1.y + 1.0).map_or(f32::NAN, |h| h.y);
+                                                eprintln!("RENDERTYRE {} bottom {:.3} road {:.4} gap {:+.1} mm", name, lo.1, road, (lo.0 - road) * 1000.0);
+                                            }
+                                        }
                                     }
                                     Some(rig.pose(&inp))
                                 }

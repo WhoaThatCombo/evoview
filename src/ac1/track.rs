@@ -73,6 +73,38 @@ pub fn placement(pos: [f32; 3], rot_deg: [f32; 3]) -> M16 {
     m.to_cols_array()
 }
 
+/// --ac1-probe <track> <x> <z> (diagnostic): every mesh of the track
+/// (drawn or not: the physics surfaces too) under (x, z), with its height
+/// there.
+pub fn probe(folder: &str, x: f32, z: f32) {
+    let Some(dir) = super::track_dir(folder) else { return println!("{folder}: not in the AC1 install") };
+    let tf = match files(&dir, None) { Ok(t) => t, Err(e) => return println!("{e}") };
+    for model in &tf.models {
+        let Ok(k) = Kn5::open(&model.file) else { continue };
+        let place = placement(model.position, model.rotation);
+        let shown = kn5scene::shown(&k, &|i| is_marker(&k.nodes[i].name.display()));
+        let world = kn5scene::worlds(&k);
+        let Ok(mut reader) = k.reader() else { continue };
+        for (i, n) in k.nodes.iter().enumerate() {
+            let Some(mi) = n.mesh.as_ref() else { continue };
+            let m = kn5scene::mul(&world[i], &place);
+            let Ok(md) = kn5scene::mesh_data(&mut reader, mi, &m) else { continue };
+            let p = |j: u32| glam::Vec3::new(md.positions[j as usize * 3], md.positions[j as usize * 3 + 1], md.positions[j as usize * 3 + 2]);
+            for t in md.indices.chunks_exact(3) {
+                let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+                let d = (b.z - c.z) * (a.x - c.x) + (c.x - b.x) * (a.z - c.z);
+                if d.abs() < 1e-9 { continue; }
+                let l1 = ((b.z - c.z) * (x - c.x) + (c.x - b.x) * (z - c.z)) / d;
+                let l2 = ((c.z - a.z) * (x - c.x) + (a.x - c.x) * (z - c.z)) / d;
+                let l3 = 1.0 - l1 - l2;
+                if l1 >= 0.0 && l2 >= 0.0 && l3 >= 0.0 {
+                    println!("  {:<40} shown {:<5} y {:.4}", n.name.display(), shown[i], l1 * a.y + l2 * b.y + l3 * c.y);
+                }
+            }
+        }
+    }
+}
+
 /// Load `ac1:<folder>[/<layout>]`'s scenery.
 pub fn load(folder: &str, layout: Option<&str>) -> Result<Loaded, String> {
     let t0 = std::time::Instant::now();

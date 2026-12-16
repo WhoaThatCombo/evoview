@@ -768,7 +768,11 @@ impl Scene {
                                 // wheels fly off the car.
                                 let (lo, hi) =
                                     mesh_bounds(&loaded.car, &loaded.car.meshes[i - range.start]);
-                                s.centres[k] = (lo + hi) * 0.5;
+                                // the tyre's centre is the wheel's: a part off the axle (the Lotus 25's
+                                // rear blurred-rim hub, 6 cm low) listed last used to set it
+                                if meshes[i].name.starts_with("tyre_") || s.radii[k] == 0.0 {
+                                    s.centres[k] = (lo + hi) * 0.5;
+                                }
                                 if meshes[i].name.starts_with("tyre_") {
                                     s.radius = s.radius.max((hi.y - lo.y) * 0.5);
                                     s.radii[k] = s.radii[k].max((hi.y - lo.y) * 0.5);
@@ -1441,7 +1445,10 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
         match corner_index(&meshes[i].name) {
             Some(k) => {
                 let (lo, hi) = mesh_bounds(src, &src.meshes[i - range.start]);
-                s.centres[k] = (lo + hi) * 0.5;
+                // the tyre's centre is the wheel's (see above)
+                if meshes[i].name.starts_with("tyre_") || s.radii[k] == 0.0 {
+                    s.centres[k] = (lo + hi) * 0.5;
+                }
                 if crate::envc::var_os("EVOVIEW_AC1_WHEEL_LOG").is_some() {
                     println!("  wheel mesh {} corner {k}: bounds {lo:.3} .. {hi:.3}", meshes[i].name);
                 }
