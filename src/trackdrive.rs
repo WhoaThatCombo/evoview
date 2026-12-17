@@ -2287,6 +2287,25 @@ pub fn ideal_line_file(pkg: &std::path::Path, track: &str, layout: Option<&str>)
     Some((k.to_string(), p.read(*e)))
 }
 
+/// A loose mod track's ideal line (Saved Games\ACE\mods\content\tracks\<id>\layouts\
+/// layout_<layout>.ideal_line.aisplinedata, else the first one): converted tracks.
+pub fn mod_ideal_line_file(track: &str, layout: Option<&str>) -> Option<(String, Vec<u8>)> {
+    let dir = std::path::Path::new(track);
+    let dir = if dir.is_dir() {
+        dir.to_path_buf()
+    } else {
+        std::path::Path::new(&crate::envc::var_os("USERPROFILE")?).join("Saved Games").join("ACE").join("mods").join("content").join("tracks").join(track)
+    };
+    let mut names: Vec<String> = std::fs::read_dir(dir.join("layouts")).ok()?.flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.to_lowercase().ends_with(".ideal_line.aisplinedata"))
+        .filter(|n| layout.map_or(true, |l| n.to_lowercase() == format!("layout_{}.ideal_line.aisplinedata", l.to_lowercase())))
+        .collect();
+    names.sort_by_key(|k| (!k.contains("gp"), k.len()));
+    let n = names.first()?;
+    Some((format!("{}\\layouts\\{n}", dir.display()), std::fs::read(dir.join("layouts").join(n)).ok()?))
+}
+
 /// The racing line of `layout` (e.g. "nordschleife"), or the track's GP one.
 pub fn racing_line_layout(pkg: &std::path::Path, track: &str, layout: Option<&str>) -> Vec<Vec3> {
     use crate::proto::fields;
@@ -2294,7 +2313,7 @@ pub fn racing_line_layout(pkg: &std::path::Path, track: &str, layout: Option<&st
     if crate::ac1::is_ac1(track) {
         return racing_line(pkg, track);
     }
-    let Some((key, d)) = ideal_line_file(pkg, track, layout) else { return Vec::new() };
+    let Some((key, d)) = ideal_line_file(pkg, track, layout).or_else(|| mod_ideal_line_file(track, layout)) else { return Vec::new() };
     println!("racing line: {key}");
     // 1 { 1 { 1 { x y z } ... } ... }
     let mut pts: Vec<Vec3> = Vec::new();
@@ -2400,12 +2419,16 @@ pub fn spawn_point(pkg: &std::path::Path, track: &str) -> Option<(Vec3, f32)> {
     if crate::ac1::is_ac1(track) {
         return crate::ac1::trackdata::load(track).ok()?.spawn();
     }
+    // a loose mod track (a converted one): its own start, as the game spawns
+    if let Some(s) = mod_spawn(track) {
+        return Some(s);
+    }
     let pts = racing_line(pkg, track);
     if let (Some(&a), Some(&b)) = (pts.first(), pts.get(5).or(pts.last())) {
         let d = b - a;
         return Some((a, d.x.atan2(d.z)));
     }
-    mod_spawn(track)
+    None
 }
 
 /// A loose mod track's start: containers/spawnpoints_hotlap.scene (else the
@@ -2449,7 +2472,14 @@ fn mod_spawn(track: &str) -> Option<(Vec3, f32)> {
                     });
                     match h {
                         1 => pos = Some(Vec3::from(v)),
-                        2 => yaw = v[1].to_radians(),
+                        // the heading of the car's +Z under the full Euler
+                        // rotation (R = Rz Ry Rx): (180, y, 180) faces 180 - y
+                        2 => {
+                            let (x, y, z) = (v[0].to_radians(), v[1].to_radians(), v[2].to_radians());
+                            let fx = z.cos() * y.sin() * x.cos() + z.sin() * x.sin();
+                            let fz = y.cos() * x.cos();
+                            yaw = fx.atan2(fz);
+                        }
                         _ => {}
                     }
                 });
