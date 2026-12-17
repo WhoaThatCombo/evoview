@@ -275,6 +275,13 @@ fn walls(c: &mut Collision, tri_mesh: &[(usize, Arc<str>)]) {
         if yhi - ylo < 0.25 {
             continue;
         }
+        // a sliver along a slope (a kerb's edge strip on a hill: 7 m long,
+        // its y range 0.58 m from the slope alone) is no wall: the face's
+        // own height is twice its area over its length in XZ (Imola's
+        // 18KERB002 stopped the AC1 lap dead at 84 km/h every lap)
+        if l / best.0.sqrt() < 0.25 {
+            continue;
+        }
         let surf = c.tri_surf[ti];
         if yhi - ylo <= 2.0 {
             c.walls.push([p[best.1][0], p[best.1][2], p[best.2][0], p[best.2][2], ylo, yhi]);
@@ -429,21 +436,25 @@ impl Track {
         }
     }
 
-    /// laps.rs's TimingTrack: the racing line as the centre, gate 0 the
-    /// line, gates 1 and 2 the sector ends when there are three (else
-    /// thirds).
+    /// laps.rs's TimingTrack: the racing line as the centre, AC_TIME_0 the
+    /// line, AC_TIME_1 / _2 the sector ends (as many sectors as gates).
     pub fn timing(&self) -> Option<crate::laps::TimingTrack> {
         let center = crate::laps::Poly::new(self.racing_line())?;
         let len = center.len;
         let gates = self.gates();
         let s_of = |g: &(Vec3, Vec3)| center.project((g.0 + g.1) * 0.5, None).s;
+        // AC1: AC_TIME_0 is the line, each further gate ends a sector (as
+        // many sectors as gates; Zandvoort has two)
         let (start, sectors, src) = match gates.len() {
-            0 => (0.0, [len / 3.0, len * 2.0 / 3.0], "finish = fast_lane.ai's start (no AC_TIME gates)".to_string()),
-            3 => {
+            // no AC_TIME gates (ebisu_touge_course): the lap alone, from the
+            // line's start, as the converter's one gate there
+            0 => (0.0, [f32::INFINITY; 2], "finish = fast_lane.ai's start (no AC_TIME gates), no sectors".to_string()),
+            1..=3 => {
                 let st = s_of(&gates[0]);
-                let a = (s_of(&gates[1]) - st).rem_euclid(len);
-                let b = (s_of(&gates[2]) - st).rem_euclid(len);
-                (st, [a.min(b), a.max(b)], "finish + sectors = AC_TIME_0..2".to_string())
+                let mut rel: Vec<f32> = gates[1..].iter().map(|g| (s_of(g) - st).rem_euclid(len)).collect();
+                rel.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let sec = [rel.first().copied().unwrap_or(f32::INFINITY), rel.get(1).copied().unwrap_or(f32::INFINITY)];
+                (st, sec, format!("finish + {} sector(s) = AC_TIME_0..{}", gates.len(), gates.len() - 1))
             }
             n => (s_of(&gates[0]), [len / 3.0, len * 2.0 / 3.0], format!("finish = AC_TIME_0; {n} gate(s), sectors = thirds")),
         };

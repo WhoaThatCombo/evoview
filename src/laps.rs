@@ -16,8 +16,11 @@
 //!   imola\containers\sro.scene, an old SRO layout the track scene no longer
 //!   places - it is read when present (EVOVIEW_TIMING_GATES=1) but not used
 //!   by default.
-//! - No sector lines were found in any track file (no "sector" string under
-//!   content\tracks): S1 / S2 / S3 are thirds of the centre spline.
+//! - Timing gates (EVOVIEW_TIMING_GATES=1): a `timelines_<layout>` Zone
+//!   (ZoneActorData f112) holds the gates, start / finish last; stock
+//!   layouts have 3 (S1 / S2 / S3), fuji gp 2, cota club and the
+//!   mullenbachschleife 1: as many sectors as gates. Without gates S1 / S2 /
+//!   S3 are thirds of the centre spline.
 //! - Without a centre spline (some mods) the racing line stands in: its
 //!   first point is the line.
 //! TRACK LIMITS: a wheel is off when its centre is past the limit spline by
@@ -237,7 +240,8 @@ pub struct TimingTrack {
     pub limits: Option<(Poly, f32, Poly, f32)>,
     /// distance along the centre of the finish line
     pub start: f32,
-    /// S1 / S2 ends, from the line
+    /// S1 / S2 ends, from the line; f32::INFINITY where the track has fewer
+    /// sectors (a 2-gate layout: S1 + S2, a 1-gate one: the lap alone)
     pub sectors: [f32; 2],
     /// what the line and the sectors came from (the console, the report)
     pub source: String,
@@ -392,17 +396,13 @@ impl TimingTrack {
                 println!("LAPSLOG gate missed the centre: {:?}", g.iter().map(|p| (p.x.round(), p.y.round(), p.z.round())).collect::<Vec<_>>());
             }
         }
-        if at.len() == 3 {
+        if (1..=3).contains(&at.len()) {
             at.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            println!("laps: gates at {:.0} / {:.0} / {:.0} m of {len:.0}", at[0], at[1], at[2]);
-            let fi = (0..3).min_by(|&a, &b| {
-                let d = |s: f32| s.min(len - s);
-                d(at[a]).partial_cmp(&d(at[b])).unwrap()
-            }).unwrap();
-            start = at[fi];
-            let rel: Vec<f32> = (1..3).map(|k| (at[(fi + k) % 3] - start).rem_euclid(len)).collect();
-            sectors = [rel[0].min(rel[1]), rel[0].max(rel[1])];
-            source = format!("finish + sectors = the RaceTimingLines zone (gate at {start:.0} m)");
+            println!("laps: gates at {} m of {len:.0}", at.iter().map(|a| format!("{a:.0}")).collect::<Vec<_>>().join(" / "));
+            let (st, sec) = from_gates(&at, len);
+            start = st;
+            sectors = sec;
+            source = format!("finish + {} sector(s) = the RaceTimingLines zone (gate at {start:.0} m)", at.len());
             sec_src.clear();
         }
         if let Ok(v) = crate::envc::var("EVOVIEW_LAP_START") {
@@ -428,6 +428,11 @@ impl TimingTrack {
         Some(tt)
     }
 
+    /// How many sectors the lap has (1..3).
+    pub fn n_sectors(&self) -> usize {
+        1 + self.sectors.iter().filter(|s| s.is_finite()).count()
+    }
+
     /// Distance from the line along the lap, 0..len.
     pub fn rel(&self, s: f32) -> f32 {
         (s - self.start).rem_euclid(self.center.len)
@@ -443,6 +448,21 @@ impl Poly {
     fn project_s(&self, s: f32) -> usize {
         self.cum.partition_point(|c| *c < s).min(self.pts.len() - 1)
     }
+}
+
+/// Finish and sector ends from 1..3 gate positions along a closed centre of
+/// length `len`: the gate nearest the centre's start is the line, the
+/// others end the sectors in lap order (as many sectors as gates; stock
+/// timelines zones hold 3 gates, or 2 (fuji gp) or 1 (cota club)).
+pub fn from_gates(at: &[f32], len: f32) -> (f32, [f32; 2]) {
+    let fi = (0..at.len()).min_by(|&a, &b| {
+        let d = |s: f32| s.min(len - s);
+        d(at[a]).partial_cmp(&d(at[b])).unwrap()
+    }).unwrap_or(0);
+    let start = at.get(fi).copied().unwrap_or(0.0);
+    let mut rel: Vec<f32> = (0..at.len()).filter(|&k| k != fi).map(|k| (at[k] - start).rem_euclid(len)).collect();
+    rel.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (start, [rel.first().copied().unwrap_or(f32::INFINITY), rel.get(1).copied().unwrap_or(f32::INFINITY)])
 }
 
 // ----------------------------------------------------------------- timer --
@@ -754,9 +774,12 @@ impl Timer {
         let time = self.t - over;
         let prev_best = self.ref_best();
         let mut sectors = self.splits;
-        if let (Some(a), Some(b)) = (sectors[0], sectors[1]) {
-            sectors[2] = Some(time - a - b);
-            self.marks[2] = Some(self.mark(2, time - a - b));
+        // the last sector runs to the line
+        let last = tt.n_sectors() - 1;
+        if sectors[..last].iter().all(|v| v.is_some()) {
+            let v = time - sectors[..last].iter().flatten().sum::<f32>();
+            sectors[last] = Some(v);
+            self.marks[last] = Some(self.mark(last, v));
         }
         self.count += 1;
         let lap = Lap { n: self.count, time, sectors, valid: !self.invalid && !in_pit, pit: in_pit };
