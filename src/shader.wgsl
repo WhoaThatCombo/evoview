@@ -1888,7 +1888,10 @@ fn shade(in: VsOut) -> vec4<f32> {
     let v = normalize(camera.eye.xyz - in.world);
 
     // ---- ground plane ----------------------------------------------------
-    if (mat.flags.w > 0.5) {
+    // (flags.w 1, not a cutout: a cutout's flags.w is its threshold, and an
+    // AC1 alpha-test one sits at 0.56 - ks_mclaren_570s's whole TFT face
+    // drew as studio floor)
+    if (mat.flags.w > 0.5 && mat.misc.y < 0.5) {
         let n = vec3<f32>(0.0, 1.0, 0.0);
         let shade = contact_shadow(in.world);
         // Subtle radial falloff so the floor fades out rather than ending at a
