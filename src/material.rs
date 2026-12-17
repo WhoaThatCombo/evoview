@@ -1960,7 +1960,7 @@ impl Materials {
                     // you cannot see into the car at all.
                     // The seated driver sits in that box too: lit like the
                     // seat under it, not by the outside rig through the roof.
-                    if is_cabin(&fname) || is_driver(&m.path) { 1.0 } else { 0.0 },
+                    if is_cabin(&fname) || is_driver(&m.path) || m.param(&["ac1Cabin"], 0.0) > 0.5 { 1.0 } else { 0.0 },
                 ],
                 misc: [
                     if glass_blend { 1.0 } else { 0.0 },

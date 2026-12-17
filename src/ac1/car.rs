@@ -342,6 +342,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     let mut reader = k.reader().map_err(|e| format!("{}: {e}", kpath.display()))?;
     let mut meshes: Vec<MeshEntry> = Vec::new();
     let mut used_mats: Vec<u32> = Vec::new();
+    let (mut cockpit_uses, mut outside_uses) = (std::collections::HashSet::<u32>::new(), std::collections::HashSet::<u32>::new());
     // lights.ini: lamp nodes (and the meshes under them) get their own copy
     // of their material, carrying the LIGHT / BRAKE colours (lights.rs
     // Class::Ac1Lamp)
@@ -385,6 +386,12 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         if !used_mats.contains(&mi.material_id) {
             used_mats.push(mi.material_id);
         }
+        // in the cockpit or not (cabin_mats below)
+        let in_cockpit = kn5scene::ancestor(&k, i, &|nm| {
+            let u = nm.to_ascii_uppercase();
+            u == "COCKPIT_HR" || u == "COCKPIT_LR" || u == "STEER_HR" || u == "STEER_LR"
+        }).is_some();
+        if in_cockpit { cockpit_uses.insert(mi.material_id); } else { outside_uses.insert(mi.material_id); }
         let led = kn5scene::ancestor(&k, i, &|nm| leds.iter().any(|l| l.node.eq_ignore_ascii_case(nm)))
             .and_then(|a| leds.iter().position(|l| l.node.eq_ignore_ascii_case(&k.nodes[a].name.display())));
         let lamp = led.map(|x| LED_BASE - x).or_else(|| kn5scene::ancestor(&k, i, &|nm| lamps.iter().any(|l| l.name.eq_ignore_ascii_case(nm)))
@@ -648,7 +655,14 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     for &mi in &used_mats {
         let m = &k.materials[mi as usize];
         let mut lookup = |n: &str| texs.by_name.get(&n.to_lowercase()).copied();
-        materials.push(super::material::map(m, &mat_path(&folder, &m.name.display()), &mut lookup, super::material::For::Car));
+        let mut e = super::material::map(m, &mat_path(&folder, &m.name.display()), &mut lookup, super::material::For::Car);
+        // a material only the cockpit uses is a cabin surface whatever its
+        // name (aw_nissan_silvia_specr_sp_alt's gauge faces, "Material #146",
+        // drew without the cabin fill: dark blue where AC1 is light grey)
+        if cockpit_uses.contains(&mi) && !outside_uses.contains(&mi) {
+            e.params.insert("ac1Cabin".into(), 1.0);
+        }
+        materials.push(e);
     }
     if let Some(d) = driver.as_ref() {
         let dfolder = format!("{folder}/driver");
