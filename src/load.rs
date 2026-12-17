@@ -3392,6 +3392,12 @@ fn container_for_layout(path: &str, layout: Option<&str>) -> bool {
     let Some(key) = layout else {
         return false;
     };
+    // a layout's own container (layout_<id>) only for that id: a converted
+    // ks_nordschleife's "endurance" loaded layout_endurance_cup too, whose
+    // VLN wall (21.kn5 02WALL017) closes the 24h chicane
+    if let Some(k) = layout_key(path) {
+        return k == key;
+    }
     let n = scene_basename(path);
     if n.contains(key) {
         return true;
@@ -8209,3 +8215,20 @@ fn perturb_hooks(key: &str, r: &mut Vec<u8>) {
 #[cfg(test)]
 #[path = "mechpresetxc.rs"]
 mod mechpresetxc;
+
+#[cfg(test)]
+mod layout_container_tests {
+    use super::container_for_layout;
+
+    #[test]
+    fn a_layout_container_is_only_its_own_layouts() {
+        let c = |n: &str| format!("content/tracks/ks_nordsc_s7bo/containers/{n}.scene");
+        assert!(container_for_layout(&c("layout_endurance"), Some("endurance")));
+        assert!(!container_for_layout(&c("layout_endurance_cup"), Some("endurance")));
+        assert!(container_for_layout(&c("layout_endurance_cup"), Some("endurance_cup")));
+        // other containers still go by the name
+        assert!(container_for_layout(&c("pitlane_zones_endurance"), Some("endurance")));
+        assert!(container_for_layout(&c("bridges_nords"), Some("nordschleife")));
+        assert!(!container_for_layout(&c("layout_endurance"), None));
+    }
+}
