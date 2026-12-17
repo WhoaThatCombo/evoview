@@ -275,6 +275,13 @@ fn walls(c: &mut Collision, tri_mesh: &[(usize, Arc<str>)]) {
         if yhi - ylo < 0.25 {
             continue;
         }
+        // a sliver along a slope (a kerb's edge strip on a hill: 7 m long,
+        // its y range 0.58 m from the slope alone) is no wall: the face's
+        // own height is twice its area over its length in XZ (Imola's
+        // 18KERB002 stopped the AC1 lap dead at 84 km/h every lap)
+        if l / best.0.sqrt() < 0.25 {
+            continue;
+        }
         let surf = c.tri_surf[ti];
         if yhi - ylo <= 2.0 {
             c.walls.push([p[best.1][0], p[best.1][2], p[best.2][0], p[best.2][2], ylo, yhi]);

@@ -2923,6 +2923,13 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
         if yhi - ylo < 0.25 {
             continue;
         }
+        // a sliver along a slope (a kerb's edge strip on a hill: 7 m long,
+        // its y range 0.58 m from the slope alone) is no wall: the face's
+        // own height is twice its area over its length in XZ (Imola's
+        // 18KERB002 stopped the AC1 lap dead at 84 km/h every lap)
+        if l / best.0.sqrt() < 0.25 {
+            continue;
+        }
         let src = intern(format!("collider {} ({})", tri_src.iter().find(|r| ti >= r.0 && ti < r.1).map_or("?", |r| r.2.as_str()),
             c.surfaces.get(c.tri_surf[ti] as usize).map_or("?", |s| s.as_str())));
         if yhi - ylo <= 2.0 {
