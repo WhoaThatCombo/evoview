@@ -2691,6 +2691,9 @@ impl LineDriver {
             hl = Some(pl.seg);
             hr = Some(pr.seg);
             let (el, er) = (pl.lat * sl, pr.lat * sr);
+            if (el > allow || er > allow) && crate::envc::var_os("EVOVIEW_PUSH_LOG").is_some() {
+                println!("PUSH {i} at ({:.1}, {:.1}) out left {el:.2} right {er:.2} (limit segs {} / {} of {} / {})", c.x, c.z, pl.seg, pr.seg, l.segs(), r.segs());
+            }
             if el > allow {
                 push[i] = -(el - allow).min(2.0);
             } else if er > allow {

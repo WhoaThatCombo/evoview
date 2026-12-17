@@ -80,7 +80,7 @@ impl Poly {
         (len > 50.0).then_some(Poly { pts, cum, len, step })
     }
 
-    fn segs(&self) -> usize {
+    pub fn segs(&self) -> usize {
         self.pts.len() - 1
     }
 
