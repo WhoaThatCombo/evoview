@@ -651,6 +651,8 @@ pub struct Page {
     /// bound elements, for --check
     pub bindings: Vec<String>,
     pub missing: Vec<String>,
+    /// images that are there but not drawn (SVG)
+    pub undrawn: Vec<String>,
     /// style_of results by (path, body) fingerprint: the cascade over every
     /// rule for every node was most of a redraw, and redrawing every frame
     /// (no 10 Hz lag) made it ~0.7 ms of CPU a frame
@@ -828,7 +830,7 @@ impl Page {
             html_path: String::new(), material, width, height, root: Node::default(), rules: Vec::new(),
             font_names: HashMap::new(), fonts: Vec::new(), image_ix: HashMap::new(), images,
             sprite_fonts: HashMap::new(), default_page: "race".into(), bindings: Vec::new(), missing: Vec::new(),
-            style_cache: Default::default(), ac1: Some(std::sync::Arc::new(page)),
+            undrawn: Vec::new(), style_cache: Default::default(), ac1: Some(std::sync::Arc::new(page)),
         }
     }
 
@@ -1178,8 +1180,12 @@ fn dir_of(p: &str) -> String {
     }
 }
 
+/// `rel` from `dir`; a root url (`/images/icons/wheel.svg`, `/fonts/..`
+/// in common_assets displays/css/common.css) is the game's UI root,
+/// uiresources/.
 fn join(dir: &str, rel: &str) -> String {
     let rel = rel.replace('\\', "/");
+    let dir = if rel.starts_with('/') { "uiresources" } else { dir };
     let rel = rel.trim_start_matches('/');
     let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
     for seg in rel.split('/') {
@@ -1217,12 +1223,29 @@ pub fn load(vfs: &mut Vfs, displays: &[crate::fxdata::DisplayDef], blob: &mut Ve
         }
         walk_links(&root, &mut links);
         let mut missing = Vec::new();
+        let mut undrawn = Vec::new();
+        // (url as written, the directory it is relative to)
+        let mut sheet_urls: Vec<(String, String)> = Vec::new();
+        fn bg_urls(rules: &[Rule]) -> Vec<String> {
+            let mut out = Vec::new();
+            for r in rules {
+                for (k, v, _) in &r.decls {
+                    if k.starts_with("background") {
+                        if let Some(u) = css_url(v) { out.push(u); }
+                    }
+                }
+            }
+            out
+        }
         for l in &links {
             let p = join(&dir, l);
             match vfs.find(&p, None) {
                 Some(k) if k.ends_with(&p.to_lowercase().rsplit('/').next().unwrap_or("").to_string()) => {
                     let css = String::from_utf8_lossy(&vfs.read(&k)).into_owned();
                     let (r, f) = parse_css(&css, rules.len());
+                    // a sheet's relative url()s are relative to the sheet,
+                    // not the page that links it
+                    sheet_urls.extend(bg_urls(&r).into_iter().map(|u| (u, dir_of(&p))));
                     rules.extend(r);
                     faces.extend(f.into_iter().map(|(fam, url)| (fam, join(&dir_of(&p), &url))));
                 }
@@ -1238,6 +1261,7 @@ pub fn load(vfs: &mut Vfs, displays: &[crate::fxdata::DisplayDef], blob: &mut Ve
         walk_style(&root, &mut inline);
         if !inline.is_empty() {
             let (r, f) = parse_css(&inline, rules.len() + 100000);
+            sheet_urls.extend(bg_urls(&r).into_iter().map(|u| (u, dir.clone())));
             rules.extend(r);
             faces.extend(f.into_iter().map(|(fam, url)| (fam, join(&dir, &url))));
         }
@@ -1264,20 +1288,21 @@ pub fn load(vfs: &mut Vfs, displays: &[crate::fxdata::DisplayDef], blob: &mut Ve
                 fonts.push(std::sync::Arc::new(vfs.read(&k)));
             }
         }
-        // images: every url() in the sheets
-        let mut urls: Vec<String> = Vec::new();
-        for r in &rules {
-            for (k, v, _) in &r.decls {
-                if k.starts_with("background") {
-                    if let Some(u) = css_url(v) { urls.push(u); }
-                }
-            }
-        }
+        // images: every url() in the sheets, then the page's <img>s
+        let mut urls: Vec<(String, String)> = sheet_urls;
         let mut image_ix = HashMap::new();
         let mut images = Vec::new();
-        let mut load_img = |vfs: &mut Vfs, url: &str, images: &mut Vec<Image>, missing: &mut Vec<String>| -> Option<usize> {
-            let p = join(&dir, url);
+        let mut load_img = |vfs: &mut Vfs, base: &str, url: &str, images: &mut Vec<Image>, missing: &mut Vec<String>, undrawn: &mut Vec<String>| -> Option<usize> {
+            let p = join(base, url);
             let low = p.to_lowercase();
+            // the game's UI icons are SVG: there, but not drawn here
+            if low.ends_with(".svg") {
+                match vfs.find(&p, None) {
+                    Some(k) if k.ends_with(&low) => undrawn.push(p),
+                    _ => missing.push(format!("image {p}")),
+                }
+                return None;
+            }
             let png_path = if low.ends_with(".texture") { p[..p.len() - 8].to_string() + ".png" } else { p.clone() };
             if low.ends_with(".texture") {
                 if let Some(i) = crate::load::push_fx_texture(vfs, &p, blob, textures, tex_index) {
@@ -1301,12 +1326,14 @@ pub fn load(vfs: &mut Vfs, displays: &[crate::fxdata::DisplayDef], blob: &mut Ve
             }
             for c in &n.children { walk_img(c, out); }
         }
-        walk_img(&root, &mut urls);
-        for u in urls {
+        let mut imgs = Vec::new();
+        walk_img(&root, &mut imgs);
+        urls.extend(imgs.into_iter().map(|u| (u, dir.clone())));
+        for (u, base) in urls {
             if image_ix.contains_key(&u.to_lowercase()) {
                 continue;
             }
-            if let Some(i) = load_img(vfs, &u, &mut images, &mut missing) {
+            if let Some(i) = load_img(vfs, &base, &u, &mut images, &mut missing, &mut undrawn) {
                 image_ix.insert(u.to_lowercase(), i);
             }
         }
@@ -1314,7 +1341,7 @@ pub fn load(vfs: &mut Vfs, displays: &[crate::fxdata::DisplayDef], blob: &mut Ve
         scripts(&root, &mut js);
         let mut sprite_fonts = HashMap::new();
         for (name, src, w, h, u) in ac1_fonts(&js) {
-            if let Some(img) = load_img(vfs, &src, &mut images, &mut missing) {
+            if let Some(img) = load_img(vfs, &dir, &src, &mut images, &mut missing, &mut undrawn) {
                 sprite_fonts.insert(name, SpriteFont { img, u, w, h });
             }
         }
@@ -1346,6 +1373,7 @@ pub fn load(vfs: &mut Vfs, displays: &[crate::fxdata::DisplayDef], blob: &mut Ve
             default_page,
             bindings,
             missing,
+            undrawn,
             style_cache: Default::default(),
             ac1: None,
         });
