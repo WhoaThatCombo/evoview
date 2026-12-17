@@ -1583,45 +1583,46 @@ pub fn kinematics(g: &Geometry, bump: f32, droop: f32, left: bool) -> Vec<(f32, 
                     let l0 = (u0 - b0).length();
                     // solve the upper arm angle: |U(phi) - B| = l0
                     let f = |phi: f32| (rot_about(u0, uf, ur, phi) - b).length() - l0;
-                    let (mut lo, mut hi) = (-0.9f32, 0.9f32);
-                    let (flo, fhi) = (f(lo), f(hi));
-                    if flo.signum() == fhi.signum() {
-                        // pick the root nearest rest by scanning
-                        let mut best = (f32::MAX, 0.0);
-                        let mut x = -0.9;
-                        while x <= 0.9 {
-                            let v = f(x).abs();
-                            if v < best.0 { best = (v, x); }
-                            x += 0.01;
-                        }
-                        (u0, rot_about(u0, uf, ur, best.1))
-                    } else {
-                        // bracket the root nearest zero
-                        let mut a = -0.9f32;
-                        let mut chosen = None;
-                        let mut x = -0.9f32;
-                        let mut fa = f(a);
-                        while x < 0.9 {
-                            x += 0.02;
-                            let fx = f(x);
-                            if fa.signum() != fx.signum() {
-                                let cand = (a, x);
-                                let mid = (cand.0 + cand.1) * 0.5;
-                                if chosen.map_or(true, |c: (f32, f32)| mid.abs() < ((c.0 + c.1) * 0.5).abs()) {
-                                    chosen = Some(cand);
-                                }
+                    // Every sign change of f over +-0.9 rad is a root; take
+                    // the one nearest rest (phi 0). The two ends having the
+                    // same sign only means an even number of roots: an arm
+                    // with a second, flipped solution (ks_ferrari_sf70h's
+                    // front, the other at -0.57 rad) still has its rest root
+                    // bracketed. Only with no sign change at all does the
+                    // smallest |f| on the grid stand in.
+                    let mut chosen: Option<(f32, f32)> = None;
+                    let mut a = -0.9f32;
+                    let mut fa = f(a);
+                    for k in 1..=90 {
+                        let x = -0.9 + 0.02 * k as f32;
+                        let fx = f(x);
+                        if fa.signum() != fx.signum() {
+                            let mid = (a + x) * 0.5;
+                            if chosen.map_or(true, |c: (f32, f32)| mid.abs() < ((c.0 + c.1) * 0.5).abs()) {
+                                chosen = Some((a, x));
                             }
-                            a = x;
-                            fa = fx;
                         }
-                        let (l, h) = chosen.unwrap_or((lo, hi));
-                        lo = l;
-                        hi = h;
-                        for _ in 0..30 {
-                            let m = (lo + hi) * 0.5;
-                            if f(lo).signum() == f(m).signum() { lo = m; } else { hi = m; }
+                        a = x;
+                        fa = fx;
+                    }
+                    match chosen {
+                        Some((mut lo, mut hi)) => {
+                            for _ in 0..30 {
+                                let m = (lo + hi) * 0.5;
+                                if f(lo).signum() == f(m).signum() { lo = m; } else { hi = m; }
+                            }
+                            (u0, rot_about(u0, uf, ur, (lo + hi) * 0.5))
                         }
-                        (u0, rot_about(u0, uf, ur, (lo + hi) * 0.5))
+                        None => {
+                            let mut best = (f32::MAX, 0.0);
+                            let mut x = -0.9;
+                            while x <= 0.9 {
+                                let v = f(x).abs();
+                                if v < best.0 { best = (v, x); }
+                                x += 0.01;
+                            }
+                            (u0, rot_about(u0, uf, ur, best.1))
+                        }
                     }
                 };
                 let q = Quat::from_rotation_arc((u0 - b0).normalize(), (u - b).normalize());

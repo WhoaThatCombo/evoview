@@ -419,6 +419,10 @@ pub fn analyse(car: &Car, skeleton: Option<&Skeleton>, name: &str) -> AnimCheck 
             let mut deep = 0.0f32;
             if tyre_debug && label == "rest" {
                 eprintln!("tyre_debug rest {}: bind centre {:.4?} posed {:.4?}", crate::carrig::CORNERS[v.corner], v.centre, w.w_axis.truncate());
+                if let Some(c) = rig.corners.iter().find(|c| c.idx == v.corner) {
+                    eprintln!("tyre_debug   road {:?} travel {:?} kingpin {:.4?} travel range {:?}", inp.road.get(v.corner), inp.travel[v.corner], c.kingpin, c.travel);
+                    for (s, d, q) in &c.lut { eprintln!("tyre_debug   lut s {s:+.4} d {d:.4?} q {q:.4?}"); }
+                }
             }
             let mut dbg: std::collections::BTreeMap<&str, (usize, f32)> = Default::default();
             let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
