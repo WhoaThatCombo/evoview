@@ -2676,7 +2676,13 @@ impl LineDriver {
             return;
         }
         let allow = 0.8f32;
-        let (mut hl, mut hr) = (None, None);
+        // the search starts at the limits' first segment: they are laid
+        // from the ideal line's own samples, so they start where it does
+        // (a farther first match falls back to the nearest anywhere). A
+        // nearest-anywhere start can lock on to another pass of a layout
+        // that runs the same straight twice side by side (Monza 1966 full:
+        // three passes 12 m apart) and push the line 2 m across it
+        let (mut hl, mut hr) = (Some(0), Some(0));
         let mut push = vec![0.0f32; n];
         for i in 0..n {
             let c = self.line[i];
