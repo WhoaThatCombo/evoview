@@ -281,9 +281,10 @@ pub async fn run(car: Car, car_id: &str, out: &Path, sheet: Option<&Path>,
             }
         }
         rep.add("dash_page", if p.missing.is_empty() { "ok" } else { "warn" },
-                format!("{} ({}x{}): {} font(s), {} image(s), {} binding(s), {} change with speed/rpm/gear{}",
+                format!("{} ({}x{}): {} font(s), {} image(s), {} binding(s), {} change with speed/rpm/gear{}{}",
                         crate::load::base_of(&p.html_path), p.width, p.height, p.fonts.len(), p.images.len(),
                         p.bindings.len(), changes,
+                        if p.undrawn.is_empty() { String::new() } else { format!("; {} SVG image(s) not drawn", p.undrawn.len()) },
                         if p.missing.is_empty() { String::new() } else { format!("; missing: {}", p.missing.join(", ")) }));
         if !unknown.is_empty() {
             unknown.sort();
