@@ -369,11 +369,15 @@ impl Track {
     }
 
     /// Whether a spawn's nose is the node's -Z: settled once on the start
-    /// spots against the racing line (+Z when there is no line).
+    /// spots against the racing line (+Z when there is no line). Only the
+    /// grid and hotlap spots vote: the pit places of free-roam and touge
+    /// tracks are parking places facing anywhere (ebisu_touge_course's 41,
+    /// no AC_START_n, voted -Z and spawned the car turned 180 deg from
+    /// AC_PIT_0); every Kunos track with a grid is +Z.
     fn nose_is_minus_z(&self) -> bool {
         let Some(l) = self.line.as_ref() else { return false };
         let mut vote = 0.0f32;
-        for set in ["START", "HOTLAP_START", "PIT"] {
+        for set in ["START", "HOTLAP_START"] {
             for n in 0..4 {
                 let Some(m) = self.helper(&format!("AC_{set}_{n}")) else { break };
                 let pos = Vec3::new(m[3][0], m[3][1], m[3][2]);
