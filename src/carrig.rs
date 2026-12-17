@@ -166,6 +166,10 @@ pub struct Slot {
 }
 
 impl Slot {
+    /// The skeleton bones the slot's clips animate.
+    pub fn animated_bones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.track_bone.iter().flatten().copied()
+    }
     pub fn frames(&self) -> usize {
         self.anim.as_ref().map_or(0, |a| a.frames)
     }

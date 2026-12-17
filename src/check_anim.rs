@@ -380,6 +380,9 @@ pub fn analyse(car: &Car, skeleton: Option<&Skeleton>, name: &str) -> AnimCheck 
     }
     let hubs: Vec<usize> = rig.corners.iter().filter_map(|c| c.hub).collect();
     let mut body_pts: Vec<Vec3> = Vec::new();
+    // EVOVIEW_TYRE_DEBUG=1: print which mesh / bone each offending point is
+    let tyre_debug = std::env::var("EVOVIEW_TYRE_DEBUG").is_ok();
+    let mut body_src: Vec<String> = Vec::new();
     for m in &pts {
         if m.name.starts_with("tyre_") || m.name.starts_with("rim_")
             || m.name.starts_with(crate::driver::PREFIX) || m.name.starts_with("contact_") {
@@ -399,6 +402,9 @@ pub fn analyse(car: &Car, skeleton: Option<&Skeleton>, name: &str) -> AnimCheck 
             let p = m.pos[i];
             if vols.iter().any(|v| (p - v.centre).length() < v.r_out + 0.25) {
                 body_pts.push(p);
+                if tyre_debug {
+                    body_src.push(format!("{} @ {}", m.name, bn));
+                }
             }
         }
     }
@@ -411,7 +417,9 @@ pub fn analyse(car: &Car, skeleton: Option<&Skeleton>, name: &str) -> AnimCheck 
             let inv = w.inverse();
             let mut n = 0usize;
             let mut deep = 0.0f32;
-            for p in &body_pts {
+            let mut dbg: std::collections::BTreeMap<&str, (usize, f32)> = Default::default();
+            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            for (pi, p) in body_pts.iter().enumerate() {
                 let l = inv.transform_point3(*p);
                 let x = l.dot(v.axle);
                 if x.abs() > v.half_w - 0.004 {
@@ -421,6 +429,20 @@ pub fn analyse(car: &Car, skeleton: Option<&Skeleton>, name: &str) -> AnimCheck 
                 if r > v.r_in + 0.015 && r < v.r_out - 0.006 {
                     n += 1;
                     deep = deep.max(v.r_out - r);
+                    if tyre_debug {
+                        let e = dbg.entry(body_src[pi].as_str()).or_default();
+                        e.0 += 1;
+                        e.1 = e.1.max(v.r_out - r);
+                        lo = lo.min(*p);
+                        hi = hi.max(*p);
+                    }
+                }
+            }
+            if tyre_debug && !dbg.is_empty() {
+                eprintln!("tyre_debug {label} {} (r_out {:.3} r_in {:.3} half_w {:.3}) tyre at {:.3?}, hits in box {:.3?} .. {:.3?}:", crate::carrig::CORNERS[v.corner], v.r_out, v.r_in, v.half_w,
+                          w.w_axis.truncate(), lo, hi);
+                for (k, (c, d)) in &dbg {
+                    eprintln!("  {c:5} {:4.0} mm  {k}", d * 1000.0);
                 }
             }
             if n > worst.0 {
@@ -823,6 +845,13 @@ pub fn analyse(car: &Car, skeleton: Option<&Skeleton>, name: &str) -> AnimCheck 
     }
     // ---- bone sanity across a full demo loop ----
     {
+        // bones a door / lid / wiper / optional-part clip animates, and
+        // their children: they travel far by design whatever their names
+        // (ks_mclaren_p1's door strut AC1_null4_I under the door, the
+        // ks_ford_escort_mk1 wiper blade AC1_wipr2 on its arm AC1_wipr1)
+        let lid_slot_bones: Vec<usize> = rig.slots.iter()
+            .filter(|s| matches!(s.kind, Kind::Door(_) | Kind::Hood | Kind::Tailgate | Kind::Optional(_) | Kind::Wiper))
+            .flat_map(|s| s.animated_bones()).collect();
         let mut d = crate::drive::Drive::new(rig);
         let mut worst = (0.0f32, String::new());
         let mut t = 0.0;
@@ -845,7 +874,8 @@ pub fn analyse(car: &Car, skeleton: Option<&Skeleton>, name: &str) -> AnimCheck 
                 // doors, lids and the driver legitimately travel far
                 let lid = ["DOOR", "HOOD", "TAILGATE", "BONNET", "ROOF", "TRUNK", "BOOT", "WING", "SPOILER", "WIPER",
                            "WINDOW", "CANOPY", "HARDTOP", "SUNROOF"]
-                    .iter().any(|k| nm.to_uppercase().contains(k)) || nm.starts_with("drv:");
+                    .iter().any(|k| nm.to_uppercase().contains(k)) || nm.starts_with("drv:")
+                    || lid_slot_bones.iter().any(|&l| descends(rig, &skel, bi, l));
                 let d = (a.w_axis.truncate() - b.w_axis.truncate()).length();
                 if !lid && d > worst.0 {
                     worst = (d, nm.clone());
