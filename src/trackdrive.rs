@@ -2676,7 +2676,13 @@ impl LineDriver {
             return;
         }
         let allow = 0.8f32;
-        let (mut hl, mut hr) = (None, None);
+        // the search starts at the limits' first segment: they are laid
+        // from the ideal line's own samples, so they start where it does
+        // (a farther first match falls back to the nearest anywhere). A
+        // nearest-anywhere start can lock on to another pass of a layout
+        // that runs the same straight twice side by side (Monza 1966 full:
+        // three passes 12 m apart) and push the line 2 m across it
+        let (mut hl, mut hr) = (Some(0), Some(0));
         let mut push = vec![0.0f32; n];
         for i in 0..n {
             let c = self.line[i];
@@ -2685,6 +2691,9 @@ impl LineDriver {
             hl = Some(pl.seg);
             hr = Some(pr.seg);
             let (el, er) = (pl.lat * sl, pr.lat * sr);
+            if (el > allow || er > allow) && crate::envc::var_os("EVOVIEW_PUSH_LOG").is_some() {
+                println!("PUSH {i} at ({:.1}, {:.1}) out left {el:.2} right {er:.2} (limit segs {} / {} of {} / {})", c.x, c.z, pl.seg, pr.seg, l.segs(), r.segs());
+            }
             if el > allow {
                 push[i] = -(el - allow).min(2.0);
             } else if er > allow {
@@ -3060,14 +3069,21 @@ impl LineDriver {
             if err > 2.5 {
                 vmax *= (1.0 - 0.06 * (err - 2.5)).max(0.4);
             }
-            if td.snd.grip_f.min(td.snd.grip_r) < 0.85 {
+            // a wheel off the road: its surface's own friction under 0.85
+            // (grass, sand, AC1 CARPET 0.65), not the tyre's grip - that
+            // carries the thermal and rubber factors, and an AC1 kerb of
+            // friction 0.92 read 0.846 on a warm tyre: Imola's Rivazza exit
+            // (two wheels on CARPET, two on KERB) counted four off and
+            // crawled down to 82 km/h, 1.6 s lost on the AC1 side only
+            let offs = td.rig.as_ref().map(|(rc, _)| rc.c.iter().filter(|c| c.on_ground && td.ground.grip(c.surf) < 0.85).count());
+            if offs.map_or(td.snd.grip_f.min(td.snd.grip_r) < 0.85, |n| n > 0) {
                 // a wheel or two over the edge at speed: lift and hold the
                 // line's speed - braking to 65 km/h there (0.84 of the pedal
                 // at 166 km/h, two wheels on Imola's grass at Piratella)
                 // swung the 718 GT4 CS MR round. Three or four off, or
                 // slow: the gravel-trap crawl as before
                 // (EVOVIEW_LINE_GRASS_LIFT=0: always the crawl)
-                let off = td.rig.as_ref().map_or(4, |(rc, _)| rc.c.iter().filter(|c| c.grip < 0.85).count());
+                let off = offs.unwrap_or(4);
                 if off <= 2 && v > 20.0 && grass_lift() {
                     thr_max = 0.0;
                 } else {
