@@ -1022,6 +1022,12 @@ fn node(cx: &mut Ctx, path: &[&Node], parent: (f32, f32, f32, f32), inh: &Inheri
                     if a.len() == 2 { ox = a[0]; oy = a[1]; }
                 }
                 let cover = matches!(s.get("background-size"), Some("cover") | Some("100% 100%") | Some("contain"));
+                // an explicit `background-size: Wpx Hpx` scales the image to
+                // that size (a bar fill clipped from its full-width image)
+                let (iw, ih) = match s.get("background-size").map(|v| v.split_whitespace().filter_map(|v| px(v, 0.0, em)).collect::<Vec<f32>>()) {
+                    Some(a) if a.len() == 2 && a[0] > 0.0 && a[1] > 0.0 => (a[0], a[1]),
+                    _ => (iw, ih),
+                };
                 let uv = if cover || (ox == 0.0 && oy == 0.0 && (iw - w).abs() < 2.0) {
                     [0.0, 0.0, 1.0, 1.0]
                 } else {
