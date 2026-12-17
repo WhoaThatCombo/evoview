@@ -1215,6 +1215,13 @@ fn fn_i(f: i32, ai: vec2<f32>) -> f32 {
     return camera.fx[base + f / 4][f % 4];
 }
 
+/// An AC1 LED's on / off bit (lights.rs: 20 bits to a float of fx[14..21]).
+fn ac1_led_on() -> f32 {
+    let i = i32(mat.emis_f[1].x);
+    let w = u32(camera.fx[14 + (i / 20) / 4][(i / 20) % 4]);
+    return f32((w >> u32(i % 20)) & 1u);
+}
+
 /// Emitted radiance (HDR, before tonemap). Lamps are driven by function
 /// masks; the colour of each function is the material's and its intensity is
 /// this frame's lighting state (lights.rs). Car-space position stands in for
@@ -1226,6 +1233,10 @@ fn car_emissive(uv: vec2<f32>, obj: vec3<f32>, ai: vec2<f32>) -> vec3<f32> {
         return vec3<f32>(0.0);
     }
     let e = textureSample(t_emis, samp, uv);
+    if (mode > 8.5) {
+        // ac1: an AC1 dash LED (ac1/instruments.rs): its EMISSIVE while on
+        return e.rgb * mat.emis_f[0].rgb * ac1_led_on();
+    }
     if (mode > 7.5) {
         // ac1: an AC1 lamp (lights.ini): its LIGHT colour with the lamps on
         // (the tail function), its BRAKE colour with the pedal, whichever
@@ -1287,7 +1298,11 @@ fn car_emissive(uv: vec2<f32>, obj: vec3<f32>, ai: vec2<f32>) -> vec3<f32> {
         let v = camera.fx[14 + i / 4][i % 4];
         return e.rgb * mat.emis_f[0].rgb * v * camera.fx[21 + i].rgb * camera.fx[3].w;
     }
-    // display: the dash page (dash.rs / fxgpu.rs)
+    // display: the dash page (dash.rs / fxgpu.rs); an AC1 overlay page
+    // carries its own emission scale (emis_f[0].x)
+    if (mat.emis_f[0].y > 0.5) {
+        return e.rgb * mat.emis_f[0].x * camera.fx[1].w;
+    }
     return e.rgb * camera.fx[63].x * camera.fx[1].w;
 }
 
@@ -1933,6 +1948,15 @@ fn shade(in: VsOut) -> vec4<f32> {
         albedo = s.rgb * mat.base_color.rgb;
         alpha = alpha * s.a;
         base_a = s.a;
+    }
+    // an AC1 overlay page (ac1/instruments.rs): the page's alpha over the
+    // screen beneath, emission only; an AC1 bar-graph step shows only while on
+    if (mat.gl_em.z > 5.5 && mat.gl_em.z < 6.5 && mat.emis_f[0].y > 0.5) {
+        alpha = alpha * textureSample(t_emis, samp, in.uv).a;
+        albedo = vec3<f32>(0.0);
+    }
+    if (mat.gl_em.z > 8.5 && mat.emis_f[1].y > 0.5 && ac1_led_on() < 0.5) {
+        discard;
     }
     // race-number decal (numbers.rs): soft edges, the depth fade in |w|
     if (mat.layer_pbr[3].w > 0.5) {

@@ -1218,6 +1218,11 @@ impl FxGpu {
                         push(Src::Img(*img), *x, *y, *w, *h, *uv, [1.0, 1.0, 1.0, *alpha], &mut batches);
                     }
                 }
+                Draw::Tinted { x, y, w, h, img, uv, color } => {
+                    if dp.images.get(*img).map_or(false, |b| b.is_some()) {
+                        push(Src::Img(*img), *x, *y, *w, *h, *uv, *color, &mut batches);
+                    }
+                }
                 Draw::Text { x, y, w: bw, align, size, font, text, color, spacing } => {
                     let Some(f) = fonts.get(*font).or(fonts.first()) else { continue };
                     let fi = if *font < fonts.len() { *font } else { 0 };
@@ -1254,7 +1259,7 @@ impl FxGpu {
                 view: &dp.target,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: lin(bg[0]) as f64, g: lin(bg[1]) as f64, b: lin(bg[2]) as f64, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: lin(bg[0]) as f64, g: lin(bg[1]) as f64, b: lin(bg[2]) as f64, a: if page.ac1.is_some() { 0.0 } else { 1.0 } }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
