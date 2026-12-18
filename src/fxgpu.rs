@@ -139,6 +139,37 @@ fn solid_tex(device: &wgpu::Device, queue: &wgpu::Queue, rgba: [u8; 4]) -> wgpu:
 }
 
 fn rgba_tex(device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, px: &[u8], srgb: bool) -> wgpu::TextureView {
+    // wider than the device takes (honda_s2000_a_spec's AC1 font strip is
+    // 16384 px; the limit is 8192): box-filtered down to fit, the UVs are
+    // normalised
+    let lim = device.limits().max_texture_dimension_2d.max(1);
+    if w > lim || h > lim {
+        let k = w.max(h) as u64;
+        let (nw, nh) = ((w as u64 * lim as u64 / k).max(1) as u32, (h as u64 * lim as u64 / k).max(1) as u32);
+        let mut out = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            let (y0, y1) = ((y as u64 * h as u64 / nh as u64) as usize, (((y + 1) as u64 * h as u64 / nh as u64) as usize).max(1));
+            for x in 0..nw {
+                let (x0, x1) = ((x as u64 * w as u64 / nw as u64) as usize, (((x + 1) as u64 * w as u64 / nw as u64) as usize).max(1));
+                let mut acc = [0u32; 4];
+                let mut n = 0u32;
+                for sy in y0..y1.max(y0 + 1).min(h as usize) {
+                    for sx in x0..x1.max(x0 + 1).min(w as usize) {
+                        let s = (sy * w as usize + sx) * 4;
+                        for c in 0..4 {
+                            acc[c] += px[s + c] as u32;
+                        }
+                        n += 1;
+                    }
+                }
+                let d = ((y * nw + x) * 4) as usize;
+                for c in 0..4 {
+                    out[d + c] = (acc[c] / n.max(1)) as u8;
+                }
+            }
+        }
+        return rgba_tex(device, queue, nw, nh, &out, srgb);
+    }
     let t = device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
         label: Some("fx rgba"),
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
