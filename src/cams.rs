@@ -18,6 +18,8 @@ pub struct TvCam {
     pub seg: Option<(Vec3, Vec3)>,
     pub fov: f32,
     pub fov_curve: Vec<(f32, f32)>,
+    /// the stretch as points along the line (AC1), used over `seg`
+    pub path: Vec<Vec3>,
     /// depth of field from the camera's .graphicsoverride (TV cams only)
     pub dof: Option<Dof>,
 }
@@ -75,6 +77,9 @@ fn read_dof(d: &[u8]) -> Option<Dof> {
 /// Every TV camera the track's camera containers hold.
 pub fn load_tv(pkg: &std::path::Path, track: &str) -> Vec<TvCam> {
     use crate::proto::{fields, text, Val};
+    if crate::ac1::is_ac1(track) {
+        return load_ac1(track);
+    }
     let prefix = format!("content\\tracks\\{}\\", track.to_lowercase());
     let Ok(p) = crate::pkg::Package::open_filtered(pkg, &[&prefix, "content\\tracks\\common_assets\\camera_curves\\",
                                                           "content\\tracks\\common_assets\\camera_settings\\"]) else {
@@ -121,7 +126,7 @@ pub fn load_tv(pkg: &std::path::Path, track: &str) -> Vec<TvCam> {
         let d = p.read(p.by_path[k]);
         fields(&d, 0, d.len(), |f, v| {
             let (Some((a, b)), 2) = (v.range(), f) else { return };
-            let mut cam = TvCam { name: String::new(), pos: Vec3::ZERO, seg: None, fov: 30.0, fov_curve: Vec::new(), dof: None };
+            let mut cam = TvCam { name: String::new(), pos: Vec3::ZERO, seg: None, fov: 30.0, fov_curve: Vec::new(), path: Vec::new(), dof: None };
             let mut is_cam = false;
             let mut curve_path = String::new();
             let mut gso = String::new();
@@ -183,8 +188,65 @@ pub fn load_tv(pkg: &std::path::Path, track: &str) -> Vec<TvCam> {
             out.push(cam);
         });
     }
+    let dy = datum(&out, &crate::trackdrive::racing_line(pkg, track));
+    if dy != 0.0 {
+        println!("track cameras: {dy:+.1} m off the racing line in height - moved");
+        for c in out.iter_mut() {
+            c.pos.y += dy;
+            c.seg = c.seg.map(|(a, b)| (a + Vec3::Y * dy, b + Vec3::Y * dy));
+        }
+    }
     println!("track cameras: {} TV camera(s), {} with depth of field", out.len(), out.iter().filter(|c| c.dof.is_some()).count());
     out
+}
+
+/// An AC1 track's data/cameras.ini: fixed cameras, each covering IN_POINT to
+/// OUT_POINT of the AI line's length (a stretch over the start line has IN >
+/// OUT).
+/// ⚠ MIN_FOV / MAX_FOV are not followed: Magione's say 1 - 6 degrees, a
+/// strip of paint on a car passing close by. The view is as wide as frames
+/// the car instead.
+fn load_ac1(track: &str) -> Vec<TvCam> {
+    let Ok(t) = crate::ac1::trackdata::load(track) else { return Vec::new() };
+    let Ok(b) = std::fs::read(t.files.data.join("cameras.ini")) else { return Vec::new() };
+    let out = ac1_cams(&crate::ac1::ini::Ini::parse(&b), &t.racing_line());
+    println!("track cameras: {} TV camera(s) from cameras.ini", out.len());
+    out
+}
+
+fn ac1_cams(ini: &crate::ac1::ini::Ini, line: &[Vec3]) -> Vec<TvCam> {
+    let framed: Vec<(f32, f32)> = [4.0f32, 8.0, 12.0, 18.0, 27.0, 40.0, 60.0, 90.0, 135.0, 200.0, 300.0]
+        .iter().map(|&d| (d, (2.0 * (6.0 / d).atan()).to_degrees().clamp(3.0, 55.0))).collect();
+    ini.sections().iter().filter(|s| s.starts_with("CAMERA_")).filter_map(|s| {
+        let pos = Vec3::from(ini.vec3(s, "POSITION")?);
+        let mut path = Vec::new();
+        if let (Some(a), Some(b), true) = (ini.f32(s, "IN_POINT"), ini.f32(s, "OUT_POINT"), line.len() > 10) {
+            let n = line.len();
+            let at = |f: f32| ((f.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1);
+            let (i, j) = (at(a), at(b));
+            let m = if j >= i { j - i } else { j + n - i };
+            path = (0..=m).step_by(8).chain([m]).map(|k| line[(i + k) % n]).collect();
+        }
+        Some(TvCam { name: ini.str_or(s, "NAME", s), pos, seg: None, fov: 30.0, fov_curve: framed.clone(), path, dof: None })
+    }).collect()
+}
+
+/// How far the cameras are from the road's height, 0 when they fit it: Spa's
+/// camera scenes sit 100 m below its road like its splines (laps.rs), and the
+/// TV view was from under the ground. The median over the stretches the
+/// cameras cover, against the racing line.
+fn datum(cams: &[TvCam], line: &[Vec3]) -> f32 {
+    let mut off: Vec<f32> = cams.iter().filter_map(|c| c.seg).flat_map(|(a, b)| [a, b]).filter_map(|p| {
+        let d2 = |q: &Vec3| (q.x - p.x).powi(2) + (q.z - p.z).powi(2);
+        let q = line.iter().min_by(|a, b| d2(a).total_cmp(&d2(b)))?;
+        (d2(q) < 900.0).then_some(q.y - p.y)
+    }).collect();
+    if off.is_empty() {
+        return 0.0;
+    }
+    off.sort_by(f32::total_cmp);
+    let m = off[off.len() / 2];
+    if m.abs() > 10.0 { m } else { 0.0 }
 }
 
 /// The keys of a .curve (CurveData-like: repeated f1 { f1 x, f10 value }).
@@ -222,13 +284,17 @@ fn eval(c: &[(f32, f32)], x: f32) -> Option<f32> {
 /// Distance from `p` to the stretch a camera covers (XZ), or to the camera.
 fn cover_dist(c: &TvCam, p: Vec3) -> f32 {
     let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
+    let to_seg = |a: Vec3, b: Vec3| {
+        let (a, b, q) = (flat(a), flat(b), flat(p));
+        let ab = b - a;
+        let t = ((q - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+        (a + ab * t).distance(q)
+    };
+    if c.path.len() > 1 {
+        return c.path.windows(2).map(|w| to_seg(w[0], w[1])).fold(f32::MAX, f32::min);
+    }
     match c.seg {
-        Some((a, b)) => {
-            let (a, b, q) = (flat(a), flat(b), flat(p));
-            let ab = b - a;
-            let t = ((q - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
-            (a + ab * t).distance(q)
-        }
+        Some((a, b)) => to_seg(a, b),
         None => flat(c.pos).distance(flat(p)) * 1.5,
     }
 }
@@ -301,4 +367,28 @@ pub fn car_view(c: &crate::fxdata::CarCam, body: Mat4, aspect: f32) -> (Mat4, Ve
     let near = if c.mode == 1 || c.mode == 4 { 0.03 } else { 0.1 };
     let proj = Mat4::perspective_infinite_rh(c.fov.max(10.0).to_radians(), aspect.max(0.01), near);
     (proj * Mat4::look_at_rh(eye, eye + fwd, up), eye)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cameras_level_with_the_road() {
+        let line: Vec<Vec3> = (0..100).map(|i| Vec3::new(i as f32 * 5.0, 119.0, 0.0)).collect();
+        let cam = |y: f32| TvCam {
+            name: String::new(), pos: Vec3::new(50.0, y + 8.0, 20.0),
+            seg: Some((Vec3::new(20.0, y, 3.0), Vec3::new(90.0, y, 3.0))), fov: 30.0, fov_curve: Vec::new(), path: Vec::new(), dof: None,
+        };
+        assert!((datum(&[cam(19.0), cam(19.5), cam(18.0)], &line) - 100.0).abs() < 1.1);
+        // (AC1) the second camera covers the start line
+        let ini = crate::ac1::ini::Ini::parse(b"[HEADER]\nVERSION=3\n[CAMERA_0]\nNAME=a\nPOSITION=1.5 ,2 ,3\nIN_POINT=0.1\nOUT_POINT=0.5\n[CAMERA_1]\nPOSITION=4,5,6\nIN_POINT=0.9\nOUT_POINT=0.1\n");
+        let c = ac1_cams(&ini, &line);
+        assert_eq!((c.len(), c[0].pos, c[0].name.as_str()), (2, Vec3::new(1.5, 2.0, 3.0), "a"));
+        assert!(cover_dist(&c[0], line[30]) < 0.1 && cover_dist(&c[0], line[80]) > 100.0);
+        assert_eq!((c[1].path[0], *c[1].path.last().unwrap()), (line[90], line[10]));
+        // one that fits is left alone, and so is a track with no line
+        assert_eq!(datum(&[cam(118.0), cam(121.0)], &line), 0.0);
+        assert_eq!(datum(&[cam(19.0)], &[]), 0.0);
+    }
 }

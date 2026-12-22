@@ -6266,10 +6266,17 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 crate::aids::draw(&mut hud, rc, aid_pop, aspect, cluster.rect(aspect));
                             }
                         }
+                        // sitting left of the middle, the mirror is at the top
+                        // right, where the lap panel would cover it
+                        let mirror_right = follow != crate::camera::Follow::Free
+                            && car_cams.get(cam_sel).map_or(false, |c| (c.mode == 1 || c.mode == 4) && c.pos[0] > 0.1);
+                        if let Some(l) = opts.laps.as_mut() {
+                            l.left = mirror_right;
+                        }
                         if let (Some(l), true) = (opts.laps.as_ref(), opts.track_drive.is_some() && !hud_off && crate::envc::var_os("EVOVIEW_NO_HUD").is_none()) {
                             l.draw(&mut hud, aspect);
                             if let Some(p) = opts.pits.as_mut() {
-                                p.sign_right = crate::laps::panel_rect(aspect).0 - 0.012 / aspect;
+                                p.sign_right = if mirror_right { 1.0 - 0.02 / aspect } else { crate::laps::panel_rect(aspect).0 - 0.012 / aspect };
                             }
                         }
                         if let (Some(p), Some(td)) = (opts.pits.as_ref(), opts.track_drive.as_ref()) {

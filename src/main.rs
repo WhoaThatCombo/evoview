@@ -2063,7 +2063,8 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
                 }
                 d
             }),
-            tv: Some(cams::TvDirector::new(cams::load_tv(pkg, track))),
+            // (none: the TV view is the chase one)
+            tv: Some(cams::load_tv(pkg, track)).filter(|c| !c.is_empty()).map(cams::TvDirector::new),
             car_id: Some(car_id.to_string()),
             track_id: Some(track.to_string()),
             freeroam: roam,

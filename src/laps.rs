@@ -990,6 +990,9 @@ pub struct Session {
     /// the leaderboard: on by its key, and for a while after each lap
     pub board_on: bool,
     pub board_t: f32,
+    /// the lap panel at the top left: a left-hand-drive cockpit's mirror is
+    /// at the top right (render.rs)
+    pub left: bool,
     /// the AI's rows (another agent's race order), drawn instead of the
     /// personal history when not empty
     pub others: Vec<Entry>,
@@ -1019,7 +1022,7 @@ impl Session {
         let save = save || crate::envc::var_os("EVOVIEW_LAPS_FILE").is_some();
         // EVOVIEW_LAPS_BOARD=1: the leaderboard up from the start (captures)
         let board_on = crate::envc::var_os("EVOVIEW_LAPS_BOARD").is_some();
-        Some(Session { track: tt, timer, store, key, save, board_on, board_t: f32::INFINITY, others: Vec::new(), ai_timers: Vec::new() })
+        Some(Session { track: tt, timer, store, key, save, board_on, board_t: f32::INFINITY, left: false, others: Vec::new(), ai_timers: Vec::new() })
     }
 
     /// After the car's physics step.
@@ -1193,7 +1196,10 @@ impl Session {
         use crate::hud::{theme as t, Weight};
         let tm = &self.timer;
         let u = |v: f32| v / aspect;
-        let (x, y, w, h) = panel_rect(aspect);
+        let (mut x, y, w, h) = panel_rect(aspect);
+        if self.left {
+            x = u(0.02);
+        }
         hud.panel(x, y, w, h, 10.0, t::glass(), t::line(0.45));
         let pad = 0.013;
         let (ix, iy, iw) = (x + u(pad), y + pad, w - u(pad) * 2.0);
@@ -1314,13 +1320,14 @@ impl Session {
         if self.board_on || self.board_t < BOARD_SECS {
             let a = if self.board_on { 1.0 } else { ((BOARD_SECS - self.board_t) / 0.5).clamp(0.0, 1.0) };
             let (title, rows) = self.board();
-            draw_board(hud, &title, &rows, aspect, a);
+            draw_board(hud, &title, &rows, aspect, a, if self.left { y + h + 0.015 } else { 0.025 });
         }
     }
 }
 
-/// The leaderboard, top left: position, driver, best, last, gap, laps.
-pub fn draw_board(hud: &mut crate::hud::Hud, title: &str, rows: &[Entry], aspect: f32, a: f32) {
+/// The leaderboard at the left, from `y` down: position, driver, best, last,
+/// gap, laps.
+pub fn draw_board(hud: &mut crate::hud::Hud, title: &str, rows: &[Entry], aspect: f32, a: f32, y: f32) {
     use crate::hud::{theme as t, Weight};
     let u = |v: f32| v / aspect;
     let fs = 0.0125;
@@ -1328,7 +1335,7 @@ pub fn draw_board(hud: &mut crate::hud::Hud, title: &str, rows: &[Entry], aspect
     let pad = 0.013;
     let w = u(0.5);
     let h = pad * 2.0 + hud.line_h(fs) + 0.006 + lh * (rows.len().max(1) + 1) as f32;
-    let (x, y) = (u(0.02), 0.025);
+    let x = u(0.02);
     hud.panel(x, y, w, h, 10.0, t::panel(0.6 * a), t::line(0.45 * a));
     let (ix, iw) = (x + u(pad), w - u(pad) * 2.0);
     hud.label(title, ix, y + pad, fs, Weight::Semibold, t::fg(a));

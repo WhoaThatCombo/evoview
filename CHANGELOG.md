@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### TV cameras, the lap panel in the cockpit
+
+`src/cams.rs`, `src/laps.rs`, `src/render.rs`, `src/main.rs`.
+
+- Spa's TV cameras are stored 100 m below its road and looked up at the car
+  from under the ground. They are levelled with the racing line now, as the
+  lap line already was.
+- AC1 tracks use their own TV cameras (data/cameras.ini). A track with none
+  shows the chase view instead of an empty field.
+- In a left-hand-drive cockpit the lap panel is at the top left: it covered
+  the mirror.
+
 ### Power lines
 
 `src/taa.wgsl`, `src/taa.rs`.
