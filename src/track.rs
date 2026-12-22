@@ -1311,7 +1311,7 @@ pub struct TrackMatUniform {
     /// strength), zw unused
     pub ao: [f32; 4],
     /// x Detail_UseDetailMasks (the Detail tint fades by the layers' detail
-    /// masks, not by the base weight), yzw unused
+    /// masks, not by the base weight), y the colour's alpha, zw wetness
     pub dmask: [f32; 4],
 }
 
@@ -1513,6 +1513,27 @@ impl TrackMatUniform {
         // windows) was drawn fully opaque. Blended materials only - a
         // cutout's coverage stays its map's.
         u.dmask[1] = if matches!(blend, Blend::Alpha) && !pigment && !road_tx { tint[3].clamp(0.0, 1.0) } else { 1.0 };
+        // Rain (track.wgsl shade): dmask.z < 0 is the road's own water,
+        // anything else the game's generic wetness: z Wetness_Porosity, w
+        // Wetness_MinimumRoughness and Wetness_UpwardsImportance in 1/255ths,
+        // + 65536 for Wetness_HasPuddles. All default to 0 (material
+        // constants of the Imola capture); Hydrophobic stays dry (z = 9).
+        // AC1 materials carry none of it: the road's, but for soft ground.
+        let ac1 = p("ac1", 0.0) > 0.5;
+        let soft = ["grass", "gras", "erba", "terrain", "sand", "gravel", "dirt"].iter().any(|k| file.contains(k));
+        if shader.starts_with("dynamictrack") || road_tx || (ac1 && !soft) {
+            u.dmask[2] = -1.0;
+        } else if p("Wetness_Hydrophobic", 0.0) > 0.5 {
+            u.dmask[2] = 9.0;
+        } else {
+            let (por, rough) = if ac1 { (0.6, 0.25) } else { (0.0, 0.0) };
+            u.dmask[2] = p("Wetness_Porosity", por).clamp(0.0, 1.0);
+            let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round();
+            u.dmask[3] = b(p("Wetness_MinimumRoughness", rough)) + 256.0 * b(p("Wetness_UpwardsImportance", 0.0))
+                + if p("Wetness_HasPuddles", 0.0) > 0.5 { 65536.0 } else { 0.0 };
+        }
+        // bits 17..20 of w: GlobalIllumination_SpecularOcclusion in 1/15ths
+        u.dmask[3] += 131072.0 * (p("GlobalIllumination_SpecularOcclusion", 0.0).clamp(0.0, 1.0) * 15.0).round();
         if !m.has(&["Base_Roughness", "Roughness"]) {
             w("TR14", "no roughness (0.8)".into());
         }
@@ -4132,6 +4153,21 @@ impl TrackRender {
                 first.update(queue, eye, radius, s, view);
             });
         }
+    }
+
+    /// The light a white puff of smoke, dust or spray scatters outdoors, in
+    /// the game's units: half the sun over pi (a sphere's worth of facings)
+    /// plus the open sky's mean and what the ground sends back up.
+    pub fn puff_light(&self) -> glam::Vec3 {
+        use std::f32::consts::PI;
+        let timed = crate::sky::active();
+        let sky = crate::sky::block();
+        let d = if timed { crate::sky::now().sun } else { self.sun_dir };
+        let sun = glam::Vec3::new(sky[1][0], 0.94 * sky[1][1], 0.84 * sky[1][2]) * (self.sun_e * sky[0][3]);
+        let r = crate::skyamb::rows(d, crate::rain::rain())[0];
+        let amb = glam::Vec3::new(r[0], r[1], r[2]) * (0.886_227 / PI);
+        let ground = (sun * d.y.max(0.0) / PI + amb) * 0.1 * 0.5;
+        sun * (0.5 / PI) + amb + ground
     }
 
     /// The grass materials' distance fade (track.wgsl shade, frame.misc.zw):

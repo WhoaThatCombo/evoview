@@ -316,6 +316,7 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
     // AC1's own depth mode 1 (no depth write: decals laid on a surface)
     // needs nothing here: blended materials do not write depth anyway.
     let name = m.name.display().into_owned();
+    params.insert("ac1".into(), 1.0);
     MaterialEntry {
         file: format!("{name}.material"),
         path: path.to_lowercase(),

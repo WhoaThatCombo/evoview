@@ -25,7 +25,7 @@ const DASH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// game's units; scaled to ours by eye.
 const FLAME_GAIN: f32 = 40.0;
 /// Smoke / dust are lit by the studio's ambient; their basecolour * this.
-const SMOKE_LIGHT: f32 = 0.55;
+pub const SMOKE_LIGHT: f32 = 0.55;
 // 5 cars smoking in a replay or donut overran 4096: the cars uploaded last had no smoke
 const MAX_PARTICLES: usize = 32768;
 

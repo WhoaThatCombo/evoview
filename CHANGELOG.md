@@ -2,10 +2,10 @@
 
 ## Unreleased — accuracy and provenance pass
 
-### Eifel starts somewhere sensible, readable driving panels
+### Time of day grade, rain and spray
 
-`src/freeroam.rs`, `src/trackdrive.rs`, `src/main.rs`, `src/hud.rs`,
-`src/cluster.rs`, `src/aids.rs`, `src/laps.rs`.
+`src/grade.rs`, `src/sky.rs`, `src/track.rs`, `src/track.wgsl`, `src/fx.wgsl`,
+`src/render.rs`.
 
 - The colour grade follows the sun: the game's white balance, tint, gamma and
   gain curves re-bake the grading LUT as the time of day moves (it was fixed at
@@ -14,6 +14,19 @@
 - Grass lit from behind uses the game's own formula: the pigmented colour is
   clamped, so verges no longer turn into flat yellow patches in the afternoon.
 - Driving panels are more opaque, readable over bright clouds.
+- Rain on anything but the road follows the game's own wetness (Porosity,
+  MinimumRoughness, UpwardsImportance, HasPuddles, Hydrophobic): puddles on
+  grass looked like patches of snow. Trees and grass now get wet too.
+- Smoke, dust and spray are lit by the scene's sun and sky. They had a fixed
+  strength from the old look, so spray glowed blue and its drops were white.
+- Rough surfaces reflect the sky's real colour at that hour instead of a fixed
+  pale grey, dimmed as the game does (GlobalIllumination_SpecularOcclusion).
+
+### Eifel starts somewhere sensible, readable driving panels
+
+`src/freeroam.rs`, `src/trackdrive.rs`, `src/main.rs`, `src/hud.rs`,
+`src/cluster.rs`, `src/aids.rs`, `src/laps.rs`.
+
 - Eifel has no racing line, so the car started at 0,0,0: on a roof. It now
   starts at the first place of the game's own freeroam_spawns.table (the
   Touristenfahrten car park), free roam is on there by itself, and Esc >

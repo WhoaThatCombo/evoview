@@ -197,6 +197,15 @@ fn particle_colour(in: POut) -> vec4<f32> {
     return vec4<f32>(col, clamp(a, 0.0, 1.0));
 }
 
+/// The light on a puff: outdoors the sun and sky's (render.rs, fx[63].z in
+/// the colour of fx[21..23].w), in the studio its ambient.
+fn puff_light() -> vec3<f32> {
+    if (camera.fx[63].z > 0.0) {
+        return camera.fx[63].z * vec3<f32>(camera.fx[21].w, camera.fx[22].w, camera.fx[23].w);
+    }
+    return vec3<f32>(camera.fx[0].x);
+}
+
 /// Smoke and dust outdoors with a normal map: the sun across the puff's
 /// relief, a soft wrap around 1 (0.6 shaded .. 1.4 lit) so the mean stays.
 fn sun_shade(in: POut) -> f32 {
@@ -218,7 +227,7 @@ fn fs_particle(in: POut) -> @location(0) vec4<f32> {
     }
     // fx[63].z > 0: outdoors, the sky's light on smoke (render.rs) instead
     // of the studio ambient - at track exposure that read pitch black
-    let amb = select(camera.fx[0].x, camera.fx[63].z, camera.fx[63].z > 0.0);
+    let amb = puff_light();
     let lit = c.rgb * pmat.maps.z * amb * sun_shade(in);
     // water with no scene copy to refract: its transmitted share shows the
     // scene through unbent, which is the lit share at that much less alpha
@@ -249,7 +258,7 @@ fn fs_particle_soft(in: POut) -> @location(0) vec4<f32> {
         let e = c.rgb * pmat.base.w * pmat.maps.z * c.a * f;
         return vec4<f32>(tonemap(e), 0.0);
     }
-    let amb = select(camera.fx[0].x, camera.fx[63].z, camera.fx[63].z > 0.0);
+    let amb = puff_light();
     let lit = c.rgb * pmat.maps.z * amb * sun_shade(in);
     return vec4<f32>(tonemap(lit * pmat.refr.y), min(c.a * f * pmat.refr.z, 1.0) * (1.0 - pmat.fade.y));
 }
@@ -273,7 +282,7 @@ fn fs_particle_soft_half(in: POut) -> @location(0) vec4<f32> {
         let e = c.rgb * pmat.base.w * pmat.maps.z * c.a * f;
         return vec4<f32>(tonemap(e), 0.0);
     }
-    let amb = select(camera.fx[0].x, camera.fx[63].z, camera.fx[63].z > 0.0);
+    let amb = puff_light();
     let lit = c.rgb * pmat.maps.z * amb * sun_shade(in);
     // Water (Refraction_Transmission, fade.y): that share of the spray is
     // the scene behind it bent by its normal map, tinted a little by the

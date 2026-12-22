@@ -1218,6 +1218,8 @@ fn iv_irradiance_game(p: vec3<f32>, ng: vec3<f32>, n: vec3<f32>, boost: f32) -> 
     return max(eb + (ed - eb) * boost, vec3<f32>(0.0)) * (1.0 / PI);
 }
 
+const LUM709 = vec3<f32>(0.2127, 0.7152, 0.0722);
+
 /// Open-sky irradiance / pi for normal `n` (03870fb0's skySH branch), with a
 /// grass-and-tarmac floor bouncing the sky back up.
 fn amb_fallback(n: vec3<f32>) -> vec3<f32> {
@@ -2024,7 +2026,22 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
     }
     var s = surface(in, ng);
     // rain: darker, glossier, puddles on the flat (wet_amount)
-    let wa = wet_amount(in.world, ng, kind);
+    var wa = vec2<f32>(0.0);
+    if (mat.dmask.z < 0.0) {
+        wa = wet_amount(in.world, ng, kind);
+    } else if (frame.wet.x > 0.0 && mat.dmask.z < 8.0) {
+        // The game's generic wetness (UberMaterial 035578c0, Grass 0350dcb0):
+        // the colour toward its square by the porosity, the roughness capped
+        // at the material's minimum + 0.2, puddles only where it asks
+        let pk = u32(mat.dmask.w + 0.5);
+        let up = mix(1.0, ng.y, f32((pk >> 8u) & 255u) / 255.0);
+        let w = max(frame.wet.x * up, 0.0);
+        let pud = select(0.0, wet_amount(in.world, ng, 0.0).y, (pk & 65536u) != 0u);
+        s.albedo = mix(s.albedo, s.albedo * s.albedo, clamp(w * 14.28571, 0.0, 1.0) * mat.dmask.z);
+        let rmin = min(s.rough, min(f32(pk & 255u) / 255.0 + 0.2, 1.0));
+        s.rough = mix(s.rough, mix(rmin, 0.1, pud), clamp((w - 0.2) * 1.25, 0.0, 1.0));
+        s.n_ts = mix(s.n_ts, vec3<f32>(0.0, 0.0, 1.0), pud);
+    }
     if (wa.x > 0.0) {
         s.albedo = s.albedo * mix(1.0, mix(0.85, 0.5, s.rough), wa.x);
         s.rough = mix(s.rough, mix(0.32, 0.12, s.rough), wa.x);
@@ -2172,13 +2189,25 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         // ambient specular: the sky, occluded by how much sky the volume sees
         let rr = reflect(-v, n);
         let rd = normalize(vec3<f32>(rr.x, max(rr.y, 0.02), rr.z));
-        let sky_occ = clamp(dot(amb, vec3<f32>(0.333)) / max(frame.haze.w * 0.45, 1e-3), 0.1, 1.0);
+        var sky_occ = clamp(dot(amb, vec3<f32>(0.333)) / max(frame.haze.w * 0.45, 1e-3), 0.1, 1.0);
         let so = clamp(pow(nov + s.ao, exp2(-16.0 * r * r - 1.0)) - 1.0 + s.ao, 0.0, 1.0);
         // A rough surface sees a blurred sky, not the sharp blue overhead:
         // fade toward the hemisphere average (mostly the pale horizon band)
         // or every matte road and roof picks up a blue cast.
         // (constant hemisphere average: one sky evaluation per pixel, not three)
-        let sky_avg = vec3<f32>(0.52, 0.55, 0.58) * frame.haze.w;
+        var sky_avg = vec3<f32>(0.52, 0.55, 0.58) * frame.haze.w;
+        if (game_l) {
+            // the game samples its sky cube, blurred by the roughness: the
+            // sky's own harmonics toward the reflection are its blurriest
+            // level, right at any hour and weather. How much of the sky the
+            // point sees (the game's local probes): its irradiance against
+            // the open sky's; then GlobalIllumination_SpecularOcclusion,
+            // which fades the reflection where the diffuse is near black.
+            sky_avg = amb_fallback(rd);
+            sky_occ = clamp(2.0 * dot(amb, LUM709) / max(dot(amb_fallback(n), LUM709) * -frame.misc.x, 1e-5), 0.1, 1.0);
+            let lit = clamp(dot(s.albedo * amb, LUM709) * s.ao * 64.0, 0.0, 1.0);
+            sky_occ = sky_occ * (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
+        }
         let rk = clamp(r * 1.2, 0.0, 1.0);
         var env_c = sky_avg;
         if (rk < 0.98) {

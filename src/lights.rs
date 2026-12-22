@@ -533,7 +533,7 @@ pub const MAX_SPOTS: usize = 4;
 ///   4..8   reflector intensity per function (19 + pad)
 ///   9..13  glass intensity per function
 ///   14..20 LED intensity (26)
-///   21..46 LED colour (26)
+///   21..46 LED colour (26); w of 21..23: colour of the light on smoke
 ///   47..58 spots: 4 x (pos + radius, dir + cos outer, colour * I + cos inner)
 ///   59 dirt dust colour + roughness
 ///   60 dirt dust darker colour + darkening factor
