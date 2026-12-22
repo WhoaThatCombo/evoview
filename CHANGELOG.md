@@ -30,7 +30,8 @@
   top of each other.
 - The page itself is laid out properly: flex rows and columns, the engine's
   border-box sizes, transforms, clip paths, image and gradient masks,
-  gradients, borders, key-frame animations, stacking order. Letters have their
+  gradients, borders, outlined digits, key-frame animations, stacking order.
+  Letters have their
   true size (they were up to 20 % too small) and Windows' line metrics, and
   colours blend as the page's sRGB values like in a browser.
 - The car's performance mode sets the page's (and the mode buttons' lamps, LED

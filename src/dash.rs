@@ -137,7 +137,17 @@ pub fn parse_html(src: &str) -> Node {
             continue;
         }
         if rest.starts_with('<') {
-            let Some(end) = rest.find('>') else { break };
+            // (a `>` inside an attribute's quotes is a comparison)
+            let mut quote = None;
+            let Some(end) = rest.bytes().position(|b| {
+                match quote {
+                    Some(q) if q == b => quote = None,
+                    Some(_) => {}
+                    None if matches!(b, b'"' | b'\'') && !rest.starts_with("<!") => quote = Some(b),
+                    None => return b == b'>',
+                }
+                false
+            }) else { break };
             let inner = &rest[1..end];
             i += end + 1;
             if inner.starts_with('!') || inner.starts_with('?') {
@@ -344,9 +354,23 @@ impl Page {
         self.faces.get(face).map_or((0.9, 0.2, 0.0), |f| f.metrics)
     }
 
+    /// The face that has `c`: this one, else the fallback (a font of
+    /// numerals has no point or per cent sign).
+    pub fn face_for(&self, face: usize, c: char) -> usize {
+        use ab_glyph::Font;
+        let has = |f: &Face| f.font.glyph_id(c).0 != 0;
+        if c == '\u{a0}' || c == ' ' || self.faces.get(face).map_or(true, has) {
+            return face;
+        }
+        let want = self.faces[face].weight;
+        let k = self.face(FALLBACK, want, false).0;
+        if has(&self.faces[k]) { k } else { face }
+    }
+
     /// a character's advance at font size 1
     pub fn advance(&self, face: usize, c: char) -> f32 {
-        let Some(f) = self.faces.get(face) else { return 0.5 };
+        let c = if c == '\u{a0}' { ' ' } else { c };
+        let Some(f) = self.faces.get(self.face_for(face, c)) else { return 0.5 };
         f.adv.get(c as usize).copied().unwrap_or_else(|| crate::dashlay::face_advance(&f.font, c))
     }
 
@@ -1146,7 +1170,7 @@ mod tests {
     fn a_page_runs_its_own_script() {
         let p = page(r#"<html><body data-bind-car="CarDisplay.process({{ModelCurrentCar}})">
               <div id="a" class="page"><div class="needle"></div><div class="bar"></div></div>
-              <div id="b" class="page"><b data-bind-value="ksUI.formatTime({{ModelCurrentCar.current_lap_time_ms}}, false)"></b></div></body></html>"#,
+              <div id="b" class="page"><b data-bind-class-toggle="late:{{ModelCurrentCar.rpm}} > 1" data-bind-value="ksUI.formatTime({{ModelCurrentCar.current_lap_time_ms}}, false)"></b></div></body></html>"#,
             ".page { display: none; } [data-page=a] #a { display: block; } .needle { position: absolute; left: 10px; top: 20px; width: 4px; height: 2px; background-color: #f00; transform-origin: 0 0; }
              .bar { position: absolute; width: 50px; height: 5px; background-color: rgba(0, 255, 0, 0.5); } .low-fuel .bar { background-color: blue; }",
             "const eDisplayPages = { a: 'a', b: 'b' };

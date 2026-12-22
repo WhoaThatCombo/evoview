@@ -351,10 +351,11 @@ impl DashGpu {
             let Draw::Run(r) = d else { continue };
             let zoom = (r.m[0] * r.m[3] - r.m[1] * r.m[2]).abs().sqrt() * k.0.max(k.1);
             let q = (r.size * zoom * 2.0).round().clamp(2.0, 2400.0) as u32;
-            let Some(f) = page.faces.get(r.font) else { slots.push(Vec::new()); continue };
             let mut v = Vec::new();
             for c in r.text.chars() {
-                v.push((Some(s.atlas.glyph(queue, &f.font, r.font, q, c)?), q as f32 * 0.5));
+                let k = page.face_for(r.font, c);
+                let Some(f) = page.faces.get(k) else { continue };
+                v.push((Some(s.atlas.glyph(queue, &f.font, k, q, if c == '\u{a0}' { ' ' } else { c })?), q as f32 * 0.5));
             }
             slots.push(v);
         }
@@ -555,8 +556,20 @@ mod tests {
                     queue.submit([enc.finish()]);
                 }
                 let each = t1.elapsed().as_secs_f64() * 1e3 / 60.0;
+                let (mut tj, mut tl) = (0.0, 0.0);
+                for i in 1..=60 {
+                    let s2 = FxState { rpm: st.rpm + i as f32 * 7.0, speed_mps: st.speed_mps + i as f32 * 0.05, time: 1.0 + i as f32 / 60.0, ..st };
+                    let l = s.live.as_mut().unwrap();
+                    let a = std::time::Instant::now();
+                    l.step(p, &s2, 7000.0, 7500.0);
+                    let b = std::time::Instant::now();
+                    l.draw(p, &s2);
+                    tj += (b - a).as_secs_f64() * 1e3 / 60.0;
+                    tl += b.elapsed().as_secs_f64() * 1e3 / 60.0;
+                }
+                log.push_str(&format!("\tscript {tj:.3} ms, layout {tl:.3} ms\t"));
                 let mut enc = device.create_command_encoder(&Default::default());
-                gpu.draw(&device, &queue, &mut enc, &mut s, p, &FxState { time: 1.5, ..st }, 7000.0, 7500.0, true);
+                gpu.draw(&device, &queue, &mut enc, &mut s, p, &FxState { time: 2.5, ..st }, 7000.0, 7500.0, true);
                 queue.submit([enc.finish()]);
                 let (w, h, px) = crate::fxgpu::read_rgba(&device, &queue, &t);
                 let base = p.html_path.replace('\\', "/").rsplit('/').next().unwrap().replace(".html", "");

@@ -111,6 +111,7 @@ struct Style {
     keep: bool,
     visible: bool,
     shadow: Option<Rc<Vec<(f32, f32, f32, [f32; 4])>>>,
+    stroke: ([f32; 4], f32),
 }
 
 struct Run {
@@ -177,6 +178,8 @@ impl Lay<'_> {
             if let Some((w, k)) = c.white { s.wrap = w; s.keep = k; }
             if let Some(x) = c.visible { s.visible = x; }
             if let Some(x) = &c.shadow { s.shadow = Some(x.clone()); }
+            if let Some(x) = c.text_stroke.0 { s.stroke.0 = x; }
+            if let Some(x) = c.text_stroke.1 { s.stroke.1 = x; }
             self.b[i as usize].st = Some(Rc::new(s));
         } else {
             self.b[i as usize].st = Some(up.clone());
@@ -505,7 +508,8 @@ impl Lay<'_> {
     }
 
     fn flex(&mut self, _i: El, c: &Css, kids: &[El], o: (f32, f32), cw: Option<f32>, ch: Option<f32>) -> (f32, f32) {
-        struct It { e: El, main: f32, cross: f32, m: [f32; 4], auto: [bool; 4], css: Rc<Css> }
+        // `least`: what an item keeps however little room there is
+        struct It { e: El, least: f32, main: f32, cross: f32, m: [f32; 4], auto: [bool; 4], css: Rc<Css> }
         let col = c.column;
         let (room, croom) = if col { (ch, cw) } else { (cw, ch) };
         let pct_w = cw.unwrap_or(0.0);
@@ -533,12 +537,17 @@ impl Lay<'_> {
             }
             let b = &self.b[e as usize];
             let (mut main, cross) = if col { (b.h, b.w) } else { (b.w, b.h) };
+            let least = match (col, ec.h.is_some(), ec.w.is_some()) {
+                (true, true, _) => 0.0,
+                (true, ..) => main,
+                (_, _, own) => { let l = self.min_width(e) + pad; if own { l.min(main) } else { l } }
+            };
             if let Some(l) = ec.basis {
                 if l.pct == 0.0 || room.is_some() {
                     main = l.of(room.unwrap_or(0.0), em) + if ec.border_box { 0.0 } else if col { padv } else { pad };
                 }
             }
-            it.push(It { e, main, cross, m, auto, css: ec });
+            it.push(It { e, least, main, cross, m, auto, css: ec });
         }
         let (a, z) = if col { (0, 2) } else { (3, 1) };
         let (ca, cz) = if col { (3, 1) } else { (0, 2) };
@@ -569,13 +578,10 @@ impl Lay<'_> {
                 for k in l.clone() {
                     let old = it[k].main;
                     if free > 0.0 && grow > 0.0 {
-                        it[k].main += free * it[k].css.grow / grow.max(1.0);
+                        it[k].main = (it[k].main + free * it[k].css.grow / grow.max(1.0)).max(it[k].least);
                     } else if free < -0.01 && shrink > 0.0 {
-                        let least = if col { if is_text(self.d, it[k].e) || it[k].css.h.is_none() { it[k].main } else { 0.0 } } else {
-                            let least = self.min_width(it[k].e);
-                            if it[k].css.w.is_some() { least.min(it[k].main) } else { least }
-                        };
-                        it[k].main = (it[k].main + free * it[k].css.shrink * it[k].main / shrink).max(least).min(it[k].main);
+                        let was = it[k].main;
+                        it[k].main = (was + free * it[k].css.shrink * was / shrink).max(it[k].least.min(was));
                     }
                     if it[k].main != old {
                         let (e, m) = (it[k].e, it[k].main);
@@ -861,8 +867,8 @@ impl Lay<'_> {
             // pictures start inside the border
             let (bx, by) = (c.border[3].0, c.border[0].0);
             let (pw, ph) = (w - bx - c.border[1].0, h - by - c.border[2].0);
-            match &c.back.paint {
-                Some(Paint::Image(k)) => {
+            for paint in c.under.iter().chain(&c.back.paint) { match paint {
+                Paint::Image(k) => {
                     let (iw, ih) = self.page.images[*k].size();
                     let (x, y, sw, sh) = self.layer(&c.back, pw, ph, em, iw, ih);
                     let (x, y) = (x + bx, y + by);
@@ -877,15 +883,14 @@ impl Lay<'_> {
                         out.push(Draw::Shape(Box::new(s)));
                     }
                 }
-                Some(Paint::Grad(g)) => {
+                Paint::Grad(g) => {
                     let mut s = shape(rounded(0.0, 0.0, w, h, round), [1.0; 4]);
                     s.grad = self.grad(g, w, h, em, m);
                     if s.grad.is_some() {
                         out.push(Draw::Shape(Box::new(s)));
                     }
                 }
-                None => {}
-            }
+            } }
             if c.border.iter().any(|b| b.0 > 0.0 && b.1[3] > 0.0) {
                 let bw = [c.border[0].0, c.border[1].0, c.border[2].0, c.border[3].0];
                 let outer = corners(0.0, 0.0, w, h, round);
@@ -956,7 +961,12 @@ impl Lay<'_> {
                     items[cur].draws.push(run(x.0, x.1, x.3));
                 }
             }
-            items[cur].draws.push(run(0.0, 0.0, s.color));
+            if s.color[3] > 0.0 {
+                items[cur].draws.push(run(0.0, 0.0, s.color));
+            }
+            if s.stroke.1 > 0.0 && s.stroke.0[3] > 0.0 {
+                self.outline(r, &s, m, &look, a, &mut items[cur].draws);
+            }
         }
         if c.hidden && !body {
             self.clip_to(&mut look, m, &[rounded(0.0, 0.0, w, h, round)]);
@@ -973,6 +983,43 @@ impl Lay<'_> {
                 // text that is a flex item
                 self.paint(e, m, &look, alpha, items, cur);
             }
+        }
+    }
+
+    /// The letters' outlines as thin quads (hollow gear digits).
+    fn outline(&self, r: &Run, s: &Style, m: &M, look: &Look, alpha: f32, out: &mut Vec<Draw>) {
+        let color = [s.stroke.0[0], s.stroke.0[1], s.stroke.0[2], s.stroke.0[3] * alpha];
+        let half = s.stroke.1 / 2.0;
+        let mut pen = r.x;
+        for c in r.text.chars() {
+            if let Some(f) = self.page.faces.get(self.page.face_for(s.font, c)) {
+                let k = r.size / f.font.units_per_em().unwrap_or(1000.0);
+                let at = |p: ab_glyph::Point| (pen + p.x * k, r.y - p.y * k);
+                let curves = f.font.outline(f.font.glyph_id(c)).map_or(Vec::new(), |o| o.curves);
+                for q in curves {
+                    use ab_glyph::OutlineCurve::*;
+                    let p: Poly = match q {
+                        Line(a, b) => vec![at(a), at(b)],
+                        Quad(a, b, c) => (0..=6).map(|i| { let t = i as f32 / 6.0; let (a, b, c) = (at(a), at(b), at(c)); let u = 1.0 - t;
+                            (u * u * a.0 + 2.0 * u * t * b.0 + t * t * c.0, u * u * a.1 + 2.0 * u * t * b.1 + t * t * c.1) }).collect(),
+                        Cubic(a, b, c, d) => (0..=8).map(|i| { let t = i as f32 / 8.0; let (a, b, c, d) = (at(a), at(b), at(c), at(d)); let u = 1.0 - t;
+                            let f = |a: f32, b: f32, c: f32, d: f32| u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d;
+                            (f(a.0, b.0, c.0, d.0), f(a.1, b.1, c.1, d.1)) }).collect(),
+                    };
+                    for w in p.windows(2) {
+                        let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+                        let l = dx.hypot(dy);
+                        if l > 1e-3 {
+                            // a little longer than the piece: closes the corners
+                            let (ux, uy) = (dx / l * half, dy / l * half);
+                            let (e0, e1) = ((w[0].0 - ux, w[0].1 - uy), (w[1].0 + ux, w[1].1 + uy));
+                            out.push(Draw::Shape(Box::new(Shape { m: *m, pts: vec![(e0.0 - uy, e0.1 + ux), (e1.0 - uy, e1.1 + ux), (e1.0 + uy, e1.1 - ux), (e0.0 + uy, e0.1 - ux)],
+                                img: None, uv: (0.0, 0.0, 0.0, 0.0), repeat: false, grad: None, color, look: look.clone() })));
+                        }
+                    }
+                }
+            }
+            pen += self.page.advance(s.font, c) * r.size + s.spacing * r.size / s.size.max(1e-3);
         }
     }
 
@@ -1177,7 +1224,7 @@ pub fn draw_list(page: &Page, d: &Dom, css: &mut dyn FnMut(El) -> Rc<Css>) -> Ve
     let (font, lean) = page.face("", 400, false);
     let st = Rc::new(Style {
         color: [0.0, 0.0, 0.0, 1.0], size: 16.0, family: Rc::from(""), weight: 400, italic: false, font, lean, spacing: 0.0,
-        line: None, align: 0, wrap: true, keep: false, visible: true, shadow: None,
+        line: None, align: 0, wrap: true, keep: false, visible: true, shadow: None, stroke: ([0.0; 4], 0.0),
     });
     l.prep(d.body, &st, css);
     if !l.shown(d.body) {

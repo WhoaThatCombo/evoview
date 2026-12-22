@@ -1098,9 +1098,13 @@ pub struct Css {
     /// wraps, keeps its spaces
     pub white: Option<(bool, bool)>,
     pub shadow: Option<Rc<Vec<(f32, f32, f32, [f32; 4])>>>,
+    /// an outline round the letters: colour, width in px
+    pub text_stroke: (Option<[f32; 4]>, Option<f32>),
     pub fit: bool,
     pub bg: [f32; 4],
     pub back: Layer,
+    /// a second picture, under the first and placed like it
+    pub under: Option<Paint>,
     pub mask: Layer,
     pub clip: Option<Rc<Clip>>,
     pub opacity: f32,
@@ -1132,8 +1136,8 @@ impl Css {
             border_box: true, column: false, wrap: false, justify: Just::Start, align: Just::Stretch, align_self: None,
             grow: 0.0, shrink: 1.0, basis: None, color: None, font_size: None, family: None,
             weight: if matches!(tag, "b" | "strong") { Some(700) } else { None }, italic: None,
-            spacing: None, line: None, text_align: None, white: None, shadow: None, fit: false, bg: [0.0; 4],
-            back: l.clone(), mask: l, clip: None, opacity: 1.0, visible: None, hidden: false, z: None, tf: None,
+            spacing: None, line: None, text_align: None, white: None, shadow: None, text_stroke: (None, None), fit: false, bg: [0.0; 4],
+            back: l.clone(), under: None, mask: l, clip: None, opacity: 1.0, visible: None, hidden: false, z: None, tf: None,
             origin: (Len::pct(0.5), Len::pct(0.5)), filter: (1.0, 1.0, 0.0), anim: None, wipe: None, fill: None, stroke: None,
             content: None, blend: 0,
         }
@@ -1259,6 +1263,8 @@ impl Css {
                     Some((*n.first()?, *n.get(1)?, n.get(2).copied().unwrap_or(0.0), c))
                 }).collect()))
             },
+            "text-stroke-color" | "-webkit-text-stroke-color" => if let Some(c) = parse_color(v) { self.text_stroke.0 = Some(c) },
+            "text-stroke-width" | "-webkit-text-stroke-width" => if let Some(x) = l(v) { self.text_stroke.1 = Some(x.px) },
             "coh-font-fit-mode" => self.fit = matches!(v, "shrink" | "fit"),
             "background-color" => put!(self.bg, parse_color(v)),
             "background" | "background-image" => {
@@ -1267,7 +1273,9 @@ impl Css {
                     self.bg = parse_color(v).unwrap_or([0.0; 4]);
                     return;
                 }
-                self.back.paint = commas(v).into_iter().find_map(|x| paint(words(x).first()?, e));
+                let mut p = commas(v).into_iter().filter_map(|x| paint(words(x).first()?, e));
+                self.back.paint = p.next();
+                self.under = p.next();
             }
             "background-position" => put!((self.back.x, self.back.y), place(&words(commas(v)[0]), e)),
             "background-position-x" => put!(self.back.x, place(&[v, "0"], e).map(|p| p.0)),
