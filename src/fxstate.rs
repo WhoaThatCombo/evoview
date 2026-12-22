@@ -55,6 +55,24 @@ pub struct LapDash {
     pub last_is_best: bool,
 }
 
+/// The driven car's state behind its dash lamps (lights.rs led_values).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tell {
+    pub engine_live: bool,
+    pub abs_act: bool,
+    pub tc_act: bool,
+    /// the car has the aid, and it is switched off
+    pub abs_off: bool,
+    pub tc_off: bool,
+    pub launch: bool,
+    pub handbrake: bool,
+    pub fuel_l: f32,
+    pub drs: bool,
+    pub drs_open: bool,
+    /// slip ratio LF RF LR RR: + spinning, - locking
+    pub slip: [f32; 4],
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FxState {
     /// lap timing for the dash; None = no timing (the page's zeros)
@@ -69,6 +87,8 @@ pub struct FxState {
     /// the pit limiter is on (pits.rs): dash `.pitlimiter`, lights
     /// category 40, LED group 2
     pub pit_limiter: bool,
+    /// what the driven car's dash lamps tell (None: no car driven)
+    pub tell: Option<Tell>,
     pub brake: f32,
     pub throttle: f32,
     pub rpm: f32,
@@ -112,6 +132,7 @@ impl Default for FxState {
             brake_bias: None,
             tyre_bar: None,
             pit_limiter: false,
+            tell: None,
             brake: 0.0,
             throttle: 0.0,
             rpm: 0.0,

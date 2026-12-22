@@ -430,6 +430,14 @@ pub fn strongest(ls: &LightSystem, f: usize) -> (f32, f32) {
     best
 }
 
+/// Which LED (0 = Led_01) a LedMask red of `m` picks, by the game's own
+/// steps (03605230): 0.04 apart from 0.03, but the 13th at 0.50.
+/// shader.wgsl mode 5 does the same.
+pub fn led_of(m: f32) -> usize {
+    let i = if m < 0.03 { 0 } else if m < 0.4999 { ((m - 0.03) / 0.04) as usize + 1 } else { ((m - 0.5) / 0.04 + 1e-3) as usize + 13 };
+    i.min(25)
+}
+
 /// LED values for the state: (intensity, colour) per Led_01..Led_26, from
 /// the car's `.carledsystem`.
 pub fn led_values(fx: Option<&CarFx>, st: &FxState) -> [(f32, [f32; 3]); 26] {
@@ -468,8 +476,13 @@ pub fn led_values(fx: Option<&CarFx>, st: &FxState) -> [(f32, [f32; 3]); 26] {
     }
     let ignition = st.rpm > 0.0 || st.lights > 0;
     if ignition {
-        for l in sys.group(LED_IGNITION, 0) { set(l, true); }
-        if st.rpm <= 0.0 {
+        // Ignition 1 is the key turned and the engine not yet running (the
+        // sound's ignition input goes 0, 1, 2 likewise): the lamp test. The
+        // road cars light all their warnings on it and on engine_not_running
+        // alike, and kept them lit at speed. 0: any ignition (race cars).
+        let live = st.tell.map_or(st.rpm > 0.0, |t| t.engine_live);
+        for l in sys.group(LED_IGNITION, 0) { set(l, !live || l.threshold < 0.5); }
+        if !live {
             for l in sys.group(LED_ENGINE_OFF, 0) { set(l, true); }
         }
     }
@@ -503,6 +516,33 @@ pub fn led_values(fx: Option<&CarFx>, st: &FxState) -> [(f32, [f32; 3]); 26] {
     }
     if st.pit_limiter {
         for l in sys.group(LED_PIT, 0) { set(l, true); }
+    }
+    // the gear display: one list a gear, reverse, neutral, first ...
+    let g = (st.gear + 1).max(0) as usize;
+    if ignition {
+        for l in sys.group(LED_GEARBOX, g) { set(l, true); }
+    }
+    if let Some(t) = st.tell.filter(|_| ignition) {
+        for (group, on) in [(LED_ABS, t.abs_act), (LED_TC, t.tc_act), (LED_ABS_OFF, t.abs_off), (LED_TC_OFF, t.tc_off),
+                            (LED_LAUNCH, t.launch), (LED_HANDBRAKE, t.handbrake),
+                            (LED_DRS_AVAILABLE, t.drs), (LED_DRS_OPEN, t.drs_open)] {
+            if on {
+                for l in sys.group(group, 0) { set(l, true); }
+            }
+        }
+        // low fuel: at the threshold's litres or fewer
+        for l in sys.group(LED_FUEL, 0) {
+            if t.fuel_l <= l.threshold { set(l, true); }
+        }
+        // ⚠ the slip ratio stands in for the game's per-wheel slip / lock
+        for (k, s) in t.slip.iter().enumerate() {
+            for l in sys.group(LED_SLIP + k as u32, 0) {
+                if *s >= l.threshold.max(0.05) { set(l, true); }
+            }
+            for l in sys.group(LED_LOCK + k as u32, 0) {
+                if -*s >= l.threshold.max(0.05) { set(l, true); }
+            }
+        }
     }
     out
 }
@@ -794,4 +834,41 @@ fn emitter_share(fx: &CarFx, st: &FxState, f: usize) -> f32 {
 /// Initial light switch: `EVOVIEW_LIGHTS=<0..3>`, else off.
 pub fn initial_state() -> u32 {
     crate::fxstate::FxState::from_env().lights
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn led_mask_steps() {
+        // the artists' values are ten times the LED (10 = LED 1 ... 250)
+        for k in 0..=25usize {
+            assert_eq!(led_of(k as f32 * 10.0 / 255.0), k, "mask {}", k * 10);
+        }
+        assert_eq!(led_of(1.0), 25);
+        // the converter's: the middle of each band
+        for k in 0..=25usize {
+            assert_eq!(led_of((255.0 * (0.01 + 0.04 * k as f32)).round().min(253.0) / 255.0), k);
+        }
+    }
+
+    #[test]
+    fn warning_lamps_go_out_with_the_engine_running() {
+        let l = |led: u32, threshold: f32| LedInst { led, threshold, value_on: 1.0, color_on: [1.0; 4], ..Default::default() };
+        let mut sys = crate::fxdata::LedSystem::default();
+        sys.groups.insert(LED_IGNITION, vec![vec![l(1, 1.0), l(2, 0.0)]]);
+        sys.groups.insert(LED_ENGINE_OFF, vec![vec![l(3, 0.0)]]);
+        sys.groups.insert(LED_HANDBRAKE, vec![vec![l(4, 1.0)]]);
+        sys.groups.insert(LED_FUEL, vec![vec![l(5, 5.0)]]);
+        sys.groups.insert(LED_GEARBOX, vec![vec![l(6, 0.0)], vec![l(7, 0.0)], vec![l(8, 0.0)]]);
+        let fx = CarFx { led_sys: Some(sys), ..Default::default() };
+        let on = |st: &FxState| led_values(Some(&fx), st).iter().enumerate().filter(|v| v.1.0 > 0.0).map(|v| v.0).collect::<Vec<_>>();
+        let tell = crate::fxstate::Tell { engine_live: false, handbrake: true, fuel_l: 40.0, ..Default::default() };
+        // key on, engine off, neutral, handbrake up
+        assert_eq!(on(&FxState { lights: 1, gear: 0, tell: Some(tell), ..Default::default() }), [1, 2, 3, 4, 7]);
+        // driving off in first with 4 litres left
+        let tell = crate::fxstate::Tell { engine_live: true, fuel_l: 4.0, ..Default::default() };
+        assert_eq!(on(&FxState { rpm: 3000.0, gear: 1, tell: Some(tell), ..Default::default() }), [2, 5, 8]);
+    }
 }

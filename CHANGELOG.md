@@ -2,6 +2,20 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Dash lamps and screens
+
+`src/lights.rs`, `src/shader.wgsl`, `src/dash.rs`, `src/fxdata.rs`,
+`src/fxstate.rs`, `src/render.rs`.
+
+- LedMask is read by the game's own steps (03605230: the 13th is at 0.50, not
+  0.51). Every dash lamp past the 12th answered for its neighbour.
+- Road cars' warning lamps go out once the engine runs. The ignition lamps are
+  a lamp test (engine_not_running lists the same ones) and stayed on at speed.
+- New lamps: ABS / TC working and switched off, launch control, handbrake, low
+  fuel, DRS, the gear display, wheel slip and lock (by slip ratio, a guess).
+- Screens that open with a start-up logo go on to the page their script names
+  (Huracan STO, Temerario, Emira, A110, 695 Biposto): it never left.
+
 ### Tyre smoke, dust and spray by the game's own shader; neutral light in rain
 
 `src/fx.wgsl`, `src/fxdata.rs`, `src/fxgpu.rs`, `src/rain.rs`, `src/sky.rs`,

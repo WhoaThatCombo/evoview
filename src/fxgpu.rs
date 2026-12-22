@@ -1182,7 +1182,7 @@ impl FxGpu {
             if only.map_or(false, |o| o != k) {
                 continue;
             }
-            let body = crate::dash::body_state(st, &page.default_page, blink, shift, limiter);
+            let body = crate::dash::body_state(st, &page.default_page, &page.default_mode, blink, shift, limiter);
             let list = page.draw_list(st, &body);
             // the whole list: a bar that only changes width (rpm, throttle)
             // is a change too, and keying on the text alone froze it

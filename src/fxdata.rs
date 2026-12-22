@@ -324,6 +324,9 @@ pub const LED_RPM: u32 = 1;
 pub const LED_PIT: u32 = 2;
 pub const LED_LIMITER: u32 = 3;
 pub const LED_FUEL: u32 = 4;
+/// a wheel (LF RF LR RR) spinning / locking by more than its threshold
+pub const LED_SLIP: u32 = 5;
+pub const LED_LOCK: u32 = 11;
 pub const LED_ABS: u32 = 17;
 pub const LED_TC: u32 = 18;
 pub const LED_MAIN_STAGE: u32 = 19;
@@ -333,9 +336,14 @@ pub const LED_LEFT: u32 = 24;
 pub const LED_RIGHT: u32 = 25;
 pub const LED_WARNING: u32 = 26;
 pub const LED_IGNITION: u32 = 27;
+pub const LED_LAUNCH: u32 = 28;
+pub const LED_ABS_OFF: u32 = 29;
+pub const LED_TC_OFF: u32 = 32;
 pub const LED_ENGINE_OFF: u32 = 36;
 pub const LED_HANDBRAKE: u32 = 41;
 pub const LED_GEARBOX: u32 = 38;
+pub const LED_DRS_AVAILABLE: u32 = 52;
+pub const LED_DRS_OPEN: u32 = 53;
 
 #[derive(Clone, Debug, Default)]
 pub struct LedSystem {

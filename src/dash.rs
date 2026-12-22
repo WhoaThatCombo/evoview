@@ -444,7 +444,7 @@ pub struct BodyState {
     pub attrs: HashMap<String, String>,
 }
 
-pub fn body_state(st: &FxState, page: &str, blink_on: bool, shift_rpm: f32, limiter_rpm: f32) -> BodyState {
+pub fn body_state(st: &FxState, page: &str, mode: &str, blink_on: bool, shift_rpm: f32, limiter_rpm: f32) -> BodyState {
     let mut c: Vec<&str> = vec!["cardisplay", "loaded", "already-on", "skip-intro", "has-abs", "has-tc"];
     let ignition = st.rpm > 0.0 || st.lights > 0;
     if ignition {
@@ -475,7 +475,7 @@ pub fn body_state(st: &FxState, page: &str, blink_on: bool, shift_rpm: f32, limi
     }
     let mut attrs = HashMap::new();
     attrs.insert("data-page".into(), page.to_string());
-    attrs.insert("data-mode".into(), page.to_string());
+    attrs.insert("data-mode".into(), mode.to_string());
     BodyState { classes: c.into_iter().map(str::to_string).collect(), attrs }
 }
 
@@ -648,6 +648,9 @@ pub struct Page {
     sprite_fonts: HashMap<String, SpriteFont>,
     /// first `.page` id, what data-page selects
     pub default_page: String,
+    /// what data-mode selects (the car's performance mode); the page's name
+    /// on the pages written before the two were told apart
+    pub default_mode: String,
     /// bound elements, for --check
     pub bindings: Vec<String>,
     pub missing: Vec<String>,
@@ -829,7 +832,7 @@ impl Page {
         Page {
             html_path: String::new(), material, width, height, root: Node::default(), rules: Vec::new(),
             font_names: HashMap::new(), fonts: Vec::new(), image_ix: HashMap::new(), images,
-            sprite_fonts: HashMap::new(), default_page: "race".into(), bindings: Vec::new(), missing: Vec::new(),
+            sprite_fonts: HashMap::new(), default_page: "race".into(), default_mode: "race".into(), bindings: Vec::new(), missing: Vec::new(),
             undrawn: Vec::new(), style_cache: Default::default(), ac1: Some(std::sync::Arc::new(page)),
         }
     }
@@ -1120,6 +1123,44 @@ fn first_page(n: &Node) -> Option<String> {
     n.children.iter().find_map(first_page)
 }
 
+fn page_ids(n: &Node, out: &mut Vec<String>) {
+    if n.classes.iter().any(|c| c == "page") && !n.id.is_empty() {
+        out.push(n.id.clone());
+    }
+    n.children.iter().for_each(|c| page_ids(c, out));
+}
+
+/// The values of `const <name> = { key: "value", ... }` in a display script.
+fn js_values(js: &str, name: &str) -> Vec<(String, String)> {
+    let Some(body) = js.find(&format!("{name} =")).and_then(|i| js[i..].split_once('{')).and_then(|(_, b)| b.split_once('}')) else { return Vec::new() };
+    body.0.lines().flat_map(|l| l.split("//").next().unwrap_or("").split(',')).filter_map(|e| {
+        let (k, v) = e.split_once(':')?;
+        Some((k.trim().to_string(), v.trim().trim_matches(['"', '\'']).to_string()))
+    }).filter(|(k, v)| !k.is_empty() && !v.is_empty()).collect()
+}
+
+/// (page, mode) a display opens on once its start-up logo is gone: the page
+/// its script hands getNewDisplay, else its first other one; the mode of the
+/// same name, else the first.
+/// ⚠ The game sets the mode from the car's active performance mode.
+fn opening_page(js: &str, ids: &[String]) -> (String, String) {
+    let real = |v: &String| v != "startup" && v != "off" && v != "standby";
+    let pages = js_values(js, "eDisplayPages");
+    let asked = js.split_once("getNewDisplay(").and_then(|(_, r)| r.split([',', ')']).next()).map(|a| {
+        let a = a.trim();
+        a.split_once('.').map_or(a.trim_matches(['"', '\'']).to_string(), |(_, k)| {
+            pages.iter().find(|p| p.0 == k).map_or(k.to_string(), |p| p.1.clone())
+        })
+    });
+    let page = asked.filter(real)
+        .or_else(|| ids.iter().find(|v| real(v)).cloned())
+        .or_else(|| pages.iter().map(|p| p.1.clone()).find(real))
+        .unwrap_or_else(|| "race".into());
+    let modes: Vec<String> = js_values(js, "eDisplayModes").into_iter().map(|m| m.1).filter(real).collect();
+    let mode = modes.iter().find(|m| **m == page).or(modes.first()).cloned().unwrap_or_else(|| page.clone());
+    (page, mode)
+}
+
 fn scripts(n: &Node, out: &mut String) {
     if n.tag == "script" {
         out.push_str(&n.text);
@@ -1353,7 +1394,17 @@ pub fn load(vfs: &mut Vfs, displays: &[crate::fxdata::DisplayDef], blob: &mut Ve
         }
         let mut bindings = Vec::new();
         collect_bindings(&root, &mut bindings);
-        let default_page = first_page(&root).unwrap_or_else(|| "race".into());
+        let mut default_page = first_page(&root).unwrap_or_else(|| "race".into());
+        let mut default_mode = default_page.clone();
+        if default_page == "startup" {
+            // the start-up logo comes first in the file (Huracan STO, Emira
+            // ...) and stayed on: what the page's own script opens instead
+            let script = d.html.rsplit_once('.').and_then(|(p, _)| vfs.find(&format!("{p}.js"), None))
+                .map(|k| String::from_utf8_lossy(&vfs.read(&k)).into_owned()).unwrap_or_default();
+            let mut ids = Vec::new();
+            page_ids(&root, &mut ids);
+            (default_page, default_mode) = opening_page(&script, &ids);
+        }
         for m in &missing {
             problems.push(format!("display {}: {m}", crate::load::base_of(&hk)));
         }
@@ -1377,6 +1428,7 @@ pub fn load(vfs: &mut Vfs, displays: &[crate::fxdata::DisplayDef], blob: &mut Ve
             images,
             sprite_fonts,
             default_page,
+            default_mode,
             bindings,
             missing,
             undrawn,
@@ -1789,4 +1841,19 @@ pub fn apply_dynamics(n: &Node, st: &FxState) -> Node {
     }
     o.children = n.children.iter().map(|c| apply_dynamics(c, st)).collect();
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_display_opens_past_its_startup_logo() {
+        let js = "const eDisplayModes = {\n    trofeo: \"trofeo\",\n    sto: \"sto\",\n    startup: \"startup\"\n};\nconst eDisplayPages = {\n status: \"status\",\n startup: \"startup\",\n}\nconst CarDisplay = { ...window.getNewDisplay(eDisplayPages.status, 2000), };";
+        assert_eq!(opening_page(js, &["startup".into(), "status".into()]), ("status".into(), "trofeo".into()));
+        // the script opens on the logo itself: the file's next page, the mode of its name
+        let js = "const eDisplayModes = { track: 'track', sport: 'sport', startup: 'startup' };\nx = window.getNewDisplay(\"startup\", 1)";
+        assert_eq!(opening_page(js, &["startup".into(), "sport".into()]), ("sport".into(), "sport".into()));
+        assert_eq!(opening_page("", &[]), ("race".into(), "race".into()));
+    }
 }

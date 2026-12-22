@@ -1284,16 +1284,16 @@ fn car_emissive(uv: vec2<f32>, obj: vec3<f32>, ai: vec2<f32>) -> vec3<f32> {
         return e.rgb * mat.emis_f[0].rgb * camera.fx[1].x;
     }
     if (mode < 5.5) {
-        // LED: LedMask (t_mask2) picks Led_k below 0.03 + 0.04 (k - 1);
-        // the base emissive map (t_emis) shapes it
+        // LED: LedMask (t_mask2) picks one of 26 (lights.rs led_of); the
+        // base emissive map (t_emis) shapes it
         let m = textureSample(t_mask2, samp, uv).r;
         var i = 0;
         if (m >= 0.03) {
-            i = i32(floor((m - 0.03) / 0.04)) + 1;
+            // (the game's 13th step is 0.50, not 0.51: read as even steps,
+            // every lamp past the 12th answered for its neighbour)
+            i = select(i32(floor((m - 0.03) / 0.04)) + 1, i32(floor((m - 0.5) / 0.04 + 1e-3)) + 13, m >= 0.4999);
         }
-        if (i > 25) {
-            return vec3<f32>(0.0);
-        }
+        i = min(i, 25);
         let v = camera.fx[14 + i / 4][i % 4];
         return e.rgb * mat.emis_f[0].rgb * v * camera.fx[21 + i].rgb * camera.fx[3].w;
     }
