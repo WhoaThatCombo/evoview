@@ -766,7 +766,7 @@ pub fn track_spots(b: &mut [[f32; 4]; FX_VEC4], lamps: &[[f32; 16]], c: glam::Ve
         // the shader's windowed inverse square; an exponent lamp is scaled to
         // meet its own falloff at the car
         let inv = (1.0 - (d2 / (l[3] * l[3])).powi(2)).max(0.0).powi(2) / d2;
-        let att = if l[7] > 0.0 { d2.sqrt().powf(-l[7]).min(1.0) * ((l[3] - d2.sqrt()) / (0.1 * l[3])).clamp(0.0, 1.0) } else { inv };
+        let att = if l[7] < 0.0 { ((1.0 - d2.sqrt() / l[3]) / (2.0 + l[7])).clamp(0.0, 1.0).powi(2) } else if l[7] > 0.0 { d2.sqrt().powf(-l[7]).min(1.0) * ((l[3] - d2.sqrt()) / (0.1 * l[3])).clamp(0.0, 1.0) } else { inv };
         let mut e = att * on * (l[4] + l[5] + l[6]);
         if l[13] > 0.5 {
             let cd = -(d / d2.sqrt()).dot(glam::Vec3::new(l[8], l[9], l[10]));

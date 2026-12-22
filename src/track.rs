@@ -356,7 +356,8 @@ pub struct TrackLight {
     /// inner / outer cone half-angles, degrees (spot only)
     pub inner: f32,
     pub outer: f32,
-    /// f21: 0 = inverse-square, else UE's (1 - (d/r)^2)^exp
+    /// f21: 0 = inverse-square, else UE's (1 - (d/r)^2)^exp; below 0 an AC1
+    /// lamp: full up to -falloff - 1 of the radius, then a square ramp to 0
     pub falloff: f32,
     pub spot: bool,
     /// f17 disable_auto_switch_off: lit by day as well
@@ -1229,6 +1230,10 @@ pub const CMAP_SPAN: f32 = 8192.0;
 /// uniform XZ grid of index lists so a pixel only walks the lamps that can
 /// reach it.
 pub const LAMP_CELL: f32 = 24.0;
+/// cells across at most
+const LAMP_CELLS: u32 = 1024;
+/// lamps the shader walks in a cell (track.wgsl lamp_light)
+const LAMP_CELL_MAX: usize = 64;
 
 pub struct LampGrid {
     pub lamps: Vec<[f32; 16]>,
@@ -1250,12 +1255,15 @@ pub fn lamp_grid(lights: &[TrackLight]) -> Option<LampGrid> {
         x1 = x1.max(l.pos[0] + l.radius);
         z1 = z1.max(l.pos[2] + l.radius);
     }
-    let nx = (((x1 - x0) / LAMP_CELL).ceil() as u32).clamp(1, 512);
-    let nz = (((z1 - z0) / LAMP_CELL).ceil() as u32).clamp(1, 512);
+    // a large map (Shutoko, 30 km) gets larger cells, not lamps piled up in
+    // the last row
+    let cell_m = LAMP_CELL.max((x1 - x0).max(z1 - z0) / LAMP_CELLS as f32);
+    let nx = (((x1 - x0) / cell_m).ceil() as u32).clamp(1, LAMP_CELLS);
+    let nz = (((z1 - z0) / cell_m).ceil() as u32).clamp(1, LAMP_CELLS);
     let mut lists: Vec<Vec<u32>> = vec![Vec::new(); (nx * nz) as usize];
     let mut lamps = Vec::with_capacity(lights.len());
     for (i, l) in lights.iter().enumerate() {
-        let cell = |v: f32, o: f32, n: u32| (((v - o) / LAMP_CELL).floor() as i64).clamp(0, n as i64 - 1) as u32;
+        let cell = |v: f32, o: f32, n: u32| (((v - o) / cell_m).floor() as i64).clamp(0, n as i64 - 1) as u32;
         for cz in cell(l.pos[2] - l.radius, z0, nz)..=cell(l.pos[2] + l.radius, z0, nz) {
             for cx in cell(l.pos[0] - l.radius, x0, nx)..=cell(l.pos[0] + l.radius, x0, nx) {
                 lists[(cz * nx + cx) as usize].push(i as u32);
@@ -1271,14 +1279,25 @@ pub fn lamp_grid(lights: &[TrackLight]) -> Option<LampGrid> {
     }
     let mut cells = Vec::with_capacity(lists.len());
     let mut index = Vec::new();
-    for l in &lists {
+    for (c, l) in lists.iter_mut().enumerate() {
+        if l.len() > LAMP_CELL_MAX {
+            // the shader walks no more: the ones that light the cell most
+            let (x, z) = (x0 + (c as u32 % nx) as f32 * cell_m, z0 + (c as u32 / nx) as f32 * cell_m);
+            let w = |i: u32| {
+                let l = &lights[i as usize];
+                let (dx, dz) = (l.pos[0] - l.pos[0].clamp(x, x + cell_m), l.pos[2] - l.pos[2].clamp(z, z + cell_m));
+                l.intensity * (1.0 - dx.hypot(dz) / l.radius)
+            };
+            l.sort_by(|a, b| w(*b).total_cmp(&w(*a)));
+            l.truncate(LAMP_CELL_MAX);
+        }
         cells.push([index.len() as u32, l.len() as u32]);
         index.extend_from_slice(l);
     }
     if index.is_empty() {
         index.push(0);
     }
-    Some(LampGrid { lamps, cells, index, rect: [x0, z0, 1.0 / LAMP_CELL, nx as f32], nz })
+    Some(LampGrid { lamps, cells, index, rect: [x0, z0, 1.0 / cell_m, nx as f32], nz })
 }
 
 #[repr(C)]
@@ -1741,6 +1760,11 @@ impl TrackMatUniform {
         u.emissive = [e[0], e[1], e[2], 0.0];
         let culls = track_cull() && (blend == Blend::Opaque
             || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface"));
+        // (ac1) the texture itself glows: w 1 at night, 2 by day as well;
+        // + 2: where the roughness map's alpha says
+        if let Some(g) = m.colors.get("ac1Glow") {
+            u.emissive = [g[0], g[1], g[2], g[3]];
+        }
         u.extra = [
             if pigment { 1.0 } else { 0.0 },
             if pigment || foliage { p("Pigment_SubsurfaceIntensity", 0.0).clamp(0.0, 1.0) } else { 0.0 },

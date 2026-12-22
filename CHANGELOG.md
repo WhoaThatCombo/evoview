@@ -87,6 +87,40 @@
   longer pick up open sky.
 - EVOVIEW_TRACK_DEBUG=9 shows the pigment map.
 
+### AC1 tracks at night
+
+`src/ac1/csp.rs` (new), `src/ac1/track.rs`, `src/ac1/material.rs`,
+`src/track.rs`, `src/track.wgsl`, `src/lights.rs`.
+
+- AC1 tracks were black at night: their lamps are in the track's CSP config
+  (extension/ext_config.ini, else the patch's own for that track). It is read
+  now: single lamps, one lamp per lamp head for a light series, extra models
+  (lamp posts), objects to hide, and what glows when. Shutoko gets 12,500
+  lamps. ⚠ Strength, falloff and cone are by eye against the game's own
+  lamps. Lamps cast no shadow. EVOVIEW_AC1_CSP=0: off.
+- Windows, signs and lamp heads glow at night, by their glow mask where the
+  material has one. Blinking lights stay on.
+- The lamp grid covers maps over 12 km (its cells grow), and a crowded cell
+  keeps the 64 lamps that matter most.
+
+### AC1 tracks: asphalt, grass, trees, jpg textures, less memory
+
+`src/ac1/material.rs`, `src/ac1/track.rs`, `src/ac1/texture.rs`,
+`src/ac1/jpeg.rs` (new), `src/ac1/kn5dec.rs`, `src/track.wgsl`.
+
+- ksDiffuse / ksAmbient count against the track's usual level, in gamma space
+  as AC1 multiplies them. ksMultilayer's factors likewise (a flat x2.5 stood
+  in): Magione's asphalt was near white.
+- txMaps on tracks makes a roughness map. ⚠ Elsewhere the diffuse map's alpha
+  masks the specular: the Nordschleife's grass shone sky blue.
+- Trees and grass tufts were a third brighter than the ground (light wrap on
+  top of their upward normals).
+- jpg textures inside a kn5 are read (baseline): No Hesi's tree trunks, petrol
+  station and shops were white.
+- Protected textures are decrypted on four threads, and each file's bytes go
+  once its textures are read.
+- EVOVIEW_TRACK_DEBUG shows blended decals blended.
+
 ### TV cameras, the lap panel in the cockpit
 
 `src/cams.rs`, `src/laps.rs`, `src/render.rs`, `src/main.rs`.

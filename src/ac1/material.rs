@@ -12,18 +12,19 @@
 //!
 //! | AC1                         | evoview                                     |
 //! |-----------------------------|---------------------------------------------|
-//! | ksDiffuse / ksAmbient       | base colour tint: 2.5 x max(diffuse, 0.8 x ambient), max 1 (0.4 = a full albedo) |
+//! | ksDiffuse / ksAmbient       | base colour tint: 2.5 x max(diffuse, 0.8 x ambient), max 1 (0.4 = a full albedo); on a track the difference to its usual level counts to the power 2.2 (AC1 lights in gamma space) |
 //! | ksSpecularEXP, ksSpecular   | roughness: (2 / (exp + 2))^1/4, toward 0.9 as ksSpecular goes to 0 |
 //! | fresnelC                    | F0 -> Reflectance (F0 = 0.16 x r^2)          |
 //! | fresnelMaxLevel + isAdditive 2, a painted part | clear coat         |
 //! | strong fresnelC, dim diffuse | metal                                       |
 //! | txDiffuse / txNormal        | base colour / normal map                    |
 //! | txDetail (useDetail, detailUVMultiplier) | detail x where the base alpha is low (cars; the paint colour of Kunos cars) |
-//! | ksMultilayer txMask + txDetailR/G/B | splat map + Red/Green/Blue layers projected in world space at multR/G/B tiles a metre, x base x magicMult x 2.5 (tracks) |
+//! | ksMultilayer txMask + txDetailR/G/B | splat map + Red/Green/Blue layers projected in world space at multR/G/B tiles a metre, x base x magicMult (tracks) |
+//! | txMaps on a track           | a roughness map from its specular / gloss / reflection channels (track.rs) |
+//! | txDiffuse's alpha, opaque, no txMaps (tracks) | ⚠ its mean x ksSpecular (track.rs) |
 //! | blend mode 1 / alpha tested | blendMode 1 (alpha) / 2 (cutout at ksAlphaRef) |
 //!
-//! Not mapped: txMaps (the multimap's per-texel specular / gloss /
-//! reflection masks), damage and dirt maps, the tyre blur maps, the disc
+//! Not mapped: damage and dirt maps, the tyre blur maps, the disc
 //! glow, emissive (ksEmissive), txDetailA (the fourth multilayer layer: drawn
 //! as the plain base where the mask's alpha is).
 
@@ -32,10 +33,47 @@ use rustyac_content::kn5::Material;
 use std::collections::HashMap;
 
 /// Which pipeline the material is for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum For {
     Car,
-    Track,
+    /// `level`: what the track's materials usually have (`level`)
+    Track { level: f32 },
+}
+
+/// How strongly a material is lit: ksDiffuse, or ksAmbient where that is more.
+pub fn level(m: &Material) -> f32 {
+    prop(m, "ksDiffuse").unwrap_or(0.4).max(0.8 * prop(m, "ksAmbient").unwrap_or(0.4)).max(0.0)
+}
+
+/// The usual `level` among a track's materials (their median). AC1 mods set it
+/// anywhere from 0.13 (the ek_ touge roads) to 0.4 and leave the exposure to
+/// make up for it.
+pub fn usual_level(all: impl Iterator<Item = f32>) -> f32 {
+    let mut v: Vec<f32> = all.filter(|k| *k > 0.0).collect();
+    v.sort_by(f32::total_cmp);
+    v.get(v.len() / 2).copied().unwrap_or(0.4).clamp(0.1, 0.4)
+}
+
+/// A track material's tint. AC1 multiplies texture and light in gamma space:
+/// half of ksDiffuse is a fifth of the light, not half. Linear, Akina's trees
+/// (0.11 beside the road's 0.17) came out a third too light.
+/// ⚠ The usual level itself stays linear: it stands for the exposure.
+fn track_tint(k: f32, usual: f32) -> f32 {
+    (2.5 * usual * (k / usual).powf(2.2)).clamp(0.02, 1.0)
+}
+
+/// Roughness of a Phong lobe `exp` at strength `spec` with a sharp reflection
+/// of up to `fresnel_max`.
+pub fn roughness(spec: f32, exp: f32, fresnel_max: f32) -> f32 {
+    let from_exp = (2.0 / (exp + 2.0)).powf(0.25).clamp(0.08, 1.0);
+    let k = (spec * 2.0).clamp(0.0, 1.0);
+    let mut rough = 0.9 + (from_exp - 0.9) * k;
+    // a reflective surface (the sharp cube-map reflection) is smoother than
+    // its Phong lobe says
+    if fresnel_max >= 0.3 {
+        rough = rough.min(0.35);
+    }
+    rough.clamp(0.08, 1.0)
 }
 
 /// The PBR numbers an AC1 material's ks* properties come out as.
@@ -64,15 +102,8 @@ pub fn pbr(m: &Material) -> Pbr {
     let additive = p("isAdditive", 0.0);
     // AC1's sun is ~2.5x its ambient unit: ksDiffuse 0.4 is a full albedo
     let tint = (2.5 * diffuse.max(0.8 * ambient)).clamp(0.02, 1.0);
-    let from_exp = (2.0 / (exp + 2.0)).powf(0.25).clamp(0.08, 1.0);
     let k = (spec * 2.0).clamp(0.0, 1.0);
-    let mut rough = 0.9 + (from_exp - 0.9) * k;
-    // a reflective surface (the sharp cube-map reflection) is smoother than
-    // its Phong lobe says
-    if fresnel_max >= 0.3 {
-        rough = rough.min(0.35);
-    }
-    let rough = rough.clamp(0.08, 1.0);
+    let rough = roughness(spec, exp, fresnel_max);
     // F0: fresnelC where the shader reflects; a specular-only surface the
     // usual dielectric 4 %, scaled by how much specular it has
     let f0 = if fresnel_max > 0.0 { fresnel_c.max(0.02) } else { 0.04 * k.max(0.1) };
@@ -111,7 +142,10 @@ pub fn is_glass(m: &Material) -> bool {
 /// meshes' batches use.
 pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>, target: For) -> MaterialEntry {
     let sh = shader_l(m);
-    let pb = pbr(m);
+    let mut pb = pbr(m);
+    if let (For::Track { level: usual }, true) = (target, pb.metal == 0.0) {
+        pb.tint = track_tint(level(m), usual);
+    }
     let mut slots: HashMap<String, usize> = HashMap::new();
     let mut params: HashMap<String, f32> = HashMap::new();
     let mut colors: HashMap<String, Vec<f32>> = HashMap::new();
@@ -223,11 +257,15 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
                 params.insert("__a2c_scale".into(), 8.0);
             }
         }
-        For::Track => {
+        For::Track { .. } => {
             let foliage = sh.starts_with("kstree") || sh.starts_with("ksgrass");
             if foliage {
                 // the up normals (ac1/track.rs) stay up on the back face
                 params.insert("doNotInvertNormalOnBackside".into(), 1.0);
+                // and already light every card fully: the Subsurface shader's
+                // wrap on top made tufts and crowns a third brighter than
+                // the ground they stand on
+                params.insert("LightWrap".into(), 0.0);
             }
             // ksTree: shadows only part-darken the cards (track.rs bit 8).
             // Not ksGrass: with the floor its tufts glowed in tree shade
@@ -263,6 +301,24 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
             params.insert("Base_Roughness".into(), pb.rough);
             params.insert("Base_Reflectance".into(), pb.reflectance);
             params.insert("Base_NormalScale".into(), 1.0);
+            // CSP's _emissive shaders: where the material glows (red: by
+            // ksEmissive; the other channels' colours are not read)
+            if sh.ends_with("_emissive") {
+                bind(&mut slots, "txEmissive", "ac1GlowMask");
+            }
+            // read, turned into a roughness map and dropped again by track.rs
+            if sh.starts_with("ksperpixelmultimap") && bind(&mut slots, "txMaps", "ac1Maps") {
+                let p = |n: &str, d: f32| prop(m, n).unwrap_or(d).max(0.0);
+                colors.insert("ac1Spec".into(), vec![p("ksSpecular", 0.0), p("ksSpecularEXP", 10.0), p("fresnelMaxLevel", 0.0), p("fresnelC", 0.0)]);
+            }
+            else if blend_mode == 0.0 && has_alb {
+                // the diffuse map's alpha masks the specular (track.rs, once
+                // the map is read)
+                let p = |n: &str, d: f32| prop(m, n).unwrap_or(d).max(0.0);
+                // (a road's "fresnel" is its sheen at a low angle, no mirror)
+                let mirror = if multilayer { 0.0 } else { p("fresnelMaxLevel", 0.0) };
+                colors.insert("ac1Gloss".into(), vec![p("ksSpecular", 0.0), p("ksSpecularEXP", 10.0), mirror]);
+            }
             if multilayer && bind(&mut slots, "txMask", "SplatMap") {
                 // the three colour layers by the mask; the base map re-tints
                 // them (track.wgsl's Detail): out = layers x M x base
@@ -283,12 +339,11 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
                     }
                 }
                 params.insert("Splatmap_DisableRestrictBlendToTwoLayers".into(), 1.0);
-                // AC1: base x (the layers by the mask) x magicMult - in
-                // gamma space, lit by ksAmbient + ksDiffuse over 1: two
-                // mid-grey maps multiplied in linear came out near black
-                // (Nordschleife's tarmac); 2.5 stands in for AC1's light
+                // AC1: base x (the layers by the mask) x magicMult, in
+                // gamma space: the same product in linear, its plain factors
+                // to the power 2.2
                 params.insert("Detail_Enable".into(), 1.0);
-                params.insert("Detail_BaseColorMultiplier".into(), (2.5 * magic).min(4.0));
+                params.insert("Detail_BaseColorMultiplier".into(), magic.powf(2.2));
                 // x the mask's mean r + g + b (track.rs, once the mask is read)
                 params.insert("ac1MaskSum".into(), 1.0);
             } else if prop(m, "useDetail").unwrap_or(0.0) > 0.5 || sh.contains("nmdetail") {
@@ -325,6 +380,33 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
         params,
         colors,
     }
+}
+
+/// The most a glow comes to: AC1's lamp heads go to 250, a shop window 3.
+/// ⚠ By eye: heads burn out and bloom, windows stay below them.
+const GLOW_MAX: f32 = 6.0;
+
+/// A track material that gives light of its own: txDiffuse x the glow
+/// (track.rs reads ac1Glow; track.wgsl mat.emissive).
+pub fn glow(e: &mut MaterialEntry, g: &super::csp::Glow) {
+    let top = g.rgb.iter().fold(0.0f32, |a, b| a.max(*b));
+    if top <= 0.0 {
+        return;
+    }
+    // the shader multiplies the tinted albedo: ksDiffuse is not in AC1's
+    // emissive term
+    let tint = e.colors.get("Base_Basecolor").map_or(1.0, |c| c[0].max(0.05));
+    let k = 1.0 / (1.0 + top / GLOW_MAX) / tint;
+    e.colors.insert("ac1Glow".into(), vec![g.rgb[0] * k, g.rgb[1] * k, g.rgb[2] * k, if g.day { 2.0 } else { 1.0 }]);
+}
+
+/// The glow a kn5 gives a material itself (ksEmissive), day and night.
+/// Kunos also tints with it, 0.02 to 0.2 of one channel on asphalt and grass:
+/// not a light.
+pub fn own_glow(m: &Material) -> Option<super::csp::Glow> {
+    let rgb = m.property("ksEmissive")?.value3;
+    rgb.iter().all(|v| v.is_finite() && *v >= 0.0).then_some(())?;
+    rgb.iter().any(|v| *v >= 0.5).then_some(super::csp::Glow { rgb, day: true })
 }
 
 #[cfg(test)]
@@ -368,6 +450,17 @@ mod tests {
     }
 
     #[test]
+    fn a_track_material_next_to_its_neighbours() {
+        assert_eq!(usual_level([0.16, 0.6, 0.17, 0.0, 0.11].into_iter()), 0.17);
+        assert_eq!(usual_level(std::iter::empty()), 0.4);
+        // the usual one as before, a darker one darker than its share
+        assert!((track_tint(0.17, 0.17) - 0.425).abs() < 1e-4);
+        let tree = track_tint(0.11, 0.17);
+        assert!(tree > 0.14 && tree < 0.18, "{tree}");
+        assert_eq!(track_tint(0.6, 0.4), 1.0);
+    }
+
+    #[test]
     fn slots_and_blend_modes() {
         let mut names: Vec<String> = Vec::new();
         let mut tex = |n: &str| {
@@ -390,7 +483,7 @@ mod tests {
 
         let ml = mat("ksMultilayer_fresnel_nm", &[("multR", 0.8), ("multG", 0.5), ("multB", 0.0), ("magicMult", 1.0)],
             &[("txDiffuse", "a"), ("txMask", "m"), ("txDetailR", "r"), ("txDetailG", "g"), ("txDetailB", "b"), ("txNormal", "n")], 0, false);
-        let t = map(&ml, "p", &mut tex, For::Track);
+        let t = map(&ml, "p", &mut tex, For::Track { level: 0.4 });
         assert_eq!(t.shader.as_deref(), Some("UberBiplanarMaterial"));
         for k in ["Base_BaseColorMap", "Base_NormalMap", "SplatMap", "Red_BaseColorMap", "Green_BaseColorMap", "Blue_BaseColorMap"] {
             assert!(t.slots.contains_key(k), "{k}");
@@ -401,7 +494,7 @@ mod tests {
         assert_eq!(t.params["Detail_Enable"], 1.0);
 
         let tree = mat("ksTree", &[("ksAlphaRef", 0.5)], &[("txDiffuse", "trees.dds")], 0, true);
-        let tr = map(&tree, "p", &mut tex, For::Track);
+        let tr = map(&tree, "p", &mut tex, For::Track { level: 0.4 });
         assert_eq!(tr.shader.as_deref(), Some("Subsurface"));
         assert_eq!(tr.params["blendMode"], 2.0);
     }

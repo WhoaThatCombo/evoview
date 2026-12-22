@@ -1267,6 +1267,11 @@ fn lamp_falloff(d2: f32, rad: f32, e: f32) -> f32 {
         let d = sqrt(max(d2, 1e-6));
         return clamp((1.0 - smoothstep(rad * 0.9, rad, d)) * pow(d, -e), 0.0, 1.0);
     }
+    if (e < 0.0) {
+        // an AC1 track's (ac1/csp.rs)
+        let t = clamp((1.0 - sqrt(d2) / rad) / (2.0 + e), 0.0, 1.0);
+        return t * t;
+    }
     let x2 = d2 / (rad * rad);
     let win = clamp(1.0 - x2 * x2, 0.0, 1.0);
     return win * win / max(d2, 1e-4);
@@ -2348,8 +2353,19 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         }
         color += lamp_light(in.world, n, v, s.albedo, f0, r);
         color += beam_light(in.world, n, s.albedo);
-        color += mat.emissive.rgb * select(1.0, dot(s.albedo, vec3<f32>(0.333)), mat.emissive.w > 0.5)
-               * frame.debug.w;
+        // (w: an AC1 texture that glows, 1 at night only, 2 always, + 2 masked; x 4 puts
+        // its unit at what the sun makes of the texel by day, at night less:
+        // lit windows, not white walls)
+        var glow = mat.emissive.rgb * frame.debug.w;
+        if (mat.emissive.w > 0.5) {
+            let day = abs(mat.emissive.w - 2.0) < 0.5 || mat.emissive.w > 3.5;
+            glow *= s.albedo * select(1.2 * frame.sky[2].w, mix(4.0, 1.2, frame.sky[2].w), day);
+            // + 2: CSP's glow mask, in the roughness map's alpha
+            if (mat.emissive.w > 2.5) {
+                glow *= textureSample(t_base_r, s_wrap, in.uv).a;
+            }
+        }
+        color += glow;
         if (in.lamps.w > 0.5) {
             color += traffic_lamp(in) * frame.debug.w;
         }
@@ -2373,7 +2389,8 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         if (dbg == 7) { o = vec3<f32>(max(dry_line(in.world), 0.0), frame.wet.x, max(-dry_line(in.world), 0.0)); }
         // LOD crossfade: red = this instance is dithering out by that much
         if (dbg == 8) { o = mix(s.albedo * 0.5, vec3<f32>(1.0, 0.0, 0.0), select(0.0, 0.3 + 0.7 * in.inst.y, in.inst.y > 0.0)); }
-        return vec4<f32>(o, 1.0);
+        // (blended decals blend: skid marks hid the road under them)
+        return vec4<f32>(o, select(1.0, clamp(s.alpha, 0.0, 1.0), (u32(mat.extra.w + 0.5) & 64u) != 0u));
     }
     let hz = haze(in.world);
     color = color * hz.a + hz.rgb * (1.0 - hz.a);
