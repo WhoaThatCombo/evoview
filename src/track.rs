@@ -884,7 +884,12 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
         let spots = out.iter().filter(|l| l.spot).count();
         println!("track env: {} lamp(s) ({} spot, {} point)", out.len(), spots, out.len() - spots);
         crate::strict::note("TL1", "track lamps", "spot lights shine along local -Y");
-        crate::strict::note("TL2", "track lamps", "intensity units unknown; scaled by EVOVIEW_LAMP_K");
+    }
+    if crate::envc::var_os("EVOVIEW_LIGHT_LOG").is_some() {
+        for l in &out {
+            println!("LIGHT {:?} dir {:?} rgb {:?} I {} r {} in {} out {} fall {} spot {} on {}", l.pos, l.dir, l.color,
+                     l.intensity, l.radius, l.inner, l.outer, l.falloff, l.spot, l.always_on);
+        }
     }
     out
 }
@@ -1106,11 +1111,19 @@ pub struct FrameUniform {
     pub amb_night: [f32; 4],
 }
 
-/// How many traffic headlight beams light the track (the nearest lit cars).
-pub const BEAM_N: usize = 8;
+/// Track lamp radiance per unit of LightData intensity: 1 / 4 pi (the game's
+/// light buffer, two captures). EVOVIEW_LAMP_K overrides.
+pub fn lamp_k() -> f32 {
+    env_f32("EVOVIEW_LAMP_K", 0.25 / std::f32::consts::PI)
+}
 
-/// This frame's traffic headlight beams (render.rs fills it from
-/// traffic.rs `beams`; Track::update copies it into the frame uniform).
+/// How many headlight beams light the track: the player's PLAYER_BEAMS, then
+/// the nearest lit traffic cars.
+pub const BEAM_N: usize = 10;
+pub const PLAYER_BEAMS: usize = 2;
+
+/// This frame's headlight beams (render.rs fills it from lights.rs
+/// `head_beams` and traffic.rs `beams`; Track::update copies it into the frame uniform).
 pub static BEAMS: std::sync::Mutex<[[f32; 4]; 2 * BEAM_N]> = std::sync::Mutex::new([[0.0; 4]; 2 * BEAM_N]);
 
 /// The cloud shadow map: texels across, and the ground it spans (m). The
@@ -1880,6 +1893,8 @@ pub struct TrackRender {
     /// lamp grid rect and (cells deep, lamp count)
     lamp_rect: [f32; 4],
     lamp_info: [f32; 2],
+    /// the lamps as uploaded (LampGrid::lamps), for the cars' own shading
+    pub lamp_list: Vec<[f32; 16]>,
     /// Alpha-tested shadow casting for cutout materials (tree and forest
     /// cards): the car-style shadow pass has no fragment stage, so a card
     /// threw its whole rectangle as a solid shadow - the dark slabs and
@@ -2654,6 +2669,7 @@ impl TrackRender {
             contents: bytes,
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let lamp_list = grid.as_ref().map_or(Vec::new(), |g| g.lamps.clone());
         let (lamp_buf, cell_buf, index_buf, lamp_rect, lamp_info) = match &grid {
             Some(g) => (
                 storage("track lamps", bytemuck::cast_slice(&g.lamps)),
@@ -3733,6 +3749,7 @@ impl TrackRender {
             facing: crate::envc::var("EVOVIEW_TRACK_FACING").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
             lamp_rect,
             lamp_info,
+            lamp_list,
             shadow_cut,
             shadow_bufs,
             shadow_bgs,
@@ -3970,9 +3987,7 @@ impl TrackRender {
         let sky_k = sky[1][3];
         // lamps light up with the night (curve night_gsaa_vehicle_itensity)
         let night = if timed { sky[2][3] } else { 0.0 };
-        // 0.05 (a unit guess) blew Monza / Bathurst at night out to solid
-        // white; 0.0004 gives a floodlit straight with the stands readable
-        let lamp_k = if timed { env_f32("EVOVIEW_LAMP_K", 0.0004) } else { 0.0 };
+        let lamp_k = if timed { lamp_k() } else { 0.0 };
         if let Some(m) = crate::rain::dry_map(eye.x, eye.z) {
             let n = crate::rain::DRY_DIM as u32;
             queue.write_texture(

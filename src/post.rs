@@ -107,7 +107,7 @@ pub fn game_exposure() -> Option<f32> {
     }
     let v = f32::from_bits(GAME_EXP.load(Ordering::Relaxed));
     // before the first readback: a mid-range average
-    Some(if v > 0.0 { v } else { game_units() * GAME_AE_NOON.key / 0.15 })
+    Some(if v > 0.0 { v } else { game_units() * game_ae_now().key / 0.15 })
 }
 
 pub struct GameAe {
@@ -130,6 +130,22 @@ pub const GAME_AE_NOON: GameAe = GameAe {
     // per frame; at the 60 fps the game ran at here: 6 / 7.8 per second
     up: 6.0, down: 7.8,
 };
+
+/// The game's auto exposure at this time of day: its natural1 preset's
+/// curves over the sun angle (sky::curves N1_*). key = 2^comp / 1.2, the
+/// clamp = 0.18 x [min, max] brightness. Without a chosen time of day, the
+/// captured noon.
+pub fn game_ae_now() -> GameAe {
+    if crate::sky::active() { game_ae_at(crate::sky::now().angle) } else { GAME_AE_NOON }
+}
+
+pub fn game_ae_at(angle: f32) -> GameAe {
+    use crate::sky::curves::{N1_COMP, N1_MIN};
+    let max_avg = 0.18 * 1.5;
+    // at dusk the minimum passes the maximum; the shader's clamp then
+    // returns the maximum
+    GameAe { min_avg: (0.18 * N1_MIN.at(angle)).min(max_avg), max_avg, key: N1_COMP.at(angle).exp2() / 1.2, ..GAME_AE_NOON }
+}
 
 /// The game's percentile average of a set of luminances (game units),
 /// before the [minAvg, maxAvg] clamp.
@@ -557,7 +573,7 @@ impl Post {
             let m = if self.game_mult_copied > 0.0 { self.game_mult_copied } else { 1.0 };
             let k = game_units();
             let lums: Vec<f32> = samples.iter().map(|l| l.exp2() / m * k).collect();
-            let ae = &GAME_AE_NOON;
+            let ae = &game_ae_now();
             let raw = game_ae_average(ae, &lums);
             let avg = raw.clamp(ae.min_avg, ae.max_avg);
             if self.game_adapted <= 0.0 {
@@ -892,5 +908,22 @@ mod game_ae_tests {
         v.extend(std::iter::repeat(500.0).take(30));
         let a = game_ae_average(ae, &v);
         assert!((a.log2() - 0.3f32.log2()).abs() < bin * 2.0, "{a}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The game's own cbuffer in two frame captures, and a moonless night.
+    #[test]
+    fn game_ae_matches_captures() {
+        for (angle, key) in [(41.04, 0.3275), (35.5, 0.320)] {
+            let a = game_ae_at(angle);
+            assert!((a.key - key).abs() < 0.003, "{angle}: {}", a.key);
+            assert!((a.min_avg - 0.036).abs() < 1e-4 && (a.max_avg - 0.27).abs() < 1e-4);
+        }
+        let n = game_ae_at(180.0);
+        assert!((n.key - 53.33).abs() < 0.1 && n.min_avg <= n.max_avg);
     }
 }

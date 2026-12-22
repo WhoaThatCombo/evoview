@@ -1255,23 +1255,22 @@ fn car_emissive(uv: vec2<f32>, obj: vec3<f32>, ai: vec2<f32>) -> vec3<f32> {
         return e.rgb * mat.emis_f[0].rgb * camera.fx[1].z;
     }
     if (mode < 2.5) {
-        // ⚠ The masks are stored B,G,R: the shader's .x (daylight / tail,
-        // and FunctionMask2's indicator) is our .b, its .z (high / fog,
-        // special) our .r. Hence indicator = m2.b, special = m2.r.
+        // FunctionMask1: x daylight / tail, y low beam / brake, z high beam /
+        // rain fog. FunctionMask2: x indicator, y reverse, z special.
         let m2 = textureSample(t_mask2, samp, uv);
         let left = obj.x >= 0.0;
         var c: vec3<f32>;
         if (obj.z >= 0.0) {
-            c = e.r * mat.emis_f[0].rgb * fn_i(2, ai) + e.g * mat.emis_f[1].rgb * fn_i(1, ai)
-              + e.b * mat.emis_f[2].rgb * fn_i(0, ai);
-            c += m2.b * mat.emis_x[1].rgb * select(fn_i(8, ai), fn_i(7, ai), left);
-            c += m2.r * select(mat.emis_x[4].rgb * fn_i(12, ai), mat.emis_x[3].rgb * fn_i(11, ai), left);
+            c = e.b * mat.emis_f[0].rgb * fn_i(2, ai) + e.g * mat.emis_f[1].rgb * fn_i(1, ai)
+              + e.r * mat.emis_f[2].rgb * fn_i(0, ai);
+            c += m2.r * mat.emis_x[1].rgb * select(fn_i(8, ai), fn_i(7, ai), left);
+            c += m2.b * select(mat.emis_x[4].rgb * fn_i(12, ai), mat.emis_x[3].rgb * fn_i(11, ai), left);
         } else {
-            c = e.r * mat.emis_r[0].rgb * fn_i(5, ai) + e.g * mat.emis_r[1].rgb * fn_i(4, ai)
-              + e.b * mat.emis_r[2].rgb * fn_i(3, ai);
+            c = e.b * mat.emis_r[0].rgb * fn_i(5, ai) + e.g * mat.emis_r[1].rgb * fn_i(4, ai)
+              + e.r * mat.emis_r[2].rgb * fn_i(3, ai);
             c += m2.g * mat.emis_x[0].rgb * fn_i(6, ai);
-            c += m2.b * mat.emis_x[2].rgb * select(fn_i(10, ai), fn_i(9, ai), left);
-            c += m2.r * select(mat.emis_x[6].rgb * fn_i(14, ai), mat.emis_x[5].rgb * fn_i(13, ai), left);
+            c += m2.r * mat.emis_x[2].rgb * select(fn_i(10, ai), fn_i(9, ai), left);
+            c += m2.b * select(mat.emis_x[6].rgb * fn_i(14, ai), mat.emis_x[5].rgb * fn_i(13, ai), left);
         }
         return c * camera.fx[2].w;
     }
@@ -1322,6 +1321,42 @@ fn lamp_spots(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         let atten = smoothstep(a.w, a.w * 0.9, d) / pow(d, 1.2);
         let cone = clamp((dot(-l, b.xyz) - b.w) / max(k.w - b.w, 1e-3), 0.0, 1.0);
         c += k.rgb * atten * cone * cone * max(dot(n, l), 0.0);
+    }
+    return c;
+}
+
+/// The track's lamps on the driven car (lights.rs track_spots): diffuse,
+/// the base's highlight, and the clear coat's.
+fn lamp_car(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, metallic: f32, rough: f32,
+            f0: vec3<f32>, coat: f32) -> vec3<f32> {
+    var c = vec3<f32>(0.0);
+    let ndv = max(dot(n, v), 1e-3);
+    let r = clamp(rough, 0.08, 1.0);
+    for (var i = 0; i < i32(camera.fx[63].y); i = i + 1) {
+        let a = camera.fx[47 + i * 3];
+        let b = camera.fx[48 + i * 3];
+        let k = camera.fx[49 + i * 3];
+        let dv = a.xyz - p;
+        let d2 = max(dot(dv, dv), 0.01);
+        let l = dv * inverseSqrt(d2);
+        let ndl = dot(n, l);
+        if (ndl <= 0.0) {
+            continue;
+        }
+        let win = clamp(1.0 - d2 * d2 / (a.w * a.w * a.w * a.w), 0.0, 1.0);
+        let cone = clamp((dot(-l, b.xyz) - b.w) / max(k.w - b.w, 1e-3), 0.0, 1.0);
+        let h = normalize(l + v);
+        let ndh = max(dot(n, h), 0.0);
+        let ldh = max(dot(l, h), 0.0);
+        let f = fresnel(ldh, f0);
+        let g = 1.0 / max(4.0 * ndv * ndl, 1e-3);
+        var e = (vec3<f32>(1.0) - f) * (1.0 - metallic) * albedo * (1.0 / PI)
+              + f * ggx(ndh, r) * smith(ndv, ndl, r) * g;
+        if (coat > 0.0) {
+            let fc = fresnel(ldh, vec3<f32>(0.04)).x * coat;
+            e = e * (1.0 - fc) + vec3<f32>(fc * ggx(ndh, 0.1) * smith(ndv, ndl, 0.1) * g);
+        }
+        c += k.rgb * e * (win * win / d2 * cone * cone * ndl);
     }
     return c;
 }
@@ -2519,6 +2554,10 @@ fn shade(in: VsOut) -> vec4<f32> {
         if (camera.fx[63].y > 0.5) {
             color += lamp_spots(in.world, n) * albedo * (1.0 - metallic) * 0.3183;
         }
+    } else if (camera.fx[63].y > 0.5) {
+        // a cabin only gets what comes through the glass
+        color += lamp_car(in.world, n, v, albedo, metallic, rough, f0, clearcoat)
+               * select(1.0, 0.2, mat.layer_coat.w > 0.5);
     }
     // fx[63].w > 0: outdoors on a timed track, the night exposure taken back
     // out of the lamps (render.rs)

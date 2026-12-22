@@ -130,7 +130,6 @@ pub fn describe(id: &str) -> &'static str {
         "TR63" => "Fence / Grass AO map read the way the Subsurface shader reads it",
         "TR60" => "DynamicTrack road from its own maps; the vertex variation weight is a constant",
         "TL1" => "track spot lights are taken to shine along their local -Y",
-        "TL2" => "track lamp intensity units are unknown; EVOVIEW_LAMP_K scales them",
         "SKY1" => "sun / sky colour and brightness come from a transmittance model, not the game's atmosphere",
         "SKY2" => "the scene average the auto exposure adapts to is modelled, not measured",
         "SKY3" => "track emissives are divided back by most of the night exposure",

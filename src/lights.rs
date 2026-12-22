@@ -9,10 +9,9 @@
 //! (`Uniforms::fx`, packed by `fx_block`), which costs nothing to change.
 //!
 //! LAMPS (VehicleLight reflector / VehicleGlass lens, shader 0x035e7620):
-//! `FunctionMask1` front R high / G low / B daylight, rear R rain-fog /
-//! G brake / B tail; `FunctionMask2` B indicator, G reverse (rear), R special
-//! (in our RGBA8 upload - the textures are stored B,G,R, so the shader's .x
-//! is our .b: its FunctionMask2.x indicator term reads our blue).
+//! `FunctionMask1` front R daylight / G low / B high, rear R tail / G brake /
+//! B rain-fog; `FunctionMask2` R indicator, G reverse (rear), B special.
+//! (The M4 CSL's masks are B8G8R8A8; load.rs puts those back in order.)
 //! Front or rear, left or right comes from the VERTEX COLOUR in the game
 //! (B > 0 rear, R left, G right); the viewer's meshes carry no vertex colour,
 //! so car-space position stands in: +z front, +x left (the actor's "front
@@ -242,8 +241,8 @@ pub fn source(m: &MaterialEntry, fx: Option<&CarFx>) -> LightSrc {
 /// 2 function mask, 3 disc glow, 4 mechanics glow, 5 LED, 6 display,
 /// 7 race number (always lit).
 /// For mode 2 the colours are per function, slots:
-///   emis_f = [high, low, daylight]   (FunctionMask1 R/G/B at the front)
-///   emis_r = [rain-fog, brake, tail] (FunctionMask1 R/G/B at the rear)
+///   emis_f = [high, low, daylight]   (FunctionMask1 B/G/R at the front)
+///   emis_r = [rain-fog, brake, tail] (FunctionMask1 B/G/R at the rear)
 ///   emis_x = [reverse, front ind, rear ind, LF, RF, LR, RR special]
 /// fx_m.x = 1 lens (glass intensities), 0 reflector.
 pub fn uniforms(src: &LightSrc) -> (f32, [[f32; 4]; 6], [[f32; 4]; 7], [f32; 4]) {
@@ -670,6 +669,86 @@ pub fn ai_fx_block(fx: Option<&CarFx>, st: &FxState) -> [[f32; 4]; AI_FX_VEC4] {
 const NIGHT_AMBIENT: f32 = 0.1;
 /// Lamp spot strength on the floor, by eye.
 const SPOT_GAIN: f32 = 0.35;
+
+/// The player's headlight beams for track.rs BEAMS: per lit front lamp its
+/// world position + strength, then its direction. `m` places the car. A car
+/// without lamp data (an AC1 conversion) gets a pair at a usual nose.
+pub fn head_beams(fx: Option<&CarFx>, st: &FxState, m: glam::Mat4, out: &mut [[f32; 4]]) {
+    out.fill([0.0; 4]);
+    if st.lights == 0 {
+        return;
+    }
+    let mut set = |i: usize, p: [f32; 3], d: [f32; 3], k: f32| {
+        let p = m.transform_point3(p.into());
+        let d = m.transform_vector3(d.into()).normalize_or_zero();
+        out[i * 2] = [p.x, p.y, p.z, k];
+        out[i * 2 + 1] = [d.x, d.y, d.z, 0.0];
+    };
+    let front: Vec<_> = fx.map_or(Vec::new(), |f| f.actor.lights.iter().filter(|l| l.location <= 1).collect());
+    if front.is_empty() {
+        for (i, x) in [-0.6, 0.6].into_iter().enumerate() {
+            set(i, [x, 0.65, 1.9], [0.0, -0.17, 0.985], 1.0);
+        }
+        return;
+    }
+    // one beam a side: its strongest lit lamp
+    let (refl, _) = function_intensities(fx, st);
+    if crate::envc::var_os("EVOVIEW_BEAM_LOG").is_some() {
+        for l in &front {
+            eprintln!("BEAM {} loc {} pos {:?} rot {:?} fn {:?} refl {:?} share {:?}", l.name, l.location, l.pos, l.rot, l.functions, &refl[..4],
+                      l.functions.iter().map(|&f| emitter_share(fx.unwrap(), st, f as usize)).collect::<Vec<_>>());
+        }
+    }
+    for side in 0..2 {
+        let best = front.iter().filter(|l| l.location == side as u32).map(|l| {
+            let k = l.functions.iter().map(|&f| f as usize).filter(|&f| f < FN_COUNT && refl[f] > 0.0)
+                .map(|f| emitter_share(fx.unwrap(), st, f)).fold(0.0f32, f32::max);
+            (k, l)
+        }).max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((k, l)) = best.filter(|b| b.0 > 0.0) {
+            set(side, l.pos, lamp_dir(l.rot), k);
+        }
+    }
+}
+
+/// The track lamps on the driven car: the MAX_SPOTS that light its centre
+/// `c` most, in the fx block's spot rows (shader.wgsl `lamp_car`). `lamps`
+/// is LampGrid::lamps, `night` and `k` as the track shader's.
+pub fn track_spots(b: &mut [[f32; 4]; FX_VEC4], lamps: &[[f32; 16]], c: glam::Vec3, night: f32, k: f32) {
+    let mut top: Vec<(f32, usize, f32)> = Vec::new();
+    for (i, l) in lamps.iter().enumerate() {
+        let on = night.max(l[14]) * k;
+        let d = glam::Vec3::new(l[0], l[1], l[2]) - c;
+        let d2 = d.length_squared().max(0.25);
+        if on <= 0.0 || d2 > l[3] * l[3] {
+            continue;
+        }
+        // the shader's windowed inverse square; an exponent lamp is scaled to
+        // meet its own falloff at the car
+        let inv = (1.0 - (d2 / (l[3] * l[3])).powi(2)).max(0.0).powi(2) / d2;
+        let att = if l[7] > 0.0 { d2.sqrt().powf(-l[7]).min(1.0) * ((l[3] - d2.sqrt()) / (0.1 * l[3])).clamp(0.0, 1.0) } else { inv };
+        let mut e = att * on * (l[4] + l[5] + l[6]);
+        if l[13] > 0.5 {
+            let cd = -(d / d2.sqrt()).dot(glam::Vec3::new(l[8], l[9], l[10]));
+            // a little wider than the cone: the car is not a point
+            e *= ((cd - l[11] + 0.1) / (l[12] - l[11] + 0.1)).clamp(0.0, 1.0);
+        }
+        if e > 0.0 {
+            top.push((e, i, on * att / inv.max(1e-6)));
+        }
+    }
+    top.sort_by(|a, b| b.0.total_cmp(&a.0));
+    top.truncate(MAX_SPOTS);
+    for (n, &(_, i, s)) in top.iter().enumerate() {
+        let l = &lamps[i];
+        // a point lamp: a cone every direction is inside
+        let (co, ci) = if l[13] > 0.5 { (l[11], l[12]) } else { (-3.0, -2.0) };
+        b[47 + n * 3] = [l[0], l[1], l[2], l[3]];
+        b[48 + n * 3] = [l[8], l[9], l[10], co];
+        b[49 + n * 3] = [l[4] * s, l[5] * s, l[6] * s, ci];
+    }
+    b[63][1] = top.len() as f32;
+}
 
 fn lamp_dir(rot: [f32; 3]) -> [f32; 3] {
     let (ax, ay, az) = (rot[0].to_radians(), rot[1].to_radians(), rot[2].to_radians());

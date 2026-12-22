@@ -286,6 +286,16 @@ pub mod curves {
         (0.0, 10.0), (85.0, 10.0), (95.0, 1.0), (100.0, 0.5), (270.0, 0.5), (275.0, 1.0),
         (285.0, 10.0), (360.0, 10.0),
     ]);
+    /// natural1/exposure_compensation, min_brightness: the preset the game
+    /// drives with (its cbuffer in two captures, sun 49.0 and 54.5 deg up:
+    /// key 0.3275 / 0.320 = 2^compensation / 1.2, 0.036 = 0.18 x 0.2)
+    pub const N1_COMP: Curve = Curve(&[
+        (0.0, -1.6), (65.0, -1.2), (80.0, 0.0), (90.0, 0.8), (96.0, 5.0), (99.0, 6.0), (261.0, 6.0),
+        (264.0, 5.0), (270.0, 0.8), (280.0, 0.0), (295.0, -1.2), (360.0, -1.6),
+    ]);
+    pub const N1_MIN: Curve = Curve(&[
+        (0.0, 0.2), (65.0, 0.2), (75.0, 1.2), (100.0, 1.6), (264.0, 1.6), (279.0, 1.2), (294.0, 0.2), (360.0, 0.2),
+    ]);
     /// natural6/white_balance, tint (editor units, as grade::Preset)
     pub const WB_TEMP: Curve = Curve(&[
         (0.0, 0.0), (70.0, 0.0), (86.5, -10.0), (90.0, -30.0), (260.0, -30.0), (270.0, -30.0),

@@ -92,7 +92,7 @@ struct Frame {
     atm4: vec4<f32>,
     // free-roam traffic headlights (track.rs BEAMS): per beam xyz position
     // + strength (0 = off), xyz direction
-    beams: array<vec4<f32>, 16>,
+    beams: array<vec4<f32>, 20>,
     // the game's ambient (skyamb.rs): per L1 coefficient rgb the live sky's
     // harmonics x 1.75, w the weight of the sun's bounce
     amb: array<vec4<f32>, 4>,
@@ -1230,37 +1230,47 @@ fn amb_fallback(n: vec3<f32>) -> vec3<f32> {
 
 // ------------------------------------------------------------- lamps ----
 
-/// The track's own lamps near `p` (LightData: point / spot, UE-style falloff).
-/// Free-roam traffic headlights: a spot per lit car (the nearest BEAM_N),
-/// diffuse only, inverse square in a 60 m window, a cone 14..32 degrees.
+/// The game's local-light falloff (03870fb0): d^-exponent fading out over the
+/// last tenth of the radius, or a windowed inverse square with exponent 0.
+fn lamp_falloff(d2: f32, rad: f32, e: f32) -> f32 {
+    if (e > 0.0) {
+        let d = sqrt(max(d2, 1e-6));
+        return clamp((1.0 - smoothstep(rad * 0.9, rad, d)) * pow(d, -e), 0.0, 1.0);
+    }
+    let x2 = d2 / (rad * rad);
+    let win = clamp(1.0 - x2 * x2, 0.0, 1.0);
+    return win * win / max(d2, 1e-4);
+}
+
+/// Headlight beams: the player's pair, then the nearest lit traffic cars.
+/// CarShadingGlobalSetting's front lamp: intensity 26 / 4 pi, d^-1.2 out to
+/// 600 m, cone 20..50 degrees. Diffuse only, no shadows.
 fn beam_light(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
-    var out = vec3<f32>(0.0);
-    for (var i = 0u; i < 8u; i = i + 1u) {
+    var out = 0.0;
+    for (var i = 0u; i < 10u; i = i + 1u) {
         let b = frame.beams[i * 2u];
         if (b.w <= 0.0) {
             continue;
         }
         let d = b.xyz - p;
         let d2 = dot(d, d);
-        if (d2 > 3600.0) {
+        if (d2 > 90000.0) {
             continue;
         }
         let l = d * inverseSqrt(max(d2, 1e-4));
         let nol = dot(n, l);
-        if (nol <= 0.0) {
+        let cone = clamp((dot(-l, frame.beams[i * 2u + 1u].xyz) - 0.642788) * 3.3681, 0.0, 1.0);
+        if (nol <= 0.0 || cone <= 0.0) {
             continue;
         }
-        let cd = dot(-l, frame.beams[i * 2u + 1u].xyz);
-        let cone = smoothstep(0.848, 0.970, cd);
-        if (cone <= 0.0) {
-            continue;
-        }
-        let win = clamp(1.0 - d2 * d2 / (3600.0 * 3600.0), 0.0, 1.0);
-        out += albedo / PI * (b.w * cone * nol * win / max(d2, 1.0));
+        out += b.w * cone * cone * nol * lamp_falloff(d2, 300.0, 1.2);
     }
-    return out;
+    return albedo / PI * vec3<f32>(1.8841, 2.0690, 1.6372) * out;
 }
 
+/// The track's own lamps near `p` (LightData point / spot). Radiance is
+/// colour x intensity / 4 pi: the game's light buffer holds 3.1836 for the
+/// pit garage's intensity-40 lamps and 0.6367 for its intensity-8 ones.
 fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: vec3<f32>, r: f32)
         -> vec3<f32> {
     if (frame.lamps.z <= 0.0 || frame.lamps.y < 0.5) {
@@ -1292,18 +1302,11 @@ fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: v
         if (nol <= 0.0) {
             continue;
         }
-        // UE: inverse square with a smooth window, or (1 - (d/r)^2)^exp
-        let x2 = d2 / (rad * rad);
-        var att: f32;
-        if (L.col.w > 0.0) {
-            att = pow(clamp(1.0 - x2, 0.0, 1.0), L.col.w);
-        } else {
-            let win = clamp(1.0 - x2 * x2, 0.0, 1.0);
-            att = win * win / max(d2, 0.01);
-        }
+        var att = lamp_falloff(d2, rad, L.col.w);
         if (L.ext.y > 0.5) {
             let cd = dot(-l, normalize(L.dir.xyz));
-            att *= smoothstep(L.dir.w, L.ext.x, cd);
+            let cone = clamp((cd - L.dir.w) / max(L.ext.x - L.dir.w, 1e-4), 0.0, 1.0);
+            att *= cone * cone;
         }
         if (att <= 0.0) {
             continue;

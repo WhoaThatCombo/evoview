@@ -4904,7 +4904,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 {
                                     let k = crate::envc::var("EVOVIEW_TRAFFIC_BEAM").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0f32);
                                     let mut b = crate::track::BEAMS.lock().unwrap();
-                                    tr.beams(td.pos, k, &mut b[..]);
+                                    tr.beams(td.pos, k, &mut b[2 * crate::track::PLAYER_BEAMS..]);
                                 }
                                 traffic_prev.clear();
                                 traffic_prev.extend(tr.cars.iter().map(|c| (c.id, [c.body, c.wheels[0], c.wheels[1], c.wheels[2], c.wheels[3]])));
@@ -5846,6 +5846,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             fxst.smoke = smoke_was + (want - smoke_was) * (dt * 6.0).min(1.0);
                         }
                         cam_u.fx = crate::lights::fx_block(car_fx.as_deref(), &fxst, opts.start_fly);
+                        if let (Some(t), Some(td)) = (track.as_ref(), opts.track_drive.as_ref()) {
+                            // the track's lamps on the car, the car's headlights on the track
+                            let m = td.matrices().0;
+                            let night = if crate::sky::active() { crate::sky::now().night } else { 0.0 };
+                            crate::lights::track_spots(&mut cam_u.fx, &t.lamp_list, m.transform_point3(Vec3::Y * 0.6), night, crate::track::lamp_k());
+                            let mut b = crate::track::BEAMS.lock().unwrap();
+                            crate::lights::head_beams(car_fx.as_deref(), &fxst, m, &mut b[..2 * crate::track::PLAYER_BEAMS]);
+                        }
                         if opts.race.is_some() || opts.playback.is_some() {
                             // the AI's (and replay cars') lamps: lit at night and in the rain (the
                             // rain light too), EVOVIEW_AI_LIGHTS=0..3 forces a stage

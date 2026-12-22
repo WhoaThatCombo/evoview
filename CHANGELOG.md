@@ -2,6 +2,26 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Night: the game's exposure, lamp units and headlights
+
+`src/post.rs`, `src/sky.rs`, `src/track.rs`, `src/track.wgsl`, `src/lights.rs`,
+`src/shader.wgsl`, `src/render.rs`.
+
+- Auto exposure follows the game's natural1 curves over the sun angle (key
+  and minimum brightness). It was pinned at noon, so nights were black. The
+  curves give the exact key of both frame captures.
+- Track lamps in the game's units and falloff: radiance = colour x intensity
+  / 4 pi, d^-exponent or a windowed inverse square, squared linear cone. The
+  old strength was a guess (strict TL2 is gone). EVOVIEW_LAMP_K overrides.
+- The driven car's headlights light the track, with the game's front lamp
+  (26 / 4 pi, d^-1.2, cone 20..50 degrees) at the car's own lamp positions;
+  low beam 0.3, high beam 1.0 from its lighting system. Traffic beams use the
+  same lamp. EVOVIEW_BEAM_LOG=1 prints the lamps.
+- Track lamps light the driven car (the four strongest, unshadowed).
+- Lamp function masks: red and blue were swapped on every car, so tail lamps
+  showed as the fog lamp, daytime lights as high beam, and indicators not at
+  all.
+
 ### Free-roam traffic: no popping, headlight beams, lane overlay
 
 `src/traffic.rs`, `src/render.rs`, `src/track.rs`, `src/track.wgsl`.
