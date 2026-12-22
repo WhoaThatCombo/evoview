@@ -1099,7 +1099,8 @@ pub struct FrameUniform {
     /// the sun, w powder strength
     pub atm3: [f32; 4],
     /// x the deck's extinction as seen (not as shadow) over the shadow's,
-    /// y the share of TAA's mip bias see-through materials take
+    /// y the share of TAA's mip bias see-through materials take, zw the
+    /// light wrap the sun's height leaves on grass / foliage and on ground
     pub atm4: [f32; 4],
     /// free-roam traffic headlight beams (BEAMS): per beam xyz position +
     /// strength (0 = off), xyz direction + 0
@@ -1299,7 +1300,8 @@ pub struct TrackMatUniform {
     pub vao: [f32; 4],
     pub emissive: [f32; 4],
     pub flags: [f32; 4],
-    /// x pigment tint on, y light wrap, z specular scale, w unused
+    /// x pigment tint on, y the pigment's share in the grass's subsurface
+    /// colour, z specular scale, w flag bits
     pub extra: [f32; 4],
     /// vegetation wind (the game's MaterialVS, lifted): 0 weight channel,
     /// weight constant, phase channel, phase constant; 1 flutter channel,
@@ -1313,6 +1315,12 @@ pub struct TrackMatUniform {
     /// x Detail_UseDetailMasks (the Detail tint fades by the layers' detail
     /// masks, not by the base weight), y the colour's alpha, zw wetness
     pub dmask: [f32; 4],
+    /// LightWrap of the base and of the three splat layers
+    pub wrap: [f32; 4],
+    /// x GlobalIllumination_DiffuseOcclusion; the sun's height on the light
+    /// wrap (SunElevationParams_*): wrap x (y x curve + z), w which curve
+    /// (1 = grass and foliage, 0 = surfaces)
+    pub gi: [f32; 4],
 }
 
 /// Free-roam traffic lamp gains (front, rear, indicator) on the material's
@@ -1481,8 +1489,9 @@ impl TrackMatUniform {
         let tint = if pigment {
             // Grass cards are grey; Basecolor (~2) x the pigment map gives the
             // ground's own colour.
-            let b = p("Basecolor", 1.0).clamp(0.1, 4.0);
-            [b, b, b, 1.0]
+            // (⚠ a colour, not a number: read as one it was missing, so 1,
+            // and every tuft was half as bright as the ground around it)
+            m.color(&["Basecolor"], [1.0; 4])
         } else if kind == 3.0 && s.base.is_some() {
             [1.0, 1.0, 1.0, 1.0]
         } else {
@@ -1693,9 +1702,11 @@ impl TrackMatUniform {
             [0.0; 3]
         };
         u.emissive = [e[0], e[1], e[2], 0.0];
+        let culls = track_cull() && (blend == Blend::Opaque
+            || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface"));
         u.extra = [
             if pigment { 1.0 } else { 0.0 },
-            p("LightWrap", p("Base_LightWrap", if kind == 3.0 { 0.5 } else { 0.0 })).clamp(0.0, 1.0),
+            p("Pigment_SubsurfaceIntensity", 1.0).clamp(0.0, 1.0),
             p("SpecularScale", 1.0).clamp(0.0, 2.0),
             // bit 0 Splatmap_MultiplyBaseColor: the layers' colours are
             // multiplied, not averaged (Sebring's concrete, whose cracks
@@ -1711,10 +1722,13 @@ impl TrackMatUniform {
                 | (((p("__windable", 0.0) > 0.5 && crate::envc::var_os("EVOVIEW_NO_WIND").is_none()) as u32) << 3)
                 // bits 4 / 5: MaterialData.cullMode Front / Back - the face
                 // the game culls is discarded (track.wgsl shade). Opaque
-                // materials only: our cutouts include foliage chosen by file
-                // name and turned cards. EVOVIEW_TRACK_CULL=0 two-sided.
-                | (((blend == Blend::Opaque && track_cull() && p("__cull", 0.0) < 0.5) as u32) << 4)
-                | (((blend == Blend::Opaque && track_cull() && (p("__cull", 0.0) - 1.0).abs() < 0.5) as u32) << 5)
+                // materials and the Grass / Subsurface cards (the grass
+                // tufts are single-sided: drawn from behind too, every second
+                // blade was lit from below); not the other cutouts, foliage
+                // chosen by file name and turned cards.
+                // EVOVIEW_TRACK_CULL=0 two-sided.
+                | (((culls && p("__cull", 0.0) < 0.5) as u32) << 4)
+                | (((culls && (p("__cull", 0.0) - 1.0).abs() < 0.5) as u32) << 5)
                 // bit 6: alpha-blended (fences, nets, screens): their own
                 // texture LOD bias (track.wgsl lod_bias). Not the cutouts:
                 // grass and foliage cards went visibly soft at 0
@@ -1728,6 +1742,28 @@ impl TrackMatUniform {
                 | (((p("ac1SoftShadow", 0.0) > 0.5) as u32) << 8)
                 // bit 9 Splatmap_MultiplyRoughness: likewise the roughness
                 | (((p("Splatmap_MultiplyRoughness", 0.0) > 0.5) as u32) << 9)) as f32,
+        ];
+        // Light wrap: Grass / Subsurface have one, the Uber family and Fence
+        // one per splat layer, blended by the layers' weights; absent = 0.
+        // SunElevationParams scale it by a curve over the sun's height (lifts
+        // 0377ca30, 0350dcb0, 0358d6d0, 037b7fa0). ⚠ AC1 cards and foliage
+        // of other shaders keep evoview's 0.5.
+        let one = matches!(shader.as_str(), "grass" | "subsurface");
+        let own = one || shader.starts_with("uber") || shader == "fence" || shader.starts_with("dynamictrack");
+        u.wrap = if own && !ac1 {
+            let l = |n: &str| p(n, 0.0).clamp(0.0, 1.0);
+            if one { [l("LightWrap"), 0.0, 0.0, 0.0] }
+            else { [l("Base_LightWrap"), l("Red_LightWrap"), l("Green_LightWrap"), l("Blue_LightWrap")] }
+        } else {
+            [p("LightWrap", p("Base_LightWrap", if kind == 3.0 { 0.5 } else { 0.0 })).clamp(0.0, 1.0); 4]
+        };
+        let sun_wrap = !ac1 && (one || shader == "uberbiplanarmaterial" || shader == "fence")
+            && p("SunElevationParams_LightWrapEnable", 0.0) > 0.5;
+        u.gi = [
+            p("GlobalIllumination_DiffuseOcclusion", 0.0).clamp(0.0, 1.0),
+            if sun_wrap { p("SunElevationParams_LightWrapMultiply", 0.0) } else { 0.0 },
+            if sun_wrap { p("SunElevationParams_LightWrapAdd", 0.0) } else { 1.0 },
+            if one && !ac1 { 1.0 } else { 0.0 },
         ];
         u.flags = [
             if s.base_n.is_some() { 1.0 } else { 0.0 },
@@ -1781,6 +1817,7 @@ impl TrackMatUniform {
             let dc = m.color(&["Detail_Basecolor"], [1.0, 1.0, 1.0, 1.0]);
             let ds = v3("Detail_BiplanarScale", [0.55, 0.55, 0.55]);
             u.splat = [9.0, 0.0, 0.0, 0.0];
+            u.wrap[0] = p("Detail_LightWrap", 0.0).clamp(0.0, 1.0);
             u.base = [bc[0], bc[1], bc[2], kind];
             u.base_uv = [if buv[0] != 0.0 { buv[0] } else { 1.0 }, if buv[1] != 0.0 { buv[1] } else { 1.0 }, p("Base_ModulateBaseColor", 0.0), 1.0];
             u.red = [vc[0], vc[1], vc[2], if s.red.is_some() { p("Variation_Enable", 1.0) } else { 0.0 }];
@@ -4112,7 +4149,9 @@ impl TrackRender {
             // seen. The ground shadow keeps the old scale.
             // y: the share of TAA's mip bias see-through materials take (lod_bias)
             atm4: [if self.pano.on { env_f32("EVOVIEW_CLOUD_VIEW_DENSITY", 8.0) } else { 1.0 },
-                   env_f32("EVOVIEW_SEETHROUGH_MIP_K", 0.0), 0.0, 0.0],
+                   env_f32("EVOVIEW_SEETHROUGH_MIP_K", 0.0),
+                   if timed { crate::sky::curves::GRASS_WRAP.at(crate::sky::now().zenith) } else { 0.1 },
+                   if timed { crate::sky::curves::SURFACE_WRAP.at(crate::sky::now().zenith) } else { 0.0 }],
             beams: *BEAMS.lock().unwrap(),
             amb: {
                 let d = if timed { crate::sky::now().sun } else { self.sun_dir };

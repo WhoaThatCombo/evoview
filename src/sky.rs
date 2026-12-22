@@ -313,6 +313,11 @@ pub mod curves {
     pub const N1_GAIN: Curve = Curve(&[
         (0.0, 1.0), (90.0, 1.0), (115.0, 1.3), (245.0, 1.3), (270.0, 1.0), (360.0, 1.0),
     ]);
+    /// common_assets/curves/grass_ and surface_material_sun_elevation, w:
+    /// how much of a material's LightWrap applies (SunElevationParams_*).
+    /// Over the zenith angle, 0..180
+    pub const GRASS_WRAP: Curve = Curve(&[(0.0, 0.1), (80.0, 0.1), (90.0, 0.3), (180.0, 0.3)]);
+    pub const SURFACE_WRAP: Curve = Curve(&[(0.0, 0.0), (40.0, 0.0), (70.0, 0.5), (90.0, 0.6), (180.0, 0.6)]);
     /// natural1/add_*_by_gloominess (the weather's 0..1)
     pub const N1_WB_GLOOM: Curve = Curve(&[(0.0, 0.0), (0.5, 0.0), (0.7, -35.0), (1.0, -25.0)]);
     pub const N1_CONTRAST_GLOOM: Curve = Curve(&[(0.0, 0.0), (0.7, 0.2), (1.0, 0.5)]);
@@ -733,6 +738,15 @@ mod tests {
         let c = Clock { minutes: 600.0, ..c };
         let (_, z) = sun_angles(&c);
         assert!((90.0 - z - 57.0).abs() < 1.5, "{}", 90.0 - z);
+    }
+
+    #[test]
+    fn material_wrap_curves() {
+        // two Imola frame captures: the sun 41.04 deg off the zenith,
+        // surfaceMaterialsParams.w 0.01739, grassMaterialsParams.w 0.1
+        assert!((curves::SURFACE_WRAP.at(41.0436) - 0.01739).abs() < 1e-4);
+        assert_eq!(curves::GRASS_WRAP.at(41.04), 0.1);
+        assert_eq!(curves::GRASS_WRAP.at(120.0), 0.3);
     }
 
     #[test]

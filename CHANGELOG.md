@@ -33,6 +33,24 @@
   blue on top.
 - EVOVIEW_SMOKE=0..1 forces the tyres' smoke while driving too.
 
+### Grass matches the ground it stands on
+
+`src/track.wgsl`, `src/track.rs`, `src/sky.rs`.
+
+- Verge grass was a dark, clumpy carpet with light ground between the tufts.
+  Four causes, all fixed after the game's Grass shader (it had been read from
+  the trees' shader): its colour factor (Basecolor, ~2) was missed, so tufts
+  had half the ground's brightness; blades were drawn from behind too, lit
+  from below (cullMode); a blade whose normal turned from the eye had it
+  mirrored into the ground; and the light wrap was ten times too strong.
+- LightWrap follows the sun's height (SunElevationParams_*, the game's
+  grass_ / surface_material_sun_elevation curves; both frame captures agree)
+  and the splat layers' weights: grass ground is softer lit at a low sun.
+- GlobalIllumination_DiffuseOcclusion (grass 0.25, sand and tyres up to 1),
+  and the game's 1.3 on every reflection: bumps that point into the surface no
+  longer pick up open sky.
+- EVOVIEW_TRACK_DEBUG=9 shows the pigment map.
+
 ### TV cameras, the lap panel in the cockpit
 
 `src/cams.rs`, `src/laps.rs`, `src/render.rs`, `src/main.rs`.

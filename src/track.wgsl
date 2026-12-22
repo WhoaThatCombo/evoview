@@ -88,7 +88,8 @@ struct Frame {
     // cloud light: x sun gain, y ambient gain, z extinction scale toward
     // the sun, w powder strength
     atm3: vec4<f32>,
-    // x the deck's extinction as seen over its shadow's
+    // x the deck's extinction as seen over its shadow's, zw the light wrap
+    // the sun's height leaves on grass / foliage and on surfaces
     atm4: vec4<f32>,
     // free-roam traffic headlights (track.rs BEAMS): per beam xyz position
     // + strength (0 = off), xyz direction
@@ -141,7 +142,7 @@ struct TrackMat {
     emissive: vec4<f32>,
     // x has normal map, y has rough map, z has opacity map, w grass (distance fade)
     flags: vec4<f32>,
-    // x pigment tint, y light wrap, z specular scale
+    // x pigment tint, y its share in the subsurface colour, z specular scale
     extra: vec4<f32>,
     // vegetation wind (track.rs TrackMatUniform.wind)
     wind0: vec4<f32>,
@@ -151,6 +152,10 @@ struct TrackMat {
     ao: vec4<f32>,
     // x Detail_UseDetailMasks, y the base colour's alpha (blended only)
     dmask: vec4<f32>,
+    // LightWrap of the base and the three layers
+    wrap: vec4<f32>,
+    // x diffuse GI occlusion, yzw the sun's height on the wrap (track.rs)
+    gi: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -1436,6 +1441,8 @@ struct Surface {
     // Grass subsurface colour (SubsurfaceColorMap x Subsurface_Color x the
     // ground pigment); zero elsewhere
     sss: vec3<f32>,
+    // LightWrap, blended over the layers, before the sun's height
+    wrap: f32,
 };
 
 /// DynamicTrack, the game's road shader (lift road/lift_036c4720): the
@@ -1481,6 +1488,7 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
     }
     s.albedo = c;
     s.base_col = c;
+    s.wrap = mat.wrap.x;
     s.alpha = 1.0;
     let nxy = (bm.xy * 2.0 - 1.0) * mat.blue.z;
     s.n_ts = vec3<f32>(nxy, sqrt(max(1.0 - dot(nxy, nxy), 0.0)));
@@ -1499,6 +1507,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         return road_surface(in, ng);
     }
     var s: Surface;
+    s.wrap = mat.wrap.x;
     s.n_ts = vec3<f32>(0.0, 0.0, 1.0);
     s.rough = mat.surf.x;
     s.ao = 1.0;
@@ -1517,7 +1526,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
                                 (in.world.z - frame.pigment.y) * frame.pigment.w);
             pig = textureSampleLevel(t_pigment, s_clamp, puv, 0.0).rgb;
         }
-        s.albedo = s.albedo * pig;
+        s.albedo = min(s.albedo * pig, vec3<f32>(1.0));
     }
     // the subsurface map rides in the blue layer slot (track.rs): grass
     // tinted by the ground pigment, foliage as it is
@@ -1530,7 +1539,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
                                     (in.world.z - frame.pigment.y) * frame.pigment.w);
                 pig = textureSampleLevel(t_pigment, s_clamp, puv, 0.0).rgb;
             }
-            tint = pig * 2.0;
+            tint = mix(vec3<f32>(1.0), pig, mat.extra.y);
         }
         s.sss = textureSample(t_blue, s_wrap, buv).rgb * mat.blue.rgb * tint;
         // the pigmented colour is clamped: Subsurface_Color goes past 10
@@ -1672,6 +1681,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             alb = clamp(alb * (k + (vec3<f32>(1.0) - k) * mk), vec3<f32>(0.0), vec3<f32>(1.0));
         }
         rgh = rgh / wsum;
+        s.wrap = (mat.wrap.x * wbase + dot(mat.wrap.yzw, wts)) / wsum;
         // Splatmap_MultiplyRoughness: the product of every layer present
         if ((flags & 512u) != 0u && !vehicle) {
             rgh = s.rough * select(1.0, mat.layer_rough.x, wts.x > 0.003)
@@ -2091,8 +2101,10 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         n = normalize(n + s.n_world);
     }
     let v = normalize(frame.eye.xyz - in.world);
-    if (dot(n, v) < 0.0 && kind > 2.5 && kind < 3.5 && !keep_n) {
-        // foliage cards: light the side we are looking at
+    if (dot(n, v) < 0.0 && kind > 2.5 && kind < 3.5 && !keep_n && mat.gi.w < 0.5) {
+        // foliage cards: light the side we are looking at (not the game's own
+        // Grass / Subsurface: a blade's normal points up, mirrored it pointed
+        // into the ground and the blade went black)
         n = reflect(n, ng);
     }
     // GSAA on the final normal, wetness included (Gsaa_Variance 0.5 and
@@ -2115,12 +2127,11 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         let refl = max(mat.surf.y, 0.354 * wa.x);
         let f0 = vec3<f32>(0.16 * refl * refl);
         let nov = clamp(dot(n, v), 1e-4, 1.0);
-        // light wrap (foliage): NoL' = (NoL + w) / sqrt(1 + w)... as the game
-        // writes it, w = LightWrap
-        let wrap = mat.extra.y;
+        // light wrap: NoL' = (NoL + w) / sqrt(1 + w)... as the game writes
+        // it, w = LightWrap x what the sun's height leaves of it
+        let wrap = clamp(s.wrap * (mat.gi.y * select(frame.atm4.w, frame.atm4.z, mat.gi.w > 0.5) + mat.gi.z), 0.0, 1.0);
         let nol_raw = dot(n, l);
-        let nol = max(clamp((clamp(nol_raw, 1e-4, 1.0) + wrap) / sqrt(1.0 + wrap), 0.0, 1.0), 1e-4)
-                * select(1.0, 0.0, nol_raw < -wrap);
+        let nol = max(clamp((clamp(nol_raw, 1e-4, 1.0) + wrap) / sqrt(1.0 + wrap), 0.0, 1.0), 1e-4);
         let h = normalize(v + l);
         let noh = max(dot(n, h), 0.0);
         let loh = max(dot(l, h), 0.0);
@@ -2152,7 +2163,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
             // Subsurface_ShadowFactor: light still crosses a shaded canopy
             let sh = max(shadow, mat.layer_rough.z * 0.55 * s.ao);
             let amt = mat.blue.w - 1.0;
-            color += s.sss * sun_e * (0.5 / PI) * back * sh * amt * mix(clamp(nol_raw, 0.0, 1.0), 1.0, amt);
+            color += s.sss * sun_e * (0.5 / PI) * back * sh * amt * mix(nol, 1.0, amt);
         }
 
         // ambient: irradiance volumes, or a sky/ground hemisphere without them
@@ -2188,12 +2199,19 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         // shadowed ground loses a little of its sky too (IblDiffuseShadowFloor)
         // the game's frameData: envIblDiffuseShadowFloor 1, Specular 0.75
         let diff_shadow = select(mix(0.9, 1.0, shadow), 1.0, game_l);
-        color += s.albedo * amb * (vec3<f32>(1.0) - fss) * mb * diff_shadow;
-        // ambient specular: the sky, occluded by how much sky the volume sees
         let rr = reflect(-v, n);
+        // a normal turned so far that the reflection goes into the surface
+        // sees less: GlobalIllumination_DiffuseOcclusion on the diffuse
+        // (default 0; grass 0.25, sand and trees up to 1) ...
+        let into = dot(rr, ng);
+        let gi_occ = clamp(into * mat.gi.x + 1.0, 0.0, 1.0);
+        color += s.albedo * amb * (vec3<f32>(1.0) - fss) * mb * diff_shadow * gi_occ * gi_occ;
+        // ambient specular: the sky, occluded by how much sky the volume sees
         let rd = normalize(vec3<f32>(rr.x, max(rr.y, 0.02), rr.z));
         var sky_occ = clamp(dot(amb, vec3<f32>(0.333)) / max(frame.haze.w * 0.45, 1e-3), 0.1, 1.0);
-        let so = clamp(pow(nov + s.ao, exp2(-16.0 * r * r - 1.0)) - 1.0 + s.ao, 0.0, 1.0);
+        // ... and always 1.3 on the reflection, but for Grass / Subsurface
+        let spec_hor = select(clamp(into * 1.3 + 1.0, 0.0, 1.0), 1.0, mat.gi.w > 0.5);
+        let so = clamp(pow(nov + s.ao, exp2(-16.0 * r * r - 1.0)) - 1.0 + s.ao, 0.0, 1.0) * spec_hor * spec_hor;
         // A rough surface sees a blurred sky, not the sharp blue overhead:
         // fade toward the hemisphere average (mostly the pale horizon band)
         // or every matte road and roof picks up a blue cast.
@@ -2258,6 +2276,11 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         if (dbg == 4) { o = n * 0.5 + 0.5; }
         if (dbg == 5) { o = vec3<f32>(sun_shadow(in.world, ng)); }
         if (dbg == 6) { o = s.base_col; }
+        // the pigment map (the ground's colour as the grass sees it)
+        if (dbg == 9) {
+            let puv = (in.world.xz - frame.pigment.xy) * frame.pigment.zw;
+            o = textureSampleLevel(t_pigment, s_clamp, puv, 0.0).rgb;
+        }
         // the dry line (red) over the wetness the shading uses (green)
         if (dbg == 7) { o = vec3<f32>(max(dry_line(in.world), 0.0), frame.wet.x, max(-dry_line(in.world), 0.0)); }
         // LOD crossfade: red = this instance is dithering out by that much
