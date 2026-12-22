@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 /// The game's lamp intensity one unit of a CSP lamp colour comes out as.
 /// ⚠ By eye against the game's own nights: Sebring's lamps put about 0.05 on
 /// the road below them, Monza's between posts 0.01. With this Shutoko's
-/// expressway gets 0.015 a lamp, its parking area 0.03, Akina 0.02.
-const LAMP_UNIT: f32 = 0.13;
+/// expressway gets about 0.012 a lamp, its parking area 0.05 a mast.
+const LAMP_UNIT: f32 = 0.1;
 
 /// More lamps than this are not a track's street lighting.
 const MAX_LAMPS: usize = 30_000;
@@ -507,7 +507,7 @@ impl Config {
     }
 }
 
-/// ⚠ Several heads on one mast (within 4 m): each gives n^-3/4, by eye.
+/// ⚠ Several heads on one mast (within 4 m): together they give one, by eye.
 /// Shutoko's parking areas have four a mast and came out white.
 fn share(p: &[Vec3]) -> Vec<f32> {
     const NEAR: f32 = 4.0;
@@ -520,7 +520,7 @@ fn share(p: &[Vec3]) -> Vec<f32> {
         let g = cell(*v);
         let n = (0..27).filter_map(|i| grid.get(&[g.x + i % 3 - 1, g.y + i / 3 % 3 - 1, g.z + i / 9 - 1])).flatten()
             .filter(|&&j| p[j].distance(*v) < NEAR).count();
-        (n.max(1) as f32).powf(-0.75)
+        1.0 / n.max(1) as f32
     }).collect()
 }
 
@@ -652,7 +652,7 @@ mod tests {
     #[test]
     fn heads_of_one_mast_share() {
         let s = share(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z, Vec3::X * 30.0]);
-        assert!((s[0] - 0.3536).abs() < 1e-3 && s[4] == 1.0, "{s:?}");
+        assert!((s[0] - 0.25).abs() < 1e-3 && s[4] == 1.0, "{s:?}");
     }
 
     #[test]

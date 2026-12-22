@@ -364,6 +364,17 @@ pub fn load(folder: &str, layout: Option<&str>, evo: Option<&Path>) -> Result<Lo
             }
         }
     }
+    // ksGrass (its pixel shader): colour x (1 + gain (variation - 0.5)), the
+    // variation map spread over the ground. ⚠ Its mean, not its patches
+    for m in materials.iter_mut() {
+        let Some(i) = m.slots.remove("ac1Variation") else { continue };
+        let gain = m.params.remove("ac1VariationGain").unwrap_or(0.0);
+        if let (Some(v), Some(c)) = (textures.get(i).and_then(|t| mean_rgba(t, &blob)), m.colors.get_mut("Base_Basecolor")) {
+            for (c, v) in c.iter_mut().zip(&v[..3]) {
+                *c *= (1.0 + gain * (v - 0.5)).clamp(0.2, 2.0).powf(2.2);
+            }
+        }
+    }
     // ⚠ the other opaque shaders: the diffuse map's alpha masks the specular
     // (its mean here). The Nordschleife's verge has ksSpecular 1 and an alpha
     // of 0.18: without it the grass shone like wet paint, sky blue

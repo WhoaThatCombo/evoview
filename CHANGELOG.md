@@ -2,6 +2,19 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 grass and trees by AC1's own shaders
+
+`src/ac1/material.rs`, `src/ac1/track.rs`, `src/ac1/csp.rs`, `src/track.rs`,
+`src/track.wgsl`.
+
+- AC1's trees and tufts lost their material strength (a rule for the game's own
+  foliage made it 1): Spa's grass was 3.5 times too bright and stood in clumps.
+  It has the ground's tone now, as in AC1.
+- Layered ground may be stronger than 1, ksGrass takes its variation map (the
+  mean), and ksTree cards take no shadow, as AC1's pixel shaders have it.
+- Lamp heads on one mast add up to one lamp: Shutoko's parking area was lit
+  like a stadium.
+
 ### Dash lamps and screens
 
 `src/lights.rs`, `src/shader.wgsl`, `src/dash.rs`, `src/fxdata.rs`,

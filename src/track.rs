@@ -1544,9 +1544,11 @@ impl TrackMatUniform {
         } else if foliage && s.base.is_some() {
             // (Fence and foliage of other shaders: see above)
             if p("Modulation_BaseColor", 0.0) > 0.5 { m.color(&["Basecolor"], [1.0; 4]) } else { [1.0; 4] }
-        } else if kind == 3.0 && s.base.is_some() {
+        } else if kind == 3.0 && s.base.is_some() && p("ac1", 0.0) < 0.5 {
             [1.0, 1.0, 1.0, 1.0]
         } else {
+            // (AC1's trees and tufts keep theirs, how strongly AC1 lights
+            // them: without it Spa's grass was 3.5 times too bright)
             tint
         };
         // DynamicTrack with only editor placeholders gets the shared asphalt

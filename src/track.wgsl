@@ -2235,9 +2235,10 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
             let fill = pow(max(s.ao, 1e-4), mat.scf.z) * clamp(clamp(1.0 + dot(v, l), 0.0, 1.0) * mat.scf.x, 0.0, 1.0);
             shadow = min(shadow + min(fill, mat.scf.y) * cloud, 1.0);
         }
-        // ac1: ksTree cards (track.rs bit 8): shadows only part-darken them
+        // ac1: ksTree cards (track.rs bit 8) take no shadow in AC1 (its
+        // pixel shader samples none); the clouds' here
         if ((u32(mat.extra.w + 0.5) & 256u) != 0u) {
-            shadow = max(shadow, 0.65);
+            shadow = cloud;
         }
         // AO micro-shadow on the sun term
         let ms = mix(1.0, pow(clamp(nol / max(sqrt(1.0 - s.ao), 0.001), 0.0, 1.0), 2.0), 0.5);

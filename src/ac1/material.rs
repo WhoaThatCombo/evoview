@@ -62,7 +62,14 @@ pub fn usual_level(all: impl Iterator<Item = f32>) -> f32 {
 /// (0.11 beside the road's 0.17) came out a third too light.
 /// ⚠ The usual level itself stays linear: it stands for the exposure.
 fn track_tint(k: f32, usual: f32) -> f32 {
-    (2.5 * usual * (k / usual).powf(2.2)).clamp(0.02, 1.0)
+    track_strength(k, usual).clamp(0.02, 1.0)
+}
+
+/// The same with no ceiling: layered ground is dark (two maps multiplied) and
+/// may go past 1. Held at 1, Spa's verge stayed a third darker than the tufts
+/// AC1 lights to the very same tone.
+fn track_strength(k: f32, usual: f32) -> f32 {
+    2.5 * usual * (k / usual).powf(2.2)
 }
 
 /// Roughness of a Phong lobe `exp` at strength `spec` with a sharp reflection
@@ -148,6 +155,11 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
     let mut pb = pbr(m);
     if let (For::Track { level: usual }, true) = (target, pb.metal == 0.0) {
         pb.tint = track_tint(level(m), usual);
+        // ⚠ trees by eye: AC1 lights them mostly by its ambient, and at the
+        // full 2.2 Akina's forest (0.11 beside 0.17) stood brown and dark
+        if sh.starts_with("kstree") {
+            pb.tint = (2.5 * usual * (level(m) / usual).powf(1.5)).clamp(0.02, 1.0);
+        }
     }
     let mut slots: HashMap<String, usize> = HashMap::new();
     let mut params: HashMap<String, f32> = HashMap::new();
@@ -270,7 +282,7 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
                 // the ground they stand on
                 params.insert("LightWrap".into(), 0.0);
             }
-            // ksTree: shadows only part-darken the cards (track.rs bit 8).
+            // ksTree takes no shadow (track.rs bit 8).
             // Not ksGrass: with the floor its tufts glowed in tree shade
             if sh.starts_with("kstree") {
                 params.insert("ac1SoftShadow".into(), 1.0);
@@ -296,6 +308,11 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
             }
             if !uvmult || (nm <= 0.0 && dm <= 0.0) || (nm - dm).abs() < 1e-3 {
                 bind(&mut slots, "txNormal", "Base_NormalMap");
+            }
+            // ksGrass: x 1 + gain (variation over the ground - 0.5); its mean
+            // here (track.rs takes the slot out again)
+            if sh.starts_with("ksgrass") && bind(&mut slots, "txVariation", "ac1Variation") {
+                params.insert("ac1VariationGain".into(), prop(m, "gain").unwrap_or(0.0).clamp(0.0, 4.0));
             }
             if has_alb {
                 params.insert("Modulation_BaseBaseColor".into(), 1.0);
@@ -346,7 +363,11 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
                 // gamma space: the same product in linear, its plain factors
                 // to the power 2.2
                 params.insert("Detail_Enable".into(), 1.0);
-                params.insert("Detail_BaseColorMultiplier".into(), magic.powf(2.2));
+                let over = match target {
+                    For::Track { level: usual } => (track_strength(level(m), usual) / pb.tint).clamp(1.0, 2.5),
+                    For::Car => 1.0,
+                };
+                params.insert("Detail_BaseColorMultiplier".into(), magic.powf(2.2) * over);
                 // x the mask's mean r + g + b (track.rs, once the mask is read)
                 params.insert("ac1MaskSum".into(), 1.0);
             } else if prop(m, "useDetail").unwrap_or(0.0) > 0.5 || sh.contains("nmdetail") {
@@ -462,6 +483,9 @@ mod tests {
         let tree = track_tint(0.11, 0.17);
         assert!(tree > 0.14 && tree < 0.18, "{tree}");
         assert_eq!(track_tint(0.6, 0.4), 1.0);
+        // Spa's verge and the tufts on it, as AC1 lights them (gamma space)
+        let (ground, tuft) = (0.262f32.powf(2.2) * track_strength(0.4, 0.3), 0.551f32.powf(2.2) * track_strength(0.19, 0.3));
+        assert!((ground / tuft - 1.0).abs() < 0.05, "{ground} {tuft}");
     }
 
     #[test]
