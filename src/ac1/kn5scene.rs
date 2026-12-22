@@ -269,7 +269,13 @@ pub fn load_textures(
                             readers.get_mut(ki).and_then(|r| r.texture(e).ok())
                         }
                     };
-                    let tex = bytes.and_then(|b| crate::ac1::texture::decode(&b, max_dim));
+                    let tex = bytes.and_then(|b| {
+                        let t = crate::ac1::texture::decode(&b, max_dim);
+                        if t.is_none() {
+                            println!("ac1: texture {}: {} bytes, {:02x?}: not read", jobs[i].0, b.len(), &b[..b.len().min(8)]);
+                        }
+                        t
+                    });
                     results.lock().unwrap_or_else(|e| e.into_inner())[i] = tex;
                 }
             });

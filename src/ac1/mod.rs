@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 pub mod car;
 pub mod driver;
 pub mod instruments;
+pub mod jpeg;
 pub mod kn5dec;
 pub mod kn5scene;
 pub mod material;

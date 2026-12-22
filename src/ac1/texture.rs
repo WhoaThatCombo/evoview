@@ -17,8 +17,7 @@
 //! - Uncompressed dds (8 / 16 / 24 / 32 bit, any masks) and png: `rgba8`
 //!   with a box-filtered mip chain.
 //!
-//! jpg (never seen in the content surveyed) is not read: the material then
-//! draws untextured.
+//! - jpg (No Hesi's bark and shop fronts): jpeg.rs, then as png.
 
 use crate::asset::Level;
 use crate::load::Tex;
@@ -34,6 +33,8 @@ pub fn decode(bytes: &[u8], max_dim: u32) -> Option<Tex> {
         dds(bytes)
     } else if bytes.starts_with(b"\x89PNG") {
         png(bytes)
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        super::jpeg::decode(bytes).map(|(w, h, px)| rgba_with_mips(w, h, px))
     } else {
         None
     }?;
@@ -261,10 +262,78 @@ pub fn rgba_with_mips(width: u32, height: u32, rgba: Vec<u8>) -> Tex {
     Tex { format: "rgba8".into(), width, height, levels, data }
 }
 
+/// One or two channels with a box-filtered mip chain: BC4, or BC3 with the
+/// first as its red (5 bits, all rgb) and the second as its alpha - an eighth
+/// or a quarter of rgba8.
+pub fn packed(width: u32, height: u32, px: Vec<u8>, alpha: Option<Vec<u8>>) -> Tex {
+    let Some(a) = alpha else { return chain("bc4", width, height, px, &|v, out| out.extend_from_slice(&bc4_block(v))) };
+    let mut red = chain("", width, height, px, &|v, out| out.extend_from_slice(&grey_bc1_block(v)));
+    let a = chain("bc3", width, height, a, &|v, out| out.extend_from_slice(&bc4_block(v)));
+    // BC3: alpha block, colour block
+    let mut data = Vec::with_capacity(a.data.len() * 2);
+    for (a, c) in a.data.chunks_exact(8).zip(red.data.chunks_exact(8)) {
+        data.extend_from_slice(a);
+        data.extend_from_slice(c);
+    }
+    red.levels.iter_mut().for_each(|l| l.bytes *= 2);
+    Tex { format: a.format, width, height, levels: red.levels, data }
+}
+
+/// 16 values as a grey BC1 colour block (4 colour mode).
+fn grey_bc1_block(vals: [u8; 16]) -> [u8; 8] {
+    let five = |v: u8| (v as u32 * 31 + 127) / 255;
+    let (lo, hi) = (five(*vals.iter().min().unwrap()), five(*vals.iter().max().unwrap()));
+    let rgb = |v: u32| (v << 11 | (v * 63 + 15) / 31 << 5 | v) as u16;
+    let mut idx = 0u32;
+    if hi > lo {
+        // the palette: hi, lo, 2/3 hi + 1/3 lo, 1/3 hi + 2/3 lo
+        for (i, v) in vals.iter().enumerate() {
+            let t = (*v as f32 / 255.0 * 31.0 - lo as f32) / (hi - lo) as f32;
+            let k = match (t.clamp(0.0, 1.0) * 3.0 + 0.5) as u32 { 0 => 1, 1 => 3, 2 => 2, _ => 0 };
+            idx |= k << (2 * i);
+        }
+    }
+    let mut out = [0u8; 8];
+    out[..2].copy_from_slice(&rgb(hi).to_le_bytes());
+    out[2..4].copy_from_slice(&rgb(lo).to_le_bytes());
+    out[4..].copy_from_slice(&idx.to_le_bytes());
+    out
+}
+
+fn chain(format: &str, width: u32, height: u32, px: Vec<u8>, block: &impl Fn([u8; 16], &mut Vec<u8>)) -> Tex {
+    let (mut w, mut h, mut px) = (width as usize, height as usize, px);
+    let (mut levels, mut data) = (Vec::new(), Vec::new());
+    loop {
+        let at = data.len();
+        for by in 0..h.div_ceil(4) {
+            for bx in 0..w.div_ceil(4) {
+                let v = std::array::from_fn(|i| px[(by * 4 + i / 4).min(h - 1) * w + (bx * 4 + i % 4).min(w - 1)]);
+                block(v, &mut data);
+            }
+        }
+        levels.push(Level { width: w as u32, height: h as u32, bytes: (data.len() - at) as u64 });
+        if w == 1 && h == 1 {
+            break;
+        }
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let s = |x: usize, y: usize| px[y.min(h - 1) * w + x.min(w - 1)] as u32;
+        let next = (0..nw * nh).map(|i| {
+            let (x, y) = (i % nw * 2, i / nw * 2);
+            ((s(x, y) + s(x + 1, y) + s(x, y + 1) + s(x + 1, y + 1) + 2) / 4) as u8
+        }).collect();
+        (w, h, px) = (nw, nh, next);
+    }
+    Tex { format: format.into(), width, height, levels, data }
+}
+
 /// A BC2 block's explicit alpha (16 texels x 4 bits) as a BC3 alpha block.
 pub fn bc2_alpha_to_bc3(a: [u8; 8]) -> [u8; 8] {
     let bits = u64::from_le_bytes(a);
-    let vals: [u8; 16] = std::array::from_fn(|i| (((bits >> (4 * i)) & 0xf) as u8) * 17);
+    bc4_block(std::array::from_fn(|i| (((bits >> (4 * i)) & 0xf) as u8) * 17))
+}
+
+/// 16 values as a BC4 / BC3 alpha block.
+fn bc4_block(vals: [u8; 16]) -> [u8; 8] {
     let lo = *vals.iter().min().unwrap();
     let hi = *vals.iter().max().unwrap();
     let mut out = [0u8; 8];
@@ -335,6 +404,26 @@ mod tests {
         // a flat block
         let flat = bc3_alpha(bc2_alpha_to_bc3(0x7777_7777_7777_7777u64.to_le_bytes()));
         assert!(flat.iter().all(|&v| v == 7 * 17));
+    }
+
+    #[test]
+    fn packed_channels_come_back() {
+        // red a ramp along x, alpha a hard mask along y
+        let red: Vec<u8> = (0..256).map(|i| (i % 16 * 17) as u8).collect();
+        let mask: Vec<u8> = (0..256).map(|i| if i / 16 < 7 { 255 } else { 0 }).collect();
+        let t = packed(16, 16, red.clone(), Some(mask.clone()));
+        assert_eq!((t.format.as_str(), t.levels.len(), t.data.len() as u64), ("bc3", 5, t.levels.iter().map(|l| l.bytes).sum()));
+        let mut px = vec![0u32; 256];
+        texture2ddecoder::decode_bc3(&t.data[..256], 16, 16, &mut px).unwrap();
+        for (i, p) in px.iter().enumerate() {
+            let [_, _, r, a] = p.to_le_bytes();
+            assert_eq!(a, mask[i]);
+            assert!((r as i32 - red[i] as i32).abs() <= 6, "{i}: {r} {}", red[i]);
+        }
+        let g = packed(16, 16, red.clone(), None);
+        assert_eq!((g.format.as_str(), g.levels[0].bytes), ("bc4", 128));
+        texture2ddecoder::decode_bc4(&g.data[..128], 16, 16, &mut px).unwrap();
+        assert!(px.iter().zip(&red).all(|(p, r)| (p.to_le_bytes()[2] as i32 - *r as i32).abs() <= 4));
     }
 
     #[test]

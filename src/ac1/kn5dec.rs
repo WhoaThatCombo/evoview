@@ -12,7 +12,7 @@
 use anyhow::{bail, Result};
 use rustyac_content::kn5::Kn5;
 use std::collections::HashMap;
-use std::io::{Cursor, Read, Write};
+use std::io::Read;
 use std::sync::{Arc, Mutex, Weak};
 
 const MAGIC: &[u8] = b"__AC_SHADERS_PATCH_KN5ENC_v1__";
@@ -37,7 +37,7 @@ pub fn detect(data: &[u8]) -> Option<(u32, u32)> {
 /// independent. Layout B keeps a pad in `met.user.u` and names vertex entries
 /// `ver.<mesh>/<count>`; with format 3 its geometry is moved by a rule not
 /// worked out yet, so it is refused rather than converted into a broken model.
-fn unsupported(sidecar: &HashMap<String, Vec<u8>>, format: u32) -> Option<String> {
+fn unsupported(sidecar: &HashMap<String, &[u8]>, format: u32) -> Option<String> {
     match format {
         3 if sidecar.contains_key("met.user.u") => {
             Some("newer CSP protection (format 3, container layout): its geometry can't be restored yet".into())
@@ -164,7 +164,7 @@ pub fn decrypt(data: &[u8], folders: &[String], acd_bytes: Option<&[u8]>, textur
     let decrypted_masks = decrypt_vertex_masks(&sidecar, &active_salt, enc_version)?;
 
     let body = &data[..sidecar_offset as usize];
-    let (out, check) = rebuild_kn5(body, &decrypted_textures, &decrypted_masks, enc_version)?;
+    let (out, check) = rebuild_kn5(body, decrypted_textures, &decrypted_masks, enc_version)?;
     // ⚠ the gate: restored meshes must have normals that agree with their
     // triangles again. A wrong rule leaves unit normals on scrambled
     // positions (that shipped once, silently); refuse instead.
@@ -200,7 +200,7 @@ impl GeoCheck {
 
 // ── sidecar ──────────────────────────────────────────────────────────
 
-fn read_sidecar(data: &[u8], start: usize, end: usize) -> Result<HashMap<String, Vec<u8>>> {
+fn read_sidecar(data: &[u8], start: usize, end: usize) -> Result<HashMap<String, &[u8]>> {
     if start > end {
         bail!("the CSP envelope starts past its own end (damaged file)");
     }
@@ -222,7 +222,7 @@ fn read_sidecar(data: &[u8], start: usize, end: usize) -> Result<HashMap<String,
         if name.len() > 6 && name.as_bytes().get(3) == Some(&b'.') {
             let n = name.len();
             if n >= 2 && name.as_bytes()[n - 2] == b'.' {
-                map.insert(name, data[pos..pos + data_len].to_vec());
+                map.insert(name, &data[pos..pos + data_len]);
             }
         }
         pos += data_len;
@@ -287,49 +287,46 @@ fn key_word(b: &[u8]) -> Option<u32> {
 // ── textures ─────────────────────────────────────────────────────────
 
 fn decrypt_textures(
-    sidecar: &HashMap<String, Vec<u8>>,
+    sidecar: &HashMap<String, &[u8]>,
     car_key: &str,
 ) -> Result<HashMap<String, Vec<u8>>> {
-    let mut result = HashMap::default();
-    let mut tex_names: Vec<String> = Vec::new();
-    for k in sidecar.keys() {
-        if let Some(rest) = k.strip_prefix("tex.") {
-            if let Some(name) = rest.strip_suffix(".k") {
-                if !tex_names.contains(&name.to_string()) {
-                    tex_names.push(name.to_string());
+    // (keys are unique, so are the names)
+    let tex_names: Vec<&str> = sidecar.keys().filter_map(|k| k.strip_prefix("tex.")?.strip_suffix(".k")).collect();
+    let one = |name: &str| -> Option<Vec<u8>> {
+        let k_bytes = sidecar.get(&format!("tex.{name}.k"))?;
+        let iv = sidecar.get(&format!("tex.{name}.i"))?;
+        let cipher = sidecar.get(&format!("tex.{name}.x"))?;
+        let d_blob = sidecar.get(&format!("tex.{name}.d"))?;
+
+        let k_raw = key_word(k_bytes)?;
+        let aes_out = aes_decrypt(cipher, iv, k_raw, car_key).ok()?;
+
+        let mut d_copy = d_blob.to_vec();
+        xor_in_place(&mut d_copy, &aes_out);
+        try_zlib_decompress(&d_copy).filter(|dds| dds.len() >= 4)
+    };
+    // independent of each other, and most of a protected track's load time
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = if tex_names.len() < 8 { 1 } else { 4 };
+    let done: Vec<(String, Vec<u8>)> = std::thread::scope(|sc| {
+        let work: Vec<_> = (0..threads).map(|_| sc.spawn(|| {
+            let mut out = Vec::new();
+            while let Some(name) = tex_names.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                if let Some(t) = one(name) {
+                    out.push((name.to_string(), t));
                 }
             }
-        }
-    }
-
-    for name in &tex_names {
-        let Some(k_bytes) = sidecar.get(&format!("tex.{name}.k")) else { continue };
-        let Some(iv) = sidecar.get(&format!("tex.{name}.i")) else { continue };
-        let Some(cipher) = sidecar.get(&format!("tex.{name}.x")) else { continue };
-        let Some(d_blob) = sidecar.get(&format!("tex.{name}.d")) else { continue };
-
-        let Some(k_raw) = key_word(k_bytes) else { continue };
-        let aes_out = match aes_decrypt(cipher, iv, k_raw, car_key) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let mut d_copy = d_blob.clone();
-        xor_in_place(&mut d_copy, &aes_out);
-
-        if let Some(dds) = try_zlib_decompress(&d_copy) {
-            if dds.len() >= 4 {
-                result.insert(name.clone(), dds);
-            }
-        }
-    }
-    Ok(result)
+            out
+        })).collect();
+        work.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+    });
+    Ok(done.into_iter().collect())
 }
 
 // ── vertex masks ─────────────────────────────────────────────────────
 
 fn decrypt_vertex_masks(
-    sidecar: &HashMap<String, Vec<u8>>,
+    sidecar: &HashMap<String, &[u8]>,
     car_key: &str,
     enc_version: u32,
 ) -> Result<HashMap<String, (Vec<u8>, f32)>> {
@@ -371,7 +368,7 @@ fn decrypt_vertex_masks(
 
 // ── salt resolution ──────────────────────────────────────────────────
 
-fn resolve_salt(sidecar: &HashMap<String, Vec<u8>>, candidates: &[String]) -> Option<String> {
+fn resolve_salt(sidecar: &HashMap<String, &[u8]>, candidates: &[String]) -> Option<String> {
     // try textures first
     for k in sidecar.keys() {
         let Some(rest) = k.strip_prefix("tex.") else { continue };
@@ -389,7 +386,7 @@ fn resolve_salt(sidecar: &HashMap<String, Vec<u8>>, candidates: &[String]) -> Op
 
         for salt in candidates {
             if let Ok(aes_out) = aes_decrypt(cipher, iv, k_raw, salt) {
-                let mut d_copy = d_blob.clone();
+                let mut d_copy = d_blob.to_vec();
                 xor_in_place(&mut d_copy, &aes_out);
                 if let Some(dds) = try_zlib_decompress(&d_copy) {
                     if dds.len() >= 4 {
@@ -544,7 +541,7 @@ fn read_node(buf: &[u8], pos: &mut usize, meshes: &mut Vec<MeshEntry>, depth: us
 
 fn rebuild_kn5(
     body: &[u8],
-    textures: &HashMap<String, Vec<u8>>,
+    mut textures: HashMap<String, Vec<u8>>,
     masks: &HashMap<String, (Vec<u8>, f32)>,
     format: u32,
 ) -> Result<(Vec<u8>, Option<GeoCheck>)> {
@@ -571,23 +568,22 @@ fn rebuild_kn5(
     }
     let check = (!after.is_empty()).then(|| GeoCheck { before: median(&mut before), after: median(&mut after), spread: median(&mut spread), meshes: after.len() });
 
-    let mut out = Vec::with_capacity(body.len());
+    // sized once: a track's is up to 1.5 GB, and growing it held two of them
+    let mut out = Vec::with_capacity(body.len() + textures.values().map(Vec::len).sum::<usize>());
     out.extend_from_slice(&body_mut[..parsed.tex_section_start]);
 
     // rewrite texture section with decrypted textures
-    let mut tw = Cursor::new(Vec::new());
-    wi32(&mut tw, parsed.textures.len() as i32);
-    for t in &parsed.textures {
-        wi32(&mut tw, t.active);
+    wi32(&mut out, parsed.textures.len() as i32);
+    for (i, t) in parsed.textures.iter().enumerate() {
+        wi32(&mut out, t.active);
         if t.active == 0 { continue; }
-        wstring(&mut tw, &t.name);
-        let data = textures.get(&t.name)
-            .map(|v| v.as_slice())
-            .unwrap_or(&body_mut[t.body_offset..t.body_offset + t.body_length]);
-        wu32(&mut tw, data.len() as u32);
-        tw.write_all(data).unwrap();
+        wstring(&mut out, &t.name);
+        // (freed as it is written, unless a second entry has the name)
+        let own = if parsed.textures[i + 1..].iter().any(|o| o.name == t.name) { textures.get(&t.name).cloned() } else { textures.remove(&t.name) };
+        let data = own.as_deref().unwrap_or(&body_mut[t.body_offset..t.body_offset + t.body_length]);
+        wu32(&mut out, data.len() as u32);
+        out.extend_from_slice(data);
     }
-    out.extend_from_slice(&tw.into_inner());
 
     // everything after textures (materials + nodes)
     out.extend_from_slice(&body_mut[parsed.tex_section_end..parsed.body_end]);
@@ -707,12 +703,12 @@ fn skip_string(b: &[u8], p: &mut usize) -> Result<()> {
     let n = ru32(b, p)? as usize;
     skip(b, p, n)
 }
-fn wi32(w: &mut Cursor<Vec<u8>>, v: i32) { w.write_all(&v.to_le_bytes()).unwrap(); }
-fn wu32(w: &mut Cursor<Vec<u8>>, v: u32) { w.write_all(&v.to_le_bytes()).unwrap(); }
-fn wstring(w: &mut Cursor<Vec<u8>>, s: &str) {
+fn wi32(w: &mut Vec<u8>, v: i32) { w.extend_from_slice(&v.to_le_bytes()); }
+fn wu32(w: &mut Vec<u8>, v: u32) { w.extend_from_slice(&v.to_le_bytes()); }
+fn wstring(w: &mut Vec<u8>, s: &str) {
     let b = s.as_bytes();
     wu32(w, b.len() as u32);
-    w.write_all(b).unwrap();
+    w.extend_from_slice(b);
 }
 
 fn base64_nopad(data: &[u8]) -> String {
