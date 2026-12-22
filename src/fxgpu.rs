@@ -524,7 +524,8 @@ impl FxGpu {
                     crate::envc::var("EVOVIEW_SPRAY").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(2.5).max(0.0)
                 } else { 1.0 };
                 let nrm = m.normal_tex.and_then(|i| mats.textures.get(device, queue, car, i, false));
-                let p: [f32; 20] = [
+                let s = m.smoke.unwrap_or_default();
+                let p: [f32; 32] = [
                     bc[0], bc[1], bc[2], m.emissive,
                     m.cols, m.rows, if m.flipbook { 1.0 } else { 0.0 }, if additive { 1.0 } else { 0.0 },
                     if col.is_some() { 1.0 } else { 0.0 }, if op.is_some() { 1.0 } else { 0.0 },
@@ -533,6 +534,9 @@ impl FxGpu {
                     if m.depth_fade > 0.0 { m.depth_fade } else { 0.8 }, w, m.distortion,
                     if nrm.is_some() { 1.0 } else { 0.0 },
                     m.refr_rough, if w > 0.0 { m.amb_int.max(1.0) } else { 1.0 }, spray_k, if crate::envc::var("EVOVIEW_SPRAY_GAME").map_or(true, |v| v != "0") { 1.0 } else { 0.0 },
+                    if m.smoke.is_some() { 1.0 } else { 0.0 }, s.sun[0], s.sun[1], s.sun[2],
+                    s.sky[0], s.sky[1], if s.smooth { 1.0 } else { 0.0 }, 0.0,
+                    s.darken[0], s.darken[1], s.near[0], s.near[1],
                 ];
                 let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("pmat"), contents: bytemuck::cast_slice(&p), usage: wgpu::BufferUsages::UNIFORM,

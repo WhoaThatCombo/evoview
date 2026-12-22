@@ -66,6 +66,13 @@ struct PMat {
     // alpha gain (EVOVIEW_SPRAY) - 1 for everything else; w 1 = the game's
     // water shading (EVOVIEW_SPRAY_GAME)
     refr: vec4<f32>,
+    // the game's Smoke shader (fxdata.rs SmokeLook): x on, y sun, z
+    // forward / back ratio, w the sun's shadow factor
+    smoke: vec4<f32>,
+    // x sky, y the sky's shadow factor, z smoothstep depth fade
+    smoke2: vec4<f32>,
+    // x depth darkening distance (0 off), y its floor, zw camera fade min / max
+    smoke3: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> pmat: PMat;
 @group(1) @binding(1) var t_pcol: texture_2d<f32>;
@@ -217,6 +224,36 @@ fn sun_shade(in: POut) -> f32 {
     return 0.6 + 0.8 * clamp(dot(n, normalize(in.sun)) * 0.5 + 0.5, 0.0, 1.0);
 }
 
+/// The game's smoke (0353f8c0, lit per card in 034b88f0), `gap` m in front of
+/// the scene: the sun through the frame's own shading, strongest with the sun
+/// behind the puff, and on top the open sky's light, the same all over.
+/// ⚠ No shadow on it here (the game samples one per card), and smokeColor, a
+/// tint at 20 %, is taken as white.
+fn game_smoke(in: POut, c: vec4<f32>, gap: f32) -> vec4<f32> {
+    let sun = vec3<f32>(camera.fx[27].w, camera.fx[28].w, camera.fx[29].w);
+    let sky = vec3<f32>(camera.fx[24].w, camera.fx[25].w, camera.fx[26].w);
+    let r = pmat.smoke.z;
+    let phase = clamp((r - in.sun.z) / (r + 1.0), 0.0, 1.0);
+    var rgb = sun * (0.3183099 * pmat.smoke.y * phase) * clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0))
+            + sky * pmat.smoke2.x;
+    var f = clamp(gap / max(pmat.fade.x, 0.05), 0.0, 1.0);
+    if (pmat.smoke2.z > 0.5) {
+        f = f * f * (3.0 - 2.0 * f);
+    }
+    if (pmat.smoke3.x > 0.0) {
+        rgb *= mix(pmat.smoke3.y, 1.0, clamp(gap / pmat.smoke3.x, 0.0, 1.0));
+    }
+    if (pmat.smoke3.w > pmat.smoke3.z) {
+        f *= clamp((in.vz - pmat.smoke3.z) / (pmat.smoke3.w - pmat.smoke3.z), 0.0, 1.0);
+    }
+    return vec4<f32>(tonemap(rgb), clamp(c.a * f, 0.0, 1.0));
+}
+
+/// Outdoors with the scene's sun and sky at hand (render.rs).
+fn is_game_smoke() -> bool {
+    return pmat.smoke.x > 0.5 && camera.fx[25].w > 0.0;
+}
+
 // Flames: emissive, additive. Smoke / dust: lit by the studio ambient, alpha.
 @fragment
 fn fs_particle(in: POut) -> @location(0) vec4<f32> {
@@ -224,6 +261,9 @@ fn fs_particle(in: POut) -> @location(0) vec4<f32> {
     if (pmat.flip.w > 0.5) {
         let e = c.rgb * pmat.base.w * pmat.maps.z * c.a;
         return vec4<f32>(tonemap(e), 0.0);
+    }
+    if (is_game_smoke()) {
+        return game_smoke(in, c, 1e6);
     }
     // fx[63].z > 0: outdoors, the sky's light on smoke (render.rs) instead
     // of the studio ambient - at track exposure that read pitch black
@@ -242,17 +282,24 @@ fn soft_fade(in: POut) -> f32 {
 }
 
 fn soft_fade_at(in: POut, px: vec2<i32>) -> f32 {
+    return clamp(gap_at(in, px) / max(pmat.fade.x, 0.05), 0.0, 1.0);
+}
+
+/// How far in front of the scene the sprite is at `px`, m.
+fn gap_at(in: POut, px: vec2<i32>) -> f32 {
     let d = textureLoad(t_scene_depth, px, 0);
     if (d >= 0.9999999) {
-        return 1.0;
+        return 1e6;
     }
-    let ws = in.vz * (1.0 - in.clip.z) / max(1.0 - d, 1e-7);
-    return clamp((ws - in.vz) / max(pmat.fade.x, 0.05), 0.0, 1.0);
+    return in.vz * (1.0 - in.clip.z) / max(1.0 - d, 1e-7) - in.vz;
 }
 
 @fragment
 fn fs_particle_soft(in: POut) -> @location(0) vec4<f32> {
     let c = particle_colour(in);
+    if (is_game_smoke()) {
+        return game_smoke(in, c, max(gap_at(in, vec2<i32>(in.clip.xy)), 0.0));
+    }
     let f = soft_fade(in);
     if (pmat.flip.w > 0.5) {
         let e = c.rgb * pmat.base.w * pmat.maps.z * c.a * f;
@@ -276,6 +323,14 @@ fn fs_particle_soft_half(in: POut) -> @location(0) vec4<f32> {
     }
     let m = vec2<i32>(textureDimensions(t_scene_depth)) - vec2<i32>(1);
     let p = vec2<i32>(in.clip.xy) * 2;
+    if (is_game_smoke()) {
+        // (each at most the longest fade: a mean with the sky's 1e6 is no mean)
+        let far = max(max(pmat.fade.x, pmat.smoke3.x), 0.05);
+        let g = clamp(vec4<f32>(gap_at(in, min(p, m)), gap_at(in, min(p + vec2<i32>(1, 0), m)),
+                                gap_at(in, min(p + vec2<i32>(0, 1), m)), gap_at(in, min(p + vec2<i32>(1, 1), m))),
+                      vec4<f32>(0.0), vec4<f32>(far));
+        return game_smoke(in, c, dot(g, vec4<f32>(0.25)));
+    }
     let f = 0.25 * (soft_fade_at(in, min(p, m)) + soft_fade_at(in, min(p + vec2<i32>(1, 0), m))
                   + soft_fade_at(in, min(p + vec2<i32>(0, 1), m)) + soft_fade_at(in, min(p + vec2<i32>(1, 1), m)));
     if (pmat.flip.w > 0.5) {

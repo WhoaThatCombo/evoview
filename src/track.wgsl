@@ -783,7 +783,10 @@ fn sky_physical(d: vec3<f32>) -> vec3<f32> {
     let r = frame.atm2.w;
     if (r > 0.0) {
         let l = dot(c, vec3<f32>(0.3, 0.59, 0.11));
-        c = mix(c, vec3<f32>(l * 0.85), 0.8 * r) * (1.0 - 0.25 * r);
+        c = mix(c, vec3<f32>(l * 0.85), r) * (1.0 - 0.25 * r);
+        // an overcast sky darkens toward the horizon (CIE: to a third of
+        // the zenith); the clear one brightens, a white band under the deck
+        c *= mix(1.0, 0.3 + 0.7 * smoothstep(0.0, 0.5, d.y), r);
     }
     return c;
 }
@@ -1158,7 +1161,7 @@ fn iv_rows(p: vec3<f32>, n: vec3<f32>, row0: f32) -> vec3<f32> {
     // Under the deck that bounce is gone and the light comes evenly from a
     // grey dome: keep the average (L0), flatten the direction and the
     // colour toward neutral. Day volumes only - the night's are the lamps.
-    let flat_k = select(0.0, frame.wet.y, row0 < 0.5);
+    let flat_k = select(0.0, clamp(frame.wet.y / 0.65, 0.0, 1.0), row0 < 0.5);
     let dir_k = 1.0 - 0.75 * flat_k;
     var e_ = c[0] * 0.886227;
     e_ += c[1] * max(-n.y, 0.0) * 1.0233 * dir_k;
@@ -2387,8 +2390,19 @@ fn clouds(d: vec3<f32>, px: vec2<f32>, steps_in: i32) -> vec4<f32> {
     let sun = frame.sun.xyz;
     let sun_rad = frame.sun_color.rgb * frame.sun.w * frame.sky[0].w;
     let mu = dot(d, sun);
-    let amb_top = sky_radiance(vec3<f32>(0.0, 1.0, 0.0));
-    let amb_bot = sky_radiance(normalize(vec3<f32>(1.0, 0.15, 0.0))) * 0.35;
+    var amb_top = sky_radiance(vec3<f32>(0.0, 1.0, 0.0));
+    var amb_bot = sky_radiance(normalize(vec3<f32>(1.0, 0.15, 0.0))) * 0.35;
+    let shut = clamp(frame.wet.y / 0.65, 0.0, 1.0);
+    if (shut > 0.0) {
+        // a closed deck is opaque: marched, its underside is one flat grey.
+        // ⚠ Its thicker and thinner parts, by eye: the noise at 9 and 2.5 km
+        let b = (e + d * t0).xz + frame.clouds3.yz * frame.clouds3.x;
+        let lump = 0.6 * cloud_tex(vec3<f32>(b.x / 9000.0, 0.31, b.y / 9000.0)).r
+                 + 0.4 * cloud_tex(vec3<f32>(b.x / 2500.0, 0.67, b.y / 2500.0)).r;
+        let k = mix(1.0, 0.45 + 1.1 * lump, shut);
+        amb_top *= k;
+        amb_bot = mix(amb_bot, amb_top * 0.6, shut * 0.7) * k;
+    }
     // extinction per metre at density 1 (from globalDensity)
     let sigma = frame.clouds.w * 0.16 * frame.atm4.x;
     var tr = 1.0;

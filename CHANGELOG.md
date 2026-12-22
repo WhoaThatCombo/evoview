@@ -2,6 +2,23 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Tyre smoke, dust and spray by the game's own shader; neutral light in rain
+
+`src/fx.wgsl`, `src/fxdata.rs`, `src/fxgpu.rs`, `src/rain.rs`, `src/sky.rs`,
+`src/skyamb.rs`, `src/clouds.rs`, `src/render.rs`, `src/track.rs`,
+`src/track.wgsl`.
+
+- Tyre smoke, dust and spray use the game's Smoke shader (0353f8c0, lit in
+  034b88f0): its packed 10 x 9 sheet, the sun strongest from behind the puff,
+  the open sky's light on top, its depth and camera fades. Tyre smoke was a
+  faint grey haze and is now a real cloud. The spray was lit in its material's
+  leftover dark blue and glowed (EVOVIEW_SMOKE_GAME=0: as before).
+- Under rain the sky's light is neutral once the deck is closed (from rain
+  0.65, the game's rain preset), and the sky darkens toward the horizon. It
+  stayed half blue, and the grade's own cool white balance turned everything
+  blue on top.
+- EVOVIEW_SMOKE=0..1 forces the tyres' smoke while driving too.
+
 ### TV cameras, the lap panel in the cockpit
 
 `src/cams.rs`, `src/laps.rs`, `src/render.rs`, `src/main.rs`.

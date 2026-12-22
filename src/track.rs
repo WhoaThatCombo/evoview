@@ -4102,7 +4102,7 @@ impl TrackRender {
                 self.pano.frames.set(self.pano.frames.get() + 1);
                 [if fresh { 1.0 } else { env_f32("EVOVIEW_PANO_BLEND", 0.3) },
                  env_f32("EVOVIEW_ATM_K", 12.0) * env_f32("EVOVIEW_SKY", 1.0),
-                 env_f32("EVOVIEW_PANO_STEPS", 24.0), crate::rain::rain()]
+                 env_f32("EVOVIEW_PANO_STEPS", 24.0), crate::rain::cover()]
             },
             atm3: [env_f32("EVOVIEW_CLOUD_SUN", 2.5), env_f32("EVOVIEW_CLOUD_AMB", if self.pano.on { 0.6 } else { 1.0 }),
                    env_f32("EVOVIEW_CLOUD_SUN_EXT", 1.0), env_f32("EVOVIEW_CLOUD_POWDER", 0.5)],
@@ -4116,7 +4116,7 @@ impl TrackRender {
             beams: *BEAMS.lock().unwrap(),
             amb: {
                 let d = if timed { crate::sky::now().sun } else { self.sun_dir };
-                crate::skyamb::rows(d, crate::rain::rain())
+                crate::skyamb::rows(d, crate::rain::cover())
             },
             amb_night: [if timed { sky[3][3] } else { 0.0 }, self.night_iv[0], self.night_iv[1], 0.0],
         };
@@ -4155,6 +4155,18 @@ impl TrackRender {
         }
     }
 
+    /// The sun's light (lux / 20000) and the open sky's radiance straight up:
+    /// what the game's smoke is lit by (fx.wgsl game_smoke).
+    pub fn smoke_light(&self) -> [glam::Vec3; 2] {
+        let sky = crate::sky::block();
+        let d = if crate::sky::active() { crate::sky::now().sun } else { self.sun_dir };
+        let r = crate::skyamb::rows(d, crate::rain::cover());
+        let v = |k: usize| glam::Vec3::new(r[k][0], r[k][1], r[k][2]);
+        // the cube's 4th mip, looking up: the upward irradiance over pi
+        let up = (v(0) * 0.886_227 - v(1) * 1.0233) / std::f32::consts::PI;
+        [glam::Vec3::new(sky[1][0], 0.94 * sky[1][1], 0.84 * sky[1][2]) * (self.sun_e * sky[0][3]), up.max(glam::Vec3::ZERO)]
+    }
+
     /// The light a white puff of smoke, dust or spray scatters outdoors, in
     /// the game's units: half the sun over pi (a sphere's worth of facings)
     /// plus the open sky's mean and what the ground sends back up.
@@ -4164,7 +4176,7 @@ impl TrackRender {
         let sky = crate::sky::block();
         let d = if timed { crate::sky::now().sun } else { self.sun_dir };
         let sun = glam::Vec3::new(sky[1][0], 0.94 * sky[1][1], 0.84 * sky[1][2]) * (self.sun_e * sky[0][3]);
-        let r = crate::skyamb::rows(d, crate::rain::rain())[0];
+        let r = crate::skyamb::rows(d, crate::rain::cover())[0];
         let amb = glam::Vec3::new(r[0], r[1], r[2]) * (0.886_227 / PI);
         let ground = (sun * d.y.max(0.0) / PI + amb) * 0.1 * 0.5;
         sun * (0.5 / PI) + amb + ground

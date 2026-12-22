@@ -120,11 +120,11 @@ impl CloudGpu {
     ///   take the outdoor car path, -, -
     pub fn block(&self) -> [[f32; 4]; 6] {
         [
-            [env_f32("EVOVIEW_CLOUD_BASE", 1100.0) * (1.0 - 0.45 * crate::rain::rain()),
+            [env_f32("EVOVIEW_CLOUD_BASE", 1100.0) * (1.0 - 0.45 * crate::rain::cover()),
              env_f32("EVOVIEW_CLOUD_THICK", 1000.0),
              // rain: a closed deck
-             env_f32("EVOVIEW_CLOUDS", 0.294) + (0.9 - env_f32("EVOVIEW_CLOUDS", 0.294)).max(0.0) * crate::rain::rain(),
-             env_f32("EVOVIEW_CLOUD_DENSITY", 0.125) * (1.0 + 1.5 * crate::rain::rain())],
+             env_f32("EVOVIEW_CLOUDS", 0.294) + (0.72 - env_f32("EVOVIEW_CLOUDS", 0.294)).max(0.0) * crate::rain::cover(),
+             env_f32("EVOVIEW_CLOUD_DENSITY", 0.125) * (1.0 + 1.5 * crate::rain::cover())],
             [1.0, 35.053, 0.223, 0.081],
             [time(), 6.0, 2.0, if self.has_noise { 1.0 } else { 0.0 }],
             [env_f32("EVOVIEW_CIRRUS", 0.55), 8000.0, if self.has_cirrus { 1.0 } else { 0.0 },

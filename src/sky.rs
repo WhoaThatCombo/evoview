@@ -628,13 +628,13 @@ pub fn block() -> [[f32; 4]; 4] {
         ]
     };
     // rain: the sun goes behind the deck, the sky to a flat grey
-    let r = crate::rain::rain();
+    let r = crate::rain::cover();
     if r > 0.0 {
-        b[0][3] *= 1.0 - 0.85 * r;
+        b[0][3] *= 1.0 - 0.92 * r;
         for row in [2usize, 3] {
             let l = b[row][0] * 0.3 + b[row][1] * 0.59 + b[row][2] * 0.11;
             for c in 0..3 {
-                b[row][c] += (l * 0.85 - b[row][c]) * (0.8 * r);
+                b[row][c] += (l * 0.85 - b[row][c]) * r;
             }
         }
         b[1][3] *= 1.0 - 0.25 * r;

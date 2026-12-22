@@ -5843,10 +5843,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 .map(|c| v * (c.sr * c.sr + c.alpha.tan().powi(2)).sqrt())
                                 .fold(0.0f32, f32::max);
                             let want = ((slide - 2.0) / 5.0).clamp(0.0, 1.0);
-                            // (EVOVIEW_SMOKE forces it, for shots)
-                            if crate::envc::var_os("EVOVIEW_SMOKE").is_none() {
-                                fxst.smoke = smoke_was + (want - smoke_was) * (dt * 6.0).min(1.0);
-                            }
+                            // (EVOVIEW_SMOKE=0..1 forces it, for shots)
+                            fxst.smoke = match crate::envc::var("EVOVIEW_SMOKE").ok().and_then(|v| v.parse::<f32>().ok()) {
+                                Some(v) => v.clamp(0.0, 1.0),
+                                None => smoke_was + (want - smoke_was) * (dt * 6.0).min(1.0),
+                            };
                         }
                         cam_u.fx = crate::lights::fx_block(car_fx.as_deref(), &fxst, opts.start_fly);
                         crate::grade::follow_sky(&queue, &materials.lut_tex, &mut materials.lut_grade);
@@ -5879,14 +5880,17 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // under rain the sun is behind the deck (sky::block
                             // dims it) but a translucent cloud of spray or smoke
                             // is lit by the bright overcast all round: undo the dimming
-                            let sun = b[0][3].max(0.0) / (1.0 - 0.85 * crate::rain::rain()).max(0.15);
+                            let sun = b[0][3].max(0.0) / (1.0 - 0.92 * crate::rain::cover()).max(0.08);
                             cam_u.fx[63][2] = (sun.min(1.0) * 0.6 + 0.4) * 9.0 * k / crate::sky::exposure().max(1e-3);
                             if let Some(t) = track.as_ref().filter(|_| crate::grade::track_uses_game_grade()) {
                                 let c = t.puff_light();
                                 let l = c.dot(Vec3::new(0.2127, 0.7152, 0.0722)).max(1e-6);
                                 cam_u.fx[63][2] = l * k / crate::fxgpu::SMOKE_LIGHT;
-                                for (i, v) in (c / l).to_array().into_iter().enumerate() {
-                                    cam_u.fx[21 + i][3] = v;
+                                let [sun, up] = t.smoke_light();
+                                for i in 0..3 {
+                                    cam_u.fx[21 + i][3] = c[i] / l;
+                                    cam_u.fx[24 + i][3] = up[i] * k;
+                                    cam_u.fx[27 + i][3] = sun[i] * k;
                                 }
                             }
                             // the car's lamps, like the track's (strict SKY3):

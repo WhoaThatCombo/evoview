@@ -125,7 +125,15 @@ fn with_water<R>(f: impl FnOnce(&mut water::Water) -> R) -> R {
 /// The weather's gloominess: the game's presets run from scattered (0) to
 /// rain (0.7).
 pub fn gloominess() -> f32 {
-    0.7 * (rain() / 0.65).clamp(0.0, 1.0)
+    0.7 * cover()
+}
+
+/// How closed the cloud deck is, 0..1: whole from the rain the game's rain
+/// preset has (0.65). The light under it is neutral: the grade's own white
+/// balance is what turns a rainy day blue (over a half blue sky the spray
+/// glowed blue).
+pub fn cover() -> f32 {
+    (rain() / 0.65).clamp(0.0, 1.0)
 }
 
 /// Advance the track's water by `dt` seconds of the weather set this frame

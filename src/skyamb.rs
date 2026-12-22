@@ -144,9 +144,9 @@ pub fn night_params(gamma: Option<f32>, clamp: Option<f32>) -> [f32; 2] {
 }
 
 /// The uniform's rows: rgb 1.75 x sky_k, w the sun-bounce weight. Cached
-/// until the sun has moved a quarter degree. `rain` 0..1 greys and evens the
+/// until the sun has moved a quarter degree. `cover` (rain::cover) 0..1 greys and evens the
 /// sky out, as the drawn sky (track.wgsl sky_physical).
-pub fn rows(sun: Vec3, rain: f32) -> [[f32; 4]; 4] {
+pub fn rows(sun: Vec3, cover: f32) -> [[f32; 4]; 4] {
     static LAST: std::sync::Mutex<Option<(Vec3, [Vec3; 4])>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap();
     let sh = match *last {
@@ -160,15 +160,15 @@ pub fn rows(sun: Vec3, rain: f32) -> [[f32; 4]; 4] {
     let w = bounce_sun(sun);
     std::array::from_fn(|k| {
         let mut c = sh[k];
-        if rain > 0.0 {
+        if cover > 0.0 {
             let l = c.dot(Vec3::new(0.3, 0.59, 0.11));
-            c = c.lerp(Vec3::splat(l * 0.85), 0.8 * rain) * (1.0 - 0.25 * rain);
+            c = c.lerp(Vec3::splat(l * 0.85), cover) * (1.0 - 0.25 * cover);
             if k >= 2 {
-                c *= 1.0 - 0.75 * rain;
+                c *= 1.0 - 0.75 * cover;
             }
         }
         c *= SKY_INTENSITY;
-        [c.x, c.y, c.z, w[k] * (1.0 - rain)]
+        [c.x, c.y, c.z, w[k] * (1.0 - cover)]
     })
 }
 

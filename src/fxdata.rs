@@ -525,6 +525,44 @@ pub struct ParticleMat {
     /// DepthFade_Enable / DepthFade_Distance (m): the soft edge against the
     /// scene (0 = the viewer's default)
     pub depth_fade: f32,
+    /// the game's Smoke shader (0353f8c0 / 034b88f0): its own numbers
+    pub smoke: Option<SmokeLook>,
+}
+
+/// What the game's Smoke shader reads of its material (tyre smoke, dust, the
+/// tyres' spray). Its Basecolor is not one of them: the spray's dark blue
+/// there is a leftover, and lit as a colour it glowed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SmokeLook {
+    /// Directional_Intensity, _ForwardBackRatio, _ShadowFactor
+    pub sun: [f32; 3],
+    /// Ambient_Intensity, _ShadowFactor
+    pub sky: [f32; 2],
+    /// DepthFade_UseSmoothstep
+    pub smooth: bool,
+    /// DepthDarkening_Distance (0: off) and _Intensity
+    pub darken: [f32; 2],
+    /// CameraFade_MinDistance, _MaxDistance (0, 0: off)
+    pub near: [f32; 2],
+}
+
+impl SmokeLook {
+    fn read(params: &HashMap<String, f32>) -> SmokeLook {
+        let p = |n: &str, d: f32| params.get(n).copied().unwrap_or(d);
+        let on = |n: &str| p(n, 0.0) > 0.5;
+        SmokeLook {
+            sun: [if on("Directional_Enable") { p("Directional_Intensity", 1.0) } else { 0.0 },
+                  p("Directional_ForwardBackRatio", 1.0), p("Directional_ShadowFactor", 1.0)],
+            sky: [if on("Ambient_Enable") { p("Ambient_Intensity", 1.0) } else { 0.0 }, p("Ambient_ShadowFactor", 1.0)],
+            smooth: on("DepthFade_UseSmoothstep"),
+            // (no distance of its own: the depth fade's)
+            darken: if on("DepthDarkening_Enable") {
+                let d = p("DepthDarkening_Distance", 0.0);
+                [if d > 0.0 { d } else { p("DepthFade_Distance", 1.0) }, p("DepthDarkening_Intensity", 1.0)]
+            } else { [0.0, 1.0] },
+            near: if on("CameraFade_Enable") { [p("CameraFade_MinDistance", 0.0), p("CameraFade_MaxDistance", 0.0)] } else { [0.0; 2] },
+        }
+    }
 }
 
 fn v2(d: &[u8], v: Val) -> [f32; 2] {
@@ -1124,10 +1162,26 @@ fn particle_material(vfs: &mut Vfs, mesh_ref: &str, blob: &mut Vec<u8>,
         && p("Refraction_Transmission", 0.0) <= 0.0;
     pm.refracting = p("Refraction_Transmission", 0.0) > 0.0;
     let fl = mref.to_lowercase();
-    if crate::envc::var_os("EVOVIEW_FX_PARAMS").is_some() && (fl.contains("spray") || fl.contains("splash")) {
+    if crate::envc::var_os("EVOVIEW_FX_PARAMS").is_some() {
         let mut v: Vec<_> = params.iter().collect();
         v.sort_by(|a, b| a.0.cmp(b.0));
-        eprintln!("FXPARAMS {mref} {v:?} colors {colors:?} slots {slots:?}");
+        eprintln!("FXPARAMS {mref} [{:?}] {v:?} colors {colors:?} slots {slots:?}", _sh);
+    }
+    let smoke = _sh.as_deref().map_or(false, |x| x.eq_ignore_ascii_case("Smoke"));
+    if smoke && crate::envc::var("EVOVIEW_SMOKE_GAME").map_or(true, |v| v != "0") {
+        // one packed sheet, txDiffuse (rgb how a frame is lit, a its
+        // density), always cut 10 x 9 whatever Flipbook_Columns says
+        if let Some(r) = slots.get("txDiffuse").filter(|r| !r.is_empty()) {
+            pm.color_tex = crate::load::push_fx_texture(vfs, r, blob, textures, tex_index);
+            pm.smoke = Some(SmokeLook::read(&params));
+            (pm.cols, pm.rows, pm.flipbook) = (10.0, 9.0, true);
+            (pm.refracting, pm.additive) = (false, false);
+            pm.tint_is_life = p("Tint_TintRedChannelIsLifetime", 0.0) > 0.5;
+            if p("DepthFade_Enable", 0.0) > 0.5 {
+                pm.depth_fade = p("DepthFade_Distance", 0.0).max(0.0);
+            }
+            return pm;
+        }
     }
     if pm.refracting && (fl.contains("spray") || fl.contains("splash")) {
         pm.water = p("Refraction_Transmission", 0.0).clamp(0.0, 1.0);
@@ -1153,7 +1207,6 @@ fn particle_material(vfs: &mut Vfs, mesh_ref: &str, blob: &mut Vec<u8>,
     // 10x9 smoke sheets); `Base_OpacityMap` / `Base_BaseColorMap` beside it
     // are single-frame leftovers that do not match the flipbook grid. The
     // Smoke shader colours by Basecolor * lighting, not by a colour map.
-    let smoke = _sh.as_deref().map_or(false, |x| x.eq_ignore_ascii_case("Smoke"));
     let packed = slots.get("OpacityMap").filter(|r| !r.is_empty()).cloned();
     // ⚠ Base_HasBaseColorMap 0 means the Base layer's map is a leftover:
     // car_tyre_detail_2 still names backfire's fire_tile_B there and drew
@@ -1320,4 +1373,21 @@ pub fn load(vfs: &mut Vfs, wheel_pos: &HashMap<String, [f32; 3]>, blob: &mut Vec
         fx.emitters.len(), fx.emitter_defs.len(), fx.dash.len(),
         if fx.problems.is_empty() { String::new() } else { format!(", {} problem(s)", fx.problems.len()) });
     Some(Box::new(fx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoke_look_reads_its_switches() {
+        let m = |v: &[(&str, f32)]| v.iter().map(|(k, x)| (k.to_string(), *x)).collect::<HashMap<_, _>>();
+        // the tyres' spray: no camera fade, no darkening
+        let s = SmokeLook::read(&m(&[("Directional_Enable", 1.0), ("Directional_Intensity", 0.5), ("Directional_ForwardBackRatio", 3.0),
+            ("Ambient_Enable", 1.0), ("Ambient_Intensity", 1.6), ("CameraFade_Enable", 0.0), ("CameraFade_MaxDistance", 2.0)]));
+        assert_eq!((s.sun[0], s.sun[1], s.sky[0], s.near, s.darken[0]), (0.5, 3.0, 1.6, [0.0, 0.0], 0.0));
+        // darkening on with no distance: the depth fade's
+        let s = SmokeLook::read(&m(&[("DepthDarkening_Enable", 1.0), ("DepthDarkening_Intensity", 0.65), ("DepthFade_Distance", 1.5)]));
+        assert_eq!((s.sun[0], s.sky[0], s.darken), (0.0, 0.0, [1.5, 0.65]));
+    }
 }
