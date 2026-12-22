@@ -12,7 +12,7 @@
 //!
 //! | AC1                         | evoview                                     |
 //! |-----------------------------|---------------------------------------------|
-//! | ksDiffuse / ksAmbient       | base colour tint: 2.5 x max(diffuse, 0.8 x ambient), max 1 (0.4 = a full albedo); on a track the difference to its usual level counts to the power 2.2 (AC1 lights in gamma space) |
+//! | ksDiffuse / ksAmbient       | base colour tint: 2.5 x max(diffuse, 0.8 x ambient), max 1 (0.4 = a full albedo); on a track (ambient + 2.5 diffuse) / 3.5, and its ratio to the track's usual level to the power 2.2 (AC1 lights in gamma space) |
 //! | ksSpecularEXP, ksSpecular   | roughness: (2 / (exp + 2))^1/4, toward 0.9 as ksSpecular goes to 0 |
 //! | fresnelC                    | F0 -> Reflectance (F0 = 0.16 x r^2)          |
 //! | fresnelMaxLevel + isAdditive 2, a painted part | clear coat         |
@@ -40,9 +40,12 @@ pub enum For {
     Track { level: f32 },
 }
 
-/// How strongly a material is lit: ksDiffuse, or ksAmbient where that is more.
+/// How strongly a material is lit in AC1's daylight: ksAmbient x the ambient
+/// + ksDiffuse x a sun of 2.5 times that. (The larger of the two made Spa's
+/// grass cards, 0.4 and 0.2, as light as if both were 0.4.)
 pub fn level(m: &Material) -> f32 {
-    prop(m, "ksDiffuse").unwrap_or(0.4).max(0.8 * prop(m, "ksAmbient").unwrap_or(0.4)).max(0.0)
+    let (a, d) = (prop(m, "ksAmbient").unwrap_or(0.4).max(0.0), prop(m, "ksDiffuse").unwrap_or(0.4).max(0.0));
+    (a + 2.5 * d) / 3.5
 }
 
 /// The usual `level` among a track's materials (their median). AC1 mods set it
@@ -451,6 +454,7 @@ mod tests {
 
     #[test]
     fn a_track_material_next_to_its_neighbours() {
+        assert!((level(&mat("ksPerPixelAT", &[("ksAmbient", 0.4), ("ksDiffuse", 0.2)], &[], 0, true)) - 0.257).abs() < 1e-3);
         assert_eq!(usual_level([0.16, 0.6, 0.17, 0.0, 0.11].into_iter()), 0.17);
         assert_eq!(usual_level(std::iter::empty()), 0.4);
         // the usual one as before, a darker one darker than its share
