@@ -856,7 +856,26 @@ fn fs_main(in: VsOut) -> FsOut {
     // behind it (nearly its depth) kept the car's history - with motion
     // vectors the car's pixels are exact and that ghost does not return.
     // A moving arm or flag still jumps by metres.
-    let moved = u.ctl.z > 0.5 && !is_sky && best > u.ctl.w * min(pc.w, 60000.0) + 0.05;
+    // A wire thinner than a pixel is hit by the jitter now and then only: the
+    // pixel had the sky's depth last frame, failed the test and showed the
+    // wire at full strength - power lines were rows of black dots. A depth
+    // that most of the pixels around lie well behind is such a thing, not a
+    // moved surface; the clip box still bounds the history.
+    var moved = u.ctl.z > 0.5 && !is_sky && best > u.ctl.w * min(pc.w, 60000.0) + 0.05;
+    if (moved && !on_obj && !near_obj && THIN_KEEP) {
+        var behind = 0;
+        for (var y = -1; y <= 1; y = y + 1) {
+            for (var x = -1; x <= 1; x = x + 1) {
+                // (the un-projected w is one over the view depth)
+                let dq = min(depth_r(k + vec2<i32>(x, y)), 0.9999999);
+                let iz = (u.inv_vp * vec4<f32>(uv0.x * 2.0 - 1.0, 1.0 - uv0.y * 2.0, dq, 1.0)).w;
+                if (iz * zc * 1.2 < 1.0) {
+                    behind = behind + 1;
+                }
+            }
+        }
+        moved = behind < 5;
+    }
     // the occlusion accumulates over frames like the colour does
     // The road around and under the driven car: its contact shadow, its
     // shadow and the car's own edge sweep across a static surface every

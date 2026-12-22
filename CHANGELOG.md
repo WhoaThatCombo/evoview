@@ -2,6 +2,14 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Power lines
+
+`src/taa.wgsl`, `src/taa.rs`.
+
+- Wires thinner than a pixel were rows of black dots in the sky while driving:
+  the anti-aliasing took each hit for a moving object and showed it at full
+  strength. They blend now (EVOVIEW_TAA_THIN=0: as before).
+
 ### AC1 tracks: clouds, and protected files refused
 
 `src/ac1/`, `src/load.rs`, `src/track.wgsl`.

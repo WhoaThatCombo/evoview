@@ -265,6 +265,7 @@ impl Taa {
             .replace("CS_THICK", &format!("{:.3}", env_f("EVOVIEW_CONTACT_THICK", 0.05)))
             .replace("SV_OLD", if crate::envc::var_os("EVOVIEW_SUNVIS_OLD").is_some() { "true" } else { "false" })
             .replace("CS_OLD", if crate::envc::var_os("EVOVIEW_CONTACT_OLD").is_some() { "true" } else { "false" })
+            .replace("THIN_KEEP", if crate::envc::var("EVOVIEW_TAA_THIN").map_or(true, |v| v != "0") { "true" } else { "false" })
             .replace("MV_DEBUG", if crate::envc::var_os("EVOVIEW_MOTION_DEBUG").is_some() { "true" } else { "false" })
             .replace("AO_CAR_W", &format!("{:.3}", crate::envc::var("EVOVIEW_AO_CAR_W").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.2)))
             .replace("SPIN_FAST_W", &format!("{:.3}", crate::envc::var("EVOVIEW_WHEEL_TAA_W").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0)))
