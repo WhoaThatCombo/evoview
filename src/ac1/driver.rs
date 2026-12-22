@@ -187,7 +187,7 @@ pub fn load(car_dir: &Path) -> Option<Driver> {
         println!("ac1 driver: no driver_base_pos.knh - no driver");
         return None;
     };
-    let kn5 = match Kn5::open(&path) {
+    let kn5 = match super::kn5dec::open(&path, true) {
         Ok(k) => k,
         Err(e) => {
             println!("ac1 driver: {}: {e}", path.display());

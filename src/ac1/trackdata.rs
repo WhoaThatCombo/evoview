@@ -121,8 +121,11 @@ pub fn surface_key<'a>(keys: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 /// The layout to load: the one asked for, else the folder's only one, the
-/// one named like the folder (ks_nordschleife -> nordschleife), the first.
-fn pick_layout(dir: &std::path::Path, asked: Option<&str>) -> String {
+/// one named like the folder (ks_nordschleife -> nordschleife), a "main" one
+/// (Shutoko: main_layout), the first. What is drawn picks with it too
+/// (track.rs): it took <folder>.kn5 alone where that file exists, and
+/// Shutoko was an empty world around the whole collision.
+pub fn pick_layout(dir: &std::path::Path, asked: Option<&str>) -> String {
     if let Some(l) = asked {
         return l.to_string();
     }
@@ -136,7 +139,8 @@ fn pick_layout(dir: &std::path::Path, asked: Option<&str>) -> String {
     lays.sort();
     let folder = dir.file_name().map_or(String::new(), |n| n.to_string_lossy().to_lowercase());
     let bare = folder.trim_start_matches("ks_");
-    lays.iter().find(|l| l.eq_ignore_ascii_case(bare)).or(lays.first()).cloned().unwrap_or_default()
+    lays.iter().find(|l| l.eq_ignore_ascii_case(bare))
+        .or(lays.iter().find(|l| l.to_lowercase().contains("main"))).or(lays.first()).cloned().unwrap_or_default()
 }
 
 fn load_uncached(name: &str) -> Result<Track, String> {
@@ -170,8 +174,7 @@ fn load_uncached(name: &str) -> Result<Track, String> {
     let mut meshes = 0usize;
     let mut tri_mesh: Vec<(usize, Arc<str>)> = Vec::new();
     for m in &files.models {
-        super::refuse_protected(&m.file)?;
-        let kn5 = Kn5::open(&m.file).map_err(|e| format!("{}: {e}", m.file.display()))?;
+        let kn5 = super::kn5dec::open(&m.file, false)?;
         let mut rd = kn5.reader().map_err(|e| format!("{}: {e}", m.file.display()))?;
         for node in &kn5.nodes {
             let nm = node.name.game_text();

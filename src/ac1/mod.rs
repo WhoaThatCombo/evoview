@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 pub mod car;
 pub mod driver;
 pub mod instruments;
+pub mod kn5dec;
 pub mod kn5scene;
 pub mod material;
 pub mod texture;
@@ -129,43 +130,9 @@ pub fn track_dir(folder: &str) -> Option<PathBuf> {
     d.is_dir().then_some(d)
 }
 
-/// An error for a kn5 its author protected (CSP's kn5 encryption: the marker,
-/// the tree's end and a format number close the file). Such a file reads
-/// without complaint, but its vertices are scrambled: a protected track's
-/// collision became 600 million walls and ran out of memory.
-pub fn refuse_protected(kn5: &Path) -> Result<(), String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let tail = (|| {
-        let mut f = std::fs::File::open(kn5).ok()?;
-        let n = f.metadata().ok()?.len();
-        f.seek(SeekFrom::Start(n.saturating_sub(64))).ok()?;
-        let mut b = Vec::new();
-        f.read_to_end(&mut b).ok()?;
-        Some(b)
-    })();
-    const MARK: &[u8] = b"__AC_SHADERS_PATCH_KN5ENC";
-    if tail.is_some_and(|b| b.windows(MARK.len()).any(|w| w == MARK)) {
-        let name = kn5.file_name().unwrap_or_default().to_string_lossy();
-        return Err(format!("{name} is protected by its author (CSP kn5 encryption), evoview cannot open it"));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn protected_kn5_is_refused() {
-        let p = std::env::temp_dir().join(format!("evoview_prot_{}.kn5", std::process::id()));
-        std::fs::write(&p, b"sc6969....geometry").unwrap();
-        assert!(refuse_protected(&p).is_ok());
-        std::fs::write(&p, b"sc6969....__AC_SHADERS_PATCH_KN5ENC_v1__\x01\0\0\0\x01\0\0\0").unwrap();
-        assert!(refuse_protected(&p).is_err());
-        let _ = std::fs::remove_file(&p);
-        // a missing file is someone else's error
-        assert!(refuse_protected(&p).is_ok());
-    }
 
     #[test]
     fn names() {

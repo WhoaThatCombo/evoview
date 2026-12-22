@@ -12,6 +12,12 @@ publish = false
 [dependencies]
 # Assetto Corsa (2014) content readers: kn5, data.acd, models.ini (vendor/rustyac-content/VENDORED.md)
 rustyac-content = { path = "vendor/rustyac-content" }
+# kn5 files their author protected with CSP (src/ac1/kn5dec.rs)
+anyhow = "1"
+aes = "0.8"
+cbc = { version = "0.1", features = ["block-padding", "alloc"] }
+sha2 = "0.10"
+flate2 = "1"
 # wgpu targets Vulkan on Windows and compiles WGSL in-process, so there is no
 # Vulkan SDK or glslc to install.
 wgpu = "22"

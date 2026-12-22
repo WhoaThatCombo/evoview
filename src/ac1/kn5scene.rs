@@ -262,7 +262,7 @@ pub fn load_textures(
                         TexSrc::File(p) => std::fs::read(p).ok(),
                         TexSrc::Kn5(ki, e) => {
                             if !readers.contains_key(ki) {
-                                if let Some(r) = kn5_paths.get(*ki).and_then(|p| Kn5::open(p).ok()).and_then(|k| k.reader().ok()) {
+                                if let Some(r) = kn5_paths.get(*ki).and_then(|p| super::kn5dec::open(p, true).ok()).and_then(|k| k.reader().ok()) {
                                     readers.insert(*ki, r);
                                 }
                             }

@@ -270,6 +270,8 @@ pub struct Vertex {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kn5 {
     pub path: PathBuf,
+    /// evoview: the file's bytes when they are not the disk's ([`Kn5::from_bytes`])
+    pub mem: Option<std::sync::Arc<Vec<u8>>>,
     pub version: u32,
     pub textures: Vec<TextureEntry>,
     pub materials: Vec<Material>,
@@ -349,7 +351,16 @@ fn bad(message: String) -> io::Error {
 impl Kn5 {
     /// Reads the structure of a kn5: a few hundred kilobytes even for a 400 MB track.
     pub fn open(path: &Path) -> io::Result<Kn5> {
-        let file = File::open(path)?;
+        Self::scan(path, File::open(path)?, None)
+    }
+
+    /// evoview: a kn5 held in memory (a protected one, decrypted); `path` names it.
+    pub fn from_bytes(path: &Path, bytes: std::sync::Arc<Vec<u8>>) -> io::Result<Kn5> {
+        let file = File::Shared(io::Cursor::new(crate::vfs::Shared(bytes.clone())));
+        Self::scan(path, file, Some(bytes))
+    }
+
+    fn scan(path: &Path, file: File, mem: Option<std::sync::Arc<Vec<u8>>>) -> io::Result<Kn5> {
         let length = file.len()?;
         let mut s = Scanner { file: BufReader::with_capacity(1 << 16, file), position: 0, length };
         if &s.bytes::<6>()? != b"sc6969" {
@@ -487,12 +498,16 @@ impl Kn5 {
             pending.push((Some(index), child_count));
         }
         // the game reads one top node with everything below it and never looks at what follows
-        Ok(Kn5 { path: path.to_path_buf(), version, textures, materials, nodes })
+        Ok(Kn5 { path: path.to_path_buf(), mem, version, textures, materials, nodes })
     }
 
     /// Opens the file again for the big blocks.
     pub fn reader(&self) -> io::Result<Kn5Reader> {
-        Ok(Kn5Reader { file: File::open(&self.path)?, scratch: Vec::new() })
+        let file = match &self.mem {
+            Some(b) => File::Shared(io::Cursor::new(crate::vfs::Shared(b.clone()))),
+            None => File::open(&self.path)?,
+        };
+        Ok(Kn5Reader { file, scratch: Vec::new() })
     }
 
     /// The node's matrix in the model: its own and those of all its parents. For drawing:

@@ -217,6 +217,18 @@ impl PathExt for Path {
 pub enum File {
     Disk(std::fs::File),
     Memory(io::Cursor<Arc<[u8]>>),
+    /// evoview: a whole file somebody else holds (kn5.rs `from_bytes`)
+    Shared(io::Cursor<Shared>),
+}
+
+/// evoview: see [`File::Shared`].
+#[derive(Clone)]
+pub struct Shared(pub Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for Shared {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 impl File {
@@ -235,6 +247,7 @@ impl File {
         match self {
             File::Disk(file) => Ok(file.metadata()?.len()),
             File::Memory(cursor) => Ok(cursor.get_ref().len() as u64),
+            File::Shared(cursor) => Ok(cursor.get_ref().0.len() as u64),
         }
     }
 
@@ -248,6 +261,7 @@ impl Read for File {
         match self {
             File::Disk(file) => file.read(buf),
             File::Memory(cursor) => cursor.read(buf),
+            File::Shared(cursor) => cursor.read(buf),
         }
     }
 }
@@ -257,6 +271,7 @@ impl Seek for File {
         match self {
             File::Disk(file) => file.seek(pos),
             File::Memory(cursor) => cursor.seek(pos),
+            File::Shared(cursor) => cursor.seek(pos),
         }
     }
 }

@@ -45,23 +45,14 @@ pub fn layouts(dir: &Path) -> Vec<String> {
     v
 }
 
-/// The models of `folder[/layout]`. No layout given on a track that has only
-/// layouts: the first of them (by name).
+/// The models of `folder[/layout]`; no layout given: trackdata's pick, so
+/// that what is drawn and what is driven on are the same.
 pub fn files(dir: &Path, layout: Option<&str>) -> Result<TrackFiles, String> {
-    match layout {
-        Some(l) => TrackFiles::find_lenient(dir, l),
-        None => {
-            let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if dir.join("models.ini").is_file() || dir.join(format!("{name}.kn5")).is_file() {
-                TrackFiles::find_lenient(dir, "")
-            } else {
-                let ls = layouts(dir);
-                let first = ls.first().ok_or_else(|| format!("{}: no models.ini, no {name}.kn5, no layouts", dir.display()))?;
-                println!("ac1 track {name}: no layout given; {first} (of {})", ls.join(", "));
-                TrackFiles::find_lenient(dir, first)
-            }
-        }
+    let pick = super::trackdata::pick_layout(dir, layout);
+    if layout.is_none() && !pick.is_empty() {
+        println!("ac1 track: no layout given; {pick} (of {})", layouts(dir).join(", "));
     }
+    TrackFiles::find_lenient(dir, &pick)
 }
 
 /// A models-file placement as a row-vector matrix: rotate (degrees, about X
@@ -73,6 +64,26 @@ pub fn placement(pos: [f32; 3], rot_deg: [f32; 3]) -> M16 {
     m.to_cols_array()
 }
 
+/// Half the diagonal of the positions' box (the culling's sphere).
+fn radius(p: &[f32]) -> f32 {
+    let (mut lo, mut hi) = (glam::Vec3::MAX, glam::Vec3::MIN);
+    for v in p.chunks_exact(3) {
+        lo = lo.min(glam::Vec3::from_slice(v));
+        hi = hi.max(glam::Vec3::from_slice(v));
+    }
+    if hi.x >= lo.x { (hi - lo).length() * 0.5 } else { 0.0 }
+}
+
+/// A mesh's LOD IN / OUT as distances to its centre, which cull.rs measures;
+/// None: always drawn.
+/// ⚠ AC1's are taken as distances to the bounding sphere's edge: Shutoko's
+/// road is one mesh of 3.4 km radius with LOD OUT 1000, and its middle is
+/// 1.6 km from the pits - the road was missing under the car.
+fn lod_range(lod_in: f32, lod_out: f32, r: f32) -> Option<[f32; 2]> {
+    let (a, b) = (lod_in > 0.0, lod_out > 0.0 && lod_out < 1e6);
+    (a || b).then(|| [if a { lod_in + r } else { 0.0 }, if b { lod_out + r } else { f32::MAX }])
+}
+
 /// --ac1-probe <track> <x> <z> (diagnostic): every mesh of the track
 /// (drawn or not: the physics surfaces too) under (x, z), with its height
 /// there.
@@ -80,7 +91,7 @@ pub fn probe(folder: &str, x: f32, z: f32) {
     let Some(dir) = super::track_dir(folder) else { return println!("{folder}: not in the AC1 install") };
     let tf = match files(&dir, None) { Ok(t) => t, Err(e) => return println!("{e}") };
     for model in &tf.models {
-        let Ok(k) = Kn5::open(&model.file) else { continue };
+        let Ok(k) = super::kn5dec::open(&model.file, false) else { continue };
         let place = placement(model.position, model.rotation);
         let shown = kn5scene::shown(&k, &|i| is_marker(&k.nodes[i].name.display()));
         let world = kn5scene::worlds(&k);
@@ -99,6 +110,12 @@ pub fn probe(folder: &str, x: f32, z: f32) {
                 let l3 = 1.0 - l1 - l2;
                 if l1 >= 0.0 && l2 >= 0.0 && l3 >= 0.0 {
                     println!("  {:<40} shown {:<5} y {:.4}", n.name.display(), shown[i], l1 * a.y + l2 * b.y + l3 * c.y);
+                    if let Some(m) = k.materials.get(mi.material_id as usize).filter(|_| shown[i]) {
+                        println!("      lod {} .. {} m, file {}, {} triangles", mi.lod_in, mi.lod_out, k.path.file_name().unwrap_or_default().to_string_lossy(), md.indices.len() / 3);
+                        println!("      {} [{}] {}  {}", m.name.display(), m.shader.display(),
+                                 m.properties.iter().map(|p| format!("{} {}", p.name.display(), p.value)).collect::<Vec<_>>().join(", "),
+                                 m.textures.iter().map(|t| format!("{}={}", t.name.display(), t.texture.display())).collect::<Vec<_>>().join(" "));
+                    }
                 }
             }
         }
@@ -129,13 +146,14 @@ pub fn load(folder: &str, layout: Option<&str>, evo: Option<&Path>) -> Result<Lo
     let mut used: Vec<(usize, usize, String)> = Vec::new();
     let mut hidden = 0usize;
     for model in &tf.models {
-        super::refuse_protected(&model.file)?;
         if !model.file.is_file() {
             println!("ac1 track {tag}: {} is missing", model.file.display());
             continue;
         }
-        let k = match Kn5::open(&model.file) {
+        let k = match super::kn5dec::open(&model.file, true) {
             Ok(k) => k,
+            // a piece of the track that stays locked: say so, not a track with holes
+            Err(e) if super::kn5dec::marked(&model.file) => return Err(e),
             Err(e) => {
                 println!("ac1 track {tag}: {}: {e}", model.file.display());
                 continue;
@@ -185,7 +203,7 @@ pub fn load(folder: &str, layout: Option<&str>, evo: Option<&Path>) -> Result<Lo
                 used.push((ki, mi.material_id as usize, reference.clone()));
             }
             let nv = md.verts();
-            let lod = (mi.lod_in > 0.0 || (mi.lod_out > 0.0 && mi.lod_out < 1e6)).then(|| [mi.lod_in.max(0.0), if mi.lod_out > 0.0 { mi.lod_out } else { f32::MAX }]);
+            let lod = lod_range(mi.lod_in, mi.lod_out, radius(&md.positions));
             let name = n.name.display().into_owned();
             meshes.push(MeshEntry {
                 name: name.clone(),
@@ -352,6 +370,17 @@ fn mean_rgb(t: &crate::asset::TextureEntry, blob: &[u8]) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mesh_is_in_range_from_its_edge() {
+        assert_eq!(lod_range(0.0, 0.0, 50.0), None);
+        // standing on a 3.4 km mesh, 1.6 km from its middle
+        let r = lod_range(0.0, 1000.0, 3400.0).unwrap();
+        assert!(r[0] == 0.0 && r[1] > 1600.0);
+        // a near and a far version still hand over at one distance
+        assert_eq!(lod_range(0.0, 200.0, 5.0).unwrap()[1], lod_range(200.0, 0.0, 5.0).unwrap()[0]);
+        assert!((radius(&[0.0, 0.0, 0.0, 6.0, 0.0, 8.0]) - 5.0).abs() < 1e-5);
+    }
 
     #[test]
     fn placement_moves_and_turns() {

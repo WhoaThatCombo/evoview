@@ -22,15 +22,23 @@
   the anti-aliasing took each hit for a moving object and showed it at full
   strength. They blend now (EVOVIEW_TAA_THIN=0: as before).
 
-### AC1 tracks: clouds, and protected files refused
+### AC1 tracks: protected files open, whole layouts, big meshes, clouds
 
 `src/ac1/`, `src/load.rs`, `src/track.wgsl`.
 
 - AC1 tracks have the game's clouds, cirrus and weather map, and a closed deck
   in rain (it rained from a clear blue sky).
-- A kn5 protected by its author (CSP encryption) is refused with a message. It
-  reads without an error but its vertices are scrambled: one track's collision
-  became 600 million walls and the program ran out of memory.
+- Cars and tracks protected by their author (CSP kn5 encryption) open: Shutoko
+  Revival, No Hesi 4:15, the ek_ touge tracks. Decrypted in memory only, nothing
+  is written to disk. They read without an error but their vertices are
+  scrambled: Shutoko's collision became 600 million walls and the program ran
+  out of memory. A file whose key is not known is refused with a message.
+- With no layout named, what is drawn and what is driven on are the same one (a
+  "main" layout first). Shutoko drew one of its 15 models.
+- A mesh's draw distance counts from its edge, not its middle: Shutoko's road is
+  one mesh 7 km across and was missing under the car.
+- data.acd also opens with the folder's name in lower case: cars with capitals
+  in it were refused.
 - Clouds no longer show as sharp patches in the reflection of rough asphalt.
 
 ### Time of day grade, rain and spray

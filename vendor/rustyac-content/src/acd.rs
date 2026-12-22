@@ -135,6 +135,9 @@ impl Acd {
         let on_disk = acd.canonicalize().ok().and_then(|path| name_of(&path));
         let as_typed = name_of(acd).filter(|name| !name.is_empty() && name != "." && name != "..");
         let mut names: Vec<String> = as_typed.into_iter().chain(on_disk).collect();
+        // evoview: and in lower case, which cars with capitals in the folder's
+        // name are packed with (DAIGO_GR86_2025)
+        names.extend(names.clone().iter().map(|n| n.to_lowercase()));
         names.dedup();
         if names.is_empty() {
             return Err(format!("{}: the car folder's name (the key) is not known", acd.display()));
