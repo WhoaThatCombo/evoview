@@ -93,6 +93,11 @@ struct Frame {
     // free-roam traffic headlights (track.rs BEAMS): per beam xyz position
     // + strength (0 = off), xyz direction
     beams: array<vec4<f32>, 16>,
+    // the game's ambient (skyamb.rs): per L1 coefficient rgb the live sky's
+    // harmonics x 1.75, w the weight of the sun's bounce
+    amb: array<vec4<f32>, 4>,
+    // night volumes: x multiplier, y gamma, z clamp
+    amb_night: vec4<f32>,
 };
 
 struct Lamp {
@@ -1164,18 +1169,19 @@ fn iv_rows(p: vec3<f32>, n: vec3<f32>, row0: f32) -> vec3<f32> {
     return max(e_, vec3<f32>(0.0)) * (1.0 / PI);
 }
 
-/// The game's irradiance (track shader 03870fb0, irradianceDetailBoost != 1):
-/// signed L1 for the vertex normal and the final normal, the final one's
-/// difference pushed by the boost (2.2; frameData.irradianceDetailBoost):
-/// E = E(ng) + boost (E(n) - E(ng)), max 0, / pi. No per-lobe clamp.
+/// The game's irradiance: its atlas pass (shader 05153870, skyamb.rs) done
+/// here per pixel, then its track shader's lookup (03870fb0): signed L1 for
+/// the vertex normal and the final normal, the final one's difference pushed
+/// by irradianceDetailBoost (2.2), max 0, / pi. No per-lobe clamp.
+///
+/// The baked volume says how much sky and bounce reach a point; the light
+/// itself is the sky's of this moment. Off the volumes, and on tracks
+/// without any, the game's fallback: the open sky and a floor's bounce.
 fn iv_irradiance_game(p: vec3<f32>, ng: vec3<f32>, n: vec3<f32>, boost: f32) -> vec3<f32> {
-    if (frame.iv_elev.w < 0.5) {
-        return vec3<f32>(-1.0);
-    }
     let u = (p.x - frame.iv_origin.x) * frame.iv_origin.z;
     let w = (p.z - frame.iv_origin.y) * frame.iv_origin.w;
-    if (u < 0.0 || u > 1.0 || w < 0.0 || w > 1.0) {
-        return vec3<f32>(-1.0);
+    if (frame.iv_elev.w < 0.5 || u < 0.0 || u > 1.0 || w < 0.0 || w > 1.0) {
+        return amb_fallback(n);
     }
     let rows = 24.0;
     let g = textureSampleLevel(t_iv, s_clamp, vec3<f32>(u, 0.5 / rows, w), 0.0).a;
@@ -1186,14 +1192,40 @@ fn iv_irradiance_game(p: vec3<f32>, ng: vec3<f32>, n: vec3<f32>, boost: f32) -> 
         t = select(1.0 + clamp((h - e.y) / max(e.z - e.y, 0.01), 0.0, 1.0),
                    clamp((h - e.x) / max(e.y - e.x, 0.01), 0.0, 1.0), h < e.y);
     }
+    // the sky's share of the point, from how bright its volume texel is
+    var b: array<vec3<f32>, 4>;
+    for (var k = 0; k < 4; k = k + 1) {
+        b[k] = textureSampleLevel(t_iv, s_clamp, vec3<f32>(u, (f32(k) * 3.0 + 0.5 + t) / rows, w), 0.0).rgb;
+    }
+    let lum = dot(max(b[0], vec3<f32>(0.0)), vec3<f32>(0.2127, 0.7152, 0.0722));
+    let occ = max(pow(clamp(lum / 0.175, 0.0, 1.0), 2.75), 0.1);
+    let gl = frame.amb[0].rgb * (0.66 / 1.75);
     var c: array<vec3<f32>, 4>;
     for (var k = 0; k < 4; k = k + 1) {
-        c[k] = textureSampleLevel(t_iv, s_clamp, vec3<f32>(u, (f32(k) * 3.0 + 0.5 + t) / rows, w), 0.0).rgb;
+        let a = frame.amb[k];
+        c[k] = a.rgb * occ + 0.5 * gl * b[k] * (vec3<f32>(1.0) + a.w * gl);
+    }
+    if (frame.amb_night.x > 0.0) {
+        for (var k = 0; k < 4; k = k + 1) {
+            let nt = textureSampleLevel(t_iv, s_clamp, vec3<f32>(u, (12.0 + f32(k) * 3.0 + 0.5 + t) / rows, w), 0.0).rgb;
+            c[k] += min(pow(max(nt * frame.amb_night.x, vec3<f32>(0.0)), vec3<f32>(frame.amb_night.y)),
+                        vec3<f32>(frame.amb_night.z));
+        }
     }
     let l0 = c[0] * 0.886227;
     let eb = l0 + (c[1] * -ng.y + c[2] * ng.z + c[3] * -ng.x) * 1.0233;
     let ed = l0 + (c[1] * -n.y + c[2] * n.z + c[3] * -n.x) * 1.0233;
     return max(eb + (ed - eb) * boost, vec3<f32>(0.0)) * (1.0 / PI);
+}
+
+/// Open-sky irradiance / pi for normal `n` (03870fb0's skySH branch), with a
+/// grass-and-tarmac floor bouncing the sky back up.
+fn amb_fallback(n: vec3<f32>) -> vec3<f32> {
+    let l0 = frame.amb[0].rgb * 0.886227;
+    let sky = l0 + (frame.amb[1].rgb * -n.y + frame.amb[2].rgb * n.z + frame.amb[3].rgb * -n.x) * 1.0233;
+    let up = l0 - frame.amb[1].rgb * 1.0233;
+    let floor_c = vec3<f32>(0.10, 0.11, 0.07);
+    return (max(sky, vec3<f32>(0.0)) + max(up, vec3<f32>(0.0)) * floor_c * (0.5 - 0.5 * n.y)) * (1.0 / PI);
 }
 
 // ------------------------------------------------------------- lamps ----
@@ -1529,7 +1561,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         // As the game's UberBiplanar does it (lift of shader 0x034e5ce0):
         // unless Splatmap_DisableRestrictBlendToTwoLayers, the weakest of
         // the three is dropped; base takes saturate(1 - r - g - b); then
-        // either a normalised weighted SUM, or (Splatmap_UseMultiply) a
+        // either a normalised weighted SUM, or (Splatmap_MultiplyBaseColor) a
         // PRODUCT of lerp(1, layer, w) terms.
         let flags = u32(mat.extra.w + 0.5);
         // bit 7: TrafficVehicleMaterial, UberVehicleMaterial's splat (SPEC_uber
@@ -1628,6 +1660,12 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             alb = clamp(alb * (k + (vec3<f32>(1.0) - k) * mk), vec3<f32>(0.0), vec3<f32>(1.0));
         }
         rgh = rgh / wsum;
+        // Splatmap_MultiplyRoughness: the product of every layer present
+        if ((flags & 512u) != 0u && !vehicle) {
+            rgh = s.rough * select(1.0, mat.layer_rough.x, wts.x > 0.003)
+                          * select(1.0, mat.layer_rough.y, wts.y > 0.003)
+                          * select(1.0, mat.layer_rough.z, wts.z > 0.003);
+        }
         nts = normalize(nts);
         s.albedo = clamp(alb, vec3<f32>(0.0), vec3<f32>(1.0));
         s.rough = clamp(rgh, 0.045, 1.0);
@@ -2153,7 +2191,8 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
                           dot(fss, vec3<f32>(0.2126, 0.7152, 0.0722)) * so * ks_ibl);
         // night: the lamps' baked bounce (night irradiance x its curve) and
         // the lamps themselves
-        if (frame.lamps.w > 0.0) {
+        // (the game look has the volumes' night light in its ambient already)
+        if (frame.lamps.w > 0.0 && !game_l) {
             let ni = iv_night(in.world, n);
             if (ni.x >= 0.0) {
                 color += s.albedo * ni * frame.lamps.w * mb;

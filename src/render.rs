@@ -2162,6 +2162,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     if opts.bench.is_some() {
         // the bench renders offscreen at its own size; the window is a stub
         wb = wb.with_inner_size(winit::dpi::PhysicalSize::new(480, 270));
+        // and stays behind whatever the user has open
+        wb = wb.with_active(false).with_window_level(winit::window::WindowLevel::AlwaysOnBottom);
     }
     let window = Arc::new(wb.build(&event_loop).unwrap());
     // EVOVIEW_WHEEL=1: a force-feedback wheel drives the car (wheel.rs, ffb.rs)

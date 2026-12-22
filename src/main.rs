@@ -127,6 +127,7 @@ mod check_anim;
 mod check_fx;
 mod strict;
 mod sky;
+mod skyamb;
 mod taa;
 mod ssr;
 mod post;

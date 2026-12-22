@@ -58,6 +58,9 @@ pub struct TrackEnv {
     /// f41 haze_density (0.01 Spa .. 0.02 Red Bull Ring); evoview's own
     /// density is scaled by it relative to 0.01
     pub haze_k: Option<f32>,
+    /// f50 night_irradiance_gamma, f51 night_irradiance_clamp (skyamb.rs)
+    pub night_gamma: Option<f32>,
+    pub night_clamp: Option<f32>,
     /// SceneGraphicsSettings.pigment: texture path, XZ rect (min x, min z,
     /// size x, size z) from its transform
     pub pigment_path: Option<String>,
@@ -583,6 +586,8 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
                     (1, v) => env.haze_min_alt = Some(v.f32()),
                     (8, v) => env.haze_start = Some(v.f32()),
                     (41, v) => env.haze_k = Some(v.f32()),
+                    (50, v) => env.night_gamma = Some(v.f32()),
+                    (51, v) => env.night_clamp = Some(v.f32()),
                     (4, Val::Bytes(a, b)) => {
                         let mut pos = [0.0f32; 3];
                         let mut scale = [1.0f32; 3];
@@ -1094,6 +1099,11 @@ pub struct FrameUniform {
     /// free-roam traffic headlight beams (BEAMS): per beam xyz position +
     /// strength (0 = off), xyz direction + 0
     pub beams: [[f32; 4]; 2 * BEAM_N],
+    /// the game's ambient (skyamb.rs): per L1 coefficient rgb the sky's
+    /// harmonics x 1.75, w the sun-bounce weight
+    pub amb: [[f32; 4]; 4],
+    /// night volumes: x multiplier, y gamma, z clamp
+    pub amb_night: [f32; 4],
 }
 
 /// How many traffic headlight beams light the track (the nearest lit cars).
@@ -1587,13 +1597,7 @@ impl TrackMatUniform {
         u.red_uv = ruv;
         u.green_uv = guv;
         u.blue_uv = bv;
-        // Splatmap_MultiplyBaseColor: layers multiply what is under them
-        // (kerb paint x a concrete grain) instead of replacing it.
-        let modmask = 0u32;
-        if p("Splatmap_MultiplyBaseColor", 0.0) > 0.5 {
-            w("TR18", "Splatmap_MultiplyBaseColor ignored".into());
-        }
-        u.layer_rough = [rr, gr, br, modmask as f32];
+        u.layer_rough = [rr, gr, br, 0.0];
         let any_layer = r[3] + g[3] + b[3] > 0.5;
         let use_const = p("Splatmap_UseConstant", 0.0) > 0.5;
         let use_vertex = p("Splatmap_UseVertexInsteadOfTexture", 0.0) > 0.5;
@@ -1659,11 +1663,14 @@ impl TrackMatUniform {
             if pigment { 1.0 } else { 0.0 },
             p("LightWrap", p("Base_LightWrap", if kind == 3.0 { 0.5 } else { 0.0 })).clamp(0.0, 1.0),
             p("SpecularScale", 1.0).clamp(0.0, 2.0),
-            // bit 0 Splatmap_UseMultiply, bit 1 DisableRestrictBlendToTwoLayers,
+            // bit 0 Splatmap_MultiplyBaseColor: the layers' colours are
+            // multiplied, not averaged (Sebring's concrete, whose cracks
+            // layer is white; the game's shaders never read the editor's
+            // older Splatmap_UseMultiply), bit 1 DisableRestrictBlendToTwoLayers,
             // bit 2 doNotInvertNormalOnBackside (tree-line walls authored with
             // up-facing normals: flipped on the back face they faced the
             // ground and turned into grey curtains)
-            ((p("Splatmap_UseMultiply", 0.0) > 0.5) as u32
+            ((p("Splatmap_MultiplyBaseColor", 0.0) > 0.5) as u32
                 | (((p("Splatmap_DisableRestrictBlendToTwoLayers", 0.0) > 0.5) as u32) << 1)
                 | (((p("doNotInvertNormalOnBackside", 0.0) > 0.5) as u32) << 2)
                 // bit 3 MaterialData.windable (vegetation wind, track.wgsl vs_main)
@@ -1684,7 +1691,9 @@ impl TrackMatUniform {
                 // bit 8 (ac1): ksTree's crossed cards - the sun's shadow only
                 // part-darkens them (AC1 lights trees mostly by ambient; the
                 // cards shadowing each other drew black wedges)
-                | (((p("ac1SoftShadow", 0.0) > 0.5) as u32) << 8)) as f32,
+                | (((p("ac1SoftShadow", 0.0) > 0.5) as u32) << 8)
+                // bit 9 Splatmap_MultiplyRoughness: likewise the roughness
+                | (((p("Splatmap_MultiplyRoughness", 0.0) > 0.5) as u32) << 9)) as f32,
         ];
         u.flags = [
             if s.base_n.is_some() { 1.0 } else { 0.0 },
@@ -1852,6 +1861,8 @@ pub struct TrackRender {
     haze_density: f32,
     /// metres from the eye before haze begins
     haze_start: f32,
+    /// night volume gamma, clamp (skyamb::night_params)
+    night_iv: [f32; 2],
     haze_base: f32,
     iv_origin: [f32; 4],
     iv_elev: [f32; 4],
@@ -3711,6 +3722,7 @@ impl TrackRender {
             haze_start: env_f32("EVOVIEW_HAZE_START",
                                 env.and_then(|e| e.haze_start).unwrap_or(500.0)),
             haze_base: env.map(|e| e.ground_y).unwrap_or(0.0),
+            night_iv: crate::skyamb::night_params(env.and_then(|e| e.night_gamma), env.and_then(|e| e.night_clamp)),
             iv_origin,
             iv_elev,
             pigment,
@@ -3981,9 +3993,9 @@ impl TrackRender {
                    env_f32("EVOVIEW_SKY", 1.0) * sky_k],
             iv_origin: self.iv_origin,
             iv_elev: self.iv_elev,
-            // negative: the game's lighting (its irradiance x1 x the time of
-            // day's sky; EVOVIEW_GAME_AMBIENT scales it for A/B)
-            misc: [if crate::grade::track_uses_game_grade() { -env_f32("EVOVIEW_GAME_AMBIENT", 1.0) * sky_k } else { self.ambient * sky_k }, if lit && self.lit { 1.0 } else { 0.0 },
+            // negative: the game's lighting (`amb` follows the sky itself;
+            // EVOVIEW_GAME_AMBIENT scales it for A/B)
+            misc: [if crate::grade::track_uses_game_grade() { -env_f32("EVOVIEW_GAME_AMBIENT", 1.0) } else { self.ambient * sky_k }, if lit && self.lit { 1.0 } else { 0.0 },
                    env_f32("EVOVIEW_GRASS_FADE0", self.grass_fade(view_proj)[0]),
                    env_f32("EVOVIEW_GRASS_FADE1", self.grass_fade(view_proj)[1])],
             light_vp: cam.light_vp,
@@ -4066,6 +4078,11 @@ impl TrackRender {
             atm4: [if self.pano.on { env_f32("EVOVIEW_CLOUD_VIEW_DENSITY", 8.0) } else { 1.0 },
                    env_f32("EVOVIEW_SEETHROUGH_MIP_K", 0.0), 0.0, 0.0],
             beams: *BEAMS.lock().unwrap(),
+            amb: {
+                let d = if timed { crate::sky::now().sun } else { self.sun_dir };
+                crate::skyamb::rows(d, crate::rain::rain())
+            },
+            amb_night: [if timed { sky[3][3] } else { 0.0 }, self.night_iv[0], self.night_iv[1], 0.0],
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
         self.last_frame.set(Some(u));
