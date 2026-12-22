@@ -150,7 +150,7 @@ pub fn step_water(dt: f32) {
     with_water(|w| {
         if !w.started {
             w.started = true;
-            w.wet = w.fixed.unwrap_or(if r > 0.0 { 0.45 } else { 0.0 });
+            w.wet = w.fixed.unwrap_or(if r > 0.0 { PRESET_WET } else { 0.0 });
         }
         let dt = dt * w.speed;
         if dt <= 0.0 {
@@ -177,15 +177,29 @@ pub fn track_wetness() -> f32 {
     with_water(|w| if w.started { w.wet } else { w.fixed.unwrap_or(0.0) })
 }
 
-/// What the track's shading shows of that: fully wet from the rain preset's
-/// 0.45 up (a look choice, not the game's).
+/// How wet the effects show that (tyre spray, the car): fully wet from the
+/// rain preset's 0.45 up (a look choice, not the game's).
 pub fn shown_wetness() -> f32 {
     shown(track_wetness())
 }
 
-fn shown(w: f32) -> f32 {
-    (w / 0.45).clamp(0.0, 1.0)
+/// The game's globalWetness for the track's shading: the track's own water,
+/// or the pinned one (EVOVIEW_WET, 1 = the rain preset's 0.45).
+pub fn surface_wetness() -> f32 {
+    let w = wetness();
+    if w < 1.0 { w * PRESET_WET } else { track_wetness().max(PRESET_WET) }
 }
+
+/// The game's rain preset starts a session this wet (initial_global_wetness).
+const PRESET_WET: f32 = 0.45;
+
+fn shown(w: f32) -> f32 {
+    (w / PRESET_WET).clamp(0.0, 1.0)
+}
+
+/// Water over the track's own that the dry-line map shows at its 255
+/// (track.wgsl dry_line).
+const POOL_RANGE: f32 = 0.55;
 
 /// Side of the dry-line map in cells (track.wgsl dry_line).
 pub const DRY_DIM: usize = 256;
@@ -223,8 +237,8 @@ pub fn dry_map(x: f32, z: f32) -> Option<Vec<u8>> {
                 // it is gone.
                 let gone = (g - c).max(0.0);
                 let d = (1.0 - (-w.dry_look * gone).exp()).max(gone / g).clamp(0.0, 1.0);
-                // water the flow piled up: full puddle at +0.3 over the track
-                let more = ((c - g).max(0.0) / 0.3).min(1.0);
+                // water the flow piled up
+                let more = ((c - g).max(0.0) / POOL_RANGE).min(1.0);
                 let k = j.rem_euclid(DRY_DIM as i32) as usize * DRY_DIM + i.rem_euclid(DRY_DIM as i32) as usize;
                 m[k] = (127.5 + 127.5 * (more - d)).round().clamp(0.0, 255.0) as u8;
             }

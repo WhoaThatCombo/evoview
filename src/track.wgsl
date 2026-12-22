@@ -1878,13 +1878,16 @@ fn dry_line(world: vec3<f32>) -> f32 {
 /// Rain on the ground: porous surfaces darken, the upward faces go glossy
 /// (water's F0 0.02), and flat ground collects puddles. x the surface's
 /// wetness 0..1, y how much of it is standing water.
+/// (evoview's own rule: AC1 roads, and the puddles of the game's generic
+/// surfaces. The game's roads: road_wet.)
 fn wet_amount(world: vec3<f32>, ng: vec3<f32>, kind: f32) -> vec2<f32> {
+    let wet = min(frame.wet.x / 0.45, 1.0);
     // squared: a line that has lost half its water reads as mostly dry
     // film, the way a wet racing line goes matte well before it is dry
     let dw = dry_line(world);
     let dl = 1.0 - max(dw, 0.0);
     let pool = max(-dw, 0.0);
-    let w = min(frame.wet.x * dl * dl + pool * frame.wet.x, 1.0);
+    let w = min(wet * dl * dl + pool * wet, 1.0);
     if (w <= 0.0 || (kind > 2.5 && kind < 3.5)) {
         return vec2<f32>(0.0);
     }
@@ -1892,8 +1895,37 @@ fn wet_amount(world: vec3<f32>, ng: vec3<f32>, kind: f32) -> vec2<f32> {
     let n = vnoise(world.xz * 0.35) * 0.65 + vnoise(world.xz * 1.7) * 0.35;
     let flat = clamp((ng.y - 0.985) / 0.012, 0.0, 1.0);
     // the noise's puddles, and where the flow piled the water up
-    let puddle = max(smoothstep(0.58, 0.68, n) * w, smoothstep(0.2, 0.7, pool) * frame.wet.x) * flat;
+    let puddle = max(smoothstep(0.58, 0.68, n) * w, smoothstep(0.35, 1.0, pool) * wet) * flat;
     return vec2<f32>(w * mix(0.35, 1.0, up), puddle);
+}
+
+/// The game's ramp of a 0..1 value (its *_RampShape): 0.5 a straight line,
+/// below it a slow start.
+fn ramp_shape(x: f32, shape: f32) -> f32 {
+    return x / ((1.0 / shape - 2.0) * (1.0 - x) + 1.0);
+}
+
+/// DynamicTrack's own wetness (lift 036c4720), from the track's water at
+/// this point (rain.rs dry_map; POOL_RANGE 0.55): the asphalt's colour
+/// toward its square by the porosity, its roughness down to the wet one,
+/// and where the water stands deeper than Water_WetnessRange a layer of it
+/// on top. Returns that layer's cover. (The game lays the water over the
+/// asphalt as a second lobe; here the one lobe turns into it.)
+fn road_wet(s: ptr<function, Surface>, world: vec3<f32>) -> f32 {
+    let dw = dry_line(world);
+    let w = clamp(frame.wet.x * (1.0 - max(dw, 0.0)) + 0.55 * max(-dw, 0.0), 0.0, 1.0);
+    let deep = clamp((w - mat.wind1.w) / (mat.wind2.x - mat.wind1.w), 0.0, 1.0);
+    let puddle = clamp(ramp_shape(deep, mat.wind2.y) * mat.wind2.z, 0.0, 1.0);
+    let a = (*s).albedo;
+    (*s).albedo = mix(a, a * a, clamp(w * 14.28571, 0.0, 1.0) * mat.wind0.x);
+    let r = (*s).rough;
+    let wet_r = min(r, mat.wind0.y);
+    let k = ramp_shape(clamp((w - mat.wind1.x) / (mat.wind1.y - mat.wind1.x), 0.0, 1.0), mat.wind1.z);
+    let damp = r + k * (wet_r - r + (mat.wind0.z - wet_r) * puddle);
+    (*s).rough = mix(damp, mat.wind0.w, puddle);
+    (*s).n_ts = mix((*s).n_ts, vec3<f32>(0.0, 0.0, 1.0), puddle);
+    (*s).n_world = (*s).n_world * (1.0 - puddle);
+    return puddle;
 }
 
 /// Raindrops landing on standing water: in each 22 cm cell a drop hits at a
@@ -2040,7 +2072,18 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
     var s = surface(in, ng);
     // rain: darker, glossier, puddles on the flat (wet_amount)
     var wa = vec2<f32>(0.0);
-    if (mat.dmask.z < 0.0) {
+    var refl_wet = mat.surf.y;
+    if (mat.dmask.z < -1.5) {
+        if (frame.wet.x > 0.0) {
+            let water = road_wet(&s, in.world);
+            refl_wet = mix(refl_wet, mat.wind2.w, water);
+            let near = 1.0 - smoothstep(12.0, 40.0, length(frame.eye.xyz - in.world));
+            if (frame.wet.y * water * near > 0.001) {
+                let rp = rain_ripples(in.world.xz, frame.wet.z);
+                s.n_world = s.n_world + vec3<f32>(rp.x, 0.0, rp.y) * 0.9 * frame.wet.y * water * near;
+            }
+        }
+    } else if (mat.dmask.z < 0.0) {
         wa = wet_amount(in.world, ng, kind);
     } else if (frame.wet.x > 0.0 && mat.dmask.z < 8.0) {
         // The game's generic wetness (UberMaterial 035578c0, Grass 0350dcb0):
@@ -2124,7 +2167,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         let sun_e = frame.sun_color.rgb * frame.sun.w;
         let r = s.rough;
         // water on the surface: at least its F0 of 0.02
-        let refl = max(mat.surf.y, 0.354 * wa.x);
+        let refl = max(refl_wet, 0.354 * wa.x);
         let f0 = vec3<f32>(0.16 * refl * refl);
         let nov = clamp(dot(n, v), 1e-4, 1.0);
         // light wrap: NoL' = (NoL + w) / sqrt(1 + w)... as the game writes
@@ -2229,7 +2272,10 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
             let lit = clamp(dot(s.albedo * amb, LUM709) * s.ao * 64.0, 0.0, 1.0);
             sky_occ = sky_occ * (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
         }
-        let rk = clamp(r * 1.2, 0.0, 1.0);
+        // DynamicTrack reads its reflection sharper than its roughness says
+        // (frameData trackRoughnessMultiplier 0.55, lift 036c4720)
+        let re = r * select(1.0, 0.55, mat.splat.x > 8.5);
+        let rk = clamp(re * 1.2, 0.0, 1.0);
         var env_c = sky_avg;
         if (rk < 0.98) {
             var sky_d = sky_radiance(rd);
@@ -2238,7 +2284,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
                 let cl = textureSampleLevel(t_pano_cloud, s_cloud, pano_uv(rd, f32(textureDimensions(t_pano_cloud).y)), 0.0);
                 // (sharp here: a cloud is a few degrees wide, gone in the
                 // reflection of anything rougher than polished)
-                sky_d = mix(sky_d * cl.a + cl.rgb, sky_d, smoothstep(0.1, 0.35, r));
+                sky_d = mix(sky_d * cl.a + cl.rgb, sky_d, smoothstep(0.1, 0.35, re));
             }
             env_c = mix(sky_d, sky_avg, rk);
         }

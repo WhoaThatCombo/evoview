@@ -1323,6 +1323,25 @@ pub struct TrackMatUniform {
     pub gi: [f32; 4],
 }
 
+/// DynamicTrack's Wetness_* / Water_* for track.wgsl road_wet: 0 porosity,
+/// the roughness of wet asphalt (Wetness_MinimumRoughness + WetRoughness), of
+/// it under a puddle, of the water; 1 Wetness_WetnessStart, Full, RampShape,
+/// Water_WetnessRange (where puddles begin); 2 Water_PuddlesFull,
+/// PuddlesRampShape, PuddlesMultiplier, Reflectance.
+fn road_wet_rows(p: &dyn Fn(&str, f32) -> f32) -> [[f32; 4]; 3] {
+    let u = |n: &str| p(n, 0.0).clamp(0.0, 1.0);
+    let range = u("Water_WetnessRange");
+    // a ramp shape of 0 divides by zero; 0.5 is a straight line
+    let shape = |n: &str| { let v = u(n); if v > 0.0 { v } else { 0.5 } };
+    [
+        [u("Wetness_Porosity"), (u("Wetness_MinimumRoughness") + p("Wetness_WetRoughness", 0.0)).clamp(0.0, 1.0),
+         u("Wetness_PuddleRoughness"), u("Water_Roughness").max(0.045)],
+        [u("Wetness_WetnessStart"), u("Wetness_WetnessFull"), shape("Wetness_RampShape"), range],
+        [u("Water_PuddlesFull").max(range + 0.01), shape("Water_PuddlesRampShape"), p("Water_PuddlesMultiplier", 0.0).max(0.0),
+         u("Water_Reflectance")],
+    ]
+}
+
 /// Free-roam traffic lamp gains (front, rear, indicator) on the material's
 /// lamp colours, EVOVIEW_TRAFFIC_LAMPS=f,r,i.
 fn traffic_lamp_gains() -> [f32; 3] {
@@ -1367,6 +1386,7 @@ pub fn grass_mesh_name(name: &str) -> bool {
 pub const GRASS_MAX_DIST: f32 = 150.0;
 
 /// The texture slots a track material binds, by role.
+#[cfg_attr(test, derive(Default))]
 struct Slots {
     base: Option<usize>,
     base_n: Option<usize>,
@@ -1530,7 +1550,11 @@ impl TrackMatUniform {
         // AC1 materials carry none of it: the road's, but for soft ground.
         let ac1 = p("ac1", 0.0) > 0.5;
         let soft = ["grass", "gras", "erba", "terrain", "sand", "gravel", "dirt"].iter().any(|k| file.contains(k));
-        if shader.starts_with("dynamictrack") || road_tx || (ac1 && !soft) {
+        if s.dt && p("Wetness_WetnessFull", 0.0) > p("Wetness_WetnessStart", 0.0) {
+            // the road shader's own wetness and water layer (track.wgsl
+            // road_wet); a road never sways, so the wind's rows carry it
+            u.dmask[2] = -2.0;
+        } else if shader.starts_with("dynamictrack") || road_tx || (ac1 && !soft) {
             u.dmask[2] = -1.0;
         } else if p("Wetness_Hydrophobic", 0.0) > 0.5 {
             u.dmask[2] = 9.0;
@@ -1817,6 +1841,9 @@ impl TrackMatUniform {
             let dc = m.color(&["Detail_Basecolor"], [1.0, 1.0, 1.0, 1.0]);
             let ds = v3("Detail_BiplanarScale", [0.55, 0.55, 0.55]);
             u.splat = [9.0, 0.0, 0.0, 0.0];
+            if u.dmask[2] < -1.5 {
+                u.wind = road_wet_rows(&p);
+            }
             u.wrap[0] = p("Detail_LightWrap", 0.0).clamp(0.0, 1.0);
             u.base = [bc[0], bc[1], bc[2], kind];
             u.base_uv = [if buv[0] != 0.0 { buv[0] } else { 1.0 }, if buv[1] != 0.0 { buv[1] } else { 1.0 }, p("Base_ModulateBaseColor", 0.0), 1.0];
@@ -4117,7 +4144,7 @@ impl TrackRender {
                 [(eye.x / t).round() * t - h, (eye.z / t).round() * t - h, CMAP_SPAN, if on { 1.0 } else { 0.0 }]
             },
             // w: the dry-line map is live
-            wet: [crate::rain::wetness(), crate::rain::rain(), crate::clouds::time(), if self.dry_on.get() { 1.0 } else { 0.0 }],
+            wet: [crate::rain::surface_wetness(), crate::rain::rain(), crate::clouds::time(), if self.dry_on.get() { 1.0 } else { 0.0 }],
             light_vp_mid: cam.light_vp_mid,
             shadow_mid: cam.shadow_mid,
             light_vp_hero: cam.light_vp_hero,
@@ -4532,4 +4559,50 @@ fn classmap() -> Option<&'static Vec<(String, [f32; 3])>> {
             (c.len() == 3 && !k.is_empty()).then(|| (k.to_lowercase().replace('/', "\\"), [c[0], c[1], c[2]]))
         }).collect())
     }).as_ref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mat(shader: &str, params: &[(&str, f32)], colors: &[(&str, &[f32])]) -> MaterialEntry {
+        MaterialEntry {
+            file: "x.material".into(),
+            path: String::new(),
+            shader: Some(shader.into()),
+            slots: Default::default(),
+            params: params.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            colors: colors.iter().map(|(k, v)| (k.to_string(), v.to_vec())).collect(),
+        }
+    }
+
+    #[test]
+    fn grass_tint_is_a_colour() {
+        // Basecolor is a vector: read as a number it was missing, and the
+        // tufts came out at half the ground's brightness
+        let m = mat("Grass", &[("Pigment_Enable", 1.0), ("LightWrap", 1.0), ("SunElevationParams_LightWrapEnable", 1.0),
+                               ("SunElevationParams_LightWrapMultiply", 1.0), ("blendMode", 4.0)],
+                    &[("Basecolor", &[1.9989271, 1.9989271, 1.9989271])]);
+        let (u, _) = TrackMatUniform::from_entry(&m, &Slots { base: Some(0), ..Default::default() }, true);
+        assert!((u.base[0] - 1.9989).abs() < 1e-3, "{:?}", u.base);
+        assert_eq!((u.wrap[0], u.gi), (1.0, [0.0, 1.0, 0.0, 1.0]));
+        // cullMode 0: single-sided
+        assert_eq!(u.extra[3] as u32 & 48, 16);
+    }
+
+    #[test]
+    fn road_wetness_rows() {
+        // Imola's tarmac
+        let m = mat("DynamicTrack", &[("Wetness_Porosity", 0.9), ("Wetness_MinimumRoughness", 0.03), ("Wetness_WetRoughness", 0.1),
+                                      ("Wetness_PuddleRoughness", 0.45), ("Wetness_WetnessStart", 0.1), ("Wetness_WetnessFull", 0.65),
+                                      ("Wetness_RampShape", 0.65), ("Water_WetnessRange", 0.55), ("Water_PuddlesFull", 0.9),
+                                      ("Water_PuddlesRampShape", 0.055), ("Water_PuddlesMultiplier", 1.0), ("Water_Reflectance", 0.5)], &[]);
+        let s = Slots { base: Some(0), dt: true, ..Default::default() };
+        let (u, _) = TrackMatUniform::from_entry(&m, &s, false);
+        assert_eq!(u.dmask[2], -2.0);
+        assert!((u.wind[0][1] - 0.13).abs() < 1e-6 && u.wind[0][3] == 0.045 && u.wind[1][3] == 0.55 && u.wind[2][0] == 0.9);
+        // a road without the settings keeps evoview's own rule
+        let (u, _) = TrackMatUniform::from_entry(&mat("DynamicTrack", &[], &[]), &s, false);
+        assert_eq!((u.dmask[2], u.wind), (-1.0, [[0.0; 4]; 3]));
+    }
 }

@@ -33,6 +33,22 @@
   blue on top.
 - EVOVIEW_SMOKE=0..1 forces the tyres' smoke while driving too.
 
+### Wet road as the game does it
+
+`src/track.wgsl`, `src/track.rs`, `src/rain.rs`.
+
+- The game's DynamicTrack wetness: Wetness_Porosity, the roughness ramp
+  (WetnessStart / Full / RampShape) and a layer of water where it stands
+  deeper than Water_WetnessRange. The black blotches between evoview's own
+  noise puddles are gone: at the rain preset's 0.45 the road is evenly wet and
+  shiny, and puddles come where the water runs together as it goes on raining.
+- Track surfaces read the track's real wetness (0.45 in the preset). They got
+  1, which turned verge grass white in the rain.
+- The road's reflection is sampled sharper than its roughness, as the game
+  does (trackRoughnessMultiplier 0.55).
+- ⚠ The water is blended into the one specular lobe (the game adds a second),
+  without the game's water normal maps.
+
 ### Grass matches the ground it stands on
 
 `src/track.wgsl`, `src/track.rs`, `src/sky.rs`.
