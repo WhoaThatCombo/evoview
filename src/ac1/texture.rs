@@ -38,8 +38,15 @@ pub fn decode(bytes: &[u8], max_dim: u32) -> Option<Tex> {
     } else {
         None
     }?;
-    Some(cap(t, max_dim))
+    // (a texture past the graphics limit stopped the program: a Civic's
+    // 10978 px banner)
+    let most = if max_dim == 0 { DEVICE_MAX } else { max_dim.min(DEVICE_MAX) };
+    let t = cap(t, most);
+    (t.width.max(t.height) <= DEVICE_MAX).then_some(t)
 }
+
+/// The largest texture side every device of ours takes (render::limits).
+const DEVICE_MAX: u32 = 8192;
 
 /// Drop leading levels bigger than `max_dim` (at least one level stays).
 fn cap(mut t: Tex, max_dim: u32) -> Tex {

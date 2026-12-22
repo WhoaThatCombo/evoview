@@ -1369,6 +1369,39 @@ struct Mat {
 /// lowercase, forward slashes, no leading separator.
 const SEP: char = '\\';
 
+/// Is a material of this name the car's glazing? (lamp glass is not)
+fn names_glazing(file: &str) -> bool {
+    let n = file.to_lowercase();
+    ["windshield", "windscreen", "window"].iter().any(|w| n.contains(w)) && !n.contains("frame") && !n.contains("seal")
+}
+
+/// Windows whose material is not there (a mod that left the file out) get
+/// one: as every other missing material they were solid grey, and there was no
+/// seeing out of the car.
+fn missing_glass(meshes: &[MeshEntry], materials: &mut Vec<MaterialEntry>) {
+    let key = |p: &str| norm_mat_path(p).rsplit('/').next().unwrap_or("").to_string();
+    let have: std::collections::HashSet<String> = materials.iter().map(|m| key(&m.file)).collect();
+    let mut want: Vec<&String> = meshes.iter().flat_map(|m| &m.batches).map(|b| &b.material)
+        .filter(|r| names_glazing(&key(r)) && !have.contains(&key(r))).collect();
+    want.sort();
+    want.dedup();
+    // (a windscreen as a windscreen only: the side windows may be tinted)
+    let front = |f: &str| { let f = f.to_lowercase(); f.contains("windshield") || f.contains("windscreen") };
+    for r in want {
+        let like = materials.iter().find(|m| names_glazing(&m.file) && front(&m.file) == front(&key(r)) && m.shader.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("VehicleGlass")));
+        let mut m = like.cloned().unwrap_or_else(|| MaterialEntry {
+            shader: Some("VehicleGlass".into()),
+            params: [("blendMode", 1.0), ("Roughness", 0.05), ("Reflectance", 0.5)].map(|(k, v)| (k.to_string(), v)).into(),
+            colors: [("Basecolor".to_string(), vec![0.3, 0.32, 0.33, 0.12])].into(),
+            ..Default::default()
+        });
+        println!("glass {r}: its material is missing, drawn {}", if m.file.is_empty() { "as plain glass".to_string() } else { format!("as {}", m.file) });
+        m.file = key(r);
+        m.path = norm_mat_path(r);
+        materials.push(m);
+    }
+}
+
 pub fn norm_mat_path(p: &str) -> String {
     p.to_lowercase().replace(SEP, "/").trim_start_matches('/').to_string()
 }
@@ -5938,6 +5971,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     vfs.drop_prefetched();
     // (the room reserved above, and any doubling past it, given back)
     blob.shrink_to_fit();
+    missing_glass(&meshes, &mut materials);
     let mut car = Car::from_parts(meshes, textures, materials, blob);
     car.fx = fx;
     car.tex_src = vec![String::new(); car.textures.len()];

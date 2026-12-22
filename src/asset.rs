@@ -84,7 +84,7 @@ pub struct TextureEntry {
     pub data: [u64; 2],
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone, Default)]
 pub struct MaterialEntry {
     pub file: String,
     /// Full archive path, lowercased with `/` separators.

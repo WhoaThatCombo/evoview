@@ -156,6 +156,20 @@ fn wheel_corner(k: &Kn5, i: usize) -> Option<&'static str> {
     CORNERS.iter().copied().find(|c| n.ends_with(c))
 }
 
+/// The driver's eyes (car.ini DRIVEREYES) if they are where a driver's are,
+/// else behind and above the steering wheel. AC1's own cars and most mods sit
+/// 0.23-0.30 m above its hub and 0.33-0.54 m behind it; some drift mods copy
+/// another car's numbers (an E36 looked over its own roof, a right-hand-drive
+/// GR86 out of the passenger's side).
+fn eyes_at_wheel(eyes: glam::Vec3, wheel: glam::Vec3) -> glam::Vec3 {
+    let d = eyes - wheel;
+    if d.x.abs() < 0.2 && (0.08..0.42).contains(&d.y) && (-0.95..-0.15).contains(&d.z) {
+        eyes
+    } else {
+        wheel + glam::Vec3::new(0.0, 0.26, -0.48)
+    }
+}
+
 /// Load the car whose folder `vfs` was opened on (load.rs routes here).
 /// `vfs` also carries the EVO install's shared assets (studio cubemap, BRDF).
 pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
@@ -773,6 +787,15 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     if let Some(e) = data_file(dir, "car.ini").and_then(|t| ini_get(&t, "GRAPHICS", "DRIVEREYES")) {
         let mut v: Vec<f32> = e.split(',').filter_map(|x| x.trim().parse().ok()).collect();
         if v.len() == 3 {
+            // the wheel as the model has it, before the pitch
+            let wheel = ["STEER_HR", "STEER_LR"].iter().find_map(|w| k.nodes.iter().position(|n| n.name.display().eq_ignore_ascii_case(w)))
+                .map(|i| glam::Vec3::new(world[i][12], world[i][13], world[i][14]));
+            let unpitched = glam::Mat4::from_rotation_x(-pitch.to_radians());
+            let e = wheel.map(|w| eyes_at_wheel(glam::Vec3::new(v[0], v[1], v[2]), unpitched.transform_point3(w)));
+            if let Some(e) = e.filter(|e| (e.x - v[0]).abs() + (e.y - v[1]).abs() + (e.z - v[2]).abs() > 1e-3) {
+                println!("ac1 car {folder}: the driver's eyes at {v:?} are not behind the steering wheel - moved to {e:.2}");
+                v = e.to_array().to_vec();
+            }
             let p = glam::Mat4::from_rotation_x(pitch.to_radians()).transform_point3(glam::Vec3::new(v[0], v[1], v[2]));
             v = vec![p.x, p.y, p.z];
             fx.actor.cockpit_cam = Some(([v[0], v[1], v[2]], [0.0, 180.0, 0.0]));
@@ -894,6 +917,19 @@ fn mat_path(folder: &str, mat: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eyes_sit_behind_the_wheel() {
+        let v = glam::Vec3::new;
+        // ks_mazda_mx5_nd, abarth500: as the car has them
+        for (e, w) in [(v(0.341, 1.019, -0.434), v(0.343, 0.76, 0.022)), (v(0.331, 1.191, -0.49), v(0.331, 0.948, -0.024))] {
+            assert_eq!(eyes_at_wheel(e, w), e);
+        }
+        // the E36's are on the roof, the GR86's over the passenger seat
+        for (e, w) in [(v(0.405, 1.153, -0.237), v(0.35, 0.661, 0.221)), (v(0.371, 0.986, -0.33), v(-0.4, 0.863, 0.044))] {
+            assert_eq!(eyes_at_wheel(e, w), w + v(0.0, 0.26, -0.48));
+        }
+    }
 
     #[test]
     fn bone_names() {

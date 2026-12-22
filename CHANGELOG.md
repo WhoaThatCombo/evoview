@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Cockpits of mods
+
+`src/ac1/car.rs`, `src/ac1/texture.rs`, `src/load.rs`.
+
+- An AC1 car whose DRIVEREYES are not behind its steering wheel (drift mods
+  that copied another car's: an E36 looked over its own roof, a right-hand
+  drive GR86 out of the passenger side) gets eyes there.
+- Windows whose material a mod left out are glass, not solid grey.
+- An AC1 texture past 8192 px starts at a smaller mip: it stopped the program.
+
 ### A bad dash script cannot take evoview down
 
 `src/js.rs`, `src/dash.rs`.
