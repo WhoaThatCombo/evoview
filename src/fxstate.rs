@@ -59,6 +59,8 @@ pub struct LapDash {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Tell {
     pub engine_live: bool,
+    pub has_abs: bool,
+    pub has_tc: bool,
     pub abs_act: bool,
     pub tc_act: bool,
     /// the car has the aid, and it is switched off

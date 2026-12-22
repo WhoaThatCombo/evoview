@@ -15,6 +15,9 @@
   fuel, DRS, the gear display, wheel slip and lock (by slip ratio, a guess).
 - Screens that open with a start-up logo go on to the page their script names
   (Huracan STO, Temerario, Emira, A110, 695 Biposto): it never left.
+- Screens get the classes the game's shared script sets: `transition` (about 60
+  pages fade parts in on it), ABS / TC working and off, parking brake, low
+  fuel, reverse, launch control.
 
 ### Tyre smoke, dust and spray by the game's own shader; neutral light in rain
 

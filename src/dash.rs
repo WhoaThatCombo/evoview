@@ -445,14 +445,33 @@ pub struct BodyState {
 }
 
 pub fn body_state(st: &FxState, page: &str, mode: &str, blink_on: bool, shift_rpm: f32, limiter_rpm: f32) -> BodyState {
-    let mut c: Vec<&str> = vec!["cardisplay", "loaded", "already-on", "skip-intro", "has-abs", "has-tc"];
+    let mut c: Vec<&str> = vec!["cardisplay", "loaded", "already-on", "skip-intro"];
+    // set a few frames after any page or mode change and kept: 60 pages
+    // fade their dials in on it (the A110's stayed at opacity 0)
+    c.extend(["transition", "delayedLoad"]);
     let ignition = st.rpm > 0.0 || st.lights > 0;
     if ignition {
         c.extend(["ignition-on", "daylight-lights"]);
     }
-    if st.rpm > 0.0 {
+    let live = st.tell.map_or(st.rpm > 0.0, |t| t.engine_live);
+    if live {
         c.push("engine-on");
+    } else if ignition {
+        // every tell-tale at once, before the engine starts
+        c.push("xmas-lights");
     }
+    match st.tell {
+        Some(t) => {
+            // (basecardisplay.js's toggles)
+            for (on, name) in [(t.has_abs, "has-abs"), (t.has_tc, "has-tc"), (t.abs_act, "abs-active"), (t.tc_act, "tc-active"),
+                               (t.abs_off, "abs-off"), (t.tc_off, "tc-off"), (t.launch, "launch-active"), (t.handbrake, "parking-brake"),
+                               (t.fuel_l < 10.0, "low-fuel")] {
+                if on { c.push(name); }
+            }
+        }
+        None => c.extend(["has-abs", "has-tc"]),
+    }
+    if st.gear < 0 { c.push("reverse"); }
     if st.lights > 0 {
         c.push("lights-on");
         c.push(match st.lights { 1 => "lights-level1", 2 => "lights-level2", _ => "lights-level3" });

@@ -5833,6 +5833,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let slip = |k: usize| if rc.c[k].on_ground { rc.c[k].sr } else { 0.0 };
                             fxst.tell = Some(crate::fxstate::Tell {
                                 engine_live: rc.engine_live(),
+                                has_abs: rc.abs.is_some(),
+                                has_tc: rc.tc.is_some(),
                                 abs_act: rc.abs_on && rc.abs.as_ref().map_or(false, |a| a.active),
                                 tc_act: rc.tc_on && rc.tc_cut() < 0.999,
                                 abs_off: rc.abs.as_ref().map_or(false, |a| !rc.abs_on || a.level == 0),
