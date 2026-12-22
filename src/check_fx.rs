@@ -270,26 +270,23 @@ pub async fn run(car: Car, car_id: &str, out: &Path, sheet: Option<&Path>,
     for (pi, p) in fx.dash.iter().enumerate() {
         let a = FxState { rpm: 3000.0, speed_mps: 50.0 / 3.6, gear: 2, lights: 1, ..FxState::default() };
         let b = FxState { rpm: 6500.0, speed_mps: 180.0 / 3.6, gear: 5, lights: 2, throttle: 1.0, ..FxState::default() };
-        let mut unknown = Vec::new();
-        let mut changes = 0;
-        for e in &p.bindings {
-            let (x, y) = (crate::dash::eval_binding(e, &a), crate::dash::eval_binding(e, &b));
-            match (x, y) {
-                (None, _) => unknown.push(e.chars().take(60).collect::<String>()),
-                (Some(x), Some(y)) if x != y => changes += 1,
-                _ => {}
-            }
-        }
+        let mut live = crate::dash::Live::new(p);
+        live.step(p, &a, 0.0, 0.0);
+        let x = live.bound();
+        live.step(p, &b, 0.0, 0.0);
+        let y = live.bound();
+        let changes = x.iter().zip(&y).filter(|(x, y)| x != y).count();
+        let mut unknown: Vec<String> = live.errors.iter().map(|e| e.chars().take(90).collect()).collect();
         rep.add("dash_page", if p.missing.is_empty() { "ok" } else { "warn" },
                 format!("{} ({}x{}): {} font(s), {} image(s), {} binding(s), {} change with speed/rpm/gear{}{}",
-                        crate::load::base_of(&p.html_path), p.width, p.height, p.fonts.len(), p.images.len(),
+                        crate::load::base_of(&p.html_path), p.width, p.height, p.faces.len(), p.images.len(),
                         p.bindings.len(), changes,
                         if p.undrawn.is_empty() { String::new() } else { format!("; {} SVG image(s) not drawn", p.undrawn.len()) },
                         if p.missing.is_empty() { String::new() } else { format!("; missing: {}", p.missing.join(", ")) }));
         if !unknown.is_empty() {
             unknown.sort();
             unknown.dedup();
-            rep.add("dash_bindings", "info", format!("page {pi}: {} expression(s) the viewer cannot evaluate (keep authored text): {}",
+            rep.add("dash_bindings", "info", format!("page {pi}: {} thing(s) its script or bindings failed on: {}",
                                                    unknown.len(), unknown.iter().take(6).cloned().collect::<Vec<_>>().join(" | ")));
         }
     }
@@ -465,7 +462,11 @@ pub async fn run(car: Car, car_id: &str, out: &Path, sheet: Option<&Path>,
             let bound = fx.dash.get(pi).map_or(0, |p| {
                 let a = FxState { rpm: 3000.0, speed_mps: 50.0 / 3.6, gear: 2, lights: 1, ..FxState::default() };
                 let b = FxState { rpm: 6500.0, speed_mps: 180.0 / 3.6, gear: 5, lights: 1, ..FxState::default() };
-                p.bindings.iter().filter(|e| crate::dash::eval_binding(e, &a) != crate::dash::eval_binding(e, &b)).count()
+                let mut l = crate::dash::Live::new(p);
+                l.step(p, &a, 0.0, 0.0);
+                let x = l.bound();
+                l.step(p, &b, 0.0, 0.0);
+                x.iter().zip(&l.bound()).filter(|(x, y)| x != y).count()
             });
             let sev = if n > 0 { "ok" } else if bound == 0 { "info" } else { "warn" };
             rep.add("dash_values", sev, format!("screen {k} ({w}x{h}): speed/rpm/gear change {n} px{}",

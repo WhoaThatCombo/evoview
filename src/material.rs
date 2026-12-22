@@ -2047,7 +2047,7 @@ impl Materials {
             let emis_tex = if let crate::lights::Class::Display(pi) = light_src.class {
                 let k = *dash_of.entry(pi).or_insert_with(|| {
                     let pg = &car_fx.unwrap().dash[pi];
-                    dash_targets.push((pi, crate::fxgpu::dash_target(device, pg.width, pg.height)));
+                    dash_targets.push((pi, crate::dashgpu::target(device, pg.width.clamp(16, 2048), pg.height.clamp(16, 2048))));
                     dash_targets.len() - 1
                 });
                 std::sync::Arc::new(dash_targets[k].1.create_view(&Default::default()))

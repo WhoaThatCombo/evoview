@@ -453,37 +453,4 @@ fn fs_part_comp(in: FsOut) -> @location(0) vec4<f32> {
     return textureSample(t_src, bsamp, in.uv);
 }
 
-// ---- dash ---------------------------------------------------------------------
-@group(0) @binding(0) var t_dash: texture_2d<f32>;
-@group(0) @binding(1) var dsamp: sampler;
-
-struct DIn {
-    @location(0) pos: vec2<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) color: vec4<f32>,
-};
-struct DOut {
-    @builtin(position) clip: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
-};
-
-@vertex
-fn vs_dash(in: DIn) -> DOut {
-    var o: DOut;
-    o.clip = vec4<f32>(in.pos, 0.0, 1.0);
-    o.uv = in.uv;
-    o.color = in.color;
-    return o;
-}
-
-fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
-}
-
-@fragment
-fn fs_dash(in: DOut) -> @location(0) vec4<f32> {
-    let t = textureSample(t_dash, dsamp, in.uv);
-    // page colours are authored in sRGB; the target encodes on write
-    return vec4<f32>(srgb_to_linear(in.color.rgb) * t.rgb, in.color.a * t.a);
-}
+// ---- dash: dash.wgsl

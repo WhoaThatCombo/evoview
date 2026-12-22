@@ -11,7 +11,8 @@
 //! and lookcmp are unchanged.
 
 use crate::asset::Car;
-use crate::dash::{Draw, Image, Page};
+use crate::dash::Image;
+use crate::dashgpu::{DashGpu, Screen};
 use crate::fxstate::FxState;
 use crate::material::Materials;
 use crate::particles::{Instance, Sim};
@@ -20,7 +21,6 @@ use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
 pub const GLOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const DASH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// Flames: Emissive_Intensity (0.05..0.08) * basecolour * texture in the
 /// game's units; scaled to ours by eye.
 const FLAME_GAIN: f32 = 40.0;
@@ -28,25 +28,6 @@ const FLAME_GAIN: f32 = 40.0;
 pub const SMOKE_LIGHT: f32 = 0.55;
 // 5 cars smoking in a replay or donut overran 4096: the cars uploaded last had no smoke
 const MAX_PARTICLES: usize = 32768;
-
-/// A dash screen's render target (bound as the display material's t_emis),
-/// with a full mip chain: a single level read at ~1/4 size in the cockpit
-/// sparkled on every glyph edge as the head moved. The page draws level 0;
-/// the rest are box-filtered from it after each redraw (`mip_page`).
-pub fn dash_target(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
-    let (w, h) = (w.clamp(16, 2048), h.clamp(16, 2048));
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("dash"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        mip_level_count: if crate::envc::var("EVOVIEW_DASH_MIPS").map_or(true, |v| v != "0") { 32 - w.max(h).leading_zeros() } else { 1 },
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: DASH_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    })
-}
 
 /// Read an RGBA8 texture back (dash dumps, --check).
 pub fn read_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> (u32, u32, Vec<u8>) {
@@ -91,7 +72,7 @@ fn module(device: &wgpu::Device, label: &str, part: &str, samples: u32) -> wgpu:
     let text = match part {
         "particle" => src[..b].to_string(),
         "bloom" => src[b..d].to_string(),
-        _ => src[d..].to_string(),
+        _ => unreachable!("{part}"),
     };
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
@@ -228,40 +209,6 @@ struct PartDef {
 
 // ------------------------------------------------------------------- dash --
 
-#[derive(Clone, Copy)]
-struct GlyphSlot {
-    uv: [f32; 4],
-    /// px offset of the bitmap from the pen position (x right, y DOWN from
-    /// the baseline) and its size
-    off: [f32; 2],
-    size: [f32; 2],
-    advance: f32,
-}
-
-struct Atlas {
-    view: wgpu::TextureView,
-    tex: wgpu::Texture,
-    dim: u32,
-    x: u32,
-    y: u32,
-    row_h: u32,
-    slots: HashMap<(usize, usize, u32, char), GlyphSlot>,
-}
-
-struct DashPage {
-    /// index into CarFx::dash
-    page: usize,
-    target: wgpu::TextureView,
-    w: u32,
-    h: u32,
-    images: Vec<Option<wgpu::BindGroup>>,
-    atlas: Atlas,
-    atlas_bg: wgpu::BindGroup,
-    last: String,
-    /// per mip level past 0: (its render view, a bind group reading the level above)
-    mips: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
-}
-
 pub struct FxGpu {
     samples: u32,
     // glow
@@ -302,18 +249,11 @@ pub struct FxGpu {
     all: Vec<Instance>,
     pub sim: Sim,
     // dash
-    dash_pipe: wgpu::RenderPipeline,
-    dash_bgl: wgpu::BindGroupLayout,
-    dash_samp: wgpu::Sampler,
-    white_bg: wgpu::BindGroup,
-    dash: Vec<DashPage>,
+    dash_gpu: DashGpu,
+    dash: Vec<Screen>,
     dash_t: f32,
-    /// the page refreshed last from outside the car (one a frame)
+    /// which page the next far-away refresh draws
     dash_next: usize,
-    /// a white full-target quad (vs_dash's vertices) and its unblended
-    /// pipeline, for the mip levels
-    dash_quad: wgpu::Buffer,
-    dash_mip_pipe: wgpu::RenderPipeline,
 }
 
 impl FxGpu {
@@ -322,7 +262,6 @@ impl FxGpu {
                out_format: wgpu::TextureFormat, samples: u32, uniform_buf: &wgpu::Buffer) -> Self {
         let pm = module(device, "fx particles", "particle", samples);
         let bm = module(device, "fx bloom", "bloom", samples);
-        let dm = module(device, "fx dash", "dash", samples);
         let lin = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("fx linear"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -590,112 +529,22 @@ impl FxGpu {
             alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
         }));
         // ---- dash ----
-        let dash_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("fx dash bgl"),
-            entries: &[tex_entry(0), samp_entry(1)],
-        });
-        let dlayout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("fx dash layout"),
-            bind_group_layouts: &[&dash_bgl],
-            push_constant_ranges: &[],
-        });
-        let mk_dash = |blend: Option<wgpu::BlendState>| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("dash"),
-            layout: Some(&dlayout),
-            vertex: wgpu::VertexState {
-                module: &dm, entry_point: "vs_dash", compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: 32,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &dm, entry_point: "fs_dash", compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: DASH_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
-        let dash_pipe = mk_dash(Some(wgpu::BlendState::ALPHA_BLENDING));
-        // the mip levels: a straight copy of the filtered level above
-        let dash_mip_pipe = mk_dash(None);
-        let dash_samp = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("dash samp"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-        let mk_bg = |v: &wgpu::TextureView| device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("dash img"),
-            layout: &dash_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&dash_samp) },
-            ],
-        });
-        let white_bg = mk_bg(&white);
+        let dash_gpu = DashGpu::new(device, queue);
         let mut dash = Vec::new();
         if let Some(fx) = car.fx.as_deref() {
             for (pi, t) in &mats.dash_targets {
                 let Some(pg) = fx.dash.get(*pi) else { continue };
-                let images = pg.images.iter().map(|im| match im {
-                    Image::Tex(i, _, _) => mats.textures.get(device, queue, car, *i, true).map(|v| mk_bg(&v)),
-                    Image::Rgba(w, h, px) => Some(mk_bg(&rgba_tex(device, queue, *w, *h, px, true))),
-                }).collect();
-                let dim = 1024;
-                let at = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("glyphs"),
-                    size: wgpu::Extent3d { width: dim, height: dim, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                let av = at.create_view(&Default::default());
-                let atlas_bg = mk_bg(&av);
-                let size = t.size();
-                let level = |l: u32| t.create_view(&wgpu::TextureViewDescriptor {
-                    base_mip_level: l,
-                    mip_level_count: Some(1),
-                    ..Default::default()
-                });
-                let mips = (1..t.mip_level_count()).map(|l| (level(l), mk_bg(&level(l - 1)))).collect();
-                dash.push(DashPage {
-                    page: *pi,
-                    mips,
-                    target: level(0),
-                    w: size.width,
-                    h: size.height,
-                    images,
-                    atlas: Atlas { view: av, tex: at, dim, x: 1, y: 1, row_h: 0, slots: HashMap::new() },
-                    atlas_bg,
-                    last: String::new(),
-                });
+                dash.push(dash_gpu.screen(device, *pi, pg, t, &mut |im| match im {
+                    Image::Tex(i, _, _) => mats.textures.texture(device, queue, car, *i, true).map(|t| t.create_view(&Default::default())),
+                    Image::Rgba(w, h, px) => Some(rgba_tex(device, queue, *w, *h, px, true)),
+                }));
             }
         }
         FxGpu {
             samples, glow_pipe_part, glow: None, steps: Vec::new(), bloom_bgl, bloom_down, bloom_blur, bloom_comp,
             bloom_samp: lin, out_format, part_add, part_alpha, soft_add, soft_alpha, half_add, half_alpha, part_comp, half: None, pdepth_bgl, no_scene, part_cam, late_buf, late_cam, part_defs, quad, inst,
-            batches: Vec::new(), all: Vec::new(), sim: Sim::default(), dash_pipe, dash_bgl, dash_samp, white_bg,
-            dash, dash_t: 1e9, dash_next: 0, dash_mip_pipe,
-            dash_quad: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("dash mip quad"),
-                contents: bytemuck::cast_slice(&[
-                    -1.0f32, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,   1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-                    1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,      -1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
-                    1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,      -1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-                ]),
-                usage: wgpu::BufferUsages::VERTEX,
-            }),
+            batches: Vec::new(), all: Vec::new(), sim: Sim::default(), dash_gpu,
+            dash, dash_t: 1e9, dash_next: 0,
         }
     }
 
@@ -1107,214 +956,18 @@ impl FxGpu {
 
     // -------------------------------------------------------------- dash --
 
-    fn glyph(atlas: &mut Atlas, queue: &wgpu::Queue, font: &ab_glyph::FontRef, fi: usize, page: usize,
-             px: f32, c: char) -> Option<GlyphSlot> {
-        use ab_glyph::{Font, ScaleFont};
-        let q = (px * 2.0).round() as u32;
-        let key = (page, fi, q, c);
-        if let Some(s) = atlas.slots.get(&key) {
-            return Some(*s);
-        }
-        let scaled = font.as_scaled(ab_glyph::PxScale::from(q as f32 * 0.5));
-        let id = font.glyph_id(c);
-        let advance = scaled.h_advance(id);
-        let glyph = id.with_scale_and_position(q as f32 * 0.5, ab_glyph::point(0.0, 0.0));
-        let Some(outline) = font.outline_glyph(glyph) else {
-            let s = GlyphSlot { uv: [0.0; 4], off: [0.0; 2], size: [0.0; 2], advance };
-            atlas.slots.insert(key, s);
-            return Some(s);
-        };
-        let b = outline.px_bounds();
-        let (gw, gh) = (b.width().ceil() as u32 + 2, b.height().ceil() as u32 + 2);
-        if gw > atlas.dim || gh > atlas.dim {
-            return None;
-        }
-        if atlas.x + gw >= atlas.dim {
-            atlas.x = 1;
-            atlas.y += atlas.row_h + 1;
-            atlas.row_h = 0;
-        }
-        if atlas.y + gh >= atlas.dim {
-            return None; // full: text past here is skipped this frame
-        }
-        let mut px_data = vec![0u8; (gw * gh * 4) as usize];
-        outline.draw(|x, y, cov| {
-            let i = (((y + 1) * gw + x + 1) * 4) as usize;
-            if i + 3 < px_data.len() {
-                px_data[i] = 255;
-                px_data[i + 1] = 255;
-                px_data[i + 2] = 255;
-                px_data[i + 3] = (cov.clamp(0.0, 1.0) * 255.0) as u8;
-            }
-        });
-        queue.write_texture(
-            wgpu::ImageCopyTexture { texture: &atlas.tex, mip_level: 0, origin: wgpu::Origin3d { x: atlas.x, y: atlas.y, z: 0 }, aspect: wgpu::TextureAspect::All },
-            &px_data,
-            wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(gw * 4), rows_per_image: Some(gh) },
-            wgpu::Extent3d { width: gw, height: gh, depth_or_array_layers: 1 },
-        );
-        let d = atlas.dim as f32;
-        let s = GlyphSlot {
-            uv: [atlas.x as f32 / d, atlas.y as f32 / d, (atlas.x + gw) as f32 / d, (atlas.y + gh) as f32 / d],
-            off: [b.min.x - 1.0, b.min.y - 1.0],
-            size: [gw as f32, gh as f32],
-            advance,
-        };
-        atlas.x += gw + 1;
-        atlas.row_h = atlas.row_h.max(gh);
-        atlas.slots.insert(key, s);
-        Some(s)
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn render_dash(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder,
                    fx: &crate::fxdata::CarFx, st: &FxState, force: bool, only: Option<usize>) {
-        let blink = st.blink_phase.unwrap_or(st.time.rem_euclid(1.0) < 0.5);
         let shift = fx.led_sys.as_ref().and_then(|l| l.group(crate::fxdata::LED_RPM, 0).iter()
             .map(|i| i.threshold).filter(|t| *t > 0.0).reduce(f32::max)).unwrap_or(0.0);
         let limiter = fx.led_sys.as_ref().map_or(0.0, |l| l.limiter_rpm);
-        let mut targets: Vec<(usize, &Page)> = Vec::new();
-        for (k, d) in self.dash.iter().enumerate() {
-            if let Some(p) = fx.dash.get(d.page) {
-                targets.push((k, p));
-            }
-        }
-        for (k, page) in targets {
-            if only.map_or(false, |o| o != k) {
-                continue;
-            }
-            let body = crate::dash::body_state(st, &page.default_page, &page.default_mode, blink, shift, limiter);
-            let list = page.draw_list(st, &body);
-            // the whole list: a bar that only changes width (rpm, throttle)
-            // is a change too, and keying on the text alone froze it
-            let key = format!("{:?}{:?}", body.classes, list);
-            let dp = &mut self.dash[k];
-            if !force && key == dp.last {
-                continue;
-            }
-            dp.last = key;
-            let bg = page.background(&body);
-            Self::draw_page(device, queue, enc, dp, page, &list, bg, &self.dash_pipe, &self.white_bg, k);
-            Self::mip_page(enc, dp, &self.dash_mip_pipe, &self.dash_quad);
-        }
-        let _ = (&self.dash_bgl, &self.dash_samp);
-    }
-
-    /// Each mip level from the one above: the bilinear tap at the centre of
-    /// every 2x2 block is their average (in linear light, sRGB on both ends).
-    fn mip_page(enc: &mut wgpu::CommandEncoder, dp: &DashPage, pipe: &wgpu::RenderPipeline, quad: &wgpu::Buffer) {
-        for (view, src) in &dp.mips {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("dash mip"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(pipe);
-            pass.set_vertex_buffer(0, quad.slice(..));
-            pass.set_bind_group(0, src, &[]);
-            pass.draw(0..6, 0..1);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_page(device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, dp: &mut DashPage,
-                 page: &Page, list: &[Draw], bg: [f32; 4], pipe: &wgpu::RenderPipeline,
-                 white_bg: &wgpu::BindGroup, pi: usize) {
-        let (sx, sy) = (dp.w as f32 / page.width as f32, dp.h as f32 / page.height as f32);
-        let (w, h) = (dp.w as f32, dp.h as f32);
-        // batches: (bind group source, vertices)
-        enum Src { White, Img(usize), Atlas }
-        let mut batches: Vec<(Src, Vec<f32>)> = Vec::new();
-        let mut push = |src: Src, x: f32, y: f32, qw: f32, qh: f32, uv: [f32; 4], c: [f32; 4], batches: &mut Vec<(Src, Vec<f32>)>| {
-            let same = matches!((batches.last().map(|b| &b.0), &src),
-                (Some(Src::White), Src::White) | (Some(Src::Atlas), Src::Atlas))
-                || matches!((batches.last().map(|b| &b.0), &src), (Some(Src::Img(a)), Src::Img(b)) if a == b);
-            if !same {
-                batches.push((src, Vec::new()));
-            }
-            let v = &mut batches.last_mut().unwrap().1;
-            let (x0, y0, x1, y1) = (x * sx, y * sy, (x + qw) * sx, (y + qh) * sy);
-            let cx = |x: f32| x / w * 2.0 - 1.0;
-            let cy = |y: f32| 1.0 - y / h * 2.0;
-            for (px, py, u, vv) in [(x0, y0, uv[0], uv[1]), (x1, y0, uv[2], uv[1]), (x1, y1, uv[2], uv[3]),
-                                    (x0, y0, uv[0], uv[1]), (x1, y1, uv[2], uv[3]), (x0, y1, uv[0], uv[3])] {
-                v.extend_from_slice(&[cx(px), cy(py), u, vv, c[0], c[1], c[2], c[3]]);
-            }
-        };
-        let fonts: Vec<ab_glyph::FontRef> = page.fonts.iter().filter_map(|b| ab_glyph::FontRef::try_from_slice(b).ok()).collect();
-        for d in list {
-            match d {
-                Draw::Rect { x, y, w, h, color } => push(Src::White, *x, *y, *w, *h, [0.0, 0.0, 1.0, 1.0], *color, &mut batches),
-                Draw::Image { x, y, w, h, img, uv, alpha } => {
-                    if dp.images.get(*img).map_or(false, |b| b.is_some()) {
-                        push(Src::Img(*img), *x, *y, *w, *h, *uv, [1.0, 1.0, 1.0, *alpha], &mut batches);
-                    }
-                }
-                Draw::Tinted { x, y, w, h, img, uv, color } => {
-                    if dp.images.get(*img).map_or(false, |b| b.is_some()) {
-                        push(Src::Img(*img), *x, *y, *w, *h, *uv, *color, &mut batches);
-                    }
-                }
-                Draw::Text { x, y, w: bw, align, size, font, text, color, spacing } => {
-                    let Some(f) = fonts.get(*font).or(fonts.first()) else { continue };
-                    let fi = if *font < fonts.len() { *font } else { 0 };
-                    // measure with the real font
-                    let px = size * sx.max(sy);
-                    let mut total = 0.0;
-                    let mut gl = Vec::new();
-                    for ch in text.chars() {
-                        if let Some(g) = Self::glyph(&mut dp.atlas, queue, f, fi, pi, px, ch) {
-                            total += g.advance / sx + spacing;
-                            gl.push(g);
-                        }
-                    }
-                    let mut pen = match align { 1 => x + (bw - total) * 0.5, 2 => x + bw - total, _ => *x };
-                    for g in gl {
-                        if g.size[0] > 0.0 {
-                            push(Src::Atlas, pen + g.off[0] / sx, y + g.off[1] / sy, g.size[0] / sx, g.size[1] / sy, g.uv, *color, &mut batches);
-                        }
-                        pen += g.advance / sx + spacing;
-                    }
+        for (k, s) in self.dash.iter_mut().enumerate() {
+            if only.map_or(true, |o| o == k) {
+                if let Some(p) = fx.dash.get(s.page) {
+                    self.dash_gpu.draw(device, queue, enc, s, p, st, shift, limiter, force);
                 }
             }
         }
-        let verts: Vec<f32> = batches.iter().flat_map(|b| b.1.iter().copied()).collect();
-        let vb = if verts.is_empty() { None } else {
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("dash verts"), contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX,
-            }))
-        };
-        let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("dash"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &dp.target,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: lin(bg[0]) as f64, g: lin(bg[1]) as f64, b: lin(bg[2]) as f64, a: if page.ac1.is_some() { 0.0 } else { 1.0 } }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        let Some(vb) = vb.as_ref() else { return };
-        pass.set_pipeline(pipe);
-        pass.set_vertex_buffer(0, vb.slice(..));
-        let mut first = 0u32;
-        for (src, v) in &batches {
-            let n = (v.len() / 8) as u32;
-            let bgp = match src {
-                Src::White => white_bg,
-                Src::Img(i) => dp.images[*i].as_ref().unwrap(),
-                Src::Atlas => &dp.atlas_bg,
-            };
-            pass.set_bind_group(0, bgp, &[]);
-            pass.draw(first..first + n, 0..1);
-            first += n;
-        }
-        let _ = &dp.atlas.view;
     }
 }

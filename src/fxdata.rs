@@ -341,6 +341,8 @@ pub const LED_ABS_OFF: u32 = 29;
 pub const LED_TC_OFF: u32 = 32;
 pub const LED_ENGINE_OFF: u32 = 36;
 pub const LED_HANDBRAKE: u32 = 41;
+/// one list a performance mode (the mode buttons' lights)
+pub const LED_PERF_MODE: u32 = 37;
 pub const LED_GEARBOX: u32 = 38;
 pub const LED_DRS_AVAILABLE: u32 = 52;
 pub const LED_DRS_OPEN: u32 = 53;

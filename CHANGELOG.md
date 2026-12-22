@@ -15,6 +15,32 @@
 - Lamp heads on one mast add up to one lamp: Shutoko's parking area was lit
   like a stadium.
 
+### Every car's dash screens run their own page
+
+`src/js.rs`, `src/domjs.rs`, `src/dashcss.rs`, `src/dashlay.rs`,
+`src/dashgpu.rs`, `src/dash.wgsl`, `src/dash.rs`, `src/fxgpu.rs`,
+`src/fxstate.rs`, `src/rigcar.rs`, `src/lights.rs`.
+
+- A screen's page script now runs, in a small JavaScript interpreter of our own
+  (no new crate) over the page's elements and a car model filled from the
+  driven car. Needles, rev bars, gear strips, masks, warnings, page and
+  performance mode all come from the car's own files. Before, evoview imitated
+  the few classes the shared script sets: needles stood still, bars were full
+  or missing, and the 296 GTB, Daytona SP3 and Golf R drew several modes on
+  top of each other.
+- The page itself is laid out properly: flex rows and columns, the engine's
+  border-box sizes, transforms, clip paths, image and gradient masks,
+  gradients, borders, key-frame animations, stacking order. Letters have their
+  true size (they were up to 20 % too small) and Windows' line metrics, and
+  colours blend as the page's sRGB values like in a browser.
+- The car's performance mode sets the page's (and the mode buttons' lamps, LED
+  group 37). The key turned with the engine stopped keeps the screens on.
+- `EVOVIEW_DASH_SURVEY=<dir> cargo test dash_survey` writes all 100 screens as
+  PNGs in about 40 s, with the errors their scripts threw and the lamps a
+  healthy car shows. No road car shows a warning lamp at speed.
+- ⚠ Values evoview does not simulate (oil, water, battery) are a healthy warm
+  car's. Blurs, soft drop shadows and glows round letters are not drawn.
+
 ### Dash lamps and screens
 
 `src/lights.rs`, `src/shader.wgsl`, `src/dash.rs`, `src/fxdata.rs`,

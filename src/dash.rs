@@ -1,26 +1,29 @@
-//! The car's digital dash screens, laid out from the game's own pages.
+//! The car's digital dash screens, run from the game's own pages.
 //!
 //! In the game a display is an HTML page (`<car>/displays/display*.html` +
 //! its CSS, fonts and images) rendered by Coherent GameFace into a texture
 //! that the display material (`CarActorData.displays[i].material`) shows. Its
-//! values come from `data-bind-value="{{ModelCurrentCar...}}"` expressions,
-//! and its JS toggles body classes (`lights-level1`, `direction-light-left`,
-//! ...) from the car state (common_assets/displays/js/basecardisplay.js).
+//! values come from `data-bind-*="...{{ModelCurrentCar}}..."` expressions,
+//! and its script turns the needles, cuts the bars and picks the page and
+//! mode, on top of a class every car shares (basecardisplay.js).
 //!
-//! This is a small, honest subset of that: an HTML tree, the compiled CSS
-//! (display.css + common.css), absolutely-positioned boxes, text in the
-//! car's own fonts, background colours and images (sprite atlases with
-//! background-position), the body classes basecardisplay.js sets, and the
-//! bindings evaluated against the viewer's car state. No JS runs; anything a
-//! page draws only from script (gauges built in JS, canvas) is not shown.
+//! Here the page is parsed (this file), its scripts run in a small
+//! interpreter (js.rs) over the page's tree (domjs.rs) against a
+//! ModelCurrentCar filled from the viewer's car state (`model`), the result
+//! is styled (dashcss.rs), laid out (dashlay.rs) and drawn (dashgpu.rs).
 //! Converted AC1 pages (acecm-convert) draw text as sprites from a bitmap
-//! font strip (`data-ac1-font`, AC1_FONTS metrics in the page); that path is
-//! handled too.
+//! font strip (`data-ac1-font`, AC1_FONTS metrics in the page); those keep
+//! a path of their own and their script does not run.
 
 use crate::asset::TextureEntry;
+use crate::dashcss::{Css, Env, Sheet};
+use crate::domjs::{Dom, El};
 use crate::fxstate::FxState;
+use crate::js::{Ex, Js, Val};
 use crate::load::Vfs;
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------- HTML tree --
 
@@ -30,6 +33,7 @@ pub struct Node {
     pub id: String,
     pub classes: Vec<String>,
     pub attrs: Vec<(String, String)>,
+    /// of a "#text" node, a script or a style
     pub text: String,
     pub children: Vec<Node>,
 }
@@ -90,8 +94,38 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
     out
 }
 
-/// A tolerant parser: enough for the display pages (no entities beyond the
-/// common ones, no implied end tags beyond void elements).
+/// `&deg;`, `&#176;` and the few others the pages write.
+fn entities(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(p) = rest.find('&') {
+        o.push_str(&rest[..p]);
+        rest = &rest[p..];
+        let e = rest.find(';').filter(|e| *e < 9);
+        let c = e.and_then(|e| match &rest[1..e] {
+            "nbsp" => Some('\u{a0}'),
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "deg" => Some('°'),
+            "bull" => Some('•'),
+            "middot" => Some('·'),
+            n => match n.strip_prefix("#x") {
+                Some(h) => u32::from_str_radix(h, 16).ok(),
+                None => n.strip_prefix('#').and_then(|d| d.parse().ok()),
+            }.and_then(char::from_u32),
+        });
+        match (c, e) {
+            (Some(c), Some(e)) => { o.push(c); rest = &rest[e + 1..]; }
+            _ => { o.push('&'); rest = &rest[1..]; }
+        }
+    }
+    o + rest
+}
+
+/// A tolerant parser: enough for the display pages (no implied end tags
+/// beyond void elements).
 pub fn parse_html(src: &str) -> Node {
     let mut stack: Vec<Node> = vec![Node { tag: "#root".into(), ..Default::default() }];
     let mut i = 0;
@@ -160,10 +194,9 @@ pub fn parse_html(src: &str) -> Node {
             continue;
         }
         let e = rest.find('<').unwrap_or(rest.len());
-        let t = rest[..e].replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">");
+        let t = entities(&rest[..e]);
         if !t.trim().is_empty() {
-            let top = stack.last_mut().unwrap();
-            top.text.push_str(t.trim());
+            stack.last_mut().unwrap().children.push(Node { tag: "#text".into(), text: t, ..Default::default() });
         }
         i += e;
     }
@@ -174,455 +207,29 @@ pub fn parse_html(src: &str) -> Node {
     stack.pop().unwrap()
 }
 
-// ---------------------------------------------------------------------- CSS --
-
-#[derive(Clone, Debug)]
-enum Part {
-    Tag(String),
-    Id(String),
-    Class(String),
-    Attr(String, Option<String>),
-    Any,
-    /// a pseudo-class or combinator we do not model: never matches
-    Never,
-}
-
-#[derive(Clone, Debug)]
-struct Compound {
-    parts: Vec<Part>,
-    /// combinator to the NEXT compound on the left: true = '>' (child)
-    child: bool,
-}
-
-#[derive(Clone, Debug)]
-struct Selector {
-    /// right-most first
-    chain: Vec<Compound>,
-    spec: (u32, u32, u32),
-}
-
-#[derive(Clone, Debug)]
-struct Rule {
-    sels: Vec<Selector>,
-    decls: Vec<(String, String, bool)>,
-    order: usize,
-}
-
-fn parse_compound(s: &str) -> Vec<Part> {
-    let mut parts = Vec::new();
-    let b: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    let ident = |i: &mut usize| -> String {
-        let st = *i;
-        while *i < b.len() && (b[*i].is_alphanumeric() || b[*i] == '-' || b[*i] == '_') {
-            *i += 1;
-        }
-        b[st..*i].iter().collect()
-    };
-    while i < b.len() {
-        match b[i] {
-            '#' => { i += 1; parts.push(Part::Id(ident(&mut i))); }
-            '.' => { i += 1; parts.push(Part::Class(ident(&mut i))); }
-            '*' => { i += 1; parts.push(Part::Any); }
-            '[' => {
-                let e = b[i..].iter().position(|&c| c == ']').map_or(b.len(), |p| i + p);
-                let inner: String = b[i + 1..e].iter().collect();
-                i = e + 1;
-                match inner.split_once('=') {
-                    Some((k, v)) => parts.push(Part::Attr(
-                        k.trim().trim_end_matches(['~', '|', '^', '$', '*']).to_lowercase(),
-                        Some(v.trim().trim_matches(['"', '\'']).to_string()))),
-                    None => parts.push(Part::Attr(inner.trim().to_lowercase(), None)),
-                }
-            }
-            ':' => {
-                i += 1;
-                if i < b.len() && b[i] == ':' {
-                    i += 1;
-                }
-                let name = ident(&mut i);
-                if i < b.len() && b[i] == '(' {
-                    let e = b[i..].iter().position(|&c| c == ')').map_or(b.len(), |p| i + p);
-                    i = e + 1;
-                }
-                // structural pseudo-classes: assume they match (layout is
-                // per element anyway); states and pseudo-elements never do
-                if !matches!(name.as_str(), "first-child" | "last-child" | "nth-child" | "not" | "root") {
-                    parts.push(Part::Never);
-                }
-            }
-            c if c.is_alphanumeric() => parts.push(Part::Tag(ident(&mut i).to_lowercase())),
-            _ => i += 1,
-        }
-    }
-    parts
-}
-
-fn parse_selector(s: &str) -> Option<Selector> {
-    let s = s.replace('>', " > ");
-    if s.contains('+') || s.contains('~') {
-        return None;
-    }
-    let toks: Vec<&str> = s.split_whitespace().collect();
-    let mut chain = Vec::new();
-    let mut child_next = false;
-    for t in toks.iter().rev() {
-        if *t == ">" {
-            child_next = true;
-            if let Some(c) = chain.last_mut() {
-                let c: &mut Compound = c;
-                c.child = true;
-            }
-            continue;
-        }
-        let _ = child_next;
-        chain.push(Compound { parts: parse_compound(t), child: false });
-        child_next = false;
-    }
-    if chain.is_empty() {
-        return None;
-    }
-    let mut spec = (0, 0, 0);
-    for c in &chain {
-        for p in &c.parts {
-            match p {
-                Part::Id(_) => spec.0 += 1,
-                Part::Class(_) | Part::Attr(..) => spec.1 += 1,
-                Part::Tag(_) => spec.2 += 1,
-                _ => {}
-            }
-        }
-    }
-    Some(Selector { chain, spec })
-}
-
-fn strip_comments(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while let Some(p) = s[i..].find("/*") {
-        out.push_str(&s[i..i + p]);
-        i += p + 2;
-        i += s[i..].find("*/").map_or(s.len() - i, |e| e + 2);
-    }
-    out.push_str(&s[i..]);
-    out
-}
-
-/// Rules + @font-face (family -> url).
-fn parse_css(src: &str, order0: usize) -> (Vec<Rule>, Vec<(String, String)>) {
-    let s = strip_comments(src);
-    let mut rules = Vec::new();
-    let mut faces = Vec::new();
-    let b = s.as_bytes();
-    let mut i = 0;
-    let mut order = order0;
-    while i < b.len() {
-        let Some(ob) = s[i..].find('{') else { break };
-        let head = s[i..i + ob].trim().to_string();
-        // matching close brace (nested for @media / @keyframes)
-        let mut depth = 0;
-        let mut j = i + ob;
-        while j < b.len() {
-            match b[j] {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            j += 1;
-        }
-        let body = &s[i + ob + 1..j.min(s.len())];
-        i = j + 1;
-        if head.starts_with("@font-face") {
-            let mut fam = String::new();
-            let mut url = String::new();
-            for d in body.split(';') {
-                if let Some((k, v)) = d.split_once(':') {
-                    match k.trim() {
-                        "font-family" => fam = v.trim().trim_matches(['"', '\'']).to_string(),
-                        "src" => url = css_url(v).unwrap_or_default(),
-                        _ => {}
-                    }
-                }
-            }
-            if !fam.is_empty() && !url.is_empty() {
-                faces.push((fam, url));
-            }
-            continue;
-        }
-        if head.starts_with('@') {
-            continue;
-        }
-        let sels: Vec<Selector> = head.split(',').filter_map(|x| parse_selector(x.trim())).collect();
-        if sels.is_empty() {
-            continue;
-        }
-        let mut decls = Vec::new();
-        for d in body.split(';') {
-            if let Some((k, v)) = d.split_once(':') {
-                let v = v.trim();
-                let imp = v.contains("!important");
-                decls.push((k.trim().to_lowercase(), v.replace("!important", "").trim().to_string(), imp));
-            }
-        }
-        rules.push(Rule { sels, decls, order });
-        order += 1;
-    }
-    (rules, faces)
-}
-
-fn css_url(v: &str) -> Option<String> {
-    let p = v.find("url(")?;
-    let rest = &v[p + 4..];
-    let e = rest.find(')')?;
-    Some(rest[..e].trim().trim_matches(['"', '\'']).to_string())
-}
-
-fn matches_compound(n: &Node, parts: &[Part], body: &BodyState) -> bool {
-    parts.iter().all(|p| match p {
-        Part::Any => true,
-        Part::Never => false,
-        Part::Tag(t) => n.tag == *t,
-        Part::Id(i) => n.id == *i,
-        Part::Class(c) => n.classes.iter().any(|x| x == c) || (n.tag == "body" && body.classes.iter().any(|x| x == c)),
-        Part::Attr(k, v) => {
-            let got = if n.tag == "body" {
-                body.attrs.get(k).map(|s| s.as_str()).or_else(|| n.attr(k))
-            } else {
-                n.attr(k)
-            };
-            match (got, v) {
-                (Some(_), None) => true,
-                (Some(g), Some(w)) => g == w,
-                _ => false,
-            }
-        }
-    })
-}
-
-fn matches(sel: &Selector, path: &[&Node], body: &BodyState) -> bool {
-    let Some((me, anc)) = path.split_last() else { return false };
-    if !matches_compound(me, &sel.chain[0].parts, body) {
-        return false;
-    }
-    let mut k = anc.len();
-    for ci in 1..sel.chain.len() {
-        let child = sel.chain[ci - 1].child;
-        let c = &sel.chain[ci];
-        if child {
-            if k == 0 || !matches_compound(anc[k - 1], &c.parts, body) {
-                return false;
-            }
-            k -= 1;
-        } else {
-            let mut found = false;
-            while k > 0 {
-                k -= 1;
-                if matches_compound(anc[k], &c.parts, body) {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-// --------------------------------------------------------------- the state --
-
-/// The body classes / data attributes basecardisplay.js would set.
-#[derive(Clone, Debug, Default)]
-pub struct BodyState {
-    pub classes: Vec<String>,
-    pub attrs: HashMap<String, String>,
-}
-
-pub fn body_state(st: &FxState, page: &str, mode: &str, blink_on: bool, shift_rpm: f32, limiter_rpm: f32) -> BodyState {
-    let mut c: Vec<&str> = vec!["cardisplay", "loaded", "already-on", "skip-intro"];
-    // set a few frames after any page or mode change and kept: 60 pages
-    // fade their dials in on it (the A110's stayed at opacity 0)
-    c.extend(["transition", "delayedLoad"]);
-    let ignition = st.rpm > 0.0 || st.lights > 0;
-    if ignition {
-        c.extend(["ignition-on", "daylight-lights"]);
-    }
-    let live = st.tell.map_or(st.rpm > 0.0, |t| t.engine_live);
-    if live {
-        c.push("engine-on");
-    } else if ignition {
-        // every tell-tale at once, before the engine starts
-        c.push("xmas-lights");
-    }
-    match st.tell {
-        Some(t) => {
-            // (basecardisplay.js's toggles)
-            for (on, name) in [(t.has_abs, "has-abs"), (t.has_tc, "has-tc"), (t.abs_act, "abs-active"), (t.tc_act, "tc-active"),
-                               (t.abs_off, "abs-off"), (t.tc_off, "tc-off"), (t.launch, "launch-active"), (t.handbrake, "parking-brake"),
-                               (t.fuel_l < 10.0, "low-fuel")] {
-                if on { c.push(name); }
-            }
-        }
-        None => c.extend(["has-abs", "has-tc"]),
-    }
-    if st.gear < 0 { c.push("reverse"); }
-    if st.lights > 0 {
-        c.push("lights-on");
-        c.push(match st.lights { 1 => "lights-level1", 2 => "lights-level2", _ => "lights-level3" });
-    }
-    use crate::fxstate::Indicator::*;
-    let (l, r) = match st.indicator { Left => (true, false), Right => (false, true), Hazard => (true, true), Off => (false, false) };
-    if l && blink_on { c.push("direction-light-left"); }
-    if r && blink_on { c.push("direction-light-right"); }
-    if st.indicator == Hazard { c.push("warning-lights"); }
-    if st.fog { c.push("rain-lights"); }
-    if st.gear == 0 { c.push("neutral"); }
-    if shift_rpm > 0.0 && st.rpm >= shift_rpm { c.push("shift-up"); }
-    if limiter_rpm > 0.0 && st.rpm >= limiter_rpm { c.push("rpmlimiter"); }
-    if st.pit_limiter { c.push("pitlimiter"); }
-    // what the pages' JS toggles for ~10 s after a lap (ks_bmw_m4_gt3,
-    // ferrari_488_challenge_evo ...: show-laptime, best-laptime)
-    if let Some(l) = st.lap.filter(|l| l.laps > 0 && l.since_lap < 10.0) {
-        c.push("show-laptime");
-        if l.last_is_best { c.push("best-laptime"); }
-    }
-    let mut attrs = HashMap::new();
-    attrs.insert("data-page".into(), page.to_string());
-    attrs.insert("data-mode".into(), mode.to_string());
-    BodyState { classes: c.into_iter().map(str::to_string).collect(), attrs }
-}
-
-/// Evaluate a data-bind-value expression against the car state. Recognises
-/// the ModelCurrentCar fields the shipped pages bind and the formatting
-/// helpers wrapped around them; anything else returns None (the element
-/// keeps its authored text).
-pub fn eval_binding(expr: &str, st: &FxState) -> Option<String> {
-    if let Some(v) = eval_call(expr.trim(), st) {
-        return Some(v);
-    }
-    // the helpers converted AC1 pages define (aceconv display_ac1.js)
-    if let Some(a) = call_args(expr.trim(), "CarDisplay.ac1Time") {
-        let ms = a.first().and_then(|x| eval_number(x, st)).unwrap_or(0.0);
-        if !(ms > 0.0) {
-            return Some("-:--.---".into());
-        }
-        let t = ms.floor() as i64;
-        return Some(format!("{}:{:02}.{:03}", t / 60000, (t / 1000) % 60, t % 1000));
-    }
-    if let Some(a) = call_args(expr.trim(), "CarDisplay.ac1Signed") {
-        let v = a.first().and_then(|x| eval_number(x, st)).unwrap_or(0.0);
-        let d: usize = a.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
-        let sign = a.get(2).is_some_and(|x| *x == "true");
-        return Some(format!("{}{:.*}", if sign && v >= 0.0 { "+" } else { "" }, d, v));
-    }
-    if expr.contains(".gear}}") || expr.trim_end().ends_with(".gear") {
-        return Some(match st.gear { g if g < 0 => "R".into(), 0 => "N".into(), g => g.to_string() });
-    }
-    if let Some(v) = eval_number(expr, st) {
-        if let Some(p) = expr.find("toFixed(") {
-            let n: usize = expr[p + 8..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
-            return Some(format!("{:.*}", n, v));
-        }
-        return Some(format!("{}", v.round() as i64));
-    }
-    let e = expr.replace(' ', "");
-    let kmh = st.speed_mps * 3.6;
-    let gear = match st.gear { g if g < 0 => "R".to_string(), 0 => "N".to_string(), g => g.to_string() };
-    let num: Option<f64> = if e.contains("display_speed_kmh") || e.contains("speed_kmh") || e.contains("msToKmh") {
-        Some(kmh as f64)
-    } else if e.contains("display_speed_mph") || e.contains("speed_mph") {
-        Some(kmh as f64 / 1.609344)
-    } else if e.contains(".gear") || e.contains("gear_int") {
-        return Some(gear);
-    } else if e.contains(".rpm") {
-        Some(st.rpm as f64)
-    } else if e.contains("water_temperature") {
-        Some(if st.rpm > 0.0 { 88.0 } else { 20.0 })
-    } else if e.contains("oil_temperature") {
-        Some(if st.rpm > 0.0 { 102.0 } else { 20.0 })
-    } else if e.contains("oil_pressure") {
-        Some(if st.rpm > 0.0 { 4.2 } else { 0.0 })
-    } else if e.contains("fuel_liter_current_quantity") {
-        Some(42.0)
-    } else if e.contains("fuel_liter_per_lap") {
-        Some(3.1)
-    } else if e.contains("laps_possible_with_fuel") {
-        Some(42.0 / 3.1)
-    } else if e.contains("fuel_liter_used") {
-        Some(0.0)
-    } else if e.contains("total_lap_count") {
-        Some(st.lap.map_or(0.0, |l| l.laps as f64))
-    } else if e.contains("brake_bias") {
-        Some(st.brake_bias.unwrap_or(0.565) as f64)
-    } else if e.contains("tc_level") {
-        Some(st.tc_level.unwrap_or(3.0) as f64)
-    } else if e.contains("abs_level") {
-        Some(st.abs_level.unwrap_or(3.0) as f64)
-    } else if e.contains("esc_level") {
-        Some(3.0)
-    } else if e.contains("engine_map_level") {
-        Some(0.0)
-    } else if e.contains("tyre_pression") {
-        // which wheel: the binding names it (fl / fr / rl / rr, or 0..3)
-        let el = e.to_lowercase();
-        let i = ["fl", "fr", "rl", "rr"].iter().position(|w| el.contains(w))
-            .or_else(|| ["_lf", "_rf", "_lr", "_rr"].iter().position(|w| el.contains(w)))
-            .or_else(|| (0..4).find(|i| e.contains(&format!("[{i}]"))));
-        let bar = st.tyre_bar.map_or(1.85, |b| b[i.unwrap_or(0)]) as f64;
-        // the model field is psi (stock pages: psiToBar(tyre_pression))
-        Some(if e.contains("psiToBar") { bar } else { bar * 14.5038 })
-    } else if e.contains("brake_pressure") {
-        Some(st.brake as f64 * 80.0)
-    } else if e.contains("air_temperature") {
-        Some(21.0)
-    } else if e.contains("total_km") {
-        Some(1234.0)
-    } else if e.contains("laptime_ms") || e.contains("formatTime") {
-        return Some("--:--.--".into());
-    } else if e.contains("throttle") || e.contains("gas") {
-        Some(st.throttle as f64 * 100.0)
-    } else {
-        None
-    };
-    let mut v = num?;
-    // arithmetic tails the pages use
-    if let Some(p) = e.find("*100") {
-        if p > 0 { v *= 100.0; }
-    }
-    if e.contains("+1") && !e.contains("+1)") || e.ends_with("+1") {
-        v += 1.0;
-    }
-    // formatting
-    if let Some(p) = e.find("toFixed(") {
-        let n: usize = e[p + 8..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
-        return Some(format!("{:.*}", n, v));
-    }
-    if let Some(p) = e.find("pad(") {
-        let tail = &e[p + 4..];
-        let w: usize = tail.rsplit(',').next().and_then(|t| t.trim_end_matches(')').parse().ok()).unwrap_or(0);
-        return Some(format!("{:0w$}", v.abs().floor() as i64, w = w));
-    }
-    Some(format!("{}", v.round() as i64))
-}
-
-// ------------------------------------------------------------------ layout --
+// ---------------------------------------------------------------- the page --
 
 #[derive(Clone, Debug)]
 pub enum Draw {
     Rect { x: f32, y: f32, w: f32, h: f32, color: [f32; 4] },
-    /// a car texture or a page image, uv in [0,1]
-    Image { x: f32, y: f32, w: f32, h: f32, img: usize, uv: [f32; 4], alpha: f32 },
-    /// `x`, `w`: the box the text is aligned in (0 left, 1 centre, 2 right);
-    /// `y`: baseline. The renderer measures with the real font.
-    Text { x: f32, y: f32, w: f32, align: u8, size: f32, font: usize, text: String, color: [f32; 4], spacing: f32 },
     /// an image times a colour (an AC1 bitmap-font glyph, ac1/instruments.rs)
     Tinted { x: f32, y: f32, w: f32, h: f32, img: usize, uv: [f32; 4], color: [f32; 4] },
+    /// a page's box, picture or gradient (dashlay.rs)
+    Shape(Box<crate::dashlay::Shape>),
+    Run(Box<crate::dashlay::TextRun>),
+}
+
+impl PartialEq for Draw {
+    fn eq(&self, o: &Draw) -> bool {
+        match (self, o) {
+            (Draw::Rect { x, y, w, h, color }, Draw::Rect { x: a, y: b, w: c, h: d, color: e }) => (x, y, w, h, color) == (a, b, c, d, e),
+            (Draw::Tinted { x, y, w, h, img, uv, color }, Draw::Tinted { x: a, y: b, w: c, h: d, img: i, uv: u, color: e }) =>
+                (x, y, w, h, img, uv, color) == (a, b, c, d, i, u, e),
+            (Draw::Shape(a), Draw::Shape(b)) => a == b,
+            (Draw::Run(a), Draw::Run(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// A page image: a car texture index (BC, uploaded through TexCache) or
@@ -630,7 +237,7 @@ pub enum Draw {
 #[derive(Clone, Debug)]
 pub enum Image {
     Tex(usize, u32, u32),
-    Rgba(u32, u32, std::sync::Arc<Vec<u8>>),
+    Rgba(u32, u32, Arc<Vec<u8>>),
 }
 
 impl Image {
@@ -650,6 +257,31 @@ pub struct SpriteFont {
     pub h: f32,
 }
 
+impl SpriteFont {
+    /// (u from, u to, width) of each glyph `hh` high, and the whole width.
+    pub fn glyphs(&self, t: &str, hh: f32) -> (Vec<(f32, f32, f32)>, f32) {
+        let k = hh / self.h * self.w;
+        let g: Vec<_> = t.chars().filter_map(|c| {
+            let (a, b) = self.u.get((c as u32).checked_sub(32)? as usize).copied().flatten()?;
+            Some((a, b, (b - a) * k))
+        }).collect();
+        let w = g.iter().map(|g| g.2).sum();
+        (g, w)
+    }
+}
+
+/// One @font-face the page uses.
+#[derive(Clone, Debug)]
+pub struct Face {
+    pub family: String,
+    pub weight: u32,
+    pub italic: bool,
+    pub font: Arc<ab_glyph::FontVec>,
+    /// ascent, descent, line gap and ASCII advances, per font size
+    metrics: (f32, f32, f32),
+    adv: Arc<Vec<f32>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Page {
     pub html_path: String,
@@ -657,473 +289,496 @@ pub struct Page {
     pub width: u32,
     pub height: u32,
     pub root: Node,
-    rules: Vec<Rule>,
-    /// family (lowercase) -> index into `fonts`
-    pub font_names: HashMap<String, usize>,
-    pub fonts: Vec<std::sync::Arc<Vec<u8>>>,
-    /// url (lowercase, as written) -> index into `images`
-    image_ix: HashMap<String, usize>,
+    pub sheet: Arc<Sheet>,
+    pub faces: Vec<Face>,
+    /// url (lowercase, from the package root) -> index into `images`
+    image_ix: Arc<HashMap<String, usize>>,
     pub images: Vec<Image>,
-    sprite_fonts: HashMap<String, SpriteFont>,
-    /// first `.page` id, what data-page selects
-    pub default_page: String,
-    /// what data-mode selects (the car's performance mode); the page's name
-    /// on the pages written before the two were told apart
-    pub default_mode: String,
-    /// bound elements, for --check
+    sprite_fonts: Arc<HashMap<String, SpriteFont>>,
+    /// the shared class, then the page's scripts, in order
+    scripts: Vec<Arc<str>>,
+    /// the page's directory: what its `<img src>` is relative to
+    dir: String,
+    /// bound expressions, for --check
     pub bindings: Vec<String>,
     pub missing: Vec<String>,
     /// images that are there but not drawn (SVG)
     pub undrawn: Vec<String>,
-    /// style_of results by (path, body) fingerprint: the cascade over every
-    /// rule for every node was most of a redraw, and redrawing every frame
-    /// (no 10 Hz lag) made it ~0.7 ms of CPU a frame
-    style_cache: std::sync::Arc<std::sync::Mutex<HashMap<u64, Style>>>,
     /// an AC1 car's digital instruments (ac1/instruments.rs): drawn from
     /// these instead of an HTML tree, over a transparent page
-    pub ac1: Option<std::sync::Arc<crate::ac1::instruments::Ac1Page>>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct Style {
-    m: HashMap<String, (String, (u32, u32, u32), usize, bool)>,
-}
-
-impl Style {
-    fn get(&self, k: &str) -> Option<&str> {
-        self.m.get(k).map(|v| v.0.as_str())
-    }
-    fn set(&mut self, k: &str, v: &str, spec: (u32, u32, u32), order: usize, imp: bool) {
-        let replace = match self.m.get(k) {
-            None => true,
-            Some((_, s0, o0, i0)) => (imp, spec, order) >= (*i0, *s0, *o0),
-        };
-        if replace {
-            self.m.insert(k.to_string(), (v.to_string(), spec, order, imp));
-        }
-    }
-}
-
-fn px(v: &str, rel: f32, em: f32) -> Option<f32> {
-    let v = v.trim();
-    if let Some(n) = v.strip_suffix("px") {
-        return n.trim().parse().ok();
-    }
-    if let Some(n) = v.strip_suffix('%') {
-        return n.trim().parse::<f32>().ok().map(|p| p * rel / 100.0);
-    }
-    if let Some(n) = v.strip_suffix("rem") {
-        return n.trim().parse::<f32>().ok().map(|p| p * 16.0);
-    }
-    if let Some(n) = v.strip_suffix("em") {
-        return n.trim().parse::<f32>().ok().map(|p| p * em);
-    }
-    if v == "0" {
-        return Some(0.0);
-    }
-    v.parse().ok()
-}
-
-pub fn parse_color(v: &str) -> Option<[f32; 4]> {
-    let v = v.trim().to_lowercase();
-    let srgb = |c: f32| c; // pages author in display sRGB; the target is sRGB too
-    if let Some(h) = v.strip_prefix('#') {
-        let h: String = h.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
-        let n = |s: &str| u8::from_str_radix(s, 16).ok().map(|x| x as f32 / 255.0);
-        return match h.len() {
-            3 | 4 => {
-                let ch: Vec<f32> = h.chars().map(|c| n(&format!("{c}{c}")).unwrap_or(0.0)).collect();
-                Some([srgb(ch[0]), srgb(ch[1]), srgb(ch[2]), *ch.get(3).unwrap_or(&1.0)])
-            }
-            6 | 8 => Some([n(&h[0..2])?, n(&h[2..4])?, n(&h[4..6])?,
-                          if h.len() == 8 { n(&h[6..8])? } else { 1.0 }]),
-            _ => None,
-        };
-    }
-    if let Some(p) = v.find('(') {
-        let inner = v[p + 1..].trim_end_matches(')');
-        let parts: Vec<f32> = inner.split(',').filter_map(|x| x.trim().trim_end_matches('%').parse().ok()).collect();
-        if parts.len() >= 3 {
-            return Some([parts[0] / 255.0, parts[1] / 255.0, parts[2] / 255.0, *parts.get(3).unwrap_or(&1.0)]);
-        }
-        return None;
-    }
-    Some(match v.as_str() {
-        "white" => [1.0, 1.0, 1.0, 1.0],
-        "black" => [0.0, 0.0, 0.0, 1.0],
-        "red" => [1.0, 0.0, 0.0, 1.0],
-        "green" => [0.0, 0.5, 0.0, 1.0],
-        "lime" => [0.0, 1.0, 0.0, 1.0],
-        "blue" => [0.0, 0.0, 1.0, 1.0],
-        "yellow" => [1.0, 1.0, 0.0, 1.0],
-        "orange" => [1.0, 0.65, 0.0, 1.0],
-        "grey" | "gray" => [0.5, 0.5, 0.5, 1.0],
-        "transparent" => [0.0, 0.0, 0.0, 0.0],
-        _ => return None,
-    })
-}
-
-struct Ctx<'a> {
-    page: &'a Page,
-    st: &'a FxState,
-    body: &'a BodyState,
-    out: Vec<(i32, Draw)>,
-    /// overflow:hidden clip rect (x0, y0, x1, y1) for rects and images
-    clip: (f32, f32, f32, f32),
-}
-
-/// Clip a rect / image draw to `c`, trimming its uv to match.
-fn clip_draw(d: Draw, c: (f32, f32, f32, f32)) -> Draw {
-    match d {
-        Draw::Image { x, y, w, h, img, uv, alpha } => {
-            let (x0, y0) = (x.max(c.0), y.max(c.1));
-            let (x1, y1) = ((x + w).min(c.2), (y + h).min(c.3));
-            if x1 <= x0 || y1 <= y0 || w <= 0.0 || h <= 0.0 {
-                return Draw::Image { x, y, w: 0.0, h: 0.0, img, uv, alpha: 0.0 };
-            }
-            let fu = |px: f32| uv[0] + (uv[2] - uv[0]) * (px - x) / w;
-            let fv = |py: f32| uv[1] + (uv[3] - uv[1]) * (py - y) / h;
-            Draw::Image { x: x0, y: y0, w: x1 - x0, h: y1 - y0, img, uv: [fu(x0), fv(y0), fu(x1), fv(y1)], alpha }
-        }
-        Draw::Rect { x, y, w, h, color } => {
-            let (x0, y0) = (x.max(c.0), y.max(c.1));
-            let (x1, y1) = ((x + w).min(c.2), (y + h).min(c.3));
-            Draw::Rect { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0), color }
-        }
-        t => t,
-    }
+    pub ac1: Option<Arc<crate::ac1::instruments::Ac1Page>>,
 }
 
 impl Page {
-    fn style_of(&self, path: &[&Node], body: &BodyState) -> Style {
-        use std::hash::{Hash, Hasher};
-        // everything selector matching and the inline style can read
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        body.classes.hash(&mut h);
-        let mut ba: Vec<_> = body.attrs.iter().collect();
-        ba.sort();
-        ba.hash(&mut h);
-        for n in path {
-            (&n.tag, &n.id, &n.classes, &n.attrs).hash(&mut h);
-        }
-        let key = h.finish();
-        if let Some(s) = self.style_cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
-            return s;
-        }
-        let s = self.style_of_uncached(path, body);
-        if let Ok(mut c) = self.style_cache.lock() {
-            if c.len() > 8192 {
-                c.clear();
-            }
-            c.insert(key, s.clone());
-        }
-        s
-    }
-
-    fn style_of_uncached(&self, path: &[&Node], body: &BodyState) -> Style {
-        let mut s = Style::default();
-        for r in &self.rules {
-            let mut best: Option<(u32, u32, u32)> = None;
-            for sel in &r.sels {
-                if matches(sel, path, body) {
-                    best = Some(best.map_or(sel.spec, |b| b.max(sel.spec)));
-                }
-            }
-            if let Some(spec) = best {
-                for (k, v, imp) in &r.decls {
-                    s.set(k, v, spec, r.order, *imp);
-                }
-            }
-        }
-        // inline style wins over sheets
-        if let Some(inl) = path.last().and_then(|n| n.attr("style")) {
-            for d in inl.split(';') {
-                if let Some((k, v)) = d.split_once(':') {
-                    s.set(&k.trim().to_lowercase(), v.trim(), (9, 0, 0), usize::MAX, false);
-                }
-            }
-        }
-        s
-    }
-
     /// A page of an AC1 car's digital instruments on `material`.
     pub fn ac1(material: String, width: u32, height: u32, images: Vec<Image>, page: crate::ac1::instruments::Ac1Page) -> Page {
         Page {
-            html_path: String::new(), material, width, height, root: Node::default(), rules: Vec::new(),
-            font_names: HashMap::new(), fonts: Vec::new(), image_ix: HashMap::new(), images,
-            sprite_fonts: HashMap::new(), default_page: "race".into(), default_mode: "race".into(), bindings: Vec::new(), missing: Vec::new(),
-            undrawn: Vec::new(), style_cache: Default::default(), ac1: Some(std::sync::Arc::new(page)),
+            html_path: String::new(), material, width, height, root: Node::default(), sheet: Default::default(), faces: Vec::new(),
+            image_ix: Default::default(), images, sprite_fonts: Default::default(), scripts: Vec::new(), dir: String::new(),
+            bindings: Vec::new(), missing: Vec::new(), undrawn: Vec::new(), ac1: Some(Arc::new(page)),
         }
     }
 
-    /// The page's own background (body background-color), sRGB.
-    pub fn background(&self, body: &BodyState) -> [f32; 4] {
-        if self.ac1.is_some() {
-            return [0.0; 4];
-        }
-        let root = &self.root;
-        let html = root.children.iter().find(|n| n.tag == "html").unwrap_or(root);
-        let Some(b) = find_tag(html, "body") else { return [0.0, 0.0, 0.0, 1.0] };
-        let st = self.style_of(&[html, b], body);
-        st.get("background-color").and_then(parse_color).unwrap_or([0.0, 0.0, 0.0, 1.0])
+    pub fn image(&self, url: &str) -> Option<usize> {
+        self.image_ix.get(&join(&self.dir, url).to_lowercase()).copied()
     }
 
-    /// Lay the page out for this car state.
-    pub fn draw_list(&self, st: &FxState, body: &BodyState) -> Vec<Draw> {
-        if let Some(a) = &self.ac1 {
+    /// The face for a style, and whether to lean it over (no italic of its own).
+    pub fn face(&self, family: &str, weight: u32, italic: bool) -> (usize, bool) {
+        // CSS's order: the asked weight, then outwards, heavier first from 500 up
+        let rank = |w: u32| match (weight, w) {
+            (a, b) if a == b => 0,
+            (400, 500) | (500, 400) => 1,
+            (a, b) if a > 500 && b > a => b - a,
+            (a, b) if a > 500 => 2000 + a - b,
+            (a, b) if b < a => 2 + a - b,
+            (a, b) => 2000 + b - a,
+        };
+        let best = |fam: &dyn Fn(&Face) -> bool| (0..self.faces.len()).filter(|&i| fam(&self.faces[i]))
+            .min_by_key(|&i| ((self.faces[i].italic != italic) as u32, rank(self.faces[i].weight)));
+        let k = best(&|f| f.family == family).or_else(|| best(&|f| f.family == FALLBACK)).unwrap_or(0);
+        (k, italic && self.faces.get(k).map_or(false, |f| !f.italic))
+    }
+
+    pub fn metrics(&self, face: usize) -> (f32, f32, f32) {
+        self.faces.get(face).map_or((0.9, 0.2, 0.0), |f| f.metrics)
+    }
+
+    /// a character's advance at font size 1
+    pub fn advance(&self, face: usize, c: char) -> f32 {
+        let Some(f) = self.faces.get(face) else { return 0.5 };
+        f.adv.get(c as usize).copied().unwrap_or_else(|| crate::dashlay::face_advance(&f.font, c))
+    }
+
+    fn converted(&self) -> bool {
+        !self.sprite_fonts.is_empty()
+    }
+}
+
+const FALLBACK: &str = "rajdhani";
+
+// ------------------------------------------------------------ a live screen --
+
+/// What a `data-bind-*` attribute drives.
+enum Bind {
+    Value,
+    /// (class, its condition)
+    Toggle(String),
+    /// a style property, in px
+    Style(String),
+    /// evaluated for what it does (data-bind-car)
+    Run,
+}
+
+/// A page with its script running.
+pub struct Live {
+    js: Js,
+    binds: Vec<(El, Bind, Rc<Ex>)>,
+    /// animations running: element, name, when it began (ms)
+    anims: HashMap<El, (String, f64)>,
+    list: Vec<Draw>,
+    /// 1970 to the state's time 0, ms
+    epoch: f64,
+    started: bool,
+    /// the page's script (or a binding) threw this; each once
+    pub errors: Vec<String>,
+}
+
+/// ⚠ Rcs inside (the script's objects, the styles): none of them leaves the
+/// `Live`, so all of them move between threads together.
+unsafe impl Send for Live {}
+
+fn note(errors: &mut Vec<String>, e: String) {
+    if errors.len() < 40 && !errors.contains(&e) {
+        errors.push(e);
+    }
+}
+
+/// `{{Model.field}}` is the expression `(Model.field)`.
+fn plain(expr: &str) -> String {
+    entities(&expr.replace("{{", "(").replace("}}", ")"))
+}
+
+/// What the game's display library sets up round the shared class.
+const PRELUDE: &str = r#"
+    const PITLIMITDELTALOW = -0.05, PITLIMITDELTAHIGH = 0.01, PITLIMITSPEEDKM = 60;
+    window["getNewDisplay"] = (page, ms, reset = true) => new BaseCarDisplay(page, ms, reset);
+    window.navigator = { userAgent: "" };
+    window.location = { href: "", pathname: "" };
+"#;
+
+/// The helpers a converted AC1 page binds with (its script does not run).
+const CONVERTED: &str = r#"
+    const CarDisplay = {
+        ...window.getNewDisplay("race", 0),
+        process: (car) => {
+            if (!COMMON.process(car)) return;
+            document.body.dataset.page = document.body.dataset.mode = $.q(".page")?.id || "race";
+        },
+        ac1Time: (ms) => {
+            if (!(ms > 0)) return "-:--.---";
+            const t = Math.floor(ms);
+            return `${Math.floor(t / 60000)}:${ksUI.pad(Math.floor(t / 1000) % 60, 2)}.${ksUI.pad(t % 1000, 3)}`;
+        },
+        ac1Signed: (v, digits = 0, plus = false) => (plus && v >= 0 ? "+" : "") + Number(v).toFixed(digits),
+    };
+"#;
+
+impl Live {
+    pub fn new(page: &Page) -> Live {
+        let mut watched = page.sheet.watched();
+        // these restyle the whole page whenever they change; the sheets of
+        // most pages never ask
+        watched.remove("style");
+        let mut dom = Dom::new(&page.root, watched);
+        page.sheet.pseudo(&mut dom, "#after");
+        page.sheet.pseudo(&mut dom, "#before");
+        let mut js = Js::new(dom);
+        let mut errors = Vec::new();
+        let epoch = if cfg!(test) || crate::envc::var_os("EVOVIEW_FIXED_DT").is_some() { 1_781_956_800_000.0 } else {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| (d.as_secs_f64() * 1000.0).floor())
+        };
+        js.now = epoch;
+        if page.ac1.is_none() {
+            let none = Val::obj(Vec::new());
+            let a = js.atom("ModelCurrentCar");
+            js.globals.insert(a, none);
+            for (k, s) in page.scripts.iter().enumerate() {
+                if let Err(e) = js.run(s) {
+                    note(&mut errors, format!("script {k}: {e}"));
+                }
+                if k == 0 {
+                    let _ = js.run(PRELUDE);
+                }
+            }
+            if page.converted() {
+                if let Err(e) = js.run(CONVERTED) {
+                    note(&mut errors, e);
+                }
+            }
+        }
+        let mut binds = Vec::new();
+        for i in 0..js.dom.nodes.len() as El {
+            for (k, v) in js.dom.n(i).attrs.clone() {
+                let Some(what) = k.strip_prefix("data-bind-").filter(|_| !v.trim().is_empty()) else { continue };
+                let mut add = |js: &mut Js, b: Bind, e: &str| match js.parse_expr(&plain(e)) {
+                    Ok(x) => binds.push((i, b, Rc::new(x))),
+                    Err(m) => note(&mut errors, format!("{e}: {m}")),
+                };
+                match what {
+                    "value" => add(&mut js, Bind::Value, &v),
+                    "class-toggle" => for p in v.split(';') {
+                        if let Some((c, e)) = p.split_once(':') { add(&mut js, Bind::Toggle(c.trim().to_string()), e); }
+                    },
+                    w => match w.strip_prefix("style-") {
+                        Some(p) => add(&mut js, Bind::Style(p.to_string()), &v),
+                        None => add(&mut js, Bind::Run, &v),
+                    },
+                }
+            }
+        }
+        Live { js, binds, anims: HashMap::new(), list: Vec::new(), epoch, started: false, errors }
+    }
+
+    /// One update of the page for this car state. The first one plays the
+    /// frames a page needs to settle, so it does not open half faded in.
+    pub fn step(&mut self, page: &Page, st: &FxState, shift_rpm: f32, limiter_rpm: f32) {
+        if page.ac1.is_some() {
+            return;
+        }
+        let now = self.epoch + (st.time as f64 * 1000.0).floor();
+        if self.started {
+            self.tick(st, now, shift_rpm, limiter_rpm);
+            return;
+        }
+        self.started = true;
+        self.epoch += 2000.0;
+        let m = model(&mut self.js, st, shift_rpm, limiter_rpm);
+        self.set_model(m);
+        for f in std::mem::take(&mut self.js.on_load) {
+            if let Err(e) = self.js.call_from_outside(&f, &[]) {
+                note(&mut self.errors, format!("load: {}", e.text()));
+            }
+        }
+        for k in 0..=60 {
+            self.tick(st, now + 2000.0 * k as f64 / 60.0, shift_rpm, limiter_rpm);
+        }
+    }
+
+    fn set_model(&mut self, m: Val) {
+        let a = self.js.atom("ModelCurrentCar");
+        self.js.globals.insert(a, m);
+    }
+
+    fn tick(&mut self, st: &FxState, now: f64, shift_rpm: f32, limiter_rpm: f32) {
+        let m = model(&mut self.js, st, shift_rpm, limiter_rpm);
+        self.set_model(m);
+        self.js.frame(now);
+        for (i, b, e) in &self.binds {
+            let r = self.js.eval_top(e);
+            let v = match r {
+                Ok(v) => v,
+                Err(m) => {
+                    note(&mut self.errors, m.text());
+                    continue;
+                }
+            };
+            match b {
+                Bind::Run => {}
+                // (nothing to show: the page's own text stays)
+                Bind::Value => if !v.nullish() { self.js.dom.set_text(*i, &v.text()) },
+                Bind::Toggle(c) => self.js.dom.toggle(*i, c, v.truthy()),
+                Bind::Style(p) => {
+                    let t = if let Val::Num(n) = v { format!("{}px", crate::js::num_text(n)) } else { v.text() };
+                    self.js.dom.set_style(*i, p, &t);
+                }
+            }
+        }
+    }
+
+    /// Style, lay out and list the page as it stands; false: nothing changed.
+    pub fn draw(&mut self, page: &Page, st: &FxState) -> bool {
+        if let Some(a) = &page.ac1 {
             let on = st.rpm > 0.0;
             let r = crate::ac1::instruments::Readout {
                 rpm: st.rpm, kmh: st.speed_mps.abs() * 3.6, gear: st.gear,
                 boost: if on { (st.throttle * st.rpm / 7000.0 * 1.2 - 0.6).max(0.0) } else { 0.0 },
                 fuel: 42.0, water: if on { 88.0 } else { 20.0 }, time: st.time,
             };
-            return a.draws(&r);
+            return self.take(a.draws(&r));
         }
-        let mut cx = Ctx { page: self, st, body, out: Vec::new(), clip: (-1e9, -1e9, 1e9, 1e9) };
-        let dynamic = apply_dynamics(&self.root, st);
-        let root = &dynamic;
-        let html = root.children.iter().find(|n| n.tag == "html").unwrap_or(root);
-        let Some(bnode) = find_tag(html, "body") else { return Vec::new() };
-        let path: Vec<&Node> = vec![html, bnode];
-        let w = self.width as f32;
-        let h = self.height as f32;
-        let inh = Inherit { color: [1.0; 4], size: 16.0, font: 0, align: 0, spacing: 0.0, opacity: 1.0, visible: true, z: 0 };
-        node(&mut cx, &path, (0.0, 0.0, w, h), &inh);
-        let mut v = cx.out;
-        v.sort_by_key(|(z, _)| *z);
-        v.into_iter().map(|(_, d)| d).collect()
-    }
-}
-
-fn find_tag<'a>(n: &'a Node, tag: &str) -> Option<&'a Node> {
-    if n.tag == tag {
-        return Some(n);
-    }
-    n.children.iter().find_map(|c| find_tag(c, tag))
-}
-
-#[derive(Clone)]
-struct Inherit {
-    color: [f32; 4],
-    size: f32,
-    font: usize,
-    /// 0 left, 1 center, 2 right
-    align: u8,
-    spacing: f32,
-    opacity: f32,
-    visible: bool,
-    /// the stacking level: a box without z-index paints at its parent's
-    /// (M4 GT3's lap pop-up text over its z-index 101 panel)
-    z: i32,
-}
-
-/// Rough advance of a string at `size` px, for boxes without a width.
-fn text_width(text: &str, size: f32, spacing: f32) -> f32 {
-    text.chars().count() as f32 * (size * 0.6 + spacing)
-}
-
-fn node(cx: &mut Ctx, path: &[&Node], parent: (f32, f32, f32, f32), inh: &Inherit) {
-    let n = *path.last().unwrap();
-    if matches!(n.tag.as_str(), "script" | "style" | "head" | "link" | "meta" | "title") {
-        return;
-    }
-    let s = cx.page.style_of(path, cx.body);
-    if s.get("display") == Some("none") {
-        return;
-    }
-    let mut me = inh.clone();
-    if let Some(c) = s.get("color").and_then(parse_color) {
-        me.color = c;
-    }
-    if let Some(f) = s.get("font-size").and_then(|v| px(v, inh.size, inh.size)) {
-        me.size = f;
-    }
-    if let Some(f) = s.get("font-family") {
-        let fam = f.split(',').next().unwrap_or("").trim().trim_matches(['"', '\'']).to_lowercase();
-        if let Some(&i) = cx.page.font_names.get(&fam) {
-            me.font = i;
+        if !self.js.dom.dirty && self.anims.is_empty() && !self.list.is_empty() {
+            return false;
         }
-    }
-    match s.get("text-align") {
-        Some("center") => me.align = 1,
-        Some("right") => me.align = 2,
-        Some("left") => me.align = 0,
-        _ => {}
-    }
-    let flex = matches!(s.get("display"), Some("flex") | Some("inline-flex"));
-    if flex {
-        match s.get("justify-content") {
-            Some("center") => me.align = 1,
-            Some("flex-end") | Some("end") => me.align = 2,
-            _ => {}
-        }
-    }
-    if let Some(v) = s.get("letter-spacing").and_then(|v| px(v, 0.0, me.size)) {
-        me.spacing = v;
-    }
-    if let Some(o) = s.get("opacity").and_then(|v| v.trim().parse::<f32>().ok()) {
-        me.opacity *= o;
-    }
-    if s.get("visibility") == Some("hidden") {
-        me.visible = false;
-    } else if s.get("visibility") == Some("visible") {
-        me.visible = true;
-    }
-    if me.opacity <= 0.01 {
-        return;
-    }
-
-    // ---- the box ----
-    let (px0, py0, pw, ph) = parent;
-    let em = me.size;
-    let abs = matches!(s.get("position"), Some("absolute") | Some("fixed")) || n.tag == "body";
-    let g = |k: &str, rel: f32| s.get(k).and_then(|v| px(v, rel, em));
-    let (left, right, top, bottom) = (g("left", pw), g("right", pw), g("top", ph), g("bottom", ph));
-    let mut w = g("width", pw);
-    let mut h = g("height", ph);
-    // bare inline spans (an AC1 value + its postfix): one run of text with
-    // the parent's alignment - drawn each on its own, a right-aligned
-    // postfix landed on top of the value's last digit
-    let inline = n.attr("data-bind-value").is_none() && n.text.trim().is_empty() && !n.children.is_empty()
-        && n.children.iter().all(|c| c.tag == "span" && c.children.is_empty() && c.id.is_empty() && c.classes.is_empty() && c.attr("style").is_none());
-    let text = if inline { Some(n.children.iter().filter_map(|c| node_text(cx, c)).collect::<String>()) } else { node_text(cx, n) };
-    let auto_w = text.as_ref().map_or(0.0, |t| text_width(t, em, me.spacing));
-    let x = if abs {
-        match (left, right, w) {
-            (Some(l), Some(r), None) => { w = Some(pw - l - r); px0 + l }
-            (Some(l), _, _) => px0 + l,
-            (None, Some(r), Some(ww)) => px0 + pw - r - ww,
-            (None, Some(r), None) => { w = Some(auto_w); px0 + pw - r - auto_w }
-            _ => px0,
-        }
-    } else {
-        px0
-    };
-    let y = if abs {
-        match (top, bottom, h) {
-            (Some(t), Some(b), None) => { h = Some(ph - t - b); py0 + t }
-            (Some(t), _, _) => py0 + t,
-            (None, Some(b), Some(hh)) => py0 + ph - b - hh,
-            (None, Some(b), None) => py0 + ph - b - em * 1.2,
-            _ => py0,
-        }
-    } else {
-        py0
-    };
-    let w = w.unwrap_or(if abs && left.is_some() && right.is_none() { auto_w.max(0.0) } else { pw });
-    let h = h.unwrap_or(if abs && top.is_some() && bottom.is_none() && text.is_some() { em * 1.2 } else { ph });
-    // transform: translate(-50%, -100%) - the AC1 converter anchors with it
-    let (mut x, mut y) = (x, y);
-    if let Some(t) = s.get("transform") {
-        if let Some(p) = t.find("translate(") {
-            let args: Vec<&str> = t[p + 10..].split(')').next().unwrap_or("").split(',').collect();
-            if let Some(a) = args.first().and_then(|a| px(a, w, em)) { x += a; }
-            if let Some(b) = args.get(1).and_then(|b| px(b, h, em)) { y += b; }
-        }
-    }
-    let z: i32 = s.get("z-index").and_then(|v| v.trim().parse().ok()).unwrap_or(inh.z);
-    me.z = z;
-
-    if me.visible {
-        if let Some(c) = s.get("background-color").and_then(parse_color) {
-            if c[3] > 0.0 && n.tag != "body" {
-                cx.out.push((z, clip_draw(Draw::Rect { x, y, w, h, color: [c[0], c[1], c[2], c[3] * me.opacity] }, cx.clip)));
-            }
-        }
-        if n.tag == "img" {
-            if let Some(&img) = n.attr("src").and_then(|u| cx.page.image_ix.get(&u.to_lowercase())) {
-                cx.out.push((z, clip_draw(Draw::Image { x, y, w, h, img, uv: [0.0, 0.0, 1.0, 1.0], alpha: me.opacity }, cx.clip)));
-            }
-        }
-        if let Some(url) = s.get("background-image").and_then(css_url) {
-            if let Some(&img) = cx.page.image_ix.get(&url.to_lowercase()) {
-                let (iw, ih) = cx.page.images[img].size();
-                let (mut ox, mut oy) = (0.0, 0.0);
-                if let Some(bp) = s.get("background-position") {
-                    let a: Vec<f32> = bp.split_whitespace().filter_map(|v| px(v, 0.0, em)).collect();
-                    if a.len() == 2 { ox = a[0]; oy = a[1]; }
+        self.js.dom.dirty = false;
+        let rem = 14.0;
+        let env = Env { vars: &page.sheet.vars, images: &page.image_ix, rem, page: (page.width as f32, page.height as f32) };
+        let mut css: Vec<Option<Rc<Css>>> = vec![None; self.js.dom.nodes.len()];
+        let mut running = HashMap::new();
+        // down from the body; what is not shown needs no style
+        let mut todo = vec![self.js.dom.body];
+        while let Some(i) = todo.pop() {
+            let c = match &self.js.dom.n(i).css {
+                Some(c) => c.clone(),
+                None => {
+                    let c = Rc::new(if self.js.dom.n(i).tag == "#text" { Css::new("#text") } else { page.sheet.style(&self.js.dom, i, &env) });
+                    self.js.dom.nodes[i as usize].css = Some(c.clone());
+                    c
                 }
-                let cover = matches!(s.get("background-size"), Some("cover") | Some("100% 100%") | Some("contain"));
-                // an explicit `background-size: Wpx Hpx` scales the image to
-                // that size (a bar fill clipped from its full-width image)
-                let (iw, ih) = match s.get("background-size").map(|v| v.split_whitespace().filter_map(|v| px(v, 0.0, em)).collect::<Vec<f32>>()) {
-                    Some(a) if a.len() == 2 && a[0] > 0.0 && a[1] > 0.0 => (a[0], a[1]),
-                    _ => (iw, ih),
-                };
-                let uv = if cover || (ox == 0.0 && oy == 0.0 && (iw - w).abs() < 2.0) {
-                    [0.0, 0.0, 1.0, 1.0]
-                } else {
-                    [-ox / iw, -oy / ih, (-ox + w) / iw, (-oy + h) / ih]
-                };
-                cx.out.push((z, clip_draw(Draw::Image { x, y, w, h, img, uv, alpha: me.opacity }, cx.clip)));
-            }
-        }
-        if let Some(t) = text {
-            if !t.is_empty() {
-                let ac1 = n.attr("data-ac1-font").map(str::to_string);
-                if let Some(sf) = ac1.as_ref().and_then(|f| cx.page.sprite_fonts.get(f)) {
-                    let hh: f32 = n.attr("data-ac1-h").and_then(|v| v.parse().ok()).unwrap_or(em);
-                    sprite_text(cx, sf, &t, x, y + h - hh, hh, me.align, w, z, me.opacity);
-                } else {
-                    let centre_v = flex && matches!(s.get("align-items"), Some("center"));
-                    let ty = if centre_v { y + (h - em) * 0.5 + em * 0.8 } else { y + em * 0.9 };
-                    let mut col = me.color;
-                    col[3] *= me.opacity;
-                    cx.out.push((z + 1, Draw::Text { x, y: ty, w, align: me.align, size: em, font: me.font, text: t, color: col, spacing: me.spacing }));
+            };
+            let mut c = c;
+            if let Some(a) = c.anim.clone().filter(|a| !a.name.is_empty()) {
+                if let Some(f) = page.sheet.frames.get(&a.name) {
+                    let from = match self.anims.get(&i) { Some((n, t)) if *n == a.name => *t, _ => self.js.now };
+                    let t = ((self.js.now - from) / 1000.0) as f32;
+                    if let Some(x) = crate::dashcss::progress(&a, t) {
+                        let mut k = (*c).clone();
+                        for (p, v) in crate::dashcss::frame_values(f, x, &a) {
+                            k.apply(&p, &v, &env);
+                        }
+                        c = Rc::new(k);
+                    }
+                    running.insert(i, (a.name.clone(), from));
                 }
             }
+            if c.display != crate::dashcss::Display::None {
+                todo.extend(&self.js.dom.n(i).children);
+            }
+            css[i as usize] = Some(c);
+        }
+        self.anims = running;
+        let l = crate::dashlay::draw_list(page, &self.js.dom, &mut |i| css[i as usize].clone().unwrap());
+        self.take(l)
+    }
+
+    fn take(&mut self, l: Vec<Draw>) -> bool {
+        let new = l != self.list;
+        self.list = l;
+        new
+    }
+
+    pub fn list(&self) -> &[Draw] {
+        &self.list
+    }
+
+    /// The page's own background, sRGB.
+    pub fn background(&self, page: &Page) -> [f32; 4] {
+        if page.ac1.is_some() {
+            return [0.0; 4];
+        }
+        let d = &self.js.dom;
+        match &d.n(d.body).css { Some(c) if c.bg[3] > 0.0 => c.bg, _ => [0.0, 0.0, 0.0, 1.0] }
+    }
+
+    /// What a bound expression shows now, for --check.
+    pub fn bound(&mut self) -> Vec<Option<String>> {
+        let b: Vec<Rc<Ex>> = self.binds.iter().filter(|b| matches!(b.1, Bind::Value)).map(|b| b.2.clone()).collect();
+        b.iter().map(|e| self.js.eval_top(e).ok().filter(|v| !v.nullish()).map(|v| v.text())).collect()
+    }
+
+    /// (page, mode) the script has open.
+    pub fn open(&self) -> (String, String) {
+        (self.js.dom.body_data("data-page").text(), self.js.dom.body_data("data-mode").text())
+    }
+}
+
+// --------------------------------------------------------- the car's model --
+
+/// ModelCurrentCar (the game's UICurrentCarState) for this car state: every
+/// field a shipped page reads. Whole numbers where the game sends integers.
+/// ⚠ What the viewer does not simulate (temperatures of a warm car, oil and
+/// fuel pressure, battery) is a healthy running car's.
+fn model(js: &mut Js, st: &FxState, shift_rpm: f32, limiter_rpm: f32) -> Val {
+    let t = st.tell.unwrap_or_default();
+    let driven = st.tell.is_some();
+    let on = st.ignition();
+    let live = if driven { t.engine_live } else { st.rpm > 0.0 };
+    let kmh = (st.speed_mps.abs() * 3.6) as f64;
+    let whole = |x: f64| Val::Num(x.round());
+    let num = |x: f32| Val::Num(x as f64);
+    let yes = Val::Bool;
+    let limit = if t.rpm_limit > 0.0 { t.rpm_limit } else if limiter_rpm > 0.0 { limiter_rpm } else if shift_rpm > 0.0 { shift_rpm } else { 8000.0 };
+    let fuel = if driven { t.fuel_l } else { 42.0 };
+    let tank = if t.fuel_max > 0.0 { t.fuel_max } else { 65.0f32.max(fuel) };
+    let per_lap = 3.1f32;
+    let (torque, bhp) = (t.torque, t.torque * st.rpm / 7127.0);
+    let water = t.water_c.unwrap_or(if live { 88.0 } else { 20.0 });
+    let oil = if live { 98.0 } else { 20.0 };
+    let lap = st.lap.unwrap_or_default();
+    let clock = crate::sky::clock();
+    let mins = if crate::sky::active() { clock.minutes as i64 } else { 12 * 60 };
+    let secs = (st.time.max(0.0) as f64) as i64;
+    let air = 21.0;
+    let gear = match st.gear { g if g < 0 => "R".to_string(), 0 => "N".to_string(), g => g.to_string() };
+    let level = |v: Option<f32>| num(v.unwrap_or(3.0));
+    let mut o = |f: Vec<(&str, Val)>| Val::obj(f.into_iter().map(|(k, v)| (js.atom(k), v)).collect());
+    let mut tyre = |k: usize| {
+        let bar = st.tyre_bar.map_or(1.85, |b| b[k]);
+        let temp = t.tyre_c.map_or(if live { 78.0 } else { 21.0 }, |c| c[k]);
+        let disc = t.disc_c.map_or(if live { 240.0 } else { 21.0 }, |c| c[k]);
+        o(vec![
+            ("slip", num(t.slip[k].abs())), ("lock", yes(t.slip[k] < -0.9)),
+            // psi: the pages convert (psiToBar)
+            ("tyre_pression", num(bar * 14.5038)), ("tyre_temperature_c", num(temp)),
+            ("tyre_temperature_left", num(temp)), ("tyre_temperature_center", num(temp)), ("tyre_temperature_right", num(temp)),
+            ("tyre_normalized_pressure", num(1.0)), ("tyre_normalized_temperature_core", num(1.0)),
+            ("tyre_normalized_temperature_left", num(1.0)), ("tyre_normalized_temperature_center", num(1.0)), ("tyre_normalized_temperature_right", num(1.0)),
+            ("brake_temperature_c", num(disc)), ("brake_normalized_temperature", num(if live { 1.0 } else { 0.0 })),
+            ("brake_pressure", num(st.brake * if k < 2 { 90.0 } else { 55.0 })),
+            ("tyre_compound_front", Val::str("")), ("tyre_compound_rear", Val::str("")),
+        ])
+    };
+    let (lf, rf, lr, rr) = (tyre(0), tyre(1), tyre(2), tyre(3));
+    let electronics = o(vec![
+        ("tc_level", if driven && !t.has_tc { num(0.0) } else { level(st.tc_level) }), ("tc_cut_level", num(3.0)),
+        ("abs_level", if driven && !t.has_abs { num(0.0) } else { level(st.abs_level) }), ("esc_level", num(3.0)),
+        ("ebb_level", num(3.0)), ("brake_bias", num(st.brake_bias.unwrap_or(0.565))), ("engine_map_level", num(0.0)), ("turbo_level", num(0.0)),
+        ("ers_deployment_map", num(1.0)), ("ers_recharge_map", num(1.0)), ("is_ers_heat_charging_on", yes(false)), ("is_ers_overtake_mode_on", yes(false)),
+        ("is_drs_open", yes(t.drs_open)), ("diff_power_level", num(3.0)), ("diff_coast_level", num(3.0)),
+        ("front_bump_damper_level", num(3.0)), ("front_rebound_damper_level", num(3.0)), ("rear_bump_damper_level", num(3.0)), ("rear_rebound_damper_level", num(3.0)),
+        ("is_ignition_on", yes(on)), ("engine_on", yes(live)), ("is_pitlimiter_on", yes(st.pit_limiter)),
+        // the mode's place in the car's list, which is also the page's
+        ("active_performance_mode", num(t.perf_mode as f32)),
+    ]);
+    let aid = |on: bool| num(if on || !driven { 11.0 } else { 0.0 });
+    let most = o(vec![("tc_level", aid(t.has_tc)), ("abs_level", aid(t.has_abs)), ("esc_level", num(1.0)), ("engine_map_level", num(10.0)), ("brake_bias", num(1.0))]);
+    let least = o(vec![("tc_level", num(0.0)), ("abs_level", num(0.0)), ("esc_level", num(0.0)), ("engine_map_level", num(0.0)), ("brake_bias", num(0.0))]);
+    use crate::fxstate::Indicator::*;
+    // the lamp's own half of the blink; the pages' `blink` runs on top
+    let lit = st.blink_phase.unwrap_or(st.time.rem_euclid(1.0) < 0.5);
+    let first = o(vec![("current_page_index", num(0.0))]);
+    let instrumentation = o(vec![
+        ("main_light_stage", num(st.lights as f32)), ("special_light_stage", num(0.0)), ("cockpit_light_stage", num(0.0)),
+        ("wiper_level", num(if st.rain > 0.5 { 2.0 } else if st.rain > 0.05 { 1.0 } else { 0.0 })), ("rain_lights", yes(st.fog)),
+        ("direction_light_left", yes(st.indicator == Left && lit)), ("direction_light_right", yes(st.indicator == Right && lit)),
+        ("flashing_lights", yes(false)), ("warning_lights", yes(st.indicator == Hazard && lit)), ("selected_display_index", num(0.0)),
+        ("display_indexes", Val::arr(vec![first; 8])), ("are_headlights_visible", yes(st.lights > 1)),
+    ]);
+    let flags = o(vec![("flag", Val::str("none")), ("global_flag", Val::str("none"))]);
+    let slow = o(vec![
+        ("electronics", electronics), ("electronics_max_limit", most), ("electronics_min_limit", least), ("instrumentation", instrumentation),
+        ("total_lap_count", num(lap.laps as f32)), ("pit_limiter_on", yes(st.pit_limiter)),
+        ("last_laptime_ms", whole(lap.last_ms)), ("best_laptime_ms", whole(lap.best_ms)), ("is_last_lap", yes(false)),
+        ("max_gears", num(if t.gears > 0 { t.gears as f32 } else { 6.0 })), ("flags", flags), ("display_htmls", Val::arr(Vec::new())),
+        ("current_pos", num(1.0)), ("total_drivers", num(1.0)), ("performance_mode_name", Val::str("")),
+    ]);
+    let g = o(vec![("x", num(t.g[0])), ("y", num(t.g[1])), ("z", num(t.g[2]))]);
+    // the shift light comes a little before the limiter
+    let up = if shift_rpm > 0.0 { shift_rpm } else { limit * 0.95 };
+    o(vec![
+        ("id", num(0.0)), ("has_focused_car", yes(true)),
+        ("rpm", whole(st.rpm as f64)), ("rpm_percent", num((st.rpm / limit).clamp(0.0, 1.0))),
+        ("speed", Val::Num(kmh.floor())), ("display_speed_kmh", Val::Num(kmh.floor())), ("display_speed_mph", Val::Num((kmh / 1.609344).floor())),
+        ("display_speed_ms", num(st.speed_mps.abs())),
+        ("gear", Val::str(&gear)), ("gear_int", num((st.gear + 1).max(0) as f32)),
+        ("tc_active", yes(t.tc_act)), ("abs_active", yes(t.abs_act)), ("launch_active", yes(t.launch)),
+        ("is_change_up_rpm", yes(live && st.rpm >= up)), ("is_change_down_rpm", yes(false)), ("is_rpm_limiter_on", yes(live && st.rpm >= limit * 0.999)),
+        ("is_engine_running", yes(live)), ("is_drs_available", yes(t.drs)),
+        ("gas_percent", num(st.throttle)), ("brake_percent", num(st.brake)), ("handbrake_percent", num(t.handbrake as u8 as f32)),
+        ("water_temperature_c", whole(water as f64)), ("water_temperature_percent", num(water / 130.0)), ("water_pressure_bar", num(1.4)),
+        ("oil_temperature", num(oil)), ("oil_pressure", num(if live { 4.2 } else { 0.0 })), ("fuel_pressure_bar", num(if on { 4.0 } else { 0.0 })),
+        ("air_temperature_c", num(air)), ("road_temperature_c", num(26.0)), ("exhaust_temperature_c", num(if live { 620.0 } else { air })),
+        ("battery_temperature_c", num(32.0)), ("battery_voltage", num(if live { 13.8 } else { 12.4 })),
+        ("g_forces", g), ("turbo_boost", num(t.boost)), ("turbo_boost_perc", num(if t.boost_max > 0.0 { (t.boost / t.boost_max).clamp(0.0, 1.0) } else { 0.0 })), ("turbo_boost_level", num(1.0)),
+        ("current_torque", num(torque)), ("current_bhp", num(bhp)), ("maxtorque", num(t.torque_max)), ("maxbhp", num(t.bhp_max)),
+        ("steer_degrees", num(t.steer_deg)), ("steering_percent", num(t.steer)), ("car_compass", num(t.compass)),
+        ("current_km", num(t.km)), ("total_km", whole(1234.0 + t.km as f64)), ("total_driving_time_s", Val::Num(secs as f64)),
+        ("time_of_day_hours", Val::Num((mins / 60 % 24) as f64)), ("time_of_day_minutes", Val::Num((mins % 60) as f64)), ("time_of_day_seconds", Val::Num((secs % 60) as f64)),
+        ("delta_time_ms", whole(lap.delta_ms)), ("current_lap_time_ms", whole(lap.current_ms)), ("predicted_lap_time_ms", whole(lap.predicted_ms)),
+        ("fuel_liter_current_quantity", num(fuel)), ("fuel_liter_current_quantity_percent", num((fuel / tank).clamp(0.0, 1.0))),
+        ("fuel_liter_per_km", num(0.11)), ("km_per_fuel_liter", num(9.1)), ("instantaneous_fuel_liter_per_km", num(0.03 + 0.4 * st.throttle)), ("instantaneous_km_per_fuel_liter", num(1.0 / (0.03 + 0.4 * st.throttle))),
+        ("fuel_liter_per_lap", num(per_lap)), ("fuel_liter_used", num((t.fuel_start - t.fuel_l).max(0.0))), ("laps_possible_with_fuel", num(fuel / per_lap)),
+        ("kers_charge_perc", num(t.ers_charge)), ("kers_current_perc", num(t.ers_power.max(0.0))), ("kers_is_charging", yes(t.ers_power < 0.0)), ("kers_input_active", yes(t.ers_power > 0.0)),
+        ("pitspeeding_delta", Val::Num(kmh / 60.0 - 1.0)), ("is_in_pit_box", yes(false)), ("is_in_pit_lane", yes(false)), ("is_valid_lap", yes(true)),
+        ("tyre_lf", lf), ("tyre_rf", rf), ("tyre_lr", lr), ("tyre_rr", rr), ("low_frequency", slow),
+    ])
+}
+
+/// The same as JSON: what a browser needs to show a page for comparison.
+#[cfg(test)]
+pub fn model_json(st: &FxState, shift_rpm: f32, limiter_rpm: f32) -> String {
+    fn put(js: &Js, v: &Val, o: &mut String) {
+        match v {
+            Val::Str(s) => o.push_str(&format!("{s:?}")),
+            Val::Obj(x) => match v.array() {
+                Some(a) => {
+                    o.push('[');
+                    for (i, v) in a.borrow().iter().enumerate() { if i > 0 { o.push(','); } put(js, v, o); }
+                    o.push(']');
+                }
+                None => {
+                    o.push('{');
+                    for (i, (k, v)) in x.props.borrow().iter().enumerate() { if i > 0 { o.push(','); } o.push_str(&format!("{:?}:", js.atoms.name(*k))); put(js, v, o); }
+                    o.push('}');
+                }
+            },
+            v => o.push_str(&v.text()),
         }
     }
-    let saved = cx.clip;
-    if matches!(s.get("overflow"), Some("hidden")) && n.tag != "body" && n.tag != "html" {
-        cx.clip = (cx.clip.0.max(x), cx.clip.1.max(y), cx.clip.2.min(x + w), cx.clip.3.min(y + h));
+    let mut js = Js::new(Dom::new(&Node::default(), Default::default()));
+    let v = model(&mut js, st, shift_rpm, limiter_rpm);
+    let mut o = String::new();
+    put(&js, &v, &mut o);
+    o
+}
+
+/// The numbers in `list` that say what a converted page's field shows.
+pub fn sprite(page: &Page, d: &Dom, i: El) -> Option<(SpriteFont, String, f32)> {
+    let f = page.sprite_fonts.get(d.attr(i, "data-ac1-font")?)?;
+    let src = d.n(i).children.iter().copied().find(|c| d.has_class(*c, "ac1src"))?;
+    let h = d.attr(i, "data-ac1-h").and_then(|v| v.parse().ok()).unwrap_or(f.h);
+    Some((f.clone(), d.text_of(src), h))
+}
+
+// ----------------------------------------------------------------- loading --
+
+fn scripts(n: &Node, out: &mut Vec<(Option<String>, String)>) {
+    if n.tag == "script" {
+        out.push((n.attr("src").map(str::to_string), n.text.clone()));
     }
-    let mut p = path.to_vec();
     for c in &n.children {
-        // AC1 fields: the hidden source span is drawn by its parent
-        if inline || c.classes.iter().any(|k| k == "ac1src" || k == "ac1out") {
-            continue;
-        }
-        p.push(c);
-        node(cx, &p, (x, y, w, h), &me);
-        p.pop();
+        scripts(c, out);
     }
-    cx.clip = saved;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sprite_text(cx: &mut Ctx, sf: &SpriteFont, t: &str, x: f32, y: f32, hh: f32, align: u8, w: f32, z: i32, alpha: f32) {
-    let scale = hh / sf.h;
-    let glyphs: Vec<(f32, f32)> = t.chars().filter_map(|c| {
-        let i = (c as u32).checked_sub(32)? as usize;
-        sf.u.get(i).copied().flatten()
-    }).collect();
-    let total: f32 = glyphs.iter().map(|(a, b)| (b - a) * sf.w * scale).sum();
-    let mut gx = match align { 1 => x + (w - total) * 0.5, 2 => x + w - total, _ => x };
-    // the converter anchors with translate(-100%, ...) against a zero-width
-    // box: right-align at x when there is no width
-    if w <= 1.0 {
-        gx = x - total;
-    }
-    for (u0, u1) in glyphs {
-        let gw = (u1 - u0) * sf.w * scale;
-        cx.out.push((z + 1, clip_draw(Draw::Image { x: gx, y, w: gw, h: hh, img: sf.img, uv: [u0, 0.0, u1, 1.0], alpha }, cx.clip)));
-        gx += gw;
-    }
-}
-
-/// The text an element shows: its binding evaluated, else its own text.
-fn node_text(cx: &Ctx, n: &Node) -> Option<String> {
-    // an AC1 field: the bound value sits in its hidden .ac1src child
-    if n.attr("data-ac1-font").is_some() {
-        let src = n.children.iter().find(|c| c.classes.iter().any(|k| k == "ac1src"))?;
-        let inner = src.children.first().unwrap_or(src);
-        return Some(inner.attr("data-bind-value").and_then(|b| eval_binding(b, cx.st)).unwrap_or_else(|| inner.text.clone()));
-    }
-    if let Some(b) = n.attr("data-bind-value") {
-        return Some(eval_binding(b, cx.st).unwrap_or_else(|| n.text.clone()));
-    }
-    if n.text.is_empty() { None } else { Some(n.text.clone()) }
 }
 
 fn collect_bindings(n: &Node, out: &mut Vec<String>) {
@@ -1132,61 +787,6 @@ fn collect_bindings(n: &Node, out: &mut Vec<String>) {
     }
     for c in &n.children {
         collect_bindings(c, out);
-    }
-}
-
-fn first_page(n: &Node) -> Option<String> {
-    if n.classes.iter().any(|c| c == "page") && !n.id.is_empty() {
-        return Some(n.id.clone());
-    }
-    n.children.iter().find_map(first_page)
-}
-
-fn page_ids(n: &Node, out: &mut Vec<String>) {
-    if n.classes.iter().any(|c| c == "page") && !n.id.is_empty() {
-        out.push(n.id.clone());
-    }
-    n.children.iter().for_each(|c| page_ids(c, out));
-}
-
-/// The values of `const <name> = { key: "value", ... }` in a display script.
-fn js_values(js: &str, name: &str) -> Vec<(String, String)> {
-    let Some(body) = js.find(&format!("{name} =")).and_then(|i| js[i..].split_once('{')).and_then(|(_, b)| b.split_once('}')) else { return Vec::new() };
-    body.0.lines().flat_map(|l| l.split("//").next().unwrap_or("").split(',')).filter_map(|e| {
-        let (k, v) = e.split_once(':')?;
-        Some((k.trim().to_string(), v.trim().trim_matches(['"', '\'']).to_string()))
-    }).filter(|(k, v)| !k.is_empty() && !v.is_empty()).collect()
-}
-
-/// (page, mode) a display opens on once its start-up logo is gone: the page
-/// its script hands getNewDisplay, else its first other one; the mode of the
-/// same name, else the first.
-/// ⚠ The game sets the mode from the car's active performance mode.
-fn opening_page(js: &str, ids: &[String]) -> (String, String) {
-    let real = |v: &String| v != "startup" && v != "off" && v != "standby";
-    let pages = js_values(js, "eDisplayPages");
-    let asked = js.split_once("getNewDisplay(").and_then(|(_, r)| r.split([',', ')']).next()).map(|a| {
-        let a = a.trim();
-        a.split_once('.').map_or(a.trim_matches(['"', '\'']).to_string(), |(_, k)| {
-            pages.iter().find(|p| p.0 == k).map_or(k.to_string(), |p| p.1.clone())
-        })
-    });
-    let page = asked.filter(real)
-        .or_else(|| ids.iter().find(|v| real(v)).cloned())
-        .or_else(|| pages.iter().map(|p| p.1.clone()).find(real))
-        .unwrap_or_else(|| "race".into());
-    let modes: Vec<String> = js_values(js, "eDisplayModes").into_iter().map(|m| m.1).filter(real).collect();
-    let mode = modes.iter().find(|m| **m == page).or(modes.first()).cloned().unwrap_or_else(|| page.clone());
-    (page, mode)
-}
-
-fn scripts(n: &Node, out: &mut String) {
-    if n.tag == "script" {
-        out.push_str(&n.text);
-        out.push('\n');
-    }
-    for c in &n.children {
-        scripts(c, out);
     }
 }
 
@@ -1269,6 +869,16 @@ pub fn load(vfs: &mut Vfs, displays: &[crate::fxdata::DisplayDef], blob: &mut Ve
             textures: &mut Vec<TextureEntry>, tex_index: &mut HashMap<String, usize>,
             problems: &mut Vec<String>) -> Vec<Page> {
     let mut pages = Vec::new();
+    let mut fonts: HashMap<String, Option<((f32, f32, f32), Arc<ab_glyph::FontVec>)>> = HashMap::new();
+    let text = |vfs: &mut Vfs, p: &str| -> Option<String> {
+        let k = vfs.find(p, None)?;
+        // (find also takes a file of the same name elsewhere)
+        if !k.replace('\\', "/").to_lowercase().ends_with(p.to_lowercase().rsplit('/').next()?) {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&vfs.read(&k)).into_owned())
+    };
+    let shared: Option<Arc<str>> = text(vfs, "content/cars/common_assets/displays/js/basecardisplay.js").map(|s| Arc::from(s.as_str()));
     for d in displays {
         let Some(hk) = vfs.find(&d.html, None) else {
             problems.push(format!("display page not found: {}", d.html));
@@ -1277,101 +887,71 @@ pub fn load(vfs: &mut Vfs, displays: &[crate::fxdata::DisplayDef], blob: &mut Ve
         let html = String::from_utf8_lossy(&vfs.read(&hk)).into_owned();
         let root = parse_html(&html);
         let dir = dir_of(&d.html);
-        // stylesheets: <link href=...>
-        let mut rules = Vec::new();
-        let mut faces = Vec::new();
-        let mut links = Vec::new();
-        fn walk_links(n: &Node, out: &mut Vec<String>) {
-            if n.tag == "link" {
-                if let Some(h) = n.attr("href") { out.push(h.to_string()); }
-            }
-            for c in &n.children { walk_links(c, out); }
-        }
-        walk_links(&root, &mut links);
         let mut missing = Vec::new();
         let mut undrawn = Vec::new();
-        // (url as written, the directory it is relative to)
-        let mut sheet_urls: Vec<(String, String)> = Vec::new();
-        fn bg_urls(rules: &[Rule]) -> Vec<String> {
-            let mut out = Vec::new();
-            for r in rules {
-                for (k, v, _) in &r.decls {
-                    if k.starts_with("background") {
-                        if let Some(u) = css_url(v) { out.push(u); }
-                    }
-                }
-            }
-            out
+        let mut sheet = Sheet::default();
+        fn walk(n: &Node, f: &mut dyn FnMut(&Node)) {
+            f(n);
+            for c in &n.children { walk(c, f); }
         }
+        let (mut links, mut inline, mut imgs) = (Vec::new(), String::new(), Vec::new());
+        walk(&root, &mut |n| match n.tag.as_str() {
+            "link" => links.extend(n.attr("href").map(str::to_string)),
+            "style" => inline.push_str(&n.text),
+            "img" => imgs.extend(n.attr("src").map(str::to_string)),
+            _ => {}
+        });
         for l in &links {
             let p = join(&dir, l);
-            match vfs.find(&p, None) {
-                Some(k) if k.ends_with(&p.to_lowercase().rsplit('/').next().unwrap_or("").to_string()) => {
-                    let css = String::from_utf8_lossy(&vfs.read(&k)).into_owned();
-                    let (r, f) = parse_css(&css, rules.len());
-                    // a sheet's relative url()s are relative to the sheet,
-                    // not the page that links it
-                    sheet_urls.extend(bg_urls(&r).into_iter().map(|u| (u, dir_of(&p))));
-                    rules.extend(r);
-                    faces.extend(f.into_iter().map(|(fam, url)| (fam, join(&dir_of(&p), &url))));
-                }
-                _ => missing.push(format!("css {p}")),
+            match text(vfs, &p) {
+                // a sheet's relative url()s are relative to the sheet, not
+                // the page that links it
+                Some(css) => { let base = dir_of(&p); sheet.add(&css, &mut |u| join(&base, u)) }
+                None => missing.push(format!("css {p}")),
             }
         }
-        // inline <style>
-        fn walk_style(n: &Node, out: &mut String) {
-            if n.tag == "style" { out.push_str(&n.text); }
-            for c in &n.children { walk_style(c, out); }
-        }
-        let mut inline = String::new();
-        walk_style(&root, &mut inline);
         if !inline.is_empty() {
-            let (r, f) = parse_css(&inline, rules.len() + 100000);
-            sheet_urls.extend(bg_urls(&r).into_iter().map(|u| (u, dir.clone())));
-            rules.extend(r);
-            faces.extend(f.into_iter().map(|(fam, url)| (fam, join(&dir, &url))));
+            sheet.add(&inline, &mut |u| join(&dir, u));
         }
-        // fonts
-        let mut fonts = Vec::new();
-        let mut font_names = HashMap::new();
-        for (fam, url) in &faces {
-            match vfs.find(url, None) {
-                Some(k) => {
-                    let b = vfs.read(&k);
-                    if ab_glyph::FontRef::try_from_slice(&b).is_ok() {
-                        font_names.insert(fam.to_lowercase(), fonts.len());
-                        fonts.push(std::sync::Arc::new(b));
-                    } else {
-                        missing.push(format!("font unreadable {url}"));
-                    }
+        // fonts: the families some rule names (the shared sheet declares a
+        // dozen more, the Chinese ones 10 MB each)
+        let used = sheet.families();
+        let mut faces: Vec<Face> = Vec::new();
+        let mut wanted: Vec<(String, String, u32, bool)> = sheet.faces.iter().filter(|f| used.contains(&f.0)).cloned().collect();
+        if !wanted.iter().any(|f| f.0 == FALLBACK) {
+            wanted.push((FALLBACK.into(), "uiresources/fonts/rajdhani-medium.ttf".into(), 400, false));
+        }
+        for (family, url, weight, italic) in wanted {
+            let f = fonts.entry(url.to_lowercase()).or_insert_with(|| {
+                let k = vfs.find(&url, None)?;
+                let b = vfs.read(&k);
+                let m = crate::dashlay::face_metrics(&b).unwrap_or((0.9, 0.2, 0.0));
+                ab_glyph::FontVec::try_from_vec(b).ok().map(|f| (m, Arc::new(f)))
+            }).clone();
+            match f {
+                Some((metrics, font)) => {
+                    let adv = (0..128u8).map(|c| crate::dashlay::face_advance(&font, c as char)).collect();
+                    faces.push(Face { family, weight, italic, metrics, adv: Arc::new(adv), font });
                 }
                 None => missing.push(format!("font {url}")),
             }
         }
-        if fonts.is_empty() {
-            // the shared display fonts, so text still shows
-            if let Some(k) = vfs.find("content/cars/common_assets/displays/fonts/8bitoperatorplus-regular.ttf", None) {
-                fonts.push(std::sync::Arc::new(vfs.read(&k)));
-            }
-        }
         // images: every url() in the sheets, then the page's <img>s
-        let mut urls: Vec<(String, String)> = sheet_urls;
-        let mut image_ix = HashMap::new();
+        let mut image_ix: HashMap<String, usize> = HashMap::new();
         let mut images = Vec::new();
-        let mut load_img = |vfs: &mut Vfs, base: &str, url: &str, images: &mut Vec<Image>, missing: &mut Vec<String>, undrawn: &mut Vec<String>| -> Option<usize> {
-            let p = join(base, url);
+        let mut load_img = |vfs: &mut Vfs, p: &str, images: &mut Vec<Image>, missing: &mut Vec<String>, undrawn: &mut Vec<String>| -> Option<usize> {
             let low = p.to_lowercase();
             // the game's UI icons are SVG: there, but not drawn here
             if low.ends_with(".svg") {
-                match vfs.find(&p, None) {
-                    Some(k) if k.ends_with(&low) => undrawn.push(p),
+                match vfs.find(p, None) {
+                    Some(k) if k.ends_with(&low) => undrawn.push(p.to_string()),
                     _ => missing.push(format!("image {p}")),
                 }
                 return None;
             }
-            let png_path = if low.ends_with(".texture") { p[..p.len() - 8].to_string() + ".png" } else { p.clone() };
+            let png_path = if low.ends_with(".texture") { p[..p.len() - 8].to_string() + ".png" } else { p.to_string() };
             if low.ends_with(".texture") {
-                if let Some(i) = crate::load::push_fx_texture(vfs, &p, blob, textures, tex_index) {
+                if let Some(i) = crate::load::push_fx_texture(vfs, p, blob, textures, tex_index) {
                     let t = &textures[i];
                     images.push(Image::Tex(i, t.width, t.height));
                     return Some(images.len() - 1);
@@ -1379,304 +959,83 @@ pub fn load(vfs: &mut Vfs, displays: &[crate::fxdata::DisplayDef], blob: &mut Ve
             }
             if let Some(k) = vfs.find(&png_path, None) {
                 if let Some((w, h, px)) = decode_png(&vfs.read(&k)) {
-                    images.push(Image::Rgba(w, h, std::sync::Arc::new(px)));
+                    images.push(Image::Rgba(w, h, Arc::new(px)));
                     return Some(images.len() - 1);
                 }
             }
             missing.push(format!("image {p}"));
             None
         };
-        fn walk_img(n: &Node, out: &mut Vec<String>) {
-            if n.tag == "img" {
-                if let Some(s) = n.attr("src") { out.push(s.to_string()); }
-            }
-            for c in &n.children { walk_img(c, out); }
-        }
-        let mut imgs = Vec::new();
-        walk_img(&root, &mut imgs);
-        urls.extend(imgs.into_iter().map(|u| (u, dir.clone())));
-        for (u, base) in urls {
-            if image_ix.contains_key(&u.to_lowercase()) {
-                continue;
-            }
-            if let Some(i) = load_img(vfs, &base, &u, &mut images, &mut missing, &mut undrawn) {
-                image_ix.insert(u.to_lowercase(), i);
+        let mut urls = sheet.urls();
+        urls.extend(imgs.iter().map(|u| join(&dir, u)));
+        for u in urls {
+            if !image_ix.contains_key(&u.to_lowercase()) {
+                if let Some(i) = load_img(vfs, &u, &mut images, &mut missing, &mut undrawn) {
+                    image_ix.insert(u.to_lowercase(), i);
+                }
             }
         }
-        let mut js = String::new();
-        scripts(&root, &mut js);
+        let mut src = Vec::new();
+        scripts(&root, &mut src);
         let mut sprite_fonts = HashMap::new();
-        for (name, src, w, h, u) in ac1_fonts(&js) {
-            if let Some(img) = load_img(vfs, &dir, &src, &mut images, &mut missing, &mut undrawn) {
-                sprite_fonts.insert(name, SpriteFont { img, u, w, h });
+        for (_, js) in &src {
+            for (name, src, w, h, u) in ac1_fonts(js) {
+                if let Some(img) = load_img(vfs, &join(&dir, &src), &mut images, &mut missing, &mut undrawn) {
+                    sprite_fonts.insert(name, SpriteFont { img, u, w, h });
+                }
+            }
+        }
+        let mut code: Vec<Arc<str>> = shared.iter().cloned().collect();
+        if shared.is_none() {
+            missing.push("basecardisplay.js".into());
+        } else if sprite_fonts.is_empty() {
+            for (file, js) in src {
+                match file {
+                    // the engine's bindings and the display library: js.rs
+                    Some(f) if ["cohtml.js", "displays.js"].iter().any(|x| f.to_lowercase().ends_with(x)) => {}
+                    Some(f) => match text(vfs, &join(&dir, &f)) {
+                        Some(s) => code.push(Arc::from(s.as_str())),
+                        None => missing.push(format!("script {f}")),
+                    },
+                    None => code.push(Arc::from(js.as_str())),
+                }
             }
         }
         let mut bindings = Vec::new();
         collect_bindings(&root, &mut bindings);
-        let mut default_page = first_page(&root).unwrap_or_else(|| "race".into());
-        let mut default_mode = default_page.clone();
-        if default_page == "startup" {
-            // the start-up logo comes first in the file (Huracan STO, Emira
-            // ...) and stayed on: what the page's own script opens instead
-            let script = d.html.rsplit_once('.').and_then(|(p, _)| vfs.find(&format!("{p}.js"), None))
-                .map(|k| String::from_utf8_lossy(&vfs.read(&k)).into_owned()).unwrap_or_default();
-            let mut ids = Vec::new();
-            page_ids(&root, &mut ids);
-            (default_page, default_mode) = opening_page(&script, &ids);
-        }
         for m in &missing {
             problems.push(format!("display {}: {m}", crate::load::base_of(&hk)));
         }
-        let (mut w, mut h) = (d.width.max(16), d.height.max(16));
-        if w > 2048 || h > 2048 {
-            let k = 2048.0 / w.max(h) as f32;
-            w = (w as f32 * k) as u32;
-            h = (h as f32 * k) as u32;
-        }
-        let _ = (w, h);
         pages.push(Page {
             html_path: d.html.clone(),
             material: crate::load::norm_mat_path(&d.material),
             width: d.width.max(16),
             height: d.height.max(16),
             root,
-            rules,
-            font_names,
-            fonts,
-            image_ix,
+            sheet: Arc::new(sheet),
+            faces,
+            image_ix: Arc::new(image_ix),
             images,
-            sprite_fonts,
-            default_page,
-            default_mode,
+            sprite_fonts: Arc::new(sprite_fonts),
+            scripts: code,
+            dir,
             bindings,
             missing,
             undrawn,
-            style_cache: Default::default(),
             ac1: None,
         });
     }
     pages
 }
 
-// ------------------------------------------------- expressions + dynamics --
-
-/// A ModelCurrentCar field as a number, for the car state.
-fn field(name: &str, st: &FxState) -> Option<f64> {
-    let kmh = (st.speed_mps * 3.6) as f64;
-    let ign = st.rpm > 0.0 || st.lights > 0;
-    let n = name.rsplit('.').next().unwrap_or(name);
-    Some(match n {
-        "rpm" => st.rpm as f64,
-        "display_speed_kmh" | "speed_kmh" | "speed" => kmh,
-        "display_speed_mph" | "speed_mph" => kmh / 1.609344,
-        "display_speed_ms" | "speed_ms" => st.speed_mps as f64,
-        "gear_int" => (st.gear + 1) as f64,
-        "gas" | "throttle" | "gas_percent" => st.throttle as f64,
-        "brake" | "brake_percent" => st.brake as f64,
-        "is_ignition_on" => if ign { 1.0 } else { 0.0 },
-        "is_engine_running" => if st.rpm > 0.0 { 1.0 } else { 0.0 },
-        "main_light_stage" => st.lights as f64,
-        "water_temperature_c" => if st.rpm > 0.0 { 88.0 } else { 20.0 },
-        "oil_temperature" | "oil_temperature_c" => if st.rpm > 0.0 { 102.0 } else { 20.0 },
-        "fuel_liter_current_quantity" => 42.0,
-        "km_per_fuel_liter" => 9.5,
-        "fuel_liter_per_lap" => 3.1,
-        "laps_possible_with_fuel" => 42.0 / 3.1,
-        "current_lap_time_ms" => st.lap.map_or(0.0, |l| l.current_ms),
-        "last_laptime_ms" => st.lap.map_or(0.0, |l| l.last_ms),
-        "best_laptime_ms" => st.lap.map_or(0.0, |l| l.best_ms),
-        "delta_time_ms" => st.lap.map_or(0.0, |l| l.delta_ms),
-        "predicted_lap_time_ms" => st.lap.map_or(0.0, |l| l.predicted_ms),
-        "total_lap_count" => st.lap.map_or(0.0, |l| l.laps as f64),
-        "is_last_lap" => 0.0,
-        "handbrake_percent" => 0.0,
-        _ => return None,
-    })
-}
-
-struct Expr<'a> {
-    s: &'a [u8],
-    i: usize,
-    st: &'a FxState,
-}
-
-impl<'a> Expr<'a> {
-    fn ws(&mut self) {
-        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn eat(&mut self, c: u8) -> bool {
-        self.ws();
-        if self.i < self.s.len() && self.s[self.i] == c {
-            self.i += 1;
-            true
-        } else {
-            false
-        }
-    }
-    fn sum(&mut self) -> Option<f64> {
-        let mut v = self.prod()?;
-        loop {
-            if self.eat(b'+') {
-                v += self.prod()?;
-            } else if self.eat(b'-') {
-                v -= self.prod()?;
-            } else {
-                return Some(v);
-            }
-        }
-    }
-    fn prod(&mut self) -> Option<f64> {
-        let mut v = self.unary()?;
-        loop {
-            if self.eat(b'*') {
-                v *= self.unary()?;
-            } else if self.eat(b'/') {
-                let d = self.unary()?;
-                v = if d == 0.0 { 0.0 } else { v / d };
-            } else {
-                return Some(v);
-            }
-        }
-    }
-    fn unary(&mut self) -> Option<f64> {
-        if self.eat(b'-') {
-            return Some(-self.unary()?);
-        }
-        self.atom()
-    }
-    fn args(&mut self) -> Option<Vec<f64>> {
-        let mut a = Vec::new();
-        if self.eat(b')') {
-            return Some(a);
-        }
-        loop {
-            a.push(self.sum()?);
-            if self.eat(b')') {
-                return Some(a);
-            }
-            if !self.eat(b',') {
-                return None;
-            }
-        }
-    }
-    fn atom(&mut self) -> Option<f64> {
-        self.ws();
-        if self.i >= self.s.len() {
-            return None;
-        }
-        if self.eat(b'(') {
-            let v = self.sum()?;
-            return if self.eat(b')') { Some(v) } else { None };
-        }
-        let st = self.i;
-        if self.s[self.i].is_ascii_digit() || self.s[self.i] == b'.' {
-            while self.i < self.s.len() && (self.s[self.i].is_ascii_digit() || self.s[self.i] == b'.') {
-                self.i += 1;
-            }
-            return std::str::from_utf8(&self.s[st..self.i]).ok()?.parse().ok();
-        }
-        if self.s[self.i..].starts_with(b"{{") {
-            let e = self.s[self.i..].windows(2).position(|w| w == b"}}")? + self.i;
-            let mut name = String::from_utf8_lossy(&self.s[self.i + 2..e]).into_owned();
-            self.i = e + 2;
-            // {{ModelCurrentCar}}.field.sub
-            while self.i < self.s.len() && self.s[self.i] == b'.' {
-                let fs = self.i + 1;
-                let mut j = fs;
-                while j < self.s.len() && (self.s[j].is_ascii_alphanumeric() || self.s[j] == b'_') {
-                    j += 1;
-                }
-                let part = String::from_utf8_lossy(&self.s[fs..j]).into_owned();
-                if part == "toFixed" || j == fs {
-                    break;
-                }
-                name.push('.');
-                name.push_str(&part);
-                self.i = j;
-            }
-            return field(&name, self.st);
-        }
-        while self.i < self.s.len()
-            && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_' || self.s[self.i] == b'.')
-        {
-            self.i += 1;
-        }
-        let id = std::str::from_utf8(&self.s[st..self.i]).ok()?.to_string();
-        if !self.eat(b'(') {
-            return None;
-        }
-        let a = self.args()?;
-        let g = |k: usize| a.get(k).copied().unwrap_or(0.0);
-        Some(match id.as_str() {
-            "ksUI.clamp" | "clamp" => g(0).max(g(1)).min(g(2)),
-            "Math.round" => g(0).round(),
-            "Math.floor" => g(0).floor(),
-            "Math.ceil" => g(0).ceil(),
-            "Math.abs" => g(0).abs(),
-            "Math.min" => g(0).min(g(1)),
-            "Math.max" => g(0).max(g(1)),
-            "CarDisplay.delayValue" => g(0),
-            "CarDisplay.convert.msToKmh" => g(0) * 3.6,
-            _ => return None,
-        })
-    }
-}
-
-/// The top-level comma-separated arguments of `f(...)` when `s` is exactly
-/// one call of `name`.
-fn call_args<'a>(s: &'a str, name: &str) -> Option<Vec<&'a str>> {
-    let rest = s.strip_prefix(name)?.trim_start().strip_prefix('(')?;
-    let (mut depth, mut quote, mut start) = (0i32, None::<char>, 0usize);
-    let mut out = Vec::new();
-    for (i, c) in rest.char_indices() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '\'' | '"') => quote = Some(c),
-            (None, '(' | '[' | '{') => depth += 1,
-            (None, ',') if depth == 0 => {
-                out.push(rest[start..i].trim());
-                start = i + 1;
-            }
-            (None, ')' | ']' | '}') if depth > 0 => depth -= 1,
-            (None, ')') => {
-                // the call must end the expression
-                if !rest[i + 1..].trim().is_empty() {
-                    return None;
-                }
-                out.push(rest[start..i].trim());
-                return Some(out);
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// A literal argument: 'text' / "text".
-fn str_arg(a: Option<&&str>) -> Option<String> {
-    let a = a?.trim();
-    let q = a.chars().next()?;
-    (matches!(q, '\'' | '"') && a.len() >= 2 && a.ends_with(q)).then(|| a[1..a.len() - 1].to_string())
-}
-
-/// A number / boolean argument (false = 0, true = 1).
-fn num_arg(a: Option<&&str>, st: &FxState) -> Option<f64> {
-    match a?.trim() {
-        "false" | "null" | "undefined" => Some(0.0),
-        "true" => Some(1.0),
-        x => eval_number(x, st),
-    }
-}
+// ------------------------------------------------------------------- times --
 
 fn pad(v: u64, n: usize) -> String {
     format!("{v:0n$}")
 }
 
 /// ksUI.formatTimeExt (uiresources/js/components.js), for ms.
-fn format_time_ext(t: f64, format: i64, msec: usize, prefix: &str, sep: &str, whenzero: Option<String>) -> String {
+pub fn format_time_ext(t: f64, format: i64, msec: usize, prefix: &str, sep: &str, whenzero: Option<String>) -> String {
     if t.is_nan() {
         return "-".into();
     }
@@ -1726,7 +1085,7 @@ fn format_time_ext(t: f64, format: i64, msec: usize, prefix: &str, sep: &str, wh
 }
 
 /// ksUI.formatTime (same file), for ms.
-fn format_time(t: f64, hidemsec: bool, msec: usize, prefix: &str, msec_sep: &str, pad_all: bool) -> String {
+pub fn format_time(t: f64, hidemsec: bool, msec: usize, prefix: &str, msec_sep: &str, pad_all: bool) -> String {
     if t.is_nan() {
         return "-".into();
     }
@@ -1756,123 +1115,114 @@ fn format_time(t: f64, hidemsec: bool, msec: usize, prefix: &str, msec_sep: &str
     format!("{sign}{}{msec_sep}{}", &j[..k], &j[k + 1..])
 }
 
-/// The time formatters the pages wrap around lap times: ksUI.formatTimeExt
-/// / formatTime / pad, the per-car CarDisplay.laptime / delta (Lotus Emira's
-/// display.js), CarDisplay.delayValue (shows its first argument).
-fn eval_call(e: &str, st: &FxState) -> Option<String> {
-    if let Some(a) = call_args(e, "CarDisplay.delayValue") {
-        return eval_binding(a.first()?, st);
-    }
-    if let Some(a) = call_args(e, "ksUI.formatTimeExt") {
-        let t = num_arg(a.first(), st)?;
-        let format = num_arg(a.get(1), st).unwrap_or(1.0) as i64;
-        let msec = num_arg(a.get(3), st).unwrap_or(3.0) as usize;
-        return Some(format_time_ext(t, format, msec, &str_arg(a.get(4)).unwrap_or_default(),
-                                    &str_arg(a.get(5)).unwrap_or(":".into()), str_arg(a.get(6))));
-    }
-    if let Some(a) = call_args(e, "ksUI.formatTime") {
-        let t = num_arg(a.first(), st)?;
-        let hide = num_arg(a.get(1), st).map_or(true, |v| v != 0.0);
-        let msec = num_arg(a.get(3), st).unwrap_or(3.0) as usize;
-        let pad_all = a.get(6).map_or(false, |x| !matches!(x.trim(), "false" | "0" | "null"));
-        return Some(format_time(t, hide, msec, &str_arg(a.get(4)).unwrap_or_default(),
-                                &str_arg(a.get(5)).unwrap_or(".".into()), pad_all));
-    }
-    if let Some(a) = call_args(e, "ksUI.pad") {
-        let v = num_arg(a.first(), st)?;
-        let n = num_arg(a.get(1), st).unwrap_or(2.0) as usize;
-        return Some(pad(v.abs().floor() as u64, n));
-    }
-    if let Some(a) = call_args(e, "CarDisplay.laptime") {
-        let t = num_arg(a.first(), st)?;
-        if num_arg(a.get(1), st).map_or(false, |v| v != 0.0) && t == 0.0 {
-            return Some("--".into());
-        }
-        return Some(format_time(t, false, 3, "", ".", false));
-    }
-    if let Some(a) = call_args(e, "CarDisplay.delta") {
-        let t = num_arg(a.first(), st)?;
-        if t == 0.0 {
-            return Some(" ".into());
-        }
-        return Some(format!("{}{}", if t > 0.0 { "+" } else { "" }, format_time(t, false, 3, "", ".", false)));
-    }
-    None
-}
-
-#[cfg(test)]
-mod time_tests {
-    use super::*;
-
-    #[test]
-    fn ksui_formats() {
-        let st = FxState::default();
-        // 1:57.812 the ways the pages ask for it
-        assert_eq!(format_time_ext(117812.0, 2, 2, "", ":", None), "1:57.81");
-        assert_eq!(format_time_ext(117812.0, 3, 3, "", ":", None), "01:57.812");
-        assert_eq!(format_time_ext(57812.0, 2, 2, "", ":", None), "0:57.81");
-        assert_eq!(format_time_ext(0.0, 2, 2, "", ":", Some("--".into())), "--");
-        assert_eq!(format_time(117812.0, false, 3, "", ".", false), "1:57.812");
-        assert_eq!(format_time(-320.0, false, 3, "+", ".", false), "-0.320");
-        assert_eq!(format_time(320.0, false, 2, "+", ".", false), "+0.32");
-        assert_eq!(eval_call("ksUI.pad({{ModelCurrentCar}}.low_frequency.total_lap_count+1, 2)", &st).as_deref(), Some("01"));
-        assert_eq!(eval_call("CarDisplay.delayValue(ksUI.formatTimeExt({{ModelCurrentCar}}.low_frequency.last_laptime_ms, 2, false, 2),1,50)", &st).as_deref(), Some("0:00.00"));
-    }
-}
-
-/// A full arithmetic evaluation of a binding (fields, + - * /, clamp,
-/// Math.*), ignoring a trailing `.toFixed(n)`.
-pub fn eval_number(expr: &str, st: &FxState) -> Option<f64> {
-    let t = expr.trim();
-    let t = t.split(".toFixed(").next().unwrap_or(t);
-    let mut e = Expr { s: t.as_bytes(), i: 0, st };
-    let v = e.sum()?;
-    e.ws();
-    if e.i == e.s.len() { Some(v) } else { None }
-}
-
-/// The tree as this car state shows it: `data-bind-class-toggle` classes
-/// added, `data-bind-style-<prop>` written into the inline style. (Anything
-/// else the page script does is not modelled.)
-pub fn apply_dynamics(n: &Node, st: &FxState) -> Node {
-    let mut o = n.clone();
-    if let Some(t) = n.attr("data-bind-class-toggle") {
-        for part in t.split(';') {
-            if let Some((cls, ex)) = part.split_once(':') {
-                if eval_number(ex, st).map_or(false, |v| v != 0.0) {
-                    o.classes.push(cls.trim().to_string());
-                }
-            }
-        }
-    }
-    let mut extra = String::new();
-    for (k, v) in &n.attrs {
-        if let Some(prop) = k.strip_prefix("data-bind-style-") {
-            if let Some(x) = eval_number(v, st) {
-                extra.push_str(&format!(";{prop}:{x}px"));
-            }
-        }
-    }
-    if !extra.is_empty() {
-        let base = o.attr("style").unwrap_or("").to_string();
-        o.attrs.retain(|(k, _)| k != "style");
-        o.attrs.push(("style".into(), base + &extra));
-    }
-    o.children = n.children.iter().map(|c| apply_dynamics(c, st)).collect();
-    o
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const SHARED: &str = "class BaseCarDisplay { Pages = []; startupDone = false;
+        constructor(page) { window['COMMON'] = this; this.first = page;
+            window.addEventListener('load', () => { CarDisplay.init(); if (typeof (eDisplayPages) != 'undefined') CarDisplay.Pages = Object.keys(eDisplayPages); }); }
+        init = () => { }
+        changePage = (p) => { document.body.dataset.page = isNaN(p) ? p : CarDisplay.Pages[p]; }
+        process = (car) => { document.body.classList.toggle('low-fuel', car.fuel_liter_current_quantity < 10); return true; }
+        convert = { lin: (x, t) => t[0] + (t[1] - t[0]) * x }
+    }
+    export default BaseCarDisplay;";
+
+    fn page(html: &str, css: &str, js: &str) -> Page {
+        let mut sheet = Sheet::default();
+        sheet.add(css, &mut |u| u.to_string());
+        Page {
+            html_path: String::new(), material: String::new(), width: 100, height: 50, root: parse_html(html), sheet: Arc::new(sheet), faces: Vec::new(),
+            image_ix: Default::default(), images: Vec::new(), sprite_fonts: Default::default(), scripts: vec![Arc::from(SHARED), Arc::from(js)], dir: String::new(),
+            bindings: Vec::new(), missing: Vec::new(), undrawn: Vec::new(), ac1: None,
+        }
+    }
+
+    /// A page driven the way the cars' are: the shared class spread into the
+    /// car's object, the page picked by index, a needle, a bar, a binding.
     #[test]
-    fn a_display_opens_past_its_startup_logo() {
-        let js = "const eDisplayModes = {\n    trofeo: \"trofeo\",\n    sto: \"sto\",\n    startup: \"startup\"\n};\nconst eDisplayPages = {\n status: \"status\",\n startup: \"startup\",\n}\nconst CarDisplay = { ...window.getNewDisplay(eDisplayPages.status, 2000), };";
-        assert_eq!(opening_page(js, &["startup".into(), "status".into()]), ("status".into(), "trofeo".into()));
-        // the script opens on the logo itself: the file's next page, the mode of its name
-        let js = "const eDisplayModes = { track: 'track', sport: 'sport', startup: 'startup' };\nx = window.getNewDisplay(\"startup\", 1)";
-        assert_eq!(opening_page(js, &["startup".into(), "sport".into()]), ("sport".into(), "sport".into()));
-        assert_eq!(opening_page("", &[]), ("race".into(), "race".into()));
+    fn a_page_runs_its_own_script() {
+        let p = page(r#"<html><body data-bind-car="CarDisplay.process({{ModelCurrentCar}})">
+              <div id="a" class="page"><div class="needle"></div><div class="bar"></div></div>
+              <div id="b" class="page"><b data-bind-value="ksUI.formatTime({{ModelCurrentCar.current_lap_time_ms}}, false)"></b></div></body></html>"#,
+            ".page { display: none; } [data-page=a] #a { display: block; } .needle { position: absolute; left: 10px; top: 20px; width: 4px; height: 2px; background-color: #f00; transform-origin: 0 0; }
+             .bar { position: absolute; width: 50px; height: 5px; background-color: rgba(0, 255, 0, 0.5); } .low-fuel .bar { background-color: blue; }",
+            "const eDisplayPages = { a: 'a', b: 'b' };
+             const CarDisplay = { ...window.getNewDisplay('b'), bar: null,
+                init: () => { CarDisplay.bar = $.q('.bar'); },
+                process: (car) => { if (!COMMON.process(car)) return; CarDisplay.changePage(car.low_frequency.instrumentation.display_indexes[0]?.current_page_index ?? 1);
+                    $.q('.needle').style.transform = `rotateZ(${CarDisplay.convert.lin(car.rpm / 8000, [0, 180])}deg)`; CarDisplay.bar.style.widthPX = car.gas_percent * 50; } };");
+        let mut l = Live::new(&p);
+        let st = FxState { rpm: 4000.0, throttle: 0.5, ..Default::default() };
+        l.step(&p, &st, 0.0, 0.0);
+        assert_eq!(l.errors, Vec::<String>::new());
+        assert_eq!(l.open().0, "a");
+        assert!(l.draw(&p, &st));
+        let shapes: Vec<_> = l.list().iter().filter_map(|d| if let Draw::Shape(s) = d { Some(s.clone()) } else { None }).collect();
+        assert_eq!(shapes.len(), 2);
+        // 90 degrees about its left top corner: 4 px right becomes 4 px down
+        let q = crate::dashlay::at(&shapes[0].m, 4.0, 0.0);
+        assert!((q.0 - 10.0).abs() < 1e-3 && (q.1 - 24.0).abs() < 1e-3, "{q:?}");
+        assert_eq!((shapes[1].pts[2], shapes[1].color), ((25.0, 5.0), [0.0, 1.0, 0.0, 0.5]));
+        // the same state again draws nothing new
+        l.step(&p, &st, 0.0, 0.0);
+        assert!(!l.draw(&p, &st));
+        assert_eq!(l.bound(), vec![Some("0.000".to_string())]);
+        // little fuel: a class of the shared script restyles the bar
+        let st = FxState { tell: Some(crate::fxstate::Tell { fuel_l: 4.0, engine_live: true, ..Default::default() }), ..st };
+        l.step(&p, &st, 0.0, 0.0);
+        assert!(l.draw(&p, &st));
+    }
+
+    /// A converted AC1 page: glyphs from its font strip, right edge on `left`.
+    #[test]
+    fn a_converted_page_draws_its_sprites() {
+        let mut p = page(r#"<html><body><div data-ac1-font="f" data-ac1-h="20" style="position: absolute; left: 80px; top: 10px; transform: translate(-100%, 0)">
+              <span class="ac1src" style="display: none"><span data-bind-value="CarDisplay.ac1Signed({{ModelCurrentCar.speed}}, 1)">x</span></span></div></body></html>"#, "", "");
+        let mut u = vec![None; 95];
+        for d in 0..10 { u[16 + d] = Some((d as f32 / 100.0, (d + 1) as f32 / 100.0)); }
+        u[14] = Some((0.5, 0.505)); // the point, half as wide
+        p.images.push(Image::Rgba(1000, 40, Arc::new(Vec::new())));
+        p.sprite_fonts = Arc::new(HashMap::from([("f".to_string(), SpriteFont { img: 0, u, w: 1000.0, h: 40.0 })]));
+        p.scripts.truncate(1);
+        let mut l = Live::new(&p);
+        let st = FxState { rpm: 4000.0, speed_mps: 10.0, ..Default::default() };
+        l.step(&p, &st, 0.0, 0.0);
+        assert_eq!(l.errors, Vec::<String>::new());
+        assert!(l.draw(&p, &st));
+        let x: Vec<(f32, f32)> = l.list().iter().filter_map(|d| if let Draw::Shape(s) = d { Some((crate::dashlay::at(&s.m, s.pts[0].0, 0.0).0, crate::dashlay::at(&s.m, s.pts[1].0, 0.0).0)) } else { None }).collect();
+        // "36.0" at half size: 5 + 5 + 2.5 + 5 px, ending at 80
+        assert_eq!(x.len(), 4);
+        assert!((x[0].0 - 62.5).abs() < 0.01 && (x[3].1 - 80.0).abs() < 0.01, "{x:?}");
+    }
+
+    #[test]
+    fn the_language_the_scripts_use() {
+        let mut js = Js::new(Dom::new(&Node::default(), Default::default()));
+        js.run("function f({x, y = 2}, ...r) { var s = 0; for (let i = 0; i < r.length; i++) { if (i == 1) continue; s += r[i]; } return x * y + s; }
+                const o = { ...{ a: 1, n: null }, ['b' + 1]: [1, 2, 3], g() { return this.a; } };
+                let log = []; for (const k in o) log.push(k);
+                let t = 0; do { t++; } while (t < 5);
+                const sw = (v) => { switch (v) { case 1: return 'one'; case 2: default: return 'more'; } };
+                let c = 0; try { null.x; } catch (e) { c = 1; } finally { c += 1; }").unwrap();
+        for (e, want) in [
+            ("f({ x: 3 }, 1, 10, 100)", "107"),
+            ("`${o.b1.map(v => v * 2).join('-')} ${o.g()} ${log}`", "2-4-6 1 a,n,b1,g"),
+            ("o.n?.deep.er ?? 'none'", "none"),
+            ("sw(1) + sw(9)", "onemore"),
+            ("[3, 1, 2].sort((a, b) => a - b).reduce((a, b) => a * 10 + b)", "123"),
+            ("(2.5).toFixed(0) + ' ' + (1.005).toFixed(2) + ' ' + (0.1 + 0.2)", "3 1.00 0.30000000000000004"),
+            ("Math.round(-2.5) + Math.max(...[1, 5, 2]) + (7 % 4) ** 2", "12"),
+            ("typeof nothing + c + t", "undefined25"),
+            ("Number('4') + 1 + String(7)", "57"),
+            ("ksUI.range(5, 0, 10, 100, 200) + ksUI.pad(7, 3)", "150007"),
+            ("ksUI.minutesToTime(75) + ' ' + '08'.substr(1) + parseFloat('12.5px')", "1:15 812.5"),
+            ("null == undefined && '5' == 5 && null !== undefined && !('a' < 'B')", "true"),
+        ] {
+            let x = js.parse_expr(e).unwrap_or_else(|m| panic!("{e}: {m}"));
+            assert_eq!(js.eval_top(&x).map(|v| v.text()).map_err(|v| v.text()), Ok(want.to_string()), "{e}");
+        }
     }
 }

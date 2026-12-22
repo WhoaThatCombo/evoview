@@ -73,6 +73,42 @@ pub struct Tell {
     pub drs_open: bool,
     /// slip ratio LF RF LR RR: + spinning, - locking
     pub slip: [f32; 4],
+    /// the key is turned, engine running or not
+    pub ignition: bool,
+    // what only the dash screens show (dash.rs `model`); 0 / None = not
+    // known, and the page gets a healthy car's value
+    /// where the limiter cuts, rpm
+    pub rpm_limit: f32,
+    /// litres at the start, and a full tank
+    pub fuel_start: f32,
+    pub fuel_max: f32,
+    /// engine torque now, N m, and the most it makes with the power for it
+    pub torque: f32,
+    pub torque_max: f32,
+    pub bhp_max: f32,
+    pub water_c: Option<f32>,
+    /// the car's performance mode, counted as its data lists them
+    pub perf_mode: usize,
+    /// forward gears
+    pub gears: usize,
+    /// the push the driver feels, g: to the right, up, to the back
+    pub g: [f32; 3],
+    /// bar over the air's, now and at most
+    pub boost: f32,
+    pub boost_max: f32,
+    /// the steering wheel, degrees and -1..1 (+ right)
+    pub steer_deg: f32,
+    pub steer: f32,
+    /// degrees from north
+    pub compass: f32,
+    /// driven so far
+    pub km: f32,
+    /// LF RF LR RR
+    pub tyre_c: Option<[f32; 4]>,
+    pub disc_c: Option<[f32; 4]>,
+    /// the hybrid's battery 0..1 and its motor -1 (charging) .. 1
+    pub ers_charge: f32,
+    pub ers_power: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -252,6 +288,11 @@ impl FxState {
         let slide = cs.handbrake > 0.5 && v > 5.0;
         let want = if launch || slide { 1.0 } else { 0.0 };
         self.smoke += (want - self.smoke) * (dt * 4.0).min(1.0);
+    }
+
+    /// The key is turned: screens and lamps have power.
+    pub fn ignition(&self) -> bool {
+        self.rpm > 0.0 || self.lights > 0 || self.tell.map_or(false, |t| t.ignition)
     }
 
     pub fn indicator_name(&self) -> &'static str {

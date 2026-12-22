@@ -5830,23 +5830,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             fxst.tc_level = Some(match rc.tc.as_ref() { Some(t) if rc.tc_on => t.level as f32, _ => 0.0 });
                             fxst.abs_level = Some(match rc.abs.as_ref() { Some(a) if rc.abs_on => a.level as f32, _ => 0.0 });
                             fxst.brake_bias = Some(rc.brake_bias());
-                            let slip = |k: usize| if rc.c[k].on_ground { rc.c[k].sr } else { 0.0 };
-                            fxst.tell = Some(crate::fxstate::Tell {
-                                engine_live: rc.engine_live(),
-                                has_abs: rc.abs.is_some(),
-                                has_tc: rc.tc.is_some(),
-                                abs_act: rc.abs_on && rc.abs.as_ref().map_or(false, |a| a.active),
-                                tc_act: rc.tc_on && rc.tc_cut() < 0.999,
-                                abs_off: rc.abs.as_ref().map_or(false, |a| !rc.abs_on || a.level == 0),
-                                tc_off: rc.tc.as_ref().map_or(false, |t| !rc.tc_on || t.level == 0),
-                                launch: rc.sound_engine().2,
-                                handbrake: rc.hb > 0.05,
-                                fuel_l: rc.fuel_l,
-                                drs: rc.drs.is_some(),
-                                drs_open: rc.drs_open,
-                                // (the rig's wheels are FR FL RR RL)
-                                slip: [slip(1), slip(0), slip(3), slip(2)],
-                            });
+                            fxst.tell = Some(rc.tell());
                             fxst.tyre_bar = rc.tyre_psi().map(|p| p.map(|x| x / 14.5038));
                         }
                         fxst.pit_limiter = opts.pits.as_ref().map_or(false, |p| p.limiter);

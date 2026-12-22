@@ -474,7 +474,7 @@ pub fn led_values(fx: Option<&CarFx>, st: &FxState) -> [(f32, [f32; 3]); 26] {
             }
         });
     }
-    let ignition = st.rpm > 0.0 || st.lights > 0;
+    let ignition = st.ignition();
     if ignition {
         // Ignition 1 is the key turned and the engine not yet running (the
         // sound's ignition input goes 0, 1, 2 likewise): the lamp test. The
@@ -521,6 +521,9 @@ pub fn led_values(fx: Option<&CarFx>, st: &FxState) -> [(f32, [f32; 3]); 26] {
     let g = (st.gear + 1).max(0) as usize;
     if ignition {
         for l in sys.group(LED_GEARBOX, g) { set(l, true); }
+    }
+    if ignition {
+        for l in sys.group(LED_PERF_MODE, st.tell.map_or(0, |t| t.perf_mode)) { set(l, true); }
     }
     if let Some(t) = st.tell.filter(|_| ignition) {
         for (group, on) in [(LED_ABS, t.abs_act), (LED_TC, t.tc_act), (LED_ABS_OFF, t.abs_off), (LED_TC_OFF, t.tc_off),

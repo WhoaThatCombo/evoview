@@ -2206,6 +2206,54 @@ impl RigCar {
         Some([p(1)?, p(0)?, p(3)?, p(2)?])
     }
 
+    /// What the car's own lamps and dash screens show.
+    pub fn tell(&self) -> crate::fxstate::Tell {
+        // (the rig's wheels are FR FL RR RL, the dash's LF RF LR RR)
+        const LF: [usize; 4] = [1, 0, 3, 2];
+        let g = self.rot().inverse() * self.acc_prev / 9.81;
+        let f = self.forward();
+        let boost_max: f32 = self.phys.turbos.iter().map(|t| t.max_boost.min(t.wastegate.max(0.01))).sum();
+        // the full-throttle curve's best power
+        let peak = self.phys.torque.iter().map(|(n, t)| n * t / 7127.0).fold(0.0, f32::max);
+        let all = |v: [Option<f32>; 4]| Some([v[0]?, v[1]?, v[2]?, v[3]?]);
+        crate::fxstate::Tell {
+            engine_live: self.engine_live(),
+            ignition: self.ign_on,
+            has_abs: self.abs.is_some(),
+            has_tc: self.tc.is_some(),
+            abs_act: self.abs_on && self.abs.as_ref().map_or(false, |a| a.active),
+            tc_act: self.tc_on && self.tc_cut() < 0.999,
+            abs_off: self.abs.as_ref().map_or(false, |a| !self.abs_on || a.level == 0),
+            tc_off: self.tc.as_ref().map_or(false, |t| !self.tc_on || t.level == 0),
+            launch: self.sound_engine().2,
+            handbrake: self.hb > 0.05,
+            fuel_l: self.fuel_l,
+            drs: self.drs.is_some(),
+            drs_open: self.drs_open,
+            slip: LF.map(|k| if self.c[k].on_ground { self.c[k].sr } else { 0.0 }),
+            rpm_limit: self.limiter_rpm(),
+            fuel_start: self.fuel0,
+            fuel_max: 0.0,
+            torque: self.torque.max(0.0),
+            torque_max: self.peak_torque,
+            bhp_max: peak * if peak > 0.0 { (self.peak_torque / self.phys.torque.iter().map(|t| t.1).fold(1.0, f32::max)).max(1.0) } else { 0.0 },
+            water_c: None,
+            perf_mode: self.phys.perf_mode,
+            gears: self.phys.gears.len(),
+            g: [g.x, g.y, g.z],
+            boost: self.turbo_boost,
+            boost_max,
+            steer_deg: -(self.steer.to_degrees() * self.steer_ratio),
+            steer: if self.max_steer > 0.0 { -self.steer / self.max_steer } else { 0.0 },
+            compass: f.x.atan2(-f.z).to_degrees().rem_euclid(360.0),
+            km: 0.0,
+            tyre_c: all(LF.map(|k| self.therm[k].as_ref().map(|t| t.core as f32))),
+            disc_c: all(LF.map(|k| self.brake_heat[k].as_ref().map(|h| h.1.t as f32))),
+            ers_charge: self.ers.as_ref().map_or(0.0, |e| if e.capacity > 0.0 { e.charge / e.capacity } else { e.charge }.clamp(0.0, 1.0)),
+            ers_power: self.ers.as_ref().map_or(0.0, |e| if self.ers_coast.abs() > 1.0 { -1.0 } else { e.out.clamp(0.0, 1.0) }),
+        }
+    }
+
     /// TC's throttle multiplier this step (1 = no cut).
     pub fn tc_cut(&self) -> f32 {
         self.tc_mult
