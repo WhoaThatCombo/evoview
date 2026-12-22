@@ -296,6 +296,28 @@ pub mod curves {
     pub const N1_MIN: Curve = Curve(&[
         (0.0, 0.2), (65.0, 0.2), (75.0, 1.2), (100.0, 1.6), (264.0, 1.6), (279.0, 1.2), (294.0, 0.2), (360.0, 0.2),
     ]);
+    /// natural1/white_balance, tint, master_gamma_4 and master_gain_4 (their
+    /// w; x, y and z are 1 throughout) over the sun angle
+    pub const N1_WB: Curve = Curve(&[
+        (0.0, 0.0), (86.5, 0.0), (90.0, -40.0), (100.0, -50.0), (110.0, -50.0), (260.0, -50.0),
+        (263.0, -15.0), (265.0, -5.0), (270.0, 0.0), (360.0, 0.0),
+    ]);
+    pub const N1_TINT: Curve = Curve(&[
+        (0.0, 0.0), (74.2449, -0.2029), (84.7462, -9.5507), (93.1956, -8.1425), (98.0, -4.4768),
+        (104.806, 0.0), (262.0, 0.0), (266.0, 60.0), (269.0, 0.0), (360.0, 0.0),
+    ]);
+    pub const N1_GAMMA: Curve = Curve(&[
+        (0.0, 0.85), (80.0, 1.0), (90.0, 1.3), (115.0, 1.2), (245.0, 1.2), (270.0, 1.3), (280.0, 1.0),
+        (358.558, 0.85),
+    ]);
+    pub const N1_GAIN: Curve = Curve(&[
+        (0.0, 1.0), (90.0, 1.0), (115.0, 1.3), (245.0, 1.3), (270.0, 1.0), (360.0, 1.0),
+    ]);
+    /// natural1/add_*_by_gloominess (the weather's 0..1)
+    pub const N1_WB_GLOOM: Curve = Curve(&[(0.0, 0.0), (0.5, 0.0), (0.7, -35.0), (1.0, -25.0)]);
+    pub const N1_CONTRAST_GLOOM: Curve = Curve(&[(0.0, 0.0), (0.7, 0.2), (1.0, 0.5)]);
+    pub const N1_GAMMA_GLOOM: Curve = Curve(&[(0.0, 0.0), (0.5, 0.0), (1.0, 0.2)]);
+    pub const N1_SHADOW_GAIN_GLOOM: Curve = Curve(&[(0.0, 0.0), (0.7, -0.1), (1.0, -0.2)]);
     /// natural6/white_balance, tint (editor units, as grade::Preset)
     pub const WB_TEMP: Curve = Curve(&[
         (0.0, 0.0), (70.0, 0.0), (86.5, -10.0), (90.0, -30.0), (260.0, -30.0), (270.0, -30.0),

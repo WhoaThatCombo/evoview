@@ -137,6 +137,9 @@ pub struct Materials {
     pub brdf_view: wgpu::TextureView,
     /// The game's grading LUT (studio + outdoor stacked in z), see grade.rs.
     pub lut_view: wgpu::TextureView,
+    pub lut_tex: wgpu::Texture,
+    /// the grade its track half was baked with (grade::follow_sky)
+    pub lut_grade: Option<crate::grade::GameGrade>,
     /// Per bind group: the uniform buffer, its current contents and where the
     /// emissive part comes from, so the light state (H) can be rewritten in
     /// place without rebuilding anything.
@@ -2365,10 +2368,11 @@ impl Materials {
                 ..Default::default()
             });
             let flat = tiny(wgpu::TextureDimension::D2, 1).create_view(&Default::default());
-            let lut_view = tiny(wgpu::TextureDimension::D3, 1).create_view(&Default::default());
+            let lut_tex = tiny(wgpu::TextureDimension::D3, 1);
+            let lut_view = lut_tex.create_view(&Default::default());
             let env_samp = device.create_sampler(&Default::default());
             return Materials { layout, groups, by_name, by_path, fallback, ground, blend,
-                               env_view, env_samp, has_env: false, brdf_view: flat, lut_view,
+                               env_view, env_samp, has_env: false, brdf_view: flat, lut_view, lut_tex, lut_grade: None,
                                buffers, uniforms, light_srcs, light_state, dash_targets,
                                textures: TexCache::default() };
         }
@@ -2402,9 +2406,9 @@ impl Materials {
             ..Default::default()
         });
         let brdf_view = upload_brdf(device, queue, car.brdf.as_ref());
+        let (lut_tex, lut_view) = crate::grade::upload(device, queue);
         Materials { layout, groups, by_name, by_path, fallback, ground, blend,
-                    env_view, env_samp, has_env, brdf_view,
-                    lut_view: crate::grade::upload(device, queue),
+                    env_view, env_samp, has_env, brdf_view, lut_view, lut_tex, lut_grade: None,
                     buffers, uniforms, light_srcs, light_state, dash_targets,
                     textures: TexCache::default() }
     }

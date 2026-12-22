@@ -7,6 +7,13 @@
 `src/freeroam.rs`, `src/trackdrive.rs`, `src/main.rs`, `src/hud.rs`,
 `src/cluster.rs`, `src/aids.rs`, `src/laps.rs`.
 
+- The colour grade follows the sun: the game's white balance, tint, gamma and
+  gain curves re-bake the grading LUT as the time of day moves (it was fixed at
+  13:00). Dusk is lighter and violet instead of brown-black, nights are blue.
+  Rain adds the game's gloomy-weather terms (cooler, more contrast).
+- Grass lit from behind uses the game's own formula: the pigmented colour is
+  clamped, so verges no longer turn into flat yellow patches in the afternoon.
+- Driving panels are more opaque, readable over bright clouds.
 - Eifel has no racing line, so the car started at 0,0,0: on a roof. It now
   starts at the first place of the game's own freeroam_spawns.table (the
   Touristenfahrten car park), free roam is on there by itself, and Esc >

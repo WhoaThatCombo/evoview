@@ -5846,6 +5846,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             fxst.smoke = smoke_was + (want - smoke_was) * (dt * 6.0).min(1.0);
                         }
                         cam_u.fx = crate::lights::fx_block(car_fx.as_deref(), &fxst, opts.start_fly);
+                        crate::grade::follow_sky(&queue, &materials.lut_tex, &mut materials.lut_grade);
                         if let (Some(t), Some(td)) = (track.as_ref(), opts.track_drive.as_ref()) {
                             // the track's lamps on the car, the car's headlights on the track
                             let m = td.matrices().0;

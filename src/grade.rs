@@ -432,6 +432,85 @@ pub const GAME_NATURAL_NOON: GameGrade = GameGrade {
     min_highlights: 0.5,
 };
 
+/// The game's white balance (exe 20260909 0x1421c7530, UE's): the white at
+/// `temp`, `tint` against its reference (0.31271, 0.32902), as gains in the
+/// CAT02 LMS space.
+fn game_wb(temp: f32, tint: f32) -> [f32; 3] {
+    let lms = |x: f32, y: f32| {
+        let (u, w) = (x / y, (1.0 - x - y) / y);
+        [
+            0.7328 * u + 0.4296 - 0.1624 * w,
+            -0.7036 * u + 1.6975 + 0.0061 * w,
+            0.003 * u + 0.0136 + 0.9834 * w,
+        ]
+    };
+    let x = 0.31271 - temp / 60.0 * 0.05;
+    let y = 2.87 * x - 3.0 * x * x - 0.275_095_07 + tint / 60.0 * 0.05;
+    let (a, b) = (lms(0.31271, 0.32902), lms(x, y));
+    [a[0] / b[0], a[1] / b[1], a[2] / b[2]]
+}
+
+/// The game's grade with the sun at `angle` (sky::Sky::angle) under weather
+/// of this gloominess: the natural1 preset's curves on the captured noon.
+pub fn game_grade_at(angle: f32, gloom: f32) -> GameGrade {
+    use crate::sky::curves as c;
+    let gam = c::N1_GAMMA.at(angle) + c::N1_GAMMA_GLOOM.at(gloom);
+    let gain = c::N1_GAIN.at(angle);
+    let con = 1.0 + c::N1_CONTRAST_GLOOM.at(gloom);
+    let range = |g: f32, k: f32| GameRange { con: [con; 3], ..grange(0.92, gam * g, gain * k) };
+    GameGrade {
+        shadows: range(0.95, 1.0 + c::N1_SHADOW_GAIN_GLOOM.at(gloom)),
+        mid: range(0.97, 1.2),
+        high: range(1.0, 1.0),
+        wb: game_wb(c::N1_WB.at(angle) + c::N1_WB_GLOOM.at(gloom), c::N1_TINT.at(angle)),
+        ..GAME_NATURAL_NOON
+    }
+}
+
+/// The track half of the LUT: the game's grade.
+fn bake_game(g: &GameGrade) -> Vec<u8> {
+    let mut out = Vec::with_capacity((EDGE * EDGE * EDGE) as usize * 8);
+    for b in 0..EDGE {
+        for gr in 0..EDGE {
+            for r in 0..EDGE {
+                // linear, like ours: the game writes its swapchain through an
+                // sRGB view (its UNORM bytes = sRGB-encode(LUT); checked on
+                // the Imola capture to 0.14 of a level on average)
+                let c = grade_game(g, [texel_to_linear(r), texel_to_linear(gr), texel_to_linear(b)]);
+                for v in [c[0], c[1], c[2], 1.0] {
+                    out.extend_from_slice(&f16_bits(v).to_le_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Re-bake the track half when the sun or the weather has moved enough to
+/// show (call once a frame; `last` is the caller's memory of the last bake).
+pub fn follow_sky(queue: &wgpu::Queue, lut: &wgpu::Texture, last: &mut Option<GameGrade>) {
+    if !track_uses_game_grade() || !crate::sky::active() || lut.depth_or_array_layers() != EDGE * 2 {
+        return;
+    }
+    let g = game_grade_at(crate::sky::now().angle, crate::rain::gloominess());
+    let near = |a: f32, b: f32| (a - b).abs() < 0.002;
+    if last.as_ref().is_some_and(|l| {
+        near(l.high.gam[0], g.high.gam[0]) && near(l.high.gain[0], g.high.gain[0]) && near(l.high.con[0], g.high.con[0])
+            && (0..3).all(|i| near(l.wb[i], g.wb[i]))
+    }) {
+        return;
+    }
+    let mut at = lut.as_image_copy();
+    at.origin.z = EDGE;
+    queue.write_texture(
+        at,
+        &bake_game(&g),
+        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(EDGE * 8), rows_per_image: Some(EDGE) },
+        wgpu::Extent3d { width: EDGE, height: EDGE, depth_or_array_layers: EDGE },
+    );
+    *last = Some(g);
+}
+
 fn game_correct(c: [f32; 3], luma: f32, r: &GameRange) -> [f32; 3] {
     let mut o = [0.0f32; 3];
     for i in 0..3 {
@@ -536,18 +615,14 @@ pub fn bake_pair(studio: &Preset, outdoor: &Preset) -> Vec<u8> {
     let mut out = Vec::with_capacity(n * n * n * 2 * 8);
     let game = track_uses_game_grade();
     for (half, p) in [studio, outdoor].into_iter().enumerate() {
+        if half == 1 && game {
+            out.extend(bake_game(&GAME_NATURAL_NOON));
+            continue;
+        }
         for b in 0..EDGE {
             for g in 0..EDGE {
                 for r in 0..EDGE {
-                    let lin = [texel_to_linear(r), texel_to_linear(g), texel_to_linear(b)];
-                    let c = if half == 1 && game {
-                        // linear, like ours: the game writes its swapchain through an
-                        // sRGB view (its UNORM bytes = sRGB-encode(LUT); checked on
-                        // the Imola capture to 0.14 of a level on average)
-                        grade_game(&GAME_NATURAL_NOON, lin)
-                    } else {
-                        grade(p, lin)
-                    };
+                    let c = grade(p, [texel_to_linear(r), texel_to_linear(g), texel_to_linear(b)]);
                     for v in [c[0], c[1], c[2], 1.0] {
                         out.extend_from_slice(&f16_bits(v).to_le_bytes());
                     }
@@ -590,7 +665,7 @@ pub fn presets() -> (Preset, Preset) {
     (s, pick("EVOVIEW_GRADE_TRACK", by_name("vivid").unwrap()))  // "game": bake_pair
 }
 
-pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgpu::TextureView) {
     let (s, o) = presets();
     let data = bake_pair(&s, &o);
     let size = wgpu::Extent3d { width: EDGE, height: EDGE, depth_or_array_layers: EDGE * 2 };
@@ -619,7 +694,8 @@ pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
         },
         size,
     );
-    tex.create_view(&Default::default())
+    let view = tex.create_view(&Default::default());
+    (tex, view)
 }
 
 /// Exposure multipliers (studio, outdoor), applied before the LUT.
@@ -754,6 +830,21 @@ mod tests {
         ([31, 31, 0], [1.0, 1.0, 0.99958]),
         ([2, 9, 5], [0.000821564, 0.0156969, 0.00295027]),
     ];
+    /// The curves reproduce the captured cbuffer (Imola 13:00, zenith 41.04)
+    /// and the drift track's master gamma (zenith 35.5); evenings go bluer.
+    #[test]
+    fn game_grade_follows_the_sun() {
+        let (g, n) = (game_grade_at(41.04, 0.0), GAME_NATURAL_NOON);
+        for (a, b) in [(&g.shadows, &n.shadows), (&g.mid, &n.mid), (&g.high, &n.high)] {
+            assert!((a.gam[0] - b.gam[0]).abs() < 1e-4 && a.gain == b.gain && a.con == b.con, "{a:?} {b:?}");
+        }
+        // (the tint curve read as straight lines gives -0.11 here, the game 0)
+        assert!(g.wb.iter().zip(n.wb).all(|(a, b)| (a - b).abs() < 1e-3), "{:?}", g.wb);
+        assert!((game_grade_at(35.5, 0.0).high.gam[0] - 0.917).abs() < 1e-3);
+        let dusk = game_grade_at(95.0, 0.0).wb;
+        assert!(dusk[2] > 1.2 && dusk[0] < 1.0, "{dusk:?}");
+    }
+
     /// Texels of the game's LUT builder (evocap dxil_run on the captured
     /// lutParam, exe shader 0x515f790): (index, rgb) on the game's shaper.
     #[test]

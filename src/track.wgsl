@@ -1528,6 +1528,10 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             tint = pig * 2.0;
         }
         s.sss = textureSample(t_blue, s_wrap, buv).rgb * mat.blue.rgb * tint;
+        // the pigmented colour is clamped: Subsurface_Color goes past 10
+        if (mat.extra.x > 0.5) {
+            s.sss = min(s.sss, vec3<f32>(1.0));
+        }
     }
     if (mat.flags.x > 0.5) {
         s.n_ts = unpack_normal(textureSample(t_base_n, s_wrap, buv));
@@ -2122,12 +2126,13 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         color = (s.albedo * fd + d_ggx * vis * f * mat.extra.z * ks) * nol * sun_e * shadow * ms;
         // Grass subsurface (lift 0350dcb0): the sun through the blades, a
         // lobe exp(power (v.-l - 1)) round the sun seen through them, half
-        // of it, over pi, in the sun's shadow and the blade's AO
+        // of it, over pi, in the sun's shadow
         if (dot(s.sss, s.sss) > 0.0) {
             let back = exp(mat.layer_rough.w * (clamp(dot(v, -l), 0.0, 1.0) - 1.0));
             // Subsurface_ShadowFactor: light still crosses a shaded canopy
             let sh = max(shadow, mat.layer_rough.z * 0.55 * s.ao);
-            color += s.sss * sun_e * (0.5 / PI) * back * sh * s.ao;
+            let amt = mat.blue.w - 1.0;
+            color += s.sss * sun_e * (0.5 / PI) * back * sh * amt * mix(clamp(nol_raw, 0.0, 1.0), 1.0, amt);
         }
 
         // ambient: irradiance volumes, or a sky/ground hemisphere without them

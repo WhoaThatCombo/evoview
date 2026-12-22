@@ -1735,13 +1735,13 @@ impl TrackMatUniform {
         // blades, a lobe exp(Subsurface_Power (v.-l - 1)) round the sun seen
         // through them, in SubsurfaceColorMap x Subsurface_Color x Amount.
         // Carried in the blue layer (grass has no splat layers): rgb colour,
-        // w on; layer_rough.w the power.
+        // w 1 + amount; layer_rough.w the power.
         // (also the Subsurface shader's foliage: trees light up from behind;
         // its Subsurface_ShadowFactor keeps part of it in the canopy's shade)
         if (pigment || shader == "subsurface") && p("Subsurface_Amount", 0.0) > 0.0 && s.blue.is_some() && s.splat.is_none() {
             let sc = m.color(&["Subsurface_Color"], [1.0, 1.0, 1.0, 1.0]);
-            let a = p("Subsurface_Amount", 1.0);
-            u.blue = [sc[0] * a, sc[1] * a, sc[2] * a, 1.0];
+            // w: 1 + the amount
+            u.blue = [sc[0], sc[1], sc[2], 1.0 + p("Subsurface_Amount", 1.0).clamp(0.0, 1.0)];
             u.layer_rough[2] = p("Subsurface_ShadowFactor", 0.0).clamp(0.0, 1.0);
             u.layer_rough[3] = p("Subsurface_Power", 3.0).max(0.1);
         }

@@ -92,7 +92,7 @@ pub mod theme {
     pub fn panel(a: f32) -> [f32; 4] { hex(0x222731, a) }
     /// The driving panels' fill: see-through, but dark enough for the text
     /// over a sunlit road (blended in linear light, so it reads lighter).
-    pub fn glass() -> [f32; 4] { hex(0x181c23, 0.72) }
+    pub fn glass() -> [f32; 4] { hex(0x181c23, 0.86) }
     /// Small labels on `glass`.
     pub fn label(a: f32) -> [f32; 4] { hex(0xb9c0ca, a) }
     /// Their size (em, of the screen height).

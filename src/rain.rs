@@ -122,6 +122,12 @@ fn with_water<R>(f: impl FnOnce(&mut water::Water) -> R) -> R {
     f(w)
 }
 
+/// The weather's gloominess: the game's presets run from scattered (0) to
+/// rain (0.7).
+pub fn gloominess() -> f32 {
+    0.7 * (rain() / 0.65).clamp(0.0, 1.0)
+}
+
 /// Advance the track's water by `dt` seconds of the weather set this frame
 /// (set_weather). The first call starts it at the game's preset: a session
 /// that opens in rain has initial_global_wetness 0.45 (gamemodeselection-
