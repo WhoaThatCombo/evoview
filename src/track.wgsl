@@ -156,6 +156,11 @@ struct TrackMat {
     wrap: vec4<f32>,
     // x diffuse GI occlusion, yzw the sun's height on the wrap (track.rs)
     gi: vec4<f32>,
+    // subsurface light in the shade, camera-facing shadow fill and the
+    // trees' colour variants (track.rs)
+    sss: vec4<f32>,
+    scf: vec4<f32>,
+    vars: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -238,8 +243,10 @@ struct VsOut {
     @location(4) color: vec4<f32>,
     @location(5) uv1: vec2<f32>,
     // x = distance of the instance origin from the eye (grass fade)
+    // w = trees: height in the mesh's bounds, remapped (Height_Remap*)
     @location(6) inst: vec4<f32>,
-    // free-roam traffic: the car's body colour (rgb, w 1), w 0 = none
+    // free-roam traffic: the car's body colour (rgb, w 1), w 0 = none;
+    // trees: this one's colour variant
     @location(7) @interpolate(flat) tint: vec4<f32>,
     // free-roam traffic lamps (traffic_lamp): x FrontLights, y BackLights,
     // z indicator sides lit (1 B > 0.5, 2 the others), w 1 = any lit
@@ -255,17 +262,22 @@ fn wind_ch(c: vec4<f32>, ch: f32, k: f32) -> f32 {
     return c.r * k;
 }
 
+/// The vertex's height inside the mesh's bounds, optionally remapped.
+fn mesh_height(in: VsIn) -> f32 {
+    let hh = clamp((in.position.y - in.facing.z) / max(in.facing.w - in.facing.z, 0.001), 0.0, 1.0);
+    if (mat.wind2.w > mat.wind2.z) {
+        return clamp((hh - mat.wind2.z) / (mat.wind2.w - mat.wind2.z), 0.0, 1.0);
+    }
+    return hh;
+}
+
 fn wind_offset(in: VsIn, pos: vec3<f32>, t: f32) -> vec3<f32> {
     // the engine stores colour / 255; the masks are 0 / 1 bytes
     let col = clamp(in.color * 255.0, vec4<f32>(0.0), vec4<f32>(1.0));
     let weight = wind_ch(col, mat.wind0.x, mat.wind0.y);
     let phase = wind_ch(col, mat.wind0.z, mat.wind0.w);
     let flut = wind_ch(col, mat.wind1.x, mat.wind1.y);
-    // height inside the mesh's bounds, optionally remapped
-    var hh = clamp((in.position.y - in.facing.z) / max(in.facing.w - in.facing.z, 0.001), 0.0, 1.0);
-    if (mat.wind2.w > mat.wind2.z) {
-        hh = clamp((hh - mat.wind2.z) / (mat.wind2.w - mat.wind2.z), 0.0, 1.0);
-    }
+    let hh = mesh_height(in);
     let hk = mat.wind2.x * (hh - 1.0) + 1.0;
     let w_main = hk * weight;
     let w_flut = hk * flut;
@@ -428,6 +440,14 @@ fn vs_common(in: VsIn) -> VsOut {
     // and with it front_facing, inside out)
     let hand = select(-1.0, 1.0, dot(cross(in.inst0.xyz, in.inst1.xyz), in.inst2.xyz) >= 0.0);
     out.inst = vec4<f32>(length(in.inst3.xyz - frame.eye.xyz), in.inst0.w, hand, 0.0);
+    if (mat.gi.w > 0.5) {
+        out.inst.w = mesh_height(in);
+        // the game picks by the instance's number (% 8); ours are culled and
+        // sorted, so by where the tree stands: the same in every LOD
+        let q = vec2<i32>(floor(in.inst3.xz * 4.0));
+        let h = (bitcast<u32>(q.x) * 73856093u) ^ (bitcast<u32>(q.y) * 19349663u);
+        out.tint = vec4<f32>(mat.vars[(h ^ (h >> 15u)) & 7u].rgb, 0.0);
+    }
     // free-roam traffic (render.rs): the body colour in instance row 18/19,
     // z = 1 + r, w = g and b in 12 bits each (TrafficVehicleMaterial only,
     // extra.w bit 7: elsewhere those floats are the wind's)
@@ -1441,6 +1461,8 @@ struct Surface {
     // Grass subsurface colour (SubsurfaceColorMap x Subsurface_Color x the
     // ground pigment); zero elsewhere
     sss: vec3<f32>,
+    // Subsurface_Amount here
+    sss_amt: f32,
     // LightWrap, blended over the layers, before the sun's height
     wrap: f32,
 };
@@ -1527,6 +1549,9 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             pig = textureSampleLevel(t_pigment, s_clamp, puv, 0.0).rgb;
         }
         s.albedo = min(s.albedo * pig, vec3<f32>(1.0));
+    } else if (mat.gi.w > 0.5) {
+        // a tree's own colour variant
+        s.albedo = min(s.albedo * mix(vec3<f32>(1.0), in.tint.rgb, mat.scf.w), vec3<f32>(1.0));
     }
     // the subsurface map rides in the blue layer slot (track.rs): grass
     // tinted by the ground pigment, foliage as it is
@@ -1541,9 +1566,14 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             }
             tint = mix(vec3<f32>(1.0), pig, mat.extra.y);
         }
-        s.sss = textureSample(t_blue, s_wrap, buv).rgb * mat.blue.rgb * tint;
+        if (mat.extra.x < 0.5 && mat.gi.w > 0.5) {
+            tint = mix(vec3<f32>(1.0), in.tint.rgb, mat.extra.y);
+        }
+        let sm = textureSample(t_blue, s_wrap, buv);
+        s.sss = sm.rgb * mat.blue.rgb * tint;
+        s.sss_amt = clamp((mat.blue.w - 1.0) * select(1.0, sm.a, mat.layer_rough.x > 0.5), 0.0, 1.0);
         // the pigmented colour is clamped: Subsurface_Color goes past 10
-        if (mat.extra.x > 0.5) {
+        if (mat.gi.w > 0.5) {
             s.sss = min(s.sss, vec3<f32>(1.0));
         }
     }
@@ -1723,7 +1753,9 @@ fn env_brdf(f0: vec3<f32>, rough: f32, n_dot_v: f32) -> vec3<f32> {
     let r = vec4<f32>(rough) * c0 + c1;
     let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
     let ab = vec2<f32>(-1.04, 1.04) * a004 + vec2<f32>(r.z, r.w);
-    return f0 * ab.x + vec3<f32>(ab.y);
+    // f90 as the game: sat(50 F0) - Reflectance 0.1-0.15 foliage has hardly
+    // any edge reflection (it laid a grey-blue veil over every tree)
+    return f0 * ab.x + vec3<f32>(ab.y * clamp(50.0 * f0.g, 0.0, 1.0));
 }
 
 /// Shadow casting for cutout materials: depth only, with the alpha test, so
@@ -2190,7 +2222,14 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
                           + nov * sqrt(nol * nol * (1.0 - a2) + a2), 1e-5);
         let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - voh, 5.0);
         // the map's shadows, and the cumulus deck's on the ground
-        var shadow = sun_shadow(in.world, ng) * cloud_shadow_at(in.world);
+        let cloud = cloud_shadow_at(in.world);
+        var shadow = sun_shadow(in.world, ng) * cloud;
+        // ShadowCameraFacing (card tree lines): less shade on what is seen
+        // against the sun's side
+        if (mat.scf.x > 0.0) {
+            let fill = pow(max(s.ao, 1e-4), mat.scf.z) * clamp(clamp(1.0 + dot(v, l), 0.0, 1.0) * mat.scf.x, 0.0, 1.0);
+            shadow = min(shadow + min(fill, mat.scf.y) * cloud, 1.0);
+        }
         // ac1: ksTree cards (track.rs bit 8): shadows only part-darken them
         if ((u32(mat.extra.w + 0.5) & 256u) != 0u) {
             shadow = max(shadow, 0.65);
@@ -2203,10 +2242,13 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         // of it, over pi, in the sun's shadow
         if (dot(s.sss, s.sss) > 0.0) {
             let back = exp(mat.layer_rough.w * (clamp(dot(v, -l), 0.0, 1.0) - 1.0));
-            // Subsurface_ShadowFactor: light still crosses a shaded canopy
-            let sh = max(shadow, mat.layer_rough.z * 0.55 * s.ao);
-            let amt = mat.blue.w - 1.0;
-            color += s.sss * sun_e * (0.5 / PI) * back * sh * amt * mix(nol, 1.0, amt);
+            // Subsurface_ShadowFactor: light still crosses a shaded canopy,
+            // the more the higher in it and the less occluded - from behind,
+            // and as a fill of half the colour wherever the sun is blocked
+            let reach = (mat.sss.y * (in.inst.w - 1.0) + 1.0) * mat.sss.x * clamp((s.ao + mat.sss.w) * mat.sss.z, 0.0, 1.0) * cloud;
+            let amt = s.sss_amt;
+            color += sun_e / PI * amt * (s.sss * 0.5 * back * max(shadow, reach) * mix(nol, 1.0, amt)
+                                         + (s.albedo * 0.5 + 0.005) * max(1.0 - shadow, 0.1) * reach);
         }
 
         // ambient: irradiance volumes, or a sky/ground hemisphere without them

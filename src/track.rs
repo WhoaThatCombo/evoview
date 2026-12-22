@@ -1321,6 +1321,14 @@ pub struct TrackMatUniform {
     /// wrap (SunElevationParams_*): wrap x (y x curve + z), w which curve
     /// (1 = grass and foliage, 0 = surfaces)
     pub gi: [f32; 4],
+    /// Subsurface light in the shade: x ShadowFactor, y HeightShadowFactor,
+    /// zw AmbientOcclusionIntensity / Offset
+    pub sss: [f32; 4],
+    /// ShadowCameraFacing_*: x intensity (0 = off), y max, z power;
+    /// w Pigment_BaseColorIntensity of the tree colours below
+    pub scf: [f32; 4],
+    /// Pigment_ColorVar0..7: each tree of a kind takes one
+    pub vars: [[f32; 4]; 8],
 }
 
 /// DynamicTrack's Wetness_* / Water_* for track.wgsl road_wet: 0 porosity,
@@ -1506,12 +1514,17 @@ impl TrackMatUniform {
         // ⚠ Only the Grass shader: props (crowd, seats, trucks) also carry
         // Pigment_Enable, but there it means a per-object colour mask.
         let pigment = p("Pigment_Enable", 0.0) > 0.5 && shader == "grass";
+        // the game's tree shaders (AC1's trees come under a shader of ours)
+        let foliage = matches!(shader.as_str(), "subsurface" | "crossimpostor" | "impostor") && p("ac1", 0.0) < 0.5;
         let tint = if pigment {
             // Grass cards are grey; Basecolor (~2) x the pigment map gives the
             // ground's own colour.
             // (⚠ a colour, not a number: read as one it was missing, so 1,
             // and every tuft was half as bright as the ground around it)
             m.color(&["Basecolor"], [1.0; 4])
+        } else if foliage && s.base.is_some() {
+            // (Fence and foliage of other shaders: see above)
+            if p("Modulation_BaseColor", 0.0) > 0.5 { m.color(&["Basecolor"], [1.0; 4]) } else { [1.0; 4] }
         } else if kind == 3.0 && s.base.is_some() {
             [1.0, 1.0, 1.0, 1.0]
         } else {
@@ -1730,7 +1743,7 @@ impl TrackMatUniform {
             || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface"));
         u.extra = [
             if pigment { 1.0 } else { 0.0 },
-            p("Pigment_SubsurfaceIntensity", 1.0).clamp(0.0, 1.0),
+            if pigment || foliage { p("Pigment_SubsurfaceIntensity", 0.0).clamp(0.0, 1.0) } else { 0.0 },
             p("SpecularScale", 1.0).clamp(0.0, 2.0),
             // bit 0 Splatmap_MultiplyBaseColor: the layers' colours are
             // multiplied, not averaged (Sebring's concrete, whose cracks
@@ -1772,7 +1785,7 @@ impl TrackMatUniform {
         // SunElevationParams scale it by a curve over the sun's height (lifts
         // 0377ca30, 0350dcb0, 0358d6d0, 037b7fa0). ⚠ AC1 cards and foliage
         // of other shaders keep evoview's 0.5.
-        let one = matches!(shader.as_str(), "grass" | "subsurface");
+        let one = foliage || shader == "grass";
         let own = one || shader.starts_with("uber") || shader == "fence" || shader.starts_with("dynamictrack");
         u.wrap = if own && !ac1 {
             let l = |n: &str| p(n, 0.0).clamp(0.0, 1.0);
@@ -1817,14 +1830,32 @@ impl TrackMatUniform {
         // through them, in SubsurfaceColorMap x Subsurface_Color x Amount.
         // Carried in the blue layer (grass has no splat layers): rgb colour,
         // w 1 + amount; layer_rough.w the power.
-        // (also the Subsurface shader's foliage: trees light up from behind;
-        // its Subsurface_ShadowFactor keeps part of it in the canopy's shade)
-        if (pigment || shader == "subsurface") && p("Subsurface_Amount", 0.0) > 0.0 && s.blue.is_some() && s.splat.is_none() {
-            let sc = m.color(&["Subsurface_Color"], [1.0, 1.0, 1.0, 1.0]);
-            // w: 1 + the amount
-            u.blue = [sc[0], sc[1], sc[2], 1.0 + p("Subsurface_Amount", 1.0).clamp(0.0, 1.0)];
-            u.layer_rough[2] = p("Subsurface_ShadowFactor", 0.0).clamp(0.0, 1.0);
+        // (also the trees' shaders, lifts 0350dcb0 / 03549950: they light up
+        // from behind, and Subsurface_ShadowFactor of the sun still reaches
+        // the canopy's shade)
+        u.vars = [[1.0; 4]; 8];
+        if foliage && p("Pigment_Enable", 0.0) > 0.5 {
+            for (i, v) in u.vars.iter_mut().enumerate() {
+                *v = m.color(&[&format!("Pigment_ColorVar{i}")], [0.0; 4]);
+            }
+        }
+        u.scf[3] = if foliage { p("Pigment_BaseColorIntensity", 0.0).clamp(0.0, 1.0) } else { 0.0 };
+        if (pigment || shader == "subsurface" || foliage) && p("Subsurface_Amount", 0.0) > 0.0 && s.blue.is_some() && s.splat.is_none() {
+            let sc = if foliage && p("Modulation_Subsurface", 0.0) < 0.5 { [1.0; 4] }
+                else { m.color(&["Subsurface_Color"], [1.0, 1.0, 1.0, 1.0]) };
+            // w: 1 + the amount; layer_rough.x: the amount is x the map's alpha
+            u.blue = [sc[0], sc[1], sc[2], 1.0 + p("Subsurface_Amount", 1.0).max(0.0)];
+            u.layer_rough[0] = if p("Subsurface_AmountInTextureAlpha", 0.0) > 0.5 { 1.0 } else { 0.0 };
             u.layer_rough[3] = p("Subsurface_Power", 3.0).max(0.1);
+            let ao = foliage && p("Subsurface_UseAmbientOcclusion", 0.0) > 0.5;
+            u.sss = [p("Subsurface_ShadowFactor", 0.0).clamp(0.0, 1.0),
+                     if foliage { p("Subsurface_HeightShadowFactor", 0.0) } else { 0.0 },
+                     if ao { p("Subsurface_AmbientOcclusionIntensity", 0.0) } else { 1.0 },
+                     if ao { p("Subsurface_AmbientOcclusionOffset", 0.0) } else { 1.0 }];
+        }
+        if foliage && p("ShadowCameraFacing_Enable", 0.0) > 0.5 {
+            u.scf = [p("ShadowCameraFacing_Intensity", 0.0).max(0.0), p("ShadowCameraFacing_Max", 0.0).clamp(0.0, 1.0),
+                     p("ShadowCameraFacing_Pow", 1.0), u.scf[3]];
         }
         if s.dt {
             // DynamicTrack, the road shader's own recipe (splat.x = 9 picks
@@ -3089,7 +3120,7 @@ impl TrackRender {
             // the Grass shader's subsurface colour map rides in the unused
             // blue layer slot (track.wgsl grass_sss)
             let mut slots = slots;
-            let sss_shader = m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("grass") || s.eq_ignore_ascii_case("subsurface"));
+            let sss_shader = m.shader.as_deref().map_or(false, |s| ["grass", "subsurface", "crossimpostor", "impostor"].iter().any(|k| s.eq_ignore_ascii_case(k)));
             if sss_shader && slots.splat.is_none() && slots.blue.is_none()
                 && m.params.get("HasSubsurfaceColorMap").map_or(false, |v| *v > 0.5) {
                 slots.blue = m.slot(&["SubsurfaceColorMap"]);
@@ -4588,6 +4619,24 @@ mod tests {
         assert_eq!((u.wrap[0], u.gi), (1.0, [0.0, 1.0, 0.0, 1.0]));
         // cullMode 0: single-sided
         assert_eq!(u.extra[3] as u32 & 48, 16);
+    }
+
+    #[test]
+    fn tree_colours_and_shade() {
+        // Imola's beech
+        let p = [("Pigment_Enable", 1.0), ("Pigment_BaseColorIntensity", 1.0), ("Pigment_SubsurfaceIntensity", 0.5),
+                 ("Modulation_BaseColor", 1.0), ("Subsurface_Amount", 1.0), ("Subsurface_ShadowFactor", 0.4),
+                 ("Subsurface_HeightShadowFactor", 0.9), ("Subsurface_UseAmbientOcclusion", 1.0),
+                 ("Subsurface_AmbientOcclusionIntensity", 0.5), ("Subsurface_AmbientOcclusionOffset", 0.1)];
+        let c: [(&str, &[f32]); 2] = [("Basecolor", &[1.4, 1.5, 1.3]), ("Pigment_ColorVar7", &[0.45, 0.53, 0.4])];
+        let s = Slots { base: Some(0), blue: Some(1), ..Default::default() };
+        let (u, _) = TrackMatUniform::from_entry(&mat("Subsurface", &p, &c), &s, false);
+        assert_eq!((u.base[1], u.extra[1], u.scf[3]), (1.5, 0.5, 1.0));
+        assert_eq!(u.sss, [0.4, 0.9, 0.5, 0.1]);
+        assert_eq!(u.vars[7][..3], [0.45, 0.53, 0.4]);
+        // no colour variants: white, so the shader's pick changes nothing
+        let (u, _) = TrackMatUniform::from_entry(&mat("Subsurface", &p[1..], &c), &s, false);
+        assert_eq!(u.vars, [[1.0; 4]; 8]);
     }
 
     #[test]

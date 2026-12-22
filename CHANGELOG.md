@@ -33,6 +33,23 @@
   blue on top.
 - EVOVIEW_SMOKE=0..1 forces the tyres' smoke while driving too.
 
+### Trees after the game's own shaders
+
+`src/track.wgsl`, `src/track.rs`.
+
+- Each tree of a kind takes one of its material's eight colours
+  (Pigment_ColorVar0..7) and the material's Basecolor: woods were one flat
+  green. ⚠ The game picks by instance number; here by where the tree stands,
+  so it is not the same tree that gets a given colour.
+- Sun still reaches a shaded canopy (Subsurface_ShadowFactor), the more the
+  higher and the less occluded, and card tree lines take less shade when seen
+  against the sun (ShadowCameraFacing). Billboards get the subsurface colour too.
+- Reflectance under 0.35 fades the grazing-angle reflection (f90 = 50 F0):
+  foliage had a grey-blue veil.
+- Against the Imola frame capture the shaded side of the trees and the far
+  tree line are closer than before; the large tree's lit side is now darker
+  than the game's (8-bit green 55 against 67, it was 69).
+
 ### Wet road as the game does it
 
 `src/track.wgsl`, `src/track.rs`, `src/rain.rs`.
