@@ -2,6 +2,19 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Eifel starts somewhere sensible, readable driving panels
+
+`src/freeroam.rs`, `src/trackdrive.rs`, `src/main.rs`, `src/hud.rs`,
+`src/cluster.rs`, `src/aids.rs`, `src/laps.rs`.
+
+- Eifel has no racing line, so the car started at 0,0,0: on a roof. It now
+  starts at the first place of the game's own freeroam_spawns.table (the
+  Touristenfahrten car park), free roam is on there by itself, and Esc >
+  Places lists the table's named places.
+- The cluster, brake / TC / ABS and lap panels are darker with larger, lighter
+  labels: they could not be read over a sunlit road. The handbrake lamp only
+  shows while the handbrake is on.
+
 ### Night: the game's exposure, lamp units and headlights
 
 `src/post.rs`, `src/sky.rs`, `src/track.rs`, `src/track.wgsl`, `src/lights.rs`,

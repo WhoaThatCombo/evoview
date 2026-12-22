@@ -2428,7 +2428,8 @@ pub fn spawn_point(pkg: &std::path::Path, track: &str) -> Option<(Vec3, f32)> {
         let d = b - a;
         return Some((a, d.x.atan2(d.z)));
     }
-    None
+    // free roam's map has no racing line: its first named place
+    crate::freeroam::table(pkg, track).into_iter().next().map(|(_, p, yaw)| (p, yaw))
 }
 
 /// A loose mod track's start: containers/spawnpoints_hotlap.scene (else the

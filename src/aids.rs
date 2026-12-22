@@ -324,17 +324,17 @@ pub fn draw(hud: &mut crate::hud::Hud, rc: &crate::rigcar::RigCar, pop: Option<P
     let h = ch;
     let w = u(0.13);
     let (x, y0) = ((cx - w - u(0.008)).max(0.0), cy);
-    hud.panel(x, y0, w, h, 10.0, t::panel(0.42), t::line(0.45));
+    hud.panel(x, y0, w, h, 10.0, t::glass(), t::line(0.45));
     let pad = 0.013;
     let (ix, iw) = (x + u(pad), w - u(pad) * 2.0);
     let row = (h - pad * 2.0) / 3.0;
-    let (ls, vs) = (0.0105, 0.028);
+    let (ls, vs) = (t::LABEL, 0.027);
     for (i, (k, label)) in labels.iter().enumerate() {
         let y = y0 + pad + row * i as f32;
         if live.map_or(false, |p| p.knob == *k) {
             hud.round_rect(x + u(0.005), y - 0.003, w - u(0.01), row, 6.0, t::panel2(0.85));
         }
-        hud.label(label, ix, y, ls, Weight::Regular, t::dim(1.0));
+        hud.label(label, ix, y, ls, Weight::Regular, t::label(1.0));
         hud.label(&shown(*k), ix, y + hud.line_h(ls) - 0.004, vs, Weight::Semibold, colour(*k, t::fg(1.0)));
     }
     // the split under the bias: front share filled

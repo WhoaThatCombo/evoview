@@ -1183,7 +1183,7 @@ fn mark_col(m: Mark) -> [f32; 4] {
 
 /// The lap panel's box at the top right (the pit sign goes left of it).
 pub fn panel_rect(aspect: f32) -> (f32, f32, f32, f32) {
-    let (w, h) = (0.25 / aspect, 0.2);
+    let (w, h) = (0.25 / aspect, 0.195);
     (1.0 - w - 0.02 / aspect, 0.025, w, h)
 }
 
@@ -1194,16 +1194,16 @@ impl Session {
         let tm = &self.timer;
         let u = |v: f32| v / aspect;
         let (x, y, w, h) = panel_rect(aspect);
-        hud.panel(x, y, w, h, 10.0, t::panel(0.42), t::line(0.45));
+        hud.panel(x, y, w, h, 10.0, t::glass(), t::line(0.45));
         let pad = 0.013;
         let (ix, iy, iw) = (x + u(pad), y + pad, w - u(pad) * 2.0);
-        let ls = 0.0105;
+        let ls = t::LABEL;
         let right = |hud: &mut crate::hud::Hud, s: &str, yy: f32, size: f32, wt: Weight, c: [f32; 4]| {
             let tw = hud.label_w(s, size, wt);
             hud.label(s, ix + iw - tw, yy, size, wt, c);
         };
         // header: the lap, its state
-        hud.label(&format!("Lap {}", tm.lap_no()), ix, iy, ls, Weight::Semibold, t::dim(1.0));
+        hud.label(&format!("Lap {}", tm.lap_no()), ix, iy, ls, Weight::Semibold, t::label(1.0));
         let (state, sc) = if !tm.timing {
             ("Out lap", t::dim(1.0))
         } else if tm.invalid {
@@ -1240,7 +1240,7 @@ impl Session {
             let live = showing_last.is_none() && tm.timing && i == tm.sector;
             let (fill, txt) = match (splits[i], marks[i]) {
                 (Some(_), Some(m)) => (mark_col(m), t::hex(0x15181e, 1.0)),
-                _ => (t::well(if live { 0.9 } else { 0.6 }), t::dim(1.0)),
+                _ => (t::well(if live { 0.9 } else { 0.6 }), t::label(1.0)),
             };
             hud.round_rect(cx, sy, cw, ch, 4.0, fill);
             hud.label(&format!("S{}", i + 1), cx + u(0.005), sy + 0.002, ls, Weight::Regular, txt);
@@ -1252,19 +1252,19 @@ impl Session {
                 }
                 None => "-".into(),
             };
-            hud.label(&v, cx + u(0.005), sy + hud.line_h(ls) - 0.001, ls * 1.15, Weight::Semibold,
+            hud.label(&v, cx + u(0.005), sy + hud.line_h(ls) - 0.001, ls * 1.06, Weight::Semibold,
                       if splits[i].is_some() { txt } else { t::fg(0.9) });
         }
         // last and best
         let ry = sy + ch + 0.008;
         let row = |hud: &mut crate::hud::Hud, yy: f32, label: &str, v: String, c: [f32; 4]| {
-            hud.label(label, ix, yy, ls, Weight::Regular, t::dim(1.0));
-            right(hud, &v, yy - 0.002, ls * 1.35, Weight::Semibold, c);
+            hud.label(label, ix, yy, ls, Weight::Regular, t::label(1.0));
+            right(hud, &v, yy - 0.002, ls * 1.2, Weight::Semibold, c);
         };
         let last = tm.last();
         row(hud, ry, "Last", last.map_or("-".into(), |l| fmt(l.time, 3)),
             last.map_or(t::fg(1.0), |l| if !l.valid { t::red(1.0) } else if tm.pb == Some(l.time) { purple(1.0) } else { t::fg(1.0) }));
-        let lh = hud.line_h(ls * 1.35);
+        let lh = hud.line_h(ls * 1.2);
         row(hud, ry + lh, "Best", tm.best.map_or("-".into(), |b| fmt(b.time, 3)), t::fg(1.0));
         row(hud, ry + lh * 2.0, "Personal best", tm.pb.map_or("-".into(), |b| fmt(b, 3)), purple(1.0));
 

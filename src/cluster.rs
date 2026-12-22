@@ -136,7 +136,7 @@ impl Cluster {
         let (x, y) = (self.x.clamp(0.0, 1.0 - w), self.y.clamp(0.0, 1.0 - h));
         self.rect = (x, y, w, h);
         let dragging = self.drag.is_some();
-        hud.panel(x, y, w, h, 10.0, t::panel(if dragging { 0.7 } else { 0.42 }), t::line(if dragging { 1.0 } else { 0.45 }));
+        hud.panel(x, y, w, h, 10.0, if dragging { t::panel(0.85) } else { t::glass() }, t::line(if dragging { 1.0 } else { 0.45 }));
         let pad = 0.013;
         let (ix, iy, iw, ih) = (x + u(pad), y + pad, w - u(pad) * 2.0, h - pad * 2.0);
 
@@ -163,7 +163,7 @@ impl Cluster {
         let bottom = iy + ih;
 
         // pedals down the right: clutch, brake, throttle, filling upwards
-        let ls = 0.0105;
+        let ls = t::LABEL;
         let pw = u(0.012);
         let pg = u(0.007);
         let pedals: Vec<(f32, [f32; 4], &str)> = if r.aux {
@@ -183,7 +183,7 @@ impl Cluster {
                 hud.round_rect(bx, top + ph * (1.0 - v), pw, ph * v, 2.0, c);
             }
             let lw = hud.label_w(l, ls, Weight::Regular);
-            hud.label(l, bx + (pw - lw) * 0.5, top + ph + 0.002, ls, Weight::Regular, t::dim(1.0));
+            hud.label(l, bx + (pw - lw) * 0.5, top + ph + 0.002, ls, Weight::Regular, t::label(1.0));
         }
 
         // the left column, centred: gear, speed, rpm, the handbrake lamp
@@ -216,16 +216,16 @@ impl Cluster {
         } else {
             unit.to_string()
         };
-        centre(hud, &rs, ry, ls, Weight::Regular, if r.stalled { t::red(1.0) } else { t::dim(1.0) });
-        if !r.aux {
+        centre(hud, &rs, ry, ls, Weight::Regular, if r.stalled { t::red(1.0) } else { t::label(1.0) });
+        // the handbrake lamp, only while it is on
+        if !r.aux || r.handbrake <= 0.05 {
             return;
         }
-        let hb = r.handbrake > 0.05;
         let hh = hud.line_h(ls) + 0.003;
         let hy = bottom - hh;
         let hw = hud.label_w("Handbrake", ls, Weight::Semibold) + u(0.014);
-        hud.round_rect(ix + (cw - hw) * 0.5, hy, hw, hh, 3.0, if hb { t::gold(1.0) } else { t::well(0.6) });
-        centre(hud, "Handbrake", hy + 0.0015, ls, Weight::Semibold, if hb { t::hex(0x1a1e25, 1.0) } else { t::dim2(1.0) });
+        hud.round_rect(ix + (cw - hw) * 0.5, hy, hw, hh, 3.0, t::gold(1.0));
+        centre(hud, "Handbrake", hy + 0.0015, ls, Weight::Semibold, t::hex(0x1a1e25, 1.0));
     }
 }
 

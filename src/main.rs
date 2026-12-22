@@ -1709,7 +1709,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     // Places also on a free roam server (Mp::free_roam): the stock track has
     // no free roam mod folder, so `roam` alone missed online Eifel
     let places = if roam || real_mp.is_some_and(|m| m.free_roam()) {
-        freeroam::places(track, Some(roam_start), pits.as_ref().and_then(|p| p.lane.as_ref()))
+        freeroam::places(track, freeroam::table(pkg, track), Some(roam_start), pits.as_ref().and_then(|p| p.lane.as_ref()))
     } else {
         Vec::new()
     };
