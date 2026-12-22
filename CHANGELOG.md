@@ -2,6 +2,14 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### A bad dash script cannot take evoview down
+
+`src/js.rs`, `src/dash.rs`.
+
+- Limits on nesting, call depth, string and list growth (charged before it is
+  done) and timers; a page whose script never ends is stopped for good. A
+  mod's page that calls itself for ever ran off the end of the stack.
+
 ### AC1 grass and trees by AC1's own shaders
 
 `src/ac1/material.rs`, `src/ac1/track.rs`, `src/ac1/csp.rs`, `src/track.rs`,

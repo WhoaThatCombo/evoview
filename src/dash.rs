@@ -535,9 +535,16 @@ impl Live {
     }
 
     fn tick(&mut self, st: &FxState, now: f64, shift_rpm: f32, limiter_rpm: f32) {
+        // a script that never ends would cost every frame its step limit
+        if self.errors.iter().any(|e| e.contains(crate::js::TOO_LONG)) {
+            return;
+        }
         let m = model(&mut self.js, st, shift_rpm, limiter_rpm);
         self.set_model(m);
-        self.js.frame(now);
+        if let Err(e) = self.js.frame(now) {
+            note(&mut self.errors, e.text());
+            return;
+        }
         for (i, b, e) in &self.binds {
             let r = self.js.eval_top(e);
             let v = match r {

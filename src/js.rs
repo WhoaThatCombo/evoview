@@ -131,12 +131,29 @@ impl Val {
             Val::Num(n) => num_text(*n),
             Val::Str(s) => s.to_string(),
             Val::Obj(o) => match &o.kind {
-                Kind::Array(a) => a.borrow().iter().map(|v| if v.nullish() { String::new() } else { v.text() }).collect::<Vec<_>>().join(","),
+                Kind::Array(_) => {
+                    let mut o = String::new();
+                    self.list_text(&mut o, 0);
+                    o
+                }
                 Kind::Plain => "[object Object]".into(),
                 Kind::Date(t) => num_text(*t),
                 _ => "function".into(),
             },
             Val::Host(_) => "[object]".into(),
+        }
+    }
+    /// An array's text, cut at MAX_TEXT; one that holds itself ends too.
+    fn list_text(&self, o: &mut String, deep: u32) {
+        let Some(a) = self.array().filter(|_| deep < 8) else { return };
+        for (i, v) in a.borrow().iter().enumerate() {
+            if o.len() > MAX_TEXT {
+                return;
+            }
+            if i > 0 {
+                o.push(',');
+            }
+            if v.array().is_some() { v.list_text(o, deep + 1) } else if !v.nullish() { o.push_str(&v.text()) }
         }
     }
     pub fn array(&self) -> Option<&RefCell<Vec<Val>>> {
@@ -536,10 +553,17 @@ impl Atoms {
 struct Parser<'a> {
     t: Vec<Tok>,
     i: usize,
+    deep: u32,
     atoms: &'a mut Atoms,
 }
 
 type P<X> = Result<X, String>;
+
+/// One more link of a chain; the tree of it is that deep.
+fn links(n: &mut u32) -> P<()> {
+    *n += 1;
+    if *n > CHAIN_LIMIT { Err("the expression is too long".into()) } else { Ok(()) }
+}
 
 impl Parser<'_> {
     fn peek(&self) -> &T {
@@ -612,7 +636,22 @@ impl Parser<'_> {
         }
     }
 
+    /// One level further in, or an error.
+    fn inside<X>(&mut self, f: impl FnOnce(&mut Self) -> P<X>) -> P<X> {
+        if self.deep >= NEST_LIMIT {
+            return Err("nested too deep".into());
+        }
+        self.deep += 1;
+        let r = f(self);
+        self.deep -= 1;
+        r
+    }
+
     fn stmt(&mut self) -> P<St> {
+        self.inside(Self::stmt_at)
+    }
+
+    fn stmt_at(&mut self) -> P<St> {
         if self.is("{") {
             return Ok(St::Block(self.block()?));
         }
@@ -872,7 +911,9 @@ impl Parser<'_> {
 
     fn expr(&mut self) -> P<Ex> {
         let mut e = self.assign()?;
+        let mut n = 0;
         while self.eat(",") {
+            links(&mut n)?;
             e = Ex::Seq(Box::new(e), Box::new(self.assign()?));
         }
         Ok(e)
@@ -898,6 +939,10 @@ impl Parser<'_> {
     }
 
     fn assign(&mut self) -> P<Ex> {
+        self.inside(Self::assign_at)
+    }
+
+    fn assign_at(&mut self) -> P<Ex> {
         if self.is_id("async") && matches!(self.peek_at(1), T::P("(") | T::Id(_)) {
             self.i += 1;
         }
@@ -987,10 +1032,12 @@ impl Parser<'_> {
 
     fn binary(&mut self, min: u8) -> P<Ex> {
         let mut l = self.unary()?;
+        let mut n = 0;
         while let Some((op, p)) = self.op() {
             if p < min {
                 break;
             }
+            links(&mut n)?;
             self.i += 1;
             // ** binds to the right
             let r = self.binary(if op == Op::Pow { p } else { p + 1 })?;
@@ -1000,6 +1047,10 @@ impl Parser<'_> {
     }
 
     fn unary(&mut self) -> P<Ex> {
+        self.inside(Self::unary_at)
+    }
+
+    fn unary_at(&mut self) -> P<Ex> {
         let k = self.peek().clone();
         let mk: Option<fn(Box<Ex>) -> Ex> = match &k {
             T::P("!") => Some(Ex::Not),
@@ -1048,7 +1099,9 @@ impl Parser<'_> {
     fn postfix(&mut self) -> P<Ex> {
         let mut e = self.primary()?;
         let mut chain = false;
+        let mut n = 0;
         loop {
+            links(&mut n)?;
             if self.eat(".") {
                 e = Ex::Member(Box::new(e), self.name()?, false);
             } else if self.eat("?.") {
@@ -1084,7 +1137,7 @@ impl Parser<'_> {
             T::Tpl(texts, parts) => {
                 let mut v = Vec::new();
                 for t in parts {
-                    let mut p = Parser { t, i: 0, atoms: self.atoms };
+                    let mut p = Parser { t, i: 0, deep: self.deep + 1, atoms: self.atoms };
                     v.push(p.expr()?);
                 }
                 Ex::Tpl(texts, v)
@@ -1210,11 +1263,23 @@ pub struct Js {
     /// `window.addEventListener("load", f)`
     pub on_load: Vec<Val>,
     steps: Cell<u32>,
+    /// expressions inside expressions right now, calls included
+    deep: Cell<u32>,
     a_length: Atom,
 }
 
 /// steps one call from outside may take (the heaviest page needs ~20 000)
 const STEP_LIMIT: u32 = 2_000_000;
+/// how deep expressions and calls may nest: a mod's page that calls itself
+/// for ever must end in a script exception, not on the end of the stack
+const DEEP_LIMIT: u32 = 150;
+/// the same for the parser, and how long a chain (a + b + c ..., a.b.c ...) may get
+const NEST_LIMIT: u32 = 60;
+const CHAIN_LIMIT: u32 = 500;
+/// the longest string a script may make, bytes
+const MAX_TEXT: usize = 1 << 20;
+/// what stops a page for good (dash.rs)
+pub const TOO_LONG: &str = "the script ran too long";
 
 pub fn err(s: impl AsRef<str>) -> Val {
     Val::str(s.as_ref())
@@ -1240,7 +1305,7 @@ impl Js {
         }
         let a_length = atoms.get("length");
         Js {
-            atoms, globals, dom, timers: Vec::new(), next_id: 1.0, now: 0.0, on_load: Vec::new(), steps: Cell::new(0), a_length,
+            atoms, globals, dom, timers: Vec::new(), next_id: 1.0, now: 0.0, on_load: Vec::new(), steps: Cell::new(0), deep: Cell::new(0), a_length,
             root: Rc::new(Scope { vars: RefCell::new(Vec::new()), this: Some(Val::Host(Host::Window)), parent: None }),
         }
     }
@@ -1248,13 +1313,13 @@ impl Js {
     pub fn parse(&mut self, src: &str) -> Result<Vec<St>, String> {
         let b: Vec<char> = src.chars().collect();
         let t = lex(&b)?;
-        Parser { t, i: 0, atoms: &mut self.atoms }.program()
+        Parser { t, i: 0, deep: 0, atoms: &mut self.atoms }.program()
     }
 
     pub fn parse_expr(&mut self, src: &str) -> Result<Ex, String> {
         let b: Vec<char> = src.chars().collect();
         let t = lex(&b)?;
-        let mut p = Parser { t, i: 0, atoms: &mut self.atoms };
+        let mut p = Parser { t, i: 0, deep: 0, atoms: &mut self.atoms };
         let e = p.expr()?;
         p.semi();
         if matches!(p.peek(), T::End) { Ok(e) } else { Err(format!("more after the expression: {:?}", p.peek())) }
@@ -1294,12 +1359,17 @@ impl Js {
     fn timer(&mut self, f: Val, wait: f64, every: f64, frames: u32) -> Val {
         let id = self.next_id;
         self.next_id += 1.0;
+        // (a page that starts one a frame and never stops any)
+        if self.timers.len() >= 1000 {
+            return Val::Num(id);
+        }
         self.timers.push(Timer { id, at: self.now + wait, every, frames, f });
         Val::Num(id)
     }
 
     /// Move the page's clock to `now` (ms) by one frame, and run what is due.
-    pub fn frame(&mut self, now: f64) {
+    /// Err: only a callback that never ended.
+    pub fn frame(&mut self, now: f64) -> Result<(), Val> {
         self.now = now;
         for t in &mut self.timers {
             t.frames = t.frames.saturating_sub(1);
@@ -1312,8 +1382,13 @@ impl Js {
                 self.next_id += 1.0;
                 self.timers.push(Timer { id: t.id, at, every: t.every, frames: 0, f: t.f.clone() });
             }
-            let _ = self.call_from_outside(&t.f, &[]);
+            if let Err(e) = self.call_from_outside(&t.f, &[]) {
+                if e.text() == TOO_LONG {
+                    return Err(e);
+                }
+            }
         }
+        Ok(())
     }
 
     // ---- properties ----
@@ -1520,9 +1595,9 @@ impl Js {
     /// what spreading or `of` walks over
     fn list(&self, v: &Val) -> Result<Vec<Val>, Val> {
         match v {
-            Val::Str(s) => Ok(s.chars().map(|c| Val::str(&c.to_string())).collect()),
+            Val::Str(s) => { self.charge(s.len())?; Ok(s.chars().map(|c| Val::str(&c.to_string())).collect()) }
             v => match v.array() {
-                Some(a) => Ok(a.borrow().clone()),
+                Some(a) => { self.charge(a.borrow().len())?; Ok(a.borrow().clone()) }
                 None => Err(err("not a list")),
             },
         }
@@ -1650,7 +1725,21 @@ impl Js {
     fn step(&self) -> Result<(), Val> {
         let n = self.steps.get() + 1;
         self.steps.set(n);
-        if n > STEP_LIMIT { Err(err("the script ran too long")) } else { Ok(()) }
+        if n > STEP_LIMIT { Err(err(TOO_LONG)) } else { Ok(()) }
+    }
+
+    /// Making or walking `n` things costs steps, before it is done: doubling
+    /// a list or a string forty times would fill the memory in forty steps.
+    fn charge(&self, n: usize) -> Result<(), Val> {
+        self.steps.set(self.steps.get().saturating_add(u32::try_from(n).unwrap_or(u32::MAX)));
+        if self.steps.get() > STEP_LIMIT { Err(err(TOO_LONG)) } else { Ok(()) }
+    }
+
+    fn charge_text(&self, bytes: usize) -> Result<(), Val> {
+        if bytes > MAX_TEXT {
+            return Err(err("the string is too long"));
+        }
+        self.charge(bytes / 64)
     }
 
     fn st(&mut self, st: &St, s: &Rc<Scope>) -> F {
@@ -1802,6 +1891,17 @@ impl Js {
 
     fn ev(&mut self, e: &Ex, s: &Rc<Scope>) -> R {
         self.step()?;
+        let d = self.deep.get();
+        if d >= DEEP_LIMIT {
+            return Err(err("too much recursion"));
+        }
+        self.deep.set(d + 1);
+        let r = self.ev_at(e, s);
+        self.deep.set(d);
+        r
+    }
+
+    fn ev_at(&mut self, e: &Ex, s: &Rc<Scope>) -> R {
         Ok(match e {
             Ex::Lit(v) => v.clone(),
             Ex::Id(a) => return self.lookup(*a, s),
@@ -1812,6 +1912,7 @@ impl Js {
                     let v = self.ev(e, s)?;
                     o.push_str(&v.text());
                     o.push_str(t);
+                    self.charge_text(o.len())?;
                 }
                 Val::str(&o)
             }
@@ -2006,7 +2107,11 @@ impl Js {
             Op::Add => match (a, b) {
                 (Val::Num(x), Val::Num(y)) => Val::Num(x + y),
                 (Val::Undef | Val::Null | Val::Bool(_) | Val::Num(_), Val::Undef | Val::Null | Val::Bool(_) | Val::Num(_)) => n(|x, y| x + y),
-                _ => Val::str(&(a.text() + &b.text())),
+                _ => {
+                    let (a, b) = (a.text(), b.text());
+                    self.charge_text(a.len() + b.len())?;
+                    Val::str(&(a + &b))
+                }
             },
             Op::Sub => n(|x, y| x - y),
             Op::Mul => n(|x, y| x * y),
@@ -2235,6 +2340,7 @@ impl Js {
 
     fn string(&mut self, s: &Rc<str>, name: &str, a: &[Val]) -> R {
         let arg = |i: usize| a.get(i).map_or(String::new(), Val::text);
+        self.charge(s.len() / 8)?;
         let len = s.chars().count() as f64;
         let nd = |i: usize, d: f64| match a.get(i) { None | Some(Val::Undef) => d, Some(v) => v.num() };
         let cut = |from: f64, to: f64| -> Val {
@@ -2248,7 +2354,7 @@ impl Js {
             "trim" => Val::str(s.trim()),
             "split" => Val::arr(match a.first() {
                 None | Some(Val::Undef) => vec![Val::Str(s.clone())],
-                Some(p) if p.text().is_empty() => s.chars().map(|c| Val::str(&c.to_string())).collect(),
+                Some(p) if p.text().is_empty() => { self.charge(s.len())?; s.chars().map(|c| Val::str(&c.to_string())).collect() }
                 Some(p) => s.split(&*p.text()).map(Val::str).collect(),
             }),
             "indexOf" => Val::Num(s.find(&*arg(0)).map_or(-1.0, |b| s[..b].chars().count() as f64)),
@@ -2260,14 +2366,22 @@ impl Js {
             "substr" => { let x = nd(0, 0.0); let x = if x < 0.0 { (len + x).max(0.0) } else { x }; cut(x, x + nd(1, len)) }
             "slice" => { let f = |x: f64| if x < 0.0 { len + x } else { x }; cut(f(nd(0, 0.0)), f(nd(1, len))) }
             "replace" => Val::str(&s.replacen(&*arg(0), &arg(1), 1)),
-            "replaceAll" => Val::str(&s.replace(&*arg(0), &arg(1))),
+            "replaceAll" => {
+                let (from, to) = (arg(0), arg(1));
+                self.charge_text(s.len() + (s.matches(&*from).count()).saturating_mul(to.len()))?;
+                Val::str(&s.replace(&*from, &to))
+            }
             "padStart" | "padEnd" => {
                 let fill: Vec<char> = if a.len() > 1 { arg(1).chars().collect() } else { vec![' '] };
                 let n = (nd(0, 0.0) - len).clamp(0.0, 1000.0) as usize;
                 let p: String = fill.iter().cycle().take(if fill.is_empty() { 0 } else { n }).collect();
                 Val::str(&if name == "padStart" { p + s } else { s.to_string() + &p })
             }
-            "concat" => Val::str(&(s.to_string() + &(0..a.len()).map(arg).collect::<String>())),
+            "concat" => {
+                let more: Vec<String> = (0..a.len()).map(arg).collect();
+                self.charge_text(s.len() + more.iter().map(String::len).sum::<usize>())?;
+                Val::str(&(s.to_string() + &more.concat()))
+            }
             _ => return Err(err(format!("no string method {name}"))),
         })
     }
@@ -2319,6 +2433,8 @@ impl Js {
             "includes" => Val::Bool(v.borrow().iter().any(|x| same(x, &f))),
             "join" => {
                 let sep = if a.is_empty() { ",".into() } else { f.text() };
+                let all: usize = v.borrow().iter().map(|x| sep.len() + if let Val::Str(s) = x { s.len() } else { 8 }).sum();
+                self.charge_text(all)?;
                 Val::str(&v.borrow().iter().map(|x| if x.nullish() { String::new() } else { x.text() }).collect::<Vec<_>>().join(&sep))
             }
             "slice" | "splice" => {
@@ -2336,6 +2452,7 @@ impl Js {
                 Val::arr(v.borrow_mut().splice(from..from + n, a.get(2..).unwrap_or(&[]).iter().cloned()).collect())
             }
             "concat" => {
+                self.charge(a.iter().filter_map(Val::array).map(|y| y.borrow().len()).sum())?;
                 let mut o = v.borrow().clone();
                 for x in a {
                     match x.array() { Some(y) => o.extend(y.borrow().iter().cloned()), None => o.push(x.clone()) }
@@ -2430,4 +2547,48 @@ impl Kind {
 
 fn to_i32(x: f64) -> i32 {
     if x.is_finite() { x.trunc().rem_euclid(4294967296.0) as u32 as i32 } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a hostile page (a mod's) may throw: every one ends in an error
+    /// or a value, on a main thread's 1 MB of stack, and soon.
+    #[test]
+    fn a_bad_script_cannot_take_the_program_down() {
+        let nest = |a: &str, b: &str, n: usize| format!("x = {}1{};", a.repeat(n), b.repeat(n));
+        let bad = [
+            "function f() { return f(); } f();".to_string(),
+            "const f = (n) => [1].map(() => f(n + 1)); f(0);".into(),
+            "while (true) {}".into(),
+            "let s = 'ab'; for (let i = 0; i < 64; i++) { s = s + s; }".into(),
+            "let s = 'ab'; for (let i = 0; i < 64; i++) { s = `${s}${s}`; }".into(),
+            "let s = 'aaaaaaaa'; for (let i = 0; i < 64; i++) { s = s.replaceAll('a', s); }".into(),
+            "let a = [1, 2]; for (let i = 0; i < 64; i++) { a = [...a, ...a]; }".into(),
+            "let a = [1, 2]; for (let i = 0; i < 64; i++) { a = a.concat(a); }".into(),
+            "let a = [1, 2]; for (let i = 0; i < 64; i++) { a.push(...a); }".into(),
+            "let a = []; a.push(a); a.push(a); x = '' + a;".into(),
+            "let a = ['x'.padEnd(1000)]; for (let i = 0; i < 64; i++) { a = [a.join(a.join('')), a.join('')]; }".into(),
+            nest("(", ")", 100_000),
+            nest("[", "]", 100_000),
+            nest("-", "", 100_000),
+            nest("`${", "}`", 2_000),
+            format!("{}{}", "{".repeat(100_000), "}".repeat(100_000)),
+            format!("x = 1{};", "+1".repeat(100_000)),
+            format!("x = window{};", ".a".repeat(100_000)),
+            format!("x = 1{};", ",1".repeat(100_000)),
+        ];
+        std::thread::Builder::new().stack_size(1 << 20).spawn(move || {
+            for s in &bad {
+                let t = std::time::Instant::now();
+                let mut js = Js::new(crate::domjs::Dom::new(&crate::dash::Node::default(), Default::default()));
+                let r = js.run(s);
+                assert!(t.elapsed().as_secs_f32() < 4.0, "{:?} took {:?}", &s[..s.len().min(60)], t.elapsed());
+                // and the interpreter still works
+                js.run("var ok = [1, 2, 3].map(x => x * 2).join('-');").unwrap();
+                println!("{:<62} {:?} {:.0?}", &s[..s.len().min(60)], r, t.elapsed());
+            }
+        }).unwrap().join().unwrap();
+    }
 }
