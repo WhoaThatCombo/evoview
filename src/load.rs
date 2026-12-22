@@ -2623,12 +2623,38 @@ pub fn load_track_from_package_opts(
     load_track_opts(&mut vfs, world.unwrap_or(is_eifel_world_folder(folder)))
 }
 
+/// The weather's two maps, into a track's textures: the weather map
+/// (clouds_settings/setting_1 weatherMapPath: cloud cover and rain, laid over
+/// the world by clouds.rs) and the cirrus layer, drawn by the track sky as a
+/// high deck over the volumetric clouds.
+fn sky_textures(vfs: &mut Vfs, env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
+    for (path, name) in [("content/weather/weather_map6.texture", "weather_map6"), ("content/weather/clouds/cirrus_layer.texture", "cirrus_layer")] {
+        let Some(found) = vfs.find(path, None) else { continue };
+        let hdr = vfs.read(&found);
+        let mips = vfs.read(&mips_key(&found));
+        let Some(t) = read_texture_lod(&hdr, &mips, 0) else { continue };
+        let data = add(t.data);
+        textures.push(TextureEntry { name: name.into(), format: t.format, width: t.width, height: t.height, levels: t.levels, data });
+        let slot = if name == "cirrus_layer" { &mut env.cirrus_tex } else { &mut env.weather_tex };
+        *slot = Some(textures.len() - 1);
+    }
+}
+
+/// The game's clouds for a track that is not the game's (AC1): the noise
+/// volume and the two weather maps, out of content.kspkg.
+pub fn borrow_sky(pkg: &Path, env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
+    let Ok(p) = crate::pkg::Package::open(pkg) else { return };
+    let mut vfs = Vfs::package_track(p, "common_assets");
+    env.cloud_noise = crate::track::load_cloud_noise(&mut vfs);
+    sky_textures(&mut vfs, env, textures, add);
+}
+
 /// `track` is a folder id inside `pkg`, or a path to a loose imported track
 /// folder (then `pkg`, the game's content.kspkg, backs it for shared assets).
 pub fn load_track_any(pkg: &Path, track: &str, base: Option<&Path>) -> Result<Loaded, String> {
     // ac1: an AC1 track folder [/layout], drawn from its kn5s (src/ac1)
     if let Some((folder, layout)) = crate::ac1::parse(track) {
-        return crate::ac1::track::load(&folder, layout.as_deref());
+        return crate::ac1::track::load(&folder, layout.as_deref(), Some(pkg));
     }
     let dir = Path::new(track);
     if dir.is_dir() {
@@ -4877,42 +4903,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             }
         }
     }
-    // The weather map (clouds_settings/setting_1 weatherMapPath): cloud cover
-    // and rain, laid over the world by clouds.rs.
-    if let Some(found) = vfs.find("content/weather/weather_map6.texture", None) {
-        let hdr = vfs.read(&found);
-        let mips = vfs.read(&mips_key(&found));
-        if let Some(t) = read_texture_lod(&hdr, &mips, 0) {
-            let data = add_tex(&mut blob, t.data);
-            textures.push(TextureEntry {
-                name: "weather_map6".into(),
-                format: t.format,
-                width: t.width,
-                height: t.height,
-                levels: t.levels,
-                data,
-            });
-            env.weather_tex = Some(textures.len() - 1);
-        }
-    }
-    // The cirrus layer (content/weather/clouds/cirrus_layer.texture): drawn
-    // by the track sky as a high deck over the volumetric clouds.
-    if let Some(found) = vfs.find("content/weather/clouds/cirrus_layer.texture", None) {
-        let hdr = vfs.read(&found);
-        let mips = vfs.read(&mips_key(&found));
-        if let Some(t) = read_texture_lod(&hdr, &mips, 0) {
-            let data = add_tex(&mut blob, t.data);
-            textures.push(TextureEntry {
-                name: "cirrus_layer".into(),
-                format: t.format,
-                width: t.width,
-                height: t.height,
-                levels: t.levels,
-                data,
-            });
-            env.cirrus_tex = Some(textures.len() - 1);
-        }
-    }
+    sky_textures(vfs, &mut env, &mut textures, &mut |d| add_tex(&mut blob, d));
     lap("track: materials + textures");
     vfs.drop_prefetched();
     let mut car = Car::from_parts(meshes, textures, materials, blob);

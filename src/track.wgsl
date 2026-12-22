@@ -2215,7 +2215,9 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
             if (frame.atm.w > 0.5) {
                 // glass, wet and polished surfaces mirror the cloud deck too
                 let cl = textureSampleLevel(t_pano_cloud, s_cloud, pano_uv(rd, f32(textureDimensions(t_pano_cloud).y)), 0.0);
-                sky_d = sky_d * cl.a + cl.rgb;
+                // (sharp here: a cloud is a few degrees wide, gone in the
+                // reflection of anything rougher than polished)
+                sky_d = mix(sky_d * cl.a + cl.rgb, sky_d, smoothstep(0.1, 0.35, r));
             }
             env_c = mix(sky_d, sky_avg, rk);
         }

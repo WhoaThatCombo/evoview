@@ -2,6 +2,17 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 tracks: clouds, and protected files refused
+
+`src/ac1/`, `src/load.rs`, `src/track.wgsl`.
+
+- AC1 tracks have the game's clouds, cirrus and weather map, and a closed deck
+  in rain (it rained from a clear blue sky).
+- A kn5 protected by its author (CSP encryption) is refused with a message. It
+  reads without an error but its vertices are scrambled: one track's collision
+  became 600 million walls and the program ran out of memory.
+- Clouds no longer show as sharp patches in the reflection of rough asphalt.
+
 ### Time of day grade, rain and spray
 
 `src/grade.rs`, `src/sky.rs`, `src/track.rs`, `src/track.wgsl`, `src/fx.wgsl`,

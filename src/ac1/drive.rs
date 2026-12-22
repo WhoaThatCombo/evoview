@@ -41,6 +41,11 @@ pub fn ensure_track_env(scene: &mut Scene, track: &str) {
     match trackdata::load(track) {
         Ok(t) => {
             let env = scene.car.track_env.get_or_insert_with(Default::default);
+            // the height the clouds and the haze are measured from
+            let v = &t.collision.verts;
+            let step = (v.len() / 4096).max(1);
+            let ys: Vec<f32> = v.iter().step_by(step).map(|p| p[1]).collect();
+            env.ground_y = ys.iter().sum::<f32>() / ys.len().max(1) as f32;
             env.collision = Some(t.collision());
             env.surface_defs = t.defs.clone();
             scene.ground = None;

@@ -675,7 +675,7 @@ fn main() {
             };
             // ac1: an AC1 track (src/ac1); EVO tracks as before
             let l = match match crate::ac1::parse(&track_id) {
-                Some((f, layout)) => crate::ac1::track::load(&f, layout.as_deref()),
+                Some((f, layout)) => crate::ac1::track::load(&f, layout.as_deref(), Some(&path)),
                 None => load::load_track_from_package_opts(&path, &track_id, base.as_deref(), world),
             } {
                 Ok(l) => l,

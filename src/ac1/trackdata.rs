@@ -170,6 +170,7 @@ fn load_uncached(name: &str) -> Result<Track, String> {
     let mut meshes = 0usize;
     let mut tri_mesh: Vec<(usize, Arc<str>)> = Vec::new();
     for m in &files.models {
+        super::refuse_protected(&m.file)?;
         let kn5 = Kn5::open(&m.file).map_err(|e| format!("{}: {e}", m.file.display()))?;
         let mut rd = kn5.reader().map_err(|e| format!("{}: {e}", m.file.display()))?;
         for node in &kn5.nodes {

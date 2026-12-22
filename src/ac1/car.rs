@@ -162,6 +162,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     let t0 = std::time::Instant::now();
     let folder = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let kpath = main_kn5(dir).ok_or_else(|| format!("{}: no kn5 model", dir.display()))?;
+    super::refuse_protected(&kpath)?;
     let k = Kn5::open(&kpath).map_err(|e| format!("{}: {e}", kpath.display()))?;
     let skin = pick_skin(dir);
     println!("ac1 car {folder}: {} ({} nodes, {} materials, {} textures), skin {}",

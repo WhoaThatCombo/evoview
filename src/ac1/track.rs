@@ -106,7 +106,8 @@ pub fn probe(folder: &str, x: f32, z: f32) {
 }
 
 /// Load `ac1:<folder>[/<layout>]`'s scenery.
-pub fn load(folder: &str, layout: Option<&str>) -> Result<Loaded, String> {
+/// `evo`: the game's content.kspkg, for its clouds.
+pub fn load(folder: &str, layout: Option<&str>, evo: Option<&Path>) -> Result<Loaded, String> {
     let t0 = std::time::Instant::now();
     let dir = super::track_dir(folder).ok_or_else(|| format!("ac1 track {folder}: not in the AC1 install"))?;
     let tf = files(&dir, layout)?;
@@ -128,6 +129,7 @@ pub fn load(folder: &str, layout: Option<&str>) -> Result<Loaded, String> {
     let mut used: Vec<(usize, usize, String)> = Vec::new();
     let mut hidden = 0usize;
     for model in &tf.models {
+        super::refuse_protected(&model.file)?;
         if !model.file.is_file() {
             println!("ac1 track {tag}: {} is missing", model.file.display());
             continue;
@@ -295,9 +297,12 @@ pub fn load(folder: &str, layout: Option<&str>) -> Result<Loaded, String> {
         }
     }
     let n_meshes = meshes.len();
+    let mut env = crate::track::TrackEnv::default();
+    if let Some(pkg) = evo {
+        crate::load::borrow_sky(pkg, &mut env, &mut textures, &mut |d| push(&mut blob, &d));
+    }
     let mut car = Car::from_parts(meshes, textures, materials, blob);
     car.tex_src = tex_src;
-    let mut env = crate::track::TrackEnv::default();
     env.n_materials = car.materials.len();
     // collision and surfaces: ac1::drive::ensure_track_env (trackdata.rs)
     car.track_env = Some(Box::new(env));
