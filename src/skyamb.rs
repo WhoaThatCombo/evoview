@@ -176,6 +176,15 @@ pub fn night_params(gamma: Option<f32>, clamp: Option<f32>) -> [f32; 2] {
     [gamma.filter(|g| *g > 0.0).unwrap_or(1.0), clamp.filter(|c| *c > 0.0).unwrap_or(1.0e6)]
 }
 
+/// The night volumes' multiplier (curve sky::curves::NIGHT_IRRADIANCE, the
+/// same value all night).
+pub const NIGHT_MULT: f32 = 10.0;
+
+/// One night texel as the game's atlas pass stores it.
+pub fn night_texel(c: [f32; 3], [gamma, clamp]: [f32; 2]) -> [f32; 3] {
+    c.map(|v| (v * NIGHT_MULT).max(0.0).powf(gamma).min(clamp))
+}
+
 /// The uniform's rows: rgb 1.75 x sky_k, w the sun-bounce weight. Cached
 /// until the sun has moved a quarter degree. `cover` (rain::cover) 0..1 greys and evens the
 /// sky out, as the drawn sky (track.wgsl sky_physical).
@@ -208,6 +217,22 @@ pub fn rows(sun: Vec3, cover: f32) -> [[f32; 4]; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn night_texels_are_limited_before_they_are_mixed() {
+        // beside a warm lamp at the Red Bull Ring (limit 0.03)
+        let p = night_params(Some(1.0), Some(0.03));
+        let (hot, dim) = (night_texel([0.9, 0.5, 0.2], p), night_texel([0.0; 3], p));
+        assert_eq!(hot, [0.03; 3]);
+        // half way between them: grey, not the lamp's colour cut unevenly
+        let mid: Vec<f32> = (0..3).map(|k| 0.5 * (hot[k] + dim[k])).collect();
+        assert!(mid.iter().all(|v| *v == mid[0]));
+        for z in [90.0, 180.0, 269.0] {
+            assert_eq!(crate::sky::curves::NIGHT_IRRADIANCE.at(z), NIGHT_MULT);
+        }
+        // no limit, no gamma: the baked light
+        assert_eq!(night_texel([0.5; 3], night_params(None, None)), [5.0; 3]);
+    }
 
     /// The sky near a low sun, against the game's own march over its own
     /// sunlight table (a numpy port that repeats the dumped table to three

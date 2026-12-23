@@ -781,7 +781,7 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
         }
     }
     if !probes.is_empty() {
-        env.iv = build_atlas(vfs, &probes);
+        env.iv = build_atlas(vfs, &probes, crate::skyamb::night_params(env.night_gamma, env.night_clamp));
         if let Some(iv) = &env.iv {
             let mut sum = 0.0f64;
             let mut n = 0usize;
@@ -983,7 +983,7 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
     out
 }
 
-fn build_atlas(vfs: &mut Vfs, probes: &[Probe]) -> Option<IvAtlas> {
+fn build_atlas(vfs: &mut Vfs, probes: &[Probe], night_iv: [f32; 2]) -> Option<IvAtlas> {
     let interval = probes[0].interval;
     let cell = interval * 16.0;
     let minx = probes.iter().map(|p| p.pos[0]).fold(f32::MAX, f32::min);
@@ -1061,7 +1061,11 @@ fn build_atlas(vfs: &mut Vfs, probes: &[Probe]) -> Option<IvAtlas> {
                         let i = (cz * 3 + layer) * 64 + cx * 4 + coef;
                         let gh = g[cz * 16 + cx];
                         put(ix * 16 + cx, coef * 3 + layer, iz * 16 + cz, px[i], gh);
-                        let nc = night.as_ref().map_or([0.0; 3], |n| n[i]);
+                        // the game's pass (05153870) limits each texel, then
+                        // samples between them: the other way round, every
+                        // colour met the limit at its own height, and walls
+                        // beside lamps were striped like a rainbow
+                        let nc = night.as_ref().map_or([0.0; 3], |n| crate::skyamb::night_texel(n[i], night_iv));
                         put(ix * 16 + cx, 12 + coef * 3 + layer, iz * 16 + cz, nc, gh);
                     }
                 }
@@ -1197,7 +1201,7 @@ pub struct FrameUniform {
     /// the game's ambient (skyamb.rs): per L1 coefficient rgb the sky's
     /// harmonics x 1.75, w the sun-bounce weight
     pub amb: [[f32; 4]; 4],
-    /// night volumes: x multiplier, y gamma, z clamp
+    /// night volumes: x multiplier
     pub amb_night: [f32; 4],
     /// the sun's light at the cloud deck and at the cirrus (skyamb::high_sun)
     pub high_sun: [[f32; 4]; 2],
@@ -2257,8 +2261,6 @@ pub struct TrackRender {
     haze_density: f32,
     /// metres from the eye before haze begins
     haze_start: f32,
-    /// night volume gamma, clamp (skyamb::night_params)
-    night_iv: [f32; 2],
     haze_base: f32,
     iv_origin: [f32; 4],
     iv_elev: [f32; 4],
@@ -4183,7 +4185,6 @@ impl TrackRender {
             haze_start: env_f32("EVOVIEW_HAZE_START",
                                 env.and_then(|e| e.haze_start).unwrap_or(500.0)),
             haze_base: env.map(|e| e.ground_y).unwrap_or(0.0),
-            night_iv: crate::skyamb::night_params(env.and_then(|e| e.night_gamma), env.and_then(|e| e.night_clamp)),
             iv_origin,
             iv_elev,
             pigment,
@@ -4472,7 +4473,7 @@ impl TrackRender {
             lamp_grid: self.lamp_rect,
             // night IV: x its curve (10) x EVOVIEW_NIGHT_IV (unit guess)
             lamps: [self.lamp_info[0], self.lamp_info[1], lamp_k,
-                    night * sky[3][3] * env_f32("EVOVIEW_NIGHT_IV", 0.01)],
+                    night * env_f32("EVOVIEW_NIGHT_IV", 0.01)],
             light_vp_far: cam.light_vp_far,
             shadow_far: cam.shadow_far,
             // y: EVOVIEW_CLOUD_STEPS (cloud raymarch steps, 0 = 40), + 1000 x
@@ -4544,7 +4545,8 @@ impl TrackRender {
                 let d = if timed { crate::sky::now().sun } else { self.sun_dir };
                 crate::skyamb::rows(d, crate::rain::cover())
             },
-            amb_night: [if timed { sky[3][3] } else { 0.0 }, self.night_iv[0], self.night_iv[1], 0.0],
+            // (its curve holds one value all night: in the atlas already)
+            amb_night: [if timed { sky[3][3] / crate::skyamb::NIGHT_MULT } else { 0.0 }, 0.0, 0.0, 0.0],
             high_sun: if timed {
                 [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(crate::sky::now().sun, m, crate::rain::cover()))
             } else {

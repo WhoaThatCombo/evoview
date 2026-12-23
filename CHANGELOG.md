@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Night light without rainbows
+
+`src/skyamb.rs`, `src/track.rs`, `src/track.wgsl`.
+
+- The baked night light is limited per texel, then blended between texels,
+  as in the game's own pass. evoview blended first, and near lamps each
+  colour met the limit at a different height: striped walls in Spa's old
+  pits and at the Red Bull Ring, a rainbow on Suzuka's garages.
+
+
 ### Roughness maps are the roughness
 
 `src/track.rs`, `src/track.wgsl`, `src/main.rs`.

@@ -97,7 +97,7 @@ struct Frame {
     // the game's ambient (skyamb.rs): per L1 coefficient rgb the live sky's
     // harmonics x 1.75, w the weight of the sun's bounce
     amb: array<vec4<f32>, 4>,
-    // night volumes: x multiplier, y gamma, z clamp
+    // night volumes: x multiplier (limited per texel in the atlas)
     amb_night: vec4<f32>,
     // the sun as the cloud deck and the cirrus see it (skyamb.rs high_sun)
     high_sun: array<vec4<f32>, 2>,
@@ -1349,8 +1349,7 @@ fn iv_irradiance_game(p: vec3<f32>, ng: vec3<f32>, n: vec3<f32>, boost: f32) -> 
     if (frame.amb_night.x > 0.0) {
         for (var k = 0; k < 4; k = k + 1) {
             let nt = textureSampleLevel(t_iv, s_clamp, vec3<f32>(u, (12.0 + f32(k) * 3.0 + 0.5 + t) / rows, w), 0.0).rgb;
-            c[k] += min(pow(max(nt * frame.amb_night.x, vec3<f32>(0.0)), vec3<f32>(frame.amb_night.y)),
-                        vec3<f32>(frame.amb_night.z));
+            c[k] += nt * frame.amb_night.x;
         }
     }
     let l0 = c[0] * 0.886227;
