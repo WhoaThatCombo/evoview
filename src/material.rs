@@ -154,6 +154,17 @@ pub struct Materials {
     pub textures: TexCache,
 }
 
+/// The colour space texture `idx` is sampled in: its file's own when that is
+/// known, as the game's hardware does, else what the slot is for (`slot`).
+/// EVOVIEW_TEX_SRGB=slot: always the slot's, as before.
+fn own_srgb(car: &Car, idx: usize, slot: bool) -> bool {
+    static SLOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SLOT.get_or_init(|| crate::envc::var("EVOVIEW_TEX_SRGB").map_or(false, |v| v == "slot")) {
+        return slot;
+    }
+    car.textures.get(idx).and_then(|t| t.srgb).unwrap_or(slot)
+}
+
 fn wgpu_format(kind: &str, srgb: bool) -> wgpu::TextureFormat {
     match (kind, srgb) {
         ("bc1", true) => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
@@ -341,6 +352,7 @@ impl TexCache {
         idx: usize,
         srgb: bool,
     ) -> Option<(std::sync::Arc<wgpu::Texture>, std::sync::Arc<wgpu::TextureView>)> {
+        let srgb = own_srgb(car, idx, srgb);
         let key = (tex_key(car, idx), srgb);
         if let Some(v) = self.lock().get(&key) {
             crate::perf::add("tex upload: shared", 0.0);
@@ -490,6 +502,7 @@ fn upload_texture(
     idx: usize,
     srgb: bool,
 ) -> Option<wgpu::Texture> {
+    let srgb = own_srgb(car, idx, srgb);
     let t = car.textures.get(idx)?;
     let data = car.slice(Some(t.data));
     if data.is_empty() || t.levels.is_empty() {

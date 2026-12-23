@@ -292,6 +292,7 @@ pub fn load_textures(
                     format: x.format,
                     width: x.width,
                     height: x.height,
+                    srgb: None,
                     levels,
                     data,
                 });

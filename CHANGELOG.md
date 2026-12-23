@@ -2,6 +2,17 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Textures are read in their own colour space
+
+`src/load.rs`, `src/material.rs`, `src/asset.rs`.
+
+- A texture's file says whether it is sRGB, and the game's hardware goes by
+  that. We went by what the slot is for, so some data maps were read too
+  bright: the concrete of Imola's pit lane was 1.3 times the game's, now 1.00.
+  AO and roughness maps of cars and props too. The format table is read off a
+  frame capture (2432 textures, no exception). EVOVIEW_TEX_SRGB=slot: as
+  before.
+
 ### The sky and the sun are the game's own
 
 `src/track.wgsl`, `src/skyamb.rs`, `src/sky.rs`, `src/taa.wgsl`, `src/taa.rs`.
