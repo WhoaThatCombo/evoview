@@ -57,6 +57,10 @@ use std::collections::HashMap;
 
 /// Mesh names of driver parts start with this, so the renderer can find them.
 pub const PREFIX: &str = "driver:";
+/// ... and the ones on his head (head, helmet) with this: the in-car cameras
+/// sit inside them, so there they are hidden; the body and the hands on the
+/// wheel stay.
+pub const HEAD_PREFIX: &str = "driver:head:";
 /// Rig bones are merged into the car skeleton under this prefix, so a driver
 /// `A_Head` can never collide with a car bone.
 pub const BONE_PREFIX: &str = "drv:";
@@ -511,7 +515,9 @@ pub fn load(vfs: &mut Vfs) -> (Vec<(String, Lod)>, Vec<Bone>) {
         }
         println!("driver: {name} ({} verts{})", lod.positions.len() / 12,
             if rigid > 0 { ", on A_Head" } else { "" });
-        out.push((format!("{PREFIX}{}", name.trim_end_matches(".mesh")), lod));
+        // (every bone hangs on A_Head: a head or a helmet)
+        let on_head = rigid == nb;
+        out.push((format!("{}{}", if on_head { HEAD_PREFIX } else { PREFIX }, name.trim_end_matches(".mesh")), lod));
     }
     (out, rig_bones)
 }

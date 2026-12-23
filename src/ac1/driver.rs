@@ -128,8 +128,10 @@ pub struct Driver {
     pub world: Vec<M16>,
     /// each node's local matrix in that pose (a top node's: its world)
     pub local: Vec<M16>,
-    /// driver3d.ini HIDE_OBJECT_n and their children
+    /// left out everywhere (EVOVIEW_AC1_DRIVER_HIDE)
     pub hidden: Vec<bool>,
+    /// what the in-car cameras hide: helmet, face (`head_nodes`)
+    pub head: Vec<bool>,
     /// steer.ksanim: (node name upper case, local per frame)
     pub steer: Vec<(String, Vec<M16>)>,
     /// [STEER_ANIMATION] LOCK: wheel degrees from the clip's middle to its end
@@ -252,21 +254,30 @@ pub fn load(car_dir: &Path) -> Option<Driver> {
         }
     }
     // [HIDE_OBJECT_n] are what AC1 hides in the cockpit camera (helmet,
-    // face: the head would fill the view); evoview hides the whole driver
-    // there, so outside they all show. EVOVIEW_AC1_DRIVER_HIDE=1 applies
-    // them anyway.
-    let hide: Vec<String> = ini.as_deref().filter(|_| crate::envc::var_os("EVOVIEW_AC1_DRIVER_HIDE").is_some()).map(|t| {
+    // face: the head would fill the view): `head`, which evoview hides there
+    // too. EVOVIEW_AC1_DRIVER_HIDE=1 leaves them out everywhere.
+    let hide: Vec<String> = ini.as_deref().map(|t| {
         (0..32).filter_map(|i| super::car::ini_get(t, &format!("HIDE_OBJECT_{i}"), "NAME"))
             .map(|n| n.to_ascii_uppercase()).collect()
     }).unwrap_or_default();
-    let mut hidden: Vec<bool> = Vec::with_capacity(kn5.nodes.len());
-    for n in &kn5.nodes {
-        let h = hide.contains(&n.name.display().to_ascii_uppercase()) || n.parent.map_or(false, |p| hidden.get(p).copied().unwrap_or(false));
-        hidden.push(h);
-    }
+    let head = head_nodes(&kn5.nodes.iter().map(|n| (n.name.display().to_ascii_uppercase(), n.parent)).collect::<Vec<_>>(), &hide);
+    let hidden = if crate::envc::var_os("EVOVIEW_AC1_DRIVER_HIDE").is_some() { head.clone() } else { vec![false; kn5.nodes.len()] };
     let steer_lock = ini.as_deref().and_then(|t| super::car::ini_get(t, "STEER_ANIMATION", "LOCK"))
         .and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 10.0).unwrap_or(360.0);
-    Some(Driver { kn5, path, world, local, hidden, steer, steer_lock })
+    Some(Driver { kn5, path, world, local, hidden, head, steer, steer_lock })
+}
+
+/// Which nodes (name in capitals, parent) are the driver's head: the car's
+/// HIDE_OBJECT names, and whatever is called a helmet, face, visor or head
+/// (cars list them unevenly), with all below them.
+fn head_nodes(nodes: &[(String, Option<usize>)], hide: &[String]) -> Vec<bool> {
+    let mut out: Vec<bool> = Vec::with_capacity(nodes.len());
+    for (name, parent) in nodes {
+        let own = hide.contains(name)
+            || (!name.contains("SURFACE") && ["HELMET", "FACE", "VISOR", "GOGGLES", "HEAD"].iter().any(|k| name.contains(k)));
+        out.push(own || parent.is_some_and(|p| out.get(p).copied().unwrap_or(false)));
+    }
+    out
 }
 
 fn f32_at(b: &[u8], at: usize) -> f32 {
@@ -349,6 +360,13 @@ pub fn mesh_data(d: &Driver, r: &mut Kn5Reader, node: usize, mesh: &MeshInfo) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_head_goes_and_the_hands_stay() {
+        let n = |s: &str, p: Option<usize>| (s.to_string(), p);
+        let nodes = [n("DRIVER", None), n("DRIVER:GEO_DRIVER_BODY", Some(0)), n("DRIVER:HANDS", Some(0)), n("DRIVER:HELMET", Some(0)), n("GLASS_1", Some(3)), n("ODD", Some(0))];
+        assert_eq!(head_nodes(&nodes, &["ODD".to_string()]), [false, false, false, true, true, true]);
+    }
 
     fn s(b: &mut Vec<u8>, t: &str) {
         b.extend_from_slice(&(t.len() as u32).to_le_bytes());

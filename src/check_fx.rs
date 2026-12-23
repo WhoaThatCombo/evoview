@@ -425,7 +425,7 @@ pub async fn run(car: Car, car_id: &str, out: &Path, sheet: Option<&Path>,
         // (zero instance matrix, as B does in the window)
         let z = vec![0.0f32; 20];
         for m in still.meshes.iter() {
-            if still.car.meshes.get(m.src).map_or(false, |c| c.name.starts_with(crate::driver::PREFIX)) {
+            if still.car.meshes.get(m.src).map_or(false, |c| c.name.starts_with(crate::driver::HEAD_PREFIX)) {
                 still.queue.write_buffer(&m.instances, 0, bytemuck::cast_slice(&z));
             }
         }

@@ -599,7 +599,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
                     if !drv_mats.contains(&mi.material_id) {
                         drv_mats.push(mi.material_id);
                     }
-                    let name = format!("{}{}", crate::driver::PREFIX, n.name);
+                    let name = format!("{}{}", if d.head[i] { crate::driver::HEAD_PREFIX } else { crate::driver::PREFIX }, n.name);
                     let (bidx, bwgt): (Vec<f32>, Vec<f32>) = match drv_bone.as_ref() {
                         Some(db) => (
                             wts.iter().flat_map(|w| w.map(|(nd, _)| db[nd] as f32)).collect(),

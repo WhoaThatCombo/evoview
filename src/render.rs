@@ -3327,16 +3327,19 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // in memory for the whole session, because event_loop.run never returns.
     // The seated driver (driver.rs): B hides it by collapsing its instance
     // matrix to zero, which every pass already handles with no branch.
-    let find_driver = |car: &Car, meshes: &[GpuMesh]| -> Vec<usize> {
+    // `prefix`: the whole driver, or only his head (HEAD_PREFIX), which the
+    // in-car cameras sit in and hide
+    let find_driver = |car: &Car, meshes: &[GpuMesh], prefix: &str| -> Vec<usize> {
         meshes
             .iter()
             .enumerate()
             .filter(|(_, m)| car.meshes.get(m.src)
-                .map_or(false, |c| c.name.starts_with(crate::driver::PREFIX)))
+                .map_or(false, |c| c.name.starts_with(prefix)))
             .map(|(gi, _)| gi)
             .collect()
     };
-    let mut driver_meshes: Vec<usize> = find_driver(&car, &meshes);
+    let mut driver_meshes: Vec<usize> = find_driver(&car, &meshes, crate::driver::PREFIX);
+    let mut head_meshes: Vec<usize> = find_driver(&car, &meshes, crate::driver::HEAD_PREFIX);
     let mut driver_on = true;
     if !driver_meshes.is_empty() {
         println!("B toggles the driver");
@@ -3701,6 +3704,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                                 bytemuck::cast_slice(&m));
                                         }
                                         shadow_invalid = true;
+                                        cam_applied = None;
                                         println!("driver {}", if driver_on { "on" } else { "off" });
                                     }
                                     KeyCode::KeyV if livery.is_some() => {
@@ -4324,7 +4328,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         draw_order = Some(crate::cull::DrawOrder::build(&l.car, &nmeshes));
                                     }
                                     sw.mark_resident(&nm.textures.resident_srcs());
-                                    driver_meshes = find_driver(&l.car, &nmeshes);
+                                    driver_meshes = find_driver(&l.car, &nmeshes, crate::driver::PREFIX);
+                                    head_meshes = find_driver(&l.car, &nmeshes, crate::driver::HEAD_PREFIX);
+                                    // (the in-car view hides the new head)
+                                    cam_applied = None;
                                     if !driver_on {
                                         let z = vec![0.0f32; 20];
                                         for &gi in &driver_meshes {
@@ -4469,8 +4476,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // body's matrix.
                             let mut body: Vec<f32> = Vec::new();
                             // the driver meshes' copy: the watched car's driver
-                            // hidden while the onboard camera sits in its head
-                            let mut body_drv: Vec<f32> = Vec::new();
+                            // (`body_head`: his head, hidden while the onboard camera sits in it)
+                            let (mut body_drv, mut body_head): (Vec<f32>, Vec<f32>) = Default::default();
                             let hide_drv = drivers.get(watched).map(|&(ci, _)| ci).filter(|&ci| {
                                 follow == crate::camera::Follow::Onboard
                                     && pb.slots.iter().any(|s| s.cars.contains(&ci) && s.cockpit.is_some())
@@ -4482,6 +4489,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             for (si, slot) in pb.slots.iter().enumerate() {
                                 body.clear();
                                 body_drv.clear();
+                                body_head.clear();
                                 for w in wheel.iter_mut() {
                                     w.clear();
                                 }
@@ -4561,11 +4569,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     // B (driver off) too: carcull rewrites these
                                     // rows every frame, so the toggle's one write
                                     // to the driver meshes did nothing in replays
-                                    if hide_drv == Some(ci) || !driver_on {
-                                        body_drv.extend_from_slice(&[0.0f32; 20]);
-                                    } else {
-                                        body_drv.extend_from_slice(&b.to_cols_array());
-                                        body_drv.extend_from_slice(&tail);
+                                    // In the onboard view only the head goes.
+                                    for (rows, hide) in [(&mut body_drv, !driver_on), (&mut body_head, !driver_on || hide_drv == Some(ci))] {
+                                        if hide {
+                                            rows.extend_from_slice(&[0.0f32; 20]);
+                                        } else {
+                                            rows.extend_from_slice(&b.to_cols_array());
+                                            rows.extend_from_slice(&tail);
+                                        }
                                     }
                                     for k in 0..4 {
                                         wheel[k].extend_from_slice(&wm[k].to_cols_array());
@@ -4573,7 +4584,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     }
                                 }
                                 for &gi in &slot_gpu[si].0 {
-                                    let rows = if driver_meshes.contains(&gi) { &body_drv } else { &body };
+                                    let rows = if head_meshes.contains(&gi) { &body_head } else if driver_meshes.contains(&gi) { &body_drv } else { &body };
                                     carcull.put(gi, rows);
                                 }
                                 for k in 0..4 {
@@ -5249,7 +5260,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             };
                             if let Some((body, wheels)) = slot_gpu.first() {
                                 let br = row(b);
-                                // the driver stays hidden in the cockpit views
+                                // the driver's head stays hidden in the cockpit views
                                 // ⚠ not while watching another player (Numpad
                                 // 4/6): the view is a chase on them, and our
                                 // car, when in sight, needs its driver
@@ -5259,7 +5270,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     && follow != crate::camera::Follow::Free && !watching;
                                 let zero = vec![0.0f32; 20];
                                 for &gi in body {
-                                    let hide = (inside || !driver_on) && driver_meshes.contains(&gi);
+                                    let hide = (!driver_on && driver_meshes.contains(&gi)) || (inside && head_meshes.contains(&gi));
                                     queue.write_buffer(&meshes[gi].instances, 0,
                                         bytemuck::cast_slice(if hide { &zero } else { &br }));
                                 }
@@ -5460,13 +5471,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // otherwise: only stored on the follow / onboard paths,
                         // it stuck true onto the free camera (+0.75 EV)
                         INTERIOR.store(false, std::sync::atomic::Ordering::Relaxed);
-                        // the cockpit views hide the driver's body (whichever way
+                        // the cockpit views hide the driver's head (whichever way
                         // the camera got there: C, EVOVIEW_CAM, the start)
                         if opts.track_drive.is_some() && Some(cam_sel) != cam_applied {
                             cam_applied = Some(cam_sel);
                             let inside = car_cams.get(cam_sel).map_or(false, |c| c.mode == 1 || c.mode == 4);
-                            let m = if driver_on && !inside { pack_instances(&[], 0) } else { vec![0.0f32; 20] };
                             for &gi in &driver_meshes {
+                                let show = driver_on && !(inside && head_meshes.contains(&gi));
+                                let m = if show { pack_instances(&[], 0) } else { vec![0.0f32; 20] };
                                 queue.write_buffer(&meshes[gi].instances, 0, bytemuck::cast_slice(&m));
                             }
                         }

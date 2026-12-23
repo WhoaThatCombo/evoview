@@ -2,6 +2,14 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The driver's hands in the cockpit
+
+`src/driver.rs`, `src/ac1/driver.rs`, `src/render.rs`.
+
+- The in-car views hid the whole driver; now only his head and helmet (AC1
+  cars: driver3d.ini HIDE_OBJECT_n, as AC1). The body stays, with the hands on
+  the wheel, in driving and in onboard replays. B still hides him altogether.
+
 ### Active aero and rear steer in a slide
 
 `src/rigcar.rs`, `src/lapsim.rs`.
