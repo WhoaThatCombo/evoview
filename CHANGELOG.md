@@ -115,6 +115,125 @@
 - Six clips name parts their models do not have; CSP's THROTTLES clips and
   cars seen over the network (no wing angle is sent) stay at rest.
 
+### Marshals' light panels stay dark
+
+`src/track.rs`.
+
+- The lamps of flag panels, start and pit exit lights, which the game colours
+  by the flag of the moment, are left out: their placeholder magenta lit the
+  verges of eleven tracks at night. ⚠ No flag is ever out in evoview.
+
+
+### Dusk's far hills no brighter than the sky
+
+`src/track.wgsl`.
+
+- Haze takes the sky's colour in the ray's own direction, no longer from 2
+  degrees higher and a little brighter: Paul Ricard's hills glowed white in
+  front of a red horizon. ⚠ How much it whitens is still by eye.
+
+
+### Detail roughness and metal
+
+`src/track.rs`, `src/track.wgsl`.
+
+- 760 stock materials (Detail_Roughness) take part of their finished
+  roughness, mostly half, back from the base map; 71 likewise their metal.
+  Neither was read: Paul Ricard's white run-off mirrored the clouds like
+  ice.
+
+
+### Splat layers take the roughness of their maps
+
+`src/material.rs`, `src/track.rs`.
+
+- A layer's roughness is its map's in the game; evoview read only the
+  constant beside it, which is 0 on 1,497 stock layers: plaster, concrete,
+  bricks and grass shone. ⚠ The map's mean is used, not the map. Imola's pit
+  frame, share of the game's light: garage floor 1.36, now 1.06; red wall
+  0.85, now 0.93; pit wall 1.15, now 1.00.
+
+
+### The real pit lanes at Spa, Red Bull Ring, Mount Panorama, Oulton Park
+
+`src/pits.rs`, `src/cams.rs`.
+
+- Pit stops come from the containers the track's scene places, the pit
+  lane's before the practice starts. Spa and the Red Bull Ring had nine
+  stops out on the lap, Mount Panorama ten under its ground, Oulton Park an
+  unused set.
+- Spa's pit zones lie 100 m under its road like its cameras: its pit lane
+  was never entered. Each set is moved to the road's height.
+
+
+### Night light without rainbows
+
+`src/skyamb.rs`, `src/track.rs`, `src/track.wgsl`.
+
+- The baked night light is limited per texel, then blended between texels,
+  as in the game's own pass. evoview blended first, and near lamps each
+  colour met the limit at a different height: striped walls in Spa's old
+  pits and at the Red Bull Ring, a rainbow on Suzuka's garages.
+
+
+### Roughness maps are the roughness
+
+`src/track.rs`, `src/track.wgsl`, `src/main.rs`.
+
+- A track material's constant scales its roughness map only under the
+  game's Modulation flag, and by itself, not by 1.25 (195 materials were a
+  quarter too rough). ⚠ AC1 tracks keep the 1.25.
+- `EVOVIEW_START=pit[:n]` starts at the track's n-th pit stop.
+
+
+### Screens show their picture
+
+`src/track.rs`, `src/track.wgsl`.
+
+- The garages' TVs, the big screens, neon signs, warning lights, ponds and
+  rivers (34 materials) are the game's Particle shader: a sheet of frames in
+  the package, played at its own speed, lit and giving off its colour. They
+  were grey panels. The EVO logo runs over Imola's garage screens as in the
+  capture. ⚠ Its cutouts (one plant) still show the sheet.
+
+
+### Bright layer tints are not cut
+
+`src/track.rs`.
+
+- A splat layer's tint was cut at 2.5; 190 stock materials (houses, garages,
+  pavements, walls) go to 41, over dark tiles. The game clamps the finished
+  colour only. Imola's garage floor had 0.40 of the game's light, now 1.36.
+
+
+### Lamps, signs and windows of the tracks light up
+
+`src/track.rs`, `src/track.wgsl`.
+
+- A track material's glow is the game's: its emissive map or colour (or its
+  base colour where the map masks it), times its intensity, in the scene's
+  own light by day and night. Most are 0.01 to 0.05: nothing by day, a lit
+  window under the night's exposure. It was one strength by eye without the
+  maps, dimmed at night: Imola's pit lights were dark. ⚠ The splat layers'
+  own emission (15 materials) is not read.
+
+
+### Metal and coloured props on the tracks
+
+`src/track.rs`, `src/track.wgsl`.
+
+- The tracks' shaders have metalness, a constant or a map, on some 880 stock
+  materials: rails, posts, fences, roofs, tools. It was not read at all, and
+  metal was painted in its reflection's colour. ⚠ A layer's own metalness map
+  is read as its constant; what metal mirrors below the horizon is a grey
+  ground.
+- Props that come in several colours (Pigment: carts, crew overalls, seats,
+  trucks) take one of their eight, through their mask. ⚠ Which one is ours:
+  the game goes by an object number we do not have. Imola's pit frame, share
+  of the game's light: cart 4.36, now 1.10; stands 1.71, now 1.43; the red
+  wall's shade 1.23, now 0.91.
+
+
 ### AC1 wheels on EVO's carcass
 
 `src/ac1/cardata.rs`, `src/tyretherm.rs`.

@@ -97,7 +97,7 @@ struct Frame {
     // the game's ambient (skyamb.rs): per L1 coefficient rgb the live sky's
     // harmonics x 1.75, w the weight of the sun's bounce
     amb: array<vec4<f32>, 4>,
-    // night volumes: x multiplier, y gamma, z clamp
+    // night volumes: x multiplier (limited per texel in the atlas)
     amb_night: vec4<f32>,
     // the sun as the cloud deck and the cirrus see it (skyamb.rs high_sun)
     high_sun: array<vec4<f32>, 2>,
@@ -151,7 +151,7 @@ struct TrackMat {
     splat: vec4<f32>,
     // constant weights (Splatmap_Constant) rgb, w vertex colour scale
     splat_const: vec4<f32>,
-    // x detail enable, y detail multiplier, z detail uv scale, w detail strength
+    // x detail enable, y detail multiplier, z the base roughness' share, w its metal's
     detail: vec4<f32>,
     // x vertex AO on, y AO intensity, z AO offset, w AO channel
     vao: vec4<f32>,
@@ -180,6 +180,15 @@ struct TrackMat {
     // MicroShadows of the base and the three layers
     micro: vec4<f32>,
     vars: array<vec4<f32>, 8>,
+    // metalness of the base and the layers; x metal map, y its UV channel,
+    // z a prop's colour variant strength, w its mask map (track.rs)
+    metal: vec4<f32>,
+    maps: vec4<f32>,
+    // the base's emission (track.rs TrackMatUniform.emit)
+    emit: vec4<f32>,
+    emit_uv: vec4<f32>,
+    // flipbook: x columns (0 = none), y rows, z frames a second, w blended
+    flip: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -237,6 +246,8 @@ struct TrackMat {
 @group(1) @binding(15) var t_red_m: texture_2d<f32>;
 @group(1) @binding(16) var t_green_m: texture_2d<f32>;
 @group(1) @binding(17) var t_blue_m: texture_2d<f32>;
+@group(1) @binding(18) var t_metal: texture_2d<f32>;
+@group(1) @binding(19) var t_emis: texture_2d<f32>;
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -469,6 +480,15 @@ fn vs_common(in: VsIn) -> VsOut {
         let q = vec2<i32>(floor(in.inst3.xz * 4.0));
         let h = (bitcast<u32>(q.x) * 73856093u) ^ (bitcast<u32>(q.y) * 19349663u);
         out.tint = vec4<f32>(mat.vars[(h ^ (h >> 15u)) & 7u].rgb, 0.0);
+    }
+    // a prop's colour: which of the eight, and which of its mask's channels.
+    // ⚠ The game goes by the object's MATERIALID, whose source is unknown (a
+    // captured cart's is not its place in the instance list): by the place
+    if (mat.maps.z > 0.0) {
+        let q = vec2<i32>(floor(in.inst3.xz * 4.0));
+        let h = (bitcast<u32>(q.x) * 73856093u) ^ (bitcast<u32>(q.y) * 19349663u);
+        let id = h ^ (h >> 15u);
+        out.tint = vec4<f32>(mat.vars[id & 7u].rgb, f32(id % 3u) * 0.125);
     }
     // free-roam traffic (render.rs): the body colour in instance row 18/19,
     // z = 1 + r, w = g and b in 12 bits each (TrafficVehicleMaterial only,
@@ -997,8 +1017,11 @@ fn haze(p: vec3<f32>) -> vec4<f32> {
         // the physical sky's own horizon, a little whiter (aerosol): warm
         // toward a low sun, blue away from it, dim at dusk - the constant
         // grey stayed noon-grey at every hour
-        let hz = sky_radiance(hd);
-        ins = mix(hz, vec3<f32>(dot(hz, vec3<f32>(0.2126, 0.7152, 0.0722))) * 1.12, 0.3);
+        // (⚠ the whitening is by eye. In the ray's own direction and no
+        // brighter: read 2 degrees up, dusk's far hills outshone the sky
+        // behind them)
+        let hz = sky_radiance(normalize(vec3<f32>(dir.x, max(dir.y, 0.004), dir.z)));
+        ins = mix(hz, vec3<f32>(dot(hz, vec3<f32>(0.2126, 0.7152, 0.0722))), 0.3);
     }
     return vec4<f32>(ins, t);
 }
@@ -1329,8 +1352,7 @@ fn iv_irradiance_game(p: vec3<f32>, ng: vec3<f32>, n: vec3<f32>, boost: f32) -> 
     if (frame.amb_night.x > 0.0) {
         for (var k = 0; k < 4; k = k + 1) {
             let nt = textureSampleLevel(t_iv, s_clamp, vec3<f32>(u, (12.0 + f32(k) * 3.0 + 0.5 + t) / rows, w), 0.0).rgb;
-            c[k] += min(pow(max(nt * frame.amb_night.x, vec3<f32>(0.0)), vec3<f32>(frame.amb_night.y)),
-                        vec3<f32>(frame.amb_night.z));
+            c[k] += nt * frame.amb_night.x;
         }
     }
     let l0 = c[0] * 0.886227;
@@ -1575,6 +1597,7 @@ struct Surface {
     refl: f32,
     // the Base layer's weight in a splat blend
     base_w: f32,
+    metal: f32,
 };
 
 /// Vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset)
@@ -1681,10 +1704,11 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.rough = mat.surf.x;
     s.ao = 1.0;
     s.base_w = 1.0;
+    s.metal = max(mat.metal.x, 0.0);
     let buv = uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5);
     var base = vec4<f32>(1.0);
     if (mat.base_uv.w > 0.5) {
-        base = textureSample(t_base, s_wrap, buv);
+        base = flip_sample(t_base, buv);
     }
     s.albedo = base.rgb * mat.base.rgb;
     s.alpha = base.a * mat.dmask.y;
@@ -1726,13 +1750,13 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         }
     }
     if (mat.flags.x > 0.5) {
-        s.n_ts = unpack_normal(textureSample(t_base_n, s_wrap, buv));
+        s.n_ts = unpack_normal(flip_sample(t_base_n, buv));
     }
     if (mat.flags.y > 0.5) {
-        s.rough = clamp(textureSample(t_base_r, s_wrap, buv).r * max(mat.surf.x, 0.05) * 1.25, 0.04, 1.0);
+        s.rough = clamp(flip_sample(t_base_r, buv).r * mat.emit_uv.w, 0.045, 1.0);
     }
     if (mat.flags.z > 0.5) {
-        s.alpha = textureSample(t_opacity, s_wrap, buv).r * mat.dmask.y;
+        s.alpha = flip_sample(t_opacity, buv).r * mat.dmask.y;
     }
     // the cutout's alpha at the material's own mip bias (f11), as the
     // game's prepass reads it
@@ -1747,6 +1771,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.base_col = s.albedo;
     // ---- splat layers ----
     let mode = mat.splat.x;
+    var layer_w = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (mode > 0.5) {
         var wts = vec3<f32>(0.0);
         if (mode < 1.5) {
@@ -1782,6 +1807,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         }
         let wbase = clamp(1.0 - wts.x - wts.y - wts.z, 0.0, 1.0);
         let wsum = max(wbase + wts.x + wts.y + wts.z, 1e-4);
+        layer_w = vec4<f32>(wts, wbase) / wsum;
         let multiply = (flags & 1u) != 0u;
         let nmask = u32(mat.splat.z + 0.5);
         var lr = vec3<f32>(1.0);
@@ -1870,10 +1896,38 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
                           * select(1.0, mat.layer_rough.y, wts.y > 0.003)
                           * select(1.0, mat.layer_rough.z, wts.z > 0.003);
         }
+        // Detail_Roughness: part of the way back to the base's own (the
+        // white run-off at Paul Ricard has layers of roughness 0)
+        if (mat.detail.z != 0.0 && !road && !vehicle) {
+            rgh = rgh + mat.detail.z * (s.rough - rgh);
+        }
         nts = normalize(nts);
         s.albedo = clamp(alb, vec3<f32>(0.0), vec3<f32>(1.0));
         s.rough = clamp(rgh, 0.045, 1.0);
         s.n_ts = nts;
+    }
+
+    // ---- metalness: the map replaces the constant, the layers by weight ----
+    if (mat.maps.x > 0.5) {
+        s.metal = clamp(textureSample(t_metal, s_wrap, select(buv, uv_for(1.0, in), mat.maps.y > 0.5)).r, 0.0, 1.0);
+    }
+    if (mode > 0.5 && mode < 8.5) {
+        let lm = select(mat.metal.yzw, vec3<f32>(s.metal), mat.metal.yzw < vec3<f32>(0.0));
+        let bm = s.metal;
+        s.metal = s.metal * layer_w.w + dot(lm, layer_w.xyz);
+        if (mat.detail.w > 0.0) {
+            // (as the game writes it, all metal where the base shows alone)
+            s.metal = clamp(max(s.metal, mix(mat.detail.w * bm, 1.0, layer_w.w)), 0.0, 1.0);
+        }
+    }
+    // ---- a prop's colour variant (lift 0392e150) ----
+    if (mat.maps.z > 0.0) {
+        var k = mat.maps.z;
+        if (mat.maps.w > 0.5) {
+            let c = textureSample(t_opacity, s_wrap, in.uv).rgb;
+            k *= select(select(c.z, c.y, in.tint.w < 0.2), c.x, in.tint.w < 0.1);
+        }
+        s.albedo = clamp(s.albedo * (vec3<f32>(1.0) + clamp(k, 0.0, 1.0) * (in.tint.rgb - vec3<f32>(1.0))), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     // ---- material AO map (Uber: lerp by strength; Subsurface: x strength) ----
@@ -1887,6 +1941,56 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         s.ao = vertex_ao(in, s.ao);
     }
     return s;
+}
+
+/// A flipbook's map at this moment (lift 038eb360): two frames of the sheet,
+/// mixed.
+fn flip_sample(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    if (mat.flip.x < 0.5) {
+        return textureSample(tex, s_wrap, uv);
+    }
+    let cell = 1.0 / mat.flip.xy;
+    let n = mat.flip.x * mat.flip.y;
+    let t = fract(frame.clouds3.x * mat.flip.z / n) * n;
+    let a = floor(t);
+    let b = (a + 1.0) - select(0.0, n, a + 1.5 > n);
+    let f = fract(uv);
+    // (the game's bias of -3 undone here: ours are the frame's own gradients)
+    let dx = dpdx(uv) * cell;
+    let dy = dpdy(uv) * cell;
+    let ca = vec2<f32>(a - floor((a + 0.5) * cell.x) * mat.flip.x, floor((a + 0.5) * cell.x));
+    let cb = vec2<f32>(b - floor((b + 0.5) * cell.x) * mat.flip.x, floor((b + 0.5) * cell.x));
+    let pa = textureSampleGrad(tex, s_wrap, (ca + f) * cell, dx, dy);
+    if (mat.flip.w < 0.5) {
+        return pa;
+    }
+    return mix(pa, textureSampleGrad(tex, s_wrap, (cb + f) * cell, dx, dy), fract(t));
+}
+
+/// What a material gives off, in the scene's own light (track.rs
+/// TrackMatUniform.emit); `albedo` its finished colour.
+fn emission(in: VsOut, s: Surface, albedo: vec3<f32>) -> vec3<f32> {
+    let bits = u32(mat.emit.x + 0.5);
+    let ei = -2.0 - mat.emissive.w;
+    var e = mat.emissive.rgb;
+    let t = textureSample(t_emis, s_wrap, uv_for(mat.emit_uv.z, in) * mat.emit_uv.xy).rgb;
+    if ((bits & 2u) != 0u) {
+        e = s.base_col * select(1.0, t.r, (bits & 1u) != 0u);
+    } else if ((bits & 1u) != 0u) {
+        e = t * select(vec3<f32>(1.0), mat.emissive.rgb, (bits & 4u) != 0u);
+    }
+    e *= ei;
+    var o = e * s.base_w;
+    if ((bits & 32u) != 0u) {
+        o = e * mat.emit.y * albedo;
+    } else if ((bits & 16u) != 0u) {
+        o += e * mat.emit.y;
+    }
+    if ((bits & 8u) != 0u) {
+        let c = i32(mat.emit.w + 0.5);
+        o *= mat.emit.z * select(select(select(in.color.a, in.color.b, c == 2), in.color.g, c == 1), in.color.r, c == 0);
+    }
+    return max(o, vec3<f32>(0.0));
 }
 
 // ------------------------------------------------------------- shading ----
@@ -2350,7 +2454,10 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         let r = s.rough;
         // water on the surface: at least its F0 of 0.02
         let refl = max(refl_wet, 0.354 * wa.x);
-        let f0 = vec3<f32>(0.16 * refl * refl);
+        // metal: no diffuse of its own, its colour is its reflection's
+        let full = s.albedo;
+        let f0 = mix(vec3<f32>(0.16 * refl * refl), full, s.metal);
+        s.albedo = full * (1.0 - s.metal);
         let nov = clamp(dot(n, v), 1e-4, 1.0);
         // light wrap: NoL' = (NoL + w) / sqrt(1 + w)... as the game writes
         // it, w = LightWrap x what the sun's height leaves of it
@@ -2469,7 +2576,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
             // which fades the reflection where the diffuse is near black.
             sky_avg = amb_fallback(rd);
             sky_occ = clamp(2.0 * dot(amb_out, LUM709) / max(dot(amb_fallback(n), LUM709) * -frame.misc.x, 1e-5), 0.1, 1.0);
-            let lit = clamp(dot(s.albedo * amb, LUM709) * s.ao * 64.0, 0.0, 1.0);
+            let lit = clamp(dot(full * amb, LUM709) * s.ao * 64.0, 0.0, 1.0);
             sky_occ = sky_occ * (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
         }
         // DynamicTrack reads its reflection sharper than its roughness says
@@ -2487,6 +2594,13 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
                 sky_d = mix(sky_d * cl.a + cl.rgb, sky_d, smoothstep(0.1, 0.35, re));
             }
             env_c = mix(sky_d, sky_avg, rk);
+        }
+        // ⚠ Metal seen from above mirrors the ground, which is not in the sky:
+        // about what the sun and sky there make of a grey one (0.18). The
+        // game's cube has the track in it
+        if (s.metal > 0.01) {
+            let ground = (sun_e * max(l.y, 0.0) * cloud / PI + amb_fallback(vec3<f32>(0.0, 1.0, 0.0))) * 0.18;
+            env_c = mix(env_c, ground, s.metal * smoothstep(0.1, -0.35, rr.y));
         }
         // the probe's reflection in place of the sky's (which sky_occ dims)
         env_c = mix(env_c * sky_occ, bx.spec, bx.w);
@@ -2513,7 +2627,9 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         // its unit at what the sun makes of the texel by day, at night less:
         // lit windows, not white walls)
         var glow = mat.emissive.rgb * frame.debug.w;
-        if (mat.emissive.w < -0.5) {
+        if (mat.emissive.w < -1.5) {
+            glow = emission(in, s, full);
+        } else if (mat.emissive.w < -0.5) {
             glow *= s.base_w;
         }
         if (mat.emissive.w > 0.5) {

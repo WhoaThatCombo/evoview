@@ -781,7 +781,7 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
         }
     }
     if !probes.is_empty() {
-        env.iv = build_atlas(vfs, &probes);
+        env.iv = build_atlas(vfs, &probes, crate::skyamb::night_params(env.night_gamma, env.night_clamp));
         if let Some(iv) = &env.iv {
             let mut sum = 0.0f64;
             let mut n = 0usize;
@@ -824,6 +824,14 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
     env
 }
 
+/// A marshals' light panel ("dlp"), start light or pit exit light, which the
+/// game colours by the flag of the moment: placeholder magenta on most
+/// tracks, a fixed green or red on some. ⚠ Dark here, as no flag is out
+/// (drawn as authored, they lit Monza's and Oulton Park's verges magenta).
+fn signal_lamp(name: &str, c: [f32; 3]) -> bool {
+    name.to_lowercase().contains("dlp") || c[0].min(c[2]) > 2.0 * c[1] + 0.2
+}
+
 /// Every LightData (actor f101) and InstancedLightData (f139) in the
 /// track's scenes, containers included.
 ///
@@ -832,6 +840,8 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
 /// of them at the sky); container scenes are taken as placed at the world
 /// origin; instanced positions are world positions, as the mesh loader
 /// reads them.
+///
+/// Signal lamps are left out (signal_lamp).
 pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
     let mut out = Vec::new();
     let keys = vfs.own_keys("scene");
@@ -892,9 +902,11 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
             let mut rot = [0.0f32; 3];
             let mut scl = [1.0f32; 3];
             let mut body = None;
+            let mut name = String::new();
             fields(&d, s, e, |ef, ev| {
                 let Some((a, b)) = ev.range() else { return };
                 match ef {
+                    1 => name = text(&d, (a, b)),
                     4 => fields(&d, a, b, |tf, tv| {
                         if let Some((x, y)) = tv.range() {
                             match tf {
@@ -924,6 +936,9 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
                 let Some((x, y)) = av.range() else { return };
                 if af == 101 {
                     let mut l = parse_light(&d, x, y);
+                    if signal_lamp(&name, l.color) {
+                        return;
+                    }
                     l.pos = node.w_axis.truncate().into();
                     l.dir = down_m(node);
                     out.push(l);
@@ -983,7 +998,7 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
     out
 }
 
-fn build_atlas(vfs: &mut Vfs, probes: &[Probe]) -> Option<IvAtlas> {
+fn build_atlas(vfs: &mut Vfs, probes: &[Probe], night_iv: [f32; 2]) -> Option<IvAtlas> {
     let interval = probes[0].interval;
     let cell = interval * 16.0;
     let minx = probes.iter().map(|p| p.pos[0]).fold(f32::MAX, f32::min);
@@ -1061,7 +1076,11 @@ fn build_atlas(vfs: &mut Vfs, probes: &[Probe]) -> Option<IvAtlas> {
                         let i = (cz * 3 + layer) * 64 + cx * 4 + coef;
                         let gh = g[cz * 16 + cx];
                         put(ix * 16 + cx, coef * 3 + layer, iz * 16 + cz, px[i], gh);
-                        let nc = night.as_ref().map_or([0.0; 3], |n| n[i]);
+                        // the game's pass (05153870) limits each texel, then
+                        // samples between them: the other way round, every
+                        // colour met the limit at its own height, and walls
+                        // beside lamps were striped like a rainbow
+                        let nc = night.as_ref().map_or([0.0; 3], |n| crate::skyamb::night_texel(n[i], night_iv));
                         put(ix * 16 + cx, 12 + coef * 3 + layer, iz * 16 + cz, nc, gh);
                     }
                 }
@@ -1197,7 +1216,7 @@ pub struct FrameUniform {
     /// the game's ambient (skyamb.rs): per L1 coefficient rgb the sky's
     /// harmonics x 1.75, w the sun-bounce weight
     pub amb: [[f32; 4]; 4],
-    /// night volumes: x multiplier, y gamma, z clamp
+    /// night volumes: x multiplier
     pub amb_night: [f32; 4],
     /// the sun's light at the cloud deck and at the cirrus (skyamb::high_sun)
     pub high_sun: [[f32; 4]; 2],
@@ -1442,8 +1461,26 @@ pub struct TrackMatUniform {
     /// MicroShadows of the base and of the three splat layers: how much of
     /// the AO's shadow the sun's light takes at a grazing angle
     pub micro: [f32; 4],
-    /// Pigment_ColorVar0..7: each tree of a kind takes one
+    /// Pigment_ColorVar0..7: each tree or prop of a kind takes one
     pub vars: [[f32; 4]; 8],
+    /// Metalness of the base and of the three splat layers (a layer that
+    /// shares the base's map: -1)
+    pub metal: [f32; 4],
+    /// x 1 = the base has a metalness map, y its (Pbr) UV channel;
+    /// props' Pigment: z Pigment_BaseColorIntensity (0 = off), w 1 = a mask
+    /// map (in the opacity slot)
+    pub maps: [f32; 4],
+    /// The base's emission: x bits (1 map, 2 the base colour masked by its
+    /// red, 4 the map x the colour, 8 vertex mask, 16 Detail adds it again,
+    /// 32 through the finished colour instead), y Detail_EmissiveIntensity,
+    /// z the vertex mask's strength, w its channel
+    pub emit: [f32; 4],
+    /// xy the emissive map's UV scale, z its channel; w what the base's
+    /// roughness map is multiplied by
+    pub emit_uv: [f32; 4],
+    /// Flipbook (the Particle shader): x columns (0 = none), y rows,
+    /// z frames a second, w 1 = blend from frame to frame
+    pub flip: [f32; 4],
 }
 
 /// DynamicTrack's Wetness_* / Water_* for track.wgsl road_wet: 0 porosity,
@@ -1561,6 +1598,13 @@ fn track_cull() -> bool {
 pub const KNOWN_SHADERS: &[&str] = &["uberbiplanarmaterial", "ubermaterial", "uberinteriormaterial", "dynamictrackmultilayer",
     "dynamictrack", "defaultmaterial", "fence", "subsurface", "grass", "interiormapping", "semaphore", "particle",
     "trafficvehiclematerial"];
+
+/// Drawn as the game's Particle shader. ⚠ Not its cutouts (a daffodil),
+/// whose depth pass reads the plain map.
+fn is_flipbook(m: &MaterialEntry) -> bool {
+    m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("particle"))
+        && m.params.get("blendMode").map_or(true, |v| *v < 1.5)
+}
 
 impl TrackMatUniform {
     fn from_entry(m: &MaterialEntry, s: &Slots, grass: bool) -> (Self, Blend) {
@@ -1779,7 +1823,9 @@ impl TrackMatUniform {
             };
             let ch = p(&format!("{name}_UVchannel"), 0.0);
             (
-                [c[0].min(2.5), c[1].min(2.5), c[2].min(2.5), if on { 1.0 } else { 0.0 }],
+                // (as authored, up to 28: the shader clamps the finished
+                // colour. ⚠ Cut at 2.5, Imola's garage floors were black)
+                [c[0], c[1], c[2], if on { 1.0 } else { 0.0 }],
                 [uv[0], uv[1], ts, ch],
                 // (vehicle: -1 = the layer leaves the roughness)
                 if vehicle && !ovr("Roughness") { -1.0 } else { p(&format!("{name}_Roughness"), 0.9).clamp(0.05, 1.0) },
@@ -1835,8 +1881,16 @@ impl TrackMatUniform {
         let dm = v2(m, "detailMultiplier", [0.125, 0.125]);
         // detailMultiplier reads as tiles per metre on the tracks surveyed
         // (0.125 = an 8 m tile); keep it in a sane band.
+        // z: how far the finished roughness goes back to the base's own
+        // (Detail_Roughness; a strength of 0 counts as 1), w the same of its
+        // metal (lifts 034e5ce0, 0392e150)
+        let with = |on: &str, s: &str, zero: f32| if det_on && !ac1 && p(on, 0.0) > 0.5 {
+            let v = p(s, 0.0);
+            if v != 0.0 { v } else { zero }
+        } else { 0.0 };
         u.detail = [if det_on { 1.0 } else { 0.0 }, p("Detail_BaseColorMultiplier", 1.0),
-                    dm[0].abs().clamp(0.02, 4.0), 0.35];
+                    with("Detail_Roughness", "Detail_RoughnessStrenght", 1.0),
+                    with("Detail_Metalness", "Detail_MetalnessStrenght", 0.0)];
         let vao_on = p("Vertex_UseVertexAmbientOcclusion", 0.0) > 0.5;
         u.vao = [
             if vao_on { 1.0 } else { 0.0 },
@@ -1844,6 +1898,8 @@ impl TrackMatUniform {
             p("Vertex_AmbientOcclusionOffset", 0.0),
             p("Vertex_AmbientOcclusionChannel", 3.0),
         ];
+        let own_glow = p("ac1", 0.0) < 0.5 && (shader.starts_with("uber") && !shader.contains("vehicle")
+            || shader.starts_with("default") || shader == "retroreflective");
         let ec = m.color(&["Base_EmissiveColor", "EmissiveColor"], [0.0, 0.0, 0.0, 0.0]);
         let ei = p("Base_EmissiveIntensity", p("EmissiveIntensity", 0.0));
         if file.contains("emissive") && ei <= 0.0 {
@@ -1871,6 +1927,58 @@ impl TrackMatUniform {
             || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface" | "crossimpostor" | "impostor"));
         // (ac1) the texture itself glows: w 1 at night, 2 by day as well;
         // + 2: where the roughness map's alpha says
+        // The game's sum (lift 0392e150, SPEC_uber 4): colour or map x
+        // intensity in the scene's own light, day and night alike. Most are
+        // 0.01 to 0.05: nothing by day, a lit window under the night's
+        // exposure. ⚠ It was 0.08 for all of them, without the maps, dimmed
+        // at night. ⚠ Layers' own emission is not read.
+        if own_glow {
+            let on = |a: &str, b: &str| p(a, p(b, 0.0)) > 0.5;
+            let ei = p("Base_EmissiveIntensity", p("EmissiveIntensity", p("Emissive_Intensity", 0.0))).max(0.0);
+            let vm = p("Vertex_UseVertexEmissiveMask", 0.0) > 0.5;
+            let det = p("Detail_Enable", 0.0) > 0.5 && p("Detail_Emissive", 0.0) > 0.5;
+            let bits = (on("Base_HasEmissiveMap", "HasEmissiveMap") as u32)
+                | (on("Base_EmissiveIsBaseColorAndEmissiveMapMasks", "Emissive_UseBaseColorAsEmissive") as u32) << 1
+                | (on("Modulation_BaseEmissive", "Modulation_Emissive") as u32) << 2
+                | (vm as u32) << 3
+                | (det as u32) << 4
+                | ((det && p("Detail_EmissiveUseAsMask", 0.0) > 0.5) as u32) << 5;
+            let di = p("Detail_EmissiveIntensity", 0.0);
+            u.emit = [bits as f32, if di > 0.0 { di } else { 1.0 }, p("Vertex_EmissiveMaskIntensity", 0.0), p("Vertex_EmissiveMaskChannel", 3.0)];
+            u.emit_uv = if p("Base_CustomEmissiveUV", 0.0) > 0.5 {
+                let s = v2(m, "Base_UVscaleEmissive", [1.0, 1.0]);
+                [s[0], s[1], p("Base_UVchannelEmissive", 0.0), 0.0]
+            } else {
+                [u.base_uv[0], u.base_uv[1], u.base_uv[2], 0.0]
+            };
+            // w -2: this way, rgb the colour x the intensity
+            u.emissive = if ei > 0.0 { [ec[0], ec[1], ec[2], -2.0 - ei] } else { [0.0; 4] };
+        }
+        // The Particle shader (lift 038eb360): big screens, garage TVs,
+        // warning lights, rivers. A sheet of frames in txDiffuse, lit, and
+        // giving off Emissive_Intensity x its own colour. (Its Base_* maps,
+        // the LED dots, belong to another shader: not read)
+        if is_flipbook(m) {
+            let on = |n: &str| p(n, 0.0) > 0.5;
+            if on("Flipbook_Enable") {
+                let (c, r) = (p("Flipbook_Columns", 1.0).max(1.0), p("Flipbook_Rows", 1.0).max(1.0));
+                let d = p("Flipbook_Duration", 0.0);
+                u.flip = [c, r, if d > 0.0 { c * r / d } else { 0.0 }, on("Flipbook_FrameBlending") as u32 as f32];
+            }
+            let c = if s.base.is_none() || on("Modulation_BaseColor") { m.color(&["Basecolor"], [1.0; 4]) } else { [1.0; 4] };
+            for k in 0..3 { u.base[k] = c[k]; }
+            let uv = v2(m, "UVscale", [1.0, 1.0]);
+            u.base_uv = [uv[0], uv[1], 0.0, s.base.is_some() as u32 as f32];
+            let own = on("Emissive_UseBaseColorAsEmissive");
+            let e = m.color(&["Emissive_Color"], [0.0; 4]);
+            u.emissive = [e[0], e[1], e[2], -2.0 - p("Emissive_Intensity", 0.0).max(0.0)];
+            u.emit = [if own { 2.0 } else { 0.0 }, 1.0, 0.0, 3.0];
+        }
+        // A roughness map is the roughness; the constant scales it only under
+        // its Modulation flag (SPEC_uber 4). ⚠ AC1's keep evoview's 1.25.
+        u.emit_uv[3] = if ac1 { u.surf[0] * 1.25 }
+            else if p("Modulation_BaseRoughness", 0.0) > 0.5 || p("Modulation_Roughness", 0.0) > 0.5 { u.surf[0] }
+            else { 1.0 };
         if let Some(g) = m.colors.get("ac1Glow") {
             u.emissive = [g[0], g[1], g[2], g[3]];
         }
@@ -1981,6 +2089,30 @@ impl TrackMatUniform {
             }
         }
         u.scf[3] = if foliage { p("Pigment_BaseColorIntensity", 0.0).clamp(0.0, 1.0) } else { 0.0 };
+        // Props in several colours (lift 0392e150): the same eight, through a
+        // mask map's channel (instance % 3)
+        let env_uber = !ac1 && shader.starts_with("uber") && !shader.contains("vehicle");
+        if env_uber && p("Pigment_Enable", 0.0) > 0.5 {
+            for (i, v) in u.vars.iter_mut().enumerate() {
+                *v = m.color(&[&format!("Pigment_ColorVar{i}")], [0.0; 4]);
+            }
+            u.maps[2] = p("Pigment_BaseColorIntensity", 0.0).max(0.0);
+            u.maps[3] = if p("Pigment_MaskMap", 0.0) > 0.5 { 1.0 } else { 0.0 };
+        }
+        // Metalness: constants, the base's under its map if it has one.
+        // ⚠ Layers' own metalness maps are read as their constant.
+        if env_uber || !ac1 && shader == "fence" {
+            let l = |n: &str| p(n, 0.0).clamp(0.0, 1.0);
+            u.metal[0] = p("Base_Metalness", p("Metalness", 0.0)).clamp(0.0, 1.0);
+            for (k, n) in ["Red", "Green", "Blue"].iter().enumerate() {
+                if p(&format!("{n}Ignore_Metalness"), 0.0) < 0.5 {
+                    let own = m.slot(&[&format!("{n}_MetalnessMap")]);
+                    let same = l(&format!("{n}_HasMetalnessMap")) > 0.5 && own.is_some() && own == m.slot(&["Base_MetalnessMap"]);
+                    u.metal[k + 1] = if same { -1.0 } else { l(&format!("{n}_Metalness")) };
+                }
+            }
+            u.maps[1] = if p("Base_CustomPbrUV", 0.0) > 0.5 && p("Base_UVchannelPbr", 0.0) > 0.5 { 1.0 } else { p("Base_UVchannel", 0.0).min(1.0) };
+        }
         if (pigment || shader == "subsurface" || foliage) && p("Subsurface_Amount", 0.0) > 0.0 && s.blue.is_some() && s.splat.is_none() {
             let sc = if foliage && p("Modulation_Subsurface", 0.0) < 0.5 { [1.0; 4] }
                 else { m.color(&["Subsurface_Color"], [1.0, 1.0, 1.0, 1.0]) };
@@ -2152,8 +2284,6 @@ pub struct TrackRender {
     haze_density: f32,
     /// metres from the eye before haze begins
     haze_start: f32,
-    /// night volume gamma, clamp (skyamb::night_params)
-    night_iv: [f32; 2],
     haze_base: f32,
     iv_origin: [f32; 4],
     iv_elev: [f32; 4],
@@ -2871,7 +3001,7 @@ impl TrackRender {
                 count: None,
             },
         ];
-        for b in 2..=17 {
+        for b in 2..=19 {
             mat_entries.push(tex_entry(b, wgpu::TextureViewDimension::D2));
         }
         crate::perf::vram_note("track: bones");
@@ -3227,6 +3357,7 @@ impl TrackRender {
         }
         let mut mats: Vec<Option<TrackMat>> = Vec::with_capacity(car.materials.len());
         let mut n_splat = 0;
+        let mut rough_means: HashMap<usize, Option<f32>> = HashMap::new();
         for (mi, m) in car.materials.iter().enumerate() {
             if !owned[mi] {
                 mats.push(None);
@@ -3298,6 +3429,17 @@ impl TrackRender {
                     }
                 }
             }
+            if is_flipbook(m) {
+                let has = |f: &str, t: &[&str]| if m.params.get(f).map_or(false, |v| *v > 0.5) { m.slot(t) } else { None };
+                slots = Slots {
+                    base: has("HasBaseColorMap", &["txDiffuse"]),
+                    base_n: has("HasNormalMap", &["NormalMap"]),
+                    base_r: has("HasRoughnessMap", &["RoughnessMap"]),
+                    splat: None, red: None, red_n: None, green: None, green_n: None, blue: None, blue_n: None, detail: None,
+                    opacity: has("HasOpacityMap", &["OpacityMap"]),
+                    ..slots
+                };
+            }
             let shader_l = m.shader.as_deref().unwrap_or("").to_lowercase();
             let _ = &shader_l;
             slots.base_is_road_fallback = slots.base
@@ -3350,6 +3492,22 @@ impl TrackRender {
             let ao_view = if slots.dt { get(m.slot(&["Imperfections_Map"]), false) } else { get(ao_slot, false) };
             if slots.dt && ao_view.is_none() {
                 u.vars[0][3] = 0.0;
+            }
+            // A layer's roughness is its map's, the constant scales it only
+            // under its Modulation flag (SPEC_uber 5). ⚠ The map's mean, not
+            // the map. (1,497 stock layers have a constant of 0 beside a map:
+            // read alone it made their plaster and concrete all but mirrors)
+            if shader_lc.starts_with("uber") && !slots.dt && (u.extra[3] as u32 & 128) == 0 && pv("ac1", 0.0) < 0.5 {
+                for (k, l) in ["Red", "Green", "Blue"].iter().enumerate() {
+                    if pv(&format!("{l}_HasRoughnessMap"), 0.0) < 0.5 || pv(&format!("{l}_Enable"), 0.0) < 0.5 {
+                        continue;
+                    }
+                    let Some(i) = m.slot(&[&format!("{l}_RoughnessMap")]) else { continue };
+                    if let Some(r) = *rough_means.entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
+                        let c = if pv(&format!("Modulation_{l}Roughness"), 0.0) > 0.5 { pv(&format!("{l}_Roughness"), 0.0) } else { 1.0 };
+                        u.layer_rough[k] = (r * c).clamp(0.045, 1.0);
+                    }
+                }
             }
             // Detail_UseDetailMasks (lift 034e5ce0): the Detail tint fades
             // by 1 - sat(sum of layer weight x that layer's DetailMask.r),
@@ -3422,6 +3580,28 @@ impl TrackRender {
                 }
                 (base, base_n, base_r, opacity, splat, red, green, blue, red_n, green_n, blue_n, None)
             };
+            // a prop's colour mask rides in the opacity slot (opaque ones)
+            let mut opacity = opacity;
+            if u.maps[3] > 0.5 {
+                if opacity.is_none() {
+                    opacity = get(m.slot(&["PigmentMaskMap"]), false);
+                }
+                if opacity.is_none() || u.flags[2] > 0.5 {
+                    // no mask to read: all of it takes the colour
+                    u.maps[3] = 0.0;
+                }
+            }
+            let metal_view = if !slots.dt && pv("Base_HasMetalnessMap", pv("HasMetalnessMap", 0.0)) > 0.5 && u.maps[1] >= 0.0
+                && (shader_lc.starts_with("uber") || shader_lc == "fence") {
+                get(m.slot(&["Base_MetalnessMap", "MetalnessMap"]), false)
+            } else { None };
+            u.maps[0] = metal_view.is_some() as u32 as f32;
+            let emis_view = if u.emissive[3] < -1.5 && (u.emit[0] as u32 & 1) != 0 {
+                get(m.slot(&["Base_EmissiveMap", "EmissiveMap"]), true)
+            } else { None };
+            if emis_view.is_none() && u.emissive[3] < -1.5 {
+                u.emit[0] = (u.emit[0] as u32 & !5) as f32;
+            }
             let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&m.file),
                 contents: bytemuck::bytes_of(&u),
@@ -3435,13 +3615,14 @@ impl TrackRender {
             };
             // Raw pointers only to dodge borrowck on the Rc clones above; every
             // view outlives this call (they live in `cache` or are locals).
-            let views: [*const wgpu::TextureView; 16] = [
+            let views: [*const wgpu::TextureView; 18] = [
                 view(&base, &white), view(&base_n, &flat), view(&base_r, &white),
                 view(&splat, &black), view(&red, &white), view(&red_n, &flat),
                 view(&green, &white), view(&green_n, &flat), view(&blue, &white),
                 view(&blue_n, &flat), view(&detail, &white), view(&opacity, &white),
                 view(&ao_view, &white), view(&red_m, &white), view(&green_m, &white),
-                view(&blue_m, &white),
+                view(&blue_m, &white), view(&metal_view, &black),
+                view(&emis_view, &white),
             ];
             let mut entries = vec![
                 wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
@@ -4066,7 +4247,6 @@ impl TrackRender {
             haze_start: env_f32("EVOVIEW_HAZE_START",
                                 env.and_then(|e| e.haze_start).unwrap_or(500.0)),
             haze_base: env.map(|e| e.ground_y).unwrap_or(0.0),
-            night_iv: crate::skyamb::night_params(env.and_then(|e| e.night_gamma), env.and_then(|e| e.night_clamp)),
             iv_origin,
             iv_elev,
             pigment,
@@ -4355,7 +4535,7 @@ impl TrackRender {
             lamp_grid: self.lamp_rect,
             // night IV: x its curve (10) x EVOVIEW_NIGHT_IV (unit guess)
             lamps: [self.lamp_info[0], self.lamp_info[1], lamp_k,
-                    night * sky[3][3] * env_f32("EVOVIEW_NIGHT_IV", 0.01)],
+                    night * env_f32("EVOVIEW_NIGHT_IV", 0.01)],
             light_vp_far: cam.light_vp_far,
             shadow_far: cam.shadow_far,
             // y: EVOVIEW_CLOUD_STEPS (cloud raymarch steps, 0 = 40), + 1000 x
@@ -4427,7 +4607,8 @@ impl TrackRender {
                 let d = if timed { crate::sky::now().sun } else { self.sun_dir };
                 crate::skyamb::rows(d, crate::rain::cover())
             },
-            amb_night: [if timed { sky[3][3] } else { 0.0 }, self.night_iv[0], self.night_iv[1], 0.0],
+            // (its curve holds one value all night: in the atlas already)
+            amb_night: [if timed { sky[3][3] / crate::skyamb::NIGHT_MULT } else { 0.0 }, 0.0, 0.0, 0.0],
             high_sun: if timed {
                 [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(crate::sky::now().sun, m, crate::rain::cover()))
             } else {
@@ -4892,6 +5073,46 @@ mod tests {
         // no colour variants: white, so the shader's pick changes nothing
         let (u, _) = TrackMatUniform::from_entry(&mat("Subsurface", &p[1..], &c), &s, false);
         assert_eq!(u.vars, [[1.0; 4]; 8]);
+    }
+
+    #[test]
+    fn signal_lamps_stay_dark() {
+        // Oulton Park's marshal panel, Sebring's unnamed one, a green one
+        assert!(signal_lamp("dlp_light 1", [1.0, 0.0, 0.967]));
+        assert!(signal_lamp("New light 4", [1.0, 0.0, 0.924]));
+        assert!(signal_lamp("light_dlp_right", [0.0, 1.0, 0.655]));
+        // Monza's street lamps and a violet-ish white
+        assert!(!signal_lamp("New light 1", [1.0, 0.741, 0.33]));
+        assert!(!signal_lamp("box_light", [1.0, 0.85, 1.0]));
+    }
+
+    #[test]
+    fn screens_props_and_lamps() {
+        let u = |s: &str, ps: &[(&str, f32)], cs: &[(&str, &[f32])], base| TrackMatUniform::from_entry(
+            &mat(s, ps, cs), &Slots { base, ..Default::default() }, false).0;
+        // the garages' TV: 64 frames in 8 s, giving off 0.05 of its colour
+        let p = [("Flipbook_Enable", 1.0), ("Flipbook_Columns", 8.0), ("Flipbook_Rows", 8.0), ("Flipbook_Duration", 8.0),
+                 ("Flipbook_FrameBlending", 1.0), ("Emissive_Intensity", 0.05), ("Emissive_UseBaseColorAsEmissive", 1.0),
+                 ("Base_EmissiveIntensity", 0.5)];
+        let t = u("Particle", &p, &[], Some(0));
+        assert_eq!((t.flip, t.emit[0]), ([8.0, 8.0, 8.0, 1.0], 2.0));
+        assert!((t.emissive[3] + 2.05).abs() < 1e-5);
+        // a barrier post is metal, its glow the map x the colour
+        let t = u("UberInteriorMaterial", &[("Base_Metalness", 1.0), ("RedIgnore_Metalness", 1.0), ("Red_Metalness", 1.0),
+            ("Base_HasEmissiveMap", 1.0), ("Modulation_BaseEmissive", 1.0), ("Base_EmissiveIntensity", 15.0)], &[], Some(0));
+        assert_eq!((t.metal, t.emit[0], t.emissive[3]), ([1.0, 0.0, 0.0, 0.0], 5.0, -17.0));
+        // the refuelling cart's colours; a grass card's Pigment is another
+        let p = [("Pigment_Enable", 1.0), ("Pigment_BaseColorIntensity", 1.0), ("Pigment_MaskMap", 1.0)];
+        let c: [(&str, &[f32]); 1] = [("Pigment_ColorVar5", &[0.4263, 0.4263, 0.4263])];
+        let t = u("UberInteriorMaterial", &p, &c, Some(0));
+        assert_eq!((t.maps[2], t.maps[3], t.vars[5][0]), (1.0, 1.0, 0.4263));
+        assert_eq!(u("Grass", &p, &c, Some(0)).maps[2], 0.0);
+        // Paul Ricard's white run-off: 0.7 of the way back to the base's
+        // roughness; a strength of 0 is all the way
+        let p = [("Detail_Enable", 1.0), ("Detail_Roughness", 1.0), ("Detail_RoughnessStrenght", 0.7)];
+        assert_eq!(u("UberBiplanarMaterial", &p, &[], Some(0)).detail[2..], [0.7, 0.0]);
+        assert_eq!(u("UberBiplanarMaterial", &p[..2], &[], Some(0)).detail[2], 1.0);
+        assert_eq!(u("UberBiplanarMaterial", &p[..1], &[], Some(0)).detail[2], 0.0);
     }
 
     #[test]

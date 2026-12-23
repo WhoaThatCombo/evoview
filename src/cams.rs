@@ -236,7 +236,12 @@ fn ac1_cams(ini: &crate::ac1::ini::Ini, line: &[Vec3]) -> Vec<TvCam> {
 /// TV view was from under the ground. The median over the stretches the
 /// cameras cover, against the racing line.
 fn datum(cams: &[TvCam], line: &[Vec3]) -> f32 {
-    let mut off: Vec<f32> = cams.iter().filter_map(|c| c.seg).flat_map(|(a, b)| [a, b]).filter_map(|p| {
+    datum_of(cams.iter().filter_map(|c| c.seg).flat_map(|(a, b)| [a, b]), line)
+}
+
+/// The same for any points beside the road (pits.rs).
+pub fn datum_of(pts: impl Iterator<Item = Vec3>, line: &[Vec3]) -> f32 {
+    let mut off: Vec<f32> = pts.filter_map(|p| {
         let d2 = |q: &Vec3| (q.x - p.x).powi(2) + (q.z - p.z).powi(2);
         let q = line.iter().min_by(|a, b| d2(a).total_cmp(&d2(b)))?;
         (d2(q) < 900.0).then_some(q.y - p.y)
