@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Car lamps shine as strongly as the game's
+
+`src/lights.rs`, `src/fxdata.rs`, `src/render.rs`.
+
+- A lamp or LED on a track is the game's own sum now: mask x colour x
+  intensity x its multiplier over the sun's zenith angle, 1 by day, 0.2
+  (lamps) and 0.3 (LEDs) at night. The curve was read upside down (over the
+  sun's height), and a guess stood in for it: at dusk and at night the 992's
+  light bar glowed at its ends only, dials were too dark to read. The
+  multiplier is 1.0 in the frame data of two midday captures.
+
+
 ### Far trees as bright as near ones
 
 `src/track.rs`.

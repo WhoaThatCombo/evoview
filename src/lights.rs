@@ -43,12 +43,14 @@ use crate::fxstate::{FxState, Indicator};
 /// Names for the light-switch positions H cycles through.
 pub const STATE_NAMES: [&str; 4] = ["off", "stage 1 (DRL / parking)", "stage 2 (low beam)", "stage 3 (high beam)"];
 
-/// Overall gain from `.carlightingsystem` intensities to our HDR scale. The
-/// game multiplies by `vehicleLightEmissiveMultiplier`, which follows the
-/// sun-elevation curve `lightsledsatsunelevation.curve4` (c0: 0.2 by day,
-/// 1.0 at night). This is tuned so a lit DRL clips to white in its core and
-/// keeps its colour at the edges under the studio rig (= the day value).
+/// Overall gain from `.carlightingsystem` intensities to the STUDIO's HDR
+/// scale, tuned so a lit DRL clips to white in its core and keeps its colour
+/// at the edges. A track takes the game's own strength (`outdoor_lamps`).
 const LIGHT_GAIN: f32 = 1.2;
+/// ⚠ The studio at night, by eye: its exposure stays put, so the lamps are
+/// turned up instead (the game's night curve goes the other way).
+const STUDIO_NIGHT_LAMPS: f32 = 5.0;
+const STUDIO_NIGHT_LEDS: f32 = 3.3;
 /// Interior backlights are seen from a metre away against near-black plastic.
 const INTERIOR_GAIN: f32 = 0.6;
 /// Brake disc glow: steel_glow intensity * brake_disc_emissive_mult (100)
@@ -574,6 +576,21 @@ pub fn disc_glow(fx: Option<&CarFx>, temp_c: f32) -> [f32; 3] {
     [c[0].eval(temp_c) * k, c[1].eval(temp_c) * k, c[2].eval(temp_c) * k]
 }
 
+/// The lamps and LEDs of a car on a track with a time of day: the game's
+/// `mask x colour x intensity x multiplier` in the scene's own units, the
+/// multiplier from its curve over the sun's zenith angle (degrees). `k` is what
+/// the shader multiplies every emission by after this (fx[63].w).
+/// ⚠ A car without the curve (an AC1 conversion) takes the game's values.
+pub fn outdoor_lamps(b: &mut [[f32; 4]; FX_VEC4], fx: Option<&CarFx>, zenith: f32, k: f32) {
+    let night = ((zenith - 91.0) / 4.0).clamp(0.0, 1.0);
+    let of = |c: Option<&Curve>, n: f32| match c.filter(|c| !c.is_empty()) {
+        Some(c) => c.eval(zenith),
+        None => 1.0 + (n - 1.0) * night,
+    };
+    b[2][3] = of(fx.map(|f| &f.shading.light_mult), 0.2) / k.max(1e-4);
+    b[3][3] = of(fx.map(|f| &f.shading.led_mult), 0.3) / k.max(1e-4);
+}
+
 /// The glows a car's graphics script asks for (carfx.rs), into the LED colour
 /// rows of the fx block: an AC1 car has none of the game's LEDs.
 pub fn script_glow(b: &mut [[f32; 4]; FX_VEC4], glow: &[[f32; 3]]) {
@@ -609,12 +626,8 @@ pub const MAX_SPOTS: usize = 4;
 pub fn fx_block(fx: Option<&CarFx>, st: &FxState, outdoor: bool) -> [[f32; 4]; FX_VEC4] {
     let mut b = [[0.0f32; 4]; FX_VEC4];
     let sh = fx.map(|f| &f.shading);
-    // night: the studio's sky and rig go dark; the lamps take the night
-    // value of the game's emissive-vs-sun curve
-    let (lmul, ledmul) = match sh {
-        Some(s) if st.night && s.light_mult[0] > 0.0 => (s.light_mult[1] / s.light_mult[0], s.led_mult[1] / s.led_mult[0].max(1e-3)),
-        _ => (1.0, 1.0),
-    };
+    // night: the studio's sky and rig go dark
+    let (lmul, ledmul) = if st.night { (STUDIO_NIGHT_LAMPS, STUDIO_NIGHT_LEDS) } else { (1.0, 1.0) };
     b[0] = [if st.night { NIGHT_AMBIENT } else { 1.0 }, st.time, st.wet, st.dirt];
     let heat = st.exhaust_heat;
     let mech = fx.map_or(0.0, |f| f.actor.mech_glow_intensity) * heat * MECH_GAIN;
@@ -896,5 +909,26 @@ mod tests {
         // driving off in first with 4 litres left
         let tell = crate::fxstate::Tell { engine_live: true, fuel_l: 4.0, ..Default::default() };
         assert_eq!(on(&FxState { rpm: 3000.0, gear: 1, tell: Some(tell), ..Default::default() }), [2, 5, 8]);
+    }
+}
+
+#[cfg(test)]
+mod outdoor_tests {
+    use super::*;
+
+    /// The multiplier the frame data of two midday captures holds is 1; the
+    /// curve ends at 0.2 (lights) and 0.3 (LEDs) at night. It was read upside
+    /// down, over the sun's height: lamps at 0.2 by day.
+    #[test]
+    fn lamps_are_the_games_strength_by_day_and_a_fifth_at_night() {
+        let at = |zen: f32, k: f32| {
+            let mut b = [[0.0f32; 4]; FX_VEC4];
+            outdoor_lamps(&mut b, None, zen, k);
+            [b[2][3] * k, b[3][3] * k]
+        };
+        assert_eq!(at(40.0, 0.5), [1.0, 1.0]);
+        assert_eq!(at(91.0, 1.0), [1.0, 1.0]);
+        let n = at(120.0, 0.25);
+        assert!((n[0] - 0.2).abs() < 1e-5 && (n[1] - 0.3).abs() < 1e-5, "{n:?}");
     }
 }

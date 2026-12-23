@@ -1032,10 +1032,13 @@ pub struct Shading {
     pub light_front: LampProps,
     pub light_rear: LampProps,
     pub light_rain: LampProps,
-    /// lightsledsatsunelevation.curve4 (sun elevation + 90 deg -> multiplier):
-    /// [day, night] for lights (c0) and LEDs (c3)
-    pub light_mult: [f32; 2],
-    pub led_mult: [f32; 2],
+    /// lightsledsatsunelevation.curve4, what the game calls
+    /// `vehicleLightEmissiveMultiplier` (c0) and `vehicleLedEmissiveMultiplier`
+    /// (c3), over the sun's ZENITH angle in degrees like its other sun curves:
+    /// 1 by day, 0.2 / 0.3 at night, when the exposure opens up. (Both are 1.0
+    /// in the frame data of a capture at midday.)
+    pub light_mult: Curve,
+    pub led_mult: Curve,
 }
 
 fn lamp(d: &[u8], r: (usize, usize)) -> LampProps {
@@ -1054,8 +1057,8 @@ fn lamp(d: &[u8], r: (usize, usize)) -> LampProps {
 
 pub fn read_shading(d: &[u8], load: &mut dyn FnMut(&str) -> Vec<Curve>) -> Shading {
     let mut sh = Shading {
-        light_mult: [1.0, 1.0],
-        led_mult: [1.0, 1.0],
+        light_mult: Curve::default(),
+        led_mult: Curve::default(),
         ..Default::default()
     };
     let mut led_curve = String::new();
@@ -1085,11 +1088,9 @@ pub fn read_shading(d: &[u8], load: &mut dyn FnMut(&str) -> Vec<Curve>) -> Shadi
     });
     if !led_curve.is_empty() {
         let c = load(&led_curve);
-        // x = 90 + sun elevation: the studio's forced 83 deg = 173 (day);
-        // a night sky (sun below the horizon) is < 90.
         if let (Some(a), Some(b)) = (c.first(), c.get(3)) {
-            sh.light_mult = [a.eval(173.0), a.eval(45.0)];
-            sh.led_mult = [b.eval(173.0), b.eval(45.0)];
+            sh.light_mult = a.clone();
+            sh.led_mult = b.clone();
         }
     }
     sh

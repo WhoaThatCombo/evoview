@@ -5992,6 +5992,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if crate::sky::active() {
                                 let a = crate::envc::var("EVOVIEW_EMISSIVE_ADAPT").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.8);
                                 cam_u.fx[63][3] = crate::sky::exposure().max(1e-3).powf(-a);
+                                let k = cam_u.fx[63][3];
+                                crate::lights::outdoor_lamps(&mut cam_u.fx, car_fx.as_deref(), crate::sky::now().zenith, k);
                             }
                         }
                         // the weather everything reads this frame (rain.rs); the
