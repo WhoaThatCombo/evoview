@@ -270,9 +270,13 @@ fn ac1_shape(s: &mut crate::sctm::Sctm, t: &Ini, sec: &str, z: f32) {
     // (no level or no speed: AC1's force stays at its peak)
     let level = g("FALLOFF_LEVEL").filter(|v| *v > 0.0 && *v < 1.0);
     let speed = g("FALLOFF_SPEED").filter(|v| *v > 0.0);
-    for p in [&mut s.post_y, &mut s.post_x] {
-        *p = match (level, speed) {
-            (Some(l), Some(r)) => [l, r, if p[2] > 0.0 { p[2] } else { 1.0 }],
+    // EVO's own tyre fades with the sliding speed besides: AC1's level is
+    // what is left after both (at 20 m/s of sliding, a warm tread - where the
+    // converter fits), or a locked slick held 0.64 of its peak for AC1's 0.9
+    for (p, fade) in [(&mut s.post_y, s.falloff_y), (&mut s.post_x, s.falloff_x)] {
+        let kept = fade.apply(20.0, 1.0, fade.t_ref).clamp(0.3, 1.0);
+        *p = match (level.map(|l| l / kept), speed) {
+            (Some(l), Some(r)) if l < 0.995 => [l, r, if p[2] > 0.0 { p[2] } else { 1.0 }],
             _ => [0.0; 3],
         };
     }
@@ -552,12 +556,17 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
     let mut tyre_models: [Option<TyreModel>; 2] = [None, None];
     let mut thermal: [Option<crate::tyretherm::Data>; 2] = [None, None];
     let mut tyre_map = [String::new(), String::new()];
+    // (the family is one for the car, by the axles' mean friction)
+    let mu_of = |ax: usize, sec: &str| tyre_grip(&tyres, sec, &f.lut(&tyres.str_or(sec, "DY_CURVE", "")), corner[ax]).1;
+    let mean_mu = GRIP_K * (mu_of(0, &tf) * cgf + mu_of(1, &tr) * (1.0 - cgf));
     for (ax, sec) in [&tf, &tr].into_iter().enumerate() {
         let name = tyres.str_or(sec, "NAME", "");
         let short = tyres.str_or(sec, "SHORT_NAME", "");
         let (dy0, mu) = tyre_grip(&tyres, sec, &f.lut(&tyres.str_or(sec, "DY_CURVE", "")), corner[ax]);
         let class = super::tyremap::ac1_class(&name, &short, dy0);
-        let want = super::tyremap::Want { class, width: width[ax], radius: radius[ax], mu };
+        let slick = name.to_ascii_lowercase().contains("slick") && !name.to_ascii_lowercase().contains("semi");
+        let class = if class == super::tyremap::Class::Slick && !slick { super::tyremap::Class::Semislick } else { class };
+        let want = super::tyremap::Want { class, width: width[ax], radius: radius[ax], mu: mean_mu };
         let t = super::tyremap::pick(&cat, &want).ok_or("no EVO tyre matched")?;
         let td = p.read(p.by_path[&t.path]);
         let Some((a, b)) = sub(&td, 4) else { return Err(format!("{}: no tyre model", t.path)) };

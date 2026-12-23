@@ -30,6 +30,18 @@
 - `--ac1-sweep` gives downforce, drag and aero balance at 200 km/h;
   `--ac1-file "*" <file>...` prints a data file of every AC1 car.
 
+### AC1 tyres: one family rule with the converter
+
+`src/ac1/tyremap.rs`, `src/ac1/cardata.rs`, `src/ac1/sweep.rs`.
+
+- The EVO family an AC1 car takes its tyres' heat, wear and sliding fade from
+  is the car converter's choice: one for both axles, by the friction they hold
+  at the car's weight. Very grippy cars were on the 2025 F1 compound.
+- The fall past the peak counts EVO's own fade with sliding speed, instead of
+  adding to it: a locked slick held 0.64 of its peak where AC1 says 0.9.
+- 204 of 281 converted cars now launch, stop and corner within a few per cent
+  of the same car read from AC1's files.
+
 ### AC1 cars steer and grip as their own data says; leaf springs hold the axle
 
 `src/ac1/cardata.rs`, `src/rigwish.rs`, `src/ac1/sweep.rs`.

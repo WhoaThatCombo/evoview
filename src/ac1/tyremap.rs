@@ -6,19 +6,19 @@
 //! hypercar 1.34, racing_slicks 1.47, racing_slicks\historic_formula 1.47,
 //! vintage ~1.10, racing_wet, f1_*): one grip model per family, a .tyre per
 //! size (its Fz0 scales with the width). An AC1 compound picks
-//! 1. the FAMILY by its class (NAME / SHORT_NAME, then grip) and its peak
-//!    friction at the car's static corner load (`mu`, AC1's DY0 (Fz /
-//!    FZ0)^(LS_EXPY - 1)):
-//!    - street:    mu < 1.18 eco, < 1.28 road, else supercar
-//!    - semislick: hypercar
-//!    - slick:     racing_slicks (f1_2025 medium when mu >= 1.85: modern F1)
+//! 1. the FAMILY, one for both axles, by the friction it holds at the car's
+//!    static loads (`mu`: the axles' mean by their weight, x 0.98), as the
+//!    car converter does:
+//!    - 1.70 and up f1_2004, 1.45 and up (or a tyre named a slick)
+//!      racing_slicks, under 1.12 eco, 1.32 road, 1.40 supercar, else
+//!      hypercar;
 //!    - vintage:   vintage; racing_slicks\historic_formula when mu >= 1.35
 //!                 (the 60s / 70s formula cars' "GP67" etc.)
 //!    - wet:       racing_wet
 //! 2. the SIZE in that family: the least |width - w| + |radius - r|.
-//! The chosen .tyre keeps all its EVO grip, slip and thermal data; the AC1
-//! tyre's own size and carcass go in (cardata.rs): radius, vertical rate,
-//! damping, angular inertia - the car rolls on its own wheels.
+//! The chosen .tyre gives its heat, wear, pressure and how grip fades with
+//! sliding speed; the AC1 tyre's own grip, peak angle, fall past the peak,
+//! size and carcass go in (cardata.rs).
 //!
 //! EVOVIEW_AC1_TYRE=<part of an EVO .tyre path>: force that compound on
 //! both axles (A/B checks).
@@ -79,15 +79,17 @@ pub fn ac1_class(name: &str, short: &str, dy0: f32) -> Class {
 /// its static load maps to (the folder under common_phsx\tyres\).
 pub fn family(c: Class, mu: f32) -> &'static str {
     match c {
-        Class::Street if mu < 1.18 => "eco",
-        Class::Street if mu < 1.28 => "road",
-        Class::Street => "supercar",
-        Class::Semislick => "hypercar",
-        Class::Slick if mu >= 1.85 => "f1_2025",
-        Class::Slick => "racing_slicks",
+        Class::Wet => "racing_wet",
         Class::Vintage if mu >= 1.35 => "racing_slicks\\historic_formula",
         Class::Vintage => "vintage",
-        Class::Wet => "racing_wet",
+        // (the car converter's rule: tyres.rs class_of)
+        _ if mu >= 1.70 => "f1_2004",
+        Class::Slick => "racing_slicks",
+        _ if mu >= 1.45 => "racing_slicks",
+        _ if mu < 1.12 => "eco",
+        _ if mu < 1.32 => "road",
+        _ if mu < 1.40 => "supercar",
+        _ => "hypercar",
     }
 }
 
@@ -106,6 +108,13 @@ pub struct EvoTyre {
 }
 
 impl EvoTyre {
+    /// A rain compound: by its family, or by its name in the f1 ones, where
+    /// it is as wide and as tall as the slick beside it.
+    pub fn rain(&self) -> bool {
+        let file = self.path.rsplit('\\').next().unwrap_or("");
+        self.family.contains("wet") || file.contains("_wet_") || file.contains("_inter_")
+    }
+
     /// Peak lateral friction at load `fz` (the game's D0 (Fz / Fz0)^(ls - 1)).
     pub fn mu(&self, fz: f32) -> f32 {
         let ls = if self.ls_y > 0.3 && self.ls_y <= 1.2 { self.ls_y } else { 0.85 };
@@ -186,10 +195,10 @@ pub fn pick<'a>(cat: &'a [EvoTyre], w: &Want) -> Option<&'a EvoTyre> {
     let size = |t: &EvoTyre| (t.width - w.width).abs() + (t.radius - w.radius).abs();
     let best = |list: &mut dyn Iterator<Item = &'a EvoTyre>| list.min_by(|a, b| size(a).partial_cmp(&size(b)).unwrap_or(std::cmp::Ordering::Equal));
     // the family (an F1 family: its medium compound)
-    let in_fam = |t: &&EvoTyre| t.family == fam && (!fam.starts_with("f1_") || t.path.contains("_med_"));
+    let in_fam = |t: &&EvoTyre| t.family == fam && (fam.contains("wet") || !t.rain()) && (!fam.starts_with("f1_202") || t.path.contains("_med_"));
     best(&mut cat.iter().filter(in_fam))
         // a family this install lacks: the nearest grip of any dry family
-        .or_else(|| best(&mut cat.iter().filter(|t| !t.family.contains("wet"))))
+        .or_else(|| best(&mut cat.iter().filter(|t| !t.rain())))
 }
 
 /// `--ac1-tyres`: the EVO catalogue as the matcher sees it.
@@ -227,9 +236,9 @@ mod tests {
         assert_eq!(ac1_class("Medium", "M", 1.62), Class::Slick);
         assert_eq!(family(Class::Street, 1.10), "eco");
         assert_eq!(family(Class::Street, 1.23), "road");
-        assert_eq!(family(Class::Street, 1.30), "supercar");
-        assert_eq!(family(Class::Slick, 1.70), "racing_slicks");
-        assert_eq!(family(Class::Slick, 1.95), "f1_2025");
+        assert_eq!(family(Class::Semislick, 1.35), "supercar");
+        assert_eq!(family(Class::Slick, 1.65), "racing_slicks");
+        assert_eq!(family(Class::Slick, 1.95), "f1_2004");
         assert_eq!(family(Class::Vintage, 1.45), "racing_slicks\\historic_formula");
     }
 
@@ -248,7 +257,7 @@ mod tests {
         assert_eq!(pick(&cat, &mx5).unwrap().path, format!("{ROOT}road\\road_205.tyre"));
         let gt3 = Want { class: Class::Slick, width: 0.31, radius: 0.355, mu: 1.67 };
         assert_eq!(pick(&cat, &gt3).unwrap().path, format!("{ROOT}racing_slicks\\slick_300.tyre"));
-        let semi = Want { class: Class::Semislick, width: 0.205, radius: 0.308, mu: 1.31 };
+        let semi = Want { class: Class::Semislick, width: 0.205, radius: 0.308, mu: 1.42 };
         assert_eq!(pick(&cat, &semi).unwrap().path, format!("{ROOT}hypercar\\hc_225.tyre"));
         // no vintage family here: the nearest dry size of any family
         let v = Want { class: Class::Vintage, width: 0.20, radius: 0.30, mu: 1.1 };
