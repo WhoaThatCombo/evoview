@@ -1221,7 +1221,8 @@ pub struct FrameUniform {
     /// night volumes: x multiplier
     pub amb_night: [f32; 4],
     /// the sun's light at the cloud deck and at the cirrus (skyamb::high_sun)
-    pub high_sun: [[f32; 4]; 2],
+    /// and the light from above under a closed deck (skyamb::deck_ambient)
+    pub high_sun: [[f32; 4]; 3],
     /// the local reflection probes: bounds of all their boxes, lo.w how many;
     /// then box_reflection_probe_intensity_by_sun_elevation (rgb)
     pub boxes: [[f32; 4]; 3],
@@ -4822,9 +4823,11 @@ impl TrackRender {
                 t.1 as f32
             }],
             high_sun: if timed {
-                [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(crate::sky::now().sun, m, crate::rain::cover()))
+                let s = crate::sky::now().sun;
+                let [a, b] = [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(s, m));
+                [a, b, crate::skyamb::deck_ambient(s).extend(0.0).into()]
             } else {
-                [[0.0; 4]; 2]
+                [[0.0; 4]; 3]
             },
             boxes: {
                 let (lo, hi) = crate::boxprobe::bounds(&self.boxes);

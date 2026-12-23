@@ -137,15 +137,17 @@ pub const GAME_AE_NOON: GameAe = GameAe {
 /// clamp = 0.18 x [min, max] brightness. Without a chosen time of day, the
 /// captured noon.
 pub fn game_ae_now() -> GameAe {
-    if crate::sky::active() { game_ae_at(crate::sky::now().angle) } else { GAME_AE_NOON }
+    if crate::sky::active() { game_ae_at(crate::sky::now().angle, crate::rain::gloominess()) } else { GAME_AE_NOON }
 }
 
-pub fn game_ae_at(angle: f32) -> GameAe {
-    use crate::sky::curves::{N1_COMP, N1_MIN};
+pub fn game_ae_at(angle: f32, gloom: f32) -> GameAe {
+    use crate::sky::curves::{N1_COMP, N1_COMP_GLOOM, N1_MIN};
+    // (a gloomy day is exposed up by 0.8 EV: at noon the sun's curve has -1.35)
+    let comp = N1_COMP.at(angle).max(N1_COMP_GLOOM.at(gloom));
     let max_avg = 0.18 * 1.5;
     // at dusk the minimum passes the maximum; the shader's clamp then
     // returns the maximum
-    GameAe { min_avg: (0.18 * N1_MIN.at(angle)).min(max_avg), max_avg, key: N1_COMP.at(angle).exp2() / 1.2, ..GAME_AE_NOON }
+    GameAe { min_avg: (0.18 * N1_MIN.at(angle)).min(max_avg), max_avg, key: comp.exp2() / 1.2, ..GAME_AE_NOON }
 }
 
 /// The game's percentile average of a set of luminances (game units),
@@ -971,11 +973,11 @@ mod tests {
     #[test]
     fn game_ae_matches_captures() {
         for (angle, key) in [(41.04, 0.3275), (35.5, 0.320)] {
-            let a = game_ae_at(angle);
+            let a = game_ae_at(angle, 0.0);
             assert!((a.key - key).abs() < 0.003, "{angle}: {}", a.key);
             assert!((a.min_avg - 0.036).abs() < 1e-4 && (a.max_avg - 0.27).abs() < 1e-4);
         }
-        let n = game_ae_at(180.0);
+        let n = game_ae_at(180.0, 0.7);
         assert!((n.key - 53.33).abs() < 0.1 && n.min_avg <= n.max_avg);
     }
 }

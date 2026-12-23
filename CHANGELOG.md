@@ -2,6 +2,21 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Rain has the game's light: a grey deck overhead, a cockpit one can read
+
+`src/post.rs`, `src/sky.rs`, `src/grade.rs`, `src/skyamb.rs`, `src/track.wgsl`.
+
+- The exposure follows the weather's gloominess: the preset's own curve, the
+  larger of it and the sun's (client exe 141cb9f20), 0.8 EV up in the rain.
+- natural1 names no contrast, gamma or shadow curve by gloominess; the three
+  that lay beside it are gone from the grade. They darkened the rain's shade.
+- A closed cloud deck is lit as the game's cloud pass lights it, with the
+  constants of a captured frame. It hung at a sixth of the light the ground was
+  given: the cars and their cabins, lit by the sky one sees, went black under
+  it. The ground's sky light comes from the same deck now.
+- ⚠ The deck is grey here; by the captured constants, a clear day's, it would be
+  blue low down. Its thickness is the mean of the game's weather map.
+
 ### The T-180s race: 13 of the 14 lap Monza and Imola without leaving the road
 
 `src/aislide.rs`, `src/aidrv.rs`, `src/ac1/ai.rs`.

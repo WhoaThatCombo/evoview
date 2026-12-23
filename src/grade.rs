@@ -454,12 +454,11 @@ fn game_wb(temp: f32, tint: f32) -> [f32; 3] {
 /// of this gloominess: the natural1 preset's curves on the captured noon.
 pub fn game_grade_at(angle: f32, gloom: f32) -> GameGrade {
     use crate::sky::curves as c;
-    let gam = c::N1_GAMMA.at(angle) + c::N1_GAMMA_GLOOM.at(gloom);
+    let gam = c::N1_GAMMA.at(angle);
     let gain = c::N1_GAIN.at(angle);
-    let con = 1.0 + c::N1_CONTRAST_GLOOM.at(gloom);
-    let range = |g: f32, k: f32| GameRange { con: [con; 3], ..grange(0.92, gam * g, gain * k) };
+    let range = |g: f32, k: f32| grange(0.92, gam * g, gain * k);
     GameGrade {
-        shadows: range(0.95, 1.0 + c::N1_SHADOW_GAIN_GLOOM.at(gloom)),
+        shadows: range(0.95, 1.0),
         mid: range(0.97, 1.2),
         high: range(1.0, 1.0),
         wb: game_wb(c::N1_WB.at(angle) + c::N1_WB_GLOOM.at(gloom), c::N1_TINT.at(angle)),
