@@ -2,6 +2,29 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The free roam map has its ground
+
+New `src/terrain.rs`; `src/track.wgsl`, `src/track.rs`, `src/terrainsplat.rs`,
+`src/load.rs`, `src/trackdrive.rs`.
+
+- Eifel's terrain heightfield is drawn: fields, forest floors, hills to the
+  horizon. Its houses and trees hung in the air. As the game's terrain
+  shaders do it: a vertex per texel of the splatmap's mip, holes where the
+  track's own meshes are, each splat material's maps times the aerial photo
+  in its near, middle and far bands; lit, shadowed and hazed like the rest.
+- 230 quadrants of 2 km are 25 GB; small windows of every level scroll with
+  the camera instead (a thread reads them). At the Nürburgring car park:
+  6841 to 6892 MB of video memory, no measurable frame time.
+- A wheel on a road mesh stays on it where the heightfield stands up to 25 cm
+  higher (2.8 % of Eifel's road is a centimetre or more under it; the ground
+  lies 8 cm lower on average). ⚠ The game collides with both.
+- ⚠ Ours: the levels' ranges, plain mixing between materials (the game
+  roughens the borders), one wetness for all of them. The terrain casts no
+  sun shadow, and the trees and grass the game grows on it are not there.
+- No other stock track has one. EVOVIEW_TERRAIN=0 leaves it out,
+  EVOVIEW_SPLAT_CHECK=1 compares it with the road meshes.
+
+
 ### Sunlight on roads, walls and painted lines
 
 `src/track.rs`, `src/track.wgsl`.

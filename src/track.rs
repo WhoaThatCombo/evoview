@@ -2277,6 +2277,8 @@ pub struct TrackRender {
     /// opaque, cutout, blended, sky for the other views (mirror, probe,
     /// rear camera), whose passes have no SSR targets; None without SSR
     view_pipes: Option<[wgpu::RenderPipeline; 4]>,
+    /// the free roam map's ground
+    ground: Option<crate::terrain::Terrain>,
     frame_bg: wgpu::BindGroup,
     /// the local reflection probes in the shader's buffer
     boxes: Vec<crate::boxprobe::BoxProbe>,
@@ -4035,6 +4037,24 @@ impl TrackRender {
             (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), main, v.join().unwrap())
         });
 
+        // the free roam map's ground: this shader and frame, its own maps
+        let ground = env.and_then(|e| e.collision.as_ref()).and_then(|c| c.terrain.as_ref()).and_then(|t| t.drawn.clone()).filter(|_| crate::terrain::wanted()).map(|src| {
+            use wgpu::util::DeviceExt;
+            let u = TrackMatUniform {
+                base: [1.0, 1.0, 1.0, 0.0],
+                surf: [0.9, 0.3, 1.0, 0.0],
+                gi: [0.0, 0.0, 1.0, 0.0],
+                // ⚠ one wetness for all: most of the materials' own values
+                // (Porosity 0.5, MinimumRoughness 0.2, puddles)
+                dmask: [0.0, 1.0, 0.5, 51.0 + 65536.0],
+                extra: [0.0, 0.0, 1.0, 2048.0],
+                ..Default::default()
+            };
+            let mat = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("terrain material"), contents: bytemuck::bytes_of(&u), usage: wgpu::BufferUsages::UNIFORM });
+            crate::terrain::Terrain::new(device, queue, src, &frame_bgl, &shader, &wrap, &mat, format, samples)
+        });
+
         // the cloud shadow map: only the frame and the cloud textures (the
         // map itself is not bound while it is drawn)
         let cmap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -4235,6 +4255,7 @@ impl TrackRender {
             blended,
             sky,
             view_pipes,
+            ground,
             frame_bg,
             boxes,
             cmap_view,
@@ -4506,6 +4527,9 @@ impl TrackRender {
     /// and parameters are reused so track and car shadows agree.
     pub fn update(&self, queue: &wgpu::Queue, view_proj: glam::Mat4, eye: glam::Vec3, lit: bool,
                   cam: &crate::render::Uniforms) {
+        if let Some(g) = &self.ground {
+            g.update(queue, view_proj, eye);
+        }
         // Time of day (sky.rs). Until one is chosen the block is the fixed
         // calibrated sun at strength 1, so nothing below changes.
         let sky = crate::sky::block();
@@ -4901,6 +4925,12 @@ impl TrackRender {
                 }
             }
         }
+        }
+        // (last: what stands on it hides most of it)
+        if let Some(g) = self.ground.as_ref().filter(|_| phase == Blend::Opaque) {
+            let (d, t) = g.draw(pass, self.view_bg(view), view);
+            n_draws += d;
+            n_tris += t;
         }
         crate::bench::count_draws(view, n_draws, n_tris);
     }

@@ -150,6 +150,7 @@ mod racecraft;
 mod wheeldraw;
 mod tyreflex;
 mod terrainsplat;
+mod terrain;
 mod aids;
 mod pits;
 mod laps;

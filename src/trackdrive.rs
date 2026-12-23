@@ -246,6 +246,25 @@ fn splat_check(c: &Collision, t: &crate::terrainsplat::TerrainSplat) {
         println!("SPLATCHECK {name}: {} samples, median height - mesh {med:.3} m, {within} within 0.5 m, p10 {:.3} p90 {:.3}",
                  v.len(), v.get(v.len() / 10).copied().unwrap_or(f32::NAN), v.get(v.len() * 9 / 10).copied().unwrap_or(f32::NAN));
     }
+    // per surface of the meshes: how often the heightfield stands above it
+    let mut at: Vec<(Vec3, usize)> = c.tris.iter().zip(c.tri_surf.iter()).step_by(23).filter_map(|(tri, s)| {
+        let p = tri.map(|i| Vec3::from(c.verts[i as usize]));
+        let nn = (p[1] - p[0]).cross(p[2] - p[0]);
+        (nn.length_squared() > 1e-9 && nn.y.abs() / nn.length() > 0.9).then(|| ((p[0] + p[1] + p[2]) / 3.0, *s as usize))
+    }).collect();
+    at.sort_by_key(|(p, _)| ((p.x / 2048.0).floor() as i32, (p.z / 2048.0).floor() as i32));
+    let mut by: std::collections::BTreeMap<&str, Vec<f32>> = Default::default();
+    for (p, s) in &at {
+        if let (Some(h), Some(n)) = (t.height(p.x, p.z), c.surfaces.get(*s)) {
+            by.entry(n.as_str()).or_default().push(h - p.y);
+        }
+    }
+    for (n, v) in &mut by {
+        v.sort_by(|a, b| a.total_cmp(b));
+        let over = |m: f32| 100.0 * v.iter().filter(|d| **d > m).count() as f32 / v.len() as f32;
+        println!("SPLATCHECK surface {n:?}: {} samples, ground - mesh median {:.3} m, above it {:.2} %, by over 1 cm {:.2} %, 5 cm {:.2} %, 20 cm {:.2} %, highest {:.2} m",
+                 v.len(), v[v.len() / 2], over(0.0), over(0.01), over(0.05), over(0.2), v[v.len() - 1]);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -658,6 +677,9 @@ impl Ground {
     /// The free roam terrain's heightfield (terrainsplat.rs) beside the
     /// meshes' hit: it is a collider of the game's, so like tagged ground it
     /// wins over an untagged mesh up to 0.5 m above it, else the higher.
+    /// A tagged mesh wins under up to 0.25 m of it: 2.8 % of Eifel's road
+    /// lies a centimetre or more under the 1 m samples of the heightfield.
+    /// ⚠ The game collides with both there, so its wheels ride the higher.
     fn with_terrain(&self, h: Option<(Hit, u32)>, x: f32, z: f32, top: f32) -> Option<(Hit, u32)> {
         let Some((t, base)) = &self.splat else { return h };
         let Some((y, n, m)) = t.ground(x, z) else { return h };
@@ -666,7 +688,7 @@ impl Ground {
         }
         let hf = (Hit { y, n, surf: (base + m) as u16 }, TERRAIN_TI);
         match h {
-            Some((mh, ti)) if mh.y > y && (self.tagged.get(mh.surf as usize).copied().unwrap_or(false) || mh.y > y + 0.5) => Some((mh, ti)),
+            Some((mh, ti)) if mh.y > y + if self.tagged.get(mh.surf as usize).copied().unwrap_or(false) { -0.25 } else { 0.5 } => Some((mh, ti)),
             _ => Some(hf),
         }
     }
