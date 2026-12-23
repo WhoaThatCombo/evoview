@@ -67,21 +67,21 @@ struct Wing {
 /// AeroData f4 - reads yaw for pitch and gets no yaw term). `wings()` gives
 /// the static figures at the setup's angle and ride height, straight
 /// ahead; `delta` is the change from them.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LiveWing {
     pub name: String,
     /// CG-relative body-frame position, m
     pub pos: Vec3,
     /// share of its load on the front axle
-    front: f32,
+    pub front: f32,
     /// 0.5 rho area cl_gain / cd_gain: lift and drag per (m/s)^2 per unit
     /// of the AOA curves
-    kl: f32,
-    kd: f32,
-    c_l: Vec<(f32, f32)>,
-    c_d: Vec<(f32, f32)>,
-    g_l: Vec<(f32, f32)>,
-    g_d: Vec<(f32, f32)>,
+    pub kl: f32,
+    pub kd: f32,
+    pub c_l: Vec<(f32, f32)>,
+    pub c_d: Vec<(f32, f32)>,
+    pub g_l: Vec<(f32, f32)>,
+    pub g_d: Vec<(f32, f32)>,
     /// the height `wings()` read the curves at, m
     pub h0: f32,
     /// the angle `wings()` used (the static figures), deg
@@ -190,7 +190,29 @@ pub struct WingCtrl {
     pub lut: Vec<(f32, f32)>,
 }
 
+/// What a car's aero comes as: (front lift, rear lift, drag) per (m/s)^2 at
+/// rest, its live maps and wings, its wings' damage tables, the DRS's change
+pub type AeroSet = ([f32; 3], Option<std::sync::Arc<AeroMaps>>, Vec<crate::damage::WingDamage>, Option<[f32; 3]>);
+
 impl LiveWing {
+    /// `kl` / `kd` from the area and the gains (a wing built outside)
+    pub fn scale(&mut self) {
+        (self.kl, self.kd) = (0.5 * 1.22 * self.area * self.cl_gain, 0.5 * 1.22 * self.area * self.cd_gain);
+    }
+
+    /// (downforce, drag) per (m/s)^2 at `angle` and the height at rest,
+    /// straight ahead
+    pub fn still(&self, angle: f32) -> (f32, f32) {
+        let gh = |c: &[(f32, f32)]| lut(c, self.h0);
+        (if self.vertical { 0.0 } else { self.kl * lut0(&self.c_l, angle) * gh(&self.g_l) }, self.kd * lut0(&self.c_d, angle) * gh(&self.g_d))
+    }
+
+    /// The angle its controllers settle at with these inputs (ctrl_angle)
+    pub fn steady_angle(&self, inp: &[f32; 9]) -> f32 {
+        let mut cur: Vec<f32> = self.ctrls.iter().map(|c| lut(&c.lut, inp.get(c.input as usize).copied().unwrap_or(0.0))).collect();
+        self.ctrl_angle(&mut cur, inp)
+    }
+
     /// whether the wing has ground-height curves (needs its live height)
     pub fn has_gh(&self) -> bool {
         !self.g_l.is_empty() || !self.g_d.is_empty()
@@ -498,6 +520,9 @@ pub struct AeroMaps {
     /// three maps only when the car has a point, throws without one of
     /// them, and the aero step skips the points unless all three loaded
     pub body: bool,
+    /// AC1's drs.ini [DEACTIVATION] LIMIT_G: the sideways g the DRS shuts at
+    /// (0: none, as for EVO's cars, whose limit_g is not read)
+    pub drs_g: f32,
 }
 
 /// EVOVIEW_AERO_DRAG_CG=1: the aero drag at the centre of mass (evoview's
@@ -508,6 +533,32 @@ pub fn drag_at_cg() -> bool {
 }
 
 impl AeroMaps {
+    /// A car of wings alone (AC1's; no body maps): `drs_g`, the sideways g
+    /// its DRS shuts at (0: none)
+    pub fn of_wings(wings: Vec<LiveWing>, drs_g: f32) -> AeroSet {
+        let (mut k, mut drs, mut drag_m0) = ([0.0f32; 3], None, Vec3::ZERO);
+        for w in &wings {
+            let (l, d) = w.still(w.a0);
+            for (o, v) in k.iter_mut().zip([l * w.front, l * (1.0 - w.front), d]) {
+                *o += v;
+            }
+            drag_m0 += w.pos * d;
+            if let Some((mode, effect, angle)) = w.drs {
+                let (l1, d1) = w.still(if mode == 1 { angle } else { w.a0 * effect });
+                let o = drs.get_or_insert([0.0f32; 3]);
+                for (o, v) in o.iter_mut().zip([(l1 - l) * w.front, (l1 - l) * (1.0 - w.front), d1 - d]) {
+                    *o += v;
+                }
+            }
+        }
+        if wings.is_empty() {
+            return (k, None, Vec::new(), None);
+        }
+        let m = AeroMaps { maps: Default::default(), q: 0.5 * 1.22, sf: 1.0, sr: 0.0, h0: [50.0; 2], pts: Vec::new(), wings, gains: Vec::new(), terms: Vec::new(),
+            angle: Vec::new(), cool: Vec::new(), wcool: [0.0; 4], drag_m0, pdmg: Vec::new(), body: false, drs_g };
+        (k, Some(std::sync::Arc::new(m)), Vec::new(), drs)
+    }
+
     /// The mean DownForceData point (CG-relative body frame, m): where the
     /// body maps' drag acts (every point carries 0.25 x the drag map)
     /// Map j (0 front lift, 1 rear lift, 2 drag) at the game's (X, Y):
@@ -748,7 +799,7 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
     let body = !pts.is_empty() && maps.iter().all(|m| m.is_some());
     let wc = point_cool(p, 4);
     let wcool = [wc[0], wc[1], wc[2], wc[3]];
-    Some(AeroMaps { maps, q: 0.5 * RHO, sf: share(pf, 1.0), sr: share(pr, 0.0), h0: [fh * 1000.0, rh * 1000.0], pts, wings: gh, gains, terms, angle, cool, wcool, drag_m0, pdmg, body })
+    Some(AeroMaps { maps, q: 0.5 * RHO, sf: share(pf, 1.0), sr: share(pr, 0.0), h0: [fh * 1000.0, rh * 1000.0], pts, wings: gh, gains, terms, angle, cool, wcool, drag_m0, pdmg, body, drs_g: 0.0 })
 }
 
 fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
@@ -1069,7 +1120,7 @@ pub fn run(pkg: &std::path::Path, base: Option<&std::path::Path>, track: &str, l
     // [ac1 physics] an AC1 car: its physics + summed wings (src/ac1)
     let (p, w) = if crate::ac1::is_ac1(car) {
         match crate::ac1::cardata::load(pkg, car) {
-            Ok((p, a, _)) => {
+            Ok((p, (a, ..), _)) => {
                 let k_l = a[0] + a[1];
                 let front = if k_l.abs() > 1e-6 { a[0] / k_l } else { 0.5 };
                 (p, vec![Wing { name: "ac1 aero.ini".into(), k_l, k_d: a[2], front, cl_dmg: [0.0; 4], cd_dmg: [0.0; 4], drs: None, gh: None }])

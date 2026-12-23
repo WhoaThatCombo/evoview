@@ -3015,8 +3015,9 @@ impl RigCar {
         if c.shift_up || c.shift_down || c.h_gear.map_or(false, |g| g != 0) {
             self.manual = true;
         }
-        // the DRS shuts on the brakes
-        if self.drs_open && c.brake > 0.05 {
+        // the DRS shuts on the brakes, an AC1 car's in a fast turn too
+        let limit = self.aero_maps.as_ref().map_or(0.0, |m| m.drs_g);
+        if self.drs_open && (c.brake > 0.05 || (limit > 0.0 && self.ctrl_inputs().0[3].abs() > limit)) {
             self.drs_open = false;
         }
         if start_old() {
@@ -6482,6 +6483,15 @@ pub fn flat_pad() -> Ground {
 }
 
 impl RigCar {
+    /// The air's hold now: (downforce, drag) N and the front axle's share of
+    /// the downforce (the sweep's figures)
+    pub fn air_now(&self) -> (f32, f32, f32) {
+        let r = self.rot().transpose();
+        let f = r * (self.aero_hold[0].0 + self.aero_hold[1].0);
+        let m = r * (self.aero_hold[0].1 + self.aero_hold[1].1);
+        (-f.y, -f.z, if f.y.abs() > 1.0 { (m.x / -f.y) / self.phys.wheelbase.max(0.5) + self.phys.cg_front } else { 0.0 })
+    }
+
     /// The aero forces this substep, world frame: (force, torque about the
     /// centre of mass). The lift on the axle lines, the drag at drag_arm.
     fn aero_wrench(&mut self) -> (Vec3, Vec3) {

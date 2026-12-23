@@ -24,8 +24,7 @@
 //! - brakes.ini MAX_TORQUE / FRONT_SHARE / HANDBRAKE_TORQUE
 //! - electronics.ini [ABS] / [TRACTION_CONTROL]: slip limit, rate, min speed
 //!   (AC1 cuts to 0 past the limit: EVO's levels with cut level 0)
-//! - aero.ini wings at their default ANGLE, height luts at the static ride
-//!   height -> evoview's (front lift, rear lift, drag) per (m/s)^2
+//! - aero.ini / drs.ini -> evoview's live wings (aero.rs)
 //! - tyres.ini (the [COMPOUND_DEFAULT] compound): size and carcass only -
 //!   the grip is an EVO compound's (tyremap.rs).
 //!
@@ -469,9 +468,8 @@ pub fn rest_hubs(dir: &Path) -> Option<[(f32, f32); 2]> {
     }))
 }
 
-/// The physics of `ac1:<folder>`, its aero (front lift, rear lift, drag)
-/// per (m/s)^2, and the AC1 extras. `pkg`: content.kspkg (the EVO tyres).
-pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String> {
+/// The physics of `ac1:<folder>`, its aero, and the AC1 extras. `pkg`: content.kspkg (the EVO tyres).
+pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, Extra), String> {
     let dir = car_folder(name)?;
     let f = Files::open(&dir)?;
     let car = f.ini("car.ini");
@@ -777,13 +775,13 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         t
     });
 
-    // ---- static ride (for the aero's height luts) ----
+    // ---- static ride ----
     let unsprung = [0, 1].map(|ax| if geo[ax].hub_mass > 0.0 { geo[ax].hub_mass } else { 25.0 });
     let sprung = (total - 2.0 * (unsprung[0] + unsprung[1])).max(100.0);
     let sag = [0, 1].map(|ax| static_travel(&coil[ax], sprung * G * if ax == 0 { cgf } else { 1.0 - cgf } * 0.5));
     let pickup = [car.f32_or("RIDE", "PICKUP_FRONT_HEIGHT", -0.3), car.f32_or("RIDE", "PICKUP_REAR_HEIGHT", -0.3)];
     let ride = [0, 1].map(|ax| (cg_h + pickup[ax] - sag[ax]).max(0.0));
-    let (aero, aero_notes) = aero(&f, cgf, wb, ride);
+    let (aero, aero_notes) = super::aero::load(&f, &super::aero::Rest { cg_h, sag, z: [zf, zr] });
     notes.extend(aero_notes);
 
     let mut p = Physics {
@@ -794,10 +792,8 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         tank: Vec3::ZERO,
         // AC1 cars have no chassis torsion data: rigid
         chassis_torsion: (0.0, 0.0),
-        // no EVO AeroData: the wake evoview had before (gain 1, length
-        // speed x 0.5)
-        slip_gain: 1.0,
-        slip_speed: 1.0,
+        slip_gain: f.ini("aero.ini").f32_or("SLIPSTREAM", "EFFECT_GAIN_MULT", 1.0),
+        slip_speed: f.ini("aero.ini").f32_or("SLIPSTREAM", "SPEED_FACTOR_MULT", 1.0),
         wheelbase: wb,
         cg_front: cgf,
         track,
@@ -904,49 +900,6 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
     Ok((p, aero, extra))
 }
 
-/// aero.ini's wings at their default angle -> (front lift, rear lift,
-/// drag) per (m/s)^2, N; + downforce. `ride`: static ride height front /
-/// rear, m (the height luts' input).
-fn aero(f: &Files, cgf: f32, wb: f32, ride: [f32; 2]) -> ([f32; 3], Vec<String>) {
-    let a = f.ini("aero.ini");
-    let mut k = [0.0f32; 3];
-    let mut notes = Vec::new();
-    let (zf, zr) = ((1.0 - cgf) * wb, -cgf * wb);
-    for n in 0..16 {
-        let s = format!("WING_{n}");
-        if !a.has(&s) {
-            break;
-        }
-        let area = a.f32_or(&s, "CHORD", 1.0) * a.f32_or(&s, "SPAN", 1.0);
-        let pos = a.vec3(&s, "POSITION").map(Vec3::from).unwrap_or(Vec3::ZERO);
-        let ang = a.f32_or(&s, "ANGLE", 0.0);
-        let at = |key: &str| {
-            let l = f.lut(&a.str_or(&s, key, ""));
-            if l.is_empty() { None } else { Some(lut_at(&l, ang)) }
-        };
-        let cl = at("LUT_AOA_CL").unwrap_or(0.0) * a.f32_or(&s, "CL_GAIN", 1.0);
-        let cd = at("LUT_AOA_CD").unwrap_or(0.0) * a.f32_or(&s, "CD_GAIN", 1.0);
-        // the height luts at the ride height of the wing's end of the car
-        let front = ((pos.z - zr) / (zf - zr)).clamp(0.0, 1.0);
-        let h = ride[0] * front + ride[1] * (1.0 - front);
-        let gh = |key: &str| {
-            let l = f.lut(&a.str_or(&s, key, ""));
-            if l.is_empty() { 1.0 } else { lut_at(&l, h) }
-        };
-        let (gl, gd) = (gh("LUT_GH_CL"), gh("LUT_GH_CD"));
-        let kl = 0.5 * RHO * cl * area * gl;
-        let kd = 0.5 * RHO * cd * area * gd;
-        k[0] += kl * front;
-        k[1] += kl * (1.0 - front);
-        k[2] += kd;
-        notes.push(format!("aero {}: CL {cl:.3} x{gl:.2} CD {cd:.3} x{gd:.2} at {ang:.1} deg, {:.0}% front, h {:.0} mm", a.str_or(&s, "NAME", &s), front * 100.0, h * 1e3));
-    }
-    if a.sections().iter().any(|s| s.starts_with("DYNAMIC_CONTROLLER")) {
-        notes.push("aero: dynamic wing controllers (speed / brake driven angles) not modelled - default angles".into());
-    }
-    (k, notes)
-}
-
 fn sub(d: &[u8], want: u32) -> Option<(usize, usize)> {
     let mut hit = None;
     crate::proto::fields(d, 0, d.len(), |f, v| if f == want && hit.is_none() { hit = v.range() });
@@ -964,7 +917,7 @@ pub fn print_check(pkg: &Path, name: &str) {
     let name = if super::is_ac1(name) { name.to_string() } else { format!("{}{name}", super::PREFIX) };
     match load(pkg, &name) {
         Err(e) => eprintln!("ac1-check: {e}"),
-        Ok((p, aero, x)) => {
+        Ok((p, (aero, ..), x)) => {
             println!("{} ({}): mass {:.0} kg ({:.0} dry + {:.0} l fuel), CG {:.0}% front {:.3} m high, wheelbase {:.3}, track {:.3}/{:.3}",
                      name, p.screen_name, p.mass, p.mass_dry, p.fuel_l, p.cg_front * 100.0, x.cg_h, p.wheelbase, p.track[0], p.track[1]);
             println!("  anchors {:?}", x.anchors.map(|a| [a.x, a.y, a.z]));

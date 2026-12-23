@@ -39,6 +39,8 @@ struct Run {
     load: f32,
     sit: f32,
     lean: f32,
+    /// at 200 km/h: downforce and drag, N, and the front axle's share of the first
+    air: (f32, f32, f32),
     /// why it is not a number, or stopped
     fault: String,
 }
@@ -63,10 +65,10 @@ fn drive_name(t: i64) -> &'static str {
 }
 
 fn ac1_subject(pkg: &Path, name: &str) -> Result<Subject, String> {
-    let (p, aero, x) = cardata::load(pkg, name)?;
+    let (p, (aero, maps, _, drs), x) = cardata::load(pkg, name)?;
     let info = format!("{:.0}\t{}\t{:.2}\t{}", p.mass, drive_name(p.traction as i64),
         x.front_share.unwrap_or(0.0), x.tyre_map[1].split("->").nth(1).unwrap_or("").split('(').next().unwrap_or("").trim());
-    Ok(Subject { centres: x.anchors, p, aero, maps: None, drs: None, info })
+    Ok(Subject { centres: x.anchors, p, aero, maps, drs, info })
 }
 
 fn mod_subject(pkg: &Path, file: &Path) -> Result<Subject, String> {
@@ -206,6 +208,16 @@ fn car(s: &Subject, name: &str, ground: &Arc<Ground>) -> Result<(Run, String), S
     if !finite(&rc) {
         r.fault = "not a number in the turn".into();
     }
+    // ---- the air at 200 km/h, settled on its springs
+    let mut rc = mk()?;
+    rc.roll(200.0 / 3.6);
+    for _ in 0..150 {
+        let v = rc.speed() * 3.6;
+        rc.step(&Controls { throttle: ((200.0 - v) * 0.1 + 0.3).clamp(0.0, 1.0), ..base }, DT, ground, &mut acc);
+    }
+    let (d, f, share) = rc.air_now();
+    let k = (200.0 / 3.6 / rc.speed().max(10.0)).powi(2);
+    r.air = (d * k, f * k, share);
     // ---- backwards
     let mut rc = mk()?;
     for k in 0..500 {
@@ -244,7 +256,7 @@ pub fn run(pkg: &Path, only: &[String]) {
         .filter(|n| only.is_empty() || only.iter().any(|o| n.contains(o.as_str()))).collect();
     cars.sort();
     let ground = Arc::new(crate::rigcar::flat_pad());
-    println!("SWEEP\tcar\tkg\tdrive\tfront\ttyre\tt60\tt100\tt200\tv1000\tdrift\tturn\tgear\tlimiter\tspinF\tspinR\tstop\tlat\tslip\tback\tload\tsit\tlean\tui100\tuiTop\tuiBhp\tuiKg\tfault");
+    println!("SWEEP\tcar\tkg\tdrive\tfront\ttyre\tt60\tt100\tt200\tv1000\tdrift\tturn\tgear\tlimiter\tspinF\tspinR\tstop\tlat\tslip\tback\tload\tsit\tlean\tui100\tuiTop\tuiBhp\tuiKg\tfault\tdown\tdrag\tfrontD");
     std::panic::set_hook(Box::new(|_| {}));
     let next = std::sync::atomic::AtomicUsize::new(0);
     // EVOVIEW_SWEEP_THREADS (3): the machine is someone's
@@ -262,8 +274,8 @@ pub fn run(pkg: &Path, only: &[String]) {
                     let s = match &mods { Some(d) => mod_subject(pkg, &d.join(format!("{c}.kspkg")))?, None => ac1_subject(pkg, &name)? };
                     car(&s, &name, &ground)
                 })) {
-                    Ok(Ok((r, info))) => format!("{info}\t{}\t{}\t{}\t{:.0}\t{:.1}\t{:.1}\t{}\t{:.2}\t{:.2}\t{:.2}\t{}\t{:.2}\t{:.1}\t{:.1}\t{:.2}\t{:.0}\t{:.1}\t{}\t{}",
-                        o(r.t60), o(r.t100), o(r.t200), r.v1000, r.drift, r.turn, r.gear, r.limiter, r.spin[0], r.spin[1], o(r.stop), r.lat, r.slip, r.back, r.load, r.sit, r.lean, ui.join("\t"), r.fault),
+                    Ok(Ok((r, info))) => format!("{info}\t{}\t{}\t{}\t{:.0}\t{:.1}\t{:.1}\t{}\t{:.2}\t{:.2}\t{:.2}\t{}\t{:.2}\t{:.1}\t{:.1}\t{:.2}\t{:.0}\t{:.1}\t{}\t{}\t{:.0}\t{:.0}\t{:.2}",
+                        o(r.t60), o(r.t100), o(r.t200), r.v1000, r.drift, r.turn, r.gear, r.limiter, r.spin[0], r.spin[1], o(r.stop), r.lat, r.slip, r.back, r.load, r.sit, r.lean, ui.join("\t"), r.fault, r.air.0, r.air.1, r.air.2),
                     Ok(Err(e)) => format!("ERROR {}", e.replace(['\n', '\t'], " ")),
                     Err(p) => format!("PANIC {}", p.downcast_ref::<String>().map(|s| s.as_str()).or(p.downcast_ref::<&str>().copied()).unwrap_or("?").replace('\n', " ")),
                 };

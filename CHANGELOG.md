@@ -2,6 +2,24 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 cars have their wings, active ones too
+
+`src/ac1/aero.rs`, `src/lapsim.rs`.
+
+- An AC1 car's wings and fins act where they sit, at their own height over the
+  road and in the air as it meets them, like an EVO car's; they were three
+  numbers read once at rest. 164 cars have ground effect, 116 lose downforce
+  in a slide, 367 lose it with damage, 75 have fins.
+- Active aero moves: 87 cars turn wings by speed, brake, throttle, steering or
+  sideways g ([DYNAMIC_CONTROLLER_n]: the P1's rear wing rises and tips up as
+  an air brake). The DRS key works on the 9 AC1 cars with drs.ini, and shuts
+  on the brakes or past LIMIT_G.
+- Opponents in AC1 cars have all of it.
+- Cars whose aero.ini cannot be driven as it ships (gains of 750, for a script
+  of their server to set) keep the still figures. EVOVIEW_AC1_WINGS=0: all do.
+- `--ac1-sweep` gives downforce, drag and aero balance at 200 km/h;
+  `--ac1-file "*" <file>...` prints a data file of every AC1 car.
+
 ### AC1 cars steer and grip as their own data says; leaf springs hold the axle
 
 `src/ac1/cardata.rs`, `src/rigwish.rs`, `src/ac1/sweep.rs`.
