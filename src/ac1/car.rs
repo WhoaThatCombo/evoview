@@ -226,6 +226,24 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     // when they sit on a moving part (a steering-wheel display)
     let screens = super::instruments::screens(dir);
     let leds = super::instruments::leds(dir);
+    // a scripted car's graphics script (carfx.rs), asked once which meshes it
+    // lights
+    let script = crate::carfx::Source::read(dir, &folder, pitch.to_radians()).and_then(|s| match crate::carfx::CarFx::new(&s) {
+        Ok(c) => Some((s, c)),
+        Err(e) => {
+            println!("ac1 car {folder}: its graphics script could not start: {e}");
+            None
+        }
+    });
+    // per node: the script's findMeshes that has it (a mesh with a material
+    // of its own first; else every mesh of a found one's material)
+    let script_ref = |i: usize| -> Option<usize> {
+        let refs = &script.as_ref()?.1.meshes;
+        let has = |r: &crate::carfx::MeshRef, i: usize| crate::carfx::matches(&r.filter, &k.nodes[i].name.display());
+        let mat = |i: usize| k.nodes[i].mesh.as_ref().map(|m| m.material_id);
+        refs.iter().position(|r| r.unique && has(r, i))
+            .or_else(|| refs.iter().position(|r| !r.unique && (0..k.nodes.len()).any(|o| mat(o).is_some() && mat(o) == mat(i) && has(r, o))))
+    };
 
     // ---- the skeleton ----
     let mut bones: Vec<Bone> = vec![Bone { name: "CAR_BODY".into(), parent: None, local: kn5scene::ID }];
@@ -414,7 +432,8 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             .and_then(|a| leds.iter().position(|l| l.node.eq_ignore_ascii_case(&k.nodes[a].name.display())));
         let lamp = led.map(|x| LED_BASE - x).or_else(|| kn5scene::ancestor(&k, i, &|nm| lamps.iter().any(|l| l.name.eq_ignore_ascii_case(nm)))
             .and_then(|a| lamps.iter().position(|l| l.name.eq_ignore_ascii_case(&k.nodes[a].name.display()))))
-            .or_else(|| rim_of(i));
+            .or_else(|| rim_of(i))
+            .or_else(|| script_ref(i).map(|r| SCRIPT_BASE - r));
         let mref = match lamp {
             Some(li) => {
                 if !lamp_mats.contains(&(mi.material_id, li)) {
@@ -724,6 +743,13 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             materials.push(e);
             continue;
         }
+        if li <= SCRIPT_BASE && li > SCRIPT_BASE - crate::carfx::GLOWS {
+            e.colors.remove("ac1Emissive");
+            e.params.insert("ac1Script".into(), (SCRIPT_BASE - li) as f32);
+            println!("ac1 car {folder}: the graphics script lights material {}", m.name.display());
+            materials.push(e);
+            continue;
+        }
         if li > LED_BASE - 4096 {
             // an AC1 LED (instruments.rs): its EMISSIVE while on, or shown
             // only while on (lights.rs Class::Ac1Led)
@@ -755,7 +781,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         let unmatched: Vec<&str> = lamps.iter().enumerate()
             .filter(|(li, _)| !lamp_mats.iter().any(|m| m.1 == *li)).map(|(_, l)| l.name.as_str()).collect();
         println!("ac1 car {folder}: {} lamp(s) from lights.ini on {} material(s){}", lamps.len(),
-            lamp_mats.iter().filter(|m| m.1 < LED_BASE - 4096).count(),
+            lamp_mats.iter().filter(|m| m.1 < lamps.len()).count(),
             if unmatched.is_empty() { String::new() } else { format!("; no drawn mesh: {}", unmatched.join(", ")) });
     }
 
@@ -842,6 +868,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         println!("ac1 car {folder}: {} LED(s) / bar step(s) ({} shown only while on)", leds.len(), leds.iter().filter(|l| l.hides()).count());
     }
     fx.ac1_leds = leds;
+    fx.script = script.map(|s| s.0);
     car.fx = Some(Box::new(fx));
     println!("ac1 car {folder}: {} mesh(es), {} bone(s), {} material(s), {} texture(s) in {:.2}s",
         car.meshes.len(), skeleton.bones.len(), car.materials.len(), car.textures.len(), t0.elapsed().as_secs_f32());
@@ -853,6 +880,8 @@ const RIM_BLUR: usize = usize::MAX;
 const RIM_STATIC: usize = usize::MAX - 1;
 /// LED variants count down from here (`LED_BASE - led index`)
 const LED_BASE: usize = usize::MAX - 2;
+/// Variants the graphics script lights count down from here
+const SCRIPT_BASE: usize = LED_BASE - 8192;
 
 /// The sides a mirror mesh is on (0 centre, 1 left, 2 right; +x is the car's
 /// left), as (side, first index, count). A mesh across the car (a mod's three
@@ -883,6 +912,7 @@ fn variant_suffix(v: usize) -> String {
         RIM_BLUR => "#rimblur".into(),
         RIM_STATIC => "#rimstatic".into(),
         li if li > LED_BASE - 4096 => format!("#led{}", LED_BASE - li),
+        li if li > SCRIPT_BASE - 64 => format!("#script{}", SCRIPT_BASE - li),
         li => format!("#lamp{li}"),
     }
 }

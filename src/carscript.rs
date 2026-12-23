@@ -160,7 +160,7 @@ pub struct Keys {
 
 impl Keys {
     /// The CSP names (controls.ini sections) of what is held.
-    fn names(&self) -> [(&'static str, bool); 6] {
+    pub(crate) fn names(&self) -> [(&'static str, bool); 6] {
         [
             ("__EXT_LIGHT_B", self.burner),
             ("__EXT_LIGHT_A", self.jacks),
@@ -170,6 +170,17 @@ impl Keys {
             ("__EXT_LIGHT_JUMPJACK_REAR", self.jack_rear),
         ]
     }
+}
+
+/// EVOVIEW_SCRIPT_KEYS=burner,jacks,left,right,front,rear: held all the time
+/// (pictures of a jet without a hand on the keyboard).
+pub fn env_keys() -> Keys {
+    static K: std::sync::OnceLock<Keys> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        let v = crate::envc::var("EVOVIEW_SCRIPT_KEYS").unwrap_or_default().to_lowercase();
+        let has = |n: &str| v.split(',').any(|x| x.trim() == n);
+        Keys { burner: has("burner"), jacks: has("jacks"), jack_left: has("left"), jack_right: has("right"), jack_front: has("front"), jack_rear: has("rear"), ..Default::default() }
+    })
 }
 
 /// The car as the script sees it (AC's axes: x left, y up, z ahead; steer,
@@ -204,7 +215,7 @@ pub struct State {
 }
 
 impl State {
-    fn list(&self, dt: f32, keys: &Keys) -> [f32; 65] {
+    pub(crate) fn list(&self, dt: f32, keys: &Keys) -> [f32; 65] {
         let mut o = [0.0; 65];
         let speed = (self.v_world.iter().map(|v| v * v).sum::<f32>()).sqrt() * 3.6;
         // a car is never quite still in AC, and scripts divide by its speed: a
@@ -269,8 +280,69 @@ pub struct CarScript {
     bad: u32,
 }
 
-fn short(e: mlua::Error) -> String {
+pub(crate) fn short(e: mlua::Error) -> String {
     e.to_string().lines().next().unwrap_or("").trim().to_string()
+}
+
+const TEXT: mlua::chunk::ChunkMode = mlua::chunk::ChunkMode::Text;
+
+/// The sandbox a car's Lua runs in, with carscript.lua loaded: the Lua, the
+/// HOST table, and the instructions used (set to 0 before each call into it).
+pub(crate) fn world(src: &Arc<Source>) -> mlua::Result<(Lua, Table, Arc<AtomicU64>)> {
+    let lua = Lua::new_with(StdLib::MATH | StdLib::STRING | StdLib::TABLE | StdLib::COROUTINE, LuaOptions::default())?;
+    lua.set_memory_limit(MEMORY)?;
+    let used = Arc::new(AtomicU64::new(0));
+    let u = used.clone();
+    lua.set_global_hook(HookTriggers::new().every_nth_instruction(HOOK), move |_, _| {
+        if u.fetch_add(HOOK as u64, Ordering::Relaxed) > STEP_MAX {
+            return Err(mlua::Error::RuntimeError("the script takes too long".into()));
+        }
+        Ok(VmState::Continue)
+    })?;
+    let g = lua.globals();
+    for k in ["dofile", "loadfile", "load", "loadstring", "collectgarbage", "io", "os", "package", "debug"] {
+        g.set(k, Value::Nil)?;
+    }
+    g.get::<Table>("string")?.set("dump", Value::Nil)?;
+    let host = lua.create_table()?;
+    host.set("car", src.folder.as_str())?;
+    host.set("mass", src.mass)?;
+    host.set("offset", src.offset[1])?;
+    host.set("lock", src.lock)?;
+    let setup = lua.create_table()?;
+    for (k, v) in &src.setup {
+        let r = lua.create_table()?;
+        r.set("value", *v)?;
+        setup.set(k.as_str(), r)?;
+    }
+    host.set("setup", setup)?;
+    let s = src.clone();
+    host.set("lut", lua.create_function(move |_, f: String| Ok(s.data.get(&f.to_lowercase()).cloned()))?)?;
+    lua.load(include_str!("carscript.lua")).set_name("=host").set_mode(TEXT).call::<()>(host.clone())?;
+    // require: the car's own data files, each run once
+    let done = lua.create_table()?;
+    let s = src.clone();
+    g.set("require", lua.create_function(move |lua, name: String| {
+        let key = name.trim_start_matches("./").to_lowercase();
+        if let Some(v) = done.get::<Option<Value>>(key.as_str())? {
+            return Ok(v);
+        }
+        let Some(t) = s.data.get(&format!("{key}.lua")).or_else(|| s.data.get(&key)) else {
+            return Err(mlua::Error::RuntimeError(format!("module {name} is not in the car's data")));
+        };
+        done.set(key.as_str(), true)?;
+        let v: Value = lua.load(t.trim_start_matches('\u{feff}')).set_name(format!("={key}.lua")).set_mode(TEXT).call(())?;
+        let v = if v.is_nil() { Value::Boolean(true) } else { v };
+        done.set(key.as_str(), v.clone())?;
+        Ok(v)
+    })?)?;
+    Ok((lua, host, used))
+}
+
+/// Runs one of the car's files, by its lower-case name.
+pub(crate) fn run_file(lua: &Lua, src: &Source, name: &str) -> mlua::Result<()> {
+    let t = src.data.get(name).ok_or_else(|| mlua::Error::RuntimeError(format!("no {name}")))?;
+    lua.load(t.trim_start_matches('\u{feff}')).set_name(format!("={name}")).set_mode(TEXT).call::<()>(())
 }
 
 impl CarScript {
@@ -279,56 +351,8 @@ impl CarScript {
     }
 
     fn make(src: &Arc<Source>) -> mlua::Result<CarScript> {
-        let lua = Lua::new_with(StdLib::MATH | StdLib::STRING | StdLib::TABLE | StdLib::COROUTINE, LuaOptions::default())?;
-        lua.set_memory_limit(MEMORY)?;
-        let used = Arc::new(AtomicU64::new(0));
-        let u = used.clone();
-        lua.set_global_hook(HookTriggers::new().every_nth_instruction(HOOK), move |_, _| {
-            if u.fetch_add(HOOK as u64, Ordering::Relaxed) > STEP_MAX {
-                return Err(mlua::Error::RuntimeError("the script takes too long".into()));
-            }
-            Ok(VmState::Continue)
-        })?;
-        let g = lua.globals();
-        for k in ["dofile", "loadfile", "load", "loadstring", "collectgarbage", "io", "os", "package", "debug"] {
-            g.set(k, Value::Nil)?;
-        }
-        g.get::<Table>("string")?.set("dump", Value::Nil)?;
-        let host = lua.create_table()?;
-        host.set("car", src.folder.as_str())?;
-        host.set("mass", src.mass)?;
-        host.set("offset", src.offset[1])?;
-        host.set("lock", src.lock)?;
-        let setup = lua.create_table()?;
-        for (k, v) in &src.setup {
-            let r = lua.create_table()?;
-            r.set("value", *v)?;
-            setup.set(k.as_str(), r)?;
-        }
-        host.set("setup", setup)?;
-        let s = src.clone();
-        host.set("lut", lua.create_function(move |_, f: String| Ok(s.data.get(&f.to_lowercase()).cloned()))?)?;
-        let text = mlua::chunk::ChunkMode::Text;
-        lua.load(include_str!("carscript.lua")).set_name("=host").set_mode(text).call::<()>(host.clone())?;
-        // require: the car's own data files, each run once
-        let done = lua.create_table()?;
-        let s = src.clone();
-        g.set("require", lua.create_function(move |lua, name: String| {
-            let key = name.trim_start_matches("./").to_lowercase();
-            if let Some(v) = done.get::<Option<Value>>(key.as_str())? {
-                return Ok(v);
-            }
-            let Some(t) = s.data.get(&format!("{key}.lua")).or_else(|| s.data.get(&key)) else {
-                return Err(mlua::Error::RuntimeError(format!("module {name} is not in the car's data")));
-            };
-            done.set(key.as_str(), true)?;
-            let v: Value = lua.load(t.trim_start_matches('\u{feff}')).set_name(format!("={key}.lua")).set_mode(text).call(())?;
-            let v = if v.is_nil() { Value::Boolean(true) } else { v };
-            done.set(key.as_str(), v.clone())?;
-            Ok(v)
-        })?)?;
-        let main = src.data.get("script.lua").ok_or_else(|| mlua::Error::RuntimeError("no script.lua".into()))?;
-        lua.load(main.trim_start_matches('\u{feff}')).set_name("=script.lua").set_mode(text).call::<()>(())?;
+        let (lua, host, used) = world(src)?;
+        run_file(&lua, src, "script.lua")?;
         Ok(CarScript {
             src: src.clone(),
             live: host.get("live")?,

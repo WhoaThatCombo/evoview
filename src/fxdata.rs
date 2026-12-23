@@ -1116,6 +1116,8 @@ pub struct CarFx {
     pub dash: Vec<crate::dash::Page>,
     /// an AC1 car's LEDs (ac1/instruments.rs), by Class::Ac1Led index
     pub ac1_leds: Vec<crate::ac1::instruments::LedDef>,
+    /// an AC1 car's CSP graphics script (carfx.rs)
+    pub script: Option<std::sync::Arc<crate::carfx::Source>>,
     /// what could not be resolved, for --check
     pub problems: Vec<String>,
     /// material texture slots the loader could not resolve ("material:slot")

@@ -2857,6 +2857,15 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         _ => None,
     };
 
+    // a scripted AC1 car's graphics script (carfx.rs)
+    let mut car_gfx = opts.track_drive.as_ref().and(car.fx.as_ref()).and_then(|f| f.script.as_ref()).and_then(|s| match crate::carfx::CarFx::new(s) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            println!("car graphics script: {e}");
+            None
+        }
+    });
+
     let mut dragging = false;
     let mut last_pos: Option<(f64, f64)> = None;
     let mut frames = 0u32;
@@ -4638,7 +4647,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // left / right arrow that way, and - a wheel or a pad
                             // driving - with up / down the front or the rear
                             if td.rig.as_ref().is_some_and(|(rc, _)| rc.script.is_some()) {
-                                c.script.burner = held.contains(&KeyCode::KeyT);
+                                c.script = crate::carscript::env_keys();
+                                c.script.burner |= held.contains(&KeyCode::KeyT);
                                 if held.contains(&KeyCode::KeyJ) {
                                     let free = wi.is_some() || pad_drives;
                                     let s = &mut c.script;
@@ -4784,6 +4794,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     d.rest();
                                 }
                                 c = d.controls(td, dt);
+                                c.script = crate::carscript::env_keys();
                             }
                             // held on the grid until the lights go out
                             if let Some(r) = opts.race.as_ref() {
@@ -5267,6 +5278,20 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let inv = b.inverse();
                             for (k, m) in wm.iter().enumerate() {
                                 cin.wheels[k].0 = inv.transform_point3(m.w_axis.truncate()).into();
+                            }
+                            // a scripted car's jet: its graphics script says what of
+                            // it is seen and heard this frame (carfx.rs)
+                            if let (Some(g), Some((rc, _)), false) = (car_gfx.as_mut(), td.rig.as_ref(), pause.freezes()) {
+                                let _t = crate::bench::cpu("car fx script");
+                                let (off, steers, inputs) = rc.script.as_ref().map_or(([0.0; 3], false, [0.0; 24]), |s| (s.offset(), s.steers(), s.push.inputs));
+                                let st = rc.csp_state(off, steers, None);
+                                match g.step(&st, &inputs, &rc.script_keys, fxst.lights > 1, dt) {
+                                    Ok(()) => {}
+                                    Err(e) => {
+                                        println!("car graphics script stopped: {e} - the car goes on without it");
+                                        car_gfx = None;
+                                    }
+                                }
                             }
                             fxg.sim.cars = vec![cin];
                             fxg.sim.cars.extend(ai_smokers);
@@ -5880,6 +5905,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             };
                         }
                         cam_u.fx = crate::lights::fx_block(car_fx.as_deref(), &fxst, opts.start_fly);
+                        if let Some(g) = car_gfx.as_ref() {
+                            crate::lights::script_glow(&mut cam_u.fx, &g.frame.glow);
+                        }
                         crate::grade::follow_sky(&queue, &materials.lut_tex, &mut materials.lut_grade);
                         if let (Some(t), Some(td)) = (track.as_ref(), opts.track_drive.as_ref()) {
                             // the track's lamps on the car, the car's headlights on the track

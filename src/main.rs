@@ -77,6 +77,7 @@ mod install;
 mod bench;
 mod submit;
 mod perf;
+mod carfx;
 mod carscript;
 mod carsound;
 mod soundzone;

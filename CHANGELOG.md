@@ -2,6 +2,17 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### What a scripted car shows: its graphics script
+
+`src/carfx.rs`, `src/carfx.lua`, `src/lights.rs`, `src/ac1/car.rs`.
+
+- An AC1 car with a CSP physics script now runs its graphics script
+  (extension/, named in ext_config.ini) as well, once a frame, in the same
+  kind of sandbox; it reads the physics script's controller inputs. First use:
+  the glow of the turbine and of its damaged parts. EVOVIEW_CAR_FX=0: none.
+- EVOVIEW_SCRIPT_KEYS=burner,jacks,left,right,front,rear holds the script's
+  buttons in pictures, with the line driver too.
+
 ### Force feedback of cars with their own physics script
 
 `src/ffb.rs`, `src/rigcar.rs`.
