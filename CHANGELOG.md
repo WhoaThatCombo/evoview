@@ -2,6 +2,19 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Road edges on the free roam map
+
+`src/load.rs`, `src/render.rs`, `src/track.wgsl`.
+
+- 77 materials read a mesh's third or fourth UV set, most of them the free
+  roam map's roads. evoview gave them the second or first: every road there
+  had a ragged black strip along its edge, and the worn layers of the
+  asphalt were stretched. Now each reads its own; the verge crumbles into
+  the grass.
+- The two sets travel in the bone indices of meshes that have no bones, and
+  only where a material reads them (+0.18 GB of video memory on that map).
+
+
 ### Hills shade the valleys
 
 New `src/hills.rs`; `src/track.rs`, `src/track.wgsl`, `src/shader.wgsl`,

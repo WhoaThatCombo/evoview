@@ -295,6 +295,9 @@ pub struct Lod {
     pub colors: Vec<u8>,
     /// f14: second UV set, 2 f32 per vertex
     pub uv1: Vec<u8>,
+    /// f15 and f16: the third and fourth UV set, 4 f32 per vertex, on a track's
+    /// static mesh whose material reads them (keep_far_uvs)
+    pub far_uvs: Vec<u8>,
     /// f25: fraction of instances this LOD keeps (grass thins with distance)
     pub density: f32,
     /// f23: ditheredLodTransition, metres either side of this LOD's switch-in
@@ -383,7 +386,8 @@ fn instanced_entry(
         tangents: Some(blob_add(blob, &l.tangents)),
         // only an animated prop keeps its skin (track_anim_skin); the rest
         // draw rigid as before
-        bone_idx: skinned(l).then(|| blob_add(blob, &l.bone_idx)),
+        // (a rigid one: its far UV sets in their place, track.wgsl far_uvs)
+        bone_idx: if skinned(l) { Some(blob_add(blob, &l.bone_idx)) } else { (!l.far_uvs.is_empty()).then(|| blob_add(blob, &l.far_uvs)) },
         bone_wgt: skinned(l).then(|| blob_add(blob, &l.bone_wgt)),
         indices: Some(blob_add(blob, bytemuck::cast_slice(&l.indices))),
         xforms,
@@ -556,6 +560,7 @@ fn split_lod(l: &Lod, vpart: &[usize], parts: usize) -> Vec<Option<Lod>> {
             facing: l.facing,
             colors: stream(&l.colors, &map, cnt),
             uv1: stream(&l.uv1, &map, cnt),
+            far_uvs: stream(&l.far_uvs, &map, cnt),
             density: l.density,
             dlt: l.dlt,
             anim: String::new(),
@@ -610,6 +615,47 @@ pub fn read_mesh_lods(d: &[u8]) -> Vec<(f32, Lod)> {
     crate::perf::time("mesh decode", || read_mesh_lods_inner(d, usize::MAX))
 }
 
+/// The third and fourth UV set side by side; one that is missing reads as the
+/// second (or the first).
+fn far_uvs(uv2: &[u8], uv3: &[u8], l: &Lod) -> Vec<u8> {
+    let n = l.positions.len() / 12;
+    if n == 0 || (uv2.len() != n * 8 && uv3.len() != n * 8) {
+        return Vec::new();
+    }
+    let near = if l.uv1.len() == n * 8 { &l.uv1[..] } else { &l.uvs[..] };
+    let of = |s: &[u8], i: usize| -> [u8; 8] {
+        let s = if s.len() == n * 8 { s } else { near };
+        s.get(i * 8..i * 8 + 8).map_or([0; 8], |v| v.try_into().unwrap())
+    };
+    (0..n).flat_map(|i| of(uv2, i).into_iter().chain(of(uv3, i))).collect()
+}
+
+/// Drop a track mesh's third and fourth UV set (32 bytes a vertex in video
+/// memory) unless one of its materials reads them. `known`: by material.
+fn keep_far_uvs(vfs: &mut Vfs, known: &mut HashMap<String, bool>, l: &mut Lod) {
+    if l.far_uvs.is_empty() {
+        return;
+    }
+    let read = l.batches.iter().any(|b| {
+        if let Some(k) = known.get(&b.material) {
+            return *k;
+        }
+        let bytes = vfs.find(&b.material, None).map(|k| vfs.read(&k)).unwrap_or_default();
+        let k = read_material_vfs(vfs, &bytes, &base_of(&b.material)).is_some_and(|m| reads_far_uvs(&m));
+        known.insert(b.material.clone(), k);
+        k
+    });
+    if !read {
+        l.far_uvs = Vec::new();
+    }
+}
+
+fn reads_far_uvs(m: &Mat) -> bool {
+    ["Base", "Red", "Green", "Blue", "Splatmap"].iter().any(|l| {
+        ["UVchannel", "UVchannelNormal"].iter().any(|k| m.params.get(&format!("{l}_{k}")).is_some_and(|v| *v > 1.5))
+    })
+}
+
 /// A mesh LOD made safe to use once, here, rather than at every consumer
 /// (numbers.rs, mirrors.rs, rain.rs, the uploads): vertex streams cut to
 /// whole 4-byte elements (bytemuck casts them), batches past the index
@@ -634,6 +680,30 @@ fn sanitise_lod(lod: &mut Lod) {
     }
 }
 
+fn empty_lod() -> Lod {
+    Lod {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        tangents: Vec::new(),
+        bone_idx: Vec::new(),
+        bone_wgt: Vec::new(),
+        indices: Vec::new(),
+        batches: Vec::new(),
+        bones: Vec::new(),
+        facing: 0,
+        colors: Vec::new(),
+        uv1: Vec::new(),
+        far_uvs: Vec::new(),
+        density: 1.0,
+        dlt: 0.0,
+        anim: String::new(),
+        cast_shadows: false,
+        shadow_lod: 0,
+        shadow_proxy: false,
+    }
+}
+
 fn read_mesh_lods_inner(d: &[u8], max: usize) -> Vec<(f32, Lod)> {
     let mut out: Vec<(f32, Lod)> = Vec::new();
     fields(d, 0, d.len(), |fnum, v| {
@@ -644,28 +714,10 @@ fn read_mesh_lods_inner(d: &[u8], max: usize) -> Vec<(f32, Lod)> {
             Some(r) => r,
             None => return,
         };
-        let mut lod = Lod {
-            positions: Vec::new(),
-            normals: Vec::new(),
-            uvs: Vec::new(),
-            tangents: Vec::new(),
-            bone_idx: Vec::new(),
-            bone_wgt: Vec::new(),
-            indices: Vec::new(),
-            batches: Vec::new(),
-            bones: Vec::new(),
-            facing: 0,
-            colors: Vec::new(),
-            uv1: Vec::new(),
-            density: 1.0,
-            dlt: 0.0,
-            anim: String::new(),
-            cast_shadows: false,
-            shadow_lod: 0,
-            shadow_proxy: false,
-        };
+        let mut lod = empty_lod();
         let mut parents: Vec<(usize, String)> = Vec::new();
         let mut dist = 0.0f32;
+        let mut far = [(0usize, 0usize); 2];
         fields(d, s, e, |lf, lv| {
             if lf == 3 {
                 if let Val::F32(x) = lv {
@@ -711,6 +763,8 @@ fn read_mesh_lods_inner(d: &[u8], max: usize) -> Vec<(f32, Lod)> {
                 11 => lod.indices = varints(&d, a, b),
                 13 => lod.colors = d[a..b].to_vec(),
                 14 => lod.uv1 = d[a..b].to_vec(),
+                15 => far[0] = (a, b),
+                16 => far[1] = (a, b),
                 24 => lod.anim = text(&d, (a, b)),
                 4 => {
                     let mut bt = Batch {
@@ -752,6 +806,7 @@ fn read_mesh_lods_inner(d: &[u8], max: usize) -> Vec<(f32, Lod)> {
                 _ => {}
             }
         });
+        lod.far_uvs = far_uvs(&d[far[0].0..far[0].1], &d[far[1].0..far[1].1], &lod);
         sanitise_lod(&mut lod);
         // resolve parents by name once every bone is known
         let by_name: HashMap<&str, usize> = lod
@@ -3898,6 +3953,7 @@ fn xform_lod(lod: &Lod, inst: &SceneInst) -> Lod {
         facing: lod.facing,
         colors: lod.colors.clone(),
         uv1: lod.uv1.clone(),
+        far_uvs: lod.far_uvs.clone(),
         density: lod.density,
         dlt: lod.dlt,
         anim: String::new(),    cast_shadows: lod.cast_shadows,
@@ -4269,6 +4325,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     }
     // read and decoded side by side, ~128 MB of files at a time, and put
     // into the blob in order
+    let mut far_known: HashMap<String, bool> = HashMap::new();
     let mut ready: std::collections::VecDeque<Option<Lod>> = Default::default();
     for at in 0..todo.len() {
         let (path, key) = (todo[at].0, &todo[at].1);
@@ -4280,6 +4337,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             ready = vfs.read_par(&some, read_mesh).into();
         }
         let Some(mut lod) = ready.pop_front().flatten() else { continue };
+        keep_far_uvs(vfs, &mut far_known, &mut lod);
         let dbg = crate::envc::var("EVOVIEW_MESH_LOG").is_ok();
         if lod.positions.is_empty() || lod.indices.is_empty() {
             if dbg { println!("MESHSKIP empty {path}"); }
@@ -4329,7 +4387,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             normals: Some(add(&mut blob, &lod.normals)),
             uvs: Some(add(&mut blob, &lod.uvs)),
             tangents: Some(add(&mut blob, &lod.tangents)),
-            bone_idx: None,
+            // (the far UV sets, in the bones' place: track.wgsl far_uvs)
+            bone_idx: (!lod.far_uvs.is_empty()).then(|| add(&mut blob, &lod.far_uvs)),
             bone_wgt: None,
             indices: Some(add(&mut blob, bytemuck::cast_slice(&lod.indices))),
             xforms,
@@ -4460,6 +4519,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         };
         let bytes = vfs.read(&key);
         let mut lods = read_mesh_lods(&bytes);
+        for l in lods.iter_mut() {
+            keep_far_uvs(vfs, &mut far_known, &mut l.1);
+        }
         if lods.is_empty() {
             inst_bad += 1;
             continue;
@@ -7308,6 +7370,7 @@ fn clone_lod(l: &Lod) -> Lod {
         facing: l.facing,
         colors: l.colors.clone(),
         uv1: l.uv1.clone(),
+        far_uvs: l.far_uvs.clone(),
         density: l.density,
         dlt: l.dlt,
         anim: String::new(),    cast_shadows: l.cast_shadows,
@@ -8424,6 +8487,19 @@ mod layout_container_tests {
 
 #[cfg(test)]
 mod format_tests {
+    /// The third and fourth UV set side by side, a missing one read as the
+    /// second.
+    #[test]
+    fn far_uv_sets() {
+        let f = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let mut l = super::empty_lod();
+        l.positions = f(&[0.0; 6]);
+        l.uvs = f(&[9.0; 4]);
+        l.uv1 = f(&[1.0, 2.0, 3.0, 4.0]);
+        let got = super::far_uvs(&[], &f(&[5.0, 6.0, 7.0, 8.0]), &l);
+        assert_eq!(got, f(&[1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0]));
+        assert!(super::far_uvs(&[], &[], &l).is_empty());
+    }
     /// Enum 35 is two channels, not a colour: a flat normal reads back flat.
     #[test]
     fn packed_normals_are_bc5() {

@@ -1105,6 +1105,9 @@ fn build_scene_impl(
                     verts[o + 12 + k] = bidx[i * 4 + k];
                     verts[o + 16 + k] = bwgt[i * 4 + k];
                 }
+            } else if bidx.len() >= n * 4 && m.uv1.is_some() {
+                // (a track mesh's third and fourth UV set, its weights zero)
+                verts[o + 12..o + 16].copy_from_slice(&bidx[i * 4..i * 4 + 4]);
             }
         }
         tris += (idx.len() / 3) as u32;

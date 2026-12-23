@@ -299,7 +299,14 @@ struct VsOut {
     // free-roam traffic lamps (traffic_lamp): x FrontLights, y BackLights,
     // z indicator sides lit (1 B > 0.5, 2 the others), w 1 = any lit
     @location(8) @interpolate(flat) lamps: vec4<f32>,
+    // the third and fourth UV set (far_uvs)
+    @location(9) far: vec4<f32>,
 };
+
+/// The third and fourth UV set: in a rigid mesh's bone indices (load.rs).
+fn far_uvs(in: VsIn) -> vec4<f32> {
+    return select(in.bone_idx, vec4<f32>(0.0), dot(in.bone_wgt, vec4<f32>(1.0)) > 0.0001);
+}
 
 fn wind_ch(c: vec4<f32>, ch: f32, k: f32) -> f32 {
     let i = i32(ch + 0.5);
@@ -482,6 +489,7 @@ fn vs_common(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.tangent = vec4<f32>(tan, tw);
     out.color = in.color;
+    out.far = far_uvs(in);
     out.uv1 = in.uv1;
     // y: the instance's LOD dither-out amount (cull.rs, matrix [0][3])
     // z: the placement's handedness (a mirrored instance turns its winding,
@@ -551,6 +559,8 @@ struct VsOutI {
     @location(7) @interpolate(flat) tint: vec4<f32>,
     // (VsOut's traffic lamps: the shading pass reads them; never lit here)
     @location(8) @interpolate(flat) lamps: vec4<f32>,
+    // the third and fourth UV set (far_uvs)
+    @location(9) far: vec4<f32>,
 };
 
 /// vs_main's world position for an unskinned instance (the carpet's tufts)
@@ -1520,6 +1530,9 @@ fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: v
 // ---------------------------------------------------------- materials ----
 
 fn uv_for(channel: f32, in: VsOut) -> vec2<f32> {
+    if (channel > 1.5) {
+        return select(in.far.xy, in.far.zw, channel > 2.5);
+    }
     return select(in.uv, in.uv1, channel > 0.5);
 }
 
