@@ -4078,6 +4078,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         }
     }
 
+    lap("track: scene files");
     let mut world_uv_scale = 0.0f32;
     let mut terrain_splat: Option<std::sync::Arc<crate::terrainsplat::TerrainSplat>> = None;
     for t in &terrain_paths {
@@ -4107,6 +4108,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         println!("terrain world_uv_scale = {world_uv_scale}");
     }
 
+    lap("track: terrain");
     let mut mesh_files: Vec<String> = Vec::new();
     let mut seen_mesh: std::collections::HashSet<String> = std::collections::HashSet::new();
     for inst in statics.iter().chain(insts.iter()) {
@@ -4270,7 +4272,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         *set = kept;
     }
     let mut sets: Vec<(String, Vec<SceneInst>)> = by_path.into_iter().collect();
-    lap("track: scenes + static meshes");
+    lap("track: static meshes");
     // Trees / props first so a 200k grass dump cannot starve them.
     sets.sort_by(|a, b| {
         let rank = |p: &str| {
@@ -4864,10 +4866,12 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         refs.iter().filter_map(|r| vfs.find(r, None)).collect()
     };
     let keys = material_texture_keys(vfs, &mat_paths.iter().chain(late.iter()).cloned().collect::<Vec<_>>());
+    lap("track: texture list");
     // what VRAM is left for the textures once the geometry is in
     vfs.tex_budget = crate::vram::track_tex_budget(crate::vram::mesh_bytes(&meshes));
     vfs.prefetch_textures(&keys, AUTO_MIP);
     vfs.tex_budget = None;
+    lap("track: textures");
     for path in &mat_paths.clone() {
         push_material(vfs, path, &mut blob, &mut textures, &mut tex_index, &mut materials);
     }
@@ -4919,6 +4923,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         textures.len(),
         materials.len()
     );
+    lap("track: materials");
     let mut env = crate::track::load_env(vfs);
     if env.surface_defs.is_empty() {
         if let Some((k, d)) = scene_defs {
@@ -4939,7 +4944,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             env.surface_defs.push(t);
         }
     }
+    lap("track: environment");
     env.collision = build_collision(vfs, &colliders, &wall_insts);
+    lap("track: collision");
     if let Some(c) = env.collision.as_mut() {
         c.terrain = terrain_splat;
     }
@@ -4971,7 +4978,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         }
     }
     sky_textures(vfs, &mut env, &mut textures, &mut |d| add_tex(&mut blob, d));
-    lap("track: materials + textures");
+    lap("track: animation, sky");
     vfs.drop_prefetched();
     let mut car = Car::from_parts(meshes, textures, materials, blob);
     car.world_uv_scale = world_uv_scale;

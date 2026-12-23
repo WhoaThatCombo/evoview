@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Loading reads the package's table once
+
+`src/pkg.rs`, `src/load.rs`.
+
+- A drive opens the game's package some 40 times for a few files each, and
+  every time read and decrypted its 64 MB table. It is kept, and read again
+  only when the file has changed: 1.6 s of work to 0.3 s.
+- `--bench` splits the track's load into finer phases.
+
 ### The wings of AC1 cars move where you can see them
 
 `src/ac1/car.rs`, `src/carrig.rs`, `src/replayscene.rs`, `src/render.rs`.
