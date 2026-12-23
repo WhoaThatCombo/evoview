@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### `--bench` can hold one frame
+
+`src/bench.rs`, `src/pause.rs`, `src/render.rs`.
+
+- EVOVIEW_BENCH_HOLD=N stands the world still at frame N and times that frame;
+  EVOVIEW_BENCH_AB=KEY=value takes a switch in and out meanwhile and prints
+  the gain pass by pass; EVOVIEW_BENCH_FRAMES=N ends a drive at a frame.
+- EVOVIEW_BENCH_SPLIT tells trees from grass, depth from shading.
+
 ### The first start compiles its shaders side by side
 
 `src/render.rs`, `src/track.rs`.

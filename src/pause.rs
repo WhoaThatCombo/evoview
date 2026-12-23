@@ -86,7 +86,7 @@ impl Pause {
 
     /// Whether the world stands still (offline, menu up).
     pub fn freezes(&self) -> bool {
-        self.open && !self.online
+        crate::bench::held() || self.open && !self.online
     }
 
     pub fn toggle(&mut self) {

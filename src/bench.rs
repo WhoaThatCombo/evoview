@@ -25,7 +25,57 @@ const WARMUP_S: f32 = 1.0;
 /// Readback slots for timestamp results, so the CPU never waits on the GPU.
 const SLOTS: usize = 4;
 /// Timestamps per frame: begin, up to MARKS - 2 `mark`s, end.
-const MARKS: usize = 32;
+const MARKS: usize = 48;
+/// A slot's place in the resolve buffer (its alignment).
+const STRIDE: u64 = ((MARKS * 8) as u64).div_ceil(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT) * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+
+/// EVOVIEW_BENCH_HOLD=N: from frame N on the world stands still and only the
+/// frames after it has settled count: one frame's cost, over and over (at
+/// two sizes: what of it is pixels, what vertices).
+/// EVOVIEW_BENCH_AB=KEY=value with it: the switch is taken in and out every
+/// AB_BLOCK frames, and the report gives the cost with and without it, from
+/// one run on one frame. --bench-shot then saves the held frame _a (without),
+/// _b (with) and _a2 (without again: what differs by itself).
+/// ⚠ KEY must be read every frame, not once.
+struct Hold {
+    at: u64,
+    ab: Option<(String, String)>,
+}
+
+/// Frames for TAA and the probe to settle, and those a switch stays for: a
+/// multiple of the jitter's 8, the probe's 6 faces and the mirrors' turns.
+const SETTLE: u64 = 96;
+const AB_BLOCK: u64 = 48;
+
+fn hold() -> Option<&'static Hold> {
+    static H: std::sync::OnceLock<Option<Hold>> = std::sync::OnceLock::new();
+    H.get_or_init(|| Some(Hold {
+        at: crate::envc::var("EVOVIEW_BENCH_HOLD").ok()?.parse().ok()?,
+        ab: crate::envc::var("EVOVIEW_BENCH_AB").ok().and_then(|v| v.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))),
+    })).as_ref()
+}
+
+impl Hold {
+    /// (with the switch?, does the frame count?) for frame `f`.
+    fn frame(&self, f: u64) -> (bool, bool) {
+        let Some(k) = f.checked_sub(self.at + SETTLE) else { return (false, false) };
+        (self.ab.is_some() && k / AB_BLOCK % 2 == 1, self.ab.is_none() || k % AB_BLOCK >= AB_BLOCK / 3)
+    }
+
+    /// The name of the picture frame `f` makes.
+    fn shot(&self, f: u64) -> Option<&'static str> {
+        let k = f.checked_sub(self.at + SETTLE)?;
+        [("_a", 1), ("_b", 2), ("_a2", 3)].iter().find(|s| k == s.1 * AB_BLOCK - 1).map(|s| s.0).filter(|s| self.ab.is_some() || *s == "_a")
+    }
+}
+
+/// The frame being made (for `held`).
+static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Does the world stand still (EVOVIEW_BENCH_HOLD)?
+pub fn held() -> bool {
+    hold().map_or(false, |h| FRAME.load(std::sync::atomic::Ordering::Relaxed) >= h.at)
+}
 
 struct Slot {
     readback: wgpu::Buffer,
@@ -37,6 +87,8 @@ struct Slot {
     /// timestamp's index in the slot, label). A segment runs from the mark
     /// before it (or the frame's start, index 0) to its own.
     labels: Vec<(usize, &'static str)>,
+    /// `Hold::frame` of its frame
+    kind: (bool, bool),
 }
 
 struct Gpu {
@@ -208,6 +260,10 @@ pub struct Bench {
     gpu_ms: Vec<f64>,
     /// per `mark` segment: (label, ms samples)
     seg_ms: Vec<(&'static str, Vec<f64>)>,
+    /// EVOVIEW_BENCH_AB: without / with the switch - each frame's total, and
+    /// the sums per segment
+    ab_ms: [Vec<f64>; 2],
+    ab_seg: Vec<(&'static str, [f64; 2])>,
     vram_peak: u64,
     vram_t: Option<Instant>,
     pub load_s: f64,
@@ -218,6 +274,7 @@ pub struct Bench {
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
     readback: Option<(wgpu::Buffer, u32, u32, u32, bool)>,
     shot_index: Option<u64>,
+    shot_name: Option<&'static str>,
 }
 
 /// Features bench mode would like. Normal runs request none of these.
@@ -244,7 +301,7 @@ impl Bench {
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
             .then(|| {
-                let size = SLOTS as u64 * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+                let size = SLOTS as u64 * STRIDE;
                 Gpu {
                     set: std::sync::Arc::new(device.create_query_set(&wgpu::QuerySetDescriptor {
                         label: Some("bench ts"),
@@ -268,6 +325,7 @@ impl Bench {
                             pending: None,
                             n: 0,
                             labels: Vec::new(),
+                            kind: (false, true),
                         })
                         .collect(),
                     period_ns: queue.get_timestamp_period(),
@@ -286,6 +344,8 @@ impl Bench {
             cpu_ms: Vec::new(),
             gpu_ms: Vec::new(),
             seg_ms: Vec::new(),
+            ab_ms: Default::default(),
+            ab_seg: Vec::new(),
             vram_peak: 0,
             vram_t: None,
             load_s: 0.0,
@@ -295,6 +355,7 @@ impl Bench {
             in_flight: Default::default(),
             readback: None,
             shot_index: None,
+            shot_name: None,
         }
     }
 
@@ -346,6 +407,7 @@ impl Bench {
             if let Some(i) = g.current {
                 enc.write_timestamp(&g.set, (i * MARKS) as u32);
                 g.slots[i].labels.clear();
+                g.slots[i].kind = hold().map_or((false, true), |h| h.frame(self.frame));
                 WRITTEN.store(1, std::sync::atomic::Ordering::Relaxed);
             }
             if let Ok(mut ts) = TS.lock() {
@@ -368,8 +430,12 @@ impl Bench {
         // EVOVIEW_BENCH_SHOT_COUNT=K: K frames in a row from there, saved as
         // <shot>_0.png .. (flicker checks)
         let count = crate::envc::var("EVOVIEW_BENCH_SHOT_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(1u64);
-        if self.frame >= at && self.frame < at + count && self.opts.shot.is_some() {
+        // EVOVIEW_BENCH_SHOT_STEP=S: every S-th frame of those K (a whole drive)
+        let step = crate::envc::var("EVOVIEW_BENCH_SHOT_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(1u64).max(1);
+        let held = hold().map(|h| h.shot(self.frame));
+        if held.map_or(self.frame >= at && self.frame < at + count && (self.frame - at) % step == 0, |s| s.is_some()) && self.opts.shot.is_some() {
             self.shot_index = if count > 1 { Some(self.frame - at) } else { None };
+            self.shot_name = held.flatten();
             let (w, h) = (tex.width(), tex.height());
             let padded = (w * 4).div_ceil(256) * 256;
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -395,6 +461,15 @@ impl Bench {
             self.readback = Some((buf, w, h, padded, bgra));
         }
         self.frame += 1;
+        FRAME.store(self.frame, std::sync::atomic::Ordering::Relaxed);
+        if let Some((h, (k, v))) = hold().and_then(|h| h.ab.as_ref().map(|ab| (h, ab))) {
+            let (was, is) = (h.frame(self.frame - 1).0, h.frame(self.frame).0);
+            if is && !was {
+                crate::envc::set_var(k, v);
+            } else if was && !is {
+                crate::envc::remove_var(k);
+            }
+        }
         if matches!(self.frame, 1 | 2 | 10 | 100) {
             crate::perf::vram_note(&format!("frame {}", self.frame));
             if self.frame == 100 {
@@ -416,7 +491,7 @@ impl Bench {
             let n = WRITTEN.load(std::sync::atomic::Ordering::Relaxed);
             enc.write_timestamp(&g.set, (i * MARKS + n) as u32);
             let q = (i * MARKS) as u32;
-            let off = i as u64 * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+            let off = i as u64 * STRIDE;
             enc.resolve_query_set(&g.set, q..q + n as u32 + 1, &g.resolve, off);
             enc.copy_buffer_to_buffer(&g.resolve, off, &g.slots[i].readback, 0, (n as u64 + 1) * 8);
             g.slots[i].n = n + 1;
@@ -430,6 +505,10 @@ impl Bench {
         if let Some(k) = self.shot_index {
             let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             path.set_file_name(format!("{stem}_{k}.png"));
+        }
+        if let Some(s) = self.shot_name {
+            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            path.set_file_name(format!("{stem}{s}.png"));
         }
         let slice = buf.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
@@ -476,7 +555,7 @@ impl Bench {
         }
         drop(wait);
         let warm = self.start.map_or(false, |s| s.elapsed().as_secs_f32() > WARMUP_S);
-        let mut done_frames: Vec<(f64, Vec<(&'static str, f64)>)> = Vec::new();
+        let mut done_frames: Vec<(f64, Vec<(&'static str, f64)>, bool)> = Vec::new();
         GPU.with(|g| {
             let mut g = g.borrow_mut();
             let Some(g) = g.as_mut() else { return };
@@ -505,7 +584,7 @@ impl Bench {
                         };
                         s.readback.unmap();
                         let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 * period / 1e6;
-                        if warm && ts.len() >= 2 && ts[ts.len() - 1] > ts[0] {
+                        if warm && s.kind.1 && ts.len() >= 2 && ts[ts.len() - 1] > ts[0] {
                             // each segment ends at its mark; the last runs to the end ("rest")
                             let mut segs = Vec::with_capacity(s.labels.len() + 1);
                             let mut at = 0;
@@ -514,15 +593,24 @@ impl Bench {
                                 at = k;
                             }
                             segs.push(("rest", ms(ts[at], ts[ts.len() - 1])));
-                            done_frames.push((ms(ts[0], ts[ts.len() - 1]), segs));
+                            done_frames.push((ms(ts[0], ts[ts.len() - 1]), segs, s.kind.0));
                         }
                     }
                     s.pending = None;
                 }
             }
         });
-        for (total, segs) in done_frames {
+        for (total, segs, with) in done_frames {
             self.gpu_ms.push(total);
+            if hold().map_or(false, |h| h.ab.is_some()) {
+                self.ab_ms[with as usize].push(total);
+                for &(l, v) in &segs {
+                    match self.ab_seg.iter_mut().find(|f| f.0 == l) {
+                        Some(f) => f.1[with as usize] += v,
+                        None => self.ab_seg.push((l, if with { [0.0, v] } else { [v, 0.0] })),
+                    }
+                }
+            }
             // EVOVIEW_BENCH_TREND=s: the GPU mean of each s-second window and
             // the VRAM then - whether a long run slows as it fills
             {
@@ -580,6 +668,11 @@ impl Bench {
         let seq = crate::envc::var("EVOVIEW_BENCH_SHOT_COUNT").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&c| c > 1).map(|c| {
             c + crate::envc::var("EVOVIEW_BENCH_SHOT_FRAME").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
         });
+        // EVOVIEW_BENCH_FRAMES=N: over after frame N, however long it took (the
+        // same drive at any speed)
+        if let Some(n) = crate::envc::var("EVOVIEW_BENCH_FRAMES").ok().and_then(|v| v.parse::<u64>().ok()) {
+            return self.frame >= n;
+        }
         self.t() >= self.opts.seconds + WARMUP_S || seq.map_or(false, |end| self.frame > end + 2)
     }
 
@@ -622,6 +715,17 @@ impl Bench {
             match stats(v) {
                 Some((m, p50, p99)) => println!("  gpu {l:>14}: per frame {pf:.3} ms  (when run: mean {m:.3}  p50 {p50:.3}  p99 {p99:.3}, {} frames)", v.len()),
                 None => println!("  gpu {l:>14}: n/a"),
+            }
+        }
+        if let (Some((k, val)), [a, b]) = (hold().and_then(|h| h.ab.as_ref()), &self.ab_ms) {
+            if let (Some(x), Some(y)) = (stats(a), stats(b)) {
+                println!("AB {k}={val}: gpu mean {:.3} -> {:.3} ({:+.3}) p50 {:.3} -> {:.3} ({:+.3}) ms, {} + {} frames", x.0, y.0, y.0 - x.0, x.1, y.1, y.1 - x.1, a.len(), b.len());
+                for (l, v) in &self.ab_seg {
+                    let (p, q) = (v[0] / a.len() as f64, v[1] / b.len() as f64);
+                    if (p - q).abs() > 0.015 {
+                        println!("AB   {l:>18} {p:7.3} -> {q:7.3} ({:+.3})", q - p);
+                    }
+                }
             }
         }
         if let Ok(v) = CPU.lock() {

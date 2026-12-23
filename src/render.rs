@@ -4420,8 +4420,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // the pause menu's picks made while the car was borrowed
                         let mut pause_pending: Vec<crate::pause::Cmd> = Vec::new();
                         pause.tick(dt);
-                        fxst.time += dt;
-                        crate::clouds::advance(dt);
+                        if !crate::bench::held() {
+                            fxst.time += dt;
+                            crate::clouds::advance(dt);
+                        }
                         if clock_run {
                             // 1 game hour per 10 s
                             crate::sky::step(dt as f64 * 6.0);
