@@ -90,6 +90,34 @@ pub enum OptDrive {
     Drs(f32),
     /// set from the car setup's wing angle: shown at its middle stop
     Setup,
+    /// an AC1 car's part by the live angle of one of its wings
+    Wing(WingDrive),
+}
+
+/// [ANIMATION_n] of an AC1 car's wing_animations.ini: a clip played by the
+/// angle a wing is at (acs.exe CarAnimations::update).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WingDrive {
+    pub wing: usize,
+    pub min: f32,
+    pub max: f32,
+    pub inverted: bool,
+    /// how much of the clip it may run a second; 0: all at once
+    pub speed: f32,
+}
+
+impl WingDrive {
+    /// How far along the clip is with the wing at `angle` degrees.
+    pub fn at(&self, angle: f32) -> f32 {
+        let p = if self.inverted { ((angle.min(self.max) - self.min) / self.max - 1.0).abs() } else { (angle - self.min) / self.max };
+        if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    /// `pos` a step of `dt` on toward it.
+    pub fn step(&self, pos: f32, angle: f32, dt: f32) -> f32 {
+        let (t, d) = (self.at(angle), self.speed * dt);
+        if self.speed > 0.0 && (pos - t).abs() > d { if t > pos { pos + d } else { pos - d } } else { t }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1146,6 +1174,54 @@ impl Rig {
         }
     }
 
+    /// A clip an AC1 wing plays (ac1/car.rs), its tracks on this skeleton.
+    pub fn push_wing_slot(&mut self, d: WingDrive, anim: Animation, skel: &Skeleton) {
+        let track_bone: Vec<Option<usize>> = anim.tracks.iter().map(|t| skel.index.get(&t.bone).copied()).collect();
+        self.slots.push(Slot { kind: Kind::Optional(anim.name.clone()), play: Play::SequentialSimple, speed: 1.0, lut: Vec::new(), opt: Some(OptDrive::Wing(d)), paths: Vec::new(),
+            missing: Vec::new(), orphan_tracks: Vec::new(), anim: Some(anim), track_bone, hub_y: Vec::new() });
+    }
+
+    /// The wing clips' places (`Inputs::open`) a step on: `angles` the wings'.
+    pub fn step_wings(&self, open: &mut Vec<f32>, angles: &[f32], dt: f32) {
+        open.resize(self.slots.len(), 0.0);
+        for (s, o) in self.slots.iter().zip(open.iter_mut()) {
+            let Some(OptDrive::Wing(d)) = s.opt.as_ref() else { continue };
+            if let Some(&a) = angles.get(d.wing) {
+                // (the first time straight there)
+                *o = 1.0 + if *o >= 1.0 { d.step(*o - 1.0, a, dt) } else { d.at(a) };
+            }
+        }
+    }
+
+    /// The bones the wing clips move, and all that hang on them.
+    pub fn wing_bones(&self) -> Vec<bool> {
+        let mut on = vec![false; self.parent.len()];
+        for s in self.slots.iter().filter(|s| matches!(s.opt, Some(OptDrive::Wing(_)))) {
+            s.animated_bones().for_each(|b| on[b] = true);
+        }
+        for &b in &self.order {
+            on[b] |= self.parent[b].is_some_and(|p| on.get(p).copied().unwrap_or(false));
+        }
+        on
+    }
+
+    /// Those bones' matrices alone with the clips at `open` (an opponent's
+    /// parts: the rest of it is drawn at rest).
+    pub fn wing_pose(&self, open: &[f32], bones: &[usize]) -> Vec<Mat4> {
+        let mut inp = Inputs::rest(0);
+        inp.open = open.to_vec();
+        let mut local = self.rest_local.clone();
+        for si in 0..self.slots.len() {
+            if matches!(self.slots[si].opt, Some(OptDrive::Wing(_))) {
+                if let Some(f) = self.slot_frame(si, &inp) {
+                    self.apply_slot(&mut local, si, f, 1.0);
+                }
+            }
+        }
+        let w = self.world(&local);
+        bones.iter().map(|&b| w[b] * self.inv_bind[b]).collect()
+    }
+
     /// Slots a key or the demo opens and shuts: doors, hood, boot, and the
     /// optional parts with no input of their own (sunroof, roof...).
     pub fn toggle_slots(&self) -> Vec<usize> {
@@ -1210,6 +1286,9 @@ impl Rig {
                 let rest = (p * m4(&self.rest_local[h])).w_axis.y;
                 Some(frame_for_height(&s.hub_y, rest + inp.travel[*c]))
             }
+            // (its place on the clip, 1 on top; 0: no wing says, the part rests.
+            // AC1 plays n frames where the last is n - 1)
+            Kind::Optional(_) if matches!(s.opt, Some(OptDrive::Wing(_))) => (open >= 1.0).then(|| ((open - 1.0) * n).min(last)),
             Kind::Optional(_) => {
                 let v = match s.opt.as_ref() {
                     Some(OptDrive::Toggle) | None => open,
@@ -1220,6 +1299,7 @@ impl Rig {
                     Some(OptDrive::Rpm(l)) => lut_eval(l, cs.rpm),
                     Some(OptDrive::Drs(x)) => if inp.drs { *x } else { 0.0 },
                     Some(OptDrive::Setup) => 0.5,
+                    Some(OptDrive::Wing(_)) => 0.0,
                 };
                 // SequentialLut: the value picks a stop among lut positions
                 let v = v.clamp(0.0, 1.0);
@@ -1742,5 +1822,23 @@ mod kind_tests {
         for k in all {
             assert_eq!(k.is_driver(), format!("{k:?}").starts_with("Drv"), "{k:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wing_tests {
+    use super::WingDrive;
+
+    /// AC1's CarAnimations::update
+    #[test]
+    fn clip_by_the_wing() {
+        // the P1's: 0 .. 60 degrees, the whole clip in a quarter of a second
+        let d = WingDrive { wing: 2, min: 0.0, max: 60.0, inverted: false, speed: 4.0 };
+        assert_eq!((d.at(0.0), d.at(30.0), d.at(90.0)), (0.0, 0.5, 1.0));
+        assert!((d.step(0.0, 60.0, 0.1) - 0.4).abs() < 1e-6 && (d.step(1.0, 30.0, 0.1) - 0.6).abs() < 1e-6);
+        assert_eq!(d.step(0.45, 30.0, 0.1), 0.5);
+        // a DRS flap's: inverted, open at 0
+        let d = WingDrive { min: 0.0, max: 16.0, inverted: true, speed: 0.0, ..d };
+        assert_eq!((d.at(16.0), d.at(0.0), d.step(0.0, 0.0, 0.01)), (0.0, 1.0, 1.0));
     }
 }

@@ -2110,6 +2110,12 @@ impl TrackDrive {
         (self.mz_front, self.steer, 2.0 * self.vx / self.radius, self.speed_kmh(), ff)
     }
 
+    /// Whether the DRS is open, and the angle every wing is at (deg; none on
+    /// a car without live wings).
+    pub fn wings_now(&self) -> (bool, Vec<f32>) {
+        self.rig.as_ref().map_or((false, Vec::new()), |(rc, _)| (rc.drs_open, rc.wings_now()))
+    }
+
     pub fn rig_feed(&self) -> RigFeed {
         RigFeed {
             speed: self.vx,

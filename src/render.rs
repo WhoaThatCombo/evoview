@@ -3189,6 +3189,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // translate once here rather than searching every frame.
     #[allow(clippy::type_complexity)]
     let mut slot_gpu: Vec<(Vec<usize>, [Vec<usize>; 4])> = Vec::new();
+    let mut slot_parts: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    // where each opponent's wing clips are (carrig Rig::step_wings)
+    let mut ai_wings: Vec<Vec<f32>> = Vec::new();
     // (AI car cabins are drawn only near the camera: EVOVIEW_AI_DETAIL_M)
     // the moving cars' instances, culled to what the camera can see (carcull.rs)
     let mut carcull = crate::carcull::CarCull::default();
@@ -3204,6 +3207,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
             v.iter().filter_map(|&si| src_to_gpu.get(si).copied()).filter(|&gi| gi != usize::MAX).collect()
         };
         let s = &td.slot;
+        // (their moving parts: an index into ai_slots, a bone, its meshes)
+        for (i, s) in opts.ai_slots.iter().enumerate() {
+            slot_parts.extend(s.parts.iter().enumerate().map(|(k, p)| (i, k, map(&p.1))));
+        }
         slot_gpu = vec![(map(&s.meshes), [map(&s.wheels[0]), map(&s.wheels[1]), map(&s.wheels[2]), map(&s.wheels[3])])];
         // the opponents' slots after it (race.rs: an AI's `slot` indexes here)
         for s in &opts.ai_slots {
@@ -5252,6 +5259,32 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         }
                                     }
                                 }
+                                // the parts their wings move, each on its body's
+                                // rows turned by its own bone (AC1 cars: the flap
+                                // of an open DRS, a rear wing up as an air brake)
+                                if !slot_parts.is_empty() {
+                                    ai_wings.resize(r.ai.len(), Vec::new());
+                                    let mut part_rows: Vec<Option<Vec<f32>>> = slot_parts.iter()
+                                        .map(|&(s, _, _)| (active[s] && !rows[s].0.is_empty()).then(|| rows[s].0.clone())).collect();
+                                    for (a, open) in r.ai.iter().zip(ai_wings.iter_mut()) {
+                                        let Some(slot) = opts.ai_slots.get(a.slot - 1).filter(|_| active[a.slot - 1]) else { continue };
+                                        let Some(rig) = slot.part_rig.as_ref().and_then(|s| s.rig.as_deref()) else { continue };
+                                        rig.step_wings(open, &a.td.wings_now().1, dt);
+                                        let bones: Vec<usize> = slot.parts.iter().map(|p| p.0).collect();
+                                        let pose = rig.wing_pose(open, &bones);
+                                        let bm = a.td.matrices().0;
+                                        for (&(s, k, _), v) in slot_parts.iter().zip(part_rows.iter_mut()) {
+                                            if let Some(v) = v.as_mut().filter(|_| s + 1 == a.slot) {
+                                                put(v, a.inst, bm * pose[k]);
+                                            }
+                                        }
+                                    }
+                                    for ((_, _, gis), v) in slot_parts.iter().zip(&part_rows) {
+                                        if let Some(v) = v {
+                                            gis.iter().for_each(|&gi| carcull.put(gi, v));
+                                        }
+                                    }
+                                }
                             }
                             if let Some(w) = wheel.as_mut() {
                                 ffb.fx = td.rig.as_ref().map_or(0.0, |(rc, _)| rc.ffb_fx.offset(&ffb_set));
@@ -5423,6 +5456,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         d.cs.lights = fxst.lights.min(3) as u8;
                                         let hb = held.contains(&KeyCode::ControlLeft) || held.contains(&KeyCode::ControlRight);
                                         d.follow(rig, &td.rig_feed(), hb, dt);
+                                        let (drs, wings) = td.wings_now();
+                                        d.drs = drs;
+                                        rig.step_wings(&mut d.open, &wings, dt);
                                         if crate::envc::var_os("EVOVIEW_ATTITUDE_LOG").is_some() {
                                             let (p, r) = d.attitude_deg();
                                             eprintln!("attitude pitch {p:6.2} roll {r:6.2} a_long {:6.2} kmh {:5.1}", td.rig_feed().a_long, td.speed_kmh());

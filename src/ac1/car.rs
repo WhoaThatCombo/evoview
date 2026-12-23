@@ -149,6 +149,33 @@ pub fn bone_name(node: &str, has_steer_hr: bool) -> Option<String> {
     None
 }
 
+const WING_BONE: &str = "AC1WING_";
+
+/// An [ANIMATION_n] of wing_animations.ini: a clip of the car's animations
+/// folder (node, its place under its parent per frame) and the wing it plays by.
+struct WingClip {
+    file: String,
+    drive: crate::carrig::WingDrive,
+    tracks: Vec<(String, Vec<M16>)>,
+}
+
+/// The clips AC1 plays by its wings (acs.exe CarAnimations): in the file's
+/// order up to the first missing number; SPEED from VERSION 2 on. CSP's
+/// THROTTLES clips have no wing.
+fn wing_clips(dir: &Path) -> Vec<WingClip> {
+    let Some(t) = data_file(dir, "wing_animations.ini") else { return Vec::new() };
+    let ini = super::ini::Ini::parse(t.as_bytes());
+    let version = ini.f32_or("HEADER", "VERSION", 0.0);
+    (0..).map(|n| format!("ANIMATION_{n}")).take_while(|s| ini.has(s)).filter_map(|s| {
+        let file = ini.str_or(&s, "FILE", "");
+        let b = std::fs::read(dir.join("animations").join(&file)).ok()?;
+        let tracks: Vec<_> = super::driver::parse_ksanim(&b).into_iter().filter(|t| !t.1.is_empty()).collect();
+        let g = |k: &str| ini.f32_or(&s, k, 0.0);
+        let drive = crate::carrig::WingDrive { wing: ini.f32(&s, "WING")? as usize, min: g("MIN"), max: g("MAX"), inverted: g("INVERTED") != 0.0, speed: if version >= 2.0 { g("SPEED") } else { 0.0 } };
+        (!tracks.is_empty() && drive.max != 0.0).then_some(WingClip { file, drive, tracks })
+    }).collect()
+}
+
 /// The corner of a node under WHEEL_xx, if any.
 fn wheel_corner(k: &Kn5, i: usize) -> Option<&'static str> {
     let w = kn5scene::ancestor(k, i, &|n| n.to_ascii_uppercase().starts_with("WHEEL_"))?;
@@ -226,6 +253,8 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     // when they sit on a moving part (a steering-wheel display)
     let screens = super::instruments::screens(dir);
     let leds = super::instruments::leds(dir);
+    // wing_animations.ini: the nodes its clips move become bones too
+    let wing_clips = wing_clips(dir);
     // a scripted car's graphics script (carfx.rs), asked once which meshes it
     // lights and what smoke it makes
     let script = crate::carfx::Source::read(dir, &folder, pitch.to_radians()).and_then(|s| match crate::carfx::CarFx::new(&s) {
@@ -250,13 +279,16 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     let mut bone_world: Vec<M16> = vec![kn5scene::ID];
     // node -> its bone (kept nodes only)
     let mut node_bone: HashMap<usize, usize> = HashMap::new();
+    let mut wing_under: HashMap<String, M16> = HashMap::new();
     for (i, n) in k.nodes.iter().enumerate() {
         if !shown[i] || kn5scene::is_mesh(n.class) {
             continue;
         }
         let nm = n.name.display();
         let needle = needles.iter().any(|x| x.node.eq_ignore_ascii_case(&nm));
-        let Some(name) = bone_name(&nm, has_steer_hr).or_else(|| needle.then(|| format!("NEEDLE_{}", nm.to_ascii_uppercase()))) else { continue };
+        let moved = wing_clips.iter().any(|c| c.tracks.iter().any(|t| t.0 == upper[i]));
+        let Some(name) = bone_name(&nm, has_steer_hr).or_else(|| needle.then(|| format!("NEEDLE_{}", nm.to_ascii_uppercase())))
+            .or_else(|| moved.then(|| format!("{WING_BONE}{}", upper[i]))) else { continue };
         if bones.iter().any(|b| b.name == name) {
             continue;
         }
@@ -271,6 +303,12 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             p = k.nodes[pi].parent;
         }
         let local = kn5scene::mul(&world[i], &kn5scene::inverse(&bone_world[pb]));
+        if moved {
+            // the clip has the node's place under its own parent; the bone's is
+            // under the nearest bone, the nodes between standing still
+            let under = kn5scene::mul(&n.parent.map_or(g, |p| world[p]), &kn5scene::inverse(&bone_world[pb]));
+            wing_under.insert(name.clone(), under);
+        }
         bones.push(Bone { name, parent: Some(pb), local });
         bone_world.push(world[i]);
         node_bone.insert(i, bones.len() - 1);
@@ -799,6 +837,17 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         if let Some(&b) = skeleton.index.get(&bone_name) {
             rig.needles.push(crate::carrig::Needle { gauge: nd.gauge, bone_name, bone: Some(b), axis: 2, lut: nd.lut.clone() });
             println!("ac1 car {folder}: needle {} ({:?}) {:?}", nd.node, nd.gauge, nd.lut.iter().map(|(v, d)| format!("{v}={d:.0}")).collect::<Vec<_>>());
+        }
+    }
+    for c in &wing_clips {
+        let tracks: Vec<crate::load::Track> = c.tracks.iter().filter_map(|(node, frames)| {
+            let bone = [format!("{WING_BONE}{node}"), format!("NEEDLE_{node}"), node.clone()].into_iter().find(|b| wing_under.contains_key(b))?;
+            let under = &wing_under[&bone];
+            Some(crate::load::Track { frames: frames.iter().map(|f| kn5scene::mul(f, under)).collect(), bone })
+        }).collect();
+        println!("ac1 car {folder}: {} moves {} part(s) by wing {} at {} .. {} deg", c.file, tracks.len(), c.drive.wing, c.drive.min, c.drive.max);
+        if let Some(frames) = tracks.iter().map(|t| t.frames.len()).max() {
+            rig.push_wing_slot(c.drive, crate::load::Animation { name: c.file.clone(), fps: 30.0, tracks, frames }, &skeleton);
         }
     }
     // the driver's hands on the wheel: steer.ksanim as the DrvSteer slot

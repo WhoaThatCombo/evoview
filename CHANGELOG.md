@@ -2,6 +2,17 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The wings of AC1 cars move where you can see them
+
+`src/ac1/car.rs`, `src/carrig.rs`, `src/replayscene.rs`, `src/render.rs`.
+
+- wing_animations.ini plays by the live angle of each wing, as AC1 plays it:
+  the P1's rear wing rises and tips up, the Huayra's flaps lift on the brakes,
+  the F1 cars' DRS flap opens (63 clips in the library). Opponents' too.
+- An open DRS moves the flap of EVO's cars while driving; only the studio did.
+- Six clips name parts their models do not have; CSP's THROTTLES clips and
+  cars seen over the network (no wing angle is sent) stay at rest.
+
 ### AC1 wheels on EVO's carcass
 
 `src/ac1/cardata.rs`, `src/tyretherm.rs`.

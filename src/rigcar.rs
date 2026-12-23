@@ -3024,6 +3024,11 @@ impl RigCar {
         if self.drs_open && (c.brake > 0.05 || (limit > 0.0 && self.ctrl_inputs().0[3].abs() > limit)) {
             self.drs_open = false;
         }
+        // EVOVIEW_DRS=1 (captures): open above 120 km/h on the gas, no key
+        static HOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !self.drs_open && self.drs.is_some() && c.throttle > 0.9 && self.speed() > 33.0 && *HOLD.get_or_init(|| crate::envc::var("EVOVIEW_DRS").is_ok_and(|v| v == "1")) {
+            self.drs_open = true;
+        }
         if start_old() {
             if c.starter && !self.running && !self.dead_stops() {
                 self.crank = 1.0;
@@ -6682,6 +6687,20 @@ impl RigCar {
             }
         }
         out.map(|(f, t)| (r * f, r * t))
+    }
+
+    /// The angle each wing is at, deg, the DRS in it (what AC1's
+    /// Wing::getCurrentModifiedAngle gives its animations).
+    pub fn wings_now(&self) -> Vec<f32> {
+        let Some(m) = self.aero_maps.as_ref() else { return Vec::new() };
+        m.wings.iter().enumerate().map(|(i, w)| {
+            let a = self.wing_angle.get(i).copied().unwrap_or(w.base);
+            match w.drs {
+                Some((0, effect, _)) if self.drs_open => a * effect,
+                Some((1, _, angle)) if self.drs_open => angle,
+                _ => a,
+            }
+        }).collect()
     }
 
     /// The aero for this step: the static figures plus the body maps'
