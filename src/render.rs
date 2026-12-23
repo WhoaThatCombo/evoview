@@ -6125,6 +6125,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if let Some(p) = probe.as_ref().filter(|p| p.ready()) {
                                 cam_u.clouds[5][2] = (p.mips - 1) as f32;
                             }
+                            // the hills between the car and the sun (hills.rs)
+                            if let Some(h) = track.as_ref().and_then(|t| t.hills.as_ref()).filter(|_| cam_u.clouds[5][1] > 0.5) {
+                                let at = opts.track_drive.as_ref().map_or(eye, |td| td.matrices().0.transform_point3(Vec3::Y));
+                                cam_u.clouds[5][1] = 2.0 - h.light(at);
+                            }
                         }
                         // w: frame number mod 16, the car cutouts' dither shift
                         // (shader.wgsl cutout_drop; ditherTemporalOffset)

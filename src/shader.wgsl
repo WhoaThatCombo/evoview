@@ -1186,7 +1186,8 @@ fn far_shadow(world: vec3<f32>, n_dot_l: f32) -> f32 {
 /// hero map (render.rs hero_light_matrix) for its self-shadowing - offset
 /// along the normal by its texels, as the game's resolve does.
 fn car_sun_shadow(world: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
-    let s = sun_shadow(world, ndl);
+    // (clouds[5].y: 2 less the sun the hills leave at the car, hills.rs)
+    let s = sun_shadow(world, ndl) * clamp(2.0 - camera.clouds[5].y, 0.0, 1.0);
     let sc = camera.shadow_hero;
     if (sc.x <= 0.0) {
         return s;
@@ -2341,13 +2342,13 @@ fn shade(in: VsOut) -> vec4<f32> {
     g_geo = vec4<f32>(ssr_oct(n), rough, select(1.0 / 3.0, 2.0 / 3.0, camera.clouds[5].y > 0.5));
     var f0 = select(mix(vec3<f32>(0.04), albedo, metallic),
                     mix(vec3<f32>(0.16 * refl * refl), albedo, metallic), game_f0);
-
     if (uber) {
         // under a clear coat the base's own (dielectric) reflection goes, all
         // of it from a coat of 0.5 up (03b37950): the coat has taken its
         // place. Both together put sky blue on every red car.
         f0 = mix(f0, albedo * metallic, clamp(clearcoat * 2.0, 0.0, 1.0));
     }
+
     let r = reflect(-v, n);
     var color: vec3<f32>;
     if (camera.mode.x > 0.5) {

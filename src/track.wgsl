@@ -234,6 +234,13 @@ struct TrackMat {
 // the tracks' colour decals: their pictures, and the grid (decals.rs pack)
 @group(0) @binding(22) var t_decal: texture_2d_array<f32>;
 @group(0) @binding(23) var<storage, read> decals: array<vec4<f32>>;
+// the height from which the sun is clear of the hills (hills.rs)
+struct HillGrid {
+    // x and z of the first cell, 1 / its size, cells a side (0: none)
+    head: vec4<f32>,
+    clear: array<f32>,
+};
+@group(0) @binding(24) var<storage, read> hills: HillGrid;
 
 @group(1) @binding(0) var<uniform> mat: TrackMat;
 @group(1) @binding(1) var s_wrap: sampler;
@@ -1203,6 +1210,20 @@ fn hero_shadow(world: vec3<f32>, nl: vec3<f32>, ndl: f32) -> f32 {
     return pcf5_hero(uv * sc.x, ndc.z - sc.y * (1.0 + 2.0 * slope));
 }
 
+/// The sun past the hills round about: 1 clear, 0 behind one.
+fn hill_light(w: vec3<f32>) -> f32 {
+    let g = (w.xz - hills.head.xy) * hills.head.z;
+    let n = i32(hills.head.w);
+    if (n == 0 || any(g < vec2<f32>(0.0)) || any(g >= vec2<f32>(f32(n - 1)))) {
+        return 1.0;
+    }
+    let i = vec2<i32>(g);
+    let f = g - vec2<f32>(i);
+    let k = i.y * n + i.x;
+    let c = mix(mix(hills.clear[k], hills.clear[k + 1], f.x), mix(hills.clear[k + n], hills.clear[k + n + 1], f.x), f.y);
+    return smoothstep(c - 1.5, c + 2.0, w.y);
+}
+
 /// Sun shadow from the near map, handing over to the middle cascade at its
 /// edge, that to the far one, and that to lit at the far edge; with the
 /// driven car's own hero map on top. `n` the surface normal, for the
@@ -1214,7 +1235,11 @@ fn sun_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
     // the side of the surface the sun is on (cards are lit from both)
     let nl = n * select(-1.0, 1.0, dot(n, frame.sun.xyz) >= 0.0);
     let ndl = dot(nl, frame.sun.xyz);
-    let hero = hero_shadow(world, nl, ndl);
+    let hill = hill_light(world);
+    if (hill <= 0.0) {
+        return 0.0;
+    }
+    let hero = min(hero_shadow(world, nl, ndl), hill);
     let near = shadow_layer(world, nl, ndl, frame.light_vp, frame.shadow, 0, 0.7);
     if (near.y <= 0.0) {
         return min(near.x, hero);

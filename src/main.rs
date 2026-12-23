@@ -153,6 +153,7 @@ mod terrainsplat;
 mod terrain;
 mod decals;
 mod planting;
+mod hills;
 mod aids;
 mod pits;
 mod laps;

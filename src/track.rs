@@ -2363,6 +2363,9 @@ pub struct TrackRender {
     view_pipes: Option<[wgpu::RenderPipeline; 4]>,
     /// the free roam map's ground
     ground: Option<crate::terrain::Terrain>,
+    /// what its hills keep the sun from
+    pub hills: Option<crate::hills::Hills>,
+    hills_buf: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
     /// the local reflection probes in the shader's buffer
     boxes: Vec<crate::boxprobe::BoxProbe>,
@@ -3150,6 +3153,8 @@ impl TrackRender {
                 // the tracks' decals (decals.rs)
                 tex_entry(22, wgpu::TextureViewDimension::D2Array),
                 storage_entry(23),
+                // the hills in the sun's way (hills.rs)
+                storage_entry(24),
             ],
         });
         let anim = car.track_env.as_ref().and_then(|e| e.anim.clone());
@@ -3199,6 +3204,8 @@ impl TrackRender {
         // ---- irradiance atlas ----
         let env = car.track_env.as_deref();
         let (box_view, box_buf, boxes) = crate::boxprobe::BoxProbes::upload(env.map(|e| &e.boxes), device, queue);
+        let hills = env.and_then(|e| e.collision.as_ref()).and_then(|c| c.terrain.as_ref()).and_then(|t| t.drawn.clone()).and_then(crate::hills::Hills::new);
+        let hills_buf = crate::hills::buffer(device, hills.is_some());
         let (decal_view, decal_buf) = crate::decals::upload(env.and_then(|e| e.decals.as_ref()), device, queue);
         let (iv_view, iv_origin, iv_elev) = match env.and_then(|e| e.iv.as_ref()) {
             Some(iv) => {
@@ -3348,6 +3355,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
             ],
         });
         // the car's mirrors (render.rs): the same frame, another camera
@@ -3385,6 +3393,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
             ],
         });
 
@@ -3423,6 +3432,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
             ],
         });
 
@@ -3461,6 +3471,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
             ],
         });
 
@@ -3513,6 +3524,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
             ],
         }));
 
@@ -4440,6 +4452,8 @@ impl TrackRender {
             once: Default::default(),
             rings: Default::default(),
             cut_front,
+            hills,
+            hills_buf,
             carpet_pipes,
             blended,
             sky,
@@ -4718,6 +4732,9 @@ impl TrackRender {
                   cam: &crate::render::Uniforms) {
         if let Some(g) = &self.ground {
             g.update(queue, view_proj, eye);
+            if let Some(h) = self.hills.as_ref() {
+                h.update(queue, &self.hills_buf, eye, crate::sky::key_dir());
+            }
         }
         // Time of day (sky.rs). Until one is chosen the block is the fixed
         // calibrated sun at strength 1, so nothing below changes.

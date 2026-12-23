@@ -2,6 +2,21 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Hills shade the valleys
+
+New `src/hills.rs`; `src/track.rs`, `src/track.wgsl`, `src/shader.wgsl`,
+`src/render.rs`, `src/terrain.rs`.
+
+- On the free roam map a low sun goes behind the hills: a valley floor lies
+  in their shade while the ridge is still lit. Not through the shadow maps
+  (the near one ends 800 m towards the sun): a thread works out, for every
+  32 m of the 8 km round the camera, the height from which the sun is clear,
+  and a pixel compares its own height with it. Ground, woods, houses and
+  cars alike.
+- ⚠ The cars take one value each frame, the driven car's, for all of them.
+  EVOVIEW_HILLS=0 leaves it out.
+
+
 ### Car paint: one reflection, not two
 
 `src/shader.wgsl`.

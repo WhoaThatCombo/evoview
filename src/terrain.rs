@@ -327,7 +327,12 @@ impl Source {
     /// 64 in 16 bits, the material in 6, bit 24 a hole, bit 25 kept clear of
     /// plants, bit 31 nothing there.
     pub fn texels_1m(&self, x: i32, z: i32, w: i32, h: i32) -> Vec<u32> {
-        heights(self, &mut Pages::default(), 1, x, z, w, h)
+        self.texels(1, x, z, w, h)
+    }
+
+    /// The same at 0.5 m x 2^`mip` a texel.
+    pub fn texels(&self, mip: usize, x: i32, z: i32, w: i32, h: i32) -> Vec<u32> {
+        heights(self, &mut Pages::default(), mip, x, z, w, h)
     }
 }
 
