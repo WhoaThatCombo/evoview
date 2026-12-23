@@ -36,6 +36,8 @@ libloading = "0.8"
 ab_glyph = "0.2"
 # CPU BC6H/BC7 decode, to pack the side-window rain streak maps (rain.rs)
 texture2ddecoder = "0.1.2"
+# an AC1 car's own CSP physics script, run live in a sandbox (src/carscript.rs)
+mlua = { version = "0.12", default-features = false, features = ["lua54", "vendored", "send"] }
 # DLSS (dlss.rs): the raw Vulkan handles under wgpu-hal (same ash as wgpu-hal 22)
 ash = "0.38"
 
