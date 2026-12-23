@@ -2352,41 +2352,71 @@ fn shade(in: VsOut) -> vec4<f32> {
             color = albedo;
         } else if (camera.clouds[5].y > 0.5) {
             // ---- a car on the track ----
-            // The material model the studio branch uses (Burley + GGX sun,
-            // split-sum sky reflections with multiscatter, multi-bounce AO,
-            // and the clear coat applied after this branch), lit by what is
-            // really there: the time-of-day sun through the shadow maps and
-            // the cloud deck, and the sky (env_sky / env_rough read the sky
-            // block). The track branch below was tuned for tarmac and grass -
-            // its flat fill and forced shadow-side darkening made paint dull
-            // and pushed red toward pink.
-            let ndl = max(dot(n, sun), 0.0);
-            let shade = car_sun_shadow(in.world, n, ndl) * cloud_shadow(in.world);
-            let sun_rough = clamp(rough + 0.0023, 0.02, 1.0);
+            // The game's own car shader (body 03b37950 lifted, its constants
+            // traced on a pixel of a frame capture): the sun is the track's
+            // (lux / 20000), falls on the base undimmed by the clear coat,
+            // and has a highlight in the coat; the sky (the probe) is 1.5
+            // in the diffuse and gives way only a little in the shade.
+            // ⚠ It was the old studio-born recipe (sun 4.2 / pi, dimmed by
+            // the coat, no highlight in it): sunlit paint had 0.8 of the
+            // game's light.
+            let sun_e = vec3<f32>(6.0, 5.64, 5.04) * sun_k;
+            let ndl_g = dot(n, sun);
+            let ndl = max(ndl_g, 1e-4);
+            let shade = car_sun_shadow(in.world, n, max(ndl_g, 0.0)) * cloud_shadow(in.world);
+            let cabin = mat.layer_coat.w > 0.5;
             let h = normalize(v + sun);
-            let l_dot_h = max(dot(sun, h), 0.0);
-            let n_dot_h = max(dot(n, h), 0.0);
-            let f = fresnel(l_dot_h, f0);
-            let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
-            let spec = (ggx(n_dot_h, sun_rough) * smith(n_dot_v, ndl, sun_rough) * f)
-                     / max(4.0 * n_dot_v * ndl, 1e-4);
-            color = (kd * albedo * burley(ndl, n_dot_v, l_dot_h, rough) + spec * ks)
-                  * vec3<f32>(4.2, 3.85, 3.35) * sun_k * ndl * shade;
-            // sky: diffuse irradiance from the blurred sky around the normal,
-            // reflections from the sky along r (both carry sky_k already)
-            let mb = multi_bounce(ao, albedo);
-            let kd_amb = (vec3<f32>(1.0) - fresnel(n_dot_v, f0)) * (1.0 - metallic);
-            // x1.1 (was 0.55): the track's shade fill went up 3.3x to the
-            // game's sun / shade ratio (track.rs ambient 9), the exposure came
-            // down with it, and cars left at the old fill read dull and dark
-            color += kd_amb * albedo * env_rough(n, 0.95) * 1.1 * mb;
-            let ab = env_brdf_ab(rough, n_dot_v);
-            // shadowed by the car's own body and the scenery, with a floor
-            // so the sky still reaches a shaded flank
-            let so = mix(0.35, 1.0, shade);
-            let sw = (f0 * ab.x + vec3<f32>(ab.y)) * ao * ms_compensate(f0, ab) * mix(0.6, 1.0, so) * ks_ibl;
-            color += env_rough(r, rough) * sw;
-            g_env = vec4<f32>(env_rough(r, rough) * sw, dot(sw, vec3<f32>(0.2126, 0.7152, 0.0722)));
+            let ldh = max(dot(sun, h), 0.0);
+            let fd90 = 0.5 * rough + 2.0 * rough * ldh * ldh;
+            let fd = (1.0 / 3.14159265 - 0.1075086 * rough)
+                   * (1.0 + (fd90 - 1.0) * pow(1.0 - ndl, 5.0))
+                   * (1.0 + (fd90 - 1.0) * pow(1.0 - n_dot_v, 5.0));
+            let diff_col = albedo * (1.0 - metallic);
+            // AO as micro-shadow on the sun (MicroShadows 0.225)
+            let ms0 = clamp(ndl / max(sqrt(1.0 - ao), 0.001), 0.0, 1.0);
+            let ms = mix(1.0, ms0 * ms0, 0.225);
+            let on = sun_e * shade * ndl * select(0.0, 1.0, ndl_g > 0.0);
+            let f = fresnel(ldh, f0);
+            let r2 = clamp(rough, 0.045, 1.0);
+            let lobe = ggx(max(dot(n, h), 0.0), r2) * smith(n_dot_v, ndl, r2) / max(4.0 * n_dot_v * ndl, 1e-4);
+            color = on * (diff_col * fd * multi_bounce(ms, diff_col) + f * (lobe * ks) * multi_bounce(ms, f0));
+            // the coat: Fresnel from F0 0.1156 on its own normal and roughness
+            let fcc = paint_coat_fresnel(n_cc, v, clearcoat);
+            if (clearcoat > 0.0) {
+                let nl = max(dot(n_cc, sun), 1e-4);
+                let nv = max(dot(n_cc, v), 1e-4);
+                let lc = ggx(max(dot(n_cc, h), 0.0), cc_rough) * smith(nv, nl, cc_rough) / max(4.0 * nv * nl, 1e-4);
+                let fl = 0.1156006 + (1.0 - 0.1156006) * pow(1.0 - ldh, 5.0);
+                color += sun_e * (shade * nl * lc * ks * fl * clearcoat * ms) * select(0.0, 1.0, dot(n_cc, sun) > 0.0);
+            }
+            // the sky, by the game's split sum (car_ibl)
+            let lut = env_brdf_ab(rough, n_dot_v);
+            let fss = f0 * lut.x + vec3<f32>(clamp(50.0 * f0.g, 0.0, 1.0) * lut.y);
+            let ems = 1.0 - (lut.x + lut.y);
+            let favg = f0 + (vec3<f32>(1.0) - f0) / 21.0;
+            let fms = ems * fss * favg / (vec3<f32>(1.0) - ems * favg);
+            // vehicleBaseEnvironmentDiffuse / SpecularShadowScale 1.5 / 1.7
+            // and the floors 0.9 / 0.6 (⚠ a cabin's own probe is not here:
+            // it keeps the fill it had)
+            let sd = select(mix(1.5, 1.0, shade) * mix(0.9, 1.0, shade) * 1.5, 1.1, cabin);
+            let ss = mix(0.6, 1.0, shade);
+            color += env_rough(n, 0.95) * diff_col * max(vec3<f32>(1.0) - fss - fms, vec3<f32>(0.0))
+                   * (sd * (1.0 - fcc)) * multi_bounce(ao, diff_col);
+            let so = clamp(pow(n_dot_v + ao, exp2(-16.0 * rough * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+            let oc = multi_bounce(so, f0) * ks_ibl;
+            let sw = fss * oc * (ss * select(mix(1.7, 1.0, shade), 1.0, cabin) * sqrt(1.0 - fcc));
+            let cw = vec3<f32>(fcc * ss) * oc;
+            let eb = env_rough(r, rough) * sw;
+            let ec = env_rough(reflect(-v, n_cc), cc_rough) * cw;
+            color += eb + ec;
+            // SSR takes the coat's reflection when it outweighs the base's
+            let lw = vec3<f32>(0.2126, 0.7152, 0.0722);
+            g_env = vec4<f32>(eb, dot(sw, lw));
+            if (dot(cw, lw) > g_env.a) {
+                g_env = vec4<f32>(ec, dot(cw, lw));
+                g_geo = vec4<f32>(ssr_oct(n_cc), cc_rough, g_geo.w);
+            }
+            coat_done = true;
         } else {
             // Outdoor sun. The previous path had a 0.48 hemisphere that
             // filled every face equally, so hills and buildings read as

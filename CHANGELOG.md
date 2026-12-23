@@ -2,6 +2,17 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Cars are lit as in the game
+
+`src/shader.wgsl`.
+
+- On a track a car's light is the game's own car shader now: the same sun and
+  shadow as the track's, not dimmed by the clear coat, with a highlight in the
+  coat, AO as micro-shadow, and the sky at the game's strengths in sun and
+  shade. It was an older recipe of our own. Against the Imola frame capture
+  (linear, share of the game's light): red paint 0.79, now 1.09; blue 0.84,
+  now 1.16; carbon 0.88, now 1.06. ⚠ Tyres are too bright beside it (1.5).
+
 ### Asphalt and concrete have their dirt, and shine as in the game
 
 `src/track.wgsl`, `src/track.rs`.
