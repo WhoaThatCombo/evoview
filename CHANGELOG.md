@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The far shadow map no longer stops the picture
+
+`src/farmap.rs`, `src/cull.rs`, `src/render.rs`, `src/track.rs`.
+
+- Every 250 m the Nurburgring's 330,000 trees went into the far shadow map in
+  one frame: 22 ms of GPU, up to 19 ms of culling. It is now drawn into a
+  second map over up to 16 frames and takes the old one's place when
+  complete, a tenth of a second later. The worst frame of a 20 s drive goes
+  from 37 to 25 ms; the picture differs by no more than two runs of the same
+  build. 64 MB of VRAM, only on tracks that need it. EVOVIEW_FAR_SLICE=0: as
+  before.
+
 ### Loading reads the package's table once
 
 `src/pkg.rs`, `src/load.rs`.

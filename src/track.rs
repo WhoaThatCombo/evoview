@@ -4656,6 +4656,16 @@ impl TrackRender {
         queue.write_buffer(if rear { &self.rear_buf } else { &self.mirror_buf }, 0, bytemuck::bytes_of(&u));
     }
 
+    /// The far cascade's pass draws on `vp`: not the map the frame reads
+    /// while the next one is being made (farmap.rs).
+    pub fn update_far(&self, queue: &wgpu::Queue, vp: glam::Mat4) {
+        let Some(mut s) = self.last_frame.get() else { return };
+        s.view_proj = vp.to_cols_array_2d();
+        s.misc[2] = 1.0e9;
+        s.misc[3] = 1.0e9;
+        queue.write_buffer(&self.shadow_bufs[1], 0, bytemuck::bytes_of(&s));
+    }
+
     /// A reflection-probe face's camera on this frame's uniform.
     pub fn update_probe(&self, queue: &wgpu::Queue, view_proj: glam::Mat4, eye: glam::Vec3) {
         let Some(mut u) = self.last_frame.get() else { return };

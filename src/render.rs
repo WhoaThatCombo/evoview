@@ -3383,7 +3383,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     crate::material::FIRST_LOAD.store(false, std::sync::atomic::Ordering::Relaxed);
     // light matrix the shadow map was last drawn with
     let mut shadow_drawn: Option<glam::Mat4> = None;
-    let mut far_drawn: Option<glam::Mat4> = None;
+    let mut far_map = crate::farmap::FarMap::default();
+    let far_slices = crate::envc::var("EVOVIEW_FAR_SLICE").map_or(true, |v| v != "0");
+    // the next far map while it is being drawn (made on first need)
+    let mut far_back: Option<(wgpu::Texture, wgpu::TextureView)> = None;
     let mut mid_drawn: Option<glam::Mat4> = None;
     // Set this to force one shadow redraw (e.g. a posed car casting into the
     // map). Cleared once the pass has run.
@@ -5929,6 +5932,25 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         if shadows_on && !hero_on {
                             cam_u = uniforms_shadowed_mid(cam_u, focus_mid);
                         }
+                        // The far cascade is snapped to a coarse grid, so it
+                        // redraws only when the target has moved far (or the
+                        // sun has: its matrix carries the direction). Driving,
+                        // it is scenery only (the car is always inside the near
+                        // one): the car changing is not a redraw. farmap.rs:
+                        // a big one is drawn over several frames.
+                        let far_state0 = far_map;
+                        let far_step = if far_on {
+                            let every = crate::envc::var_os("EVOVIEW_SHADOW_EVERY_FRAME").is_some();
+                            if (shadow_invalid && !cached) || every {
+                                far_map.redraw();
+                            }
+                            far_map.step(light_matrix_far(focus), focus, crate::sky::key_dir(), !cached || !far_slices || every)
+                        } else {
+                            crate::farmap::Step::None
+                        };
+                        if let Some(m) = far_map.shown().filter(|_| far_on) {
+                            cam_u.light_vp_far = m.to_cols_array_2d();
+                        }
                         // the driven car's hero map round the body as drawn
                         // (the same box the TAA object test uses)
                         let hero_vp = opts.track_drive.as_ref().filter(|_| dhero).map(|td| {
@@ -6115,7 +6137,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // frame during a replay, where the cars cast.
                         // put back if the frame is abandoned (surface error)
                         // before any shadow pass is encoded
-                        let shadow_state0 = (shadow_drawn, far_drawn, mid_drawn, shadow_invalid, shadow_cache_vp);
+                        let shadow_state0 = (shadow_drawn, mid_drawn, shadow_invalid, shadow_cache_vp);
                         let light_vp = if hero_on {
                             car_light_matrix(lo, hi).0
                         } else if cached {
@@ -6153,15 +6175,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             shadow_invalid || shadow_drawn != Some(light_vp) || shadow_cache.is_some()
                                 || opts.playback.is_some() || every || traffic.is_some()
                         };
-                        // The far cascade is snapped to a coarse grid, so it
-                        // redraws only when the target has moved far (or the
-                        // sun has: its matrix carries the direction).
-                        let far_vp = light_matrix_far(focus);
-                        // driving, the far map is scenery only (the car is always
-                        // inside the near one): the car changing is not a redraw
-                        let far_dirty = far_on
-                            && ((shadow_invalid && !cached) || far_drawn != Some(far_vp)
-                                || crate::envc::var_os("EVOVIEW_SHADOW_EVERY_FRAME").is_some());
+                        let (far_vp, far_focus) = far_map.drawing().unwrap_or((light_matrix_far(focus), focus));
+                        let far_dirty = far_step != crate::farmap::Step::None;
                         if shadow_dirty {
                             let mut lu = cam_u;
                             lu.view_proj = light_vp.to_cols_array_2d();
@@ -6182,12 +6197,21 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let mut lu = cam_u;
                             lu.view_proj = far_vp.to_cols_array_2d();
                             queue.write_buffer(&pipes_all.light_buf_far, 0, bytemuck::bytes_of(&lu));
+                            if let Some(t) = track.as_ref() {
+                                t.update_far(&queue, far_vp);
+                            }
                             if let Some(c) = culler.as_mut() {
+                                if let crate::farmap::Step::Slice { k, n } = far_step {
+                                    c.set_far_slice(k, n);
+                                    far_back.get_or_insert_with(|| make_shadow_cache(&device));
+                                } else {
+                                    c.set_far_slice(0, 1);
+                                }
                                 // a far texel is ~1 m: casters under ~1.5 m
                                 // across cannot show and are most of the count
-                                c.update_shadow(&device, &queue, 1, far_vp, focus, 0.75, None);
+                                c.update_shadow(&device, &queue, 1, far_vp, far_focus, 0.75, None);
+                                far_map.count(far_step, c.casters(1));
                             }
-                            far_drawn = Some(far_vp);
                         }
                         // the middle cascade: snapped like the far one, scenery
                         // only while driving
@@ -6454,7 +6478,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 Err(_) => {
                                     // ⚠ nothing was drawn: the cascades must
                                     // not count as redrawn on their new matrices
-                                    (shadow_drawn, far_drawn, mid_drawn, shadow_invalid, shadow_cache_vp) = shadow_state0;
+                                    (shadow_drawn, mid_drawn, shadow_invalid, shadow_cache_vp) = shadow_state0;
+                                    far_map = far_state0;
                                     surface.configure(&device, &config);
                                     return;
                                 }
@@ -6546,8 +6571,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // baked in stayed as shadows where the grid stood
                             // (the near cascade, redrawn every frame, has them)
                             let far_what = if cached || opts.playback.is_some() { 1 } else { 0 };
-                            if far_dirty {
-                                jobs.push((1, &shadow_layers[1], true, far_what));
+                            let far_done = matches!(far_step, crate::farmap::Step::Slice { k, n } if k + 1 == n);
+                            match (far_step, far_back.as_ref()) {
+                                (crate::farmap::Step::Slice { k, .. }, Some((_, v))) => jobs.push((1, v, k == 0, far_what)),
+                                (crate::farmap::Step::None, _) => {}
+                                _ => jobs.push((1, &shadow_layers[1], true, far_what)),
                             }
                             if mid_dirty {
                                 jobs.push((LAYER_MID as usize, &shadow_layers[LAYER_MID as usize], true, far_what));
@@ -6830,6 +6858,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     });
                                 }
                                 drop(sp);
+                                // the finished far map takes the old one's place
+                                if let Some((ft, _)) = far_back.as_ref().filter(|_| layer == 1 && far_done) {
+                                    enc.copy_texture_to_texture(
+                                        ft.as_image_copy(),
+                                        wgpu::ImageCopyTexture { texture: &shadow_tex, mip_level: 0,
+                                            origin: wgpu::Origin3d { x: 0, y: 0, z: 1 }, aspect: wgpu::TextureAspect::All },
+                                        wgpu::Extent3d { width: shadow_dim, height: shadow_dim, depth_or_array_layers: 1 });
+                                }
                                 crate::bench::mark(enc, ["shadow near", "shadow far", "shadow mid", "shadow hero"][layer.min(3)]);
                             }
                             crate::bench::mark(enc, "shadow");

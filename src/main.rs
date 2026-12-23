@@ -173,6 +173,7 @@ mod setup;
 mod freeroam;
 mod traffic;
 mod evophys;
+mod farmap;
 mod damage;
 mod rigcar;
 mod carreset;
