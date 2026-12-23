@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Bright layer tints are not cut
+
+`src/track.rs`.
+
+- A splat layer's tint was cut at 2.5; 190 stock materials (houses, garages,
+  pavements, walls) go to 41, over dark tiles. The game clamps the finished
+  colour only. Imola's garage floor had 0.40 of the game's light, now 1.36.
+
+
 ### Lamps, signs and windows of the tracks light up
 
 `src/track.rs`, `src/track.wgsl`.

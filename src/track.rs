@@ -1793,7 +1793,9 @@ impl TrackMatUniform {
             };
             let ch = p(&format!("{name}_UVchannel"), 0.0);
             (
-                [c[0].min(2.5), c[1].min(2.5), c[2].min(2.5), if on { 1.0 } else { 0.0 }],
+                // (as authored, up to 28: the shader clamps the finished
+                // colour. ⚠ Cut at 2.5, Imola's garage floors were black)
+                [c[0], c[1], c[2], if on { 1.0 } else { 0.0 }],
                 [uv[0], uv[1], ts, ch],
                 // (vehicle: -1 = the layer leaves the roughness)
                 if vehicle && !ovr("Roughness") { -1.0 } else { p(&format!("{name}_Roughness"), 0.9).clamp(0.05, 1.0) },
