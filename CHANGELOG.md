@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Asphalt and concrete have their dirt, and shine as in the game
+
+`src/track.wgsl`, `src/track.rs`.
+
+- The road shader's Imperfections layer (dirt, oil and wear in world
+  coordinates: all of the Nordschleife, Imola and the pit lanes) was missing.
+- Its roughness and reflectance are the shader's own sums; they were a guess,
+  and sunlit asphalt lacked half its sheen: Imola's pit lane 0.68 of the
+  game's light, now 0.90. The detail map's AO counts too.
+
 ### Textures are read in their own colour space
 
 `src/load.rs`, `src/material.rs`, `src/asset.rs`.

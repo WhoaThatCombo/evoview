@@ -1956,6 +1956,25 @@ impl TrackMatUniform {
             u.blue = [p("Base_Roughness", 0.7), p("Detail_Roughness", 1.0), p("Base_NormalScale", 0.75),
                       p("Detail_RoughnessStrenght", 0.5)];
             u.flags = [0.0, 0.0, if s.opacity.is_some() { 1.0 } else { 0.0 }, if grass { 1.0 } else { 0.0 }];
+            // The Imperfections layer (lifts 036c4720, 03ad1530): dirt, oil
+            // and wear in world XZ over everything, its map packed (normal
+            // x y, albedo, AO). Rides in the trees' colour rows, which a road
+            // has no use for: 0 scale x z, normal scale, on; 1 tint, AO; 2
+            // Detail_AmbientOcclusion.
+            let is = v3("Imperfections_BiplanarScale", [0.0, 0.0, 0.0]);
+            let on = |n: &str| p(n, 0.0) > 0.5;
+            let ic = if on("Imperfections_ModulateBaseColor") { m.color(&["Imperfections_Basecolor"], [0.0; 4]) } else { [1.0; 4] };
+            u.vars[0] = [is[0] + 0.01, is[2] + 0.01, p("Imperfections_NormalScale", 0.0),
+                         if on("Imperfections_Enable") { 1.0 } else { 0.0 }];
+            u.vars[1] = [ic[0], ic[1], ic[2],
+                         if on("Imperfections_ModulateAmbientOcclusion") { p("Imperfections_AmbientOcclusion", 0.0) } else { 1.0 }];
+            // (3: the reflectance: Detail_ReflectanceMinMax, Detail_Reflectance,
+            // Detail_ReflectanceUseRoughAsAlpha)
+            let f = |n: &str| if on(n) { 1.0 } else { 0.0 };
+            u.vars[2] = [p("Detail_AmbientOcclusion", 0.0).max(0.0), f("Detail_ModulateAmbientOcclusion"),
+                         f("Base_ModulateRoughness"), f("Detail_ModulateRoughness")];
+            let mm = v2("Detail_ReflectanceMinMax", [0.0, 0.0]);
+            u.vars[3] = [mm[0], mm[1], p("Detail_Reflectance", 0.0), f("Detail_ReflectanceUseRoughAsAlpha")];
             crate::strict::note("TR60", &m.file, "DynamicTrack road: lifted colour recipe");
         }
         if let Ok(f) = crate::envc::var("EVOVIEW_MAT_PARAMS") {
@@ -3213,7 +3232,11 @@ impl TrackRender {
             } else {
                 (None, 0.0, 1.0)
             };
-            let ao_view = if slots.dt { None } else { get(ao_slot, false) };
+            // (a road: its Imperfections_Map rides in the AO slot)
+            let ao_view = if slots.dt { get(m.slot(&["Imperfections_Map"]), false) } else { get(ao_slot, false) };
+            if slots.dt && ao_view.is_none() {
+                u.vars[0][3] = 0.0;
+            }
             // Detail_UseDetailMasks (lift 034e5ce0): the Detail tint fades
             // by 1 - sat(sum of layer weight x that layer's DetailMask.r),
             // a missing mask reading 1 (= the white placeholder). Imola's

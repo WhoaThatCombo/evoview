@@ -1497,7 +1497,22 @@ struct Surface {
     wrap: f32,
     // MicroShadows, blended likewise
     micro: f32,
+    // Reflectance
+    refl: f32,
 };
+
+/// Vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset)
+/// on top of the map's AO, one saturate round it all: sat(intensity x
+/// ao x (offset + colour)) in every material shader of the game (lifts
+/// 034e5ce0, 035578c0, 0377ca30, 038cea10). ⚠ The offset is ADDED: it
+/// is what a fully occluded vertex keeps (0.36 on Imola's poplars).
+/// Subtracted it left 0, and with it neither sky nor sun through the
+/// leaves: the inside and shaded side of trees was black.
+fn vertex_ao(in: VsOut, ao: f32) -> f32 {
+    let ch = i32(mat.vao.w + 0.5);
+    let raw = select(select(select(in.color.a, in.color.b, ch == 2), in.color.g, ch == 1), in.color.r, ch == 0);
+    return clamp(ao * (raw + mat.vao.z) * mat.vao.y, 0.0, 1.0);
+}
 
 /// DynamicTrack, the game's road shader (lift road/lift_036c4720): the
 /// base map is packed (x y normal, z albedo, w roughness), the detail map
@@ -1540,6 +1555,19 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
             vg = mix(1.0, select(vm.g, max(mat.layer_rough.x * vm.g, 0.045), mat.layer_rough.y > 0.5), amt);
         }
     }
+    // dirt and wear over it all (the lift's v953..v974)
+    // the detail map's AO; the vertices' with it only when it is modulated
+    // (Detail_ModulateAmbientOcclusion: the lift's v1617)
+    s.ao = dm.b;
+    if (mat.vars[2].y > 0.5) {
+        s.ao = dm.b * mat.vars[2].x * select(mat.vars[2].x, vertex_ao(in, mat.vars[2].x), mat.vao.x > 0.5);
+    }
+    var imp = vec4<f32>(0.5, 0.5, 1.0, 1.0);
+    if (mat.vars[0].w > 0.5) {
+        imp = textureSample(t_ao, s_wrap, in.world.xz * mat.vars[0].xy);
+        c = c * imp.z * mat.vars[1].rgb;
+        s.ao = s.ao * imp.w * mat.vars[1].w;
+    }
     s.albedo = c;
     s.base_col = c;
     s.wrap = mat.wrap.x;
@@ -1547,12 +1575,20 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.alpha = 1.0;
     let nxy = (bm.xy * 2.0 - 1.0) * mat.blue.z;
     s.n_ts = vec3<f32>(nxy, sqrt(max(1.0 - dot(nxy, nxy), 0.0)));
-    s.rough = clamp(mat.blue.x * (0.5 + bm.w) * mix(1.0, dm.g * mat.blue.y, mat.blue.w) * vg, 0.2, 1.0);
-    s.ao = 1.0;
+    // the lift's v1537..v1640: Base_Roughness x map, the reflectance from it
+    // (rough patches reflect more), then x detail x variation
+    let r0 = clamp(select(bm.w, mat.blue.x * bm.w, mat.vars[2].z > 0.5), 0.045, 1.0);
+    s.refl = select(clamp(mat.vars[3].z, 0.0, 1.0), mix(mat.vars[3].x, mat.vars[3].y, r0) * mat.vars[3].z, mat.vars[3].w > 0.5);
+    s.rough = clamp(r0 * select(dm.g, max(max(mat.blue.y, 0.045) * dm.g, 0.045), mat.vars[2].w > 0.5) * vg, 0.045, 1.0);
     if (mat.green_uv.w > 0.5) {
         let dn = textureSample(t_red_n, s_wrap, wxz).xyz * 2.0 - 1.0;
         // the lift adds (x, -y) of the detail normal to the geometric X / Z
         s.n_world = vec3<f32>(dn.x, 0.0, -dn.y) * mat.green_uv.z * 0.5;
+    }
+    if (mat.vars[0].w > 0.5) {
+        // (its normal the same way; the game turns it onto the surface's)
+        let q = imp.xy * 2.0 - 1.0;
+        s.n_world = s.n_world + vec3<f32>(q.x, 0.0, -q.y) * mat.vars[0].z;
     }
     return s;
 }
@@ -1564,6 +1600,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     var s: Surface;
     s.wrap = mat.wrap.x;
     s.micro = mat.micro.x;
+    s.refl = mat.surf.y;
     s.n_ts = vec3<f32>(0.0, 0.0, 1.0);
     s.rough = mat.surf.x;
     s.ao = 1.0;
@@ -1760,21 +1797,13 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     }
 
     // ---- material AO map (Uber: lerp by strength; Subsurface: x strength) ----
-    if (mat.ao.y > 0.5) {
+    if (mat.ao.y > 0.5 && mat.splat.x < 8.5) {
         let a = clamp(textureSample(t_ao, s_wrap, buv).r, 0.0, 1.0);
         s.ao = select(clamp(a * mat.ao.x, 0.0, 1.0), clamp(1.0 + (a - 1.0) * mat.ao.x, 0.0, 1.0), mat.ao.y < 1.5);
     }
     // ---- vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset) ----
     if (mat.vao.x > 0.5) {
-        let ch = i32(mat.vao.w + 0.5);
-        let raw = select(select(select(in.color.a, in.color.b, ch == 2), in.color.g, ch == 1), in.color.r, ch == 0);
-        // on top of the map's AO, one saturate round it all: sat(intensity x
-        // ao x (offset + colour)) in every material shader of the game (lifts
-        // 034e5ce0, 035578c0, 0377ca30, 038cea10). ⚠ The offset is ADDED: it
-        // is what a fully occluded vertex keeps (0.36 on Imola's poplars).
-        // Subtracted it left 0, and with it neither sky nor sun through the
-        // leaves: the inside and shaded side of trees was black.
-        s.ao = clamp(s.ao * (raw + mat.vao.z) * mat.vao.y, 0.0, 1.0);
+        s.ao = vertex_ao(in, s.ao);
     }
     return s;
 }
@@ -2144,7 +2173,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
     var s = surface(in, ng);
     // rain: darker, glossier, puddles on the flat (wet_amount)
     var wa = vec2<f32>(0.0);
-    var refl_wet = mat.surf.y;
+    var refl_wet = s.refl;
     if (mat.dmask.z < -1.5) {
         if (frame.wet.x > 0.0) {
             let water = road_wet(&s, in.world);
