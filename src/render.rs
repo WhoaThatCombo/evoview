@@ -5421,6 +5421,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         }
                                         fxst.night = night;
                                         d.cs.lights = fxst.lights.min(3) as u8;
+                                        // ⚠ the indicators were not handed on:
+                                        // none ever blinked while driving
+                                        d.cs.indicator = fxst.indicator_code();
                                         let hb = held.contains(&KeyCode::ControlLeft) || held.contains(&KeyCode::ControlRight);
                                         d.follow(rig, &td.rig_feed(), hb, dt);
                                         if crate::envc::var_os("EVOVIEW_ATTITUDE_LOG").is_some() {
@@ -5473,12 +5476,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         demo_t += dt;
                                     } else {
                                         d.cs.lights = fxst.lights.min(3) as u8;
-                                        d.cs.indicator = match fxst.indicator {
-                                            crate::fxstate::Indicator::Off => 0,
-                                            crate::fxstate::Indicator::Left => -1,
-                                            crate::fxstate::Indicator::Right => 1,
-                                            crate::fxstate::Indicator::Hazard => 2,
-                                        };
+                                        d.cs.indicator = fxst.indicator_code();
                                         let c = crate::drive::Controls {
                                             throttle: held.contains(&KeyCode::ArrowUp) || held.contains(&KeyCode::KeyI),
                                             brake: held.contains(&KeyCode::ArrowDown) || held.contains(&KeyCode::KeyK),

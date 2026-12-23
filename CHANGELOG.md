@@ -2,6 +2,23 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 cars: tail lamps, indicators, reversing lamps
+
+`src/ac1/csplamps.rs` (new), `src/ac1/car.rs`, `src/lights.rs`,
+`src/shader.wgsl`, `src/render.rs`, `src/fxstate.rs`.
+
+- A brake lamp's OFF_COLOR, what it shows with the lamps on and the pedal
+  up, was not read: the MX-5's tail lamps never lit, nor those of up to 227
+  of the 389 cars here.
+- The lamps of a car's CSP config ([EMISSIVE_LIGHT / HIGHBEAM / BRAKE /
+  TURNSIGNAL_LEFT / _RIGHT / REVERSE_n]) light too. Of 348 cars with brake
+  lamps 234 had one that lit, now 339; 129 have indicators, 132 reversing
+  lamps. ⚠ Not read: [CustomEmissive] masks, `{ .. }` filters, blink patterns.
+- Indicators and hazards (Ctrl+F10) blink while driving, on every car: the
+  switch never reached the driven car.
+- `--ac1-lamps [part of a name]` lists what each car's lamps light.
+
+
 ### Lamps glow as in the game, without the haze
 
 `src/post.rs`, `src/post.wgsl`.

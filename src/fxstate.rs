@@ -271,8 +271,8 @@ impl FxState {
             2 => Indicator::Hazard,
             _ => Indicator::Off,
         };
-        // live blinking, not the still's forced phase
-        self.blink_phase = None;
+        // live blinking, not the still's forced phase (EVOVIEW_BLINK keeps it)
+        self.blink_phase = env_f("EVOVIEW_BLINK").map(|v| v > 0.5);
         // disc temperature: heat ~ braking power, cooling ~ (T - ambient)
         // with airflow. ~3 s of full braking from 180 km/h reaches ~900 C.
         let v = cs.speed_mps.abs();
@@ -293,6 +293,16 @@ impl FxState {
     /// The key is turned: screens and lamps have power.
     pub fn ignition(&self) -> bool {
         self.rpm > 0.0 || self.lights > 0 || self.tell.map_or(false, |t| t.ignition)
+    }
+
+    /// As CarState carries it (`follow_car` reads it back).
+    pub fn indicator_code(&self) -> i8 {
+        match self.indicator {
+            Indicator::Off => 0,
+            Indicator::Left => -1,
+            Indicator::Right => 1,
+            Indicator::Hazard => 2,
+        }
     }
 
     pub fn indicator_name(&self) -> &'static str {

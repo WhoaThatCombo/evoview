@@ -1247,7 +1247,11 @@ fn car_emissive(uv: vec2<f32>, obj: vec3<f32>, ai: vec2<f32>) -> vec3<f32> {
         // is brighter; plus its ksEmissive
         let on = clamp(fn_i(3, ai), 0.0, 1.0);
         let brake = clamp(fn_i(4, ai) * 0.1, 0.0, 1.0);
-        let lamp = max(mat.emis_f[0].rgb * on, mat.emis_f[1].rgb * brake);
+        var lamp = max(mat.emis_f[0].rgb * on, mat.emis_f[1].rgb * brake);
+        // CSP's: high beam, left and right indicator, reversing
+        lamp = max(lamp, mat.emis_x[0].rgb * clamp(fn_i(2, ai), 0.0, 1.0));
+        lamp = max(lamp, max(mat.emis_r[0].rgb * clamp(fn_i(7, ai), 0.0, 1.0), mat.emis_r[1].rgb * clamp(fn_i(8, ai), 0.0, 1.0)));
+        lamp = max(lamp, mat.emis_r[2].rgb * clamp(fn_i(6, ai), 0.0, 1.0));
         return e.rgb * (lamp * camera.fx[2].w + mat.emis_f[2].rgb);
     }
     if (mode > 6.5) {

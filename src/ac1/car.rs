@@ -378,7 +378,11 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     // lights.ini: lamp nodes (and the meshes under them) get their own copy
     // of their material, carrying the LIGHT / BRAKE colours (lights.rs
     // Class::Ac1Lamp)
-    let lamps = data_file(dir, "lights.ini").map(|t| lamp_list(&t)).unwrap_or_default();
+    let mut lamps = data_file(dir, "lights.ini").map(|t| lamp_list(&t)).unwrap_or_default();
+    // and the car's CSP config: most modded cars' lamps, all indicators. A
+    // mesh both light takes CSP's colours over lights.ini's
+    let csp_lamps = super::csplamps::lamps(dir);
+    let ini_lamps = lamps.len();
     // mirrors.ini: the mirror glass, by mesh (or group) name; its batches are
     // named AC1_MIRROR_n_<side> for mirrors.rs
     let mirror_names: Vec<String> = data_file(dir, "mirrors.ini").map(|t| (0..16).filter_map(|i| ini_get(&t, &format!("MIRROR_{i}"), "NAME")).filter(|n| !n.is_empty()).collect()).unwrap_or_default();
@@ -430,8 +434,27 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         if in_cockpit { cockpit_uses.insert(mi.material_id); } else { outside_uses.insert(mi.material_id); }
         let led = kn5scene::ancestor(&k, i, &|nm| leds.iter().any(|l| l.node.eq_ignore_ascii_case(nm)))
             .and_then(|a| leds.iter().position(|l| l.node.eq_ignore_ascii_case(&k.nodes[a].name.display())));
-        let lamp = led.map(|x| LED_BASE - x).or_else(|| kn5scene::ancestor(&k, i, &|nm| lamps.iter().any(|l| l.name.eq_ignore_ascii_case(nm)))
-            .and_then(|a| lamps.iter().position(|l| l.name.eq_ignore_ascii_case(&k.nodes[a].name.display()))))
+        let mut lamp = led.map(|x| LED_BASE - x).or_else(|| kn5scene::ancestor(&k, i, &|nm| lamps[..ini_lamps].iter().any(|l| l.name.eq_ignore_ascii_case(nm)))
+            .and_then(|a| lamps.iter().position(|l| l.name.eq_ignore_ascii_case(&k.nodes[a].name.display()))));
+        if led.is_none() && !csp_lamps.is_empty() {
+            let mut nodes = Vec::new();
+            let mut p = Some(i);
+            while let Some(pi) = p {
+                nodes.push(k.nodes[pi].name.display().into_owned());
+                p = k.nodes[pi].parent;
+            }
+            let mut l = lamp.map_or(Lamp { name: "csp".into(), glow: Default::default() }, |li| lamps[li].clone());
+            for c in csp_lamps.iter().filter(|c| c.takes(&nodes, &mat.name.display())) {
+                l.glow.over(&c.glow);
+            }
+            if !l.glow.dark() {
+                lamp = Some(lamps.iter().position(|o| *o == l).unwrap_or_else(|| {
+                    lamps.push(l);
+                    lamps.len() - 1
+                }));
+            }
+        }
+        let lamp = lamp
             .or_else(|| rim_of(i))
             .or_else(|| script_ref(i).map(|r| SCRIPT_BASE - r));
         let mref = match lamp {
@@ -776,18 +799,18 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             continue;
         }
         let l = &lamps[li];
-        if let Some(c) = l.light {
-            e.colors.insert("ac1LightColor".into(), vec![c[0], c[1], c[2], 1.0]);
-        }
-        if let Some(c) = l.brake {
-            e.colors.insert("ac1BrakeColor".into(), vec![c[0], c[1], c[2], 1.0]);
+        for (key, c) in ["ac1LightColor", "ac1BrakeColor", "ac1HighColor", "ac1LeftColor", "ac1RightColor", "ac1ReverseColor"].into_iter()
+            .zip([l.glow.light, l.glow.brake, l.glow.high, l.glow.left, l.glow.right, l.glow.reverse]) {
+            if let Some(c) = c {
+                e.colors.insert(key.into(), vec![c[0], c[1], c[2], 1.0]);
+            }
         }
         materials.push(e);
     }
     if !lamps.is_empty() {
-        let unmatched: Vec<&str> = lamps.iter().enumerate()
-            .filter(|(li, _)| !lamp_mats.iter().any(|m| m.1 == *li)).map(|(_, l)| l.name.as_str()).collect();
-        println!("ac1 car {folder}: {} lamp(s) from lights.ini on {} material(s){}", lamps.len(),
+        let unmatched: Vec<&str> = lamps[..ini_lamps].iter()
+            .filter(|l| !lamp_mats.iter().any(|m| lamps.get(m.1).is_some_and(|o| o.name == l.name))).map(|l| l.name.as_str()).collect();
+        println!("ac1 car {folder}: {ini_lamps} lamp(s) from lights.ini, {} from CSP's config, on {} material(s){}", csp_lamps.len(),
             lamp_mats.iter().filter(|m| m.1 < lamps.len()).count(),
             if unmatched.is_empty() { String::new() } else { format!("; no drawn mesh: {}", unmatched.join(", ")) });
     }
@@ -933,12 +956,12 @@ fn variant_suffix(v: usize) -> String {
 }
 
 /// One lamp of lights.ini: the node it lights, its colour with the lamps
-/// on ([LIGHT_n]) and when braking ([BRAKE_n]). A node in both keeps both.
+/// on ([LIGHT_n]'s COLOR, or [BRAKE_n]'s OFF_COLOR: the tail lamp) and when
+/// braking ([BRAKE_n]'s COLOR). A node in both keeps both.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lamp {
     pub name: String,
-    pub light: Option<[f32; 3]>,
-    pub brake: Option<[f32; 3]>,
+    pub glow: super::csplamps::Glow,
 }
 
 pub fn lamp_list(text: &str) -> Vec<Lamp> {
@@ -954,17 +977,74 @@ pub fn lamp_list(text: &str) -> Vec<Lamp> {
         let i = match out.iter().position(|l| l.name.eq_ignore_ascii_case(name)) {
             Some(i) => i,
             None => {
-                out.push(Lamp { name: name.to_string(), light: None, brake: None });
+                out.push(Lamp { name: name.to_string(), glow: Default::default() });
                 out.len() - 1
             }
         };
         if brake {
-            out[i].brake = Some(c);
+            out[i].glow.brake = Some(c);
+            // the pedal up, the lamps on. ⚠ It was not read: the tail lamps
+            // of most cars never lit
+            if out[i].glow.light.is_none() {
+                out[i].glow.light = ini.vec3(sec, "OFF_COLOR").filter(|c| c.iter().any(|v| *v > 0.0));
+            }
         } else {
-            out[i].light = Some(c);
+            out[i].glow.light = Some(c);
         }
     }
     out
+}
+
+/// `--ac1-lamps [part of a name...]`: per car, how many of its lights.ini
+/// lamps have a mesh that is drawn, which have none, and the drawn meshes
+/// each switch lights with CSP's config added.
+pub fn lamp_check(names: &[String]) {
+    let Some(cars) = super::install().map(|d| d.join("content").join("cars")) else { return };
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(cars).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    for d in dirs {
+        let folder = d.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        if !names.is_empty() && !names.iter().any(|n| folder.contains(&n.to_lowercase())) {
+            continue;
+        }
+        let Some(text) = data_file(&d, "lights.ini") else {
+            println!("LAMPS {folder} no lights.ini");
+            continue;
+        };
+        let lamps = lamp_list(&text);
+        let k = match main_kn5(&d).ok_or_else(|| "no kn5".to_string()).and_then(|p| super::kn5dec::open(&p, false)) {
+            Ok(k) => k,
+            Err(e) => {
+                println!("LAMPS {folder} {e}");
+                continue;
+            }
+        };
+        let lit: Vec<bool> = lamps.iter().map(|l| k.nodes.iter().enumerate().any(|(i, n)| n.mesh.as_ref().is_some_and(|m| m.is_visible && m.is_renderable && m.index_count > 0)
+            && kn5scene::ancestor(&k, i, &|nm| nm.eq_ignore_ascii_case(&l.name)).is_some())).collect();
+        let count = |f: &dyn Fn(&Lamp) -> bool| (lamps.iter().filter(|l| f(l)).count(), lamps.iter().zip(&lit).filter(|(l, y)| f(l) && **y).count());
+        let (b, bm) = count(&|l| l.glow.brake.is_some());
+        let (t, tm) = count(&|l| l.glow.brake.is_some() && l.glow.light.is_some());
+        let (h, hm) = count(&|l| l.glow.brake.is_none());
+        let csp = super::csplamps::lamps(&d);
+        let mut n = [0usize; 6];
+        for (i, nd) in k.nodes.iter().enumerate() {
+            let Some(m) = nd.mesh.as_ref().filter(|m| m.is_visible && m.is_renderable && m.index_count > 0) else { continue };
+            let mut nodes = Vec::new();
+            let mut p = Some(i);
+            while let Some(pi) = p {
+                nodes.push(k.nodes[pi].name.display().into_owned());
+                p = k.nodes[pi].parent;
+            }
+            let mut g = nodes.iter().find_map(|n| lamps.iter().find(|l| l.name.eq_ignore_ascii_case(n))).map(|l| l.glow.clone()).unwrap_or_default();
+            let mat = k.materials.get(m.material_id as usize).map(|m| m.name.display().into_owned()).unwrap_or_default();
+            csp.iter().filter(|c| c.takes(&nodes, &mat)).for_each(|c| g.over(&c.glow));
+            for (n, c) in n.iter_mut().zip([g.light, g.brake, g.high, g.left, g.right, g.reverse]) {
+                *n += c.is_some() as usize;
+            }
+        }
+        let miss: Vec<&str> = lamps.iter().zip(&lit).filter(|(_, y)| !**y).map(|(l, _)| l.name.as_str()).collect();
+        println!("LAMPS {folder} brake {bm}/{b} tail {tm}/{t} light {hm}/{h} missing {miss:?} meshes light {} brake {} high {} left {} right {} reverse {}", n[0], n[1], n[2], n[3], n[4], n[5]);
+    }
 }
 
 /// One needle of analog_instruments.ini: the node it turns about its own
@@ -1060,9 +1140,11 @@ mod tests {
         let t = "[BRAKE_0]\nNAME=Rear\nCOLOR=150,5,0\n[LIGHT_0]\nNAME=rear\nCOLOR=20,1,1\n[LIGHT_1]\nNAME=Head\nCOLOR=80, 80, 80\n[LIGHT_2]\nNAME=Off\nCOLOR=0,0,0\n";
         let l = lamp_list(t);
         assert_eq!(l.len(), 2);
-        assert_eq!(l[0], Lamp { name: "Rear".into(), light: Some([20.0, 1.0, 1.0]), brake: Some([150.0, 5.0, 0.0]) });
-        assert_eq!(l[1].light, Some([80.0, 80.0, 80.0]));
-        assert_eq!(l[1].brake, None);
+        assert_eq!((l[0].name.as_str(), l[0].glow.light, l[0].glow.brake), ("Rear", Some([20.0, 1.0, 1.0]), Some([150.0, 5.0, 0.0])));
+        assert_eq!((l[1].glow.light, l[1].glow.brake), (Some([80.0, 80.0, 80.0]), None));
+        // the MX-5's tail lamp: the brake lamp with the pedal up
+        let l = lamp_list("[BRAKE_1]\nNAME=REARLIGHT_1\nCOLOR=150,0,0\nOFF_COLOR=10,0,0\n");
+        assert_eq!((l[0].glow.light, l[0].glow.brake), (Some([10.0, 0.0, 0.0]), Some([150.0, 0.0, 0.0])));
     }
 
     #[test]
