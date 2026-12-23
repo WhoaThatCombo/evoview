@@ -346,11 +346,21 @@ fn ac1_shape(s: &mut crate::sctm::Sctm, t: &Ini, sec: &str, z: f32) {
     // (no level or no speed: AC1's force stays at its peak)
     let level = g("FALLOFF_LEVEL").filter(|v| *v > 0.0 && *v < 1.0);
     let speed = g("FALLOFF_SPEED").filter(|v| *v > 0.0);
-    // EVO's own tyre fades with the sliding speed besides: AC1's level is
-    // what is left after both (at 20 m/s of sliding, a warm tread - where the
-    // converter fits), or a locked slick held 0.64 of its peak for AC1's 0.9
+    // the fade with sliding speed is a term of its own in both games, and so
+    // is camber's, the same formula (EVOVIEW_AC1_FADE=0: the EVO tyre's, with
+    // AC1's level what is left after both, or a locked slick held 0.64 of its
+    // peak for AC1's 0.9)
+    let own = crate::envc::var("EVOVIEW_AC1_FADE").map_or(true, |v| v != "0");
+    let ss = g("SPEED_SENSITIVITY").filter(|k| own && *k > 0.0 && *k < 0.05);
+    if let Some(k) = ss {
+        (s.falloff_y, s.falloff_x) = (crate::sctm::Falloff::of_sensitivity(k, 120.0), crate::sctm::Falloff::of_sensitivity(k, 80.0));
+    }
+    if let (true, Some(k0), Some(k1), true) = (own, g("DCAMBER_0"), g("DCAMBER_1"), t.str_or(sec, "DCAMBER_LUT", "").trim().is_empty()) {
+        (s.camber_gain, s.dcamber0, s.dcamber1) = (g("CAMBER_GAIN").unwrap_or(0.0), k0, k1);
+        (s.dcamber0_x, s.dcamber1_x) = (0.0, 0.0);
+    }
     for (p, fade) in [(&mut s.post_y, s.falloff_y), (&mut s.post_x, s.falloff_x)] {
-        let kept = fade.apply(20.0, 1.0, fade.t_ref).clamp(0.3, 1.0);
+        let kept = if ss.is_some() { 1.0 } else { fade.apply(20.0, 1.0, fade.t_ref).clamp(0.3, 1.0) };
         *p = match (level.map(|l| l / kept), speed) {
             (Some(l), Some(r)) if l < 0.995 => [l, r, if p[2] > 0.0 { p[2] } else { 1.0 }],
             _ => [0.0; 3],

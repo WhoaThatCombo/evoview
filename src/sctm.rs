@@ -25,6 +25,18 @@ pub struct Falloff {
 }
 
 impl Falloff {
+    /// AC1's fade, peak / (1 + SPEED_SENSITIVITY x sliding speed), in EVO's
+    /// form: the same at 20 m/s of sliding, within 2 % up to 60. The shape is
+    /// the stock tyres' (0.25 kept, 5 m/s); their 0.2 is what the AC1 values
+    /// of the cars both games have give (0.0026 .. 0.0037 -> 0.19 .. 0.22).
+    pub fn of_sensitivity(k: f32, t_ref: f32) -> Falloff {
+        let (mu0t, ref_speed, at) = (0.25f32, 5.0f32, 20.0f32);
+        let x = at / ref_speed;
+        let g = ((-x).exp() + x).ln();
+        let kept = ((1.0 / (1.0 + k * at) - mu0t) / (1.0 - mu0t)).clamp(0.01, 1.0);
+        Falloff { mu0t, sens: (-kept.ln()).sqrt() / g, t_sens: 0.0, t_ref, ref_speed }
+    }
+
     /// Peak friction `d` with the patch sliding at `v_slip` m/s, tread at
     /// `temp` deg C: mu0T of it is kept, the rest fades with slip speed.
     pub fn apply(&self, v_slip: f32, d: f32, temp: f32) -> f32 {

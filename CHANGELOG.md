@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 tyres fade with sliding speed and camber by their own data
+
+`src/ac1/cardata.rs`, `src/sctm.rs`.
+
+- SPEED_SENSITIVITY and CAMBER_GAIN / DCAMBER_0 / DCAMBER_1 go into EVO's
+  terms of the same form, in place of the stand-in tyre's. The stock tyres'
+  0.2 is what the AC1 values of the cars both games have come to.
+  EVOVIEW_AC1_FADE=0: as before.
+
 ### AC1 cars drive as Assetto Corsa's data says: struts, limiter, stops
 
 `src/ac1/cardata.rs`, `src/ac1/tyremap.rs`, `src/rigwish.rs`, `src/rigcar.rs`,
