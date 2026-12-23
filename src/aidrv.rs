@@ -142,6 +142,10 @@ pub struct Fixes {
     /// EVOVIEW_AI_SLIP_BRAKE: the 20261209 drive's limit on the brake pedal
     /// by how far the tyres slip, see `BrakeLimit`
     pub slip_brake: bool,
+    /// EVOVIEW_AI_LIFT: ⚠ OURS: how much of the gas goes for each degree the
+    /// steering asks past the front tyres' peak (the game's plan would start
+    /// anew from a car that runs wide; there is none here). 0: none
+    pub lift: f32,
 }
 
 pub fn fixes() -> Fixes {
@@ -165,6 +169,7 @@ pub fn fixes() -> Fixes {
             gas_ff: on("EVOVIEW_AI_GAS_FF", true),
             ss_ff: crate::envc::var("EVOVIEW_AI_SS_FF").ok().and_then(|v| v.parse().ok()).unwrap_or(0.6),
             slip_brake: on("EVOVIEW_AI_SLIP_BRAKE", true),
+            lift: crate::envc::var("EVOVIEW_AI_LIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.15),
         }
     })
 }
@@ -1016,6 +1021,7 @@ impl GameAi {
         if !fixes().no_rate {
             st = st.clamp(-0.9, 0.9);
         }
+        let asked = if st.is_finite() { st } else { 0.0 };
         let (mut lo, mut hi) = (-0.9f32, 0.9f32);
         if v * 3.6 > 30.0 {
             if let Some((rc, _)) = td.rig.as_ref() {
@@ -1054,6 +1060,9 @@ impl GameAi {
             }
             st.max(lo).min(hi)
         };
+        // (the slip window's share alone: how far past the front's peak the
+        // steering asks, degrees at the wheel)
+        let past = (asked.clamp(-0.9, 0.9).abs() - st.abs()).max(0.0) * lock;
         let st = if slides { self.slide_steer(td, line, d0, vel, v, dt) } else { st };
         self.steer = st;
         // the controls take clamp(+0xa08, -1, 1)
@@ -1150,6 +1159,9 @@ impl GameAi {
             if rc.rpm >= rc.limiter_rpm() * 0.99 {
                 gas *= 0.5;
             }
+        }
+        if fixes().lift > 0.0 && v * 3.6 > 30.0 && past > 0.0 {
+            gas = gas.min((1.0 - past * fixes().lift).max(0.0));
         }
         if slides {
             let (g, b) = self.slide.pedals();

@@ -7,8 +7,8 @@
 `src/aidrv.rs`, `src/ac1/ai.rs`, `src/ac1/sweep.rs`, `src/rigcar.rs`.
 
 77 stock cars, 90 s each at Monza and Imola: drives that leave the road, spin
-or stop went from 21 of 154 to 2. The SF-25 averages 193 km/h at Imola where it
-managed 116. Of 267 AC1 cars at Monza, 11 went wrong and 7 do.
+or stop went from 21 of 154 to none. The SF-25 averages 193 km/h at Imola where it
+managed 116. Of 267 AC1 cars at Monza, 11 went wrong and 3 do.
 
 - The game's limit on the AI's brake pedal by how far the tyres slip
   (FUN_1424d06a0), its own ABS: to 0.15 in a car with ABS on, to 0.09 and less
@@ -22,7 +22,9 @@ managed 116. Of 267 AC1 cars at Monza, 11 went wrong and 7 do.
   from 108 to 216 km/h: the game has it follow a plan that starts at the car,
   and on the racing line it turned fast cars in early, the F2004 over Monza's
   kerb and on its roof. `EVOVIEW_AI_SS_FF=1`: all of it, `=0`: none.
-- Still wide in one Monza corner: the 935 and the 991 GT2 RS Clubsport.
+- ⚠ Ours: the AI lifts, 15 % of the gas for each degree it steers past the
+  front tyres' peak. The 935 and the 991 GT2 RS Clubsport pushed wide out of
+  Monza's first chicane, flat out into the barrier. `EVOVIEW_AI_LIFT=0`: not.
 
 ### T-180s stay on the road above 320 km/h
 
