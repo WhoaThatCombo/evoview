@@ -361,6 +361,10 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     // of their material, carrying the LIGHT / BRAKE colours (lights.rs
     // Class::Ac1Lamp)
     let lamps = data_file(dir, "lights.ini").map(|t| lamp_list(&t)).unwrap_or_default();
+    // mirrors.ini: the mirror glass, by mesh (or group) name; its batches are
+    // named AC1_MIRROR_n_<side> for mirrors.rs
+    let mirror_names: Vec<String> = data_file(dir, "mirrors.ini").map(|t| (0..16).filter_map(|i| ini_get(&t, &format!("MIRROR_{i}"), "NAME")).filter(|n| !n.is_empty()).collect()).unwrap_or_default();
+    let mut mirrors: Vec<crate::fxdata::MirrorDef> = Vec::new();
     // (material id, lamp index) per lamp variant
     let mut lamp_mats: Vec<(u32, usize)> = Vec::new();
     for (i, n) in k.nodes.iter().enumerate() {
@@ -369,7 +373,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             continue;
         }
         let Some(mat) = k.materials.get(mi.material_id as usize) else { continue };
-        let md = match kn5scene::mesh_data(&mut reader, mi, &world[i]) {
+        let mut md = match kn5scene::mesh_data(&mut reader, mi, &world[i]) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("ac1: mesh {}: {e}", n.name);
@@ -420,10 +424,24 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             }
             None => mat_path(&folder, &mat.name.display()),
         };
+        let mirror = kn5scene::ancestor(&k, i, &|nm| mirror_names.iter().any(|m| m.eq_ignore_ascii_case(nm)))
+            .and_then(|a| mirror_names.iter().position(|m| m.eq_ignore_ascii_case(&k.nodes[a].name.display())));
+        let batches = match mirror {
+            Some(mi) => mirror_sides(&mut md.indices, &md.positions).into_iter().map(|(kind, start, count)| {
+                let batch = format!("AC1_MIRROR_{mi}_{kind}");
+                if !mirrors.iter().any(|d| d.batch == batch) {
+                    // aimed and as wide as EVO's (its MX-5: 12 / 20 / 20 deg)
+                    let (fov, pitch) = if kind == 0 { (12.0, -1.0) } else { (20.0, 0.0) };
+                    mirrors.push(crate::fxdata::MirrorDef { kind, batch: batch.clone(), fov, pitch, ..Default::default() });
+                }
+                Batch { name: batch, material: mref.clone(), start, count }
+            }).collect(),
+            None => vec![Batch { name: name.clone(), material: mref, start: 0, count: md.indices.len() as u32 }],
+        };
         meshes.push(MeshEntry {
-            name: name.clone(),
+            name,
             vertices: nv as u32,
-            batches: vec![Batch { name, material: mref, start: 0, count: md.indices.len() as u32 }],
+            batches,
             positions: Some(push(&mut blob, kn5scene::bytes_f32(&md.positions))),
             normals: Some(push(&mut blob, kn5scene::bytes_f32(&md.normals))),
             uvs: Some(push(&mut blob, kn5scene::bytes_f32(&md.uvs))),
@@ -816,6 +834,10 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     fx.shading.tyre_min_blur_speed = 15.0;
     fx.shading.tyre_max_blur_speed = 60.0;
     fx.dash = dash_pages;
+    if !mirrors.is_empty() {
+        println!("ac1 car {folder}: {} mirror(s)", mirrors.len());
+    }
+    fx.actor.mirrors = mirrors;
     if !leds.is_empty() {
         println!("ac1 car {folder}: {} LED(s) / bar step(s) ({} shown only while on)", leds.len(), leds.iter().filter(|l| l.hides()).count());
     }
@@ -831,6 +853,30 @@ const RIM_BLUR: usize = usize::MAX;
 const RIM_STATIC: usize = usize::MAX - 1;
 /// LED variants count down from here (`LED_BASE - led index`)
 const LED_BASE: usize = usize::MAX - 2;
+
+/// The sides a mirror mesh is on (0 centre, 1 left, 2 right; +x is the car's
+/// left), as (side, first index, count). A mesh across the car (a mod's three
+/// mirrors in one) has its triangles sorted by side.
+fn mirror_sides(idx: &mut Vec<u32>, pos: &[f32]) -> Vec<(u32, u32, u32)> {
+    let x = |i: u32| pos.get(i as usize * 3).copied().unwrap_or(0.0);
+    let (lo, hi) = idx.iter().fold((f32::MAX, f32::MIN), |(a, b), &i| (a.min(x(i)), b.max(x(i))));
+    let side = |x: f32| if x > 0.45 { 1 } else if x < -0.45 { 2 } else { 0 };
+    if hi - lo < 0.9 {
+        return vec![(side((lo + hi) * 0.5), 0, idx.len() as u32)];
+    }
+    let mut parts: [Vec<u32>; 3] = Default::default();
+    for t in idx.chunks_exact(3) {
+        parts[side((x(t[0]) + x(t[1]) + x(t[2])) / 3.0) as usize].extend_from_slice(t);
+    }
+    *idx = parts.concat();
+    let mut at = 0;
+    let mut out = Vec::new();
+    for (k, p) in parts.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+        out.push((k as u32, at, p.len() as u32));
+        at += p.len() as u32;
+    }
+    out
+}
 
 fn variant_suffix(v: usize) -> String {
     match v {
@@ -941,6 +987,17 @@ mod tests {
         assert_eq!(bone_name("STEER_LR", true), None);
         assert_eq!(bone_name("STEER_LR", false).as_deref(), Some("STEER_BASE"));
         assert_eq!(bone_name("GEO_Chassis", true), None);
+    }
+
+    #[test]
+    fn mirrors_by_side() {
+        // one glass on the left door; then three glasses in one mesh
+        let pos: Vec<f32> = [0.8f32, 0.9, 0.85, -0.1, 0.1, 0.0, -0.8, -0.9, -0.85].iter().flat_map(|x| [*x, 1.0, 0.0]).collect();
+        let mut one = vec![0, 1, 2];
+        assert_eq!(mirror_sides(&mut one, &pos), [(1, 0, 3)]);
+        let mut all = vec![6, 7, 8, 0, 1, 2, 3, 4, 5];
+        assert_eq!(mirror_sides(&mut all, &pos), [(0, 0, 3), (1, 3, 3), (2, 6, 3)]);
+        assert_eq!(all, [3, 4, 5, 0, 1, 2, 6, 7, 8]);
     }
 
     #[test]

@@ -2,6 +2,14 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Mirrors in AC1 cars
+
+`src/ac1/car.rs`.
+
+- The glass mirrors.ini names shows the road behind, like an EVO car's: door
+  mirrors, centre mirrors, and screens used as one (the T-180s' steering
+  wheel). They were flat grey or black.
+
 ### The driver's hands in the cockpit
 
 `src/driver.rs`, `src/ac1/driver.rs`, `src/render.rs`.
