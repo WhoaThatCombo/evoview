@@ -348,7 +348,13 @@ pub mod curves {
     /// environment: reflection_probe_intensity_by_sun_elevation (channel x)
     pub const REFLECTION: Curve = Curve(&[(0.0, 1.0), (80.0, 1.0), (85.0, 0.37), (90.0, 0.23), (98.0, 0.0), (180.0, 0.0)]);
     /// environment: box_reflection_probe_intensity (channel x): never below 0.15
-    pub const BOX_REFLECTION: Curve = Curve(&[(0.0, 1.0), (80.0, 1.0), (85.0, 0.37), (90.0, 0.23), (98.0, 0.15), (180.0, 0.15)]);
+    /// (all four channels: r, g, b and their strength)
+    pub const BOX_REFLECTION: [Curve; 4] = [
+        Curve(&[(0.0, 1.0), (80.0, 1.0), (85.0, 0.37), (90.0, 0.23), (98.0, 0.15), (180.0, 0.15)]),
+        Curve(&[(0.0, 1.0), (80.0, 1.0), (85.0, 0.33), (90.0, 0.19), (98.0, 0.1), (180.0, 0.1)]),
+        Curve(&[(0.0, 1.0), (80.0, 1.0), (85.0, 0.3), (90.0, 0.15), (98.0, 0.055), (180.0, 0.05)]),
+        Curve(&[(0.0, 1.0), (80.0, 1.0), (85.0, 0.3), (90.0, 0.15), (98.0, 0.075), (180.0, 0.07)]),
+    ];
     /// environment: sky_inscatter_scale_main_pass_by_sun_elevation
     pub const SKY_INSCATTER: Curve = Curve(&[
         (0.0, 1.0), (75.38, 1.0), (83.0, 1.0), (96.0, 1.0), (98.0, 0.1), (105.0, 0.25),

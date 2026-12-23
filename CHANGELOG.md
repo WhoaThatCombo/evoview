@@ -2,6 +2,23 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Pit garages and tunnels have their own light
+
+`src/boxprobe.rs` (new), `src/track.rs`, `src/track.wgsl`, `src/sky.rs`,
+`src/load.rs`, `src/trackdrive.rs`.
+
+- The tracks' local reflection probes: a box and a cubemap of what is in it,
+  shipped with every track (reflection_captures; Imola's 15 garages share
+  one). Inside, the cubemap is a surface's ambient light and its reflection,
+  by the game's shader: garages are lit by their lamps, not blue from the
+  sky. Imola's pit frame, share of the game's light: garage wall 2.10, now
+  0.95. ⚠ Their colour at dusk and at night is read off the curve's four
+  channels; both captures are of midday. EVOVIEW_BOX_PROBES=0: without.
+- Spa's light data (irradiance volumes, probes, lamps) lies 100 m below its
+  road: the whole track took the volumes' top layer, shade lit like open
+  ground. It is levelled to the racing line.
+
+
 ### Buildings: baked shadows in place, light panels only where they are
 
 `src/track.rs`, `src/track.wgsl`.

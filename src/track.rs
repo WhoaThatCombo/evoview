@@ -43,6 +43,8 @@ pub struct IvAtlas {
 #[derive(Default)]
 pub struct TrackEnv {
     pub iv: Option<IvAtlas>,
+    /// the garages' and tunnels' reflection probes
+    pub boxes: crate::boxprobe::BoxProbes,
     pub lat: f64,
     pub lon: f64,
     pub has_geo: bool,
@@ -599,6 +601,7 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
         .filter(|k| !k.to_lowercase().contains("/containers/"))
         .collect();
     let mut probes: Vec<Probe> = Vec::new();
+    let mut boxes: Vec<(crate::boxprobe::BoxProbe, String)> = Vec::new();
     for key in roots {
         let d = vfs.read(&key);
         fields(&d, 0, d.len(), |f, v| {
@@ -641,20 +644,22 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
             }
             let mut kind = String::new();
             let mut pos = [0.0f32; 3];
+            let (mut rot, mut half) = ([0.0f32; 3], [1.0f32; 3]);
             let mut body: Option<(usize, usize)> = None;
             fields(&d, s, e, |ef, ev| {
                 let Some((a, b)) = ev.range() else { return };
                 match ef {
                     3 => {
                         let t = text(&d, (a, b));
-                        if t == "Irradiance Probe" || t == "Track Info" {
+                        if t == "Irradiance Probe" || t == "Track Info" || t == "Reflection Probe" {
                             kind = t;
                         }
                     }
-                    4 => fields(&d, a, b, |tf, tv| {
-                        if let (1, Some((x, y))) = (tf, tv.range()) {
-                            pos = vec3_of(&d, x, y);
-                        }
+                    4 => fields(&d, a, b, |tf, tv| match (tf, tv.range()) {
+                        (1, Some((x, y))) => pos = vec3_of(&d, x, y),
+                        (2, Some((x, y))) => rot = vec3_of(&d, x, y),
+                        (3, Some((x, y))) => half = vec3_of(&d, x, y),
+                        _ => {}
                     }),
                     50 => body = Some((a, b)),
                     _ => {}
@@ -696,6 +701,30 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
                         probes.push(p);
                     }
                 });
+            } else if kind == "Reflection Probe" {
+                fields(&d, a, b, |af, av| {
+                    let (118, Some((x, y))) = (af, av.range()) else { return };
+                    let mut p = crate::boxprobe::BoxProbe { pos, rot, half, importance: 0.0, intensity: 0.0, edge: 0.0, cube: 0 };
+                    let (mut tex, mut not_box) = (String::new(), false);
+                    fields(&d, x, y, |pf, pv| match (pf, pv) {
+                        (1, Val::Bytes(i, j)) => tex = text(&d, (i, j)),
+                        (2, Val::Bytes(i, j)) => fields(&d, i, j, |sf, sv| {
+                            let (1, Some((k, l))) = (sf, sv.range()) else { return };
+                            fields(&d, k, l, |qf, qv| match (qf, qv) {
+                                (1, v) => p.importance = v.f32(),
+                                (2, v) => p.intensity = v.f32(),
+                                (3, v) => p.edge = v.f32(),
+                                (5, Val::Varint(n)) => not_box = n != 0,
+                                _ => {}
+                            });
+                        }),
+                        _ => {}
+                    });
+                    // (an edgeBlend of 0 leaves a weight of 0)
+                    if !tex.is_empty() && !not_box && p.edge > 0.0 {
+                        boxes.push((p, tex));
+                    }
+                });
             } else if kind == "Track Info" {
                 // f50.f111.f1.f4 = { f1 lon f64, f2 lat f64 }
                 fields(&d, a, b, |x, xv| {
@@ -721,6 +750,35 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
                 });
             }
         });
+    }
+    // Spa's root scene sits 100 m below its road (as cams.rs and laps.rs
+    // found of its cameras and splines): the ground heights its irradiance
+    // columns carry against the racing line. ⚠ The whole track read the
+    // volumes' top layer, 13.5 m up, and shade was lit like open ground.
+    let ground_at = |probes: &[Probe], x: f32, z: f32| -> Option<f32> {
+        let d2 = |p: &Probe| (p.pos[0] - x).powi(2) + (p.pos[2] - z).powi(2);
+        let q = probes.iter().filter(|p| p.ground.len() >= 256).min_by(|a, b| d2(a).total_cmp(&d2(b)))?;
+        (d2(q) < 80.0 * 80.0).then(|| q.ground.iter().sum::<f32>() / q.ground.len() as f32)
+    };
+    let line = vfs.own_keys("aisplinedata").into_iter().find(|k| k.to_lowercase().contains("ideal_line") && !k.to_lowercase().contains("pit"))
+        .map(|k| crate::trackdrive::line_points(&vfs.read(&k))).unwrap_or_default();
+    let dy = crate::boxprobe::datum(line.iter().step_by(25).filter_map(|p| Some(p.y - ground_at(&probes, p.x, p.z)?)).filter(|d| d.is_finite()).collect());
+    if dy != 0.0 {
+        println!("track env: the scene's light data is {dy:+.0} m off the road - moved");
+        for p in &mut probes {
+            p.ground.iter_mut().for_each(|g| *g += dy);
+        }
+        boxes.iter_mut().for_each(|(b, _)| b.pos[1] += dy);
+    }
+    if crate::envc::var("EVOVIEW_BOX_PROBES").map_or(true, |v| v != "0") {
+        let mut names = Vec::new();
+        for (p, tex) in boxes {
+            let tex = tex.replace('\\', "/");
+            env.boxes.add(p, tex.trim_end_matches(".texture"), &mut names, &mut |s| crate::load::load_cubemap(vfs, s));
+        }
+        if !env.boxes.probes.is_empty() {
+            println!("track env: {} local reflection probe(s), {} cubemap(s)", env.boxes.probes.len(), env.boxes.cubes.len());
+        }
     }
     if !probes.is_empty() {
         env.iv = build_atlas(vfs, &probes);
@@ -748,6 +806,14 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
         crate::sky::place(env.lat, env.lon, env.tz);
     }
     env.lights = load_lights(vfs);
+    if dy != 0.0 {
+        // the root scene's lamps with it, those in containers are right
+        for l in &mut env.lights {
+            if ground_at(&probes, l.pos[0], l.pos[2]).is_some_and(|g| (l.pos[1] + dy - g).abs() < (l.pos[1] - g).abs()) {
+                l.pos[1] += dy;
+            }
+        }
+    }
     env.cloud_noise = load_cloud_noise(vfs);
     if env.cloud_noise.is_some() {
         println!("track env: cloud noise 512x512x64 BC6H");
@@ -1135,6 +1201,9 @@ pub struct FrameUniform {
     pub amb_night: [f32; 4],
     /// the sun's light at the cloud deck and at the cirrus (skyamb::high_sun)
     pub high_sun: [[f32; 4]; 2],
+    /// the local reflection probes: bounds of all their boxes, lo.w how many;
+    /// then box_reflection_probe_intensity_by_sun_elevation (rgb)
+    pub boxes: [[f32; 4]; 3],
 }
 
 /// Track lamp radiance per unit of LightData intensity: 1 / 4 pi (the game's
@@ -2057,6 +2126,8 @@ pub struct TrackRender {
     /// rear camera), whose passes have no SSR targets; None without SSR
     view_pipes: Option<[wgpu::RenderPipeline; 4]>,
     frame_bg: wgpu::BindGroup,
+    /// the local reflection probes in the shader's buffer
+    boxes: Vec<crate::boxprobe::BoxProbe>,
     pub frame_buf: wgpu::Buffer,
     /// the clouds' shadow on the ground around the eye, drawn each frame
     /// (cloud_map_pass) so a track pixel reads one texel instead of
@@ -2746,6 +2817,9 @@ impl TrackRender {
                     },
                     count: None,
                 },
+                // the local reflection probes (boxprobe.rs)
+                tex_entry(20, wgpu::TextureViewDimension::CubeArray),
+                storage_entry(21),
             ],
         });
         let anim = car.track_env.as_ref().and_then(|e| e.anim.clone());
@@ -2794,6 +2868,7 @@ impl TrackRender {
 
         // ---- irradiance atlas ----
         let env = car.track_env.as_deref();
+        let (box_view, box_buf, boxes) = crate::boxprobe::BoxProbes::upload(env.map(|e| &e.boxes), device, queue);
         let (iv_view, iv_origin, iv_elev) = match env.and_then(|e| e.iv.as_ref()) {
             Some(iv) => {
                 let size = wgpu::Extent3d {
@@ -2938,6 +3013,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
+                wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
+                wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
             ],
         });
         // the car's mirrors (render.rs): the same frame, another camera
@@ -2971,6 +3048,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
+                wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
+                wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
             ],
         });
 
@@ -3005,6 +3084,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
+                wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
+                wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
             ],
         });
 
@@ -3039,6 +3120,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
+                wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
+                wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
             ],
         });
 
@@ -3087,6 +3170,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
                 wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&hero_standin) },
+                wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
+                wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
             ],
         }));
 
@@ -3928,6 +4013,7 @@ impl TrackRender {
             sky,
             view_pipes,
             frame_bg,
+            boxes,
             cmap_view,
             cmap_bg,
             cmap_pipe,
@@ -4324,6 +4410,13 @@ impl TrackRender {
                 [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(crate::sky::now().sun, m, crate::rain::cover()))
             } else {
                 [[0.0; 4]; 2]
+            },
+            boxes: {
+                let (lo, hi) = crate::boxprobe::bounds(&self.boxes);
+                // ⚠ rgb x the fourth channel, as the game's steel_glow.curve4
+                // is meant; both captures are of midday, where all are 1
+                let c = if timed { crate::sky::curves::BOX_REFLECTION.map(|c| c.at(crate::sky::now().zenith)) } else { [1.0; 4] };
+                [[lo[0], lo[1], lo[2], self.boxes.len() as f32], [hi[0], hi[1], hi[2], 0.0], [c[0] * c[3], c[1] * c[3], c[2] * c[3], 0.0]]
             },
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
