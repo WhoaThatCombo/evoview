@@ -45,6 +45,7 @@ pub struct TrackEnv {
     pub iv: Option<IvAtlas>,
     /// the garages' and tunnels' reflection probes
     pub boxes: crate::boxprobe::BoxProbes,
+    pub decals: Option<crate::decals::Decals>,
     pub lat: f64,
     pub lon: f64,
     pub has_geo: bool,
@@ -806,6 +807,7 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
         crate::sky::place(env.lat, env.lon, env.tz);
     }
     env.lights = load_lights(vfs);
+    env.decals = crate::decals::load(vfs).filter(|_| crate::envc::var("EVOVIEW_DECALS").map_or(true, |v| v != "0"));
     if dy != 0.0 {
         // the root scene's lamps with it, those in containers are right
         for l in &mut env.lights {
@@ -2039,7 +2041,9 @@ impl TrackMatUniform {
                 // Uber and DynamicTrack pixel shader of the game (43 of 43
                 // and 6 of 6); vehicles, foliage, grass, particles and the
                 // terrain have the roughness-normalised Burley term
-                | (((!ac1 && !vehicle && (shader.starts_with("uber") || shader == "fence" || shader.starts_with("dynamictrack"))) as u32) << 10)) as f32,
+                | (((!ac1 && !vehicle && (shader.starts_with("uber") || shader == "fence" || shader.starts_with("dynamictrack"))) as u32) << 10)
+                // bit 11: takes the track's decals (decals.rs)
+                | (((!ac1 && !vehicle && (shader.starts_with("uber") || shader.starts_with("dynamictrack"))) as u32) << 11)) as f32,
         ];
         // Light wrap: Grass / Subsurface have one, the Uber family and Fence
         // one per splat layer, blended by the layers' weights; absent = 0.
@@ -2986,6 +2990,9 @@ impl TrackRender {
                 // the local reflection probes (boxprobe.rs)
                 tex_entry(20, wgpu::TextureViewDimension::CubeArray),
                 storage_entry(21),
+                // the tracks' decals (decals.rs)
+                tex_entry(22, wgpu::TextureViewDimension::D2Array),
+                storage_entry(23),
             ],
         });
         let anim = car.track_env.as_ref().and_then(|e| e.anim.clone());
@@ -3035,6 +3042,7 @@ impl TrackRender {
         // ---- irradiance atlas ----
         let env = car.track_env.as_deref();
         let (box_view, box_buf, boxes) = crate::boxprobe::BoxProbes::upload(env.map(|e| &e.boxes), device, queue);
+        let (decal_view, decal_buf) = crate::decals::upload(env.and_then(|e| e.decals.as_ref()), device, queue);
         let (iv_view, iv_origin, iv_elev) = match env.and_then(|e| e.iv.as_ref()) {
             Some(iv) => {
                 let size = wgpu::Extent3d {
@@ -3181,6 +3189,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
+                wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
             ],
         });
         // the car's mirrors (render.rs): the same frame, another camera
@@ -3216,6 +3226,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
+                wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
             ],
         });
 
@@ -3252,6 +3264,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
+                wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
             ],
         });
 
@@ -3288,6 +3302,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
+                wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
             ],
         });
 
@@ -3338,6 +3354,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&hero_standin) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
+                wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
             ],
         }));
 

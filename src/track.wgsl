@@ -226,6 +226,9 @@ struct TrackMat {
 // the garages' and tunnels' own ambient light (boxprobe.rs)
 @group(0) @binding(20) var t_box: texture_cube_array<f32>;
 @group(0) @binding(21) var<storage, read> box_probes: array<BoxProbe>;
+// the tracks' colour decals: their pictures, and the grid (decals.rs pack)
+@group(0) @binding(22) var t_decal: texture_2d_array<f32>;
+@group(0) @binding(23) var<storage, read> decals: array<vec4<f32>>;
 
 @group(1) @binding(0) var<uniform> mat: TrackMat;
 @group(1) @binding(1) var s_wrap: sampler;
@@ -2568,12 +2571,55 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
     return lit(in, front, ng, s);
 }
 
+/// The colour with the decals that lie there (lift 03ad1530; decals.rs).
+fn decal_paint(albedo: vec3<f32>, w: vec3<f32>) -> vec3<f32> {
+    let h0 = decals[0];
+    let h1 = decals[1];
+    if (h1.w < 0.5) {
+        return albedo;
+    }
+    let g = floor((w.xz - h0.xy) * h0.z);
+    let dx = dpdx(w);
+    let dy = dpdy(w);
+    if (g.x < 0.0 || g.y < 0.0 || g.x >= h0.w || g.y >= h1.x) {
+        return albedo;
+    }
+    let ci = u32(g.y) * u32(h0.w) + u32(g.x);
+    let head = bitcast<vec4<u32>>(decals[u32(h1.y) + ci / 2u]);
+    let cell = select(head.xy, head.zw, (ci & 1u) == 1u);
+    var c = albedo;
+    let p = vec4<f32>(w, 1.0);
+    let dist = length(w - frame.eye.xyz);
+    for (var i = cell.x; i < cell.x + min(cell.y, 32u); i++) {
+        let q = 2u + 4u * bitcast<u32>(decals[u32(h1.z) + i / 4u][i % 4u]);
+        let m = decals[q + 3u];
+        let y = abs(dot(decals[q + 1u], p));
+        let out = select(1.0, clamp((m.z - dist) / (0.1 * m.z), 0.0, 1.0), m.z > 0.0);
+        if (y >= 1.0 || out <= 0.0) {
+            continue;
+        }
+        let a = decals[q];
+        let b = decals[q + 2u];
+        let uv = 0.5 + 0.5 * vec2<f32>(dot(a, p), dot(b, p));
+        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+            continue;
+        }
+        let t = textureSampleGrad(t_decal, s_clamp, uv, i32(m.x),
+                                  0.5 * vec2<f32>(dot(a.xyz, dx), dot(b.xyz, dx)), 0.5 * vec2<f32>(dot(a.xyz, dy), dot(b.xyz, dy)));
+        c = mix(c, t.rgb, t.a * (1.0 - pow(y, m.y)) * out);
+    }
+    return c;
+}
+
 /// Light on a surface: wetness, alpha test, sun, sky, lamps, haze. Reads of
 /// a material only its uniform, no map (the terrain has none of them).
 fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     let kind = mat.base.w;
     let keep_n = (u32(mat.extra.w) & 4u) != 0u;
     var s = surf;
+    if ((u32(mat.extra.w + 0.5) & 2048u) != 0u) {
+        s.albedo = decal_paint(s.albedo, in.world);
+    }
     // rain: darker, glossier, puddles on the flat (wet_amount)
     var wa = vec2<f32>(0.0);
     var refl_wet = s.refl;

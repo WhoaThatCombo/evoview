@@ -2,6 +2,21 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Tyre marks, stains and painted signs on the tracks
+
+New `src/decals.rs`; `src/track.rs`, `src/track.wgsl`.
+
+- Every stock track places colour decals (30 to 700; 2,800 in all): tyre
+  marks in the pit boxes and braking zones, dust, leaks, crossings. They
+  were not read. Roads, walls and the terrain take them as in the game's
+  shaders: a box each, mixed into the colour before any light.
+- Imola's pit frame, share of the game's light: concrete in the car's shadow
+  1.27, now 0.97; in the sun 1.29 (1.48 with Lambert light), now 1.12; white
+  line 1.08, now 1.05; pit lane 1.03.
+- ⚠ The fade towards a decal's lodOut distance is ours (the last tenth).
+  EVOVIEW_DECALS=0 leaves them out.
+
+
 ### The free roam map has its ground
 
 New `src/terrain.rs`; `src/track.wgsl`, `src/track.rs`, `src/terrainsplat.rs`,
