@@ -8391,3 +8391,16 @@ mod layout_container_tests {
         assert!(!container_for_layout(&c("layout_endurance"), None));
     }
 }
+
+#[cfg(test)]
+mod format_tests {
+    /// Enum 35 is two channels, not a colour: a flat normal reads back flat.
+    #[test]
+    fn packed_normals_are_bc5() {
+        assert_eq!(super::format_of(35).map(|f| f.0), Some("bc5"));
+        let mut px = [0u32; 16];
+        let flat = [128, 128, 0, 0, 0, 0, 0, 0, 128, 128, 0, 0, 0, 0, 0, 0];
+        texture2ddecoder::decode_bc5(&flat, 4, 4, &mut px).unwrap();
+        assert!(px.iter().all(|p| p >> 16 & 255 == 128 && p >> 8 & 255 == 128));
+    }
+}
