@@ -56,6 +56,8 @@ pub struct TerrainSplat {
     mip_len: usize,
     tiles: HashMap<(i32, i32), crate::pkg::PlainSlice>,
     cache: Mutex<Vec<((i32, i32), Option<Arc<Vec<u8>>>)>>,
+    /// what it is drawn from (terrain.rs)
+    pub drawn: Option<Arc<crate::terrain::Source>>,
 }
 
 impl std::fmt::Debug for TerrainSplat {
@@ -150,6 +152,7 @@ impl TerrainSplat {
             mip_len: (pages(lod) * PAGE) as usize,
             tiles,
             cache: Mutex::new(Vec::new()),
+            drawn: None,
         })
     }
 

@@ -40,6 +40,84 @@
   0.2 is what the AC1 values of the cars both games have come to.
   EVOVIEW_AC1_FADE=0: as before.
 
+### Road lines where the game puts them
+
+`src/track.rs`, `src/track.wgsl`.
+
+- A material layer's UVpan, UVcropU / V and RotateUV are used, as in the
+  game's Uber shaders; none was read. The free roam roads repeated one
+  dashed line some fifteen times across the lanes, also where the material
+  has no lines. 269 layers are moved, 362 turned, 37 cut to one picture.
+- StaticRoad materials (131, all of the free roam roads) get what the Uber
+  family got: Lambert sunlight, constant-colour layers, decals.
+- ⚠ A third and fourth UV set (95 layers) still fall back to the second.
+
+
+### Tyres as dark as the game's
+
+`src/material.rs`.
+
+- Tyre rubber is its colour map times Base_Basecolor (0.515 on the stock
+  tyres), as the game's tyre shader has it; the factor was left out. The
+  tyre's overall AO map takes its own strength field (GlobalAo_AmbientOcclusion).
+- Imola's pit frame, share of the game's light: lower sidewall 1.49 and 1.46,
+  now 0.95 and 1.05; upper sidewall 1.17, now 0.79: the game adds a sheen to
+  the rubber there whose strength it works out while running. ⚠ Not drawn.
+
+
+### Tyre marks, stains and painted signs on the tracks
+
+New `src/decals.rs`; `src/track.rs`, `src/track.wgsl`.
+
+- Every stock track places colour decals (30 to 700; 2,800 in all): tyre
+  marks in the pit boxes and braking zones, dust, leaks, crossings. They
+  were not read. Roads, walls and the terrain take them as in the game's
+  shaders: a box each, mixed into the colour before any light.
+- Imola's pit frame, share of the game's light: concrete in the car's shadow
+  1.27, now 0.97; in the sun 1.29 (1.48 with Lambert light), now 1.12; white
+  line 1.08, now 1.05; pit lane 1.03.
+- ⚠ The fade towards a decal's lodOut distance is ours (the last tenth).
+  EVOVIEW_DECALS=0 leaves them out.
+
+
+### The free roam map has its ground
+
+New `src/terrain.rs`; `src/track.wgsl`, `src/track.rs`, `src/terrainsplat.rs`,
+`src/load.rs`, `src/trackdrive.rs`.
+
+- Eifel's terrain heightfield is drawn: fields, forest floors, hills to the
+  horizon. Its houses and trees hung in the air. As the game's terrain
+  shaders do it: a vertex per texel of the splatmap's mip, holes where the
+  track's own meshes are, each splat material's maps times the aerial photo
+  in its near, middle and far bands; lit, shadowed and hazed like the rest.
+- 230 quadrants of 2 km are 25 GB; small windows of every level scroll with
+  the camera instead (a thread reads them). At the Nürburgring car park:
+  6841 to 6892 MB of video memory, frame time inside the noise. In the Ahr
+  valley, where the ground fills half the picture: 4.9 to 5.8 ms at 1280x720.
+- A wheel on a road mesh stays on it where the heightfield stands up to 25 cm
+  higher (2.8 % of Eifel's road is a centimetre or more under it; the ground
+  lies 8 cm lower on average). ⚠ The game collides with both.
+- ⚠ Ours: the levels' ranges, plain mixing between materials (the game
+  roughens the borders), one wetness for all of them. The terrain casts no
+  sun shadow, and the trees and grass the game grows on it are not there.
+- No other stock track has one. EVOVIEW_TERRAIN=0 leaves it out,
+  EVOVIEW_SPLAT_CHECK=1 compares it with the road meshes.
+
+
+### Sunlight on roads, walls and painted lines
+
+`src/track.rs`, `src/track.wgsl`.
+
+- The game lights roads and every Uber material with plain Lambert (all 49 of
+  their pixel shaders); evoview used the cars' roughness-normalised term,
+  which took up to a third of the sun off rough surfaces and left them too
+  blue. Grass, foliage and the cars keep it, as in the game.
+- A splat layer with a colour and no map counts as that colour (509 stock
+  layers); it was dropped and its weight went to the Base layer.
+- Imola's pit frame, share of the game's light: white line 0.69, now 1.08;
+  red wall in the sun 0.91, now 1.05; pit lane 0.92, now 1.06.
+
+
 ### AC1 cars drive as Assetto Corsa's data says: struts, limiter, stops
 
 `src/ac1/cardata.rs`, `src/ac1/tyremap.rs`, `src/rigwish.rs`, `src/rigcar.rs`,

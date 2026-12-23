@@ -45,6 +45,7 @@ pub struct TrackEnv {
     pub iv: Option<IvAtlas>,
     /// the garages' and tunnels' reflection probes
     pub boxes: crate::boxprobe::BoxProbes,
+    pub decals: Option<crate::decals::Decals>,
     pub lat: f64,
     pub lon: f64,
     pub has_geo: bool,
@@ -806,6 +807,7 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
         crate::sky::place(env.lat, env.lon, env.tz);
     }
     env.lights = load_lights(vfs);
+    env.decals = crate::decals::load(vfs).filter(|_| crate::envc::var("EVOVIEW_DECALS").map_or(true, |v| v != "0"));
     if dy != 0.0 {
         // the root scene's lamps with it, those in containers are right
         for l in &mut env.lights {
@@ -1507,6 +1509,20 @@ pub struct TrackMatUniform {
     /// Flipbook (the Particle shader): x columns (0 = none), y rows,
     /// z frames a second, w 1 = blend from frame to frame
     pub flip: [f32; 4],
+    /// Base, Red, Green, Blue (uv_place): cosine - 1 and sine of the layer's
+    /// UV rotation, its UVpan
+    pub place: [[f32; 4]; 4],
+    /// the same four: 1 = the picture is there once across (UVcropU), 2 along
+    pub crop: [f32; 4],
+}
+
+/// Where a layer's picture lies (Uber shaders, lift 039143a0): UVscale, then
+/// UVpan, then cut to one picture (UVcropU / V), then turned (RotateUV).
+fn uv_place(m: &MaterialEntry, layer: &str) -> ([f32; 4], f32) {
+    let p = |n: &str| m.params.get(&format!("{layer}_{n}")).copied().unwrap_or(0.0);
+    let pan = m.colors.get(&format!("{layer}_UVpan")).filter(|v| v.len() >= 2).map_or([0.0; 2], |v| [v[0], v[1]]);
+    let a = if p("RotateUV") > 0.5 { p("UVRotationAngle").to_radians() } else { 0.0 };
+    ([a.cos() - 1.0, a.sin(), pan[0], pan[1]], (p("UVcropU") > 0.5) as u32 as f32 + 2.0 * (p("UVcropV") > 0.5) as u32 as f32)
 }
 
 /// DynamicTrack's Wetness_* / Water_* for track.wgsl road_wet: 0 porosity,
@@ -1630,6 +1646,24 @@ pub const KNOWN_SHADERS: &[&str] = &["uberbiplanarmaterial", "ubermaterial", "ub
 fn is_flipbook(m: &MaterialEntry) -> bool {
     m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("particle"))
         && m.params.get("blendMode").map_or(true, |v| *v < 1.5)
+}
+
+/// The Uber shaders and the roads built from them (StaticRoad: the free
+/// roam map's and 78 more materials), which share layers, UV rules, Lambert
+/// sunlight and decals. `s` in lower case.
+fn uber_family(s: &str) -> bool {
+    s.starts_with("uber") && !s.contains("vehicle") || s == "staticroad"
+}
+
+/// A splat layer that is its constant colour: enabled, no colour map asked
+/// for, not told to leave the colour alone (`<Layer>Ignore_BaseColor`).
+fn const_layer(m: &MaterialEntry, name: &str) -> bool {
+    let p = |n: &str| m.params.get(&format!("{name}{n}")).copied().unwrap_or(0.0);
+    let s = m.shader.as_deref().unwrap_or("").to_lowercase();
+    (uber_family(&s) || s == "dynamictrackmultilayer")
+        && m.params.get("ac1").map_or(true, |v| *v < 0.5)
+        && p("_Enable") > 0.5 && p("_HasBaseColorMap") < 0.5 && p("Ignore_BaseColor") < 0.5
+        && m.colors.contains_key(&format!("{name}_Basecolor"))
 }
 
 impl TrackMatUniform {
@@ -1826,8 +1860,12 @@ impl TrackMatUniform {
         let layer = |name: &str, tex: Option<usize>| -> ([f32; 4], [f32; 4], f32) {
             let ovr = |what: &str| p(&format!("{name}OverrideReplace_{what}"), 0.0) > 0.5
                 || p(&format!("{name}OverrideMultiply_{what}"), 0.0) > 0.5;
-            let on = p(&format!("{name}_Enable"), 0.0) > 0.5 && (tex.is_some() || vehicle && ovr("BaseColor"));
-            let modulate = p(&format!("Modulation_{name}BaseColor"), 0.0) > 0.5 || vehicle && tex.is_none();
+            // (509 stock layers have a colour and no map. Dropped, their
+            // weight went to the Base layer: white lines were a third too
+            // dark)
+            let plain = tex.is_none() && const_layer(m, name);
+            let on = p(&format!("{name}_Enable"), 0.0) > 0.5 && (tex.is_some() || plain || vehicle && ovr("BaseColor"));
+            let modulate = p(&format!("Modulation_{name}BaseColor"), 0.0) > 0.5 || plain || vehicle && tex.is_none();
             let c = if modulate {
                 m.color(&[&format!("{name}_Basecolor")], [1.0, 1.0, 1.0, 1.0])
             } else {
@@ -1857,6 +1895,11 @@ impl TrackMatUniform {
                 if vehicle && !ovr("Roughness") { -1.0 } else { p(&format!("{name}_Roughness"), 0.9).clamp(0.05, 1.0) },
             )
         };
+        if !ac1 && !vehicle && (uber_family(&shader) || shader == "fence" || shader == "dynamictrackmultilayer") {
+            for (i, l) in ["Base", "Red", "Green", "Blue"].iter().enumerate() {
+                (u.place[i], u.crop[i]) = uv_place(m, l);
+            }
+        }
         let (r, ruv, rr) = layer("Red", s.red);
         let (g, guv, gr) = layer("Green", s.green);
         let (b, bv, br) = layer("Blue", s.blue);
@@ -2045,7 +2088,14 @@ impl TrackMatUniform {
                 // cards shadowing each other drew black wedges)
                 | (((p("ac1SoftShadow", 0.0) > 0.5) as u32) << 8)
                 // bit 9 Splatmap_MultiplyRoughness: likewise the roughness
-                | (((p("Splatmap_MultiplyRoughness", 0.0) > 0.5) as u32) << 9)) as f32,
+                | (((p("Splatmap_MultiplyRoughness", 0.0) > 0.5) as u32) << 9)
+                // bit 10: the sun's diffuse light is plain Lambert. Every
+                // Uber and DynamicTrack pixel shader of the game (43 of 43
+                // and 6 of 6); vehicles, foliage, grass, particles and the
+                // terrain have the roughness-normalised Burley term
+                | (((!ac1 && !vehicle && (uber_family(&shader) || shader == "fence" || shader.starts_with("dynamictrack"))) as u32) << 10)
+                // bit 11: takes the track's decals (decals.rs)
+                | (((!ac1 && !vehicle && (uber_family(&shader) || shader.starts_with("dynamictrack"))) as u32) << 11)) as f32,
         ];
         // Light wrap: Grass / Subsurface have one, the Uber family and Fence
         // one per splat layer, blended by the layers' weights; absent = 0.
@@ -2293,6 +2343,8 @@ pub struct TrackRender {
     /// opaque, cutout, blended, sky for the other views (mirror, probe,
     /// rear camera), whose passes have no SSR targets; None without SSR
     view_pipes: Option<[wgpu::RenderPipeline; 4]>,
+    /// the free roam map's ground
+    ground: Option<crate::terrain::Terrain>,
     frame_bg: wgpu::BindGroup,
     /// the local reflection probes in the shader's buffer
     boxes: Vec<crate::boxprobe::BoxProbe>,
@@ -3077,6 +3129,9 @@ impl TrackRender {
                 // the local reflection probes (boxprobe.rs)
                 tex_entry(20, wgpu::TextureViewDimension::CubeArray),
                 storage_entry(21),
+                // the tracks' decals (decals.rs)
+                tex_entry(22, wgpu::TextureViewDimension::D2Array),
+                storage_entry(23),
             ],
         });
         let anim = car.track_env.as_ref().and_then(|e| e.anim.clone());
@@ -3126,6 +3181,7 @@ impl TrackRender {
         // ---- irradiance atlas ----
         let env = car.track_env.as_deref();
         let (box_view, box_buf, boxes) = crate::boxprobe::BoxProbes::upload(env.map(|e| &e.boxes), device, queue);
+        let (decal_view, decal_buf) = crate::decals::upload(env.and_then(|e| e.decals.as_ref()), device, queue);
         let (iv_view, iv_origin, iv_elev) = match env.and_then(|e| e.iv.as_ref()) {
             Some(iv) => {
                 let size = wgpu::Extent3d {
@@ -3272,6 +3328,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
+                wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
             ],
         });
         // the car's mirrors (render.rs): the same frame, another camera
@@ -3307,6 +3365,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
+                wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
             ],
         });
 
@@ -3343,6 +3403,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
+                wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
             ],
         });
 
@@ -3379,6 +3441,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
+                wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
             ],
         });
 
@@ -3429,6 +3493,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&hero_standin) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
+                wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
             ],
         }));
 
@@ -3672,17 +3738,17 @@ impl TrackRender {
                 // is its constant colour - the white default x the colour)
                 let mapless = (u.extra[3] as u32 & 128) != 0;
                 let red = if u.red[3] > 0.5 { get(slots.red, true) } else { None };
-                if red.is_none() && !mapless { u.red[3] = 0.0; }
+                if red.is_none() && !mapless && !const_layer(m, "Red") { u.red[3] = 0.0; }
                 let green = if u.green[3] > 0.5 { get(slots.green, true) } else { None };
-                if green.is_none() && !mapless { u.green[3] = 0.0; }
+                if green.is_none() && !mapless && !const_layer(m, "Green") { u.green[3] = 0.0; }
                 let blue = if u.blue[3] > 0.5 { get(slots.blue, true) } else { None };
-                if blue.is_none() && !mapless { u.blue[3] = 0.0; }
+                if blue.is_none() && !mapless && !const_layer(m, "Blue") { u.blue[3] = 0.0; }
                 let mut nmask = u.splat[2] as u32;
-                let red_n = if red.is_some() { get(slots.red_n, false) } else { None };
+                let red_n = if u.red[3] > 0.5 && !mapless { get(slots.red_n, false) } else { None };
                 if red_n.is_none() { nmask &= !1; }
-                let green_n = if green.is_some() { get(slots.green_n, false) } else { None };
+                let green_n = if u.green[3] > 0.5 && !mapless { get(slots.green_n, false) } else { None };
                 if green_n.is_none() { nmask &= !2; }
-                let blue_n = if blue.is_some() { get(slots.blue_n, false) } else { None };
+                let blue_n = if u.blue[3] > 0.5 && !mapless { get(slots.blue_n, false) } else { None };
                 if blue_n.is_none() { nmask &= !4; }
                 u.splat[2] = nmask as f32;
                 if u.red[3] + u.green[3] + u.blue[3] < 0.5 {
@@ -4130,6 +4196,24 @@ impl TrackRender {
             (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), main, v.join().unwrap())
         });
 
+        // the free roam map's ground: this shader and frame, its own maps
+        let ground = env.and_then(|e| e.collision.as_ref()).and_then(|c| c.terrain.as_ref()).and_then(|t| t.drawn.clone()).filter(|_| crate::terrain::wanted()).map(|src| {
+            use wgpu::util::DeviceExt;
+            let u = TrackMatUniform {
+                base: [1.0, 1.0, 1.0, 0.0],
+                surf: [0.9, 0.3, 1.0, 0.0],
+                gi: [0.0, 0.0, 1.0, 0.0],
+                // ⚠ one wetness for all: most of the materials' own values
+                // (Porosity 0.5, MinimumRoughness 0.2, puddles)
+                dmask: [0.0, 1.0, 0.5, 51.0 + 65536.0],
+                extra: [0.0, 0.0, 1.0, 2048.0],
+                ..Default::default()
+            };
+            let mat = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("terrain material"), contents: bytemuck::bytes_of(&u), usage: wgpu::BufferUsages::UNIFORM });
+            crate::terrain::Terrain::new(device, queue, src, &frame_bgl, &shader, &wrap, &mat, format, samples)
+        });
+
         // the cloud shadow map: only the frame and the cloud textures (the
         // map itself is not bound while it is drawn)
         let cmap_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -4333,6 +4417,7 @@ impl TrackRender {
             blended,
             sky,
             view_pipes,
+            ground,
             frame_bg,
             boxes,
             cmap_view,
@@ -4604,6 +4689,9 @@ impl TrackRender {
     /// and parameters are reused so track and car shadows agree.
     pub fn update(&self, queue: &wgpu::Queue, view_proj: glam::Mat4, eye: glam::Vec3, lit: bool,
                   cam: &crate::render::Uniforms) {
+        if let Some(g) = &self.ground {
+            g.update(queue, view_proj, eye);
+        }
         // Time of day (sky.rs). Until one is chosen the block is the fixed
         // calibrated sun at strength 1, so nothing below changes.
         let sky = crate::sky::block();
@@ -5086,6 +5174,12 @@ impl TrackRender {
             }
         }
         }
+        // (last: what stands on it hides most of it)
+        if let Some(g) = self.ground.as_ref().filter(|_| phase == Blend::Opaque) {
+            let (d, t) = g.draw(pass, self.view_bg(view), view);
+            n_draws += d;
+            n_tris += t;
+        }
         crate::bench::count_draws(view, n_draws, n_tris);
     }
 
@@ -5226,6 +5320,23 @@ fn classmap() -> Option<&'static Vec<(String, [f32; 3])>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Eifel's tarmac_no_lines: the dashed line is there once across the
+    /// road, 1.3 pictures along from the mesh's edge.
+    #[test]
+    fn a_road_line_is_not_repeated_across_the_road() {
+        let mut m = MaterialEntry::default();
+        m.colors.insert("Blue_UVpan".into(), vec![1.3, 0.0]);
+        m.params.insert("Blue_UVcropU".into(), 1.0);
+        assert_eq!(uv_place(&m, "Blue"), ([0.0, 0.0, 1.3, 0.0], 1.0));
+        assert_eq!(uv_place(&m, "Red"), ([0.0; 4], 0.0));
+        // a turn only counts when it is switched on
+        m.params.insert("Red_UVRotationAngle".into(), 90.0);
+        assert_eq!(uv_place(&m, "Red").0, [0.0; 4]);
+        m.params.insert("Red_RotateUV".into(), 1.0);
+        let r = uv_place(&m, "Red").0;
+        assert!((r[0] + 1.0).abs() < 1e-6 && (r[1] - 1.0).abs() < 1e-6);
+    }
 
     fn mat(shader: &str, params: &[(&str, f32)], colors: &[(&str, &[f32])]) -> MaterialEntry {
         MaterialEntry {

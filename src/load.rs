@@ -4155,7 +4155,13 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 terrain_surfs = crate::track::terrain_surfaces(&d);
             }
             if terrain_splat.is_none() {
-                terrain_splat = crate::terrainsplat::TerrainSplat::load(vfs, &k, &d).map(std::sync::Arc::new);
+                terrain_splat = crate::terrainsplat::TerrainSplat::load(vfs, &k, &d).map(|mut t| {
+                    if crate::terrain::wanted() {
+                        t.drawn = crate::terrain::Source::load(vfs, &k, &d, s).map(std::sync::Arc::new);
+                        lap("track: terrain maps");
+                    }
+                    std::sync::Arc::new(t)
+                });
             }
         }
     }
@@ -7351,6 +7357,14 @@ fn flex_mask(vfs: &mut Vfs, material: Option<&str>) -> Option<Vec<u32>> {
         _ => return None,
     }
     crate::tyreflex::pack_mask(w, h, &px)
+}
+
+/// A material and what it inherits: map paths, numbers, vectors.
+#[allow(clippy::type_complexity)]
+pub(crate) fn material_vfs(vfs: &mut Vfs, d: &[u8], key: &str)
+    -> Option<(HashMap<String, String>, HashMap<String, f32>, HashMap<String, Vec<f32>>)> {
+    let m = read_material_vfs(vfs, d, &base_of(key))?;
+    Some((m.slots, m.params, m.colors))
 }
 
 fn place_tyre(lod: &mut Lod, centre: [f32; 3], mirror: bool) {

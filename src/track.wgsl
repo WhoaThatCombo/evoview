@@ -189,6 +189,9 @@ struct TrackMat {
     emit_uv: vec4<f32>,
     // flipbook: x columns (0 = none), y rows, z frames a second, w blended
     flip: vec4<f32>,
+    // where the base's and the layers' pictures lie (track.rs uv_place)
+    place: array<vec4<f32>, 4>,
+    crop: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -226,6 +229,9 @@ struct TrackMat {
 // the garages' and tunnels' own ambient light (boxprobe.rs)
 @group(0) @binding(20) var t_box: texture_cube_array<f32>;
 @group(0) @binding(21) var<storage, read> box_probes: array<BoxProbe>;
+// the tracks' colour decals: their pictures, and the grid (decals.rs pack)
+@group(0) @binding(22) var t_decal: texture_2d_array<f32>;
+@group(0) @binding(23) var<storage, read> decals: array<vec4<f32>>;
 
 @group(1) @binding(0) var<uniform> mat: TrackMat;
 @group(1) @binding(1) var s_wrap: sampler;
@@ -1503,12 +1509,21 @@ fn triplanar(tex: texture_2d<f32>, p: vec3<f32>, n: vec3<f32>, scale: f32) -> ve
                    + select(0.0, w.z, w.z > 0.02), 1e-4);
 }
 
-fn layer_sample(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>) -> vec4<f32> {
+/// Scaled UVs of the base (0) or a layer (1 to 3): panned, cut, turned.
+fn placed(uv: vec2<f32>, k: i32) -> vec2<f32> {
+    let t = mat.place[k];
+    let c = u32(mat.crop[k] + 0.5);
+    var q = uv + t.zw;
+    q = select(q, clamp(q, vec2<f32>(0.0), vec2<f32>(1.0)), vec2<bool>((c & 1u) != 0u, (c & 2u) != 0u));
+    return q * (1.0 + t.x) + vec2<f32>(q.y, -q.x) * t.y;
+}
+
+fn layer_sample(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k: i32) -> vec4<f32> {
     if (cfg.z > 0.0) {
         return triplanar(tex, in.world, n, cfg.z);
     }
     let s = select(vec2<f32>(1.0), cfg.xy, abs(cfg.x) > 1e-5);
-    return textureSample(tex, s_wrap, uv_for(cfg.w, in) * s);
+    return textureSample(tex, s_wrap, placed(uv_for(cfg.w, in) * s, k));
 }
 
 fn unpack_normal(s: vec4<f32>) -> vec3<f32> {
@@ -1605,6 +1620,10 @@ struct Surface {
     // the Base layer's weight in a splat blend
     base_w: f32,
     metal: f32,
+    // SpecularScale
+    spec: f32,
+    // the emissive map's colour, and an AC1 glow mask in a (shade)
+    glow_t: vec4<f32>,
 };
 
 /// Vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset)
@@ -1712,7 +1731,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.ao = 1.0;
     s.base_w = 1.0;
     s.metal = max(mat.metal.x, 0.0);
-    let buv = uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5);
+    let buv = placed(uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5), 0);
     var base = vec4<f32>(1.0);
     if (mat.base_uv.w > 0.5) {
         base = flip_sample(t_base, buv);
@@ -1823,19 +1842,19 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         var rgh = s.rough * wbase;
         var nts = s.n_ts * wbase;
         if (wts.x > 0.003) {
-            lr = layer_sample(t_red, mat.red_uv, in, ng).rgb * mat.red.rgb;
+            lr = layer_sample(t_red, mat.red_uv, in, ng, 1).rgb * mat.red.rgb;
             rgh += mat.layer_rough.x * wts.x;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_red_n, mat.red_uv, in, ng)), (nmask & 1u) != 0u) * wts.x;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_red_n, mat.red_uv, in, ng, 1)), (nmask & 1u) != 0u) * wts.x;
         }
         if (wts.y > 0.003) {
-            lg = layer_sample(t_green, mat.green_uv, in, ng).rgb * mat.green.rgb;
+            lg = layer_sample(t_green, mat.green_uv, in, ng, 2).rgb * mat.green.rgb;
             rgh += mat.layer_rough.y * wts.y;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_green_n, mat.green_uv, in, ng)), (nmask & 2u) != 0u) * wts.y;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_green_n, mat.green_uv, in, ng, 2)), (nmask & 2u) != 0u) * wts.y;
         }
         if (wts.z > 0.003) {
-            lb = layer_sample(t_blue, mat.blue_uv, in, ng).rgb * mat.blue.rgb;
+            lb = layer_sample(t_blue, mat.blue_uv, in, ng, 3).rgb * mat.blue.rgb;
             rgh += mat.layer_rough.z * wts.z;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_blue_n, mat.blue_uv, in, ng)), (nmask & 4u) != 0u) * wts.z;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_blue_n, mat.blue_uv, in, ng, 3)), (nmask & 4u) != 0u) * wts.z;
         }
         var alb: vec3<f32>;
         let road = mat.base.w > 0.5 && mat.base.w < 1.5;
@@ -1887,9 +1906,9 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             // (1 - sat(sum of normalised weight x mask.r); no mask = 1)
             if (mat.dmask.x > 0.5) {
                 var ms = 0.0;
-                if (wts.x > 0.003) { ms += layer_sample(t_red_m, mat.red_uv, in, ng).r * wts.x; }
-                if (wts.y > 0.003) { ms += layer_sample(t_green_m, mat.green_uv, in, ng).r * wts.y; }
-                if (wts.z > 0.003) { ms += layer_sample(t_blue_m, mat.blue_uv, in, ng).r * wts.z; }
+                if (wts.x > 0.003) { ms += layer_sample(t_red_m, mat.red_uv, in, ng, 1).r * wts.x; }
+                if (wts.y > 0.003) { ms += layer_sample(t_green_m, mat.green_uv, in, ng, 2).r * wts.y; }
+                if (wts.z > 0.003) { ms += layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).r * wts.z; }
                 mk = 1.0 - clamp(ms / wsum, 0.0, 1.0);
             }
             alb = clamp(alb * (k + (vec3<f32>(1.0) - k) * mk), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1980,7 +1999,7 @@ fn emission(in: VsOut, s: Surface, albedo: vec3<f32>) -> vec3<f32> {
     let bits = u32(mat.emit.x + 0.5);
     let ei = -2.0 - mat.emissive.w;
     var e = mat.emissive.rgb;
-    let t = textureSample(t_emis, s_wrap, uv_for(mat.emit_uv.z, in) * mat.emit_uv.xy).rgb;
+    let t = s.glow_t.rgb;
     if ((bits & 2u) != 0u) {
         e = s.base_col * select(1.0, t.r, (bits & 1u) != 0u);
     } else if ((bits & 1u) != 0u) {
@@ -1998,6 +2017,191 @@ fn emission(in: VsOut, s: Surface, albedo: vec3<f32>) -> vec3<f32> {
         o *= mat.emit.z * select(select(select(in.color.a, in.color.b, c == 2), in.color.g, c == 1), in.color.r, c == 0);
     }
     return max(o, vec3<f32>(0.0));
+}
+
+// ------------------------------------------------------------- terrain ----
+
+// the free roam map's ground (terrain.rs, which says what the game does)
+struct TerFrame {
+    // xz the camera, y the finest level's reach, w a NaN
+    eye: vec4<f32>,
+    // x holes count below this level
+    k: vec4<f32>,
+    // per photo level: xy the window's centre, z its half side, metres
+    sat: array<vec4<f32>, 5>,
+};
+
+struct TerMat {
+    // rgb Basecolor, w map layer
+    base: vec4<f32>,
+    // xy world UV scale, roughness = map x z + w
+    uv: vec4<f32>,
+    // the photo's near and middle bands: x strength, y distance, z length,
+    // w mip; then x modulation, y z clamps, w normal scale / reflectance
+    near0: vec4<f32>,
+    near1: vec4<f32>,
+    mid0: vec4<f32>,
+    mid1: vec4<f32>,
+    // the far band: x strength, y modulation, z w clamps
+    far0: vec4<f32>,
+    // SpecularScale: x close, y far, z w the distances
+    spec: vec4<f32>,
+    // LightWrap x (y x the sun's height + z), w MicroShadows + 2 x has map
+    wrap: vec4<f32>,
+};
+
+@group(1) @binding(30) var t_ter_h: texture_2d_array<u32>;
+@group(1) @binding(31) var t_ter_sat: texture_2d_array<f32>;
+@group(1) @binding(32) var t_ter_col: texture_2d_array<f32>;
+@group(1) @binding(33) var t_ter_nrm: texture_2d_array<f32>;
+@group(1) @binding(34) var<uniform> ter: TerFrame;
+@group(1) @binding(35) var<uniform> ter_mats: array<TerMat, 64>;
+
+/// Texel p of level l: height x 64 in 16 bits, material in 6, bit 24 a hole,
+/// bit 31 nothing there. The texture is a window that wraps round.
+fn ter_texel(l: i32, p: vec2<i32>) -> u32 {
+    return textureLoad(t_ter_h, p & vec2<i32>(511), l, 0).r;
+}
+
+fn ter_y(l: i32, p: vec2<i32>) -> f32 {
+    return f32(ter_texel(l, p) & 0xffffu) * 0.015625;
+}
+
+/// The ground's normal at a texel, from the four beside it.
+fn ter_normal(l: i32, p: vec2<i32>, texel: f32) -> vec3<f32> {
+    return normalize(vec3<f32>(ter_y(l, p - vec2<i32>(1, 0)) - ter_y(l, p + vec2<i32>(1, 0)), 2.0 * texel,
+                               ter_y(l, p - vec2<i32>(0, 1)) - ter_y(l, p + vec2<i32>(0, 1))));
+}
+
+@vertex
+fn vs_terrain(@location(0) at: vec3<i32>, @builtin(vertex_index) vi: u32) -> VsOut {
+    let p = at.xy + vec2<i32>(i32(vi % 17u), i32(vi / 17u));
+    let l = at.z;
+    let texel = 0.5 * f32(1u << u32(l));
+    let t = ter_texel(l, p);
+    let xz = vec2<f32>(p) * texel;
+    var y = f32(t & 0xffffu) * 0.015625;
+    var n = ter_normal(l, p, texel);
+    // the outer quarter of the level's reach slides onto the next level's
+    // surface: there where that one takes over
+    let d = length(xz - ter.eye.xz) / (ter.eye.y * f32(1u << u32(l)));
+    let k = select(clamp((d - 0.72) / 0.25, 0.0, 1.0), 0.0, l == 7);
+    if (k > 0.0) {
+        let q = p >> vec2<u32>(1u);
+        let r = q + (p & vec2<i32>(1));
+        y = mix(y, 0.5 * (ter_y(l + 1, q) + ter_y(l + 1, r)), k);
+        n = normalize(mix(n, ter_normal(l + 1, q, 2.0 * texel) + ter_normal(l + 1, r, 2.0 * texel), k * 0.5));
+    }
+    if ((t & 0x80000000u) != 0u || ((t & 0x1000000u) != 0u && f32(l) < ter.k.x)) {
+        // as the game: no triangle that touches a hole
+        y = ter.eye.w;
+    }
+    var out: VsOut;
+    out.world = vec3<f32>(xz.x, y, xz.y);
+    out.clip = frame.view_proj * vec4<f32>(out.world, 1.0);
+    out.normal = n;
+    out.uv = xz;
+    out.tangent = vec4<f32>(-1.0, 0.0, 0.0, 1.0);
+    out.color = vec4<f32>(1.0);
+    out.uv1 = xz;
+    out.inst = vec4<f32>(0.0, 0.0, 1.0, 0.0);
+    out.tint = vec4<f32>(f32(l), 0.0, 0.0, 0.0);
+    out.lamps = vec4<f32>(0.0);
+    return out;
+}
+
+/// The aerial photo at `mip` (1 m x 2^mip a texel), or the finest level
+/// whose window reaches `p`.
+fn ter_photo(p: vec2<f32>, mip: f32) -> vec3<f32> {
+    var k = clamp(i32(mip), 0, 4);
+    while (k < 4 && max(abs(p.x - ter.sat[k].x), abs(p.y - ter.sat[k].y)) > ter.sat[k].z) {
+        k += 1;
+    }
+    let w = 1.0 / (1024.0 * f32(1u << u32(k)));
+    let c = textureSampleLevel(t_ter_sat, s_wrap, p * w, k, 0.0).rgb;
+    let f = mip - f32(k);
+    if (f <= 0.0 || k == 4) {
+        return c;
+    }
+    return mix(c, textureSampleLevel(t_ter_sat, s_wrap, p * w * 0.5, k + 1, 0.0).rgb, f);
+}
+
+fn ter_band(c: vec3<f32>, modulation: f32, lo: f32, hi: f32) -> vec3<f32> {
+    return (min(max(c, vec3<f32>(lo)), vec3<f32>(hi)) - vec3<f32>(1.0)) * modulation + vec3<f32>(1.0);
+}
+
+fn ter_surface(in: VsOut) -> Surface {
+    let p = in.world.xz;
+    let dx = dpdx(p);
+    let dy = dpdy(p);
+    let dist = length(in.world - frame.eye.xyz);
+    // the texel of the photo a pixel covers
+    let foot = max(log2(max(max(length(dx), length(dy)), 1e-3)) + frame.lod.x, 0.0);
+    let bias = exp2(frame.lod.x);
+    let l = i32(in.tint.x + 0.5);
+    let g = p / (0.5 * f32(1u << u32(l)));
+    let i = vec2<i32>(floor(g));
+    let f = fract(g);
+    var id: array<u32, 4>;
+    var w = array<f32, 4>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    for (var c = 0; c < 4; c++) {
+        id[c] = (ter_texel(l, i + vec2<i32>(c & 1, c >> 1u)) >> 16u) & 63u;
+        for (var b = 0; b < c; b++) {
+            if (id[b] == id[c]) {
+                w[b] += w[c];
+                w[c] = 0.0;
+                break;
+            }
+        }
+    }
+    var s: Surface;
+    s.albedo = vec3<f32>(0.0);
+    s.alpha = 1.0;
+    s.n_ts = vec3<f32>(0.0, 0.0, 1.0);
+    s.ao = 1.0;
+    s.n_world = vec3<f32>(0.0);
+    s.sss = vec3<f32>(0.0);
+    s.base_w = 1.0;
+    s.glow_t = vec4<f32>(1.0);
+    var nxy = vec2<f32>(0.0);
+    // the photo where each of the bands reads it, once (most pixels have one
+    // material, and one band)
+    for (var c = 0; c < 4; c++) {
+        if (w[c] < 0.004) {
+            continue;
+        }
+        let m = ter_mats[id[c]];
+        let layer = i32(m.base.w + 0.5);
+        let uv = p * m.uv.xy;
+        let gx = dx * m.uv.xy * bias;
+        let gy = dy * m.uv.xy * bias;
+        let t = textureSampleGrad(t_ter_col, s_wrap, uv, layer, gx, gy);
+        let near = clamp(m.near0.y - dist, 0.0, m.near0.z) / m.near0.z;
+        let mid = clamp(clamp(m.mid0.y - dist, 0.0, m.mid0.z) / m.mid0.z - near, 0.0, 1.0);
+        let far = clamp(1.0 - near - mid, 0.0, 1.0);
+        var photo = vec3<f32>(0.0);
+        if (near > 0.0) {
+            photo += near * m.near0.x * ter_band(ter_photo(p, m.near0.w), m.near1.x, m.near1.y, m.near1.z);
+        }
+        if (mid > 0.0) {
+            photo += mid * m.mid0.x * ter_band(ter_photo(p, m.mid0.w), m.mid1.x, m.mid1.y, m.mid1.z);
+        }
+        if (far > 0.0) {
+            photo += far * m.far0.x * ter_band(ter_photo(p, foot), m.far0.y, m.far0.z, m.far0.w);
+        }
+        let mapped = m.wrap.w >= 1.5;
+        s.albedo += w[c] * select(vec3<f32>(1.0), t.rgb, mapped) * m.base.rgb * photo;
+        s.rough += w[c] * max(t.a * m.uv.z + m.uv.w, 0.15);
+        nxy += w[c] * m.near1.w * (textureSampleGrad(t_ter_nrm, s_wrap, uv, layer, gx, gy).xy * 2.0 - vec2<f32>(1.0));
+        s.refl += w[c] * m.mid1.w;
+        s.spec += w[c] * mix(m.spec.x, m.spec.y, clamp((dist - m.spec.z) / max(m.spec.w - m.spec.z, 1e-3), 0.0, 1.0));
+        s.wrap += w[c] * m.wrap.x * max(m.wrap.y * frame.atm4.w + m.wrap.z, 0.0);
+        s.micro += w[c] * (m.wrap.w - select(0.0, 2.0, mapped));
+    }
+    s.albedo = clamp(s.albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+    s.base_col = s.albedo;
+    s.n_ts = vec3<f32>(nxy, sqrt(max(1.0 - dot(nxy, nxy), 1e-3)));
+    return s;
 }
 
 // ------------------------------------------------------------- shading ----
@@ -2072,7 +2276,7 @@ fn fs_pre(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
 
 /// A cutout's alpha exactly as surface() computes it (not for roads).
 fn cut_alpha(in: VsOut) -> f32 {
-    let buv = uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5);
+    let buv = placed(uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5), 0);
     var base_a = 1.0;
     if (mat.base_uv.w > 0.5) {
         base_a = textureSample(t_base, s_wrap, buv).a;
@@ -2289,6 +2493,19 @@ fn fs_main_cover(in: VsOut, @builtin(front_facing) front: bool) -> SsrOut {
 }
 
 @fragment
+fn fs_terrain(in: VsOut) -> @location(0) vec4<f32> {
+    let ng = normalize(in.normal);
+    return lit(in, true, ng, ter_surface(in));
+}
+
+@fragment
+fn fs_terrain_ssr(in: VsOut) -> SsrOut {
+    let ng = normalize(in.normal);
+    let c = lit(in, true, ng, ter_surface(in));
+    return SsrOut(c, g_env, g_geo);
+}
+
+@fragment
 fn fs_main_ssr(in: VsOut, @builtin(front_facing) front: bool) -> SsrOut {
     let c = shade(in, front);
     return SsrOut(c, g_env, g_geo);
@@ -2363,6 +2580,65 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         ng = -ng;
     }
     var s = surface(in, ng);
+    s.spec = mat.extra.z;
+    s.glow_t = vec4<f32>(1.0);
+    if (mat.emissive.w < -1.5) {
+        s.glow_t = textureSample(t_emis, s_wrap, uv_for(mat.emit_uv.z, in) * mat.emit_uv.xy);
+    } else if (mat.emissive.w > 2.5) {
+        s.glow_t = textureSample(t_base_r, s_wrap, in.uv);
+    }
+    return lit(in, front, ng, s);
+}
+
+/// The colour with the decals that lie there (lift 03ad1530; decals.rs).
+fn decal_paint(albedo: vec3<f32>, w: vec3<f32>) -> vec3<f32> {
+    let h0 = decals[0];
+    let h1 = decals[1];
+    if (h1.w < 0.5) {
+        return albedo;
+    }
+    let g = floor((w.xz - h0.xy) * h0.z);
+    let dx = dpdx(w);
+    let dy = dpdy(w);
+    if (g.x < 0.0 || g.y < 0.0 || g.x >= h0.w || g.y >= h1.x) {
+        return albedo;
+    }
+    let ci = u32(g.y) * u32(h0.w) + u32(g.x);
+    let head = bitcast<vec4<u32>>(decals[u32(h1.y) + ci / 2u]);
+    let cell = select(head.xy, head.zw, (ci & 1u) == 1u);
+    var c = albedo;
+    let p = vec4<f32>(w, 1.0);
+    let dist = length(w - frame.eye.xyz);
+    for (var i = cell.x; i < cell.x + min(cell.y, 32u); i++) {
+        let q = 2u + 4u * bitcast<u32>(decals[u32(h1.z) + i / 4u][i % 4u]);
+        let m = decals[q + 3u];
+        let y = abs(dot(decals[q + 1u], p));
+        let out = select(1.0, clamp((m.z - dist) / (0.1 * m.z), 0.0, 1.0), m.z > 0.0);
+        if (y >= 1.0 || out <= 0.0) {
+            continue;
+        }
+        let a = decals[q];
+        let b = decals[q + 2u];
+        let uv = 0.5 + 0.5 * vec2<f32>(dot(a, p), dot(b, p));
+        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+            continue;
+        }
+        let t = textureSampleGrad(t_decal, s_clamp, uv, i32(m.x),
+                                  0.5 * vec2<f32>(dot(a.xyz, dx), dot(b.xyz, dx)), 0.5 * vec2<f32>(dot(a.xyz, dy), dot(b.xyz, dy)));
+        c = mix(c, t.rgb, t.a * (1.0 - pow(y, m.y)) * out);
+    }
+    return c;
+}
+
+/// Light on a surface: wetness, alpha test, sun, sky, lamps, haze. Reads of
+/// a material only its uniform, no map (the terrain has none of them).
+fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
+    let kind = mat.base.w;
+    let keep_n = (u32(mat.extra.w) & 4u) != 0u;
+    var s = surf;
+    if ((u32(mat.extra.w + 0.5) & 2048u) != 0u) {
+        s.albedo = decal_paint(s.albedo, in.world);
+    }
     // rain: darker, glossier, puddles on the flat (wet_amount)
     var wa = vec2<f32>(0.0);
     var refl_wet = s.refl;
@@ -2476,9 +2752,11 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         let loh = max(dot(l, h), 0.0);
         let voh = loh;
         let fd90 = 0.5 * r + 2.0 * r * loh * loh;
-        let fd = (1.0 / PI - 0.1075086 * r)
-               * (1.0 + (fd90 - 1.0) * pow(1.0 - nol, 5.0))
-               * (1.0 + (fd90 - 1.0) * pow(1.0 - nov, 5.0));
+        // (the Uber family and the roads: Lambert, track.rs bit 10)
+        let fd = select((1.0 / PI - 0.1075086 * r)
+                            * (1.0 + (fd90 - 1.0) * pow(1.0 - nol, 5.0))
+                            * (1.0 + (fd90 - 1.0) * pow(1.0 - nov, 5.0)),
+                        1.0 / PI, (u32(mat.extra.w + 0.5) & 1024u) != 0u);
         let a2 = r * r * r * r;
         let dd = noh * noh * (a2 - 1.0) + 1.0;
         let d_ggx = a2 / max(PI * dd * dd, 1e-7);
@@ -2501,7 +2779,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         }
         // AO micro-shadow on the sun term
         let ms = mix(1.0, pow(clamp(nol / max(sqrt(1.0 - s.ao), 0.001), 0.0, 1.0), 2.0), s.micro);
-        color = (s.albedo * fd + d_ggx * vis * f * mat.extra.z * ks) * nol * sun_e * shadow * ms;
+        color = (s.albedo * fd + d_ggx * vis * f * s.spec * ks) * nol * sun_e * shadow * ms;
         // Grass subsurface (lift 0350dcb0): the sun through the blades, a
         // lobe exp(power (v.-l - 1)) round the sun seen through them, half
         // of it, over pi, in the sun's shadow
@@ -2644,7 +2922,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
             glow *= s.albedo * select(1.2 * frame.sky[2].w, mix(4.0, 1.2, frame.sky[2].w), day);
             // + 2: CSP's glow mask, in the roughness map's alpha
             if (mat.emissive.w > 2.5) {
-                glow *= textureSample(t_base_r, s_wrap, in.uv).a;
+                glow *= s.glow_t.a;
             }
         }
         color += glow;
