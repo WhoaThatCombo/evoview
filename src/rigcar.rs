@@ -2340,6 +2340,12 @@ impl RigCar {
         self.brakes.torques(1.0, 0.0)
     }
 
+    /// The ABS as the game's AI asks for it: on (fitted and not at level 0),
+    /// working now.
+    pub fn ai_abs(&self) -> (bool, bool) {
+        self.abs.as_ref().filter(|a| self.abs_on && a.level != 0).map_or((false, false), |a| (true, a.active))
+    }
+
     /// The game AI's traction ratio [FUN_142403f50]: the drive force at
     /// full throttle in the present gear and rpm ([FUN_1424049c0]: engine
     /// torque x (1 + boost) x the total ratio / the driven wheel's radius)

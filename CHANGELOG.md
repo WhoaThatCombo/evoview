@@ -2,6 +2,28 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Opponents brake for what the car can do
+
+`src/aidrv.rs`, `src/ac1/ai.rs`, `src/ac1/sweep.rs`, `src/rigcar.rs`.
+
+77 stock cars, 90 s each at Monza and Imola: drives that leave the road, spin
+or stop went from 21 of 154 to 4. The SF-25 averages 195 km/h at Imola where it
+managed 116.
+
+- The game's limit on the AI's brake pedal by how far the tyres slip
+  (FUN_1424d06a0), its own ABS: to 0.15 in a car with ABS on, to 0.09 and less
+  in a corner without. `EVOVIEW_AI_SLIP_BRAKE=0`: as before.
+- ⚠ Ours: the AI plans on no more grip than the car holds on evoview's pad,
+  measured as it loads, as for AC1's cars. The SF-25's own figures brake at 6 to
+  8 g, the G 63's corner at 1.09 where it holds 0.9. `EVOVIEW_AI_MEASURE=0`:
+  the game's figures alone. A few cars lose 2 to 6 % (M3 CSL, 992 GT3 RS).
+- The steady-state steering term read the bend ahead where the game reads the
+  one at the car, which is put right. ⚠ And only 0.6 of it is used, fading out
+  from 108 to 216 km/h: the game has it follow a plan that starts at the car,
+  and on the racing line it turned fast cars in early, the F2004 over Monza's
+  kerb and on its roof. `EVOVIEW_AI_SS_FF=1`: all of it, `=0`: none.
+- Still wide in one Monza corner: the 935 and the 991 GT2 RS Clubsport.
+
 ### The T-180s race: 13 of the 14 lap Monza and Imola without leaving the road
 
 `src/aislide.rs`, `src/aidrv.rs`, `src/ac1/ai.rs`.

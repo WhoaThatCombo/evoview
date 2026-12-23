@@ -54,6 +54,13 @@ fn hints_sliding(loose: bool) -> CarAi {
     CarAi { lat_lo: 2.0 * k.0, lat_hi: 5.0 * k.0, brake_g: 2.5 * k.1, front_slip: 1.92, rear_slip: 1.315, loose, lat_curve: lat, brake_curve: of(4, k.1 / 0.63), ..CarAi::fallback() }
 }
 
+/// What one of the game's own cars holds here, for the AI to plan on no more:
+/// the SF-25's .aicardata brakes at 6 to 8 g, the G 63's corners at 1.09.
+pub fn measured(pkg: &std::path::Path, car: &str) -> Option<CarAi> {
+    let (held, mass, brakes, aero) = super::sweep::holds_evo(pkg, car)?;
+    Some(hints(mass, brakes, aero, held))
+}
+
 pub fn load(pkg: &std::path::Path, car: &str) -> Option<CarAi> {
     let (p, a, _) = super::cardata::load(pkg, car).ok()?;
     if p.script.as_ref().is_some_and(|s| s.rods.is_some()) {

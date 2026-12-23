@@ -76,6 +76,11 @@ fn mod_subject(pkg: &Path, file: &Path) -> Result<Subject, String> {
     // (not package_vfs: a package of physics alone lists no car)
     let mut vfs = crate::load::Vfs::package(crate::pkg::Package::open(file)?, &id);
     vfs.under(crate::pkg::Package::open(pkg)?);
+    evo_subject(vfs)
+}
+
+/// A car in the game's own format.
+fn evo_subject(mut vfs: crate::load::Vfs) -> Result<Subject, String> {
     let p = crate::carphys::Physics::read(&mut vfs).ok_or("no CarData")?;
     let (aero, _, drs) = crate::lapsim::aero_full(&mut vfs, &p);
     let maps = crate::lapsim::aero_maps(&mut vfs, &p).map(Arc::new);
@@ -157,10 +162,21 @@ fn turn(rc: &mut RigCar, name: &str, kmh: f32, ground: &Arc<Ground>, log: u32) -
 /// What a car holds on the pad, g: cornering near 80 and near 160 km/h, and
 /// braking from 100 (the AI's figures of an AC1 car, ai.rs).
 pub fn holds(p: &crate::carphys::Physics, a: &crate::lapsim::AeroSet, name: &str) -> Option<[f32; 3]> {
-    let s = Subject { centres: p.ac1.as_ref()?.anchors, p: p.clone(), aero: a.0, maps: a.1.clone(), drs: a.3, info: String::new() };
+    held(&Subject { centres: p.ac1.as_ref()?.anchors, p: p.clone(), aero: a.0, maps: a.1.clone(), drs: a.3, info: String::new() }, name)
+}
+
+/// The same of one of the game's cars, with its mass, the wheels' brake
+/// force together (N) and its still aero.
+pub fn holds_evo(pkg: &Path, car: &str) -> Option<([f32; 3], f32, f32, [f32; 3])> {
+    let s = evo_subject(crate::load::Vfs::package(crate::pkg::Package::open(pkg).ok()?, car)).ok()?;
+    let brakes = 2.0 * s.p.brakes.total / s.p.tyre_radius.unwrap_or(0.31).max(0.1);
+    Some((held(&s, car)?, s.p.mass, brakes, s.aero))
+}
+
+fn held(s: &Subject, name: &str) -> Option<[f32; 3]> {
     let ground = Arc::new(crate::rigcar::flat_pad());
-    let g = |kmh: f32| Some(turn(&mut built(&s, name, &ground).ok()?, name, kmh, &ground, u32::MAX).0).filter(|g| *g > 0.3);
-    let d = stop(&mut built(&s, name, &ground).ok()?, name, &ground, u32::MAX)?;
+    let g = |kmh: f32| Some(turn(&mut built(s, name, &ground).ok()?, name, kmh, &ground, u32::MAX).0).filter(|g| *g > 0.3);
+    let d = stop(&mut built(s, name, &ground).ok()?, name, &ground, u32::MAX)?;
     Some([g(80.0)?, g(160.0)?, (100.0f32 / 3.6).powi(2) / (2.0 * d.max(5.0)) / 9.81])
 }
 
