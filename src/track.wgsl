@@ -99,8 +99,9 @@ struct Frame {
     amb: array<vec4<f32>, 4>,
     // night volumes: x multiplier (limited per texel in the atlas)
     amb_night: vec4<f32>,
-    // the sun as the cloud deck and the cirrus see it (skyamb.rs high_sun)
-    high_sun: array<vec4<f32>, 2>,
+    // the sun as the cloud deck and the cirrus see it (skyamb.rs high_sun),
+    // and a closed deck's light from above (deck_ambient)
+    high_sun: array<vec4<f32>, 3>,
     // local reflection probes: bounds of all boxes, lo.w how many; then their
     // colour at this height of the sun
     boxes: array<vec4<f32>, 3>,
@@ -850,6 +851,9 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let ph_r = ((nu * 0.8 + 0.5) * nu + 1.2) * 0.785398;
     let ph_m = atm_phase_mie(nu);
     let amb = atm_ambient(d);
+    // a gloomy day's air scatters that much less sun (skyGloominess, 0.7 in
+    // the game's rain; 04739490)
+    let gloom = max(1.0 - 0.7 * frame.atm2.w, 0.05);
     let up_r = normalize(sun + vec3<f32>(0.0, ATM_REFR.x, 0.0));
     let up_g = normalize(sun + vec3<f32>(0.0, ATM_REFR.y, 0.0));
     let up_b = normalize(sun + vec3<f32>(0.0, ATM_REFR.z, 0.0));
@@ -866,7 +870,7 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         let rr = length(p);
         let den = atm_dens(ATM_EYE + dir.y * t);
         let pn = p / rr;
-        let su = atm_sun_tr(rr, vec3<f32>(dot(pn, up_r), dot(pn, up_g), dot(pn, up_b))) / (4.0 * PI);
+        let su = atm_sun_tr(rr, vec3<f32>(dot(pn, up_r), dot(pn, up_g), dot(pn, up_b))) * gloom / (4.0 * PI);
         let src = ATM_MIE_S * den.y * (ph_m * su + amb) + ATM_RAY * (den.x * ph_r) * (su + amb);
         let e = ATM_RAY * den.x + vec3<f32>(ATM_MIE_E * den.y);
         let st = exp(-e * dt);
@@ -878,21 +882,15 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
 
 /// The physical clear sky in evoview's units: the atmosphere for the true
 /// sun, the old night sky (stars glow, moonlight) faded in below the
-/// horizon, and rain's flat grey.
+/// horizon. (Rain's closed deck is in front of it: `clouds`.)
 fn sky_physical(d: vec3<f32>) -> vec3<f32> {
     let sun = frame.atm.xyz;
     var c = atmosphere(d, sun) * frame.atm2.y;
     // the gradient sky still carries the night (moon key, night floor)
     let night = 1.0 - smoothstep(-0.14, -0.02, sun.y);
     c += sky_radiance_old(d) * night;
-    let r = frame.atm2.w;
-    if (r > 0.0) {
-        let l = dot(c, vec3<f32>(0.3, 0.59, 0.11));
-        c = mix(c, vec3<f32>(l * 0.85), r) * (1.0 - 0.25 * r);
-        // an overcast sky darkens toward the horizon (CIE: to a third of
-        // the zenith); the clear one brightens, a white band under the deck
-        c *= mix(1.0, 0.3 + 0.7 * smoothstep(0.0, 0.5, d.y), r);
-    }
+    // (under a closed deck neutral, as the deck is: skyamb.rs deck)
+    c = mix(c, vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722))), frame.atm2.w);
     return c;
 }
 
@@ -2875,8 +2873,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
                 // glass, wet and polished surfaces mirror the cloud deck too
                 let cl = textureSampleLevel(t_pano_cloud, s_cloud, pano_uv(rd, f32(textureDimensions(t_pano_cloud).y)), 0.0);
                 // (sharp here: a cloud is a few degrees wide, gone in the
-                // reflection of anything rougher than polished)
-                sky_d = mix(sky_d * cl.a + cl.rgb, sky_d, smoothstep(0.1, 0.35, re));
+                // reflection of anything rougher than polished - a closed deck
+                // is not)
+                sky_d = mix(sky_d * cl.a + cl.rgb, sky_d, smoothstep(0.1, 0.35, re) * (1.0 - frame.atm2.w));
             }
             env_c = mix(sky_d, sky_avg, rk);
         }
@@ -3039,6 +3038,42 @@ fn fs_cloud_map(in: SkyOut) -> @location(0) vec4<f32> {
     return vec4<f32>(cloud_shadow(vec3<f32>(xz.x, frame.haze.z, xz.y)), 0.0, 0.0, 1.0);
 }
 
+/// The game's closed deck (skyamb.rs `deck`, which says where it is from):
+/// its underside along `d` where the cloud is `den` thick (0..1), and how
+/// much of it the haze leaves.
+fn closed_deck(d: vec3<f32>, sun: vec3<f32>, sun_rad: vec3<f32>, den: f32) -> vec4<f32> {
+    let y = max(d.y, 0.02);
+    let b = 637100.0 * y;
+    let t0 = sqrt(b * b + 2.0 * 637100.0 * 12500.0) - b;
+    let t1 = sqrt(b * b + 2.0 * 637100.0 * 19500.0) - b;
+    let ds = (t1 - t0) / 64.0;
+    let st = 1.2 * ds;
+    let x = 0.006 * st * den;
+    let m = max(exp(-x), 0.7 * exp(-0.25 * x));
+    let mu = max(dot(d, sun), 0.0);
+    let ph = max(0.992775 / pow(1.007225 - 0.17 * mu, 1.5), 0.15 * 0.2079 / pow(1.7921 - 1.78 * mu, 1.5));
+    let dd = 0.002 * den * ds;
+    let tv = max(exp(-dd), 0.7 * exp(-0.25 * dd));
+    let powder = 1.0 - 0.35 * exp(-2.0 * den);
+    var tr = 1.0;
+    var lit = 0.0;
+    for (var i = 0; i < 64; i = i + 1) {
+        let t = t0 + (f32(i) + 0.5) * ds;
+        let h = t * y + t * t / 1274200.0 - 12500.0;
+        if (h > 1750.0 || tr < 0.02) {
+            break;
+        }
+        if (h > 350.0) {
+            lit += tr * (1.0 - tv) * pow(m, clamp(floor((1750.0 - h) / max(st * sun.y, 1.0)) + 1.0, 1.0, 6.0));
+            tr *= tv;
+        }
+    }
+    lit *= powder / max(1.0 - tr, 0.01);
+    let amb = frame.high_sun[2].rgb;
+    let c = mix(0.018 * amb, sun_rad * ph, lit) + amb;
+    return vec4<f32>(vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722))), exp(-3e-5 * t1 * t1 / 191130.0));
+}
+
 /// (in-scattered colour, transmittance) of the deck along `d` from the eye.
 fn clouds(d: vec3<f32>, px: vec2<f32>, steps_in: i32) -> vec4<f32> {
     if (frame.clouds3.w < 0.5 || frame.clouds.z <= 0.0 || d.y < 0.02) {
@@ -3082,15 +3117,16 @@ fn clouds(d: vec3<f32>, px: vec2<f32>, steps_in: i32) -> vec4<f32> {
     var amb_top = sky_radiance(vec3<f32>(0.0, 1.0, 0.0));
     var amb_bot = sky_radiance(normalize(vec3<f32>(1.0, 0.15, 0.0))) * 0.35;
     let shut = clamp(frame.wet.y / 0.65, 0.0, 1.0);
+    var deck = vec4<f32>(0.0);
     if (shut > 0.0) {
-        // a closed deck is opaque: marched, its underside is one flat grey.
         // ⚠ Its thicker and thinner parts, by eye: the noise at 9 and 2.5 km
         let b = (e + d * t0).xz + frame.clouds3.yz * frame.clouds3.x;
         let lump = 0.6 * cloud_tex(vec3<f32>(b.x / 9000.0, 0.31, b.y / 9000.0)).r
                  + 0.4 * cloud_tex(vec3<f32>(b.x / 2500.0, 0.67, b.y / 2500.0)).r;
-        let k = mix(1.0, 0.45 + 1.1 * lump, shut);
-        amb_top *= k;
-        amb_bot = mix(amb_bot, amb_top * 0.6, shut * 0.7) * k;
+        deck = closed_deck(d, sun, sun_rad, clamp(1.6 * lump, 0.15, 1.0));
+        if (shut > 0.999) {
+            return vec4<f32>(deck.rgb * deck.a, 1.0 - deck.a);
+        }
     }
     // extinction per metre at density 1 (from globalDensity)
     let sigma = frame.clouds.w * 0.16 * frame.atm4.x;
@@ -3144,7 +3180,7 @@ fn clouds(d: vec3<f32>, px: vec2<f32>, steps_in: i32) -> vec4<f32> {
     }
     // far clouds fade into the haze toward the horizon
     let fade = exp(-max(t0 - 4000.0, 0.0) * frame.haze.x * 0.35);
-    return vec4<f32>(col * fade, mix(1.0, tr, fade));
+    return mix(vec4<f32>(col * fade, mix(1.0, tr, fade)), vec4<f32>(deck.rgb * deck.a, 1.0 - deck.a), shut);
 }
 
 /// The cirrus deck along `d`: (colour, opacity). A flat layer high above the

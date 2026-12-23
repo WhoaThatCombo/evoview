@@ -40,16 +40,14 @@ fn env(i: usize, or: f32) -> f32 {
 /// ⚠ OURS: the shares of the corner and of the brakes the speed is planned on,
 /// and of the corner under 80 km/h.
 pub fn planned(loose: bool) -> (f32, f32, f32) {
-    let d = if loose { (0.6, 0.5, 0.5) } else { (0.75, 0.6, 0.75) };
+    let d = if loose { (0.6, 0.5, 0.5) } else { (0.72, 0.6, 0.72) };
     (env(0, d.0), env(1, d.1), env(6, d.2))
 }
 
-/// ⚠ OURS: no faster than this, m/s. From 320 km/h the push to the ground is
-/// more than the springs of some carry in a corner (the Type F, the Fumee), at
-/// 400 on the brakes too (the Mach 6): the wheels are through the road, and
-/// the car is thrown off it.
+/// ⚠ OURS: no faster than this, m/s. They hold the road at 400, but from 330
+/// one or another of them loses its nose in Monza's Curva Grande.
 pub fn fastest() -> f32 {
-    env(5, 290.0) / 3.6
+    env(5, 310.0) / 3.6
 }
 
 /// How much of the wheel asks for `g` at `kmh`: in proportion at first, then

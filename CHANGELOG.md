@@ -7,8 +7,8 @@
 `src/aidrv.rs`, `src/ac1/ai.rs`, `src/ac1/sweep.rs`, `src/rigcar.rs`.
 
 77 stock cars, 90 s each at Monza and Imola: drives that leave the road, spin
-or stop went from 21 of 154 to 4. The SF-25 averages 195 km/h at Imola where it
-managed 116.
+or stop went from 21 of 154 to 2. The SF-25 averages 193 km/h at Imola where it
+managed 116. Of 267 AC1 cars at Monza, 11 went wrong and 7 do.
 
 - The game's limit on the AI's brake pedal by how far the tyres slip
   (FUN_1424d06a0), its own ABS: to 0.15 in a car with ABS on, to 0.09 and less
@@ -23,6 +23,33 @@ managed 116.
   and on the racing line it turned fast cars in early, the F2004 over Monza's
   kerb and on its roof. `EVOVIEW_AI_SS_FF=1`: all of it, `=0`: none.
 - Still wide in one Monza corner: the 935 and the 991 GT2 RS Clubsport.
+
+### T-180s stay on the road above 320 km/h
+
+`src/ac1/cardata.rs`, `src/aislide.rs`.
+
+- They ran on an F1 slick's carcass, 80 kN/m at 10 psi, which is flat at 9 kN a
+  wheel. Their script presses them down with 2 t at 340 km/h: the wheels sank
+  through the road, half a metre at 400, and in a corner the car was thrown
+  off it, the player's as the AI's.
+  They have their own data's rate now (270 kN/m); at 400 km/h the tyre gives
+  4 cm and the suspension 7 of its 10.
+- The AI drives them up to 310 km/h, 290 before.
+
+### Rain has the game's light: a grey deck overhead, a cockpit one can read
+
+`src/post.rs`, `src/sky.rs`, `src/grade.rs`, `src/skyamb.rs`, `src/track.wgsl`.
+
+- The exposure follows the weather's gloominess: the preset's own curve, the
+  larger of it and the sun's (client exe 141cb9f20), 0.8 EV up in the rain.
+- natural1 names no contrast, gamma or shadow curve by gloominess; the three
+  that lay beside it are gone from the grade. They darkened the rain's shade.
+- A closed cloud deck is lit as the game's cloud pass lights it, with the
+  constants of a captured frame. It hung at a sixth of the light the ground was
+  given: the cars and their cabins, lit by the sky one sees, went black under
+  it. The ground's sky light comes from the same deck now.
+- ⚠ The deck is grey here; by the captured constants, a clear day's, it would be
+  blue low down. Its thickness is the mean of the game's weather map.
 
 ### The T-180s race: 13 of the 14 lap Monza and Imola without leaving the road
 

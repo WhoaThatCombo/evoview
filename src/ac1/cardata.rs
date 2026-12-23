@@ -713,6 +713,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
     if cat.is_empty() {
         return Err("no EVO tyres (content\\cars\\common_phsx\\tyres) in the EVO install".into());
     }
+    let script = crate::carscript::Source::read(&folder_name(&f.dir), &f.texts()).map(std::sync::Arc::new);
     let mut tyre_models: [Option<TyreModel>; 2] = [None, None];
     let mut thermal: [Option<crate::tyretherm::Data>; 2] = [None, None];
     let mut tyre_map = [String::new(), String::new()];
@@ -779,6 +780,17 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
             let own = crate::envc::var("EVOVIEW_AC1_TCURVE").map_or(true, |v| v != "0");
             if own && c.len() >= 2 && (0.5..=2.0).contains(&peak) && c.iter().all(|p| p.1 >= 0.0) {
                 th.refit(c, sctm.d_y(3000.0), corner[ax]);
+            }
+            // a car its script presses to the ground (a T-180: 2 t of it at
+            // 340 km/h) on its own radial rate. The stand-in, an F1 car's
+            // slick of 80 kN/m at its 10 psi, was flat at 9 kN a wheel: from
+            // 320 km/h they went through the road and were thrown off it
+            if script.as_ref().is_some_and(|s| s.rods.is_some()) {
+                if let (Some(rate), Some(m)) = (tyres.f32(sec, "RATE").filter(|r| *r > 1000.0), tyre_models[ax].as_mut().and_then(|m| m.sctm.as_mut())) {
+                    th.spring_gain = tyres.f32_or(sec, "PRESSURE_SPRING_GAIN", th.spring_gain);
+                    th.spring_curve.clear();
+                    (m.rate, m.rate_prog) = (rate - (th.start_p() - th.ideal_p) * th.spring_gain, 0.0);
+                }
             }
         }
         thermal[ax] = th;
@@ -1029,7 +1041,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
     let mut p = Physics {
         source: name.to_string(),
         tc2: super::tc2::Tc2::load(&el, &|n| f.get(n).map(|b| String::from_utf8_lossy(b).into_owned()), &|n| f.lut(n)).map(std::sync::Arc::new),
-        script: crate::carscript::Source::read(&folder_name(&f.dir), &f.texts()).map(std::sync::Arc::new),
+        script,
         mass: total,
         body_box: inertia,
         tank,

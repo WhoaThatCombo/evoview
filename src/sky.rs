@@ -293,6 +293,10 @@ pub mod curves {
         (0.0, -1.6), (65.0, -1.2), (80.0, 0.0), (90.0, 0.8), (96.0, 5.0), (99.0, 6.0), (261.0, 6.0),
         (264.0, 5.0), (270.0, 0.8), (280.0, 0.0), (295.0, -1.2), (360.0, -1.6),
     ]);
+    /// natural1/exposure_compensation_by_gloominess (EV over the weather's
+    /// 0..1). The field is called multiplicative, but what the game does with
+    /// it is take the larger of the two (client exe 20260907 141cb9f20)
+    pub const N1_COMP_GLOOM: Curve = Curve(&[(0.0, -2.0), (0.2, -1.5), (0.3, -1.0), (0.9, -0.35), (1.0, -0.35)]);
     pub const N1_MIN: Curve = Curve(&[
         (0.0, 0.2), (65.0, 0.2), (75.0, 1.2), (100.0, 1.6), (264.0, 1.6), (279.0, 1.2), (294.0, 0.2), (360.0, 0.2),
     ]);
@@ -318,11 +322,11 @@ pub mod curves {
     /// Over the zenith angle, 0..180
     pub const GRASS_WRAP: Curve = Curve(&[(0.0, 0.1), (80.0, 0.1), (90.0, 0.3), (180.0, 0.3)]);
     pub const SURFACE_WRAP: Curve = Curve(&[(0.0, 0.0), (40.0, 0.0), (70.0, 0.5), (90.0, 0.6), (180.0, 0.6)]);
-    /// natural1/add_*_by_gloominess (the weather's 0..1)
+    /// natural1/add_white_balance_by_gloominess (the weather's 0..1). ⚠ Its
+    /// neighbours add_master_contrast_, add_master_gamma_ and
+    /// add_shadow_gain_by_gloominess are in the package but natural1 names
+    /// none of them (nor does any other preset): they darkened the rain
     pub const N1_WB_GLOOM: Curve = Curve(&[(0.0, 0.0), (0.5, 0.0), (0.7, -35.0), (1.0, -25.0)]);
-    pub const N1_CONTRAST_GLOOM: Curve = Curve(&[(0.0, 0.0), (0.7, 0.2), (1.0, 0.5)]);
-    pub const N1_GAMMA_GLOOM: Curve = Curve(&[(0.0, 0.0), (0.5, 0.0), (1.0, 0.2)]);
-    pub const N1_SHADOW_GAIN_GLOOM: Curve = Curve(&[(0.0, 0.0), (0.7, -0.1), (1.0, -0.2)]);
     /// natural6/white_balance, tint (editor units, as grade::Preset)
     pub const WB_TEMP: Curve = Curve(&[
         (0.0, 0.0), (70.0, 0.0), (86.5, -10.0), (90.0, -30.0), (260.0, -30.0), (270.0, -30.0),
