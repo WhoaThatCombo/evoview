@@ -3,7 +3,7 @@
 //! each speed. AC1's data has no such figures (its AI learns them), and
 //! evoview's opponents took every AC1 car for one of 1.2 g: an F1 car crept
 //! round, an AE86 ran wide. So the car is driven on a pad as it loads
-//! (sweep::holds, a quarter of a second), its own tyres, wings and suspension.
+//! (sweep::holds, well under a second), its own tyres, wings and suspension.
 
 use crate::aidrv::CarAi;
 
