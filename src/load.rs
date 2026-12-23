@@ -4164,6 +4164,22 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         t.drawn = crate::terrain::Source::load(vfs, &k, &d, s).map(std::sync::Arc::new);
                         lap("track: terrain maps");
                     }
+                    if let Some(low) = crate::planting::lowest() {
+                        let p = crate::planting::Plan::parse(&d, low, |p| {
+                            let k = vfs.find(p, None)?;
+                            let (m, mut kind) = (vfs.read(&k), 0);
+                            fields(&m, 0, m.len(), |f, v| if let (14, crate::proto::Val::Varint(n)) = (f, v) { kind = n as u32 });
+                            Some(kind)
+                        });
+                        // one of each, far under the ground, so its mesh and
+                        // levels are here; the culler adds where it grows
+                        for s in &p.species {
+                            let norm = |p: &str| p.to_lowercase().replace('\\', "/");
+                            let path = insts.iter().find(|i| norm(&i.path) == s.path).map_or(s.path.clone(), |i| i.path.clone());
+                            insts.push(SceneInst { path, pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3] });
+                        }
+                        t.plan = (t.drawn.is_some() && !p.species.is_empty()).then(|| std::sync::Arc::new(p));
+                    }
                     std::sync::Arc::new(t)
                 });
             }
@@ -4418,7 +4434,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut dropped_sets = 0usize;
     let mut inst_lods = 0usize;
     let mut carpet: Vec<Vec<MeshEntry>> = Vec::new();
+    // the terrain's species: from which mesh on each set's are
+    let mut set_at: Vec<usize> = Vec::with_capacity(sets.len());
     for (path, set) in &sets {
+        set_at.push(meshes.len());
         if skip_track_mesh(&base_of(path), path) {
             inst_bad += 1;
             continue;
@@ -4715,6 +4734,16 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         m.lod_fade = [0.0; 4];
                     }
                 }
+            }
+        }
+    }
+    let mut planted: Vec<(usize, usize)> = Vec::new();
+    if let Some(p) = terrain_splat.as_ref().and_then(|t| t.plan.as_ref()) {
+        set_at.push(meshes.len());
+        for (i, (path, _)) in sets.iter().enumerate() {
+            let path = path.replace('\\', "/");
+            if let Some(k) = p.species.iter().position(|s| s.path == path) {
+                planted.extend((set_at[i]..set_at[i + 1]).map(|m| (m, k)));
             }
         }
     }
@@ -5080,6 +5109,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     vfs.drop_prefetched();
     let mut car = Car::from_parts(meshes, textures, materials, blob);
     car.world_uv_scale = world_uv_scale;
+    env.planted = planted;
     car.track_env = Some(Box::new(env));
     // EVOVIEW_STRESS: the track tiled / copied (limit finding)
     crate::stress::track(&mut car);

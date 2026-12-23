@@ -152,6 +152,7 @@ mod tyreflex;
 mod terrainsplat;
 mod terrain;
 mod decals;
+mod planting;
 mod aids;
 mod pits;
 mod laps;

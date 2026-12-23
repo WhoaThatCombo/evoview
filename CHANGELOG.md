@@ -2,6 +2,29 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Woods, scrub and tall grass on the free roam map
+
+New `src/planting.rs`; `src/cull.rs`, `src/track.rs`, `src/track.wgsl`,
+`src/terrain.rs`, `src/terrainsplat.rs`, `src/load.rs`, `src/render.rs`.
+
+- The terrain file lists what grows on each ground (110 layers in use: aspen,
+  spruce, maple, beech, shrubs, fallen logs, ferns, corn, grasses). They are
+  sown as the game sows them (FUN_140c7e2f0): its tiles, random numbers,
+  noise, density curve, slopes and cleared strips, so a tree stands where the
+  game's does. About 460,000 plants round the camera, kept up by a thread.
+- They join the culler's rows of meshes the map already has (no new textures
+  for the woods). Cells behind a hill are skipped; trees are drawn in rings,
+  nearest first; the ground after them.
+- Cost in the Ahr valley: 1.0 ms at 1280x720 (one held frame, with and
+  without), 6.92 GB of video memory. All tracks: the cutouts' depth pass
+  reads one alpha instead of the whole material.
+- ⚠ Ours, for the cost: levels of detail at 0.3 of the scenery's distances,
+  trees under 4 px and undergrowth under 12 px of radius left out, grass at
+  the game's Medium density, undergrowth without shadows. Not there: the
+  plants' tint noise, colliders, swarms of insects.
+- EVOVIEW_PLANTS=0 leaves them out (=2: trees only).
+
+
 ### Banners, guard rails and signs that were black by day
 
 `src/load.rs`, `src/track.rs`, `src/track.wgsl`, `src/material.rs`,

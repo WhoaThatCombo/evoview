@@ -58,6 +58,8 @@ pub struct TerrainSplat {
     cache: Mutex<Vec<((i32, i32), Option<Arc<Vec<u8>>>)>>,
     /// what it is drawn from (terrain.rs)
     pub drawn: Option<Arc<crate::terrain::Source>>,
+    /// what grows on it (planting.rs)
+    pub plan: Option<Arc<crate::planting::Plan>>,
 }
 
 impl std::fmt::Debug for TerrainSplat {
@@ -153,6 +155,7 @@ impl TerrainSplat {
             tiles,
             cache: Mutex::new(Vec::new()),
             drawn: None,
+            plan: None,
         })
     }
 

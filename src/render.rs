@@ -3356,6 +3356,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
             .collect();
         crate::perf::time("cull setup", || crate::cull::Culler::build(&car, &meshes, &skip))
     });
+    // the free roam map's woods and grass (planting.rs)
+    let mut planting = culler.as_mut().and_then(|c| {
+        let t = car.track_env.as_ref()?.collision.as_ref()?.terrain.as_ref()?;
+        let (plan, ground) = (t.plan.clone()?, t.drawn.clone()?);
+        c.make_room(&device, &mut meshes, 12_288, &plan);
+        Some(crate::planting::Planting::new(plan, ground))
+    });
     // A lone car (no culler) sorts its opaque draws front to back.
     // EVOVIEW_NO_SORT=1 keeps load order, to compare.
     let mut draw_order = (!opts.start_fly && opts.playback.is_none()
@@ -5802,11 +5809,16 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                         }
                         if let Some(c) = culler.as_mut() {
+                            if let Some(p) = planting.as_mut() {
+                                c.plant(p.update(eye));
+                            }
                             c.update(&queue, &meshes, view_proj, eye, rh);
                             if let Some(t) = track.as_ref() {
                                 // EVOVIEW_CUT_ONCE=px: cutouts of a smaller mean radius in one pass
                                 let px = crate::envc::var("EVOVIEW_CUT_ONCE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(25.0);
-                                t.set_once((0..meshes.len()).map(|gi| c.mean_px(gi) < px));
+                                // (not the trees that grow: their cards stand many deep)
+                                t.set_once((0..meshes.len()).map(|gi| c.mean_px(gi) < px && !c.rings.iter().any(|r| r.0 as usize == gi && r.3)));
+                                t.set_rings(&c.rings);
                                 t.set_order(&meshes, crate::envc::var("EVOVIEW_OPAQUE_WHOLE").map_or(true, |v| v != "0"), &|gi| c.near(gi), &|gi| c.fades(gi));
                             }
                         }

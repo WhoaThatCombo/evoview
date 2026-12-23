@@ -322,6 +322,15 @@ fn heights(src: &Source, pages: &mut Pages, mip: usize, x: i32, z: i32, w: i32, 
     out
 }
 
+impl Source {
+    /// The splatmap at 1 m a texel (the level the game plants by): height x
+    /// 64 in 16 bits, the material in 6, bit 24 a hole, bit 25 kept clear of
+    /// plants, bit 31 nothing there.
+    pub fn texels_1m(&self, x: i32, z: i32, w: i32, h: i32) -> Vec<u32> {
+        heights(self, &mut Pages::default(), 1, x, z, w, h)
+    }
+}
+
 /// The photo's BC1 blocks over the same (all four a multiple of 4 texels).
 fn photo(src: &Source, pages: &mut Pages, mip: usize, x: i32, z: i32, w: i32, h: i32) -> Vec<u8> {
     let [_, _, r, s] = src.npot;

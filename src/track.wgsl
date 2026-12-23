@@ -2272,13 +2272,20 @@ fn fs_pre(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
             discard;
         }
     }
-    var ng = normalize(in.normal);
-    let keep_n = (u32(mat.extra.w) & 4u) != 0u;
-    if (!front && !keep_n) {
-        ng = -ng;
+    // the alpha alone, where that is all it takes (a road or a flipbook
+    // mixes its own)
+    var a = 1.0;
+    if (mat.splat.x > 8.5 || mat.flip.x > 0.5) {
+        var ng = normalize(in.normal);
+        let keep_n = (u32(mat.extra.w) & 4u) != 0u;
+        if (!front && !keep_n) {
+            ng = -ng;
+        }
+        a = surface(in, ng).alpha;
+    } else {
+        a = cut_alpha(in);
     }
-    let s = surface(in, ng);
-    if (mat.surf.w > 0.0 && cutout_drop(in.clip.xy, s.alpha)) {
+    if (mat.surf.w > 0.0 && cutout_drop(in.clip.xy, a)) {
         discard;
     }
     // (only alpha is written, if anything: "no cutout shaded here yet")
