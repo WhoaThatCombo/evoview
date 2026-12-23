@@ -353,11 +353,29 @@ pub fn load(folder: &str, layout: Option<&str>, evo: Option<&Path>) -> Result<Lo
     let t_masks = std::time::Instant::now();
     // ksMultilayer: AC1 SUMS the layers by the mask (r + g + b can be ~2 on
     // a road) in gamma space, track.wgsl averages them: the mask's mean sum
-    // to the power 2.2 scales the re-tint back up
+    // to the power 2.2 scales the re-tint back up. The fourth layer goes by
+    // the mask's alpha, which is 1 all over in a mask saved without one: the
+    // roads of Montreal, Monaco and Ebisu were black without it. ⚠ An alpha
+    // painted in patches is left out (its mean over Monza's grass, for the
+    // asphalt in it, made all of it glare)
     for m in materials.iter_mut() {
+        let fourth = m.slots.remove("ac1DetailA");
         if m.params.get("ac1MaskSum").copied().unwrap_or(0.0) > 0.5 {
-            if let Some(sum) = m.slots.get("SplatMap").and_then(|&i| textures.get(i)).and_then(|t| mean_rgba(t, &blob)) {
+            let mean = |i: Option<usize>| i.and_then(|i| textures.get(i)).and_then(|t| mean_rgba(t, &blob));
+            if let Some(sum) = mean(m.slots.get("SplatMap").copied()) {
                 let k = (sum[0] + sum[1] + sum[2]).clamp(1.0, 3.0);
+                // (its light beside the others', both in gamma space)
+                let light = |c: [f32; 4]| (c[0] + c[1] + c[2]) / 3.0;
+                let mut others = (0.0f32, 0.0f32);
+                for (l, w) in ["Red", "Green", "Blue"].iter().zip(sum) {
+                    if let Some(c) = mean(m.slots.get(&format!("{l}_BaseColorMap")).copied()) {
+                        others = (others.0 + w * light(c), others.1 + w);
+                    }
+                }
+                let k = match mean(fourth) {
+                    Some(c) if others.0 > 1e-3 && sum[3] > 0.9 => (k + sum[3] * light(c) * others.1 / others.0).min(4.0),
+                    _ => k,
+                };
                 if let Some(v) = m.params.get_mut("Detail_BaseColorMultiplier") {
                     *v = (*v * k.powf(2.2)).min(8.0);
                 }

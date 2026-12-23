@@ -2,6 +2,20 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 tracks: roads no longer black, no veil on the trees
+
+`src/ac1/material.rs`, `src/ac1/track.rs`, `src/ac1/trackdata.rs`. Found by
+loading every installed track once (80).
+
+- ksMultilayer's fourth layer counts where the mask's alpha is full: the roads
+  of Montreal, Monaco and Ebisu had half their light in AC1's gamma, a fifth
+  here. ⚠ An alpha painted in patches is still left out.
+- ksTree and ksGrass have no glint of the sun. Their normals point up, so toward
+  the sun a wall of trees was all grazing glare: a beige veil (Brands Hatch,
+  Spa, Deals Gap, the touge roads).
+- A model a track lists but does not have (marshals, a snow set) no longer keeps
+  the track from loading: fn_nurburgring, glensheil.
+
 ### The Eifel loads faster
 
 `src/load.rs`.

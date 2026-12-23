@@ -25,8 +25,8 @@
 //! | blend mode 1 / alpha tested | blendMode 1 (alpha) / 2 (cutout at ksAlphaRef) |
 //!
 //! Not mapped: damage and dirt maps, the tyre blur maps, the disc
-//! glow, emissive (ksEmissive), txDetailA (the fourth multilayer layer: drawn
-//! as the plain base where the mask's alpha is).
+//! glow, emissive (ksEmissive), txDetailA's pattern (the fourth multilayer
+//! layer: only its light, by the mask's alpha).
 
 use crate::asset::MaterialEntry;
 use rustyac_content::kn5::Material;
@@ -281,6 +281,10 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
                 // wrap on top made tufts and crowns a third brighter than
                 // the ground they stand on
                 params.insert("LightWrap".into(), 0.0);
+                // no glint of the sun: on a normal that points up, a card
+                // seen from the side toward it was all grazing glare, a
+                // beige veil over whole hillsides
+                params.insert("SpecularScale".into(), 0.0);
             }
             // ksTree takes no shadow (track.rs bit 8).
             // Not ksGrass: with the floor its tufts glowed in tree shade
@@ -368,8 +372,10 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
                     For::Car => 1.0,
                 };
                 params.insert("Detail_BaseColorMultiplier".into(), magic.powf(2.2) * over);
-                // x the mask's mean r + g + b (track.rs, once the mask is read)
+                // x the mask's mean r + g + b, and a for the fourth layer
+                // (track.rs, once the maps are read)
                 params.insert("ac1MaskSum".into(), 1.0);
+                bind(&mut slots, "txDetailA", "ac1DetailA");
             } else if prop(m, "useDetail").unwrap_or(0.0) > 0.5 || sh.contains("nmdetail") {
                 // a detail map multiplied over the base (AC1: where the base
                 // map's alpha is low): the Red layer alone at the detail

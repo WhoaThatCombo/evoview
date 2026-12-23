@@ -175,6 +175,12 @@ fn load_uncached(name: &str) -> Result<Track, String> {
     let mut meshes = 0usize;
     let mut tri_mesh: Vec<(usize, Arc<str>)> = Vec::new();
     for m in &files.models {
+        // (listed but not installed, marshals or a snow set: the look goes
+        // without it too, track.rs)
+        if !m.file.is_file() {
+            notes.push(format!("{} is missing", m.file.display()));
+            continue;
+        }
         let kn5 = super::kn5dec::open(&m.file, false)?;
         let mut rd = kn5.reader().map_err(|e| format!("{}: {e}", m.file.display()))?;
         for node in &kn5.nodes {
