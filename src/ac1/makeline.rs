@@ -22,6 +22,8 @@ use super::fastlane::{self, AiLine};
 use super::trackdata::Track;
 use crate::trackdrive::Ground;
 use glam::{Vec2, Vec3};
+use rustyac_content::kn5::Matrix;
+use rustyac_content::track_files::TrackFiles;
 use std::collections::HashMap;
 
 /// The share of the road reached that may lie away from the line.
@@ -48,8 +50,8 @@ fn wall(g: &Ground, a: Vec3, b: Vec3) -> bool {
     g.wall_across(a, b, y + 0.35, y + 1.0)
 }
 
-/// The line, and what it was made from.
-pub fn make(t: &Track) -> Option<(AiLine, String)> {
+/// The line, what it was made from, and the timing gates that go with it.
+pub fn make(t: &Track) -> Option<(AiLine, String, Vec<(String, Matrix)>)> {
     if crate::envc::var("EVOVIEW_AC1_MAKE_LINE").is_ok_and(|v| v == "0") {
         return None;
     }
@@ -62,18 +64,34 @@ pub fn make(t: &Track) -> Option<(AiLine, String)> {
     let g = Ground::new(&t.collision(), &t.defs);
     if let Some((from, l)) = shared(t, &g, others) {
         let n = l.points.len();
-        return Some((l, format!("no ai/fast_lane.ai: the line of layout {from} ({n} points; its road is this one's), {:.1} s", t0.elapsed().as_secs_f32())));
+        return Some((l, format!("no ai/fast_lane.ai: the line of layout {from} ({n} points; its road is this one's), {:.1} s", t0.elapsed().as_secs_f32()), if gates.is_empty() { gates_of(t, &from) } else { Vec::new() }));
     }
     match follow(t, &g, &gates) {
         Ok(l) => {
             let len: f32 = l.points.windows(2).map(|w| w[0].distance(w[1])).sum();
-            Some((l, format!("no ai/fast_lane.ai: a line made from the road's own surface, {len:.0} m, {:.1} s", t0.elapsed().as_secs_f32())))
+            Some((l, format!("no ai/fast_lane.ai: a line made from the road's own surface, {len:.0} m, {:.1} s", t0.elapsed().as_secs_f32()), Vec::new()))
         }
         Err(e) => {
             println!("ac1 track: no line made from the road: {e}");
             None
         }
     }
+}
+
+/// The timing gates of layout `from`: nodes of the models only it has.
+fn gates_of(t: &Track, from: &str) -> Vec<(String, Matrix)> {
+    let Ok(f) = TrackFiles::find_lenient(&t.files.folder, from) else { return Vec::new() };
+    let mut out = Vec::new();
+    for m in f.models.iter().filter(|m| m.file.is_file() && !t.files.models.iter().any(|o| o.file == m.file)) {
+        let Ok(k) = super::kn5dec::open(&m.file, false) else { continue };
+        for n in &k.nodes {
+            let nm = n.name.game_text();
+            if ["AC_AB_", "AC_TIME_", "AC_OPEN_FINISH"].iter().any(|p| nm.starts_with(p)) && t.helper(nm).is_none() {
+                out.push((nm.to_string(), n.matrix));
+            }
+        }
+    }
+    out
 }
 
 /// The lines of the track's other layouts, by layout name.

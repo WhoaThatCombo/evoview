@@ -248,7 +248,11 @@ fn load_uncached(name: &str) -> Result<Track, String> {
     let pit_line = read_ai("pit_lane.ai");
     let mut t = Track { name: name.to_string(), layout, files, collision: c, defs, helpers, line, pit_line, notes };
     if t.line.is_none() {
-        let made = super::makeline::make(&t);
+        let mut made = super::makeline::make(&t);
+        if let Some(m) = made.as_mut() {
+            // the other layout's timing gates with its line
+            t.helpers.append(&mut m.2);
+        }
         t.notes.push(made.as_ref().map_or_else(|| "no ai/fast_lane.ai: no racing line (no AI, laps from the timing gates only)".into(), |m| m.1.clone()));
         t.line = made.map(|m| m.0);
     } else if let Some(l) = super::makeline::trim(&t) {
@@ -543,9 +547,41 @@ impl Track {
         }
     }
 
+    /// A pair of AC1's gate nodes, <name>_L and <name>_R.
+    fn gate(&self, name: &str) -> Option<(Vec3, Vec3)> {
+        let p = |s: &str| self.helper(&format!("{name}_{s}")).map(|m| Vec3::new(m[3][0], m[3][1], m[3][2]));
+        Some((p("L")?, p("R")?))
+    }
+
+    /// The timing of a road that is no lap: AC_AB_START to AC_AB_FINISH, or a
+    /// drag strip's AC_OPEN_FINISH; without a start gate from the first start
+    /// place on the line.
+    fn stage(&self) -> Option<crate::laps::TimingTrack> {
+        let line = self.racing_line();
+        let c = crate::laps::Poly::open(line.clone())?;
+        // where the line goes through the gate (a gate narrower than the road:
+        // where it passes its middle)
+        let at = |g: (Vec3, Vec3)| c.crossing(g.0, g.1).or_else(|| {
+            let m = (g.0 + g.1) * 0.5;
+            let p = c.project(m, None);
+            (p.lat.abs() < 15.0).then_some(p.s)
+        });
+        let start = self.gate("AC_AB_START").and_then(at).or_else(|| {
+            let s = ["START", "HOTLAP_START"].iter().find_map(|s| self.spawns(s).first().copied())?;
+            let p = c.project(s.0, None);
+            (p.lat.abs() < 15.0 && p.s < c.len * 0.25).then_some(p.s + 5.0)
+        });
+        let finish = ["AC_AB_FINISH", "AC_OPEN_FINISH"].iter().find_map(|n| self.gate(n)).and_then(at);
+        let splits: Vec<f32> = self.gates().into_iter().filter_map(at).collect();
+        crate::laps::TimingTrack::stage(line, start, finish, &splits, format!("{}: ", self.name), self.layout.clone())
+    }
+
     /// laps.rs's TimingTrack: the racing line as the centre, AC_TIME_0 the
     /// line, AC_TIME_1 / _2 the sector ends (as many sectors as gates).
     pub fn timing(&self) -> Option<crate::laps::TimingTrack> {
+        if crate::trackdrive::open_line(&self.racing_line()) {
+            return self.stage();
+        }
         let center = crate::laps::Poly::new(self.racing_line())?;
         let len = center.len;
         let gates = self.gates();
@@ -565,7 +601,7 @@ impl Track {
             }
             n => (s_of(&gates[0]), [len / 3.0, len * 2.0 / 3.0], format!("finish = AC_TIME_0; {n} gate(s), sectors = thirds")),
         };
-        Some(crate::laps::TimingTrack { center, limits: None, start, sectors, source: format!("{} ({src})", self.name), layout: self.layout.clone() })
+        Some(crate::laps::TimingTrack { center, limits: None, start, sectors, source: format!("{} ({src})", self.name), layout: self.layout.clone(), stage: None })
     }
 }
 

@@ -1806,7 +1806,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     // online always: without a Race nothing sent our car or drew a late
     // joiner (EVOVIEW_MP_SPARE=0 on an empty server: parked in the pit box)
     let mut race = (!ai_cars.is_empty() || mp.is_some()).then(|| {
-        let grid = pits::PitLane::load(pkg, track).map(|l| l.grid).unwrap_or_default();
+        let (grid, places) = pits::PitLane::load(pkg, track).map(|l| (l.grid, l.pits)).unwrap_or_default();
         // a track with no AI racing line (touge mods, some new tracks): the
         // timing centre line, then the grid, so nothing divides by zero
         let mut line = trackdrive::racing_line(pkg, track);
@@ -1822,7 +1822,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
         if line.len() < 2 {
             line = vec![glam::Vec3::ZERO, glam::Vec3::new(0.0, 0.0, 1000.0)];
         }
-        let mut r = race::Race::new(line, ai_cars, &grid, &mut td);
+        let mut r = race::Race::new(line, ai_cars, &grid, laps.as_ref().and_then(|l| l.track.stage_ends()), places, &mut td);
         r.net = mp.is_some();
         // the opponents on the game's AI driver (aidrv.rs); EVOVIEW_AI=line:
         // evoview's line driver

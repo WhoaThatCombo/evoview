@@ -2,6 +2,28 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Hill roads are timed from start to finish, and races there end
+
+`src/laps.rs`, `src/race.rs`, `src/ac1/trackdata.rs`, `src/ac1/makeline.rs`.
+
+A road that is no lap (a touge, a hill climb, a drag strip) had a lap clock that
+never came round and a race that never ended.
+
+- The clock runs from the track's own AC_AB_START gate to AC_AB_FINISH (a drag
+  strip: AC_OPEN_FINISH), three sectors on the way, once; back at the start it
+  runs again. A layout that borrows its line borrows that layout's gates. With no
+  gates: from 100 m up the line to 60 m before its end. Stood just past the
+  start, the clock waits for the car to move.
+- The best runs are kept per car, track and layout like laps, with the live
+  delta. The panel says Run, Not started, Finished.
+- A race runs from the lights to the finish gate: the order is by time, the
+  board shows the gaps in seconds and stays up as Result when you are in. The
+  opponents that are in go to pit places (the road's end would fill up). It is
+  over when all are in, or two minutes after the winner.
+- The grid stands behind the start gate, as far as there is road.
+- ⚠ A race's time counts from the lights, so it is some seconds slower than a
+  run from a rolling start; both are kept in one list.
+
 ### AC1 tracks: roads no longer black, no veil on the trees
 
 `src/ac1/material.rs`, `src/ac1/track.rs`, `src/ac1/trackdata.rs`. Found by

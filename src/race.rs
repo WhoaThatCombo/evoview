@@ -61,6 +61,8 @@ pub struct Line {
     room: Vec<f32>,
     /// a road from one place to another, not a lap (trackdrive open_line)
     open: bool,
+    /// the metres along it of an open road's start
+    from: f32,
 }
 
 impl Line {
@@ -73,7 +75,7 @@ impl Line {
         let len = if n > 1 { cum[n - 1] + pts[n - 1].distance(pts[0]) } else { 1.0 };
         let open = crate::trackdrive::open_line(&pts);
         let len = if open { cum[n - 1] } else { len };
-        let mut l = Line { pts, cum, len: len.max(1.0), room: Vec::new(), open };
+        let mut l = Line { pts, cum, len: len.max(1.0), room: Vec::new(), open, from: 0.0 };
         if n > 8 {
             l.room = (0..n).map(|i| {
                 let (a, b) = (l.walk(i, -15.0), l.walk(i, 15.0));
@@ -203,6 +205,8 @@ pub struct Ai {
     /// the game AI's records of the other cars (racecraft.rs), by car (0
     /// the player)
     recs: Vec<crate::racecraft::Rec>,
+    /// over a stage's finish and out of the way in its pit place
+    parked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -256,6 +260,14 @@ pub struct Race {
     pub net: bool,
     /// an evonet server's session on the HUD (netrace.rs)
     pub net_hud: Option<NetHud>,
+    /// a road that is no lap: the metres along the line of its finish
+    finish: Option<f32>,
+    /// each car's time from the lights to the finish (0 the player)
+    done: Vec<Option<f32>>,
+    /// where the cars that are done go: the pit places
+    parks: Vec<crate::pits::Spot>,
+    /// the results are out: everyone is in, or two minutes after the winner
+    pub over: bool,
 }
 
 /// What an evonet session shows (netrace.rs fills it, draw_hud draws it).
@@ -291,8 +303,13 @@ fn hash01(i: usize, salt: u32) -> f32 {
 impl Race {
     /// `cars`: one TrackDrive per opponent with its render slot / instance.
     /// Places everyone (the player too) on the grid or in the formation.
-    pub fn new(line: Vec<Vec3>, cars: Vec<(TrackDrive, usize, usize)>, grid: &[crate::pits::Spot], player: &mut TrackDrive) -> Race {
-        let line = Line::new(line);
+    /// `stage`: a hill road's start and finish (laps.rs).
+    pub fn new(line: Vec<Vec3>, cars: Vec<(TrackDrive, usize, usize)>, grid: &[crate::pits::Spot], stage: Option<(Vec3, Vec3)>, parks: Vec<crate::pits::Spot>, player: &mut TrackDrive) -> Race {
+        let mut line = Line::new(line);
+        let finish = stage.filter(|_| line.open).map(|(a, b)| {
+            line.from = line.cum[line.nearest(a, 0)];
+            line.cum[line.nearest(b, line.pts.len() - 1)]
+        });
         let start = match crate::envc::var("EVOVIEW_AI_START").as_deref() {
             Ok("rolling") => Start::Rolling,
             Ok("flying") => Start::Flying,
@@ -315,7 +332,7 @@ impl Race {
             let base_off = (hash01(i, 3) - 0.5) * 1.2 * vary;
             drv.offset = base_off;
             drv.offset_target = base_off;
-            Ai { td, drv, name: NAMES[i % NAMES.len()], slot, inst, base_off, pass: None, slow: 0.0, best: f32::MIN, far: 0.0, ctl: Controls::default(), owed: 0.0, smoke: 0.0, recs: Vec::new() }
+            Ai { td, drv, name: NAMES[i % NAMES.len()], slot, inst, base_off, pass: None, slow: 0.0, best: f32::MIN, far: 0.0, ctl: Controls::default(), owed: 0.0, smoke: 0.0, recs: Vec::new(), parked: false }
         }).collect();
         // the player's slot on the grid, 0-based (default: the middle)
         let pp = crate::envc::var("EVOVIEW_AI_GRID_POS").ok().and_then(|v| v.parse::<usize>().ok())
@@ -379,6 +396,10 @@ impl Race {
             radar: None,
             net: false,
             net_hud: None,
+            finish,
+            done: vec![None; n + 1],
+            parks,
+            over: false,
         }
     }
 
@@ -409,11 +430,13 @@ impl Race {
         }
         let np = line.pts.len();
         if line.open {
-            // a road that is no lap (a touge): nothing lies behind its start
-            // (behind it was its END, 5 km off, the whole field there). In
-            // two columns up from the start, the first car furthest on
+            // a road that is no lap (a touge): nothing lies behind the line's
+            // first point (behind it was its END, 5 km off, the whole field
+            // there). In two columns behind the start, as far as there is
+            // road, else up from the line's first point
+            let first = (line.from - 6.0 - 8.0 * (n - 1) as f32).max(10.0);
             return (0..n).map(|k| {
-                let j = line.walk(0, 10.0 + 8.0 * (n - 1 - k) as f32);
+                let j = line.walk(0, first + 8.0 * (n - 1 - k) as f32);
                 let side = if k % 2 == 0 { 1.5 } else { -1.5 };
                 let d = line.pts[(j + 3) % np] - line.pts[j];
                 (line.pts[j] + line.left(j) * side, d.x.atan2(d.z))
@@ -467,7 +490,7 @@ impl Race {
         let p = Progress::start(&self.line, td.pos);
         let drv = LineDriver::new(self.line.pts.clone());
         self.ai.push(Ai { td, drv, name: NAMES[i % NAMES.len()], slot, inst, base_off: 0.0, pass: None, slow: 0.0,
-                          best: f32::MIN, far: 0.0, ctl: Controls::default(), owed: 0.0, smoke: 0.0, recs: Vec::new() });
+                          best: f32::MIN, far: 0.0, ctl: Controls::default(), owed: 0.0, smoke: 0.0, recs: Vec::new(), parked: false });
         self.prog.push(p);
         i
     }
@@ -526,11 +549,53 @@ impl Race {
     }
 
     /// Positions in race order: (car, laps done + fraction of this one);
-    /// car 0 is the player, k the AI `ai[k - 1]`. For the leaderboard.
+    /// car 0 is the player, k the AI `ai[k - 1]`. For the leaderboard. Cars
+    /// over a stage's finish first, by their time, at 1.
     pub fn race_order(&self) -> Vec<(usize, f32)> {
-        let mut v: Vec<(usize, f32)> = self.prog.iter().enumerate().map(|(i, p)| (i, p.value(&self.line))).collect();
-        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let done = |i: usize| self.done.get(i).copied().flatten();
+        let mut v: Vec<(usize, f32)> = self.prog.iter().enumerate().map(|(i, p)| (i, if done(i).is_some() { 1.0 } else { p.value(&self.line) })).collect();
+        v.sort_by(|a, b| match (done(a.0), done(b.0)) {
+            (Some(x), Some(y)) => x.total_cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            _ => b.1.total_cmp(&a.1),
+        });
         v
+    }
+
+    /// Car k's time over a stage's finish, from the lights.
+    pub fn done(&self, k: usize) -> Option<f32> {
+        self.done.get(k).copied().flatten()
+    }
+
+    /// The cars over a stage's finish: their times, the AI cars to their pit
+    /// places once they have slowed (they would block the road's end, 25 m
+    /// long at Deals Gap), and the results when all are in.
+    fn stage_step(&mut self) {
+        let (Some(f), Some(go)) = (self.finish, self.go) else { return };
+        for k in 0..self.prog.len() {
+            if self.done[k].is_none() && self.line.cum[self.prog[k].i] >= f {
+                self.done[k] = Some(self.t - go);
+                println!("race: {} finishes P{} in {}", self.name(k), self.done.iter().flatten().count(), crate::laps::fmt(self.t - go, 3));
+            }
+        }
+        for k in 0..self.ai.len() {
+            let a = &mut self.ai[k];
+            if self.done[k + 1].is_some() && !a.parked && (a.td.vx < 8.0 || self.line.cum[self.prog[k + 1].i] > self.line.len - 30.0) {
+                // (from the last place: the first ones are the player's)
+                if let Some(s) = self.parks.len().checked_sub(k + 1).filter(|i| *i > 0).map(|i| self.parks[i]) {
+                    a.td.place_from(s.pos, s.yaw, 2.0);
+                    a.parked = true;
+                }
+            }
+        }
+        let first = self.done.iter().flatten().fold(f32::MAX, |a, &b| a.min(b));
+        if !self.over && (self.done.iter().all(|d| d.is_some()) || self.t - go > first + 120.0) {
+            self.over = true;
+            for (i, (k, v)) in self.race_order().into_iter().enumerate() {
+                println!("RESULT P{} {} {}", i + 1, self.name(k), self.done[k].map_or(format!("not in ({:.0} %)", v * 100.0), |t| crate::laps::fmt(t, 3)));
+            }
+        }
     }
 
     /// Car k's name ("You" for the player).
@@ -571,6 +636,10 @@ impl Race {
         self.tick = self.tick.wrapping_add(1);
         let (far2, tick, ppos) = (self.far_m.map(|m| m * m), self.tick as usize, player.pos);
         let work = |k: usize, a: &mut Ai| {
+            if a.parked {
+                a.ctl = Controls { handbrake: true, ..Default::default() };
+                return;
+            }
             // a far car's off frame (half of them each frame)
             let dt = dt + std::mem::take(&mut a.owed);
             if far2.map_or(false, |f| (k + tick) % 2 == 1 && a.td.pos.distance_squared(ppos) > f) {
@@ -640,6 +709,7 @@ impl Race {
             for (k, a) in self.ai.iter().enumerate() {
                 self.prog[k + 1].update(&self.line, a.td.pos);
             }
+            self.stage_step();
         }
         let _t = scope(Id::Unstick);
         self.unstick(player, dt);
@@ -785,8 +855,12 @@ impl Race {
         for k in 0..self.ai.len() {
             let m = self.prog[k + 1].value(&self.line) * self.line.len;
             let a = &mut self.ai[k];
+            if a.parked {
+                continue;
+            }
             // (at the end of a road that is no lap they stand, in a queue)
-            if m > a.best + 5.0 || self.line.open && m > self.line.len - 200.0 {
+            let arrived = self.line.open && (self.finish.is_none() || self.done[k + 1].is_some()) && m > self.line.len - 200.0;
+            if m > a.best + 5.0 || arrived {
                 a.best = m;
                 a.slow = 0.0;
             } else {
