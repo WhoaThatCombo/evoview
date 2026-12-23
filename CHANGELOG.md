@@ -2,6 +2,14 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The clouds are drawn every other frame
+
+`src/track.rs`, `src/track.wgsl`.
+
+- Their panorama was gone over every frame for a deck that drifts a texel or
+  so a second: 0.47 ms less a frame. Its noise counts the frames it is drawn
+  in, so the clouds are as smooth as before. EVOVIEW_PANO_REST=0: every frame.
+
 ### Hidden scenery is found hidden before it is shaded
 
 `src/track.rs`, `src/cull.rs`, `src/render.rs`.

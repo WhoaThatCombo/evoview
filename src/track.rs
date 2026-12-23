@@ -1246,6 +1246,8 @@ pub struct SkyPano {
     pub cloud_hist: wgpu::TextureView,
     sun: Shared<glam::Vec3>,
     frames: Shared<u32>,
+    /// `pano_turn` of this frame
+    turn: Shared<(bool, u32)>,
     /// what the clear sky now held was drawn from (`sky_inputs`)
     sky_from: Shared<Option<([[f32; 4]; 8], [[f32; 4]; 4])>>,
 }
@@ -1272,6 +1274,18 @@ impl<T: Copy> Shared<T> {
 }
 
 pub const PANO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// The cloud panorama on frame `n`: (does it rest?, its own count). It rests
+/// every other frame: its clouds drift a texel or so a second. The count goes
+/// on only when it draws (cloud_frame in track.wgsl): by the frame's number a
+/// texel saw half the steps of the noise it averages, and the clouds' edges
+/// came out dotted. EVOVIEW_PANO_REST=0: drawn every frame, as before.
+fn pano_turn(n: u32) -> (bool, u32) {
+    if crate::envc::var("EVOVIEW_PANO_REST").map_or(false, |v| v == "0") {
+        return (false, n % 4096);
+    }
+    (n % 2 == 1, n / 2 % 4096)
+}
 
 impl FrameUniform {
     /// Everything fs_sky_atm (track.wgsl sky_physical) reads of the frame.
@@ -1323,6 +1337,7 @@ impl SkyPano {
             cloud_hist_tex,
             sun: Shared::new(glam::Vec3::ZERO),
             frames: Shared::new(0),
+            turn: Shared::new((false, 0)),
             sky_from: Shared::new(None),
         }
     }
@@ -4530,7 +4545,13 @@ impl TrackRender {
                 let d = if timed { crate::sky::now().sun } else { self.sun_dir };
                 crate::skyamb::rows(d, crate::rain::cover())
             },
-            amb_night: [if timed { sky[3][3] } else { 0.0 }, self.night_iv[0], self.night_iv[1], 0.0],
+            // w: the cloud panorama's own count (cloud_frame)
+            amb_night: [if timed { sky[3][3] } else { 0.0 }, self.night_iv[0], self.night_iv[1], {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let t = pano_turn(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                self.pano.turn.set(t);
+                t.1 as f32
+            }],
             high_sun: if timed {
                 [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(crate::sky::now().sun, m, crate::rain::cover()))
             } else {
@@ -4926,8 +4947,9 @@ impl TrackRender {
         let from = self.last_frame.get().map(|u| u.sky_inputs());
         let kept = pn.sky_from.replace(from) == from && from.is_some()
             && crate::envc::var("EVOVIEW_SKY_KEEP").map_or(true, |v| v != "0");
+        let rests = self.last_frame.get().map_or(false, |u| u.atm2[0] < 1.0 && pn.turn.get().0);
         for (k, (pipe, view, a, b, w, h, load)) in passes.into_iter().enumerate() {
-            if k == 0 && kept {
+            if k == 0 && kept || k == 1 && rests {
                 continue;
             }
             {
@@ -5033,6 +5055,13 @@ mod tests {
             params: params.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             colors: colors.iter().map(|(k, v)| (k.to_string(), v.to_vec())).collect(),
         }
+    }
+
+    #[test]
+    fn a_resting_panorama_misses_no_step() {
+        // the counts it is drawn with are every number in turn, as before
+        let drawn: Vec<u32> = (0..256).map(pano_turn).filter(|t| !t.0).map(|t| t.1).collect();
+        assert_eq!(drawn, (0..128).collect::<Vec<_>>());
     }
 
     #[test]
