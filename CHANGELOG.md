@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Lamps, signs and windows of the tracks light up
+
+`src/track.rs`, `src/track.wgsl`.
+
+- A track material's glow is the game's: its emissive map or colour (or its
+  base colour where the map masks it), times its intensity, in the scene's
+  own light by day and night. Most are 0.01 to 0.05: nothing by day, a lit
+  window under the night's exposure. It was one strength by eye without the
+  maps, dimmed at night: Imola's pit lights were dark. ⚠ The splat layers'
+  own emission (15 materials) is not read.
+
+
 ### Metal and coloured props on the tracks
 
 `src/track.rs`, `src/track.wgsl`.

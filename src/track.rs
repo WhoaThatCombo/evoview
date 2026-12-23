@@ -1451,6 +1451,13 @@ pub struct TrackMatUniform {
     /// props' Pigment: z Pigment_BaseColorIntensity (0 = off), w 1 = a mask
     /// map (in the opacity slot)
     pub maps: [f32; 4],
+    /// The base's emission: x bits (1 map, 2 the base colour masked by its
+    /// red, 4 the map x the colour, 8 vertex mask, 16 Detail adds it again,
+    /// 32 through the finished colour instead), y Detail_EmissiveIntensity,
+    /// z the vertex mask's strength, w its channel
+    pub emit: [f32; 4],
+    /// xy the emissive map's UV scale, z its channel
+    pub emit_uv: [f32; 4],
 }
 
 /// DynamicTrack's Wetness_* / Water_* for track.wgsl road_wet: 0 porosity,
@@ -1851,6 +1858,8 @@ impl TrackMatUniform {
             p("Vertex_AmbientOcclusionOffset", 0.0),
             p("Vertex_AmbientOcclusionChannel", 3.0),
         ];
+        let own_glow = p("ac1", 0.0) < 0.5 && (shader.starts_with("uber") && !shader.contains("vehicle")
+            || shader.starts_with("default") || shader == "retroreflective");
         let ec = m.color(&["Base_EmissiveColor", "EmissiveColor"], [0.0, 0.0, 0.0, 0.0]);
         let ei = p("Base_EmissiveIntensity", p("EmissiveIntensity", 0.0));
         if file.contains("emissive") && ei <= 0.0 {
@@ -1878,6 +1887,33 @@ impl TrackMatUniform {
             || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface" | "crossimpostor" | "impostor"));
         // (ac1) the texture itself glows: w 1 at night, 2 by day as well;
         // + 2: where the roughness map's alpha says
+        // The game's sum (lift 0392e150, SPEC_uber 4): colour or map x
+        // intensity in the scene's own light, day and night alike. Most are
+        // 0.01 to 0.05: nothing by day, a lit window under the night's
+        // exposure. ⚠ It was 0.08 for all of them, without the maps, dimmed
+        // at night. ⚠ Layers' own emission is not read.
+        if own_glow {
+            let on = |a: &str, b: &str| p(a, p(b, 0.0)) > 0.5;
+            let ei = p("Base_EmissiveIntensity", p("EmissiveIntensity", p("Emissive_Intensity", 0.0))).max(0.0);
+            let vm = p("Vertex_UseVertexEmissiveMask", 0.0) > 0.5;
+            let det = p("Detail_Enable", 0.0) > 0.5 && p("Detail_Emissive", 0.0) > 0.5;
+            let bits = (on("Base_HasEmissiveMap", "HasEmissiveMap") as u32)
+                | (on("Base_EmissiveIsBaseColorAndEmissiveMapMasks", "Emissive_UseBaseColorAsEmissive") as u32) << 1
+                | (on("Modulation_BaseEmissive", "Modulation_Emissive") as u32) << 2
+                | (vm as u32) << 3
+                | (det as u32) << 4
+                | ((det && p("Detail_EmissiveUseAsMask", 0.0) > 0.5) as u32) << 5;
+            let di = p("Detail_EmissiveIntensity", 0.0);
+            u.emit = [bits as f32, if di > 0.0 { di } else { 1.0 }, p("Vertex_EmissiveMaskIntensity", 0.0), p("Vertex_EmissiveMaskChannel", 3.0)];
+            u.emit_uv = if p("Base_CustomEmissiveUV", 0.0) > 0.5 {
+                let s = v2(m, "Base_UVscaleEmissive", [1.0, 1.0]);
+                [s[0], s[1], p("Base_UVchannelEmissive", 0.0), 0.0]
+            } else {
+                [u.base_uv[0], u.base_uv[1], u.base_uv[2], 0.0]
+            };
+            // w -2: this way, rgb the colour x the intensity
+            u.emissive = if ei > 0.0 { [ec[0], ec[1], ec[2], -2.0 - ei] } else { [0.0; 4] };
+        }
         if let Some(g) = m.colors.get("ac1Glow") {
             u.emissive = [g[0], g[1], g[2], g[3]];
         }
@@ -2888,7 +2924,7 @@ impl TrackRender {
                 count: None,
             },
         ];
-        for b in 2..=18 {
+        for b in 2..=19 {
             mat_entries.push(tex_entry(b, wgpu::TextureViewDimension::D2));
         }
         crate::perf::vram_note("track: bones");
@@ -3455,6 +3491,12 @@ impl TrackRender {
                 get(m.slot(&["Base_MetalnessMap", "MetalnessMap"]), false)
             } else { None };
             u.maps[0] = metal_view.is_some() as u32 as f32;
+            let emis_view = if u.emissive[3] < -1.5 && (u.emit[0] as u32 & 1) != 0 {
+                get(m.slot(&["Base_EmissiveMap", "EmissiveMap"]), true)
+            } else { None };
+            if emis_view.is_none() && u.emissive[3] < -1.5 {
+                u.emit[0] = (u.emit[0] as u32 & !5) as f32;
+            }
             let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&m.file),
                 contents: bytemuck::bytes_of(&u),
@@ -3468,13 +3510,14 @@ impl TrackRender {
             };
             // Raw pointers only to dodge borrowck on the Rc clones above; every
             // view outlives this call (they live in `cache` or are locals).
-            let views: [*const wgpu::TextureView; 17] = [
+            let views: [*const wgpu::TextureView; 18] = [
                 view(&base, &white), view(&base_n, &flat), view(&base_r, &white),
                 view(&splat, &black), view(&red, &white), view(&red_n, &flat),
                 view(&green, &white), view(&green_n, &flat), view(&blue, &white),
                 view(&blue_n, &flat), view(&detail, &white), view(&opacity, &white),
                 view(&ao_view, &white), view(&red_m, &white), view(&green_m, &white),
                 view(&blue_m, &white), view(&metal_view, &black),
+                view(&emis_view, &white),
             ];
             let mut entries = vec![
                 wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },

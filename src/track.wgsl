@@ -184,6 +184,9 @@ struct TrackMat {
     // z a prop's colour variant strength, w its mask map (track.rs)
     metal: vec4<f32>,
     maps: vec4<f32>,
+    // the base's emission (track.rs TrackMatUniform.emit)
+    emit: vec4<f32>,
+    emit_uv: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -242,6 +245,7 @@ struct TrackMat {
 @group(1) @binding(16) var t_green_m: texture_2d<f32>;
 @group(1) @binding(17) var t_blue_m: texture_2d<f32>;
 @group(1) @binding(18) var t_metal: texture_2d<f32>;
+@group(1) @binding(19) var t_emis: texture_2d<f32>;
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -1925,6 +1929,32 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     return s;
 }
 
+/// What a material gives off, in the scene's own light (track.rs
+/// TrackMatUniform.emit); `albedo` its finished colour.
+fn emission(in: VsOut, s: Surface, albedo: vec3<f32>) -> vec3<f32> {
+    let bits = u32(mat.emit.x + 0.5);
+    let ei = -2.0 - mat.emissive.w;
+    var e = mat.emissive.rgb;
+    let t = textureSample(t_emis, s_wrap, uv_for(mat.emit_uv.z, in) * mat.emit_uv.xy).rgb;
+    if ((bits & 2u) != 0u) {
+        e = s.base_col * select(1.0, t.r, (bits & 1u) != 0u);
+    } else if ((bits & 1u) != 0u) {
+        e = t * select(vec3<f32>(1.0), mat.emissive.rgb, (bits & 4u) != 0u);
+    }
+    e *= ei;
+    var o = e * s.base_w;
+    if ((bits & 32u) != 0u) {
+        o = e * mat.emit.y * albedo;
+    } else if ((bits & 16u) != 0u) {
+        o += e * mat.emit.y;
+    }
+    if ((bits & 8u) != 0u) {
+        let c = i32(mat.emit.w + 0.5);
+        o *= mat.emit.z * select(select(select(in.color.a, in.color.b, c == 2), in.color.g, c == 1), in.color.r, c == 0);
+    }
+    return max(o, vec3<f32>(0.0));
+}
+
 // ------------------------------------------------------------- shading ----
 
 fn ggx(n_dot_h: f32, a: f32) -> f32 {
@@ -2559,7 +2589,9 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         // its unit at what the sun makes of the texel by day, at night less:
         // lit windows, not white walls)
         var glow = mat.emissive.rgb * frame.debug.w;
-        if (mat.emissive.w < -0.5) {
+        if (mat.emissive.w < -1.5) {
+            glow = emission(in, s, full);
+        } else if (mat.emissive.w < -0.5) {
             glow *= s.base_w;
         }
         if (mat.emissive.w > 0.5) {
