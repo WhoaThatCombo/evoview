@@ -2,6 +2,27 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The T-180s race: 13 of the 14 lap Monza and Imola without leaving the road
+
+`src/aislide.rs`, `src/aidrv.rs`, `src/ac1/ai.rs`.
+
+- The AI took their speed along the nose, which cornering 30 degrees sideways
+  is an eighth short, looked 300 m ahead for a corner to brake for, and planned
+  on downforce that grows with the speed's square: 6.8 g at 300 km/h, where
+  they hold 5.
+- It drives them by what they do on a pad: the wheel asks for a sideways g on
+  the path, as much as the line's bend and the way back to it need, the nose is
+  damped and kept within 28 degrees, and throttle and brakes get what the
+  corner leaves.
+- ⚠ No faster than 290 km/h: past 320 the push to the ground is more than some
+  cars' springs carry, and they are thrown off the road.
+- On the Nordschleife most spin once to three times in two minutes, over its
+  bumps.
+- The Talon goes round by itself with the wheel on. It drives carefully and
+  still spins once a lap in Monza's last corner.
+- Only cars whose script steers their wheels; every other car drives as before,
+  to the last digit.
+
 ### The game's own numbers for the rain spray, to choose
 
 `src/fxdata.rs`, `src/particles.rs`. Off by default: `EVOVIEW_SPRAY_DATA=1`

@@ -164,6 +164,23 @@ pub fn holds(p: &crate::carphys::Physics, a: &crate::lapsim::AeroSet, name: &str
     Some([g(80.0)?, g(160.0)?, (100.0f32 / 3.6).powi(2) / (2.0 * d.max(5.0)) / 9.81])
 }
 
+/// Does a car its script steers (a T-180) go round with a fifth of the wheel
+/// on at 160 km/h? The Talon does; the others settle into a slide.
+pub fn goes_round(p: &crate::carphys::Physics, a: &crate::lapsim::AeroSet, name: &str) -> Option<bool> {
+    let s = Subject { centres: p.ac1.as_ref()?.anchors, p: p.clone(), aero: a.0, maps: a.1.clone(), drs: a.3, info: String::new() };
+    let ground = Arc::new(crate::rigcar::flat_pad());
+    let (mut rc, mut acc) = (built(&s, name, &ground).ok()?, 0.0);
+    rc.roll(160.0 / 3.6);
+    for k in 0..240 {
+        let on = ((160.0 - rc.speed() * 3.6) * 0.1 + 0.1).clamp(0.0, 1.0);
+        rc.step(&Controls { analog: true, throttle: on, steer: if k < 50 { 0.0 } else { 0.2 }, ..Default::default() }, DT, &ground, &mut acc);
+        if !finite(&rc) || rc.v.angle_between(rc.forward()) > 45f32.to_radians() {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 fn car(s: &Subject, name: &str, ground: &Arc<Ground>) -> Result<(Run, String), String> {
     let (p, info) = (&s.p, s.info.clone());
     let mk = || built(s, name, ground);

@@ -40,8 +40,27 @@ fn hints(mass: f32, brakes: f32, k: [f32; 3], held: [f32; 3]) -> CarAi {
     CarAi { lat_lo: lo, lat_hi: lat(100.0), brake_g: brake / 1.05, front_slip, rear_slip, lat_curve: curve(&lat, 0.89), brake_curve: curve(&slow, 0.63), ..CarAi::fallback() }
 }
 
+/// The same for a car whose script steers its wheels (a T-180). Its corners
+/// are not this file's pad's: see aislide.rs.
+fn hints_sliding(loose: bool) -> CarAi {
+    let k = crate::aislide::planned(loose);
+    let of = |i: usize, by: f32| crate::aislide::HELD.iter().map(|h| (h[0] / 3.6, h[i] * by * G)).collect::<Vec<_>>();
+    let mut lat = of(3, k.0 / 0.89);
+    // (slow ones less: from one hairpin of a chicane into the next the nose
+    // has 60 degrees to go round)
+    lat[0].1 *= k.2 / k.0;
+    lat[1].1 *= k.2 / k.0;
+    // (aidrv.rs takes 0.89 of a lateral curve, and 0.9 x 0.7 of a braking one)
+    CarAi { lat_lo: 2.0 * k.0, lat_hi: 5.0 * k.0, brake_g: 2.5 * k.1, front_slip: 1.92, rear_slip: 1.315, loose, lat_curve: lat, brake_curve: of(4, k.1 / 0.63), ..CarAi::fallback() }
+}
+
 pub fn load(pkg: &std::path::Path, car: &str) -> Option<CarAi> {
     let (p, a, _) = super::cardata::load(pkg, car).ok()?;
+    if p.script.as_ref().is_some_and(|s| s.rods.is_some()) {
+        let loose = super::sweep::goes_round(&p, &a, car).unwrap_or(true);
+        println!("ai: {car}: steered by its script, driven as the T-180s go{}", if loose { ", carefully: it goes round" } else { "" });
+        return Some(hints_sliding(loose));
+    }
     let held = super::sweep::holds(&p, &a, car)?;
     let c = hints(p.mass, 2.0 * p.brakes.total / p.tyre_radius.unwrap_or(0.31).max(0.1), a.0, held);
     println!("ai: {car}: corners at {:.2} g, {:.2} at 200 km/h; brakes at {:.2} g", c.lat_g(20.0), c.lat_g(55.6), brake_of() * held[2]);
