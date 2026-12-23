@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Grass off the screen is no longer drawn
+
+`src/track.rs`.
+
+- The carpet holds the grass some way round the view, so it need not be sorted
+  at every turn of the head; all of it went through the GPU, twice. Each frame
+  now draws the runs of it in view: 1.0 ms less at 3440x1440 where the
+  Nurburgring's grass is thickest.
+
 ### The clear sky is drawn when it changes
 
 `src/track.rs`.
