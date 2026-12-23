@@ -142,8 +142,9 @@ fn turn(rc: &mut RigCar, name: &str, kmh: f32, ground: &Arc<Ground>, log: u32) -
             let g = held.iter().sum::<f32>() / 100.0;
             let slip = rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees();
             if (t / DT).round() as u32 % log == 0 {
-                eprintln!("TURN {name} t {t:4.1} {v:5.1} km/h {g:.2} g slip {slip:+.1} steer {:.1} deg roll {:.1} load {:?} alpha {:?}", rc.steer.to_degrees(), rc.up().angle_between(Vec3::Y).to_degrees(),
-                    [0, 1, 2, 3].map(|i| rc.c[i].fz as i32), [0, 1, 2, 3].map(|i| (rc.c[i].alpha.to_degrees() * 10.0).round() / 10.0));
+                eprintln!("TURN {name} t {t:4.1} {v:5.1} km/h {g:.2} g slip {slip:+.1} steer {:.1} deg roll {:.1} load {:?} alpha {:?} lean {:?} fy/fz {:?}", rc.steer.to_degrees(), rc.up().angle_between(Vec3::Y).to_degrees(),
+                    [0, 1, 2, 3].map(|i| rc.c[i].fz as i32), [0, 1, 2, 3].map(|i| (rc.c[i].alpha.to_degrees() * 10.0).round() / 10.0),
+                    rc.wheel_frames_rel().map(|m| (m.x_axis.y.asin().to_degrees() * 10.0).round() / 10.0), [0, 1, 2, 3].map(|i| (rc.c[i].fy / rc.c[i].fz.max(1.0) * 100.0).round() / 100.0));
             }
             if g > best.0 && slip.abs() < most && v > 0.6875 * kmh {
                 best = (g, slip);

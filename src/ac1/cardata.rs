@@ -355,7 +355,10 @@ fn ac1_shape(s: &mut crate::sctm::Sctm, t: &Ini, sec: &str, z: f32) {
     if let Some(k) = ss {
         (s.falloff_y, s.falloff_x) = (crate::sctm::Falloff::of_sensitivity(k, 120.0), crate::sctm::Falloff::of_sensitivity(k, 80.0));
     }
-    if let (true, Some(k0), Some(k1), true) = (own, g("DCAMBER_0"), g("DCAMBER_1"), t.str_or(sec, "DCAMBER_LUT", "").trim().is_empty()) {
+    if let (true, Some(k0), Some(k1), true) = (own, g("DCAMBER_0"), g("DCAMBER_1"), t.str_or(sec, "DCAMBER_LUT", "").trim().is_empty()
+        // (12 mods' second term is near nothing: over 80 % more grip at 12
+        // degrees, for 0 .. 11 % of the other cars'; the EVO tyre's for them)
+        && (0..=12).map(|d| (d as f32).to_radians()).all(|c| (0.8..2.0).contains(&(1.0 - g("DCAMBER_0").unwrap_or(0.0) * c - g("DCAMBER_1").unwrap_or(0.0) * c * c)))) {
         (s.camber_gain, s.dcamber0, s.dcamber1) = (g("CAMBER_GAIN").unwrap_or(0.0), k0, k1);
         (s.dcamber0_x, s.dcamber1_x) = (0.0, 0.0);
     }
