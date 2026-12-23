@@ -2,6 +2,24 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 trees stand as light as AC1 draws them
+
+`src/ac1/material.rs`, `src/ac1/track.rs`.
+
+Tree walls were nearly black: at ek_tsuchisaka a tone of 9 beside a road of
+136, where AC1's own picture of it has 18 to 23 beside 110.
+
+- AC1's ksTree is texture x (ambient x ksAmbient + sun x ksDiffuse x N.L), no
+  shadow, and that number goes to the screen by a gamma of 1.2. Ours turned the
+  texture and the ks numbers into light and put them through the game's tone
+  curve, which is steep in the dark. The material's light is now what gives AC1's
+  tone beside the road, by its texture's own mean brightness.
+- Trees beside the road's tone (ek_tsuchisaka 0.07, now 0.21; AC1 0.16 to 0.21).
+  Kunos' tracks come closer to theirs too: Monza's crowns 48, now 70 (AC1's
+  picture 88), Spa's 26, now 46 (52), Brands Hatch's 18, now 40.
+- ⚠ The tone curve as a power of 1.5 and the road's texture as 0.45, read off a
+  picture at 14:00. ksGrass is as it was.
+
 ### Hill roads are timed from start to finish, and races there end
 
 `src/laps.rs`, `src/race.rs`, `src/ac1/trackdata.rs`, `src/ac1/makeline.rs`.
