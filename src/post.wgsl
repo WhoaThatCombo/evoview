@@ -108,8 +108,39 @@ fn down13(uv: vec2<f32>) -> vec3<f32> {
     return e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
 }
 
+// The veil's first level (051d7ce0): the same 13 taps in five boxes, each
+// tap weighted by 1 / (1 + its luminance) in the game's unexposed light
+// (u.src.z the exposure in it), so one glint does not light up a whole box.
+fn vk(uv: vec2<f32>) -> vec4<f32> {
+    let c = textureSampleLevel(t_a, s_lin, uv, 0.0).rgb;
+    let w = 1.0 / (1.0 + dot(c, vec3<f32>(0.2722287, 0.6740817, 0.05368952)) / u.src.z);
+    return vec4<f32>(c * w, w);
+}
+
+fn down13_veil(uv: vec2<f32>) -> vec3<f32> {
+    let t = u.src.xy;
+    let a = vk(uv + t * vec2<f32>(-2.0, -2.0));
+    let b = vk(uv + t * vec2<f32>(0.0, -2.0));
+    let c = vk(uv + t * vec2<f32>(2.0, -2.0));
+    let d = vk(uv + t * vec2<f32>(-2.0, 0.0));
+    let e = vk(uv);
+    let f = vk(uv + t * vec2<f32>(2.0, 0.0));
+    let g = vk(uv + t * vec2<f32>(-2.0, 2.0));
+    let h = vk(uv + t * vec2<f32>(0.0, 2.0));
+    let i = vk(uv + t * vec2<f32>(2.0, 2.0));
+    let m = vk(uv - t) + vk(uv + t * vec2<f32>(1.0, -1.0)) + vk(uv + t * vec2<f32>(-1.0, 1.0)) + vk(uv + t);
+    let p = a + b + d + e;
+    let q = b + c + e + f;
+    let r = d + e + g + h;
+    let s = e + f + h + i;
+    return m.rgb / m.w * 0.5 + (p.rgb / p.w + q.rgb / q.w + r.rgb / r.w + s.rgb / s.w) * 0.125;
+}
+
 // 9-tap tent upsample
-fn up9(uv: vec2<f32>) -> vec3<f32> {
+fn up9(uv0: vec2<f32>) -> vec3<f32> {
+    // the game's (051d9570): steps of the finer level's texel, the taps a
+    // quarter of the coarser one's (u.src.zw) off
+    let uv = uv0 + u.src.zw * 0.25;
     let t = u.src.xy;
     var s = textureSampleLevel(t_a, s_lin, uv, 0.0).rgb * 4.0;
     s += (textureSampleLevel(t_a, s_lin, uv + vec2<f32>(-t.x, 0.0), 0.0).rgb
@@ -196,7 +227,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
     if (mode == 0) {
         // first level: keep what is over the threshold, softly
-        let c = down13(uv);
+        var c: vec3<f32>;
+        if (u.src.z > 0.0) { c = down13_veil(uv); } else { c = down13(uv); }
         let l = max(c.r, max(c.g, c.b));
         let knee = u.veil.x * u.veil.z + 1e-4;
         var s = clamp(l - u.veil.x + knee, 0.0, 2.0 * knee);

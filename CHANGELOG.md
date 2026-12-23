@@ -2,6 +2,20 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Lamps glow as in the game, without the haze
+
+`src/post.rs`, `src/post.wgsl`.
+
+- The bloom ("veil") is the game's own chain, read from its shaders and the
+  constants of two frame captures: strength = the setting's curve to the 4th
+  power (0.015 by day, 0.012 at night), its threshold against the light
+  before the exposure, bright pixels held back in the first step, its tent on
+  the way up, and the setting Soft, the game's default. Ours was five times
+  that strong, by eye, and at night began at a fiftieth of white: lit
+  buttons, lamps and screens lay in a fog. EVOVIEW_VEIL_CURVE=natural or
+  cinematic: the game's other two.
+
+
 ### AC1 tyres: their own grip by temperature
 
 `src/ac1/cardata.rs`.
