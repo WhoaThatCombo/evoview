@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Cars reflect the lit road
+
+`src/track.rs`.
+
+- The car's reflection probe saw the ground under it in the car's own shadow
+  (the car itself is not in it), so whatever faces the road mirrored the
+  shade. The game's cube shows that ground lit. Imola's pit frame, the M4's
+  carbon bumper: 0.53 of the game's light, now 0.85.
+
 ### Tracks load faster, in less memory
 
 `src/load.rs`, `src/pkg.rs`, `src/asset.rs`, `src/render.rs`, `src/track.rs`,

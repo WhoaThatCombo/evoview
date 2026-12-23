@@ -5389,6 +5389,10 @@ impl TrackRender {
         u.view_proj = view_proj.to_cols_array_2d();
         u.inv_view_proj = view_proj.inverse().to_cols_array_2d();
         u.eye = [eye.x, eye.y, eye.z, 1.0];
+        // without the car's own shadow, as the game's cube: the car is not in
+        // it, and the dark patch filled the view down, so everything on the
+        // car that faces the road reflected the shade
+        u.shadow_hero = [0.0; 4];
         // unexposed: the car shader reads it as light, and exposes it with
         // the car (HDR, tonemap() then only scales)
         u.grade[0] = 1.0;
