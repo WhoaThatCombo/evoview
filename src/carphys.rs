@@ -2079,7 +2079,8 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
         if let Some(v) = ok(s.aero[2 + ax], 5.0, 400.0, "ride height mm") {
             p.ride_h[ax] = Some(v / 1000.0);
         }
-        if let Some(v) = ok(s.aero[4 + ax], -20.0, 45.0, "wing angle") {
+        // (converted AC1 cars set theirs up to 90: the GT3 RS's 50)
+        if let Some(v) = ok(s.aero[4 + ax], -90.0, 90.0, "wing angle") {
             p.wing[ax] = Some(v);
         }
     }

@@ -1232,7 +1232,7 @@ impl RigCar {
         // WISHBONE", a cast to the plain Suspension class); the front entry's
         // flag gates both axles (FUN_142418da0 reads heave+8 of the front)
         let dw = p.geo.iter().all(|g| g.kind == crate::carphys::SuspKind::DoubleWishbone && g.coil.is_none());
-        let heave = if crate::envc::var_os("EVOVIEW_NO_HEAVE").is_none() && dw && p.heave[0].is_some() && p.ac1.is_none() {
+        let heave = if crate::envc::var_os("EVOVIEW_NO_HEAVE").is_none() && dw && p.heave[0].is_some() {
             p.heave
         } else {
             [None; 2]
@@ -1619,7 +1619,8 @@ impl RigCar {
             mesh_pitch,
             draw_dx: if wheel_draw_physics() { [0.0; 4] } else { [0, 1, 2, 3].map(|k| mesh_centres[k].x - centres[k].x) },
             coil,
-            heave,
+            // (their travel counts from the design points: an AC1 car's always does)
+            heave: if design || p.ac1.is_some() { heave } else { [None; 2] },
             flexbar,
             twist,
             // EVOVIEW_RIG_ARB_SCALE="front,rear": diagnostic multipliers
@@ -4104,7 +4105,7 @@ impl RigCar {
                 for ax in 0..2 {
                     let (rk, lk) = (ax * 2, ax * 2 + 1);
                     let (ms, mh) = self.damp_mass[ax];
-                    let heave = self.heave[ax].filter(|_| self.design);
+                    let heave = self.heave[ax];
                     let hv = (0.5 * (self.c[lk].x + self.c[rk].x), 0.5 * (self.c[lk].xv + self.c[rk].xv));
                     let (sum, hsum) = damp_step_mean(&self.coil[ax], heave.as_ref(), [(cl[rk].0, cl[rk].1), (cl[lk].0, cl[lk].1)], hv, ms, mh, DT);
                     self.damp_hold[rk] = sum[0];
@@ -4165,7 +4166,7 @@ impl RigCar {
         // each); the flex bars from the hubs' relative tilt
         for ax in 0..2 {
             let (rk, lk) = (ax * 2, ax * 2 + 1);
-            if let (Some(h), true) = (self.heave[ax], self.design) {
+            if let Some(h) = self.heave[ax] {
                 let (x, v) = (0.5 * (self.c[lk].x + self.c[rk].x), 0.5 * (self.c[lk].xv + self.c[rk].xv));
                 let (sp, dmp) = heave_force(&h, &self.coil[ax], x, v);
                 if damp_held {

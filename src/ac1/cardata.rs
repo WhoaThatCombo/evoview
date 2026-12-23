@@ -439,12 +439,44 @@ fn coilover(s: &Ini, sec: &str) -> crate::evophys::Coilover {
     }
 }
 
-/// Spring travel (from design ride, + compression) that holds `load` N.
-fn static_travel(c: &crate::evophys::Coilover, load: f32) -> f32 {
+/// The third spring of an axle, [HEAVE_FRONT] / [HEAVE_REAR], on the mean
+/// height of its two hubs: the full force on each, compressed by the corners'
+/// own ROD_LENGTH `rod` on top (acs.exe HeaveSpring::step, and EVO's). Its
+/// stops are of the fixed rate, its packer of BUMP_STOP_RATE: EVO has one,
+/// the first to touch. Both games run them on double wishbones only.
+fn heave(s: &Ini, sec: &str, rod: f32) -> Option<crate::evophys::Coilover> {
+    let sec = format!("HEAVE_{sec}");
+    s.f32(&sec, "SPRING_RATE").filter(|k| *k != 0.0)?;
+    let mut c = coilover(s, &sec);
+    let (up, packer) = (s.f32_or(&sec, "BUMPSTOP_UP", 0.0), s.f32_or(&sec, "PACKER_RANGE", 0.0));
+    c.collar = rod;
+    (c.stop_up.range, c.stop_down.force) = (if up != 0.0 { up } else { 1.0 }, 500_000.0);
+    if packer != 0.0 && packer - rod < c.stop_up.range {
+        c.stop_up.range = packer - rod;
+    } else {
+        c.stop_up.force = 500_000.0;
+    }
+    if s.f32_or(&sec, "BUMPSTOP_DN", 0.0) == 0.0 {
+        c.stop_down.range = 1.0;
+    }
+    Some(c)
+}
+
+/// Both axles' third springs, with all four corners on wishbones.
+fn heaves(s: &Ini, geo: &[Geometry; 2], coil: &[crate::evophys::Coilover; 2]) -> [Option<crate::evophys::Coilover>; 2] {
+    if geo.iter().any(|g| g.kind != SuspKind::DoubleWishbone) {
+        return [None; 2];
+    }
+    [heave(s, "FRONT", coil[0].collar), heave(s, "REAR", coil[1].collar)]
+}
+
+/// Spring travel (from design ride, + compression) that holds `load` N,
+/// with the axle's third spring `heave` helping.
+fn static_travel(c: &crate::evophys::Coilover, heave: Option<&crate::evophys::Coilover>, load: f32) -> f32 {
     let (mut lo, mut hi) = (-0.3f32, 0.5f32);
     for _ in 0..50 {
         let mid = 0.5 * (lo + hi);
-        if c.force(mid, 0.0).0 < load {
+        if c.force(mid, 0.0).0 + heave.map_or(0.0, |h| h.force(mid, 0.0).0) < load {
             lo = mid;
         } else {
             hi = mid;
@@ -471,7 +503,8 @@ fn tyre_sections(tyres: &Ini) -> (String, String, usize) {
 
 /// AC1's CG height at design ride: the mean of radius - BASEY front and rear.
 fn cg_height(radius: [f32; 2], base_y: [f32; 2]) -> f32 {
-    (0.5 * ((radius[0] - base_y[0]) + (radius[1] - base_y[1]))).clamp(0.15, 0.8)
+    // (a monster truck's is over 1.5 m)
+    (0.5 * ((radius[0] - base_y[0]) + (radius[1] - base_y[1]))).clamp(0.15, 3.0)
 }
 
 
@@ -493,11 +526,14 @@ pub fn rest_hubs(dir: &Path) -> Option<[(f32, f32); 2]> {
     let cgf = susp.f32_or("BASIC", "CG_LOCATION", 0.5);
     let sv = susp.f32_or("HEADER", "VERSION", 1.0);
     let total = car.f32_or("BASIC", "TOTALMASS", 1200.0) + car.f32_or("FUEL", "FUEL", 0.0).max(0.0) * 0.75;
-    let hub = secs.map(|s| unsprung(&geometry(&susp, s, sv)));
+    let geo = secs.map(|s| geometry(&susp, s, sv));
+    let coil = secs.map(|s| coilover(&susp, s));
+    let heave = heaves(&susp, &geo, &coil);
+    let hub = [unsprung(&geo[0]), unsprung(&geo[1])];
     let sprung = (total - 2.0 * (hub[0] + hub[1])).max(100.0);
     let z = [(1.0 - cgf) * wb, -cgf * wb];
     Some([0, 1].map(|ax| {
-        let x = static_travel(&coilover(&susp, secs[ax]), sprung * G * if ax == 0 { cgf } else { 1.0 - cgf } * 0.5);
+        let x = static_travel(&coil[ax], heave[ax].as_ref(), sprung * G * if ax == 0 { cgf } else { 1.0 - cgf } * 0.5);
         (z[ax], cg_h + base_y[ax] + x)
     }))
 }
@@ -532,6 +568,10 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
     let base_y = secs.map(|s| susp.f32_or(s, "BASEY", -0.1));
     let coil = secs.map(|s| coilover(&susp, s));
     let geo = secs.map(|s| geometry(&susp, s, sv));
+    let heave = heaves(&susp, &geo, &coil);
+    if heave.iter().any(|h| h.is_some()) {
+        notes.push(format!("third springs {:?} N/m", heave.map(|h| h.map_or(0.0, |h| h.k))));
+    }
     let arb = [susp.f32_or("ARB", "FRONT", 0.0), susp.f32_or("ARB", "REAR", 0.0)];
     match geo[1].layout.as_deref() {
         Some(crate::carphys::Layout::Axle { links, attach, lat_k, torque_reaction, .. }) => {
@@ -821,7 +861,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
     // ---- static ride ----
     let unsprung = [0, 1].map(|ax| unsprung(&geo[ax]));
     let sprung = (total - 2.0 * (unsprung[0] + unsprung[1])).max(100.0);
-    let sag = [0, 1].map(|ax| static_travel(&coil[ax], sprung * G * if ax == 0 { cgf } else { 1.0 - cgf } * 0.5));
+    let sag = [0, 1].map(|ax| static_travel(&coil[ax], heave[ax].as_ref(), sprung * G * if ax == 0 { cgf } else { 1.0 - cgf } * 0.5));
     let pickup = [car.f32_or("RIDE", "PICKUP_FRONT_HEIGHT", -0.3), car.f32_or("RIDE", "PICKUP_REAR_HEIGHT", -0.3)];
     let ride = [0, 1].map(|ax| (cg_h + pickup[ax] - sag[ax]).max(0.0));
     let (aero, aero_notes) = super::aero::load(&f, &super::aero::Rest { cg_h, sag, z: [zf, zr] });
@@ -872,7 +912,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
         thermal,
         traction,
         coilover: coil,
-        heave: [None; 2],
+        heave,
         flexbar: [0.0; 2],
         engine_inertia: eng.f32_or("ENGINE_DATA", "INERTIA", 0.1),
         setup_source: String::new(),
@@ -1043,8 +1083,21 @@ mod tests {
         let t = x + 0.18;
         assert!((c.force(x, 0.0).0 - (t * 10000.0 + 11708.0) * t).abs() < 0.5);
         // a static travel that holds 2700 N sits just under the packer
-        let s0 = static_travel(&c, 2700.0);
+        let s0 = static_travel(&c, None, 2700.0);
         assert!(s0 > 0.0 && s0 < 0.02, "{s0}");
+    }
+
+    #[test]
+    fn third_spring() {
+        let s = Ini::parse(b"[FRONT]\nTYPE=DWB\nROD_LENGTH=0.02\nSPRING_RATE=100000\n[HEAVE_FRONT]\nROD_LENGTH=0.01\nSPRING_RATE=120000\nBUMP_STOP_RATE=160000\nBUMPSTOP_UP=0.03\nBUMPSTOP_DN=0.01\nPACKER_RANGE=0.04\nDAMP_BUMP=1500\n[HEAVE_REAR]\nSPRING_RATE=0\n");
+        let c = coilover(&s, "FRONT");
+        let h = heave(&s, "FRONT", c.collar).unwrap();
+        // the packer first (0.04 less the corners' 0.02), at its own rate
+        assert_eq!((h.k, h.collar, h.stop_down.range, h.stop_down.force, h.stop_up.force), (120_000.0, 0.02, 0.01, 500_000.0, 160_000.0));
+        assert!((h.stop_up.range - 0.02).abs() < 1e-6);
+        assert!(heave(&s, "REAR", 0.0).is_none());
+        // it carries its share: 220 N/mm for the wheel, less the 20 mm already on
+        assert!((static_travel(&c, Some(&h), 4840.0) - 0.002).abs() < 1e-4);
     }
 
     #[test]

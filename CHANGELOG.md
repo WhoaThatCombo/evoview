@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Third springs for AC1 cars
+
+`src/ac1/cardata.rs`, `src/rigcar.rs`, `src/carphys.rs`.
+
+- The 16 AC1 cars with [HEAVE_FRONT] / [HEAVE_REAR] (F1, LMP1, Indycars) have
+  those springs: under their downforce they sank onto the stops and lost the
+  floor's grip.
+- A setup's wing angle past 45 degrees is taken (a converted GT3 RS lost its
+  rear wing's downforce); a monster truck stands at its own height.
+
 ### AC1 live axles
 
 `src/ac1/cardata.rs`, `src/rigcar.rs`.
