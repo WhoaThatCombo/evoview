@@ -99,6 +99,8 @@ struct Frame {
     amb: array<vec4<f32>, 4>,
     // night volumes: x multiplier, y gamma, z clamp
     amb_night: vec4<f32>,
+    // the sun as the cloud deck and the cirrus see it (skyamb.rs high_sun)
+    high_sun: array<vec4<f32>, 2>,
 };
 
 struct Lamp {
@@ -730,10 +732,9 @@ const ATM_MIE_E: f32 = 0.0037;
 // sunLuminancePeak x globalExposure
 const ATM_SUN: vec3<f32> = vec3<f32>(5.65, 6.05, 6.0);
 // the air lifts the sun by this (the game: 0.022, 0.027, 0.030 for r, g, b)
-const ATM_REFR: f32 = 0.0265;
-// eye altitude above the planet's surface: the track's own height is not
-// known, and a couple of hundred metres is where most circuits sit
-const ATM_EYE: f32 = 0.2;
+const ATM_REFR: vec3<f32> = vec3<f32>(0.022, 0.027, 0.030);
+// eye altitude: the camera's height in the track's own coordinates
+const ATM_EYE: f32 = 0.002;
 
 /// Air and haze at `h` km, relative to the ground's.
 fn atm_dens(h: f32) -> vec2<f32> {
@@ -747,28 +748,30 @@ fn atm_far(r: f32, mu: f32, rad: f32) -> f32 {
     return -b + sqrt(max(b * b - (r - rad) * (r + rad), 0.0));
 }
 
-/// Sunlight reaching radius `r`, cosine-zenith of the (lifted) sun `mus`:
-/// the game's own march, 0.5 km and growing by 1.3 until it leaves the air.
-/// (The game marches on through the ground, in its densest air: black.)
-fn atm_sun_tr(r: f32, mus: f32) -> vec3<f32> {
-    if (mus < 0.0 && r * r * (1.0 - mus * mus) < ATM_R0 * ATM_R0) {
+/// Sunlight reaching radius `r`, cosine-zenith of the (lifted) sun `mus`, for
+/// each colour its own: the game's march, 0.5 km and growing by 1.3 until it
+/// leaves the air. (The game marches on through the ground, in its densest
+/// air: black.)
+fn atm_sun_tr(r: f32, mus: vec3<f32>) -> vec3<f32> {
+    let sees = vec3<f32>(1.0) - vec3<f32>(mus < vec3<f32>(0.0))
+             * vec3<f32>(r * r * (vec3<f32>(1.0) - mus * mus) < vec3<f32>(ATM_R0 * ATM_R0));
+    if (max(sees.x, max(sees.y, sees.z)) < 0.5) {
         return vec3<f32>(0.0);
     }
     var od = vec3<f32>(0.0);
     var t = 0.0;
     var ds = 0.5;
     for (var i = 0; i < 24; i = i + 1) {
-        let h = max(sqrt(r * r + t * t + 2.0 * r * t * mus) - ATM_R0, 0.0);
-        let d = atm_dens(h);
-        let q = clamp(abs(h - 24.0) * 0.04, 0.0, 1.0);
-        od += (ATM_RAY * d.x + vec3<f32>(ATM_MIE_E * d.y) + ATM_OZ * (1.0 - q * q * (3.0 - 2.0 * q))) * ds;
+        let h = max(sqrt(max(r * r + t * t + 2.0 * r * t * mus, vec3<f32>(0.0))) - ATM_R0, vec3<f32>(0.0));
+        let q = clamp(abs(h - 24.0) * 0.04, vec3<f32>(0.0), vec3<f32>(1.0));
+        od += (ATM_RAY * exp(-h / 8.4) + 9.0 * ATM_MIE_E * exp(-h / 1.5) + ATM_OZ * (1.0 - q * q * (3.0 - 2.0 * q))) * ds;
         t += ds;
         ds *= 1.3;
-        if (h > 60.0 && mus > 0.0) {
+        if (h.x > 60.0 && mus.x > 0.0) {
             break;
         }
     }
-    return ATM_SUN * exp(-od);
+    return ATM_SUN * exp(-od) * sees;
 }
 
 /// The haze's phase x 4 pi: a fit to the game's table (log within 0.15, the
@@ -788,7 +791,12 @@ fn atm_ambient(d: vec3<f32>) -> vec3<f32> {
     return (max(c + l, vec3<f32>(0.0)) * 0.7 + max(c - l, vec3<f32>(0.0)) * 0.3) / 1.75;
 }
 
-/// Clear sky radiance along `d` for the sun toward `sun`.
+/// Clear sky radiance along `d` for the sun toward `sun`: the game's view
+/// march (05199eb0). The sunlight at a point is over a round earth, but the
+/// air's density goes by the height over a FLAT one: along the horizon the
+/// haze stays at its ground density to the end, and the light round a low sun
+/// comes through more of it. ⚠ It was by the true height: green and blue
+/// near the setting sun came out up to 1.5x the game's, a pale sunset.
 fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let r0 = ATM_R0 + ATM_EYE;
     // (below the horizon: the horizon's)
@@ -798,7 +806,9 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let ph_r = ((nu * 0.8 + 0.5) * nu + 1.2) * 0.785398;
     let ph_m = atm_phase_mie(nu);
     let amb = atm_ambient(d);
-    let up = normalize(sun + vec3<f32>(0.0, ATM_REFR, 0.0));
+    let up_r = normalize(sun + vec3<f32>(0.0, ATM_REFR.x, 0.0));
+    let up_g = normalize(sun + vec3<f32>(0.0, ATM_REFR.y, 0.0));
+    let up_b = normalize(sun + vec3<f32>(0.0, ATM_REFR.z, 0.0));
     let dir = normalize(vec3<f32>(d.x, dy, d.z) + vec3<f32>(0.0, 1e-5, 0.0));
     var l = vec3<f32>(0.0);
     var tr = vec3<f32>(1.0);
@@ -810,8 +820,9 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         let dt = tmax * (f1 * f1 - f0 * f0);
         let p = vec3<f32>(0.0, r0, 0.0) + dir * t;
         let rr = length(p);
-        let den = atm_dens(rr - ATM_R0);
-        let su = atm_sun_tr(rr, dot(p / rr, up)) / (4.0 * PI);
+        let den = atm_dens(ATM_EYE + dir.y * t);
+        let pn = p / rr;
+        let su = atm_sun_tr(rr, vec3<f32>(dot(pn, up_r), dot(pn, up_g), dot(pn, up_b))) / (4.0 * PI);
         let src = ATM_MIE_S * den.y * (ph_m * su + amb) + ATM_RAY * (den.x * ph_r) * (su + amb);
         let e = ATM_RAY * den.x + vec3<f32>(ATM_MIE_E * den.y);
         let st = exp(-e * dt);
@@ -2586,8 +2597,9 @@ fn clouds(d: vec3<f32>, px: vec2<f32>, steps_in: i32) -> vec4<f32> {
     } else if (mode > 0.5) {
         jit = fract(dither(px) + frame.haze2.z);
     }
-    let sun = frame.sun.xyz;
-    let sun_rad = frame.sun_color.rgb * frame.sun.w * frame.sky[0].w;
+    let hs = frame.high_sun[0];
+    let sun = select(frame.sun.xyz, frame.atm.xyz, hs.w > 0.5);
+    let sun_rad = select(frame.sun_color.rgb * frame.sun.w * frame.sky[0].w, hs.rgb, hs.w > 0.5);
     let mu = dot(d, sun);
     var amb_top = sky_radiance(vec3<f32>(0.0, 1.0, 0.0));
     var amb_bot = sky_radiance(normalize(vec3<f32>(1.0, 0.15, 0.0))) * 0.35;
@@ -2693,8 +2705,9 @@ fn cirrus(d: vec3<f32>, g: vec4<f32>) -> vec4<f32> {
     // thin toward the horizon (long path through haze, and foreshortening)
     let fade = smoothstep(0.01, 0.12, d.y);
     let alpha = m * frame.clouds4.x * fade * 0.85;
-    let sun_rad = frame.sun_color.rgb * frame.sun.w * frame.sky[0].w;
-    let mu = dot(d, frame.sun.xyz);
+    let hs = frame.high_sun[1];
+    let sun_rad = select(frame.sun_color.rgb * frame.sun.w * frame.sky[0].w, hs.rgb, hs.w > 0.5);
+    let mu = dot(d, select(frame.sun.xyz, frame.atm.xyz, hs.w > 0.5));
     // ice crystals: strong forward scatter, bright where the sun is behind
     let phase = mix(hg(mu, 0.2), hg(mu, 0.85), 0.5) * 4.0 * PI;
     let col = sun_rad * phase * 0.06 + sky_radiance(vec3<f32>(0.0, 1.0, 0.0)) * 1.3;

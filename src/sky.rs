@@ -455,9 +455,13 @@ impl Sky {
         let malt = 90.0 - mzen as f32;
         let c = curves::EXPOSURE_COMP;
 
-        // direct sun: the disc leaves between +2 and -1 degrees
+        // direct sun: the game's table (the air reddens and dims it), while
+        // its half-degree disc is over the horizon. ⚠ The game's table goes
+        // on to -1.5 deg (refraction), but the light would then come from
+        // under the ground: banked roads turned red. ⚠ It was a fade by eye
+        // from +2 to -1 deg on top of the table: half the light at +0.5.
         let t = transmittance(alt);
-        let up = smoothstep(-1.0, 2.0, alt);
+        let up = smoothstep(-0.27, 0.27, alt);
         let sun_rgb = [t[0] * up, t[1] * up, t[2] * up];
 
         // sky light: full by day, ~10x down per 3 degrees of twilight,

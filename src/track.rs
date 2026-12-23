@@ -1133,6 +1133,8 @@ pub struct FrameUniform {
     pub amb: [[f32; 4]; 4],
     /// night volumes: x multiplier, y gamma, z clamp
     pub amb_night: [f32; 4],
+    /// the sun's light at the cloud deck and at the cirrus (skyamb::high_sun)
+    pub high_sun: [[f32; 4]; 2],
 }
 
 /// Track lamp radiance per unit of LightData intensity: 1 / 4 pi (the game's
@@ -4301,6 +4303,11 @@ impl TrackRender {
                 crate::skyamb::rows(d, crate::rain::cover())
             },
             amb_night: [if timed { sky[3][3] } else { 0.0 }, self.night_iv[0], self.night_iv[1], 0.0],
+            high_sun: if timed {
+                [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(crate::sky::now().sun, m, crate::rain::cover()))
+            } else {
+                [[0.0; 4]; 2]
+            },
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
         self.last_frame.set(Some(u));

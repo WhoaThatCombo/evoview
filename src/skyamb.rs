@@ -29,7 +29,7 @@ const MIE_S: f32 = 0.003996;
 const MIE_E: f32 = 0.0037;
 const SUN: Vec3 = Vec3::new(5.65, 6.05, 6.0);
 const REFRACTION: Vec3 = Vec3::new(0.022, 0.027, 0.03);
-const EYE: f32 = 0.2;
+const EYE: f32 = 0.002;
 
 pub const SKY_INTENSITY: f32 = 1.75;
 pub const BOUNCE: f32 = 0.5;
@@ -71,6 +71,18 @@ pub fn sun_lux(sun: Vec3) -> Vec3 {
     Vec3::new(one(0), one(1), one(2))
 }
 
+/// The sun as a cloud `alt_m` up sees it: the game's lit shaders take sunlight
+/// by height (sunInAtmosphereLux at 1 - y / 100 km); ⚠ that its clouds do too
+/// is inferred. Up there it sets later, and red
+/// clouds outlast the sun on the ground. rgb light, dimmed by a closed deck
+/// (`cover`) as the key light is; w 0 once it is gone there too, the moon's
+/// turn. ⚠ They took the ground's sun: grey clouds the minute it had set.
+pub fn high_sun(sun: Vec3, alt_m: f32, cover: f32) -> [f32; 4] {
+    let l: [f32; 3] = std::array::from_fn(|c| sun_at(R0 + alt_m * 0.001, (sun + Vec3::Y * REFRACTION[c]).normalize().y)[c]);
+    let k = (1.0 - 0.92 * cover).powi(2);
+    [l[0] * k, l[1] * k, l[2] * k, if l[0] > 0.002 { 1.0 } else { 0.0 }]
+}
+
 /// The haze's phase x 4 pi (track.wgsl atm_phase_mie).
 fn phase_mie(nu: f32) -> f32 {
     let x = (nu.acos() / std::f32::consts::PI).sqrt();
@@ -88,15 +100,17 @@ fn atmosphere(d: Vec3, sun: Vec3) -> (Vec3, Vec3) {
     let nu = d.dot(sun).clamp(-1.0, 1.0);
     let ph_r = ((nu * 0.8 + 0.5) * nu + 1.2) * PI / 4.0;
     let ph_m = phase_mie(nu);
-    let up = (sun + Vec3::Y * 0.0265).normalize();
+    let up: [Vec3; 3] = std::array::from_fn(|c| (sun + Vec3::Y * REFRACTION[c]).normalize());
     let (mut l, mut k, mut tr) = (Vec3::ZERO, Vec3::ZERO, Vec3::ONE);
     let n = 24;
     for i in 0..n {
         let (f0, f1) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
-        let p = Vec3::new(0.0, r0, 0.0) + d * (tmax * (f0 * f0 + f1 * f1) * 0.5);
+        let t = tmax * (f0 * f0 + f1 * f1) * 0.5;
+        let p = Vec3::new(0.0, r0, 0.0) + d * t;
         let rr = p.length();
-        let (air, haze) = dens(rr - R0);
-        let su = sun_at(rr, p.dot(up) / rr) / (4.0 * PI);
+        // the game's density goes by the height over a flat earth
+        let (air, haze) = dens(EYE + d.y * t);
+        let su = Vec3::from_array(std::array::from_fn(|c| sun_at(rr, p.dot(up[c]) / rr)[c])) / (4.0 * PI);
         let (a, m) = (RAY * (air * ph_r), MIE_S * haze);
         let e = RAY * air + Vec3::splat(MIE_E * haze);
         let st = exp3(-e * (tmax * (f1 * f1 - f0 * f0)));
@@ -143,9 +157,9 @@ pub fn sky_sh(sun: Vec3) -> [Vec3; 4] {
         }
         c = n;
     }
-    // The captured skies have thin cirrus in them (weather CLEAR): warmer and
-    // brighter than the bare air by the same factors in both frames.
-    const CIRRUS: [Vec3; 3] = [Vec3::new(1.208, 1.121, 1.046), Vec3::new(1.174, 1.08, 0.996), Vec3::new(1.09, 1.11, 1.11)];
+    // The captured skies have thin cirrus in them (weather CLEAR): a little
+    // warmer than the bare air by the same factors in both frames.
+    const CIRRUS: [Vec3; 3] = [Vec3::new(1.087, 1.049, 1.002), Vec3::new(1.052, 1.003, 0.949), Vec3::new(0.965, 1.01, 1.055)];
     [c[0] * CIRRUS[0], -(c[1] * CIRRUS[1]).max(Vec3::ZERO), c[2] * CIRRUS[2], -c[3] * CIRRUS[2]]
 }
 
@@ -194,6 +208,57 @@ pub fn rows(sun: Vec3, cover: f32) -> [[f32; 4]; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sky near a low sun, against the game's own march over its own
+    /// sunlight table (a numpy port that repeats the dumped table to three
+    /// digits): sun at 5, 2 and 0 deg, looking 3 and 8 deg up toward it and
+    /// 60 deg beside it, the sky's own light left out.
+    #[test]
+    fn the_low_sun_is_the_games() {
+        // sun altitude, view elevation, azimuth from the sun, radiance
+        const LOW_SUN: [(f32, f32, f32, [f32; 3]); 17] = [
+        (10.0, 3.0, 0.0, [2.86007, 1.71271, 0.73932]),
+        (10.0, 8.0, 60.0, [0.14487, 0.19714, 0.18000]),
+        (5.0, 3.0, 0.0, [4.51042, 1.92662, 0.52920]),
+        (5.0, 8.0, 0.0, [1.78644, 0.93279, 0.39402]),
+        (5.0, 3.0, 60.0, [0.19295, 0.14507, 0.05665]),
+        (5.0, 8.0, 60.0, [0.11920, 0.13667, 0.10399]),
+        (2.0, 3.0, 0.0, [5.17513, 1.45831, 0.22109]),
+        (2.0, 8.0, 0.0, [0.87433, 0.35812, 0.13336]),
+        (2.0, 3.0, 60.0, [0.14131, 0.08057, 0.01925]),
+        (2.0, 8.0, 60.0, [0.09012, 0.08563, 0.05601]),
+        (0.0, 3.0, 0.0, [1.22235, 0.25284, 0.02568]),
+        (0.0, 8.0, 0.0, [0.42122, 0.14421, 0.05950]),
+        (0.0, 3.0, 60.0, [0.08890, 0.04041, 0.00632]),
+        (0.0, 8.0, 60.0, [0.06032, 0.04981, 0.03084]),
+        (-4.0, 3.0, 0.0, [0.05100, 0.02159, 0.00324]),
+        (-4.0, 8.0, 0.0, [0.02160, 0.01794, 0.01385]),
+        (-4.0, 8.0, 60.0, [0.01056, 0.00781, 0.00595]),
+        ];
+        let dir = |el: f32, az: f32| {
+            let (e, a) = (el.to_radians(), az.to_radians());
+            Vec3::new(e.cos() * a.cos(), e.sin(), e.cos() * a.sin())
+        };
+        for (sun, el, az, want) in LOW_SUN {
+            let (l, _) = atmosphere(dir(el, az), dir(sun, 0.0));
+            for c in 0..3 {
+                let r = l[c] / want[c];
+                assert!((0.84..1.16).contains(&r), "sun {sun} el {el} az {az} ch {c}: {} for {}", l[c], want[c]);
+            }
+        }
+    }
+
+    /// A cloud at 1.5 km keeps a red sun the ground has lost, and by day sees
+    /// what the ground sees.
+    #[test]
+    fn clouds_outlast_the_sunset() {
+        let at = |alt: f32| Vec3::new(alt.to_radians().cos(), alt.to_radians().sin(), 0.0);
+        let c = high_sun(at(-1.0), 1500.0, 0.0);
+        assert!(c[3] > 0.5 && c[0] > 4.0 * sun_lux(at(-1.0)).x && c[0] > 2.0 * c[2], "{c:?}");
+        assert_eq!(high_sun(at(-8.0), 1500.0, 0.0)[3], 0.0);
+        let (c, g) = (high_sun(at(50.0), 1500.0, 0.0), sun_lux(at(50.0)));
+        assert!((0..3).all(|i| (1.0..1.15).contains(&(c[i] / g[i]))), "{c:?} {g}");
+    }
 
     /// The two captured frames' sky coefficients (skysky_shCoefficentTex).
     #[test]

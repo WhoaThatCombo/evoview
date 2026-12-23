@@ -2,6 +2,22 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Sunsets are orange
+
+`src/track.wgsl`, `src/skyamb.rs`, `src/sky.rs`, `src/track.rs`.
+
+- The game's air has its density by the height over a flat ground, not a
+  round one: along the horizon the light comes through more haze. By the true
+  height, green and blue beside a low sun were up to 1.5 times too strong and
+  the sunset pale. Against the game's sums at the sun's +10, +5, +2, 0 and
+  -4 degrees (100 points of the sky as drawn): 1.04 1.02 0.98, nine in ten
+  within 14 %.
+- Clouds take the sun at their own height and glow red after it has set on
+  the ground. ⚠ The game's surfaces do so; its cloud shader was not found.
+- The sun leaves the ground as its disc sets, not by a fade from +2 to -1
+  degrees; sunlight from under the horizon no longer reddens banked roads.
+
+
 ### Car lamps shine as strongly as the game's
 
 `src/lights.rs`, `src/fxdata.rs`, `src/render.rs`.
