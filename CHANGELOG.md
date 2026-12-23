@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### CSP's second traction control
+
+`src/ac1/tc2.rs`, `src/rigcar.rs`.
+
+- electronics.ini's [TRACTION_CONTROL_2] with its TC_CONTROLLERs (12 cars):
+  tables that lower the goal slip and the throttle by steering, side g, gas
+  and yaw. From CSP's wiki and the cars' own tables; how SCALE combines and
+  YAW_RATE's unit are guesses. Those 12 cars also carry a server's aero lock
+  and crawl at 35 to 50 km/h without it lifted, so it is hardly felt yet.
+
 ### Big tracks load faster
 
 `src/load.rs`.

@@ -22,7 +22,7 @@
 //!   [DIFFERENTIAL] POWER / COAST / PRELOAD, [GEARBOX] times and inertia,
 //!   [CLUTCH], [AUTOCLUTCH] (+ its profiles), [AUTOBLIP]
 //! - brakes.ini MAX_TORQUE / FRONT_SHARE / HANDBRAKE_TORQUE
-//! - electronics.ini [ABS_V2] or [ABS], [TRACTION_CONTROL]: slip limit (CURVE:
+//! - electronics.ini [ABS_V2] or [ABS], [TRACTION_CONTROL] (CSP's second: tc2.rs): slip limit (CURVE:
 //!   the levels a driver picks from), rate, channels, min speed (AC1 cuts to 0
 //!   past the limit: EVO's levels with cut level 0); [EDL]
 //! - ctrl_ebb.ini (the brakes' front share), steer_brake_controller.ini,
@@ -987,6 +987,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
 
     let mut p = Physics {
         source: name.to_string(),
+        tc2: super::tc2::Tc2::load(&el, &|n| f.get(n).map(|b| String::from_utf8_lossy(b).into_owned()), &|n| f.lut(n)).map(std::sync::Arc::new),
         script: crate::carscript::Source::read(&folder_name(&f.dir), &f.texts()).map(std::sync::Arc::new),
         mass: total,
         body_box: inertia,

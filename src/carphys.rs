@@ -417,6 +417,8 @@ pub struct Physics {
     pub source: String,
     /// an AC1 car's CSP physics script (carscript.rs)
     pub script: Option<std::sync::Arc<crate::carscript::Source>>,
+    /// an AC1 car's second traction control (CSP)
+    pub tc2: Option<std::sync::Arc<crate::ac1::tc2::Tc2>>,
     pub mass: f32,
     pub body_box: Vec3,
     /// GeneralCarData f14 torsionalStiffness (N m / deg) and f15
@@ -2998,6 +3000,7 @@ impl Physics {
         }
         let mut p = Physics {
             script: None,
+            tc2: None,
             source: key.clone(),
             mass: 1200.0,
             body_box: Vec3::new(1.8, 1.3, 4.3),

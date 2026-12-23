@@ -2534,6 +2534,13 @@ impl RigCar {
                 let (sr, al) = tc_wheel_inputs(self.phys.traction, sh, self.c.map(|c| c.sr), self.c.map(|c| c.alpha), tc_awd_all());
                 let v = self.v.length();
                 self.tc_mult = tc.step(DT, v, sr, al, self.thr, oversteer, yaw_acc);
+                if let Some(t2) = self.phys.tc2.as_ref().filter(|_| tc.level > 0 && v >= tc.min_speed) {
+                    let a = self.q.inverse() * self.acc_prev / 9.81;
+                    let goal = tc.levels.get(tc.level).map_or(0.0, |l| l[0]);
+                    let i = [0.0, self.thr, -self.steer.to_degrees() * self.steer_ratio, a.x, a.z, -yaw_now,
+                             v * 3.6, v * 3.6, self.gear as f32, self.brk];
+                    self.tc_mult = self.tc_mult.min(t2.gas(sr, goal, i));
+                }
                 // say when TC takes power (it cuts harder as the rear's
                 // slip angle grows: power oversteer is where it bites)
                 if self.tc_mult < 0.9 && self.thr > 0.1 && self.t - self.last_tc_log > 1.0 {
