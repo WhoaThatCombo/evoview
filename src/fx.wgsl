@@ -341,6 +341,13 @@ fn fs_particle_soft(in: POut) -> @location(0) vec4<f32> {
     return vec4<f32>(tonemap(lit * pmat.refr.y), min(c.a * f * pmat.refr.z, 1.0) * (1.0 - pmat.fade.y));
 }
 
+/// Below this a texel is skipped: a twentieth of what its card is at its
+/// thickest, at most 0.004. ⚠ It was 0.004 for all: a third of a slow car's
+/// spray (cards of 0.011) - every card ended in a hard edge, a flat grey blob.
+fn faint(in: POut) -> f32 {
+    return min(0.004, 0.05 * in.alpha);
+}
+
 // Half resolution (fxgpu draw_particles_half): the fade is the mean over the
 // 2x2 full-res depths under this texel, so a sprite behind the car's edge
 // covers that texel partly instead of in 2-pixel steps.
@@ -349,7 +356,7 @@ fn fs_particle_soft_half(in: POut) -> @location(0) vec4<f32> {
     let c = particle_colour(in);
     // most of a soft puff is near-transparent: skip the depth reads and
     // the refraction taps there (rain spray was 7.8 ms at 3440x1440)
-    if (c.a * pmat.refr.z < 0.004) {
+    if (c.a * pmat.refr.z < faint(in)) {
         discard;
     }
     let m = vec2<i32>(textureDimensions(t_scene_depth)) - vec2<i32>(1);
@@ -416,7 +423,7 @@ fn fs_particle_soft_half(in: POut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_particle_soft_quarter(in: POut) -> @location(0) vec4<f32> {
     let c = particle_colour(in);
-    if (c.a < 0.004) {
+    if (c.a < faint(in)) {
         discard;
     }
     let g = max(gap_at(in, vec2<i32>(in.clip.xy)), 0.0);

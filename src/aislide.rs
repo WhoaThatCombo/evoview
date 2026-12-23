@@ -40,14 +40,24 @@ fn env(i: usize, or: f32) -> f32 {
 /// ⚠ OURS: the shares of the corner and of the brakes the speed is planned on,
 /// and of the corner under 80 km/h.
 pub fn planned(loose: bool) -> (f32, f32, f32) {
-    let d = if loose { (0.6, 0.5, 0.5) } else { (0.72, 0.6, 0.72) };
+    let d = if loose { (0.5, 0.4, 0.4) } else { (0.72, 0.6, 0.72) };
     (env(0, d.0), env(1, d.1), env(6, d.2))
 }
 
+/// ⚠ OURS: the share of `planned` a road `width` m wide gets: all of it from
+/// 9.5 m, five sixths up to 8.5 (the Nordschleife's 8.1, where at the full plan
+/// 12 of 14 cars left the road in its narrow, bumpy corners; Monza, 9.9, is 5 %
+/// slower at that, for nothing).
+pub fn for_room(width: f32) -> f32 {
+    5.0 / 6.0 + (width - 8.5).clamp(0.0, 1.0) / 6.0
+}
+
 /// ⚠ OURS: no faster than this, m/s. They hold the road at 400, but from 330
-/// one or another of them loses its nose in Monza's Curva Grande.
-pub fn fastest() -> f32 {
-    env(5, 310.0) / 3.6
+/// one or another of them loses its nose in Monza's Curva Grande. The Talon
+/// stays on at Monza and Imola up to 220 (at 310 it left Monza in its second
+/// minute); Spa and the Nordschleife throw it off all the same.
+pub fn fastest(loose: bool) -> f32 {
+    env(5, if loose { 220.0 } else { 310.0 }) / 3.6
 }
 
 /// How much of the wheel asks for `g` at `kmh`: in proportion at first, then
@@ -159,6 +169,8 @@ mod tests {
         let w = s.wheel(0.006, 0.0, 0.0, dir, dir, 0.3, v, dt);
         assert!((w - wheel_for(v * v * 0.006 / G, v * 3.6)).abs() < 0.01 && w > 0.05);
         assert!(s.wheel(0.0, 2.0, 0.0, dir, dir, s.turn, v, dt) < -0.02);
+        // less of it on a narrow road
+        assert!(for_room(9.9) == 1.0 && (for_room(8.1) - 5.0 / 6.0).abs() < 1e-6);
         // the nose 45 degrees round: brought back
         let nose = glam::Quat::from_rotation_y(0.8) * dir;
         s.beta = 0.8;

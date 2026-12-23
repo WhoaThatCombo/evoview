@@ -24,6 +24,73 @@ loading every installed track once (80).
   among a million placements, one by one).
 - A track's scene files are read from the disk once, not up to ten times.
 
+### T-180s round the Nordschleife
+
+`src/aislide.rs`, `src/aidrv.rs`, `src/ac1/ai.rs`.
+
+11 of the 14 drive 200 s of the Nordschleife without leaving the road, at 204
+km/h; 12 of 14 left it in the slow, bumpy corners of its first 90 s, and three
+of those never got going again. The Augury and the GRX go off once and carry on.
+
+- ⚠ Ours: on a road narrower than 9.5 m they plan on up to a sixth less (all of
+  it at 8.5; the Nordschleife is 8.1). Monza (9.9) and Imola (10.3) as before.
+- The Talon plans on less, and no more than 220 km/h: Monza and Imola without
+  going off, slower at Imola (162 km/h, was 192). At Spa and on the Nordschleife
+  it still goes round.
+- On their own stunt track (Nordic) evoview's simpler driver takes over: the
+  road is steeper than 0.5 there. Both still leave it at its loops.
+
+### Opponents and laps on AC1 tracks that ship no racing line
+
+`src/ac1/makeline.rs` (new), `src/ac1/trackdata.rs`, `src/race.rs`,
+`src/trackdrive.rs`, `src/aidrv.rs`.
+
+43 AC1 layouts here have no `ai/fast_lane.ai`: no opponents, no laps by
+the line. 23 of them have a line now, made as the track loads (0.1 to 0.4 s) and
+kept in memory; the AC1 folder is only read.
+
+- The free roam, stage and mixed layouts of the touge packs (22) take the line
+  of another layout of the track: only when all of it lies on this layout's
+  road, the way the start faces (parked across the road: the way with more road
+  ahead).
+- Autodromo Magione's is made from the road's surface: filled from the start
+  line in 1 m cells, the way round that keeps clear of the edges, then the least
+  bent line within them (1.4 m from the edge). Refused unless it is one road
+  through all timing gates: under 5 % of it leading elsewhere, no crest sharper
+  than 100 m.
+- Without a line still: Aurora Cryopticon (junctions), Tamworth, Brooklyn Park,
+  drift, fd_texas2020, EndlessFloor, Minecraft World, No Hesi 415, Shuto Revival,
+  Courtland AL-33 (every car flew off its crests), and glensheil's main layout
+  (its road is in a model that is missing). `EVOVIEW_AC1_MAKE_LINE=0`: none.
+- The game's AI drives on AC1 tracks. It had nothing to read there (the line's
+  radius, camber, grade, grip, room to the edges) and evoview's simpler driver
+  took its place, unsaid. Alone on the road it is 4 to 30 % faster than that
+  one, and as safe: of 92 drives of 4 minutes on 46 layouts 9 left the road, on
+  Ahvenisto, Ebisu, the T-180 track, Trento-Bondone and Deals Gap (there the
+  M4 GT3, which the simpler driver keeps on it). ⚠ It follows the line moved off the
+  grass. `EVOVIEW_AC1_LINE_AI=0`: as before.
+- A track with a model file missing loads without it, as in the game (two
+  Nurburgrings, glensheil, Melbourne 2025 had no ground at all).
+- A road that is no lap (a hill climb): the field starts in two columns up from
+  its beginning and stops at its end. It was placed at the far end, "behind" the
+  start, and drove into the barrier there. Such a line is cut at the barriers
+  across the road's two ends.
+- A wall mesh that runs up a hill keeps to its own height all along. Its highest
+  point counted for its whole length: a grass skirt under the road stopped every
+  car at one hairpin of Akagi.
+
+### Rain spray without hard edges
+
+`src/fx.wgsl`.
+
+Flat grey blobs with a sharp outline lay on the dark road beside a car in rain.
+A spray card's texels under 0.004 of opacity were skipped to save time, and a
+slow car's cards are 0.011 at their thickest: each one ended where a third of it
+was still to come. Skipped is now what is under a twentieth of the card's own
+opacity. Neither the quarter-resolution pass (both have the edge) nor the
+flipbook was at fault. Particle pass at 3440x1440 in rain, chase camera: 0.02 to
+0.04 ms more.
+
 ### Opponents brake for what the car can do
 
 `src/aidrv.rs`, `src/ac1/ai.rs`, `src/ac1/sweep.rs`, `src/rigcar.rs`.

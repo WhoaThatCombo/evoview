@@ -37,6 +37,7 @@ pub mod drive;
 pub mod fastlane;
 pub mod hybrid;
 pub mod ini;
+pub mod makeline;
 pub mod sweep;
 pub mod tc2;
 pub mod trackdata;

@@ -246,10 +246,16 @@ fn load_uncached(name: &str) -> Result<Track, String> {
     };
     let line = read_ai("fast_lane.ai");
     let pit_line = read_ai("pit_lane.ai");
-    if line.is_none() {
-        notes.push("no ai/fast_lane.ai: no racing line (no AI, laps from the timing gates only)".into());
+    let mut t = Track { name: name.to_string(), layout, files, collision: c, defs, helpers, line, pit_line, notes };
+    if t.line.is_none() {
+        let made = super::makeline::make(&t);
+        t.notes.push(made.as_ref().map_or_else(|| "no ai/fast_lane.ai: no racing line (no AI, laps from the timing gates only)".into(), |m| m.1.clone()));
+        t.line = made.map(|m| m.0);
+    } else if let Some(l) = super::makeline::trim(&t) {
+        t.notes.push(format!("ai/fast_lane.ai runs through the barriers at the road's ends: {} of its {} points kept", l.points.len(), t.line.as_ref().map_or(0, |l| l.points.len())));
+        t.line = Some(l);
     }
-    Ok(Track { name: name.to_string(), layout, files, collision: c, defs, helpers, line, pit_line, notes })
+    Ok(t)
 }
 
 /// load.rs build_collision's "walls 1": each near-vertical triangle as its
@@ -294,7 +300,22 @@ fn walls(c: &mut Collision, tri_mesh: &[(usize, Arc<str>)]) {
             continue;
         }
         let surf = c.tri_surf[ti];
-        if yhi - ylo <= 2.0 {
+        // a face that runs up a hill: in pieces, each with its own height
+        // range. Its whole range over its whole length stood 0.6 m out of
+        // the road above it (a grass skirt under Akagi's hairpin stopped
+        // every car there)
+        let rise = yhi - ylo - l / best.0.sqrt();
+        if yhi - ylo <= 2.0 && rise > 0.2 {
+            let n = (rise / 0.2).ceil().min(12.0) as usize;
+            for k in 0..n {
+                let (u0, u1) = (k as f32 / n as f32, (k + 1) as f32 / n as f32);
+                let Some((lo, hi)) = y_between(&p, best.1, best.2, u0, u1).filter(|y| y.1 - y.0 > 0.05) else { continue };
+                let at = |u: f32, i: usize| p[best.1][i] + (p[best.2][i] - p[best.1][i]) * u;
+                c.walls.push([at(u0, 0), at(u0, 2), at(u1, 0), at(u1, 2), lo, hi]);
+                c.wall_src.push(src.clone());
+                c.wall_surf.push(surf);
+            }
+        } else if yhi - ylo <= 2.0 {
             c.walls.push([p[best.1][0], p[best.1][2], p[best.2][0], p[best.2][2], ylo, yhi]);
             c.wall_src.push(src);
             c.wall_surf.push(surf);
@@ -321,6 +342,30 @@ fn walls(c: &mut Collision, tri_mesh: &[(usize, Arc<str>)]) {
             }
         }
     }
+}
+
+/// The height range of the triangle `p` between `u0` and `u1` of the way
+/// from its corner `a` to its corner `b` in plan.
+fn y_between(p: &[[f32; 3]; 3], a: usize, b: usize, u0: f32, u1: f32) -> Option<(f32, f32)> {
+    let d = [p[b][0] - p[a][0], p[b][2] - p[a][2]];
+    let u = p.map(|q| ((q[0] - p[a][0]) * d[0] + (q[2] - p[a][2]) * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-9));
+    let mut y: Option<(f32, f32)> = None;
+    for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
+        let (i, j) = if u[i] <= u[j] { (i, j) } else { (j, i) };
+        let (s, e) = (u[i].max(u0), u[j].min(u1));
+        if s > e {
+            continue;
+        }
+        for v in [s, e] {
+            let f = if u[j] - u[i] > 1e-6 { (v - u[i]) / (u[j] - u[i]) } else { 0.0 };
+            let q = p[i][1] + (p[j][1] - p[i][1]) * f;
+            y = Some(y.map_or((q, q), |r| (r.0.min(q), r.1.max(q))));
+        }
+        if u[j] - u[i] <= 1e-6 {
+            y = y.map(|r| (r.0.min(p[j][1]), r.1.max(p[j][1])));
+        }
+    }
+    y
 }
 
 static CACHE: Mutex<Option<(String, Arc<Track>)>> = Mutex::new(None);
@@ -410,6 +455,53 @@ impl Track {
         self.line.as_ref().map(|l| fastlane::thin(&l.points, 1.5)).unwrap_or_default()
     }
 
+    /// What the game's AI reads beside each point of `racing_line` (an EVO
+    /// line carries it in its file): the line's radius, the road's camber
+    /// (positive where it leans into the corner), its grade, the surface's
+    /// grip, the room either side (the AI line's own side widths).
+    pub fn ai_payload(&self) -> Option<crate::aidrv::Payload> {
+        let l = self.line.as_ref()?;
+        let ix = fastlane::thin_ix(&l.points, 1.5);
+        let g = crate::trackdrive::Ground::new(&self.collision(), &self.defs);
+        let n = ix.len();
+        let mut p = crate::aidrv::Payload { moved: true, ..Default::default() };
+        for k in 0..n {
+            // (about 10 m either side; an open line's ends bend nowhere)
+            let q = |d: i32| l.points[ix[(k as i32 + d).clamp(0, n as i32 - 1) as usize]];
+            let (a, c, b) = (q(-6), q(0), q(6));
+            let along = Vec3::new(b.x - a.x, 0.0, b.z - a.z).normalize_or_zero();
+            let left = Vec3::Y.cross(along);
+            let bend = (b - c).normalize_or_zero().cross((c - a).normalize_or_zero()).y;
+            let hit = g.probe(c.x, c.z, c.y + 1.0).filter(|h| (h.y - c.y).abs() < 1.0);
+            // the ground's slope from wheel to wheel: down to the left is
+            // positive (not its normal: the line crosses the odd kerb's edge)
+            let y = |s: f32| g.probe(c.x + left.x * s, c.z + left.z * s, c.y + 1.0).map(|h| h.y).filter(|y| (y - c.y).abs() < 1.0);
+            let lean = y(-0.8).zip(y(0.8)).map_or(0.0, |(r, l)| ((r - l) / 1.6).atan());
+            p.radius.push(crate::aidrv::circum_radius(a, c, b));
+            p.camber.push(if bend < 0.0 { lean } else { -lean });
+            p.grade.push((b.y - a.y) / a.distance(b).max(1.0));
+            p.grip.push(hit.map_or(1.0, |h| g.grip(h.surf)));
+            // (0 0: a file that never had them)
+            let [sl, sr] = l.sides[ix[k]];
+            let known = sl + sr > 1.0;
+            p.side_n.push(if known { sl.max(1.0) } else { 99.0 });
+            p.side_m.push(if known { sr.max(1.0) } else { 99.0 });
+        }
+        // ⚠ a stunt road (the T-180s' Nordic: 40 degrees up, 50 across, loops)
+        // is none for the game's AI, whose speeds take it for a flat one: the
+        // T-180s stay on it longer with the simpler driver
+        if p.grade.iter().any(|g| g.abs() > 0.5) {
+            println!("ac1 track: too steep for the game's AI: evoview's line driver");
+            return None;
+        }
+        // (the middle one of three: one point's edge is not the road's lean)
+        let c = p.camber.clone();
+        for k in 1..n.max(1) - 1 {
+            p.camber[k] = c[k].clamp(c[k - 1].min(c[k + 1]), c[k - 1].max(c[k + 1]));
+        }
+        Some(p)
+    }
+
     /// The timing gates AC_TIME_n_L/_R, n = 0.. (0 = the line).
     pub fn gates(&self) -> Vec<(Vec3, Vec3)> {
         let p = |m: &Matrix| Vec3::new(m[3][0], m[3][1], m[3][2]);
@@ -496,6 +588,11 @@ pub fn print_check(name: &str) {
     println!("  racing line {} pts ({} raw, v{}), {:.0} m, recorded lap {:.1} s; pit line {} pts",
              line.len(), t.line.as_ref().map_or(0, |l| l.points.len()), t.line.as_ref().map_or(0, |l| l.version), line_len,
              t.line.as_ref().map_or(0.0, |l| l.lap_ms as f32 * 1e-3), t.pit_line.as_ref().map_or(0, |l| l.points.len()));
+    if let Some(p) = t.ai_payload() {
+        let span = |v: &[f32]| v.iter().fold((f32::MAX, f32::MIN), |a, &x| (a.0.min(x), a.1.max(x)));
+        let (r, c, g, k) = (span(&p.radius), span(&p.camber), span(&p.grade), span(&p.grip));
+        println!("  the AI reads: radius {:.0} m and up, camber {:.2}..{:.2} rad (+ leans into the corner), grade {:.2}..{:.2}, grip {:.2}..{:.2}", r.0, c.0, c.1, g.0, g.1, k.0, k.1);
+    }
     println!("  spawn nose = node {}Z", if t.nose_is_minus_z() { "-" } else { "+" });
     for set in ["PIT", "START", "HOTLAP_START", "TIME_ATTACK"] {
         let s = t.spawns(set);
@@ -526,6 +623,31 @@ mod tests {
         assert_eq!(sector_id(" 4x"), 4);
         assert_eq!(sector_id("99999999999ROAD"), 0);
         assert_eq!(sector_id(""), 0);
+    }
+
+    #[test]
+    fn a_wall_up_a_hill_keeps_to_its_own_height() {
+        let one = |v: Vec<[f32; 3]>| {
+            let mut c = Collision::default();
+            c.verts.extend(v);
+            c.tris.push([0, 1, 2]);
+            c.tri_surf.push(0);
+            c
+        };
+        // Akagi's grass skirt: 0.7 m high, 1.6 m from end to end
+        let mut c = one(vec![[0.0, 43.49, 0.0], [7.0, 44.43, 0.0], [0.0, 42.83, 0.0]]);
+        walls(&mut c, &[]);
+        assert!(c.walls.len() > 2);
+        for w in c.walls.iter() {
+            let top = 43.49 + (w[0].max(w[2]) / 7.0) * (44.43 - 43.49);
+            assert!(w[5] < top + 0.01 && w[4] >= 42.82, "{w:?}");
+        }
+        // end to end
+        assert!(c.walls.iter().any(|w| w[0].min(w[2]) < 0.01) && c.walls.iter().any(|w| w[0].max(w[2]) > 5.0));
+        // on the level, one wall with its whole height as ever
+        let mut c = one(vec![[0.0, 0.0, 0.0], [7.0, 0.0, 0.0], [7.0, 1.0, 0.0]]);
+        walls(&mut c, &[]);
+        assert_eq!(c.walls.to_vec(), vec![[0.0, 0.0, 7.0, 0.0, 0.0, 1.0]]);
     }
 
     #[test]

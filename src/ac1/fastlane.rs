@@ -127,14 +127,19 @@ pub fn parse(bytes: &[u8]) -> Result<AiLine, String> {
 /// A line's points thinned to about `step` m apart (the AI line is every
 /// ~1 m; evoview's racing-line driver and lap timing want fewer).
 pub fn thin(pts: &[Vec3], step: f32) -> Vec<Vec3> {
-    let mut out: Vec<Vec3> = Vec::new();
-    for &p in pts {
-        if out.last().map_or(true, |q| q.distance(p) >= step) {
-            out.push(p);
+    thin_ix(pts, step).into_iter().map(|i| pts[i]).collect()
+}
+
+/// Which points `thin` keeps.
+pub fn thin_ix(pts: &[Vec3], step: f32) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for (i, p) in pts.iter().enumerate() {
+        if out.last().map_or(true, |&q| pts[q].distance(*p) >= step) {
+            out.push(i);
         }
     }
     // a closed lap: the last point is not a near-copy of the first
-    if out.len() > 3 && out[0].distance(*out.last().unwrap()) < step * 0.5 {
+    if out.len() > 3 && pts[0].distance(pts[*out.last().unwrap()]) < step * 0.5 {
         out.pop();
     }
     out
