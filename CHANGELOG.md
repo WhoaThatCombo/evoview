@@ -2,6 +2,29 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 cars drive as Assetto Corsa's data says: struts, limiter, stops
+
+`src/ac1/cardata.rs`, `src/ac1/tyremap.rs`, `src/rigwish.rs`, `src/rigcar.rs`,
+`src/suspkin.rs`, `src/ac1/sweep.rs`.
+
+- Cars with strut suspension (168 of 397: most BMWs, Porsches and small road
+  cars) run on the solver EVO's own strut cars run on. Without their rods
+  they fell back to a simpler one, leaned on their outside front wheel and
+  pushed wide: the Escort Mk1 held 0.80 g for its 1.01, the M3 E30 0.89 for
+  1.03. EVOVIEW_AC1_STRUT_RODS=0: as before.
+- The rev limiter cuts for as long as LIMITER_HZ says. The rate was turned
+  over twice: a 50 Hz limiter cut for 165 ms in place of 18, a 200 Hz one
+  for a second (the 1969 Corvette took 8.7 s to 100 km/h, now 4.4).
+- Bump stops and packers are springs all the way. They turned solid at once,
+  and a car that rests on them stood 2 to 3 cm high.
+- A car is set down where its springs hold it, its suspension solved for
+  that place, so it no longer drops or hops as it appears.
+- Tyres named vintage go by their grip as the others do: EVO's vintage
+  family fades far more with heat than AC1's (Escort: 42 to 37 m from
+  100 km/h).
+- The sweep counts a car whose script steers all four wheels as cornering
+  when it goes sideways: the T-180s hold 2.2 g.
+
 ### The first start compiles its shaders side by side
 
 `src/render.rs`, `src/track.rs`.

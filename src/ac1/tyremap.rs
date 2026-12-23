@@ -12,8 +12,6 @@
 //!    - 1.70 and up f1_2004, 1.45 and up (or a tyre named a slick)
 //!      racing_slicks, under 1.12 eco, 1.32 road, 1.40 supercar, else
 //!      hypercar;
-//!    - vintage:   vintage; racing_slicks\historic_formula when mu >= 1.35
-//!                 (the 60s / 70s formula cars' "GP67" etc.)
 //!    - wet:       racing_wet
 //! 2. the SIZE in that family: the least |width - w| + |radius - r|.
 //! The chosen .tyre gives its heat, wear, pressure and how grip fades with
@@ -80,9 +78,10 @@ pub fn ac1_class(name: &str, short: &str, dy0: f32) -> Class {
 pub fn family(c: Class, mu: f32) -> &'static str {
     match c {
         Class::Wet => "racing_wet",
-        Class::Vintage if mu >= 1.35 => "racing_slicks\\historic_formula",
-        Class::Vintage => "vintage",
-        // (the car converter's rule: tyres.rs class_of)
+        // (the car converter's rule: tyres.rs class_of. A vintage tyre goes by
+        // its grip as well: EVO's vintage families fade far more with heat and
+        // sliding than AC1's do - the Escort Mk1's locked fronts held 0.6 for
+        // the 1.0 of its data)
         _ if mu >= 1.70 => "f1_2004",
         Class::Slick => "racing_slicks",
         _ if mu >= 1.45 => "racing_slicks",
@@ -239,7 +238,7 @@ mod tests {
         assert_eq!(family(Class::Semislick, 1.35), "supercar");
         assert_eq!(family(Class::Slick, 1.65), "racing_slicks");
         assert_eq!(family(Class::Slick, 1.95), "f1_2004");
-        assert_eq!(family(Class::Vintage, 1.45), "racing_slicks\\historic_formula");
+        assert_eq!(family(Class::Vintage, 1.25), "road");
     }
 
     #[test]

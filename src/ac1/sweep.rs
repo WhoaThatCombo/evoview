@@ -119,12 +119,13 @@ fn stop(rc: &mut RigCar, name: &str, ground: &Arc<Ground>, log: u32) -> Option<f
 }
 
 /// A slowly tightening turn at `kmh`: the most it holds for a second (g), and
-/// the slip angle at it. (A car its script steers takes another road:
-/// carscript.rs's own test)
+/// the slip angle at it. (A car whose script steers all four wheels corners
+/// sideways: for it a large slip angle is no spin)
 fn turn(rc: &mut RigCar, name: &str, kmh: f32, ground: &Arc<Ground>, log: u32) -> (f32, f32) {
     rc.roll(kmh / 3.6);
     let (mut held, mut t, mut acc) = (std::collections::VecDeque::new(), 0.0f32, 0.0);
     let (mut last, mut best) = (rc.v, (0.0, 0.0));
+    let most = if rc.script.is_some() { 60.0 } else { 15.0 };
     while t < 16.0 && finite(rc) {
         let v = rc.speed() * 3.6;
         rc.step(&Controls { analog: true, throttle: ((kmh - v) * 0.1 + 0.1).clamp(0.0, 0.8), steer: (t / 14.0).min(1.0), ..Default::default() }, DT, ground, &mut acc);
@@ -144,7 +145,7 @@ fn turn(rc: &mut RigCar, name: &str, kmh: f32, ground: &Arc<Ground>, log: u32) -
                 eprintln!("TURN {name} t {t:4.1} {v:5.1} km/h {g:.2} g slip {slip:+.1} steer {:.1} deg roll {:.1} load {:?} alpha {:?}", rc.steer.to_degrees(), rc.up().angle_between(Vec3::Y).to_degrees(),
                     [0, 1, 2, 3].map(|i| rc.c[i].fz as i32), [0, 1, 2, 3].map(|i| (rc.c[i].alpha.to_degrees() * 10.0).round() / 10.0));
             }
-            if g > best.0 && slip.abs() < 15.0 && v > 0.6875 * kmh {
+            if g > best.0 && slip.abs() < most && v > 0.6875 * kmh {
                 best = (g, slip);
             }
         }
@@ -208,7 +209,7 @@ fn car(s: &Subject, name: &str, ground: &Arc<Ground>) -> Result<(Run, String), S
         n += 1;
         // EVOVIEW_SWEEP_LOG=<steps>: the launch, every so many hundredths
         if n % log == 0 {
-            eprintln!("{} t {t:4.1} {:5.1} km/h gear {} rpm {:.0} clutch {:.2} running {} wheels {:?} load {:?}", rc.engine_note(), rc.speed() * 3.6, rc.gear, rc.rpm,
+            eprintln!("{} t {t:4.1} {:5.1} km/h height {:.3} gear {} rpm {:.0} clutch {:.2} running {} wheels {:?} load {:?}", rc.engine_note(), rc.speed() * 3.6, rc.origin().y, rc.gear, rc.rpm,
                 rc.clutch_e, rc.running, [0, 1, 2, 3].map(|i| (rc.c[i].omega * 10.0).round() / 10.0), [0, 1, 2, 3].map(|i| rc.c[i].fz as i32));
         }
         if !finite(&rc) {

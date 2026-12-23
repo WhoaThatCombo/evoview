@@ -315,6 +315,9 @@ pub struct Links {
     /// the strut bodies: (body, corner, carStrut on the chassis, tyreStrut
     /// on the hub, its rotation against the chassis at build)
     struts: Vec<(BodyId, usize, Vec3, Vec3, Quat)>,
+    /// each hub's (travel, move, turn) at rest off its design point, its rods
+    /// at their length (set_rest)
+    rest: [Option<(f32, Vec3, Quat)>; 4],
     /// the axle's torque reaction (AxleSuspensionData f7) when the rear is
     /// one
     torque_reaction: Option<f32>,
@@ -768,7 +771,7 @@ impl Links {
             }
         }
         let stop_group = w.joint_group_create();
-        Some(Links { w, body, torsion, fuel, link, arms, arm_mass, struts, torque_reaction, leaf_k, drive_torque: 0.0, tr_rec: None, last: (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO), stop_group, stops: Vec::new() })
+        Some(Links { w, body, torsion, fuel, link, arms, arm_mass, struts, rest: [None; 4], torque_reaction, leaf_k, drive_torque: 0.0, tr_rec: None, last: (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO), stop_group, stops: Vec::new() })
     }
 
     /// EVOVIEW_STOP_CONTACT=0: no solid bump / droop stops (the stops'
@@ -1000,7 +1003,34 @@ impl Links {
     /// At rest at (cg, q): the hubs back where they were built, nothing
     /// moving (a reset to the track)
     /// `up`: each hub's rest above its design point (body up), m.
+    /// The hubs' places at rest, `y` m of travel off their design points, with
+    /// every rod at its own length. Lifted straight up a hub stretches them:
+    /// a millimetre for a car that rests near its design points, but an AC1
+    /// car's springs count from there and it can hang 9 cm away, where the
+    /// solver's first step throws it into the air.
+    pub fn set_rest(&mut self, geo: [&Geometry; 2], y: [f32; 4]) {
+        use crate::suspkin::{Def, Linkage};
+        for k in 0..4 {
+            let g = geo[k / 2];
+            let def = match (g.kind, g.up, g.low, g.steer) {
+                (SuspKind::DoubleWishbone, Some((u0, u1, ub)), Some((l0, l1, lb)), Some(t)) => Some(Def::Rods(Linkage { rods: vec![(u1, ub), (u0, ub), (l1, lb), (l0, lb), t], slider: None, tie: Some(4) })),
+                _ => g.kin.as_deref().cloned(),
+            };
+            let def = if self.link[k].href.x > 0.0 { def.map(|d| d.mirrored()) } else { def };
+            self.rest[k] = def.and_then(|d| {
+                let Def::Rods(l) = d else { return None };
+                let n = (y[k].abs() / 0.01).ceil().max(1.0) as usize;
+                let u = (1..=n).try_fold([0.0; 6], |u, i| l.solve(y[k] as f64 * i as f64 / n as f64, u))?;
+                Some((y[k], Vec3::new(u[3] as f32, u[4] as f32, u[5] as f32), Linkage::rot(&u).as_quat()))
+            });
+        }
+    }
+
     pub fn reset(&mut self, cg: Vec3, q: Quat, up: [f32; 4]) {
+        let rest = [0, 1, 2, 3].map(|k| match self.rest[k] {
+            Some((y, at, turn)) if y == up[k] => (at, turn),
+            _ => (Vec3::Y * up[k], Quat::IDENTITY),
+        });
         // each hub body where its wheels' rest puts it (the axle: the mean
         // of its two); a trailing arm with its hub
         let mut done: Vec<BodyId> = Vec::new();
@@ -1011,8 +1041,8 @@ impl Links {
             }
             done.push(hub);
             let ks: Vec<usize> = (0..4).filter(|&j| self.link[j].hub == hub).collect();
-            let at = ks.iter().map(|&j| self.link[j].href - self.link[j].off + Vec3::Y * up[j]).sum::<Vec3>() / ks.len() as f32;
-            self.put(hub, cg + q * at, q, Vec3::ZERO, Vec3::ZERO);
+            let at = ks.iter().map(|&j| self.link[j].href - self.link[j].off + rest[j].0).sum::<Vec3>() / ks.len() as f32;
+            self.put(hub, cg + q * at, q * rest[k].1, Vec3::ZERO, Vec3::ZERO);
         }
         for (i, arm) in self.arms.clone().into_iter().enumerate() {
             let k = 2 + i.min(1);
@@ -1022,7 +1052,7 @@ impl Links {
         // tyreStrut, 0.1 m down it, turned from its build by the least turn
         // that brings its y onto that line
         for (sb, k, top, hp, rot) in self.struts.clone() {
-            let hw = self.link[k].href + Vec3::Y * up[k] + hp;
+            let hw = self.link[k].href + rest[k].0 + rest[k].1 * hp;
             let u = (hw - top).normalize_or_zero();
             let turn = Quat::from_rotation_arc(rot * Vec3::Y, u);
             self.put(sb, cg + q * (top + u * 0.1), q * (turn * rot), Vec3::ZERO, Vec3::ZERO);

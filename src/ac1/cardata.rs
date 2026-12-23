@@ -213,6 +213,7 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
             }
             g.strut_top = q("STRUT_CAR");
             g.steer = steer;
+            strut_rods(&mut g, q("STRUT_TYRE"));
         }
         "AXLE" => {
             g.kind = SuspKind::Axle;
@@ -226,6 +227,24 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
         _ => {}
     }
     g
+}
+
+/// A strut's linkage as the solver builds EVO's: the lower arm's two rods, the
+/// tie rod, and the strut sliding through its top mount, with the spring along
+/// it (`hub`: STRUT_TYRE). Without a point of it, or if it does not move as a
+/// suspension does, the strut stays without rods and runs on the simpler
+/// integrator. EVOVIEW_AC1_STRUT_RODS=0: all of them do.
+fn strut_rods(g: &mut Geometry, hub: Option<Vec3>) {
+    use crate::suspkin::{Bottom, Def, Linkage};
+    let (Some((wbf, wbr, ball)), Some((t0, t1)), Some(top), Some(hub)) = (g.low, g.steer, g.strut_top, hub) else { return };
+    if crate::envc::var("EVOVIEW_AC1_STRUT_RODS").is_ok_and(|v| v == "0") {
+        return;
+    }
+    let l = Linkage { rods: vec![(wbr, ball), (wbf, ball), (t0, t1)], slider: Some((top, hub)), tie: Some(2) };
+    let Some(t) = l.spring_table(top, Bottom::Hub(hub), 0.01, 15) else { return };
+    g.spring = Some(t);
+    g.coil_line = Some((top, Bottom::Hub(hub)));
+    g.kin = Some(Box::new(Def::Rods(l)));
 }
 
 /// The rigid axle of an axle section with TYPE=AXLE: one body on LINK_COUNT
@@ -488,7 +507,11 @@ fn coilover(s: &Ini, sec: &str) -> crate::evophys::Coilover {
         range_up = 0.15;
     }
     let dn = s.f32_or(sec, "BUMPSTOP_DN", 0.0);
-    let stop = |range: f32| BumpStop { range, reference: 1.0, force: rate, gamma: 1.0, length: 0.0, damping: 0.0 };
+    // (a spring all the way: EVO's turns solid past its length, at once with
+    // none, and a car resting on its packers stood 2-3 cm high. One no spring
+    // of the car's could carry it on - a monster truck's 10 N/m - stays solid)
+    let length = if rate.max(k) < 2000.0 { 0.0 } else { 1.0 };
+    let stop = |range: f32| BumpStop { range, reference: 1.0, force: rate, gamma: 1.0, length, damping: 0.0 };
     let slow_b = s.f32_or(sec, "DAMP_BUMP", 0.0);
     let slow_r = s.f32_or(sec, "DAMP_REBOUND", 0.0);
     // the game's fall-backs: a fast rate of 0 is the slow one, a threshold
@@ -547,19 +570,24 @@ fn heaves(s: &Ini, geo: &[Geometry; 2], coil: &[crate::evophys::Coilover; 2]) ->
     [heave(s, "FRONT", coil[0].collar), heave(s, "REAR", coil[1].collar)]
 }
 
-/// Spring travel (from design ride, + compression) that holds `load` N,
-/// with the axle's third spring `heave` helping.
-fn static_travel(c: &crate::evophys::Coilover, heave: Option<&crate::evophys::Coilover>, load: f32) -> f32 {
+/// Wheel travel (from design ride, + compression) that holds `load` N, with
+/// the axle's third spring `heave` helping. `line`: a strut's compression
+/// against the wheel's travel (it leans: both its travel and its push are the
+/// smaller for it); without one the spring stands on the wheel.
+fn static_travel(c: &crate::evophys::Coilover, heave: Option<&crate::evophys::Coilover>, line: Option<&[(f32, f32)]>, load: f32) -> f32 {
+    let on = |x: f32| line.map_or((x, 1.0), |t| crate::suspkin::comp_at(t, x));
     let (mut lo, mut hi) = (-0.3f32, 0.5f32);
     for _ in 0..50 {
         let mid = 0.5 * (lo + hi);
-        if c.force(mid, 0.0).0 + heave.map_or(0.0, |h| h.force(mid, 0.0).0) < load {
+        let (x, m) = on(mid);
+        if c.force(x, 0.0).0 * m + heave.map_or(0.0, |h| h.force(mid, 0.0).0) < load {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    0.5 * (lo + hi)
+    let x = 0.5 * (lo + hi);
+    if c.stop_up.length == 0.0 { x.min(c.stop_up.range) } else { x }
 }
 
 /// An AC1 clutch / blip profile section: POINT_0 (ms to the first state),
@@ -611,7 +639,7 @@ pub fn rest_hubs(dir: &Path) -> Option<[(f32, f32); 2]> {
     let z = [(1.0 - cgf) * wb, -cgf * wb];
     let load = spring_loads(&geo, total, cgf, wb, tank, m_fuel);
     Some([0, 1].map(|ax| {
-        let x = static_travel(&coil[ax], heave[ax].as_ref(), load[ax]);
+        let x = static_travel(&coil[ax], heave[ax].as_ref(), geo[ax].spring.as_deref(), load[ax]);
         (z[ax], cg_h + base_y[ax] + x)
     }))
 }
@@ -979,7 +1007,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
 
     // ---- static ride ----
     let load = spring_loads(&geo, total, cgf, wb, tank, total - mass_dry);
-    let sag = [0, 1].map(|ax| static_travel(&coil[ax], heave[ax].as_ref(), load[ax]));
+    let sag = [0, 1].map(|ax| static_travel(&coil[ax], heave[ax].as_ref(), geo[ax].spring.as_deref(), load[ax]));
     let pickup = [car.f32_or("RIDE", "PICKUP_FRONT_HEIGHT", -0.3), car.f32_or("RIDE", "PICKUP_REAR_HEIGHT", -0.3)];
     let ride = [0, 1].map(|ax| (cg_h + pickup[ax] - sag[ax]).max(0.0));
     let (aero, aero_notes) = super::aero::load(&f, &super::aero::Rest { cg_h, sag, z: [zf, zr] });
@@ -1072,8 +1100,9 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
         map_ix: 0,
         limiter_hysteretic: false,
         limiter_hysteresis: 0.0,
-        // AC1 cuts for 1 / LIMITER_HZ s
-        limiter_cycles: (1.0 / eng.f32_or("ENGINE_DATA", "LIMITER_HZ", 30.0).max(1.0) / 0.003) as u32,
+        // LIMITER_HZ, as EVO's field is (Physics::limiter_steps; 0 or none: 50
+        // steps in both)
+        limiter_cycles: eng.f32_or("ENGINE_DATA", "LIMITER_HZ", 0.0).max(0.0) as u32,
         // (an AC1 car has no audio throttle smoothing, max_turbo_boost or
         // bov threshold: the car sound sends no boost for it)
         audio_tau_ms: 0.0,
@@ -1211,7 +1240,7 @@ mod tests {
         let t = x + 0.18;
         assert!((c.force(x, 0.0).0 - (t * 10000.0 + 11708.0) * t).abs() < 0.5);
         // a static travel that holds 2700 N sits just under the packer
-        let s0 = static_travel(&c, None, 2700.0);
+        let s0 = static_travel(&c, None, None, 2700.0);
         assert!(s0 > 0.0 && s0 < 0.02, "{s0}");
     }
 
@@ -1250,6 +1279,22 @@ mod tests {
     }
 
     #[test]
+    fn a_strut_gets_its_rods() {
+        // ks_toyota_ae86's front: a leaning strut sinks further on its spring
+        // than a wheel on a spring of its own (44.3 mm for 41.9, as the car converter has it)
+        let s = Ini::parse(b"[F]\nTYPE=STRUT\nHUB_MASS=46\nRIM_OFFSET=0.098\nROD_LENGTH=0.08\nSPRING_RATE=18000\nBUMP_STOP_RATE=30000\nPACKER_RANGE=0.18\nBUMPSTOP_UP=0.1\nBUMPSTOP_DN=0.045\n\
+            STRUT_CAR=0.177,0.5262,-0.018\nSTRUT_TYRE=0.135,-0.1238,0.01125\nWBCAR_BOTTOM_FRONT=0.44,-0.0688,0.425\nWBCAR_BOTTOM_REAR=0.44,-0.0688,0\nWBTYRE_BOTTOM=0.135,-0.1238,0.01125\nWBCAR_STEER=0.44,-0.0688,-0.1\nWBTYRE_STEER=0.135,-0.1238,-0.1\n");
+        let g = geometry(&s, "F", 4.0);
+        assert!(crate::rigwish::Links::layouts_ok([&g, &g]), "the full solver takes it");
+        let c = coilover(&s, "F");
+        let y = static_travel(&c, None, g.spring.as_deref(), 2194.27);
+        assert!((y - 0.0443).abs() < 0.0005, "{y}");
+        assert!(y > static_travel(&c, None, None, 2194.27));
+        // no points, no rods: the simpler integrator, as before
+        assert!(geometry(&Ini::parse(b"[F]\nTYPE=STRUT\n"), "F", 1.0).kin.is_none());
+    }
+
+    #[test]
     fn third_spring() {
         let s = Ini::parse(b"[FRONT]\nTYPE=DWB\nROD_LENGTH=0.02\nSPRING_RATE=100000\n[HEAVE_FRONT]\nROD_LENGTH=0.01\nSPRING_RATE=120000\nBUMP_STOP_RATE=160000\nBUMPSTOP_UP=0.03\nBUMPSTOP_DN=0.01\nPACKER_RANGE=0.04\nDAMP_BUMP=1500\n[HEAVE_REAR]\nSPRING_RATE=0\n");
         let c = coilover(&s, "FRONT");
@@ -1259,7 +1304,7 @@ mod tests {
         assert!((h.stop_up.range - 0.02).abs() < 1e-6);
         assert!(heave(&s, "REAR", 0.0).is_none());
         // it carries its share: 220 N/mm for the wheel, less the 20 mm already on
-        assert!((static_travel(&c, Some(&h), 4840.0) - 0.002).abs() < 1e-4);
+        assert!((static_travel(&c, Some(&h), None, 4840.0) - 0.002).abs() < 1e-4);
     }
 
     #[test]

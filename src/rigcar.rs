@@ -1357,6 +1357,10 @@ impl RigCar {
                 }
             }
             x_static[k] = 0.5 * (lo + hi);
+            // (an AC1 car its springs cannot carry stands on its solid stops)
+            if p.ac1.is_some() && coil[ax].stop_up.length == 0.0 {
+                x_static[k] = x_static[k].min(coil[ax].stop_up.range);
+            }
         }
         // Where the car stands. The game hangs each hub's design point from
         // the centre of mass at (+-track / 2, base_y, the wheelbase's split)
@@ -1407,6 +1411,20 @@ impl RigCar {
         // EVOVIEW_AC1_REST_ANCHORS=1: as before.
         if p.ac1.is_some() && crate::envc::var("EVOVIEW_AC1_REST_ANCHORS").map_or(true, |v| v != "1") {
             x_ref = [0.0; 4];
+            // set down as it rests: each axle's hubs, x_static off the
+            // anchors, on their loaded radius. At its design height a car
+            // whose springs hold it high started with its wheels in the
+            // ground (the Proto Mach 4's 88 mm: thrown 2 m up), a low one
+            // dropped onto them
+            let up = [0, 1].map(|ax| {
+                let share = if ax == 0 { cgf_w } else { 1.0 - cgf_w };
+                let load = (mass * share * 0.5 + m_unsprung[ax]) * G;
+                radius[ax] - load / tyre[ax].map_or(250_000.0, |t| t.rate).max(50_000.0) - centres[ax * 2].y - x_static[ax * 2]
+            });
+            if up.iter().all(|u| u.abs() < 0.5) {
+                rest_h += up[1] + (up[0] - up[1]) * cgf;
+                rest_pitch = -((up[0] - up[1]) / wb).atan();
+            }
         }
         // the design points hang from the chassis origin; the body's centre
         // of mass is the chassis + tank one
@@ -1545,6 +1563,9 @@ impl RigCar {
             }
             None => (camber, toe),
         };
+        if let Some(l) = links.as_mut().filter(|_| p.ac1.is_some()) {
+            l.set_rest([&p.geo[0], &p.geo[1]], [0, 1, 2, 3].map(|k| x_static[k] - x_ref[k]));
+        }
         let on_rods = links.is_some() && design;
         let camber_w = [0usize, 1, 2, 3].map(|k| match p.align_wheel[k] {
             Some(a) if on_rods => a.0.to_radians(),

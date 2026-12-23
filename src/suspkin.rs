@@ -87,7 +87,7 @@ impl Linkage {
     }
 
     /// The hub's pose with its centre `y` above the design point.
-    fn solve(&self, y: f64, u: [f64; 6]) -> Option<[f64; 6]> {
+    pub fn solve(&self, y: f64, u: [f64; 6]) -> Option<[f64; 6]> {
         self.solve_rack(y, 0.0, u)
     }
 
