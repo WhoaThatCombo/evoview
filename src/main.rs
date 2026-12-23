@@ -156,6 +156,8 @@ mod terrain;
 mod decals;
 mod planting;
 mod hills;
+mod shadowpatch;
+mod stallwatch;
 mod aids;
 mod pits;
 mod laps;
@@ -2111,7 +2113,12 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             pkg: Some(pkg.clone()),
             track_drive: Some(td),
             // (EVOVIEW_MP_TEST_VCAP=km/h: its speed capped, as in mpcollide::test_run)
-            line_driver: crate::envc::var("EVOVIEW_DRIVE_LINE").ok().filter(|v| v != "0").map(|_| trackdrive::racing_line(pkg, track)).filter(|l| l.len() >= 3).map(|l| {
+            line_driver: crate::envc::var("EVOVIEW_DRIVE_LINE").ok().filter(|v| v != "0").map(|v| match v.split_once('/') {
+                // <track>/<layout>: that one's line (the Nordschleife's on the
+                // free roam map, which has the same coordinates)
+                Some((t, l)) => trackdrive::racing_line_layout(pkg, t, Some(l)),
+                None => trackdrive::racing_line(pkg, track),
+            }).filter(|l| l.len() >= 3).map(|l| {
                 let mut d = trackdrive::LineDriver::new(l);
                 if let Some(v) = crate::envc::var("EVOVIEW_MP_TEST_VCAP").ok().and_then(|v| v.parse::<f32>().ok()) {
                     d.vcap = v / 3.6;

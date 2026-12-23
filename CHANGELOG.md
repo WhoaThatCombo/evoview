@@ -95,6 +95,64 @@ loading every installed track once (80).
 - A model a track lists but does not have (marshals, a snow set) no longer keeps
   the track from loading: fn_nurburgring, glensheil.
 
+### Finding what a slow frame waited for
+
+`src/bench.rs`, new `src/stallwatch.rs`, `tools/stall_names.py`, `src/main.rs`.
+
+- EVOVIEW_BENCH_HITCH's lines say how long the render thread ran at all, the
+  page faults, how busy the machine was, the time of day and what the frame
+  took in (plants, terrain, shadow slices).
+- EVOVIEW_STALL_STACK=<ms> (`--features stalls`): every thread's stack while a frame hangs;
+  tools/stall_names.py names the functions.
+- EVOVIEW_DRIVE_LINE=<track>/<layout> follows another track's line: the
+  Nordschleife on the free roam map.
+
+### Woods and traffic cost less
+
+`src/cull.rs`, new `src/shadowpatch.rs`, `src/carcull.rs`, `src/render.rs`.
+
+- The plants' cells are tested once for a species and view, not again for
+  each of its LODs: in a wood 9 ms of culling a frame, now 4 to 6 (main
+  view, mirrors and probe; 3.7 without plants).
+- With traffic or opponents about, the near shadow map's cached scenery was
+  copied whole every frame (150 MB). Now only the squares where cars stood
+  are put back: 0.54 ms in a wood, now 0.23. EVOVIEW_SHADOW_PATCH=0: the copy.
+- ⚠ The GPU times printed for a pass can hold the wait for the next command
+  buffer when the processor is the slower one ("shadow near" 4 to 7 ms in a
+  wood). EVOVIEW_PAR_ENC=0 gives the passes' own times.
+
+### Cars reflect the lit road
+
+`src/track.rs`.
+
+- The car's reflection probe saw the ground under it in the car's own shadow
+  (the car itself is not in it), so whatever faces the road mirrored the
+  shade. The game's cube shows that ground lit. Imola's pit frame, the M4's
+  carbon bumper: 0.53 of the game's light, now 0.85.
+
+### Tracks load faster, in less memory
+
+`src/load.rs`, `src/pkg.rs`, `src/asset.rs`, `src/render.rs`, `src/track.rs`,
+`src/planting.rs`, `src/replayscene.rs`.
+
+- From a cold file cache (SATA SSD): the free roam map 101 s, now 56; the
+  Nuerburgring 37, now 29; Imola 18, now 15. Peak memory 16.8 GB, now 13.2;
+  10.8, now 8.2; 5.7, now 4.7. The loaded meshes, textures, materials, collision and
+  walls are the same byte for byte (EVOVIEW_LOAD_HASH=1 prints their hashes).
+- Every thread reads the archive through a handle of its own: Windows does
+  the reads of one handle one after the other, so eight threads were one.
+- Files are read in the order they lie on the disk, neighbours in one piece.
+- Read no more: the collision's meshes a second time (they are taken from
+  what is drawn), the coarser LODs of a mesh drawn once, and the padding of
+  small mip levels (each fills a 64 KB page). 16 GB for the free roam map,
+  now 9.
+- The collision and the driving ground are built while the textures are
+  read, the track's pipelines while its textures go up, the first plants
+  while the scene is made (the first frame waited for them, up to 8 s).
+- A track's textures and vertex data are freed one by one as the graphics
+  card has them, not all at the end.
+
+
 ### The Eifel loads faster
 
 `src/load.rs`.

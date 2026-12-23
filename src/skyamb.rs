@@ -84,7 +84,17 @@ pub fn high_sun(sun: Vec3, alt_m: f32) -> [f32; 4] {
 
 /// The light from above the game's clouds get besides the sun: the first
 /// column of its sunlight table (047378c0), the air's blue straight up.
+/// Kept until the sun has moved a hundredth of a degree: 0.45 ms a frame else.
 pub fn deck_ambient(sun: Vec3) -> Vec3 {
+    static LAST: std::sync::Mutex<Option<(Vec3, Vec3)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    match *last {
+        Some((s, l)) if s.distance_squared(sun) < 3e-8 => l,
+        _ => last.insert((sun, deck_ambient_at(sun))).1,
+    }
+}
+
+fn deck_ambient_at(sun: Vec3) -> Vec3 {
     let (y, dh) = (sun.y, 0.390625f32);
     let phase = (1.2 + 0.5 * y + 0.8 * y * y) * std::f32::consts::FRAC_PI_4;
     let up: [f32; 3] = std::array::from_fn(|c| (sun + Vec3::Y * REFRACTION[c]).normalize().y);

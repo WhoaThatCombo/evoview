@@ -47,6 +47,58 @@ const PLANT_PIXELS: f32 = 4.0;
 const LOW_PIXELS: f32 = 12.0;
 /// How far a mirror, the rear camera and the reflection probe see plants, m.
 const PLANT_VIEWS: f32 = 300.0;
+/// A cell of plants a view may see: how near and how far its plants can be.
+#[derive(Clone, Copy)]
+struct SeenCell {
+    near: f32,
+    far: f32,
+    from: u32,
+    to: u32,
+}
+
+/// The cells of the species at hand one view may see: the same for all of
+/// its LODs, which come one after the other, so worked out once for them.
+#[derive(Default)]
+struct SeenCells {
+    of: Option<Arc<crate::planting::Stand>>,
+    cells: Vec<SeenCell>,
+}
+
+impl SeenCells {
+    /// Those of `e`'s species its planes and `most` (m from `eye`) reach and
+    /// no hill hides; every `slice.1`-th. The nearest first, so they hide
+    /// the others.
+    fn of(&mut self, e: &Entry, planes: &[Vec4], eye: Vec3, most: f32, slice: (u32, u32), hills: Option<&crate::planting::Horizon>) -> &[SeenCell] {
+        if e.stand.cells.is_empty() {
+            return &[];
+        }
+        if self.of.as_ref().is_some_and(|o| Arc::ptr_eq(o, &e.stand)) {
+            return &self.cells;
+        }
+        self.of = Some(e.stand.clone());
+        self.cells.clear();
+        self.cells.extend(e.stand.cells.iter().enumerate().filter_map(|(i, c)| {
+            if i as u32 % slice.1 != slice.0 {
+                return None;
+            }
+            let grow = e.reach[1] * c.scale;
+            let (lo, hi) = (c.lo - grow, c.hi + Vec3::new(grow, grow + e.reach[0].max(0.0) * c.scale, grow));
+            let near = eye.clamp(lo, hi).distance(eye);
+            if near >= most {
+                return None;
+            }
+            let far = (eye - lo).abs().max((eye - hi).abs()).length();
+            let shown = !planes.iter().any(|p| {
+                let v = Vec3::new(if p.x > 0.0 { hi.x } else { lo.x }, if p.y > 0.0 { hi.y } else { lo.y }, if p.z > 0.0 { hi.z } else { lo.z });
+                p.truncate().dot(v) + p.w < 0.0
+            }) && !hills.is_some_and(|h| h.hides(eye, (c.lo.x + c.hi.x) * 0.5, (c.lo.z + c.hi.z) * 0.5, hi.y, near, far));
+            shown.then_some(SeenCell { near, far, from: c.from, to: c.to })
+        }));
+        self.cells.sort_unstable_by(|a, b| a.near.total_cmp(&b.near));
+        &self.cells
+    }
+}
+
 /// Plants are drawn in rings this far out, m, every species of a ring before
 /// the next ring: a near tree of one hides the far ones of all.
 const RINGS: [f32; 6] = [120.0, 250.0, 500.0, 1000.0, 1800.0, f32::INFINITY];
@@ -65,6 +117,8 @@ struct Entry {
     /// the mesh's own sphere for a plant: its centre's height, and a radius
     /// that holds however it is turned (both x its scale)
     own: [f32; 2],
+    /// the largest `own` of its species' levels (what SeenCells tests with)
+    reach: [f32; 2],
     /// plants the GPU mesh's instance buffer has room for
     room: usize,
     /// no placement of the scene's is mirrored (a plant never is)
@@ -157,29 +211,13 @@ impl Entry {
         Vec4::new(x, y + self.own[0] * s, z, self.own[1] * s)
     }
 
-    /// Plants a view has to test: those of the cells its planes and the
-    /// distances `near`..`far` from `eye` reach, and no hill hides; every
-    /// `slice.1`-th cell. The nearest cells first, so they hide the others.
-    fn plants(&self, planes: &[Vec4], eye: Vec3, near: f32, far: f32, slice: (u32, u32), hills: Option<&crate::planting::Horizon>)
-        -> impl Iterator<Item = (u32, usize)> {
-        let mut seen: Vec<(f32, u32, u32)> = self.stand.cells.iter().enumerate().filter_map(|(i, c)| {
-            if i as u32 % slice.1 != slice.0 {
-                return None;
-            }
-            let grow = self.own[1] * c.scale;
-            let (lo, hi) = (c.lo - grow, c.hi + Vec3::new(grow, grow + self.own[0].max(0.0) * c.scale, grow));
-            let near_to = eye.clamp(lo, hi).distance(eye);
-            let far_to = (eye - lo).abs().max((eye - hi).abs()).length();
-            let shown = near_to < far && far_to >= near && !planes.iter().any(|p| {
-                let v = Vec3::new(if p.x > 0.0 { hi.x } else { lo.x }, if p.y > 0.0 { hi.y } else { lo.y }, if p.z > 0.0 { hi.z } else { lo.z });
-                p.truncate().dot(v) + p.w < 0.0
-            }) && !hills.is_some_and(|h| h.hides(eye, (c.lo.x + c.hi.x) * 0.5, (c.lo.z + c.hi.z) * 0.5, hi.y, near_to, far_to));
-            shown.then_some((near_to, c.from, c.to))
-        }).collect();
-        seen.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        seen.into_iter().flat_map(|c| {
-            let ring = RINGS.iter().position(|r| c.0 < *r).unwrap_or(0);
-            (c.1..c.2).map(move |k| (k | PLANT, ring))
+    /// The plants of `cells` (this species', see `SeenCells`) that may stand
+    /// `near`..`far` from the eye, with the ring each cell is in.
+    fn plants<'a>(&self, cells: &'a [SeenCell], near: f32, far: f32) -> impl Iterator<Item = (u32, usize)> + 'a {
+        // (the nearest first)
+        cells.iter().take_while(move |c| c.near < far).filter(move |c| c.far >= near).flat_map(|c| {
+            let ring = RINGS.iter().position(|r| c.near < *r).unwrap_or(0);
+            (c.from..c.to).map(move |k| (k | PLANT, ring))
         })
     }
 
@@ -713,6 +751,7 @@ impl Culler {
                 species: car.track_env.as_ref().and_then(|t| t.planted.iter().find(|p| p.0 == m.src)).map(|p| p.1),
                 stand: Default::default(),
                 own: [c.y, r + Vec3::new(c.x, 0.0, c.z).length()],
+                reach: [c.y, r + Vec3::new(c.x, 0.0, c.z).length()],
                 room: 0,
                 upright: place.iter().all(|m| Mat4::from_cols_array(m).determinant() > 0.0),
                 tree: false,
@@ -920,6 +959,8 @@ impl Culler {
         if let Some(g) = self.grid.as_ref() {
             gather(g, &self.entries, |e| e.lod, s2, tiny_run, slice, &mut self.cands);
         }
+        let mut seen = SeenCells::default();
+        let most = if view_far.is_finite() { PLANT_VIEWS } else { f32::INFINITY };
         for ei in 0..self.entries.len() {
             let e = &self.entries[ei];
             self.vis.clear();
@@ -935,7 +976,8 @@ impl Culler {
             // (a mirror, the probe: the woods round the car, not the hills)
             // (and undergrowth casts no shadow)
             let far = if !e.tree || hidden { 0.0 } else if view_far.is_finite() { far.min(PLANT_VIEWS) } else { far };
-            let plants = e.plants(&planes, focus, near, far, slice, None);
+            let cells = if far > 0.0 { seen.of(e, &planes, focus, most, slice, None) } else { &[] };
+            let plants = e.plants(cells, near, far);
             for k in cand.iter().copied().chain(all).chain(plants.map(|p| p.0)) {
                 let s = &e.sphere(k);
                 if s.w < min_radius {
@@ -1023,7 +1065,14 @@ impl Culler {
     /// for plants: `rows` for a tree's level that reaches the distance, a
     /// sixth of them for the nearer ones and for undergrowth.
     pub fn make_room(&mut self, device: &wgpu::Device, meshes: &mut [GpuMesh], rows: usize, plan: &crate::planting::Plan) {
+        let mut reach = vec![[0.0f32; 2]; plan.species.len()];
+        for e in &self.entries {
+            if let Some(k) = e.species {
+                reach[k] = [reach[k][0].max(e.own[0]), reach[k][1].max(e.own[1])];
+            }
+        }
         for e in self.entries.iter_mut().filter(|e| e.species.is_some()) {
+            e.reach = reach[e.species.unwrap_or(0)];
             // (a level only shadows draw is never in the main view)
             if e.raw_lod.is_some_and(|l| l[0].is_infinite()) {
                 continue;
@@ -1119,6 +1168,7 @@ impl Culler {
         static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let dump = crate::bench::held() && crate::envc::var_os("EVOVIEW_TRI_DUMP").is_some()
             && !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let mut seen = SeenCells::default();
         for (ei, e) in self.entries.iter_mut().enumerate() {
             self.vis.clear();
             self.fade.clear();
@@ -1127,7 +1177,8 @@ impl Culler {
             let (cand, all) = if gridded { (&self.cands[ei][..], 0..0) } else { (&[][..], 0..e.spheres.len() as u32) };
             let (lo, hi) = e.plant_band.map(|b| (b.lo2, b.hi2)).or(e.plant_lod.map(|l| (l[0], l[1]))).unwrap_or((0.0, f32::INFINITY));
             let hi = if hidden { 0.0 } else { hi };
-            let (mut left, plants) = (e.room, e.plants(&planes, eye, lo.sqrt(), hi.sqrt(), (0, 1), self.hills.as_deref()));
+            let cells = if hi > 0.0 { seen.of(e, &planes, eye, f32::INFINITY, (0, 1), self.hills.as_deref()) } else { &[] };
+            let (mut left, plants) = (e.room, e.plants(cells, lo.sqrt(), hi.sqrt()));
             let mut rings = Rings::default();
             for (k, ring) in cand.iter().copied().chain(all).map(|k| (k, 0)).chain(plants) {
                 let s = &e.sphere(k);
@@ -1408,7 +1459,7 @@ mod grid_tests {
     pub(super) fn test_entry(spheres: Vec<Vec4>, lod: Option<[f32; 2]>) -> Entry {
         let n = spheres.len();
         Entry {
-            species: None, stand: Default::default(), own: [0.0; 2], room: 0, upright: true, tree: false, plant_lod: None, plant_band: None,
+            species: None, stand: Default::default(), own: [0.0; 2], reach: [0.0; 2], room: 0, upright: true, tree: false, plant_lod: None, plant_band: None,
             tris: 1,
             fill: 1.0,
             gpu: 0, spheres, place: Arc::new(vec![[0.0; 16]; n]), tail: vec![[0.0; 4]], extra: Vec::new(),

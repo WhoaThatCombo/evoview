@@ -120,6 +120,7 @@ struct Level {
 }
 
 pub struct CarCull {
+    near_cars: Vec<(Vec3, f32)>,
     /// the kept rows of every mesh in one buffer (see the module notes)
     shared_on: bool,
     /// this frame's kept rows, every mesh and LOD one after the other, and
@@ -159,6 +160,7 @@ pub struct CarCull {
 impl Default for CarCull {
     fn default() -> Self {
         CarCull {
+            near_cars: Vec::new(),
             shared_on: crate::envc::var("EVOVIEW_CAR_ROWS_SHARED").map_or(true, |v| v != "0"),
             rows: Vec::new(),
             prev_rows: Vec::new(),
@@ -304,6 +306,12 @@ impl CarCull {
         self.near.get(gi).filter(|n| n.0 == self.frame && self.frame > 0).map(|n| n.1)
     }
 
+    /// Where the cars of `near_count` stand this frame: each mesh's (centre,
+    /// reach). None: not sorted this frame, they may be anywhere.
+    pub fn near_cars(&self) -> Option<&[(Vec3, f32)]> {
+        (self.rows.is_empty() || (self.near_on && self.on)).then_some(if self.rows.is_empty() { &[] } else { &self.near_cars[..] })
+    }
+
     /// Upload the rows `flush` gathered into the shared buffers: once a
     /// frame, after `flush` and before anything is drawn. `near`: the near
     /// shadow cascade's light matrix - within each mesh's rows, the cars
@@ -316,6 +324,7 @@ impl CarCull {
             return;
         }
         let _t = crate::bench::cpu("car cull");
+        self.near_cars.clear();
         if let Some(lv) = near.filter(|_| self.near_on && self.on) {
             let p = frustum(lv);
             if self.near.len() < self.at.len() {
@@ -333,10 +342,12 @@ impl CarCull {
                 }
                 let r = self.reach.get(g).copied().unwrap_or(f32::MAX);
                 let mut k = 0;
+                self.near_cars.reserve(n);
                 for i in 0..n {
                     let o = (first + i) * ROW;
                     let c = Vec3::new(self.rows[o + 12], self.rows[o + 13], self.rows[o + 14]);
                     if sphere_in(&p[..4], c, r) {
+                        self.near_cars.push((c, r));
                         if i != k {
                             let q = (first + k) * ROW;
                             for j in 0..ROW {

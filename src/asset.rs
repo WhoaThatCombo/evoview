@@ -169,7 +169,31 @@ pub struct Blob {
     segs: Vec<Vec<u8>>,
     /// the chunk `add` is filling (an index into `segs`)
     open: Option<usize>,
+    /// pieces that can be freed one by one (`free`), as soon as the graphics
+    /// card has its copy: a track's textures and vertex data
+    loose: Vec<std::sync::Mutex<Option<std::sync::Arc<Vec<u8>>>>>,
 }
+
+/// Bytes of a blob: a part of it, or a loose piece, which stays while this
+/// is held.
+pub enum Bytes<'a> {
+    Part(&'a [u8]),
+    Loose(std::sync::Arc<Vec<u8>>, std::ops::Range<usize>),
+}
+
+impl std::ops::Deref for Bytes<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Part(b) => b,
+            Bytes::Loose(b, r) => &b[r.clone()],
+        }
+    }
+}
+
+/// Set in a loose piece's offsets (the piece's number is where a segment's
+/// is).
+const LOOSE: u64 = 1 << 62;
 
 const SEG_SHIFT: u32 = 40;
 /// A mesh chunk's size, and the size from which a piece is a segment of
@@ -179,7 +203,7 @@ const OWN_SEG: usize = 4 << 20;
 
 impl From<Vec<u8>> for Blob {
     fn from(main: Vec<u8>) -> Self {
-        Blob { main, segs: Vec::new(), open: None }
+        Blob { main, ..Default::default() }
     }
 }
 
@@ -218,7 +242,37 @@ impl Blob {
         [(self.segs.len() as u64) << SEG_SHIFT, n]
     }
 
-    /// The bytes of a range, or an empty slice if the range is bogus.
+    /// Take `data` as a piece of its own that can be freed again.
+    pub fn add_loose(&mut self, data: Vec<u8>) -> [u64; 2] {
+        let n = data.len() as u64;
+        self.loose.push(std::sync::Mutex::new(Some(std::sync::Arc::new(data))));
+        [LOOSE | ((self.loose.len() as u64 - 1) << SEG_SHIFT), n]
+    }
+
+    fn loose(&self, off: u64) -> Option<&std::sync::Mutex<Option<std::sync::Arc<Vec<u8>>>>> {
+        (off & LOOSE != 0).then(|| self.loose.get(((off & !LOOSE) >> SEG_SHIFT) as usize)).flatten()
+    }
+
+    /// Free the loose piece a range lies in; nothing for any other. Its
+    /// ranges are empty from here on.
+    pub fn free(&self, off: u64) {
+        if let Some(l) = self.loose(off) {
+            l.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+
+    /// `slice`, of a loose piece too.
+    pub fn bytes(&self, off: u64, len: u64) -> Bytes<'_> {
+        let Some(l) = self.loose(off) else { return Bytes::Part(self.slice(off, len)) };
+        let a = (off & ((1u64 << SEG_SHIFT) - 1)) as usize;
+        match l.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(b) if a.checked_add(len as usize).is_some_and(|e| e <= b.len()) => Bytes::Loose(b.clone(), a..a + len as usize),
+            _ => Bytes::Part(&[]),
+        }
+    }
+
+    /// The bytes of a range, or an empty slice if the range is bogus (or a
+    /// loose piece's: `bytes`).
     pub fn slice(&self, off: u64, len: u64) -> &[u8] {
         let buf: &[u8] = match (off >> SEG_SHIFT) as usize {
             0 => &self.main,
@@ -238,7 +292,8 @@ impl Blob {
 
     /// Bytes held, and allocated.
     pub fn size(&self) -> (u64, u64) {
-        self.segs.iter().fold((self.main.len() as u64, self.main.capacity() as u64),
+        let loose: u64 = self.loose.iter().filter_map(|l| l.lock().ok().and_then(|l| l.as_ref().map(|b| b.len() as u64))).sum();
+        self.segs.iter().fold((self.main.len() as u64 + loose, self.main.capacity() as u64 + loose),
             |a, s| (a.0 + s.len() as u64, a.1 + s.capacity() as u64))
     }
 }
@@ -354,10 +409,18 @@ impl Car {
     }
 
     /// A slice of the data blob, or an empty slice if the range is bogus.
-    pub fn slice(&self, r: Option<[u64; 2]>) -> &[u8] {
+    pub fn slice(&self, r: Option<[u64; 2]>) -> Bytes<'_> {
         match r {
-            Some([off, len]) => self.blob.slice(off, len),
-            None => &[],
+            Some([off, len]) => self.blob.bytes(off, len),
+            None => Bytes::Part(&[]),
+        }
+    }
+
+    /// The graphics card has its copy: free a range's bytes, if they are a
+    /// piece of their own (Blob::free).
+    pub fn free(&self, r: Option<[u64; 2]>) {
+        if let Some([off, _]) = r {
+            self.blob.free(off);
         }
     }
 
@@ -382,7 +445,7 @@ impl Car {
             .collect()
     }
 
-    pub fn tex_data(&self, t: &TextureEntry) -> &[u8] {
+    pub fn tex_data(&self, t: &TextureEntry) -> Bytes<'_> {
         self.slice(Some(t.data))
     }
 }

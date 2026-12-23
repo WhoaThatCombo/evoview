@@ -213,22 +213,97 @@ pub fn cpu_reset() {
     }
 }
 
+/// What a frame took in (new plants, terrain, a new grid), for the
+/// EVOVIEW_BENCH_HITCH lines.
+pub fn note(what: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| crate::envc::var_os("EVOVIEW_BENCH_HITCH").is_some()) {
+        if let Ok(mut n) = NOTES.lock() {
+            n.push_str(&what());
+            n.push_str("; ");
+        }
+    }
+}
+
+static NOTES: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// What the system did up to now: this thread's cycles, the process's page
+/// faults, and all cores' idle and total time (100 ns).
+#[derive(Clone, Copy, Default)]
+struct Sys {
+    cycles: u64,
+    faults: u32,
+    idle: u64,
+    total: u64,
+}
+
+#[cfg(windows)]
+fn sys_now() -> Sys {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Pmc {
+        cb: u32,
+        faults: u32,
+        rest: [usize; 8],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn GetCurrentProcess() -> isize;
+        fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+        fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        fn K32GetProcessMemoryInfo(process: isize, out: *mut Pmc, size: u32) -> i32;
+    }
+    let (mut c, mut idle, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+    let mut m = Pmc { cb: std::mem::size_of::<Pmc>() as u32, ..Default::default() };
+    // SAFETY: each call fills the locals it is given; the handles are the
+    // pseudo handles of this thread and process
+    unsafe {
+        QueryThreadCycleTime(GetCurrentThread(), &mut c);
+        GetSystemTimes(&mut idle, &mut kernel, &mut user);
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb);
+    }
+    Sys { cycles: c, faults: m.faults, idle, total: kernel + user }
+}
+
+#[cfg(not(windows))]
+fn sys_now() -> Sys {
+    Sys::default()
+}
+
 /// EVOVIEW_BENCH_HITCH=ms: each frame slower than that is printed with the
-/// CPU scopes that grew most in it (what a hitch was spent on).
+/// CPU scopes that grew most in it (what a hitch was spent on), how much of
+/// it this thread ran at all (the rest it waited, or other programs had the
+/// cores), its page faults and how busy the machine was.
 fn hitch(frame: u64, t: f32, ms: f64) {
+    crate::stallwatch::beat(frame);
     static LIMIT: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     static PREV: std::sync::Mutex<Vec<(&'static str, f64)>> = std::sync::Mutex::new(Vec::new());
     let Some(limit) = *LIMIT.get_or_init(|| crate::envc::var("EVOVIEW_BENCH_HITCH").ok().and_then(|v| v.parse().ok())) else { return };
+    static SYS: std::sync::Mutex<(Sys, f64)> = std::sync::Mutex::new((Sys { cycles: 0, faults: 0, idle: 0, total: 0 }, 0.0));
     let now = CPU.lock().map(|v| v.clone()).unwrap_or_default();
     let mut prev = PREV.lock().unwrap();
+    let mut sys = SYS.lock().unwrap();
+    let notes = NOTES.lock().map(|mut n| std::mem::take(&mut *n)).unwrap_or_default();
+    let (was, at) = (sys.0, sys_now());
+    // (cycles a ms, from the frame that was busiest)
+    let cycles = at.cycles.saturating_sub(was.cycles) as f64;
+    if was.cycles > 0 && ms > 1.0 {
+        sys.1 = sys.1.max(cycles / ms);
+    }
     if ms > limit {
         let mut d: Vec<(&str, f64)> = now.iter()
             .map(|(l, v)| (*l, v - prev.iter().find(|p| p.0 == *l).map_or(0.0, |p| p.1)))
             .filter(|x| x.1 > 1.0).collect();
         d.sort_by(|a, b| b.1.total_cmp(&a.1));
         let top: Vec<String> = d.iter().take(16).map(|(l, v)| format!("{l} {v:.1}")).collect();
-        println!("hitch: frame {frame} at {t:.2} s: {ms:.1} ms [{}]", top.join(", "));
+        let busy = 100.0 * (1.0 - at.idle.saturating_sub(was.idle) as f64 / at.total.saturating_sub(was.total).max(1) as f64);
+        // (the time of day too, UTC, to lay beside other programs' logs)
+        let c = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() % 86400);
+        println!("hitch: frame {frame} at {t:.2} s, {:02}:{:02}:{:02}: {ms:.1} ms, this thread ran {:.0} ms of it, {} page faults, machine {busy:.0} % busy, took in: {notes}[{}]",
+                 c / 3600, c / 60 % 60, c % 60, cycles / sys.1.max(1.0), at.faults.wrapping_sub(was.faults), top.join(", "));
     }
+    sys.0 = at;
     *prev = now;
 }
 

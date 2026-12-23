@@ -47,6 +47,8 @@ ash = "0.38"
 opt-level = 3
 
 [features]
+# EVOVIEW_STALL_STACK (src/stallwatch.rs)
+stalls = []
 # simprof.rs: count heap allocations per sim step (a counting global allocator)
 alloc-count = []
 # perf.rs ramtrace: who holds every live heap block of 2 MB or more

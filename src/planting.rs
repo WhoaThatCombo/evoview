@@ -494,6 +494,8 @@ pub struct Planting {
     ask: std::sync::mpsc::Sender<Vec3>,
     news: std::sync::mpsc::Receiver<News>,
     last: Option<Vec3>,
+    /// the first plants have been handed out
+    begun: bool,
     pub species: usize,
 }
 
@@ -507,7 +509,8 @@ impl Planting {
             let grass = crate::envc::var("EVOVIEW_PLANT_GRASS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1);
             let curves = plan.layers.iter().map(|l| l.presence.map_or(Vec::new(), |p| curve(p[1], p[2]))).collect();
             let mut s = Sower { plan, ground, noise: Noise::new(), curves, grass, tiles: Default::default(), low: Default::default(), sent: Vec::new() };
-            quiet();
+            // (the first frame waits for the first ones)
+            let mut first = true;
             while let Ok(mut at) = asked.recv() {
                 while let Ok(a) = asked.try_recv() {
                     at = a;
@@ -515,21 +518,32 @@ impl Planting {
                 if tell.send(s.step(at)).is_err() {
                     break;
                 }
+                if std::mem::take(&mut first) {
+                    quiet();
+                }
             }
         }).expect("planting thread");
-        Planting { ask, news, last: None, species }
+        Planting { ask, news, last: None, begun: false, species }
+    }
+
+    /// Begin where the camera will be, while the rest of the scene is still
+    /// being made: sowing the first tiles takes seconds.
+    pub fn prime(&mut self, eye: Vec3) {
+        self.last = Some(eye);
+        let _ = self.ask.send(eye);
     }
 
     /// The camera is at `eye`: what changed since the last call. The first
     /// call waits for the first plants.
     pub fn update(&mut self, eye: Vec3) -> News {
-        let first = self.last.is_none();
+        let first = !std::mem::replace(&mut self.begun, true);
         if self.last.map_or(true, |l| (l - eye).abs().max_element() > 6.0) {
             self.last = Some(eye);
             let _ = self.ask.send(eye);
         }
-        let mut out = if first { self.news.recv().unwrap_or_default() } else { News::default() };
+        let mut out = if first { crate::perf::time("first plants (wait)", || self.news.recv().unwrap_or_default()) } else { News::default() };
         while let Ok(n) = self.news.try_recv() {
+            crate::bench::note(|| format!("plants {} species, {} in all", n.stands.len(), n.stands.iter().map(|s| s.1.plants.len()).sum::<usize>()));
             out.stands.extend(n.stands);
             out.horizon = n.horizon.or(out.horizon);
         }

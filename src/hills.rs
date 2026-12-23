@@ -106,11 +106,12 @@ impl Hills {
             s.asked = Some((at, sun));
             let _ = s.ask.send((at, sun));
         }
-        let mut new = if s.held.is_none() { s.got.recv().ok() } else { None };
+        let mut new = if s.held.is_none() { crate::perf::time("first hills (wait)", || s.got.recv().ok()) } else { None };
         while let Ok(g) = s.got.try_recv() {
             new = Some(g);
         }
         if let Some(g) = new {
+            crate::bench::note(|| "hills".into());
             // (night's key light too: the moon sets behind them as well)
             let head = [g.0[0] as f32 * CELL, g.0[1] as f32 * CELL, 1.0 / CELL, N as f32];
             queue.write_buffer(buf, 0, bytemuck::cast_slice(&head));

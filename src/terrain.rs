@@ -786,10 +786,11 @@ impl Terrain {
         }
         if s.busy {
             // (the first time, and after a jump, wait for it)
-            let r = if first || lag > WIN { s.got.recv().ok() } else { s.got.try_recv().ok() };
+            let r = if first || lag > WIN { crate::perf::time("terrain (wait)", || s.got.recv().ok()) } else { s.got.try_recv().ok() };
             if let Some(u) = r {
                 s.busy = false;
                 if let Some(u) = u {
+                    crate::bench::note(|| "terrain".into());
                     self.apply(queue, s, u);
                 }
             }
