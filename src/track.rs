@@ -4256,7 +4256,7 @@ impl TrackRender {
                 let fresh = last.dot(d) < 0.99996 || self.pano.frames.get() == 0;
                 self.pano.frames.set(self.pano.frames.get() + 1);
                 [if fresh { 1.0 } else { env_f32("EVOVIEW_PANO_BLEND", 0.3) },
-                 env_f32("EVOVIEW_ATM_K", 12.0) * env_f32("EVOVIEW_SKY", 1.0),
+                 env_f32("EVOVIEW_ATM_K", 1.0) * env_f32("EVOVIEW_SKY", 1.0),
                  env_f32("EVOVIEW_PANO_STEPS", 24.0), crate::rain::cover()]
             },
             atm3: [env_f32("EVOVIEW_CLOUD_SUN", 2.5), env_f32("EVOVIEW_CLOUD_AMB", if self.pano.on { 0.6 } else { 1.0 }),

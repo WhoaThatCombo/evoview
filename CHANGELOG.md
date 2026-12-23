@@ -2,6 +2,23 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The sky and the sun are the game's own
+
+`src/track.wgsl`, `src/skyamb.rs`, `src/sky.rs`, `src/taa.wgsl`, `src/taa.rs`.
+
+- The game's atmosphere, from its shaders and the constants in two frame
+  captures: three times our haze (squared), its own phase function, and a
+  sky that lights itself. Ours was 1.37 to 1.65 times too bright and pale
+  (Imola 13:00, linear: 0.267 0.452 0.664 for the game's 0.163 0.336 0.515,
+  now 0.155 0.331 0.531), and the auto exposure darkened everything for it.
+- The sun on the ground is its light through that air (4.95 4.55 3.72 at
+  Imola, to the third digit); it was a guess, 21 to 35 % too strong and too
+  blue. Sunsets light the clouds pink from below.
+- The sky's ambient comes from the same sums at every hour, not from a fit
+  to two noons.
+- The near ground haze no longer lies over the day's sky as well: it took
+  16 % of it away.
+
 ### Comparing a frame with the game's
 
 `src/post.rs`, `src/render.rs`, `src/camera.rs`, `src/main.rs`.
