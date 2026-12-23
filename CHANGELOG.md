@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Dusk's far hills no brighter than the sky
+
+`src/track.wgsl`.
+
+- Haze takes the sky's colour in the ray's own direction, no longer from 2
+  degrees higher and a little brighter: Paul Ricard's hills glowed white in
+  front of a red horizon. ⚠ How much it whitens is still by eye.
+
+
 ### Detail roughness and metal
 
 `src/track.rs`, `src/track.wgsl`.

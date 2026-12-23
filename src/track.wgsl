@@ -1017,8 +1017,11 @@ fn haze(p: vec3<f32>) -> vec4<f32> {
         // the physical sky's own horizon, a little whiter (aerosol): warm
         // toward a low sun, blue away from it, dim at dusk - the constant
         // grey stayed noon-grey at every hour
-        let hz = sky_radiance(hd);
-        ins = mix(hz, vec3<f32>(dot(hz, vec3<f32>(0.2126, 0.7152, 0.0722))) * 1.12, 0.3);
+        // (⚠ the whitening is by eye. In the ray's own direction and no
+        // brighter: read 2 degrees up, dusk's far hills outshone the sky
+        // behind them)
+        let hz = sky_radiance(normalize(vec3<f32>(dir.x, max(dir.y, 0.004), dir.z)));
+        ins = mix(hz, vec3<f32>(dot(hz, vec3<f32>(0.2126, 0.7152, 0.0722))), 0.3);
     }
     return vec4<f32>(ins, t);
 }
