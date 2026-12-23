@@ -8,7 +8,7 @@ use super::{cardata, drive};
 use crate::rigcar::RigCar;
 use crate::trackdrive::{Controls, Ground, TrackDrive};
 use glam::Vec3;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const DT: f32 = 0.01;
@@ -173,6 +173,36 @@ pub fn holds_evo(pkg: &Path, car: &str) -> Option<([f32; 3], f32, f32, [f32; 3])
     Some((held(&s, car)?, s.p.mass, brakes, s.aero))
 }
 
+/// `--ac1-sweep ai-figures [folder of .kspkg]`: what a car's .aicardata tells
+/// the game's AI (g in a corner at 80 and 160 km/h, on the brakes at 100)
+/// beside what it holds on the pad; the game's own cars without a folder.
+fn figures(pkg: &Path, mods: Option<&Path>) {
+    let cars: Vec<(PathBuf, String)> = match mods {
+        Some(d) => std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "kspkg"))
+            .filter_map(|p| Some((p.clone(), p.file_stem()?.to_string_lossy().into_owned()))).collect(),
+        None => crate::pkg::Package::open(pkg).map(|k| k.cars()).unwrap_or_default().into_iter().map(|c| (pkg.to_path_buf(), c)).collect(),
+    };
+    println!("AI\tcar\tlat80\theld\tlat160\theld\tbrake100\theld\tcurves");
+    std::panic::set_hook(Box::new(|_| {}));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| while let Some((file, car)) = cars.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let row = std::panic::catch_unwind(|| {
+                    let c = crate::aidrv::CarAi::own(file, car)?;
+                    let s = if mods.is_some() { mod_subject(pkg, file) } else { evo_subject(crate::load::Vfs::package(crate::pkg::Package::open(pkg).ok()?, car)) }.ok()?;
+                    let h = held(&s, car)?;
+                    let v = |kmh: f32| c.lat_g(kmh / 3.6) * c.tyres_hint;
+                    let b = c.plan_decel(100.0 / 3.6, 1.0, 1.0, f32::INFINITY) / 9.81;
+                    Some(format!("{:.2}\t{:.2}\t{:.2}\t{:.2}\t{b:.2}\t{:.2}\t{}", v(80.0), h[0], v(160.0), h[1], h[2], !c.lat_curve.is_empty()))
+                }).ok().flatten();
+                println!("AI\t{car}\t{}", row.unwrap_or_else(|| "-".into()));
+            });
+        }
+    });
+}
+
 fn held(s: &Subject, name: &str) -> Option<[f32; 3]> {
     let ground = Arc::new(crate::rigcar::flat_pad());
     let g = |kmh: f32| Some(turn(&mut built(s, name, &ground).ok()?, name, kmh, &ground, u32::MAX).0).filter(|g| *g > 0.3);
@@ -312,6 +342,9 @@ fn claims(dir: &Path) -> [String; 4] {
 /// drives those (`<id>.kspkg`) instead, against `<folder>.txt`'s lines of
 /// `id<tab>ac1 folder` for their pages.
 pub fn run(pkg: &Path, only: &[String]) {
+    if only.first().is_some_and(|o| o == "ai-figures") {
+        return figures(pkg, only.get(1).map(Path::new));
+    }
     let Some(root) = super::install() else {
         eprintln!("ac1: no Assetto Corsa found");
         return;

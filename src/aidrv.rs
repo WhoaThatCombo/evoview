@@ -514,18 +514,22 @@ impl CarAi {
             }
             return crate::ac1::ai::load(pkg, car);
         }
-        let pre = format!("content\\cars\\{}\\data\\", car.to_lowercase());
-        let p = crate::pkg::Package::open_filtered(pkg, &[&pre]).ok()?;
-        let mut keys: Vec<&String> = p.by_path.keys().filter(|k| k.to_lowercase().starts_with(&pre) && k.ends_with(".aicardata")).collect();
-        keys.sort();
-        let k = keys.first()?;
-        let mut c = CarAi::parse(&p.read(*p.by_path.get(*k)?))?;
+        let mut c = CarAi::own(pkg, car)?;
         if !crate::envc::var("EVOVIEW_AI_MEASURE").is_ok_and(|v| v == "0") {
             c.held = crate::ac1::ai::measured(pkg, car).map(Box::new);
         }
         let plan = |f: &dyn Fn(f32) -> f32| [80.0f32, 140.0, 200.0, 260.0].map(|v| format!("{:.2}", f(v / 3.6))).join(" / ");
-        println!("ai: {k}: at 80 / 140 / 200 / 260 km/h it plans to corner at {} g and to brake at {} g", plan(&|v| c.lat_g(v) * c.tyres_hint), plan(&|v| c.plan_decel(v, 1.0, 1.0, f32::INFINITY) / G));
+        println!("ai: {car}: at 80 / 140 / 200 / 260 km/h it plans to corner at {} g and to brake at {} g", plan(&|v| c.lat_g(v) * c.tyres_hint), plan(&|v| c.plan_decel(v, 1.0, 1.0, f32::INFINITY) / G));
         Some(c)
+    }
+
+    /// The car's own .aicardata, as the game reads it.
+    pub fn own(pkg: &std::path::Path, car: &str) -> Option<CarAi> {
+        let pre = format!("content\\cars\\{}\\data\\", car.to_lowercase());
+        let p = crate::pkg::Package::open_filtered(pkg, &[&pre]).ok()?;
+        let mut keys: Vec<&String> = p.by_path.keys().filter(|k| k.to_lowercase().starts_with(&pre) && k.ends_with(".aicardata")).collect();
+        keys.sort();
+        CarAi::parse(&p.read(*p.by_path.get(*keys.first()?)?))
     }
 
     /// FUN_142664550 [FUN_1423b1f50]: the lateral g at `v` m/s: the
