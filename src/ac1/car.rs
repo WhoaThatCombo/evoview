@@ -227,7 +227,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     let screens = super::instruments::screens(dir);
     let leds = super::instruments::leds(dir);
     // a scripted car's graphics script (carfx.rs), asked once which meshes it
-    // lights
+    // lights and what smoke it makes
     let script = crate::carfx::Source::read(dir, &folder, pitch.to_radians()).and_then(|s| match crate::carfx::CarFx::new(&s) {
         Ok(c) => Some((s, c)),
         Err(e) => {
@@ -868,7 +868,10 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         println!("ac1 car {folder}: {} LED(s) / bar step(s) ({} shown only while on)", leds.len(), leds.iter().filter(|l| l.hides()).count());
     }
     fx.ac1_leds = leds;
-    fx.script = script.map(|s| s.0);
+    if let Some((s, c)) = script {
+        crate::particles::script_emitters(&mut fx, &c.smokes);
+        fx.script = Some(s);
+    }
     car.fx = Some(Box::new(fx));
     println!("ac1 car {folder}: {} mesh(es), {} bone(s), {} material(s), {} texture(s) in {:.2}s",
         car.meshes.len(), skeleton.bones.len(), car.materials.len(), car.textures.len(), t0.elapsed().as_secs_f32());

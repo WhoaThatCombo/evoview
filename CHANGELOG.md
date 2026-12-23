@@ -2,6 +2,19 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The T-180s' jets burn
+
+`src/particles.rs`, `src/fx.wgsl`, `src/track.wgsl`.
+
+- A flame at each exhaust as the graphics script emits it: from 90 % turbine
+  throttle, longer, brighter and with shock diamonds on the afterburner, blue
+  or orange by its temperature, streaming back with the speed. It is a row of
+  soft puffs tied to the car, not particles let go one a frame, so it neither
+  breaks up at 300 km/h nor depends on the frame rate. At night it lights the
+  road behind. The exhaust's thin smoke too.
+- ⚠ CSP documents its flames' settings, not their size, life or brightness in
+  metres and seconds: those are by eye.
+
 ### What a scripted car shows: its graphics script
 
 `src/carfx.rs`, `src/carfx.lua`, `src/lights.rs`, `src/ac1/car.rs`.

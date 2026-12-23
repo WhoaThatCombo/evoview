@@ -16,6 +16,8 @@
 
 use crate::ac1::ini::Ini;
 use crate::carscript::{self, Keys, State};
+use crate::particles::Jet;
+use glam::{Mat4, Vec3};
 use mlua::{Function, Lua, Table};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -267,6 +269,53 @@ impl CarFx {
         Ok(Frame::read(&v))
     }
 
+    /// The model's own axes -> the drawn car's.
+    pub fn turn(&self) -> Mat4 {
+        Mat4::from_rotation_x(self.src.pitch)
+    }
+
+    /// The flames as jets in the world: `body` the drawn car's matrix, `v`
+    /// the car's velocity in its own axes. The flames of one exhaust are one.
+    pub fn jets(&self, body: Mat4, v: [f32; 3]) -> Vec<Jet> {
+        let m = body * self.turn();
+        let mut l: Vec<([f32; 3], Jet)> = Vec::new();
+        for f in &self.frame.flames {
+            let k = f.amount.clamp(0.0, 4.0);
+            let col = temp_rgb(f.temp) * Vec3::from(f.color) * f.alpha.clamp(0.0, 4.0);
+            let e = k * (0.5 + 0.5 * f.intensity.clamp(0.0, 2.0));
+            let j = match l.iter_mut().find(|j| j.0 == f.pos) {
+                Some(j) => &mut j.1,
+                None => {
+                    l.push((f.pos, Jet::default()));
+                    &mut l.last_mut().unwrap().1
+                }
+            };
+            // CSP shows a particle where the car was a frame ago, and the
+            // scripts put it that much ahead (0.01 s): taken back
+            let p = Vec3::from(f.pos) - Vec3::from(v) * 0.01;
+            j.pos = m.transform_point3(p);
+            j.vel = m.transform_vector3(f.vel.into()).clamp_length_max(60.0);
+            j.size = j.size.max(f.size.clamp(0.0, 10.0));
+            j.amount += k;
+            j.color += col * e;
+        }
+        l.into_iter().map(|x| x.1).collect()
+    }
+}
+
+/// The colour of a flame of CSP's `temperatureMultiplier` ("from red to
+/// blue"): a black body's, as linear light, all as bright as 1's.
+/// ⚠ 1 taken as 2100 K, a sooty flame.
+pub fn temp_rgb(k: f32) -> Vec3 {
+    let t = (2100.0 * k.clamp(0.2, 20.0)).clamp(1000.0, 20000.0) / 100.0;
+    // the usual fit to the black body's sRGB (Helland)
+    let (r, g, b) = if t <= 66.0 {
+        (255.0, 99.470_8 * t.ln() - 161.119_57, if t <= 19.0 { 0.0 } else { 138.517_73 * (t - 10.0).ln() - 305.044_8 })
+    } else {
+        (329.698_73 * (t - 60.0).powf(-0.133_204_76), 288.122_17 * (t - 60.0).powf(-0.075_514_85), 255.0)
+    };
+    let c = Vec3::new(r, g, b).clamp(Vec3::ZERO, Vec3::splat(255.0)).map(|x| (x / 255.0).powf(2.2));
+    c * (0.42 / c.dot(Vec3::new(0.2126, 0.7152, 0.0722)).max(0.1))
 }
 
 #[cfg(test)]
@@ -318,6 +367,9 @@ mod tests {
         assert!(f.sounds[0].on && f.sounds[0].starts == 1 && f.sounds[0].inside == 0.5 && f.sounds[0].dir == [0.0, 1.0, 0.0]);
         let p: BTreeMap<_, _> = f.sounds[0].params.iter().map(|p| (c.params[p.0].as_str(), p.1)).collect();
         assert_eq!(p, [("rpm", 9000.0), ("throttle", 1.0)].into());
+        // facing +z at the origin: the jet leaves behind it
+        let j = c.jets(Mat4::IDENTITY, [0.0, 0.0, 10.0]);
+        assert!(j.len() == 1 && (j[0].pos - Vec3::new(0.0, 0.5, -2.1)).length() < 1e-5 && j[0].vel.z < -6.0);
         c.step(&at(), &x, &Keys::default(), false, 0.016).unwrap();
         assert!(!c.frame.sounds[0].on);
     }
@@ -339,5 +391,12 @@ mod tests {
     fn mesh_filters() {
         assert!(matches("Mach6Turbine_SUB3", "mach6turbine_sub3") && matches("a, FumeeBody.002", "FumeeBody.002") && matches("Glow?", "GLOW_1") && matches("?SUB?", "x_SUB1"));
         assert!(!matches("", "x") && !matches("a", "ab") && !matches("Glow?1", "GLOW_2") && !matches("??????????", "aaaa"));
+    }
+
+    #[test]
+    fn hotter_is_bluer() {
+        let (a, b, c) = (temp_rgb(1.0), temp_rgb(2.5), temp_rgb(8.0));
+        assert!(a.x > 0.8 && a.y < 0.5 && a.z < 0.1, "{a}");
+        assert!(b.z > a.z && c.z > 1.5 * c.x, "{b} {c}");
     }
 }
