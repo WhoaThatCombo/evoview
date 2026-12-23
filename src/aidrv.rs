@@ -270,6 +270,17 @@ pub fn slip_window(prev: f32, alpha_deg: f32, peak_deg: f32, lock_deg: f32) -> (
     (prev + (-alpha_deg - p) * k, prev + (-alpha_deg + p) * k)
 }
 
+/// The same window as the 20261209 limiter has it (FUN_1424c85d0): round the
+/// wheel's own angle `wheel_deg` and by the lock itself, (wheel - alpha +-
+/// 1.05 peak) / W. The older one's 1 / (0.028 W^2) corrects by more than the
+/// error under 36 degrees of lock and grows each tick under 18: the 296 GT3
+/// (16.8), the F2004 (16) and every AC1 car like them went from stop to stop
+/// and off at the first corner.
+pub fn slip_window_dec(wheel_deg: f32, alpha_deg: f32, peak_deg: f32, lock_deg: f32) -> (f32, f32) {
+    let (w, p) = (lock_deg.max(1e-3), peak_deg * 1.05);
+    ((wheel_deg - alpha_deg - p) / w, (wheel_deg - alpha_deg + p) / w)
+}
+
 /// FUN_1424d06a0 (0x1424d0944..0x1424d0c7c): one axle's wheelspin, the
 /// tyres' relaxed slip ratios `sr` (tyre+0x3b0; + = spinning) x v / max(v,
 /// 10), each clamped 0..1 (not finite: 0), weighted by the loads `fz`
@@ -914,7 +925,12 @@ impl GameAi {
                 let vh = rc.v + rc.w.cross(hub - rc.cg);
                 let (vl, vy) = (vh.dot(fwd), vh.dot(left));
                 let alpha = rc.steer - vy.atan2(vl.abs().max(0.5));
-                (lo, hi) = slip_window(self.steer, alpha.to_degrees(), rc.axle_peak_slip(0).to_degrees(), lock);
+                let (a, p) = (alpha.to_degrees(), rc.axle_peak_slip(0).to_degrees());
+                (lo, hi) = if fixes().no_rate {
+                    slip_window_dec(rc.steer.to_degrees(), a, p, lock)
+                } else {
+                    slip_window(self.steer, a, p, lock)
+                };
             }
         }
         let st = if fixes().no_rate {
@@ -1268,6 +1284,21 @@ mod seg_tests {
 
     /// The metre index finds what the search over the whole line did, on
     /// points, between them, on two points in one place and at the ends.
+    /// Held against its slip window a wheel settles at the peak, whatever the
+    /// lock: the older gain swung it wider each tick under 18 degrees.
+    #[test]
+    fn the_slip_window_settles() {
+        for lock in [12.0f32, 14.7, 16.0, 36.0] {
+            // the car travels 1 degree off the wheel's side, 6 of slip at most
+            let mut wheel = 0.9 * lock;
+            for _ in 0..3 {
+                let (lo, hi) = slip_window_dec(wheel, wheel - 1.0, 6.0, lock);
+                wheel = 0.9f32.max(lo).min(hi) * lock;
+            }
+            assert!((wheel - 1.0 - 6.3).abs() < 1e-3 || wheel >= 0.9 * lock - 1e-3, "{lock}: {wheel}");
+        }
+    }
+
     #[test]
     fn metre_index_is_the_search() {
         let mut g = GameAi::new(CarAi::fallback(), Payload::default());

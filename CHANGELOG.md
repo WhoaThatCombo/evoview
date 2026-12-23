@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Opponents with quick steering stay on the road
+
+`src/aidrv.rs`, `docs/AI_PARITY.md`.
+
+- The AI's steering keeps its front tyres within 1.05 of their peak slip.
+  evoview had the September build's correction for that, which overshoots the
+  more the less lock a car has: under 18 degrees the wheel went from stop to
+  stop and the car off at the first corner. The December game's is round the
+  wheel's own angle and by the lock itself. Average speed over two minutes at
+  Imola: R8 LMS GT3 60 to 155 km/h, 296 GT3 60 to 158, F2004 113 to 193,
+  AC1's Huracan GT3 22 to 146.
+
 ### AC1 tyres fade with sliding speed and camber by their own data
 
 `src/ac1/cardata.rs`, `src/sctm.rs`.

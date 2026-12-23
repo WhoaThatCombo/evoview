@@ -409,6 +409,9 @@ fallback").
   steering ratio learned from the actual / commanded wheel angles +0xb74
   when G+0x12e) and divided by lock x that ratio; window first, then the
   clamp; with a plan flag (+0x620) x clamp01(v / G+0x22c).
+  (Ported as slip_window_dec, 2026-12-23: until then evoview kept the
+  20260907 gain 1 / (0.028 W^2), which grows from tick to tick under 18
+  degrees of lock; the learned ratio is taken as 1.)
 
 ### The 20261209 drive (FUN_1424d06a0)
 
