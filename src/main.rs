@@ -103,6 +103,7 @@ mod layers;
 mod fmodsys;
 mod hud;
 mod grid;
+mod gfxset;
 mod grade;
 mod render;
 mod replay;
@@ -296,6 +297,8 @@ pub static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::ne
 fn main() {
     T0.get_or_init(std::time::Instant::now);
     perf::mark_start();
+    // the menu's saved graphics settings, where no variable says otherwise
+    gfxset::startup(&std::env::args().collect::<Vec<_>>());
     // EVOVIEW_UPSCALER=dlss | fsr: its quality mode sets the render scale
     dlss::apply_render_scale();
     fsr::apply_render_scale();

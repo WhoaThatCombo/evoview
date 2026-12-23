@@ -2210,11 +2210,18 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     pause.places = std::mem::take(&mut opts.places);
     // Ctrl+H: the driving HUD off (AC1's hide apps)
     let mut hud_off = false;
-    // EVOVIEW_PAUSE_DEMO=menu|setup[:<section>]: open on the menu (captures)
+    // EVOVIEW_PAUSE_DEMO=menu|setup[:<section>]|graphics[:<row>]: open on the menu (captures)
     if let Ok(v) = crate::envc::var("EVOVIEW_PAUSE_DEMO") {
         pause.toggle();
         if v == "places" {
-            for n in [crate::pause::Nav::Down, crate::pause::Nav::Down, crate::pause::Nav::Ok] {
+            for n in [crate::pause::Nav::Down, crate::pause::Nav::Down, crate::pause::Nav::Down, crate::pause::Nav::Ok] {
+                pause.nav(n);
+            }
+        }
+        if let Some(rest) = v.strip_prefix("graphics") {
+            use crate::pause::Nav;
+            let row = rest.trim_start_matches(':').parse::<usize>().unwrap_or(0);
+            for n in [Nav::Down, Nav::Down, Nav::Ok].into_iter().chain(std::iter::repeat_n(Nav::Down, row)) {
                 pause.nav(n);
             }
         }
@@ -2225,6 +2232,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
             }
         }
     }
+    let mut pause_keys: Option<(u32, String)> = crate::envc::var("EVOVIEW_PAUSE_KEYS").ok()
+        .and_then(|v| { let (n, k) = v.split_once(':')?; Some((n.parse().ok()?, k.to_string())) });
     let mut pad_t = 0.0f64;
     // the arrow keys steer through the pad's assist (EVOVIEW_KEY_ASSIST=0:
     // the old rate limit and speed-scaled lock)
@@ -2670,7 +2679,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     }
     // EVOVIEW_RENDER_SCALE (taa.rs): tracks draw the scene smaller than the
     // screen and TAA upsamples it
-    let render_scale = if opts.start_fly { crate::taa::render_scale() } else { 1.0 };
+    let mut render_scale = if opts.start_fly { crate::taa::render_scale() } else { 1.0 };
     let (mut rw, mut rh) = crate::taa::scaled(config.width, config.height, render_scale);
     let mut targets = make_targets(&device, rw, rh, config.format, samples);
     // TAA on tracks (taa.rs): the main pass resolves into taa.cur and the
@@ -3037,6 +3046,32 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         let Some(h) = g.probe(x, z, top) else { return ((0.0, 0.0), "none".into()) };
         kinds.get(h.surf as usize).cloned().unwrap_or(((0.0, 0.0), "?".into()))
     };
+    // every target for the screen's size at the render scale (a resize, the
+    // menu's render scale)
+    macro_rules! fit_targets {
+        () => {{
+            (rw, rh) = crate::taa::scaled(config.width, config.height, render_scale);
+            targets = make_targets(&device, rw, rh, config.format, samples);
+            if let Some(p) = post.as_mut() {
+                p.resize(&device, config.width, config.height);
+            }
+            if let Some(s) = ssr.as_mut() {
+                s.resize(&device, rw, rh);
+            }
+            if let Some(t) = taa.as_mut() {
+                t.resize(&device, config.width, config.height, rw, rh);
+            }
+            if let Some(m) = motion.as_mut() {
+                m.resize(&device, rw, rh);
+            }
+            if let Some(d) = dlss.as_mut() {
+                d.resize(&device, config.width, config.height);
+            }
+            if let Some(f) = fsr.as_mut() {
+                f.resize(&device, config.width, config.height);
+            }
+        }};
+    }
     let bench_yaw0 = (cam.yaw, fly.as_ref().map_or(0.0, |f| f.yaw));
     let mut held: HashSet<KeyCode> = HashSet::new();
     let mut looking = false;
@@ -3058,24 +3093,30 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // turn, the judder the driving path was built to remove.
     // It starts at the fewest refreshes that keep it at or under ~90 fps
     // (164 Hz: every 2nd = 82 fps; 60 Hz: every one).
-    let mut drive_pace: Option<Pace> = {
-        window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|m| m as f32 / 1000.0).map(|hz| {
-            let most = crate::envc::var("EVOVIEW_DRIVE_FPS").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(hz);
-            let k_min = (hz / most.max(1.0)).ceil().max(1.0);
-            let k0 = (hz / 90.0).ceil().max(1.0);
-            Pace { hz, k: k_min.max(k0), k_min, miss: 0, fast: 0, n: 0, slept: 0.0, err: 0.0 }
-        })
-    }.filter(|p| p.hz.is_finite() && p.hz >= 20.0).filter(|_| crate::envc::var("EVOVIEW_MAX_FPS").is_err() && crate::envc::var("EVOVIEW_NOVSYNC").is_err());
+    let screen_hz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(0.0, |m| m as f32 / 1000.0);
+    pause.gfx.hz = screen_hz;
+    // (a cap from the menu, now or saved: EVOVIEW_FPS_CAP)
+    let mut cap = match crate::envc::var("EVOVIEW_FPS_CAP").ok().map(|v| v.trim().parse::<f32>()) {
+        Some(Ok(f)) if f > 0.0 => crate::gfxset::Cap::Fps(f),
+        Some(Ok(_)) => crate::gfxset::Cap::Off,
+        _ => crate::gfxset::Cap::Auto,
+    };
+    let mut cap_given = ["EVOVIEW_MAX_FPS", "EVOVIEW_DRIVE_FPS", "EVOVIEW_NOVSYNC"].iter().any(|k| crate::envc::var_os(k).is_some());
+    if cap_given {
+        cap = crate::gfxset::Cap::Auto;
+    }
+    let mut drive_pace: Option<Pace> = Pace::new(screen_hz, cap)
+        .filter(|_| crate::envc::var("EVOVIEW_MAX_FPS").is_err() && crate::envc::var("EVOVIEW_NOVSYNC").is_err());
     if let Some(p) = &drive_pace {
         println!("pacing: {:.0} Hz display, starting at every {:.0} refreshes = {:.1} fps (adapts)", p.hz, p.k, p.hz / p.k);
     }
-    let frame_budget = match crate::envc::var("EVOVIEW_MAX_FPS").ok().and_then(|v| v.parse::<f32>().ok()) {
+    let mut frame_budget = match crate::envc::var("EVOVIEW_MAX_FPS").ok().and_then(|v| v.parse::<f32>().ok()) {
         Some(f) if f <= 0.0 => None,
         Some(f) => Some(std::time::Duration::from_secs_f32(1.0 / f)),
         // Driving: vsync paces it. A 60 cap on a 164 Hz screen shows frames
         // for 2 or 3 refreshes in turn, and at speed that judder reads as a
         // double image of everything (the "ghosting")
-        None if drive_pace.is_some() => None,
+        None if drive_pace.is_some() || cap == crate::gfxset::Cap::Off => None,
         None => Some(std::time::Duration::from_secs_f32(1.0 / 60.0)),
     };
     let mut next_frame = std::time::Instant::now();
@@ -4165,26 +4206,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         config.width = new.width.max(1);
                         config.height = new.height.max(1);
                         surface.configure(&device, &config);
-                        (rw, rh) = crate::taa::scaled(config.width, config.height, render_scale);
-                        targets = make_targets(&device, rw, rh, config.format, samples);
-                        if let Some(p) = post.as_mut() {
-                            p.resize(&device, config.width, config.height);
-                        }
-                        if let Some(s) = ssr.as_mut() {
-                            s.resize(&device, rw, rh);
-                        }
-                        if let Some(t) = taa.as_mut() {
-                            t.resize(&device, config.width, config.height, rw, rh);
-                        }
-                        if let Some(m) = motion.as_mut() {
-                            m.resize(&device, rw, rh);
-                        }
-                        if let Some(d) = dlss.as_mut() {
-                            d.resize(&device, config.width, config.height);
-                        }
-                        if let Some(f) = fsr.as_mut() {
-                            f.resize(&device, config.width, config.height);
-                        }
+                        fit_targets!();
                     }
                     WindowEvent::MouseInput { state, button, .. } => {
                         let down = state == ElementState::Pressed;
@@ -4420,6 +4442,55 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // the pause menu's picks made while the car was borrowed
                         let mut pause_pending: Vec<crate::pause::Cmd> = Vec::new();
                         pause.tick(dt);
+                        // EVOVIEW_PAUSE_KEYS=<frame>:<udlrob..>: up, down, left,
+                        // right, ok, back pressed on that frame (tests of the menu
+                        // in a --bench)
+                        if let Some((at, keys)) = pause_keys.as_mut() {
+                            if *at == 0 {
+                                for k in std::mem::take(keys).chars() {
+                                    use crate::pause::Nav;
+                                    pause.nav(match k { 'u' => Nav::Up, 'd' => Nav::Down, 'l' => Nav::Left(false), 'r' => Nav::Right(false), 'o' => Nav::Ok, _ => Nav::Back });
+                                }
+                            }
+                            *at = at.wrapping_sub(1);
+                        }
+                        // the graphics page: a change goes on at once (gfxset.rs)
+                        // and is kept
+                        if let Some(g) = pause.take_graphics() {
+                            use crate::gfxset as gs;
+                            for i in [gs::SCALE, gs::DETAIL, gs::SHARPEN, gs::BLUR, gs::BRIGHT].into_iter().filter(|&i| g.ours(i)) {
+                                g.publish(i);
+                            }
+                            let sc = crate::taa::render_scale();
+                            if g.ours(gs::SCALE) && opts.start_fly && sc != render_scale {
+                                render_scale = sc;
+                                if let Some(t) = taa.as_mut().filter(|_| sc < 1.0) {
+                                    t.on = true;
+                                }
+                                fit_targets!();
+                            }
+                            if let Some(p) = post.as_mut() {
+                                for (i, v, one) in [(gs::SHARPEN, &mut p.sharpen, 100.0), (gs::BLUR, &mut p.motion_blur, 200.0), (gs::BRIGHT, &mut p.brightness, 100.0)] {
+                                    if g.ours(i) {
+                                        *v = g.get(i) as f32 / one;
+                                    }
+                                }
+                            }
+                            if g.ours(gs::CAP) && (g.cap() != cap || cap_given) {
+                                cap = g.cap();
+                                cap_given = false;
+                                drive_pace = Pace::new(screen_hz, cap);
+                                frame_budget = match cap {
+                                    gs::Cap::Fps(f) if drive_pace.is_none() => Some(std::time::Duration::from_secs_f32(1.0 / f)),
+                                    gs::Cap::Auto if drive_pace.is_none() => Some(std::time::Duration::from_secs_f32(1.0 / 60.0)),
+                                    _ => None,
+                                };
+                                next_frame = std::time::Instant::now();
+                            }
+                            if let Err(e) = g.save() {
+                                pause.say(format!("could not save the graphics settings: {e}"));
+                            }
+                        }
                         if !crate::bench::held() {
                             fxst.time += dt;
                             crate::clouds::advance(dt);
@@ -4740,6 +4811,15 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     }
                                 }
                             }
+                            // the wheel's pit buttons move it as the d-pad does
+                            if let Some(w) = wi.as_ref().filter(|_| pause.open) {
+                                use crate::pause::Nav;
+                                for (i, n) in [(2, Nav::Up), (3, Nav::Down), (4, Nav::Left(false)), (5, Nav::Right(false)), (6, Nav::Ok), (1, Nav::Back)] {
+                                    if let Some(cmd) = w.pit[i].then(|| pause.nav(n)).flatten() {
+                                        pause_pending.push(cmd);
+                                    }
+                                }
+                            }
                             match pi.as_ref() {
                                 Some(p) if p.touched => pad_drives = true,
                                 Some(_) if c.throttle > 0.0 || c.brake > 0.0 || c.steer != 0.0 || c.handbrake => pad_drives = false,
@@ -4839,7 +4919,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             pedals = (c.throttle, c.brake, c.clutch, c.handbrake_v.unwrap_or(if c.handbrake { 1.0 } else { 0.0 }));
                             // the pit buttons, the crew's hold and the limiter
                             if let Some(p) = opts.pits.as_mut() {
-                                if let Some(w) = wi.as_ref() {
+                                if let Some(w) = wi.as_ref().filter(|_| !pause.open) {
                                     p.wheel(w.pit, td);
                                 }
                                 if let Some(g) = pi.as_ref() {
@@ -8006,6 +8086,24 @@ struct Pace {
 }
 
 impl Pace {
+    /// `cap` the menu's: at most so many, each frame for a whole number of
+    /// refreshes. None: no pacing (no cap, or the screen's rate is not known).
+    fn new(hz: f32, cap: crate::gfxset::Cap) -> Option<Pace> {
+        use crate::gfxset::Cap;
+        if !hz.is_finite() || hz < 20.0 || cap == Cap::Off {
+            return None;
+        }
+        let most = crate::envc::var("EVOVIEW_DRIVE_FPS").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(hz);
+        let (k, k_min) = match cap {
+            Cap::Fps(f) => (crate::gfxset::refreshes(hz, f), crate::gfxset::refreshes(hz, f)),
+            _ => {
+                let k_min = (hz / most.max(1.0)).ceil().max(1.0);
+                ((hz / 90.0).ceil().max(1.0).max(k_min), k_min)
+            }
+        };
+        Some(Pace { hz, k, k_min, miss: 0, fast: 0, n: 0, slept: 0.0, err: 0.0 })
+    }
+
     fn period(&self) -> f32 {
         self.k / self.hz
     }
@@ -8026,7 +8124,8 @@ impl Pace {
             self.fast += 1;
         }
         if self.n >= 90 {
-            if self.miss > 20 && self.k < 3.0 {
+            // (a cap in the menu may start it past 3)
+            if self.miss > 20 && self.k < self.k_min.max(3.0) {
                 self.k += 1.0;
                 println!("drive pacing: every {:.0} refreshes = {:.1} fps", self.k, self.hz / self.k);
             } else if crate::envc::var_os("EVOVIEW_PACE_DOWN").is_some() && self.fast > 85 && self.k > self.k_min {

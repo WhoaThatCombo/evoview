@@ -2,6 +2,22 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### A Graphics page in the Esc menu
+
+`src/gfxset.rs`, `src/pause.rs`.
+
+- Render scale, scenery detail, frame rate, sharpening, motion blur and
+  brightness, by keyboard, pad, the wheel's pit buttons or the mouse. A change
+  shows at once; only the cars' texture sharpness at a new render scale waits
+  for a restart, and the row says so.
+- Kept in `%APPDATA%\evoview\graphics.cfg`. An `EVOVIEW_*` variable given at
+  launch wins over it and is not saved. `--bench`, `--drive-test` and shots
+  take nothing from the file (`EVOVIEW_GFX_SAVED=1`: they do).
+- New: `EVOVIEW_BRIGHTNESS` (0.5 to 1.5, a gamma on the finished picture) and
+  `EVOVIEW_FPS_CAP`. A cap holds each frame for a whole number of refreshes:
+  60 on a 165 Hz screen is 55 frames a second, evenly.
+- The wheel's pit buttons work the whole Esc menu.
+
 ### Electric cars do not stall
 
 `src/rigcar.rs`.

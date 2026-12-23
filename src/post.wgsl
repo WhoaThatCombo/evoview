@@ -39,6 +39,7 @@ struct U {
     // sun shafts: xy the sun on screen (uv), z intensity, w 1 = on
     shaft: vec4<f32>,
     // x clarity (local contrast) strength, y its width in stops
+    // z: the exponent of the menu's brightness
     look: vec4<f32>,
 };
 
@@ -432,6 +433,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         c = c * v;
     }
     c = max(c, vec3<f32>(0.0));
+    // the menu's brightness (post.rs)
+    if (u.look.z > 0.0 && u.look.z != 1.0) {
+        c = pow(c, vec3<f32>(u.look.z));
+    }
     // The swapchain is 8-bit sRGB: a triangular (TPDF) dither of +-1 code
     // value, in the encoded domain, so sky, fog and dark gradients do not
     // band. EVOVIEW_DITHER=0 off.
