@@ -178,6 +178,7 @@ fn wgpu_format(kind: &str, srgb: bool) -> wgpu::TextureFormat {
         ("bc7", false) => wgpu::TextureFormat::Bc7RgbaUnorm,
         // BC6H is an HDR float format: no sRGB variant, and never one.
         ("bc6h", _) => wgpu::TextureFormat::Bc6hRgbUfloat,
+        ("bc5", _) => wgpu::TextureFormat::Bc5RgUnorm,
         ("rgba8", true) => wgpu::TextureFormat::Rgba8UnormSrgb,
         // ⚠ format 9: 8 bytes a pixel. Uploaded as Rgba8 with a 4-byte row
         // it came out as garbage (half-width, smeared halves)
@@ -554,10 +555,10 @@ fn upload_texture(
         data
     };
     let format = wgpu_format(&t.format, srgb);
-    let block = if matches!(t.format.as_str(), "bc1" | "bc4" | "bc7" | "bc6h" | "bc3") { 4 } else { 1 };
+    let block = if matches!(t.format.as_str(), "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5") { 4 } else { 1 };
     let block_bytes = match t.format.as_str() {
         "bc1" | "bc4" => 8,
-        "bc7" | "bc6h" | "bc3" => 16,
+        "bc7" | "bc6h" | "bc3" | "bc5" => 16,
         "rgba16f" | "rgba16u" => 8,
         _ => 4,
     };

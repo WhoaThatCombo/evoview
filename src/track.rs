@@ -1514,6 +1514,9 @@ pub struct TrackMatUniform {
     pub place: [[f32; 4]; 4],
     /// the same four: 1 = the picture is there once across (UVcropU), 2 along
     pub crop: [f32; 4],
+    /// the same four's normal maps where they have their own UV
+    /// (CustomNormalUV): xy UVscaleNormal, z UVchannelNormal, w 1
+    pub normal_uv: [[f32; 4]; 4],
 }
 
 /// Where a layer's picture lies (Uber shaders, lift 039143a0): UVscale, then
@@ -1898,6 +1901,10 @@ impl TrackMatUniform {
         if !ac1 && !vehicle && (uber_family(&shader) || shader == "fence" || shader == "dynamictrackmultilayer") {
             for (i, l) in ["Base", "Red", "Green", "Blue"].iter().enumerate() {
                 (u.place[i], u.crop[i]) = uv_place(m, l);
+                if p(&format!("{l}_CustomNormalUV"), 0.0) > 0.5 {
+                    let s = v2(m, &format!("{l}_UVscaleNormal"), [1.0, 1.0]);
+                    u.normal_uv[i] = [s[0], s[1], p(&format!("{l}_UVchannelNormal"), 0.0), 1.0];
+                }
             }
         }
         let (r, ruv, rr) = layer("Red", s.red);

@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Banners, guard rails and signs that were black by day
+
+`src/load.rs`, `src/track.rs`, `src/track.wgsl`, `src/material.rs`,
+`src/terrain.rs`, `src/rain.rs`, `src/vram.rs`.
+
+- Texture format 35 is BC5, the x and y of a normal; it was read as BC7, so
+  86 normal maps held noise. Monza's pit wall banners looked at the ground
+  and got no daylight (the lamps lit them at night), Sebring's guard rails
+  were black, Oulton Park's signs, huts and windows speckled.
+- Normal maps with their own scale and UV set (CustomNormalUV) use them.
+
+
 ### Electric cars do not stall
 
 `src/rigcar.rs`.

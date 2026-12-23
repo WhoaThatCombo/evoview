@@ -192,6 +192,8 @@ struct TrackMat {
     // where the base's and the layers' pictures lie (track.rs uv_place)
     place: array<vec4<f32>, 4>,
     crop: vec4<f32>,
+    // their normal maps' own UV (track.rs normal_uv)
+    normal_uv: array<vec4<f32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -1526,6 +1528,15 @@ fn layer_sample(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k
     return textureSample(tex, s_wrap, placed(uv_for(cfg.w, in) * s, k));
 }
 
+/// A layer's normal map: like its colour, or by its own scale and channel.
+fn layer_normal(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k: i32) -> vec3<f32> {
+    let c = mat.normal_uv[k];
+    if (c.w > 0.5 && cfg.z <= 0.0) {
+        return unpack_normal(textureSample(tex, s_wrap, uv_for(c.z, in) * c.xy));
+    }
+    return unpack_normal(layer_sample(tex, cfg, in, n, k));
+}
+
 fn unpack_normal(s: vec4<f32>) -> vec3<f32> {
     // BC5 / BC7 tangent-space maps: xy carries the vector, z is rebuilt
     let xy = s.xy * 2.0 - 1.0;
@@ -1776,7 +1787,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         }
     }
     if (mat.flags.x > 0.5) {
-        s.n_ts = unpack_normal(flip_sample(t_base_n, buv));
+        s.n_ts = unpack_normal(flip_sample(t_base_n, select(buv, uv_for(mat.normal_uv[0].z, in) * mat.normal_uv[0].xy, mat.normal_uv[0].w > 0.5)));
     }
     if (mat.flags.y > 0.5) {
         s.rough = clamp(flip_sample(t_base_r, buv).r * mat.emit_uv.w, 0.045, 1.0);
@@ -1844,17 +1855,17 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         if (wts.x > 0.003) {
             lr = layer_sample(t_red, mat.red_uv, in, ng, 1).rgb * mat.red.rgb;
             rgh += mat.layer_rough.x * wts.x;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_red_n, mat.red_uv, in, ng, 1)), (nmask & 1u) != 0u) * wts.x;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_red_n, mat.red_uv, in, ng, 1), (nmask & 1u) != 0u) * wts.x;
         }
         if (wts.y > 0.003) {
             lg = layer_sample(t_green, mat.green_uv, in, ng, 2).rgb * mat.green.rgb;
             rgh += mat.layer_rough.y * wts.y;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_green_n, mat.green_uv, in, ng, 2)), (nmask & 2u) != 0u) * wts.y;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_green_n, mat.green_uv, in, ng, 2), (nmask & 2u) != 0u) * wts.y;
         }
         if (wts.z > 0.003) {
             lb = layer_sample(t_blue, mat.blue_uv, in, ng, 3).rgb * mat.blue.rgb;
             rgh += mat.layer_rough.z * wts.z;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_blue_n, mat.blue_uv, in, ng, 3)), (nmask & 4u) != 0u) * wts.z;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_blue_n, mat.blue_uv, in, ng, 3), (nmask & 4u) != 0u) * wts.z;
         }
         var alb: vec3<f32>;
         let road = mat.base.w > 0.5 && mat.base.w < 1.5;

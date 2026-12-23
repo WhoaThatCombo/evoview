@@ -39,7 +39,11 @@ fn format_of(e: u64) -> Option<(&'static str, u32, u32, u32)> {
         // brake discs, calipers, logos and stitching - all single-channel.
         27 => ("bc4", 4, 512, 256),
         26 => ("bc6h", 8, 256, 256),
-        33 | 34 | 35 => ("bc7", 8, 256, 256),
+        33 | 34 => ("bc7", 8, 256, 256),
+        // ⚠ 35 is BC5, x and y of a normal (86 maps): the same 16 bytes a
+        // block as BC7, and read as that every normal was random. Monza's
+        // pit wall banners looked at the ground: black by day.
+        35 => ("bc5", 8, 256, 256),
         // BC3 (DXT5): the packed particle flipbooks (smoke_3_10x9_packed:
         // RGB shading, A density). Same 16-byte blocks / tiles as BC7.
         17 => ("bc3", 8, 256, 256),
@@ -74,7 +78,7 @@ fn srgb_of(e: u64) -> Option<bool> {
 fn row_bytes(kind: &str, width: u32, bpp: u32) -> usize {
     match kind {
         "bc1" | "bc4" => (((width + 3) / 4).max(1) * 8) as usize,
-        "bc7" | "bc6h" | "bc3" => (((width + 3) / 4).max(1) * 16) as usize,
+        "bc7" | "bc6h" | "bc3" | "bc5" => (((width + 3) / 4).max(1) * 16) as usize,
         _ => (width * bpp / 8) as usize,
     }
 }
@@ -868,7 +872,7 @@ fn level_bytes(hdr: &[u8]) -> Option<(Vec<u64>, u32, u32)> {
     if !sane_dims(w, h, mips) {
         return None;
     }
-    let bc = matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3");
+    let bc = matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5");
     let levels: Vec<u64> = (0..mips as u32).map(|m| {
         let (lw, lh) = ((w >> m).max(1), (h >> m).max(1));
         if bc { lw.div_ceil(4) * lh.div_ceil(4) * bpp as u64 * 2 } else { lw * lh * bpp as u64 / 8 }
@@ -985,7 +989,7 @@ fn mips_skip_bytes(hdr: &[u8], len: usize, skip_mips: u32) -> usize {
         return 0;
     }
     let want = if skip_mips == AUTO_MIP { track_mip_skip(w as u32, h as u32) } else { skip_mips };
-    let skip = if w >= 8 && h >= 8 && matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3") {
+    let skip = if w >= 8 && h >= 8 && matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5") {
         want.min(mips.saturating_sub(1) as u32)
     } else {
         0
@@ -1018,7 +1022,7 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex>
     if !sane_dims(w, h, mips) {
         return None;
     }
-    let block: u32 = if matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3") { 4 } else { 1 };
+    let block: u32 = if matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5") { 4 } else { 1 };
 
     // `AUTO_MIP` means "decide from this texture's own size" - the caller does
     // not know it yet, because the size lives in the header parsed just above.
@@ -1027,7 +1031,7 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex>
     } else {
         skip_mips
     };
-    let skip = if w >= 8 && h >= 8 && matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3") {
+    let skip = if w >= 8 && h >= 8 && matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5") {
         want.min(mips.saturating_sub(1) as u32)
     } else {
         0
@@ -1201,7 +1205,7 @@ pub fn read_cubemap(hdr: &[u8], raw: &[u8]) -> Option<Cube> {
         return None;
     }
     let (kind, bpp, _tw, _th) = format_of(fmt)?;
-    let block: u32 = if matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3") { 4 } else { 1 };
+    let block: u32 = if matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5") { 4 } else { 1 };
 
     // Level sizes, packed with no alignment between them.
     //

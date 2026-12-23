@@ -119,7 +119,7 @@ fn free_total() -> Option<(f64, f64)> {
 }
 
 fn bc(t: &TextureEntry) -> bool {
-    matches!(t.format.as_str(), "bc1" | "bc4" | "bc7" | "bc6h" | "bc3")
+    matches!(t.format.as_str(), "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5")
 }
 
 /// Levels `drop_top_mips` would really drop from `t` (the same rule as the

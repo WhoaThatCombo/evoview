@@ -192,6 +192,7 @@ fn detail(vfs: &mut crate::load::Vfs, path: &str) -> Option<Vec<u8>> {
             "bc4" => texture2ddecoder::decode_bc4(d, w, h, &mut px).ok()?,
             "bc6h" => texture2ddecoder::decode_bc6(d, w, h, &mut px, false).ok()?,
             "bc7" => texture2ddecoder::decode_bc7(d, w, h, &mut px).ok()?,
+            "bc5" => texture2ddecoder::decode_bc5(d, w, h, &mut px).ok()?,
             _ => return None,
         }
         out.extend(px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]));
