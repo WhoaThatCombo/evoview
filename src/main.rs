@@ -1673,8 +1673,15 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     }
     let (at, yaw) = trackdrive::spawn_point(pkg, track).unwrap_or((glam::Vec3::ZERO, 0.0));
     // EVOVIEW_START=x,y,z[,heading deg]: start there (a spot seen online,
-    // for offline A/B captures of it)
+    // for offline A/B captures of it), or pit[:n], the track's n-th pit stop
     let (at, yaw) = crate::envc::var("EVOVIEW_START").ok().and_then(|v| {
+        if let Some(n) = v.strip_prefix("pit") {
+            let lane = pits::PitLane::load(pkg, track)?;
+            let set = [lane.pits, lane.boxes].into_iter().find(|s| !s.is_empty())?;
+            let s = &set[n.trim_start_matches(':').parse().unwrap_or(set.len() / 2) % set.len()];
+            println!("start: pit stop {} at {:.1}, {:.1}, {:.1}, heading {:.0}", s.slot, s.pos.x, s.pos.y, s.pos.z, s.yaw.to_degrees());
+            return Some((s.pos, s.yaw));
+        }
         let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
         (n.len() >= 3).then(|| (glam::Vec3::new(n[0], n[1], n[2]), n.get(3).map_or(yaw, |d| d.to_radians())))
     }).unwrap_or((at, yaw));

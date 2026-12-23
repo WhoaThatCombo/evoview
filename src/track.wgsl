@@ -1751,7 +1751,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         s.n_ts = unpack_normal(flip_sample(t_base_n, buv));
     }
     if (mat.flags.y > 0.5) {
-        s.rough = clamp(flip_sample(t_base_r, buv).r * max(mat.surf.x, 0.05) * 1.25, 0.04, 1.0);
+        s.rough = clamp(flip_sample(t_base_r, buv).r * mat.emit_uv.w, 0.045, 1.0);
     }
     if (mat.flags.z > 0.5) {
         s.alpha = flip_sample(t_opacity, buv).r * mat.dmask.y;

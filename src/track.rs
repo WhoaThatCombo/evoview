@@ -1456,7 +1456,8 @@ pub struct TrackMatUniform {
     /// 32 through the finished colour instead), y Detail_EmissiveIntensity,
     /// z the vertex mask's strength, w its channel
     pub emit: [f32; 4],
-    /// xy the emissive map's UV scale, z its channel
+    /// xy the emissive map's UV scale, z its channel; w what the base's
+    /// roughness map is multiplied by
     pub emit_uv: [f32; 4],
     /// Flipbook (the Particle shader): x columns (0 = none), y rows,
     /// z frames a second, w 1 = blend from frame to frame
@@ -1946,6 +1947,11 @@ impl TrackMatUniform {
             u.emissive = [e[0], e[1], e[2], -2.0 - p("Emissive_Intensity", 0.0).max(0.0)];
             u.emit = [if own { 2.0 } else { 0.0 }, 1.0, 0.0, 3.0];
         }
+        // A roughness map is the roughness; the constant scales it only under
+        // its Modulation flag (SPEC_uber 4). ⚠ AC1's keep evoview's 1.25.
+        u.emit_uv[3] = if ac1 { u.surf[0] * 1.25 }
+            else if p("Modulation_BaseRoughness", 0.0) > 0.5 || p("Modulation_Roughness", 0.0) > 0.5 { u.surf[0] }
+            else { 1.0 };
         if let Some(g) = m.colors.get("ac1Glow") {
             u.emissive = [g[0], g[1], g[2], g[3]];
         }

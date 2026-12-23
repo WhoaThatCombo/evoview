@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Roughness maps are the roughness
+
+`src/track.rs`, `src/track.wgsl`, `src/main.rs`.
+
+- A track material's constant scales its roughness map only under the
+  game's Modulation flag, and by itself, not by 1.25 (195 materials were a
+  quarter too rough). ⚠ AC1 tracks keep the 1.25.
+- `EVOVIEW_START=pit[:n]` starts at the track's n-th pit stop.
+
+
 ### Screens show their picture
 
 `src/track.rs`, `src/track.wgsl`.
