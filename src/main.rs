@@ -79,6 +79,7 @@ mod submit;
 mod perf;
 mod carfx;
 mod carscript;
+mod scriptsound;
 mod carsound;
 mod soundzone;
 mod load;

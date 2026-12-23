@@ -537,6 +537,47 @@ impl Fmod {
         }
     }
 
+    /// Stop letting the event's own release play out; it can start again.
+    pub fn stop_fade(&self, i: Inst) {
+        if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Inst, c_int) -> c_int>(b"FMOD_Studio_EventInstance_Stop") } {
+            // 0 = FMOD_STUDIO_STOP_ALLOWFADEOUT
+            unsafe { f(i, 0) };
+        }
+    }
+
+    /// Whether an event ends by itself.
+    pub fn oneshot(&self, event: &str) -> bool {
+        let (Ok(get), Ok(one), Ok(c)) = (
+            unsafe { self.studio.get::<unsafe extern "C" fn(Sys, *const c_char, *mut Desc) -> c_int>(b"FMOD_Studio_System_GetEvent") },
+            unsafe { self.studio.get::<unsafe extern "C" fn(Desc, *mut c_int) -> c_int>(b"FMOD_Studio_EventDescription_IsOneshot") },
+            CString::new(event),
+        ) else { return false };
+        let (mut d, mut r): (Desc, c_int) = (std::ptr::null_mut(), 0);
+        unsafe { get(self.system, c.as_ptr(), &mut d) == 0 && one(d, &mut r) == 0 && r != 0 }
+    }
+
+    /// Every loaded bank's samples now, waited for: an offline render runs
+    /// ahead of FMOD's loader thread, and its events never got to start.
+    pub fn load_samples(&self) {
+        let (Ok(count), Ok(list), Ok(load), Ok(flush)) = (
+            unsafe { self.studio.get::<unsafe extern "C" fn(Sys, *mut c_int) -> c_int>(b"FMOD_Studio_System_GetBankCount") },
+            unsafe { self.studio.get::<unsafe extern "C" fn(Sys, *mut Bank, c_int, *mut c_int) -> c_int>(b"FMOD_Studio_System_GetBankList") },
+            unsafe { self.studio.get::<unsafe extern "C" fn(Bank) -> c_int>(b"FMOD_Studio_Bank_LoadSampleData") },
+            unsafe { self.studio.get::<unsafe extern "C" fn(Sys) -> c_int>(b"FMOD_Studio_System_FlushSampleLoading") },
+        ) else { return };
+        let mut n: c_int = 0;
+        unsafe { count(self.system, &mut n) };
+        let mut v: Vec<Bank> = vec![std::ptr::null_mut(); n.max(0) as usize];
+        let mut got: c_int = 0;
+        unsafe {
+            list(self.system, v.as_mut_ptr(), n, &mut got);
+            for b in v.into_iter().take(got.max(0) as usize) {
+                load(b);
+            }
+            flush(self.system);
+        }
+    }
+
     /// Stop letting the event's own release play out (an AI car leaving
     /// earshot), then release it: FMOD frees it once it has stopped.
     pub fn stop_release(&self, i: Inst) {

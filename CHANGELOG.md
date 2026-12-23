@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The T-180s' sound
+
+`src/scriptsound.rs`, `src/fmodsys.rs`, `src/render.rs`.
+
+- The events a car's graphics script starts - turbines, fuel pumps, its piston
+  engine, the jump jacks' charge and bang - play from the car's own AC1 bank
+  through the game's FMOD, placed on the car, quieter in the cockpit as the
+  script says, their rpm / throttle / afterburner followed every frame. The
+  bank's events are found by sfx/GUIDs.txt; AC1's common.bank is their mixer.
+- EVOVIEW_SCRIPT_WAV=<file>: that sound into a file, unheard;
+  EVOVIEW_SCRIPT_SOLO=<event>: one event alone.
+
 ### The T-180s' jets burn
 
 `src/particles.rs`, `src/fx.wgsl`, `src/track.wgsl`.
