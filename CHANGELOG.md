@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Hidden scenery is found hidden before it is shaded
+
+`src/track.rs`, `src/cull.rs`, `src/render.rs`.
+
+- The scenery's shader can drop pixels, for leaves and fades, so the GPU could
+  not trust its depth beforehand - for walls and roads either. What never
+  drops one has a pipeline without it now, nearest first: 0.15 ms.
+- Trees and bushes under 25 pixels are drawn once, not once for depth and once
+  for colour: 0.24 ms.
+
 ### Mirrors leave out specks a kilometre away
 
 `src/cull.rs`.

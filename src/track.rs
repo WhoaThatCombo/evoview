@@ -2120,14 +2120,24 @@ struct TrackMat {
     blend: Blend,
     /// MaterialData.windable (extra.w bit 3): drawn into the motion vectors
     wind: bool,
+    /// shade() can drop no pixel of it but by a LOD's dither: no cutout, no
+    /// grass fade, both sides drawn (track.wgsl NO_DISCARD)
+    whole: bool,
 }
 
 pub struct TrackRender {
     opaque: wgpu::RenderPipeline,
+    /// `opaque` for what drops no pixel: compiled without the discards, so a
+    /// hidden pixel is found hidden before it is shaded
+    opaque_whole: wgpu::RenderPipeline,
+    /// the main view's opaque meshes this frame, nearest first: (GPU mesh, a
+    /// placement of it is dithering). Empty: the scene's order, `opaque` for all
+    order: std::sync::Mutex<Vec<(u32, bool)>>,
     cutout: wgpu::RenderPipeline,
     /// the main view's cutouts as a depth prepass and a shading pass at
     /// depth Equal (`cut_prepass`); None = one pass, as the other views
     cut_pre: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    once: std::sync::Mutex<Vec<bool>>,
     /// the grass carpet's depth and shading steps (None: drawn as the other
     /// cutouts)
     carpet_pipes: Option<CarpetPipes>,
@@ -3557,7 +3567,8 @@ impl TrackRender {
                     match blend { Blend::Opaque => "opaque", Blend::Cutout => "cutout", Blend::Alpha => "alpha", _ => "glass" },
                     m.shader.as_deref().unwrap_or("?"));
             }
-            mats.push(Some(TrackMat { group, blend, wind: (u.extra[3] as u32 & 8) != 0 }));
+            let whole = blend == Blend::Opaque && u.surf[3] <= 0.0 && u.flags[3] <= 0.5 && (u.extra[3] + 0.5) as u32 & 48 == 0;
+            mats.push(Some(TrackMat { group, blend, wind: (u.extra[3] as u32 & 8) != 0, whole }));
         }
         crate::perf::vram_note("track: material loop + carpet");
         if crate::envc::var_os("EVOVIEW_VRAM_LOG").is_some() {
@@ -3720,6 +3731,7 @@ impl TrackRender {
         let make = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>|
             make_cmp(label, blend, depth_write, a2c, ssr, wgpu::CompareFunction::Less);
         let opaque = || make("track opaque", None, true, false, Some(true));
+        let opaque_whole = || make_ep("track opaque (no discard)", None, true, false, Some(true), wgpu::CompareFunction::Less, true, "vs_main");
         // Alpha-to-coverage on cutouts under MSAA: leaf and grass edges get
         // sub-pixel coverage instead of a hard, shimmering discard.
         let cutout = || make("track cutout", None, true, true, Some(true));
@@ -3915,10 +3927,10 @@ impl TrackRender {
             || make_sky(false),
         );
         let views = crate::ssr::active();
-        let (carpet_pipes, cut_pre, mv_pipes, [opaque, cutout, blended, sky], view_pipes) = std::thread::scope(|s| {
+        let (carpet_pipes, cut_pre, mv_pipes, [opaque, opaque_whole, cutout, blended, sky], view_pipes) = std::thread::scope(|s| {
             let (a, b, c) = (s.spawn(&carpet_pipes), s.spawn(&cut_pre), s.spawn(&mv_pipes));
             let v = s.spawn(|| views.then(|| crate::render::side_by_side([&v_opaque, &v_cutout, &v_blended, &v_sky])));
-            let main = crate::render::side_by_side([&opaque, &cutout, &blended, &sky]);
+            let main = crate::render::side_by_side([&opaque, &opaque_whole, &cutout, &blended, &sky]);
             (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), main, v.join().unwrap())
         });
 
@@ -4116,8 +4128,11 @@ impl TrackRender {
             .unwrap_or_default();
         Some(TrackRender {
             opaque,
+            opaque_whole,
+            order: Default::default(),
             cutout,
             cut_pre,
+            once: Default::default(),
             carpet_pipes,
             blended,
             sky,
@@ -4684,6 +4699,57 @@ impl TrackRender {
         inst: &dyn Fn(usize) -> Option<&'a wgpu::Buffer>,
         view: usize,
     ) {
+        self.draw_phase_part(pass, meshes, phase, count, inst, view, None);
+    }
+
+    /// The main view's opaque scenery nearest first (`near`, metres), `fades`:
+    /// does a placement of the mesh dither? `on` false: in the scene's order
+    /// through one pipeline, as the other views (EVOVIEW_OPAQUE_WHOLE=0).
+    pub fn set_order(&self, meshes: &[crate::render::GpuMesh], on: bool, near: &dyn Fn(usize) -> f32, fades: &dyn Fn(usize) -> bool) {
+        let mut o = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        o.clear();
+        if on {
+            let mut v: Vec<(f32, u32)> = self.phase_meshes(meshes).phase[phase_index(Blend::Opaque)].iter().map(|&gi| (near(gi as usize), gi)).collect();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            o.extend(v.into_iter().map(|(_, gi)| (gi, fades(gi as usize))));
+        }
+    }
+
+    /// The main view's cutouts that are drawn in one pass, by mesh: small ones
+    /// (far trees and bushes, a fence down the road), whose depth pass costs
+    /// its triangles again and saves next to no shading.
+    /// (Not the grass carpet: its far levels in one pass cost 0.7 ms more
+    /// shading for the 0.4 ms of depth pass saved.)
+    pub fn set_once(&self, once: impl Iterator<Item = bool>) {
+        let mut o = self.once.lock().unwrap_or_else(|e| e.into_inner());
+        o.clear();
+        o.extend(once);
+    }
+
+    /// One step of the main view's cutouts, for the bench's split of the main
+    /// pass (`CUT_PARTS`): 0 the scenery's depth, 1 its shading, 2 / 3 the
+    /// grass carpet's.
+    pub fn draw_cutout_part<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        meshes: &'a [crate::render::GpuMesh],
+        count: &dyn Fn(usize, u32) -> u32,
+        part: usize,
+    ) {
+        self.draw_phase_part(pass, meshes, Blend::Cutout, count, &|_| None, 0, Some(part));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_phase_part<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        meshes: &'a [crate::render::GpuMesh],
+        phase: Blend,
+        count: &dyn Fn(usize, u32) -> u32,
+        inst: &dyn Fn(usize) -> Option<&'a wgpu::Buffer>,
+        view: usize,
+        part: Option<usize>,
+    ) {
         let vp = self.view_pipes.as_ref().filter(|_| view != 0);
         let pipe = match phase {
             Blend::Opaque => vp.map_or(&self.opaque, |p| &p[0]),
@@ -4702,16 +4768,25 @@ impl TrackRender {
             Some((pre, eq)) => [Some(pre), Some(eq)],
             None => [Some(pipe), None],
         };
-        for pipe in steps.into_iter().flatten() {
+        // the main view's opaque scenery: nearest first, and without discards
+        // what has none (`set_order`)
+        let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let sorted = view == 0 && phase == Blend::Opaque && !order.is_empty();
+        let steps = if sorted { [Some(&self.opaque_whole), Some(pipe)] } else { steps };
+        // which cutouts go in one pass after all (`set_once`)
+        let once = self.once.lock().unwrap_or_else(|e| e.into_inner());
+        let one = |gi: usize| two.is_some() && once.get(gi).copied().unwrap_or(false);
+        let last: Option<&wgpu::RenderPipeline> = two.map(|_| pipe);
+        for (step, pipe) in steps.into_iter().chain([last]).enumerate().filter_map(|(i, p)| Some((i, p?))) {
         let mut set = false;
         let mut last_group = usize::MAX;
         let mut geo: *const wgpu::Buffer = std::ptr::null();
-        for &gi in &lists.phase[phase_index(phase)] {
-            let gi = gi as usize;
+        let list = if part.map_or(true, |p| p == step.min(1)) && !sorted { &lists.phase[phase_index(phase)][..] } else { &[][..] };
+        for (gi, fades) in list.iter().map(|&gi| (gi as usize, true)).chain(order.iter().filter(|_| sorted).map(|o| (o.0 as usize, o.1))) {
             let m = &meshes[gi];
             let Some(extra) = m.extra.as_ref() else { continue };
             // (the pipelines take the mesh's vertex one way or the other)
-            if m.split.is_some() != split {
+            if m.split.is_some() != split || one(gi) != (step == 2) {
                 continue;
             }
             let n = count(gi, m.instance_count);
@@ -4724,6 +4799,9 @@ impl TrackRender {
                     continue;
                 }
                 let Some(tm) = self.mats[mi].as_ref() else { continue };
+                if sorted && (tm.whole && !fades) != (step == 0) {
+                    continue;
+                }
                 if !set {
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, self.view_bg(view), &[]);
@@ -4764,7 +4842,10 @@ impl TrackRender {
                 Some(c) => [&c.depth, &c.shade],
                 None => [pipe, pipe],
             };
-            for cp in carpet_steps.into_iter().take(if own.is_some() { 2 } else { 1 }) {
+            for (cs, cp) in carpet_steps.into_iter().take(if own.is_some() { 2 } else { 1 }).enumerate() {
+                if part.map_or(false, |p| p != 2 + cs) {
+                    continue;
+                }
                 let mut set = false;
                 for l in self.carpet.iter().flat_map(|c| c.levels.iter()) {
                     let runs = l.runs.lock().unwrap_or_else(|e| e.into_inner());
