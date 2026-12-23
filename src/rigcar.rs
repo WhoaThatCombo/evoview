@@ -1150,7 +1150,7 @@ impl RigCar {
         // behind, MX-5 NA 1.0 m) and adds its offset to the inertia.
         // EVOVIEW_FUEL_TANK=0: the fuel inside the chassis box at its centre
         // of mass, as before.
-        let m_fuel = if fuel_tank_on() && p.ac1.is_none() && p.mass_dry > 0.0 { (p.mass - p.mass_dry).clamp(0.0, 0.5 * mass) } else { 0.0 };
+        let m_fuel = if fuel_tank_on() && p.mass_dry > 0.0 { (p.mass - p.mass_dry).clamp(0.0, 0.5 * mass) } else { 0.0 };
         let mut inertia = Vec3::new(
             (mass - m_fuel) / 12.0 * (bx.y * bx.y + bx.z * bx.z) * kbox,
             (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.z * bx.z) * kbox,
@@ -1203,7 +1203,10 @@ impl RigCar {
         // BasicSuspensionData's hubMass is not read for it.
         // EVOVIEW_REAR_LAYOUT_OLD=1: as before (the axle 0.75 x hubMass,
         // the trailing arm all of it on the hub)
-        let hub_old = hub_mass_old() || p.ac1.is_some();
+        // (AC1's suspensions share their HUB_MASS out the same way, and its
+        // chassis box and fuel tank are the same bodies: acs.exe
+        // Car::calcBodyMass, updateBodyMass, SuspensionStrut's 0.8 / 0.2)
+        let hub_old = hub_mass_old();
         let layout_old = crate::carphys::rear_layout_old();
         let hub_share = |ax: usize| match p.geo[ax].kind {
             crate::carphys::SuspKind::Strut => 0.8,
@@ -1318,7 +1321,7 @@ impl RigCar {
         // the tank re-massed once a second (FuelTank): the same body at
         // load, its inertia from the one composite formula (the old sum
         // above leaves out the corner bodies' and tank's cross term)
-        let tank_live = fuel_tank_on() && !fuel_tank_old() && p.ac1.is_none() && p.mass_dry > 0.0 && !crate::rigode::OdeRig::enabled();
+        let tank_live = fuel_tank_on() && !fuel_tank_old() && p.mass_dry > 0.0 && !crate::rigode::OdeRig::enabled();
         let mut fuel_tank = tank_live.then(|| FuelTank { origin: Vec3::ZERO, tank: p.tank, m_rest: mass - m_fuel, s1, s2, i_box: inertia_box, kg: m_fuel, timer: 0.0, s2m, hubs: [(0.0, Vec3::ZERO, Mat3::ZERO); 4] });
         if let Some(ft) = fuel_tank.as_ref() {
             inertia = ft.composite(m_fuel).1;
@@ -1477,7 +1480,7 @@ impl RigCar {
         // track, 0.2, 0.5)). On the rods the hubs are bodies of their own
         // and the rig's tensor stays the principal moments (the ODE bodies
         // carry the rest).
-        let hubs: [(f32, Vec3, Mat3); 4] = if links_none && !hub_old && p.ac1.is_none() {
+        let hubs: [(f32, Vec3, Mat3); 4] = if links_none && !hub_old {
             let at = |k: usize| Vec3::new(centres[k].x - origin_local.x, p.base_y[k / 2], centres[k].z - origin_local.z);
             let axle = matches!(p.geo[1].layout.as_deref(), Some(crate::carphys::Layout::Axle { .. })) && !layout_old;
             std::array::from_fn(|k| {
@@ -1529,7 +1532,7 @@ impl RigCar {
             ExplTwist { k: p.chassis_torsion.0, c: p.chassis_torsion.1, share, i_f, i_r, h, phi: 0.0, rate: 0.0 }
         });
         let (kin, kin_toe_x, kin_rack, kin_camber) = kin_tables(p, &centres, cg_local, [0, 1, 2, 3].map(|k| x_static[k] - x_ref[k]), links_none && design);
-        let (camber, toe) = match links.as_mut().filter(|_| design) {
+        let (camber, toe) = match links.as_mut().filter(|_| design || p.ac1.is_some()) {
             Some(l) => {
                 // EVOVIEW_TOE_LIN_ADD="front,rear" (m, diagnostic): added to
                 // each axle's toe_out_linear on the rods

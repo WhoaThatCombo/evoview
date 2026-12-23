@@ -176,7 +176,10 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
         coil: None,
         hub_mass: s.f32_or(sec, "HUB_MASS", 0.0),
         static_camber: s.f32_or(sec, "STATIC_CAMBER", 0.0),
-        toe_out_linear: 0.0,
+        // (EVO moves the tie rod's body end out by it with the rod ahead of
+        // the wheel, in with it behind; AC1 out always:
+        // Suspension::setSteerLengthOffset)
+        toe_out_linear: s.f32_or(sec, "TOE_OUT", 0.0) * p("WBTYRE_STEER").map_or(1.0, |v| if v.z < 0.0 { -1.0 } else { 1.0 }),
         // already in the points above
         rim_offset: 0.0,
         thrust: None,
@@ -213,6 +216,8 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
         }
         "AXLE" => {
             g.kind = SuspKind::Axle;
+            // (its wheels sit square on it, whatever the data says)
+            (g.static_camber, g.toe_out_linear) = (0.0, 0.0);
             g.layout = axle_layout(s, sec, version);
         }
         // a 5-link hub: kept as multilink with no arms (no camber / toe
@@ -241,11 +246,30 @@ fn axle_layout(s: &Ini, sec: &str, version: f32) -> Option<Box<crate::carphys::L
     }))
 }
 
-/// What a corner's wheel carries off the springs, kg: its hub, or half the
-/// axle both share.
+/// What a corner's wheel carries off the springs, kg: its hub, 0.8 of it
+/// with a strut (whose body the chassis carries), or half the axle both share.
 fn unsprung(g: &Geometry) -> f32 {
-    let m = if g.hub_mass > 0.0 { g.hub_mass } else { 25.0 };
-    if g.kind == SuspKind::Axle && g.layout.is_some() { 0.5 * m } else { m }
+    let m = if g.hub_mass > 0.0 { g.hub_mass } else { 20.0 };
+    match g.kind {
+        SuspKind::Axle if g.layout.is_some() => 0.5 * m,
+        SuspKind::Strut => 0.8 * m,
+        _ => m,
+    }
+}
+
+/// The fuel, kg a litre and where its tank is from the centre of mass, m.
+fn fuel(car: &Ini) -> (f32, Vec3) {
+    (car.f32("FUEL_EXT", "KG_PER_LITER").filter(|v| (0.3..1.5).contains(v)).unwrap_or(0.75), car.vec3("FUELTANK", "POSITION").map(Vec3::from).unwrap_or(Vec3::ZERO))
+}
+
+/// What each corner's spring carries at rest, N (front, rear): its share of
+/// the weight on the springs, the fuel where its tank is, and a strut's body,
+/// which both games put on top of the car's own weight.
+fn spring_loads(geo: &[Geometry; 2], total: f32, cgf: f32, wb: f32, tank: Vec3, fuel: f32) -> [f32; 2] {
+    let sprung = (total - 2.0 * (unsprung(&geo[0]) + unsprung(&geo[1]))).max(100.0);
+    let front = cgf + tank.z * fuel / (sprung * wb.max(1.0));
+    let strut = |g: &Geometry| if g.kind == SuspKind::Strut { 0.25 * unsprung(g) } else { 0.0 };
+    [(0.5 * sprung * front + strut(&geo[0])) * G, (0.5 * sprung * (1.0 - front) + strut(&geo[1])) * G]
 }
 
 /// An AC1 compound's peak lateral friction: at its reference load, and at
@@ -578,15 +602,16 @@ pub fn rest_hubs(dir: &Path) -> Option<[(f32, f32); 2]> {
     let wb = susp.f32_or("BASIC", "WHEELBASE", 2.6);
     let cgf = susp.f32_or("BASIC", "CG_LOCATION", 0.5);
     let sv = susp.f32_or("HEADER", "VERSION", 1.0);
-    let total = car.f32_or("BASIC", "TOTALMASS", 1200.0) + car.f32_or("FUEL", "FUEL", 0.0).max(0.0) * 0.75;
+    let (kg_l, tank) = fuel(&car);
+    let m_fuel = car.f32_or("FUEL", "FUEL", 0.0).max(0.0) * kg_l;
+    let total = car.f32_or("BASIC", "TOTALMASS", 1200.0) + m_fuel;
     let geo = secs.map(|s| geometry(&susp, s, sv));
     let coil = secs.map(|s| coilover(&susp, s));
     let heave = heaves(&susp, &geo, &coil);
-    let hub = [unsprung(&geo[0]), unsprung(&geo[1])];
-    let sprung = (total - 2.0 * (hub[0] + hub[1])).max(100.0);
     let z = [(1.0 - cgf) * wb, -cgf * wb];
+    let load = spring_loads(&geo, total, cgf, wb, tank, m_fuel);
     Some([0, 1].map(|ax| {
-        let x = static_travel(&coil[ax], heave[ax].as_ref(), sprung * G * if ax == 0 { cgf } else { 1.0 - cgf } * 0.5);
+        let x = static_travel(&coil[ax], heave[ax].as_ref(), load[ax]);
         (z[ax], cg_h + base_y[ax] + x)
     }))
 }
@@ -638,7 +663,8 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
     let (tf, tr, ci) = tyre_sections(&tyres);
     let radius = [tyres.f32_or(&tf, "RADIUS", 0.31), tyres.f32_or(&tr, "RADIUS", 0.31)];
     let width = [tyres.f32_or(&tf, "WIDTH", 0.22), tyres.f32_or(&tr, "WIDTH", 0.22)];
-    let total = mass_dry + fuel_l * 0.75;
+    let (kg_per_l, tank) = fuel(&car);
+    let total = mass_dry + fuel_l * kg_per_l;
     let corner = [total * G * cgf * 0.5, total * G * (1.0 - cgf) * 0.5];
     let p = crate::pkg::Package::open_filtered(pkg, &["content\\cars\\common_phsx\\"])
         .map_err(|e| format!("the EVO tyres: {e}"))?;
@@ -932,9 +958,8 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
     });
 
     // ---- static ride ----
-    let unsprung = [0, 1].map(|ax| unsprung(&geo[ax]));
-    let sprung = (total - 2.0 * (unsprung[0] + unsprung[1])).max(100.0);
-    let sag = [0, 1].map(|ax| static_travel(&coil[ax], heave[ax].as_ref(), sprung * G * if ax == 0 { cgf } else { 1.0 - cgf } * 0.5));
+    let load = spring_loads(&geo, total, cgf, wb, tank, total - mass_dry);
+    let sag = [0, 1].map(|ax| static_travel(&coil[ax], heave[ax].as_ref(), load[ax]));
     let pickup = [car.f32_or("RIDE", "PICKUP_FRONT_HEIGHT", -0.3), car.f32_or("RIDE", "PICKUP_REAR_HEIGHT", -0.3)];
     let ride = [0, 1].map(|ax| (cg_h + pickup[ax] - sag[ax]).max(0.0));
     let (aero, aero_notes) = super::aero::load(&f, &super::aero::Rest { cg_h, sag, z: [zf, zr] });
@@ -945,7 +970,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
         script: crate::carscript::Source::read(&folder_name(&f.dir), &f.texts()).map(std::sync::Arc::new),
         mass: total,
         body_box: inertia,
-        tank: Vec3::ZERO,
+        tank,
         // AC1 cars have no chassis torsion data: rigid
         chassis_torsion: (0.0, 0.0),
         slip_gain: f.ini("aero.ini").f32_or("SLIPSTREAM", "EFFECT_GAIN_MULT", 1.0),
@@ -1001,7 +1026,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
         engine_source: format!("{name} engine.ini + {power_file}"),
         screen_name: car.str_or("INFO", "SCREEN_NAME", name),
         mass_dry,
-        kg_per_l: 0.75,
+        kg_per_l,
         fuel_l,
         brake_base: brake_total,
         pressure: [None, None],
@@ -1187,6 +1212,20 @@ mod tests {
         let c = super::super::hybrid::controller(Some(c), &l).unwrap();
         assert_eq!((c.stages[0].input, c.stages[1].input, c.stages[1].konst), (16, 17, 0.5));
         assert!(super::super::hybrid::controller(None, &l).is_none());
+    }
+
+    #[test]
+    fn weights_as_ac1_shares_them() {
+        let strut = geometry(&Ini::parse(b"[F]\nTYPE=STRUT\nHUB_MASS=50\nTOE_OUT=0.0004\nWBTYRE_STEER=0.1,-0.04,-0.15\n"), "F", 2.0);
+        let dwb = geometry(&Ini::parse(b"[R]\nTYPE=DWB\nHUB_MASS=40\nTOE_OUT=0.0004\nWBTYRE_STEER=0.1,-0.04,0.15\n"), "R", 2.0);
+        // the rod's end goes out in AC1, whichever side of the wheel it is
+        assert_eq!((strut.toe_out_linear, dwb.toe_out_linear), (-0.0004, 0.0004));
+        // a 1000 kg car, 30 of them fuel a metre behind the middle
+        let l = spring_loads(&[strut, dwb], 1000.0, 0.5, 2.5, Vec3::new(0.0, 0.0, -1.0), 30.0);
+        let sprung = 1000.0 - 2.0 * (40.0 + 40.0);
+        assert!((2.0 * (l[0] + l[1]) / G - (sprung + 2.0 * 10.0)).abs() < 0.01);
+        assert!((2.0 * l[1] / G - (0.5 * sprung + 30.0 / 2.5)).abs() < 0.01, "{l:?}");
+        assert_eq!(fuel(&Ini::parse(b"[FUEL_EXT]\nKG_PER_LITER=0.832\n[FUELTANK]\nPOSITION=0,-0.08,-0.20\n")), (0.832, Vec3::new(0.0, -0.08, -0.2)));
     }
 
     #[test]

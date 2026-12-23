@@ -2,6 +2,17 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 cars weigh what they weigh where they weigh it
+
+`src/rigcar.rs`, `src/ac1/cardata.rs`.
+
+- The body of an AC1 car turns as easily as its data says: it had the wheels'
+  weight in it a second time (8 to 29 % too lazy in every turn-in). The fuel
+  is a body of its own at [FUELTANK] POSITION, as in both games, and moves the
+  balance as it burns.
+- TOE_OUT is on the wheels (four cars in ten have a tenth of a degree or
+  more); a live axle's wheels stand square on it, whatever STATIC_CAMBER says.
+
 ### AC1 cars leave the line
 
 `src/ac1/cardata.rs`.
