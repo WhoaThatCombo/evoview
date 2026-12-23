@@ -2,6 +2,24 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 cars steer and grip as their own data says; leaf springs hold the axle
+
+`src/ac1/cardata.rs`, `src/rigwish.rs`, `src/ac1/sweep.rs`.
+
+- The front wheels of AC1 cars turn as far as their own rack makes them
+  (LINEAR_STEER_ROD_RATIO). It was EVO's default for all: 1.7 times too far
+  on a Miata, 1.4 on an E30.
+- Each AC1 car has its own tyres' grip, load sensitivity, slip angle at the
+  peak, fall past it and braking extra, in EVO's tyre model at EVO's level
+  (x 0.98); it used to be the nearest EVO tyre's, one number for a family.
+  Heat, wear and the curve up to the peak stay EVO's. EVOVIEW_AC1_GRIP=0: the
+  family's grip as before.
+- A live axle's leaf springs hold it sideways (the game's FUN_1426b8bc0,
+  leafSpringLatK): cars located by them alone (converted 250 GTO, Alfa GTA,
+  Maserati 250F) lost their rear axle on a straight launch.
+- `--ac1-sweep <folder of .kspkg mods>` drives converted cars the same way:
+  of 228, 162 are within a few per cent of the same car read from AC1's files.
+
 ### Hybrids and real turbos for AC1 cars
 
 `src/ac1/hybrid.rs`, `src/ac1/cardata.rs`.

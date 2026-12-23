@@ -47,15 +47,53 @@ fn finite(rc: &RigCar) -> bool {
     rc.cg.is_finite() && rc.v.is_finite() && rc.w.is_finite() && rc.c.iter().all(|c| c.omega.is_finite() && c.fz.is_finite())
 }
 
-fn car(pkg: &Path, name: &str, ground: &Arc<Ground>) -> Result<(Run, String), String> {
+/// A car to drive: an `ac1:` folder as evoview reads it, or a mod's package
+/// (the car converter's), under the game's own rules.
+struct Subject {
+    p: crate::carphys::Physics,
+    aero: [f32; 3],
+    maps: Option<Arc<crate::lapsim::AeroMaps>>,
+    drs: Option<[f32; 3]>,
+    centres: [Vec3; 4],
+    info: String,
+}
+
+fn drive_name(t: i64) -> &'static str {
+    ["RWD", "FWD", "AWD", "AWD2", "AWDF"].get(t as usize).unwrap_or(&"?")
+}
+
+fn ac1_subject(pkg: &Path, name: &str) -> Result<Subject, String> {
     let (p, aero, x) = cardata::load(pkg, name)?;
-    let info = format!("{:.0}\t{}\t{:.2}\t{}", p.mass, ["RWD", "FWD", "AWD", "AWD2", "AWDF"].get(p.traction as usize).unwrap_or(&"?"),
+    let info = format!("{:.0}\t{}\t{:.2}\t{}", p.mass, drive_name(p.traction as i64),
         x.front_share.unwrap_or(0.0), x.tyre_map[1].split("->").nth(1).unwrap_or("").split('(').next().unwrap_or("").trim());
+    Ok(Subject { centres: x.anchors, p, aero, maps: None, drs: None, info })
+}
+
+fn mod_subject(pkg: &Path, file: &Path) -> Result<Subject, String> {
+    let id = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    // (not package_vfs: a package of physics alone lists no car)
+    let mut vfs = crate::load::Vfs::package(crate::pkg::Package::open(file)?, &id);
+    vfs.under(crate::pkg::Package::open(pkg)?);
+    let p = crate::carphys::Physics::read(&mut vfs).ok_or("no CarData")?;
+    let (aero, _, drs) = crate::lapsim::aero_full(&mut vfs, &p);
+    let maps = crate::lapsim::aero_maps(&mut vfs, &p).map(Arc::new);
+    // its wheels where its data has them (there may be no model to measure)
+    let (r, wb, cg) = (p.tyre_radius.unwrap_or(0.31), p.wheelbase, p.cg_front);
+    let at = |ax: usize, side: f32| Vec3::new(side * 0.5 * p.track[ax].max(1.0), r, if ax == 0 { (1.0 - cg) * wb } else { -cg * wb });
+    let centres = [at(0, -1.0), at(0, 1.0), at(1, -1.0), at(1, 1.0)];
+    let info = format!("{:.0}\t{}\t{:.2}\t{}", p.mass, drive_name(p.traction as i64), p.awd.as_ref().map_or(0.0, |a| a.front_share), p.source.replace('\\', "/").rsplit('/').next().unwrap_or(""));
+    Ok(Subject { p, aero, maps, drs, centres, info })
+}
+
+fn car(s: &Subject, name: &str, ground: &Arc<Ground>) -> Result<(Run, String), String> {
+    let (p, info) = (&s.p, s.info.clone());
     let mk = || -> Result<RigCar, String> {
-        let slot = drive::bare_slot(name, x.anchors, p.tyre_radius.unwrap_or(0.31));
+        let slot = drive::bare_slot(name, s.centres, p.tyre_radius.unwrap_or(0.31));
         let mut td = TrackDrive::with_model(ground.clone(), slot, Some(p.clone()), true, false);
         let (mut rc, _) = td.rig.take().ok_or("no rigid-body car")?;
-        rc.aero = aero;
+        rc.aero = s.aero;
+        rc.aero_maps = s.maps.clone();
+        rc.drs = s.drs;
         rc.auto_box = true;
         rc.place(Vec3::new(0.0, 0.0, -1500.0), 0.0);
         Ok(rc)
@@ -140,15 +178,26 @@ fn car(pkg: &Path, name: &str, ground: &Arc<Ground>) -> Result<(Run, String), St
     let mut rc = mk()?;
     rc.roll(80.0 / 3.6);
     let (mut held, mut t) = (std::collections::VecDeque::new(), 0.0f32);
+    let mut last = rc.v;
     while t < 16.0 && finite(&rc) {
         let v = rc.speed() * 3.6;
         rc.step(&Controls { throttle: ((80.0 - v) * 0.1 + 0.1).clamp(0.0, 0.8), steer: (t / 14.0).min(1.0), ..base }, DT, ground, &mut acc);
         t += DT;
-        held.push_back((rc.v.length() * rc.w.y).abs() / 9.81);
+        // (what the path bends by, not the yaw: a spin is no cornering)
+        let dir = Vec3::new(rc.v.x, 0.0, rc.v.z);
+        held.push_back(if v > 5.0 { last.angle_between(dir) / DT * dir.length() / 9.81 } else { 0.0 });
+        last = dir;
+        if v < 45.0 {
+            break;
+        }
         if held.len() > 100 {
             held.pop_front();
             let g = held.iter().sum::<f32>() / 100.0;
             let slip = rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees();
+            if (t / DT).round() as u32 % log == 0 {
+                eprintln!("TURN {name} t {t:4.1} {v:5.1} km/h {g:.2} g slip {slip:+.1} steer {:.1} deg roll {:.1} load {:?} alpha {:?}", rc.steer.to_degrees(), rc.up().angle_between(Vec3::Y).to_degrees(),
+                    [0, 1, 2, 3].map(|i| rc.c[i].fz as i32), [0, 1, 2, 3].map(|i| (rc.c[i].alpha.to_degrees() * 10.0).round() / 10.0));
+            }
             if g > r.lat && slip.abs() < 15.0 && v > 55.0 {
                 (r.lat, r.slip) = (g, slip);
             }
@@ -176,13 +225,22 @@ fn claims(dir: &Path) -> [String; 4] {
     })
 }
 
+/// `only`: parts of names; a first one that is a folder of `.kspkg` mods
+/// drives those (`<id>.kspkg`) instead, against `<folder>.txt`'s lines of
+/// `id<tab>ac1 folder` for their pages.
 pub fn run(pkg: &Path, only: &[String]) {
     let Some(root) = super::install() else {
         eprintln!("ac1: no Assetto Corsa found");
         return;
     };
-    let mut cars: Vec<String> = std::fs::read_dir(root.join("content").join("cars")).into_iter().flatten().flatten()
-        .filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned())
+    let mods = only.first().map(std::path::PathBuf::from).filter(|d| d.is_dir());
+    let only = if mods.is_some() { &only[1..] } else { only };
+    let of: std::collections::HashMap<String, String> = mods.as_ref().and_then(|d| std::fs::read_to_string(d.with_extension("txt")).ok()).unwrap_or_default()
+        .lines().filter_map(|l| l.split_once('\t').map(|(a, b)| (a.to_string(), b.trim().to_string()))).collect();
+    let dir = mods.clone().unwrap_or_else(|| root.join("content").join("cars"));
+    let mut cars: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter(|e| e.path().is_dir() == mods.is_none()).map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter_map(|n| if mods.is_some() { n.strip_suffix(".kspkg").map(str::to_string) } else { Some(n) })
         .filter(|n| only.is_empty() || only.iter().any(|o| n.contains(o.as_str()))).collect();
     cars.sort();
     let ground = Arc::new(crate::rigcar::flat_pad());
@@ -196,16 +254,20 @@ pub fn run(pkg: &Path, only: &[String]) {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(c) = cars.get(i) else { break };
-                let name = format!("ac1:{c}");
+                let name = if mods.is_some() { c.clone() } else { format!("ac1:{c}") };
+                let folder = if mods.is_some() { of.get(c).cloned().unwrap_or_else(|| c.clone()) } else { c.clone() };
                 let o = |v: Option<f32>| v.map_or("-".into(), |v| format!("{v:.2}"));
-                let ui = claims(&root.join("content").join("cars").join(c));
-                let line = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| car(pkg, &name, &ground))) {
+                let ui = claims(&root.join("content").join("cars").join(&folder));
+                let line = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let s = match &mods { Some(d) => mod_subject(pkg, &d.join(format!("{c}.kspkg")))?, None => ac1_subject(pkg, &name)? };
+                    car(&s, &name, &ground)
+                })) {
                     Ok(Ok((r, info))) => format!("{info}\t{}\t{}\t{}\t{:.0}\t{:.1}\t{:.1}\t{}\t{:.2}\t{:.2}\t{:.2}\t{}\t{:.2}\t{:.1}\t{:.1}\t{:.2}\t{:.0}\t{:.1}\t{}\t{}",
                         o(r.t60), o(r.t100), o(r.t200), r.v1000, r.drift, r.turn, r.gear, r.limiter, r.spin[0], r.spin[1], o(r.stop), r.lat, r.slip, r.back, r.load, r.sit, r.lean, ui.join("\t"), r.fault),
                     Ok(Err(e)) => format!("ERROR {}", e.replace(['\n', '\t'], " ")),
                     Err(p) => format!("PANIC {}", p.downcast_ref::<String>().map(|s| s.as_str()).or(p.downcast_ref::<&str>().copied()).unwrap_or("?").replace('\n', " ")),
                 };
-                println!("SWEEP\t{c}\t{line}");
+                println!("SWEEP\t{folder}\t{line}");
             });
         }
     });
