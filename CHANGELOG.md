@@ -2,6 +2,19 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Road lines where the game puts them
+
+`src/track.rs`, `src/track.wgsl`.
+
+- A material layer's UVpan, UVcropU / V and RotateUV are used, as in the
+  game's Uber shaders; none was read. The free roam roads repeated one
+  dashed line some fifteen times across the lanes, also where the material
+  has no lines. 269 layers are moved, 362 turned, 37 cut to one picture.
+- StaticRoad materials (131, all of the free roam roads) get what the Uber
+  family got: Lambert sunlight, constant-colour layers, decals.
+- ⚠ A third and fourth UV set (95 layers) still fall back to the second.
+
+
 ### Tyres as dark as the game's
 
 `src/material.rs`.

@@ -1483,6 +1483,20 @@ pub struct TrackMatUniform {
     /// Flipbook (the Particle shader): x columns (0 = none), y rows,
     /// z frames a second, w 1 = blend from frame to frame
     pub flip: [f32; 4],
+    /// Base, Red, Green, Blue (uv_place): cosine - 1 and sine of the layer's
+    /// UV rotation, its UVpan
+    pub place: [[f32; 4]; 4],
+    /// the same four: 1 = the picture is there once across (UVcropU), 2 along
+    pub crop: [f32; 4],
+}
+
+/// Where a layer's picture lies (Uber shaders, lift 039143a0): UVscale, then
+/// UVpan, then cut to one picture (UVcropU / V), then turned (RotateUV).
+fn uv_place(m: &MaterialEntry, layer: &str) -> ([f32; 4], f32) {
+    let p = |n: &str| m.params.get(&format!("{layer}_{n}")).copied().unwrap_or(0.0);
+    let pan = m.colors.get(&format!("{layer}_UVpan")).filter(|v| v.len() >= 2).map_or([0.0; 2], |v| [v[0], v[1]]);
+    let a = if p("RotateUV") > 0.5 { p("UVRotationAngle").to_radians() } else { 0.0 };
+    ([a.cos() - 1.0, a.sin(), pan[0], pan[1]], (p("UVcropU") > 0.5) as u32 as f32 + 2.0 * (p("UVcropV") > 0.5) as u32 as f32)
 }
 
 /// DynamicTrack's Wetness_* / Water_* for track.wgsl road_wet: 0 porosity,
@@ -1608,12 +1622,19 @@ fn is_flipbook(m: &MaterialEntry) -> bool {
         && m.params.get("blendMode").map_or(true, |v| *v < 1.5)
 }
 
+/// The Uber shaders and the roads built from them (StaticRoad: the free
+/// roam map's and 78 more materials), which share layers, UV rules, Lambert
+/// sunlight and decals. `s` in lower case.
+fn uber_family(s: &str) -> bool {
+    s.starts_with("uber") && !s.contains("vehicle") || s == "staticroad"
+}
+
 /// A splat layer that is its constant colour: enabled, no colour map asked
 /// for, not told to leave the colour alone (`<Layer>Ignore_BaseColor`).
 fn const_layer(m: &MaterialEntry, name: &str) -> bool {
     let p = |n: &str| m.params.get(&format!("{name}{n}")).copied().unwrap_or(0.0);
     let s = m.shader.as_deref().unwrap_or("").to_lowercase();
-    (s.starts_with("uber") && !s.contains("vehicle") || s == "dynamictrackmultilayer")
+    (uber_family(&s) || s == "dynamictrackmultilayer")
         && m.params.get("ac1").map_or(true, |v| *v < 0.5)
         && p("_Enable") > 0.5 && p("_HasBaseColorMap") < 0.5 && p("Ignore_BaseColor") < 0.5
         && m.colors.contains_key(&format!("{name}_Basecolor"))
@@ -1848,6 +1869,11 @@ impl TrackMatUniform {
                 if vehicle && !ovr("Roughness") { -1.0 } else { p(&format!("{name}_Roughness"), 0.9).clamp(0.05, 1.0) },
             )
         };
+        if !ac1 && !vehicle && (uber_family(&shader) || shader == "fence" || shader == "dynamictrackmultilayer") {
+            for (i, l) in ["Base", "Red", "Green", "Blue"].iter().enumerate() {
+                (u.place[i], u.crop[i]) = uv_place(m, l);
+            }
+        }
         let (r, ruv, rr) = layer("Red", s.red);
         let (g, guv, gr) = layer("Green", s.green);
         let (b, bv, br) = layer("Blue", s.blue);
@@ -2041,9 +2067,9 @@ impl TrackMatUniform {
                 // Uber and DynamicTrack pixel shader of the game (43 of 43
                 // and 6 of 6); vehicles, foliage, grass, particles and the
                 // terrain have the roughness-normalised Burley term
-                | (((!ac1 && !vehicle && (shader.starts_with("uber") || shader == "fence" || shader.starts_with("dynamictrack"))) as u32) << 10)
+                | (((!ac1 && !vehicle && (uber_family(&shader) || shader == "fence" || shader.starts_with("dynamictrack"))) as u32) << 10)
                 // bit 11: takes the track's decals (decals.rs)
-                | (((!ac1 && !vehicle && (shader.starts_with("uber") || shader.starts_with("dynamictrack"))) as u32) << 11)) as f32,
+                | (((!ac1 && !vehicle && (uber_family(&shader) || shader.starts_with("dynamictrack"))) as u32) << 11)) as f32,
         ];
         // Light wrap: Grass / Subsurface have one, the Uber family and Fence
         // one per splat layer, blended by the layers' weights; absent = 0.
@@ -5080,6 +5106,23 @@ fn classmap() -> Option<&'static Vec<(String, [f32; 3])>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Eifel's tarmac_no_lines: the dashed line is there once across the
+    /// road, 1.3 pictures along from the mesh's edge.
+    #[test]
+    fn a_road_line_is_not_repeated_across_the_road() {
+        let mut m = MaterialEntry::default();
+        m.colors.insert("Blue_UVpan".into(), vec![1.3, 0.0]);
+        m.params.insert("Blue_UVcropU".into(), 1.0);
+        assert_eq!(uv_place(&m, "Blue"), ([0.0, 0.0, 1.3, 0.0], 1.0));
+        assert_eq!(uv_place(&m, "Red"), ([0.0; 4], 0.0));
+        // a turn only counts when it is switched on
+        m.params.insert("Red_UVRotationAngle".into(), 90.0);
+        assert_eq!(uv_place(&m, "Red").0, [0.0; 4]);
+        m.params.insert("Red_RotateUV".into(), 1.0);
+        let r = uv_place(&m, "Red").0;
+        assert!((r[0] + 1.0).abs() < 1e-6 && (r[1] - 1.0).abs() < 1e-6);
+    }
 
     fn mat(shader: &str, params: &[(&str, f32)], colors: &[(&str, &[f32])]) -> MaterialEntry {
         MaterialEntry {

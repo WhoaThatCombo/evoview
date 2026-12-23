@@ -189,6 +189,9 @@ struct TrackMat {
     emit_uv: vec4<f32>,
     // flipbook: x columns (0 = none), y rows, z frames a second, w blended
     flip: vec4<f32>,
+    // where the base's and the layers' pictures lie (track.rs uv_place)
+    place: array<vec4<f32>, 4>,
+    crop: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -1499,12 +1502,21 @@ fn triplanar(tex: texture_2d<f32>, p: vec3<f32>, n: vec3<f32>, scale: f32) -> ve
                    + select(0.0, w.z, w.z > 0.02), 1e-4);
 }
 
-fn layer_sample(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>) -> vec4<f32> {
+/// Scaled UVs of the base (0) or a layer (1 to 3): panned, cut, turned.
+fn placed(uv: vec2<f32>, k: i32) -> vec2<f32> {
+    let t = mat.place[k];
+    let c = u32(mat.crop[k] + 0.5);
+    var q = uv + t.zw;
+    q = select(q, clamp(q, vec2<f32>(0.0), vec2<f32>(1.0)), vec2<bool>((c & 1u) != 0u, (c & 2u) != 0u));
+    return q * (1.0 + t.x) + vec2<f32>(q.y, -q.x) * t.y;
+}
+
+fn layer_sample(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k: i32) -> vec4<f32> {
     if (cfg.z > 0.0) {
         return triplanar(tex, in.world, n, cfg.z);
     }
     let s = select(vec2<f32>(1.0), cfg.xy, abs(cfg.x) > 1e-5);
-    return textureSample(tex, s_wrap, uv_for(cfg.w, in) * s);
+    return textureSample(tex, s_wrap, placed(uv_for(cfg.w, in) * s, k));
 }
 
 fn unpack_normal(s: vec4<f32>) -> vec3<f32> {
@@ -1712,7 +1724,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.ao = 1.0;
     s.base_w = 1.0;
     s.metal = max(mat.metal.x, 0.0);
-    let buv = uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5);
+    let buv = placed(uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5), 0);
     var base = vec4<f32>(1.0);
     if (mat.base_uv.w > 0.5) {
         base = flip_sample(t_base, buv);
@@ -1823,19 +1835,19 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         var rgh = s.rough * wbase;
         var nts = s.n_ts * wbase;
         if (wts.x > 0.003) {
-            lr = layer_sample(t_red, mat.red_uv, in, ng).rgb * mat.red.rgb;
+            lr = layer_sample(t_red, mat.red_uv, in, ng, 1).rgb * mat.red.rgb;
             rgh += mat.layer_rough.x * wts.x;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_red_n, mat.red_uv, in, ng)), (nmask & 1u) != 0u) * wts.x;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_red_n, mat.red_uv, in, ng, 1)), (nmask & 1u) != 0u) * wts.x;
         }
         if (wts.y > 0.003) {
-            lg = layer_sample(t_green, mat.green_uv, in, ng).rgb * mat.green.rgb;
+            lg = layer_sample(t_green, mat.green_uv, in, ng, 2).rgb * mat.green.rgb;
             rgh += mat.layer_rough.y * wts.y;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_green_n, mat.green_uv, in, ng)), (nmask & 2u) != 0u) * wts.y;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_green_n, mat.green_uv, in, ng, 2)), (nmask & 2u) != 0u) * wts.y;
         }
         if (wts.z > 0.003) {
-            lb = layer_sample(t_blue, mat.blue_uv, in, ng).rgb * mat.blue.rgb;
+            lb = layer_sample(t_blue, mat.blue_uv, in, ng, 3).rgb * mat.blue.rgb;
             rgh += mat.layer_rough.z * wts.z;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_blue_n, mat.blue_uv, in, ng)), (nmask & 4u) != 0u) * wts.z;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_blue_n, mat.blue_uv, in, ng, 3)), (nmask & 4u) != 0u) * wts.z;
         }
         var alb: vec3<f32>;
         let road = mat.base.w > 0.5 && mat.base.w < 1.5;
@@ -1887,9 +1899,9 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             // (1 - sat(sum of normalised weight x mask.r); no mask = 1)
             if (mat.dmask.x > 0.5) {
                 var ms = 0.0;
-                if (wts.x > 0.003) { ms += layer_sample(t_red_m, mat.red_uv, in, ng).r * wts.x; }
-                if (wts.y > 0.003) { ms += layer_sample(t_green_m, mat.green_uv, in, ng).r * wts.y; }
-                if (wts.z > 0.003) { ms += layer_sample(t_blue_m, mat.blue_uv, in, ng).r * wts.z; }
+                if (wts.x > 0.003) { ms += layer_sample(t_red_m, mat.red_uv, in, ng, 1).r * wts.x; }
+                if (wts.y > 0.003) { ms += layer_sample(t_green_m, mat.green_uv, in, ng, 2).r * wts.y; }
+                if (wts.z > 0.003) { ms += layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).r * wts.z; }
                 mk = 1.0 - clamp(ms / wsum, 0.0, 1.0);
             }
             alb = clamp(alb * (k + (vec3<f32>(1.0) - k) * mk), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -2257,7 +2269,7 @@ fn fs_pre(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
 
 /// A cutout's alpha exactly as surface() computes it (not for roads).
 fn cut_alpha(in: VsOut) -> f32 {
-    let buv = uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5);
+    let buv = placed(uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5), 0);
     var base_a = 1.0;
     if (mat.base_uv.w > 0.5) {
         base_a = textureSample(t_base, s_wrap, buv).a;
