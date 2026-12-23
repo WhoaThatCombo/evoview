@@ -1458,6 +1458,9 @@ pub struct TrackMatUniform {
     pub emit: [f32; 4],
     /// xy the emissive map's UV scale, z its channel
     pub emit_uv: [f32; 4],
+    /// Flipbook (the Particle shader): x columns (0 = none), y rows,
+    /// z frames a second, w 1 = blend from frame to frame
+    pub flip: [f32; 4],
 }
 
 /// DynamicTrack's Wetness_* / Water_* for track.wgsl road_wet: 0 porosity,
@@ -1575,6 +1578,13 @@ fn track_cull() -> bool {
 pub const KNOWN_SHADERS: &[&str] = &["uberbiplanarmaterial", "ubermaterial", "uberinteriormaterial", "dynamictrackmultilayer",
     "dynamictrack", "defaultmaterial", "fence", "subsurface", "grass", "interiormapping", "semaphore", "particle",
     "trafficvehiclematerial"];
+
+/// Drawn as the game's Particle shader. ⚠ Not its cutouts (a daffodil),
+/// whose depth pass reads the plain map.
+fn is_flipbook(m: &MaterialEntry) -> bool {
+    m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("particle"))
+        && m.params.get("blendMode").map_or(true, |v| *v < 1.5)
+}
 
 impl TrackMatUniform {
     fn from_entry(m: &MaterialEntry, s: &Slots, grass: bool) -> (Self, Blend) {
@@ -1915,6 +1925,26 @@ impl TrackMatUniform {
             };
             // w -2: this way, rgb the colour x the intensity
             u.emissive = if ei > 0.0 { [ec[0], ec[1], ec[2], -2.0 - ei] } else { [0.0; 4] };
+        }
+        // The Particle shader (lift 038eb360): big screens, garage TVs,
+        // warning lights, rivers. A sheet of frames in txDiffuse, lit, and
+        // giving off Emissive_Intensity x its own colour. (Its Base_* maps,
+        // the LED dots, belong to another shader: not read)
+        if is_flipbook(m) {
+            let on = |n: &str| p(n, 0.0) > 0.5;
+            if on("Flipbook_Enable") {
+                let (c, r) = (p("Flipbook_Columns", 1.0).max(1.0), p("Flipbook_Rows", 1.0).max(1.0));
+                let d = p("Flipbook_Duration", 0.0);
+                u.flip = [c, r, if d > 0.0 { c * r / d } else { 0.0 }, on("Flipbook_FrameBlending") as u32 as f32];
+            }
+            let c = if s.base.is_none() || on("Modulation_BaseColor") { m.color(&["Basecolor"], [1.0; 4]) } else { [1.0; 4] };
+            for k in 0..3 { u.base[k] = c[k]; }
+            let uv = v2(m, "UVscale", [1.0, 1.0]);
+            u.base_uv = [uv[0], uv[1], 0.0, s.base.is_some() as u32 as f32];
+            let own = on("Emissive_UseBaseColorAsEmissive");
+            let e = m.color(&["Emissive_Color"], [0.0; 4]);
+            u.emissive = [e[0], e[1], e[2], -2.0 - p("Emissive_Intensity", 0.0).max(0.0)];
+            u.emit = [if own { 2.0 } else { 0.0 }, 1.0, 0.0, 3.0];
         }
         if let Some(g) = m.colors.get("ac1Glow") {
             u.emissive = [g[0], g[1], g[2], g[3]];
@@ -3352,6 +3382,17 @@ impl TrackRender {
                         *n = None;
                     }
                 }
+            }
+            if is_flipbook(m) {
+                let has = |f: &str, t: &[&str]| if m.params.get(f).map_or(false, |v| *v > 0.5) { m.slot(t) } else { None };
+                slots = Slots {
+                    base: has("HasBaseColorMap", &["txDiffuse"]),
+                    base_n: has("HasNormalMap", &["NormalMap"]),
+                    base_r: has("HasRoughnessMap", &["RoughnessMap"]),
+                    splat: None, red: None, red_n: None, green: None, green_n: None, blue: None, blue_n: None, detail: None,
+                    opacity: has("HasOpacityMap", &["OpacityMap"]),
+                    ..slots
+                };
             }
             let shader_l = m.shader.as_deref().unwrap_or("").to_lowercase();
             let _ = &shader_l;
@@ -4950,6 +4991,29 @@ mod tests {
         // no colour variants: white, so the shader's pick changes nothing
         let (u, _) = TrackMatUniform::from_entry(&mat("Subsurface", &p[1..], &c), &s, false);
         assert_eq!(u.vars, [[1.0; 4]; 8]);
+    }
+
+    #[test]
+    fn screens_props_and_lamps() {
+        let u = |s: &str, ps: &[(&str, f32)], cs: &[(&str, &[f32])], base| TrackMatUniform::from_entry(
+            &mat(s, ps, cs), &Slots { base, ..Default::default() }, false).0;
+        // the garages' TV: 64 frames in 8 s, giving off 0.05 of its colour
+        let p = [("Flipbook_Enable", 1.0), ("Flipbook_Columns", 8.0), ("Flipbook_Rows", 8.0), ("Flipbook_Duration", 8.0),
+                 ("Flipbook_FrameBlending", 1.0), ("Emissive_Intensity", 0.05), ("Emissive_UseBaseColorAsEmissive", 1.0),
+                 ("Base_EmissiveIntensity", 0.5)];
+        let t = u("Particle", &p, &[], Some(0));
+        assert_eq!((t.flip, t.emit[0]), ([8.0, 8.0, 8.0, 1.0], 2.0));
+        assert!((t.emissive[3] + 2.05).abs() < 1e-5);
+        // a barrier post is metal, its glow the map x the colour
+        let t = u("UberInteriorMaterial", &[("Base_Metalness", 1.0), ("RedIgnore_Metalness", 1.0), ("Red_Metalness", 1.0),
+            ("Base_HasEmissiveMap", 1.0), ("Modulation_BaseEmissive", 1.0), ("Base_EmissiveIntensity", 15.0)], &[], Some(0));
+        assert_eq!((t.metal, t.emit[0], t.emissive[3]), ([1.0, 0.0, 0.0, 0.0], 5.0, -17.0));
+        // the refuelling cart's colours; a grass card's Pigment is another
+        let p = [("Pigment_Enable", 1.0), ("Pigment_BaseColorIntensity", 1.0), ("Pigment_MaskMap", 1.0)];
+        let c: [(&str, &[f32]); 1] = [("Pigment_ColorVar5", &[0.4263, 0.4263, 0.4263])];
+        let t = u("UberInteriorMaterial", &p, &c, Some(0));
+        assert_eq!((t.maps[2], t.maps[3], t.vars[5][0]), (1.0, 1.0, 0.4263));
+        assert_eq!(u("Grass", &p, &c, Some(0)).maps[2], 0.0);
     }
 
     #[test]

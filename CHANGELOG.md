@@ -2,6 +2,17 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Screens show their picture
+
+`src/track.rs`, `src/track.wgsl`.
+
+- The garages' TVs, the big screens, neon signs, warning lights, ponds and
+  rivers (34 materials) are the game's Particle shader: a sheet of frames in
+  the package, played at its own speed, lit and giving off its colour. They
+  were grey panels. The EVO logo runs over Imola's garage screens as in the
+  capture. ⚠ Its cutouts (one plant) still show the sheet.
+
+
 ### Bright layer tints are not cut
 
 `src/track.rs`.

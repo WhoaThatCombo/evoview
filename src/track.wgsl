@@ -187,6 +187,8 @@ struct TrackMat {
     // the base's emission (track.rs TrackMatUniform.emit)
     emit: vec4<f32>,
     emit_uv: vec4<f32>,
+    // flipbook: x columns (0 = none), y rows, z frames a second, w blended
+    flip: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -1704,7 +1706,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     let buv = uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5);
     var base = vec4<f32>(1.0);
     if (mat.base_uv.w > 0.5) {
-        base = textureSample(t_base, s_wrap, buv);
+        base = flip_sample(t_base, buv);
     }
     s.albedo = base.rgb * mat.base.rgb;
     s.alpha = base.a * mat.dmask.y;
@@ -1746,13 +1748,13 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         }
     }
     if (mat.flags.x > 0.5) {
-        s.n_ts = unpack_normal(textureSample(t_base_n, s_wrap, buv));
+        s.n_ts = unpack_normal(flip_sample(t_base_n, buv));
     }
     if (mat.flags.y > 0.5) {
-        s.rough = clamp(textureSample(t_base_r, s_wrap, buv).r * max(mat.surf.x, 0.05) * 1.25, 0.04, 1.0);
+        s.rough = clamp(flip_sample(t_base_r, buv).r * max(mat.surf.x, 0.05) * 1.25, 0.04, 1.0);
     }
     if (mat.flags.z > 0.5) {
-        s.alpha = textureSample(t_opacity, s_wrap, buv).r * mat.dmask.y;
+        s.alpha = flip_sample(t_opacity, buv).r * mat.dmask.y;
     }
     // the cutout's alpha at the material's own mip bias (f11), as the
     // game's prepass reads it
@@ -1927,6 +1929,30 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         s.ao = vertex_ao(in, s.ao);
     }
     return s;
+}
+
+/// A flipbook's map at this moment (lift 038eb360): two frames of the sheet,
+/// mixed.
+fn flip_sample(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    if (mat.flip.x < 0.5) {
+        return textureSample(tex, s_wrap, uv);
+    }
+    let cell = 1.0 / mat.flip.xy;
+    let n = mat.flip.x * mat.flip.y;
+    let t = fract(frame.clouds3.x * mat.flip.z / n) * n;
+    let a = floor(t);
+    let b = (a + 1.0) - select(0.0, n, a + 1.5 > n);
+    let f = fract(uv);
+    // (the game's bias of -3 undone here: ours are the frame's own gradients)
+    let dx = dpdx(uv) * cell;
+    let dy = dpdy(uv) * cell;
+    let ca = vec2<f32>(a - floor((a + 0.5) * cell.x) * mat.flip.x, floor((a + 0.5) * cell.x));
+    let cb = vec2<f32>(b - floor((b + 0.5) * cell.x) * mat.flip.x, floor((b + 0.5) * cell.x));
+    let pa = textureSampleGrad(tex, s_wrap, (ca + f) * cell, dx, dy);
+    if (mat.flip.w < 0.5) {
+        return pa;
+    }
+    return mix(pa, textureSampleGrad(tex, s_wrap, (cb + f) * cell, dx, dy), fract(t));
 }
 
 /// What a material gives off, in the scene's own light (track.rs
