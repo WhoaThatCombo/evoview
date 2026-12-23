@@ -1861,6 +1861,25 @@ pub struct Vfs {
     planned: HashMap<String, u32>,
 }
 
+/// ⚠ Never bind the EDITOR's placeholder textures. Materials whose real map
+/// is supplied at runtime - mirrors, instrument clusters, displays - and most
+/// car materials still list an `editor/textures/default_material/...`
+/// reference in a legacy slot like txDiffuse. Binding it paints a grey
+/// CHECKERBOARD onto every one of those surfaces. With no texture bound they
+/// fall back to their base colour, which is what the material intends.
+/// ⚠ Except an unauthored car part on a generic Uber/UberBiplanar shader whose
+/// only colour map IS the editor's albedo2. The game samples it, so the part
+/// is mid grey; skipping it left base colour 1.0 and the Dallara EXP's front
+/// grille (ext_grid) rendered as a glowing white rectangle.
+fn editor_placeholder(slot: &str, reference: &str, shader: Option<&str>) -> bool {
+    let low = reference.replace('\\', "/").to_lowercase();
+    let shader_l = shader.unwrap_or("").to_lowercase();
+    let flat_grey = slot == "Base_BaseColorMap"
+        && low.ends_with("default_material/albedo2.texture")
+        && (shader_l == "uberbiplanarmaterial" || shader_l == "ubermaterial");
+    !flat_grey && (low.contains("default_material") || low.starts_with("editor/") || low.ends_with("null.texture"))
+}
+
 /// A material's texture slots by slot name. ⚠ The map's own order differs
 /// on every launch, and the loaders hand out texture indices as they walk
 /// it: the scene's texture list (and so the upload order) was never the
@@ -5743,25 +5762,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         }
         let mut resolved: HashMap<String, usize> = HashMap::new();
         for (slot, reference) in &slots_in_order(&m.slots) {
-            // ⚠ Never bind the EDITOR's placeholder textures. Materials whose
-            // real map is supplied at runtime - mirrors, instrument clusters,
-            // displays - still list an `editor/textures/default_material/...`
-            // reference in a legacy slot like txDiffuse. Binding it paints a
-            // grey CHECKERBOARD onto every one of those surfaces. With no
-            // texture bound they fall back to their base colour, which is what
-            // the material intends.
-            let low = reference.replace('\\', "/").to_lowercase();
-            // ⚠ Except an unauthored car part on a generic Uber/UberBiplanar
-            // shader whose only colour map IS the editor's albedo2 (a flat
-            // 50% grey, not the checker). The game samples it, so the part is
-            // mid grey; skipping it left base colour 1.0 and the Dallara EXP's
-            // front grille (ext_grid) rendered as a glowing white rectangle.
-            let shader_l = m.shader.as_deref().unwrap_or("").to_lowercase();
-            let flat_grey = slot == "Base_BaseColorMap"
-                && low.ends_with("default_material/albedo2.texture")
-                && (shader_l == "uberbiplanarmaterial" || shader_l == "ubermaterial");
-            if !flat_grey && (low.contains("default_material") || low.starts_with("editor/")
-                || low.contains("/null.texture") || low.ends_with("null.texture")) {
+            if editor_placeholder(slot, reference, m.shader.as_deref()) {
                 continue;
             }
             let near = parent_of(path).to_string();
@@ -5850,6 +5851,11 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         let Some(m) = read_material_vfs(vfs, &mb, &base_of(&key)) else { continue };
         let mut resolved: HashMap<String, usize> = HashMap::new();
         for (slot, reference) in &slots_in_order(&m.slots) {
+            // (a car built from another's parts - the Golf R's cabin is the
+            // GTI's - gets all of them here: without this the checkerboard)
+            if editor_placeholder(slot, reference, m.shader.as_deref()) {
+                continue;
+            }
             let near = parent_of(&key).to_string();
             let Some(found) = vfs.find(reference, Some(&near)) else { continue };
             let idx = if let Some(&i) = tex_index.get(&found) {

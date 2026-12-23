@@ -2,6 +2,14 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Cabins built from another car's parts
+
+`src/load.rs`.
+
+- Materials a car borrows from another car's folder (the Golf R's whole cabin
+  is the GTI's) took the editor's checkerboard for their colour: pale, blotchy
+  plastics and squares behind the screens. They skip it like the car's own.
+
 ### Mirrors in AC1 cars
 
 `src/ac1/car.rs`.
