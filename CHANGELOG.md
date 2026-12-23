@@ -2,6 +2,17 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Rain spray at a third of the cost
+
+`src/fxgpu.rs`, `src/fxquarter.wgsl`, `src/particles.rs`.
+
+- Cards of 8 m and more (the cars' long spray, dust) are drawn at a quarter of
+  the resolution, each texel against one depth instead of four, and put back
+  with the edges of the car kept: 2.7 to 1.1 ms in the chase view at 3440 x
+  1440 with four cars about, 2.3 to 1.0 in the cockpit. The picture is the
+  same to the eye. `EVOVIEW_PARTICLES_QUARTER=0`: as before.
+- Sorting the particles costs the processor 1.4 ms where it was 3.5.
+
 ### A Graphics page in the Esc menu
 
 `src/gfxset.rs`, `src/pause.rs`.

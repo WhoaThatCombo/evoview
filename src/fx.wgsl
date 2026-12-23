@@ -411,6 +411,21 @@ fn fs_particle_soft_half(in: POut) -> @location(0) vec4<f32> {
 }
 
 // The same flames into the HDR glow buffer (bloom source).
+// A quarter of the resolution (fxgpu PartDef `big`): big cards of the
+// game's Smoke shader, each texel's one depth picked by fs_quarter_depth.
+@fragment
+fn fs_particle_soft_quarter(in: POut) -> @location(0) vec4<f32> {
+    let c = particle_colour(in);
+    if (c.a < 0.004) {
+        discard;
+    }
+    let g = max(gap_at(in, vec2<i32>(in.clip.xy)), 0.0);
+    if (g <= 0.0) {
+        discard;
+    }
+    return game_smoke(in, c, g);
+}
+
 @fragment
 fn fs_particle_glow(in: POut) -> @location(0) vec4<f32> {
     let c = particle_colour(in);

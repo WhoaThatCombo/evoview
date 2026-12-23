@@ -608,8 +608,24 @@ impl Sim {
         }
     }
 
-    /// Live particles of emitter def `di`, back to front from `eye`.
-    pub fn instances(&self, fx: &CarFx, di: usize, eye: [f32; 3]) -> Vec<Instance> {
+    /// The live particles of every emitter def, farthest first from `eye`:
+    /// (distance squared, index), a list per def. Kept lists are reused.
+    pub fn order(&self, fx: &CarFx, eye: [f32; 3], lists: &mut Vec<Vec<(f32, u32)>>) {
+        lists.iter_mut().for_each(Vec::clear);
+        lists.resize(fx.emitter_defs.len(), Vec::new());
+        for (i, p) in self.parts.iter().enumerate() {
+            let d = [p.pos[0] - eye[0], p.pos[1] - eye[1], p.pos[2] - eye[2]];
+            if let Some(l) = lists.get_mut(p.def) {
+                l.push((d[0] * d[0] + d[1] * d[1] + d[2] * d[2], i as u32));
+            }
+        }
+        for l in lists {
+            l.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        }
+    }
+
+    /// Emitter def `di`'s particles to draw, back to front (`order`'s list).
+    pub fn instances(&self, fx: &CarFx, di: usize, order: &[(f32, u32)]) -> Vec<Instance> {
         let def = &fx.emitter_defs[di];
         if def.material.jet && def.path != JET_DEF {
             return self.sprites.iter().filter(|s| s.0 == di).map(|s| s.1).collect();
@@ -623,10 +639,12 @@ impl Sim {
         }
         // streak: ~60 ms of the spark's own flight (a camera's smear)
         let streak = if def.path.to_lowercase().contains("spark") { 0.06 } else { 0.0 };
-        let mut v: Vec<(f32, Instance)> = self.parts.iter().filter(|p| p.def == di).map(|p| {
+        let sized = !def.scale_life.curve.iter().all(|c| c.is_empty());
+        order.iter().map(|&(_, i)| {
+            let p = &self.parts[i as usize];
             let t = (p.age / p.life).clamp(0.0, 1.0);
             let size = match def.scale_life.at(t, 0.0, 0) {
-                Some(_) if !def.scale_life.curve.iter().all(|c| c.is_empty()) => {
+                Some(_) if sized => {
                     p.size0 * def.scale_life.curve[0].eval(t).max(0.0)
                 }
                 Some(_) => p.size0 + (p.size_end - p.size0) * t,
@@ -658,17 +676,13 @@ impl Sim {
                     tint = [k[0] * tc[0].eval(t), k[1] * tc[1].eval(t), k[2] * tc[2].eval(t), 1.0];
                 }
             }
-            let d = [p.pos[0] - eye[0], p.pos[1] - eye[1], p.pos[2] - eye[2]];
-            let dist = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-            (dist, Instance {
+            Instance {
                 pos_size: [p.pos[0], p.pos[1], p.pos[2], size * 0.5],
                 misc: [p.roll, t, alpha.clamp(0.0, 1.0), 0.0],
                 tint,
                 vel: [p.vel[0] - p.carried[0], p.vel[1] - p.carried[1], p.vel[2] - p.carried[2], streak],
-            })
-        }).collect();
-        v.sort_by(|a, b| b.0.total_cmp(&a.0));
-        v.into_iter().map(|x| x.1).collect()
+            }
+        }).collect()
     }
 
     /// Run from rest to `t` seconds with a fixed step (headless shots).
@@ -739,7 +753,10 @@ mod tests {
         assert!((8..=16).contains(&s.parts.len()), "{}", s.parts.len());
         for _ in 0..50 { s.step(&fx, &st, 1.0 / 60.0); }
         assert!(s.parts.iter().all(|p| p.vel[2] > -4.0 && p.vel[1] > 0.3 && p.pos[2] > -14.0));
-        assert!(!s.instances(&fx, 1, [0.0; 3]).is_empty());
+        let mut lists = Vec::new();
+        s.order(&fx, [0.0; 3], &mut lists);
+        assert!(lists[1].len() == s.parts.len() && lists[1].windows(2).all(|w| w[0].0 >= w[1].0));
+        assert_eq!(s.instances(&fx, 1, &lists[1]).len(), s.parts.len());
         for _ in 0..150 { s.step(&fx, &st, 1.0 / 60.0); }
         assert!(s.parts.is_empty());
     }

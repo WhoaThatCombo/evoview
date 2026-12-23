@@ -7792,7 +7792,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     if samples == 1 && fxg.has_particles() && crate::envc::var_os("EVOVIEW_PARTICLES_FULL").is_none() {
                                         let pdepth = fxg.depth_group(&device, &targets.depth, Some(&p.input));
                                         // half the DEPTH's size: the shader reads its 2x2
-                                        fxg.draw_particles_half(&device, &mut enc, &pdepth, &p.input, rw, rh);
+                                        fxg.draw_particles_half(&device, &mut enc, &pdepth, &targets.depth, &p.input, rw, rh);
                                     } else if samples == 1 && fxg.has_particles() {
                                         let pdepth = fxg.depth_group(&device, &targets.depth, None);
                                         let mut pp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {

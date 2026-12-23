@@ -205,6 +205,21 @@ struct BloomStep {
 struct PartDef {
     bg: wgpu::BindGroup,
     additive: bool,
+    /// the game's Smoke shader on cards of 8 m and more (spray, dust, thick
+    /// tyre smoke): a quarter of the resolution shows no less of them. A
+    /// frame of their sheet is 100 to 200 pixels across
+    big: bool,
+}
+
+/// The quarter-resolution step of draw_particles_half (fxquarter.wgsl).
+struct Quarter {
+    w: u32,
+    h: u32,
+    cards: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    /// the cards' depth group, the depth pick's inputs, the composite's
+    pdepth: wgpu::BindGroup,
+    comp_in: Option<wgpu::BindGroup>,
 }
 
 // ------------------------------------------------------------------- dash --
@@ -232,6 +247,11 @@ pub struct FxGpu {
     half_alpha: wgpu::RenderPipeline,
     part_comp: wgpu::RenderPipeline,
     half: Option<(u32, u32, wgpu::TextureView, BloomStep)>,
+    quarter_cards: wgpu::RenderPipeline,
+    quarter_depth: wgpu::RenderPipeline,
+    quarter_comp: wgpu::RenderPipeline,
+    quarter_bgl: [wgpu::BindGroupLayout; 2],
+    quarter: Option<Quarter>,
     pdepth_bgl: wgpu::BindGroupLayout,
     /// 1 x 1 stand-in for the refraction scene (depth_group)
     no_scene: wgpu::TextureView,
@@ -247,6 +267,8 @@ pub struct FxGpu {
     batches: Vec<(usize, u32, u32)>,
     /// upload_particles' gathered instances, kept (not a new Vec a frame)
     all: Vec<Instance>,
+    /// and their order (Sim::order)
+    order: Vec<Vec<(f32, u32)>>,
     pub sim: Sim,
     // dash
     dash_gpu: DashGpu,
@@ -412,6 +434,51 @@ impl FxGpu {
         };
         let half_add = mk_soft("particles add (half)", add, "fs_particle_soft_half", HALF_FORMAT, 1);
         let half_alpha = mk_soft("particles alpha (half)", through, "fs_particle_soft_half", HALF_FORMAT, 1);
+        let quarter_cards = mk_soft("particles alpha (quarter)", through, "fs_particle_soft_quarter", HALF_FORMAT, 1);
+        let quarter_bgl = [1, 3].map(|n| {
+            let depth = |binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                count: None,
+            };
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particles quarter bgl"),
+                entries: &[depth(0), depth(1), tex_entry(2)][..n],
+            })
+        });
+        let qm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("particles quarter"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("fxquarter.wgsl").into()),
+        });
+        let mk_quarter = |entry: &str, bgl: &wgpu::BindGroupLayout, depth: bool| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("particles quarter"), bind_group_layouts: &[bgl], push_constant_ranges: &[],
+            });
+            let target = [Some(wgpu::ColorTargetState { format: HALF_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &qm, entry_point: "vs", compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &qm, entry_point: entry, compilation_options: Default::default(),
+                    targets: if depth { &[] } else { &target },
+                }),
+                primitive: Default::default(),
+                depth_stencil: depth.then(|| wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Always,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let quarter_depth = mk_quarter("fs_quarter_depth", &quarter_bgl[0], true);
+        let quarter_comp = mk_quarter("fs_quarter_comp", &quarter_bgl[1], false);
         let glow_pipe_part = mk_part("particles glow", "fs_particle_glow", GLOW_FORMAT, add);
         let quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fx quad"),
@@ -491,7 +558,11 @@ impl FxGpu {
                         wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(nrm.as_deref().unwrap_or(&flat)) },
                     ],
                 });
-                part_defs.push(PartDef { bg, additive });
+                // (EVOVIEW_PARTICLES_QUARTER=0: none)
+                let grown = if d.scale_life.enable { d.scale_life.end_range[1] * if d.scale_life.absolute { 1.0 } else { d.scale[1] } } else { 0.0 };
+                let big = m.smoke.is_some() && samples == 1 && grown.max(d.scale[1]) >= 8.0
+                    && crate::envc::var("EVOVIEW_PARTICLES_QUARTER").map_or(true, |v| v != "0");
+                part_defs.push(PartDef { bg, additive, big });
             }
         }
         // ---- bloom ----
@@ -542,8 +613,8 @@ impl FxGpu {
         }
         FxGpu {
             samples, glow_pipe_part, glow: None, steps: Vec::new(), bloom_bgl, bloom_down, bloom_blur, bloom_comp,
-            bloom_samp: lin, out_format, part_add, part_alpha, soft_add, soft_alpha, half_add, half_alpha, part_comp, half: None, pdepth_bgl, no_scene, part_cam, late_buf, late_cam, part_defs, quad, inst,
-            batches: Vec::new(), all: Vec::new(), sim: Sim::default(), dash_gpu,
+            bloom_samp: lin, out_format, part_add, part_alpha, soft_add, soft_alpha, half_add, half_alpha, part_comp, half: None, quarter_cards, quarter_depth, quarter_comp, quarter_bgl, quarter: None, pdepth_bgl, no_scene, part_cam, late_buf, late_cam, part_defs, quad, inst,
+            batches: Vec::new(), all: Vec::new(), order: Vec::new(), sim: Sim::default(), dash_gpu,
             dash, dash_t: 1e9, dash_next: 0,
         }
     }
@@ -632,8 +703,10 @@ impl FxGpu {
         self.batches.clear();
         let mut all = std::mem::take(&mut self.all);
         all.clear();
+        let mut order = std::mem::take(&mut self.order);
+        self.sim.order(fx, eye, &mut order);
         for di in 0..fx.emitter_defs.len() {
-            let v = self.sim.instances(fx, di, eye);
+            let v = self.sim.instances(fx, di, &order[di]);
             if v.is_empty() {
                 continue;
             }
@@ -649,6 +722,7 @@ impl FxGpu {
             queue.write_buffer(&self.inst, 0, bytemuck::cast_slice(&all));
         }
         self.all = all;
+        self.order = order;
     }
 
     pub fn particle_count(&self) -> usize {
@@ -702,9 +776,14 @@ impl FxGpu {
     /// (samples 1 only). Smoke is soft, and a cloud of it filling the screen
     /// at 3440x1440 cost up to 9 ms of overdraw at full size.
     pub fn draw_particles_half(&mut self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder,
-                               depth: &wgpu::BindGroup, out: &wgpu::TextureView, w: u32, h: u32) {
+                               depth: &wgpu::BindGroup, scene_depth: &wgpu::TextureView,
+                               out: &wgpu::TextureView, w: u32, h: u32) {
         if self.batches.is_empty() {
             return;
+        }
+        let big = self.batches.iter().any(|b| self.part_defs.get(b.0).map_or(false, |d| d.big));
+        if big {
+            self.draw_quarter(device, enc, scene_depth, w, h);
         }
         let (hw, hh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
         if self.half.as_ref().map_or(true, |t| t.0 != hw || t.1 != hh) {
@@ -746,12 +825,18 @@ impl FxGpu {
                 })],
                 ..Default::default()
             });
+            // the big cards, from a quarter of the resolution, under the rest
+            if let Some(g) = self.quarter.as_ref().and_then(|q| q.comp_in.as_ref()).filter(|_| big) {
+                pass.set_pipeline(&self.quarter_comp);
+                pass.set_bind_group(0, g, &[]);
+                pass.draw(0..3, 0..1);
+            }
             pass.set_bind_group(0, &self.late_cam, &[]);
             pass.set_bind_group(2, depth, &[]);
             pass.set_vertex_buffer(0, self.quad.slice(..));
             pass.set_vertex_buffer(1, self.inst.slice(..));
             for &(di, first, n) in &self.batches {
-                let Some(d) = self.part_defs.get(di) else { continue };
+                let Some(d) = self.part_defs.get(di).filter(|d| !d.big) else { continue };
                 pass.set_pipeline(if d.additive { &self.half_add } else { &self.half_alpha });
                 pass.set_bind_group(1, &d.bg, &[]);
                 pass.draw(0..4, first..first + n);
@@ -769,6 +854,69 @@ impl FxGpu {
         p.set_pipeline(&self.part_comp);
         p.set_bind_group(0, &step.bg, &[]);
         p.draw(0..3, 0..1);
+    }
+
+    /// The big cards at a quarter of the resolution, each texel against one
+    /// depth of its own.
+    fn draw_quarter(&mut self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, scene_depth: &wgpu::TextureView, w: u32, h: u32) {
+        let (qw, qh) = (w.div_ceil(4).max(1), h.div_ceil(4).max(1));
+        if self.quarter.as_ref().map_or(true, |q| (q.w, q.h) != (qw, qh)) {
+            let mk = |label: &str, format| device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: qw, height: qh, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }).create_view(&Default::default());
+            let (cards, depth) = (mk("particles quarter", HALF_FORMAT), mk("particles quarter depth", wgpu::TextureFormat::Depth32Float));
+            let pdepth = self.depth_group(device, &depth, None);
+            self.quarter = Some(Quarter { w: qw, h: qh, cards, depth, pdepth, comp_in: None });
+        }
+        let q = self.quarter.as_mut().unwrap();
+        let entry = |binding, v| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) };
+        let depth_in = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particles quarter depth"), layout: &self.quarter_bgl[0], entries: &[entry(0, scene_depth)],
+        });
+        q.comp_in = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particles quarter composite"), layout: &self.quarter_bgl[1],
+            entries: &[entry(0, scene_depth), entry(1, &q.depth), entry(2, &q.cards)],
+        }));
+        {
+            let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("particles quarter depth"),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &q.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            p.set_pipeline(&self.quarter_depth);
+            p.set_bind_group(0, &depth_in, &[]);
+            p.draw(0..3, 0..1);
+        }
+        let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("particles quarter"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &q.cards,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        p.set_pipeline(&self.quarter_cards);
+        p.set_bind_group(0, &self.late_cam, &[]);
+        p.set_bind_group(2, &q.pdepth, &[]);
+        p.set_vertex_buffer(0, self.quad.slice(..));
+        p.set_vertex_buffer(1, self.inst.slice(..));
+        for &(di, first, n) in &self.batches {
+            let Some(d) = self.part_defs.get(di).filter(|d| d.big) else { continue };
+            p.set_bind_group(1, &d.bg, &[]);
+            p.draw(0..4, first..first + n);
+        }
     }
 
     /// Inside the main pass, after the transparent phase.
