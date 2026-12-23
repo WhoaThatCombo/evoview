@@ -234,6 +234,9 @@ pub struct Post {
     pub veil: f32,
     pub vignette: f32,
     pub sharpen: f32,
+    /// the menu's brightness (EVOVIEW_BRIGHTNESS, 1 = as graded): a gamma on
+    /// the finished picture, so black and white stay
+    pub brightness: f32,
     pub motion_blur: f32,
     /// moving cars blur by their motion vectors (EVOVIEW_MOTION_BLUR_MV=0:
     /// the depth reprojection only, every car but the driven one static)
@@ -413,6 +416,7 @@ impl Post {
             // detail (1.01x) with the best match to it (correlation 0.794
             // vs 0.762; road 0.889 vs 0.856). gfx/score.py measures it.
             sharpen: env_f("EVOVIEW_SHARPEN", 0.5),
+            brightness: env_f("EVOVIEW_BRIGHTNESS", 1.0),
             // the shutter as a share of a 60 Hz frame (4 ms), whatever the
             // frame rate: it was a share of the frame itself, so the smear
             // grew as fps fell. Camera rotation blurs at 35 %: turning in a
@@ -837,6 +841,8 @@ impl Post {
                 }
             }
         }
+        // (a gamma that moves mid grey about 0.7 stop at 50 and 150 %)
+        u.look[2] = (1.0 - self.brightness.clamp(0.25, 2.0)).exp2();
         let bloom = if self.veil > 0.0 { &self.mips[0].view } else { &self.black };
         self.pass_dof(device, queue, enc, slot, u, &self.pipe_out, &self.input, bloom, depth, out, false, w, h, lut, dof_views,
                       mv.unwrap_or(&self.black), look_views);

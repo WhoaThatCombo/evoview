@@ -1051,11 +1051,11 @@ impl Culler {
 /// whole scale with no fov term (the old behaviour was 3).
 pub fn lod_scale(fov_y: Option<f32>) -> f32 {
     static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-    static PRESET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     if let Some(x) = *FIXED.get_or_init(|| crate::envc::var("EVOVIEW_LOD_SCALE").ok().and_then(|v| v.parse().ok())) {
         return x;
     }
-    let p = *PRESET.get_or_init(|| {
+    // (read every time: the menu changes it, gfxset.rs)
+    let p = {
         match crate::envc::var("EVOVIEW_LOD_QUALITY").unwrap_or_default().trim().to_lowercase().as_str() {
             "low" => 0.5,
             "high" => 1.25,
@@ -1063,7 +1063,7 @@ pub fn lod_scale(fov_y: Option<f32>) -> f32 {
             "static" => 4.0,
             v => v.parse().unwrap_or(1.0),
         }
-    });
+    };
     // FUN_141dbce80: fVar33 = 1 / min(1, max(0, fov / 80))
     let k = fov_y.map_or(1.0, |f| (f.to_degrees() / 80.0).clamp(1e-3, 1.0));
     p / k

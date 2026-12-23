@@ -2,6 +2,68 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The T-180s race: 13 of the 14 lap Monza and Imola without leaving the road
+
+`src/aislide.rs`, `src/aidrv.rs`, `src/ac1/ai.rs`.
+
+- The AI took their speed along the nose, which cornering 30 degrees sideways
+  is an eighth short, looked 300 m ahead for a corner to brake for, and planned
+  on downforce that grows with the speed's square: 6.8 g at 300 km/h, where
+  they hold 5.
+- It drives them by what they do on a pad: the wheel asks for a sideways g on
+  the path, as much as the line's bend and the way back to it need, the nose is
+  damped and kept within 28 degrees, and throttle and brakes get what the
+  corner leaves.
+- ⚠ No faster than 290 km/h: past 320 the push to the ground is more than some
+  cars' springs carry, and they are thrown off the road.
+- On the Nordschleife most spin once to three times in two minutes, over its
+  bumps.
+- The Talon goes round by itself with the wheel on. It drives carefully and
+  still spins once a lap in Monza's last corner.
+- Only cars whose script steers their wheels; every other car drives as before,
+  to the last digit.
+
+### Rain spray by the game's own numbers
+
+`src/fxdata.rs`, `src/particles.rs`. `EVOVIEW_SPRAY_DATA=0`: as before,
+`=all`: smoke and dust too.
+
+- A card's end size is in metres in the game's particle shader; evoview took
+  it as a multiple of the first, so the long spray behind a car grew to 60 to
+  240 m where the file says 15 to 24. That is the veil over the road.
+- The strength of the spray is the game's: none at 30 km/h, full at 160, times
+  the wetness; the emitters' curves for size, life and speed follow it.
+- Emitters let go fewer particles with distance and for other cars, cards near
+  the camera shrink, and the spray takes half the car's speed along.
+- ⚠ The car's speed stands in for the tyre's.
+
+### Rain spray at a third of the cost
+
+`src/fxgpu.rs`, `src/fxquarter.wgsl`, `src/particles.rs`.
+
+- Cards of 8 m and more (the cars' long spray, dust) are drawn at a quarter of
+  the resolution, each texel against one depth instead of four, and put back
+  with the edges of the car kept: 2.7 to 1.1 ms in the chase view at 3440 x
+  1440 with four cars about, 2.3 to 1.0 in the cockpit. The picture is the
+  same to the eye. `EVOVIEW_PARTICLES_QUARTER=0`: as before.
+- Sorting the particles costs the processor 1.4 ms where it was 3.5.
+
+### A Graphics page in the Esc menu
+
+`src/gfxset.rs`, `src/pause.rs`.
+
+- Render scale, scenery detail, frame rate, sharpening, motion blur and
+  brightness, by keyboard, pad, the wheel's pit buttons or the mouse. A change
+  shows at once; only the cars' texture sharpness at a new render scale waits
+  for a restart, and the row says so.
+- Kept in `%APPDATA%\evoview\graphics.cfg`. An `EVOVIEW_*` variable given at
+  launch wins over it and is not saved. `--bench`, `--drive-test` and shots
+  take nothing from the file (`EVOVIEW_GFX_SAVED=1`: they do).
+- New: `EVOVIEW_BRIGHTNESS` (0.5 to 1.5, a gamma on the finished picture) and
+  `EVOVIEW_FPS_CAP`. A cap holds each frame for a whole number of refreshes:
+  60 on a 165 Hz screen is 55 frames a second, evenly.
+- The wheel's pit buttons work the whole Esc menu.
+
 ### Electric cars do not stall
 
 `src/rigcar.rs`.

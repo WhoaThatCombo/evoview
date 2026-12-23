@@ -381,6 +381,8 @@ pub struct CarAi {
     /// acc_lateral_curve / acc_braking_curve (m/s against m/s^2)
     pub lat_curve: Vec<(f32, f32)>,
     pub brake_curve: Vec<(f32, f32)>,
+    /// a car steered by its script that goes round by itself (aislide.rs)
+    pub loose: bool,
 }
 
 impl CarAi {
@@ -630,6 +632,9 @@ pub struct GameAi {
     pub lat: f32,
     pub cap: f32,
     pub ahead: Option<(f32, f32)>,
+    /// how far ahead the braking run looks, m
+    reach: f32,
+    slide: crate::aislide::Slide,
 }
 
 /// The race opponents' racecraft on the game's AI (2026-12-15, branch
@@ -663,7 +668,8 @@ pub fn race_fixes() -> Race {
 impl GameAi {
     pub fn new(car: CarAi, pay: Payload) -> GameAi {
         let push = crate::envc::var("EVOVIEW_AI_PUSH").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.8, 1.0);
-        GameAi { car, pay, s: Vec::new(), len: 0.0, metre: Vec::new(), i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO, lat: 0.0, cap: f32::INFINITY, ahead: None }
+        let slide = crate::aislide::Slide::new(car.loose);
+        GameAi { car, pay, s: Vec::new(), len: 0.0, metre: Vec::new(), i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO, lat: 0.0, cap: f32::INFINITY, ahead: None, reach: 300.0, slide }
     }
 
     fn trace_open() -> Option<std::io::BufWriter<std::fs::File>> {
@@ -833,7 +839,7 @@ impl GameAi {
     pub fn brake_run(&self, line: &[Vec3], d0: f32, v: f32, vt: f32, l_ts: f32) -> Option<(f32, f32, f32)> {
         let mut best: Option<(f32, f32, f32)> = None;
         let (mut vs, mut d) = (v, 0.0f32);
-        while vs > 0.0 && d < 300.0 {
+        while vs > 0.0 && d < self.reach {
             let ds = if d < 10.0 { 1.0 } else if d < 50.0 { 2.0 } else if d < 100.0 { 3.0 } else if d < 150.0 { 4.0 } else { 6.0 };
             let mu = self.car.lat_g(vs);
             let vc = self.corner(line, d0 + d, mu, true);
@@ -893,7 +899,12 @@ impl GameAi {
         let d0 = self.s[j] + along;
         let (fwd, left) = (td.forward(), td.left());
         let vel = td.rig.as_ref().map_or(fwd * td.vx, |(rc, _)| rc.v);
-        let v = vel.dot(fwd).max(0.0);
+        // a car its script steers corners 15 to 60 degrees sideways: its speed
+        // is the way it goes, not along its nose. And the game looks 300 m
+        // ahead for a corner to brake for; at their 400 km/h it takes more
+        let slides = td.rig.as_ref().is_some_and(|(rc, _)| rc.script.as_ref().is_some_and(|s| s.steers()));
+        let v = if slides { Vec3::new(vel.x, 0.0, vel.z).length() } else { vel.dot(fwd).max(0.0) };
+        self.reach = if slides { 900.0 } else { 300.0 };
         let lock = td.max_steer.to_degrees().max(1.0);
 
         // steering
@@ -954,6 +965,7 @@ impl GameAi {
             }
             st.max(lo).min(hi)
         };
+        let st = if slides { self.slide_steer(td, line, d0, vel, v, dt) } else { st };
         self.steer = st;
         // the controls take clamp(+0xa08, -1, 1)
         let st = st.clamp(-1.0, 1.0);
@@ -961,6 +973,9 @@ impl GameAi {
         // target speed 0.1 v + 2 m on
         let l_ts = 0.1 * v + 2.0;
         let mut vt = self.corner(line, d0 + l_ts, self.car.lat_g(v), false);
+        if slides {
+            vt = vt.min(crate::aislide::fastest());
+        }
         // the braking point
         self.decel_cap = if fixes().decel_cap { Self::brake_cap(td) } else { f32::INFINITY };
         let mut bt = self.brake_run(line, d0, v, vt, l_ts);
@@ -1047,6 +1062,10 @@ impl GameAi {
                 gas *= 0.5;
             }
         }
+        if slides {
+            let (g, b) = self.slide.pedals();
+            (gas, brake) = (gas.min(g), brake.min(b));
+        }
         self.dbg = [vt, bt.map_or(-1.0, |b| b.0), bt.map_or(-1.0, |b| b.1)];
         if self.trace.is_some() {
             self.trace_row(td, line, d0, v, vt, bt, brake, gas, st, l_ts, dt);
@@ -1060,6 +1079,22 @@ impl GameAi {
             auto_box: true,
             ..Default::default()
         }
+    }
+
+    /// The wheel of a car that corners sideways (aislide.rs): what of the line
+    /// it will be on by the time the car answers.
+    fn slide_steer(&mut self, td: &crate::trackdrive::TrackDrive, line: &[Vec3], d0: f32, vel: Vec3, v: f32, dt: f32) -> f32 {
+        let w = td.rig.as_ref().map_or(0.0, |(rc, _)| rc.w.y);
+        let dir = if v > 3.0 { Vec3::new(vel.x, 0.0, vel.z) / v } else { td.forward() };
+        let (at, to) = self.slide.ahead(td.pos, dir, v, dt);
+        let d = d0 + v * crate::aislide::LAG;
+        let tan = (self.atl(line, d + 2.0) - self.atl(line, d - 2.0)).normalize_or(dir);
+        let left = Vec3::Y.cross(tan).normalize_or_zero();
+        let sp = 10.0;
+        let (a, b, c) = (self.atl(line, d - sp), self.atl(line, d), self.atl(line, d + sp));
+        let side = (b - a).cross(c - b).y.signum();
+        let bend = side / circum_radius(a, b, c);
+        self.slide.wheel(bend, (at - b).dot(left), v * to.dot(left), dir, td.forward(), w, v, dt)
     }
 
     #[allow(clippy::too_many_arguments)]

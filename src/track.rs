@@ -4778,7 +4778,7 @@ impl TrackRender {
             shadow_mid: cam.shadow_mid,
             light_vp_hero: cam.light_vp_hero,
             shadow_hero: cam.shadow_hero,
-            lod: [self.mip_bias, 0.0, 0.0, 0.0],
+            lod: [crate::taa::mip_bias(), 0.0, 0.0, 0.0],
             atm: {
                 let d = if timed { crate::sky::now().sun } else { self.sun_dir };
                 [d.x, d.y, d.z, if self.pano.on { 1.0 } else { 0.0 }]
