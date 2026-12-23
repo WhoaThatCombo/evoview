@@ -90,6 +90,11 @@ pub enum Class {
     Ac1Script,
 }
 
+/// An AC1 lamp's colours (ac1/car.rs): the lamps on, braking, high beam, left
+/// and right indicator, reversing. In the uniform's emis_f[0..1], emis_x[0],
+/// emis_r[0..2].
+const AC1_LAMP_KEYS: [&str; 6] = ["ac1LightColor", "ac1BrakeColor", "ac1HighColor", "ac1LeftColor", "ac1RightColor", "ac1ReverseColor"];
+
 /// How many AC1 LEDs the fx block carries: 7 x 4 floats of 20 bits each.
 pub const AC1_LEDS: usize = 560;
 
@@ -138,7 +143,7 @@ pub fn classify(m: &MaterialEntry, fx: Option<&CarFx>) -> Class {
     if m.params.contains_key("ac1Script") {
         return Class::Ac1Script;
     }
-    if m.colors.contains_key("ac1LightColor") || m.colors.contains_key("ac1BrakeColor") {
+    if AC1_LAMP_KEYS.iter().any(|k| m.colors.contains_key(*k)) {
         return Class::Ac1Lamp;
     }
     if m.params.contains_key("ac1Disc") && m.slots.contains_key("Base_EmissiveMap") {
@@ -230,7 +235,7 @@ pub fn source(m: &MaterialEntry, fx: Option<&CarFx>) -> LightSrc {
         _ => [e[0] * k, e[1] * k, e[2] * k],
     };
     let mut ac1 = std::collections::HashMap::new();
-    for k in ["ac1LightColor", "ac1BrakeColor", "ac1Emissive", "ac1Overlay"] {
+    for k in AC1_LAMP_KEYS.into_iter().chain(["ac1Emissive", "ac1Overlay"]) {
         if let Some(v) = m.colors.get(k).filter(|v| v.len() >= 3) {
             ac1.insert(k, [v[0], v[1], v[2]]);
         }
@@ -313,6 +318,10 @@ pub fn uniforms(src: &LightSrc) -> (f32, [[f32; 4]; 6], [[f32; 4]; 7], [f32; 4])
             out[0] = c("ac1LightColor");
             out[1] = c("ac1BrakeColor");
             out[2] = c("ac1Emissive");
+            out[3] = c("ac1LeftColor");
+            out[4] = c("ac1RightColor");
+            out[5] = c("ac1ReverseColor");
+            x[0] = c("ac1HighColor");
             (8.0, out, x, [0.0; 4])
         }
         Class::Ac1Emissive => {
@@ -353,6 +362,12 @@ pub fn function_intensities(fx: Option<&CarFx>, st: &FxState) -> ([f32; FN_COUNT
         if st.brake > 0.05 { set(&mut refl, &mut glass, FN_BRAKE, 30.0 * st.brake, 5.0 * st.brake); }
         if st.fog { set(&mut refl, &mut glass, FN_RAINFOG, 10.0, 2.0); }
         if st.gear < 0 { set(&mut refl, &mut glass, FN_REVERSE, 10.0, 1.0); }
+        // indicators at the usual 90 a minute
+        if st.blink_phase.unwrap_or(st.time.rem_euclid(0.667) < 0.333) {
+            use Indicator::*;
+            if matches!(st.indicator, Left | Hazard) { for f in [FN_LF_IND, FN_LR_IND] { set(&mut refl, &mut glass, f, 3.0, 1.0); } }
+            if matches!(st.indicator, Right | Hazard) { for f in [FN_RF_IND, FN_RR_IND] { set(&mut refl, &mut glass, f, 3.0, 1.0); } }
+        }
         return (refl, glass);
     };
     let blink_lit = |e: &LightEntry| -> bool {

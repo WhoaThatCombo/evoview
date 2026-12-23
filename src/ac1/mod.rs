@@ -21,6 +21,7 @@ pub mod aero;
 pub mod ai;
 pub mod car;
 pub mod csp;
+pub mod csplamps;
 pub mod driver;
 pub mod flames;
 pub mod instruments;
@@ -81,6 +82,11 @@ pub fn diag(pkg: &Path, args: &[String], flag: &dyn Fn(&str) -> Option<String>) 
             Some(t) => println!("{t}"),
             None => eprintln!("ac1-file: {car} {file}: not found"),
         }
+        return true;
+    }
+    // `--ac1-lamps [part of a name...]`: which lamps of the cars are found
+    if let Some(i) = args.iter().position(|a| a == "--ac1-lamps") {
+        car::lamp_check(&args[i + 1..]);
         return true;
     }
     if let Some(track) = flag("--ac1-probe") {

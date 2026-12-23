@@ -103,6 +103,66 @@
 - `--ac1-sweep` gives downforce, drag and aero balance at 200 km/h;
   `--ac1-file "*" <file>...` prints a data file of every AC1 car.
 
+### Pit garages and tunnels have their own light
+
+`src/boxprobe.rs` (new), `src/track.rs`, `src/track.wgsl`, `src/sky.rs`,
+`src/load.rs`, `src/trackdrive.rs`.
+
+- The tracks' local reflection probes: a box and a cubemap of what is in it,
+  shipped with every track (reflection_captures; Imola's 15 garages share
+  one). Inside, the cubemap is a surface's ambient light and its reflection,
+  by the game's shader: garages are lit by their lamps, not blue from the
+  sky. Imola's pit frame, share of the game's light: garage wall 2.10, now
+  0.95. ⚠ Their colour at dusk and at night is read off the curve's four
+  channels; both captures are of midday. EVOVIEW_BOX_PROBES=0: without.
+- Spa's light data (irradiance volumes, probes, lamps) lies 100 m below its
+  road: the whole track took the volumes' top layer, shade lit like open
+  ground. It is levelled to the racing line.
+
+
+### Buildings: baked shadows in place, light panels only where they are
+
+`src/track.rs`, `src/track.wgsl`.
+
+- 155 buildings and garages of the tracks bake their AO on the second UV set
+  (Base_CustomPbrUV); it was read with the first, another part's shadows.
+- A Base layer's emission shows where the Base layer does. Imola's garage
+  floors and ceilings glowed as a whole, a pale film over them: ceiling 3.07
+  times the game's light, now 0.79. ⚠ The floor is too dark now (0.40, from
+  3.14).
+
+
+### AC1 cars: tail lamps, indicators, reversing lamps
+
+`src/ac1/csplamps.rs` (new), `src/ac1/car.rs`, `src/lights.rs`,
+`src/shader.wgsl`, `src/render.rs`, `src/fxstate.rs`.
+
+- A brake lamp's OFF_COLOR, what it shows with the lamps on and the pedal
+  up, was not read: the MX-5's tail lamps never lit, nor those of up to 227
+  of the 389 cars here.
+- The lamps of a car's CSP config ([EMISSIVE_LIGHT / HIGHBEAM / BRAKE /
+  TURNSIGNAL_LEFT / _RIGHT / REVERSE_n]) light too. Of 348 cars with brake
+  lamps 234 had one that lit, now 339; 129 have indicators, 132 reversing
+  lamps. ⚠ Not read: [CustomEmissive] masks, `{ .. }` filters, blink patterns.
+- Indicators and hazards (Ctrl+F10) blink while driving, on every car: the
+  switch never reached the driven car.
+- `--ac1-lamps [part of a name]` lists what each car's lamps light.
+
+
+### Lamps glow as in the game, without the haze
+
+`src/post.rs`, `src/post.wgsl`.
+
+- The bloom ("veil") is the game's own chain, read from its shaders and the
+  constants of two frame captures: strength = the setting's curve to the 4th
+  power (0.015 by day, 0.012 at night), its threshold against the light
+  before the exposure, bright pixels held back in the first step, its tent on
+  the way up, and the setting Soft, the game's default. Ours was five times
+  that strong, by eye, and at night began at a fiftieth of white: lit
+  buttons, lamps and screens lay in a fog. EVOVIEW_VEIL_CURVE=natural or
+  cinematic: the game's other two.
+
+
 ### AC1 tyres: their own grip by temperature
 
 `src/ac1/cardata.rs`.

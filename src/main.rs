@@ -64,6 +64,7 @@
 
 mod ac1;
 mod asset;
+mod boxprobe;
 mod race;
 mod mpcollide;
 mod stress;

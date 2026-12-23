@@ -30,6 +30,8 @@ fn format_of(e: u64) -> Option<(&'static str, u32, u32, u32)> {
     Some(match e {
         2 | 3 | 5 | 6 | 10 => ("rgba8", 32, 128, 128),
         9 => ("rgba16f", 64, 128, 64),
+        // R11G11B10F: the tracks' reflection captures (boxprobe.rs), cubes only
+        30 => ("rg11b10f", 32, 128, 128),
         12 | 13 => ("bc1", 4, 512, 256),
         // ⚠ 27 is BC4 (one channel), not BC1: the same 8 bytes per block, so
         // it decoded "fine" as BC1 into purple noise. 493 textures across the

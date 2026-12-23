@@ -101,6 +101,21 @@ struct Frame {
     amb_night: vec4<f32>,
     // the sun as the cloud deck and the cirrus see it (skyamb.rs high_sun)
     high_sun: array<vec4<f32>, 2>,
+    // local reflection probes: bounds of all boxes, lo.w how many; then their
+    // colour at this height of the sun
+    boxes: array<vec4<f32>, 3>,
+};
+
+// a local reflection probe (boxprobe.rs Gpu)
+struct BoxProbe {
+    // world to the box's [-1, 1]
+    r0: vec4<f32>,
+    r1: vec4<f32>,
+    r2: vec4<f32>,
+    // xyz centre, w intensity
+    centre: vec4<f32>,
+    // x cube layer, y levels the file has above ours, z edgeBlend, w importance
+    k: vec4<f32>,
 };
 
 struct Lamp {
@@ -199,6 +214,9 @@ struct TrackMat {
 @group(0) @binding(16) var t_dry: texture_2d<f32>;
 // the driven car's hero shadow map (render.rs hero_shadow_target)
 @group(0) @binding(19) var t_shadow_hero: texture_depth_2d;
+// the garages' and tunnels' own ambient light (boxprobe.rs)
+@group(0) @binding(20) var t_box: texture_cube_array<f32>;
+@group(0) @binding(21) var<storage, read> box_probes: array<BoxProbe>;
 
 @group(1) @binding(0) var<uniform> mat: TrackMat;
 @group(1) @binding(1) var s_wrap: sampler;
@@ -1183,6 +1201,45 @@ fn sun_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
 
 /// Irradiance from the volumes at `p` for normal `n`, already divided by pi.
 /// Returns -1 in x when there is no atlas or `p` lies outside it.
+/// The local reflection probes at a point (the game's 0392e150): what a box
+/// it lies in puts in place of the ambient light. w 0: in none.
+struct BoxLight {
+    diffuse: vec3<f32>,
+    spec: vec3<f32>,
+    w: f32,
+};
+
+fn box_probe(p: vec3<f32>, n: vec3<f32>, refl: vec3<f32>, rough: f32) -> BoxLight {
+    var o = BoxLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
+    let count = i32(frame.boxes[0].w);
+    if (count == 0 || any(p < frame.boxes[0].xyz) || any(p > frame.boxes[1].xyz)) {
+        return o;
+    }
+    let lod = 6.0 * rough * (2.0 - rough);
+    for (var i = 0; i < count; i = i + 1) {
+        let b = box_probes[i];
+        let l = vec3<f32>(dot(b.r0, vec4<f32>(p, 1.0)), dot(b.r1, vec4<f32>(p, 1.0)), dot(b.r2, vec4<f32>(p, 1.0)));
+        let m = max(abs(l.x), max(abs(l.y), abs(l.z)));
+        if (m > 1.0) {
+            continue;
+        }
+        let w = clamp(b.k.w - pow(m, b.k.z), 0.0, 1.0);
+        let k = b.centre.w * frame.boxes[2].rgb;
+        // where the reflected ray leaves the box, seen from its centre
+        let r = vec3<f32>(dot(b.r0.xyz, refl), dot(b.r1.xyz, refl), dot(b.r2.xyz, refl));
+        let rs = select(r, vec3<f32>(1e-6), abs(r) < vec3<f32>(1e-6));
+        let t = max((vec3<f32>(1.0) - l) / rs, (vec3<f32>(-1.0) - l) / rs);
+        let d = p - b.centre.xyz + refl * min(t.x, min(t.y, t.z));
+        let layer = i32(b.k.x);
+        let s = textureSampleLevel(t_box, s_wrap, vec3<f32>(d.x, d.y, -d.z), layer, max(lod - b.k.y, 0.0)).rgb;
+        let f = textureSampleLevel(t_box, s_wrap, vec3<f32>(n.x, n.y, -n.z), layer, 5.0 - b.k.y).rgb;
+        o.spec = mix(o.spec, s * k, w);
+        o.diffuse = mix(o.diffuse, f * k, w);
+        o.w = mix(o.w, 1.0, w);
+    }
+    return o;
+}
+
 fn iv_irradiance(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     return iv_rows(p, n, 0.0);
 }
@@ -1516,6 +1573,8 @@ struct Surface {
     micro: f32,
     // Reflectance
     refl: f32,
+    // the Base layer's weight in a splat blend
+    base_w: f32,
 };
 
 /// Vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset)
@@ -1621,6 +1680,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.n_ts = vec3<f32>(0.0, 0.0, 1.0);
     s.rough = mat.surf.x;
     s.ao = 1.0;
+    s.base_w = 1.0;
     let buv = uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5);
     var base = vec4<f32>(1.0);
     if (mat.base_uv.w > 0.5) {
@@ -1711,6 +1771,9 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             let mn = min(min(wts.x, wts.y), wts.z);
             wts = wts * select(vec3<f32>(1.0), vec3<f32>(0.0), wts == vec3<f32>(mn));
         }
+        // (before the layers we do not draw are dropped: what they cover is
+        // not the Base layer's either)
+        s.base_w = clamp(1.0 - dot(clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0)), 0.0, 1.0);
         wts = clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>(mat.red.w, mat.green.w, mat.blue.w);
         // contrast: push towards the dominant layer (cheap height-blend stand-in)
         let c = max(mat.splat.w, 1.0);
@@ -1815,8 +1878,9 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
 
     // ---- material AO map (Uber: lerp by strength; Subsurface: x strength) ----
     if (mat.ao.y > 0.5 && mat.splat.x < 8.5) {
-        let a = clamp(textureSample(t_ao, s_wrap, buv).r, 0.0, 1.0);
-        s.ao = select(clamp(a * mat.ao.x, 0.0, 1.0), clamp(1.0 + (a - 1.0) * mat.ao.x, 0.0, 1.0), mat.ao.y < 1.5);
+        let own_uv = mat.ao.y > 2.5;
+        let a = clamp(textureSample(t_ao, s_wrap, select(buv, uv_for(1.0, in), own_uv)).r, 0.0, 1.0);
+        s.ao = select(clamp(a * mat.ao.x, 0.0, 1.0), clamp(1.0 + (a - 1.0) * mat.ao.x, 0.0, 1.0), mat.ao.y < 1.5 || own_uv);
     }
     // ---- vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset) ----
     if (mat.vao.x > 0.5) {
@@ -2361,7 +2425,14 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         // x1.8: the shade side of a sunlit scene was ~11:1 darker than the lit side
         // (clear sky is ~5-6:1 on a level surface) and shaded tarmac went black
         // next to the game's own previews, where it keeps its texture
-        let amb = select(irr * frame.misc.x * 1.8, irr * -frame.misc.x, game_l);
+        var amb = select(irr * frame.misc.x * 1.8, irr * -frame.misc.x, game_l);
+        // in a garage or tunnel its probe takes over
+        var bx = BoxLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
+        let amb_out = amb;
+        if (game_l) {
+            bx = box_probe(in.world, n, reflect(-v, n), r);
+            amb = mix(amb, bx.diffuse, bx.w);
+        }
         let fss = env_brdf(f0, r, nov);
         // Jimenez multi-bounce AO on the diffuse
         let ka = 2.0404 * s.albedo - 0.3324;
@@ -2397,7 +2468,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
             // the open sky's; then GlobalIllumination_SpecularOcclusion,
             // which fades the reflection where the diffuse is near black.
             sky_avg = amb_fallback(rd);
-            sky_occ = clamp(2.0 * dot(amb, LUM709) / max(dot(amb_fallback(n), LUM709) * -frame.misc.x, 1e-5), 0.1, 1.0);
+            sky_occ = clamp(2.0 * dot(amb_out, LUM709) / max(dot(amb_fallback(n), LUM709) * -frame.misc.x, 1e-5), 0.1, 1.0);
             let lit = clamp(dot(s.albedo * amb, LUM709) * s.ao * 64.0, 0.0, 1.0);
             sky_occ = sky_occ * (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
         }
@@ -2417,6 +2488,9 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
             }
             env_c = mix(sky_d, sky_avg, rk);
         }
+        // the probe's reflection in place of the sky's (which sky_occ dims)
+        env_c = mix(env_c * sky_occ, bx.spec, bx.w);
+        sky_occ = 1.0;
         // the sun's shadow blocks the sun, hardly the sky: shaded asphalt still
         // shows the sky's sheen at a grazing view
         color += env_c * fss * so * sky_occ * mix(select(0.9, 0.75, game_l), 1.0, shadow) * ks_ibl;
@@ -2439,6 +2513,9 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         // its unit at what the sun makes of the texel by day, at night less:
         // lit windows, not white walls)
         var glow = mat.emissive.rgb * frame.debug.w;
+        if (mat.emissive.w < -0.5) {
+            glow *= s.base_w;
+        }
         if (mat.emissive.w > 0.5) {
             let day = abs(mat.emissive.w - 2.0) < 0.5 || mat.emissive.w > 3.5;
             glow *= s.albedo * select(1.2 * frame.sky[2].w, mix(4.0, 1.2, frame.sky[2].w), day);

@@ -2323,23 +2323,27 @@ pub fn mod_ideal_line_file(track: &str, layout: Option<&str>) -> Option<(String,
 
 /// The racing line of `layout` (e.g. "nordschleife"), or the track's GP one.
 pub fn racing_line_layout(pkg: &std::path::Path, track: &str, layout: Option<&str>) -> Vec<Vec3> {
-    use crate::proto::fields;
     // [ac1 physics] an AC1 track (its layout is in the name: ac1:<track>/<layout>)
     if crate::ac1::is_ac1(track) {
         return racing_line(pkg, track);
     }
     let Some((key, d)) = ideal_line_file(pkg, track, layout).or_else(|| mod_ideal_line_file(track, layout)) else { return Vec::new() };
     println!("racing line: {key}");
-    // 1 { 1 { 1 { x y z } ... } ... }
+    line_points(&d)
+}
+
+/// The points of an .aisplinedata: 1 { 1 { 1 { x y z } ... } ... }
+pub fn line_points(d: &[u8]) -> Vec<Vec3> {
+    use crate::proto::fields;
     let mut pts: Vec<Vec3> = Vec::new();
-    fields(&d, 0, d.len(), |f, v| {
+    fields(d, 0, d.len(), |f, v| {
         let (1, Some((a, b))) = (f, v.range()) else { return };
-        fields(&d, a, b, |f2, v2| {
+        fields(d, a, b, |f2, v2| {
             let (1, Some((c, e))) = (f2, v2.range()) else { return };
-            fields(&d, c, e, |f3, v3| {
+            fields(d, c, e, |f3, v3| {
                 let (1, Some((g, h))) = (f3, v3.range()) else { return };
                 let mut q = [0.0f32; 3];
-                fields(&d, g, h, |f4, v4| {
+                fields(d, g, h, |f4, v4| {
                     if (1..=3).contains(&f4) {
                         q[f4 as usize - 1] = v4.f32();
                     }

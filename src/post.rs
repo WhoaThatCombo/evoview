@@ -2,10 +2,11 @@
 //! eye-focus vignette, sharpening, motion blur and auto exposure.
 //!
 //! What the game has and where its numbers come from:
-//!   veil        EnvironmentShadingGlobalSetting.natural_veil_params_sun_
-//!               elevation (common_assets/curves/veil_curves/natural.curve4):
-//!               x intensity 0.5 by day / 0.42 at night, y threshold 2 / 0.02
-//!               (the night threshold is what makes lamps glow)
+//!   veil        EnvironmentShadingGlobalSetting.soft_veil_params_sun_
+//!               elevation (common_assets/curves/veil_curves/soft.curve4):
+//!               x intensity 0.35 by day / 0.33 at night, to the 4th power,
+//!               y threshold 0.3 / 0.005 of the light before the exposure;
+//!               the passes are 051d7ce0, 051d6900 and 051d9570
 //!   vignette    PostProcessingSettings.eyeParameters (natural / tv presets:
 //!               eyeFocusVignette, pow 0.65, intensity 1)
 //!   sharpen     VideoSettings.sharpening (AMD CAS in the exe)
@@ -504,10 +505,9 @@ impl Post {
     /// The veil's (intensity, threshold) for the current sun, keyed by sun
     /// zenith (0 overhead .. 180): the curve of the game's Veil video setting
     /// (common_assets/curves/veil_curves/<name>.curve4, x intensity, y
-    /// threshold). EVOVIEW_VEIL_CURVE=soft|natural|cinematic, default natural.
-    /// ⚠ Josh's video.videosettings leaves `veil` unset, which is enum 0 =
-    /// Veil_Soft, but the HDR veil scale (0.14 in run) was tuned on natural.
-    fn veil_params() -> (f32, f32) {
+    /// threshold). EVOVIEW_VEIL_CURVE=soft|natural|cinematic; the default is
+    /// Soft, the game's (enum 0; both frame captures have its numbers).
+    pub fn veil_params() -> (f32, f32) {
         let zen = if crate::sky::active() { crate::sky::now().zenith } else { 40.0 };
         static CURVE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let lerp = |keys: &[(f32, f32, f32)]| {
@@ -520,10 +520,10 @@ impl Post {
             (a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
         };
         match CURVE.get_or_init(|| crate::envc::var("EVOVIEW_VEIL_CURVE").unwrap_or_default().to_lowercase()).as_str() {
-            "soft" => lerp(&[(0.0, 0.35, 0.3), (80.0, 0.35, 0.3), (90.0, 0.33, 0.005), (180.0, 0.33, 0.005)]),
+            "natural" => lerp(&[(0.0, 0.5, 2.0), (80.0, 0.5, 2.0), (90.0, 0.42, 0.02), (180.0, 0.42, 0.02)]),
             "cinematic" => lerp(&[(0.0, 1.3, 1.5), (50.0, 1.3, 1.5), (80.0, 1.0, 1.1), (90.0, 0.9, 0.05),
                                   (100.0, 0.9, 0.01), (180.0, 0.9, 0.01)]),
-            _ => lerp(&[(0.0, 0.5, 2.0), (80.0, 0.5, 2.0), (90.0, 0.42, 0.02), (180.0, 0.42, 0.02)]),
+            _ => lerp(&[(0.0, 0.35, 0.3), (80.0, 0.35, 0.3), (90.0, 0.33, 0.005), (180.0, 0.33, 0.005)]),
         }
     }
 
@@ -699,16 +699,21 @@ impl Post {
         let (w, h) = self.size;
         let (vi, vt) = Self::veil_params();
         let hdr = crate::render::HDR.load(Ordering::Relaxed);
-        // HDR: the game's threshold is in exposed linear light, as is ours
-        let thr = if hdr { vt } else { vt / (1.0 + vt) };
+        // The game's threshold is in the scene's light before the exposure
+        // (the veil is made first, the tonemap exposes both); our picture is
+        // exposed already. ⚠ It was held against the exposed picture, and at
+        // night (0.02 there) everything glowed.
+        let exposed = game_exposure().unwrap_or_else(|| crate::sky::exposure());
+        let thr = if hdr { vt * exposed } else { vt / (1.0 + vt) };
         let base = U {
             inv_vp: vp.inverse().to_cols_array_2d(),
             prev_vp: self.prev_vp.unwrap_or(vp).to_cols_array_2d(),
             obj_inv: self.obj.map_or(Mat4::IDENTITY, |o| o.0.inverse()).to_cols_array_2d(),
             obj_prev: self.obj.map_or(Mat4::IDENTITY, |o| self.obj_prev.unwrap_or(o.0)).to_cols_array_2d(),
             obj_half: self.obj.map_or([0.0; 4], |o| [o.1.x, o.1.y, o.1.z, 1.0]),
-            // display-range bloom is weaker than the game's HDR veil: scale
-            veil: [thr, vi * if hdr { 0.14 } else { 0.35 } * self.veil, 0.5, 0.0],
+            // veilIntensity = the curve's value to the 4th power (0.35 gives
+            // the captures' 0.015006). It was x 0.14 by eye: 5 times that
+            veil: [thr, if hdr { vi.powi(4) } else { vi * 0.35 } * self.veil, 0.5, 0.0],
             fx: [self.vignette, 0.65, self.sharpen,
                  if self.prev_vp.is_some() { self.motion_blur * (1.0 / 60.0) / self.dt.max(1.0 / 1000.0) } else { 0.0 }],
             dst: [0.0; 4],
@@ -730,7 +735,7 @@ impl Post {
             for i in 0..LEVELS {
                 let mut u = base;
                 let (src_view, sw, sh) = if i == 0 { (&self.input, w, h) } else { (&self.mips[i - 1].view, self.mips[i - 1].w, self.mips[i - 1].h) };
-                u.src = [1.0 / sw.max(1) as f32, 1.0 / sh.max(1) as f32, 0.0, 0.0];
+                u.src = [1.0 / sw.max(1) as f32, 1.0 / sh.max(1) as f32, if i == 0 && hdr { exposed.max(1e-4) } else { 0.0 }, 0.0];
                 u.veil[3] = if i == 0 { 0.0 } else { 1.0 };
                 let t = &self.mips[i];
                 self.pass(device, queue, enc, slot, u, &self.pipe_mip, src_view, &self.black, depth, &t.view, false, t.w, t.h, lut);
@@ -740,9 +745,9 @@ impl Post {
             for i in (0..LEVELS - 1).rev() {
                 let mut u = base;
                 let s = &self.mips[i + 1];
-                u.src = [1.0 / s.w.max(1) as f32, 1.0 / s.h.max(1) as f32, 0.0, 0.0];
-                u.veil[3] = 2.0;
                 let t = &self.mips[i];
+                u.src = [1.0 / t.w.max(1) as f32, 1.0 / t.h.max(1) as f32, 1.0 / s.w.max(1) as f32, 1.0 / s.h.max(1) as f32];
+                u.veil[3] = 2.0;
                 self.pass(device, queue, enc, slot, u, &self.pipe_up, &s.view, &self.black, depth, &t.view, true, t.w, t.h, lut);
                 slot += 1;
             }

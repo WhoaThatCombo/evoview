@@ -54,7 +54,7 @@ impl Section {
     }
 
     /// ACTIVE is missing, not 0 (an expression counts as on).
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         self.f32("ACTIVE").map_or(true, |v| v != 0.0)
     }
 
@@ -215,7 +215,7 @@ fn gate(cond: Option<&str>, sections: &[Section]) -> Gate {
 
 /// The sections of `path` and what it includes, in order. A repeated name
 /// adds to the first one, `[X_...]` is a new one each time.
-fn read(path: &Path, bases: &[PathBuf], depth: u32, out: &mut Vec<Section>) {
+pub(super) fn read(path: &Path, bases: &[PathBuf], depth: u32, out: &mut Vec<Section>) {
     let Ok(bytes) = std::fs::read(path) else { return };
     let text = String::from_utf8_lossy(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).into_owned();
     let here = path.parent().map(Path::to_path_buf).unwrap_or_default();
