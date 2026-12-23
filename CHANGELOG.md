@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### T-180s stay on the road above 320 km/h
+
+`src/ac1/cardata.rs`, `src/aislide.rs`.
+
+- They ran on an F1 slick's carcass, 80 kN/m at 10 psi, which is flat at 9 kN a
+  wheel. Their script presses them down with 2 t at 340 km/h: the wheels sank
+  through the road, half a metre at 400, and in a corner the car was thrown
+  off it, the player's as the AI's.
+  They have their own data's rate now (270 kN/m); at 400 km/h the tyre gives
+  4 cm and the suspension 7 of its 10.
+- The AI drives them up to 310 km/h, 290 before.
+
 ### Rain has the game's light: a grey deck overhead, a cockpit one can read
 
 `src/post.rs`, `src/sky.rs`, `src/grade.rs`, `src/skyamb.rs`, `src/track.wgsl`.
