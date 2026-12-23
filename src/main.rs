@@ -1625,7 +1625,18 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     // the opponents: each its own physics on its model's data
     let ai_rig = crate::envc::var("EVOVIEW_AI_RIG").map_or(crate::envc::var_os("EVOVIEW_RIGCAR").is_some(), |v| v != "0");
     let ai_ids: Vec<String> = ai_vfs.iter().map(|(id, _)| id.clone()).collect();
-    let phys_ai: Vec<_> = ai_vfs.into_iter().map(|(_, mut vfs)| {
+    let phys_ai: Vec<_> = ai_vfs.into_iter().map(|(id, mut vfs)| {
+        // an AC1 opponent's from its own data, like the player's (it drove, and
+        // sounded, with a made-up car's gears and revs)
+        if ac1::is_ac1(&id) {
+            return match ac1::cardata::load(pkg, &id) {
+                Ok((p, a, _)) => (Some(p), (a, None, Vec::new(), None)),
+                Err(e) => {
+                    println!("ac1 car {id}: {e}");
+                    (None, Default::default())
+                }
+            };
+        }
         let ph = carphys::Physics::read(&mut vfs);
         let (aero, dmg, drs) = ph.as_ref().map(|p| lapsim::aero_full(&mut vfs, p)).unwrap_or_default();
         let maps = ph.as_ref().and_then(|p| lapsim::aero_maps(&mut vfs, p)).map(std::sync::Arc::new);

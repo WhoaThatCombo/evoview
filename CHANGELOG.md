@@ -30,6 +30,21 @@
 - A script's torque on the wheels reaches four-wheel-drive cars: the T-180
   with shaft turbines drives.
 
+### AC1 cars others drive are heard
+
+`src/ac1sound.rs`, `src/carsound.rs`, `src/main.rs`.
+
+- Opponents, online players and a replay's cars in AC1 cars: engine, gears,
+  turbo, limiter, backfires and skids of the nearest ones (as many as of the
+  game's cars), each model's bank shared. Nothing of it is loaded in a frame:
+  the longest was 0.9 ms with six models coming in.
+- AC1 opponents drive on their own car's data (they had a made-up car's gears
+  and revs).
+- Banks are read from their files as they play; half-gigabyte ones were loaded
+  into memory twice over.
+- A listener on a slope whose up was not square to its view was dropped by FMOD
+  and the replay sound test rendered silence.
+
 ### AC1 cars are heard
 
 `src/ac1sound.rs`, `src/carsound.rs`, `src/fmodsys.rs`.
@@ -43,9 +58,7 @@
   Hesi's traffic: the Supra Mk IV's); renamed folders find theirs.
 - As loud as the game's cars: AC1's mix is taken down 1.4 dB outside and 9 dB
   in the cockpit.
-- A car without a bank stays silent and says so once. AC1 cars driven by
-  others are not heard yet, nor AC1's own kerb, grass and collision sounds
-  (contacts sound as the game's).
+- A car without a bank stays silent and says so once.
 - `--ac1-sound-check`: every AC1 car's bank and engine events;
   `--sound-levels <car>`: levels and pitch at three engine speeds, in a file;
   EVOVIEW_SND_WAV=<file>: the window's car sound into a file, unheard.

@@ -46,6 +46,14 @@ fn lh(v: [f32; 3]) -> [f32; 3] {
     [v[0], v[1], -v[2]]
 }
 
+/// FMOD drops the whole placement when `up` is not square to `fwd` (a chase
+/// camera on a slope with a plain up was left at the origin: silence).
+fn attr3(pos: [f32; 3], vel: [f32; 3], fwd: [f32; 3], up: [f32; 3]) -> Attr3 {
+    let (f, u) = (glam::Vec3::from(fwd), glam::Vec3::from(up));
+    let up = if f.dot(u).abs() > 1e-3 { (u - f * f.dot(u)).normalize_or(u).to_array() } else { up };
+    Attr3 { pos: lh(pos), vel: lh(vel), fwd: lh(fwd), up: lh(up) }
+}
+
 pub struct Fmod {
     // Kept alive: unloading the libraries would invalidate every pointer.
     _core: Library,
@@ -262,9 +270,16 @@ impl Fmod {
         }
     }
 
-    /// A bank to `unload` again.
-    pub fn load(&self, data: &[u8]) -> Result<Bank, String> {
-        self.load_bank(data)
+    /// A bank from its file, its samples read from there as they are wanted;
+    /// `later`: on FMOD's own thread (`bank_events` says when).
+    pub fn load_file(&self, path: &Path, later: bool) -> Result<Bank, String> {
+        let f = sym!(self.studio, b"FMOD_Studio_System_LoadBankFile",
+                     unsafe extern "C" fn(Sys, *const c_char, c_uint, *mut Bank) -> c_int);
+        let c = CString::new(path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
+        let mut b: Bank = std::ptr::null_mut();
+        // flags 1 = FMOD_STUDIO_LOAD_BANK_NONBLOCKING
+        ck(unsafe { f(self.system, c.as_ptr(), later as c_uint, &mut b) }, "LoadBankFile")?;
+        Ok(b)
     }
 
     pub fn unload(&self, bank: Bank) {
@@ -539,7 +554,7 @@ impl Fmod {
     /// Place an instance in the world (right-handed viewer space, metres).
     pub fn p3d(&self, i: Inst, pos: [f32; 3], vel: [f32; 3], fwd: [f32; 3], up: [f32; 3]) {
         if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Inst, *const Attr3) -> c_int>(b"FMOD_Studio_EventInstance_Set3DAttributes") } {
-            let a = Attr3 { pos: lh(pos), vel: lh(vel), fwd: lh(fwd), up: lh(up) };
+            let a = attr3(pos, vel, fwd, up);
             unsafe { f(i, &a) };
         }
     }
@@ -548,7 +563,7 @@ impl Fmod {
     pub fn listener(&self, pos: [f32; 3], vel: [f32; 3], fwd: [f32; 3], up: [f32; 3]) {
         if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Sys, c_int, *const Attr3, *const [f32; 3]) -> c_int>(
             b"FMOD_Studio_System_SetListenerAttributes") } {
-            let a = Attr3 { pos: lh(pos), vel: lh(vel), fwd: lh(fwd), up: lh(up) };
+            let a = attr3(pos, vel, fwd, up);
             unsafe { f(self.system, 0, &a, std::ptr::null()) };
         }
     }
@@ -721,5 +736,17 @@ impl Fmod {
         } {
             unsafe { s(self.system) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn placements_fmod_takes() {
+        let f = glam::Vec3::new(0.3, -0.05, 0.95).normalize();
+        let a = super::attr3([1.0, 2.0, 3.0], [0.0; 3], f.to_array(), [0.0, 1.0, 0.0]);
+        let (g, u) = (glam::Vec3::from(a.fwd), glam::Vec3::from(a.up));
+        assert!(g.dot(u).abs() < 1e-5 && (u.length() - 1.0).abs() < 1e-5 && u.y > 0.99 && a.pos == [1.0, 2.0, -3.0]);
+        assert_eq!(super::attr3([0.0; 3], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]).up, [0.0, 1.0, 0.0]);
     }
 }

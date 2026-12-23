@@ -905,6 +905,9 @@ pub struct CarSound {
     /// an AC1 car's own sound (ac1sound.rs), instead of the game's events
     /// for a car below
     pub ac1: Option<crate::ac1sound::Ac1Sound>,
+    /// the AC1 cars others drive, and where an offline render has them
+    pub ac1_others: crate::ac1sound::Others,
+    wav: Option<std::path::PathBuf>,
     engine_ext: Option<Inst>,
     engine_int: Option<Inst>,
     wheel_ext: Option<Inst>,
@@ -1291,6 +1294,8 @@ impl CarSound {
             ambience: fmod.spawn("event:/environment/track_ambience"),
             parts,
             ac1,
+            ac1_others: Default::default(),
+            wav: wav.map(|w| w.with_extension("ac1.wav")),
             fmod,
             eng: EngState::default(),
             wheels4,
@@ -1871,6 +1876,7 @@ impl CarSound {
             let want = self.solo.as_deref();
             a.update(f, dt, master, &|e| want.map_or(true, |s| e.starts_with(s)));
         }
+        self.ac1_others.mix(f);
         fm.listener(f.cam_pos, f.car_vel, f.cam_fwd, f.cam_up);
         fm.update();
     }
@@ -1890,7 +1896,7 @@ impl CarSound {
         let mut reader_gone = false;
         for c in cars {
             // (the usual case first, without the lowercase copy)
-            if self.ai.events.iter().any(|e| e.0.eq_ignore_ascii_case(c.model)) {
+            if crate::ac1::is_ac1(c.model) || self.ai.events.iter().any(|e| e.0.eq_ignore_ascii_case(c.model)) {
                 continue;
             }
             let m = c.model.to_ascii_lowercase();
@@ -2035,8 +2041,22 @@ impl CarSound {
         // (default: the game's mix, `ai_gain`; 1 with EVOVIEW_SND_MIX=0)
         let gain = crate::envc::var("EVOVIEW_AI_VOLUME").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(self.ai_gain);
         let master = if self.muted { 0.0 } else { self.volume * gain };
+        // the AC1 ones among the nearest, in their own system
+        let t0 = std::time::Instant::now();
+        let mut all: Vec<&str> = cars.iter().map(|c| c.model).filter(|m| crate::ac1::is_ac1(m)).collect();
+        all.sort_unstable();
+        all.dedup();
+        let near: Vec<(usize, &str)> = rank.iter().map(|r| (r.1, cars[r.1].model)).filter(|n| crate::ac1::is_ac1(n.1)).collect();
+        self.ac1_others.begin(self.pkg.parent().unwrap_or(Path::new(".")), self.ac1.as_ref(), &all, &near, self.wav.as_deref());
+        for (k, _) in &near {
+            self.ac1_others.car(self.ac1.as_ref(), *k, || feed(*k), dt, master);
+        }
+        self.ac1_others.worst = self.ac1_others.worst.max(t0.elapsed().as_secs_f32() * 1000.0);
         let fm = &self.fmod;
         for (k, c) in cars.iter().enumerate() {
+            if crate::ac1::is_ac1(c.model) {
+                continue;
+            }
             let v = &mut self.ai.voices[k];
             let want = rank.iter().any(|r| r.1 == k);
             v.out_t = if want { 0.0 } else { v.out_t + dt };
@@ -2069,6 +2089,10 @@ impl CarSound {
                         format!("{} {:.0}m {:.0}rpm thr {:.2} load {:.0}% g{} {:.0}km/h", c.name, dist(c), f.rpm, f.throttle, f.load_pct, f.gear, f.speed_kmh)
                     })
                     .collect();
+                if !all.is_empty() {
+                    let o = &self.ac1_others;
+                    println!("AISND AC1 {} live (starts {} stops {}), longest frame {:.2} ms", o.live(), o.starts, o.stops, o.worst);
+                }
                 println!("AISND {} live (starts {} stops {}): {}", live.len(), self.ai.starts, self.ai.stops, live.join(" | "));
             }
         }
@@ -2210,10 +2234,15 @@ pub fn level_test(pkg: &Path, model: &str, redline: f32, inside: bool, out: &Pat
 /// car n from a chase position 6 m behind, the nearest others as voices -
 /// rendered offline, with the watched car's rpm logged once a second.
 pub fn replay_sound_test(pkg: &Path, rep: &crate::replay::Replay, car: usize, t0: f32, secs: f32, out: &Path) {
-    let Some(model) = rep.cars.get(car).and_then(|c| c.model.clone()) else {
+    // EVOVIEW_REPLAY_SOUND_CARS=id1,id2: these models instead (a recording heard
+    // as AC1 cars)
+    let own: Vec<String> = crate::envc::var("EVOVIEW_REPLAY_SOUND_CARS").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+    let name = |k: usize| if own.is_empty() { rep.cars.get(k).and_then(|c| c.model.clone()) } else { rep.cars.get(k).map(|_| own[k % own.len()].clone()) };
+    let Some(model) = name(car) else {
         eprintln!("no car {car}");
         return;
     };
+    let names: Vec<String> = (0..rep.cars.len()).map(|k| name(k).unwrap_or_default()).collect();
     let mut s = match CarSound::new(pkg, &model, &[], None, Some(out)) {
         Ok(s) => s,
         Err(e) => {
@@ -2230,8 +2259,8 @@ pub fn replay_sound_test(pkg: &Path, rep: &crate::replay::Replay, car: usize, t0
         f.cam_fwd = fwd.to_array();
         f.cam_up = [0.0, 1.0, 0.0];
         let feeds: Vec<Option<Feed>> = (0..rep.cars.len()).map(|k| if k == car { None } else { replay_feed(rep, k, t) }).collect();
-        let cars: Vec<AiCar> = rep.cars.iter().zip(&feeds).map(|(c, fd)| AiCar {
-            name: "", model: c.model.as_deref().unwrap_or(""),
+        let cars: Vec<AiCar> = names.iter().zip(&feeds).map(|(m, fd)| AiCar {
+            name: "", model: m,
             pos: fd.map_or([0.0, -1.0e6, 0.0], |x| x.car_pos),
             src: AiSrc::Feed(fd.unwrap_or_default()),
         }).collect();
@@ -2239,7 +2268,7 @@ pub fn replay_sound_test(pkg: &Path, rep: &crate::replay::Replay, car: usize, t0
         s.update(&f, dt);
         if t >= log {
             log += 1.0;
-            let live = s.ai.voices.iter().filter(|v| v.inst.is_some()).count();
+            let live = s.ai.voices.iter().filter(|v| v.inst.is_some()).count() + s.ac1_others.live();
             let near = feeds.iter().flatten().map(|x| glam::Vec3::from(x.car_pos).distance(glam::Vec3::from(f.cam_pos))).fold(f32::INFINITY, f32::min);
             println!("  t {t:6.1}  {:5.0} rpm  g{}  {:3.0} km/h  thr {:.2}  ({live} other engine(s), nearest {near:.0} m)", f.rpm, f.gear, f.speed_kmh, f.throttle);
         }

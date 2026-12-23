@@ -23,7 +23,7 @@ use crate::scriptsound::ScriptVoices;
 use glam::Vec3;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// The level of AC1's mix in evoview's, outside and in the cockpit: its cars as
 /// loud as the game's (`--sound-levels`, A-weighted over no, half and full
@@ -91,14 +91,33 @@ fn kunos() -> &'static [Named] {
 }
 
 /// AC1's shared bank, the mixer of every car's.
-pub fn common_bank() -> Result<Vec<u8>, String> {
-    let p = sfx_root().ok_or("no AC1 install")?.join("common.bank");
-    std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))
+fn common_bank() -> Result<PathBuf, String> {
+    Some(sfx_root().ok_or("no AC1 install")?.join("common.bank")).filter(|p| p.is_file()).ok_or("AC1's common.bank is not there".into())
+}
+
+/// A bank's lists: all but its samples (some are half a gigabyte).
+fn lists(p: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p)?;
+    let len = f.metadata()?.len();
+    let (mut at, mut out) = (12u64, Vec::new());
+    while at + 8 <= len {
+        let mut h = [0u8; 8];
+        f.seek(SeekFrom::Start(at))?;
+        f.read_exact(&mut h)?;
+        let n = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as u64;
+        if &h[..4] == b"LIST" {
+            f.by_ref().take(n).read_to_end(&mut out)?;
+        }
+        at += 8 + n + (n & 1);
+    }
+    Ok(out)
 }
 
 /// A car's sound on disk.
+#[derive(Debug)]
 pub struct Found {
-    pub bank: Vec<u8>,
+    pub bank: PathBuf,
     /// event name -> {id}
     pub ids: HashMap<String, String>,
     /// the car whose bank it is, when another's
@@ -122,15 +141,16 @@ pub fn find(dir: &Path) -> Result<Found, String> {
         .ok_or("its events are in no GUIDs.txt")?;
     let ids: HashMap<String, String> = names.iter().filter(|n| n.car == car).map(|n| (n.event.clone(), n.id.clone())).collect();
     let key = ids.get("engine_ext").or(ids.get("engine_int")).ok_or("GUIDs.txt names no engine event")?.clone();
-    let read = |p: &Path| std::fs::read(p).ok().filter(|b| holds(b, &key));
+    let has_it = |p: &Path| lists(p).is_ok_and(|b| holds(&b, &key));
     banks.sort_by_key(|p| (stem(p) != folder, stem(p) != car));
-    if let Some(bank) = banks.iter().find_map(|p| read(p)) {
+    if let Some(bank) = banks.iter().find(|p| has_it(p)).cloned() {
         return Ok(Found { bank, ids, borrowed: None });
     }
     // another car's sound: whoever else has that engine
     let cars = dir.parent().unwrap_or(Path::new("."));
     for n in kunos().iter().chain(&own).filter(|n| n.id == key && n.car != folder) {
-        if let Some(bank) = read(&cars.join(&n.car).join("sfx").join(format!("{}.bank", n.car))) {
+        let bank = cars.join(&n.car).join("sfx").join(format!("{}.bank", n.car));
+        if has_it(&bank) {
             return Ok(Found { bank, ids, borrowed: Some(n.car.clone()) });
         }
     }
@@ -205,10 +225,39 @@ const TRANSMISSION: f32 = 1.0 * 3.0 * 1.5;
 const WIND: f32 = 0.4;
 const TYRES: f32 = 0.5;
 
-pub struct Ac1Sound {
-    pub fmod: Fmod,
-    /// the events its graphics script plays (scriptsound.rs)
-    pub script: Option<ScriptVoices>,
+/// What a model's sound needs of its folder; its cars share it.
+#[derive(Debug)]
+pub struct Kit {
+    pub found: Found,
+    pos: EnginePos,
+    bf: Option<Backfire>,
+    /// engine.ini: the turbos' MAX_BOOST summed, the blow-off's threshold
+    max_boost: f32,
+    bov_at: f32,
+}
+
+impl Kit {
+    pub fn read(dir: &Path) -> Result<Kit, String> {
+        let found = find(dir)?;
+        let ini = |n: &str| crate::ac1::car::data_file(dir, n).map(|t| Ini::parse(t.as_bytes())).unwrap_or_default();
+        let (snd, eng) = (ini("sounds.ini"), ini("engine.ini"));
+        Ok(Kit {
+            found,
+            pos: match snd.get("ENGINE", "POSITION").map(|p| p.trim().to_lowercase()).as_deref() {
+                Some("front") => EnginePos::Front,
+                Some("rear") => EnginePos::Rear,
+                _ => EnginePos::Body,
+            },
+            bf: Backfire::read(&snd),
+            max_boost: (0..10).filter_map(|i| eng.f32(&format!("TURBO_{i}"), "MAX_BOOST")).sum(),
+            bov_at: eng.f32_or("BOV", "PRESSURE_THRESHOLD", 0.2),
+        })
+    }
+}
+
+/// One car's events, and their state.
+pub struct Voices {
+    kit: Arc<Kit>,
     engine: [Option<Inst>; 2],
     gear: [Option<Inst>; 2],
     backfire: [Option<Inst>; 2],
@@ -223,14 +272,8 @@ pub struct Ac1Sound {
     wheels: [Option<Inst>; 4],
     /// exterior, interior; per wheel
     skids: [[Option<Inst>; 4]; 2],
-    /// event name -> {id}
-    ids: HashMap<String, String>,
-    pos: EnginePos,
-    bf: Option<Backfire>,
-    /// engine.ini: the turbos' MAX_BOOST summed, the blow-off's threshold
-    max_boost: f32,
-    bov_at: f32,
     // state
+    bf: Option<Backfire>,
     gas: f32,
     body: f32,
     skid_v: [(f32, f32); 4],
@@ -241,49 +284,31 @@ pub struct Ac1Sound {
     bov_t: f32,
 }
 
-impl Ac1Sound {
-    /// `game`: the folder with the game's fmod.dll; `dir` the AC1 car's.
-    /// `wav`: into that file, unheard. `script`: the events its graphics
-    /// script made, if it has one.
-    pub fn new(game: &Path, dir: &Path, script: Option<&[String]>, wav: Option<&Path>) -> Result<Ac1Sound, String> {
-        let folder = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let found = find(dir)?;
-        let mut fmod = Fmod::new_opts(game, wav)?;
-        fmod.load_extra(&common_bank()?)?;
-        fmod.load_extra(&found.bank)?;
-        if wav.is_some() {
-            // (an offline render runs ahead of FMOD's loader thread)
-            fmod.load_samples();
-        }
-        let ids = found.ids;
+impl Voices {
+    /// `mine`: the car one sits in or watches; another's has the outside
+    /// events AC1 gives it.
+    pub fn new(fmod: &Fmod, kit: &Arc<Kit>, mine: bool) -> Voices {
+        let ids = &kit.found.ids;
         let make = |n: &str| ids.get(n).and_then(|id| fmod.create(id));
+        let own = |n: &str| if mine { make(n) } else { None };
         // (a scripted car's empty engine event ends as it starts)
-        let engine = ["engine_ext", "engine_int"].map(|n| make(n).filter(|_| !fmod.oneshot(&ids[n])));
-        let ini = |n: &str| crate::ac1::car::data_file(dir, n).map(|t| Ini::parse(t.as_bytes())).unwrap_or_default();
-        let (snd, eng) = (ini("sounds.ini"), ini("engine.ini"));
-        let s = Ac1Sound {
-            engine,
-            gear: ["gear_ext", "gear_int"].map(make),
-            backfire: ["backfire_ext", "backfire_int"].map(make),
-            tc: ["tractioncontrol_ext", "tractioncontrol_int"].map(make),
-            grind: make("gear_grind"),
+        let whole = |i: Option<Inst>, n: &str| i.filter(|_| !fmod.oneshot(&ids[n]));
+        Voices {
+            engine: [whole(make("engine_ext"), "engine_ext"), whole(own("engine_int"), "engine_int")],
+            gear: [make("gear_ext"), own("gear_int")],
+            backfire: [make("backfire_ext"), own("backfire_int")],
+            tc: [make("tractioncontrol_ext"), own("tractioncontrol_int")],
+            grind: own("gear_grind"),
             horn: make("horn"),
             limiter: make("limiter"),
-            turbo: make("turbo"),
-            transmission: make("transmission"),
-            bodywork: make("bodywork"),
-            wind: make("wind"),
-            wheels: std::array::from_fn(|_| make("wheel")),
-            skids: ["skid_ext", "skid_int"].map(|n| std::array::from_fn(|_| make(n))),
-            script: script.map(|l| ScriptVoices::new(&fmod, &ids, l)),
-            pos: match snd.get("ENGINE", "POSITION").map(|p| p.trim().to_lowercase()).as_deref() {
-                Some("front") => EnginePos::Front,
-                Some("rear") => EnginePos::Rear,
-                _ => EnginePos::Body,
-            },
-            bf: Backfire::read(&snd),
-            max_boost: (0..10).filter_map(|i| eng.f32(&format!("TURBO_{i}"), "MAX_BOOST")).sum(),
-            bov_at: eng.f32_or("BOV", "PRESSURE_THRESHOLD", 0.2),
+            turbo: make("turbo").filter(|_| kit.max_boost > 0.0),
+            transmission: own("transmission"),
+            bodywork: own("bodywork"),
+            wind: own("wind"),
+            wheels: std::array::from_fn(|_| own("wheel")),
+            skids: [std::array::from_fn(|_| make("skid_ext")), std::array::from_fn(|_| own("skid_int"))],
+            bf: kit.bf,
+            kit: kit.clone(),
             gas: 0.0,
             body: 0.0,
             skid_v: [(0.0, 0.1); 4],
@@ -291,14 +316,7 @@ impl Ac1Sound {
             lim_t: 99.0,
             tc_t: 99.0,
             bov_t: 99.0,
-            fmod,
-            ids,
-        };
-        let n = s.all().count();
-        println!("car sound: ac1:{folder} from {}: engine{}{}, {n} instance(s), engine at the {:?}",
-            found.borrowed.map_or("its own bank".into(), |c| format!("{c}'s bank")),
-            if s.engine[0].is_some() { " ext" } else { " -" }, if s.engine[1].is_some() { " + int" } else { "" }, s.pos);
-        Ok(s)
+        }
     }
 
     fn all(&self) -> impl Iterator<Item = Inst> + '_ {
@@ -307,33 +325,15 @@ impl Ac1Sound {
             .chain(&self.wheels).chain(self.skids.iter().flatten()).flatten().copied()
     }
 
-    pub fn stop(&self) {
-        self.all().for_each(|i| self.fmod.stop(i));
-        if let Some(s) = self.script.as_ref() {
-            s.stop(&self.fmod);
-        }
-        self.fmod.update();
-    }
-
-    /// The graphics script's events this frame, before `update` (see
-    /// ScriptVoices::update; `vol` the player's volume).
-    pub fn update_script(&mut self, sounds: &[Sound], params: &[String], car: glam::Mat4, vel: [f32; 3], inside: bool, vol: f32) {
-        if let Some(s) = self.script.as_mut() {
-            s.update(&self.fmod, sounds, params, car, vel, inside, vol * GAIN[inside as usize]);
-        }
-    }
-
-    /// The script is gone: so are its sounds.
-    pub fn drop_script(&mut self) {
-        if let Some(s) = self.script.take() {
-            s.stop(&self.fmod);
-        }
+    /// Out of earshot: every event ends with its own fade and is freed.
+    fn release(self, fm: &Fmod) {
+        self.all().for_each(|i| fm.stop_release(i));
     }
 
     /// A frame. `vol` the player's volume (0 muted); `solo` whether an event
     /// is heard (EVOVIEW_SND_SOLO).
-    pub fn update(&mut self, f: &Feed, dt: f32, vol: f32, solo: &dyn Fn(&str) -> bool) {
-        let fm = &self.fmod;
+    pub fn update(&mut self, fm: &Fmod, f: &Feed, dt: f32, vol: f32, solo: &dyn Fn(&str) -> bool) {
+        let kit = self.kit.clone();
         let e = f.eng.unwrap_or_default();
         let inside = f.onboard as usize;
         let vol = |n: &str, v: f32| if solo(n) { v * vol * GAIN[inside] } else { 0.0 };
@@ -345,10 +345,10 @@ impl Ac1Sound {
         let back = (-fwd).to_array();
         let axle = |a: usize| f.wheels.map_or(body + fwd * [1.3, -1.3][a], |w| (Vec3::from(w[a * 2].pos) + Vec3::from(w[a * 2 + 1].pos)) * 0.5);
         let (engine, exhaust, wind) = if f.onboard {
-            let k = match self.pos { EnginePos::Front => 0.5, EnginePos::Rear => -0.5, EnginePos::Body => 0.0 };
+            let k = match kit.pos { EnginePos::Front => 0.5, EnginePos::Rear => -0.5, EnginePos::Body => 0.0 };
             (ear + fwd * k, ear - fwd * 0.5, ear + fwd * 0.5)
         } else {
-            let at = match self.pos { EnginePos::Front => axle(0), EnginePos::Rear => axle(1) + fwd * 0.5, EnginePos::Body => body };
+            let at = match kit.pos { EnginePos::Front => axle(0), EnginePos::Rear => axle(1) + fwd * 0.5, EnginePos::Body => body };
             (at, axle(1) - fwd * 0.5, axle(1) + fwd * 0.5)
         };
         let put = |i: Inst, p: Vec3| fm.p3d(i, p.to_array(), f.car_vel, back, f.car_up);
@@ -412,11 +412,11 @@ impl Ac1Sound {
             fm.pvol(i, vol(["tractioncontrol_ext", "tractioncontrol_int"][k], ENGINE));
             play(i, k == inside && self.tc_t <= 10.0);
         }
-        if let Some(i) = self.turbo.filter(|_| self.max_boost > 0.0) {
-            let bov = f.eng.is_some() && (1.0 - e.gas) * e.boost > self.bov_at;
+        if let Some(i) = self.turbo {
+            let bov = f.eng.is_some() && (1.0 - e.gas) * e.boost > kit.bov_at;
             self.bov_t = if bov { 0.0 } else { self.bov_t + dt };
             let boost = if f.eng.is_some() { e.boost } else { f.boost };
-            fm.pset(i, "boost", boost.max(0.0) / self.max_boost);
+            fm.pset(i, "boost", boost.max(0.0) / kit.max_boost);
             fm.pset(i, "bov", bov as u32 as f32);
             fm.pset(i, "bov_decay", self.bov_t);
             put(i, engine);
@@ -483,8 +483,229 @@ impl Ac1Sound {
                 play(i, n == inside);
             }
         }
-        fm.listener(f.cam_pos, f.car_vel, f.cam_fwd, f.cam_up);
-        fm.update();
+    }
+}
+
+/// An FMOD system with AC1's shared bank in: any thread's to make.
+fn system(game: &Path, wav: Option<&Path>) -> Result<Fmod, String> {
+    let fmod = Fmod::new_opts(game, wav)?;
+    fmod.load_file(&common_bank()?, false)?;
+    Ok(fmod)
+}
+
+/// The driven (or watched) AC1 car.
+pub struct Ac1Sound {
+    pub fmod: Fmod,
+    /// the events its graphics script plays (scriptsound.rs)
+    pub script: Option<ScriptVoices>,
+    car: Voices,
+}
+
+impl Ac1Sound {
+    /// `game`: the folder with the game's fmod.dll; `dir` the AC1 car's.
+    /// `wav`: into that file, unheard. `script`: the events its graphics
+    /// script made, if it has one.
+    pub fn new(game: &Path, dir: &Path, script: Option<&[String]>, wav: Option<&Path>) -> Result<Ac1Sound, String> {
+        let folder = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let kit = Arc::new(Kit::read(dir)?);
+        let fmod = system(game, wav)?;
+        fmod.load_file(&kit.found.bank, false)?;
+        if wav.is_some() {
+            // (an offline render runs ahead of FMOD's loader thread)
+            fmod.load_samples();
+        }
+        let car = Voices::new(&fmod, &kit, true);
+        println!("car sound: ac1:{folder} from {}: engine{}{}, {} instance(s), engine at the {:?}",
+            kit.found.borrowed.as_ref().map_or("its own bank".into(), |c| format!("{c}'s bank")),
+            if car.engine[0].is_some() { " ext" } else { " -" }, if car.engine[1].is_some() { " + int" } else { "" }, car.all().count(), kit.pos);
+        Ok(Ac1Sound { script: script.map(|l| ScriptVoices::new(&fmod, &kit.found.ids, l)), car, fmod })
+    }
+
+    pub fn stop(&self) {
+        self.car.all().for_each(|i| self.fmod.stop(i));
+        if let Some(s) = self.script.as_ref() {
+            s.stop(&self.fmod);
+        }
+        self.fmod.update();
+    }
+
+    /// The graphics script's events this frame, before `update` (see
+    /// ScriptVoices::update; `vol` the player's volume).
+    pub fn update_script(&mut self, sounds: &[Sound], params: &[String], car: glam::Mat4, vel: [f32; 3], inside: bool, vol: f32) {
+        if let Some(s) = self.script.as_mut() {
+            s.update(&self.fmod, sounds, params, car, vel, inside, vol * GAIN[inside as usize]);
+        }
+    }
+
+    /// The script is gone: so are its sounds.
+    pub fn drop_script(&mut self) {
+        if let Some(s) = self.script.take() {
+            s.stop(&self.fmod);
+        }
+    }
+
+    /// A frame (see Voices::update), mixed.
+    pub fn update(&mut self, f: &Feed, dt: f32, vol: f32, solo: &dyn Fn(&str) -> bool) {
+        self.car.update(&self.fmod, f, dt, vol, solo);
+        self.fmod.listener(f.cam_pos, f.car_vel, f.cam_fwd, f.cam_up);
+        self.fmod.update();
+    }
+}
+
+/// A model as the others' sound has it.
+enum Model {
+    /// asked of the reader thread
+    Asked,
+    /// FMOD is loading its bank
+    Loading(Arc<Kit>, *mut std::ffi::c_void),
+    Ready(Arc<Kit>),
+    Silent,
+}
+
+struct SendFmod(Result<Fmod, String>);
+// SAFETY: as ScriptVoices' and CarSound's: a studio system in its default,
+// asynchronous mode may be used from any thread; it is handed over once.
+unsafe impl Send for SendFmod {}
+
+type Kits = (std::sync::mpsc::Sender<String>, std::sync::mpsc::Receiver<(String, Result<Kit, String>)>);
+
+/// The AC1 cars others drive: opponents, online players, a replay's. One set
+/// of voices a car near enough (carsound.rs says which: as many as of the
+/// game's cars), its model's bank shared by every car of the model. All
+/// loading is off the frame: the FMOD system and AC1's shared bank on a
+/// thread, a model's files on another, its bank by FMOD's own.
+#[derive(Default)]
+pub struct Others {
+    /// (its own system unless the player's car is an AC1 one)
+    fmod: Option<Fmod>,
+    starting: Option<std::thread::JoinHandle<SendFmod>>,
+    failed: bool,
+    kits: Option<Kits>,
+    models: HashMap<String, Model>,
+    /// by the car's place in the list
+    voices: HashMap<usize, (String, Voices)>,
+    pub starts: u32,
+    pub stops: u32,
+    /// the most a frame of it has taken, ms
+    pub worst: f32,
+}
+
+impl Others {
+    /// Once a frame before the cars: `near` the cars (their place in the
+    /// list, model) that are to be heard, `all` every AC1 model there is.
+    /// `mine`: the player's AC1 car, whose FMOD system then does.
+    pub fn begin(&mut self, game: &Path, mine: Option<&Ac1Sound>, all: &[&str], near: &[(usize, &str)], wav: Option<&Path>) {
+        if all.is_empty() && self.voices.is_empty() || self.failed {
+            return;
+        }
+        if mine.is_none() && self.fmod.is_none() {
+            let (game, wav) = (game.to_path_buf(), wav.map(Path::to_path_buf));
+            // (an offline render waits: it has no time to pass meanwhile)
+            let wait = wav.is_some();
+            let job = self.starting.get_or_insert_with(|| std::thread::spawn(move || SendFmod(system(&game, wav.as_deref()))));
+            if !job.is_finished() && !wait {
+                return;
+            }
+            match self.starting.take().unwrap().join() {
+                Ok(SendFmod(Ok(f))) => self.fmod = Some(f),
+                r => {
+                    println!("AI sound: AC1 cars are silent: {}", if let Ok(SendFmod(Err(e))) = r { e } else { "the loader stopped".into() });
+                    self.failed = true;
+                    return;
+                }
+            }
+        }
+        let Some(fm) = mine.map(|m| &m.fmod).or(self.fmod.as_ref()) else { return };
+        let kits = self.kits.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let (ktx, krx) = std::sync::mpsc::channel();
+            // (if it cannot start the models stay asked for, and silent)
+            let _ = std::thread::Builder::new().name("ac1 banks".into()).spawn(move || {
+                for m in rx {
+                    let k = crate::ac1::parse(&m).and_then(|(f, _)| crate::ac1::car_dir(&f)).ok_or("not in the AC1 install".to_string()).and_then(|d| Kit::read(&d));
+                    if ktx.send((m, k)).is_err() {
+                        break;
+                    }
+                }
+            });
+            (tx, krx)
+        });
+        for m in all {
+            if !self.models.contains_key(*m) {
+                self.models.insert(m.to_string(), Model::Asked);
+                let _ = kits.0.send(m.to_string());
+            }
+        }
+        let wait = wav.is_some() && self.models.values().any(|m| matches!(m, Model::Asked));
+        while let Some((m, k)) = if wait { kits.1.recv_timeout(std::time::Duration::from_secs(20)).ok() } else { kits.1.try_recv().ok() } {
+            let new = k.and_then(|k| {
+                let k = Arc::new(k);
+                // (a bank two models share, or the player's, is in already)
+                let id = &k.found.ids[if k.found.ids.contains_key("engine_ext") { "engine_ext" } else { "engine_int" }];
+                if fm.event_info(id).is_some() {
+                    return Ok(Model::Ready(k));
+                }
+                let b = fm.load_file(&k.found.bank, wav.is_none())?;
+                Ok(if wav.is_none() { Model::Loading(k, b) } else { fm.load_samples(); Model::Ready(k) })
+            });
+            let new = new.unwrap_or_else(|e| {
+                println!("AI sound {m}: silent: {e}");
+                Model::Silent
+            });
+            self.models.insert(m, new);
+            if wait && !self.models.values().any(|m| matches!(m, Model::Asked)) {
+                break;
+            }
+        }
+        for (m, v) in self.models.iter_mut() {
+            if let Model::Loading(k, b) = v {
+                match fm.bank_events(*b) {
+                    None => {}
+                    // (70: another model brought the same events in)
+                    Some(Err(e)) if !e.contains("FMOD_RESULT 70") => {
+                        println!("AI sound {m}: silent: {e}");
+                        *v = Model::Silent;
+                    }
+                    Some(_) => {
+                        println!("AI sound {m}: from {}", k.found.borrowed.as_deref().unwrap_or("its own bank"));
+                        *v = Model::Ready(k.clone());
+                    }
+                }
+            }
+        }
+        let gone: Vec<usize> = self.voices.iter().filter(|(k, v)| !near.iter().any(|n| n.0 == **k && n.1 == v.0)).map(|(k, _)| *k).collect();
+        for k in gone {
+            self.voices.remove(&k).unwrap().1.release(fm);
+            self.stops += 1;
+        }
+        // one car a frame: its two dozen instances are ~0.2 ms to make
+        if let Some((k, m, kit)) = near.iter().filter(|n| !self.voices.contains_key(&n.0)).find_map(|(k, m)| match self.models.get(*m) {
+            Some(Model::Ready(kit)) => Some((*k, *m, kit)),
+            _ => None,
+        }) {
+            self.voices.insert(k, (m.to_string(), Voices::new(fm, kit, false)));
+            self.starts += 1;
+        }
+    }
+
+    /// Car `k` of the list, if it is heard. `vol` the volume, the opponents'
+    /// level in it.
+    pub fn car(&mut self, mine: Option<&Ac1Sound>, k: usize, f: impl FnOnce() -> Feed, dt: f32, vol: f32) {
+        if let (Some(v), Some(fm)) = (self.voices.get_mut(&k), mine.map(|m| &m.fmod).or(self.fmod.as_ref())) {
+            v.1.update(fm, &Feed { onboard: false, ..f() }, dt, vol, &|_| true);
+        }
+    }
+
+    pub fn live(&self) -> usize {
+        self.voices.len()
+    }
+
+    /// Once a frame after everything: their own system's mix.
+    pub fn mix(&self, f: &Feed) {
+        if let Some(fm) = self.fmod.as_ref() {
+            fm.listener(f.cam_pos, f.car_vel, f.cam_fwd, f.cam_up);
+            fm.update();
+        }
     }
 }
 
@@ -499,11 +720,11 @@ pub fn check(game: &Path, want: &str) {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(&cars).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
     dirs.sort();
     let out = std::env::temp_dir().join("evoview_ac1_sound_check.wav");
-    let mut fm = match Fmod::new_opts(game, Some(&out)) {
+    let fm = match Fmod::new_opts(game, Some(&out)) {
         Ok(f) => f,
         Err(e) => return eprintln!("{e}"),
     };
-    if let Err(e) = common_bank().and_then(|b| fm.load_extra(&b).map(|_| ())) {
+    if let Err(e) = common_bank().and_then(|b| fm.load_file(&b, false).map(|_| ())) {
         return eprintln!("{e}");
     }
     let (mut n, mut good, mut lent) = (0, 0, 0);
@@ -515,7 +736,7 @@ pub fn check(game: &Path, want: &str) {
         }
         n += 1;
         let r = find(&d).and_then(|f| {
-            let b = fm.load(&f.bank)?;
+            let b = fm.load_file(&f.bank, false)?;
             let mut bad = Vec::new();
             for e in ["engine_ext", "engine_int"] {
                 match f.ids.get(e).and_then(|id| fm.event_info(id)) {
@@ -584,7 +805,7 @@ mod tests {
             let d = root.join(name);
             std::fs::create_dir_all(d.join("sfx")).unwrap();
             if let Some((n, c)) = bank {
-                std::fs::write(d.join("sfx").join(n), [&b"RIFF"[..], &guid_bytes(&id(c)).unwrap()].concat()).unwrap();
+                std::fs::write(d.join("sfx").join(n), [&b"RIFF....FEV FMT \x02\0\0\0..LIST\x10\0\0\0"[..], &guid_bytes(&id(c)).unwrap(), b"SND \x04\0\0\0...."].concat()).unwrap();
             }
             if !guids.is_empty() {
                 std::fs::write(d.join("sfx/GUIDs.txt"), guids).unwrap();
