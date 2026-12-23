@@ -30,6 +30,20 @@
 - A script's torque on the wheels reaches four-wheel-drive cars: the T-180
   with shaft turbines drives.
 
+### AC1 cars' exhaust flames
+
+`src/ac1/flames.rs`, `src/fx.wgsl`, `src/particles.rs`.
+
+- An AC1 car had no flame at all. Its flames.ini and flame_presets.ini burn as
+  AC1 burns them: at the car's own pipes, with its own sprites, when it lets a
+  backfire off - a flame as long as there was time for fuel to gather, sooner
+  only a spit. CSP's flames on flat shifts, on the limiter and with anti-lag
+  ([EXHAUST_FLAMES]) come too, where the car asks for them. At night the road
+  behind lights up. 258 of the 399 cars here have them.
+- The T-180s' exhaust smoke is as thin as their script asks: a sixth of CSP's
+  default, blown 10 m behind the car. EVOVIEW_SCRIPT_SMOKE=k: k times thicker.
+- CSP's [AUDIO_VOLUME] counts for an AC1 car's events.
+
 ### AC1's kerbs, grass and knocks
 
 `src/ac1sound.rs`, `src/ac1/trackdata.rs`, `src/trackdrive.rs`.

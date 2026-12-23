@@ -149,6 +149,11 @@ impl Ini {
 }
 
 /// A `.lut`: `x|y` lines, sorted by x.
+/// The numbers of `1, 0.5, 2`.
+pub fn floats(v: &str) -> Vec<f32> {
+    v.split(',').filter_map(leading_f32).collect()
+}
+
 pub fn parse_lut(bytes: &[u8]) -> Vec<(f32, f32)> {
     let text = String::from_utf8_lossy(bytes);
     let mut out: Vec<(f32, f32)> = text.lines().filter_map(|l| {

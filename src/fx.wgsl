@@ -70,7 +70,7 @@ struct PMat {
     // forward / back ratio, w the sun's shadow factor
     smoke: vec4<f32>,
     // x sky, y the sky's shadow factor, z smoothstep depth fade, w a jet's
-    // flame (jet_puff)
+    // flame (jet_puff), 2 a textured one lit as a lamp
     smoke2: vec4<f32>,
     // x depth darkening distance (0 off), y its floor, zw camera fade min / max
     smoke3: vec4<f32>,
@@ -199,7 +199,7 @@ fn jet_puff(in: POut) -> vec4<f32> {
 }
 
 fn particle_colour(in: POut) -> vec4<f32> {
-    if (pmat.smoke2.w > 0.5) {
+    if (pmat.smoke2.w > 0.5 && pmat.smoke2.w < 1.5) {
         return jet_puff(in);
     }
     var col = pmat.base.rgb;
@@ -228,6 +228,9 @@ fn particle_colour(in: POut) -> vec4<f32> {
     let edge = min(in.uv, vec2<f32>(1.0) - in.uv);
     a = a * smoothstep(0.0, 0.12, min(edge.x, edge.y));
     col = col * in.tint;
+    if (pmat.smoke2.w > 1.5) {
+        col = col * select(1.0, camera.fx[63].w, camera.fx[63].w > 0.0);
+    }
     return vec4<f32>(col, clamp(a, 0.0, 1.0));
 }
 
