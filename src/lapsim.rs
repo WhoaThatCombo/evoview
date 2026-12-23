@@ -107,6 +107,9 @@ pub struct LiveWing {
     pub cl_gain: f32,
     pub cd_gain: f32,
     pub dpct: f32,
+    /// has_fan f18 (+0x294) with its fan_speed f19 (+0x290): lift from the
+    /// fan's speed instead of the car's, forces at a crawl too, none in reverse
+    pub fan: Option<f32>,
     /// damage_CL f16 / damage_CD f15 (+0x260 / +0x278), kept only when
     /// both have four entries (FUN_14266a400)
     pub dmg: Option<([f32; 4], [f32; 4])>,
@@ -216,10 +219,11 @@ impl LiveWing {
     ///        CL(AoA) cl_gain yaw factor (1 - dmg) GH_CL(h), along v x the
     ///        body's x (a fin: its y) times -1
     pub fn forces(&self, vb: Vec3, rho: f32, h: f32, angle: f32, drs: f32, zones: &[f32; 4], dmg_on: bool, cool: f32) -> (Vec3, Vec3) {
-        if vb.z.abs() <= 1.0 {
+        let slow = vb.z.abs() <= 1.0;
+        if if self.fan.is_some() { vb.z <= 0.0 } else { slow } {
             return (Vec3::ZERO, Vec3::ZERO);
         }
-        let deg = |a: f32| ((a as f64 / vb.z as f64).atan() * 57.29578018188477) as f32;
+        let deg = |a: f32| if slow { 0.0 } else { ((a as f64 / vb.z as f64).atan() * 57.29578018188477) as f32 };
         let (pitch, yaw) = (deg(vb.y), deg(vb.x));
         let aoa = drs * angle + if self.vertical { yaw } else { pitch };
         let v2 = vb.length_squared();
@@ -241,8 +245,14 @@ impl LiveWing {
         }
         // (+ the cooling of the wheel FUN_14253aba0 picks x drag_per_cool_transfer)
         let drag = -vh * (0.5 * v2 * cd * rho * self.area + cool * self.dpct);
-        let q = if self.vertical { vb.x * vb.x } else { vb.y * vb.y } + vb.z * vb.z;
-        let lift = -vh.cross(if self.vertical { Vec3::Y } else { Vec3::X }) * (0.5 * q * cl * rho * self.area);
+        let q = self.fan.map_or(if self.vertical { vb.x * vb.x } else { vb.y * vb.y } + vb.z * vb.z, |f| f * f);
+        let dir = match (slow, self.vertical) {
+            (true, true) => -Vec3::X,
+            (true, false) => Vec3::Y,
+            (false, true) => vh.cross(Vec3::Y),
+            (false, false) => vh.cross(Vec3::X),
+        };
+        let lift = -dir * (0.5 * q * cl * rho * self.area);
         (lift, drag)
     }
 
@@ -915,6 +925,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
         let (mut pos, mut cl, mut cd, mut ghl, mut ghd) = (Vec3::ZERO, String::new(), String::new(), String::new(), String::new());
         let (mut dcl, mut dcd) = (Vec::new(), Vec::new());
         let (mut yaw_gain, mut ctrl_raw) = (0.0f32, Vec::new());
+        let (mut has_fan, mut fan_speed) = (false, 0.0f32);
         fields(&d, 0, d.len(), |f, v| match f {
             1 => vertical = v.f32() != 0.0 || matches!(v, crate::proto::Val::Varint(1)),
             2 => name = text(&d, v.range().unwrap_or((0, 0))),
@@ -931,6 +942,8 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
             12 => cl_gain = v.f32(),
             13 => angle = v.f32(),
             14 => yaw_gain = v.f32(),
+            18 => has_fan = v.f32() != 0.0,
+            19 => fan_speed = v.f32(),
             20 => dpct = v.f32(),
             17 => if let Some((a, b)) = v.range() {
                 // WingControllerData {1 mode, 2 input, 3 filter, 4 up, 5 down, 6 lut}
@@ -1026,6 +1039,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
             cl_gain,
             cd_gain,
             dpct,
+            fan: has_fan.then_some(fan_speed),
             dmg: (dcl.len() == 4 && dcd.len() == 4).then(|| ([dcl[0], dcl[1], dcl[2], dcl[3]], [dcd[0], dcd[1], dcd[2], dcd[3]])),
             drs: drs_live,
         });
@@ -1246,9 +1260,24 @@ mod tests {
             cl_gain: 1.0,
             cd_gain: 1.0,
             dpct: 0.0,
+            fan: None,
             dmg: None,
             drs: None,
         }
+    }
+
+    /// A fan (FUN_14266b6f0 / FUN_14266b0a0): the same lift at any speed, at
+    /// a crawl too, and nothing while the car travels backwards.
+    #[test]
+    fn a_fan_presses_down_forwards_only() {
+        let w = LiveWing { fan: Some(10.0), ..wing(10.0, Vec::new()) };
+        let f = |z: f32| w.forces(Vec3::new(0.0, 0.0, z), 1.0, 0.0, 10.0, 1.0, &[0.0; 4], false, 0.0);
+        for z in [0.5, 5.0, 80.0] {
+            assert!((f(z).0 - Vec3::new(0.0, -50.0, 0.0)).length() < 1e-3, "{z}: {:?}", f(z).0);
+        }
+        assert_eq!((f(-5.0), f(-0.5)), ((Vec3::ZERO, Vec3::ZERO), (Vec3::ZERO, Vec3::ZERO)));
+        // a plain wing's turns over
+        assert!(wing(10.0, Vec::new()).forces(Vec3::new(0.0, 0.0, -5.0), 1.0, 0.0, 10.0, 1.0, &[0.0; 4], false, 0.0).0.y > 0.0);
     }
 
     #[test]

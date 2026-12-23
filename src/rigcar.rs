@@ -3114,7 +3114,11 @@ impl RigCar {
         // close the left clutch for + steer: torque to the outer wheel
         let ss = if ctrl_steer_old() { 1.0 } else { -1.0 };
         i[5] = ss * if self.max_steer > 0.0 { self.steer / self.max_steer } else { 0.0 };
-        i[6] = self.speed() * 3.6;
+        // the car's speed whatever way it goes: car+0x8d94 = |v|, set in the
+        // car step (20261209 0x14247c0da), read by the getter 0x142467ec0.
+        // (Its forward part, as before, fell to 0 in a slide: active aero
+        // and rear steer went to their standstill settings)
+        i[6] = self.v.length() * 3.6;
         i[7] = self.gear as f32;
         i[10] = (sa(0) + sa(1)) * 0.5;
         i[11] = (sa(2) + sa(3)) * 0.5;

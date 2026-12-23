@@ -2,6 +2,17 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Active aero and rear steer in a slide
+
+`src/rigcar.rs`, `src/lapsim.rs`.
+
+- The dynamic controllers' speed is the car's whole speed, as in the game
+  (car+0x8d94 = |v|), not its forward part: sideways, active wings and the
+  rear steer went to their standstill settings.
+- The game's fan wings (WingData has_fan / fan_speed): lift from the fan's
+  speed, forces at a crawl, none in reverse. No stock car has one; converted
+  cars with ground suction do.
+
 ### Cockpits of mods
 
 `src/ac1/car.rs`, `src/ac1/texture.rs`, `src/load.rs`.
