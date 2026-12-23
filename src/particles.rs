@@ -42,6 +42,133 @@ pub struct CarIn {
     pub rpm: f32,
 }
 
+/// A jet's flame as it stands this frame, in the world (carfx.rs `jets`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Jet {
+    pub pos: glam::Vec3,
+    /// how the gas streams away from the car, m/s
+    pub vel: glam::Vec3,
+    /// CSP's particle size and how much was emitted (0..~1.1)
+    pub size: f32,
+    pub amount: f32,
+    /// linear light, x how bright
+    pub color: glam::Vec3,
+}
+
+/// The emitter defs of a car's graphics script: its jets' flame and a puff
+/// per smoke emitter. The flame is not simulated: `Jet::puffs`.
+pub const JET_DEF: &str = "csp/jet";
+const SMOKE_DEF: &str = "csp/smoke";
+
+pub fn script_emitters(fx: &mut CarFx, smokes: &[crate::carfx::SmokeDef]) {
+    use crate::fxdata::{Curve, CurveParam, ParticleMat};
+    let mat = ParticleMat { cols: 1.0, rows: 1.0, basecolor: [1.0; 4], ..Default::default() };
+    fx.emitter_defs.push(EmitterDef {
+        path: JET_DEF.into(),
+        material: ParticleMat { additive: true, jet: true, emissive: 1.0 / crate::fxgpu::FLAME_GAIN, depth_fade: 0.1, ..mat.clone() },
+        ..Default::default()
+    });
+    for (i, s) in smokes.iter().enumerate() {
+        let life = s.life.clamp(0.1, 30.0);
+        let size = s.size.clamp(0.01, 10.0);
+        let c = s.color.map(|x| x.clamp(0.0, 1.0));
+        fx.emitter_defs.push(EmitterDef {
+            path: format!("{SMOKE_DEF}{i}"),
+            lifetime: [life * 0.7, life],
+            scale: [size, size * 1.3],
+            roll_speed: [-20.0, 20.0],
+            axis_spread: 0.08 * s.spread.clamp(0.0, 10.0),
+            alpha: [(s.alpha * s.thickness).clamp(0.001, 1.0); 2],
+            // ⚠ CSP's numbers have no unit: a growK of 1 as 10 cm more a second
+            scale_life: CurveParam { enable: true, end_range: [size + 0.1 * s.grow.clamp(0.0, 20.0) * life; 2], absolute: true, ..Default::default() },
+            alpha_life: CurveParam { enable: true, curve: vec![Curve(vec![(0.0, if s.fade_in { 0.0 } else { 1.0 }), (0.04, 1.0), (1.0, 0.0)])], ..Default::default() },
+            tint: c.map(|x| x.max(0.001)),
+            capacity: 300,
+            drag: 3.0,
+            rise: s.rise.clamp(-5.0, 5.0),
+            material: mat.clone(),
+            ..Default::default()
+        });
+    }
+}
+
+impl Jet {
+    /// Its radius at the nozzle, its length (m) and how many puffs draw it.
+    fn shape(&self) -> Option<(f32, f32, usize)> {
+        let (a, speed) = (self.amount.min(3.0), self.vel.length());
+        if a < 0.01 || self.size < 0.01 || speed < 0.01 {
+            return None;
+        }
+        let r0 = 0.055 * self.size * (0.6 + 0.4 * a.min(1.0));
+        let len = speed * (0.05 + 0.08 * a) + 0.32 * self.size * a;
+        Some((r0, len, (len / (0.3 * r0)).clamp(10.0, 44.0) as usize))
+    }
+
+    /// Puffs a second down the flame.
+    fn flow_rate(&self) -> f32 {
+        self.shape().map_or(0.0, |(_, len, n)| (6.0 + self.vel.length() * 0.4) / len * n as f32)
+    }
+
+    /// The flame as a row of puffs along its axis, from the nozzle to the
+    /// tip, streaming (`flow`, puffs gone by): it is as long and as steady at 300 km/h
+    /// and 40 frames a second as at a stand, which particles let go one a
+    /// frame are not.
+    /// ⚠ Its length, width and brightness from CSP's numbers are guesses:
+    /// the particles' life and what a size means are not documented.
+    pub fn puffs(&self, flow: f32, out: &mut Vec<Instance>) {
+        let Some((r0, len, n)) = self.shape() else { return };
+        let (a, dir) = (self.amount.min(3.0), self.vel.normalize());
+        let side = dir.cross(glam::Vec3::Y).normalize_or(glam::Vec3::X);
+        let up = side.cross(dir);
+        // (one enters and one leaves unseen)
+        let (k0, phase) = (flow.floor(), flow.fract());
+        for i in 0..n {
+            let t = (i as f32 + phase) / n as f32;
+            // the same puff all the way down
+            let id = (i as f32 - k0).rem_euclid(4096.0);
+            let wob = |s: f32| ((id * s).sin() * 43758.547).fract();
+            let wide = r0 * (1.0 - 0.8 * t) * (0.8 + 0.2 * (t * 12.0).min(1.0));
+            let shake = 0.35 * t * wide;
+            let p = self.pos + dir * (t * len) + side * (wob(12.9898) * shake) + up * (wob(78.233) * shake);
+            // the standing shock diamonds of a full afterburner
+            let diamonds = 1.0 + 0.45 * smoothstep(0.55, 1.0, a) * (1.0 - t) * (std::f32::consts::TAU * t * len / (3.2 * r0)).cos();
+            // (puffs overlap: the light per metre stays whatever their number)
+            let k = (t * 10.0).min(1.0) * (1.0 - t).powf(1.4) * diamonds * (len / n as f32) / wide.max(1e-3);
+            let c = self.color * (k * JET_LIGHT);
+            // the tail burns cooler
+            let c = c * glam::Vec3::new(1.0, 1.0 - 0.25 * t, 1.0 - 0.45 * t);
+            out.push(Instance {
+                pos_size: [p.x, p.y, p.z, wide * 1.6],
+                misc: [id * 2.399, t, 1.0, 0.0],
+                tint: [c.x, c.y, c.z, 1.0],
+                vel: [0.0; 4],
+            });
+        }
+    }
+}
+
+/// The light a car's jets throw on the road, as track.wgsl `beam_light` takes
+/// it: place + 1, colour + 1 (not a headlight). ⚠ By eye.
+pub fn jets_light(jets: &[Jet]) -> Option<[[f32; 4]; 2]> {
+    let (mut p, mut c, mut n) = (glam::Vec3::ZERO, glam::Vec3::ZERO, 0.0f32);
+    for (j, s) in jets.iter().filter_map(|j| Some((j, j.shape()?))) {
+        p += j.pos + j.vel.normalize() * (s.1 * 0.3);
+        c += j.color;
+        n += 1.0;
+    }
+    if n == 0.0 {
+        return None;
+    }
+    let (p, c) = (p / n, c * JET_ROAD);
+    Some([[p.x, p.y, p.z, 1.0], [c.x, c.y, c.z, 1.0]])
+}
+
+const JET_ROAD: f32 = 1.5;
+
+/// ⚠ A flame's light per unit of amount, in the lamps' units (lights.rs: a lit
+/// brake lamp ~30), by eye.
+const JET_LIGHT: f32 = 16.0;
+
 impl CarIn {
     pub fn at(xf: glam::Mat4, smoke: f32) -> CarIn {
         CarIn { xf, vel: glam::Vec3::ZERO, smoke, wheels: [([0.0; 3], 0.0, 0.0); 4], wet: 0.0,
@@ -102,6 +229,13 @@ pub struct Sim {
     /// the cars emitting. Empty = one car at the origin driven by FxState
     /// (showroom / driven car).
     pub cars: Vec<CarIn>,
+    /// the player's jets this frame, and the smoke its script lets go: (def,
+    /// place, velocity in the world, how much)
+    pub jets: Vec<Jet>,
+    pub script_smoke: Vec<(usize, glam::Vec3, glam::Vec3, f32)>,
+    script_carry: f32,
+    /// per jet: how many puffs have gone down it
+    jet_flow: Vec<f32>,
     /// live particles per emitter def, kept by step / spawn_at (counting
     /// them per spawn was O(particles) each - with a field of AI cars
     /// smoking, thousands of spawns a frame)
@@ -114,6 +248,7 @@ impl Default for Sim {
     fn default() -> Self {
         Self { parts: Vec::new(), carry: Vec::new(), rng: 0x9E3779B97F4A7C15, bursts: Vec::new(),
                last_backfire_age: -1.0, prev_throttle: Vec::new(), cars: Vec::new(),
+               jets: Vec::new(), script_smoke: Vec::new(), script_carry: 0.0, jet_flow: Vec::new(),
                counts: Vec::new(), more: 1.0 }
     }
 }
@@ -391,9 +526,21 @@ impl Sim {
             }
         }
         }
+        self.jet_flow.resize(self.jets.len(), 0.0);
+        for (f, j) in self.jet_flow.iter_mut().zip(&self.jets) {
+            *f = (*f + j.flow_rate() * dt) % 4096.0;
+        }
+        self.emit_script(fx, dt);
         // ---- integrate ----
         for p in &mut self.parts {
             let g = fx.emitter_defs[p.def].gravity;
+            let (drag, rise) = (fx.emitter_defs[p.def].drag, fx.emitter_defs[p.def].rise);
+            if drag > 0.0 {
+                let k = (drag * dt).min(1.0);
+                for (v, to) in p.vel.iter_mut().zip([0.0, rise, 0.0]) {
+                    *v += (to - *v) * k;
+                }
+            }
             p.vel[0] += g[0] * dt;
             p.vel[1] += g[1] * dt;
             p.vel[2] += g[2] * dt;
@@ -417,9 +564,43 @@ impl Sim {
         self.parts.retain(|p| p.age < p.life);
     }
 
+    /// The smoke a car's graphics script emitted this frame (carfx.rs).
+    /// ⚠ CSP's `amount` as the share of a puff each 60th of a second.
+    fn emit_script(&mut self, fx: &CarFx, dt: f32) {
+        let Some(first) = fx.emitter_defs.iter().position(|d| d.path.starts_with(SMOKE_DEF)) else { return };
+        for (def, at, vel, amount) in std::mem::take(&mut self.script_smoke) {
+            let di = first + def;
+            let Some(d) = fx.emitter_defs.get(di).cloned() else { continue };
+            self.script_carry += amount.clamp(0.0, 4.0) * 60.0 * dt;
+            while self.script_carry >= 1.0 {
+                self.script_carry -= 1.0;
+                if self.counts.get(di).map_or(true, |c| *c >= d.capacity as usize) {
+                    continue;
+                }
+                self.counts[di] += 1;
+                let sp = vel.length() * d.axis_spread;
+                let off = glam::Vec3::new(self.rand() - 0.5, self.rand() - 0.5, self.rand() - 0.5) * sp;
+                let pos = at + vel * (self.rand() * dt);
+                let (life, size0) = (self.range(d.lifetime), self.range(d.scale));
+                let (size_end, roll, roll_speed) = (self.range(d.scale_life.end_range), self.rand() * std::f32::consts::TAU, self.range(d.roll_speed).to_radians());
+                self.parts.push(Particle {
+                    pos: pos.into(), vel: (vel + off).into(), age: 0.0, life, size0, size_end, alpha_end: 0.0, roll, roll_speed,
+                    strength: 1.0, def: di, floor: f32::MIN, settle: false, carried: [0.0; 3],
+                });
+            }
+        }
+    }
+
     /// Live particles of emitter def `di`, back to front from `eye`.
     pub fn instances(&self, fx: &CarFx, di: usize, eye: [f32; 3]) -> Vec<Instance> {
         let def = &fx.emitter_defs[di];
+        if def.material.jet {
+            let mut v = Vec::new();
+            for (j, f) in self.jets.iter().zip(&self.jet_flow) {
+                j.puffs(*f, &mut v);
+            }
+            return v;
+        }
         // streak: ~60 ms of the spark's own flight (a camera's smear)
         let streak = if def.path.to_lowercase().contains("spark") { 0.06 } else { 0.0 };
         let mut v: Vec<(f32, Instance)> = self.parts.iter().filter(|p| p.def == di).map(|p| {
@@ -493,4 +674,53 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 
 fn fx_off(ty: u32) -> bool {
     crate::envc::var("EVOVIEW_FX_OFF").map_or(false, |v| v.split(',').any(|x| x.trim().parse::<u32>().ok() == Some(ty)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec3;
+
+    #[test]
+    fn a_jet_burns_steadily_behind_the_nozzle() {
+        let j = Jet { pos: Vec3::new(0.0, 0.5, -2.0), vel: Vec3::new(0.0, 0.0, -20.0), size: 3.2, amount: 0.6, color: Vec3::ONE };
+        let sum = |j: &Jet, flow: f32| {
+            let mut v = Vec::new();
+            j.puffs(flow, &mut v);
+            assert!(!v.is_empty() && v.len() <= 44 && v.iter().all(|p| p.pos_size.iter().chain(&p.tint).chain(&p.misc).all(|x| x.is_finite())));
+            // all of it behind the nozzle, narrowing
+            assert!(v.iter().all(|p| p.pos_size[2] <= -1.99) && v[0].pos_size[3] > v[v.len() - 1].pos_size[3]);
+            (v.iter().map(|p| p.tint[0] * p.pos_size[3].powi(2)).sum::<f32>(), v.iter().map(|p| -2.0 - p.pos_size[2]).fold(0.0, f32::max))
+        };
+        // as bright and as long whichever puffs are on their way
+        let (a, long) = sum(&j, 0.0);
+        for f in [0.3, 0.7, 12.2, 4095.9] {
+            let (b, l) = sum(&j, f);
+            assert!((b / a - 1.0).abs() < 0.12 && (l / long - 1.0).abs() < 0.12, "{f}: {b} {a}, {l} {long}");
+        }
+        // the afterburner on top: longer and brighter
+        let (b, l) = sum(&Jet { amount: 1.1, color: Vec3::ONE * 2.0, ..j }, 0.0);
+        assert!(b > 1.5 * a && l > 1.2 * long);
+        let mut none = Vec::new();
+        Jet { amount: 0.0, ..j }.puffs(0.0, &mut none);
+        Jet { vel: Vec3::ZERO, ..j }.puffs(0.0, &mut none);
+        assert!(none.is_empty() && jets_light(&[Jet::default()]).is_none() && jets_light(&[j]).unwrap()[1][3] == 1.0);
+    }
+
+    #[test]
+    fn a_script_s_smoke_slows_rises_and_goes() {
+        let mut fx = CarFx::default();
+        script_emitters(&mut fx, &[crate::carfx::SmokeDef { color: [0.3; 3], alpha: 0.08, thickness: 1.0, life: 2.0, size: 0.1, spread: 1.0, grow: 3.0, rise: 0.5, fade_in: true }]);
+        let (mut s, st) = (Sim::default(), FxState::default());
+        for _ in 0..60 {
+            s.script_smoke = vec![(0, Vec3::ZERO, Vec3::new(0.0, 0.0, -30.0), 0.2), (9, Vec3::ZERO, Vec3::ZERO, 1.0)];
+            s.step(&fx, &st, 1.0 / 60.0);
+        }
+        assert!((8..=16).contains(&s.parts.len()), "{}", s.parts.len());
+        for _ in 0..50 { s.step(&fx, &st, 1.0 / 60.0); }
+        assert!(s.parts.iter().all(|p| p.vel[2] > -4.0 && p.vel[1] > 0.3 && p.pos[2] > -14.0));
+        assert!(!s.instances(&fx, 1, [0.0; 3]).is_empty());
+        for _ in 0..150 { s.step(&fx, &st, 1.0 / 60.0); }
+        assert!(s.parts.is_empty());
+    }
 }

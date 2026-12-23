@@ -498,6 +498,10 @@ pub struct EmitterDef {
     pub tint_life: CurveParam,
     pub pps_strength: Vec<Curve>,
     pub alpha_strength: Vec<Curve>,
+    /// air drag 1/s, and the speed it rises with once slow, m/s (a CSP
+    /// script's smoke, particles.rs `script_emitters`)
+    pub drag: f32,
+    pub rise: f32,
     /// material of the particle mesh
     pub material: ParticleMat,
 }
@@ -537,6 +541,8 @@ pub struct ParticleMat {
     pub depth_fade: f32,
     /// the game's Smoke shader (0353f8c0 / 034b88f0): its own numbers
     pub smoke: Option<SmokeLook>,
+    /// a jet's flame, drawn without a texture (fx.wgsl jet_puff)
+    pub jet: bool,
 }
 
 /// What the game's Smoke shader reads of its material (tyre smoke, dust, the
@@ -1116,6 +1122,8 @@ pub struct CarFx {
     pub dash: Vec<crate::dash::Page>,
     /// an AC1 car's LEDs (ac1/instruments.rs), by Class::Ac1Led index
     pub ac1_leds: Vec<crate::ac1::instruments::LedDef>,
+    /// an AC1 car's CSP graphics script (carfx.rs)
+    pub script: Option<std::sync::Arc<crate::carfx::Source>>,
     /// what could not be resolved, for --check
     pub problems: Vec<String>,
     /// material texture slots the loader could not resolve ("material:slot")

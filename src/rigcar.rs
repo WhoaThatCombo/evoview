@@ -1804,7 +1804,10 @@ impl RigCar {
             final_drive: if p.final_drive > 0.0 { p.final_drive } else { 3.9 },
             idle: p.idle_rpm.max(500.0),
             idle_start: idle_start_rpm(p),
-            minimum: p.idle_rpm.max(0.0),
+            // (AC1's engine cannot stall: under MINIMUM it always pushes,
+            // cardata's coast hump. EVO's rule killed three stock cars on
+            // the spot, their high idle dragged down by the clutch's bite)
+            minimum: if p.ac1.is_some() { -1.0 } else { p.idle_rpm.max(0.0) },
             limiter: p.limiter_rpm.max(3000.0),
             pmax: p.max_power(),
             eng_phase: 0.0,
@@ -2379,28 +2382,25 @@ impl RigCar {
         self.v.dot(self.forward())
     }
 
-    /// A 3 ms step of the car's CSP physics script (carscript.rs): the car's
-    /// state in, its forces into this step's held ones (`aero_hold`), its
-    /// wheel torques and steering kept for the substeps.
-    fn script_step(&mut self, ground: &Ground) {
-        let Some(mut sc) = self.script.take() else { return };
+    /// AC's wheels LF RF LR RR in our order
+    const AC: [usize; 4] = [1, 0, 3, 2];
+
+    /// The car as a CSP script sees it (carscript.rs): `offset` the model's
+    /// origin from the CG, `steers` a car whose script turns its wheels,
+    /// `ground` the road under it as a plane.
+    pub fn csp_state(&self, offset: [f32; 3], steers: bool, ground: Option<([f32; 3], f32)>) -> crate::carscript::State {
         let r = self.rot();
         let (side, up, look) = (r * Vec3::X, r * Vec3::Y, r * Vec3::Z);
         let rt = r.transpose();
-        // the ground under the car, as a plane (jump jacks, ride height)
-        let g = ground.probe(self.cg.x, self.cg.z, self.cg.y + 0.5)
-            .map(|h| (h.n.to_array(), h.n.dot(Vec3::new(self.cg.x, h.y, self.cg.z))));
-        // AC's wheels LF RF LR RR are our 1 0 3 2
-        const AC: [usize; 4] = [1, 0, 3, 2];
-        let st = crate::carscript::State {
+        crate::carscript::State {
             gas: self.thr,
             brake: self.brk,
             clutch: 1.0 - self.script_pedal,
             handbrake: self.hb,
-            steer: if sc.steers() { -self.script_steer } else if self.max_steer > 0.0 { -self.steer / self.max_steer } else { 0.0 },
+            steer: if steers { -self.script_steer } else if self.max_steer > 0.0 { -self.steer / self.max_steer } else { 0.0 },
             rpm: self.rpm,
             gear: self.gear,
-            pos: (self.cg + r * Vec3::from(sc.offset())).to_array(),
+            pos: (self.cg + r * Vec3::from(offset)).to_array(),
             side: side.to_array(),
             up: up.to_array(),
             look: look.to_array(),
@@ -2408,18 +2408,30 @@ impl RigCar {
             v_world: self.v.to_array(),
             w_local: (rt * self.w).to_array(),
             g: (rt * (self.acc_prev + Vec3::Y * G) / G).to_array(),
-            ground: g,
-            wheels: AC.map(|k| {
+            ground,
+            wheels: Self::AC.map(|k| {
                 let c = &self.c[k];
                 if c.on_ground { [c.omega, c.alpha, c.nd, c.fz, c.t_ground, -c.fx] } else { [c.omega, 0.0, 0.0, 0.0, 0.0, 0.0] }
             }),
-        };
+        }
+    }
+
+    /// A 3 ms step of the car's CSP physics script (carscript.rs): the car's
+    /// state in, its forces into this step's held ones (`aero_hold`), its
+    /// wheel torques and steering kept for the substeps.
+    fn script_step(&mut self, ground: &Ground) {
+        let Some(mut sc) = self.script.take() else { return };
+        let r = self.rot();
+        // the ground under the car, as a plane (jump jacks, ride height)
+        let g = ground.probe(self.cg.x, self.cg.z, self.cg.y + 0.5)
+            .map(|h| (h.n.to_array(), h.n.dot(Vec3::new(self.cg.x, h.y, self.cg.z))));
+        let st = self.csp_state(sc.offset(), sc.steers(), g);
         match sc.step(&st, &self.script_keys, DT) {
             Ok(()) => {
                 let p = &sc.push;
                 self.aero_hold[0].0 += r * Vec3::from(p.f);
                 self.aero_hold[0].1 += r * Vec3::from(p.m);
-                for (i, k) in AC.into_iter().enumerate() {
+                for (i, k) in Self::AC.into_iter().enumerate() {
                     self.script_tq[k] = p.wheel[i];
                 }
                 self.script_yaw = p.angles.map(|a| [-a[1], -a[0], -a[3], -a[2]]);
@@ -2843,10 +2855,14 @@ impl RigCar {
             // hair under the road speed and it sat in 1st. (A slipping
             // clutch's revs say nothing: the T-180s hunted 1 - 2 - 1 on them)
             let revs = self.phys.source.starts_with("ac1:") && self.rpm > up * 0.98
-                && (self.driven_omega() * ratio * 60.0 / std::f32::consts::TAU / self.rpm.max(1.0) - 1.0).abs() < 0.08;
+                && (self.driven_omega() * ratio * 60.0 / std::f32::consts::TAU / self.rpm.max(1.0) - 1.0).abs() < 0.08
+                // (nor into a gear the road is far too slow for: an F1 car
+                // spinning its wheels was in 8th at 80 km/h)
+                && self.gears.get(self.gear as usize).is_some_and(|n| v > to_v(up) * 0.35 * self.gears[self.gear as usize - 1] / n.max(1e-3));
             if gi < n - 1 && gas > 0.2 && !oversteering && self.cut_left <= 0.0 && (to_v(up) < v && !spin || revs && v > 5.0) {
                 self.request(self.gear + 1);
                 if self.shift.is_some() {
+                    self.auto_up_t = self.t;
                     went_up = true;
                     if self.gb.cut_time == 0.0 {
                         self.cut_left = self.gb.as_gas_cut;
@@ -2855,7 +2871,12 @@ impl RigCar {
             }
             if !went_up && gi >= 3 && clutch > 0.85 && !oversteering && self.cut_left <= 0.0 {
                 let down = ((self.gears[self.gear as usize - 1] / self.gears[self.gear as usize - 2]) * up - self.gb.as_margin) as i32 as f32;
-                if v < to_v(down) {
+                // (AC1's box goes down by the engine's revs: by the road's
+                // alone, cars that spin their tyres in 2nd - the drift cars -
+                // went 1-2-1 at 35 km/h for good. And not in the second after
+                // going up on the gas: the clutch is still biting)
+                let ac1_holds = self.phys.source.starts_with("ac1:") && gas > 0.5 && (self.rpm > down || self.t - self.auto_up_t < 1.0);
+                if v < to_v(down) && !ac1_holds {
                     self.request(self.gear - 1);
                 }
             }
@@ -3263,6 +3284,11 @@ impl RigCar {
         // the shares sum to 1: the drive-weighted mean wheel speed
         let s = self.driven();
         (0..4).map(|k| self.c[k].omega * s[k]).sum::<f32>()
+    }
+
+    /// What holds the engine back, in a few words (the library sweep's log).
+    pub fn engine_note(&self) -> String {
+        format!("gas {:.2} engine {:.2} tc {:.2} cut {:.2} limiter {:?} boost {:.2}", self.thr, self.thr_state, self.tc_mult, self.cut_left, self.lim_cut, self.turbo_boost)
     }
 
     /// The engine's 3 ms state (FUN_14262e920): the map's response to the
@@ -9081,7 +9107,8 @@ impl RigCar {
         // ---- the clutches (FUN_1422e99a0), one after the other as the
         // game: last step's torque goes on, then the next is worked out
         // from the speeds as they stand
-        let mut tau: [f64; 4] = std::array::from_fn(|k| spin[k].tau as f64);
+        // (and a car's script on its wheels: the T-180 Fumee's shaft turbines)
+        let mut tau: [f64; 4] = std::array::from_fn(|k| (spin[k].tau + self.script_tq[k]) as f64);
         let mut t_root = t_axle as f64;
         if let Some(prim) = prim {
             let inp = self.ctrl_inputs();

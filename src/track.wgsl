@@ -1307,6 +1307,7 @@ fn lamp_falloff(d2: f32, rad: f32, e: f32) -> f32 {
 /// 600 m, cone 20..50 degrees. Diffuse only, no shadows.
 fn beam_light(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
     var out = 0.0;
+    var jet = vec3<f32>(0.0);
     for (var i = 0u; i < 10u; i = i + 1u) {
         let b = frame.beams[i * 2u];
         if (b.w <= 0.0) {
@@ -1319,13 +1320,18 @@ fn beam_light(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
         }
         let l = d * inverseSqrt(max(d2, 1e-4));
         let nol = dot(n, l);
+        // a car's jet (particles.rs jets_light): a flame's colour all round
+        if (frame.beams[i * 2u + 1u].w > 0.5) {
+            jet = frame.beams[i * 2u + 1u].xyz * max(nol, 0.0) / (d2 + 0.3);
+            continue;
+        }
         let cone = clamp((dot(-l, frame.beams[i * 2u + 1u].xyz) - 0.642788) * 3.3681, 0.0, 1.0);
         if (nol <= 0.0 || cone <= 0.0) {
             continue;
         }
         out += b.w * cone * cone * nol * lamp_falloff(d2, 300.0, 1.2);
     }
-    return albedo / PI * vec3<f32>(1.8841, 2.0690, 1.6372) * out;
+    return albedo / PI * (vec3<f32>(1.8841, 2.0690, 1.6372) * out + jet);
 }
 
 /// The track's own lamps near `p` (LightData point / spot). Radiance is

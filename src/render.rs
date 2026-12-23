@@ -2813,6 +2813,15 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut chat_input: Option<String> = None;
     let mut pedals = (0.0f32, 0.0f32, None::<f32>, 0.0f32);
 
+    // a scripted AC1 car's graphics script (carfx.rs); the sound it
+    // makes is part of the car's (ac1sound.rs)
+    let mut car_gfx = opts.track_drive.as_ref().and(car.fx.as_ref()).and_then(|f| f.script.as_ref()).and_then(|s| match crate::carfx::CarFx::new(s) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            println!("car graphics script: {e}");
+            None
+        }
+    });
     // The driven car's sound (carsound.rs): the game's FMOD with every bank
     // the car's events use, fed by the drive model. --no-sound / M mute.
     // FMOD and the car's banks load on a thread (~0.7 s): the first frames
@@ -2843,8 +2852,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
             let evs = car.fx.as_ref().map_or(Vec::new(), |f| f.actor.audio_events.clone());
             let bf = car.fx.as_ref().and_then(|f| f.backfire.clone());
             let (pkg, model, track) = (pkg.clone(), td.slot.model.clone(), opts.track_id.clone());
+            let script = car_gfx.as_ref().map(|g| g.events.clone());
+            // EVOVIEW_SND_WAV=<file>: into that file, unheard, in a bench run too
+            let wav = crate::envc::var_os("EVOVIEW_SND_WAV").map(std::path::PathBuf::from);
             std::thread::Builder::new().name("car sound".into()).spawn(move || {
-                SendSnd(crate::perf::time("init: car sound", || crate::carsound::CarSound::new(&pkg, &model, &evs, None)).map(|mut s| {
+                SendSnd(crate::perf::time("init: car sound", || crate::carsound::CarSound::new(&pkg, &model, &evs, script.as_deref(), wav.as_deref())).map(|mut s| {
                     // the track's sound zones, the backfire's state machine
                     if let Some(t) = track.as_deref() {
                         s.set_track(&pkg, t);
@@ -2856,6 +2868,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         }
         _ => None,
     };
+
+    let mut jet_light: Option<[[f32; 4]; 2]> = None;
 
     let mut dragging = false;
     let mut last_pos: Option<(f64, f64)> = None;
@@ -4645,7 +4659,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // left / right arrow that way, and - a wheel or a pad
                             // driving - with up / down the front or the rear
                             if td.rig.as_ref().is_some_and(|(rc, _)| rc.script.is_some()) {
-                                c.script.burner = held.contains(&KeyCode::KeyT);
+                                c.script = crate::carscript::env_keys();
+                                c.script.burner |= held.contains(&KeyCode::KeyT);
                                 if held.contains(&KeyCode::KeyJ) {
                                     let free = wi.is_some() || pad_drives;
                                     let s = &mut c.script;
@@ -4791,6 +4806,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     d.rest();
                                 }
                                 c = d.controls(td, dt);
+                                c.script = crate::carscript::env_keys();
                             }
                             // held on the grid until the lights go out
                             if let Some(r) = opts.race.as_ref() {
@@ -5275,6 +5291,32 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             for (k, m) in wm.iter().enumerate() {
                                 cin.wheels[k].0 = inv.transform_point3(m.w_axis.truncate()).into();
                             }
+                            // a scripted car's jet: its graphics script says what of
+                            // it is seen and heard this frame (carfx.rs)
+                            // (paused, it stands as it was)
+                            if !pause.freezes() {
+                                fxg.sim.jets.clear();
+                                jet_light = None;
+                            }
+                            if let (Some(g), Some((rc, _)), false) = (car_gfx.as_mut(), td.rig.as_ref(), pause.freezes()) {
+                                let _t = crate::bench::cpu("car fx script");
+                                let (off, steers, inputs) = rc.script.as_ref().map_or(([0.0; 3], false, [0.0; 24]), |s| (s.offset(), s.steers(), s.push.inputs));
+                                let st = rc.csp_state(off, steers, None);
+                                match g.step(&st, &inputs, &rc.script_keys, fxst.lights > 1, dt) {
+                                    Ok(()) => {
+                                        fxg.sim.jets = g.jets(b, st.v_local);
+                                        jet_light = crate::particles::jets_light(&fxg.sim.jets);
+                                        let m = b * g.turn();
+                                        fxg.sim.script_smoke = g.frame.smokes.iter().map(|s| (s.def,
+                                            m.transform_point3(Vec3::from(s.pos) - Vec3::from(st.v_local) * 0.01),
+                                            m.transform_vector3(s.vel.into()).clamp_length_max(30.0), s.amount)).collect();
+                                    }
+                                    Err(e) => {
+                                        println!("car graphics script stopped: {e} - the car goes on without it");
+                                        car_gfx = None;
+                                    }
+                                }
+                            }
                             fxg.sim.cars = vec![cin];
                             fxg.sim.cars.extend(ai_smokers);
                             let row = |m: glam::Mat4| -> Vec<f32> {
@@ -5583,7 +5625,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         if car_snd_job.as_ref().map_or(false, |j| j.is_finished()) {
                             match car_snd_job.take().map(|j| j.join()) {
                                 Some(Ok(SendSnd(Ok(mut s)))) => {
-                                    s.muted = std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--drive-test");
+                                    s.muted = crate::envc::var_os("EVOVIEW_SND_WAV").is_none()
+                                        && std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--drive-test");
                                     // a quarter of full scale by default (EVOVIEW_VOLUME 0..1)
                                     s.volume = crate::envc::var("EVOVIEW_VOLUME").ok().and_then(|v| v.parse().ok()).unwrap_or(0.25);
                                     car_snd = Some(s);
@@ -5623,6 +5666,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let _t = crate::bench::cpu("car sound");
                             s.contacts_from(td);
                             s.reflections_from(td);
+                            let g = car_gfx.as_ref();
+                            s.script(g, g.map_or(glam::Mat4::IDENTITY, |g| td.matrices().0 * g.turn()), td.vel().to_array(), f.onboard);
                             s.update(&f, dt);
                         }
                         // A follow camera overrides the fly camera rather than
@@ -5887,6 +5932,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             };
                         }
                         cam_u.fx = crate::lights::fx_block(car_fx.as_deref(), &fxst, opts.start_fly);
+                        if let Some(g) = car_gfx.as_ref() {
+                            crate::lights::script_glow(&mut cam_u.fx, &g.frame.glow);
+                        }
                         crate::grade::follow_sky(&queue, &materials.lut_tex, &mut materials.lut_grade);
                         if let (Some(t), Some(td)) = (track.as_ref(), opts.track_drive.as_ref()) {
                             // the track's lamps on the car, the car's headlights on the track
@@ -5895,6 +5943,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             crate::lights::track_spots(&mut cam_u.fx, &t.lamp_list, m.transform_point3(Vec3::Y * 0.6), night, crate::track::lamp_k());
                             let mut b = crate::track::BEAMS.lock().unwrap();
                             crate::lights::head_beams(car_fx.as_deref(), &fxst, m, &mut b[..2 * crate::track::PLAYER_BEAMS]);
+                            // the jet lights the road behind it (the last beam:
+                            // free roam's farthest traffic car goes without)
+                            if car_gfx.is_some() {
+                                let n = b.len();
+                                if jet_light.is_some() || b[n - 1][3] > 0.5 {
+                                    b[n - 2..].copy_from_slice(&jet_light.unwrap_or_default());
+                                }
+                            }
                         }
                         if opts.race.is_some() || opts.playback.is_some() {
                             // the AI's (and replay cars') lamps: lit at night and in the rain (the
@@ -6152,7 +6208,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     let evs = pb.slots.iter().find(|s| s.cars.contains(&ci)).map_or(Vec::new(), |s| s.audio.clone());
                                     let (pkg, m) = (pkg.clone(), want.clone());
                                     if let Ok(h) = std::thread::Builder::new().name("replay sound".into())
-                                        .spawn(move || SendSnd(crate::carsound::CarSound::new(&pkg, &m, &evs, None))) {
+                                        .spawn(move || SendSnd(crate::carsound::CarSound::new(&pkg, &m, &evs, None, None))) {
                                         rep_snd_job = Some((want.clone(), h));
                                     }
                                 }

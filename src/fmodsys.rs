@@ -46,6 +46,14 @@ fn lh(v: [f32; 3]) -> [f32; 3] {
     [v[0], v[1], -v[2]]
 }
 
+/// FMOD drops the whole placement when `up` is not square to `fwd` (a chase
+/// camera on a slope with a plain up was left at the origin: silence).
+fn attr3(pos: [f32; 3], vel: [f32; 3], fwd: [f32; 3], up: [f32; 3]) -> Attr3 {
+    let (f, u) = (glam::Vec3::from(fwd), glam::Vec3::from(up));
+    let up = if f.dot(u).abs() > 1e-3 { (u - f * f.dot(u)).normalize_or(u).to_array() } else { up };
+    Attr3 { pos: lh(pos), vel: lh(vel), fwd: lh(fwd), up: lh(up) }
+}
+
 pub struct Fmod {
     // Kept alive: unloading the libraries would invalidate every pointer.
     _core: Library,
@@ -262,6 +270,24 @@ impl Fmod {
         }
     }
 
+    /// A bank from its file, its samples read from there as they are wanted;
+    /// `later`: on FMOD's own thread (`bank_events` says when).
+    pub fn load_file(&self, path: &Path, later: bool) -> Result<Bank, String> {
+        let f = sym!(self.studio, b"FMOD_Studio_System_LoadBankFile",
+                     unsafe extern "C" fn(Sys, *const c_char, c_uint, *mut Bank) -> c_int);
+        let c = CString::new(path.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
+        let mut b: Bank = std::ptr::null_mut();
+        // flags 1 = FMOD_STUDIO_LOAD_BANK_NONBLOCKING
+        ck(unsafe { f(self.system, c.as_ptr(), later as c_uint, &mut b) }, "LoadBankFile")?;
+        Ok(b)
+    }
+
+    pub fn unload(&self, bank: Bank) {
+        if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Bank) -> c_int>(b"FMOD_Studio_Bank_Unload") } {
+            unsafe { f(bank) };
+        }
+    }
+
     /// Load one more bank (the shared ones: wheel, turbo, environment ...);
     /// returns its event paths. Banks stay loaded.
     pub fn load_extra(&mut self, data: &[u8]) -> Result<Vec<String>, String> {
@@ -308,15 +334,21 @@ impl Fmod {
         Some((out, t != 0))
     }
 
-    /// Load master + strings once, then a car bank. Returns the event paths the
-    /// car bank provides.
-    pub fn load_banks(&mut self, master: &[u8], strings: &[u8], car: &[u8])
-                      -> Result<Vec<String>, String> {
+    /// Master + strings alone, once.
+    pub fn load_base(&mut self, master: &[u8], strings: &[u8]) -> Result<(), String> {
         if !self.base_loaded {
             self.load_bank(master)?;
             self.load_bank(strings)?;
             self.base_loaded = true;
         }
+        Ok(())
+    }
+
+    /// Load master + strings once, then a car bank. Returns the event paths the
+    /// car bank provides.
+    pub fn load_banks(&mut self, master: &[u8], strings: &[u8], car: &[u8])
+                      -> Result<Vec<String>, String> {
+        self.load_base(master, strings)?;
         // the previous car's engine kept running, and loading a car again
         // (A -> B -> A) failed as already loaded: its playing instance goes,
         // then its bank
@@ -513,10 +545,16 @@ impl Fmod {
         }
     }
 
+    pub fn pitch(&self, i: Inst, v: f32) {
+        if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Inst, f32) -> c_int>(b"FMOD_Studio_EventInstance_SetPitch") } {
+            unsafe { f(i, v) };
+        }
+    }
+
     /// Place an instance in the world (right-handed viewer space, metres).
     pub fn p3d(&self, i: Inst, pos: [f32; 3], vel: [f32; 3], fwd: [f32; 3], up: [f32; 3]) {
         if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Inst, *const Attr3) -> c_int>(b"FMOD_Studio_EventInstance_Set3DAttributes") } {
-            let a = Attr3 { pos: lh(pos), vel: lh(vel), fwd: lh(fwd), up: lh(up) };
+            let a = attr3(pos, vel, fwd, up);
             unsafe { f(i, &a) };
         }
     }
@@ -525,7 +563,7 @@ impl Fmod {
     pub fn listener(&self, pos: [f32; 3], vel: [f32; 3], fwd: [f32; 3], up: [f32; 3]) {
         if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Sys, c_int, *const Attr3, *const [f32; 3]) -> c_int>(
             b"FMOD_Studio_System_SetListenerAttributes") } {
-            let a = Attr3 { pos: lh(pos), vel: lh(vel), fwd: lh(fwd), up: lh(up) };
+            let a = attr3(pos, vel, fwd, up);
             unsafe { f(self.system, 0, &a, std::ptr::null()) };
         }
     }
@@ -534,6 +572,47 @@ impl Fmod {
         if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Inst, c_int) -> c_int>(b"FMOD_Studio_EventInstance_Stop") } {
             // 1 = FMOD_STUDIO_STOP_IMMEDIATE
             unsafe { f(i, 1) };
+        }
+    }
+
+    /// Stop letting the event's own release play out; it can start again.
+    pub fn stop_fade(&self, i: Inst) {
+        if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Inst, c_int) -> c_int>(b"FMOD_Studio_EventInstance_Stop") } {
+            // 0 = FMOD_STUDIO_STOP_ALLOWFADEOUT
+            unsafe { f(i, 0) };
+        }
+    }
+
+    /// Whether an event ends by itself.
+    pub fn oneshot(&self, event: &str) -> bool {
+        let (Ok(get), Ok(one), Ok(c)) = (
+            unsafe { self.studio.get::<unsafe extern "C" fn(Sys, *const c_char, *mut Desc) -> c_int>(b"FMOD_Studio_System_GetEvent") },
+            unsafe { self.studio.get::<unsafe extern "C" fn(Desc, *mut c_int) -> c_int>(b"FMOD_Studio_EventDescription_IsOneshot") },
+            CString::new(event),
+        ) else { return false };
+        let (mut d, mut r): (Desc, c_int) = (std::ptr::null_mut(), 0);
+        unsafe { get(self.system, c.as_ptr(), &mut d) == 0 && one(d, &mut r) == 0 && r != 0 }
+    }
+
+    /// Every loaded bank's samples now, waited for: an offline render runs
+    /// ahead of FMOD's loader thread, and its events never got to start.
+    pub fn load_samples(&self) {
+        let (Ok(count), Ok(list), Ok(load), Ok(flush)) = (
+            unsafe { self.studio.get::<unsafe extern "C" fn(Sys, *mut c_int) -> c_int>(b"FMOD_Studio_System_GetBankCount") },
+            unsafe { self.studio.get::<unsafe extern "C" fn(Sys, *mut Bank, c_int, *mut c_int) -> c_int>(b"FMOD_Studio_System_GetBankList") },
+            unsafe { self.studio.get::<unsafe extern "C" fn(Bank) -> c_int>(b"FMOD_Studio_Bank_LoadSampleData") },
+            unsafe { self.studio.get::<unsafe extern "C" fn(Sys) -> c_int>(b"FMOD_Studio_System_FlushSampleLoading") },
+        ) else { return };
+        let mut n: c_int = 0;
+        unsafe { count(self.system, &mut n) };
+        let mut v: Vec<Bank> = vec![std::ptr::null_mut(); n.max(0) as usize];
+        let mut got: c_int = 0;
+        unsafe {
+            list(self.system, v.as_mut_ptr(), n, &mut got);
+            for b in v.into_iter().take(got.max(0) as usize) {
+                load(b);
+            }
+            flush(self.system);
         }
     }
 
@@ -657,5 +736,17 @@ impl Fmod {
         } {
             unsafe { s(self.system) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn placements_fmod_takes() {
+        let f = glam::Vec3::new(0.3, -0.05, 0.95).normalize();
+        let a = super::attr3([1.0, 2.0, 3.0], [0.0; 3], f.to_array(), [0.0, 1.0, 0.0]);
+        let (g, u) = (glam::Vec3::from(a.fwd), glam::Vec3::from(a.up));
+        assert!(g.dot(u).abs() < 1e-5 && (u.length() - 1.0).abs() < 1e-5 && u.y > 0.99 && a.pos == [1.0, 2.0, -3.0]);
+        assert_eq!(super::attr3([0.0; 3], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]).up, [0.0, 1.0, 0.0]);
     }
 }

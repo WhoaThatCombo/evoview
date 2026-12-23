@@ -49,6 +49,131 @@
   frame capture's, EVOVIEW_DRIVE_LINE=0 leaves the car where EVOVIEW_START
   put it.
 
+### AC1 cars steer and grip as their own data says; leaf springs hold the axle
+
+`src/ac1/cardata.rs`, `src/rigwish.rs`, `src/ac1/sweep.rs`.
+
+- The front wheels of AC1 cars turn as far as their own rack makes them
+  (LINEAR_STEER_ROD_RATIO). It was EVO's default for all: 1.7 times too far
+  on a Miata, 1.4 on an E30.
+- Each AC1 car has its own tyres' grip, load sensitivity, slip angle at the
+  peak, fall past it and braking extra, in EVO's tyre model at EVO's level
+  (x 0.98); it used to be the nearest EVO tyre's, one number for a family.
+  Heat, wear and the curve up to the peak stay EVO's. EVOVIEW_AC1_GRIP=0: the
+  family's grip as before.
+- A live axle's leaf springs hold it sideways (the game's FUN_1426b8bc0,
+  leafSpringLatK): cars located by them alone (converted 250 GTO, Alfa GTA,
+  Maserati 250F) lost their rear axle on a straight launch.
+- `--ac1-sweep <folder of .kspkg mods>` drives converted cars the same way:
+  of 228, 162 are within a few per cent of the same car read from AC1's files.
+
+### Hybrids and real turbos for AC1 cars
+
+`src/ac1/hybrid.rs`, `src/ac1/cardata.rs`.
+
+- AC1 hybrids have their electric motors: `ers.ini` / `kers.ini` with their
+  deploy maps, front motors, heat recovery and battery, run by the game's own
+  ERS step. The 919 goes from 4.5 to 2.6 s to 100 km/h, the 918 from 4.4 to
+  2.9, TS040, R18, LaFerrari, P1 GTR and the F1 cars with them.
+- Boost and wastegate controllers (`ctrl_turbo<n>`, `ctrl_wastegate<n>`) and
+  the boost knob: a sequential pair no longer blows with both turbos all the
+  time (Supra: 208 kW, as its maker says), and all ten turbos of the 488 GTB
+  are read, one pair a gear.
+
+### Every installed AC1 car driven by a test, and what it found
+
+`src/ac1/sweep.rs`, `src/rigcar.rs`, `src/ac1/cardata.rs`.
+
+- `--ac1-sweep [part of a name...]`: each AC1 car stands, launches, stops,
+  turns and reverses on a flat pad, one line of numbers a car beside its own
+  page's claims. 400 cars in under three minutes, no graphics.
+- AC1 engines no longer stall at idle: the Porsche 917/30, the Toyota TS040
+  and the X-Bow GTX had never left the line.
+- The automatic box of AC1 cars goes down by the engine's revs as AC1's does
+  (it went 1-2-1 for good in cars that spin their tyres: a drift car's 39 s
+  to 100 km/h is 9 now), and not up into a gear the road is far too slow for.
+- A script's torque on the wheels reaches four-wheel-drive cars: the T-180
+  with shaft turbines drives.
+
+### AC1's kerbs, grass and knocks
+
+`src/ac1sound.rs`, `src/ac1/trackdata.rs`, `src/trackdrive.rs`.
+
+- An AC1 car's tyres sound on kerbs, turf, grass, gravel and sand with AC1's own
+  events, each wheel by what it runs over: an AC1 track says which (surfaces.ini
+  WAV), on the game's tracks the surface's type does. Dirt under the floor is
+  heard inside, by how dirty the tyres are.
+- Knocks and scrapes against the track, objects and cars are AC1's too, by the
+  closing speed. The game's cars keep the game's, on every track.
+
+### AC1 cars others drive are heard
+
+`src/ac1sound.rs`, `src/carsound.rs`, `src/main.rs`.
+
+- Opponents, online players and a replay's cars in AC1 cars: engine, gears,
+  turbo, limiter, backfires and skids of the nearest ones (as many as of the
+  game's cars), each model's bank shared. Nothing of it is loaded in a frame:
+  the longest was 0.9 ms with six models coming in.
+- AC1 opponents drive on their own car's data (they had a made-up car's gears
+  and revs).
+- Banks are read from their files as they play; half-gigabyte ones were loaded
+  into memory twice over.
+- A listener on a slope whose up was not square to its view was dropped by FMOD
+  and the replay sound test rendered silence.
+
+### AC1 cars are heard
+
+`src/ac1sound.rs`, `src/carsound.rs`, `src/fmodsys.rs`.
+
+- An AC1 car was silent. It plays its own FMOD bank now, through the game's
+  FMOD: engine inside and outside, gear changes, transmission, turbo and
+  blow-off, limiter, traction control, backfires, horn, grinding gears, tyres
+  rolling and skidding, bodywork and wind. When each plays, how loud, where it
+  sits and what drives its parameters are AC1's own rules (its CarAudioFMOD).
+- Mods that name another car's events in GUIDs.txt play that car's bank (No
+  Hesi's traffic: the Supra Mk IV's); renamed folders find theirs.
+- As loud as the game's cars: AC1's mix is taken down 1.4 dB outside and 9 dB
+  in the cockpit.
+- A car without a bank stays silent and says so once.
+- `--ac1-sound-check`: every AC1 car's bank and engine events;
+  `--sound-levels <car>`: levels and pitch at three engine speeds, in a file;
+  EVOVIEW_SND_WAV=<file>: the window's car sound into a file, unheard.
+
+### The T-180s' sound
+
+`src/scriptsound.rs`, `src/fmodsys.rs`, `src/render.rs`.
+
+- The events a car's graphics script starts - turbines, fuel pumps, its piston
+  engine, the jump jacks' charge and bang - play from the car's own AC1 bank
+  through the game's FMOD, placed on the car, quieter in the cockpit as the
+  script says, their rpm / throttle / afterburner followed every frame, on top
+  of the car's other sound (above).
+- EVOVIEW_SCRIPT_SOLO=<event>: one event alone.
+
+### The T-180s' jets burn
+
+`src/particles.rs`, `src/fx.wgsl`, `src/track.wgsl`.
+
+- A flame at each exhaust as the graphics script emits it: from 90 % turbine
+  throttle, longer, brighter and with shock diamonds on the afterburner, blue
+  or orange by its temperature, streaming back with the speed. It is a row of
+  soft puffs tied to the car, not particles let go one a frame, so it neither
+  breaks up at 300 km/h nor depends on the frame rate. At night it lights the
+  road behind. The exhaust's thin smoke too.
+- ⚠ CSP documents its flames' settings, not their size, life or brightness in
+  metres and seconds: those are by eye.
+
+### What a scripted car shows: its graphics script
+
+`src/carfx.rs`, `src/carfx.lua`, `src/lights.rs`, `src/ac1/car.rs`.
+
+- An AC1 car with a CSP physics script now runs its graphics script
+  (extension/, named in ext_config.ini) as well, once a frame, in the same
+  kind of sandbox; it reads the physics script's controller inputs. First use:
+  the glow of the turbine and of its damaged parts. EVOVIEW_CAR_FX=0: none.
+- EVOVIEW_SCRIPT_KEYS=burner,jacks,left,right,front,rear holds the script's
+  buttons in pictures, with the line driver too.
+
 ### Shaded trees are green, not black
 
 `src/track.wgsl`.

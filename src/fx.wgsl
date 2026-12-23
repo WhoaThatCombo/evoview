@@ -69,7 +69,8 @@ struct PMat {
     // the game's Smoke shader (fxdata.rs SmokeLook): x on, y sun, z
     // forward / back ratio, w the sun's shadow factor
     smoke: vec4<f32>,
-    // x sky, y the sky's shadow factor, z smoothstep depth fade
+    // x sky, y the sky's shadow factor, z smoothstep depth fade, w a jet's
+    // flame (jet_puff)
     smoke2: vec4<f32>,
     // x depth darkening distance (0 off), y its floor, zw camera fade min / max
     smoke3: vec4<f32>,
@@ -174,7 +175,33 @@ fn flip_sample(t: texture_2d<f32>, uv: vec2<f32>, life: f32) -> vec4<f32> {
     return mix(a, b, pos - f0);
 }
 
+fn hash2(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash2(i), hash2(i + vec2<f32>(1.0, 0.0)), u.x),
+               mix(hash2(i + vec2<f32>(0.0, 1.0)), hash2(i + vec2<f32>(1.0, 1.0)), u.x), u.y);
+}
+
+/// A slice of a jet's flame (particles.rs `Jet`): a soft round puff, torn a
+/// little, more towards the tail. Its light is in the tint, as a lamp's: the
+/// night exposure mostly taken back out.
+fn jet_puff(in: POut) -> vec4<f32> {
+    let q = in.uv * 2.0 - vec2<f32>(1.0);
+    let r2 = dot(q, q);
+    let torn = value_noise(q * 2.3 + vec2<f32>(in.life * 43.0, in.life * 19.0));
+    let a = max(exp(-4.0 * r2) - 0.0183, 0.0) * mix(1.0, 0.35 + 1.3 * torn, 0.25 + 0.6 * in.life);
+    return vec4<f32>(in.tint * select(1.0, camera.fx[63].w, camera.fx[63].w > 0.0), clamp(a, 0.0, 1.0));
+}
+
 fn particle_colour(in: POut) -> vec4<f32> {
+    if (pmat.smoke2.w > 0.5) {
+        return jet_puff(in);
+    }
     var col = pmat.base.rgb;
     var a = in.alpha;
     if (pmat.maps.x > 0.5) {

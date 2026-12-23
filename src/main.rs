@@ -77,7 +77,10 @@ mod install;
 mod bench;
 mod submit;
 mod perf;
+mod ac1sound;
+mod carfx;
 mod carscript;
+mod scriptsound;
 mod carsound;
 mod soundzone;
 mod load;
@@ -458,6 +461,18 @@ fn main() {
         let pkg = PathBuf::from(flag("--pkg").expect("--sound-test needs --pkg content.kspkg"));
         let out = PathBuf::from(flag("--wav").unwrap_or_else(|| format!("{model}_sound.wav")));
         return carsound::sound_test(&pkg, &model, &out);
+    }
+    if let Some(model) = flag("--sound-levels") {
+        let pkg = PathBuf::from(flag("--pkg").expect("--sound-levels needs --pkg content.kspkg"));
+        let out = PathBuf::from(flag("--wav").unwrap_or_else(|| "levels.wav".into()));
+        let red = flag("--redline").and_then(|v| v.parse().ok()).unwrap_or(7000.0);
+        return carsound::level_test(&pkg, &model, red, args.iter().any(|a| a == "--inside"), &out);
+    }
+    // `--ac1-sound-check [part of a name]`: every AC1 car's bank and its engine
+    // events (ac1sound.rs)
+    if let Some(want) = flag("--ac1-sound-check") {
+        let pkg = PathBuf::from(flag("--pkg").expect("--ac1-sound-check needs --pkg content.kspkg"));
+        return ac1sound::check(pkg.parent().unwrap_or(std::path::Path::new(".")), if want.starts_with("--") { "" } else { &want });
     }
     if let Some(file) = flag("--replay-sound") {
         let pkg = PathBuf::from(flag("--pkg").expect("--replay-sound needs --pkg content.kspkg"));
@@ -1610,7 +1625,18 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     // the opponents: each its own physics on its model's data
     let ai_rig = crate::envc::var("EVOVIEW_AI_RIG").map_or(crate::envc::var_os("EVOVIEW_RIGCAR").is_some(), |v| v != "0");
     let ai_ids: Vec<String> = ai_vfs.iter().map(|(id, _)| id.clone()).collect();
-    let phys_ai: Vec<_> = ai_vfs.into_iter().map(|(_, mut vfs)| {
+    let phys_ai: Vec<_> = ai_vfs.into_iter().map(|(id, mut vfs)| {
+        // an AC1 opponent's from its own data, like the player's (it drove, and
+        // sounded, with a made-up car's gears and revs)
+        if ac1::is_ac1(&id) {
+            return match ac1::cardata::load(pkg, &id) {
+                Ok((p, a, _)) => (Some(p), (a, None, Vec::new(), None)),
+                Err(e) => {
+                    println!("ac1 car {id}: {e}");
+                    (None, Default::default())
+                }
+            };
+        }
         let ph = carphys::Physics::read(&mut vfs);
         let (aero, dmg, drs) = ph.as_ref().map(|p| lapsim::aero_full(&mut vfs, p)).unwrap_or_default();
         let maps = ph.as_ref().and_then(|p| lapsim::aero_maps(&mut vfs, p)).map(std::sync::Arc::new);
@@ -1840,7 +1866,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
         if let Some(wav) = flag("--wav") {
             let mut driver = driver.expect("--wav needs the racing-line driver");
             let evs = scene.car.fx.as_ref().map_or(Vec::new(), |f| f.actor.audio_events.clone());
-            let mut s = carsound::CarSound::new(pkg, car_id, &evs, Some(std::path::Path::new(&wav))).expect("sound");
+            let mut s = carsound::CarSound::new(pkg, car_id, &evs, None, Some(std::path::Path::new(&wav))).expect("sound");
             s.set_track(pkg, track);
             s.set_backfire(scene.car.fx.as_ref().and_then(|f| f.backfire.clone()));
             let dt = s.fmod.block_seconds();

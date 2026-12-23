@@ -1291,3 +1291,20 @@ fn aeroxc_wake() {
     println!("AEROXC wake: {n} points, largest difference {worst:.2e} (of 0..gain)");
     assert!(worst < 1e-4);
 }
+
+/// The auto-clutch against the idle, every stock car: where the coast curve
+/// crosses zero, EngineData minimum, the clutch's window (ac1/cardata.rs and
+/// the car converter keep the clutch open at the idle, as these do)
+#[test]
+#[ignore]
+fn clutch_and_idle() {
+    let pkg = pkg_path();
+    let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
+    cars.sort();
+    for c in cars {
+        let Ok(mut vfs) = crate::load::package_vfs(&pkg, &c, None) else { continue };
+        let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
+        let idle = p.coast.windows(2).find(|w| w[0].1 > 0.0 && w[1].1 <= 0.0).map_or(0.0, |w| w[0].0 + (w[1].0 - w[0].0) * w[0].1 / (w[0].1 - w[1].1));
+        println!("CLIDLE\t{c}\t{idle:.0}\t{:.0}\t{:.0}\t{:.0}\t{}", p.idle_rpm, p.clutch.auto_min_rpm, p.clutch.auto_max_rpm, p.clutch.auto_forced);
+    }
+}

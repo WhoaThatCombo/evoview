@@ -194,14 +194,62 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
 /// economy tyres; the nohesi_realistic_*: DY_REF 0.5, "not used"); else
 /// DY_REF (Fz / FZ0)^(LS_EXPY - 1), else DY0 in the old files.
 fn tyre_grip(t: &Ini, sec: &str, curve: &[(f32, f32)], load: f32) -> (f32, f32) {
+    grip(t, sec, 'Y', curve, load)
+}
+
+/// `tyre_grip` of an axis: 'Y' sideways, 'X' along.
+fn grip(t: &Ini, sec: &str, axis: char, curve: &[(f32, f32)], load: f32) -> (f32, f32) {
     let fz0 = t.f32_or(sec, "FZ0", 3000.0).max(100.0);
-    let ls = t.f32_or(sec, "LS_EXPY", 0.85);
-    let some = |k: &str| t.f32(sec, k).filter(|v| *v > 0.1);
+    let ls = t.f32_or(sec, &format!("LS_EXP{axis}"), 0.85);
+    let some = |k: &str| t.f32(sec, &format!("D{axis}{k}")).filter(|v| *v > 0.1);
+    // the older files: friction D0, and what a kilonewton takes off it
+    if curve.len() < 2 && (some("_REF").is_none() || t.f32(sec, "FZ0").is_none()) {
+        if let Some(d0) = some("0") {
+            let d1 = t.f32_or(sec, &format!("D{axis}1"), 0.0);
+            let mu = |z: f32| (d0 + d1 * z / 1000.0).max(0.2 * d0);
+            return (mu(fz0), mu(load));
+        }
+    }
     if curve.len() >= 2 {
         return (lut_at(curve, fz0), lut_at(curve, load));
     }
-    let d = some("DY_REF").or(some("DY0")).unwrap_or(1.2);
+    let d = some("_REF").or(some("0")).unwrap_or(1.2);
     (d, d * (load / fz0).powf(if ls > 0.0 { ls } else { 0.85 } - 1.0))
+}
+
+/// EVO's grip over AC1's of the same car, as the car converter found it on
+/// the cars both games have.
+const GRIP_K: f32 = 0.98;
+
+/// EVO's (k, ls) of a peak force k x Fz^ls, from AC1's frictions at the
+/// static load `z`, at 0.7 and at 1.4 of it.
+fn own_grip(at: f32, light: f32, heavy: f32, z: f32) -> (f32, f32) {
+    let ls = (1.0 + (heavy / light.max(0.01)).max(0.01).ln() / 2f32.ln()).clamp(0.6, 1.1);
+    (GRIP_K * at * z.max(50.0).powf(1.0 - ls), ls)
+}
+
+/// The rest of AC1's tyre that EVO's model has a place for, name by name:
+/// the slip angle at the peak and its growth with load, the fall past the
+/// peak, the braking extra. The converter fits EVO's tyre to AC1's curve
+/// instead and lands within 0.1 % of this. The curve up to the peak, the
+/// slip ratio at it, heat, wear and pressure stay the EVO tyre's.
+fn ac1_shape(s: &mut crate::sctm::Sctm, t: &Ini, sec: &str, z: f32) {
+    let g = |k: &str| t.f32(sec, k);
+    if let Some(fla) = g("FRICTION_LIMIT_ANGLE").filter(|v| *v > 1.0 && *v < 30.0) {
+        let fz0 = g("FZ0").filter(|v| *v > 100.0).unwrap_or(z);
+        let at = |f: f32| (fla * (1.0 + g("FLEX_GAIN").unwrap_or(0.0) * (f / fz0 - 1.0))).clamp(1.0, 35.0).to_radians().tan();
+        (s.tan_peak, s.tan_peak_loaded) = (at(s.fz0), at(2.0 * s.fz0));
+    }
+    // (no level or no speed: AC1's force stays at its peak)
+    let level = g("FALLOFF_LEVEL").filter(|v| *v > 0.0 && *v < 1.0);
+    let speed = g("FALLOFF_SPEED").filter(|v| *v > 0.0);
+    for p in [&mut s.post_y, &mut s.post_x] {
+        *p = match (level, speed) {
+            (Some(l), Some(r)) => [l, r, if p[2] > 0.0 { p[2] } else { 1.0 }],
+            _ => [0.0; 3],
+        };
+    }
+    s.brake_dx = 1.0 + g("BRAKE_DX_MOD").unwrap_or(0.0).clamp(-0.5, 0.5);
 }
 
 /// [AWD] FRONT_SHARE is percent, always (A1 quattro 98, Gallardo 1): read as
@@ -244,34 +292,7 @@ fn awd(dt: &Ini, ty: &str, ini: &dyn Fn(&str) -> Option<Ini>, lut: &dyn Fn(&str)
             // each: ctrl_awd2.ini's (its output is the lock torque, N m), else
             // AC1's ramp - N m per rad/s between the axles, up to a maximum -
             // which EVO's clutch (torque x dw / (|dw| + 1)) meets at 3 rad/s
-            let mut stages: Vec<CtrlStage> = Vec::new();
-            if let Some(c) = ini("ctrl_awd2.ini") {
-                for n in 0.. {
-                    let s = format!("CONTROLLER_{n}");
-                    if !c.has(&s) {
-                        break;
-                    }
-                    let input = match c.str_or(&s, "INPUT", "").trim().to_ascii_uppercase().replace('_', "").as_str() {
-                        "BRAKE" => 1, "GAS" => 2, "LATG" => 3, "LONG" | "LONGG" => 4, "STEER" => 5, "SPEEDKMH" => 6, "GEAR" => 7,
-                        "SLIPANGLEFRONTAVERAGE" => 10, "SLIPANGLEREARAVERAGE" => 11, "SLIPANGLEFRONTMAX" => 12, "SLIPANGLEREARMAX" => 13,
-                        "OVERSTEERFACTOR" => 14, "REARSPEEDRATIO" => 15, "STEERDEG" => 16, "CONST" => 17, "RPMS" | "RPM" => 18,
-                        "WHEELSTEERDEG" => 19, "SLIPRATIOFRONTAVERAGE" => 25, "SLIPRATIOREARAVERAGE" => 26, "SLIPRATIOFRONTMAX" => 27, "SLIPRATIOREARMAX" => 28,
-                        _ => continue,
-                    };
-                    let add = !c.str_or(&s, "COMBINATOR", "ADD").trim().eq_ignore_ascii_case("MULT");
-                    let k = if add { 0.5 } else { 1.0 };
-                    stages.push(CtrlStage {
-                        input,
-                        mode: if add { 1 } else { 2 },
-                        lut: lut(&c.str_or(&s, "LUT", "")).into_iter().map(|p| (p.0, p.1 * k)).collect(),
-                        rate: (1.0 - c.f32_or(&s, "FILTER", 0.0)) * 1.3333334 / 0.003,
-                        up: c.f32_or(&s, "UP_LIMIT", 0.0) * 0.5,
-                        down: c.f32_or(&s, "DOWN_LIMIT", 0.0) * 0.5,
-                        konst: c.f32_or(&s, "CONST_VALUE", 0.0) * k,
-                        ..Default::default()
-                    });
-                }
-            }
+            let mut stages = ini("ctrl_awd2.ini").map(|c| super::hybrid::stages(&c, lut, false, 0.5)).unwrap_or_default();
             if !stages.iter().any(|s| s.mode == 1) {
                 let (ramp, max) = (dt.f32_or("AWD2", "CENTRE_RAMP_TORQUE", 0.0), dt.f32_or("AWD2", "CENTRE_MAX_TORQUE", f32::MAX));
                 stages = vec![CtrlStage { input: 17, mode: 1, konst: (4.0 * ramp).min(max).max(0.0) * 0.5, rate: 444.0, ..Default::default() }];
@@ -510,6 +531,18 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         let Some((a, b)) = sub(&td, 4) else { return Err(format!("{}: no tyre model", t.path)) };
         let g = |n: u32| f32_in(&td, a, b, n).unwrap_or(0.0);
         let mut sctm = crate::sctm::Sctm::from_compound(&td).ok_or_else(|| format!("{}: no SCTM data", t.path))?;
+        // the car's own grip: EVO's tyre lifted or lowered to the friction
+        // AC1's holds at the car's static load, with its load sensitivity,
+        // both ways. A family's level is one number for every car in it: an
+        // Indycar's slick held 1.57 for its own 1.80, a hatchback's street
+        // tyre more than it should. EVOVIEW_AC1_GRIP=0: the family's
+        if crate::envc::var("EVOVIEW_AC1_GRIP").map_or(true, |v| v != "0") {
+            let at = |axis: char, z: f32| grip(&tyres, sec, axis, &f.lut(&tyres.str_or(sec, &format!("D{axis}_CURVE"), "")), z).1;
+            for (axis, k, ls) in [('Y', &mut sctm.ky, &mut sctm.ls_y), ('X', &mut sctm.kx, &mut sctm.ls_x)] {
+                (*k, *ls) = own_grip(at(axis, corner[ax]), at(axis, 0.7 * corner[ax]), at(axis, 1.4 * corner[ax]), corner[ax]);
+            }
+            ac1_shape(&mut sctm, &tyres, sec, corner[ax]);
+        }
         // the AC1 wheel: its size and carcass
         sctm.radius = radius[ax];
         sctm.rate = tyres.f32(sec, "RATE").filter(|r| *r > 1000.0).unwrap_or(sctm.rate);
@@ -520,7 +553,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         if geo[ax].hub_mass > 0.0 {
             sctm.mass = 0.5;
         }
-        tyre_models[ax] = Some(TyreModel { dy0: g(1), dx0: g(2), ls_y: g(3), ls_x: g(4), fz0: g(5), peak_deg: g(6), sctm: Some(sctm) });
+        tyre_models[ax] = Some(TyreModel { dy0: sctm.ky * sctm.fz0.powf(sctm.ls_y - 1.0), dx0: sctm.kx * sctm.fz0.powf(sctm.ls_x - 1.0), ls_y: sctm.ls_y, ls_x: sctm.ls_x, fz0: g(5), peak_deg: sctm.tan_peak.atan().to_degrees(), sctm: Some(sctm) });
         let mut th = crate::tyretherm::Data::read(&td, &mut |c: &str| {
             let k = c.to_ascii_lowercase().replace('/', "\\");
             p.by_path.get(&k).map(|e| crate::carphys::read_curve(&p.read(*e))).unwrap_or_default()
@@ -587,8 +620,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
     let k = c_t / c_rpm;
     let hump = (0.25 * peak).clamp(30.0, 90.0);
     let coast = vec![
-        (0.0, 0.0),
-        (0.3 * idle, 0.6 * hump),
+        (0.0, 0.6 * hump),
         (0.6 * idle, hump),
         (0.85 * idle, 0.6 * hump),
         (idle, 0.0),
@@ -596,8 +628,11 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         (c_rpm.max(idle * 2.0), -k * c_rpm.max(idle * 2.0)),
         (c_rpm.max(idle * 2.0) * 2.0, -k * c_rpm.max(idle * 2.0) * 2.0),
     ];
+    let has_ini = |n: &str| f.get(n).map(Ini::parse);
+    let ctrl = |n: &str| crate::evophys::DynCtrl { stages: has_ini(n).map(|c| super::hybrid::stages(&c, &|l| f.lut(l), false, 1.0)).unwrap_or_default() };
     let mut turbos = Vec::new();
-    for n in 0..8 {
+    // (one pair a gear on some: the 488 GTB has fourteen)
+    for n in 0..64 {
         let s = format!("TURBO_{n}");
         if !eng.has(&s) {
             break;
@@ -607,11 +642,14 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
             wastegate: eng.f32_or(&s, "WASTEGATE", 0.0),
             rpm_ref: eng.f32_or(&s, "REFERENCE_RPM", 0.0),
             gamma_rpm: eng.f32_or(&s, "GAMMA", 1.0),
-            ctrl: Vec::new(),
-            dyn_ctrl: Default::default(),
-            wg_ctrl: Default::default(),
-            adjustable: false,
-            level: 1.0,
+            ctrl: super::hybrid::steady(&ctrl(&format!("ctrl_turbo{n}.ini")), limiter),
+            // a boost (or wastegate) of gear, revs, throttle: its output
+            // stands in for MAX_BOOST (WASTEGATE), as in EVO
+            dyn_ctrl: ctrl(&format!("ctrl_turbo{n}.ini")),
+            wg_ctrl: ctrl(&format!("ctrl_wastegate{n}.ini")),
+            // the boost knob: its share of the wastegate's pressure
+            adjustable: eng.f32_or(&s, "COCKPIT_ADJUSTABLE", 0.0) != 0.0,
+            level: if eng.f32_or(&s, "COCKPIT_ADJUSTABLE", 0.0) != 0.0 { eng.f32_or("ENGINE_DATA", "DEFAULT_TURBO_ADJUSTMENT", 1.0).clamp(0.0, 1.0) } else { 1.0 },
             // AC1's keep factors, which EVO's loader converts the same way
             // (Turbo::step_lag); AC1 boost is linear in gas
             lag_up: eng.f32_or(&s, "LAG_UP", 0.0),
@@ -620,16 +658,24 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
             gamma_gas: 1.0,
             gamma_rpm_raw: eng.f32_or(&s, "GAMMA", 1.0),
         };
-        if t.max_boost > 0.0 {
+        if t.max_boost > 0.0 || !t.dyn_ctrl.is_empty() {
             turbos.push(t);
         }
     }
     if !turbos.is_empty() {
         notes.push(format!("{} turbo(s), wastegate {:?}, spool lag from LAG_UP / LAG_DN", turbos.len(), turbos.iter().map(|t| t.wastegate).collect::<Vec<_>>()));
-        if f.files.keys().any(|k| k.starts_with("ctrl_turbo")) {
-            notes.push("turbo controllers (ctrl_turbo*.ini) not read: MAX_BOOST / WASTEGATE x rpm only".into());
+        let n = turbos.iter().map(|t: &Turbo| !t.dyn_ctrl.is_empty() as u32 + !t.wg_ctrl.is_empty() as u32).sum::<u32>();
+        if n > 0 {
+            notes.push(format!("{n} turbo controller(s) (ctrl_turbo / ctrl_wastegate)"));
+        }
+        if let Some(t) = turbos.iter().find(|t| t.adjustable) {
+            notes.push(format!("boost knob at {:.0} %", t.level * 100.0));
         }
     }
+    let ers = super::hybrid::ers(&has_ini, &|l| f.lut(l), limiter).map(|(e, note)| {
+        notes.push(note);
+        e
+    });
 
     // ---- drivetrain ----
     let ty = dt.str_or("TRACTION", "TYPE", "RWD").to_ascii_uppercase();
@@ -767,7 +813,10 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         steer_lock_deg: car.f32_or("CONTROLS", "STEER_LOCK", 360.0),
         steer_ratio: car.f32_or("CONTROLS", "STEER_RATIO", 14.0),
         ff_mult: car.f32_or("CONTROLS", "FFMULT", 0.0),
-        rod_ratio: 0.0,
+        // metres of rack a degree at the road wheel, for the car's own arms
+        // (left at EVO's 0.003 the front wheels turned 1.7 times too far on a
+        // Miata, 1.4 on an E30). A CSP multibody's says nothing of them
+        rod_ratio: car.f32("CONTROLS", "LINEAR_STEER_ROD_RATIO").map(f32::abs).filter(|r| (0.0005..0.008).contains(r)).unwrap_or(0.0),
         four_ws: None,
         ff_gamma: 0.0,
         // EVO's EngineData `minimum`: no power under it. AC1's MINIMUM is the
@@ -835,7 +884,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         esp: None,
         susp_damage: None,
         edl: None,
-        ers: None,
+        ers,
         launch: None,
         // the game's engine defaults (carphys::Physics::starter_torque)
         starter_torque: 15.0,
@@ -977,6 +1026,12 @@ mod tests {
         let t = Ini::parse(b"[A]\nDY_REF=1.5\nFZ0=3000\nLS_EXPY=0.8\nDY0=1.2\n[B]\nDY_REF=0.5\nDY0=0\nFZ0=3000\nLS_EXPY=0\n[C]\nDY0=1.4\nFZ0=3000\n");
         let curve = [(0.0, 5.0), (2000.0, 1.9), (3000.0, 1.8)];
         assert!((tyre_grip(&t, "A", &[], 1500.0).1 - 1.5 * 0.5f32.powf(-0.2)).abs() < 1e-4);
+        // carried into EVO's form it is AC1's at every load, at EVO's level
+        let ac1 = |z: f32| 1.6 * (z / 3000.0f32).powf(-0.18);
+        let (k, ls) = own_grip(ac1(2500.0), ac1(1750.0), ac1(3500.0), 2500.0);
+        for z in [1000.0f32, 2500.0, 6000.0] {
+            assert!((k * z.powf(ls - 1.0) - GRIP_K * ac1(z)).abs() < 1e-3);
+        }
         let g = tyre_grip(&t, "B", &curve, 2000.0);
         assert!((g.0 - 1.8).abs() < 1e-5 && (g.1 - 1.9).abs() < 1e-5, "{g:?}");
         assert!((tyre_grip(&t, "C", &[], 3000.0).1 - 1.4).abs() < 1e-5);

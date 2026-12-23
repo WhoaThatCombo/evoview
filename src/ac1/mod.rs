@@ -31,7 +31,9 @@ pub mod track;
 pub mod cardata;
 pub mod drive;
 pub mod fastlane;
+pub mod hybrid;
 pub mod ini;
+pub mod sweep;
 pub mod trackdata;
 pub mod tyremap;
 
@@ -47,6 +49,11 @@ pub fn diag(pkg: &Path, args: &[String], flag: &dyn Fn(&str) -> Option<String>) 
     }
     if let Some(car) = flag("--ac1-check") {
         cardata::print_check(pkg, &car);
+        return true;
+    }
+    // `--ac1-sweep [part of a name...]`: the library driven on a flat pad
+    if let Some(i) = args.iter().position(|a| a == "--ac1-sweep") {
+        sweep::run(pkg, &args[i + 1..]);
         return true;
     }
     // `--ac1-file <ac1 car> <file>`: one of its data files as evoview reads it
