@@ -178,13 +178,41 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
             g.strut_top = q("STRUT_CAR");
             g.steer = steer;
         }
-        "AXLE" => g.kind = SuspKind::Axle,
+        "AXLE" => {
+            g.kind = SuspKind::Axle;
+            g.layout = axle_layout(s, sec, version);
+        }
         // a 5-link hub: kept as multilink with no arms (no camber / toe
         // gain from the linkage)
         "ML" => g.kind = SuspKind::MultiLink,
         _ => {}
     }
     g
+}
+
+/// The rigid axle of an axle section with TYPE=AXLE: one body on LINK_COUNT
+/// rods (J<n>_CAR to J<n>_AXLE, from the axle's middle), its springs at
+/// ATTACH_REL_POS of the half track (read from VERSION 4 on, else at the
+/// wheels), leaf springs that hold it sideways, the drive's torque on the
+/// body. EVO's axle is AC1's (acs.exe SuspensionAxle), RIM_OFFSET unused in both.
+fn axle_layout(s: &Ini, sec: &str, version: f32) -> Option<Box<crate::carphys::Layout>> {
+    let n = s.f32_or("AXLE", "LINK_COUNT", 0.0) as usize;
+    let links: Vec<(Vec3, Vec3)> = (0..n.min(16)).filter_map(|k| Some((s.vec3("AXLE", &format!("J{k}_CAR"))?.into(), s.vec3("AXLE", &format!("J{k}_AXLE"))?.into()))).collect();
+    (links.len() >= 4).then(|| Box::new(crate::carphys::Layout::Axle {
+        attach: s.f32("AXLE", "ATTACH_REL_POS").filter(|_| version >= 4.0).unwrap_or(1.0),
+        links,
+        mass: s.f32_or(sec, "HUB_MASS", 0.0),
+        lat_k: s.f32_or("AXLE", "LEAF_SPRING_LAT_K", 0.0),
+        torque_reaction: s.f32_or("AXLE", "TORQUE_REACTION", 0.0),
+        half_track: 0.5 * s.f32_or(sec, "TRACK", 1.5),
+    }))
+}
+
+/// What a corner's wheel carries off the springs, kg: its hub, or half the
+/// axle both share.
+fn unsprung(g: &Geometry) -> f32 {
+    let m = if g.hub_mass > 0.0 { g.hub_mass } else { 25.0 };
+    if g.kind == SuspKind::Axle && g.layout.is_some() { 0.5 * m } else { m }
 }
 
 /// An AC1 compound's peak lateral friction: at its reference load, and at
@@ -363,9 +391,11 @@ fn coilover(s: &Ini, sec: &str) -> crate::evophys::Coilover {
     }
     let k = s.f32_or(sec, "SPRING_RATE", 0.0);
     let rod = s.f32_or(sec, "ROD_LENGTH", 0.0);
-    let rate = s.f32(sec, "BUMP_STOP_RATE").filter(|r| *r != 0.0).unwrap_or(500_000.0);
+    // (a live axle's have no packer and stops of a fixed rate: SuspensionAxle::step)
+    let axle = s.str_or(sec, "TYPE", "").eq_ignore_ascii_case("AXLE");
+    let rate = s.f32(sec, "BUMP_STOP_RATE").filter(|r| *r != 0.0 && !axle).unwrap_or(500_000.0);
     let up = s.f32_or(sec, "BUMPSTOP_UP", 0.0);
-    let packer = s.f32_or(sec, "PACKER_RANGE", 0.0);
+    let packer = if axle { 0.0 } else { s.f32_or(sec, "PACKER_RANGE", 0.0) };
     // AC1 has two: the packer (travel incl. the rod past PACKER_RANGE) and
     // the bump stop (travel without it past BUMPSTOP_UP), at the same rate.
     // EVO has one: the first to touch.
@@ -459,7 +489,7 @@ pub fn rest_hubs(dir: &Path) -> Option<[(f32, f32); 2]> {
     let cgf = susp.f32_or("BASIC", "CG_LOCATION", 0.5);
     let sv = susp.f32_or("HEADER", "VERSION", 1.0);
     let total = car.f32_or("BASIC", "TOTALMASS", 1200.0) + car.f32_or("FUEL", "FUEL", 0.0).max(0.0) * 0.75;
-    let hub = secs.map(|s| geometry(&susp, s, sv).hub_mass).map(|m| if m > 0.0 { m } else { 25.0 });
+    let hub = secs.map(|s| unsprung(&geometry(&susp, s, sv)));
     let sprung = (total - 2.0 * (hub[0] + hub[1])).max(100.0);
     let z = [(1.0 - cgf) * wb, -cgf * wb];
     Some([0, 1].map(|ax| {
@@ -499,8 +529,12 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
     let coil = secs.map(|s| coilover(&susp, s));
     let geo = secs.map(|s| geometry(&susp, s, sv));
     let arb = [susp.f32_or("ARB", "FRONT", 0.0), susp.f32_or("ARB", "REAR", 0.0)];
-    if susp.str_or("REAR", "TYPE", "").eq_ignore_ascii_case("AXLE") {
-        notes.push("rear: rigid axle - evoview runs it as independent wheels (no axle body, no leaf springs)".into());
+    match geo[1].layout.as_deref() {
+        Some(crate::carphys::Layout::Axle { links, attach, lat_k, torque_reaction, .. }) => {
+            notes.push(format!("rear: live axle on {} rods, springs at {attach:.2} of the half track, leaf springs {lat_k:.0} N/m sideways, torque reaction {torque_reaction:.2}", links.len()));
+        }
+        _ if geo[1].kind == SuspKind::Axle => notes.push("rear: live axle without its rods - run as independent wheels".into()),
+        _ => {}
     }
 
     // ---- tyres: the default compound's size + carcass, EVO grip ----
@@ -776,7 +810,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
     });
 
     // ---- static ride ----
-    let unsprung = [0, 1].map(|ax| if geo[ax].hub_mass > 0.0 { geo[ax].hub_mass } else { 25.0 });
+    let unsprung = [0, 1].map(|ax| unsprung(&geo[ax]));
     let sprung = (total - 2.0 * (unsprung[0] + unsprung[1])).max(100.0);
     let sag = [0, 1].map(|ax| static_travel(&coil[ax], sprung * G * if ax == 0 { cgf } else { 1.0 - cgf } * 0.5));
     let pickup = [car.f32_or("RIDE", "PICKUP_FRONT_HEIGHT", -0.3), car.f32_or("RIDE", "PICKUP_REAR_HEIGHT", -0.3)];
@@ -1002,6 +1036,24 @@ mod tests {
         // a static travel that holds 2700 N sits just under the packer
         let s0 = static_travel(&c, 2700.0);
         assert!(s0 > 0.0 && s0 < 0.02, "{s0}");
+    }
+
+    #[test]
+    fn live_axle_reads_its_rods() {
+        let t = "[REAR]\nTYPE=AXLE\nHUB_MASS=100\nTRACK=1.35\nRIM_OFFSET=0.018\nROD_LENGTH=0.02\nSPRING_RATE=22000\nBUMP_STOP_RATE=50000\nBUMPSTOP_UP=0.12\nPACKER_RANGE=0.12\n\
+            [AXLE]\nLINK_COUNT=4\nJ0_CAR=0.49,-0.02,0.498\nJ0_AXLE=0.49,-0.08,0\nJ1_CAR=-0.49,-0.02,0.498\nJ1_AXLE=-0.49,-0.08,0\nJ2_CAR=0.25,0.075,0.24\nJ2_AXLE=0.25,0.02,0\n\
+            J3_CAR=-0.25,0.075,0.24\nJ3_AXLE=-0.25,0.02,0\nATTACH_REL_POS=0.72\nTORQUE_REACTION=-0.5\n";
+        let s = Ini::parse(t.as_bytes());
+        let g = geometry(&s, "REAR", 4.0);
+        let Some(crate::carphys::Layout::Axle { attach, links, mass, torque_reaction, half_track, .. }) = g.layout.as_deref() else { panic!() };
+        assert_eq!((*attach, links.len(), *mass, *torque_reaction, *half_track), (0.72, 4, 100.0, -0.5, 0.675));
+        // the points as they are, and half the axle a wheel
+        assert_eq!((links[0].1, unsprung(&g)), (Vec3::new(0.49, -0.08, 0.0), 50.0));
+        // the springs' place is read from VERSION 4 on
+        assert!(matches!(geometry(&s, "REAR", 1.0).layout.as_deref(), Some(crate::carphys::Layout::Axle { attach, .. }) if *attach == 1.0));
+        // no packer, stops of the fixed rate
+        let c = coilover(&s, "REAR");
+        assert_eq!((c.stop_up.range, c.stop_up.force), (0.12, 500_000.0));
     }
 
     #[test]

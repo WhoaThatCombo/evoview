@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 live axles
+
+`src/ac1/cardata.rs`, `src/rigcar.rs`.
+
+- The ten AC1 cars with a rigid rear axle (AE86s, Escort, GTA, 250 GTO, 250F..)
+  run it as EVO's: one body on its own rods, springs inboard of the wheels,
+  leaf springs, and the drive's torque that lifts one wheel. They ran as two
+  independent wheels, each with the whole axle's weight. They hold 5 to 30 %
+  more in a turn, and pull to one side off the line, as converted.
+
 ### AC1 cars have their wings, active ones too
 
 `src/ac1/aero.rs`, `src/lapsim.rs`.

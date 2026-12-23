@@ -1216,7 +1216,7 @@ impl RigCar {
             _ => None,
         };
         let hub_data = |ax: usize| if p.geo[ax].hub_mass > 0.0 { p.geo[ax].hub_mass } else if hub_old { 25.0 } else { 20.0 };
-        let m_unsprung = [0, 1].map(|ax| if hub_old { hub_data(ax) + tyre[ax].map_or(12.0, |t| t.mass) } else { axle_mass(ax).map_or(hub_data(ax) * hub_share(ax), |m| 0.5 * m) });
+        let m_unsprung = [0, 1].map(|ax| if hub_old { axle_mass(ax).map_or(hub_data(ax), |m| 0.5 * m) + tyre[ax].map_or(12.0, |t| t.mass) } else { axle_mass(ax).map_or(hub_data(ax) * hub_share(ax), |m| 0.5 * m) });
         // the strut bodies and the trailing arms hang on the chassis
         let m_strut: f32 = if hub_old { 0.0 } else { [0, 1].iter().map(|&ax| match p.geo[ax].kind {
             crate::carphys::SuspKind::Strut => 2.0 * 0.2 * hub_data(ax),
