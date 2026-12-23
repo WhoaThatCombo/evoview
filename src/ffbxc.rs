@@ -990,7 +990,7 @@ fn run_chain(s: &GSet, enh: crate::ffb::Enhance, lock: f32, steps: &[Step], old:
             v_fwd_kmh: i.vz as f32 * 3.6,
             v_kmh: i.v * 3.6,
             ff_mult: s.ff / 0.001,
-            gamma: s.gamma,
+            gamma: s.gamma, over: None
         };
         let o = ev.step(&set, &inp, DT);
         // render.rs: the stop from the wheel's degrees (+ left)

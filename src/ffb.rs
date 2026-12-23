@@ -471,11 +471,15 @@ pub struct In {
     /// CarData SteerControlsData f1 ffMult and f5 (the output gamma, 1 linear)
     pub ff_mult: f32,
     pub gamma: f32,
+    /// the force a car's own physics script asks for, -1..1, + pushes the
+    /// wheel left (CSP's ac.setSteeringFFB, carscript.rs): it stands in for
+    /// the car's whole own force; the player's gain is still theirs
+    pub over: Option<f32>,
 }
 
 impl Default for In {
     fn default() -> Self {
-        In { rack: 0.0, steer: 0.0, lock: 0.35, omega_front: 0.0, v_fwd_kmh: 0.0, v_kmh: 0.0, ff_mult: 1.0, gamma: 1.0 }
+        In { rack: 0.0, steer: 0.0, lock: 0.35, omega_front: 0.0, v_fwd_kmh: 0.0, v_kmh: 0.0, ff_mult: 1.0, gamma: 1.0, over: None }
     }
 }
 
@@ -541,7 +545,10 @@ impl Ffb {
         let rev = if s.old || s.legacy { 0.0 } else { (-speed_kmh / REV_KMH).clamp(0.0, 1.0) };
         // InputManager::setFF: the force x gain plus the device's road
         // effects, then the optional stages on the sum
-        let mut torque = out * low * (1.0 + (REV_FLOOR - 1.0) * rev) * s.gain * s.boost;
+        let mut torque = match i.over.filter(|v| v.is_finite()) {
+            Some(v) => v.clamp(-1.0, 1.0) * s.gain * s.boost,
+            None => out * low * (1.0 + (REV_FLOOR - 1.0) * rev) * s.gain * s.boost,
+        };
         // the fade-in after a reset: the share before this step's decrement
         self.fade_k = 1.0;
         if self.fade_t > 0.0 {
@@ -730,6 +737,18 @@ mod tests {
     }
 
     /// A NaN torque gives no force and does not latch; a spike is slewed.
+    #[test]
+    fn a_scripts_force_goes_to_the_wheel_as_it_is() {
+        let s = Settings { gain: 0.5, boost: 1.0, invert: false, soft_clip: false, min_force: 0.0, ..Settings::from_env() };
+        let i = In { rack: 900.0, v_kmh: 80.0, v_fwd_kmh: 80.0, ..Default::default() };
+        // the car's own: + rack pushes left, and so does the script's +
+        let own = Ffb::default().step(&s, &i, 0.003).force;
+        let over = |v| Ffb::default().step(&s, &In { over: Some(v), ..i }, 0.003).force;
+        assert!(own > 0.0, "{own}");
+        assert_eq!((over(0.4), over(-3.0)), (0.2, -0.5));
+        assert_eq!(over(f32::NAN), own);
+    }
+
     #[test]
     fn nan_does_not_latch_and_spikes_are_slewed() {
         let s = Settings { gain: 1.0, ..Default::default() };

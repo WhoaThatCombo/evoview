@@ -2,6 +2,14 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Force feedback of cars with their own physics script
+
+`src/ffb.rs`, `src/rigcar.rs`.
+
+- The force a script sets (ac.setSteeringFFB: the T-180s steer by servos, so
+  their front tyres say nothing useful) goes to the wheel instead of the
+  car's own, at the player's strength.
+
 ### The T-180s, and all-wheel-drive AC1 cars
 
 `src/carscript.rs`, `src/carscript.lua`, `src/ac1/cardata.rs`, `src/rigcar.rs`.

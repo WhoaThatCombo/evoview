@@ -455,7 +455,8 @@ pub fn pad(rc: &mut crate::rigcar::RigCar) {
             if t >= next {
                 next += every;
                 let a = rc.script.as_ref().and_then(|s| s.push.angles).map(|a| a.map(|x| x.to_degrees().round()));
-                println!("SCRIPTPAD {what:8} t {t:5.1} {v:5.0} km/h slip {slip:+6.1} deg yaw {:+6.1} deg/s height {:+.2} m wheels (+ right) {a:?} on ground {}",
+                let ffb = rc.script.as_ref().and_then(|s| s.push.ffb).unwrap_or(0.0);
+                println!("SCRIPTPAD {what:8} t {t:5.1} ffb {ffb:+.2} (+ pushes left) {v:5.0} km/h slip {slip:+6.1} deg yaw {:+6.1} deg/s height {:+.2} m wheels (+ right) {a:?} on ground {}",
                     rc.w.y.to_degrees(), rc.cg.y - y0, rc.c.iter().filter(|c| c.on_ground).count());
             }
         }

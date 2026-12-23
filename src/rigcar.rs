@@ -2207,6 +2207,7 @@ impl RigCar {
             v_kmh: if s.speed_old { fwd.abs() } else { self.v.length() * 3.6 },
             ff_mult: if self.phys.ff_mult > 0.0 { self.phys.ff_mult } else { 1.0 },
             gamma: if self.phys.ff_gamma > 0.0 { self.phys.ff_gamma } else { 1.0 },
+            over: self.script.as_ref().and_then(|s| s.push.ffb),
         }
     }
 

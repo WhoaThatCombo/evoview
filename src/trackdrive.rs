@@ -2089,7 +2089,8 @@ impl TrackDrive {
             _ => (om, kmh.abs()),
         };
         let lock = self.rig.as_ref().map_or(self.max_steer, |(rc, _)| rc.max_steer);
-        crate::ffb::In { rack, steer, lock, omega_front: om, v_fwd_kmh: kmh, v_kmh, ff_mult, gamma: self.ffb_gamma() }
+        crate::ffb::In { rack, steer, lock, omega_front: om, v_fwd_kmh: kmh, v_kmh, ff_mult, gamma: self.ffb_gamma(),
+            over: self.rig.as_ref().and_then(|(rc, _)| rc.script.as_ref()).and_then(|s| s.push.ffb) }
     }
 
     pub fn ffb_inputs(&self) -> (f32, f32, f32, f32, f32) {
