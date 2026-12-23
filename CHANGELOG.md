@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Rain spray without hard edges
+
+`src/fx.wgsl`.
+
+Flat grey blobs with a sharp outline lay on the dark road beside a car in rain.
+A spray card's texels under 0.004 of opacity were skipped to save time, and a
+slow car's cards are 0.011 at their thickest: each one ended where a third of it
+was still to come. Skipped is now what is under a twentieth of the card's own
+opacity. Neither the quarter-resolution pass (both have the edge) nor the
+flipbook was at fault. Particle pass at 3440x1440 in rain, chase camera: 0.02 to
+0.04 ms more.
+
 ### Opponents brake for what the car can do
 
 `src/aidrv.rs`, `src/ac1/ai.rs`, `src/ac1/sweep.rs`, `src/rigcar.rs`.
