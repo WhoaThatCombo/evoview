@@ -2100,7 +2100,8 @@ pub struct ViewOpts {
     pub track_drive: Option<crate::trackdrive::TrackDrive>,
     /// the track's TV cameras for the driven car (cams.rs)
     pub tv: Option<crate::cams::TvDirector>,
-    /// EVOVIEW_DRIVE_LINE=1: the racing-line driver drives instead of the keys (0: nobody does)
+    /// EVOVIEW_DRIVE_LINE=1: the racing-line driver drives instead of the keys (0: nobody does;
+    /// <track>/<layout>: along another track's line)
     pub line_driver: Option<crate::trackdrive::LineDriver>,
     /// the driven car's id (its camera settings in Saved Games)
     pub car_id: Option<String>,
@@ -2393,7 +2394,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         })
     });
 
-    // the first scene's uploads keep their staging small (material::stage)
     // the free roam map's plants are sown while the scene is made
     let mut sowing = car.track_env.as_ref().and_then(|e| e.collision.as_ref()?.terrain.as_ref()).and_then(|t| {
         let (plan, ground) = (t.plan.clone()?, t.drawn.clone()?);
@@ -2403,6 +2403,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         }
         Some((p, plan))
     });
+    // the first scene's uploads keep their staging small (material::stage)
     crate::material::FIRST_LOAD.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut materials = crate::perf::time("materials+tex upload", || {
         Materials::build(&device, &queue, &car)
@@ -6392,6 +6393,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 // across cannot show and are most of the count
                                 c.update_shadow(&device, &queue, 1, far_vp, far_focus, 0.75, None);
                                 far_map.count(far_step, c.casters(1));
+                                crate::bench::note(|| format!("far shadow {far_step:?} {} rows", c.casters(1)));
                             }
                         }
                         // the middle cascade: snapped like the far one, scenery

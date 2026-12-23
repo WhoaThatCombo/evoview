@@ -543,6 +543,7 @@ impl Planting {
         }
         let mut out = if first { crate::perf::time("first plants (wait)", || self.news.recv().unwrap_or_default()) } else { News::default() };
         while let Ok(n) = self.news.try_recv() {
+            crate::bench::note(|| format!("plants {} species, {} in all", n.stands.len(), n.stands.iter().map(|s| s.1.plants.len()).sum::<usize>()));
             out.stands.extend(n.stands);
             out.horizon = n.horizon.or(out.horizon);
         }

@@ -111,6 +111,7 @@ impl Hills {
             new = Some(g);
         }
         if let Some(g) = new {
+            crate::bench::note(|| "hills".into());
             // (night's key light too: the moon sets behind them as well)
             let head = [g.0[0] as f32 * CELL, g.0[1] as f32 * CELL, 1.0 / CELL, N as f32];
             queue.write_buffer(buf, 0, bytemuck::cast_slice(&head));

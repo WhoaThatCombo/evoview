@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Finding what a slow frame waited for
+
+`src/bench.rs`, new `src/stallwatch.rs`, `tools/stall_names.py`, `src/main.rs`.
+
+- EVOVIEW_BENCH_HITCH's lines say how long the render thread ran at all, the
+  page faults, how busy the machine was, the time of day and what the frame
+  took in (plants, terrain, shadow slices).
+- EVOVIEW_STALL_STACK=<ms>: every thread's stack while a frame hangs;
+  tools/stall_names.py names the functions.
+- EVOVIEW_DRIVE_LINE=<track>/<layout> follows another track's line: the
+  Nordschleife on the free roam map.
+
 ### Woods and traffic cost less
 
 `src/cull.rs`, new `src/shadowpatch.rs`, `src/carcull.rs`, `src/render.rs`.

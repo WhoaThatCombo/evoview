@@ -790,6 +790,7 @@ impl Terrain {
             if let Some(u) = r {
                 s.busy = false;
                 if let Some(u) = u {
+                    crate::bench::note(|| "terrain".into());
                     self.apply(queue, s, u);
                 }
             }
