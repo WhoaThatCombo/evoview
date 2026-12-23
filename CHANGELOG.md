@@ -90,6 +90,13 @@
 - `--ac1-sweep` gives downforce, drag and aero balance at 200 km/h;
   `--ac1-file "*" <file>...` prints a data file of every AC1 car.
 
+### AC1 tyres: their own grip by temperature
+
+`src/ac1/cardata.rs`.
+
+- PERFORMANCE_CURVE of the car's compound in place of the stand-in tyre's:
+  a locked slick cooks, a street tyre does not mind the cold.
+
 ### AC1 tyres: one family rule with the converter
 
 `src/ac1/tyremap.rs`, `src/ac1/cardata.rs`, `src/ac1/sweep.rs`.
