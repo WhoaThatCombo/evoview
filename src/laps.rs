@@ -43,7 +43,7 @@ use std::collections::HashMap;
 
 // ------------------------------------------------------------ polylines --
 
-/// A closed line in XZ with its running length.
+/// A line in XZ with its running length, closed (`new`) or not (`open`).
 pub struct Poly {
     pub pts: Vec<Vec3>,
     cum: Vec<f32>,
@@ -62,12 +62,21 @@ pub struct Proj {
 }
 
 impl Poly {
-    pub fn new(mut pts: Vec<Vec3>) -> Option<Poly> {
+    pub fn new(pts: Vec<Vec3>) -> Option<Poly> {
+        Self::build(pts, true)
+    }
+
+    /// A road from one place to another: its end is not joined to its start.
+    pub fn open(pts: Vec<Vec3>) -> Option<Poly> {
+        Self::build(pts, false)
+    }
+
+    fn build(mut pts: Vec<Vec3>, closed: bool) -> Option<Poly> {
         pts.dedup_by(|a, b| (*a - *b).length_squared() < 0.0025);
         if pts.len() < 4 {
             return None;
         }
-        if pts[0].distance(*pts.last().unwrap()) > 0.05 {
+        if closed && pts[0].distance(*pts.last().unwrap()) > 0.05 {
             pts.push(pts[0]);
         }
         let mut cum = vec![0.0f32];
@@ -118,7 +127,7 @@ impl Poly {
     }
 
     /// Where the segment a-b crosses the line (XZ): its distance along.
-    fn crossing(&self, a: Vec3, b: Vec3) -> Option<f32> {
+    pub fn crossing(&self, a: Vec3, b: Vec3) -> Option<f32> {
         for i in 0..self.segs() {
             let (p, q) = (self.pts[i], self.pts[i + 1]);
             let r = (q.x - p.x, q.z - p.z);
@@ -246,6 +255,9 @@ pub struct TimingTrack {
     /// what the line and the sectors came from (the console, the report)
     pub source: String,
     pub layout: String,
+    /// a road that is no lap (a hill climb, a touge): the metres from the
+    /// start to the finish. None: a lap
+    pub stage: Option<f32>,
 }
 
 impl TimingTrack {
@@ -378,6 +390,11 @@ impl TimingTrack {
             }
             None => {
                 let line = crate::trackdrive::racing_line(pkg, track);
+                if crate::trackdrive::open_line(&line) {
+                    let tt = TimingTrack::stage(line, None, None, &[], format!("{track}: "), lay.clone().unwrap_or_default());
+                    println!("laps: {}", tt.as_ref().map_or("no timing", |t| &t.source));
+                    return tt;
+                }
                 let c = Poly::new(line)?;
                 (c, None, "finish = start of the racing line (no track_center_spline)".to_string(), lay.clone().unwrap_or_default())
             }
@@ -415,7 +432,7 @@ impl TimingTrack {
         println!("laps: {source}; {sec_src}{}lap {len:.0} m, line at ({:.0}, {:.0}, {:.0}), S1 {:.0} m, S2 {:.0} m, limits {}",
                  if sec_src.is_empty() { "" } else { "; " }, p0.x, p0.y, p0.z, sectors[0], sectors[1],
                  if limits.is_some() { "yes" } else { "no (grass / sand instead)" });
-        let tt = TimingTrack { center, limits, start, sectors, source: format!("{source}; {sec_src}"), layout };
+        let tt = TimingTrack { center, limits, start, sectors, source: format!("{source}; {sec_src}"), layout, stage: None };
         // EVOVIEW_LAPS_LOG: how far the racing line itself runs past the limits
         if let (Some((l, sl, r, sr)), true) = (tt.limits.as_ref(), crate::envc::var_os("EVOVIEW_LAPS_LOG").is_some()) {
             let mut worst: Vec<(f32, Vec3)> = crate::trackdrive::racing_line(pkg, track).iter().step_by(4)
@@ -428,18 +445,54 @@ impl TimingTrack {
         Some(tt)
     }
 
+    /// The timing of an open road: from `start` to `finish` (metres along the
+    /// line; None: no gate says so), its sectors ending at `splits`, else in
+    /// thirds. Without a start gate the clock starts 100 m up the line, in
+    /// front of a grid of eleven (race.rs `slots`); without a finish gate it
+    /// stops 60 m before the end, where the opponents have begun to brake.
+    pub fn stage(line: Vec<Vec3>, start: Option<f32>, finish: Option<f32>, splits: &[f32], name: String, layout: String) -> Option<TimingTrack> {
+        let center = Poly::open(line)?;
+        let a = start.unwrap_or(100.0);
+        // (40 m of road past it at least: the opponents brake for the end)
+        let b = finish.unwrap_or(center.len - 60.0).min(center.len - 40.0);
+        let len = b - a;
+        if len < 200.0 {
+            return None;
+        }
+        let mut at: Vec<f32> = splits.iter().map(|s| s - a).filter(|s| *s > 20.0 && *s < len - 20.0).collect();
+        at.sort_by(f32::total_cmp);
+        let sectors = match at[..] {
+            [] => [len / 3.0, len * 2.0 / 3.0],
+            [s] => [s, f32::INFINITY],
+            [s, t, ..] => [s, t],
+        };
+        let of = |g: Option<f32>, no: &str| if g.is_some() { "a gate".to_string() } else { no.to_string() };
+        let source = format!("{name}{len:.0} m from {} at {a:.0} m to {} at {b:.0} m of {:.0}", of(start, "the line's start"), of(finish, "the road's end"), center.len);
+        Some(TimingTrack { center, limits: None, start: a, sectors, source, layout, stage: Some(len) })
+    }
+
+    /// Where a stage starts and finishes.
+    pub fn stage_ends(&self) -> Option<(Vec3, Vec3)> {
+        let at = |s: f32| self.center.pts[self.center.project_s(s)];
+        Some((at(self.start), at(self.start + self.stage?)))
+    }
+
     /// How many sectors the lap has (1..3).
     pub fn n_sectors(&self) -> usize {
         1 + self.sectors.iter().filter(|s| s.is_finite()).count()
     }
 
-    /// Distance from the line along the lap, 0..len.
+    /// Distance from the line along the lap, 0..len (on a stage: below 0
+    /// before its start, over the length past its finish).
     pub fn rel(&self, s: f32) -> f32 {
+        if self.stage.is_some() {
+            return s - self.start;
+        }
         (s - self.start).rem_euclid(self.center.len)
     }
 
     pub fn len(&self) -> f32 {
-        self.center.len
+        self.stage.unwrap_or(self.center.len)
     }
 }
 
@@ -527,6 +580,10 @@ pub struct Timer {
     pub off: bool,
     /// lap 1 of a standing start: the next forward crossing is the grid's
     grid: bool,
+    /// a stage: stood just past its start, the clock waits for the car
+    armed: bool,
+    /// a stage: over its finish (until it is started again)
+    pub finished: bool,
     /// no console lines (a replay times every car)
     pub quiet: bool,
 }
@@ -558,6 +615,8 @@ impl Default for Timer {
             event: None,
             off: false,
             grid: false,
+            armed: false,
+            finished: false,
             quiet: false,
         }
     }
@@ -591,6 +650,13 @@ impl Timer {
         self.t = 0.0;
         self.owed = 0;
         self.restart_lap();
+        self.armed = false;
+        self.finished = false;
+        if tt.stage.is_some() {
+            self.dist = self.s.unwrap_or(0.0);
+            self.grid = true;
+            return;
+        }
         self.dist = self.s.map_or(0.0, |s| if s > len * 0.5 { s - len } else { s });
         self.grid = self.dist < 0.0;
     }
@@ -598,6 +664,8 @@ impl Timer {
     pub fn out_lap(&mut self) {
         self.timing = false;
         self.grid = false;
+        self.armed = false;
+        self.finished = false;
         self.t = 0.0;
         self.dist = 0.0;
         self.owed = 0;
@@ -680,6 +748,10 @@ impl Timer {
             // a standing start on (just past) the line is timed
             self.s = Some(s);
             self.restart_lap();
+            if tt.stage.is_some() {
+                self.armed = (0.0..150.0).contains(&s);
+                return None;
+            }
             if s < 40.0 && !in_pit {
                 self.timing = true;
                 self.dist = s;
@@ -687,6 +759,9 @@ impl Timer {
             return None;
         };
         let mut ds = s - prev;
+        if tt.stage.is_some() {
+            return self.update_stage(tt, s, ds, wheels_off, dt);
+        }
         if ds > len * 0.5 {
             ds -= len;
         } else if ds < -len * 0.5 {
@@ -704,34 +779,7 @@ impl Timer {
         let back = ds < 0.0 && s > prev;
         self.t += dt;
         if self.timing {
-            let d0 = self.dist;
-            self.dist += ds;
-            // sector ends (forward through them)
-            for (i, &b) in tt.sectors.iter().enumerate() {
-                if self.sector == i && d0 < b && self.dist >= b {
-                    let at = self.t - dt * (self.dist - b) / ds.max(1e-4);
-                    let before: f32 = self.splits[..i].iter().flatten().sum();
-                    let v = at - before;
-                    self.splits[i] = Some(v);
-                    self.marks[i] = Some(self.mark(i, v));
-                    self.sector = i + 1;
-                }
-            }
-            // the time every TRACE_M m, for the delta
-            while self.dist >= self.trace.len() as f32 * TRACE_M && ds > 0.0 {
-                let mark = self.trace.len() as f32 * TRACE_M;
-                self.trace.push(self.t - dt * (self.dist - mark) / ds.max(1e-4));
-            }
-            // track limits
-            if wheels_off {
-                self.off_t += dt;
-                if self.off_t >= env_f("EVOVIEW_CUT_SECS", 0.1) && !self.invalid {
-                    self.invalid = true;
-                    if !self.quiet { println!("laps: lap {} invalid (all four wheels off at {:.0} m)", self.lap_no(), self.dist); }
-                }
-            } else {
-                self.off_t = 0.0;
-            }
+            self.run(tt, ds, wheels_off, dt);
         }
         self.off = wheels_off;
         if back {
@@ -771,7 +819,20 @@ impl Timer {
             self.out_lap();
             return None;
         }
-        let time = self.t - over;
+        let lap = self.lap_done(tt, self.t - over, in_pit);
+        // in the pit lane: the in lap; the next one starts from the pits
+        if in_pit {
+            self.out_lap();
+        } else {
+            self.t = over;
+            self.dist = s;
+            self.restart_lap();
+        }
+        Some(lap)
+    }
+
+    /// A lap (or a stage) done in `time`: counted, kept, the bests with it.
+    fn lap_done(&mut self, tt: &TimingTrack, time: f32, in_pit: bool) -> Lap {
         let prev_best = self.ref_best();
         let mut sectors = self.splits;
         // the last sector runs to the line
@@ -812,14 +873,84 @@ impl Timer {
         }
         let delta = prev_best.map_or(f32::NAN, |b| time - b);
         self.event = Some((lap, 0.0, self.marks, delta));
-        // in the pit lane: the in lap; the next one starts from the pits
-        if in_pit {
-            self.out_lap();
-        } else {
-            self.t = over;
-            self.dist = s;
-            self.restart_lap();
+        lap
+    }
+
+    /// A step of `ds` metres on the clock: the sectors, the trace, the limits.
+    fn run(&mut self, tt: &TimingTrack, ds: f32, wheels_off: bool, dt: f32) {
+        let d0 = self.dist;
+        self.dist += ds;
+        // sector ends (forward through them)
+        for (i, &b) in tt.sectors.iter().enumerate() {
+            if self.sector == i && d0 < b && self.dist >= b {
+                let at = self.t - dt * (self.dist - b) / ds.max(1e-4);
+                let before: f32 = self.splits[..i].iter().flatten().sum();
+                let v = at - before;
+                self.splits[i] = Some(v);
+                self.marks[i] = Some(self.mark(i, v));
+                self.sector = i + 1;
+            }
         }
+        // the time every TRACE_M m, for the delta
+        while self.dist >= self.trace.len() as f32 * TRACE_M && ds > 0.0 {
+            let mark = self.trace.len() as f32 * TRACE_M;
+            self.trace.push(self.t - dt * (self.dist - mark) / ds.max(1e-4));
+        }
+        // track limits
+        if wheels_off {
+            self.off_t += dt;
+            if self.off_t >= env_f("EVOVIEW_CUT_SECS", 0.1) && !self.invalid {
+                self.invalid = true;
+                if !self.quiet { println!("laps: lap {} invalid (all four wheels off at {:.0} m)", self.lap_no(), self.dist); }
+            }
+        } else {
+            self.off_t = 0.0;
+        }
+    }
+
+    /// `update` on a stage: the clock runs from the start (from the lights in
+    /// a race, from the first move for a car stood just past it) to the
+    /// finish, once; back at the start it can be run again.
+    fn update_stage(&mut self, tt: &TimingTrack, s: f32, ds: f32, wheels_off: bool, dt: f32) -> Option<Lap> {
+        let prev = s - ds;
+        self.s = Some(s);
+        self.off = wheels_off;
+        if ds.abs() > 150.0 {
+            if !self.quiet {
+                println!("laps: moved {ds:.0} m at once - to the start again");
+            }
+            self.out_lap();
+            self.armed = (0.0..150.0).contains(&s);
+            return None;
+        }
+        if !self.timing {
+            let through = prev < 0.0 && s >= 0.0;
+            if through || self.armed && ds > 0.02 {
+                self.out_lap();
+                self.timing = true;
+                self.t = if through { dt * (s / ds.max(1e-4)).clamp(0.0, 1.0) } else { dt };
+                self.dist = s;
+                if !self.quiet {
+                    println!("laps: run {} timed from here", self.lap_no());
+                }
+            }
+            return None;
+        }
+        if prev >= 0.0 && s < 0.0 && !self.grid {
+            // back behind the start, not in a race: it can be started again
+            self.out_lap();
+            return None;
+        }
+        self.t += dt;
+        self.run(tt, ds, wheels_off, dt);
+        let len = tt.len();
+        if self.dist < len {
+            return None;
+        }
+        let over = dt * ((self.dist - len) / ds.max(1e-4)).clamp(0.0, 1.0);
+        let lap = self.lap_done(tt, self.t - over, false);
+        self.timing = false;
+        self.finished = true;
         Some(lap)
     }
 
@@ -998,6 +1129,8 @@ pub struct Session {
     pub others: Vec<Entry>,
     /// the AI's timers (race.rs `ai[k]`), never saved
     pub ai_timers: Vec<Timer>,
+    /// the player is over the finish of a race on a stage
+    pub result: bool,
 }
 
 /// How long the lap-end pop-up and the leaderboard stay up.
@@ -1022,7 +1155,7 @@ impl Session {
         let save = save || crate::envc::var_os("EVOVIEW_LAPS_FILE").is_some();
         // EVOVIEW_LAPS_BOARD=1: the leaderboard up from the start (captures)
         let board_on = crate::envc::var_os("EVOVIEW_LAPS_BOARD").is_some();
-        Some(Session { track: tt, timer, store, key, save, board_on, board_t: f32::INFINITY, left: false, others: Vec::new(), ai_timers: Vec::new() })
+        Some(Session { track: tt, timer, store, key, save, board_on, board_t: f32::INFINITY, left: false, others: Vec::new(), ai_timers: Vec::new(), result: false })
     }
 
     /// After the car's physics step.
@@ -1080,7 +1213,8 @@ impl Session {
     /// The race leaderboard from race.rs's order (car 0 = the player, k =
     /// ai[k - 1]; progress in laps): each car's timer for best / last /
     /// laps, the gap as the distance behind the leader at a lap's pace.
-    pub fn race_rows(&self, order: &[(usize, f32)], name: impl Fn(usize) -> String) -> Vec<Entry> {
+    pub fn race_rows(&self, order: &[(usize, f32)], name: impl Fn(usize) -> String, done: impl Fn(usize) -> Option<f32>) -> Vec<Entry> {
+        let won = order.first().and_then(|o| done(o.0));
         let pace = self.timer.best.map(|b| b.time).or(self.timer.pb).unwrap_or(120.0);
         let lead = order.first().map_or(0.0, |o| o.1);
         order.iter().enumerate().map(|(i, &(k, p))| {
@@ -1089,7 +1223,10 @@ impl Session {
                 name: name(k),
                 best: t.and_then(|t| t.best.map(|b| b.time)),
                 last: t.and_then(|t| t.last().map(|l| l.time)),
-                gap: (i > 0).then(|| (lead - p) * pace),
+                gap: (i > 0).then(|| match won.zip(done(k)) {
+                    Some((w, t)) => t - w,
+                    None => (lead - p) * pace,
+                }),
                 laps: t.map_or(0, |t| t.count),
                 you: k == 0,
             }
@@ -1129,7 +1266,7 @@ impl Session {
     /// the saved personal bests.
     pub fn board(&self) -> (String, Vec<Entry>) {
         if !self.others.is_empty() {
-            return ("Race".into(), self.others.clone());
+            return (if self.result { "Result" } else { "Race" }.into(), self.others.clone());
         }
         let t = &self.timer;
         let mut v = vec![Entry {
@@ -1209,9 +1346,11 @@ impl Session {
             hud.label(s, ix + iw - tw, yy, size, wt, c);
         };
         // header: the lap, its state
-        hud.label(&format!("Lap {}", tm.lap_no()), ix, iy, ls, Weight::Semibold, t::label(1.0));
-        let (state, sc) = if !tm.timing {
-            ("Out lap", t::dim(1.0))
+        hud.label(&if self.track.stage.is_some() { format!("Run {}", tm.lap_no() - tm.finished as u32) } else { format!("Lap {}", tm.lap_no()) }, ix, iy, ls, Weight::Semibold, t::label(1.0));
+        let (state, sc) = if tm.finished {
+            ("Finished", t::ok(1.0))
+        } else if !tm.timing {
+            (if self.track.stage.is_some() { "Not started" } else { "Out lap" }, t::dim(1.0))
         } else if tm.invalid {
             ("Invalid", t::red(1.0))
         } else if tm.off {
@@ -1223,7 +1362,7 @@ impl Session {
         // the running time, big, and the delta beside it
         let big = 0.036;
         let ty = iy + hud.line_h(ls) - 0.004;
-        let cur = if tm.timing { fmt(tm.t, 1) } else { "-:--.-".into() };
+        let cur = if tm.finished { tm.last().map_or("-".into(), |l| fmt(l.time, 3)) } else if tm.timing { fmt(tm.t, 1) } else { "-:--.-".into() };
         hud.label(&cur, ix, ty, big, Weight::Semibold, if tm.invalid { t::dim(1.0) } else { t::fg(1.0) });
         if let Some(d) = tm.delta() {
             let ds = 0.02;
@@ -1236,7 +1375,7 @@ impl Session {
         let cw = (iw - gap * 2.0) / 3.0;
         let ch = hud.line_h(ls) * 2.0 + 0.004;
         // a lap just finished shows its own splits for a few seconds
-        let showing_last = tm.event.filter(|e| e.1 < POP_SECS && tm.sector == 0);
+        let showing_last = tm.event.filter(|e| e.1 < POP_SECS && tm.sector == 0 || tm.finished);
         let (splits, marks) = match showing_last {
             Some((lap, _, m, _)) => (lap.sectors, m),
             None => (tm.splits, tm.marks),
@@ -1278,7 +1417,7 @@ impl Session {
         if let Some((lap, age, _, delta)) = tm.event.filter(|e| e.1 < POP_SECS) {
             let a = ((POP_SECS - age) / 0.5).clamp(0.0, 1.0);
             let big = 0.05;
-            let label = format!("Lap {}", lap.n);
+            let label = if self.track.stage.is_some() { "Finish".to_string() } else { format!("Lap {}", lap.n) };
             let v = fmt(lap.time, 3);
             let note = if lap.pit {
                 "In lap".to_string()
@@ -1388,7 +1527,7 @@ mod tests {
         }
         let c = Poly::new(pts).unwrap();
         let len = c.len;
-        TimingTrack { center: c, limits: None, start: 0.0, sectors: [len / 3.0, len * 2.0 / 3.0], source: String::new(), layout: String::new() }
+        TimingTrack { center: c, limits: None, start: 0.0, sectors: [len / 3.0, len * 2.0 / 3.0], source: String::new(), layout: String::new(), stage: None }
     }
 
     fn at(tt: &TimingTrack, s: f32) -> Vec3 {
@@ -1429,6 +1568,46 @@ mod tests {
         let (s, _) = drive(&mut t, &tt, s, -5.0, (s - (s / len).floor() * len + 20.0) / 5.0, false);
         let (_, l2) = drive(&mut t, &tt, s, 5.0, 10.0, false);
         assert!(l2.is_empty(), "{l2:?}");
+    }
+
+    #[test]
+    fn a_road_that_is_no_lap_is_timed_from_start_to_finish() {
+        let line = || (0..600).map(|k| Vec3::new(0.0, 0.0, k as f32 * 2.0)).collect::<Vec<_>>();
+        let tt = TimingTrack::stage(line(), Some(100.0), Some(1000.0), &[], String::new(), String::new()).unwrap();
+        assert_eq!((tt.len(), tt.n_sectors(), tt.rel(40.0)), (900.0, 3, -60.0));
+        let go = |t: &mut Timer, s: &mut f32, v: f32, secs: f32| {
+            let mut out = Vec::new();
+            for _ in 0..(secs * 120.0) as usize {
+                *s += v / 120.0;
+                out.extend(t.update(&tt, Vec3::new(0.0, 0.0, *s), false, false, 1.0 / 120.0));
+            }
+            out
+        };
+        // from behind the start: from the line to the finish, once
+        let (mut t, mut s) = (Timer::default(), 50.0);
+        let laps = go(&mut t, &mut s, 30.0, 36.0);
+        assert_eq!(laps.len(), 1);
+        assert!((laps[0].time - 30.0).abs() < 0.01 && laps[0].valid && t.finished && !t.timing, "{laps:?}");
+        assert!(laps[0].sectors.iter().all(|s| (s.unwrap() - 10.0).abs() < 0.01));
+        // put back at the start and run again, faster
+        s = 60.0;
+        let laps = go(&mut t, &mut s, 45.0, 24.0);
+        assert!(laps.len() == 1 && (laps[0].time - 20.0).abs() < 0.01 && t.best.unwrap().n == 2, "{laps:?}");
+        // stood just past the start: the clock waits for the first move
+        let (mut t, mut s) = (Timer::default(), 110.0);
+        go(&mut t, &mut s, 0.0, 5.0);
+        assert!(!t.timing && t.t == 0.0);
+        let laps = go(&mut t, &mut s, 30.0, 32.0);
+        assert!((laps[0].time - 890.0 / 30.0).abs() < 0.02, "{laps:?}");
+        // a race: from the lights, the way up to the start with it
+        let (mut t, mut s) = (Timer::default(), 40.0);
+        go(&mut t, &mut s, 0.0, 1.0);
+        t.race_start(&tt);
+        let laps = go(&mut t, &mut s, 30.0, 34.0);
+        assert!((laps[0].time - 32.0).abs() < 0.02, "{laps:?}");
+        // no gates: from 100 m on to 60 m before the end
+        let tt = TimingTrack::stage(line(), None, None, &[], String::new(), String::new()).unwrap();
+        assert_eq!((tt.start, tt.len()), (100.0, 1198.0 - 160.0));
     }
 
     #[test]

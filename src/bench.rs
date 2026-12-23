@@ -72,6 +72,18 @@ impl Hold {
 /// The frame being made (for `held`).
 static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Two runs draw the same pictures: with EVOVIEW_FIXED_DT, but not while the
+/// GPU is timed on a held frame (EVOVIEW_BENCH_HOLD): the picture waits for
+/// each frame's readback. EVOVIEW_EXACT=0 / 1: said outright.
+pub fn exact() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| match crate::envc::var("EVOVIEW_EXACT").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => crate::envc::var_os("EVOVIEW_FIXED_DT").is_some() && crate::envc::var_os("EVOVIEW_BENCH_HOLD").is_none(),
+    })
+}
+
 /// Does the world stand still (EVOVIEW_BENCH_HOLD)?
 pub fn held() -> bool {
     hold().map_or(false, |h| FRAME.load(std::sync::atomic::Ordering::Relaxed) >= h.at)

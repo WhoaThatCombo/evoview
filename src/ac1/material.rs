@@ -65,6 +65,27 @@ fn track_tint(k: f32, usual: f32) -> f32 {
     track_strength(k, usual).clamp(0.02, 1.0)
 }
 
+/// A ksTree material's factor on `track_tint`'s usual 2.5 x level, from its
+/// level over the track's usual one and its texture's mean (0..1, as stored).
+///
+/// AC1's pixel shader: texture x (ambient x ksAmbient + sun x ksDiffuse x
+/// N.L), no shadow, and that number goes to the screen by the default filter's
+/// gamma of 1.2. So a crown stands beside sunlit road at (the ratio of the two
+/// numbers)^(1 / 1.2). Here the texture is decoded to light (^2.2) and the
+/// game's tone curve is steeper than AC1's: a tenth of the road's light came
+/// out at a fifth of its tone, a twentieth at a twelfth, and dark crowns, a
+/// texture of 0.2 at a level of 0.8, stood nearly black (ek_tsuchisaka 16
+/// beside a road of 192; AC1's own picture of it 18 to 23 beside 110).
+/// ⚠ The tone curve as a power of 1.5, read off a picture at 14:00; the road's
+/// texture as 0.45 (Spa's 0.52, Deals Gap's 0.40).
+pub fn tree_strength(level: f32, mean: f32) -> f32 {
+    let q = (mean / ROAD_TEXTURE * level).clamp(0.01, 1.0);
+    let light = q.powf(1.5 / 1.2);
+    (light / (mean / ROAD_TEXTURE).max(0.05).powf(2.2)).clamp(0.05, 6.0)
+}
+
+const ROAD_TEXTURE: f32 = 0.45;
+
 /// The same with no ceiling: layered ground is dark (two maps multiplied) and
 /// may go past 1. Held at 1, Spa's verge stayed a third darker than the tufts
 /// AC1 lights to the very same tone.
@@ -155,11 +176,6 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
     let mut pb = pbr(m);
     if let (For::Track { level: usual }, true) = (target, pb.metal == 0.0) {
         pb.tint = track_tint(level(m), usual);
-        // ⚠ trees by eye: AC1 lights them mostly by its ambient, and at the
-        // full 2.2 Akina's forest (0.11 beside 0.17) stood brown and dark
-        if sh.starts_with("kstree") {
-            pb.tint = (2.5 * usual * (level(m) / usual).powf(1.5)).clamp(0.02, 1.0);
-        }
     }
     let mut slots: HashMap<String, usize> = HashMap::new();
     let mut params: HashMap<String, f32> = HashMap::new();
@@ -290,6 +306,10 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
             // Not ksGrass: with the floor its tufts glowed in tree shade
             if sh.starts_with("kstree") {
                 params.insert("ac1SoftShadow".into(), 1.0);
+                // (its tint wants the texture's mean: ac1/track.rs)
+                if let For::Track { level: usual } = target {
+                    params.insert("ac1TreeLevel".into(), level(m) / usual);
+                }
             }
             shader = if foliage {
                 "Subsurface".into()
@@ -531,5 +551,17 @@ mod tests {
         let tr = map(&tree, "p", &mut tex, For::Track { level: 0.4 });
         assert_eq!(tr.shader.as_deref(), Some("Subsurface"));
         assert_eq!(tr.params["blendMode"], 2.0);
+        assert_eq!(tr.params["ac1TreeLevel"], 1.0);
+    }
+
+    #[test]
+    fn tree_light_by_ac1s_tone() {
+        // as bright as the road's texture at the road's level: as the road
+        assert!((tree_strength(1.0, ROAD_TEXTURE) - 1.0).abs() < 1e-5);
+        // the light that comes out (strength x the decoded texture) falls by
+        // AC1's tone, whether the texture or the level is the dark one
+        let light = |l: f32, m: f32| tree_strength(l, m) * (m / ROAD_TEXTURE).powf(2.2);
+        assert!((light(0.5, ROAD_TEXTURE) - light(1.0, ROAD_TEXTURE * 0.5)).abs() < 1e-4);
+        assert!((light(0.85, 0.22) - 0.334).abs() < 0.01);
     }
 }

@@ -5252,7 +5252,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     if r.just_started() && r.start == crate::race::Start::Standing {
                                         l.race_start();
                                     }
-                                    l.others = l.race_rows(&r.race_order(), |k| r.name(k).to_string());
+                                    l.others = l.race_rows(&r.race_order(), |k| r.name(k).to_string(), |k| r.done(k));
+                                    // over a stage's finish: the results stay up
+                                    // (the leaderboard's key takes them away)
+                                    if r.done(0).is_some() && !std::mem::replace(&mut l.result, true) {
+                                        l.board_on = true;
+                                    }
                                 }
                                 // each AI slot's instances: body, then wheels
                                 let mut rows: Vec<(Vec<f32>, [Vec<f32>; 4])> = opts.ai_slots.iter()
@@ -7868,7 +7873,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         };
                         if let Some(p) = post.as_ref() {
                             p.after_submit();
-                            device.poll(wgpu::Maintain::Poll);
+                            // (exact: the exposure's readback a fixed number of
+                            // frames later, not when the driver gets to it)
+                            device.poll(if crate::bench::exact() { wgpu::Maintain::Wait } else { wgpu::Maintain::Poll });
                         }
                         if let Some(f) = frame {
                             f.present();

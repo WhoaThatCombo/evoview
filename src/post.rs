@@ -544,6 +544,8 @@ impl Post {
         static FIXED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
         self.dt = FIXED.get_or_init(|| crate::envc::var("EVOVIEW_FIXED_DT").ok().and_then(|v| v.parse::<f32>().ok()))
             .unwrap_or(dt).max(1e-4);
+        // (the exposure with it: it took the drawing's own time)
+        let dt = if crate::bench::exact() { self.dt } else { dt };
         // ⚠ the readback lands every 2-3 frames: stepped by one frame's dt
         // each time, the exposure adapted at 1/2-1/3 of its speed
         self.ae_dt = (self.ae_dt + dt).min(0.25);

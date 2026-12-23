@@ -2,6 +2,78 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Cars no longer start over a hole
+
+`src/ac1/trackdata.rs`.
+
+Courtland AL-33 drew its ground as sky: the hot lap's start place has the back
+wheels over a gap in the track's ground, the car fell through, and from below
+the ground is not drawn. A car starts on the first of the hot lap's, the grid's
+and the pits' places with ground under all four wheels. None of 72 other
+layouts starts elsewhere than before.
+
+### The same run draws the same picture
+
+`src/rain.rs`, `src/post.rs`, `src/bench.rs`, `src/traffic.rs`.
+
+With `EVOVIEW_FIXED_DT` a race in the rain went another way in one run of three,
+with a car elsewhere and more or less spray in the same frame.
+
+- The tyres took water off the road's cells while the cars were stepped on
+  several threads, so a car read a cell wetter or drier by who came first. It
+  comes off between two frames now.
+- The dry line's map was uploaded ten times a second of real time, now of the
+  simulated one.
+- The exposure eased by the drawing's own time and took its reading when the
+  driver delivered it. With a fixed step it goes by that step and waits for the
+  reading (not on a held frame, `EVOVIEW_BENCH_HOLD`, whose GPU times stay as
+  they were). `EVOVIEW_EXACT=0`: no waiting.
+- Free roam's traffic takes seed 1.
+- Spa, rain, ten opponents, frame 1200: five runs of five now show the cars and
+  the spray alike (0.08 of 255 apart on the mean, was 5.4 between two of the old
+  runs). ⚠ Not bit for bit: one pixel in seven is a level or two off, a few at
+  bright edges more; where that comes from is not found.
+
+### AC1 trees stand as light as AC1 draws them
+
+`src/ac1/material.rs`, `src/ac1/track.rs`.
+
+Tree walls were nearly black: at ek_tsuchisaka a tone of 9 beside a road of
+136, where AC1's own picture of it has 18 to 23 beside 110.
+
+- AC1's ksTree is texture x (ambient x ksAmbient + sun x ksDiffuse x N.L), no
+  shadow, and that number goes to the screen by a gamma of 1.2. Ours turned the
+  texture and the ks numbers into light and put them through the game's tone
+  curve, which is steep in the dark. The material's light is now what gives AC1's
+  tone beside the road, by its texture's own mean brightness.
+- Trees beside the road's tone (ek_tsuchisaka 0.07, now 0.21; AC1 0.16 to 0.21).
+  Kunos' tracks come closer to theirs too: Monza's crowns 48, now 70 (AC1's
+  picture 88), Spa's 26, now 46 (52), Brands Hatch's 18, now 40.
+- ⚠ The tone curve as a power of 1.5 and the road's texture as 0.45, read off a
+  picture at 14:00. ksGrass is as it was.
+
+### Hill roads are timed from start to finish, and races there end
+
+`src/laps.rs`, `src/race.rs`, `src/ac1/trackdata.rs`, `src/ac1/makeline.rs`.
+
+A road that is no lap (a touge, a hill climb, a drag strip) had a lap clock that
+never came round and a race that never ended.
+
+- The clock runs from the track's own AC_AB_START gate to AC_AB_FINISH (a drag
+  strip: AC_OPEN_FINISH), three sectors on the way, once; back at the start it
+  runs again. A layout that borrows its line borrows that layout's gates. With no
+  gates: from 100 m up the line to 60 m before its end. Stood just past the
+  start, the clock waits for the car to move.
+- The best runs are kept per car, track and layout like laps, with the live
+  delta. The panel says Run, Not started, Finished.
+- A race runs from the lights to the finish gate: the order is by time, the
+  board shows the gaps in seconds and stays up as Result when you are in. The
+  opponents that are in go to pit places (the road's end would fill up). It is
+  over when all are in, or two minutes after the winner.
+- The grid stands behind the start gate, as far as there is road.
+- ⚠ A race's time counts from the lights, so it is some seconds slower than a
+  run from a rolling start; both are kept in one list.
+
 ### AC1 tracks: roads no longer black, no veil on the trees
 
 `src/ac1/material.rs`, `src/ac1/track.rs`, `src/ac1/trackdata.rs`. Found by
