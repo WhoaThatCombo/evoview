@@ -374,6 +374,26 @@ fn shift_point(own: Option<f32>, ai: Option<f32>, limiter: f32) -> f32 {
     own.into_iter().chain(ai).find(|v| *v > 0.5 * limiter).unwrap_or(0.95 * limiter).min(0.97 * limiter)
 }
 
+/// The automatic clutch's window, rpm: MIN_RPM / MAX_RPM (1500 / 2500 when
+/// either is missing), moved over an idle it would bite at. AC1's engine
+/// cannot stall; the game's, which runs these cars, is dragged under the revs
+/// it makes power at, and the car crawls off the line for seconds. Every
+/// stock car idles with the clutch open.
+fn clutch_window(dt: &Ini, idle: f32, limiter: f32) -> (f32, f32) {
+    let g = |k: &str| dt.f32("AUTOCLUTCH", k).filter(|v| *v > 0.0);
+    let (lo, hi) = match (g("MIN_RPM"), g("MAX_RPM")) {
+        (Some(a), Some(b)) => (a, b),
+        _ => (1500.0, 2500.0),
+    };
+    if lo >= idle {
+        return (lo, hi);
+    }
+    let from = (idle * 1.1).round();
+    // (it still closes where AC1's does when that is far enough up: an
+    // Indycar's 1200 - 9000 over an idle of 6000)
+    (from, hi.max(from + 500.0).min(limiter.max(from + 400.0) * 0.9).max(from + 200.0).round())
+}
+
 fn folder_name(d: &Path) -> String {
     d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -846,13 +866,14 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
         let s = dt.str_or("AUTOCLUTCH", key, "NONE");
         if s.eq_ignore_ascii_case("NONE") { Vec::new() } else { profile(&dt, &s, 1.0, 0.0, true) }
     };
+    let window = clutch_window(&dt, idle, limiter);
     let clutch = Clutch {
         inertia: 0.0,
         max_torque: dt.f32("CLUTCH", "MAX_TORQUE").filter(|t| *t > 0.0).unwrap_or(450.0),
         curve: Vec::new(),
         auto_forced: dt.f32_or("AUTOCLUTCH", "FORCED_ON", 0.0) != 0.0,
-        auto_min_rpm: dt.f32("AUTOCLUTCH", "MIN_RPM").filter(|v| *v > 0.0).unwrap_or(1500.0),
-        auto_max_rpm: dt.f32("AUTOCLUTCH", "MAX_RPM").filter(|v| *v > 0.0).unwrap_or(2500.0),
+        auto_min_rpm: window.0,
+        auto_max_rpm: window.1,
         auto_on_changes: dt.f32_or("AUTOCLUTCH", "USE_ON_CHANGES", 0.0) != 0.0,
         up_profile: prof("UPSHIFT_PROFILE"),
         down_profile: prof("DOWNSHIFT_PROFILE"),
@@ -1104,6 +1125,11 @@ mod tests {
         let c = coilover(&s, "FRONT");
         assert_eq!(shift_point(Some(7000.0), Some(6500.0), 7400.0), 7000.0);
         assert_eq!(shift_point(None, Some(1900.0), 7400.0), 0.95 * 7400.0);
+        // the clutch's window clear of the idle
+        let cw = |t: &str, idle: f32, lim: f32| clutch_window(&Ini::parse(t.as_bytes()), idle, lim);
+        assert_eq!(cw("[AUTOCLUTCH]\nMIN_RPM=100\nMAX_RPM=200\n", 1500.0, 7100.0), (1650.0, 2150.0));
+        assert_eq!(cw("[AUTOCLUTCH]\nMIN_RPM=1200\nMAX_RPM=9000\n", 6000.0, 12_000.0), (6600.0, 9000.0));
+        assert_eq!(cw("[AUTOCLUTCH]\nMIN_RPM=0\nMAX_RPM=3000\n", 900.0, 7000.0), (1500.0, 2500.0));
         assert_eq!(shift_point(Some(7700.0), None, 7000.0), 0.97 * 7000.0);
         // four-wheel drive: AWD's share is percent; AWD2's fronts by a clutch
         let d = Ini::parse(b"[AWD]\nFRONT_SHARE=30\nCENTRE_DIFF_POWER=0.6\nREAR_DIFF_PRELOAD=5\n[AWD2]\nCENTRE_RAMP_TORQUE=77\nCENTRE_MAX_TORQUE=1000\n");

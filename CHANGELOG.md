@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 cars leave the line
+
+`src/ac1/cardata.rs`.
+
+- The automatic clutch of an AC1 car whose window lies under its idle bites
+  above it, as converted. AC1's engine cannot stall; the game's was dragged to
+  400 rpm and the car crawled for seconds (KTM X-Bow GTX: 100 km/h in 4.3 s,
+  was 7.0).
+
 ### Opponents know their AC1 cars
 
 `src/ac1/ai.rs`, `src/ac1/sweep.rs`, `src/aidrv.rs`.
