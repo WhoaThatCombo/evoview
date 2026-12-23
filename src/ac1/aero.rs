@@ -12,6 +12,9 @@ use super::ini::Ini;
 use crate::lapsim::{AeroMaps, AeroSet, LiveWing, WingCtrl};
 use glam::Vec3;
 
+/// The controllers' inputs on a fast straight: flat out at 150 km/h
+const STRAIGHT: [f32; 9] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 150.0, 0.0, 0.0];
+
 /// Where the wings are at rest: the car's centre of mass over the road at
 /// the design ride, how far the spring's travel lets each axle down (m), and
 /// the axles' places along the car.
@@ -108,12 +111,58 @@ pub fn wings(a: &Ini, drs: &Ini, rest: &Rest, lut: &dyn Fn(&str) -> Vec<(f32, f3
                 ..Default::default()
             };
             // the angle the still figures are taken at: on a fast straight
-            w.a0 = w.steady_angle(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 150.0, 0.0, 0.0]);
+            w.a0 = w.steady_angle(&STRAIGHT);
             w.scale();
             out.push(w);
         }
     }
     out
+}
+
+/// A wing the garage may turn: its range (min, max, step, deg), the angle it
+/// has, and the [WING_n] that turn with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetupWing {
+    pub range: [f32; 3],
+    pub angle: f32,
+    pub wings: Vec<usize>,
+}
+
+/// setup.ini's [WING_n] as evoview's garage has them, a front and a rear one:
+/// the first ahead of the centre of mass and the first behind it, with any
+/// other of the same range and angle (the SF70H's front halves). CSP's
+/// EXT_CONTROLLER rows are no angles.
+pub fn setup_wings(a: &Ini, setup: &Ini) -> [Option<SetupWing>; 2] {
+    let mut out = [None, None];
+    for s in setup.sections() {
+        let Some(n) = s.strip_prefix("WING_").and_then(|n| n.parse::<usize>().ok()) else { continue };
+        let g = |k: &str| setup.f32(s, k);
+        let (Some(lo), Some(hi)) = (g("MIN"), g("MAX")) else { continue };
+        if hi <= lo || !a.has(s) || setup.get(s, "EXT_CONTROLLER").is_some() {
+            continue;
+        }
+        let angle = a.f32_or(s, "ANGLE", 0.0);
+        let range = [lo.min(angle), hi.max(angle), g("STEP").filter(|v| *v > 0.0).unwrap_or(1.0)];
+        let ax = (a.vec3(s, "POSITION").map_or(0.0, |p| p[2]) < 0.0) as usize;
+        match &mut out[ax] {
+            None => out[ax] = Some(SetupWing { range, angle, wings: vec![n] }),
+            Some(w) if w.range == range && w.angle == angle => w.wings.push(n),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The car's aero with some of its wings turned to `deg`.
+pub fn turned(m: &AeroMaps, which: &[usize], deg: f32) -> AeroSet {
+    let mut ws = m.wings.clone();
+    for &n in which {
+        if let Some(w) = ws.get_mut(n) {
+            w.base = deg;
+            w.a0 = w.steady_angle(&STRAIGHT);
+        }
+    }
+    AeroMaps::of_wings(ws, m.drs_g)
 }
 
 /// A car's aero from its data, and what to say of it.
@@ -186,6 +235,20 @@ mod tests {
         assert!((k[0] - 0.61 * 0.56).abs() < 1e-4 && (k[1] - 0.61 * 0.6).abs() < 1e-4 && (k[2] - 0.61 * (0.2 + 0.3)).abs() < 1e-4, "{k:?}");
         assert!((drs.unwrap()[1] - 0.61 * (0.2 - 0.6)).abs() < 1e-4);
         assert!(m.is_some_and(|m| m.drs_g == 0.5 && !m.body && m.wings.len() == 3));
+    }
+
+    #[test]
+    fn garage_turns_wings() {
+        let a = Ini::parse(b"[WING_0]\nANGLE=2\n[WING_1]\nPOSITION=-0.5,0,2.7\nANGLE=14\n[WING_2]\nPOSITION=0.5,0,2.7\nANGLE=14\n[WING_3]\nPOSITION=0,0.5,-1.7\nANGLE=16\nLUT_AOA_CL=(|0=0|10=1|20=2|)\nCL_GAIN=1\n");
+        let s = Ini::parse(b"[WING_1]\nMIN=0\nMAX=30\nSTEP=1\n[WING_2]\nMIN=0\nMAX=30\nSTEP=1\n[WING_3]\nMIN=0\nMAX=15\nSTEP=5\n[WING_9]\nMIN=0\nMAX=3\n[WING_0]\nMIN=0\nMAX=3\nEXT_CONTROLLER=x.ini\n");
+        let [f, r] = setup_wings(&a, &s);
+        assert_eq!(f, Some(SetupWing { range: [0.0, 30.0, 1.0], angle: 14.0, wings: vec![1, 2] }));
+        // (a range that leaves the car's own angle out is widened to it)
+        assert_eq!(r, Some(SetupWing { range: [0.0, 16.0, 5.0], angle: 16.0, wings: vec![3] }));
+        let (k, m, ..) = AeroMaps::of_wings(wings(&a, &Ini::default(), &REST, &lut), 0.0);
+        let (k2, m2, ..) = turned(&m.unwrap(), &[3], 8.0);
+        assert!((k2[1] / k[1] - 0.5).abs() < 1e-4, "{k:?} {k2:?}");
+        assert_eq!(m2.unwrap().wings[3].base, 8.0);
     }
 
     #[test]

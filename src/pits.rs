@@ -631,6 +631,12 @@ impl PitCar {
                 }
             }
         }
+        // an AC1 car's from its setup.ini
+        if let Some(x) = &p.ac1 {
+            let r = |r: &[f32; 3]| Range { min: r[0], max: r[1], step: r[2] };
+            arb = [0, 1].map(|ax| x.arbs[ax].as_ref().map(r));
+            (aero_lim[2], aero_lim[3]) = (x.wings[0].as_ref().map(|w| r(&w.range)), x.wings[1].as_ref().map(|w| r(&w.range)));
+        }
         let compounds: Vec<Compound> = crate::carphys::compatible_tyres(vfs, &p.source).into_iter().map(|(kind, paths)| Compound {
             kind,
             name: compound_name_of(&paths[0]),
@@ -728,6 +734,14 @@ pub fn apply(td: &mut TrackDrive, car: &mut PitCar, ch: &Change) -> String {
                 ph.ride_h[w] = Some(value / 1000.0);
             } else {
                 ph.wing[w - 2] = Some(*value);
+            }
+            if let Some(x) = &ph.ac1 {
+                if let (Some(s), Some((rc, _))) = (w.checked_sub(2).and_then(|i| x.wings[i].as_ref()), td.rig.as_mut()) {
+                    if let Some(m) = rc.aero_maps.clone() {
+                        (rc.aero, rc.aero_maps, _, rc.drs) = crate::ac1::aero::turned(&m, &s.wings, *value);
+                    }
+                }
+                return format!("{what} {value:.1} {unit}");
             }
             let k = crate::lapsim::aero(vfs, ph);
             td.set_aero(k);

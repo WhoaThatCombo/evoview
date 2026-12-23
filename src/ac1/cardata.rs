@@ -87,6 +87,10 @@ pub struct Extra {
     pub cg_h: f32,
     /// the EVO compounds the AC1 tyres were matched to (front, rear) and why
     pub tyre_map: [String; 2],
+    /// what setup.ini lets the garage change here: a front and a rear wing,
+    /// the anti-roll bars (min, max, step, N/m)
+    pub wings: [Option<super::aero::SetupWing>; 2],
+    pub arbs: [Option<[f32; 3]>; 2],
 }
 
 /// A car's data files: the archive's when it has data.acd, else data/.
@@ -1025,7 +1029,11 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
         torsion: None,
         box_colliders: Vec::new(),
     };
-    let extra = Extra { anchors, front_share, kn5_to_car, cg_h, tyre_map };
+    let setup = f.ini("setup.ini");
+    let arbs = ["ARB_FRONT", "ARB_REAR"].map(|s| Some([setup.f32(s, "MIN")?, setup.f32(s, "MAX")?, setup.f32_or(s, "STEP", 1000.0)]).filter(|r| r[1] > r[0]));
+    let wings = super::aero::setup_wings(&f.ini("aero.ini"), &setup);
+    p.wing = [0, 1].map(|ax| wings[ax].as_ref().map(|w| w.angle));
+    let extra = Extra { anchors, front_share, kn5_to_car, cg_h, tyre_map, wings, arbs };
     p.ac1 = Some(Box::new(extra.clone()));
     p.sanitise();
     Ok((p, aero, extra))

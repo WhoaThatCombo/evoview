@@ -2,6 +2,14 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Wings and anti-roll bars of AC1 cars in the garage
+
+`src/ac1/aero.rs`, `src/ac1/cardata.rs`, `src/pits.rs`.
+
+- The garage menu turns the front and the rear wing of an AC1 car (197 cars
+  have one in their setup.ini) and sets its anti-roll bars, in the car's own
+  range and steps.
+
 ### AC1 aids and rear-wheel steering
 
 `src/ac1/cardata.rs`, `src/ac1/hybrid.rs`.
