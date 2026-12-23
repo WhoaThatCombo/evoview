@@ -55,7 +55,7 @@ pub fn ensure_track_env(scene: &mut Scene, track: &str) {
 }
 
 /// A car slot with no meshes, its wheels at the AC1 car's centres.
-fn bare_slot(model: &str, centres: [Vec3; 4], radius: f32) -> Slot {
+pub fn bare_slot(model: &str, centres: [Vec3; 4], radius: f32) -> Slot {
     Slot {
         model: model.to_string(),
         meshes: Vec::new(),

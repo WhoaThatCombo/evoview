@@ -2,6 +2,21 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Every installed AC1 car driven by a test, and what it found
+
+`src/ac1/sweep.rs`, `src/rigcar.rs`, `src/ac1/cardata.rs`.
+
+- `--ac1-sweep [part of a name...]`: each AC1 car stands, launches, stops,
+  turns and reverses on a flat pad, one line of numbers a car beside its own
+  page's claims. 400 cars in under three minutes, no graphics.
+- AC1 engines no longer stall at idle: the Porsche 917/30, the Toyota TS040
+  and the X-Bow GTX had never left the line.
+- The automatic box of AC1 cars goes down by the engine's revs as AC1's does
+  (it went 1-2-1 for good in cars that spin their tyres: a drift car's 39 s
+  to 100 km/h is 9 now), and not up into a gear the road is far too slow for.
+- A script's torque on the wheels reaches four-wheel-drive cars: the T-180
+  with shaft turbines drives.
+
 ### Force feedback of cars with their own physics script
 
 `src/ffb.rs`, `src/rigcar.rs`.

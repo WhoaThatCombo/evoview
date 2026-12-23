@@ -587,8 +587,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
     let k = c_t / c_rpm;
     let hump = (0.25 * peak).clamp(30.0, 90.0);
     let coast = vec![
-        (0.0, 0.0),
-        (0.3 * idle, 0.6 * hump),
+        (0.0, 0.6 * hump),
         (0.6 * idle, hump),
         (0.85 * idle, 0.6 * hump),
         (idle, 0.0),
