@@ -356,7 +356,7 @@ impl Links {
     }
 
     pub fn arb_coil_old() -> bool {
-        crate::envc::var_os("EVOVIEW_ARB_COIL_OLD").is_some()
+        crate::envc::is_set!("EVOVIEW_ARB_COIL_OLD")
     }
 
     /// EVOVIEW_ARB_AXIS_OLD=1: the bar on a coilover or strut corner pushes
@@ -759,7 +759,7 @@ impl Links {
             Some(Layout::Axle { torque_reaction, .. }) => Some(if axle_links_diag_mode() == "mirror" { -*torque_reaction } else { *torque_reaction }),
             _ => None,
         };
-        if crate::envc::var_os("EVOVIEW_RIG_LINKLOG").is_some() {
+        if crate::envc::is_set!("EVOVIEW_RIG_LINKLOG") {
             for ax in 0..2 {
                 if let (1, Some(Layout::Axle { links, attach, mass, torque_reaction, .. })) = (ax, geo[1].layout.as_deref()) {
                     println!("LINK axle: attach {attach} mass {mass} torque reaction {torque_reaction} rods (body -> axle, from its centre) {links:?}");

@@ -2110,6 +2110,12 @@ impl TrackDrive {
         (self.mz_front, self.steer, 2.0 * self.vx / self.radius, self.speed_kmh(), ff)
     }
 
+    /// Whether the DRS is open, and the angle every wing is at (deg; none on
+    /// a car without live wings).
+    pub fn wings_now(&self) -> (bool, Vec<f32>) {
+        self.rig.as_ref().map_or((false, Vec::new()), |(rc, _)| (rc.drs_open, rc.wings_now()))
+    }
+
     pub fn rig_feed(&self) -> RigFeed {
         RigFeed {
             speed: self.vx,
@@ -2762,14 +2768,27 @@ impl LineDriver {
     }
 
     /// `dt` is the time since the last call (for the stuck / back-out timers).
-    pub fn controls(&mut self, td: &TrackDrive, dt: f32) -> Controls {
-        if !self.cleared {
-            self.cleared = true;
-            let half_w = td.slot.centres.iter().map(|c| c.x.abs()).fold(0.6f32, f32::max) + 0.12;
-            self.raw = self.line.clone();
-            self.keep_off_grass(&td.ground, half_w);
-            self.clear_walls(&td.ground, half_w);
+    /// Its line moved off the grass and the walls beside it, once: done before
+    /// the race (race.rs) - ten drivers doing it on their first step stopped
+    /// the picture for 0.1 to 0.2 s as the lights went out. `known`: lines
+    /// done already (as it was, half width, as it is), for cars alike.
+    pub fn prepare(&mut self, td: &TrackDrive, known: &mut Vec<(Vec<Vec3>, f32, Vec<Vec3>)>) {
+        if std::mem::replace(&mut self.cleared, true) {
+            return;
         }
+        let half_w = td.slot.centres.iter().map(|c| c.x.abs()).fold(0.6f32, f32::max) + 0.12;
+        self.raw = self.line.clone();
+        if let Some(k) = known.iter().find(|k| k.1 == half_w && k.0 == self.raw) {
+            self.line = k.2.clone();
+            return;
+        }
+        self.keep_off_grass(&td.ground, half_w);
+        self.clear_walls(&td.ground, half_w);
+        known.push((self.raw.clone(), half_w, self.line.clone()));
+    }
+
+    pub fn controls(&mut self, td: &TrackDrive, dt: f32) -> Controls {
+        self.prepare(td, &mut Vec::new());
         // stalled: the starter, as the race AI does (src/race.rs) - the
         // game restarts nothing by itself (rigcar.rs `starter`)
         let starter = td.rig.as_ref().map_or(false, |(rc, _)| rc.needs_starter());
@@ -3009,7 +3028,7 @@ impl LineDriver {
                 // Panorama's Skyline (7 -> 13 % down in ~40 m) at 135 km/h
                 // is ~20 % lighter, and the MX-5 ran wide into the Esses.
                 // v^2 = k mu g r / (1 + k mu r kv) (EVOVIEW_LINE_CREST=0: off)
-                let kv = if td.rig.is_some() && crate::envc::var("EVOVIEW_LINE_CREST").map_or(true, |v| v != "0") {
+                let kv = if td.rig.is_some() && crate::envc::not_off!("EVOVIEW_LINE_CREST") {
                     let (q0, q1, q2) = (self.line[j], self.line[(j + 12) % n], self.line[(j + 24) % n]);
                     let h = |a: Vec3, b: Vec3| Vec2::new(b.x - a.x, b.z - a.z).length().max(0.5);
                     let (d1, d2) = (h(q0, q1), h(q1, q2));
@@ -3031,7 +3050,7 @@ impl LineDriver {
                 // Panorama's drop from Skyline into the Esses (~13 %) left
                 // the MX-5 5-8 m wide at full lock into the tyre stacks
                 // (rigid-body car; EVOVIEW_LINE_SLOPE=0: flat braking)
-                if td.rig.is_some() && d > 5.0 && crate::envc::var("EVOVIEW_LINE_SLOPE").map_or(true, |v| v != "0") {
+                if td.rig.is_some() && d > 5.0 && crate::envc::not_off!("EVOVIEW_LINE_SLOPE") {
                     let drop = (self.line[self.i].y - self.line[j].y) / d;
                     brake_g = (brake_g - G * drop.max(0.0)).max(2.0);
                 }

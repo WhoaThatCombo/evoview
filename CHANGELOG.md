@@ -2,6 +2,96 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The first start compiles its shaders side by side
+
+`src/render.rs`, `src/track.rs`.
+
+- With nothing in the graphics driver's cache (the first start, a new driver)
+  the big pipelines took their turn on one thread. They are compiled at the
+  same time now: Imola's first load 22.5 to 13.8 s. Later loads as before.
+
+### The grass and the physics ask for less
+
+`src/track.rs`, `src/envc.rs`, `src/rigcar.rs`, `src/trackdrive.rs`.
+
+- The carpet's re-sort at every metre of travel walks the tufts' places side
+  by side in memory instead of through their matrices, in memory it keeps:
+  0.76 to 0.40 ms a frame on the Nurburgring, the same tufts drawn.
+- The 18 switches the physics asked for most are read once a run. With the
+  last change ten opponents cost 14 to 16 % less than before, bit for bit.
+
+### The race's physics costs a tenth to a fifth less
+
+`src/envc.rs`, `src/aidrv.rs`, `src/ode/quickstep.rs`.
+
+- Each thread keeps the switches it has read instead of asking a shared,
+  locked map a few dozen times a car a step; the AI finds its place on the
+  line by the metre; the solver reads each constraint from one block. Ten
+  opponents on Imola: 1.54 to 1.22 ms a step (Nurburgring 1.47 to 1.31), and
+  every car's state is the same to the last bit.
+
+### CSP's second traction control
+
+`src/ac1/tc2.rs`, `src/rigcar.rs`.
+
+- electronics.ini's [TRACTION_CONTROL_2] with its TC_CONTROLLERs (12 cars):
+  tables that lower the goal slip and the throttle by steering, side g, gas
+  and yaw. From CSP's wiki and the cars' own tables; how SCALE combines and
+  YAW_RATE's unit are guesses. Those 12 cars also carry a server's aero lock
+  and crawl at 35 to 50 km/h without it lifted, so it is hardly felt yet.
+
+### Big tracks load faster
+
+`src/load.rs`.
+
+- A track's meshes and colliders are read and decoded side by side, and the
+  work done per placement (half a million on the Nurburgring) and per wall
+  triangle no longer looks up the same names again: its static meshes take
+  1.1 s instead of 2.9, its collision 0.8 to 1.1 instead of 1.4. The picture
+  is the same to the last bit.
+
+### No stop as the lights go out
+
+`src/race.rs`, `src/trackdrive.rs`, `src/aidrv.rs`, `src/main.rs`.
+
+- Each opponent moved its racing line off the grass and walls on its first
+  step: ten of them held the picture for 0.09 (Imola) to 0.22 s (Nurburgring)
+  as the race began. It is done while loading, once for cars alike, and the
+  drivers' track and car data are read once for the grid, not once a car.
+  A race is the same to the last bit (EVOVIEW_SIM_DUMP).
+
+### The far shadow map no longer stops the picture
+
+`src/farmap.rs`, `src/cull.rs`, `src/render.rs`, `src/track.rs`.
+
+- Every 250 m the Nurburgring's 330,000 trees went into the far shadow map in
+  one frame: 22 ms of GPU, up to 19 ms of culling. It is now drawn into a
+  second map over up to 16 frames and takes the old one's place when
+  complete, a tenth of a second later. The worst frame of a 20 s drive goes
+  from 37 to 25 ms; the picture differs by no more than two runs of the same
+  build. 64 MB of VRAM, only on tracks that need it. EVOVIEW_FAR_SLICE=0: as
+  before.
+
+### Loading reads the package's table once
+
+`src/pkg.rs`, `src/load.rs`.
+
+- A drive opens the game's package some 40 times for a few files each, and
+  every time read and decrypted its 64 MB table. It is kept, and read again
+  only when the file has changed: 1.6 s of work to 0.3 s.
+- `--bench` splits the track's load into finer phases.
+
+### The wings of AC1 cars move where you can see them
+
+`src/ac1/car.rs`, `src/carrig.rs`, `src/replayscene.rs`, `src/render.rs`.
+
+- wing_animations.ini plays by the live angle of each wing, as AC1 plays it:
+  the P1's rear wing rises and tips up, the Huayra's flaps lift on the brakes,
+  the F1 cars' DRS flap opens (63 clips in the library). Opponents' too.
+- An open DRS moves the flap of EVO's cars while driving; only the studio did.
+- Six clips name parts their models do not have; CSP's THROTTLES clips and
+  cars seen over the network (no wing angle is sent) stay at rest.
+
 ### AC1 wheels on EVO's carcass
 
 `src/ac1/cardata.rs`, `src/tyretherm.rs`.

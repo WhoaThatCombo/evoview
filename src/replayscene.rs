@@ -68,6 +68,11 @@ pub struct Slot {
     /// `meshes`, switch distance, the LOD's mesh). Not in `meshes`: only
     /// carcull.rs draws them, in place of LOD0 on far cars.
     pub lods: Vec<(usize, f32, usize)>,
+    /// An opponent's parts that move with its wings (an AC1 car's
+    /// wing_animations.ini): each bone and the meshes (of `meshes`) on it,
+    /// drawn with rows of their own (render.rs), and the rig that says where
+    pub parts: Vec<(usize, Vec<usize>)>,
+    pub part_rig: Option<std::sync::Arc<crate::load::Skeleton>>,
     /// AeroData f1 slip_gain_mult / f2 speed_factor_mult, for a car drawn
     /// without its physics (online cars, load_net_car): its wake
     pub slip: Option<(f32, f32)>,
@@ -650,6 +655,8 @@ impl Scene {
                     lods: Vec::new(),
                     tyre_flex: false,
                     flex: None,
+        parts: Vec::new(),
+        part_rig: None,
                 }),
             }
         }
@@ -1088,6 +1095,7 @@ impl Scene {
         let sh = |v: &mut Vec<usize>| v.iter_mut().for_each(|i| *i += ai_mesh_base);
         for mut s in ai_slots {
             sh(&mut s.meshes);
+            s.parts.iter_mut().for_each(|p| sh(&mut p.1));
             s.wheels.iter_mut().for_each(sh);
             s.lods.iter_mut().for_each(|l| {
                 l.0 += ai_mesh_base;
@@ -1292,6 +1300,7 @@ fn race_cars(pkg: &Path, base: Option<&Path>, model: &str, ai: &[String], own: &
                 open(model).and_then(|mut pv| crate::load::load(&mut pv))
             });
             let l = r.map_err(|e| format!("AI car {m}: {e}"))?;
+            let parts = moving_parts(&l);
             let si = slots.len() + 1;
             let mine: Vec<usize> = cars.iter().zip(&looks).filter(|(_, x)| *x == look).map(|(&c, _)| c).collect();
             let tag = format!("a{}", si - 1);
@@ -1306,7 +1315,11 @@ fn race_cars(pkg: &Path, base: Option<&Path>, model: &str, ai: &[String], own: &
                 r
             };
             let mut slot = measure_slot(&mut meshes, range.clone(), &l.car, m, mine.len());
+            slot.parts = parts.into_iter().map(|(b, v)| (b, v.into_iter().map(|i| i + range.start).collect())).collect();
             slot.flex = tag_flex_tyres(&mut meshes, range, &l.car, &mut blob, si);
+            if !slot.parts.is_empty() {
+                slot.part_rig = Some(std::sync::Arc::new(l.skeleton));
+            }
             slots.push(slot);
             ram_log(&format!("look {} {m}", si - 1), Some(&blob));
             for (inst, &c) in mine.iter().enumerate() {
@@ -1330,6 +1343,21 @@ fn race_cars(pkg: &Path, base: Option<&Path>, model: &str, ai: &[String], own: &
 
     Ok(RaceCars { vfs, loaded, ai_vfs, place, ai_meshes: meshes, ai_textures: textures, ai_tex_src: tex_src,
                   ai_materials: materials, ai_blob: blob, ai_slots: slots, share })
+}
+
+/// The meshes on each bone the car's wings move (Rig::wing_bones): its own
+/// indices. Such a mesh hangs on one bone, as every mesh of an AC1 model does.
+fn moving_parts(l: &crate::load::Loaded) -> Vec<(usize, Vec<usize>)> {
+    let Some(on) = l.skeleton.rig.as_ref().map(|r| r.wing_bones()).filter(|on| on.contains(&true)) else { return Vec::new() };
+    let mut out: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    for (i, m) in l.car.meshes.iter().enumerate() {
+        let ix: &[u8] = l.car.slice(m.bone_idx);
+        let Some(b) = ix.get(..4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) else { continue };
+        if on.get(b).copied().unwrap_or(false) {
+            out.entry(b).or_default().push(i);
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// A car's vfs: from the package, else a mod car (Saved Games/ACE/mods/
@@ -1434,6 +1462,8 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
         slip: None,
         tyre_flex: false,
         flex: None,
+        parts: Vec::new(),
+        part_rig: None,
     };
     let ident = Mat4::IDENTITY.to_cols_array();
     collect_lods(meshes, range.clone(), &mut s.lods);

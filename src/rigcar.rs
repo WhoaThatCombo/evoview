@@ -1425,7 +1425,7 @@ impl RigCar {
         if m_fuel > 0.0 {
             println!("RIG fuel tank: {m_fuel:.1} kg at {:?} -> centre of mass moved {:?} m, inertia {inertia:?}", p.tank, tank_shift);
         }
-        if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
+        if crate::envc::is_set!("EVOVIEW_RIG_DBG") {
             let kw: Vec<String> = (10..=80).step_by(5).map(|r| {
                 let rpm = r as f32 * 100.0;
                 format!("{rpm:.0}:{:.0}Nm/{:.0}kW", p.engine_torque(rpm, 1.0).unwrap_or(0.0), p.engine_torque(rpm, 1.0).unwrap_or(0.0) * rpm * 0.10472e-3)
@@ -2468,7 +2468,7 @@ impl RigCar {
                     self.fuel_remass();
                 }
             }
-            if crate::envc::var_os("EVOVIEW_RIG_LOG").is_some() && self.t >= self.next_log {
+            if crate::envc::is_set!("EVOVIEW_RIG_LOG") && self.t >= self.next_log {
                 self.next_log = self.t + crate::envc::var("EVOVIEW_RIG_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1f32);
                 let c = &self.c;
                 if crate::envc::var_os("EVOVIEW_RIG_POSE").is_some() {
@@ -2482,7 +2482,7 @@ impl RigCar {
                     (0..4).map(|k| format!("[fz {:5.0} a {:+5.1} sr {:+.2} fx {:+5.0} fy {:+5.0} x {:+.3} g {:.2}]", c[k].fz, c[k].alpha.to_degrees(), c[k].sr, c[k].fx, c[k].fy, c[k].x, c[k].grip)).collect::<Vec<_>>().join(" "));
             }
             // EVOVIEW_TYRE_LOG=1: the tyres' temperatures once a second
-            if crate::envc::var_os("EVOVIEW_TYRE_LOG").is_some() && (self.t / 1.0).floor() != ((self.t - DT) / 1.0).floor() {
+            if crate::envc::is_set!("EVOVIEW_TYRE_LOG") && (self.t / 1.0).floor() != ((self.t - DT) / 1.0).floor() {
                 let d = &self.therm_data;
                 println!("TYRES t {:5.0} v {:5.1} | {}", self.t, self.speed() * 3.6, (0..4).filter_map(|k| {
                     let (dd, th) = (d[k / 2].as_ref()?, self.therm[k].as_ref()?);
@@ -2509,7 +2509,7 @@ impl RigCar {
                 // the ESP spreads by the brake system's base bias (+0, the
                 // setup's; FUN_142631e30), not the EBB's live one
                 // (EVOVIEW_BRAKE_PATH_OLD=1: the live one)
-                let bias = if crate::envc::var_os("EVOVIEW_BRAKE_PATH_OLD").is_some() { self.brakes.front_bias } else { self.ebb_base };
+                let bias = if crate::envc::is_set!("EVOVIEW_BRAKE_PATH_OLD") { self.brakes.front_bias } else { self.ebb_base };
                 let kmh = self.speed() * 3.6;
                 if let Some(esp) = self.esp.as_mut() {
                     self.esp_cmd = esp.step(DT, kmh, -steer_n, -yaw, rear_slip, arm, bias);
@@ -2534,6 +2534,13 @@ impl RigCar {
                 let (sr, al) = tc_wheel_inputs(self.phys.traction, sh, self.c.map(|c| c.sr), self.c.map(|c| c.alpha), tc_awd_all());
                 let v = self.v.length();
                 self.tc_mult = tc.step(DT, v, sr, al, self.thr, oversteer, yaw_acc);
+                if let Some(t2) = self.phys.tc2.as_ref().filter(|_| tc.level > 0 && v >= tc.min_speed) {
+                    let a = self.q.inverse() * self.acc_prev / 9.81;
+                    let goal = tc.levels.get(tc.level).map_or(0.0, |l| l[0]);
+                    let i = [0.0, self.thr, -self.steer.to_degrees() * self.steer_ratio, a.x, a.z, -yaw_now,
+                             v * 3.6, v * 3.6, self.gear as f32, self.brk];
+                    self.tc_mult = self.tc_mult.min(t2.gas(sr, goal, i));
+                }
                 // say when TC takes power (it cuts harder as the rear's
                 // slip angle grows: power oversteer is where it bites)
                 if self.tc_mult < 0.9 && self.thr > 0.1 && self.t - self.last_tc_log > 1.0 {
@@ -2621,7 +2628,7 @@ impl RigCar {
 
     fn controls(&mut self, c: &Controls, dt: f32) {
         let idle = Controls::default();
-        let c = if crate::envc::var_os("EVOVIEW_RIG_IDLE").is_some() { &idle } else { c };
+        let c = if crate::envc::is_set!("EVOVIEW_RIG_IDLE") { &idle } else { c };
         let approach = |v: &mut f32, t: f32, rate: f32| *v += (t - *v).clamp(-rate * dt, rate * dt);
         self.hb = c.handbrake_v.unwrap_or(if c.handbrake { 1.0 } else { 0.0 });
         if !c.pad {
@@ -2813,7 +2820,7 @@ impl RigCar {
     /// (the car has AutoShifterData with an up rpm); EVOVIEW_AUTOSHIFT_OLD=1
     /// keeps evoview's own limiter-based shift points.
     fn game_autoshift(&self) -> bool {
-        self.gb.autoshifter && self.gb.as_up > 0.0 && crate::envc::var_os("EVOVIEW_AUTOSHIFT_OLD").is_none()
+        self.gb.autoshifter && self.gb.as_up > 0.0 && !crate::envc::is_set!("EVOVIEW_AUTOSHIFT_OLD")
     }
 
     /// The game's auto-gear assist, one step (Sept fn 0x1424054d0, Dec
@@ -2850,7 +2857,7 @@ impl RigCar {
         let mut went_up = false;
         // (diagnostic) EVOVIEW_AUTOGEAR_LOG=1: why it holds a gear at the
         // limiter, once a second there
-        if crate::envc::var_os("EVOVIEW_AUTOGEAR_LOG").is_some() && self.rpm > self.limiter * 0.97 && (self.t / 1.0).floor() != ((self.t - DT) / 1.0).floor() {
+        if crate::envc::is_set!("EVOVIEW_AUTOGEAR_LOG") && self.rpm > self.limiter * 0.97 && (self.t / 1.0).floor() != ((self.t - DT) / 1.0).floor() {
             println!("AUTOGEAR t {:.2} gear {} v {v:.1} up at {:.1} gas {gas:.2} clutch {clutch:.3} oversteer {:.1} deg cut {:.3} slip {nd:.3} (max {:.3}) shift {:?}", self.t, self.gear, to_v(up), self.oversteer.to_degrees(), self.cut_left, self.gb.as_slip, self.shift.map(|s| s.0));
         }
         if clutch > 0.99 {
@@ -3023,6 +3030,11 @@ impl RigCar {
         let limit = self.aero_maps.as_ref().map_or(0.0, |m| m.drs_g);
         if self.drs_open && (c.brake > 0.05 || (limit > 0.0 && self.ctrl_inputs().0[3].abs() > limit)) {
             self.drs_open = false;
+        }
+        // EVOVIEW_DRS=1 (captures): open above 120 km/h on the gas, no key
+        static HOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !self.drs_open && self.drs.is_some() && c.throttle > 0.9 && self.speed() > 33.0 && *HOLD.get_or_init(|| crate::envc::var("EVOVIEW_DRS").is_ok_and(|v| v == "1")) {
+            self.drs_open = true;
         }
         if start_old() {
             if c.starter && !self.running && !self.dead_stops() {
@@ -3687,7 +3699,7 @@ impl RigCar {
                             self.c[k].omega += d_wheel as f32;
                         }
                     }
-                    if crate::envc::var_os("EVOVIEW_TORSION_DBG").is_some() {
+                    if crate::envc::is_set!("EVOVIEW_TORSION_DBG") {
                         eprintln!("TORSION t {:.3} locked {locked_now} e {e:.2} thr {throttle:.2} te {te:.0} t_in {t_in:.0} t_w {t_w:.0} gear {:.2} x {:+.2} deg v {:+.2} d_wheel {:+.3} off {:+.1} rpm, engine {:.0} rpm box in {:.0} rpm",
                                   self.t, ratio / fin, t.x.to_degrees(), t.v, d_wheel, t.offset * 9.5493, self.engine_w * 9.5493, w_in * 9.5493);
                     }
@@ -3787,7 +3799,7 @@ impl RigCar {
         if let Some(kin) = kin.as_ref() {
             // EVOVIEW_RIG_LINKLOG=1: each hub's yaw / camber in the chassis
             // frame (deg) against the asked steer, every 0.25 s
-            if crate::envc::var_os("EVOVIEW_RIG_LINKLOG").is_some() && (self.t / 0.25).floor() != ((self.t - dt) / 0.25).floor() {
+            if crate::envc::is_set!("EVOVIEW_RIG_LINKLOG") && (self.t / 0.25).floor() != ((self.t - dt) / 0.25).floor() {
                 let rt = Mat3::from_quat(self.q).transpose();
                 let a: Vec<String> = kin.iter().map(|kn| {
                     let (f, l) = (rt * (kn.rot * Vec3::Z), rt * (kn.rot * Vec3::X));
@@ -3966,9 +3978,9 @@ impl RigCar {
             steer_brake,
             esp: self.esp.is_some().then_some(self.esp_cmd),
             edl,
-            hb_sept: crate::envc::var_os("EVOVIEW_BRAKE_HEAT_SEPT").is_some(),
+            hb_sept: crate::envc::is_set!("EVOVIEW_BRAKE_HEAT_SEPT"),
         };
-        let brakes = self.brakes.wheel_torques(&mut self.brake_heat, &bin, crate::envc::var_os("EVOVIEW_BRAKE_PATH_OLD").is_some());
+        let brakes = self.brakes.wheel_torques(&mut self.brake_heat, &bin, crate::envc::is_set!("EVOVIEW_BRAKE_PATH_OLD"));
         // spring side (coil + helper + bump stops, then the ARB) and the
         // damper as a linear coefficient at the current speed, solved
         // implicitly with the hub below
@@ -4246,7 +4258,7 @@ impl RigCar {
             // EVOVIEW_HUB_LOG: each hub in the body frame once the car has
             // settled - where a body-swapped model's wheels must sit
             static HUB_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if crate::envc::var_os("EVOVIEW_HUB_LOG").is_some() && self.t >= 3.0
+            if crate::envc::is_set!("EVOVIEW_HUB_LOG") && self.t >= 3.0
                 && HUB_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
                 let l = r.inverse() * (hub - o);
                 eprintln!("HUB k {k} body ({:.3}, {:.3}, {:.3}) radius {:.3}", l.x, l.y, l.z, t.radius);
@@ -4257,7 +4269,7 @@ impl RigCar {
             // radiusRaiseK x 0.001); the 20260907 one (FUN_14236ead0) k |w|.
             // EVOVIEW_RADIUS_RAISE_SEPT=1: the September form
             let w = self.c[k].omega;
-            t.radius += if crate::envc::var_os("EVOVIEW_RADIUS_RAISE_SEPT").is_some() { t.radius_raise * w.abs() } else { t.radius_raise * w * w / 250.0 };
+            t.radius += if crate::envc::is_set!("EVOVIEW_RADIUS_RAISE_SEPT") { t.radius_raise * w.abs() } else { t.radius_raise * w * w / 250.0 };
             // a blown tyre rolls on its rim (the game's radius getter lerps
             // to rimRadius as the tyre's +0x458 goes to 0)
             if let (Some(d), Some(th)) = (self.therm_data[ax].as_ref(), self.therm[k].as_ref()) {
@@ -4268,7 +4280,7 @@ impl RigCar {
             // a tyre only touches ground under the car: rolled over, the
             // ground beneath the hub is above the wheel and the roof takes it
             let hit = if self.probes { None } else { ground.probe(hub.x, hub.z, hub.y + 0.5).filter(|h| h.n.dot(up) > 0.25) };
-            if !self.probes && crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
+            if !self.probes && crate::envc::is_set!("EVOVIEW_RIG_DBG") {
                 match hit {
                     None => eprintln!("PROBE t {:.3} k {k} none at ({:.2} {:.2} {:.2})", self.t, hub.x, hub.y, hub.z),
                     Some(h) if (hub.y - h.y) > t.radius + 0.03 => eprintln!("PROBE t {:.3} k {k} gap {:.3} hub y {:.3} ground {:.3} n {:?}", self.t, hub.y - h.y - t.radius, hub.y, h.y, h.n),
@@ -4326,7 +4338,7 @@ impl RigCar {
                         // (diagnostic) EVOVIEW_AXLE_PROBE_DEPITCH=1: an axle
                         // wheel's probes square to the chassis' forward
                         // about the spin axis, not pitched with the axle
-                        if crate::envc::var_os("EVOVIEW_AXLE_PROBE_DEPITCH").is_some() && self.links.as_ref().is_some_and(|l| l.on_axle(k)) {
+                        if crate::envc::is_set!("EVOVIEW_AXLE_PROBE_DEPITCH") && self.links.as_ref().is_some_and(|l| l.on_axle(k)) {
                             nz = (fw - l * l.dot(fw)).normalize_or_zero();
                             u = nz.cross(l);
                         }
@@ -4486,7 +4498,7 @@ impl RigCar {
                     // 20260907 build (FUN_142372970, tyre+0x420) R - 0.2 d.
                     // EVOVIEW_EFF_RADIUS=sept: that; =old: R - 0.3 d, what
                     // evoview had
-                    let re = match crate::envc::var("EVOVIEW_EFF_RADIUS").ok().as_deref() {
+                    let re = match crate::envc::once!("EVOVIEW_EFF_RADIUS", Option<String>, |v| v).as_deref() {
                         Some("sept") => t.radius - defl * 0.2,
                         Some("old") => t.radius - defl * 0.3,
                         _ => t.radius - (defl * 0.09 + 0.00436).min(defl.max(0.0)),
@@ -4601,7 +4613,7 @@ impl RigCar {
                     let sr = relaxed.map_or(((self.c[k].omega * re - vl) / den).clamp(-3.0, 3.0), |r| r.1);
                     let mut o0 = solve(sr);
                     (rec.fx_m, rec.fy_m, rec.dx, rec.dy) = (o0.fx, o0.fy, o0.dx, o0.dy);
-                    if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() && o0.fy.abs() > 3000.0 && alpha.abs() < 0.01 {
+                    if crate::envc::is_set!("EVOVIEW_RIG_DBG") && o0.fy.abs() > 3000.0 && alpha.abs() < 0.01 {
                         eprintln!("DBG k {k} fz {fz:.0} alpha {alpha:.5} sr {sr:.4} speed {:.2} grip {grip:.2} -> fx {:.0} fy {:.0}", vc.length(), o0.fx, o0.fy);
                     }
                     // slip stiffness for the implicit spin update
@@ -5088,7 +5100,7 @@ impl RigCar {
         // whichever is more; the Dec build (FUN_14254af60) takes the coast
         // ramp as |T| x coast (the Sept FUN_1422e9300's coast x T is
         // negative, so it never won). EVOVIEW_LOCK_SEPT=1: the Sept form.
-        let sept = crate::envc::var_os("EVOVIEW_LOCK_SEPT").is_some();
+        let sept = crate::envc::is_set!("EVOVIEW_LOCK_SEPT");
         let elsd = move |i: usize, df: &crate::evophys::Diff, t_in: f32, mech: f32| -> f32 {
             match lock_out[i] {
                 Some(c) if maxb && !sept => c.max(if t_in > 0.0 { df.power * t_in } else { (df.coast * t_in).abs() }),
@@ -5211,7 +5223,7 @@ impl RigCar {
             }
         }
 
-        if crate::envc::var_os("EVOVIEW_RIG_NOWALLS").is_none() {
+        if !crate::envc::is_set!("EVOVIEW_RIG_NOWALLS") {
             self.walls(ground);
         }
         self.floor_ground(ground, dt);
@@ -5949,7 +5961,7 @@ impl RigCar {
                 self.v += imp / self.mass;
                 self.w += i_inv * arm.cross(imp);
                 self.floor_hits += 1;
-                if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
+                if crate::envc::is_set!("EVOVIEW_RIG_DBG") {
                     eprintln!("FLOOR t {:.3} box {i} at ({:.1} {:.2} {:.1}) pen {:.3} vn {vn:+.2} push {:.0} N", self.t, p.x, p.y, p.z, pen, j / dt);
                 }
             }
@@ -6003,7 +6015,7 @@ impl RigCar {
                     continue;
                 }
                 let n = g.n;
-                if pen > 0.05 && crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
+                if pen > 0.05 && crate::envc::is_set!("EVOVIEW_RIG_DBG") {
                     eprintln!("BODYGROUND t {:.3} point ({x:+.2} {y:.2} {z:+.2}) at ({:.1} {:.2} {:.1}) ground y {:.2} n {:?} pen {pen:.2} surf {}", self.t, p.x, p.y, p.z, g.y, g.n, ground.surf_name(g.surf));
                 }
                 if pen > out.0 {
@@ -6048,7 +6060,7 @@ impl RigCar {
             for &(q, d, wi) in hits.iter() {
                 let n = Vec3::new(c.x - q.x, 0.0, c.z - q.z);
                 let n = if d > 1e-4 { n / d } else { -fw };
-                if crate::envc::var_os("EVOVIEW_RIG_DBG").is_some() {
+                if crate::envc::is_set!("EVOVIEW_RIG_DBG") {
                     eprintln!("WALL t {:.3} z {z:.2} c ({:.1} {:.1} {:.1}) q ({:.1} {:.1} {:.1}) d {d:.3} n {n:?} v {:.1}", self.t, c.x, c.y, c.z, q.x, q.y, q.z, self.speed());
                 }
                 self.cg += n * (half_w - d);
@@ -6682,6 +6694,20 @@ impl RigCar {
             }
         }
         out.map(|(f, t)| (r * f, r * t))
+    }
+
+    /// The angle each wing is at, deg, the DRS in it (what AC1's
+    /// Wing::getCurrentModifiedAngle gives its animations).
+    pub fn wings_now(&self) -> Vec<f32> {
+        let Some(m) = self.aero_maps.as_ref() else { return Vec::new() };
+        m.wings.iter().enumerate().map(|(i, w)| {
+            let a = self.wing_angle.get(i).copied().unwrap_or(w.base);
+            match w.drs {
+                Some((0, effect, _)) if self.drs_open => a * effect,
+                Some((1, _, angle)) if self.drs_open => angle,
+                _ => a,
+            }
+        }).collect()
     }
 
     /// The aero for this step: the static figures plus the body maps'

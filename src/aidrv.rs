@@ -577,6 +577,8 @@ pub struct GameAi {
     /// distance along the line at each point, and the line's length
     s: Vec<f32>,
     len: f32,
+    /// the last point at or before each whole metre (`seg_at`)
+    metre: Vec<u32>,
     /// the last nearest point
     i: usize,
     /// push (AIDriverEvo setSkills +0x24, 0.8..1; 1 = full strength)
@@ -650,7 +652,7 @@ pub fn race_fixes() -> Race {
 impl GameAi {
     pub fn new(car: CarAi, pay: Payload) -> GameAi {
         let push = crate::envc::var("EVOVIEW_AI_PUSH").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.8, 1.0);
-        GameAi { car, pay, s: Vec::new(), len: 0.0, i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO, lat: 0.0, cap: f32::INFINITY, ahead: None }
+        GameAi { car, pay, s: Vec::new(), len: 0.0, metre: Vec::new(), i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO, lat: 0.0, cap: f32::INFINITY, ahead: None }
     }
 
     fn trace_open() -> Option<std::io::BufWriter<std::fs::File>> {
@@ -664,12 +666,28 @@ impl GameAi {
     /// From the package: the car's .aicardata (a GT fallback without one)
     /// and the track's line payloads.
     pub fn load(pkg: &std::path::Path, track: &str, car: &str) -> Option<GameAi> {
-        let pay = Payload::load(pkg, track)?;
-        let c = CarAi::load(pkg, car).unwrap_or_else(|| {
-            println!("ai: no usable .aicardata for {car}; fallback hints");
-            CarAi::fallback()
-        });
-        Some(GameAi::new(c, pay))
+        Self::load_all(pkg, track, &[car]).pop()
+    }
+
+    /// `load` for a grid: the track's payloads and each model's figures read
+    /// (an AC1 car's measured on a pad) once. None of them without payloads.
+    pub fn load_all(pkg: &std::path::Path, track: &str, cars: &[&str]) -> Vec<GameAi> {
+        let Some(pay) = Payload::load(pkg, track) else { return Vec::new() };
+        let mut known: Vec<(&str, CarAi)> = Vec::new();
+        cars.iter().map(|&car| {
+            let c = match known.iter().find(|k| k.0 == car) {
+                Some(k) => k.1.clone(),
+                None => {
+                    let c = CarAi::load(pkg, car).unwrap_or_else(|| {
+                        println!("ai: no usable .aicardata for {car}; fallback hints");
+                        CarAi::fallback()
+                    });
+                    known.push((car, c.clone()));
+                    c
+                }
+            };
+            GameAi::new(c, pay.clone())
+        }).collect()
     }
 
     fn index(&mut self, line: &[Vec3]) {
@@ -683,6 +701,32 @@ impl GameAi {
             d += line[k].distance(line[(k + 1) % line.len()]);
         }
         self.len = d;
+        let mut j = 0;
+        self.metre = (0..=d as usize).map(|m| {
+            while j + 1 < self.s.len() && self.s[j + 1] <= m as f32 {
+                j += 1;
+            }
+            j as u32
+        }).collect();
+    }
+
+    /// The point at or before distance `d` (0..len): read off the metre
+    /// index, some hundred times a car a step.
+    fn seg_at(&self, d: f32) -> usize {
+        if let Some(&j) = self.metre.get(d as usize) {
+            let mut j = j as usize;
+            while self.s.get(j + 1).map_or(false, |&x| x <= d) {
+                j += 1;
+            }
+            // (on a point: as searched for, there may be two in one place)
+            if self.s[j] < d {
+                return j;
+            }
+        }
+        match self.s.binary_search_by(|x| x.total_cmp(&d)) {
+            Ok(j) => j,
+            Err(j) => j.saturating_sub(1),
+        }
     }
 
     /// The payload index for line point `j` (a payload list of another
@@ -695,10 +739,7 @@ impl GameAi {
     /// The line at distance `d` (wrapped): point, segment index, fraction.
     fn at(&self, line: &[Vec3], d: f32) -> (Vec3, usize, f32) {
         let d = d.rem_euclid(self.len.max(1e-3));
-        let j = match self.s.binary_search_by(|x| x.total_cmp(&d)) {
-            Ok(j) => j,
-            Err(j) => j.saturating_sub(1),
-        };
+        let j = self.seg_at(d);
         let n = line.len();
         let seg = self.s.get(j + 1).copied().unwrap_or(self.len) - self.s[j];
         let f = if seg > 1e-6 { (d - self.s[j]) / seg } else { 0.0 };
@@ -1220,3 +1261,27 @@ impl GameAi {
 
 #[cfg(test)]
 mod aidrvxc;
+
+#[cfg(test)]
+mod seg_tests {
+    use super::*;
+
+    /// The metre index finds what the search over the whole line did, on
+    /// points, between them, on two points in one place and at the ends.
+    #[test]
+    fn metre_index_is_the_search() {
+        let mut g = GameAi::new(CarAi::fallback(), Payload::default());
+        let (mut line, mut x, mut r) = (Vec::new(), 0.0f32, 7u32);
+        for k in 0..600 {
+            r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+            x += if k % 50 == 0 { 0.0 } else { (r >> 16) as f32 / 65536.0 * 4.0 };
+            line.push(Vec3::new(x, 0.0, 0.0));
+        }
+        g.index(&line);
+        let old = |d: f32| match g.s.binary_search_by(|x| x.total_cmp(&d)) { Ok(j) => j, Err(j) => j.saturating_sub(1) };
+        let on = g.s.iter().copied();
+        for d in on.chain((0..20_000).map(|i| i as f32 * g.len / 20_000.0)).chain([g.len - 1e-3]) {
+            assert_eq!(g.seg_at(d), old(d), "at {d}");
+        }
+    }
+}

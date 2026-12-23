@@ -379,13 +379,14 @@ fn grid_entries(entries: &mut [Entry]) -> Option<Grid> {
 /// whose distance range meets the entry's squared window `win(e)` (distances
 /// x s2, the LOD scale squared), in their original order. Walks the occupied
 /// cells once; a cell that fails costs nothing per mesh.
+/// `part` (k, n): only every n-th cell, from the k-th (farmap.rs).
 fn gather(g: &Grid, entries: &[Entry], win: impl Fn(&Entry) -> Option<[f32; 2]>, s2: f32, tiny: Tiny,
-          out: &mut Vec<Vec<u32>>) {
+          part: (u32, u32), out: &mut Vec<Vec<u32>>) {
     out.resize_with(entries.len(), Vec::new);
     for v in out.iter_mut() {
         v.clear();
     }
-    for c in 0..g.boxes.len() {
+    for c in (part.0 as usize..g.boxes.len()).step_by(part.1 as usize) {
         if !g.vis[c] {
             continue;
         }
@@ -503,6 +504,8 @@ pub struct Culler {
     scale: f32,
     /// rows the device's largest buffer holds
     max_rows: Option<usize>,
+    /// (k, n): `set_far_slice`
+    far_slice: (u32, u32),
 }
 
 /// Local bounding sphere of a mesh's positions: AABB centre, max distance.
@@ -650,6 +653,7 @@ impl Culler {
             log_frame: 0,
             scale: 0.0,
             max_rows: None,
+            far_slice: (0, 1),
         }.with_scale(lod_scale(None))
     }
 
@@ -741,18 +745,25 @@ impl Culler {
         // the shadow cascades draw each LOD's casters with its shadow
         // level's geometry (load.rs forceShadowLod); other views draw as seen
         let redirect = matches!(c, 0 | 1 | 5);
+        let slice = if c == 1 { self.far_slice } else { (0, 1) };
         self.cast.resize_with(self.entries.len(), Vec::new);
         for v in self.cast.iter_mut() {
             v.clear();
         }
         if let Some(g) = self.grid.as_ref() {
-            gather(g, &self.entries, |e| e.lod, s2, tiny_run, &mut self.cands);
+            gather(g, &self.entries, |e| e.lod, s2, tiny_run, slice, &mut self.cands);
         }
         for ei in 0..self.entries.len() {
             let e = &self.entries[ei];
             self.vis.clear();
             let gridded = self.grid.is_some() && !e.runs.is_empty();
-            let (cand, all) = if gridded { (&self.cands[ei][..], 0..0) } else { (&[][..], 0..e.spheres.len() as u32) };
+            let (cand, all) = if gridded {
+                (&self.cands[ei][..], 0..0)
+            } else if ei as u32 % slice.1 == slice.0 {
+                (&[][..], 0..e.spheres.len() as u32)
+            } else {
+                (&[][..], 0..0)
+            };
             for k in cand.iter().copied().chain(all) {
                 let s = &e.spheres[k as usize];
                 if s.w < min_radius {
@@ -825,6 +836,17 @@ impl Culler {
         }
     }
 
+    /// The far cascade's next `update_shadow` takes the `k`-th of `n` parts
+    /// of the scenery (farmap.rs).
+    pub fn set_far_slice(&mut self, k: u32, n: u32) {
+        self.far_slice = (k, n.max(1));
+    }
+
+    /// Casters the last `update_shadow` of cascade `c` left to draw.
+    pub fn casters(&self, c: usize) -> u32 {
+        self.entries.iter().map(|e| e.shadow_count[c]).sum()
+    }
+
     /// What the shadow pass should draw for GPU mesh `i`: None = not culled
     /// (use the mesh's own buffer and count); Some((buffer, count)) where a
     /// None buffer means the mesh's own (single identity row).
@@ -870,7 +892,7 @@ impl Culler {
         }
         let tiny_run = if focal > 0.0 { Tiny::Proj(focal) } else { Tiny::No };
         if let Some(g) = self.grid.as_ref() {
-            gather(g, &self.entries, |e| e.band.map(|b| [b.lo2, b.hi2]).or(e.lod), 1.0, tiny_run, &mut self.cands);
+            gather(g, &self.entries, |e| e.band.map(|b| [b.lo2, b.hi2]).or(e.lod), 1.0, tiny_run, (0, 1), &mut self.cands);
         }
         let gridded_on = self.grid.is_some();
         for (ei, e) in self.entries.iter_mut().enumerate() {
@@ -1230,7 +1252,16 @@ mod grid_tests {
                 g.update(&planes, eye);
                 let tiny = if k > 0.0 { Tiny::Dist(k * k) } else { Tiny::No };
                 let mut out = Vec::new();
-                gather(&g, &entries, |e| e.lod, 1.0, tiny, &mut out);
+                gather(&g, &entries, |e| e.lod, 1.0, tiny, (0, 1), &mut out);
+                // in slices (the far cascade): together the same instances, each once
+                let mut parts: Vec<Vec<u32>> = vec![Vec::new(); entries.len()];
+                for k in 0..5 {
+                    let mut one = Vec::new();
+                    gather(&g, &entries, |e| e.lod, 1.0, tiny, (k, 5), &mut one);
+                    parts.iter_mut().zip(one).for_each(|(a, b)| a.extend(b));
+                }
+                parts.iter_mut().for_each(|p| p.sort_unstable());
+                assert_eq!(parts, out);
                 for (ei, e) in entries.iter().enumerate() {
                     if e.runs.is_empty() {
                         assert!(out[ei].is_empty());

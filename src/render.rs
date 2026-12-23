@@ -1779,10 +1779,10 @@ pub fn build_pipeline(
         })
     };
     let make = |label, entry, blend, depth_write| make_f(label, entry, blend, depth_write, format, wgpu::CompareFunction::Less, Some(false));
-    let pipeline = make_f("opaque", "fs_main", None, true, format, wgpu::CompareFunction::Less, Some(true));
+    let pipeline = || make_f("opaque", "fs_main", None, true, format, wgpu::CompareFunction::Less, Some(true));
     // The driven car from its cockpit (car_prepass): its opaque parts'
     // depth first, then shaded only where they are the nearest surface.
-    let opaque_eq = make_f("opaque (depth equal)", "fs_main", None, false, format, wgpu::CompareFunction::Equal, Some(true));
+    let opaque_eq = || make_f("opaque (depth equal)", "fs_main", None, false, format, wgpu::CompareFunction::Equal, Some(true));
     let depth_pre = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("car depth prepass"),
         layout: Some(&layout),
@@ -1816,11 +1816,11 @@ pub fn build_pipeline(
         cache: None,
     });
     // Bloom source (fxgpu.rs): emission only, HDR, on the main pass's depth.
-    let glow = make_f("glow", "fs_glow", Some(wgpu::BlendState {
+    let glow = || make_f("glow", "fs_glow", Some(wgpu::BlendState {
         color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
         alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
     }), false, crate::fxgpu::GLOW_FORMAT, wgpu::CompareFunction::LessEqual, None);
-    let blended = make("blended", "fs_main", Some(wgpu::BlendState::ALPHA_BLENDING), false);
+    let blended = || make("blended", "fs_main", Some(wgpu::BlendState::ALPHA_BLENDING), false);
     // Glass, EVO's way (SPEC_evo_shading 4.1): dst = reflection + dst * tint.
     // The game does it in one draw with dual-source blending; two draws of the
     // same few triangles do the same without needing that device feature.
@@ -1829,7 +1829,7 @@ pub fn build_pipeline(
         dst_factor: wgpu::BlendFactor::One,
         operation: wgpu::BlendOperation::Add,
     };
-    let glass_tint = make("glass tint", "fs_glass_tint", Some(wgpu::BlendState {
+    let glass_tint = || make("glass tint", "fs_glass_tint", Some(wgpu::BlendState {
         color: wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::Zero,
             dst_factor: wgpu::BlendFactor::Src,
@@ -1837,7 +1837,7 @@ pub fn build_pipeline(
         },
         alpha: keep_alpha,
     }), false);
-    let glass_add = make("glass add", "fs_main", Some(wgpu::BlendState {
+    let glass_add = || make("glass add", "fs_main", Some(wgpu::BlendState {
         color: wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
             dst_factor: wgpu::BlendFactor::One,
@@ -1845,6 +1845,9 @@ pub fn build_pipeline(
         },
         alpha: keep_alpha,
     }), false);
+    // side by side: with nothing in the driver's shader cache (a first start,
+    // a new driver) each takes seconds to compile
+    let [pipeline, opaque_eq, glow, blended, glass_tint, glass_add] = side_by_side([&pipeline, &opaque_eq, &glow, &blended, &glass_tint, &glass_add]);
     // Depth-only, single-sampled, front faces culled. Culling the FRONT rather
     // than the back pushes the stored depth to the far side of a solid, which
     // is the cheapest way to keep near-flat ground from shadowing itself.
@@ -1898,6 +1901,11 @@ pub fn build_pipeline(
     let shadow_car = shadow_with("shadow (cars)", None, false);
     Pipelines { pipeline, blended, glass_tint, glass_add, shadow: shadow_pipeline, shadow_car, shadow_split, bind_group,
                 light_bind_group, light_buf_far, light_bind_group_far, light_x, bone_bg, glow, opaque_eq, depth_pre }
+}
+
+/// The jobs' results, each made on a thread of its own.
+pub fn side_by_side<T: Send, const N: usize>(jobs: [&(dyn Fn() -> T + Sync); N]) -> [T; N] {
+    std::thread::scope(|s| jobs.map(|j| s.spawn(j)).map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))))
 }
 
 /// What `build_pipeline` hands back. Grew past what a tuple should carry once
@@ -3189,6 +3197,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // translate once here rather than searching every frame.
     #[allow(clippy::type_complexity)]
     let mut slot_gpu: Vec<(Vec<usize>, [Vec<usize>; 4])> = Vec::new();
+    let mut slot_parts: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    // where each opponent's wing clips are (carrig Rig::step_wings)
+    let mut ai_wings: Vec<Vec<f32>> = Vec::new();
     // (AI car cabins are drawn only near the camera: EVOVIEW_AI_DETAIL_M)
     // the moving cars' instances, culled to what the camera can see (carcull.rs)
     let mut carcull = crate::carcull::CarCull::default();
@@ -3204,6 +3215,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
             v.iter().filter_map(|&si| src_to_gpu.get(si).copied()).filter(|&gi| gi != usize::MAX).collect()
         };
         let s = &td.slot;
+        // (their moving parts: an index into ai_slots, a bone, its meshes)
+        for (i, s) in opts.ai_slots.iter().enumerate() {
+            slot_parts.extend(s.parts.iter().enumerate().map(|(k, p)| (i, k, map(&p.1))));
+        }
         slot_gpu = vec![(map(&s.meshes), [map(&s.wheels[0]), map(&s.wheels[1]), map(&s.wheels[2]), map(&s.wheels[3])])];
         // the opponents' slots after it (race.rs: an AI's `slot` indexes here)
         for s in &opts.ai_slots {
@@ -3376,7 +3391,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     crate::material::FIRST_LOAD.store(false, std::sync::atomic::Ordering::Relaxed);
     // light matrix the shadow map was last drawn with
     let mut shadow_drawn: Option<glam::Mat4> = None;
-    let mut far_drawn: Option<glam::Mat4> = None;
+    let mut far_map = crate::farmap::FarMap::default();
+    let far_slices = crate::envc::var("EVOVIEW_FAR_SLICE").map_or(true, |v| v != "0");
+    // the next far map while it is being drawn (made on first need)
+    let mut far_back: Option<(wgpu::Texture, wgpu::TextureView)> = None;
     let mut mid_drawn: Option<glam::Mat4> = None;
     // Set this to force one shadow redraw (e.g. a posed car casting into the
     // map). Cleared once the pass has run.
@@ -5252,6 +5270,32 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         }
                                     }
                                 }
+                                // the parts their wings move, each on its body's
+                                // rows turned by its own bone (AC1 cars: the flap
+                                // of an open DRS, a rear wing up as an air brake)
+                                if !slot_parts.is_empty() {
+                                    ai_wings.resize(r.ai.len(), Vec::new());
+                                    let mut part_rows: Vec<Option<Vec<f32>>> = slot_parts.iter()
+                                        .map(|&(s, _, _)| (active[s] && !rows[s].0.is_empty()).then(|| rows[s].0.clone())).collect();
+                                    for (a, open) in r.ai.iter().zip(ai_wings.iter_mut()) {
+                                        let Some(slot) = opts.ai_slots.get(a.slot - 1).filter(|_| active[a.slot - 1]) else { continue };
+                                        let Some(rig) = slot.part_rig.as_ref().and_then(|s| s.rig.as_deref()) else { continue };
+                                        rig.step_wings(open, &a.td.wings_now().1, dt);
+                                        let bones: Vec<usize> = slot.parts.iter().map(|p| p.0).collect();
+                                        let pose = rig.wing_pose(open, &bones);
+                                        let bm = a.td.matrices().0;
+                                        for (&(s, k, _), v) in slot_parts.iter().zip(part_rows.iter_mut()) {
+                                            if let Some(v) = v.as_mut().filter(|_| s + 1 == a.slot) {
+                                                put(v, a.inst, bm * pose[k]);
+                                            }
+                                        }
+                                    }
+                                    for ((_, _, gis), v) in slot_parts.iter().zip(&part_rows) {
+                                        if let Some(v) = v {
+                                            gis.iter().for_each(|&gi| carcull.put(gi, v));
+                                        }
+                                    }
+                                }
                             }
                             if let Some(w) = wheel.as_mut() {
                                 ffb.fx = td.rig.as_ref().map_or(0.0, |(rc, _)| rc.ffb_fx.offset(&ffb_set));
@@ -5426,6 +5470,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         d.cs.indicator = fxst.indicator_code();
                                         let hb = held.contains(&KeyCode::ControlLeft) || held.contains(&KeyCode::ControlRight);
                                         d.follow(rig, &td.rig_feed(), hb, dt);
+                                        let (drs, wings) = td.wings_now();
+                                        d.drs = drs;
+                                        rig.step_wings(&mut d.open, &wings, dt);
                                         if crate::envc::var_os("EVOVIEW_ATTITUDE_LOG").is_some() {
                                             let (p, r) = d.attitude_deg();
                                             eprintln!("attitude pitch {p:6.2} roll {r:6.2} a_long {:6.2} kmh {:5.1}", td.rig_feed().a_long, td.speed_kmh());
@@ -5891,6 +5938,25 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         if shadows_on && !hero_on {
                             cam_u = uniforms_shadowed_mid(cam_u, focus_mid);
                         }
+                        // The far cascade is snapped to a coarse grid, so it
+                        // redraws only when the target has moved far (or the
+                        // sun has: its matrix carries the direction). Driving,
+                        // it is scenery only (the car is always inside the near
+                        // one): the car changing is not a redraw. farmap.rs:
+                        // a big one is drawn over several frames.
+                        let far_state0 = far_map;
+                        let far_step = if far_on {
+                            let every = crate::envc::var_os("EVOVIEW_SHADOW_EVERY_FRAME").is_some();
+                            if (shadow_invalid && !cached) || every {
+                                far_map.redraw();
+                            }
+                            far_map.step(light_matrix_far(focus), focus, crate::sky::key_dir(), !cached || !far_slices || every)
+                        } else {
+                            crate::farmap::Step::None
+                        };
+                        if let Some(m) = far_map.shown().filter(|_| far_on) {
+                            cam_u.light_vp_far = m.to_cols_array_2d();
+                        }
                         // the driven car's hero map round the body as drawn
                         // (the same box the TAA object test uses)
                         let hero_vp = opts.track_drive.as_ref().filter(|_| dhero).map(|td| {
@@ -6077,7 +6143,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // frame during a replay, where the cars cast.
                         // put back if the frame is abandoned (surface error)
                         // before any shadow pass is encoded
-                        let shadow_state0 = (shadow_drawn, far_drawn, mid_drawn, shadow_invalid, shadow_cache_vp);
+                        let shadow_state0 = (shadow_drawn, mid_drawn, shadow_invalid, shadow_cache_vp);
                         let light_vp = if hero_on {
                             car_light_matrix(lo, hi).0
                         } else if cached {
@@ -6115,15 +6181,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             shadow_invalid || shadow_drawn != Some(light_vp) || shadow_cache.is_some()
                                 || opts.playback.is_some() || every || traffic.is_some()
                         };
-                        // The far cascade is snapped to a coarse grid, so it
-                        // redraws only when the target has moved far (or the
-                        // sun has: its matrix carries the direction).
-                        let far_vp = light_matrix_far(focus);
-                        // driving, the far map is scenery only (the car is always
-                        // inside the near one): the car changing is not a redraw
-                        let far_dirty = far_on
-                            && ((shadow_invalid && !cached) || far_drawn != Some(far_vp)
-                                || crate::envc::var_os("EVOVIEW_SHADOW_EVERY_FRAME").is_some());
+                        let (far_vp, far_focus) = far_map.drawing().unwrap_or((light_matrix_far(focus), focus));
+                        let far_dirty = far_step != crate::farmap::Step::None;
                         if shadow_dirty {
                             let mut lu = cam_u;
                             lu.view_proj = light_vp.to_cols_array_2d();
@@ -6144,12 +6203,21 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let mut lu = cam_u;
                             lu.view_proj = far_vp.to_cols_array_2d();
                             queue.write_buffer(&pipes_all.light_buf_far, 0, bytemuck::bytes_of(&lu));
+                            if let Some(t) = track.as_ref() {
+                                t.update_far(&queue, far_vp);
+                            }
                             if let Some(c) = culler.as_mut() {
+                                if let crate::farmap::Step::Slice { k, n } = far_step {
+                                    c.set_far_slice(k, n);
+                                    far_back.get_or_insert_with(|| make_shadow_cache(&device));
+                                } else {
+                                    c.set_far_slice(0, 1);
+                                }
                                 // a far texel is ~1 m: casters under ~1.5 m
                                 // across cannot show and are most of the count
-                                c.update_shadow(&device, &queue, 1, far_vp, focus, 0.75, None);
+                                c.update_shadow(&device, &queue, 1, far_vp, far_focus, 0.75, None);
+                                far_map.count(far_step, c.casters(1));
                             }
-                            far_drawn = Some(far_vp);
                         }
                         // the middle cascade: snapped like the far one, scenery
                         // only while driving
@@ -6416,7 +6484,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 Err(_) => {
                                     // ⚠ nothing was drawn: the cascades must
                                     // not count as redrawn on their new matrices
-                                    (shadow_drawn, far_drawn, mid_drawn, shadow_invalid, shadow_cache_vp) = shadow_state0;
+                                    (shadow_drawn, mid_drawn, shadow_invalid, shadow_cache_vp) = shadow_state0;
+                                    far_map = far_state0;
                                     surface.configure(&device, &config);
                                     return;
                                 }
@@ -6508,8 +6577,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // baked in stayed as shadows where the grid stood
                             // (the near cascade, redrawn every frame, has them)
                             let far_what = if cached || opts.playback.is_some() { 1 } else { 0 };
-                            if far_dirty {
-                                jobs.push((1, &shadow_layers[1], true, far_what));
+                            let far_done = matches!(far_step, crate::farmap::Step::Slice { k, n } if k + 1 == n);
+                            match (far_step, far_back.as_ref()) {
+                                (crate::farmap::Step::Slice { k, .. }, Some((_, v))) => jobs.push((1, v, k == 0, far_what)),
+                                (crate::farmap::Step::None, _) => {}
+                                _ => jobs.push((1, &shadow_layers[1], true, far_what)),
                             }
                             if mid_dirty {
                                 jobs.push((LAYER_MID as usize, &shadow_layers[LAYER_MID as usize], true, far_what));
@@ -6792,6 +6864,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     });
                                 }
                                 drop(sp);
+                                // the finished far map takes the old one's place
+                                if let Some((ft, _)) = far_back.as_ref().filter(|_| layer == 1 && far_done) {
+                                    enc.copy_texture_to_texture(
+                                        ft.as_image_copy(),
+                                        wgpu::ImageCopyTexture { texture: &shadow_tex, mip_level: 0,
+                                            origin: wgpu::Origin3d { x: 0, y: 0, z: 1 }, aspect: wgpu::TextureAspect::All },
+                                        wgpu::Extent3d { width: shadow_dim, height: shadow_dim, depth_or_array_layers: 1 });
+                                }
                                 crate::bench::mark(enc, ["shadow near", "shadow far", "shadow mid", "shadow hero"][layer.min(3)]);
                             }
                             crate::bench::mark(enc, "shadow");

@@ -430,6 +430,10 @@ impl Drive {
 
         // animated parts ramp toward open / closed over their clip length
         for (i, s) in rig.slots.iter().enumerate() {
+            // (an AC1 wing's clip follows the wing: Rig::step_wings)
+            if matches!(s.opt, Some(crate::carrig::OptDrive::Wing(_))) {
+                continue;
+            }
             let len = s.len_s().max(0.3);
             let tgt = if s.kind == Kind::Lights { self.cs.lights >= 2 } else { self.open_target[i] };
             approach(&mut self.open[i], if tgt { 1.0 } else { 0.0 }, 1.0 / len);

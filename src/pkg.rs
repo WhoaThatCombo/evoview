@@ -107,111 +107,138 @@ impl Package {
     /// Open, keeping only entries whose path starts with one of `prefixes`
     /// (case-insensitive, backslash form). An empty list keeps everything.
     ///
-    /// The table is ~80k entries and the old loop allocated twice per entry -
-    /// a `to_vec()` to decrypt into and a `to_lowercase()` for the key - which
-    /// is 160k allocations to reach the few hundred shared files a car needs.
-    /// Filtering before either allocation is most of the cost gone.
+    /// An archive's table (64 MB, ~100k entries) is read once a run: a drive
+    /// opens the game's package some forty times, each for a few files.
     pub fn open_filtered(path: &Path, prefixes: &[&str]) -> Result<Self, String> {
-        crate::perf::time("archive index", || Self::open_inner(path, prefixes))
+        crate::perf::time("archive index", || {
+            let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let index = index_of(path, &file)?;
+            let mut by_path = HashMap::new();
+            if prefixes.is_empty() {
+                by_path.extend(index.iter().cloned());
+            }
+            for q in prefixes {
+                let q = q.to_ascii_lowercase();
+                let from = index.partition_point(|e| e.0.as_str() < q.as_str());
+                by_path.extend(index[from..].iter().take_while(|e| e.0.starts_with(&q)).cloned());
+            }
+            Ok(Package { file, by_path })
+        })
     }
+}
 
-    fn open_inner(path: &Path, prefixes: &[&str]) -> Result<Self, String> {
-        let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let total = file
-            .metadata()
-            .map_err(|e| e.to_string())?
-            .len();
-        if total <= TABLE {
-            return Err("file is too small to be a .kspkg".into());
+/// Every file entry of an archive, by its lowercase path, sorted.
+type Index = std::sync::Arc<Vec<(String, Entry)>>;
+
+/// The archive's index: the one read before if the file is still the same
+/// (path, length, time written), else read now. (Others wait for the read
+/// rather than do it again; a mod reopened after a change is read anew.)
+fn index_of(path: &Path, file: &File) -> Result<Index, String> {
+    type Known = (std::path::PathBuf, u64, Option<std::time::SystemTime>, Index);
+    static KNOWN: std::sync::Mutex<Vec<Known>> = std::sync::Mutex::new(Vec::new());
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let (len, time) = (meta.len(), meta.modified().ok());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(k) = known.iter().find(|k| k.0 == path && k.1 == len && k.2 == time) {
+        return Ok(k.3.clone());
+    }
+    let index: Index = std::sync::Arc::new(read_index(file, len)?);
+    known.retain(|k| k.0 != path);
+    known.push((path.to_path_buf(), len, time, index.clone()));
+    Ok(index)
+}
+
+/// The table at the archive's end.
+fn read_index(mut file: &File, total: u64) -> Result<Vec<(String, Entry)>, String> {
+    if total <= TABLE {
+        return Err("file is too small to be a .kspkg".into());
+    }
+    let table_start = total - TABLE;
+    file.seek(SeekFrom::Start(table_start)).map_err(|e| e.to_string())?;
+
+    // Empty buckets are one repeating pattern; skipping them before
+    // decrypting is what keeps indexing to a couple of seconds.
+    let fillers: Vec<[u8; 8]> = (0..8)
+        .map(|ph| {
+            let mut t = [0u8; 8];
+            for (i, b) in t.iter_mut().enumerate() {
+                *b = KEY[(i + ph) % 8];
+            }
+            t
+        })
+        .collect();
+
+    let mut out: Vec<(String, Entry)> = Vec::new();
+    let mut buf = vec![0u8; BUCKET * 4096];
+    // one scratch bucket, reused for every entry
+    let mut dec = [0u8; BUCKET];
+    let mut rel = 0usize;
+    loop {
+        // ⚠ fill the whole chunk: one `read` may return a count that is
+        // not a multiple of 256, and the tail bucket was skipped and
+        // every later one parsed misaligned
+        let mut n = 0;
+        while n < buf.len() {
+            match file.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.to_string()),
+            }
         }
-        let table_start = total - TABLE;
-        file.seek(SeekFrom::Start(table_start)).map_err(|e| e.to_string())?;
-
-        // Empty buckets are one repeating pattern; skipping them before
-        // decrypting is what keeps indexing to a couple of seconds.
-        let fillers: Vec<[u8; 8]> = (0..8)
-            .map(|ph| {
+        if n == 0 {
+            break;
+        }
+        for i in (0..n.saturating_sub(BUCKET - 1)).step_by(BUCKET) {
+            let pos = rel + i;
+            let raw = &buf[i..i + BUCKET];
+            let head: [u8; 8] = raw[0..8].try_into().unwrap();
+            if fillers.contains(&head) && raw[8..64].iter().all(|_| true) {
+                // cheap check on the first 8 bytes, then confirm
+                let ph = pos % 8;
                 let mut t = [0u8; 8];
-                for (i, b) in t.iter_mut().enumerate() {
-                    *b = KEY[(i + ph) % 8];
+                for (k, b) in t.iter_mut().enumerate() {
+                    *b = KEY[(k + ph) % 8];
                 }
-                t
-            })
-            .collect();
-
-        let mut by_path = HashMap::new();
-        let mut buf = vec![0u8; BUCKET * 4096];
-        // one scratch bucket, reused for every entry
-        let mut dec = [0u8; BUCKET];
-        let mut rel = 0usize;
-        loop {
-            // ⚠ fill the whole chunk: one `read` may return a count that is
-            // not a multiple of 256, and the tail bucket was skipped and
-            // every later one parsed misaligned
-            let mut n = 0;
-            while n < buf.len() {
-                match file.read(&mut buf[n..]) {
-                    Ok(0) => break,
-                    Ok(k) => n += k,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e.to_string()),
-                }
-            }
-            if n == 0 {
-                break;
-            }
-            for i in (0..n.saturating_sub(BUCKET - 1)).step_by(BUCKET) {
-                let pos = rel + i;
-                let raw = &buf[i..i + BUCKET];
-                let head: [u8; 8] = raw[0..8].try_into().unwrap();
-                if fillers.contains(&head) && raw[8..64].iter().all(|_| true) {
-                    // cheap check on the first 8 bytes, then confirm
-                    let ph = pos % 8;
-                    let mut t = [0u8; 8];
-                    for (k, b) in t.iter_mut().enumerate() {
-                        *b = KEY[(k + ph) % 8];
-                    }
-                    if head == t {
-                        continue;
-                    }
-                }
-                dec.copy_from_slice(raw);
-                dexor(&mut dec, pos % 8);
-                let end = match dec.iter().position(|&c| c == 0) {
-                    Some(0) | None => continue,
-                    Some(e) => e,
-                };
-                let Ok(p) = std::str::from_utf8(&dec[..end]) else { continue };
-                if !p.contains('\\') {
+                if head == t {
                     continue;
                 }
-                let size = u32::from_le_bytes(dec[240..244].try_into().unwrap());
-                if size == 0 {
-                    continue;               // directory entry
-                }
-                if !prefixes.is_empty()
-                    // bytes: `p[..n]` panicked off a char boundary of a
-                    // non-ASCII path
-                    && !prefixes.iter().any(|q| p.len() >= q.len()
-                        && p.as_bytes()[..q.len()].eq_ignore_ascii_case(q.as_bytes()))
-                {
-                    continue;               // not a shared asset - skip before allocating
-                }
-                let offset = u64::from_le_bytes(dec[248..256].try_into().unwrap());
-                // ⚠ only entries inside the data region: a corrupt or hostile
-                // one had `read` zero-allocate up to 4 GB before failing
-                if !entry_fits(offset, size, table_start) {
-                    continue;
-                }
-                let low = p.to_lowercase();
-                let plain = low.ends_with(".texturemips");
-                by_path.insert(low, Entry { offset, size, plain });
             }
-            rel += n;
+            dec.copy_from_slice(raw);
+            dexor(&mut dec, pos % 8);
+            let end = match dec.iter().position(|&c| c == 0) {
+                Some(0) | None => continue,
+                Some(e) => e,
+            };
+            let Ok(p) = std::str::from_utf8(&dec[..end]) else { continue };
+            if !p.contains('\\') {
+                continue;
+            }
+            let size = u32::from_le_bytes(dec[240..244].try_into().unwrap());
+            if size == 0 {
+                continue;               // directory entry
+            }
+            let offset = u64::from_le_bytes(dec[248..256].try_into().unwrap());
+            // ⚠ only entries inside the data region: a corrupt or hostile
+            // one had `read` zero-allocate up to 4 GB before failing
+            if !entry_fits(offset, size, table_start) {
+                continue;
+            }
+            let low = p.to_lowercase();
+            let plain = low.ends_with(".texturemips");
+            out.push((low, Entry { offset, size, plain }));
         }
-        Ok(Package { file, by_path })
+        rel += n;
     }
+    // (a path twice: the later bucket's, as a map would have it)
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.reverse();
+    out.dedup_by(|a, b| a.0 == b.0);
+    out.reverse();
+    Ok(out)
+}
 
+impl Package {
     /// Read one entry. Positional (no shared seek cursor), so it takes
     /// `&self` and several threads can read the same archive at once.
     pub fn read(&self, e: Entry) -> Vec<u8> {
@@ -294,6 +321,40 @@ impl Package {
 #[cfg(test)]
 mod tests {
     use super::entry_fits;
+
+    /// An archive of its own making: read once, filtered by prefix whatever the
+    /// case, read anew when it changes.
+    #[test]
+    fn index_kept_and_filtered() {
+        let make = |names: &[&str]| {
+            let mut data: Vec<u8> = vec![0; 64];
+            let table = data.len();
+            for ph in 0..super::TABLE as usize / super::BUCKET {
+                let mut b = [0u8; super::BUCKET];
+                if let Some(n) = names.get(ph) {
+                    b[..n.len()].copy_from_slice(n.as_bytes());
+                    b[240..244].copy_from_slice(&(10 + ph as u32).to_le_bytes());
+                }
+                super::dexor(&mut b, 0);
+                data.extend_from_slice(&b);
+            }
+            assert_eq!(data.len() - table, super::TABLE as usize);
+            data
+        };
+        let f = std::env::temp_dir().join(format!("evoview_index_{}.kspkg", std::process::id()));
+        std::fs::write(&f, make(&["Content\\B\\two.x", "content\\a\\one.texturemips", "content\\b\\two.x", "content\\bc\\z.x"])).unwrap();
+        let keys = |p: &super::Package| { let mut k: Vec<(String, u32)> = p.by_path.iter().map(|(k, e)| (k.clone(), e.size)).collect(); k.sort(); k };
+        let all = super::Package::open(&f).unwrap();
+        assert_eq!(keys(&all), [("content\\a\\one.texturemips".to_string(), 11), ("content\\b\\two.x".into(), 12), ("content\\bc\\z.x".into(), 13)]);
+        assert!(all.by_path["content\\a\\one.texturemips"].plain);
+        let some = super::Package::open_filtered(&f, &["CONTENT\\b\\", "content\\zz"]).unwrap();
+        assert_eq!(keys(&some), [("content\\b\\two.x".to_string(), 12)]);
+        let mut other = make(&["content\\n\\new.x"]);
+        other.insert(0, 0);
+        std::fs::write(&f, other).unwrap();
+        assert_eq!(keys(&super::Package::open(&f).unwrap()), [("content\\n\\new.x".to_string(), 10)]);
+        let _ = std::fs::remove_file(&f);
+    }
 
     #[test]
     fn entries_must_fit_the_data_region() {

@@ -73,6 +73,8 @@ pub fn bare_slot(model: &str, centres: [Vec3; 4], radius: f32) -> Slot {
         slip: None,
         tyre_flex: false,
         flex: None,
+        parts: Vec::new(),
+        part_rig: None,
     }
 }
 

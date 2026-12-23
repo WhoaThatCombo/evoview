@@ -38,6 +38,7 @@ pub mod fastlane;
 pub mod hybrid;
 pub mod ini;
 pub mod sweep;
+pub mod tc2;
 pub mod trackdata;
 pub mod tyremap;
 

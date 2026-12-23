@@ -2119,6 +2119,49 @@ impl Vfs {
         r
     }
 
+    /// `f` of each file's bytes, in order, read and worked by several
+    /// threads. For files read once: what is `keep`-kept is not added to.
+    fn read_par<T: Send>(&self, keys: &[String], f: impl Fn(&[u8]) -> T + Sync) -> Vec<T> {
+        let one = |key: &String| {
+            if let Some(b) = self.kept_files.get(key) {
+                return f(b);
+            }
+            let t = std::time::Instant::now();
+            let mut r = self.read_inner(key);
+            perturb_hooks(key, &mut r);
+            crate::perf::add("file read", t.elapsed().as_secs_f64());
+            f(&r)
+        };
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 6).min(keys.len());
+        if threads < 2 {
+            return keys.iter().map(one).collect();
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut got: Vec<(usize, T)> = std::thread::scope(|sc| {
+            let ws: Vec<_> = (0..threads).map(|_| sc.spawn(|| {
+                let mut out = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(k) = keys.get(i) else { break out };
+                    out.push((i, one(k)));
+                }
+            })).collect();
+            ws.into_iter().flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        });
+        got.sort_by_key(|g| g.0);
+        got.into_iter().map(|g| g.1).collect()
+    }
+
+    /// The file's size as stored (0: none).
+    fn size_of(&self, key: &str) -> u64 {
+        match self.entries.get(key) {
+            Some(Src::Pkg(e, _)) => e.size as u64,
+            Some(Src::File(p)) => std::fs::metadata(p).map_or(0, |m| m.len()),
+            Some(Src::Bytes(b)) => b.len() as u64,
+            None => 0,
+        }
+    }
+
     fn read_inner(&self, key: &str) -> Vec<u8> {
         if let Ok(mut r) = self.reads.lock() {
             r.insert(key.to_string());
@@ -2931,18 +2974,28 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
             }
         }
     };
+    // their meshes, read side by side
+    let (mut paths, mut keys) = (Vec::new(), Vec::new());
+    for (inst, _, _) in colliders {
+        let low = inst.path.to_lowercase();
+        if !cache.contains_key(&low) {
+            if let Some(k) = vfs.find(&inst.path, None) {
+                paths.push(low.clone());
+                keys.push(k);
+            }
+            cache.insert(low, None);
+        }
+    }
+    let read = vfs.read_par(&keys, |bytes| {
+        let lod = read_mesh(bytes)?;
+        let p: Vec<[f32; 3]> = lod.positions.chunks_exact(12)
+            .map(|q| std::array::from_fn(|i| f32::from_le_bytes(q[i * 4..i * 4 + 4].try_into().unwrap())))
+            .collect();
+        (!p.is_empty() && lod.indices.len() >= 3).then_some((p, lod.indices))
+    });
+    cache.extend(paths.into_iter().zip(read));
     for (inst, surf, hidden) in colliders {
-        let key = inst.path.to_lowercase();
-        let mesh = cache.entry(key).or_insert_with(|| {
-            let k = vfs.find(&inst.path, None)?;
-            let bytes = vfs.read(&k);
-            let lod = read_mesh(&bytes)?;
-            let p: Vec<[f32; 3]> = lod.positions.chunks_exact(12)
-                .map(|q| std::array::from_fn(|i| f32::from_le_bytes(q[i * 4..i * 4 + 4].try_into().unwrap())))
-                .collect();
-            (!p.is_empty() && lod.indices.len() >= 3).then(|| (p, lod.indices.clone()))
-        });
-        let Some((pos, idx)) = mesh.as_ref() else {
+        let Some((pos, idx)) = cache.get(&inst.path.to_lowercase()).and_then(|m| m.as_ref()) else {
             if failed.insert(inst.path.to_lowercase()) {
                 println!("collision: collider mesh {} did not load", inst.path);
             }
@@ -2994,6 +3047,10 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
     }
     // walls 1: the near-vertical triangles of the static colliders, as their
     // longest XZ edge with the triangle's height range
+    // (the triangles come collider by collider: the one at hand, and its name
+    // with the surface of the last wall - half a million walls)
+    let mut at = 0usize;
+    let mut last: Option<(usize, u16, std::sync::Arc<str>)> = None;
     for (ti, t) in c.tris.iter().enumerate() {
         let p = t.map(|i| c.verts[i as usize]);
         let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
@@ -3025,8 +3082,19 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
         if l / best.0.sqrt() < 0.25 {
             continue;
         }
-        let src = intern(format!("collider {} ({})", tri_src.iter().find(|r| ti >= r.0 && ti < r.1).map_or("?", |r| r.2.as_str()),
-            c.surfaces.get(c.tri_surf[ti] as usize).map_or("?", |s| s.as_str())));
+        while tri_src.get(at).map_or(false, |r| ti >= r.1) {
+            at += 1;
+        }
+        let surf = c.tri_surf[ti];
+        let src = match last.as_ref().filter(|l| l.0 == at && l.1 == surf) {
+            Some(l) => l.2.clone(),
+            None => {
+                let s = intern(format!("collider {} ({})", tri_src.get(at).map_or("?", |r| r.2.as_str()),
+                    c.surfaces.get(surf as usize).map_or("?", |s| s.as_str())));
+                last = Some((at, surf, s.clone()));
+                s
+            }
+        };
         if yhi - ylo <= 2.0 {
             c.walls.push([p[best.1][0], p[best.1][2], p[best.2][0], p[best.2][2], ylo, yhi]);
             c.wall_src.push(src);
@@ -3118,10 +3186,11 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
         let cs = [tf(lo[0], lo[1], lo[2]), tf(hi[0], lo[1], lo[2]), tf(hi[0], lo[1], hi[2]), tf(lo[0], lo[1], hi[2])];
         let top = tf(0.5 * (lo[0] + hi[0]), hi[1], 0.5 * (lo[2] + hi[2]))[1];
         let ylo = cs.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+        let src = intern(format!("instance {}{}", inst.path, if *hidden { " [physics only]" } else { "" }));
         for k in 0..4 {
             let (a, b) = (cs[k], cs[(k + 1) % 4]);
             c.walls.push([a[0], a[2], b[0], b[2], ylo, top.max(ylo + 0.3)]);
-            c.wall_src.push(intern(format!("instance {}{}", inst.path, if *hidden { " [physics only]" } else { "" })));
+            c.wall_src.push(src.clone());
             c.wall_surf.push(u16::MAX);
             if near(a[0], a[2]) {
                 println!("WALLSRC instance {} y {ylo:.2}..{top:.2}", inst.path);
@@ -3731,7 +3800,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                         if inst.scale[0] == 0.0 && inst.scale[1] == 0.0 && inst.scale[2] == 0.0 {
                             inst.scale = [1.0; 3];
                         }
-                        if let Ok(f) = crate::envc::var("EVOVIEW_INST_LOG") {
+                        if let Some(f) = crate::envc::once!("EVOVIEW_INST_LOG", Option<String>, |v| v) {
                             if path.contains(f.as_str()) {
                                 let (_, r, tr) = node.to_scale_rotation_translation();
                                 println!("INST {path} pos={:.2?} euler={:.2?} scale={:.2?} node_t=({:.1},{:.1},{:.1}) node_r={:.3?}",
@@ -3875,14 +3944,6 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     // a decoded texture: its buffer moves into the blob
     let add_tex = |blob: &mut crate::asset::Blob, data: Vec<u8>| -> [u64; 2] { blob.add_owned(data) };
 
-    let scene_size = |vfs: &Vfs, key: &str| -> u64 {
-        match vfs.entries.get(key) {
-            Some(Src::Pkg(e, _)) => e.size as u64,
-            Some(Src::File(p)) => std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
-            Some(Src::Bytes(b)) => b.len() as u64,
-            None => 0,
-        }
-    };
     let scene_too_heavy = |key: &str, sz: u64| -> bool {
         let low = key.to_lowercase();
         // The root .scene is a catalog (Nürburg 54 MB). Never skip it —
@@ -3972,7 +4033,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         if skip_logic_scene(&low) && !layout_physics {
             continue;
         }
-        let sz = scene_size(vfs, &key);
+        let sz = vfs.size_of(&key);
         if scene_too_heavy(&key, sz) {
             println!("skip heavy scene {key} ({:.1} MB)", sz as f64 / 1e6);
             continue;
@@ -4080,6 +4141,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         }
     }
 
+    lap("track: scene files");
     let mut world_uv_scale = 0.0f32;
     let mut terrain_splat: Option<std::sync::Arc<crate::terrainsplat::TerrainSplat>> = None;
     for t in &terrain_paths {
@@ -4109,12 +4171,18 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         println!("terrain world_uv_scale = {world_uv_scale}");
     }
 
+    lap("track: terrain");
     let mut mesh_files: Vec<String> = Vec::new();
     let mut seen_mesh: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // (placements of one mesh come in runs, half a million in all: a path
+    // like the last one is not looked up again)
+    let mut last = "";
     for inst in statics.iter().chain(insts.iter()) {
-        let p = inst.path.to_lowercase();
-        if seen_mesh.insert(p.clone()) {
-            mesh_files.push(inst.path.clone());
+        if inst.path != last {
+            last = &inst.path;
+            if seen_mesh.insert(inst.path.to_lowercase()) {
+                mesh_files.push(inst.path.clone());
+            }
         }
     }
     // Scene listed nothing drawable — last resort is every mesh in the folder.
@@ -4148,6 +4216,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         static_by.entry(i.path.to_lowercase()).or_default().push(i);
     }
 
+    let mut todo: Vec<(&String, String)> = Vec::new();
     for path in &mesh_files {
         if !insts.is_empty() && !static_by.contains_key(&path.to_lowercase()) {
             // instance-only paths are uploaded in the instance pass
@@ -4170,11 +4239,21 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         if skip_track_mesh(&base_of(&key), &key) {
             continue;
         }
-        let bytes = vfs.read(&key);
-        let mut lod = match read_mesh(&bytes) {
-            Some(l) => l,
-            None => continue,
-        };
+        todo.push((path, key));
+    }
+    // read and decoded side by side, ~128 MB of files at a time, and put
+    // into the blob in order
+    let mut ready: std::collections::VecDeque<Option<Lod>> = Default::default();
+    for at in 0..todo.len() {
+        let (path, key) = (todo[at].0, &todo[at].1);
+        if ready.is_empty() {
+            let mut sum = 0u64;
+            let some: Vec<String> = todo[at..].iter().map(|t| t.1.clone())
+                .take_while(|k| { sum += vfs.size_of(k); sum <= 128 << 20 }).collect();
+            let some = if some.is_empty() { vec![key.clone()] } else { some };
+            ready = vfs.read_par(&some, read_mesh).into();
+        }
+        let Some(mut lod) = ready.pop_front().flatten() else { continue };
         let dbg = crate::envc::var("EVOVIEW_MESH_LOG").is_ok();
         if lod.positions.is_empty() || lod.indices.is_empty() {
             if dbg { println!("MESHSKIP empty {path}"); }
@@ -4244,14 +4323,24 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         physics_skip
     );
     let mut by_path: HashMap<String, Vec<SceneInst>> = HashMap::new();
+    let mut run: Vec<SceneInst> = Vec::new();
     for i in insts {
-        by_path.entry(i.path.to_lowercase()).or_default().push(i);
+        if run.last().map_or(false, |l| l.path != i.path) {
+            by_path.entry(run[0].path.to_lowercase()).or_default().append(&mut run);
+        }
+        run.push(i);
+    }
+    if let Some(l) = run.last() {
+        by_path.entry(l.path.to_lowercase()).or_default().append(&mut run);
     }
     // grandstands_a + grandstands_b (and similar pairs) list the same
     // bleachers twice. Two copies at one pivot look like a twisted stand.
-    for set in by_path.values_mut() {
+    // (each set by itself: side by side)
+    let mut sets: Vec<(String, Vec<SceneInst>)> = by_path.into_iter().collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 4);
+    crate::simpool::Pool::new(threads).for_each_mut(&mut sets, |_, (_, set)| {
         if set.len() < 2 {
-            continue;
+            return;
         }
         set.sort_by(|a, b| {
             a.pos[0].total_cmp(&b.pos[0])
@@ -4270,9 +4359,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             }
         }
         *set = kept;
-    }
-    let mut sets: Vec<(String, Vec<SceneInst>)> = by_path.into_iter().collect();
-    lap("track: scenes + static meshes");
+    });
+    lap("track: static meshes");
     // Trees / props first so a 200k grass dump cannot starve them.
     sets.sort_by(|a, b| {
         let rank = |p: &str| {
@@ -4866,10 +4954,12 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         refs.iter().filter_map(|r| vfs.find(r, None)).collect()
     };
     let keys = material_texture_keys(vfs, &mat_paths.iter().chain(late.iter()).cloned().collect::<Vec<_>>());
+    lap("track: texture list");
     // what VRAM is left for the textures once the geometry is in
     vfs.tex_budget = crate::vram::track_tex_budget(crate::vram::mesh_bytes(&meshes));
     vfs.prefetch_textures(&keys, AUTO_MIP);
     vfs.tex_budget = None;
+    lap("track: textures");
     for path in &mat_paths.clone() {
         push_material(vfs, path, &mut blob, &mut textures, &mut tex_index, &mut materials);
     }
@@ -4921,6 +5011,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         textures.len(),
         materials.len()
     );
+    lap("track: materials");
     let mut env = crate::track::load_env(vfs);
     if env.surface_defs.is_empty() {
         if let Some((k, d)) = scene_defs {
@@ -4941,7 +5032,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             env.surface_defs.push(t);
         }
     }
+    lap("track: environment");
     env.collision = build_collision(vfs, &colliders, &wall_insts);
+    lap("track: collision");
     if let Some(c) = env.collision.as_mut() {
         c.terrain = terrain_splat;
     }
@@ -4973,7 +5066,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         }
     }
     sky_textures(vfs, &mut env, &mut textures, &mut |d| add_tex(&mut blob, d));
-    lap("track: materials + textures");
+    lap("track: animation, sky");
     vfs.drop_prefetched();
     let mut car = Car::from_parts(meshes, textures, materials, blob);
     car.world_uv_scale = world_uv_scale;

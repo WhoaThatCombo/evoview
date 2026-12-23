@@ -251,20 +251,29 @@ pub(crate) fn quick_step_island(w: &mut World, bodies: &[BodyId], joints: &[Join
             }
         }
         let head_n = m - valid_findices;
+        // all a row's step reads, side by side
+        let rows: Vec<LcpRow> = (0..m).map(|i| LcpRow {
+            j: jm[i * ROW..(i + 1) * ROW].try_into().unwrap(),
+            imj: imj[i * IMJ..(i + 1) * IMJ].try_into().unwrap(),
+            b1: jb[i].0 as u32,
+            b2: jb[i].1,
+            findex: findex[i],
+        }).collect();
+        let fc = fc.as_chunks_mut::<CF>().0;
         for iteration in 0..w.qs.num_iterations {
             if iteration & 7 == 0 {
                 shuffle(&mut order[..head_n]);
                 shuffle(&mut order[head_n..]);
             }
             for &index in &order {
-                iteration_step(index, &jm, &imj, &jb, &findex, &mut lambda, &mut fc);
+                iteration_step(index, &rows[index], &mut lambda, fc);
             }
         }
 
         // ---- stage 4b: velocities from the constraint forces, feedback
         for (bi, &b) in bodies.iter().enumerate() {
             let b = &mut w.bodies[b];
-            let c = &fc[bi * CF..(bi + 1) * CF];
+            let c = &fc[bi];
             for k in 0..3 {
                 b.lvel[k] += h * c[k];
                 b.avel[k] += h * c[3 + k];
@@ -328,25 +337,33 @@ fn shuffle(order: &mut [usize]) {
     }
 }
 
+/// One constraint row for the solver: the Jacobian row, inv(M) J^T, its
+/// bodies (-1: none) and the row its friction limit scales with (-1: none).
+struct LcpRow {
+    j: [Real; ROW],
+    imj: [Real; IMJ],
+    b1: u32,
+    b2: i32,
+    findex: i32,
+}
+
 /// dxQuickStepIsland_Stage4LCP_IterationStep
 #[inline]
-fn iteration_step(index: usize, jm: &[Real], imj: &[Real], jb: &[(i32, i32)], findex: &[i32], lambda: &mut [Real], fc: &mut [Real]) {
-    let row = &jm[index * ROW..(index + 1) * ROW];
+fn iteration_step(index: usize, r: &LcpRow, lambda: &mut [Real], fc: &mut [[Real; CF]]) {
+    let row = &r.j;
     let old_lambda = lambda[index];
     let mut delta = row[RHS] - old_lambda * row[CFM];
-    let (b1, b2) = jb[index];
-    let f1 = b1 as usize * CF;
+    let b1 = r.b1 as usize;
     {
-        let c = &fc[f1..f1 + CF];
+        let c = &fc[b1];
         delta -= c[0] * row[J1] + c[1] * row[J1 + 1] + c[2] * row[J1 + 2] + c[3] * row[J1 + 3] + c[4] * row[J1 + 4] + c[5] * row[J1 + 5];
     }
-    let f2 = if b2 != -1 { Some(b2 as usize * CF) } else { None };
-    if let Some(f2) = f2 {
-        let c = &fc[f2..f2 + CF];
+    if r.b2 != -1 {
+        let c = &fc[r.b2 as usize];
         delta -= c[0] * row[J2] + c[1] * row[J2 + 1] + c[2] * row[J2 + 2] + c[3] * row[J2 + 3] + c[4] * row[J2 + 4] + c[5] * row[J2 + 5];
     }
-    let (hi_act, lo_act) = if findex[index] != -1 {
-        let hi = (row[HI] * lambda[findex[index] as usize]).abs();
+    let (hi_act, lo_act) = if r.findex != -1 {
+        let hi = (row[HI] * lambda[r.findex as usize]).abs();
         (hi, -hi)
     } else {
         (row[HI], row[LO])
@@ -361,13 +378,14 @@ fn iteration_step(index: usize, jm: &[Real], imj: &[Real], jb: &[(i32, i32)], fi
     } else {
         lambda[index] = new_lambda;
     }
-    let o = &imj[index * IMJ..(index + 1) * IMJ];
-    for k in 0..6 {
-        fc[f1 + k] += delta * o[k];
+    let c = &mut fc[b1];
+    for k in 0..CF {
+        c[k] += delta * r.imj[k];
     }
-    if let Some(f2) = f2 {
-        for k in 0..6 {
-            fc[f2 + k] += delta * o[6 + k];
+    if r.b2 != -1 {
+        let c = &mut fc[r.b2 as usize];
+        for k in 0..CF {
+            c[k] += delta * r.imj[CF + k];
         }
     }
 }

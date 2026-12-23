@@ -375,6 +375,15 @@ impl Race {
         }
     }
 
+    /// The opponents' lines made ready before the first frame (LineDriver::
+    /// prepare). Not for a race on a server: nothing drives them here.
+    pub fn prepare_drivers(&mut self) {
+        let mut known = Vec::new();
+        for a in &mut self.ai {
+            a.drv.prepare(&a.td, &mut known);
+        }
+    }
+
     /// `n` starting places: the track's grid when it has enough slots (and
     /// the start is standing), else two staggered columns down the racing
     /// line behind its start (rolling: 200 m back).

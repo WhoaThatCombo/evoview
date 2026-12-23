@@ -174,6 +174,7 @@ mod setup;
 mod freeroam;
 mod traffic;
 mod evophys;
+mod farmap;
 mod damage;
 mod rigcar;
 mod carreset;
@@ -1811,15 +1812,16 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
         // the opponents on the game's AI driver (aidrv.rs); EVOVIEW_AI=line:
         // evoview's line driver
         if aidrv::race_game_ai() && !r.net {
-            for (k, &(mi, _, _)) in ai_place.iter().enumerate() {
-                if let (Some(a), Some(id)) = (r.ai.get_mut(k), ai_ids.get(mi)) {
-                    a.drv.game = aidrv::GameAi::load(pkg, track, id).map(Box::new);
-                }
+            let ids: Vec<&str> = ai_place.iter().filter_map(|&(mi, _, _)| ai_ids.get(mi)).map(|s| s.as_str()).collect();
+            for (a, g) in r.ai.iter_mut().zip(aidrv::GameAi::load_all(pkg, track, &ids)) {
+                a.drv.game = Some(Box::new(g));
             }
         }
         // online the server runs the session: no lights, no hold, no banner
         if r.net {
             r.go = Some(-10.0);
+        } else {
+            r.prepare_drivers();
         }
         r
     });
