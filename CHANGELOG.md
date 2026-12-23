@@ -2,6 +2,14 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Far trees as bright as near ones
+
+`src/track.rs`.
+
+- A tree's billboard shows only its cards' front (cullMode), as in the game;
+  the backs, lit from the wrong side, lay among them. Imola's poplars as
+  billboards had 0.70 of the light of their meshes, now 0.99.
+
 ### Cars are lit as in the game
 
 `src/shader.wgsl`.

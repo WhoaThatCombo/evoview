@@ -1786,7 +1786,7 @@ impl TrackMatUniform {
         };
         u.emissive = [e[0], e[1], e[2], 0.0];
         let culls = track_cull() && (blend == Blend::Opaque
-            || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface"));
+            || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface" | "crossimpostor" | "impostor"));
         // (ac1) the texture itself glows: w 1 at night, 2 by day as well;
         // + 2: where the roughness map's alpha says
         if let Some(g) = m.colors.get("ac1Glow") {
