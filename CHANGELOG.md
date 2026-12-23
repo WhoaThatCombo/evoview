@@ -2,6 +2,20 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Shaded trees are green, not black
+
+`src/track.wgsl`.
+
+- The vertex colour's ambient occlusion adds the material's offset, as every
+  material shader of the game does. It was subtracted, so a leaf inside a
+  canopy (Imola's poplars: colour 0, offset 0.001 x 355 = 0.36 of the light)
+  got 0: no sky, and none of the sun that comes through the leaves. The AO
+  map now goes inside the same clamp. Also under roofs and bridges on Uber
+  surfaces.
+- Checked against the game's own shader run on pixels of the Imola frame
+  capture: a tree's shaded side is 0.0163 here and 0.0160 there before haze,
+  sky light, colour and light through the leaves each alike.
+
 ### Force feedback of cars with their own physics script
 
 `src/ffb.rs`, `src/rigcar.rs`.

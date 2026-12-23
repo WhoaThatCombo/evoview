@@ -1738,8 +1738,13 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     if (mat.vao.x > 0.5) {
         let ch = i32(mat.vao.w + 0.5);
         let raw = select(select(select(in.color.a, in.color.b, ch == 2), in.color.g, ch == 1), in.color.r, ch == 0);
-        // on top of the map's AO (the Uber's sat(COLOR x ao x intensity))
-        s.ao = s.ao * clamp((raw - mat.vao.z) * mat.vao.y, 0.0, 1.0);
+        // on top of the map's AO, one saturate round it all: sat(intensity x
+        // ao x (offset + colour)) in every material shader of the game (lifts
+        // 034e5ce0, 035578c0, 0377ca30, 038cea10). ⚠ The offset is ADDED: it
+        // is what a fully occluded vertex keeps (0.36 on Imola's poplars).
+        // Subtracted it left 0, and with it neither sky nor sun through the
+        // leaves: the inside and shaded side of trees was black.
+        s.ao = clamp(s.ao * (raw + mat.vao.z) * mat.vao.y, 0.0, 1.0);
     }
     return s;
 }
