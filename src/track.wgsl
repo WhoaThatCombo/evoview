@@ -2469,9 +2469,11 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         let loh = max(dot(l, h), 0.0);
         let voh = loh;
         let fd90 = 0.5 * r + 2.0 * r * loh * loh;
-        let fd = (1.0 / PI - 0.1075086 * r)
-               * (1.0 + (fd90 - 1.0) * pow(1.0 - nol, 5.0))
-               * (1.0 + (fd90 - 1.0) * pow(1.0 - nov, 5.0));
+        // (the Uber family and the roads: Lambert, track.rs bit 10)
+        let fd = select((1.0 / PI - 0.1075086 * r)
+                            * (1.0 + (fd90 - 1.0) * pow(1.0 - nol, 5.0))
+                            * (1.0 + (fd90 - 1.0) * pow(1.0 - nov, 5.0)),
+                        1.0 / PI, (u32(mat.extra.w + 0.5) & 1024u) != 0u);
         let a2 = r * r * r * r;
         let dd = noh * noh * (a2 - 1.0) + 1.0;
         let d_ggx = a2 / max(PI * dd * dd, 1e-7);

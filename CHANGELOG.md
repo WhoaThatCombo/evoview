@@ -2,6 +2,20 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Sunlight on roads, walls and painted lines
+
+`src/track.rs`, `src/track.wgsl`.
+
+- The game lights roads and every Uber material with plain Lambert (all 49 of
+  their pixel shaders); evoview used the cars' roughness-normalised term,
+  which took up to a third of the sun off rough surfaces and left them too
+  blue. Grass, foliage and the cars keep it, as in the game.
+- A splat layer with a colour and no map counts as that colour (509 stock
+  layers); it was dropped and its weight went to the Base layer.
+- Imola's pit frame, share of the game's light: white line 0.69, now 1.08;
+  red wall in the sun 0.91, now 1.05; pit lane 0.92, now 1.06.
+
+
 ### AC1 cars drive as Assetto Corsa's data says: struts, limiter, stops
 
 `src/ac1/cardata.rs`, `src/ac1/tyremap.rs`, `src/rigwish.rs`, `src/rigcar.rs`,

@@ -1606,6 +1606,17 @@ fn is_flipbook(m: &MaterialEntry) -> bool {
         && m.params.get("blendMode").map_or(true, |v| *v < 1.5)
 }
 
+/// A splat layer that is its constant colour: enabled, no colour map asked
+/// for, not told to leave the colour alone (`<Layer>Ignore_BaseColor`).
+fn const_layer(m: &MaterialEntry, name: &str) -> bool {
+    let p = |n: &str| m.params.get(&format!("{name}{n}")).copied().unwrap_or(0.0);
+    let s = m.shader.as_deref().unwrap_or("").to_lowercase();
+    (s.starts_with("uber") && !s.contains("vehicle") || s == "dynamictrackmultilayer")
+        && m.params.get("ac1").map_or(true, |v| *v < 0.5)
+        && p("_Enable") > 0.5 && p("_HasBaseColorMap") < 0.5 && p("Ignore_BaseColor") < 0.5
+        && m.colors.contains_key(&format!("{name}_Basecolor"))
+}
+
 impl TrackMatUniform {
     fn from_entry(m: &MaterialEntry, s: &Slots, grass: bool) -> (Self, Blend) {
         let shader = m.shader.as_deref().unwrap_or("").to_lowercase();
@@ -1800,8 +1811,12 @@ impl TrackMatUniform {
         let layer = |name: &str, tex: Option<usize>| -> ([f32; 4], [f32; 4], f32) {
             let ovr = |what: &str| p(&format!("{name}OverrideReplace_{what}"), 0.0) > 0.5
                 || p(&format!("{name}OverrideMultiply_{what}"), 0.0) > 0.5;
-            let on = p(&format!("{name}_Enable"), 0.0) > 0.5 && (tex.is_some() || vehicle && ovr("BaseColor"));
-            let modulate = p(&format!("Modulation_{name}BaseColor"), 0.0) > 0.5 || vehicle && tex.is_none();
+            // (509 stock layers have a colour and no map. Dropped, their
+            // weight went to the Base layer: white lines were a third too
+            // dark)
+            let plain = tex.is_none() && const_layer(m, name);
+            let on = p(&format!("{name}_Enable"), 0.0) > 0.5 && (tex.is_some() || plain || vehicle && ovr("BaseColor"));
+            let modulate = p(&format!("Modulation_{name}BaseColor"), 0.0) > 0.5 || plain || vehicle && tex.is_none();
             let c = if modulate {
                 m.color(&[&format!("{name}_Basecolor")], [1.0, 1.0, 1.0, 1.0])
             } else {
@@ -2019,7 +2034,12 @@ impl TrackMatUniform {
                 // cards shadowing each other drew black wedges)
                 | (((p("ac1SoftShadow", 0.0) > 0.5) as u32) << 8)
                 // bit 9 Splatmap_MultiplyRoughness: likewise the roughness
-                | (((p("Splatmap_MultiplyRoughness", 0.0) > 0.5) as u32) << 9)) as f32,
+                | (((p("Splatmap_MultiplyRoughness", 0.0) > 0.5) as u32) << 9)
+                // bit 10: the sun's diffuse light is plain Lambert. Every
+                // Uber and DynamicTrack pixel shader of the game (43 of 43
+                // and 6 of 6); vehicles, foliage, grass, particles and the
+                // terrain have the roughness-normalised Burley term
+                | (((!ac1 && !vehicle && (shader.starts_with("uber") || shader == "fence" || shader.starts_with("dynamictrack"))) as u32) << 10)) as f32,
         ];
         // Light wrap: Grass / Subsurface have one, the Uber family and Fence
         // one per splat layer, blended by the layers' weights; absent = 0.
@@ -3559,17 +3579,17 @@ impl TrackRender {
                 // is its constant colour - the white default x the colour)
                 let mapless = (u.extra[3] as u32 & 128) != 0;
                 let red = if u.red[3] > 0.5 { get(slots.red, true) } else { None };
-                if red.is_none() && !mapless { u.red[3] = 0.0; }
+                if red.is_none() && !mapless && !const_layer(m, "Red") { u.red[3] = 0.0; }
                 let green = if u.green[3] > 0.5 { get(slots.green, true) } else { None };
-                if green.is_none() && !mapless { u.green[3] = 0.0; }
+                if green.is_none() && !mapless && !const_layer(m, "Green") { u.green[3] = 0.0; }
                 let blue = if u.blue[3] > 0.5 { get(slots.blue, true) } else { None };
-                if blue.is_none() && !mapless { u.blue[3] = 0.0; }
+                if blue.is_none() && !mapless && !const_layer(m, "Blue") { u.blue[3] = 0.0; }
                 let mut nmask = u.splat[2] as u32;
-                let red_n = if red.is_some() { get(slots.red_n, false) } else { None };
+                let red_n = if u.red[3] > 0.5 && !mapless { get(slots.red_n, false) } else { None };
                 if red_n.is_none() { nmask &= !1; }
-                let green_n = if green.is_some() { get(slots.green_n, false) } else { None };
+                let green_n = if u.green[3] > 0.5 && !mapless { get(slots.green_n, false) } else { None };
                 if green_n.is_none() { nmask &= !2; }
-                let blue_n = if blue.is_some() { get(slots.blue_n, false) } else { None };
+                let blue_n = if u.blue[3] > 0.5 && !mapless { get(slots.blue_n, false) } else { None };
                 if blue_n.is_none() { nmask &= !4; }
                 u.splat[2] = nmask as f32;
                 if u.red[3] + u.green[3] + u.blue[3] < 0.5 {
