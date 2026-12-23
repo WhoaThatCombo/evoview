@@ -2764,14 +2764,27 @@ impl LineDriver {
     }
 
     /// `dt` is the time since the last call (for the stuck / back-out timers).
-    pub fn controls(&mut self, td: &TrackDrive, dt: f32) -> Controls {
-        if !self.cleared {
-            self.cleared = true;
-            let half_w = td.slot.centres.iter().map(|c| c.x.abs()).fold(0.6f32, f32::max) + 0.12;
-            self.raw = self.line.clone();
-            self.keep_off_grass(&td.ground, half_w);
-            self.clear_walls(&td.ground, half_w);
+    /// Its line moved off the grass and the walls beside it, once: done before
+    /// the race (race.rs) - ten drivers doing it on their first step stopped
+    /// the picture for 0.1 to 0.2 s as the lights went out. `known`: lines
+    /// done already (as it was, half width, as it is), for cars alike.
+    pub fn prepare(&mut self, td: &TrackDrive, known: &mut Vec<(Vec<Vec3>, f32, Vec<Vec3>)>) {
+        if std::mem::replace(&mut self.cleared, true) {
+            return;
         }
+        let half_w = td.slot.centres.iter().map(|c| c.x.abs()).fold(0.6f32, f32::max) + 0.12;
+        self.raw = self.line.clone();
+        if let Some(k) = known.iter().find(|k| k.1 == half_w && k.0 == self.raw) {
+            self.line = k.2.clone();
+            return;
+        }
+        self.keep_off_grass(&td.ground, half_w);
+        self.clear_walls(&td.ground, half_w);
+        known.push((self.raw.clone(), half_w, self.line.clone()));
+    }
+
+    pub fn controls(&mut self, td: &TrackDrive, dt: f32) -> Controls {
+        self.prepare(td, &mut Vec::new());
         // stalled: the starter, as the race AI does (src/race.rs) - the
         // game restarts nothing by itself (rigcar.rs `starter`)
         let starter = td.rig.as_ref().map_or(false, |(rc, _)| rc.needs_starter());

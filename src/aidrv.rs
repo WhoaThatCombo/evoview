@@ -664,12 +664,28 @@ impl GameAi {
     /// From the package: the car's .aicardata (a GT fallback without one)
     /// and the track's line payloads.
     pub fn load(pkg: &std::path::Path, track: &str, car: &str) -> Option<GameAi> {
-        let pay = Payload::load(pkg, track)?;
-        let c = CarAi::load(pkg, car).unwrap_or_else(|| {
-            println!("ai: no usable .aicardata for {car}; fallback hints");
-            CarAi::fallback()
-        });
-        Some(GameAi::new(c, pay))
+        Self::load_all(pkg, track, &[car]).pop()
+    }
+
+    /// `load` for a grid: the track's payloads and each model's figures read
+    /// (an AC1 car's measured on a pad) once. None of them without payloads.
+    pub fn load_all(pkg: &std::path::Path, track: &str, cars: &[&str]) -> Vec<GameAi> {
+        let Some(pay) = Payload::load(pkg, track) else { return Vec::new() };
+        let mut known: Vec<(&str, CarAi)> = Vec::new();
+        cars.iter().map(|&car| {
+            let c = match known.iter().find(|k| k.0 == car) {
+                Some(k) => k.1.clone(),
+                None => {
+                    let c = CarAi::load(pkg, car).unwrap_or_else(|| {
+                        println!("ai: no usable .aicardata for {car}; fallback hints");
+                        CarAi::fallback()
+                    });
+                    known.push((car, c.clone()));
+                    c
+                }
+            };
+            GameAi::new(c, pay.clone())
+        }).collect()
     }
 
     fn index(&mut self, line: &[Vec3]) {

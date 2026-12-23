@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### No stop as the lights go out
+
+`src/race.rs`, `src/trackdrive.rs`, `src/aidrv.rs`, `src/main.rs`.
+
+- Each opponent moved its racing line off the grass and walls on its first
+  step: ten of them held the picture for 0.09 (Imola) to 0.22 s (Nurburgring)
+  as the race began. It is done while loading, once for cars alike, and the
+  drivers' track and car data are read once for the grid, not once a car.
+  A race is the same to the last bit (EVOVIEW_SIM_DUMP).
+
 ### The far shadow map no longer stops the picture
 
 `src/farmap.rs`, `src/cull.rs`, `src/render.rs`, `src/track.rs`.
