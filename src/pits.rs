@@ -213,6 +213,13 @@ impl TrackFiles {
     }
 }
 
+/// Which spot container is the pit lane's: the running layout's, then one
+/// named for the pits, then the GP layout's, then the plainest name.
+fn spot_rank(k: &str, layout: Option<&str>) -> (bool, bool, bool, usize) {
+    let f = k.rsplit('\\').next().unwrap_or(k);
+    (!layout.map_or(false, |l| f.contains(l)), !f.contains("pit"), !f.contains("gp"), f.len())
+}
+
 impl PitLane {
     /// The track's pit lane: from content.kspkg, or a loose mod track's
     /// folder (None: the track has none).
@@ -332,8 +339,14 @@ impl PitLane {
         // else the GP one, else the plainest name
         let lay = crate::envc::var("EVOVIEW_LAYOUT").ok().map(|l| l.to_lowercase()).filter(|l| !l.is_empty());
         let rank = |k: &String| (!lay.as_ref().map_or(false, |l| k.contains(l.as_str())), !k.contains("gp"), k.len());
+        // only what the track's scenes place (Mount Panorama and Oulton Park
+        // ship an unused set beside their pits), and of those the pit lane's
+        // before the practice starts out on the lap (Spa's spawns_pr_1)
+        if spot_sets.iter().any(|s| placed.contains_key(&norm(&s.0))) {
+            spot_sets.retain(|s| placed.contains_key(&norm(&s.0)));
+        }
         zone_sets.sort_by_key(|z| rank(&z.0));
-        spot_sets.sort_by_key(|s| rank(&s.0));
+        spot_sets.sort_by_key(|s| spot_rank(&s.0, lay.as_deref()));
         grid_sets.sort_by_key(|s| rank(&s.0));
         let mut lane = PitLane::default();
         if let Some((k, z)) = zone_sets.into_iter().next() {
@@ -357,7 +370,27 @@ impl PitLane {
         if let Some(k) = sp.first() {
             lane.spline = spline_points(&p.read(k));
         }
+        lane.level(&crate::trackdrive::racing_line(pkg, track));
         (!lane.zones.is_empty() || !lane.pits.is_empty()).then_some(lane)
+    }
+
+    /// Each set at the road's height: Spa's lie 100 m under it like its
+    /// cameras and splines, and its pit lane was never entered.
+    fn level(&mut self, line: &[Vec3]) {
+        let dy = crate::cams::datum_of(self.zones.iter().flat_map(|z| z.poly.iter().copied()), line);
+        for z in &mut self.zones {
+            z.y += dy;
+            z.poly.iter_mut().for_each(|p| p.y += dy);
+        }
+        let ds = crate::cams::datum_of(self.pits.iter().chain(&self.boxes).map(|s| s.pos), line);
+        self.pits.iter_mut().chain(&mut self.boxes).for_each(|s| s.pos.y += ds);
+        let dg = crate::cams::datum_of(self.grid.iter().map(|s| s.pos), line);
+        self.grid.iter_mut().for_each(|s| s.pos.y += dg);
+        let dl = crate::cams::datum_of(self.spline.iter().step_by(8).copied(), line);
+        self.spline.iter_mut().for_each(|p| p.y += dl);
+        if [dy, ds, dg, dl].iter().any(|d| *d != 0.0) {
+            println!("pits: moved to the road's height: zones {dy:+.1} m, stops {ds:+.1}, grid {dg:+.1}, lane {dl:+.1}");
+        }
     }
 
     pub fn in_lane(&self, p: Vec3) -> bool {
@@ -1790,4 +1823,39 @@ pub fn test(pkg: &std::path::Path, track: &str, td: &mut TrackDrive, p: &mut Pit
         t += dt;
     }
     println!("PITTEST top speed in the limit zone {lim_peak:.1} km/h (limit {:.0})", p.rules.limit_kmh);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pit_lanes_own_spots() {
+        let first = |ks: &[&str], lay: Option<&str>| {
+            let mut v: Vec<String> = ks.iter().map(|k| format!("content\\tracks\\pit_ring\\containers\\{k}.scene")).collect();
+            v.sort_by_key(|k| spot_rank(k, lay));
+            v[0].rsplit('\\').next().unwrap().to_string()
+        };
+        assert_eq!(first(&["spawns_pr_1", "spawnpoints_pitlane"], None), "spawnpoints_pitlane.scene");
+        assert_eq!(first(&["pitandbox_club", "pit_spawns"], None), "pit_spawns.scene");
+        let nur = ["spawnpoints_nordschleife", "spawnpoints_pitlane_nordschleife", "spawnpoints_pitlane_gp"];
+        assert_eq!(first(&nur, None), "spawnpoints_pitlane_gp.scene");
+        assert_eq!(first(&nur, Some("nordschleife")), "spawnpoints_pitlane_nordschleife.scene");
+    }
+
+    #[test]
+    fn a_lane_under_the_road_comes_up() {
+        let line: Vec<Vec3> = (0..50).map(|i| Vec3::new(i as f32 * 10.0, 120.0, 0.0)).collect();
+        let at = |y: f32| Vec3::new(100.0, y, 12.0);
+        let mut l = PitLane {
+            zones: vec![Zone { kind: ZoneKind::Main, limit: None, y: 21.0, poly: vec![at(21.0), Vec3::new(120.0, 21.0, 12.0), Vec3::new(120.0, 21.0, 20.0)] }],
+            pits: vec![Spot { slot: 0, pos: at(119.0), yaw: 0.0 }],
+            ..Default::default()
+        };
+        assert!(!l.in_lane(Vec3::new(118.0, 120.0, 14.0)));
+        l.level(&line);
+        assert!(l.in_lane(Vec3::new(118.0, 120.0, 14.0)));
+        // the stops already fit the road
+        assert_eq!(l.pits[0].pos.y, 119.0);
+    }
 }

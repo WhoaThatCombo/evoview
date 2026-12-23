@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The real pit lanes at Spa, Red Bull Ring, Mount Panorama, Oulton Park
+
+`src/pits.rs`, `src/cams.rs`.
+
+- Pit stops come from the containers the track's scene places, the pit
+  lane's before the practice starts. Spa and the Red Bull Ring had nine
+  stops out on the lap, Mount Panorama ten under its ground, Oulton Park an
+  unused set.
+- Spa's pit zones lie 100 m under its road like its cameras: its pit lane
+  was never entered. Each set is moved to the road's height.
+
+
 ### Night light without rainbows
 
 `src/skyamb.rs`, `src/track.rs`, `src/track.wgsl`.
