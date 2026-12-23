@@ -432,6 +432,13 @@ impl CarAi {
     }
 
     pub fn load(pkg: &std::path::Path, car: &str) -> Option<CarAi> {
+        // an AC1 car's from its own data (EVOVIEW_AC1_AI=0: the fallback, as before)
+        if crate::ac1::is_ac1(car) {
+            if crate::envc::var("EVOVIEW_AC1_AI").is_ok_and(|v| v == "0") {
+                return None;
+            }
+            return crate::ac1::ai::load(pkg, car);
+        }
         let pre = format!("content\\cars\\{}\\data\\", car.to_lowercase());
         let p = crate::pkg::Package::open_filtered(pkg, &[&pre]).ok()?;
         let mut keys: Vec<&String> = p.by_path.keys().filter(|k| k.to_lowercase().starts_with(&pre) && k.ends_with(".aicardata")).collect();

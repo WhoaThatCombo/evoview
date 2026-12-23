@@ -87,19 +87,84 @@ fn mod_subject(pkg: &Path, file: &Path) -> Result<Subject, String> {
     Ok(Subject { p, aero, maps, drs, centres, info })
 }
 
+fn built(s: &Subject, name: &str, ground: &Arc<Ground>) -> Result<RigCar, String> {
+    let slot = drive::bare_slot(name, s.centres, s.p.tyre_radius.unwrap_or(0.31));
+    let mut td = TrackDrive::with_model(ground.clone(), slot, Some(s.p.clone()), true, false);
+    let (mut rc, _) = td.rig.take().ok_or("no rigid-body car")?;
+    rc.aero = s.aero;
+    rc.aero_maps = s.maps.clone();
+    rc.drs = s.drs;
+    rc.auto_box = true;
+    rc.place(Vec3::new(0.0, 0.0, -1500.0), 0.0);
+    Ok(rc)
+}
+
+/// Metres from 100 km/h to a stop, all on the brakes.
+fn stop(rc: &mut RigCar, name: &str, ground: &Arc<Ground>, log: u32) -> Option<f32> {
+    rc.roll(100.0 / 3.6);
+    let (from, mut acc) = (rc.origin(), 0.0);
+    // (a T-180's clutch pedal is its afterburner)
+    let clutch = if rc.script.is_none() { Some(1.0) } else { None };
+    for k in 0..1500u32 {
+        rc.step(&Controls { analog: true, brake: 1.0, clutch, ..Default::default() }, DT, ground, &mut acc);
+        if k % (log / 4).max(1) == 0 && log < 10_000 {
+            eprintln!("STOP {name} t {:4.2} {:5.1} km/h wheels {:?} load {:?} fx {:?}", k as f32 * DT, rc.speed() * 3.6, [0, 2].map(|i| (rc.c[i].omega * rc.radius(i) * 3.6) as i32),
+                [0, 2].map(|i| rc.c[i].fz as i32), [0, 2].map(|i| (rc.c[i].fx / rc.c[i].fz.max(1.0) * 100.0).round() / 100.0));
+        }
+        if rc.speed() < 0.5 {
+            return Some((rc.origin() - from).length());
+        }
+    }
+    None
+}
+
+/// A slowly tightening turn at `kmh`: the most it holds for a second (g), and
+/// the slip angle at it. (A car its script steers takes another road:
+/// carscript.rs's own test)
+fn turn(rc: &mut RigCar, name: &str, kmh: f32, ground: &Arc<Ground>, log: u32) -> (f32, f32) {
+    rc.roll(kmh / 3.6);
+    let (mut held, mut t, mut acc) = (std::collections::VecDeque::new(), 0.0f32, 0.0);
+    let (mut last, mut best) = (rc.v, (0.0, 0.0));
+    while t < 16.0 && finite(rc) {
+        let v = rc.speed() * 3.6;
+        rc.step(&Controls { analog: true, throttle: ((kmh - v) * 0.1 + 0.1).clamp(0.0, 0.8), steer: (t / 14.0).min(1.0), ..Default::default() }, DT, ground, &mut acc);
+        t += DT;
+        // (what the path bends by, not the yaw: a spin is no cornering)
+        let dir = Vec3::new(rc.v.x, 0.0, rc.v.z);
+        held.push_back(if v > 5.0 { last.angle_between(dir) / DT * dir.length() / 9.81 } else { 0.0 });
+        last = dir;
+        if v < 0.5625 * kmh {
+            break;
+        }
+        if held.len() > 100 {
+            held.pop_front();
+            let g = held.iter().sum::<f32>() / 100.0;
+            let slip = rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees();
+            if (t / DT).round() as u32 % log == 0 {
+                eprintln!("TURN {name} t {t:4.1} {v:5.1} km/h {g:.2} g slip {slip:+.1} steer {:.1} deg roll {:.1} load {:?} alpha {:?}", rc.steer.to_degrees(), rc.up().angle_between(Vec3::Y).to_degrees(),
+                    [0, 1, 2, 3].map(|i| rc.c[i].fz as i32), [0, 1, 2, 3].map(|i| (rc.c[i].alpha.to_degrees() * 10.0).round() / 10.0));
+            }
+            if g > best.0 && slip.abs() < 15.0 && v > 0.6875 * kmh {
+                best = (g, slip);
+            }
+        }
+    }
+    best
+}
+
+/// What a car holds on the pad, g: cornering near 80 and near 160 km/h, and
+/// braking from 100 (the AI's figures of an AC1 car, ai.rs).
+pub fn holds(p: &crate::carphys::Physics, a: &crate::lapsim::AeroSet, name: &str) -> Option<[f32; 3]> {
+    let s = Subject { centres: p.ac1.as_ref()?.anchors, p: p.clone(), aero: a.0, maps: a.1.clone(), drs: a.3, info: String::new() };
+    let ground = Arc::new(crate::rigcar::flat_pad());
+    let g = |kmh: f32| Some(turn(&mut built(&s, name, &ground).ok()?, name, kmh, &ground, u32::MAX).0).filter(|g| *g > 0.3);
+    let d = stop(&mut built(&s, name, &ground).ok()?, name, &ground, u32::MAX)?;
+    Some([g(80.0)?, g(160.0)?, (100.0f32 / 3.6).powi(2) / (2.0 * d.max(5.0)) / 9.81])
+}
+
 fn car(s: &Subject, name: &str, ground: &Arc<Ground>) -> Result<(Run, String), String> {
     let (p, info) = (&s.p, s.info.clone());
-    let mk = || -> Result<RigCar, String> {
-        let slot = drive::bare_slot(name, s.centres, p.tyre_radius.unwrap_or(0.31));
-        let mut td = TrackDrive::with_model(ground.clone(), slot, Some(p.clone()), true, false);
-        let (mut rc, _) = td.rig.take().ok_or("no rigid-body car")?;
-        rc.aero = s.aero;
-        rc.aero_maps = s.maps.clone();
-        rc.drs = s.drs;
-        rc.auto_box = true;
-        rc.place(Vec3::new(0.0, 0.0, -1500.0), 0.0);
-        Ok(rc)
-    };
+    let mk = || built(s, name, ground);
     let mut r = Run::default();
     let mut acc = 0.0;
     let base = Controls { analog: true, ..Default::default() };
@@ -171,52 +236,10 @@ fn car(s: &Subject, name: &str, ground: &Arc<Ground>) -> Result<(Run, String), S
     r.turn = rc.forward().x.asin().to_degrees();
     (r.limiter, r.spin) = (lim as f32 / n as f32, spin.map(|s| s as f32 / n as f32));
     // ---- from 100 km/h to a stop
+    r.stop = stop(&mut mk()?, name, ground, log);
+    // ---- a turn at 80 km/h
     let mut rc = mk()?;
-    rc.roll(100.0 / 3.6);
-    let from = rc.origin();
-    // (a T-180's clutch pedal is its afterburner)
-    let clutch = if rc.script.is_none() { Some(1.0) } else { None };
-    for k in 0..1500u32 {
-        rc.step(&Controls { brake: 1.0, clutch, ..base }, DT, ground, &mut acc);
-        if k % (log / 4).max(1) == 0 && log < 10_000 {
-            eprintln!("STOP {name} t {:4.2} {:5.1} km/h wheels {:?} load {:?} fx {:?}", k as f32 * DT, rc.speed() * 3.6, [0, 2].map(|i| (rc.c[i].omega * rc.radius(i) * 3.6) as i32),
-                [0, 2].map(|i| rc.c[i].fz as i32), [0, 2].map(|i| (rc.c[i].fx / rc.c[i].fz.max(1.0) * 100.0).round() / 100.0));
-        }
-        if rc.speed() < 0.5 {
-            r.stop = Some((rc.origin() - from).length());
-            break;
-        }
-    }
-    // ---- a slowly tightening turn at 80 km/h: the most it holds for a second
-    // (a car its script steers takes another road: carscript.rs's own test)
-    let mut rc = mk()?;
-    rc.roll(80.0 / 3.6);
-    let (mut held, mut t) = (std::collections::VecDeque::new(), 0.0f32);
-    let mut last = rc.v;
-    while t < 16.0 && finite(&rc) {
-        let v = rc.speed() * 3.6;
-        rc.step(&Controls { throttle: ((80.0 - v) * 0.1 + 0.1).clamp(0.0, 0.8), steer: (t / 14.0).min(1.0), ..base }, DT, ground, &mut acc);
-        t += DT;
-        // (what the path bends by, not the yaw: a spin is no cornering)
-        let dir = Vec3::new(rc.v.x, 0.0, rc.v.z);
-        held.push_back(if v > 5.0 { last.angle_between(dir) / DT * dir.length() / 9.81 } else { 0.0 });
-        last = dir;
-        if v < 45.0 {
-            break;
-        }
-        if held.len() > 100 {
-            held.pop_front();
-            let g = held.iter().sum::<f32>() / 100.0;
-            let slip = rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees();
-            if (t / DT).round() as u32 % log == 0 {
-                eprintln!("TURN {name} t {t:4.1} {v:5.1} km/h {g:.2} g slip {slip:+.1} steer {:.1} deg roll {:.1} load {:?} alpha {:?}", rc.steer.to_degrees(), rc.up().angle_between(Vec3::Y).to_degrees(),
-                    [0, 1, 2, 3].map(|i| rc.c[i].fz as i32), [0, 1, 2, 3].map(|i| (rc.c[i].alpha.to_degrees() * 10.0).round() / 10.0));
-            }
-            if g > r.lat && slip.abs() < 15.0 && v > 55.0 {
-                (r.lat, r.slip) = (g, slip);
-            }
-        }
-    }
+    (r.lat, r.slip) = turn(&mut rc, name, 80.0, ground, log);
     if !finite(&rc) {
         r.fault = "not a number in the turn".into();
     }

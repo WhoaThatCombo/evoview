@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Opponents know their AC1 cars
+
+`src/ac1/ai.rs`, `src/ac1/sweep.rs`, `src/aidrv.rs`.
+
+- The game's AI driver plans with what an AC1 car really holds: it is driven on
+  a pad as it loads, for its cornering near 80 and 160 km/h and its braking.
+  Every AC1 car was one of 1.2 g to it: an F1 car crept, an Escort slid off
+  bend after bend. In 100 s round Monza the Escort gets 3.6 km far instead of
+  2.7, a 250F 3.5 for 2.6, the SF70H 5.6 for 5.0. EVOVIEW_AC1_AI=0: as before.
+
 ### Wings and anti-roll bars of AC1 cars in the garage
 
 `src/ac1/aero.rs`, `src/ac1/cardata.rs`, `src/pits.rs`.
