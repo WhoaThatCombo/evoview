@@ -2,6 +2,17 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Splat layers take the roughness of their maps
+
+`src/material.rs`, `src/track.rs`.
+
+- A layer's roughness is its map's in the game; evoview read only the
+  constant beside it, which is 0 on 1,497 stock layers: plaster, concrete,
+  bricks and grass shone. ⚠ The map's mean is used, not the map. Imola's pit
+  frame, share of the game's light: garage floor 1.36, now 1.06; red wall
+  0.85, now 0.93; pit wall 1.15, now 1.00.
+
+
 ### The real pit lanes at Spa, Red Bull Ring, Mount Panorama, Oulton Park
 
 `src/pits.rs`, `src/cams.rs`.

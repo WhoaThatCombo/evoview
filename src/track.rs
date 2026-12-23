@@ -3320,6 +3320,7 @@ impl TrackRender {
         }
         let mut mats: Vec<Option<TrackMat>> = Vec::with_capacity(car.materials.len());
         let mut n_splat = 0;
+        let mut rough_means: HashMap<usize, Option<f32>> = HashMap::new();
         for (mi, m) in car.materials.iter().enumerate() {
             if !owned[mi] {
                 mats.push(None);
@@ -3454,6 +3455,22 @@ impl TrackRender {
             let ao_view = if slots.dt { get(m.slot(&["Imperfections_Map"]), false) } else { get(ao_slot, false) };
             if slots.dt && ao_view.is_none() {
                 u.vars[0][3] = 0.0;
+            }
+            // A layer's roughness is its map's, the constant scales it only
+            // under its Modulation flag (SPEC_uber 5). ⚠ The map's mean, not
+            // the map. (1,497 stock layers have a constant of 0 beside a map:
+            // read alone it made their plaster and concrete all but mirrors)
+            if shader_lc.starts_with("uber") && !slots.dt && (u.extra[3] as u32 & 128) == 0 && pv("ac1", 0.0) < 0.5 {
+                for (k, l) in ["Red", "Green", "Blue"].iter().enumerate() {
+                    if pv(&format!("{l}_HasRoughnessMap"), 0.0) < 0.5 || pv(&format!("{l}_Enable"), 0.0) < 0.5 {
+                        continue;
+                    }
+                    let Some(i) = m.slot(&[&format!("{l}_RoughnessMap")]) else { continue };
+                    if let Some(r) = *rough_means.entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
+                        let c = if pv(&format!("Modulation_{l}Roughness"), 0.0) > 0.5 { pv(&format!("{l}_Roughness"), 0.0) } else { 1.0 };
+                        u.layer_rough[k] = (r * c).clamp(0.045, 1.0);
+                    }
+                }
             }
             // Detail_UseDetailMasks (lift 034e5ce0): the Detail tint fades
             // by 1 - sat(sum of layer weight x that layer's DetailMask.r),

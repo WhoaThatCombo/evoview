@@ -495,6 +495,37 @@ fn flush_staging(device: &wgpu::Device, queue: &wgpu::Queue, bytes: u64) {
     }
 }
 
+/// The mean of a data texture's first channel, 0..1, from its first mip of
+/// 32 px or less.
+pub fn mean_r(car: &Car, idx: usize) -> Option<f32> {
+    let t = car.textures.get(idx)?;
+    let data = car.slice(Some(t.data));
+    let mut off = 0usize;
+    let mut last = None;
+    for l in &t.levels {
+        last = Some((l, off));
+        if l.width.max(l.height) <= 32 {
+            break;
+        }
+        off += l.bytes as usize;
+    }
+    let (l, off) = last?;
+    let (w, h) = (l.width as usize, l.height as usize);
+    if w == 0 || h == 0 || w * h > 1 << 22 {
+        return None;
+    }
+    let d = data.get(off..off + l.bytes as usize)?;
+    let mut px = vec![0u32; w * h];
+    match t.format.as_str() {
+        "bc4" => texture2ddecoder::decode_bc4(d, w, h, &mut px).ok()?,
+        "bc7" => texture2ddecoder::decode_bc7(d, w, h, &mut px).ok()?,
+        "bc1" => texture2ddecoder::decode_bc1(d, w, h, &mut px).ok()?,
+        "r8" if d.len() >= w * h => return Some(d[..w * h].iter().map(|v| *v as f32).sum::<f32>() / (255 * w * h) as f32),
+        _ => return None,
+    }
+    Some(px.iter().map(|p| (p >> 16 & 255) as f32).sum::<f32>() / (255 * w * h) as f32)
+}
+
 fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
