@@ -519,13 +519,42 @@ impl Track {
         out
     }
 
+    /// Whether a car placed there has ground under its four wheels.
+    fn stands(&self, at: Vec3, yaw: f32) -> bool {
+        let (f, l) = (Vec3::new(yaw.sin(), 0.0, yaw.cos()), Vec3::new(yaw.cos(), 0.0, -yaw.sin()));
+        let mut wheels: Vec<Vec3> = [(1.5, 0.8), (1.5, -0.8), (-1.5, 0.8), (-1.5, -0.8)].iter().map(|&(a, b)| at + f * a + l * b).collect();
+        let c = &self.collision;
+        for (t, s) in c.tris.iter().zip(c.tri_surf.iter()) {
+            if c.surfaces.get(*s as usize).is_some_and(|k| k == "WALL") {
+                continue;
+            }
+            let [p, q, r] = t.map(|i| Vec3::from(c.verts[i as usize]));
+            wheels.retain(|w| {
+                let (a, b, d) = (q - p, r - p, *w - p);
+                let den = a.x * b.z - a.z * b.x;
+                if den.abs() < 1e-9 {
+                    return true;
+                }
+                let (u, v) = ((d.x * b.z - d.z * b.x) / den, (a.x * d.z - a.z * d.x) / den);
+                !(u >= -1e-4 && v >= -1e-4 && u + v <= 1.0001 && (-12.0..3.0).contains(&(p.y + a.y * u + b.y * v - w.y)))
+            });
+            if wheels.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Where a car starts a session: the hotlap start, the first grid spot,
     /// the first pit, the racing line's start.
     pub fn spawn(&self) -> Option<(Vec3, f32)> {
-        for set in ["HOTLAP_START", "START", "PIT"] {
-            if let Some(s) = self.spawns(set).first() {
-                return Some(*s);
-            }
+        let places: Vec<(Vec3, f32)> = ["HOTLAP_START", "START", "PIT"].iter().filter_map(|s| self.spawns(s).first().copied()).collect();
+        // the first with ground under all four wheels (Courtland AL-33's hot
+        // lap starts on the last metre of its road with the back wheels over
+        // a hole in the ground: the car fell through, and from below there is
+        // nothing to see but sky)
+        if let Some(s) = places.iter().find(|s| self.stands(s.0, s.1)).or(places.first()) {
+            return Some(*s);
         }
         let pts = self.racing_line();
         let (a, b) = (pts.first()?, pts.get(5).or(pts.last())?);

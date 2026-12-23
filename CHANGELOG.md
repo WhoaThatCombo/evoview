@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Cars no longer start over a hole
+
+`src/ac1/trackdata.rs`.
+
+Courtland AL-33 drew its ground as sky: the hot lap's start place has the back
+wheels over a gap in the track's ground, the car fell through, and from below
+the ground is not drawn. A car starts on the first of the hot lap's, the grid's
+and the pits' places with ground under all four wheels. None of 72 other
+layouts starts elsewhere than before.
+
 ### The same run draws the same picture
 
 `src/rain.rs`, `src/post.rs`, `src/bench.rs`, `src/traffic.rs`.
