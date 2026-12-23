@@ -824,6 +824,14 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
     env
 }
 
+/// A marshals' light panel ("dlp"), start light or pit exit light, which the
+/// game colours by the flag of the moment: placeholder magenta on most
+/// tracks, a fixed green or red on some. ⚠ Dark here, as no flag is out
+/// (drawn as authored, they lit Monza's and Oulton Park's verges magenta).
+fn signal_lamp(name: &str, c: [f32; 3]) -> bool {
+    name.to_lowercase().contains("dlp") || c[0].min(c[2]) > 2.0 * c[1] + 0.2
+}
+
 /// Every LightData (actor f101) and InstancedLightData (f139) in the
 /// track's scenes, containers included.
 ///
@@ -832,6 +840,8 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
 /// of them at the sky); container scenes are taken as placed at the world
 /// origin; instanced positions are world positions, as the mesh loader
 /// reads them.
+///
+/// Signal lamps are left out (signal_lamp).
 pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
     let mut out = Vec::new();
     let keys = vfs.own_keys("scene");
@@ -892,9 +902,11 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
             let mut rot = [0.0f32; 3];
             let mut scl = [1.0f32; 3];
             let mut body = None;
+            let mut name = String::new();
             fields(&d, s, e, |ef, ev| {
                 let Some((a, b)) = ev.range() else { return };
                 match ef {
+                    1 => name = text(&d, (a, b)),
                     4 => fields(&d, a, b, |tf, tv| {
                         if let Some((x, y)) = tv.range() {
                             match tf {
@@ -924,6 +936,9 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
                 let Some((x, y)) = av.range() else { return };
                 if af == 101 {
                     let mut l = parse_light(&d, x, y);
+                    if signal_lamp(&name, l.color) {
+                        return;
+                    }
                     l.pos = node.w_axis.truncate().into();
                     l.dir = down_m(node);
                     out.push(l);
@@ -5024,6 +5039,17 @@ mod tests {
         // no colour variants: white, so the shader's pick changes nothing
         let (u, _) = TrackMatUniform::from_entry(&mat("Subsurface", &p[1..], &c), &s, false);
         assert_eq!(u.vars, [[1.0; 4]; 8]);
+    }
+
+    #[test]
+    fn signal_lamps_stay_dark() {
+        // Oulton Park's marshal panel, Sebring's unnamed one, a green one
+        assert!(signal_lamp("dlp_light 1", [1.0, 0.0, 0.967]));
+        assert!(signal_lamp("New light 4", [1.0, 0.0, 0.924]));
+        assert!(signal_lamp("light_dlp_right", [0.0, 1.0, 0.655]));
+        // Monza's street lamps and a violet-ish white
+        assert!(!signal_lamp("New light 1", [1.0, 0.741, 0.33]));
+        assert!(!signal_lamp("box_light", [1.0, 0.85, 1.0]));
     }
 
     #[test]

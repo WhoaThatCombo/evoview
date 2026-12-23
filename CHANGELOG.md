@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Marshals' light panels stay dark
+
+`src/track.rs`.
+
+- The lamps of flag panels, start and pit exit lights, which the game colours
+  by the flag of the moment, are left out: their placeholder magenta lit the
+  verges of eleven tracks at night. ⚠ No flag is ever out in evoview.
+
+
 ### Dusk's far hills no brighter than the sky
 
 `src/track.wgsl`.
