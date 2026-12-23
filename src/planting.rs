@@ -416,6 +416,9 @@ struct Sower {
     tiles: std::collections::HashMap<[i32; 3], Vec<Arc<Vec<Plant>>>>,
     /// a top level tile's ground, `COARSE` a value
     low: std::collections::HashMap<[i32; 2], Vec<f32>>,
+    /// the stands sent, until the culler has let go of them: tens of
+    /// megabytes are freed here, not in the middle of a frame
+    sent: Vec<Arc<Stand>>,
 }
 
 #[derive(Default)]
@@ -457,15 +460,32 @@ impl Sower {
         }
         let mut keys: Vec<[i32; 3]> = self.tiles.keys().copied().collect();
         keys.sort_unstable();
-        let stands = stale.iter().enumerate().filter(|s| *s.1).map(|(i, _)| {
+        let stands: Vec<(usize, Arc<Stand>)> = stale.iter().enumerate().filter(|s| *s.1).map(|(i, _)| {
             (i, Arc::new(stand(&keys.iter().map(|k| self.tiles[k][i].clone()).collect::<Vec<_>>())))
         }).collect();
+        self.sent.retain(|s| Arc::strong_count(s) > 1);
+        self.sent.extend(stands.iter().map(|s| s.1.clone()));
         self.low.retain(|k, _| want.contains(&[TOP, k[0], k[1]]));
         let n = tile_size(TOP) / COARSE;
         let horizon = Horizon::new(eye3, |x, z| {
             self.low.get(&[x.div_euclid(n), z.div_euclid(n)]).map(|t| t[(z.rem_euclid(n) * n + x.rem_euclid(n)) as usize])
         });
         News { stands, horizon: Some(Arc::new(horizon)) }
+    }
+}
+
+/// This thread gives way to every other: sowing a square kilometre may take
+/// its time, a frame may not.
+fn quiet() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        // SAFETY: the pseudo handle of the calling thread is always valid
+        unsafe { SetThreadPriority(GetCurrentThread(), -2) };
     }
 }
 
@@ -486,7 +506,8 @@ impl Planting {
             // the game's GrassDensity: Low 0.05, Medium 0.1, High 0.2, Ultra 0.4
             let grass = crate::envc::var("EVOVIEW_PLANT_GRASS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1);
             let curves = plan.layers.iter().map(|l| l.presence.map_or(Vec::new(), |p| curve(p[1], p[2]))).collect();
-            let mut s = Sower { plan, ground, noise: Noise::new(), curves, grass, tiles: Default::default(), low: Default::default() };
+            let mut s = Sower { plan, ground, noise: Noise::new(), curves, grass, tiles: Default::default(), low: Default::default(), sent: Vec::new() };
+            quiet();
             while let Ok(mut at) = asked.recv() {
                 while let Ok(a) = asked.try_recv() {
                     at = a;

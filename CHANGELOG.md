@@ -62,6 +62,9 @@ New `src/planting.rs`; `src/cull.rs`, `src/track.rs`, `src/track.wgsl`,
   trees under 4 px and undergrowth under 12 px of radius left out, grass at
   the game's Medium density, undergrowth without shadows. Not there: the
   plants' tint noise, colliders, swarms of insects.
+- The thread that sows them gives way to all others and frees the old stands
+  itself, so that new ground does not cost a frame.
+- ⚠ Inside a wood they cost more: 1.6 to 2.6 ms, half of it in the shadow map.
 - EVOVIEW_PLANTS=0 leaves them out (=2: trees only).
 
 
