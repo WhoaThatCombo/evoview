@@ -865,6 +865,14 @@ fn layer_normal_tile(m: &MaterialEntry, layer: &str) -> f32 {
     }
 }
 
+/// VehicleTyre (DXIL 03b6b390) multiplies its colour map by Base_Basecolor
+/// when Modulation_BaseBaseColor is on. The stock tyres are 0.515: without
+/// it their rubber was twice as light as the game's.
+fn tyre_tinted(m: &MaterialEntry) -> bool {
+    m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("vehicletyre"))
+        && m.param(&["Modulation_BaseBaseColor"], 0.0) > 0.5
+}
+
 pub fn paint_detail_maps(m: &MaterialEntry) -> PaintDetail {
     let on = |l: &str| m.param(&[&format!("{l}_Enable")], 0.0) > 0.5;
     let slot = |l: &str, what: &str| -> Option<usize> {
@@ -1391,7 +1399,7 @@ impl Materials {
                 // the binding-7 array, see layer_xo)
                 0.0,
                 if gao_tex.is_some() {
-                    m.param(&["GlobalAo_Strength", "GlobalAo_Intensity"], 1.0).clamp(0.0, 4.0)
+                    m.param(&["GlobalAo_AmbientOcclusion"], 1.0).clamp(0.0, 4.0)
                 } else {
                     0.0
                 },
@@ -1525,7 +1533,9 @@ impl Materials {
                 crate::strict::note("A5", &m.file, "no tint colour");
             }
             let mut base = if albedo_i.is_some() && !albedo_missing {
-                let tint = if alb_is_neutral_detail && !shader_l.contains("fence") {
+                let tint = if tyre_tinted(m) {
+                    m.color(&["Base_Basecolor"], [1.0, 1.0, 1.0, 1.0])
+                } else if alb_is_neutral_detail && !shader_l.contains("fence") {
                     m.color(&["Basecolor", "Base_Basecolor"], [1.0, 1.0, 1.0, 1.0])
                 } else {
                     m.color(&["Basecolor"], [1.0, 1.0, 1.0, 1.0])

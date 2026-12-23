@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Tyres as dark as the game's
+
+`src/material.rs`.
+
+- Tyre rubber is its colour map times Base_Basecolor (0.515 on the stock
+  tyres), as the game's tyre shader has it; the factor was left out. The
+  tyre's overall AO map takes its own strength field (GlobalAo_AmbientOcclusion).
+- Imola's pit frame, share of the game's light: lower sidewall 1.49 and 1.46,
+  now 0.95 and 1.05; upper sidewall 1.17, now 0.79: the game adds a sheen to
+  the rubber there whose strength it works out while running. ⚠ Not drawn.
+
+
 ### Tyre marks, stains and painted signs on the tracks
 
 New `src/decals.rs`; `src/track.rs`, `src/track.wgsl`.
