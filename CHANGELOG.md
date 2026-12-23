@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Comparing a frame with the game's
+
+`src/post.rs`, `src/render.rs`, `src/camera.rs`, `src/main.rs`.
+
+- EVOVIEW_HDR_DUMP=<file> writes the scene's light before the post chain
+  (with EVOVIEW_BENCH_SHOT_FRAME), EVOVIEW_FLY_UP=x,y,z rolls the camera as a
+  frame capture's, EVOVIEW_DRIVE_LINE=0 leaves the car where EVOVIEW_START
+  put it.
+
 ### Shaded trees are green, not black
 
 `src/track.wgsl`.

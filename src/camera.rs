@@ -160,6 +160,8 @@ pub struct Fly {
     pub fov_y: f32,
     /// metres per second, scaled to the car so it feels the same on any model
     pub speed: f32,
+    /// the picture's up (EVOVIEW_FLY_UP: a frame capture's rolled camera)
+    pub up: Vec3,
 }
 
 impl Fly {
@@ -177,6 +179,7 @@ impl Fly {
             // it would take twenty minutes to reach anything - so free-look
             // felt like being stuck in empty space.
             speed: (o.distance * 0.06).clamp(2.5, 400.0),
+            up: Vec3::Y,
         }
     }
 
@@ -208,6 +211,6 @@ impl Fly {
         // starts z-fighting. 0.25 m is still close enough to inspect a kerb.
         let near = (self.speed * 0.004).clamp(0.25, 2.0);
         let proj = Mat4::perspective_infinite_rh(self.fov_y, aspect.max(0.01), near);
-        proj * Mat4::look_at_rh(self.pos, self.pos + self.forward(), Vec3::Y)
+        proj * Mat4::look_at_rh(self.pos, self.pos + self.forward(), self.up)
     }
 }
