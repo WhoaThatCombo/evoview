@@ -334,6 +334,8 @@ pub struct WheelSnd {
     /// tread's speed |radius x spin|, m/s: the inputs of the tyre's dirt
     /// step (`WheelDirt`)
     pub dirt_k: f32,
+    /// what AC1 plays on the surface (ac1sound.rs SURFACES)
+    pub snd: u8,
     pub tread: f32,
 }
 
@@ -1347,7 +1349,8 @@ impl CarSound {
         }
         // the hit pool: six instances (the AudioManager's car setup makes
         // six, 20260907 near "event:/damage/hit" in its car-audio init)
-        if snd_on("EVOVIEW_SND_HITS") {
+        // (an AC1 car has AC1's: ac1sound.rs `Road`)
+        if snd_on("EVOVIEW_SND_HITS") && s.ac1.is_none() {
             s.hit_inst = (0..6).filter_map(|_| s.fmod.create("event:/damage/hit")).collect();
             if s.hit_inst.len() != 6 {
                 s.hit_inst.clear();
@@ -1481,6 +1484,9 @@ impl CarSound {
 
     /// The car's contacts since the last frame, taken in the next `update`.
     pub fn contacts(&mut self, cs: &[Contact]) {
+        if let Some(a) = self.ac1.as_mut() {
+            return a.contacts(cs);
+        }
         if self.hit_inst.is_empty() && !self.bottoming {
             return;
         }
@@ -1874,7 +1880,7 @@ impl CarSound {
         let fm = &self.fmod;
         if let Some(a) = self.ac1.as_mut() {
             let want = self.solo.as_deref();
-            a.update(f, dt, master, &|e| want.map_or(true, |s| e.starts_with(s)));
+            a.update(f, self.dirt.0.iter().sum::<f64>() as f32, dt, master, &|e| want.map_or(true, |s| e.starts_with(s)));
         }
         self.ac1_others.mix(f);
         fm.listener(f.cam_pos, f.car_vel, f.cam_fwd, f.cam_up);

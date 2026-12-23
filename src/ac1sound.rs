@@ -5,7 +5,8 @@
 //! sdk folder); when each plays, how loud and from where is read out of AC1's
 //! own CarAudioFMOD (acs.exe with its acs.pdb: startStopEvents,
 //! setEventVolumes, renderAudio, updateSkids, updateWheels, computeTransforms,
-//! BackfireParams::checkBackfire).
+//! BackfireParams::checkBackfire; the road's and the hits' updateSurfaces,
+//! playSurface, onCarHit).
 //!
 //! The banks are FMOD Studio 1.8's; the game's FMOD 2.3 reads them with the
 //! game's two DSP plugins loaded. They have an FMOD system of their own beside
@@ -17,7 +18,7 @@
 
 use crate::ac1::ini::Ini;
 use crate::carfx::Sound;
-use crate::carsound::Feed;
+use crate::carsound::{Contact, Feed};
 use crate::fmodsys::{Fmod, Inst};
 use crate::scriptsound::ScriptVoices;
 use glam::Vec3;
@@ -93,6 +94,19 @@ fn kunos() -> &'static [Named] {
 /// AC1's shared bank, the mixer of every car's.
 fn common_bank() -> Result<PathBuf, String> {
     Some(sfx_root().ok_or("no AC1 install")?.join("common.bank")).filter(|p| p.is_file()).ok_or("AC1's common.bank is not there".into())
+}
+
+/// The events of the shared bank by path (surfaces/kerb, collisions/car/hit).
+fn shared() -> &'static HashMap<String, String> {
+    static G: OnceLock<HashMap<String, String>> = OnceLock::new();
+    G.get_or_init(|| {
+        let t = sfx_root().and_then(|p| std::fs::read(p.join("GUIDs.txt")).ok()).unwrap_or_default();
+        String::from_utf8_lossy(&t).lines().filter_map(|l| {
+            let (id, path) = l.trim().split_once(' ')?;
+            let path = path.trim().strip_prefix("event:/")?;
+            (!path.starts_with("cars/")).then(|| (path.to_lowercase(), id.to_lowercase()))
+        }).collect()
+    })
 }
 
 /// A bank's lists: all but its samples (some are half a gigabyte).
@@ -486,6 +500,139 @@ impl Voices {
     }
 }
 
+/// What a wheel runs over, as AC1's surfaces.ini names it (WAV=kerb.wav):
+/// an event of its shared bank under surfaces/, its `speed` km/h. 0: nothing.
+pub const SURFACES: [&str; 8] = ["", "extraturf", "grass", "gravel", "kerb", "old", "sand", "tyre_rolling"];
+
+/// The surface sound of a track's surface: an AC1 track's own WAV, else what
+/// AC1 has for the game's surface type (0 asphalt, 1 extra turf, 2 kerb, 3
+/// grass, 4 sand / gravel, 5 flat kerb).
+pub fn surface_sound(wav: Option<&str>, kind: u32) -> u8 {
+    let n = match (wav, kind) {
+        (Some(w), _) => w.trim_end_matches(".wav"),
+        (None, 1) => "extraturf",
+        (None, 2 | 5) => "kerb",
+        (None, 3) => "grass",
+        (None, 4) => "sand",
+        _ => "",
+    };
+    SURFACES.iter().position(|s| *s == n).unwrap_or(0) as u8
+}
+
+/// The tyres on kerbs, grass and sand, and what the car hits.
+struct Road {
+    /// per wheel, per SURFACES: made when first run over
+    tyres: [[Option<Inst>; 8]; 4],
+    now: [u8; 4],
+    /// another car, the track, an object: collisions/<..>/hit and /scrape
+    hit: [Option<Inst>; 3],
+    scrape: [Option<Inst>; 3],
+    scrape_t: [f32; 3],
+    /// stones and dirt under the floor (common/dirt)
+    dirt: Option<Inst>,
+    hits: u32,
+}
+
+impl Road {
+    fn new(fm: &Fmod) -> Road {
+        let make = |n: &str| shared().get(n).and_then(|id| fm.create(id));
+        let what = ["car", "track", "object"];
+        Road {
+            tyres: [[None; 8]; 4],
+            now: [0; 4],
+            hit: what.map(|w| make(&format!("collisions/{w}/hit"))),
+            scrape: what.map(|w| make(&format!("collisions/{w}/scrape"))),
+            scrape_t: [99.0; 3],
+            dirt: make("common/dirt"),
+            hits: 0,
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = Inst> + '_ {
+        self.tyres.iter().flatten().chain(&self.hit).chain(&self.scrape).chain([&self.dirt]).flatten().copied()
+    }
+
+    /// AC1's collider groups: 1 the track, 4 and 8 a car, 16 an object. Ours
+    /// has the undertray's own touches as 1 and walls as 2: both the track.
+    fn what(group: u32) -> usize {
+        match group {
+            4 | 8 => 0,
+            16 => 2,
+            _ => 1,
+        }
+    }
+
+    /// `dirt` the four tyres' summed.
+    #[allow(clippy::too_many_arguments)]
+    fn update(&mut self, fm: &Fmod, f: &Feed, contacts: &[Contact], dirt: f32, dt: f32, vol: f32, solo: &dyn Fn(&str) -> bool) {
+        const SURF: f32 = 0.9;
+        let vol = |n: &str, v: f32| if solo(n) { v * vol * GAIN[f.onboard as usize] } else { 0.0 };
+        let (kmh, back) = (f.speed_kmh.abs(), [-f.car_fwd[0], -f.car_fwd[1], -f.car_fwd[2]]);
+        for k in 0..4 {
+            let w = f.wheels.map(|w| w[k]).filter(|w| w.fz > 0.0);
+            let s = w.map_or(0, |w| w.snd).min(7);
+            if s != self.now[k] {
+                if let Some(i) = self.tyres[k][self.now[k] as usize] {
+                    fm.stop_fade(i);
+                }
+                self.now[k] = s;
+            }
+            let (Some(w), true) = (w, s > 0) else { continue };
+            let slot = &mut self.tyres[k][s as usize];
+            if slot.is_none() {
+                *slot = shared().get(&format!("surfaces/{}", SURFACES[s as usize])).and_then(|id| fm.create(id));
+            }
+            let Some(i) = *slot else { continue };
+            fm.pset(i, "speed", kmh);
+            fm.p3d(i, w.pos, f.car_vel, back, f.car_up);
+            fm.pvol(i, vol("surfaces", SURF));
+            if !fm.playing(i) {
+                fm.start(i);
+            }
+        }
+        for c in contacts.iter().filter(|c| c.kmh >= 2.0) {
+            let k = Self::what(c.group);
+            if let Some(i) = self.hit[k].filter(|i| !fm.playing(*i)) {
+                fm.p3d(i, c.at, [0.0; 3], back, f.car_up);
+                fm.pset(i, "impact_speed", c.kmh);
+                fm.pvol(i, vol("hit", SURF));
+                fm.start(i);
+                self.hits += 1;
+            }
+            if let Some(i) = self.scrape[k] {
+                fm.p3d(i, c.at, [0.0; 3], back, f.car_up);
+            }
+            self.scrape_t[k] = 0.0;
+        }
+        for k in 0..3 {
+            self.scrape_t[k] += dt;
+            let Some(i) = self.scrape[k] else { continue };
+            if self.scrape_t[k] > 1.0 {
+                if fm.playing(i) {
+                    fm.stop_fade(i);
+                }
+                continue;
+            }
+            fm.pset(i, "decay", self.scrape_t[k]);
+            fm.pset(i, "speed", kmh);
+            fm.pvol(i, vol("scrape", SURF));
+            if !fm.playing(i) {
+                fm.start(i);
+            }
+        }
+        if let Some(i) = self.dirt {
+            let on = f.onboard && dirt > 0.0;
+            fm.pset(i, "dirtiness", (dirt * 0.1).clamp(0.0, 1.0));
+            fm.pset(i, "speed", kmh);
+            fm.p3d(i, f.car_pos, f.car_vel, back, f.car_up);
+            fm.pvol(i, vol("dirt", 1.0));
+            if on != fm.playing(i) {
+                if on { fm.start(i) } else { fm.stop_fade(i) }
+            }
+        }
+    }
+}
+
 /// An FMOD system with AC1's shared bank in: any thread's to make.
 fn system(game: &Path, wav: Option<&Path>) -> Result<Fmod, String> {
     let fmod = Fmod::new_opts(game, wav)?;
@@ -499,6 +646,8 @@ pub struct Ac1Sound {
     /// the events its graphics script plays (scriptsound.rs)
     pub script: Option<ScriptVoices>,
     car: Voices,
+    road: Road,
+    pending: Vec<Contact>,
 }
 
 impl Ac1Sound {
@@ -518,15 +667,25 @@ impl Ac1Sound {
         println!("car sound: ac1:{folder} from {}: engine{}{}, {} instance(s), engine at the {:?}",
             kit.found.borrowed.as_ref().map_or("its own bank".into(), |c| format!("{c}'s bank")),
             if car.engine[0].is_some() { " ext" } else { " -" }, if car.engine[1].is_some() { " + int" } else { "" }, car.all().count(), kit.pos);
-        Ok(Ac1Sound { script: script.map(|l| ScriptVoices::new(&fmod, &kit.found.ids, l)), car, fmod })
+        Ok(Ac1Sound { script: script.map(|l| ScriptVoices::new(&fmod, &kit.found.ids, l)), road: Road::new(&fmod), pending: Vec::new(), car, fmod })
     }
 
     pub fn stop(&self) {
-        self.car.all().for_each(|i| self.fmod.stop(i));
+        self.car.all().chain(self.road.all()).for_each(|i| self.fmod.stop(i));
         if let Some(s) = self.script.as_ref() {
             s.stop(&self.fmod);
         }
         self.fmod.update();
+    }
+
+    /// What the car touched since the last frame, heard in the next `update`.
+    pub fn contacts(&mut self, cs: &[Contact]) {
+        self.pending.extend_from_slice(cs);
+    }
+
+    /// Hits heard so far.
+    pub fn hits(&self) -> u32 {
+        self.road.hits
     }
 
     /// The graphics script's events this frame, before `update` (see
@@ -544,9 +703,10 @@ impl Ac1Sound {
         }
     }
 
-    /// A frame (see Voices::update), mixed.
-    pub fn update(&mut self, f: &Feed, dt: f32, vol: f32, solo: &dyn Fn(&str) -> bool) {
+    /// A frame (see Voices::update; `dirt` the four tyres' summed), mixed.
+    pub fn update(&mut self, f: &Feed, dirt: f32, dt: f32, vol: f32, solo: &dyn Fn(&str) -> bool) {
         self.car.update(&self.fmod, f, dt, vol, solo);
+        self.road.update(&self.fmod, f, &std::mem::take(&mut self.pending), dirt, dt, vol, solo);
         self.fmod.listener(f.cam_pos, f.car_vel, f.cam_fwd, f.cam_up);
         self.fmod.update();
     }
@@ -824,6 +984,14 @@ mod tests {
             assert!(find(&d).is_err());
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_a_wheel_runs_over() {
+        let n = |w, k| SURFACES[surface_sound(w, k) as usize];
+        // an AC1 track says itself, nothing too; the game's by type
+        assert_eq!([n(Some("kerb"), 0), n(Some(""), 2), n(Some("bridge"), 0), n(None, 0), n(None, 2), n(None, 4)], ["kerb", "", "", "", "kerb", "sand"]);
+        assert_eq!([1, 2, 4, 8, 16].map(Road::what), [1, 1, 0, 0, 2]);
     }
 
     #[test]

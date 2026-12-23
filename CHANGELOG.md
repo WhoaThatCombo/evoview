@@ -30,6 +30,17 @@
 - A script's torque on the wheels reaches four-wheel-drive cars: the T-180
   with shaft turbines drives.
 
+### AC1's kerbs, grass and knocks
+
+`src/ac1sound.rs`, `src/ac1/trackdata.rs`, `src/trackdrive.rs`.
+
+- An AC1 car's tyres sound on kerbs, turf, grass, gravel and sand with AC1's own
+  events, each wheel by what it runs over: an AC1 track says which (surfaces.ini
+  WAV), on the game's tracks the surface's type does. Dirt under the floor is
+  heard inside, by how dirty the tyres are.
+- Knocks and scrapes against the track, objects and cars are AC1's too, by the
+  closing speed. The game's cars keep the game's, on every track.
+
 ### AC1 cars others drive are heard
 
 `src/ac1sound.rs`, `src/carsound.rs`, `src/main.rs`.

@@ -177,6 +177,8 @@ pub struct SurfaceDef {
     pub dirt_k: f32,
     /// f20 surface_type: 0 asphalt, 1 extra turf, 2 kerb, 3 grass, 4 sand, 5 flat kerb
     pub kind: u32,
+    /// an AC1 track's: its WAV (surfaces.ini) without the ending, lower case
+    pub wav: Option<String>,
     /// f14 vibrationGain / f15 vibrationLength (m): the kerb buzz the
     /// FFB's curbs channel plays (a sawtooth over distance travelled)
     pub vibration_gain: f32,
