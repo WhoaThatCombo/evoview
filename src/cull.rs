@@ -21,9 +21,22 @@ use std::sync::Arc;
 /// Half a pixel: at that size a mesh covers at most a sample or two and
 /// its triangles are pure vertex cost.
 const MIN_PIXELS: f32 = 0.5;
+/// The mirrors, the rear-view camera and the reflection probe leave out what
+/// is farther than this and small in them (EVOVIEW_VIEW_FAR=m; the game's own
+/// mirror view distance is 200 m on Medium): on the Nurburgring that was two
+/// thirds of the rear camera's 4 M triangles, all behind the next hill.
+const VIEW_FAR: f32 = 1000.0;
+/// ... small: under this many times the size that is dropped at any distance
+/// (1.5 px of radius in a mirror, 2 in the probe).
+const VIEW_SPECK: f32 = 5.0;
 
 struct Entry {
     gpu: usize,
+    /// what the mesh can cover against what its sphere says: the radius of a
+    /// disc of half its surface over the sphere's (1 at most). A stretch of
+    /// guard rail 130 m long and under a metre high is 0.1.
+    fill: f32,
+    tris: u32,
     /// world-space bounding spheres, one per instance (xyz centre, w radius)
     spheres: Vec<Vec4>,
     /// The instance rows (16 matrix floats + facing, bone base, wind
@@ -117,6 +130,19 @@ impl Entry {
             out.extend_from_slice(&self.extra_tail[k - n]);
         }
     }
+}
+
+/// `Entry::fill` of mesh `src`, whose sphere's radius is `r`.
+fn fill(car: &Car, src: usize, r: f32) -> f32 {
+    let Some(m) = car.meshes.get(src) else { return 1.0 };
+    let (p, i) = (car.floats(m.positions), car.u32s(m.indices));
+    let at = |k: u32| p.get(k as usize * 3..k as usize * 3 + 3).map(|p| Vec3::new(p[0], p[1], p[2]));
+    let area: f32 = i.chunks_exact(3).filter_map(|t| {
+        let (a, b, c) = (at(t[0])?, at(t[1])?, at(t[2])?);
+        Some((b - a).cross(c - a).length() * 0.5)
+    }).sum();
+    let q = (area / std::f32::consts::TAU).sqrt() / r.max(1e-3);
+    if q.is_finite() { q.min(1.0) } else { 1.0 }
 }
 
 /// A matrix's bits (placement identity; NaN-safe, unlike f32 ==).
@@ -591,6 +617,8 @@ impl Culler {
                 }
             };
             entries.push(Entry {
+                fill: fill(car, m.src, r),
+                tris: m.draws.iter().map(|d| d.1 / 3).sum(),
                 gpu: gi, spheres, place, tail, extra: Vec::new(), extra_tail: Vec::new(), cast_map: None,
                 last: Vec::new(), shadow_buf: Default::default(), shadow_count: [0; 6], shadow_last: Default::default(),
                 lod: None,
@@ -746,6 +774,13 @@ impl Culler {
         // level's geometry (load.rs forceShadowLod); other views draw as seen
         let redirect = matches!(c, 0 | 1 | 5);
         let slice = if c == 1 { self.far_slice } else { (0, 1) };
+        // The mirrors, the rear-view camera and the probe: specks a kilometre
+        // off (VIEW_FAR). `tiny` is VIEW_PX pixels of radius there.
+        let view_far = if matches!(c, 2 | 3 | 4) {
+            crate::envc::var("EVOVIEW_VIEW_FAR").ok().and_then(|v| v.parse().ok()).filter(|&m: &f32| m > 0.0).unwrap_or(VIEW_FAR)
+        } else {
+            f32::INFINITY
+        };
         self.cast.resize_with(self.entries.len(), Vec::new);
         for v in self.cast.iter_mut() {
             v.clear();
@@ -770,7 +805,8 @@ impl Culler {
                     continue;
                 }
                 if let Some((eye, k)) = tiny {
-                    if s.w < k * s.truncate().distance(eye) {
+                    let d = s.truncate().distance(eye);
+                    if s.w < k * d || (d - s.w > view_far && s.w * e.fill < k * d * VIEW_SPECK) {
                         continue;
                     }
                 }
@@ -1154,6 +1190,8 @@ mod grid_tests {
     pub(super) fn test_entry(spheres: Vec<Vec4>, lod: Option<[f32; 2]>) -> Entry {
         let n = spheres.len();
         Entry {
+            tris: 1,
+            fill: 1.0,
             gpu: 0, spheres, place: Arc::new(vec![[0.0; 16]; n]), tail: vec![[0.0; 4]], extra: Vec::new(),
             extra_tail: Vec::new(), cast_map: None, last: Vec::new(), shadow_buf: Default::default(),
             shadow_count: [0; 6], shadow_last: Default::default(), lod, raw_lod: None, raw_fade: [0.0; 4],

@@ -2,6 +2,17 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Mirrors leave out specks a kilometre away
+
+`src/cull.rs`.
+
+- The rear-view camera drew 4 M triangles, more than the main view, most of
+  them guard rails and houses behind the next hill. What is over 1 km off and
+  could cover only a few pixels of a mirror (by its surface, not by the sphere
+  round it) is left out there and in the car's reflections: 2.5 ms less at the
+  same spot, no difference to see over a drive. EVOVIEW_VIEW_FAR=m sets the
+  distance (the game's own mirror view distance is 200 m on Medium).
+
 ### Grass off the screen is no longer drawn
 
 `src/track.rs`.
