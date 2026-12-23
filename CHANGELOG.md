@@ -2,6 +2,12 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The clear sky is drawn when it changes
+
+`src/track.rs`.
+
+- Its panorama was made again every frame from the same sun: 0.29 ms of GPU.
+
 ### `--bench` can hold one frame
 
 `src/bench.rs`, `src/pause.rs`, `src/render.rs`.

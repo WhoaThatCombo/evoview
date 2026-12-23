@@ -1246,6 +1246,8 @@ pub struct SkyPano {
     pub cloud_hist: wgpu::TextureView,
     sun: Shared<glam::Vec3>,
     frames: Shared<u32>,
+    /// what the clear sky now held was drawn from (`sky_inputs`)
+    sky_from: Shared<Option<([[f32; 4]; 8], [[f32; 4]; 4])>>,
 }
 
 /// A `Cell` the threads recording the frame's passes can share (render.rs
@@ -1270,6 +1272,14 @@ impl<T: Copy> Shared<T> {
 }
 
 pub const PANO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+impl FrameUniform {
+    /// Everything fs_sky_atm (track.wgsl sky_physical) reads of the frame.
+    fn sky_inputs(&self) -> ([[f32; 4]; 8], [[f32; 4]; 4]) {
+        let s = &self.sky;
+        ([self.sun, self.sun_color, s[0], s[1], s[2], s[3], self.atm, [self.haze[3], self.atm2[1], self.atm2[3], 0.0]], self.amb)
+    }
+}
 
 impl SkyPano {
     fn new(device: &wgpu::Device) -> SkyPano {
@@ -1313,6 +1323,7 @@ impl SkyPano {
             cloud_hist_tex,
             sun: Shared::new(glam::Vec3::ZERO),
             frames: Shared::new(0),
+            sky_from: Shared::new(None),
         }
     }
 }
@@ -4737,7 +4748,16 @@ impl TrackRender {
             (&self.atm_pipe, &pn.sky_view, &pn.sky, &pn.sky_hist_tex, pn.sky_w, pn.sky_h, wgpu::LoadOp::Clear(wgpu::Color::BLACK)),
             (&self.pano_pipe, &pn.cloud_view, &pn.cloud, &pn.cloud_hist_tex, pn.w, pn.h, wgpu::LoadOp::Load),
         ];
+        // The clear sky again only when something it is made of has changed (the
+        // sun, the rain's cover): 0.25 ms a frame for the same picture.
+        // EVOVIEW_SKY_KEEP=0: every frame.
+        let from = self.last_frame.get().map(|u| u.sky_inputs());
+        let kept = pn.sky_from.replace(from) == from && from.is_some()
+            && crate::envc::var("EVOVIEW_SKY_KEEP").map_or(true, |v| v != "0");
         for (k, (pipe, view, a, b, w, h, load)) in passes.into_iter().enumerate() {
+            if k == 0 && kept {
+                continue;
+            }
             {
                 let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("sky pano"),
