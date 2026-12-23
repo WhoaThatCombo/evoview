@@ -966,6 +966,8 @@ pub struct Controls {
     pub wheel_deg: Option<f32>,
     /// an analog handbrake 0..1 (overrides `handbrake`)
     pub handbrake_v: Option<f32>,
+    /// what a car's own physics script listens to (carscript.rs)
+    pub script: crate::carscript::Keys,
 }
 
 /// See TrackDrive::rig_feed.
@@ -3291,6 +3293,10 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
         if let Some((rc, _)) = td.rig.as_mut() {
             if crate::envc::var_os("EVOVIEW_RIG_STEADY").is_some() {
                 crate::rigcar::steady_test(rc);
+                return;
+            }
+            if crate::envc::var_os("EVOVIEW_RIG_SCRIPT").is_some() {
+                crate::carscript::pad(rc);
                 return;
             }
             if crate::envc::var_os("EVOVIEW_RIG_STICK").is_some() {

@@ -128,6 +128,17 @@ pub struct Corner {
 }
 
 pub struct RigCar {
+    /// an AC1 car's CSP physics script (carscript.rs), its keys, and the
+    /// steering it is given (-1 .. 1 of the lock, + left)
+    pub script: Option<Box<crate::carscript::CarScript>>,
+    pub script_keys: crate::carscript::Keys,
+    script_steer: f32,
+    /// the clutch pedal the driver holds (0 up)
+    script_pedal: f32,
+    /// what it did this step: wheel torques (N m) and steering angles (rad,
+    /// + left), ours FR FL RR RL
+    script_tq: [f32; 4],
+    script_yaw: Option<[f32; 4]>,
     // state
     pub cg: Vec3,
     pub q: Quat,
@@ -1827,6 +1838,21 @@ impl RigCar {
             fuel_tank,
             steer_brake_t: 0.0,
             rear_steer: 0.0,
+            script: p.script.as_ref().and_then(|s| match crate::carscript::CarScript::new(s) {
+                Ok(c) => {
+                    println!("car script: {}'s own physics script runs{}", s.folder, if c.steers() { ", steering each wheel (hold T: afterburner, J: jump jacks)" } else { " (hold T: afterburner)" });
+                    Some(Box::new(c))
+                }
+                Err(e) => {
+                    println!("car script: {}'s physics script could not start: {e}", s.folder);
+                    None
+                }
+            }),
+            script_keys: Default::default(),
+            script_steer: 0.0,
+            script_pedal: 0.0,
+            script_tq: [0.0; 4],
+            script_yaw: None,
             rear_steer_pk: [0.0; 2],
             four_ws: p.four_ws.clone().filter(|_| crate::envc::var_os("EVOVIEW_NO_4WS").is_none()),
             rear_rpr: four_ws_rear_rpr(p),
@@ -2033,6 +2059,10 @@ impl RigCar {
         self.damage.reset();
         self.shift_window_now = if self.gb.shift_window > 0.0 { self.gb.shift_window } else { 500.0 };
         self.undertray.reset();
+        if let Some(s) = self.script.as_mut() {
+            s.restart();
+        }
+        (self.script_steer, self.script_tq, self.script_yaw) = (0.0, [0.0; 4], None);
         self.drs_open = false;
         self.aero_pt.clear();
         self.aero_hs.clear();
@@ -2348,6 +2378,59 @@ impl RigCar {
         self.v.dot(self.forward())
     }
 
+    /// A 3 ms step of the car's CSP physics script (carscript.rs): the car's
+    /// state in, its forces into this step's held ones (`aero_hold`), its
+    /// wheel torques and steering kept for the substeps.
+    fn script_step(&mut self, ground: &Ground) {
+        let Some(mut sc) = self.script.take() else { return };
+        let r = self.rot();
+        let (side, up, look) = (r * Vec3::X, r * Vec3::Y, r * Vec3::Z);
+        let rt = r.transpose();
+        // the ground under the car, as a plane (jump jacks, ride height)
+        let g = ground.probe(self.cg.x, self.cg.z, self.cg.y + 0.5)
+            .map(|h| (h.n.to_array(), h.n.dot(Vec3::new(self.cg.x, h.y, self.cg.z))));
+        // AC's wheels LF RF LR RR are our 1 0 3 2
+        const AC: [usize; 4] = [1, 0, 3, 2];
+        let st = crate::carscript::State {
+            gas: self.thr,
+            brake: self.brk,
+            clutch: 1.0 - self.script_pedal,
+            handbrake: self.hb,
+            steer: if sc.steers() { -self.script_steer } else if self.max_steer > 0.0 { -self.steer / self.max_steer } else { 0.0 },
+            rpm: self.rpm,
+            gear: self.gear,
+            pos: (self.cg + r * Vec3::from(sc.offset())).to_array(),
+            side: side.to_array(),
+            up: up.to_array(),
+            look: look.to_array(),
+            v_local: (rt * self.v).to_array(),
+            v_world: self.v.to_array(),
+            w_local: (rt * self.w).to_array(),
+            g: (rt * (self.acc_prev + Vec3::Y * G) / G).to_array(),
+            ground: g,
+            wheels: AC.map(|k| {
+                let c = &self.c[k];
+                if c.on_ground { [c.omega, c.alpha, c.nd, c.fz, c.t_ground, -c.fx] } else { [c.omega, 0.0, 0.0, 0.0, 0.0, 0.0] }
+            }),
+        };
+        match sc.step(&st, &self.script_keys, DT) {
+            Ok(()) => {
+                let p = &sc.push;
+                self.aero_hold[0].0 += r * Vec3::from(p.f);
+                self.aero_hold[0].1 += r * Vec3::from(p.m);
+                for (i, k) in AC.into_iter().enumerate() {
+                    self.script_tq[k] = p.wheel[i];
+                }
+                self.script_yaw = p.angles.map(|a| [-a[1], -a[0], -a[3], -a[2]]);
+                self.script = Some(sc);
+            }
+            Err(e) => {
+                println!("car script stopped: {e} - the car goes on without it");
+                (self.script_tq, self.script_yaw) = ([0.0; 4], None);
+            }
+        }
+    }
+
     /// Advance by `dt` (any frame time): whole 3 ms steps, each in SUB parts.
     pub fn step(&mut self, ctl: &Controls, dt: f32, ground: &Ground, acc: &mut f32) {
         // the track's water runs downhill around the car (rain::flow)
@@ -2452,6 +2535,7 @@ impl RigCar {
                 self.step_wings();
                 self.aero_hold = self.aero_game();
             }
+            self.script_step(ground);
             let ns = self.sub_n;
             for si in 0..ns {
                 if let Some(st) = self.surf_stat.as_mut() {
@@ -2534,7 +2618,16 @@ impl RigCar {
             approach(&mut self.thr, c.throttle, 8.0);
             approach(&mut self.brk, c.brake, 10.0);
         }
-        if let Some(wd) = c.wheel_deg {
+        if self.script.as_ref().is_some_and(|s| s.steers()) {
+            // the script steers the wheels; it gets the steering wheel itself
+            let t = c.wheel_deg.map_or(c.steer, |w| w / self.phys.steer_lock_deg.max(1.0)).clamp(-1.0, 1.0);
+            if c.analog || c.wheel_deg.is_some() {
+                self.script_steer = t;
+            } else {
+                approach(&mut self.script_steer, t, if t == 0.0 { 4.0 } else { 1.8 });
+            }
+            self.steer = self.script_steer * self.max_steer;
+        } else if let Some(wd) = c.wheel_deg {
             // the wheel turns the road wheels through the car's own ratio
             self.steer = (wd / self.steer_ratio).to_radians().clamp(-self.max_steer, self.max_steer);
         } else if c.pad && (c.analog || self.pad_assist.p.on) {
@@ -2744,7 +2837,13 @@ impl RigCar {
             println!("AUTOGEAR t {:.2} gear {} v {v:.1} up at {:.1} gas {gas:.2} clutch {clutch:.3} oversteer {:.1} deg cut {:.3} slip {nd:.3} (max {:.3}) shift {:?}", self.t, self.gear, to_v(up), self.oversteer.to_degrees(), self.cut_left, self.gb.as_slip, self.shift.map(|s| s.0));
         }
         if clutch > 0.99 {
-            if gi < n - 1 && gas > 0.2 && !oversteering && self.cut_left <= 0.0 && to_v(up) < v && !spin {
+            // an AC1 car also by its revs, as AC1 does, once the clutch has
+            // them: the GT-R's fronts (AWD2) spun the engine to its limiter a
+            // hair under the road speed and it sat in 1st. (A slipping
+            // clutch's revs say nothing: the T-180s hunted 1 - 2 - 1 on them)
+            let revs = self.phys.source.starts_with("ac1:") && self.rpm > up * 0.98
+                && (self.driven_omega() * ratio * 60.0 / std::f32::consts::TAU / self.rpm.max(1.0) - 1.0).abs() < 0.08;
+            if gi < n - 1 && gas > 0.2 && !oversteering && self.cut_left <= 0.0 && (to_v(up) < v && !spin || revs && v > 5.0) {
                 self.request(self.gear + 1);
                 if self.shift.is_some() {
                     went_up = true;
@@ -3045,6 +3144,8 @@ impl RigCar {
         // the clutch: the driver's pedal, or the game's auto-clutch
         // (decoded: L:/evoview_work/q/SPEC_AUTOCLUTCH.md)
         let pedal = c.clutch.map(|p| 1.0 - p.clamp(0.0, 1.0));
+        self.script_pedal = c.clutch.map_or(0.0, |p| p.clamp(0.0, 1.0));
+        self.script_keys = c.script;
         self.pedal_mapped = pedal.is_some();
         let rpm = self.engine_w * 60.0 / std::f32::consts::TAU;
         let kmh = self.speed().abs() * 3.6;
@@ -3091,6 +3192,8 @@ impl RigCar {
             (None, Some(p)) => p,
             (None, None) => 1.0,
         };
+        // (the T-180s' script opens it while the car slides backwards)
+        let x = x.min(self.script.as_ref().map_or(1.0, |s| s.push.clutch));
         self.clutch_in = x;
         self.clutch_e = self.clutch_curve(x);
     }
@@ -3341,7 +3444,7 @@ impl RigCar {
                 };
                 sum += t.step_lag(&mut self.turbo_state[i], gas, rpm, dt, mb, self.wastegate[i]);
             }
-            self.turbo_boost = sum;
+            self.turbo_boost = self.script.as_ref().and_then(|s| s.push.boost).unwrap_or(sum);
         }
         let on = if !self.running {
             0.0
@@ -3349,6 +3452,11 @@ impl RigCar {
             self.phys.engine_torque_boost(rpm.max(self.min_rpm()), throttle, self.turbo_boost).unwrap_or(400.0 * throttle)
         } else {
             self.phys.engine_torque_with(rpm.max(self.min_rpm()), throttle, &self.turbo_target).unwrap_or(400.0 * throttle)
+        };
+        // a script's engine torque stands in for the curve (carscript.rs)
+        let on = match self.script.as_ref().filter(|_| self.running).map(|s| (s.push.engine, s.push.extra)) {
+            Some((e, extra)) => e.unwrap_or(on) + extra,
+            None => on,
         };
         // the ERS: deploy torque on top of the engine's, regen with its coast
         let (ers_deploy, ers_regen) = if self.ers.is_some() {
@@ -4074,6 +4182,9 @@ impl RigCar {
         // the ERS's front motors (left, right) on our FL / FR
         t_drive[1] += self.ers_front[0];
         t_drive[0] += self.ers_front[1];
+        for k in 0..4 {
+            t_drive[k] += self.script_tq[k];
+        }
         let mut mz_front = 0.0;
         self.f_tyres = Vec3::ZERO;
         // the car's speed, for the blankets' 10 km/h (FUN_142626df0)
@@ -4316,6 +4427,7 @@ impl RigCar {
                     // a linkage table, the table's yaw
                     let steer = match kp {
                         Some((yaw, _)) => yaw,
+                        None if self.script_yaw.is_some() => self.script_yaw.unwrap()[k],
                         None => (if ax == 0 { self.steer } else { self.rear_steer }) + toe
                             + self.damage.toe(GAME_IX[k], self.links.as_ref().map_or(RACK_PER_RAD, |l| l.rack_per_rad(k))),
                     };
@@ -6003,6 +6115,9 @@ impl RigCar {
     fn steer_of(&self, k: usize) -> f32 {
         if let Some((yaw, _)) = self.kin_pose(k, self.c[k].x - self.x_ref[k]) {
             return yaw;
+        }
+        if let Some(y) = self.script_yaw {
+            return y[k];
         }
         let ax = k / 2;
         let toe_k = self.toe[ax] + self.toe_gain[ax] * (self.c[k].x - self.x_static[k]);

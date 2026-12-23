@@ -2,6 +2,25 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The T-180s, and all-wheel-drive AC1 cars
+
+`src/carscript.rs`, `src/carscript.lua`, `src/ac1/cardata.rs`, `src/rigcar.rs`.
+
+- A car's own CSP physics script runs live, a step of it with every 3 ms step
+  of the car: jets, afterburner (hold T), ground suction, jump jacks (J, with
+  an arrow for one side), turbines, and a servo per wheel that turns all the
+  way round. In a sandbox: no files, no loading of code, time and memory
+  limits; a script that fails is dropped. EVOVIEW_CAR_SCRIPT=0: none.
+- AC1's FRONT_SHARE is percent. Read as a share it was capped at 1: every AC1
+  car with four driven wheels drove the front ones alone (R8 0-100 9.7 s, now
+  4.1). They have their centre, front and rear differentials, and AWD2 cars
+  their front clutch (ctrl_awd2.ini).
+- Grip given as a curve (DY_CURVE) counts; DY_REF before the old DY0. The
+  T-180s had economy tyres.
+- CSP's free multibody suspension (TYPE=COSMIC) has its springs and dampers.
+- The automatic box shifts at the car's own shift points by road speed, not
+  by revs a slipping clutch had flared (1st - 2nd - 1st ten times a second).
+
 ### Cabins built from another car's parts
 
 `src/load.rs`.

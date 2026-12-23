@@ -415,6 +415,8 @@ pub struct Coilover {
 #[derive(Clone, Debug)]
 pub struct Physics {
     pub source: String,
+    /// an AC1 car's CSP physics script (carscript.rs)
+    pub script: Option<std::sync::Arc<crate::carscript::Source>>,
     pub mass: f32,
     pub body_box: Vec3,
     /// GeneralCarData f14 torsionalStiffness (N m / deg) and f15
@@ -2992,6 +2994,7 @@ impl Physics {
             return None;
         }
         let mut p = Physics {
+            script: None,
             source: key.clone(),
             mass: 1200.0,
             body_box: Vec3::new(1.8, 1.3, 4.3),

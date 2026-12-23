@@ -3631,7 +3631,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     // look, the F-keys the effects)
                                     (false, KeyCode::KeyT) => {
                                         if let Some((rc, _)) = opts.track_drive.as_mut().and_then(|td| td.rig.as_mut()) {
-                                            rc.drs_key();
+                                            // (a scripted car's T is held: its afterburner)
+                                            if rc.script.is_none() {
+                                                rc.drs_key();
+                                            }
                                         }
                                     }
                                     (false, KeyCode::KeyA | KeyCode::KeyH | KeyCode::KeyF
@@ -4630,6 +4633,20 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // a 15 N m starter needs ~0.8 s to catch
                             c.starter = keys[2] && (!kb_prev[2] || !crate::rigcar::start_old());
                             kb_prev = keys;
+                            // a car with its own physics script (carscript.rs): T held
+                            // is the afterburner, J the jump jacks: all four, with the
+                            // left / right arrow that way, and - a wheel or a pad
+                            // driving - with up / down the front or the rear
+                            if td.rig.as_ref().is_some_and(|(rc, _)| rc.script.is_some()) {
+                                c.script.burner = held.contains(&KeyCode::KeyT);
+                                if held.contains(&KeyCode::KeyJ) {
+                                    let free = wi.is_some() || pad_drives;
+                                    let s = &mut c.script;
+                                    (s.jack_left, s.jack_right) = (k(KeyCode::ArrowLeft), k(KeyCode::ArrowRight));
+                                    (s.jack_front, s.jack_rear) = (free && k(KeyCode::ArrowUp), free && k(KeyCode::ArrowDown));
+                                    s.jacks = !(s.jack_left || s.jack_right || s.jack_front || s.jack_rear);
+                                }
+                            }
                             if let Some(w) = wi {
                                 c.steer = w.steer;
                                 c.throttle = c.throttle.max(w.throttle);

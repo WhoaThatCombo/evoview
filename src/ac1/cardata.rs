@@ -95,6 +95,12 @@ impl Files {
         Ok(Files { dir: dir.to_path_buf(), files, from_acd })
     }
 
+    /// The text files (ini, lua, lut) by lower-case name.
+    fn texts(&self) -> std::collections::BTreeMap<String, String> {
+        self.files.iter().filter(|(k, _)| [".ini", ".lua", ".lut"].iter().any(|e| k.ends_with(e)))
+            .map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned())).collect()
+    }
+
     pub fn get(&self, name: &str) -> Option<&[u8]> {
         self.files.get(&name.trim().to_ascii_lowercase()).map(|v| v.as_slice())
     }
@@ -182,9 +188,159 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
     g
 }
 
+/// An AC1 compound's peak lateral friction: at its reference load, and at
+/// `load` (N). CSP's DY_CURVE (mu by load) stands in for everything else where
+/// there is one (the T-180s: DY0 and DY_REF 0, read as no grip they got
+/// economy tyres; the nohesi_realistic_*: DY_REF 0.5, "not used"); else
+/// DY_REF (Fz / FZ0)^(LS_EXPY - 1), else DY0 in the old files.
+fn tyre_grip(t: &Ini, sec: &str, curve: &[(f32, f32)], load: f32) -> (f32, f32) {
+    let fz0 = t.f32_or(sec, "FZ0", 3000.0).max(100.0);
+    let ls = t.f32_or(sec, "LS_EXPY", 0.85);
+    let some = |k: &str| t.f32(sec, k).filter(|v| *v > 0.1);
+    if curve.len() >= 2 {
+        return (lut_at(curve, fz0), lut_at(curve, load));
+    }
+    let d = some("DY_REF").or(some("DY0")).unwrap_or(1.2);
+    (d, d * (load / fz0).powf(if ls > 0.0 { ls } else { 0.85 } - 1.0))
+}
+
+/// [AWD] FRONT_SHARE is percent, always (A1 quattro 98, Gallardo 1): read as
+/// a share it was capped at 1, and every AC1 four-wheel-drive car drove its
+/// front wheels alone.
+fn front_share(dt: &Ini) -> f32 {
+    (dt.f32_or("AWD", "FRONT_SHARE", 40.0) / 100.0).clamp(0.0, 1.0)
+}
+
+/// An AC1 AWD / AWD2 car's differentials and clutches (as our converter
+/// carries them into EVO: the models are the same ones).
+fn awd(dt: &Ini, ty: &str, ini: &dyn Fn(&str) -> Option<Ini>, lut: &dyn Fn(&str) -> Vec<(f32, f32)>) -> Option<crate::evophys::Awd> {
+    use crate::evophys::{Awd, AwdClutch, CtrlStage, Diff, DiffKind, DynCtrl};
+    let diff = |sec: &str, pre: &str| {
+        let g = |k: &str| dt.f32(sec, &format!("{pre}{k}")).or(dt.f32("DIFFERENTIAL", k).filter(|_| pre.starts_with("REAR"))).unwrap_or(0.0);
+        let mut d = Diff { power: g("POWER").clamp(0.0, 1.0), coast: g("COAST").clamp(0.0, 1.0), preload: g("PRELOAD").max(0.0), ..Default::default() };
+        if d.power >= 1.0 && d.coast >= 1.0 {
+            d.kind = DiffKind::Spool;
+        }
+        d
+    };
+    match ty {
+        "AWD" | "4WD" => {
+            let mut centre = diff("AWD", "CENTRE_DIFF_");
+            if centre.kind != DiffKind::Spool {
+                centre.kind = DiffKind::EpiLsd;
+            }
+            Some(Awd {
+                front: Some(diff("AWD", "FRONT_DIFF_")),
+                rear: Some(diff("AWD", "REAR_DIFF_")),
+                centre: Some(centre),
+                // (an epicyclic one: the kind that splits unevenly)
+                centre_ty: 4,
+                front_share: front_share(dt),
+                clutches: Vec::new(),
+            })
+        }
+        "AWD2" => {
+            // the centre clutch as one clutch per front wheel, half the torque
+            // each: ctrl_awd2.ini's (its output is the lock torque, N m), else
+            // AC1's ramp - N m per rad/s between the axles, up to a maximum -
+            // which EVO's clutch (torque x dw / (|dw| + 1)) meets at 3 rad/s
+            let mut stages: Vec<CtrlStage> = Vec::new();
+            if let Some(c) = ini("ctrl_awd2.ini") {
+                for n in 0.. {
+                    let s = format!("CONTROLLER_{n}");
+                    if !c.has(&s) {
+                        break;
+                    }
+                    let input = match c.str_or(&s, "INPUT", "").trim().to_ascii_uppercase().replace('_', "").as_str() {
+                        "BRAKE" => 1, "GAS" => 2, "LATG" => 3, "LONG" | "LONGG" => 4, "STEER" => 5, "SPEEDKMH" => 6, "GEAR" => 7,
+                        "SLIPANGLEFRONTAVERAGE" => 10, "SLIPANGLEREARAVERAGE" => 11, "SLIPANGLEFRONTMAX" => 12, "SLIPANGLEREARMAX" => 13,
+                        "OVERSTEERFACTOR" => 14, "REARSPEEDRATIO" => 15, "STEERDEG" => 16, "CONST" => 17, "RPMS" | "RPM" => 18,
+                        "WHEELSTEERDEG" => 19, "SLIPRATIOFRONTAVERAGE" => 25, "SLIPRATIOREARAVERAGE" => 26, "SLIPRATIOFRONTMAX" => 27, "SLIPRATIOREARMAX" => 28,
+                        _ => continue,
+                    };
+                    let add = !c.str_or(&s, "COMBINATOR", "ADD").trim().eq_ignore_ascii_case("MULT");
+                    let k = if add { 0.5 } else { 1.0 };
+                    stages.push(CtrlStage {
+                        input,
+                        mode: if add { 1 } else { 2 },
+                        lut: lut(&c.str_or(&s, "LUT", "")).into_iter().map(|p| (p.0, p.1 * k)).collect(),
+                        rate: (1.0 - c.f32_or(&s, "FILTER", 0.0)) * 1.3333334 / 0.003,
+                        up: c.f32_or(&s, "UP_LIMIT", 0.0) * 0.5,
+                        down: c.f32_or(&s, "DOWN_LIMIT", 0.0) * 0.5,
+                        konst: c.f32_or(&s, "CONST_VALUE", 0.0) * k,
+                        ..Default::default()
+                    });
+                }
+            }
+            if !stages.iter().any(|s| s.mode == 1) {
+                let (ramp, max) = (dt.f32_or("AWD2", "CENTRE_RAMP_TORQUE", 0.0), dt.f32_or("AWD2", "CENTRE_MAX_TORQUE", f32::MAX));
+                stages = vec![CtrlStage { input: 17, mode: 1, konst: (4.0 * ramp).min(max).max(0.0) * 0.5, rate: 444.0, ..Default::default() }];
+            }
+            let clutch = |pos: u32| AwdClutch { pos, ctrl: DynCtrl { stages: stages.clone() }, ..Default::default() };
+            Some(Awd { front: Some(diff("AWD2", "FRONT_DIFF_")), rear: Some(diff("AWD2", "REAR_DIFF_")), clutches: vec![clutch(0), clutch(1)], ..Default::default() })
+        }
+        _ => None,
+    }
+}
+
+/// The auto-shift rpm: the first given that is within reach (a drift mod's
+/// AI shifts at 1900 of 7400), kept under the limiter it would else sit on.
+fn shift_point(own: Option<f32>, ai: Option<f32>, limiter: f32) -> f32 {
+    own.into_iter().chain(ai).find(|v| *v > 0.5 * limiter).unwrap_or(0.95 * limiter).min(0.97 * limiter)
+}
+
+fn folder_name(d: &Path) -> String {
+    d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The coilover of a wheel on CSP's free multibody suspension (TYPE=COSMIC):
+/// its `[<sec>_COILOVER_0]` between two points, near upright on every car seen.
+/// Its length at the design pose is the points' distance; it bears no load
+/// there (PULL_FORCE 0), MIN_LENGTH / MAX_LENGTH are its stops (END_RATE),
+/// the soft end BUMPSTOP_GAP before them.
+fn cosmic_coilover(s: &Ini, sec: &str) -> Option<crate::evophys::Coilover> {
+    use crate::evophys::{BumpStop, Damper};
+    let c = format!("{sec}_COILOVER_0");
+    let c = c.as_str();
+    let (a, b) = (Vec3::from(s.vec3(c, "POS_A")?), Vec3::from(s.vec3(c, "POS_B")?));
+    let len = (a - b).length();
+    let k = s.f32(c, "RATE").filter(|k| *k > 0.0)?;
+    let end = s.f32_or(c, "END_RATE", 250_000.0);
+    let gap = s.f32_or(c, "BUMPSTOP_GAP", 0.0);
+    let stop = |range: f32| BumpStop { range: range.max(0.01), reference: 1.0, force: end, gamma: 1.0, length: 0.0, damping: 0.0 };
+    let (lo, hi) = (s.f32_or(c, "MIN_LENGTH", len - 0.1), s.f32_or(c, "MAX_LENGTH", len + 0.1));
+    let nz = |v: f32, d: f32| if v != 0.0 { v } else { d };
+    let (bump, rebound) = (s.f32_or(c, "DAMP_BUMP", 3000.0), s.f32_or(c, "DAMP_REBOUND", 5000.0));
+    Some(crate::evophys::Coilover {
+        k,
+        k_prog: 0.0,
+        collar: 0.0,
+        helper_k: 0.0,
+        helper_range: 0.0,
+        stop_up: stop(len - lo - gap),
+        stop_down: stop(hi - len - gap),
+        damper: Damper {
+            slow_bump: bump,
+            slow_rebound: rebound,
+            fast_bump: nz(s.f32_or(c, "DAMP_FAST_BUMP", 0.0), bump),
+            fast_rebound: nz(s.f32_or(c, "DAMP_FAST_REBOUND", 0.0), rebound),
+            fast_threshold_bump: nz(s.f32_or(c, "DAMP_FAST_BUMPTHRESHOLD", 0.0), 0.2),
+            fast_threshold_rebound: nz(s.f32_or(c, "DAMP_FAST_REBOUNDTHRESHOLD", 0.0), 0.2),
+            lut: None,
+            lut_scale: 1.0,
+            setup_c: None,
+        },
+    })
+}
+
 /// The EVO coilover from an AC1 wheel section (see module doc).
 fn coilover(s: &Ini, sec: &str) -> crate::evophys::Coilover {
     use crate::evophys::{BumpStop, Damper};
+    if s.str_or(sec, "TYPE", "").eq_ignore_ascii_case("COSMIC") && s.f32(sec, "SPRING_RATE").is_none() {
+        if let Some(c) = cosmic_coilover(s, sec) {
+            return c;
+        }
+    }
     let k = s.f32_or(sec, "SPRING_RATE", 0.0);
     let rod = s.f32_or(sec, "ROD_LENGTH", 0.0);
     let rate = s.f32(sec, "BUMP_STOP_RATE").filter(|r| *r != 0.0).unwrap_or(500_000.0);
@@ -346,10 +502,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
     for (ax, sec) in [&tf, &tr].into_iter().enumerate() {
         let name = tyres.str_or(sec, "NAME", "");
         let short = tyres.str_or(sec, "SHORT_NAME", "");
-        let dy0 = tyres.f32_or(sec, "DY0", 1.2);
-        let fz0 = tyres.f32_or(sec, "FZ0", 3000.0).max(100.0);
-        let ls = tyres.f32_or(sec, "LS_EXPY", 0.85);
-        let mu = dy0 * (corner[ax] / fz0).powf(ls - 1.0);
+        let (dy0, mu) = tyre_grip(&tyres, sec, &f.lut(&tyres.str_or(sec, "DY_CURVE", "")), corner[ax]);
         let class = super::tyremap::ac1_class(&name, &short, dy0);
         let want = super::tyremap::Want { class, width: width[ax], radius: radius[ax], mu };
         let t = super::tyremap::pick(&cat, &want).ok_or("no EVO tyre matched")?;
@@ -404,6 +557,11 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
     let power_file = eng.str_or("HEADER", "POWER_CURVE", "power.lut");
     let mut torque = f.lut(&power_file);
     torque.retain(|p| p.0.is_finite() && p.1.is_finite());
+    // (a car its script drives has no curve of its own: the T-180 Talon's and
+    // Fumee's power.lut is `0|0`)
+    if torque.len() < 2 && f.get("script.lua").is_some() {
+        torque = vec![(0.0, 0.0), (10_000.0, 0.0)];
+    }
     if torque.len() < 2 {
         return Err(format!("{}: no power curve ({power_file})", dir.display()));
     }
@@ -477,7 +635,10 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
     let ty = dt.str_or("TRACTION", "TYPE", "RWD").to_ascii_uppercase();
     let (traction, front_share) = match ty.as_str() {
         "FWD" => (1, None),
-        "AWD" | "AWD2" => (3, Some(dt.f32_or("AWD", "FRONT_SHARE", 0.4).clamp(0.0, 1.0))),
+        // AWD: a geared split (EVO's FourWD); AWD2: the rears driven, the
+        // fronts through a clutch (EVO's AWD)
+        "AWD2" => (3, Some(0.0)),
+        "AWD" | "4WD" => (2, Some(front_share(&dt))),
         _ => (0, None),
     };
     let count = dt.f32_or("GEARS", "COUNT", 0.0) as usize;
@@ -492,6 +653,9 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         diff.kind = crate::evophys::DiffKind::Spool;
     }
     let blip = profile(&dt, "AUTOBLIP", 0.0, dt.f32_or("AUTOBLIP", "LEVEL", 0.8), false);
+    // the automatic box's shift point (AutoShifterData: a road speed, so a
+    // slipping clutch does not make it hunt): [AUTO_SHIFTER] UP, else the AI's
+    let shift_up = shift_point(dt.f32("AUTO_SHIFTER", "UP"), f.ini("ai.ini").f32("GEARS", "UP"), limiter);
     let gearbox = Gearbox {
         up_time: dt.f32_or("GEARBOX", "CHANGE_UP_TIME", 100.0),
         dn_time: dt.f32_or("GEARBOX", "CHANGE_DN_TIME", 150.0),
@@ -511,11 +675,12 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         shift_window: dt.f32_or("GEARBOX", "VALID_SHIFT_RPM_WINDOW", 0.0),
         window_gain: dt.f32_or("GEARBOX", "CONTROLS_WINDOW_GAIN", 0.0),
         damage_window: 0.0,
-        autoshifter: false,
-        as_up: 0.0,
-        as_slip: 0.0,
-        as_gas_cut: 0.0,
-        as_margin: 0.0,
+        autoshifter: true,
+        as_up: shift_up,
+        as_slip: dt.f32("AUTO_SHIFTER", "SLIP_THRESHOLD").filter(|v| *v > 0.0).unwrap_or(0.95),
+        as_gas_cut: dt.f32_or("AUTO_SHIFTER", "GAS_CUTOFF_TIME", 0.25),
+        // (the game's own when the data has none: 15 % of up)
+        as_margin: (shift_up * 0.15).floor(),
     };
     let prof = |key: &str| {
         let s = dt.str_or("AUTOCLUTCH", key, "NONE");
@@ -577,6 +742,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
 
     let mut p = Physics {
         source: name.to_string(),
+        script: crate::carscript::Source::read(&folder_name(&f.dir), &f.texts()).map(std::sync::Arc::new),
         mass: total,
         body_box: inertia,
         tank: Vec3::ZERO,
@@ -676,7 +842,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         ignition_time: 0.4,
         perf_modes: 0,
         perf_mode: 0,
-        awd: None,
+        awd: awd(&dt, &ty, &|n| f.get(n).map(Ini::parse), &|v| f.lut(v)),
         lock_ctrl: [None, None, None],
         active_dampers: None,
         lock_max_between: false,
@@ -795,6 +961,25 @@ mod tests {
     fn coilover_maps_rod_packer_and_stops() {
         let s = Ini::parse(b"[FRONT]\nSPRING_RATE=11708\nPROGRESSIVE_SPRING_RATE=10000\nROD_LENGTH=0.180\nBUMP_STOP_RATE=50000\nBUMPSTOP_UP=0.100\nBUMPSTOP_DN=0.085\nPACKER_RANGE=0.200\nDAMP_BUMP=3500\nDAMP_FAST_BUMP=2100\nDAMP_FAST_BUMPTHRESHOLD=0.100\nDAMP_REBOUND=5500\nDAMP_FAST_REBOUND=0\nDAMP_FAST_REBOUNDTHRESHOLD=0\n");
         let c = coilover(&s, "FRONT");
+        assert_eq!(shift_point(Some(7000.0), Some(6500.0), 7400.0), 7000.0);
+        assert_eq!(shift_point(None, Some(1900.0), 7400.0), 0.95 * 7400.0);
+        assert_eq!(shift_point(Some(7700.0), None, 7000.0), 0.97 * 7000.0);
+        // four-wheel drive: AWD's share is percent; AWD2's fronts by a clutch
+        let d = Ini::parse(b"[AWD]\nFRONT_SHARE=30\nCENTRE_DIFF_POWER=0.6\nREAR_DIFF_PRELOAD=5\n[AWD2]\nCENTRE_RAMP_TORQUE=77\nCENTRE_MAX_TORQUE=1000\n");
+        let a = awd(&d, "AWD", &|_| None, &|_| Vec::new()).unwrap();
+        assert!((a.front_share - 0.3).abs() < 1e-6 && a.epicyclic().is_some() && a.centre.unwrap().power == 0.6 && a.rear.unwrap().preload == 5.0);
+        let ct = Ini::parse(b"[CONTROLLER_0]\nINPUT=GAS\nCOMBINATOR=ADD\nLUT=x\nUP_LIMIT=900\n[CONTROLLER_1]\nINPUT=SPEED_KMH\nCOMBINATOR=MULT\nLUT=x\n");
+        let b = awd(&d, "AWD2", &|_| Some(ct.clone()), &|_| vec![(0.0, 0.0), (1.0, 400.0)]).unwrap();
+        assert_eq!((b.clutches.len(), b.clutches[1].pos, b.clutches[0].ctrl.stages[0].lut[1].1, b.clutches[0].ctrl.stages[0].up, b.clutches[0].ctrl.stages[1].lut[1].1), (2, 1, 200.0, 450.0, 400.0));
+        assert_eq!(awd(&d, "AWD2", &|_| None, &|_| Vec::new()).unwrap().clutches[0].ctrl.stages[0].konst, 154.0);
+        assert!(awd(&d, "RWD", &|_| None, &|_| Vec::new()).is_none());
+        // grip: by a power law, by CSP's curve, by neither
+        let t = Ini::parse(b"[A]\nDY_REF=1.5\nFZ0=3000\nLS_EXPY=0.8\nDY0=1.2\n[B]\nDY_REF=0.5\nDY0=0\nFZ0=3000\nLS_EXPY=0\n[C]\nDY0=1.4\nFZ0=3000\n");
+        let curve = [(0.0, 5.0), (2000.0, 1.9), (3000.0, 1.8)];
+        assert!((tyre_grip(&t, "A", &[], 1500.0).1 - 1.5 * 0.5f32.powf(-0.2)).abs() < 1e-4);
+        let g = tyre_grip(&t, "B", &curve, 2000.0);
+        assert!((g.0 - 1.8).abs() < 1e-5 && (g.1 - 1.9).abs() < 1e-5, "{g:?}");
+        assert!((tyre_grip(&t, "C", &[], 3000.0).1 - 1.4).abs() < 1e-5);
         assert_eq!(c.collar, 0.18);
         // the packer (0.2 - 0.18 = 0.02 m of travel) touches before the bump stop (0.1)
         assert!((c.stop_up.range - 0.02).abs() < 1e-6);
