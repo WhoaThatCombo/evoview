@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The race's physics costs a tenth to a fifth less
+
+`src/envc.rs`, `src/aidrv.rs`, `src/ode/quickstep.rs`.
+
+- Each thread keeps the switches it has read instead of asking a shared,
+  locked map a few dozen times a car a step; the AI finds its place on the
+  line by the metre; the solver reads each constraint from one block. Ten
+  opponents on Imola: 1.54 to 1.22 ms a step (Nurburgring 1.47 to 1.31), and
+  every car's state is the same to the last bit.
+
 ### CSP's second traction control
 
 `src/ac1/tc2.rs`, `src/rigcar.rs`.
