@@ -70,7 +70,8 @@ struct PMat {
     // forward / back ratio, w the sun's shadow factor
     smoke: vec4<f32>,
     // x sky, y the sky's shadow factor, z smoothstep depth fade, w a jet's
-    // flame (jet_puff), 2 a textured one lit as a lamp
+    // flame (jet_puff), 2 a textured one lit as a lamp, 3 the same by its
+    // texture's brightness alone
     smoke2: vec4<f32>,
     // x depth darkening distance (0 off), y its floor, zw camera fade min / max
     smoke3: vec4<f32>,
@@ -206,7 +207,7 @@ fn particle_colour(in: POut) -> vec4<f32> {
     var a = in.alpha;
     if (pmat.maps.x > 0.5) {
         let t = flip_sample(t_pcol, in.uv, in.life);
-        col = col * t.rgb;
+        col = col * select(t.rgb, vec3<f32>(max(t.r, max(t.g, t.b))), pmat.smoke2.w > 2.5);
         // the colour map's own alpha counts too (spray_1's droplets inside
         // the card's soft opacity), except a packed sheet: that is the
         // opacity map itself

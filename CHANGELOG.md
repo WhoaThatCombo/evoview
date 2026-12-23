@@ -56,7 +56,8 @@
   AC1 burns them: at the car's own pipes, with its own sprites, when it lets a
   backfire off - a flame as long as there was time for fuel to gather, sooner
   only a spit. CSP's flames on flat shifts, on the limiter and with anti-lag
-  ([EXHAUST_FLAMES]) come too, where the car asks for them. At night the road
+  ([EXHAUST_FLAMES]) come too, where the car asks for them, and its colours
+  for them (No Hesi's blue ones). At night the road
   behind lights up. 258 of the 399 cars here have them.
 - The T-180s' exhaust smoke is as thin as their script asks: a sixth of CSP's
   default, blown 10 m behind the car. EVOVIEW_SCRIPT_SMOKE=k: k times thicker.

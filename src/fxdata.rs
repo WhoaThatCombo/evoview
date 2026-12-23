@@ -544,6 +544,8 @@ pub struct ParticleMat {
     /// a flame lit as a lamp is: a jet's, drawn without a texture (fx.wgsl
     /// jet_puff), or an AC1 exhaust's sprite
     pub jet: bool,
+    /// its texture's brightness alone, not its colour
+    pub grey: bool,
 }
 
 /// What the game's Smoke shader reads of its material (tyre smoke, dust, the

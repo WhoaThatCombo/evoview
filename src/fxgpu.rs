@@ -474,7 +474,7 @@ impl FxGpu {
                     if nrm.is_some() { 1.0 } else { 0.0 },
                     m.refr_rough, if w > 0.0 { m.amb_int.max(1.0) } else { 1.0 }, spray_k, if crate::envc::var("EVOVIEW_SPRAY_GAME").map_or(true, |v| v != "0") { 1.0 } else { 0.0 },
                     if m.smoke.is_some() { 1.0 } else { 0.0 }, s.sun[0], s.sun[1], s.sun[2],
-                    s.sky[0], s.sky[1], if s.smooth { 1.0 } else { 0.0 }, if !m.jet { 0.0 } else if col.is_some() { 2.0 } else { 1.0 },
+                    s.sky[0], s.sky[1], if s.smooth { 1.0 } else { 0.0 }, if !m.jet { 0.0 } else if m.grey { 3.0 } else if col.is_some() { 2.0 } else { 1.0 },
                     s.darken[0], s.darken[1], s.near[0], s.near[1],
                 ];
                 let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

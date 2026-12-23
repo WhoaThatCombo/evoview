@@ -57,6 +57,9 @@ struct Extra {
 #[derive(Clone, Debug)]
 pub struct Flames {
     pipes: Vec<Pipe>,
+    /// coloured by CSP's COLOR_MULT: of the sprites only their shape counts
+    /// (there is no blue in AC1's to colour)
+    hue: bool,
     /// START, LOOP, END, FLASH
     sets: [Vec<Sprite>; 4],
     intensity: f32,
@@ -105,15 +108,25 @@ impl Flames {
             })
         }).collect();
         let scale = presets.f32_or("HEADER", "SIZE_MULT", 1.0);
-        let tint = ext.get("PARTICLES_FX_EXHAUST_FLAMES", "COLOR_MULT").map(|v| super::ini::floats(v)).filter(|v| v.len() >= 3).unwrap_or(vec![1.0; 3]);
+        // ⚠ CSP colours its own flames, white-hot ones: a coloured COLOR_MULT
+        // (blue flames) is taken for the sprites' hue, its 4th number for their
+        // strength, to 4
+        let mut tint = ext.get("PARTICLES_FX_EXHAUST_FLAMES", "COLOR_MULT").map(|v| super::ini::floats(v)).filter(|v| v.len() >= 3).unwrap_or(vec![1.0; 3]);
+        tint.iter_mut().for_each(|x| *x = x.clamp(0.0, 4.0));
+        let hue = tint[..3].iter().any(|x| (x - tint[0]).abs() > 0.05);
+        let strong = tint.get(3).copied().unwrap_or(1.0);
         let sets = ["START", "LOOP", "END", "FLASH"].map(|k| (0..16).map(|n| format!("PRESET_{k}_{n}")).take_while(|s| presets.has(s)).filter_map(|s| {
-            let c = super::ini::floats(presets.get(&s, "RGB")?);
+            let mut c = super::ini::floats(presets.get(&s, "RGB")?);
+            if hue && c.len() >= 3 {
+                let top = c[..3].iter().fold(0.0f32, |a, b| a.max(*b));
+                c[..3].fill(top);
+            }
             (c.len() >= 3).then(|| Sprite {
                 trigger: presets.f32_or(&s, "TRIGGER", 0.0),
                 offset: presets.vec3(&s, "OFFSET").unwrap_or([0.0; 3]).into(),
                 size: presets.f32_or(&s, "SIZE", 0.1) * scale,
                 kind: presets.f32_or(&s, "TYPE", 0.0).clamp(0.0, 2.0) as usize,
-                color: [c[0] / 255.0 * tint[0], c[1] / 255.0 * tint[1], c[2] / 255.0 * tint[2], c.get(3).copied().unwrap_or(1.0)],
+                color: [c[0] / 255.0 * tint[0], c[1] / 255.0 * tint[1], c[2] / 255.0 * tint[2], c.get(3).copied().unwrap_or(1.0) * strong],
             })
         }).collect::<Vec<_>>());
         if pipes.is_empty() || sets.iter().all(|s| s.is_empty()) {
@@ -124,6 +137,7 @@ impl Flames {
         let on = |k: &str| if x(k, 0.0) > 0.0 { x(&format!("{k}_INTENSITY"), 1.0).clamp(0.0, 2.0) } else { 0.0 };
         Some(Flames {
             pipes,
+            hue,
             sets,
             intensity: ini.f32_or("HEADER", "INTENSITY", 30.0) * mult("INTENSITY_MULT"),
             burn: ini.f32_or("HEADER", "BURN_FUEL_MULT", 10.0).clamp(0.1, 100.0),
@@ -146,7 +160,7 @@ impl Flames {
             let first = out.len();
             out.extend(names.iter().filter_map(|n| index(n).map(|i| EmitterDef {
                 path: format!("ac1/flame/{n}"),
-                material: ParticleMat { cols: 1.0, rows: 1.0, basecolor: [1.0; 4], color_tex: Some(i), additive: true, jet: true,
+                material: ParticleMat { cols: 1.0, rows: 1.0, basecolor: [1.0; 4], color_tex: Some(i), additive: true, jet: true, grey: self.hue,
                     emissive: 1.0 / crate::fxgpu::FLAME_GAIN, depth_fade: 0.05, ..Default::default() },
                 ..Default::default()
             })));
@@ -388,6 +402,12 @@ mod tests {
         let n = run(&mut b, Drive { gas: 0.0, boost: 1.0, ..d }, 2.0).0;
         assert!((30..119).contains(&n), "{n}");
         assert_eq!(run(&mut b, Drive { gas: 0.0, ..d }, 1.0).0 / 10, 0);
+        // blue ones
+        let mut b = car("[PARTICLES_FX_EXHAUST_FLAMES]\nCOLOR_MULT =0.1,0.15,1,15\n");
+        b.full();
+        b.step(&Drive::default(), 1.0 / 60.0);
+        let t = b.sprites(Mat4::IDENTITY)[0].1.tint;
+        assert!((t[2] / t[0] - 10.0).abs() < 0.01 && (t[2] - 0.2 * 4.0 * 60.0 * LIGHT).abs() < 0.01, "{t:?}");
         assert_eq!(run(&mut car(""), Drive { gear: 3, limiter: true, ..d }, 1.0).0, 0);
     }
 }
