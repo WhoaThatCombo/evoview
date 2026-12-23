@@ -103,6 +103,12 @@ fn car(s: &Subject, name: &str, ground: &Arc<Ground>) -> Result<(Run, String), S
     let base = Controls { analog: true, ..Default::default() };
     // ---- at rest
     let mut rc = mk()?;
+    // EVOVIEW_SWEEP_TYRES=1: what its tyres are, to set beside another's
+    if crate::envc::var_os("EVOVIEW_SWEEP_TYRES").is_some() {
+        for (ax, t) in p.tyres.iter().enumerate() {
+            eprintln!("TYRE {ax} {:#?}", t.and_then(|t| t.sctm));
+        }
+    }
     // (no brake: the automatic takes it for reverse)
     for _ in 0..300 {
         rc.step(&base, DT, ground, &mut acc);
@@ -166,8 +172,14 @@ fn car(s: &Subject, name: &str, ground: &Arc<Ground>) -> Result<(Run, String), S
     let mut rc = mk()?;
     rc.roll(100.0 / 3.6);
     let from = rc.origin();
-    for _ in 0..1500 {
-        rc.step(&Controls { brake: 1.0, clutch: Some(1.0), ..base }, DT, ground, &mut acc);
+    // (a T-180's clutch pedal is its afterburner)
+    let clutch = if rc.script.is_none() { Some(1.0) } else { None };
+    for k in 0..1500u32 {
+        rc.step(&Controls { brake: 1.0, clutch, ..base }, DT, ground, &mut acc);
+        if k % (log / 4).max(1) == 0 && log < 10_000 {
+            eprintln!("STOP {name} t {:4.2} {:5.1} km/h wheels {:?} load {:?} fx {:?}", k as f32 * DT, rc.speed() * 3.6, [0, 2].map(|i| (rc.c[i].omega * rc.radius(i) * 3.6) as i32),
+                [0, 2].map(|i| rc.c[i].fz as i32), [0, 2].map(|i| (rc.c[i].fx / rc.c[i].fz.max(1.0) * 100.0).round() / 100.0));
+        }
         if rc.speed() < 0.5 {
             r.stop = Some((rc.origin() - from).length());
             break;
