@@ -244,34 +244,7 @@ fn awd(dt: &Ini, ty: &str, ini: &dyn Fn(&str) -> Option<Ini>, lut: &dyn Fn(&str)
             // each: ctrl_awd2.ini's (its output is the lock torque, N m), else
             // AC1's ramp - N m per rad/s between the axles, up to a maximum -
             // which EVO's clutch (torque x dw / (|dw| + 1)) meets at 3 rad/s
-            let mut stages: Vec<CtrlStage> = Vec::new();
-            if let Some(c) = ini("ctrl_awd2.ini") {
-                for n in 0.. {
-                    let s = format!("CONTROLLER_{n}");
-                    if !c.has(&s) {
-                        break;
-                    }
-                    let input = match c.str_or(&s, "INPUT", "").trim().to_ascii_uppercase().replace('_', "").as_str() {
-                        "BRAKE" => 1, "GAS" => 2, "LATG" => 3, "LONG" | "LONGG" => 4, "STEER" => 5, "SPEEDKMH" => 6, "GEAR" => 7,
-                        "SLIPANGLEFRONTAVERAGE" => 10, "SLIPANGLEREARAVERAGE" => 11, "SLIPANGLEFRONTMAX" => 12, "SLIPANGLEREARMAX" => 13,
-                        "OVERSTEERFACTOR" => 14, "REARSPEEDRATIO" => 15, "STEERDEG" => 16, "CONST" => 17, "RPMS" | "RPM" => 18,
-                        "WHEELSTEERDEG" => 19, "SLIPRATIOFRONTAVERAGE" => 25, "SLIPRATIOREARAVERAGE" => 26, "SLIPRATIOFRONTMAX" => 27, "SLIPRATIOREARMAX" => 28,
-                        _ => continue,
-                    };
-                    let add = !c.str_or(&s, "COMBINATOR", "ADD").trim().eq_ignore_ascii_case("MULT");
-                    let k = if add { 0.5 } else { 1.0 };
-                    stages.push(CtrlStage {
-                        input,
-                        mode: if add { 1 } else { 2 },
-                        lut: lut(&c.str_or(&s, "LUT", "")).into_iter().map(|p| (p.0, p.1 * k)).collect(),
-                        rate: (1.0 - c.f32_or(&s, "FILTER", 0.0)) * 1.3333334 / 0.003,
-                        up: c.f32_or(&s, "UP_LIMIT", 0.0) * 0.5,
-                        down: c.f32_or(&s, "DOWN_LIMIT", 0.0) * 0.5,
-                        konst: c.f32_or(&s, "CONST_VALUE", 0.0) * k,
-                        ..Default::default()
-                    });
-                }
-            }
+            let mut stages = ini("ctrl_awd2.ini").map(|c| super::hybrid::stages(&c, lut, false, 0.5)).unwrap_or_default();
             if !stages.iter().any(|s| s.mode == 1) {
                 let (ramp, max) = (dt.f32_or("AWD2", "CENTRE_RAMP_TORQUE", 0.0), dt.f32_or("AWD2", "CENTRE_MAX_TORQUE", f32::MAX));
                 stages = vec![CtrlStage { input: 17, mode: 1, konst: (4.0 * ramp).min(max).max(0.0) * 0.5, rate: 444.0, ..Default::default() }];
@@ -595,8 +568,11 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         (c_rpm.max(idle * 2.0), -k * c_rpm.max(idle * 2.0)),
         (c_rpm.max(idle * 2.0) * 2.0, -k * c_rpm.max(idle * 2.0) * 2.0),
     ];
+    let has_ini = |n: &str| f.get(n).map(Ini::parse);
+    let ctrl = |n: &str| crate::evophys::DynCtrl { stages: has_ini(n).map(|c| super::hybrid::stages(&c, &|l| f.lut(l), false, 1.0)).unwrap_or_default() };
     let mut turbos = Vec::new();
-    for n in 0..8 {
+    // (one pair a gear on some: the 488 GTB has fourteen)
+    for n in 0..64 {
         let s = format!("TURBO_{n}");
         if !eng.has(&s) {
             break;
@@ -606,11 +582,14 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
             wastegate: eng.f32_or(&s, "WASTEGATE", 0.0),
             rpm_ref: eng.f32_or(&s, "REFERENCE_RPM", 0.0),
             gamma_rpm: eng.f32_or(&s, "GAMMA", 1.0),
-            ctrl: Vec::new(),
-            dyn_ctrl: Default::default(),
-            wg_ctrl: Default::default(),
-            adjustable: false,
-            level: 1.0,
+            ctrl: super::hybrid::steady(&ctrl(&format!("ctrl_turbo{n}.ini")), limiter),
+            // a boost (or wastegate) of gear, revs, throttle: its output
+            // stands in for MAX_BOOST (WASTEGATE), as in EVO
+            dyn_ctrl: ctrl(&format!("ctrl_turbo{n}.ini")),
+            wg_ctrl: ctrl(&format!("ctrl_wastegate{n}.ini")),
+            // the boost knob: its share of the wastegate's pressure
+            adjustable: eng.f32_or(&s, "COCKPIT_ADJUSTABLE", 0.0) != 0.0,
+            level: if eng.f32_or(&s, "COCKPIT_ADJUSTABLE", 0.0) != 0.0 { eng.f32_or("ENGINE_DATA", "DEFAULT_TURBO_ADJUSTMENT", 1.0).clamp(0.0, 1.0) } else { 1.0 },
             // AC1's keep factors, which EVO's loader converts the same way
             // (Turbo::step_lag); AC1 boost is linear in gas
             lag_up: eng.f32_or(&s, "LAG_UP", 0.0),
@@ -619,16 +598,24 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
             gamma_gas: 1.0,
             gamma_rpm_raw: eng.f32_or(&s, "GAMMA", 1.0),
         };
-        if t.max_boost > 0.0 {
+        if t.max_boost > 0.0 || !t.dyn_ctrl.is_empty() {
             turbos.push(t);
         }
     }
     if !turbos.is_empty() {
         notes.push(format!("{} turbo(s), wastegate {:?}, spool lag from LAG_UP / LAG_DN", turbos.len(), turbos.iter().map(|t| t.wastegate).collect::<Vec<_>>()));
-        if f.files.keys().any(|k| k.starts_with("ctrl_turbo")) {
-            notes.push("turbo controllers (ctrl_turbo*.ini) not read: MAX_BOOST / WASTEGATE x rpm only".into());
+        let n = turbos.iter().map(|t: &Turbo| !t.dyn_ctrl.is_empty() as u32 + !t.wg_ctrl.is_empty() as u32).sum::<u32>();
+        if n > 0 {
+            notes.push(format!("{n} turbo controller(s) (ctrl_turbo / ctrl_wastegate)"));
+        }
+        if let Some(t) = turbos.iter().find(|t| t.adjustable) {
+            notes.push(format!("boost knob at {:.0} %", t.level * 100.0));
         }
     }
+    let ers = super::hybrid::ers(&has_ini, &|l| f.lut(l), limiter).map(|(e, note)| {
+        notes.push(note);
+        e
+    });
 
     // ---- drivetrain ----
     let ty = dt.str_or("TRACTION", "TYPE", "RWD").to_ascii_uppercase();
@@ -834,7 +821,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         esp: None,
         susp_damage: None,
         edl: None,
-        ers: None,
+        ers,
         launch: None,
         // the game's engine defaults (carphys::Physics::starter_torque)
         starter_torque: 15.0,

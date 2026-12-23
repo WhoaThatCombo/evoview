@@ -2,6 +2,19 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Hybrids and real turbos for AC1 cars
+
+`src/ac1/hybrid.rs`, `src/ac1/cardata.rs`.
+
+- AC1 hybrids have their electric motors: `ers.ini` / `kers.ini` with their
+  deploy maps, front motors, heat recovery and battery, run by the game's own
+  ERS step. The 919 goes from 4.5 to 2.6 s to 100 km/h, the 918 from 4.4 to
+  2.9, TS040, R18, LaFerrari, P1 GTR and the F1 cars with them.
+- Boost and wastegate controllers (`ctrl_turbo<n>`, `ctrl_wastegate<n>`) and
+  the boost knob: a sequential pair no longer blows with both turbos all the
+  time (Supra: 208 kW, as its maker says), and all ten turbos of the 488 GTB
+  are read, one pair a gear.
+
 ### Every installed AC1 car driven by a test, and what it found
 
 `src/ac1/sweep.rs`, `src/rigcar.rs`, `src/ac1/cardata.rs`.
