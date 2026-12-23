@@ -571,6 +571,13 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
             th.width = width[ax];
             th.radius = radius[ax];
             th.rim_radius = tyres.f32_or(sec, "RIM_RADIUS", th.rim_radius);
+            // the car's own grip by temperature, deg C on both sides (EVO's
+            // curves are AC1's in form: 0.6 from 250 on most of either)
+            let c = f.lut(&tyres.str_or(&format!("THERMAL_{sec}"), "PERFORMANCE_CURVE", ""));
+            let peak = c.iter().map(|p| p.1).fold(0.0, f32::max);
+            if c.len() >= 2 && (0.5..=2.0).contains(&peak) && c.iter().all(|p| p.1 >= 0.0) {
+                th.curve = c;
+            }
         }
         thermal[ax] = th;
         let evo_mu = t.mu(corner[ax]);
