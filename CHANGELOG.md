@@ -48,6 +48,50 @@
 - A script's torque on the wheels reaches four-wheel-drive cars: the T-180
   with shaft turbines drives.
 
+### AC1's kerbs, grass and knocks
+
+`src/ac1sound.rs`, `src/ac1/trackdata.rs`, `src/trackdrive.rs`.
+
+- An AC1 car's tyres sound on kerbs, turf, grass, gravel and sand with AC1's own
+  events, each wheel by what it runs over: an AC1 track says which (surfaces.ini
+  WAV), on the game's tracks the surface's type does. Dirt under the floor is
+  heard inside, by how dirty the tyres are.
+- Knocks and scrapes against the track, objects and cars are AC1's too, by the
+  closing speed. The game's cars keep the game's, on every track.
+
+### AC1 cars others drive are heard
+
+`src/ac1sound.rs`, `src/carsound.rs`, `src/main.rs`.
+
+- Opponents, online players and a replay's cars in AC1 cars: engine, gears,
+  turbo, limiter, backfires and skids of the nearest ones (as many as of the
+  game's cars), each model's bank shared. Nothing of it is loaded in a frame:
+  the longest was 0.9 ms with six models coming in.
+- AC1 opponents drive on their own car's data (they had a made-up car's gears
+  and revs).
+- Banks are read from their files as they play; half-gigabyte ones were loaded
+  into memory twice over.
+- A listener on a slope whose up was not square to its view was dropped by FMOD
+  and the replay sound test rendered silence.
+
+### AC1 cars are heard
+
+`src/ac1sound.rs`, `src/carsound.rs`, `src/fmodsys.rs`.
+
+- An AC1 car was silent. It plays its own FMOD bank now, through the game's
+  FMOD: engine inside and outside, gear changes, transmission, turbo and
+  blow-off, limiter, traction control, backfires, horn, grinding gears, tyres
+  rolling and skidding, bodywork and wind. When each plays, how loud, where it
+  sits and what drives its parameters are AC1's own rules (its CarAudioFMOD).
+- Mods that name another car's events in GUIDs.txt play that car's bank (No
+  Hesi's traffic: the Supra Mk IV's); renamed folders find theirs.
+- As loud as the game's cars: AC1's mix is taken down 1.4 dB outside and 9 dB
+  in the cockpit.
+- A car without a bank stays silent and says so once.
+- `--ac1-sound-check`: every AC1 car's bank and engine events;
+  `--sound-levels <car>`: levels and pitch at three engine speeds, in a file;
+  EVOVIEW_SND_WAV=<file>: the window's car sound into a file, unheard.
+
 ### The T-180s' sound
 
 `src/scriptsound.rs`, `src/fmodsys.rs`, `src/render.rs`.
@@ -55,10 +99,9 @@
 - The events a car's graphics script starts - turbines, fuel pumps, its piston
   engine, the jump jacks' charge and bang - play from the car's own AC1 bank
   through the game's FMOD, placed on the car, quieter in the cockpit as the
-  script says, their rpm / throttle / afterburner followed every frame. The
-  bank's events are found by sfx/GUIDs.txt; AC1's common.bank is their mixer.
-- EVOVIEW_SCRIPT_WAV=<file>: that sound into a file, unheard;
-  EVOVIEW_SCRIPT_SOLO=<event>: one event alone.
+  script says, their rpm / throttle / afterburner followed every frame, on top
+  of the car's other sound (above).
+- EVOVIEW_SCRIPT_SOLO=<event>: one event alone.
 
 ### The T-180s' jets burn
 

@@ -97,6 +97,7 @@ pub fn read_surfaces(ini: &Ini, out: &mut BTreeMap<String, SurfaceDef>) {
             damping,
             valid,
             kind,
+            wav: Some(ini.str_or(&s, "WAV", "").trim().to_lowercase().trim_end_matches(".wav").to_string()),
             vibration_gain: ini.f32_or(&s, "VIBRATION_GAIN", 0.0),
             vibration_length: ini.f32_or(&s, "VIBRATION_LENGTH", 0.0),
             ..Default::default()

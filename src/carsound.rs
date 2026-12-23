@@ -109,6 +109,8 @@ pub struct EngSnd {
     pub cranking: bool,
     pub live: bool,
     pub ign_on: bool,
+    /// a gear that would not go in, still asked for (AC1's gear_grind)
+    pub grind: bool,
 }
 
 /// One contact as the game's car sound takes it (20260907 FUN_141b9cd10,
@@ -332,6 +334,8 @@ pub struct WheelSnd {
     /// tread's speed |radius x spin|, m/s: the inputs of the tyre's dirt
     /// step (`WheelDirt`)
     pub dirt_k: f32,
+    /// what AC1 plays on the surface (ac1sound.rs SURFACES)
+    pub snd: u8,
     pub tread: f32,
 }
 
@@ -900,6 +904,12 @@ impl BackfireState {
 
 pub struct CarSound {
     pub fmod: Fmod,
+    /// an AC1 car's own sound (ac1sound.rs), instead of the game's events
+    /// for a car below
+    pub ac1: Option<crate::ac1sound::Ac1Sound>,
+    /// the AC1 cars others drive, and where an offline render has them
+    pub ac1_others: crate::ac1sound::Others,
+    wav: Option<std::path::PathBuf>,
     engine_ext: Option<Inst>,
     engine_int: Option<Inst>,
     wheel_ext: Option<Inst>,
@@ -1172,7 +1182,9 @@ impl CarSound {
     /// offline into that file (see Fmod::new_opts).
     /// `events`: the car actor's audio_events (fxdata ActorFx) - the exact
     /// set the game plays for this car; empty = the generic set.
-    pub fn new(pkg: &Path, model: &str, events: &[(String, u32, String)], wav: Option<&Path>) -> Result<CarSound, String> {
+    /// An `ac1:` car: its own bank instead, and `script` the events its
+    /// graphics script made.
+    pub fn new(pkg: &Path, model: &str, events: &[(String, u32, String)], script: Option<&[String]>, wav: Option<&Path>) -> Result<CarSound, String> {
         let dir = pkg.parent().unwrap_or(Path::new("."));
         let mut p = crate::pkg::Package::open_filtered(pkg, &[r"content\sfx\"])
             .map_err(|e| format!("audio: {e}"))?;
@@ -1182,6 +1194,9 @@ impl CarSound {
         let master = grab("master_bank");
         let strings = grab("master_bank.strings");
         let mut car = grab(&model.to_ascii_lowercase());
+        // an AC1 car has its own bank and FMOD system; here are the track's
+        // sounds and the other cars' (offline, in <out>.game.wav)
+        let ac1 = crate::ac1::parse(model).map(|(f, _)| crate::ac1::car_dir(&f).ok_or(format!("no AC1 car {f}"))).transpose()?;
         // a mod car carries its own FMOD project inside its kspkg
         // (content/cars/<id>/sfx/master_bank + strings; the actor's events
         // point there), loaded next to the game's
@@ -1196,11 +1211,20 @@ impl CarSound {
                 mod_strings = rd("master_bank.strings");
             }
         }
-        if car.is_empty() {
+        if car.is_empty() && ac1.is_none() {
             return Err(format!("no sound bank for {model}"));
         }
-        let mut fmod = Fmod::new_opts(dir, wav)?;
-        let events_of_car = fmod.load_banks(&master, &strings, &car)?;
+        let game_car = ac1.is_none();
+        let mut fmod = Fmod::new_opts(dir, if game_car { wav.map(Path::to_path_buf) } else { wav.map(|w| w.with_extension("game.wav")) }.as_deref())?;
+        let events_of_car = if game_car { fmod.load_banks(&master, &strings, &car)? } else { fmod.load_base(&master, &strings)?; Vec::new() };
+        let ac1 = ac1.and_then(|d| match crate::ac1sound::Ac1Sound::new(dir, &d, script, wav) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                // (the track and the other cars are still heard)
+                println!("car sound: {model} is silent: {e}");
+                None
+            }
+        });
         if !mod_strings.is_empty() {
             if let Err(e) = fmod.load_extra(&mod_strings) {
                 eprintln!("audio: mod strings bank: {e}");
@@ -1219,7 +1243,7 @@ impl CarSound {
         }
         let pick = |suffix: &str| events_of_car.iter().find(|e| e.ends_with(suffix)).cloned();
         let by_type = |ty: u32| events.iter().find(|e| e.1 == ty).map(|e| e.0.clone());
-        let ev = |ty: u32, fallback: Option<String>| by_type(ty).or(fallback);
+        let ev = |ty: u32, fallback: Option<String>| by_type(ty).or(fallback).filter(|_| game_car);
         let mut parts = Vec::new();
         for (e, ty, _) in events {
             if matches!(ty, 7 | 8 | 9 | 11 | 12 | 13 | 14 | 16) {
@@ -1271,6 +1295,9 @@ impl CarSound {
             wind: ev(6, Some("event:/environment/wind".into())).and_then(|e| fmod.spawn(&e)),
             ambience: fmod.spawn("event:/environment/track_ambience"),
             parts,
+            ac1,
+            ac1_others: Default::default(),
+            wav: wav.map(|w| w.with_extension("ac1.wav")),
             fmod,
             eng: EngState::default(),
             wheels4,
@@ -1322,7 +1349,8 @@ impl CarSound {
         }
         // the hit pool: six instances (the AudioManager's car setup makes
         // six, 20260907 near "event:/damage/hit" in its car-audio init)
-        if snd_on("EVOVIEW_SND_HITS") {
+        // (an AC1 car has AC1's: ac1sound.rs `Road`)
+        if snd_on("EVOVIEW_SND_HITS") && s.ac1.is_none() {
             s.hit_inst = (0..6).filter_map(|_| s.fmod.create("event:/damage/hit")).collect();
             if s.hit_inst.len() != 6 {
                 s.hit_inst.clear();
@@ -1331,6 +1359,9 @@ impl CarSound {
         s.engine_event = ev(1, pick("engine_ext"));
         if let Some(a) = s.ambience {
             s.fmod.pset(a, "sunny", 1.0);
+        }
+        if !game_car {
+            return Ok(s);
         }
         println!("car sound: {} part event(s) from the actor: {}", s.parts.len(),
                  events.iter().filter(|e| matches!(e.1, 7 | 8 | 9 | 11 | 12 | 13 | 14 | 16))
@@ -1453,6 +1484,9 @@ impl CarSound {
 
     /// The car's contacts since the last frame, taken in the next `update`.
     pub fn contacts(&mut self, cs: &[Contact]) {
+        if let Some(a) = self.ac1.as_mut() {
+            return a.contacts(cs);
+        }
         if self.hit_inst.is_empty() && !self.bottoming {
             return;
         }
@@ -1844,6 +1878,11 @@ impl CarSound {
                 self.dirt.0[0], self.dirt.0[2]);
         }
         let fm = &self.fmod;
+        if let Some(a) = self.ac1.as_mut() {
+            let want = self.solo.as_deref();
+            a.update(f, self.dirt.0.iter().sum::<f64>() as f32, dt, master, &|e| want.map_or(true, |s| e.starts_with(s)));
+        }
+        self.ac1_others.mix(f);
         fm.listener(f.cam_pos, f.car_vel, f.cam_fwd, f.cam_up);
         fm.update();
     }
@@ -1863,7 +1902,7 @@ impl CarSound {
         let mut reader_gone = false;
         for c in cars {
             // (the usual case first, without the lowercase copy)
-            if self.ai.events.iter().any(|e| e.0.eq_ignore_ascii_case(c.model)) {
+            if crate::ac1::is_ac1(c.model) || self.ai.events.iter().any(|e| e.0.eq_ignore_ascii_case(c.model)) {
                 continue;
             }
             let m = c.model.to_ascii_lowercase();
@@ -2008,8 +2047,22 @@ impl CarSound {
         // (default: the game's mix, `ai_gain`; 1 with EVOVIEW_SND_MIX=0)
         let gain = crate::envc::var("EVOVIEW_AI_VOLUME").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(self.ai_gain);
         let master = if self.muted { 0.0 } else { self.volume * gain };
+        // the AC1 ones among the nearest, in their own system
+        let t0 = std::time::Instant::now();
+        let mut all: Vec<&str> = cars.iter().map(|c| c.model).filter(|m| crate::ac1::is_ac1(m)).collect();
+        all.sort_unstable();
+        all.dedup();
+        let near: Vec<(usize, &str)> = rank.iter().map(|r| (r.1, cars[r.1].model)).filter(|n| crate::ac1::is_ac1(n.1)).collect();
+        self.ac1_others.begin(self.pkg.parent().unwrap_or(Path::new(".")), self.ac1.as_ref(), &all, &near, self.wav.as_deref());
+        for (k, _) in &near {
+            self.ac1_others.car(self.ac1.as_ref(), *k, || feed(*k), dt, master);
+        }
+        self.ac1_others.worst = self.ac1_others.worst.max(t0.elapsed().as_secs_f32() * 1000.0);
         let fm = &self.fmod;
         for (k, c) in cars.iter().enumerate() {
+            if crate::ac1::is_ac1(c.model) {
+                continue;
+            }
             let v = &mut self.ai.voices[k];
             let want = rank.iter().any(|r| r.1 == k);
             v.out_t = if want { 0.0 } else { v.out_t + dt };
@@ -2042,12 +2095,30 @@ impl CarSound {
                         format!("{} {:.0}m {:.0}rpm thr {:.2} load {:.0}% g{} {:.0}km/h", c.name, dist(c), f.rpm, f.throttle, f.load_pct, f.gear, f.speed_kmh)
                     })
                     .collect();
+                if !all.is_empty() {
+                    let o = &self.ac1_others;
+                    println!("AISND AC1 {} live (starts {} stops {}), longest frame {:.2} ms", o.live(), o.starts, o.stops, o.worst);
+                }
                 println!("AISND {} live (starts {} stops {}): {}", live.len(), self.ai.starts, self.ai.stops, live.join(" | "));
             }
         }
     }
 
+    /// What an AC1 car's graphics script plays this frame (carfx.rs), before
+    /// `update`; None: the script is gone.
+    pub fn script(&mut self, g: Option<&crate::carfx::CarFx>, car: glam::Mat4, vel: [f32; 3], inside: bool) {
+        let k = if self.muted { 0.0 } else { self.volume };
+        match (self.ac1.as_mut(), g) {
+            (Some(a), Some(g)) => a.update_script(&g.frame.sounds, &g.params, car, vel, inside, k),
+            (Some(a), None) => a.drop_script(),
+            _ => {}
+        }
+    }
+
     pub fn stop_all(&self) {
+        if let Some(a) = self.ac1.as_ref() {
+            a.stop();
+        }
         for i in [self.engine_ext, self.engine_int, self.wheel_ext, self.wheel_int, self.brakes, self.wind, self.ambience]
             .into_iter().flatten().chain(self.parts.iter().map(|p| p.1)).chain(self.ai.voices.iter().filter_map(|v| v.inst))
             .chain(self.wheels4.iter().flat_map(|w| w.iter().flatten().copied())).chain(self.hit_inst.iter().copied())
@@ -2062,7 +2133,7 @@ impl CarSound {
 /// drive rendered offline - idle, a full-throttle pull through the gears,
 /// lift, brake - so the mix can be checked without speakers.
 pub fn sound_test(pkg: &Path, model: &str, out: &Path) {
-    let mut s = match CarSound::new(pkg, model, &[], Some(out)) {
+    let mut s = match CarSound::new(pkg, model, &[], None, Some(out)) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
@@ -2125,16 +2196,60 @@ pub fn sound_test(pkg: &Path, model: &str, out: &Path) {
     println!("sound test: {} written", out.display());
 }
 
+/// `--sound-levels <model> --pkg content.kspkg [--redline rpm] [--inside]
+/// [--wav out.wav]`: the car standing, its engine held at 30, 60 and 90 % of
+/// the redline with no, half and full throttle for 1.5 s each, then its horn
+/// and its limiter,
+/// 6 m behind it or in the cockpit; prints when each part is, for comparing
+/// cars' levels and pitch in the file.
+pub fn level_test(pkg: &Path, model: &str, redline: f32, inside: bool, out: &Path) {
+    let mut s = match CarSound::new(pkg, model, &[], None, Some(out)) {
+        Ok(s) => s,
+        Err(e) => return eprintln!("{e}"),
+    };
+    s.fmod.load_samples();
+    // (the car alone)
+    if let Some(a) = s.ambience.take() {
+        s.fmod.stop(a);
+    }
+    let dt = s.fmod.block_seconds();
+    let mut t = 0.0f32;
+    let parts = [0.3f32, 0.6, 0.9].iter().flat_map(|r| [0.0f32, 0.5, 1.0].map(|g| (*r, g, false))).chain([(0.12, 0.0, true), (1.0, 1.0, false)]);
+    for (r, gas, horn) in parts {
+        let (t0, rpm) = (t, r * redline);
+        while t < t0 + 1.5 {
+            let eng = EngSnd { gas, running: true, live: true, ign_on: true, limiter_rpm: redline, ..Default::default() };
+            let f = Feed {
+                rpm, throttle: gas, gear: 1, load_pct: if gas > 0.0 { gas * 100.0 } else { -25.0 }, torque: 300.0 * gas - 40.0,
+                grip: 1.0, wheel_radius: 0.32, horn, eng: Some(eng), onboard: inside,
+                car_pos: [0.0, 0.5, 0.0], car_fwd: [0.0, 0.0, -1.0], car_up: [0.0, 1.0, 0.0],
+                cam_pos: if inside { [0.0, 1.0, 0.0] } else { [0.0, 1.8, 6.0] }, cam_fwd: [0.0, -0.1, -1.0], cam_up: [0.0, 1.0, 0.0],
+                ..Default::default()
+            };
+            s.update(&f, dt);
+            t += dt;
+        }
+        println!("LEVEL {} {t0:.3} {t:.3} | rpm {rpm:.0} throttle {gas}", if horn { "horn".into() } else { format!("{:.0}%/{gas}", r * 100.0) });
+    }
+    s.stop_all();
+    s.fmod.release();
+}
+
 /// `--replay-sound <file.rpy> --pkg content.kspkg [--car n] [--time t]
 /// [--secs s] [--wav out.wav]`: a replay's sound as the viewer plays it -
 /// car n from a chase position 6 m behind, the nearest others as voices -
 /// rendered offline, with the watched car's rpm logged once a second.
 pub fn replay_sound_test(pkg: &Path, rep: &crate::replay::Replay, car: usize, t0: f32, secs: f32, out: &Path) {
-    let Some(model) = rep.cars.get(car).and_then(|c| c.model.clone()) else {
+    // EVOVIEW_REPLAY_SOUND_CARS=id1,id2: these models instead (a recording heard
+    // as AC1 cars)
+    let own: Vec<String> = crate::envc::var("EVOVIEW_REPLAY_SOUND_CARS").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+    let name = |k: usize| if own.is_empty() { rep.cars.get(k).and_then(|c| c.model.clone()) } else { rep.cars.get(k).map(|_| own[k % own.len()].clone()) };
+    let Some(model) = name(car) else {
         eprintln!("no car {car}");
         return;
     };
-    let mut s = match CarSound::new(pkg, &model, &[], Some(out)) {
+    let names: Vec<String> = (0..rep.cars.len()).map(|k| name(k).unwrap_or_default()).collect();
+    let mut s = match CarSound::new(pkg, &model, &[], None, Some(out)) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
@@ -2150,8 +2265,8 @@ pub fn replay_sound_test(pkg: &Path, rep: &crate::replay::Replay, car: usize, t0
         f.cam_fwd = fwd.to_array();
         f.cam_up = [0.0, 1.0, 0.0];
         let feeds: Vec<Option<Feed>> = (0..rep.cars.len()).map(|k| if k == car { None } else { replay_feed(rep, k, t) }).collect();
-        let cars: Vec<AiCar> = rep.cars.iter().zip(&feeds).map(|(c, fd)| AiCar {
-            name: "", model: c.model.as_deref().unwrap_or(""),
+        let cars: Vec<AiCar> = names.iter().zip(&feeds).map(|(m, fd)| AiCar {
+            name: "", model: m,
             pos: fd.map_or([0.0, -1.0e6, 0.0], |x| x.car_pos),
             src: AiSrc::Feed(fd.unwrap_or_default()),
         }).collect();
@@ -2159,7 +2274,7 @@ pub fn replay_sound_test(pkg: &Path, rep: &crate::replay::Replay, car: usize, t0
         s.update(&f, dt);
         if t >= log {
             log += 1.0;
-            let live = s.ai.voices.iter().filter(|v| v.inst.is_some()).count();
+            let live = s.ai.voices.iter().filter(|v| v.inst.is_some()).count() + s.ac1_others.live();
             let near = feeds.iter().flatten().map(|x| glam::Vec3::from(x.car_pos).distance(glam::Vec3::from(f.cam_pos))).fold(f32::INFINITY, f32::min);
             println!("  t {t:6.1}  {:5.0} rpm  g{}  {:3.0} km/h  thr {:.2}  ({live} other engine(s), nearest {near:.0} m)", f.rpm, f.gear, f.speed_kmh, f.throttle);
         }
