@@ -2,6 +2,20 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Woods and traffic cost less
+
+`src/cull.rs`, new `src/shadowpatch.rs`, `src/carcull.rs`, `src/render.rs`.
+
+- The plants' cells are tested once for a species and view, not again for
+  each of its LODs: in a wood 9 ms of culling a frame, now 4 to 6 (main
+  view, mirrors and probe; 3.7 without plants).
+- With traffic or opponents about, the near shadow map's cached scenery was
+  copied whole every frame (150 MB). Now only the squares where cars stood
+  are put back: 0.54 ms in a wood, now 0.23. EVOVIEW_SHADOW_PATCH=0: the copy.
+- ⚠ The GPU times printed for a pass can hold the wait for the next command
+  buffer when the processor is the slower one ("shadow near" 4 to 7 ms in a
+  wood). EVOVIEW_PAR_ENC=0 gives the passes' own times.
+
 ### Cars reflect the lit road
 
 `src/track.rs`.

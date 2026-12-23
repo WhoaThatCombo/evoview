@@ -156,6 +156,7 @@ mod terrain;
 mod decals;
 mod planting;
 mod hills;
+mod shadowpatch;
 mod aids;
 mod pits;
 mod laps;

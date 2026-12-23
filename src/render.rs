@@ -2541,13 +2541,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let hero_shadow = hero_shadow_target(&device, if dhero { hero_dim() } else { 1 });
     let make_shadow_cache = |device: &wgpu::Device| {
         let t = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("shadow cache"),
+            label: Some("shadow cache"), // (read by shadowpatch.rs)
             size: wgpu::Extent3d { width: shadow_dim, height: shadow_dim, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let v = t.create_view(&Default::default());
@@ -2560,6 +2560,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // and draws them over it each frame, as the plain cached path draws cars.
     let mut shadow_cache = (cached && !dhero).then(|| make_shadow_cache(&device));
     let mut hero_opp_last = false;
+    // the live layer's squares with cars drawn in them (shadowpatch.rs);
+    // None: it is not the cache with these cars, copy it whole
+    let mut patch_last: Option<Vec<crate::shadowpatch::Rect>> = None;
+    let mut patch: Option<(crate::shadowpatch::Patch, wgpu::BindGroup)> = None;
+    let traffic_reach = |meshes: &[GpuMesh], gi: &[(usize, usize, usize)]| gi.iter().map(|t| meshes[t.2].radius).fold(0.0f32, f32::max) + 0.5;
     let mut shadow_cache_vp: Option<glam::Mat4> = None;
     // far cascade: tracks only (a car is all inside its hero map)
     let far_on = shadows_on && !hero_on && opts.start_fly && cascades();
@@ -6324,6 +6329,26 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                         }
                         let cache_dirty = cached && shadow_cache_vp != Some(light_vp);
+                        // where the moving cars are in the near map: only there
+                        // it is not the cache's scenery (shadowpatch.rs)
+                        let mut patch_now: Option<Vec<crate::shadowpatch::Rect>> = None;
+                        if hero_opp && crate::shadowpatch::wanted() {
+                            if patch.is_none() {
+                                patch = shadow_cache.as_ref().map(|c| {
+                                    let p = crate::shadowpatch::Patch::new(&device);
+                                    let b = p.bind(&device, &c.1);
+                                    (p, b)
+                                });
+                            }
+                            let r = traffic_reach(&meshes, &traffic_gi);
+                            patch_now = carcull.near_cars().map(|near| {
+                                let mut at: Vec<(Vec3, f32)> = near.to_vec();
+                                at.extend(traffic.iter().flat_map(|t| t.cars.iter()).map(|c| (c.body.w_axis.truncate(), r)));
+                                crate::shadowpatch::rects(&at, &light_vp, shadow_dim)
+                            });
+                        }
+                        let patch_old = patch_last.take().filter(|_| !cache_dirty && patch.is_some());
+                        patch_last = patch_now;
                         // with the hero map the near layer IS the cache: only
                         // a new cell redraws it, the car changing does not
                         let every = crate::envc::var_os("EVOVIEW_SHADOW_EVERY_FRAME").is_some();
@@ -6635,6 +6660,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     // ⚠ nothing was drawn: the cascades must
                                     // not count as redrawn on their new matrices
                                     (shadow_drawn, mid_drawn, shadow_invalid, shadow_cache_vp) = shadow_state0;
+                                    patch_last = None;
                                     far_map = far_state0;
                                     surface.configure(&device, &config);
                                     return;
@@ -6840,7 +6866,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let _t = crate::bench::cpu("enc shadow");
                             let (meshes, carcull, culler, track) = (meshes_r, carcull_r, culler_r, track_r);
                             for &(layer, target, clear_it, what) in &jobs {
-                                if what == 2 || what == 3 {
+                                if what == 2 || what == 3 && patch_old.is_none() {
                                     // the cached scenery into the live cascade
                                     if let Some((ct, _)) = shadow_cache.as_ref() {
                                         enc.copy_texture_to_texture(
@@ -6865,6 +6891,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     ),
                                     ..Default::default()
                                 });
+                                if let (Some((p, b)), Some(at), 3) = (patch.as_ref(), patch_old.as_ref(), what) {
+                                    p.draw(&mut sp, b, at, shadow_dim);
+                                }
                                 sp.set_pipeline(&pipes_all.shadow);
                                 sp.set_bind_group(0, match layer {
                                     0 => &pipes_all.light_bind_group,
