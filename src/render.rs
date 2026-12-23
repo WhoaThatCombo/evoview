@@ -4420,8 +4420,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // the pause menu's picks made while the car was borrowed
                         let mut pause_pending: Vec<crate::pause::Cmd> = Vec::new();
                         pause.tick(dt);
-                        fxst.time += dt;
-                        crate::clouds::advance(dt);
+                        if !crate::bench::held() {
+                            fxst.time += dt;
+                            crate::clouds::advance(dt);
+                        }
                         if clock_run {
                             // 1 game hour per 10 s
                             crate::sky::step(dt as f64 * 6.0);
@@ -5801,6 +5803,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         }
                         if let Some(c) = culler.as_mut() {
                             c.update(&queue, &meshes, view_proj, eye, rh);
+                            if let Some(t) = track.as_ref() {
+                                // EVOVIEW_CUT_ONCE=px: cutouts of a smaller mean radius in one pass
+                                let px = crate::envc::var("EVOVIEW_CUT_ONCE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(25.0);
+                                t.set_once((0..meshes.len()).map(|gi| c.mean_px(gi) < px));
+                                t.set_order(&meshes, crate::envc::var("EVOVIEW_OPAQUE_WHOLE").map_or(true, |v| v != "0"), &|gi| c.near(gi), &|gi| c.fades(gi));
+                            }
                         }
                         // (fxgpu.rs's glow pass draws the emissive batches from
                         // their meshes' own instance buffers)
@@ -7433,9 +7441,15 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     resume_main!("sky");
                                 }
                             }
-                            t.draw_phase(&mut pass, &meshes, *phase, &|i, n| {
-                                culler.as_ref().map_or(n, |c| c.count(i, n))
-                            });
+                            let count = |i: usize, n: u32| culler.as_ref().map_or(n, |c| c.count(i, n));
+                            if split && *phase == Blend::Cutout {
+                                for (k, l) in ["cut depth", "cut shade", "grass depth", "grass shade"].into_iter().enumerate() {
+                                    t.draw_cutout_part(&mut pass, &meshes, &count, k);
+                                    resume_main!(l);
+                                }
+                            } else {
+                                t.draw_phase(&mut pass, &meshes, *phase, &count);
+                            }
                             pass.set_bind_group(0, bind_group, &[]);
                             pass.set_bind_group(2, bone_bg, &[]);
                         }

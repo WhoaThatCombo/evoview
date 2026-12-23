@@ -1265,6 +1265,10 @@ pub struct SkyPano {
     pub cloud_hist: wgpu::TextureView,
     sun: Shared<glam::Vec3>,
     frames: Shared<u32>,
+    /// `pano_turn` of this frame
+    turn: Shared<(bool, u32)>,
+    /// what the clear sky now held was drawn from (`sky_inputs`)
+    sky_from: Shared<Option<([[f32; 4]; 8], [[f32; 4]; 4])>>,
 }
 
 /// A `Cell` the threads recording the frame's passes can share (render.rs
@@ -1289,6 +1293,26 @@ impl<T: Copy> Shared<T> {
 }
 
 pub const PANO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// The cloud panorama on frame `n`: (does it rest?, its own count). It rests
+/// every other frame: its clouds drift a texel or so a second. The count goes
+/// on only when it draws (cloud_frame in track.wgsl): by the frame's number a
+/// texel saw half the steps of the noise it averages, and the clouds' edges
+/// came out dotted. EVOVIEW_PANO_REST=0: drawn every frame, as before.
+fn pano_turn(n: u32) -> (bool, u32) {
+    if crate::envc::var("EVOVIEW_PANO_REST").map_or(false, |v| v == "0") {
+        return (false, n % 4096);
+    }
+    (n % 2 == 1, n / 2 % 4096)
+}
+
+impl FrameUniform {
+    /// Everything fs_sky_atm (track.wgsl sky_physical) reads of the frame.
+    fn sky_inputs(&self) -> ([[f32; 4]; 8], [[f32; 4]; 4]) {
+        let s = &self.sky;
+        ([self.sun, self.sun_color, s[0], s[1], s[2], s[3], self.atm, [self.haze[3], self.atm2[1], self.atm2[3], 0.0]], self.amb)
+    }
+}
 
 impl SkyPano {
     fn new(device: &wgpu::Device) -> SkyPano {
@@ -1332,6 +1356,8 @@ impl SkyPano {
             cloud_hist_tex,
             sun: Shared::new(glam::Vec3::ZERO),
             frames: Shared::new(0),
+            turn: Shared::new((false, 0)),
+            sky_from: Shared::new(None),
         }
     }
 }
@@ -2241,14 +2267,24 @@ struct TrackMat {
     blend: Blend,
     /// MaterialData.windable (extra.w bit 3): drawn into the motion vectors
     wind: bool,
+    /// shade() can drop no pixel of it but by a LOD's dither: no cutout, no
+    /// grass fade, both sides drawn (track.wgsl NO_DISCARD)
+    whole: bool,
 }
 
 pub struct TrackRender {
     opaque: wgpu::RenderPipeline,
+    /// `opaque` for what drops no pixel: compiled without the discards, so a
+    /// hidden pixel is found hidden before it is shaded
+    opaque_whole: wgpu::RenderPipeline,
+    /// the main view's opaque meshes this frame, nearest first: (GPU mesh, a
+    /// placement of it is dithering). Empty: the scene's order, `opaque` for all
+    order: std::sync::Mutex<Vec<(u32, bool)>>,
     cutout: wgpu::RenderPipeline,
     /// the main view's cutouts as a depth prepass and a shading pass at
     /// depth Equal (`cut_prepass`); None = one pass, as the other views
     cut_pre: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    once: std::sync::Mutex<Vec<bool>>,
     /// the grass carpet's depth and shading steps (None: drawn as the other
     /// cutouts)
     carpet_pipes: Option<CarpetPipes>,
@@ -2395,6 +2431,42 @@ struct CarpetLevel {
     dlt: f32,
     /// fraction of tufts kept at this level
     density: f32,
+    /// where the uploaded tufts stand, in rows' order, and the runs of rows
+    /// this frame's view can see (`in_view`)
+    segs: std::sync::Mutex<Vec<CarpetSeg>>,
+    runs: std::sync::Mutex<Vec<(u32, u32)>>,
+}
+
+/// Rows `at..end` of a level, all inside a box.
+#[derive(Clone, Copy)]
+struct CarpetSeg {
+    at: u32,
+    end: u32,
+    lo: glam::Vec3,
+    hi: glam::Vec3,
+}
+
+/// Past a tuft's own place: its blades, the wind and TAA's jitter, metres.
+const TUFT_REACH: f32 = 1.5;
+/// Cells nearer than this are drawn in squares of CARPET_CELL / 4.
+const CARPET_NEAR: f32 = 48.0;
+/// Seen runs with fewer unseen rows than this between them are one draw.
+const RUN_GAP: u32 = 48;
+
+/// The rows of `segs` in view: `planes` (xyz the inward normal, w) of the
+/// view's sides and front.
+fn runs_in_view(segs: &[CarpetSeg], planes: &[glam::Vec4], out: &mut Vec<(u32, u32)>) {
+    out.clear();
+    for s in segs.iter().filter(|s| s.end > s.at) {
+        let (c, h) = ((s.lo + s.hi) * 0.5, (s.hi - s.lo) * 0.5 + glam::Vec3::splat(TUFT_REACH));
+        if planes.iter().any(|p| p.truncate().dot(c) + p.w < -p.truncate().abs().dot(h)) {
+            continue;
+        }
+        match out.last_mut() {
+            Some(r) if s.at <= r.1 + RUN_GAP => r.1 = s.end,
+            _ => out.push((s.at, s.end)),
+        }
+    }
 }
 
 /// A tuft as `CarpetSet::update` walks them: where it stands, and its row.
@@ -2417,6 +2489,8 @@ struct CarpetSet {
     tail: [f32; 4],
     /// the rows of the last upload, per level: the memory is used again
     out_rows: std::sync::Mutex<Vec<Vec<f32>>>,
+    /// 1: a level was full at the last upload
+    full: Shared<u32>,
     last_eye: Shared<Option<glam::Vec3>>,
     /// the lodDistanceScale of the last upload
     last_scale: Shared<f32>,
@@ -2531,6 +2605,8 @@ impl CarpetLevel {
             }),
             cap,
             count: Shared::new(0),
+            segs: Default::default(),
+            runs: Default::default(),
             draws,
             near,
             dlt,
@@ -2587,7 +2663,8 @@ impl CarpetSet {
         if crate::envc::var_os("EVOVIEW_CARPET_LOG").is_some() {
             let mut top: Vec<(&(i32, i32), usize)> = cells.iter().map(|(k, v)| (k, v.len())).collect();
             top.sort_by(|a, b| b.1.cmp(&a.1));
-            println!("CARPET set {} tufts {} out {:.0} dlo {:.0}; densest cells (x, y, z, n): {:?}", m.name, m.xforms.len(),
+            println!("CARPET set {} tufts {} level tris {:?} near {:?} density {:?} out {:.0} dlo {:.0}; densest cells (x, y, z, n): {:?}", m.name, m.xforms.len(),
+                     lv.iter().map(|l| l.draws.iter().map(|d| d.1 / 3).sum::<u32>()).collect::<Vec<_>>(), lv.iter().map(|l| l.near).collect::<Vec<_>>(), lv.iter().map(|l| l.density).collect::<Vec<_>>(),
                      m.lod_fade[2], m.lod_fade[3],
                      top.iter().take(6).map(|(k, n)| ((k.0 as f32 + 0.5) * CARPET_CELL, cell_y[k], (k.1 as f32 + 0.5) * CARPET_CELL, *n))
                          .collect::<Vec<_>>());
@@ -2600,6 +2677,7 @@ impl CarpetSet {
             rows,
             tail,
             out_rows: Default::default(),
+            full: Shared::new(0),
             last_eye: Shared::new(None),
             last_scale: Shared::new(0.0),
             last_fwd: Shared::new(None),
@@ -2695,6 +2773,18 @@ impl CarpetSet {
         }
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         let nl = self.levels.len();
+        // The near cells nearest first; the others by bearing, so what a view
+        // sees of them is a run or two of rows. (Nearest first throughout
+        // where a level has been full: what is left out is then the farthest.)
+        if self.full.get() == 0 {
+            let far = near.partition_point(|c| c.0 < CARPET_NEAR);
+            near[far..].sort_by_cached_key(|(d, v)| {
+                let q = v[0].p - eye;
+                (((q.x.atan2(q.z) + std::f32::consts::PI) * 12.0) as u32, (*d * 16.0) as u32)
+            });
+        }
+        let mut segs: Vec<Vec<CarpetSeg>> = vec![Vec::with_capacity(near.len()); nl];
+        let mut square: Vec<(u32, &Tuft)> = Vec::new();
         let mut data = self.out_rows.lock().unwrap_or_else(|e| e.into_inner());
         data.resize_with(nl, Vec::new);
         data.iter_mut().for_each(Vec::clear);
@@ -2707,10 +2797,24 @@ impl CarpetSet {
             let lo = (dc - CARPET_CELL).max(0.0);
             let first = sw.iter().rposition(|&w| w <= lo).unwrap_or(0).saturating_sub(1);
             let keep = self.levels[first..].iter().map(|l| l.density).fold(0.0f32, f32::max);
-            for t in v {
+            // (a near cell square by square: half of it is often behind)
+            square.clear();
+            let (cell, quarter) = (dc < CARPET_NEAR, CARPET_CELL / 4.0);
+            square.extend(v.iter().take_while(|t| tuft_hash(t.k) < keep).map(|t| {
+                let q = |x: f32| (x.rem_euclid(CARPET_CELL) / quarter) as u32;
+                (if cell { q(t.p.x) * 4 + q(t.p.z) } else { 0 }, t)
+            }));
+            if cell {
+                square.sort_by_key(|s| s.0);
+            }
+            let mut at = u32::MAX;
+            for &(sq, t) in &square {
                 let k = t.k;
-                if tuft_hash(k) >= keep {
-                    break;
+                if sq != at {
+                    at = sq;
+                    for (l, s) in segs.iter_mut().enumerate() {
+                        s.push(CarpetSeg { at: n[l], end: n[l], lo: glam::Vec3::splat(f32::MAX), hi: glam::Vec3::splat(f32::MIN) });
+                    }
                 }
                 let d2 = t.p.distance_squared(eye);
                 if d2 > r2 {
@@ -2739,6 +2843,9 @@ impl CarpetSet {
                     data[li].extend_from_slice(&self.tail);
                     data[li][at + 3] = 1.0 - (cov.min(1.0) * 63.0).floor() / 63.0;
                     n[li] += 1;
+                    if let Some(s) = segs[li].last_mut() {
+                        (s.end, s.lo, s.hi) = (n[li], s.lo.min(t.p), s.hi.max(t.p));
+                    }
                 };
                 put(lvl, 1.0);
                 if let Some(nx) = self.levels.get(lvl + 1) {
@@ -2752,11 +2859,17 @@ impl CarpetSet {
                 }
             }
         }
-        for (i, l) in self.levels.iter().enumerate() {
+        let full = self.levels.iter().zip(&n).any(|(l, &n)| n as f32 >= l.cap as f32 * if self.full.get() > 0 { 0.8 } else { 1.0 });
+        self.full.set(full as u32);
+        for ((i, l), s) in self.levels.iter().enumerate().zip(segs) {
+            *l.segs.lock().unwrap_or_else(|e| e.into_inner()) = s;
             if n[i] > 0 {
                 queue.write_buffer(&l.instances, 0, bytemuck::cast_slice(&data[i]));
             }
             l.count.set(n[i]);
+        }
+        if crate::bench::held() && crate::envc::var_os("EVOVIEW_TRI_DUMP").is_some() {
+            println!("TRIC {:?} runs {:?} tris {:?}", n, self.levels.iter().map(|l| l.runs.lock().map_or((0, 0), |r| (r.len(), r.iter().map(|r| r.1 - r.0).sum()))).collect::<Vec<_>>(), self.levels.iter().map(|l| l.draws.iter().map(|d| d.1 / 3).sum::<u32>()).collect::<Vec<_>>());
         }
         // EVOVIEW_CARPET_LOG=1: each re-sort's reach and tufts per level
         if crate::envc::var_os("EVOVIEW_CARPET_LOG").is_some() {
@@ -3650,7 +3763,8 @@ impl TrackRender {
                     match blend { Blend::Opaque => "opaque", Blend::Cutout => "cutout", Blend::Alpha => "alpha", _ => "glass" },
                     m.shader.as_deref().unwrap_or("?"));
             }
-            mats.push(Some(TrackMat { group, blend, wind: (u.extra[3] as u32 & 8) != 0 }));
+            let whole = blend == Blend::Opaque && u.surf[3] <= 0.0 && u.flags[3] <= 0.5 && (u.extra[3] + 0.5) as u32 & 48 == 0;
+            mats.push(Some(TrackMat { group, blend, wind: (u.extra[3] as u32 & 8) != 0, whole }));
         }
         crate::perf::vram_note("track: material loop + carpet");
         if crate::envc::var_os("EVOVIEW_VRAM_LOG").is_some() {
@@ -3813,6 +3927,7 @@ impl TrackRender {
         let make = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>|
             make_cmp(label, blend, depth_write, a2c, ssr, wgpu::CompareFunction::Less);
         let opaque = || make("track opaque", None, true, false, Some(true));
+        let opaque_whole = || make_ep("track opaque (no discard)", None, true, false, Some(true), wgpu::CompareFunction::Less, true, "vs_main");
         // Alpha-to-coverage on cutouts under MSAA: leaf and grass edges get
         // sub-pixel coverage instead of a hard, shimmering discard.
         let cutout = || make("track cutout", None, true, true, Some(true));
@@ -4008,10 +4123,10 @@ impl TrackRender {
             || make_sky(false),
         );
         let views = crate::ssr::active();
-        let (carpet_pipes, cut_pre, mv_pipes, [opaque, cutout, blended, sky], view_pipes) = std::thread::scope(|s| {
+        let (carpet_pipes, cut_pre, mv_pipes, [opaque, opaque_whole, cutout, blended, sky], view_pipes) = std::thread::scope(|s| {
             let (a, b, c) = (s.spawn(&carpet_pipes), s.spawn(&cut_pre), s.spawn(&mv_pipes));
             let v = s.spawn(|| views.then(|| crate::render::side_by_side([&v_opaque, &v_cutout, &v_blended, &v_sky])));
-            let main = crate::render::side_by_side([&opaque, &cutout, &blended, &sky]);
+            let main = crate::render::side_by_side([&opaque, &opaque_whole, &cutout, &blended, &sky]);
             (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), main, v.join().unwrap())
         });
 
@@ -4209,8 +4324,11 @@ impl TrackRender {
             .unwrap_or_default();
         Some(TrackRender {
             opaque,
+            opaque_whole,
+            order: Default::default(),
             cutout,
             cut_pre,
+            once: Default::default(),
             carpet_pipes,
             blended,
             sky,
@@ -4607,8 +4725,14 @@ impl TrackRender {
                 let d = if timed { crate::sky::now().sun } else { self.sun_dir };
                 crate::skyamb::rows(d, crate::rain::cover())
             },
-            // (its curve holds one value all night: in the atlas already)
-            amb_night: [if timed { sky[3][3] / crate::skyamb::NIGHT_MULT } else { 0.0 }, 0.0, 0.0, 0.0],
+            // (x: its curve holds one value all night: in the atlas already;
+            // w: the cloud panorama's own count, cloud_frame)
+            amb_night: [if timed { sky[3][3] / crate::skyamb::NIGHT_MULT } else { 0.0 }, 0.0, 0.0, {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let t = pano_turn(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                self.pano.turn.set(t);
+                t.1 as f32
+            }],
             high_sun: if timed {
                 [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(crate::sky::now().sun, m, crate::rain::cover()))
             } else {
@@ -4657,6 +4781,18 @@ impl TrackRender {
                 c.update(queue, eye, radius, s, view);
             }
         });
+        // what of it this very view sees (EVOVIEW_CARPET_RUNS=0: all of it)
+        let whole = crate::envc::var("EVOVIEW_CARPET_RUNS").map_or(false, |v| v == "0");
+        let r = [view_proj.row(0), view_proj.row(1), view_proj.row(2), view_proj.row(3)];
+        let planes = [r[3] + r[0], r[3] - r[0], r[3] + r[1], r[3] - r[1], r[3]];
+        for l in self.carpet.iter().flat_map(|c| &c.levels) {
+            let mut runs = l.runs.lock().unwrap_or_else(|e| e.into_inner());
+            if whole {
+                *runs = vec![(0, l.count.get())];
+            } else {
+                runs_in_view(&l.segs.lock().unwrap_or_else(|e| e.into_inner()), &planes, &mut runs);
+            }
+        }
     }
 
     /// The sun's light (lux / 20000) and the open sky's radiance straight up:
@@ -4765,6 +4901,57 @@ impl TrackRender {
         inst: &dyn Fn(usize) -> Option<&'a wgpu::Buffer>,
         view: usize,
     ) {
+        self.draw_phase_part(pass, meshes, phase, count, inst, view, None);
+    }
+
+    /// The main view's opaque scenery nearest first (`near`, metres), `fades`:
+    /// does a placement of the mesh dither? `on` false: in the scene's order
+    /// through one pipeline, as the other views (EVOVIEW_OPAQUE_WHOLE=0).
+    pub fn set_order(&self, meshes: &[crate::render::GpuMesh], on: bool, near: &dyn Fn(usize) -> f32, fades: &dyn Fn(usize) -> bool) {
+        let mut o = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        o.clear();
+        if on {
+            let mut v: Vec<(f32, u32)> = self.phase_meshes(meshes).phase[phase_index(Blend::Opaque)].iter().map(|&gi| (near(gi as usize), gi)).collect();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            o.extend(v.into_iter().map(|(_, gi)| (gi, fades(gi as usize))));
+        }
+    }
+
+    /// The main view's cutouts that are drawn in one pass, by mesh: small ones
+    /// (far trees and bushes, a fence down the road), whose depth pass costs
+    /// its triangles again and saves next to no shading.
+    /// (Not the grass carpet: its far levels in one pass cost 0.7 ms more
+    /// shading for the 0.4 ms of depth pass saved.)
+    pub fn set_once(&self, once: impl Iterator<Item = bool>) {
+        let mut o = self.once.lock().unwrap_or_else(|e| e.into_inner());
+        o.clear();
+        o.extend(once);
+    }
+
+    /// One step of the main view's cutouts, for the bench's split of the main
+    /// pass (`CUT_PARTS`): 0 the scenery's depth, 1 its shading, 2 / 3 the
+    /// grass carpet's.
+    pub fn draw_cutout_part<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        meshes: &'a [crate::render::GpuMesh],
+        count: &dyn Fn(usize, u32) -> u32,
+        part: usize,
+    ) {
+        self.draw_phase_part(pass, meshes, Blend::Cutout, count, &|_| None, 0, Some(part));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_phase_part<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        meshes: &'a [crate::render::GpuMesh],
+        phase: Blend,
+        count: &dyn Fn(usize, u32) -> u32,
+        inst: &dyn Fn(usize) -> Option<&'a wgpu::Buffer>,
+        view: usize,
+        part: Option<usize>,
+    ) {
         let vp = self.view_pipes.as_ref().filter(|_| view != 0);
         let pipe = match phase {
             Blend::Opaque => vp.map_or(&self.opaque, |p| &p[0]),
@@ -4783,16 +4970,25 @@ impl TrackRender {
             Some((pre, eq)) => [Some(pre), Some(eq)],
             None => [Some(pipe), None],
         };
-        for pipe in steps.into_iter().flatten() {
+        // the main view's opaque scenery: nearest first, and without discards
+        // what has none (`set_order`)
+        let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let sorted = view == 0 && phase == Blend::Opaque && !order.is_empty();
+        let steps = if sorted { [Some(&self.opaque_whole), Some(pipe)] } else { steps };
+        // which cutouts go in one pass after all (`set_once`)
+        let once = self.once.lock().unwrap_or_else(|e| e.into_inner());
+        let one = |gi: usize| two.is_some() && once.get(gi).copied().unwrap_or(false);
+        let last: Option<&wgpu::RenderPipeline> = two.map(|_| pipe);
+        for (step, pipe) in steps.into_iter().chain([last]).enumerate().filter_map(|(i, p)| Some((i, p?))) {
         let mut set = false;
         let mut last_group = usize::MAX;
         let mut geo: *const wgpu::Buffer = std::ptr::null();
-        for &gi in &lists.phase[phase_index(phase)] {
-            let gi = gi as usize;
+        let list = if part.map_or(true, |p| p == step.min(1)) && !sorted { &lists.phase[phase_index(phase)][..] } else { &[][..] };
+        for (gi, fades) in list.iter().map(|&gi| (gi as usize, true)).chain(order.iter().filter(|_| sorted).map(|o| (o.0 as usize, o.1))) {
             let m = &meshes[gi];
             let Some(extra) = m.extra.as_ref() else { continue };
             // (the pipelines take the mesh's vertex one way or the other)
-            if m.split.is_some() != split {
+            if m.split.is_some() != split || one(gi) != (step == 2) {
                 continue;
             }
             let n = count(gi, m.instance_count);
@@ -4805,6 +5001,9 @@ impl TrackRender {
                     continue;
                 }
                 let Some(tm) = self.mats[mi].as_ref() else { continue };
+                if sorted && (tm.whole && !fades) != (step == 0) {
+                    continue;
+                }
                 if !set {
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, self.view_bg(view), &[]);
@@ -4845,11 +5044,14 @@ impl TrackRender {
                 Some(c) => [&c.depth, &c.shade],
                 None => [pipe, pipe],
             };
-            for cp in carpet_steps.into_iter().take(if own.is_some() { 2 } else { 1 }) {
+            for (cs, cp) in carpet_steps.into_iter().take(if own.is_some() { 2 } else { 1 }).enumerate() {
+                if part.map_or(false, |p| p != 2 + cs) {
+                    continue;
+                }
                 let mut set = false;
                 for l in self.carpet.iter().flat_map(|c| c.levels.iter()) {
-                    let n = l.count.get();
-                    if n == 0 {
+                    let runs = l.runs.lock().unwrap_or_else(|e| e.into_inner());
+                    if l.count.get() == 0 || runs.is_empty() {
                         continue;
                     }
                     let mut bound = false;
@@ -4874,9 +5076,11 @@ impl TrackRender {
                             bound = true;
                         }
                         pass.set_bind_group(1, &tm.group, &[]);
-                        pass.draw_indexed(start..start + cnt, 0, 0..n);
-                        n_draws += 1;
-                        n_tris += cnt as u64 / 3 * n as u64;
+                        for &(a, b) in runs.iter() {
+                            pass.draw_indexed(start..start + cnt, 0, a..b);
+                            n_draws += 1;
+                            n_tris += cnt as u64 / 3 * (b - a) as u64;
+                        }
                     }
                 }
             }
@@ -4918,7 +5122,17 @@ impl TrackRender {
             (&self.atm_pipe, &pn.sky_view, &pn.sky, &pn.sky_hist_tex, pn.sky_w, pn.sky_h, wgpu::LoadOp::Clear(wgpu::Color::BLACK)),
             (&self.pano_pipe, &pn.cloud_view, &pn.cloud, &pn.cloud_hist_tex, pn.w, pn.h, wgpu::LoadOp::Load),
         ];
+        // The clear sky again only when something it is made of has changed (the
+        // sun, the rain's cover): 0.25 ms a frame for the same picture.
+        // EVOVIEW_SKY_KEEP=0: every frame.
+        let from = self.last_frame.get().map(|u| u.sky_inputs());
+        let kept = pn.sky_from.replace(from) == from && from.is_some()
+            && crate::envc::var("EVOVIEW_SKY_KEEP").map_or(true, |v| v != "0");
+        let rests = self.last_frame.get().map_or(false, |u| u.atm2[0] < 1.0 && pn.turn.get().0);
         for (k, (pipe, view, a, b, w, h, load)) in passes.into_iter().enumerate() {
+            if k == 0 && kept || k == 1 && rests {
+                continue;
+            }
             {
                 let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("sky pano"),
@@ -5022,6 +5236,13 @@ mod tests {
             params: params.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             colors: colors.iter().map(|(k, v)| (k.to_string(), v.to_vec())).collect(),
         }
+    }
+
+    #[test]
+    fn a_resting_panorama_misses_no_step() {
+        // the counts it is drawn with are every number in turn, as before
+        let drawn: Vec<u32> = (0..256).map(pano_turn).filter(|t| !t.0).map(|t| t.1).collect();
+        assert_eq!(drawn, (0..128).collect::<Vec<_>>());
     }
 
     #[test]
@@ -5129,5 +5350,37 @@ mod tests {
         // a road without the settings keeps evoview's own rule
         let (u, _) = TrackMatUniform::from_entry(&mat("DynamicTrack", &[], &[]), &s, false);
         assert_eq!((u.dmask[2], u.wind), (-1.0, [[0.0; 4]; 3]));
+    }
+}
+
+#[cfg(test)]
+mod carpet_tests {
+    use super::*;
+
+    #[test]
+    fn runs_hold_all_that_is_in_view() {
+        // squares of 4 m in a ring round the eye, in bearing order
+        let mut segs = Vec::new();
+        for k in 0..360u32 {
+            let a = (k as f32).to_radians();
+            let c = glam::Vec3::new(a.sin(), 0.0, a.cos()) * (10.0 + (k * 7 % 90) as f32);
+            segs.push(CarpetSeg { at: k * 100, end: k * 100 + if k % 5 == 0 { 0 } else { 100 }, lo: c - glam::Vec3::new(2.0, 0.1, 2.0), hi: c + glam::Vec3::new(2.0, 0.1, 2.0) });
+        }
+        let vp = glam::Mat4::perspective_infinite_rh(1.0, 2.4, 0.1) * glam::Mat4::look_to_rh(glam::Vec3::Y, glam::Vec3::Z, glam::Vec3::Y);
+        let r = [vp.row(0), vp.row(1), vp.row(2), vp.row(3)];
+        let mut runs = Vec::new();
+        runs_in_view(&segs, &[r[3] + r[0], r[3] - r[0], r[3] + r[1], r[3] - r[1], r[3]], &mut runs);
+        let drawn: u32 = runs.iter().map(|r| r.1 - r.0).sum();
+        assert!(drawn > 5_000 && drawn < 18_000, "{drawn}");
+        for s in segs.iter().filter(|s| s.end > s.at) {
+            // every corner on screen is in a run
+            for k in 0..8 {
+                let p = glam::Vec3::select(glam::BVec3::new(k & 1 > 0, k & 2 > 0, k & 4 > 0), s.lo, s.hi);
+                let q = vp * p.extend(1.0);
+                if q.w > 0.0 && q.x.abs() < q.w && q.y.abs() < q.w {
+                    assert!(runs.iter().any(|r| r.0 <= s.at && r.1 >= s.end));
+                }
+            }
+        }
     }
 }

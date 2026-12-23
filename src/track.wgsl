@@ -959,6 +959,13 @@ fn fs_sky_atm(in: SkyOut) -> @location(0) vec4<f32> {
     return vec4<f32>(sky_physical(pano_dir(uv)), 1.0);
 }
 
+/// The number of the clouds' noise and of the texels due: with the panorama
+/// the times it has been drawn (it rests every other frame, track.rs), so a
+/// texel sees every step of the noise; else the frame's.
+fn cloud_frame() -> u32 {
+    return u32(select(frame.haze2.w, frame.amb_night.w, frame.atm.w > 0.5));
+}
+
 /// One texel of the cloud panorama: the deck marched with this frame's
 /// jitter and averaged into what the texel held. A quarter of the texels a
 /// frame (one of each 2x2), all of them on a fresh start.
@@ -975,7 +982,7 @@ fn fs_sky_pano(in: SkyOut) -> @location(0) vec4<f32> {
     // there; the deck drifts a texel or so a second.
     let cv = frame.view_proj * vec4<f32>(frame.eye.xyz + dir * 1000.0, 1.0);
     let seen = PANO_VIEW_ALL || (cv.w > 0.0 && all(abs(cv.xy) < vec2<f32>(1.6 * cv.w)));
-    let f = u32(frame.haze2.w);
+    let f = cloud_frame();
     let q4 = vec2<u32>(in.clip.xy) & vec2<u32>(3u);
     let due = select(q4.x + 4u * q4.y == (f & 15u), q.x + 2u * q.y == (f & 3u), seen);
     // ⚠ not discard: naga's discard demotes to a helper that still runs
@@ -2781,11 +2788,11 @@ fn clouds(d: vec3<f32>, px: vec2<f32>, steps_in: i32) -> vec4<f32> {
     // golden-ratio shift of the SAME pattern kept IGN's half-step between
     // horizontal neighbours every frame, so TAA's residual was a fixed
     // checkerboard on every cloud edge. EVOVIEW_CLOUD_NOISE=1 brings it back.
-    var jit = dither(px + 5.588238 * f32(u32(frame.haze2.w) & 63u));
+    var jit = dither(px + 5.588238 * f32(cloud_frame() & 63u));
     if (mode > 1.5) {
         // 2: white noise per pixel and frame - DLSS keeps IGN's lattice as
         // a checker on cloud edges at 0.667 scale (the default under DLSS)
-        let h = vec2<f32>(px) + vec2<f32>(17.13, 3.71) * f32(u32(frame.haze2.w) & 1023u);
+        let h = vec2<f32>(px) + vec2<f32>(17.13, 3.71) * f32(cloud_frame() & 1023u);
         jit = fract(sin(dot(h, vec2<f32>(12.9898, 78.233))) * 43758.5453);
     } else if (mode > 0.5) {
         jit = fract(dither(px) + frame.haze2.z);

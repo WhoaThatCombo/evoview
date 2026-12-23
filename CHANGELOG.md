@@ -63,6 +63,59 @@
 - The sweep counts a car whose script steers all four wheels as cornering
   when it goes sideways: the T-180s hold 2.2 g.
 
+### The clouds are drawn every other frame
+
+`src/track.rs`, `src/track.wgsl`.
+
+- Their panorama was gone over every frame for a deck that drifts a texel or
+  so a second: 0.47 ms less a frame. Its noise counts the frames it is drawn
+  in, so the clouds are as smooth as before. EVOVIEW_PANO_REST=0: every frame.
+
+### Hidden scenery is found hidden before it is shaded
+
+`src/track.rs`, `src/cull.rs`, `src/render.rs`.
+
+- The scenery's shader can drop pixels, for leaves and fades, so the GPU could
+  not trust its depth beforehand - for walls and roads either. What never
+  drops one has a pipeline without it now, nearest first: 0.15 ms.
+- Trees and bushes under 25 pixels are drawn once, not once for depth and once
+  for colour: 0.24 ms.
+
+### Mirrors leave out specks a kilometre away
+
+`src/cull.rs`.
+
+- The rear-view camera drew 4 M triangles, more than the main view, most of
+  them guard rails and houses behind the next hill. What is over 1 km off and
+  could cover only a few pixels of a mirror (by its surface, not by the sphere
+  round it) is left out there and in the car's reflections: 2.5 ms less at the
+  same spot, no difference to see over a drive. EVOVIEW_VIEW_FAR=m sets the
+  distance (the game's own mirror view distance is 200 m on Medium).
+
+### Grass off the screen is no longer drawn
+
+`src/track.rs`.
+
+- The carpet holds the grass some way round the view, so it need not be sorted
+  at every turn of the head; all of it went through the GPU, twice. Each frame
+  now draws the runs of it in view: 1.0 ms less at 3440x1440 where the
+  Nurburgring's grass is thickest.
+
+### The clear sky is drawn when it changes
+
+`src/track.rs`.
+
+- Its panorama was made again every frame from the same sun: 0.29 ms of GPU.
+
+### `--bench` can hold one frame
+
+`src/bench.rs`, `src/pause.rs`, `src/render.rs`.
+
+- EVOVIEW_BENCH_HOLD=N stands the world still at frame N and times that frame;
+  EVOVIEW_BENCH_AB=KEY=value takes a switch in and out meanwhile and prints
+  the gain pass by pass; EVOVIEW_BENCH_FRAMES=N ends a drive at a frame.
+- EVOVIEW_BENCH_SPLIT tells trees from grass, depth from shading.
+
 ### The first start compiles its shaders side by side
 
 `src/render.rs`, `src/track.rs`.
