@@ -68,6 +68,9 @@ pub fn script_emitters(fx: &mut CarFx, smokes: &[crate::carfx::SmokeDef]) {
         material: ParticleMat { additive: true, jet: true, emissive: 1.0 / crate::fxgpu::FLAME_GAIN, depth_fade: 0.1, ..mat.clone() },
         ..Default::default()
     });
+    // EVOVIEW_SCRIPT_SMOKE=k: that much thicker (the T-180s ask for a sixth of
+    // CSP's own default: a haze one hardly sees)
+    let thick = crate::envc::var("EVOVIEW_SCRIPT_SMOKE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).max(0.0);
     for (i, s) in smokes.iter().enumerate() {
         let life = s.life.clamp(0.1, 30.0);
         let size = s.size.clamp(0.01, 10.0);
@@ -78,7 +81,7 @@ pub fn script_emitters(fx: &mut CarFx, smokes: &[crate::carfx::SmokeDef]) {
             scale: [size, size * 1.3],
             roll_speed: [-20.0, 20.0],
             axis_spread: 0.08 * s.spread.clamp(0.0, 10.0),
-            alpha: [(s.alpha * s.thickness).clamp(0.001, 1.0); 2],
+            alpha: [(s.alpha * s.thickness * thick).clamp(0.001, 1.0); 2],
             // ⚠ CSP's numbers have no unit: a growK of 1 as 10 cm more a second
             scale_life: CurveParam { enable: true, end_range: [size + 0.1 * s.grow.clamp(0.0, 20.0) * life; 2], absolute: true, ..Default::default() },
             alpha_life: CurveParam { enable: true, curve: vec![Curve(vec![(0.0, if s.fade_in { 0.0 } else { 1.0 }), (0.04, 1.0), (1.0, 0.0)])], ..Default::default() },
@@ -165,6 +168,18 @@ pub fn jets_light(jets: &[Jet]) -> Option<[[f32; 4]; 2]> {
 
 const JET_ROAD: f32 = 1.5;
 
+/// As `jets_light` for exhaust sprites.
+pub fn sprites_light(s: &[(usize, Instance)]) -> Option<[[f32; 4]; 2]> {
+    let n = s.len() as f32;
+    let (mut p, mut c) = (glam::Vec3::ZERO, glam::Vec3::ZERO);
+    for (_, i) in s {
+        p += glam::Vec3::from_slice(&i.pos_size[..3]) / n.max(1.0);
+        // (its light goes with its area; a jet's nozzle is ~0.2 m)
+        c += glam::Vec3::from_slice(&i.tint[..3]) * (i.pos_size[3] / 0.2).powi(2) * 0.02;
+    }
+    (n > 0.0).then_some([[p.x, p.y, p.z, 1.0], [c.x, c.y, c.z, 1.0]])
+}
+
 /// ⚠ A flame's light per unit of amount, in the lamps' units (lights.rs: a lit
 /// brake lamp ~30), by eye.
 const JET_LIGHT: f32 = 16.0;
@@ -232,6 +247,8 @@ pub struct Sim {
     /// the player's jets this frame, and the smoke its script lets go: (def,
     /// place, velocity in the world, how much)
     pub jets: Vec<Jet>,
+    /// an AC1 car's exhaust flames this frame (ac1/flames.rs): (def, sprite)
+    pub sprites: Vec<(usize, Instance)>,
     pub script_smoke: Vec<(usize, glam::Vec3, glam::Vec3, f32)>,
     script_carry: f32,
     /// per jet: how many puffs have gone down it
@@ -248,7 +265,7 @@ impl Default for Sim {
     fn default() -> Self {
         Self { parts: Vec::new(), carry: Vec::new(), rng: 0x9E3779B97F4A7C15, bursts: Vec::new(),
                last_backfire_age: -1.0, prev_throttle: Vec::new(), cars: Vec::new(),
-               jets: Vec::new(), script_smoke: Vec::new(), script_carry: 0.0, jet_flow: Vec::new(),
+               jets: Vec::new(), sprites: Vec::new(), script_smoke: Vec::new(), script_carry: 0.0, jet_flow: Vec::new(),
                counts: Vec::new(), more: 1.0 }
     }
 }
@@ -594,6 +611,9 @@ impl Sim {
     /// Live particles of emitter def `di`, back to front from `eye`.
     pub fn instances(&self, fx: &CarFx, di: usize, eye: [f32; 3]) -> Vec<Instance> {
         let def = &fx.emitter_defs[di];
+        if def.material.jet && def.path != JET_DEF {
+            return self.sprites.iter().filter(|s| s.0 == di).map(|s| s.1).collect();
+        }
         if def.material.jet {
             let mut v = Vec::new();
             for (j, f) in self.jets.iter().zip(&self.jet_flow) {

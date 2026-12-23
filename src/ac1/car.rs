@@ -679,6 +679,12 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
     if let Some(s) = skin.as_ref() {
         texs.add_folder(s);
     }
+    // the exhaust flames' sprites (flames.rs), after the car's own files
+    let mut flames = super::flames::Flames::read(dir);
+    if let Some(f) = flames.as_mut() {
+        f.pitch = pitch.to_radians();
+        texs.add_folder(&dir.join("texture/flames"));
+    }
     let wanted: Vec<String> = {
         let mut w: Vec<String> = used_mats.iter()
             .filter_map(|&m| k.materials.get(m as usize))
@@ -688,6 +694,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             w.extend(drv_mats.iter().filter_map(|&m| d.kn5.materials.get(m as usize))
                 .flat_map(|m| m.textures.iter().map(|t| t.texture.display().to_lowercase())));
         }
+        w.extend(flames.iter().flat_map(|f| f.textures.iter().flatten().cloned()));
         w.sort();
         w.dedup();
         w
@@ -868,6 +875,11 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
         println!("ac1 car {folder}: {} LED(s) / bar step(s) ({} shown only while on)", leds.len(), leds.iter().filter(|l| l.hides()).count());
     }
     fx.ac1_leds = leds;
+    if let Some(mut f) = flames {
+        f.defs(&mut fx.emitter_defs, &|n| texs.by_name.get(n).copied());
+        println!("ac1 car {folder}: {} exhaust flame(s)", f.pipes());
+        fx.flames = Some(f);
+    }
     if let Some((s, c)) = script {
         crate::particles::script_emitters(&mut fx, &c.smokes);
         fx.script = Some(s);

@@ -541,8 +541,11 @@ pub struct ParticleMat {
     pub depth_fade: f32,
     /// the game's Smoke shader (0353f8c0 / 034b88f0): its own numbers
     pub smoke: Option<SmokeLook>,
-    /// a jet's flame, drawn without a texture (fx.wgsl jet_puff)
+    /// a flame lit as a lamp is: a jet's, drawn without a texture (fx.wgsl
+    /// jet_puff), or an AC1 exhaust's sprite
     pub jet: bool,
+    /// its texture's brightness alone, not its colour
+    pub grey: bool,
 }
 
 /// What the game's Smoke shader reads of its material (tyre smoke, dust, the
@@ -1122,6 +1125,8 @@ pub struct CarFx {
     pub dash: Vec<crate::dash::Page>,
     /// an AC1 car's LEDs (ac1/instruments.rs), by Class::Ac1Led index
     pub ac1_leds: Vec<crate::ac1::instruments::LedDef>,
+    /// an AC1 car's exhaust flames (ac1/flames.rs)
+    pub flames: Option<crate::ac1::flames::Flames>,
     /// an AC1 car's CSP graphics script (carfx.rs)
     pub script: Option<std::sync::Arc<crate::carfx::Source>>,
     /// what could not be resolved, for --check

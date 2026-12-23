@@ -2870,6 +2870,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     };
 
     let mut jet_light: Option<[[f32; 4]; 2]> = None;
+    // an AC1 car's exhaust flames (ac1/flames.rs); EVOVIEW_FLAME_TEST=1: a
+    // backfire a second
+    let mut car_flames = opts.track_drive.as_ref().and(car.fx.as_ref()).and_then(|f| f.flames.clone()).map(crate::ac1::flames::Burning::new);
+    let mut flame_test = crate::envc::var_os("EVOVIEW_FLAME_TEST").map(|_| 0.0f32);
 
     let mut dragging = false;
     let mut last_pos: Option<(f64, f64)> = None;
@@ -5310,6 +5314,21 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     }
                                 }
                             }
+                            if let (Some(b2), Some((rc, _)), false) = (car_flames.as_mut(), td.rig.as_ref(), pause.freezes()) {
+                                let lim = rc.limiter_rpm();
+                                if let Some(t) = flame_test.as_mut() {
+                                    *t += dt;
+                                    if *t > 1.0 {
+                                        *t = 0.0;
+                                        b2.full();
+                                    }
+                                }
+                                b2.step(&crate::ac1::flames::Drive { gas: rc.thr, rpm: rc.rpm, gear: rc.gear, limiter: lim > 0.0 && rc.rpm >= lim - 1.0, boost: rc.turbo_boost }, dt);
+                                fxg.sim.sprites = b2.sprites(b);
+                                if jet_light.is_none() || car_gfx.is_none() {
+                                    jet_light = crate::particles::sprites_light(&fxg.sim.sprites);
+                                }
+                            }
                             fxg.sim.cars = vec![cin];
                             fxg.sim.cars.extend(ai_smokers);
                             let row = |m: glam::Mat4| -> Vec<f32> {
@@ -5938,7 +5957,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             crate::lights::head_beams(car_fx.as_deref(), &fxst, m, &mut b[..2 * crate::track::PLAYER_BEAMS]);
                             // the jet lights the road behind it (the last beam:
                             // free roam's farthest traffic car goes without)
-                            if car_gfx.is_some() {
+                            if car_gfx.is_some() || car_flames.is_some() {
                                 let n = b.len();
                                 if jet_light.is_some() || b[n - 1][3] > 0.5 {
                                     b[n - 2..].copy_from_slice(&jet_light.unwrap_or_default());

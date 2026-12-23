@@ -180,7 +180,7 @@ fn smooth(v: &mut f32, to: f32, rate: f32, dt: f32) {
 /// its most, and comes under MAXGAS of it between MINRPM and MAXRPM; at most
 /// one a second. (BackfireParams; MAXGAS at least 0.3.)
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Backfire {
+pub(crate) struct Backfire {
     max_gas: f32,
     min_rpm: f32,
     max_rpm: f32,
@@ -191,14 +191,14 @@ struct Backfire {
 }
 
 impl Backfire {
-    fn read(ini: &Ini) -> Option<Backfire> {
+    pub(crate) fn read(ini: &Ini) -> Option<Backfire> {
         let f = |k: &str| ini.f32("BACKFIRE", k);
         Some(Backfire { max_gas: f("MAXGAS")?.max(0.3), min_rpm: f("MINRPM")?, max_rpm: f("MAXRPM")?, trigger_gas: f("TRIGGERGAS")?, ..Default::default() })
     }
 
     /// (AC1 skips a pedal at exactly 0, which its analog pedals pass on the
     /// way; a key's never is anywhere else.)
-    fn step(&mut self, gas: f32, rpm: f32, dt: f32) -> bool {
+    pub(crate) fn step(&mut self, gas: f32, rpm: f32, dt: f32) -> bool {
         self.since += dt;
         self.most = self.most.max(gas);
         self.ready |= gas > 0.0 && gas >= self.most * self.trigger_gas;
@@ -248,7 +248,20 @@ pub struct Kit {
     /// engine.ini: the turbos' MAX_BOOST summed, the blow-off's threshold
     max_boost: f32,
     bov_at: f32,
+    /// CSP's [AUDIO_VOLUME]: x an event's volume (143 of the cars here set it)
+    gains: HashMap<String, f32>,
 }
+
+/// [AUDIO_VOLUME] of an ext_config.ini, by event name.
+fn gains(ini: &Ini) -> HashMap<String, f32> {
+    EVENTS.iter().filter_map(|e| {
+        let k = e.to_uppercase().replace("TRACTIONCONTROL", "TRACTION_CONTROL");
+        Some((e.to_string(), ini.f32("AUDIO_VOLUME", &k)?.clamp(0.0, 10.0)))
+    }).collect()
+}
+
+const EVENTS: [&str; 19] = ["engine_ext", "engine_int", "gear_ext", "gear_int", "backfire_ext", "backfire_int", "tractioncontrol_ext", "tractioncontrol_int",
+    "limiter", "turbo", "transmission", "bodywork", "wind", "horn", "gear_grind", "wheel", "skid_ext", "skid_int", "door"];
 
 impl Kit {
     pub fn read(dir: &Path) -> Result<Kit, String> {
@@ -265,6 +278,7 @@ impl Kit {
             bf: Backfire::read(&snd),
             max_boost: (0..10).filter_map(|i| eng.f32(&format!("TURBO_{i}"), "MAX_BOOST")).sum(),
             bov_at: eng.f32_or("BOV", "PRESSURE_THRESHOLD", 0.2),
+            gains: std::fs::read(dir.join("extension/ext_config.ini")).map(|b| gains(&Ini::parse(&b))).unwrap_or_default(),
         })
     }
 }
@@ -350,7 +364,7 @@ impl Voices {
         let kit = self.kit.clone();
         let e = f.eng.unwrap_or_default();
         let inside = f.onboard as usize;
-        let vol = |n: &str, v: f32| if solo(n) { v * vol * GAIN[inside] } else { 0.0 };
+        let vol = |n: &str, v: f32| if solo(n) { v * vol * GAIN[inside] * kit.gains.get(n).unwrap_or(&1.0) } else { 0.0 };
         // ---- where (computeTransforms): from the cockpit the engine sits half
         // a metre ahead of or behind one's ears, else at its axle
         let (fwd, ear, body) = (Vec3::from(f.car_fwd), Vec3::from(f.cam_pos), Vec3::from(f.car_pos));
@@ -984,6 +998,12 @@ mod tests {
             assert!(find(&d).is_err());
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn csp_volumes() {
+        let g = gains(&Ini::parse(b"[AUDIO_VOLUME]\nENGINE_EXT = 3.0\nTRACTION_CONTROL_INT=0\nDOWN_SHIFT=1\nWIND=0.5\n"));
+        assert_eq!((g.len(), g["engine_ext"], g["tractioncontrol_int"], g["wind"]), (3, 3.0, 0.0, 0.5));
     }
 
     #[test]
