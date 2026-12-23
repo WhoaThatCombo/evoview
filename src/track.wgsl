@@ -160,6 +160,8 @@ struct TrackMat {
     // trees' colour variants (track.rs)
     sss: vec4<f32>,
     scf: vec4<f32>,
+    // MicroShadows of the base and the three layers
+    micro: vec4<f32>,
     vars: array<vec4<f32>, 8>,
 };
 
@@ -1470,6 +1472,8 @@ struct Surface {
     sss_amt: f32,
     // LightWrap, blended over the layers, before the sun's height
     wrap: f32,
+    // MicroShadows, blended likewise
+    micro: f32,
 };
 
 /// DynamicTrack, the game's road shader (lift road/lift_036c4720): the
@@ -1516,6 +1520,7 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.albedo = c;
     s.base_col = c;
     s.wrap = mat.wrap.x;
+    s.micro = mat.micro.x;
     s.alpha = 1.0;
     let nxy = (bm.xy * 2.0 - 1.0) * mat.blue.z;
     s.n_ts = vec3<f32>(nxy, sqrt(max(1.0 - dot(nxy, nxy), 0.0)));
@@ -1535,6 +1540,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     }
     var s: Surface;
     s.wrap = mat.wrap.x;
+    s.micro = mat.micro.x;
     s.n_ts = vec3<f32>(0.0, 0.0, 1.0);
     s.rough = mat.surf.x;
     s.ao = 1.0;
@@ -1717,6 +1723,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         }
         rgh = rgh / wsum;
         s.wrap = (mat.wrap.x * wbase + dot(mat.wrap.yzw, wts)) / wsum;
+        s.micro = (mat.micro.x * wbase + dot(mat.micro.yzw, wts)) / wsum;
         // Splatmap_MultiplyRoughness: the product of every layer present
         if ((flags & 512u) != 0u && !vehicle) {
             rgh = s.rough * select(1.0, mat.layer_rough.x, wts.x > 0.003)
@@ -2246,7 +2253,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
             shadow = cloud;
         }
         // AO micro-shadow on the sun term
-        let ms = mix(1.0, pow(clamp(nol / max(sqrt(1.0 - s.ao), 0.001), 0.0, 1.0), 2.0), 0.5);
+        let ms = mix(1.0, pow(clamp(nol / max(sqrt(1.0 - s.ao), 0.001), 0.0, 1.0), 2.0), s.micro);
         color = (s.albedo * fd + d_ggx * vis * f * mat.extra.z * ks) * nol * sun_e * shadow * ms;
         // Grass subsurface (lift 0350dcb0): the sun through the blades, a
         // lobe exp(power (v.-l - 1)) round the sun seen through them, half

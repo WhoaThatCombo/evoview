@@ -11,10 +11,21 @@
   canopy (Imola's poplars: colour 0, offset 0.001 x 355 = 0.36 of the light)
   got 0: no sky, and none of the sun that comes through the leaves. The AO
   map now goes inside the same clamp. Also under roofs and bridges on Uber
-  surfaces.
+  surfaces: Imola's shaded concrete walls were black.
 - Checked against the game's own shader run on pixels of the Imola frame
   capture: a tree's shaded side is 0.0163 here and 0.0160 there before haze,
   sky light, colour and light through the leaves each alike.
+
+### Sky light and AO shadow as the game reads them
+
+`src/track.rs`, `src/track.wgsl`.
+
+- The irradiance volumes' three probe layers are read at 1, 3 and 6.3 m above
+  the ground, where the game's shaders put them, not at the 1.5, 5.5 and
+  13.5 m they were baked at (EVOVIEW_IV_HEIGHTS=baked: as before).
+- MicroShadows, the part of the AO that also shades the sun, is each
+  material's own and blended over the splat layers. It was 0.5 everywhere;
+  most surfaces have 0.225, Imola's poplars 0.9.
 
 ### Force feedback of cars with their own physics script
 
