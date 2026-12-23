@@ -1150,8 +1150,10 @@ pub fn set_geom(vt: usize, g: VehGeom) {
 /// loaded. Vehicles whose mesh did not load never spawn.
 pub fn take() -> Option<Traffic> {
     let p = PREP.lock().unwrap().take()?;
-    // EVOVIEW_TRAFFIC_SEED=n: the same cars every run (A/B captures)
+    // EVOVIEW_TRAFFIC_SEED=n: the same cars every run (A/B captures; with a
+    // fixed step seed 1)
     let seed = crate::envc::var("EVOVIEW_TRAFFIC_SEED").ok().and_then(|v| v.parse().ok())
+        .or_else(|| crate::envc::var_os("EVOVIEW_FIXED_DT").map(|_| 1))
         .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64));
     let mut t = Traffic::new(p.net, p.set, seed);
     t.quantity = p.quantity;

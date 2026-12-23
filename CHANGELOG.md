@@ -2,6 +2,28 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The same run draws the same picture
+
+`src/rain.rs`, `src/post.rs`, `src/bench.rs`, `src/traffic.rs`.
+
+With `EVOVIEW_FIXED_DT` a race in the rain went another way in one run of three,
+with a car elsewhere and more or less spray in the same frame.
+
+- The tyres took water off the road's cells while the cars were stepped on
+  several threads, so a car read a cell wetter or drier by who came first. It
+  comes off between two frames now.
+- The dry line's map was uploaded ten times a second of real time, now of the
+  simulated one.
+- The exposure eased by the drawing's own time and took its reading when the
+  driver delivered it. With a fixed step it goes by that step and waits for the
+  reading (not on a held frame, `EVOVIEW_BENCH_HOLD`, whose GPU times stay as
+  they were). `EVOVIEW_EXACT=0`: no waiting.
+- Free roam's traffic takes seed 1.
+- Spa, rain, ten opponents, frame 1200: five runs of five now show the cars and
+  the spray alike (0.08 of 255 apart on the mean, was 5.4 between two of the old
+  runs). ⚠ Not bit for bit: one pixel in seven is a level or two off, a few at
+  bright edges more; where that comes from is not found.
+
 ### AC1 trees stand as light as AC1 draws them
 
 `src/ac1/material.rs`, `src/ac1/track.rs`.

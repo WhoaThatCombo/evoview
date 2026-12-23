@@ -7873,7 +7873,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         };
                         if let Some(p) = post.as_ref() {
                             p.after_submit();
-                            device.poll(wgpu::Maintain::Poll);
+                            // (exact: the exposure's readback a fixed number of
+                            // frames later, not when the driver gets to it)
+                            device.poll(if crate::bench::exact() { wgpu::Maintain::Wait } else { wgpu::Maintain::Poll });
                         }
                         if let Some(f) = frame {
                             f.present();

@@ -73,8 +73,9 @@ mod water {
         pub fixed: Option<f32>,
         pub speed: f32,
         pub shown: i32,
-        /// the dry-line map's last upload (dry_map), and whether it was empty
-        pub last_map: Option<std::time::Instant>,
+        /// seconds since the dry-line map's last upload (dry_map), and
+        /// whether it was empty
+        pub map_age: f32,
         pub map_empty: bool,
         /// EVOVIEW_DRY_LINE_K: scales the cars' drying (the rate is a guess)
         pub dry_k: f32,
@@ -86,6 +87,8 @@ mod water {
         pub heights: std::collections::HashMap<(i32, i32), f32>,
         pub flow_dt: f32,
         pub flow_on: bool,
+        /// what tyres took off cells since the last `settle`
+        pub taken: Vec<((i32, i32), f32)>,
     }
 
     pub fn step(w: f32, rain: f32, dt: f32, sun: f32, cloud: f32) -> f32 {
@@ -110,13 +113,14 @@ fn with_water<R>(f: impl FnOnce(&mut water::Water) -> R) -> R {
             fixed: env("EVOVIEW_GRIP_WET").map(|v| v.clamp(0.0, 1.0)),
             speed: env("EVOVIEW_WEATHER_SPEED").unwrap_or(1.0).max(0.0),
             shown: -1,
-            last_map: None,
+            map_age: f32::INFINITY,
             map_empty: false,
             dry_k: env("EVOVIEW_DRY_LINE_K").unwrap_or(1.0).max(0.0),
             dry_look: env("EVOVIEW_DRY_LINE_LOOK").unwrap_or(40.0).max(0.0),
             heights: std::collections::HashMap::new(),
             flow_dt: 0.0,
             flow_on: env("EVOVIEW_WATER_FLOW").map_or(true, |v| v > 0.0),
+            taken: Vec::new(),
         }
     });
     f(w)
@@ -148,6 +152,8 @@ pub fn step_water(dt: f32) {
     let k = (r / 0.65).min(1.0);
     let cloud = (0.25 + 0.85 * k) * (0.75 + 0.25 * 0.7 * k);
     with_water(|w| {
+        settle(w);
+        w.map_age += dt;
         if !w.started {
             w.started = true;
             w.wet = w.fixed.unwrap_or(if r > 0.0 { PRESET_WET } else { 0.0 });
@@ -212,12 +218,12 @@ pub const DRY_DIM: usize = 256;
 /// ten times a second).
 pub fn dry_map(x: f32, z: f32) -> Option<Vec<u8>> {
     with_water(|w| {
-        let now = std::time::Instant::now();
-        if w.last_map.is_some_and(|t| now.duration_since(t).as_secs_f32() < 0.1)
-            || (w.cells.is_empty() && w.map_empty) {
+        // (by the simulated clock: the same frames upload it in every run
+        // under EVOVIEW_FIXED_DT)
+        if w.map_age < 0.0999 || (w.cells.is_empty() && w.map_empty) {
             return None;
         }
-        w.last_map = Some(now);
+        w.map_age = 0.0;
         w.map_empty = w.cells.is_empty();
         // 128 = as wet as the track, down to 0 = dry, up to 255 = standing
         // water the flow collected
@@ -310,17 +316,36 @@ pub fn flow(x: f32, z: f32, dt: f32, height: impl Fn(f32, f32) -> Option<f32>) {
     });
 }
 
-/// A tyre rolling at `speed` m/s over world x, z for `dt` s pushes the water
-/// off its cell.
-pub fn dry_patch(x: f32, z: f32, speed: f32, dt: f32) {
-    with_water(|w| {
-        if !w.started || w.wet <= 0.0 || w.cells.len() >= water::MAX_CELLS {
-            return;
+/// What the tyres pushed aside comes off its cells, between two frames. The
+/// cars step on several threads: written there and then, two cars over one
+/// cell saw it wetter or drier by who came first, and a race in the rain went
+/// another way every third run (the same frame with a car elsewhere and twice
+/// the spray).
+fn settle(w: &mut water::Water) {
+    let mut taken = std::mem::take(&mut w.taken);
+    // the order they came in is the threads': not the sum's
+    taken.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    for (cell, off) in taken.drain(..) {
+        if w.cells.len() >= water::MAX_CELLS && !w.cells.contains_key(&cell) {
+            continue;
         }
         let g = w.wet;
-        let c = w.cells.entry(cell_of(x, z)).or_insert(g);
-        *c = (*c - water::PER_SPEED * w.dry_k * speed.abs() * dt).max(0.0);
-    });
+        let c = w.cells.entry(cell).or_insert(g);
+        *c = (*c - off).max(0.0);
+    }
+    w.taken = taken;
+}
+
+/// A tyre rolling at `speed` m/s over world x, z for `dt` s pushes the water
+/// off its cell (at the next `settle`).
+pub fn dry_patch(x: f32, z: f32, speed: f32, dt: f32) {
+    with_water(|w| take_off(w, x, z, speed, dt));
+}
+
+fn take_off(w: &mut water::Water, x: f32, z: f32, speed: f32, dt: f32) {
+    if w.started && w.wet > 0.0 {
+        w.taken.push((cell_of(x, z), water::PER_SPEED * w.dry_k * speed.abs() * dt));
+    }
 }
 
 /// The water under a tyre at world x, z (0..1), the tyre model's wet input:
@@ -773,4 +798,33 @@ pub fn puddle(x: f32, z: f32) -> f32 {
     let n = vnoise(x * 0.35, z * 0.35) * 0.65 + vnoise(x * 1.7, z * 1.7) * 0.35;
     let t = ((n - 0.58) / 0.1).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever order the cars' threads come in, the track dries the same.
+    #[test]
+    fn the_dry_line_does_not_go_by_who_came_first() {
+        let run = |order: &[(f32, f32)]| {
+            let mut w = water::Water {
+                wet: 0.45, rubber: 1.0, cells: Default::default(), started: true, fixed: None, speed: 1.0, shown: -1, map_age: 0.0, map_empty: true,
+                dry_k: 1.0, dry_look: 40.0, heights: Default::default(), flow_dt: 0.0, flow_on: false, taken: Vec::new(),
+            };
+            for &(x, v) in order {
+                take_off(&mut w, x, 0.5, v, 0.0123);
+            }
+            // (while the cars step it is as it was)
+            assert!(w.cells.is_empty());
+            settle(&mut w);
+            let mut c: Vec<_> = w.cells.into_iter().map(|(k, v)| (k, v.to_bits())).collect();
+            c.sort();
+            c
+        };
+        let a = run(&[(0.2, 71.3), (0.4, 12.7), (0.9, 33.1), (5.0, 60.0)]);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a, run(&[(5.0, 60.0), (0.9, 33.1), (0.2, 71.3), (0.4, 12.7)]));
+        assert!(f32::from_bits(a[0].1) < 0.45);
+    }
 }
