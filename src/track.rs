@@ -1353,7 +1353,7 @@ pub struct TrackMatUniform {
     pub wind: [[f32; 4]; 3],
     /// material AO map: x strength, y mode (0 none, 1 Uber family
     /// 1 + (map - 1) x strength, 2 Subsurface / Fence / Grass sat(map) x
-    /// strength), zw unused
+    /// strength, 3 as 1 on the second UV set), zw unused
     pub ao: [f32; 4],
     /// x Detail_UseDetailMasks (the Detail tint fades by the layers' detail
     /// masks, not by the base weight), y the colour's alpha, zw wetness
@@ -1787,6 +1787,17 @@ impl TrackMatUniform {
             [0.0; 3]
         };
         u.emissive = [e[0], e[1], e[2], 0.0];
+        // The Base layer's emission shows where the Base layer does (lift
+        // 0392e150: x its weight): w -1. Imola's garages paint their light
+        // panels that way. ⚠ Their floors and ceilings glowed as well, at a
+        // strength by eye; without a map it is the authored one up to 1.
+        // ⚠ Layers' own emission and Detail_EmissiveUseAsMask: not read.
+        if ei > 0.0 && u.splat[0] > 0.5 && !ac1 {
+            if p("Base_HasEmissiveMap", p("HasEmissiveMap", 0.0)) < 0.5 && ei <= 1.0 {
+                u.emissive = [ec[0] * ei, ec[1] * ei, ec[2] * ei, 0.0];
+            }
+            u.emissive[3] = -1.0;
+        }
         let culls = track_cull() && (blend == Blend::Opaque
             || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface" | "crossimpostor" | "impostor"));
         // (ac1) the texture itself glows: w 1 at night, 2 by day as well;
@@ -3252,6 +3263,12 @@ impl TrackRender {
             } else { None };
             let (red_m, green_m, blue_m) = (dmask("Red"), dmask("Green"), dmask("Blue"));
             u.dmask[0] = if use_masks && crate::envc::var("EVOVIEW_DETAIL_MASKS").map_or(true, |v| v != "0") { 1.0 } else { 0.0 };
+            // Base_CustomPbrUV: the AO map on a UV set of its own, the second
+            // (155 of the tracks' buildings and garages bake it there).
+            // ⚠ Read with the base map's it was another part's shadows.
+            // ⚠ Only at scale 1, as all but a handful are.
+            let ao_mode = if ao_mode == 1.0 && m.param(&["Base_CustomPbrUV"], 0.0) > 0.5
+                && (m.param(&["Base_UVchannelPbr"], 0.0) - 1.0).abs() < 0.5 { 3.0 } else { ao_mode };
             u.ao = [ao_k, if ao_view.is_some() { ao_mode } else { 0.0 }, u.ao[2], u.ao[3]];
             // textures; a missing map clears its flag so the shader never
             // samples a placeholder as if it were data

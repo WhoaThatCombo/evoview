@@ -1516,6 +1516,8 @@ struct Surface {
     micro: f32,
     // Reflectance
     refl: f32,
+    // the Base layer's weight in a splat blend
+    base_w: f32,
 };
 
 /// Vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset)
@@ -1621,6 +1623,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.n_ts = vec3<f32>(0.0, 0.0, 1.0);
     s.rough = mat.surf.x;
     s.ao = 1.0;
+    s.base_w = 1.0;
     let buv = uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5);
     var base = vec4<f32>(1.0);
     if (mat.base_uv.w > 0.5) {
@@ -1711,6 +1714,9 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             let mn = min(min(wts.x, wts.y), wts.z);
             wts = wts * select(vec3<f32>(1.0), vec3<f32>(0.0), wts == vec3<f32>(mn));
         }
+        // (before the layers we do not draw are dropped: what they cover is
+        // not the Base layer's either)
+        s.base_w = clamp(1.0 - dot(clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0)), 0.0, 1.0);
         wts = clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>(mat.red.w, mat.green.w, mat.blue.w);
         // contrast: push towards the dominant layer (cheap height-blend stand-in)
         let c = max(mat.splat.w, 1.0);
@@ -1815,8 +1821,9 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
 
     // ---- material AO map (Uber: lerp by strength; Subsurface: x strength) ----
     if (mat.ao.y > 0.5 && mat.splat.x < 8.5) {
-        let a = clamp(textureSample(t_ao, s_wrap, buv).r, 0.0, 1.0);
-        s.ao = select(clamp(a * mat.ao.x, 0.0, 1.0), clamp(1.0 + (a - 1.0) * mat.ao.x, 0.0, 1.0), mat.ao.y < 1.5);
+        let own_uv = mat.ao.y > 2.5;
+        let a = clamp(textureSample(t_ao, s_wrap, select(buv, uv_for(1.0, in), own_uv)).r, 0.0, 1.0);
+        s.ao = select(clamp(a * mat.ao.x, 0.0, 1.0), clamp(1.0 + (a - 1.0) * mat.ao.x, 0.0, 1.0), mat.ao.y < 1.5 || own_uv);
     }
     // ---- vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset) ----
     if (mat.vao.x > 0.5) {
@@ -2439,6 +2446,9 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         // its unit at what the sun makes of the texel by day, at night less:
         // lit windows, not white walls)
         var glow = mat.emissive.rgb * frame.debug.w;
+        if (mat.emissive.w < -0.5) {
+            glow *= s.base_w;
+        }
         if (mat.emissive.w > 0.5) {
             let day = abs(mat.emissive.w - 2.0) < 0.5 || mat.emissive.w > 3.5;
             glow *= s.albedo * select(1.2 * frame.sky[2].w, mix(4.0, 1.2, frame.sky[2].w), day);

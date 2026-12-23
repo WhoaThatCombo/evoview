@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Buildings: baked shadows in place, light panels only where they are
+
+`src/track.rs`, `src/track.wgsl`.
+
+- 155 buildings and garages of the tracks bake their AO on the second UV set
+  (Base_CustomPbrUV); it was read with the first, another part's shadows.
+- A Base layer's emission shows where the Base layer does. Imola's garage
+  floors and ceilings glowed as a whole, a pale film over them: ceiling 3.07
+  times the game's light, now 0.79. ⚠ The floor is too dark now (0.40, from
+  3.14).
+
+
 ### AC1 cars: tail lamps, indicators, reversing lamps
 
 `src/ac1/csplamps.rs` (new), `src/ac1/car.rs`, `src/lights.rs`,
