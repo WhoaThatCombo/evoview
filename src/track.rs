@@ -2185,9 +2185,17 @@ struct CarpetLevel {
     density: f32,
 }
 
+/// A tuft as `CarpetSet::update` walks them: where it stands, and its row.
+/// (Out of the rows, 64 bytes each and in another order, every tuft in
+/// reach was a cache miss: 1.2 ms a set to keep 2,000.)
+struct Tuft {
+    p: glam::Vec3,
+    k: u32,
+}
+
 struct CarpetSet {
     levels: Vec<CarpetLevel>,
-    cells: HashMap<(i32, i32), Vec<u32>>,
+    cells: HashMap<(i32, i32), Vec<Tuft>>,
     /// mean ground height of each cell, for a true 3D distance test
     cell_y: HashMap<(i32, i32), f32>,
     /// each tuft's matrix; its instance row is this and `tail`
@@ -2195,6 +2203,8 @@ struct CarpetSet {
     /// the last four floats of every row: facing, 0, and the tuft mesh's
     /// height range (a copy per tuft was 16 bytes x 3 M on a free roam map)
     tail: [f32; 4],
+    /// the rows of the last upload, per level: the memory is used again
+    out_rows: std::sync::Mutex<Vec<Vec<f32>>>,
     last_eye: Shared<Option<glam::Vec3>>,
     /// the lodDistanceScale of the last upload
     last_scale: Shared<f32>,
@@ -2329,7 +2339,7 @@ impl CarpetSet {
         if lv.is_empty() {
             return None;
         }
-        let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        let mut cells: HashMap<(i32, i32), Vec<Tuft>> = HashMap::new();
         let mut rows = Vec::with_capacity(m.xforms.len());
         let (mut lo, mut hi) = (f32::MAX, f32::MIN);
         for p in car.floats(m.positions).chunks_exact(3) {
@@ -2341,7 +2351,7 @@ impl CarpetSet {
         }
         for (k, xf) in m.xforms.iter().enumerate() {
             let key = ((xf[12] / CARPET_CELL).floor() as i32, (xf[14] / CARPET_CELL).floor() as i32);
-            cells.entry(key).or_default().push(k as u32);
+            cells.entry(key).or_default().push(Tuft { p: glam::Vec3::new(xf[12], xf[13], xf[14]), k: k as u32 });
             rows.push(*xf);
         }
         // each cell in thinning-hash order: a level keeps the tufts with
@@ -2349,14 +2359,15 @@ impl CarpetSet {
         // tuft no level there can keep (the far cells, at the last level's
         // 4-30 %, cost that fraction of a full walk)
         for v in cells.values_mut() {
-            v.sort_by_key(|&k| tuft_hash_bits(k));
+            v.sort_by_key(|t| tuft_hash_bits(t.k));
+            v.shrink_to_fit();
         }
         // the wind's height falloff (wind_rows does it for scene meshes):
         // without bounds every tuft moved whole, its root sliding
         let tail = [m.facing as f32, 0.0, lo, hi];
         let cell_y: HashMap<(i32, i32), f32> = cells
             .iter()
-            .map(|(k, v)| (*k, v.iter().map(|&i| m.xforms[i as usize][13]).sum::<f32>() / v.len().max(1) as f32))
+            .map(|(k, v)| (*k, v.iter().map(|t| t.p.y).sum::<f32>() / v.len().max(1) as f32))
             .collect();
         // the last level is drawn out to 1.75x its switch-in distance
         // (EVOVIEW_VEG_FAR=0, or a tuft mesh with no lodOut)
@@ -2376,6 +2387,7 @@ impl CarpetSet {
             cell_y,
             rows,
             tail,
+            out_rows: Default::default(),
             last_eye: Shared::new(None),
             last_scale: Shared::new(0.0),
             last_fwd: Shared::new(None),
@@ -2445,7 +2457,7 @@ impl CarpetSet {
         let fade_from = end - fade;
         let r = (radius / CARPET_CELL).ceil() as i32 + 1;
         let (cx, cz) = ((eye.x / CARPET_CELL).floor() as i32, (eye.z / CARPET_CELL).floor() as i32);
-        let mut near: Vec<(f32, &Vec<u32>)> = Vec::new();
+        let mut near: Vec<(f32, &Vec<Tuft>)> = Vec::new();
         for dz in -r..=r {
             for dx in -r..=r {
                 if let Some(v) = self.cells.get(&(cx + dx, cz + dz)) {
@@ -2471,7 +2483,9 @@ impl CarpetSet {
         }
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         let nl = self.levels.len();
-        let mut data: Vec<Vec<f32>> = vec![Vec::new(); nl];
+        let mut data = self.out_rows.lock().unwrap_or_else(|e| e.into_inner());
+        data.resize_with(nl, Vec::new);
+        data.iter_mut().for_each(Vec::clear);
         let mut n = vec![0u32; nl];
         let r2 = radius * radius;
         for (dc, v) in near {
@@ -2481,16 +2495,16 @@ impl CarpetSet {
             let lo = (dc - CARPET_CELL).max(0.0);
             let first = sw.iter().rposition(|&w| w <= lo).unwrap_or(0).saturating_sub(1);
             let keep = self.levels[first..].iter().map(|l| l.density).fold(0.0f32, f32::max);
-            for &k in v {
+            for t in v {
+                let k = t.k;
                 if tuft_hash(k) >= keep {
                     break;
                 }
-                let row = &self.rows[k as usize];
-                let p = glam::Vec3::new(row[12], row[13], row[14]);
-                let d2 = p.distance_squared(eye);
+                let d2 = t.p.distance_squared(eye);
                 if d2 > r2 {
                     continue;
                 }
+                let row = &self.rows[k as usize];
                 let d = d2.sqrt();
                 let lvl = sw.iter().rposition(|&w| w <= d).unwrap_or(0);
                 // a stable per-tuft hash, so thinning does not flicker
@@ -4334,14 +4348,16 @@ impl TrackRender {
         // with its vegetation scene took 2-3 ms in a row at every metre of
         // travel (every frame at speed)
         let due: Vec<&CarpetSet> = self.carpet.iter().filter(|c| c.due(eye, s, view)).collect();
-        if let Some((first, rest)) = due.split_first() {
-            std::thread::scope(|sc| {
-                for c in rest {
-                    sc.spawn(move || c.update(queue, eye, radius, s, view));
-                }
-                first.update(queue, eye, radius, s, view);
-            });
-        }
+        // (a small one is done before a thread for it has started)
+        let (big, small): (Vec<&CarpetSet>, Vec<&CarpetSet>) = due.into_iter().partition(|c| c.rows.len() > 400_000);
+        std::thread::scope(|sc| {
+            for c in big.iter().skip(1) {
+                sc.spawn(move || c.update(queue, eye, radius, s, view));
+            }
+            for c in big.first().into_iter().chain(&small) {
+                c.update(queue, eye, radius, s, view);
+            }
+        });
     }
 
     /// The sun's light (lux / 20000) and the open sky's radiance straight up:

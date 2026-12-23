@@ -19,6 +19,30 @@ use std::ffi::{OsStr, OsString};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
+/// A switch read once a run, for the ones the physics asks for hundreds of
+/// times a step. ⚠ Only for keys evoview never sets itself.
+macro_rules! once {
+    ($k:literal, $t:ty, $f:expr) => {{
+        static V: std::sync::OnceLock<$t> = std::sync::OnceLock::new();
+        V.get_or_init(|| {
+            let f: fn(Option<String>) -> $t = $f;
+            f(crate::envc::var($k).ok())
+        })
+    }};
+}
+
+/// `once`: is the switch there at all?
+macro_rules! is_set {
+    ($k:literal) => { *crate::envc::once!($k, bool, |v| v.is_some()) };
+}
+
+/// `once`: on unless it says 0.
+macro_rules! not_off {
+    ($k:literal) => { *crate::envc::once!($k, bool, |v| v.map_or(true, |v| v != "0")) };
+}
+
+pub(crate) use {is_set, not_off, once};
+
 /// Bumped by every change: a thread's own copies (`NEAR`) are good while it
 /// stands still.
 static GEN: AtomicU64 = AtomicU64::new(1);

@@ -3024,7 +3024,7 @@ impl LineDriver {
                 // Panorama's Skyline (7 -> 13 % down in ~40 m) at 135 km/h
                 // is ~20 % lighter, and the MX-5 ran wide into the Esses.
                 // v^2 = k mu g r / (1 + k mu r kv) (EVOVIEW_LINE_CREST=0: off)
-                let kv = if td.rig.is_some() && crate::envc::var("EVOVIEW_LINE_CREST").map_or(true, |v| v != "0") {
+                let kv = if td.rig.is_some() && crate::envc::not_off!("EVOVIEW_LINE_CREST") {
                     let (q0, q1, q2) = (self.line[j], self.line[(j + 12) % n], self.line[(j + 24) % n]);
                     let h = |a: Vec3, b: Vec3| Vec2::new(b.x - a.x, b.z - a.z).length().max(0.5);
                     let (d1, d2) = (h(q0, q1), h(q1, q2));
@@ -3046,7 +3046,7 @@ impl LineDriver {
                 // Panorama's drop from Skyline into the Esses (~13 %) left
                 // the MX-5 5-8 m wide at full lock into the tyre stacks
                 // (rigid-body car; EVOVIEW_LINE_SLOPE=0: flat braking)
-                if td.rig.is_some() && d > 5.0 && crate::envc::var("EVOVIEW_LINE_SLOPE").map_or(true, |v| v != "0") {
+                if td.rig.is_some() && d > 5.0 && crate::envc::not_off!("EVOVIEW_LINE_SLOPE") {
                     let drop = (self.line[self.i].y - self.line[j].y) / d;
                     brake_g = (brake_g - G * drop.max(0.0)).max(2.0);
                 }

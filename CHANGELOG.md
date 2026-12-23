@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The grass and the physics ask for less
+
+`src/track.rs`, `src/envc.rs`, `src/rigcar.rs`, `src/trackdrive.rs`.
+
+- The carpet's re-sort at every metre of travel walks the tufts' places side
+  by side in memory instead of through their matrices, in memory it keeps:
+  0.76 to 0.40 ms a frame on the Nurburgring, the same tufts drawn.
+- The 18 switches the physics asked for most are read once a run. With the
+  last change ten opponents cost 14 to 16 % less than before, bit for bit.
+
 ### The race's physics costs a tenth to a fifth less
 
 `src/envc.rs`, `src/aidrv.rs`, `src/ode/quickstep.rs`.

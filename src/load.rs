@@ -3798,7 +3798,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                         if inst.scale[0] == 0.0 && inst.scale[1] == 0.0 && inst.scale[2] == 0.0 {
                             inst.scale = [1.0; 3];
                         }
-                        if let Ok(f) = crate::envc::var("EVOVIEW_INST_LOG") {
+                        if let Some(f) = crate::envc::once!("EVOVIEW_INST_LOG", Option<String>, |v| v) {
                             if path.contains(f.as_str()) {
                                 let (_, r, tr) = node.to_scale_rotation_translation();
                                 println!("INST {path} pos={:.2?} euler={:.2?} scale={:.2?} node_t=({:.1},{:.1},{:.1}) node_r={:.3?}",
