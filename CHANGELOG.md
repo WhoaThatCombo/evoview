@@ -2,6 +2,22 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Metal and coloured props on the tracks
+
+`src/track.rs`, `src/track.wgsl`.
+
+- The tracks' shaders have metalness, a constant or a map, on some 880 stock
+  materials: rails, posts, fences, roofs, tools. It was not read at all, and
+  metal was painted in its reflection's colour. ⚠ A layer's own metalness map
+  is read as its constant; what metal mirrors below the horizon is a grey
+  ground.
+- Props that come in several colours (Pigment: carts, crew overalls, seats,
+  trucks) take one of their eight, through their mask. ⚠ Which one is ours:
+  the game goes by an object number we do not have. Imola's pit frame, share
+  of the game's light: cart 4.36, now 1.10; stands 1.71, now 1.43; the red
+  wall's shade 1.23, now 0.91.
+
+
 ### AC1 wheels on EVO's carcass
 
 `src/ac1/cardata.rs`, `src/tyretherm.rs`.

@@ -180,6 +180,10 @@ struct TrackMat {
     // MicroShadows of the base and the three layers
     micro: vec4<f32>,
     vars: array<vec4<f32>, 8>,
+    // metalness of the base and the layers; x metal map, y its UV channel,
+    // z a prop's colour variant strength, w its mask map (track.rs)
+    metal: vec4<f32>,
+    maps: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -237,6 +241,7 @@ struct TrackMat {
 @group(1) @binding(15) var t_red_m: texture_2d<f32>;
 @group(1) @binding(16) var t_green_m: texture_2d<f32>;
 @group(1) @binding(17) var t_blue_m: texture_2d<f32>;
+@group(1) @binding(18) var t_metal: texture_2d<f32>;
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -469,6 +474,15 @@ fn vs_common(in: VsIn) -> VsOut {
         let q = vec2<i32>(floor(in.inst3.xz * 4.0));
         let h = (bitcast<u32>(q.x) * 73856093u) ^ (bitcast<u32>(q.y) * 19349663u);
         out.tint = vec4<f32>(mat.vars[(h ^ (h >> 15u)) & 7u].rgb, 0.0);
+    }
+    // a prop's colour: which of the eight, and which of its mask's channels.
+    // ⚠ The game goes by the object's MATERIALID, whose source is unknown (a
+    // captured cart's is not its place in the instance list): by the place
+    if (mat.maps.z > 0.0) {
+        let q = vec2<i32>(floor(in.inst3.xz * 4.0));
+        let h = (bitcast<u32>(q.x) * 73856093u) ^ (bitcast<u32>(q.y) * 19349663u);
+        let id = h ^ (h >> 15u);
+        out.tint = vec4<f32>(mat.vars[id & 7u].rgb, f32(id % 3u) * 0.125);
     }
     // free-roam traffic (render.rs): the body colour in instance row 18/19,
     // z = 1 + r, w = g and b in 12 bits each (TrafficVehicleMaterial only,
@@ -1575,6 +1589,7 @@ struct Surface {
     refl: f32,
     // the Base layer's weight in a splat blend
     base_w: f32,
+    metal: f32,
 };
 
 /// Vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset)
@@ -1681,6 +1696,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.rough = mat.surf.x;
     s.ao = 1.0;
     s.base_w = 1.0;
+    s.metal = max(mat.metal.x, 0.0);
     let buv = uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5);
     var base = vec4<f32>(1.0);
     if (mat.base_uv.w > 0.5) {
@@ -1747,6 +1763,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.base_col = s.albedo;
     // ---- splat layers ----
     let mode = mat.splat.x;
+    var layer_w = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (mode > 0.5) {
         var wts = vec3<f32>(0.0);
         if (mode < 1.5) {
@@ -1782,6 +1799,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         }
         let wbase = clamp(1.0 - wts.x - wts.y - wts.z, 0.0, 1.0);
         let wsum = max(wbase + wts.x + wts.y + wts.z, 1e-4);
+        layer_w = vec4<f32>(wts, wbase) / wsum;
         let multiply = (flags & 1u) != 0u;
         let nmask = u32(mat.splat.z + 0.5);
         var lr = vec3<f32>(1.0);
@@ -1874,6 +1892,24 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         s.albedo = clamp(alb, vec3<f32>(0.0), vec3<f32>(1.0));
         s.rough = clamp(rgh, 0.045, 1.0);
         s.n_ts = nts;
+    }
+
+    // ---- metalness: the map replaces the constant, the layers by weight ----
+    if (mat.maps.x > 0.5) {
+        s.metal = clamp(textureSample(t_metal, s_wrap, select(buv, uv_for(1.0, in), mat.maps.y > 0.5)).r, 0.0, 1.0);
+    }
+    if (mode > 0.5 && mode < 8.5) {
+        let lm = select(mat.metal.yzw, vec3<f32>(s.metal), mat.metal.yzw < vec3<f32>(0.0));
+        s.metal = s.metal * layer_w.w + dot(lm, layer_w.xyz);
+    }
+    // ---- a prop's colour variant (lift 0392e150) ----
+    if (mat.maps.z > 0.0) {
+        var k = mat.maps.z;
+        if (mat.maps.w > 0.5) {
+            let c = textureSample(t_opacity, s_wrap, in.uv).rgb;
+            k *= select(select(c.z, c.y, in.tint.w < 0.2), c.x, in.tint.w < 0.1);
+        }
+        s.albedo = clamp(s.albedo * (vec3<f32>(1.0) + clamp(k, 0.0, 1.0) * (in.tint.rgb - vec3<f32>(1.0))), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     // ---- material AO map (Uber: lerp by strength; Subsurface: x strength) ----
@@ -2350,7 +2386,10 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         let r = s.rough;
         // water on the surface: at least its F0 of 0.02
         let refl = max(refl_wet, 0.354 * wa.x);
-        let f0 = vec3<f32>(0.16 * refl * refl);
+        // metal: no diffuse of its own, its colour is its reflection's
+        let full = s.albedo;
+        let f0 = mix(vec3<f32>(0.16 * refl * refl), full, s.metal);
+        s.albedo = full * (1.0 - s.metal);
         let nov = clamp(dot(n, v), 1e-4, 1.0);
         // light wrap: NoL' = (NoL + w) / sqrt(1 + w)... as the game writes
         // it, w = LightWrap x what the sun's height leaves of it
@@ -2469,7 +2508,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
             // which fades the reflection where the diffuse is near black.
             sky_avg = amb_fallback(rd);
             sky_occ = clamp(2.0 * dot(amb_out, LUM709) / max(dot(amb_fallback(n), LUM709) * -frame.misc.x, 1e-5), 0.1, 1.0);
-            let lit = clamp(dot(s.albedo * amb, LUM709) * s.ao * 64.0, 0.0, 1.0);
+            let lit = clamp(dot(full * amb, LUM709) * s.ao * 64.0, 0.0, 1.0);
             sky_occ = sky_occ * (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
         }
         // DynamicTrack reads its reflection sharper than its roughness says
@@ -2487,6 +2526,13 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
                 sky_d = mix(sky_d * cl.a + cl.rgb, sky_d, smoothstep(0.1, 0.35, re));
             }
             env_c = mix(sky_d, sky_avg, rk);
+        }
+        // ⚠ Metal seen from above mirrors the ground, which is not in the sky:
+        // about what the sun and sky there make of a grey one (0.18). The
+        // game's cube has the track in it
+        if (s.metal > 0.01) {
+            let ground = (sun_e * max(l.y, 0.0) * cloud / PI + amb_fallback(vec3<f32>(0.0, 1.0, 0.0))) * 0.18;
+            env_c = mix(env_c, ground, s.metal * smoothstep(0.1, -0.35, rr.y));
         }
         // the probe's reflection in place of the sky's (which sky_occ dims)
         env_c = mix(env_c * sky_occ, bx.spec, bx.w);

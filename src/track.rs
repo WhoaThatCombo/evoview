@@ -1442,8 +1442,15 @@ pub struct TrackMatUniform {
     /// MicroShadows of the base and of the three splat layers: how much of
     /// the AO's shadow the sun's light takes at a grazing angle
     pub micro: [f32; 4],
-    /// Pigment_ColorVar0..7: each tree of a kind takes one
+    /// Pigment_ColorVar0..7: each tree or prop of a kind takes one
     pub vars: [[f32; 4]; 8],
+    /// Metalness of the base and of the three splat layers (a layer that
+    /// shares the base's map: -1)
+    pub metal: [f32; 4],
+    /// x 1 = the base has a metalness map, y its (Pbr) UV channel;
+    /// props' Pigment: z Pigment_BaseColorIntensity (0 = off), w 1 = a mask
+    /// map (in the opacity slot)
+    pub maps: [f32; 4],
 }
 
 /// DynamicTrack's Wetness_* / Water_* for track.wgsl road_wet: 0 porosity,
@@ -1981,6 +1988,30 @@ impl TrackMatUniform {
             }
         }
         u.scf[3] = if foliage { p("Pigment_BaseColorIntensity", 0.0).clamp(0.0, 1.0) } else { 0.0 };
+        // Props in several colours (lift 0392e150): the same eight, through a
+        // mask map's channel (instance % 3)
+        let env_uber = !ac1 && shader.starts_with("uber") && !shader.contains("vehicle");
+        if env_uber && p("Pigment_Enable", 0.0) > 0.5 {
+            for (i, v) in u.vars.iter_mut().enumerate() {
+                *v = m.color(&[&format!("Pigment_ColorVar{i}")], [0.0; 4]);
+            }
+            u.maps[2] = p("Pigment_BaseColorIntensity", 0.0).max(0.0);
+            u.maps[3] = if p("Pigment_MaskMap", 0.0) > 0.5 { 1.0 } else { 0.0 };
+        }
+        // Metalness: constants, the base's under its map if it has one.
+        // ⚠ Layers' own metalness maps are read as their constant.
+        if env_uber || !ac1 && shader == "fence" {
+            let l = |n: &str| p(n, 0.0).clamp(0.0, 1.0);
+            u.metal[0] = p("Base_Metalness", p("Metalness", 0.0)).clamp(0.0, 1.0);
+            for (k, n) in ["Red", "Green", "Blue"].iter().enumerate() {
+                if p(&format!("{n}Ignore_Metalness"), 0.0) < 0.5 {
+                    let own = m.slot(&[&format!("{n}_MetalnessMap")]);
+                    let same = l(&format!("{n}_HasMetalnessMap")) > 0.5 && own.is_some() && own == m.slot(&["Base_MetalnessMap"]);
+                    u.metal[k + 1] = if same { -1.0 } else { l(&format!("{n}_Metalness")) };
+                }
+            }
+            u.maps[1] = if p("Base_CustomPbrUV", 0.0) > 0.5 && p("Base_UVchannelPbr", 0.0) > 0.5 { 1.0 } else { p("Base_UVchannel", 0.0).min(1.0) };
+        }
         if (pigment || shader == "subsurface" || foliage) && p("Subsurface_Amount", 0.0) > 0.0 && s.blue.is_some() && s.splat.is_none() {
             let sc = if foliage && p("Modulation_Subsurface", 0.0) < 0.5 { [1.0; 4] }
                 else { m.color(&["Subsurface_Color"], [1.0, 1.0, 1.0, 1.0]) };
@@ -2857,7 +2888,7 @@ impl TrackRender {
                 count: None,
             },
         ];
-        for b in 2..=17 {
+        for b in 2..=18 {
             mat_entries.push(tex_entry(b, wgpu::TextureViewDimension::D2));
         }
         crate::perf::vram_note("track: bones");
@@ -3408,6 +3439,22 @@ impl TrackRender {
                 }
                 (base, base_n, base_r, opacity, splat, red, green, blue, red_n, green_n, blue_n, None)
             };
+            // a prop's colour mask rides in the opacity slot (opaque ones)
+            let mut opacity = opacity;
+            if u.maps[3] > 0.5 {
+                if opacity.is_none() {
+                    opacity = get(m.slot(&["PigmentMaskMap"]), false);
+                }
+                if opacity.is_none() || u.flags[2] > 0.5 {
+                    // no mask to read: all of it takes the colour
+                    u.maps[3] = 0.0;
+                }
+            }
+            let metal_view = if !slots.dt && pv("Base_HasMetalnessMap", pv("HasMetalnessMap", 0.0)) > 0.5 && u.maps[1] >= 0.0
+                && (shader_lc.starts_with("uber") || shader_lc == "fence") {
+                get(m.slot(&["Base_MetalnessMap", "MetalnessMap"]), false)
+            } else { None };
+            u.maps[0] = metal_view.is_some() as u32 as f32;
             let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&m.file),
                 contents: bytemuck::bytes_of(&u),
@@ -3421,13 +3468,13 @@ impl TrackRender {
             };
             // Raw pointers only to dodge borrowck on the Rc clones above; every
             // view outlives this call (they live in `cache` or are locals).
-            let views: [*const wgpu::TextureView; 16] = [
+            let views: [*const wgpu::TextureView; 17] = [
                 view(&base, &white), view(&base_n, &flat), view(&base_r, &white),
                 view(&splat, &black), view(&red, &white), view(&red_n, &flat),
                 view(&green, &white), view(&green_n, &flat), view(&blue, &white),
                 view(&blue_n, &flat), view(&detail, &white), view(&opacity, &white),
                 view(&ao_view, &white), view(&red_m, &white), view(&green_m, &white),
-                view(&blue_m, &white),
+                view(&blue_m, &white), view(&metal_view, &black),
             ];
             let mut entries = vec![
                 wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
