@@ -1605,8 +1605,13 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     ac1::drive::ensure_track_env(&mut scene, track);
     let phys = match &ac1_car { Some((p, _)) => Some(p.clone()), None => carphys::Physics::read(&mut car_vfs) };
     let phys_pits = phys.clone();
-    let (aero, wing_dmg, drs) = match &ac1_car { Some((_, a)) => (*a, Vec::new(), None), None => phys.as_ref().map(|p| lapsim::aero_full(&mut car_vfs, p)).unwrap_or_default() };
-    let aero_maps = if ac1_car.is_some() { None } else { phys.as_ref().and_then(|p| lapsim::aero_maps(&mut car_vfs, p)).map(std::sync::Arc::new) };
+    let (aero, aero_maps, wing_dmg, drs) = match ac1_car {
+        Some((_, a)) => a,
+        None => phys.as_ref().map(|p| {
+            let (k, dmg, drs) = lapsim::aero_full(&mut car_vfs, p);
+            (k, lapsim::aero_maps(&mut car_vfs, p).map(std::sync::Arc::new), dmg, drs)
+        }).unwrap_or_default(),
+    };
     let env = scene.car.track_env.as_deref();
     let Some(coll) = env.and_then(|e| e.collision.as_ref()) else {
         eprintln!("{track}: no collision surfaces found");
@@ -1630,7 +1635,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
         // sounded, with a made-up car's gears and revs)
         if ac1::is_ac1(&id) {
             return match ac1::cardata::load(pkg, &id) {
-                Ok((p, a, _)) => (Some(p), (a, None, Vec::new(), None)),
+                Ok((p, a, _)) => (Some(p), a),
                 Err(e) => {
                     println!("ac1 car {id}: {e}");
                     (None, Default::default())

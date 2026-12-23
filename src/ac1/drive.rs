@@ -11,9 +11,8 @@ use crate::replayscene::{Scene, Slot};
 use glam::Vec3;
 use std::path::Path;
 
-/// An AC1 car's physics and aero (front lift, rear lift, drag per (m/s)^2);
-/// None for an EVO car. An AC1 car that cannot be read ends the run.
-pub fn physics(pkg: &Path, car: &str) -> Option<(Physics, [f32; 3])> {
+/// An AC1 car's physics and aero; None for an EVO car. An AC1 car that cannot be read ends the run.
+pub fn physics(pkg: &Path, car: &str) -> Option<(Physics, crate::lapsim::AeroSet)> {
     if !is_ac1(car) {
         return None;
     }

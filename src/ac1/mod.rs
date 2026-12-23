@@ -17,6 +17,8 @@
 use std::path::{Path, PathBuf};
 
 // visuals (kn5 -> evoview scene)
+pub mod aero;
+pub mod ai;
 pub mod car;
 pub mod csp;
 pub mod driver;
@@ -57,9 +59,24 @@ pub fn diag(pkg: &Path, args: &[String], flag: &dyn Fn(&str) -> Option<String>) 
         sweep::run(pkg, &args[i + 1..]);
         return true;
     }
-    // `--ac1-file <ac1 car> <file>`: one of its data files as evoview reads it
+    // `--ac1-file <ac1 car> <file>`: one of its data files as evoview reads it;
+    // a `*` for the car: that file (or files) of them all
     if let Some(car) = flag("--ac1-file") {
-        let file = args.iter().position(|a| a == "--ac1-file").and_then(|i| args.get(i + 2)).cloned().unwrap_or_default();
+        let i = args.iter().position(|a| a == "--ac1-file").unwrap_or(0);
+        // `--ac1-file "*" <file>...`: every car's, each after a line `### <car> <file>`
+        if car == "*" {
+            let dir = install().map(|r| r.join("content").join("cars")).unwrap_or_default();
+            for d in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+                let Ok(f) = cardata::Files::open(&d) else { continue };
+                for n in args.iter().skip(i + 2) {
+                    if let Some(t) = f.get(n) {
+                        println!("### {} {n}\n{}", d.file_name().unwrap_or_default().to_string_lossy(), String::from_utf8_lossy(t));
+                    }
+                }
+            }
+            return true;
+        }
+        let file = args.get(i + 2).cloned().unwrap_or_default();
         match cardata::car_folder(&car).ok().and_then(|d| car::data_file(&d, &file)) {
             Some(t) => println!("{t}"),
             None => eprintln!("ac1-file: {car} {file}: not found"),

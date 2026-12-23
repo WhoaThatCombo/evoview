@@ -31,6 +31,28 @@ pub fn input(name: &str, front: bool) -> Option<u32> {
     })
 }
 
+/// A controller file's stages as AC1 runs them (DynamicController::eval): an
+/// input it does not know (CSP's SCRIPT_n, a typo) reads 0. None: no such file.
+pub fn controller(c: Option<Ini>, lut: &dyn Fn(&str) -> Lut) -> Option<DynCtrl> {
+    let c = c?;
+    let mut out = Vec::new();
+    for n in 0.. {
+        let s = format!("CONTROLLER_{n}");
+        if !c.has(&s) {
+            break;
+        }
+        let name = c.str_or(&s, "INPUT", "");
+        out.push(match input(&name, false) {
+            Some(i) => stage_of(&c, &s, i, lut, 1.0),
+            None => {
+                let st = stage_of(&c, &s, 17, lut, 1.0);
+                CtrlStage { konst: super::ini::lut_at(&st.lut, 0.0), ..st }
+            }
+        });
+    }
+    (!out.is_empty()).then_some(DynCtrl { stages: out })
+}
+
 /// A controller file's stages; `k` scales what it puts out.
 pub fn stages(c: &Ini, lut: &dyn Fn(&str) -> Lut, front: bool, k: f32) -> Vec<CtrlStage> {
     let mut out = Vec::new();
@@ -39,21 +61,28 @@ pub fn stages(c: &Ini, lut: &dyn Fn(&str) -> Lut, front: bool, k: f32) -> Vec<Ct
         if !c.has(&s) {
             break;
         }
-        let Some(input) = input(&c.str_or(&s, "INPUT", ""), front) else { continue };
-        let add = !c.str_or(&s, "COMBINATOR", "ADD").trim().eq_ignore_ascii_case("MULT");
-        let ks = if add { k } else { 1.0 };
-        out.push(CtrlStage {
-            input,
-            mode: if add { 1 } else { 2 },
-            lut: lut(&c.str_or(&s, "LUT", "")).into_iter().map(|p| (p.0, p.1 * ks)).collect(),
-            rate: rate(c.f32_or(&s, "FILTER", 0.0)),
-            up: c.f32_or(&s, "UP_LIMIT", 0.0) * k,
-            down: c.f32_or(&s, "DOWN_LIMIT", 0.0) * k,
-            konst: c.f32_or(&s, "CONST_VALUE", 0.0) * ks,
-            ..Default::default()
-        });
+        out.extend(stage(c, &s, lut, front, k));
     }
     out
+}
+
+fn stage(c: &Ini, s: &str, lut: &dyn Fn(&str) -> Lut, front: bool, k: f32) -> Option<CtrlStage> {
+    Some(stage_of(c, s, input(&c.str_or(s, "INPUT", ""), front)?, lut, k))
+}
+
+fn stage_of(c: &Ini, s: &str, input: u32, lut: &dyn Fn(&str) -> Lut, k: f32) -> CtrlStage {
+    let add = !c.str_or(s, "COMBINATOR", "ADD").trim().eq_ignore_ascii_case("MULT");
+    let ks = if add { k } else { 1.0 };
+    CtrlStage {
+        input,
+        mode: if add { 1 } else { 2 },
+        lut: lut(&c.str_or(s, "LUT", "")).into_iter().map(|p| (p.0, p.1 * ks)).collect(),
+        rate: rate(c.f32_or(s, "FILTER", 0.0)),
+        up: c.f32_or(s, "UP_LIMIT", 0.0) * k,
+        down: c.f32_or(s, "DOWN_LIMIT", 0.0) * k,
+        konst: c.f32_or(s, "CONST_VALUE", 0.0) * ks,
+        ..Default::default()
+    }
 }
 
 /// A boost controller's settled output over the revs, flat out in 3rd: the

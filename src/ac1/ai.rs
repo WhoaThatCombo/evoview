@@ -1,0 +1,55 @@
+//! What the game's AI driver has to know of a car before it drives it
+//! (`.aicardata`, aidrv.rs), for an AC1 car: how hard it corners and brakes at
+//! each speed. AC1's data has no such figures (its AI learns them), and
+//! evoview's opponents took every AC1 car for one of 1.2 g: an F1 car crept
+//! round, an AE86 ran wide. So the car is driven on a pad as it loads
+//! (sweep::holds, well under a second), its own tyres, wings and suspension.
+
+use crate::aidrv::CarAi;
+
+const G: f32 = 9.81;
+
+/// `mass` kg, `brakes`: the wheels' brake torque together over their radius,
+/// N; `k`: the still aero (front and rear downforce, drag per (m/s)^2);
+/// `held`: sweep::holds - g in a turn near 80 and near 160 km/h, and g on the
+/// brakes from 100.
+fn hints(mass: f32, brakes: f32, k: [f32; 3], held: [f32; 3]) -> CarAi {
+    // ⚠ OURS: the AI plans on a little less than the car holds
+    let (lo, hi, brake) = (0.97 * held[0], 0.97 * held[1], 0.9 * held[2]);
+    let (v0, v1) = (80.0 / 3.6f32, 160.0 / 3.6f32);
+    // downforce goes with v^2: the line through both, flat past 300 km/h
+    let lat = |v: f32| (lo + (hi - lo) * (v.min(300.0 / 3.6).powi(2) - v0 * v0).max(0.0) / (v1 * v1 - v0 * v0)).max(0.3);
+    // braking: the downforce over the weight more, as far as the brakes go, and the drag
+    let w = mass * G;
+    let down = |v: f32| 1.0 + 0.85 * (k[0] + k[1]) * v * v / w;
+    let torque = brakes / w;
+    let slow = |v: f32| ((brake * down(v) / down(100.0 / 3.6 * 0.6)).min(torque.max(brake)) + k[2] * v * v / w).max(0.2);
+    // aidrv.rs takes 0.89 of a lateral curve, and 0.9 x 0.7 of a braking one
+    let curve = |f: &dyn Fn(f32) -> f32, of: f32| (0..=11).map(|i| i as f32 * 10.0).map(|v| (v, f(v) * G / of)).collect::<Vec<_>>();
+    // degrees of slip a g: the game's road tyres, its slicks
+    let (front_slip, rear_slip) = if lo <= 1.3 { (3.88, 2.50) } else { (1.92, 1.315) };
+    CarAi { lat_lo: lo, lat_hi: lat(100.0), brake_g: brake / 1.05, front_slip, rear_slip, lat_curve: curve(&lat, 0.89), brake_curve: curve(&slow, 0.63), ..CarAi::fallback() }
+}
+
+pub fn load(pkg: &std::path::Path, car: &str) -> Option<CarAi> {
+    let (p, a, _) = super::cardata::load(pkg, car).ok()?;
+    let held = super::sweep::holds(&p, &a, car)?;
+    let c = hints(p.mass, 2.0 * p.brakes.total / p.tyre_radius.unwrap_or(0.31).max(0.1), a.0, held);
+    println!("ai: {car}: corners at {:.2} g, {:.2} at 200 km/h; brakes at {:.2} g", c.lat_g(20.0), c.lat_g(55.6), 0.9 * held[2]);
+    Some(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faster_with_downforce() {
+        // a car that holds 1.5 g at 80 and 2.1 at 160, 5 kN of downforce at 200
+        let c = hints(1000.0, 20_000.0, [0.8, 0.8, 0.8], [1.5, 2.1, 1.4]);
+        assert!((c.lat_g(10.0) - 1.455).abs() < 0.01 && (c.lat_g(160.0 / 3.6) - 2.037).abs() < 0.03, "{} {}", c.lat_g(10.0), c.lat_g(160.0 / 3.6));
+        // no more than the line gives at 300, and more brakes with speed
+        assert_eq!(c.lat_curve[9].1, c.lat_curve[11].1);
+        assert!(c.brake_curve[6].1 > 1.3 * c.brake_curve[1].1);
+    }
+}

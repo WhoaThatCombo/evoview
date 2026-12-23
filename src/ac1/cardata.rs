@@ -22,10 +22,12 @@
 //!   [DIFFERENTIAL] POWER / COAST / PRELOAD, [GEARBOX] times and inertia,
 //!   [CLUTCH], [AUTOCLUTCH] (+ its profiles), [AUTOBLIP]
 //! - brakes.ini MAX_TORQUE / FRONT_SHARE / HANDBRAKE_TORQUE
-//! - electronics.ini [ABS] / [TRACTION_CONTROL]: slip limit, rate, min speed
-//!   (AC1 cuts to 0 past the limit: EVO's levels with cut level 0)
-//! - aero.ini wings at their default ANGLE, height luts at the static ride
-//!   height -> evoview's (front lift, rear lift, drag) per (m/s)^2
+//! - electronics.ini [ABS_V2] or [ABS], [TRACTION_CONTROL]: slip limit (CURVE:
+//!   the levels a driver picks from), rate, channels, min speed (AC1 cuts to 0
+//!   past the limit: EVO's levels with cut level 0); [EDL]
+//! - ctrl_ebb.ini (the brakes' front share), steer_brake_controller.ini,
+//!   ctrl_4ws.ini (the rear wheels' tie rods): EVO's controllers, alike
+//! - aero.ini / drs.ini -> evoview's live wings (aero.rs)
 //! - tyres.ini (the [COMPOUND_DEFAULT] compound): size and carcass only -
 //!   the grip is an EVO compound's (tyremap.rs).
 //!
@@ -43,6 +45,32 @@ const G: f32 = 9.81;
 /// AC1's air density at 25 C (PhysicsEngine::getAirDensity: 1.2922 - 0.0041 T)
 const RHO: f32 = 1.2922 - 25.0 * 0.0041;
 
+/// An aid's levels, loosest first after "off", and the one the car starts
+/// at: its CURVE's slip ratios (a table by the knob's position), else its one
+/// SLIP_RATIO_LIMIT. 0 when the car has it switched off.
+fn aid_levels(el: &Ini, s: &str, lut: &dyn Fn(&str) -> Vec<(f32, f32)>) -> (Vec<f32>, usize) {
+    let limit = el.f32_or(s, "SLIP_RATIO_LIMIT", 0.15);
+    let mut l: Vec<f32> = el.get(s, "CURVE").filter(|c| !c.is_empty()).map(|c| lut(c)).unwrap_or_default().into_iter().map(|p| p.1).filter(|v| *v > 0.0 && *v < 1.0).collect();
+    if l.is_empty() {
+        l.push(limit);
+    }
+    l.sort_by(|a, b| b.total_cmp(a));
+    l.dedup();
+    let at = (0..l.len()).min_by(|a, b| (l[*a] - limit).abs().total_cmp(&(l[*b] - limit).abs())).unwrap_or(0);
+    (l, if el.f32_or(s, "ACTIVE", 0.0) != 0.0 { at + 1 } else { 0 })
+}
+
+/// [EDL]: the brake that holds a spinning driven wheel. AC1's has no least speed.
+fn edl(el: &Ini) -> Option<crate::evophys::Edl> {
+    let g = |k: &str| el.f32_or("EDL", k, 0.0);
+    if g("PRESENT") == 0.0 || g("ACTIVE") == 0.0 {
+        return None;
+    }
+    let gain = |max: f32, dead: f32| if max > dead { 1.0 / (max - dead) } else { 0.0 };
+    let dead = [g("DEAD_ZONE_POWER"), g("DEAD_ZONE_COAST")];
+    Some(crate::evophys::Edl { torque: [g("BRAKE_TORQUE_POWER"), g("BRAKE_TORQUE_COAST")], dead, gain: [gain(g("MAX_SPIN_POWER"), dead[0]), gain(g("MAX_SPIN_COAST"), dead[1])], min_kmh: 0.0 })
+}
+
 /// The parts of an AC1 car evoview's physics needs beyond `Physics`.
 #[derive(Clone, Debug)]
 pub struct Extra {
@@ -59,6 +87,10 @@ pub struct Extra {
     pub cg_h: f32,
     /// the EVO compounds the AC1 tyres were matched to (front, rear) and why
     pub tyre_map: [String; 2],
+    /// what setup.ini lets the garage change here: a front and a rear wing,
+    /// the anti-roll bars (min, max, step, N/m)
+    pub wings: [Option<super::aero::SetupWing>; 2],
+    pub arbs: [Option<[f32; 3]>; 2],
 }
 
 /// A car's data files: the archive's when it has data.acd, else data/.
@@ -144,7 +176,10 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
         coil: None,
         hub_mass: s.f32_or(sec, "HUB_MASS", 0.0),
         static_camber: s.f32_or(sec, "STATIC_CAMBER", 0.0),
-        toe_out_linear: 0.0,
+        // (EVO moves the tie rod's body end out by it with the rod ahead of
+        // the wheel, in with it behind; AC1 out always:
+        // Suspension::setSteerLengthOffset)
+        toe_out_linear: s.f32_or(sec, "TOE_OUT", 0.0) * p("WBTYRE_STEER").map_or(1.0, |v| if v.z < 0.0 { -1.0 } else { 1.0 }),
         // already in the points above
         rim_offset: 0.0,
         thrust: None,
@@ -179,13 +214,62 @@ fn geometry(s: &Ini, sec: &str, version: f32) -> Geometry {
             g.strut_top = q("STRUT_CAR");
             g.steer = steer;
         }
-        "AXLE" => g.kind = SuspKind::Axle,
+        "AXLE" => {
+            g.kind = SuspKind::Axle;
+            // (its wheels sit square on it, whatever the data says)
+            (g.static_camber, g.toe_out_linear) = (0.0, 0.0);
+            g.layout = axle_layout(s, sec, version);
+        }
         // a 5-link hub: kept as multilink with no arms (no camber / toe
         // gain from the linkage)
         "ML" => g.kind = SuspKind::MultiLink,
         _ => {}
     }
     g
+}
+
+/// The rigid axle of an axle section with TYPE=AXLE: one body on LINK_COUNT
+/// rods (J<n>_CAR to J<n>_AXLE, from the axle's middle), its springs at
+/// ATTACH_REL_POS of the half track (read from VERSION 4 on, else at the
+/// wheels), leaf springs that hold it sideways, the drive's torque on the
+/// body. EVO's axle is AC1's (acs.exe SuspensionAxle), RIM_OFFSET unused in both.
+fn axle_layout(s: &Ini, sec: &str, version: f32) -> Option<Box<crate::carphys::Layout>> {
+    let n = s.f32_or("AXLE", "LINK_COUNT", 0.0) as usize;
+    let links: Vec<(Vec3, Vec3)> = (0..n.min(16)).filter_map(|k| Some((s.vec3("AXLE", &format!("J{k}_CAR"))?.into(), s.vec3("AXLE", &format!("J{k}_AXLE"))?.into()))).collect();
+    (links.len() >= 4).then(|| Box::new(crate::carphys::Layout::Axle {
+        attach: s.f32("AXLE", "ATTACH_REL_POS").filter(|_| version >= 4.0).unwrap_or(1.0),
+        links,
+        mass: s.f32_or(sec, "HUB_MASS", 0.0),
+        lat_k: s.f32_or("AXLE", "LEAF_SPRING_LAT_K", 0.0),
+        torque_reaction: s.f32_or("AXLE", "TORQUE_REACTION", 0.0),
+        half_track: 0.5 * s.f32_or(sec, "TRACK", 1.5),
+    }))
+}
+
+/// What a corner's wheel carries off the springs, kg: its hub, 0.8 of it
+/// with a strut (whose body the chassis carries), or half the axle both share.
+fn unsprung(g: &Geometry) -> f32 {
+    let m = if g.hub_mass > 0.0 { g.hub_mass } else { 20.0 };
+    match g.kind {
+        SuspKind::Axle if g.layout.is_some() => 0.5 * m,
+        SuspKind::Strut => 0.8 * m,
+        _ => m,
+    }
+}
+
+/// The fuel, kg a litre and where its tank is from the centre of mass, m.
+fn fuel(car: &Ini) -> (f32, Vec3) {
+    (car.f32("FUEL_EXT", "KG_PER_LITER").filter(|v| (0.3..1.5).contains(v)).unwrap_or(0.75), car.vec3("FUELTANK", "POSITION").map(Vec3::from).unwrap_or(Vec3::ZERO))
+}
+
+/// What each corner's spring carries at rest, N (front, rear): its share of
+/// the weight on the springs, the fuel where its tank is, and a strut's body,
+/// which both games put on top of the car's own weight.
+fn spring_loads(geo: &[Geometry; 2], total: f32, cgf: f32, wb: f32, tank: Vec3, fuel: f32) -> [f32; 2] {
+    let sprung = (total - 2.0 * (unsprung(&geo[0]) + unsprung(&geo[1]))).max(100.0);
+    let front = cgf + tank.z * fuel / (sprung * wb.max(1.0));
+    let strut = |g: &Geometry| if g.kind == SuspKind::Strut { 0.25 * unsprung(g) } else { 0.0 };
+    [(0.5 * sprung * front + strut(&geo[0])) * G, (0.5 * sprung * (1.0 - front) + strut(&geo[1])) * G]
 }
 
 /// An AC1 compound's peak lateral friction: at its reference load, and at
@@ -314,6 +398,26 @@ fn shift_point(own: Option<f32>, ai: Option<f32>, limiter: f32) -> f32 {
     own.into_iter().chain(ai).find(|v| *v > 0.5 * limiter).unwrap_or(0.95 * limiter).min(0.97 * limiter)
 }
 
+/// The automatic clutch's window, rpm: MIN_RPM / MAX_RPM (1500 / 2500 when
+/// either is missing), moved over an idle it would bite at. AC1's engine
+/// cannot stall; the game's, which runs these cars, is dragged under the revs
+/// it makes power at, and the car crawls off the line for seconds. Every
+/// stock car idles with the clutch open.
+fn clutch_window(dt: &Ini, idle: f32, limiter: f32) -> (f32, f32) {
+    let g = |k: &str| dt.f32("AUTOCLUTCH", k).filter(|v| *v > 0.0);
+    let (lo, hi) = match (g("MIN_RPM"), g("MAX_RPM")) {
+        (Some(a), Some(b)) => (a, b),
+        _ => (1500.0, 2500.0),
+    };
+    if lo >= idle {
+        return (lo, hi);
+    }
+    let from = (idle * 1.1).round();
+    // (it still closes where AC1's does when that is far enough up: an
+    // Indycar's 1200 - 9000 over an idle of 6000)
+    (from, hi.max(from + 500.0).min(limiter.max(from + 400.0) * 0.9).max(from + 200.0).round())
+}
+
 fn folder_name(d: &Path) -> String {
     d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -368,9 +472,11 @@ fn coilover(s: &Ini, sec: &str) -> crate::evophys::Coilover {
     }
     let k = s.f32_or(sec, "SPRING_RATE", 0.0);
     let rod = s.f32_or(sec, "ROD_LENGTH", 0.0);
-    let rate = s.f32(sec, "BUMP_STOP_RATE").filter(|r| *r != 0.0).unwrap_or(500_000.0);
+    // (a live axle's have no packer and stops of a fixed rate: SuspensionAxle::step)
+    let axle = s.str_or(sec, "TYPE", "").eq_ignore_ascii_case("AXLE");
+    let rate = s.f32(sec, "BUMP_STOP_RATE").filter(|r| *r != 0.0 && !axle).unwrap_or(500_000.0);
     let up = s.f32_or(sec, "BUMPSTOP_UP", 0.0);
-    let packer = s.f32_or(sec, "PACKER_RANGE", 0.0);
+    let packer = if axle { 0.0 } else { s.f32_or(sec, "PACKER_RANGE", 0.0) };
     // AC1 has two: the packer (travel incl. the rod past PACKER_RANGE) and
     // the bump stop (travel without it past BUMPSTOP_UP), at the same rate.
     // EVO has one: the first to touch.
@@ -410,12 +516,44 @@ fn coilover(s: &Ini, sec: &str) -> crate::evophys::Coilover {
     }
 }
 
-/// Spring travel (from design ride, + compression) that holds `load` N.
-fn static_travel(c: &crate::evophys::Coilover, load: f32) -> f32 {
+/// The third spring of an axle, [HEAVE_FRONT] / [HEAVE_REAR], on the mean
+/// height of its two hubs: the full force on each, compressed by the corners'
+/// own ROD_LENGTH `rod` on top (acs.exe HeaveSpring::step, and EVO's). Its
+/// stops are of the fixed rate, its packer of BUMP_STOP_RATE: EVO has one,
+/// the first to touch. Both games run them on double wishbones only.
+fn heave(s: &Ini, sec: &str, rod: f32) -> Option<crate::evophys::Coilover> {
+    let sec = format!("HEAVE_{sec}");
+    s.f32(&sec, "SPRING_RATE").filter(|k| *k != 0.0)?;
+    let mut c = coilover(s, &sec);
+    let (up, packer) = (s.f32_or(&sec, "BUMPSTOP_UP", 0.0), s.f32_or(&sec, "PACKER_RANGE", 0.0));
+    c.collar = rod;
+    (c.stop_up.range, c.stop_down.force) = (if up != 0.0 { up } else { 1.0 }, 500_000.0);
+    if packer != 0.0 && packer - rod < c.stop_up.range {
+        c.stop_up.range = packer - rod;
+    } else {
+        c.stop_up.force = 500_000.0;
+    }
+    if s.f32_or(&sec, "BUMPSTOP_DN", 0.0) == 0.0 {
+        c.stop_down.range = 1.0;
+    }
+    Some(c)
+}
+
+/// Both axles' third springs, with all four corners on wishbones.
+fn heaves(s: &Ini, geo: &[Geometry; 2], coil: &[crate::evophys::Coilover; 2]) -> [Option<crate::evophys::Coilover>; 2] {
+    if geo.iter().any(|g| g.kind != SuspKind::DoubleWishbone) {
+        return [None; 2];
+    }
+    [heave(s, "FRONT", coil[0].collar), heave(s, "REAR", coil[1].collar)]
+}
+
+/// Spring travel (from design ride, + compression) that holds `load` N,
+/// with the axle's third spring `heave` helping.
+fn static_travel(c: &crate::evophys::Coilover, heave: Option<&crate::evophys::Coilover>, load: f32) -> f32 {
     let (mut lo, mut hi) = (-0.3f32, 0.5f32);
     for _ in 0..50 {
         let mid = 0.5 * (lo + hi);
-        if c.force(mid, 0.0).0 < load {
+        if c.force(mid, 0.0).0 + heave.map_or(0.0, |h| h.force(mid, 0.0).0) < load {
             lo = mid;
         } else {
             hi = mid;
@@ -442,7 +580,8 @@ fn tyre_sections(tyres: &Ini) -> (String, String, usize) {
 
 /// AC1's CG height at design ride: the mean of radius - BASEY front and rear.
 fn cg_height(radius: [f32; 2], base_y: [f32; 2]) -> f32 {
-    (0.5 * ((radius[0] - base_y[0]) + (radius[1] - base_y[1]))).clamp(0.15, 0.8)
+    // (a monster truck's is over 1.5 m)
+    (0.5 * ((radius[0] - base_y[0]) + (radius[1] - base_y[1]))).clamp(0.15, 3.0)
 }
 
 
@@ -463,19 +602,22 @@ pub fn rest_hubs(dir: &Path) -> Option<[(f32, f32); 2]> {
     let wb = susp.f32_or("BASIC", "WHEELBASE", 2.6);
     let cgf = susp.f32_or("BASIC", "CG_LOCATION", 0.5);
     let sv = susp.f32_or("HEADER", "VERSION", 1.0);
-    let total = car.f32_or("BASIC", "TOTALMASS", 1200.0) + car.f32_or("FUEL", "FUEL", 0.0).max(0.0) * 0.75;
-    let hub = secs.map(|s| geometry(&susp, s, sv).hub_mass).map(|m| if m > 0.0 { m } else { 25.0 });
-    let sprung = (total - 2.0 * (hub[0] + hub[1])).max(100.0);
+    let (kg_l, tank) = fuel(&car);
+    let m_fuel = car.f32_or("FUEL", "FUEL", 0.0).max(0.0) * kg_l;
+    let total = car.f32_or("BASIC", "TOTALMASS", 1200.0) + m_fuel;
+    let geo = secs.map(|s| geometry(&susp, s, sv));
+    let coil = secs.map(|s| coilover(&susp, s));
+    let heave = heaves(&susp, &geo, &coil);
     let z = [(1.0 - cgf) * wb, -cgf * wb];
+    let load = spring_loads(&geo, total, cgf, wb, tank, m_fuel);
     Some([0, 1].map(|ax| {
-        let x = static_travel(&coilover(&susp, secs[ax]), sprung * G * if ax == 0 { cgf } else { 1.0 - cgf } * 0.5);
+        let x = static_travel(&coil[ax], heave[ax].as_ref(), load[ax]);
         (z[ax], cg_h + base_y[ax] + x)
     }))
 }
 
-/// The physics of `ac1:<folder>`, its aero (front lift, rear lift, drag)
-/// per (m/s)^2, and the AC1 extras. `pkg`: content.kspkg (the EVO tyres).
-pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String> {
+/// The physics of `ac1:<folder>`, its aero, and the AC1 extras. `pkg`: content.kspkg (the EVO tyres).
+pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, Extra), String> {
     let dir = car_folder(name)?;
     let f = Files::open(&dir)?;
     let car = f.ini("car.ini");
@@ -504,16 +646,25 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
     let base_y = secs.map(|s| susp.f32_or(s, "BASEY", -0.1));
     let coil = secs.map(|s| coilover(&susp, s));
     let geo = secs.map(|s| geometry(&susp, s, sv));
+    let heave = heaves(&susp, &geo, &coil);
+    if heave.iter().any(|h| h.is_some()) {
+        notes.push(format!("third springs {:?} N/m", heave.map(|h| h.map_or(0.0, |h| h.k))));
+    }
     let arb = [susp.f32_or("ARB", "FRONT", 0.0), susp.f32_or("ARB", "REAR", 0.0)];
-    if susp.str_or("REAR", "TYPE", "").eq_ignore_ascii_case("AXLE") {
-        notes.push("rear: rigid axle - evoview runs it as independent wheels (no axle body, no leaf springs)".into());
+    match geo[1].layout.as_deref() {
+        Some(crate::carphys::Layout::Axle { links, attach, lat_k, torque_reaction, .. }) => {
+            notes.push(format!("rear: live axle on {} rods, springs at {attach:.2} of the half track, leaf springs {lat_k:.0} N/m sideways, torque reaction {torque_reaction:.2}", links.len()));
+        }
+        _ if geo[1].kind == SuspKind::Axle => notes.push("rear: live axle without its rods - run as independent wheels".into()),
+        _ => {}
     }
 
     // ---- tyres: the default compound's size + carcass, EVO grip ----
     let (tf, tr, ci) = tyre_sections(&tyres);
     let radius = [tyres.f32_or(&tf, "RADIUS", 0.31), tyres.f32_or(&tr, "RADIUS", 0.31)];
     let width = [tyres.f32_or(&tf, "WIDTH", 0.22), tyres.f32_or(&tr, "WIDTH", 0.22)];
-    let total = mass_dry + fuel_l * 0.75;
+    let (kg_per_l, tank) = fuel(&car);
+    let total = mass_dry + fuel_l * kg_per_l;
     let corner = [total * G * cgf * 0.5, total * G * (1.0 - cgf) * 0.5];
     let p = crate::pkg::Package::open_filtered(pkg, &["content\\cars\\common_phsx\\"])
         .map_err(|e| format!("the EVO tyres: {e}"))?;
@@ -748,58 +899,80 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         let s = dt.str_or("AUTOCLUTCH", key, "NONE");
         if s.eq_ignore_ascii_case("NONE") { Vec::new() } else { profile(&dt, &s, 1.0, 0.0, true) }
     };
+    let window = clutch_window(&dt, idle, limiter);
     let clutch = Clutch {
         inertia: 0.0,
         max_torque: dt.f32("CLUTCH", "MAX_TORQUE").filter(|t| *t > 0.0).unwrap_or(450.0),
         curve: Vec::new(),
         auto_forced: dt.f32_or("AUTOCLUTCH", "FORCED_ON", 0.0) != 0.0,
-        auto_min_rpm: dt.f32("AUTOCLUTCH", "MIN_RPM").filter(|v| *v > 0.0).unwrap_or(1500.0),
-        auto_max_rpm: dt.f32("AUTOCLUTCH", "MAX_RPM").filter(|v| *v > 0.0).unwrap_or(2500.0),
+        auto_min_rpm: window.0,
+        auto_max_rpm: window.1,
+        // (rolling, it lets go under AC1's own: an Indycar with an idle of
+        // 6000, in 3rd at 85 km/h, opened and closed it for ever)
+        auto_hold_rpm: dt.f32("AUTOCLUTCH", "MIN_RPM").filter(|v| *v > 0.0 && *v < window.0),
         auto_on_changes: dt.f32_or("AUTOCLUTCH", "USE_ON_CHANGES", 0.0) != 0.0,
         up_profile: prof("UPSHIFT_PROFILE"),
         down_profile: prof("DOWNSHIFT_PROFILE"),
     };
 
     // ---- brakes, aids ----
+    // the electronic balance (the front share each step in place of
+    // FRONT_SHARE) and the brake that steers, + on the right rear; the front
+    // share keeps to the setup's range (BrakeSystem::step)
+    let controller = |n: &str| super::hybrid::controller(has_ini(n), &|l| f.lut(l));
+    let ebb = controller("ctrl_ebb.ini");
+    let bias = |k: &str, d: f32| f.ini("setup.ini").f32("FRONT_BIAS", k).map_or(d, |v| v * 0.01);
     let br = crate::evophys::Brakes {
         total: brakes.f32("DATA", "MAX_TORQUE").filter(|t| *t > 0.0).unwrap_or(2000.0),
         front_bias: brakes.f32("DATA", "FRONT_SHARE").map(|b| if b > 1.0 { b * 0.01 } else { b }).unwrap_or(0.7),
         handbrake: brakes.f32_or("DATA", "HANDBRAKE_TORQUE", 0.0),
+        ebb_mode: if ebb.is_some() { 2 } else { brakes.has("EBB") as u32 },
+        ebb_mult: brakes.f32_or("EBB", "FRONT_SHARE_MULTIPLIER", 1.1),
+        ebb_ctrls: ebb.into_iter().collect(),
+        steer_brake: controller("steer_brake_controller.ini"),
+        bias_lim: (bias("MIN", 0.0), bias("MAX", 1.0)),
         ..Default::default()
     };
+    let four_ws = controller("ctrl_4ws.ini");
+    let edl = edl(&el);
+    for (on, what) in [(br.ebb_mode != 0, "electronic brake balance"), (br.steer_brake.is_some(), "brake steering"), (four_ws.is_some(), "rear-wheel steering"), (edl.is_some(), "electronic differential lock")] {
+        if on {
+            notes.push(what.into());
+        }
+    }
     let brake_total = br.total;
     let present = |s: &str| el.f32_or(s, "PRESENT", 0.0) != 0.0;
-    let active = |s: &str| el.f32_or(s, "ACTIVE", 0.0) != 0.0;
-    // AC1 ABS / TC: one level that cuts to 0 past the slip limit (level 0 = off)
-    let abs = present("ABS").then(|| {
+    // AC1 ABS / TC: levels that cut to 0 past the slip limit (level 0 = off).
+    // [ABS_V2] stands in for [ABS] and has the channels (ABS::init)
+    let abs_sec = if el.has("ABS_V2") { "ABS_V2" } else { "ABS" };
+    let abs = present(abs_sec).then(|| {
         let mut a = crate::evophys::Abs::default();
-        let sr = el.f32_or("ABS", "SLIP_RATIO_LIMIT", 0.15);
-        a.levels = vec![[0.0; 5], [sr, sr, 0.0, 0.0, 1.0]];
-        a.frequency = el.f32_or("ABS", "RATE_HZ", 50.0).max(1.0);
-        a.channels = 4;
+        let (l, at) = aid_levels(&el, abs_sec, &|v| f.lut(v));
+        a.levels = std::iter::once([0.0; 5]).chain(l.iter().map(|&sr| [sr, sr, 0.0, 0.0, 1.0])).collect();
+        a.frequency = el.f32_or(abs_sec, "RATE_HZ", 50.0).max(1.0);
+        a.channels = if abs_sec == "ABS_V2" { el.f32_or(abs_sec, "CHANNELS", 4.0) as i32 } else { 4 };
         a.min_speed = 20.0 / 3.6;
-        a.level = if active("ABS") { 1 } else { 0 };
+        a.level = at;
         a.mult = [1.0; 4];
         a
     });
     let tc = present("TRACTION_CONTROL").then(|| {
         let mut t = crate::evophys::Tc::default();
-        let sr = el.f32_or("TRACTION_CONTROL", "SLIP_RATIO_LIMIT", 0.15);
-        t.levels = vec![[0.0; 7], [sr, sr, 0.0, 0.0, 0.0, 0.0, 0.0]];
+        let (l, at) = aid_levels(&el, "TRACTION_CONTROL", &|v| f.lut(v));
+        t.levels = std::iter::once([0.0; 7]).chain(l.iter().map(|&sr| [sr, sr, 0.0, 0.0, 0.0, 0.0, 0.0])).collect();
         t.frequency = el.f32_or("TRACTION_CONTROL", "RATE_HZ", 50.0).max(1.0);
         t.min_speed = el.f32_or("TRACTION_CONTROL", "MIN_SPEED_KMH", 0.0) / 3.6;
-        t.level = if active("TRACTION_CONTROL") { 1 } else { 0 };
+        t.level = at;
         t.mult = 1.0;
         t
     });
 
-    // ---- static ride (for the aero's height luts) ----
-    let unsprung = [0, 1].map(|ax| if geo[ax].hub_mass > 0.0 { geo[ax].hub_mass } else { 25.0 });
-    let sprung = (total - 2.0 * (unsprung[0] + unsprung[1])).max(100.0);
-    let sag = [0, 1].map(|ax| static_travel(&coil[ax], sprung * G * if ax == 0 { cgf } else { 1.0 - cgf } * 0.5));
+    // ---- static ride ----
+    let load = spring_loads(&geo, total, cgf, wb, tank, total - mass_dry);
+    let sag = [0, 1].map(|ax| static_travel(&coil[ax], heave[ax].as_ref(), load[ax]));
     let pickup = [car.f32_or("RIDE", "PICKUP_FRONT_HEIGHT", -0.3), car.f32_or("RIDE", "PICKUP_REAR_HEIGHT", -0.3)];
     let ride = [0, 1].map(|ax| (cg_h + pickup[ax] - sag[ax]).max(0.0));
-    let (aero, aero_notes) = aero(&f, cgf, wb, ride);
+    let (aero, aero_notes) = super::aero::load(&f, &super::aero::Rest { cg_h, sag, z: [zf, zr] });
     notes.extend(aero_notes);
 
     let mut p = Physics {
@@ -807,13 +980,11 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         script: crate::carscript::Source::read(&folder_name(&f.dir), &f.texts()).map(std::sync::Arc::new),
         mass: total,
         body_box: inertia,
-        tank: Vec3::ZERO,
+        tank,
         // AC1 cars have no chassis torsion data: rigid
         chassis_torsion: (0.0, 0.0),
-        // no EVO AeroData: the wake evoview had before (gain 1, length
-        // speed x 0.5)
-        slip_gain: 1.0,
-        slip_speed: 1.0,
+        slip_gain: f.ini("aero.ini").f32_or("SLIPSTREAM", "EFFECT_GAIN_MULT", 1.0),
+        slip_speed: f.ini("aero.ini").f32_or("SLIPSTREAM", "SPEED_FACTOR_MULT", 1.0),
         wheelbase: wb,
         cg_front: cgf,
         track,
@@ -833,7 +1004,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         // (left at EVO's 0.003 the front wheels turned 1.7 times too far on a
         // Miata, 1.4 on an E30). A CSP multibody's says nothing of them
         rod_ratio: car.f32("CONTROLS", "LINEAR_STEER_ROD_RATIO").map(f32::abs).filter(|r| (0.0005..0.008).contains(r)).unwrap_or(0.0),
-        four_ws: None,
+        four_ws,
         ff_gamma: 0.0,
         // EVO's EngineData `minimum`: no power under it. AC1's MINIMUM is the
         // idle itself, which EVO cars hold well above theirs (MX-5 NA 500
@@ -849,7 +1020,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         thermal,
         traction,
         coilover: coil,
-        heave: [None; 2],
+        heave,
         flexbar: [0.0; 2],
         engine_inertia: eng.f32_or("ENGINE_DATA", "INERTIA", 0.1),
         setup_source: String::new(),
@@ -865,7 +1036,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         engine_source: format!("{name} engine.ini + {power_file}"),
         screen_name: car.str_or("INFO", "SCREEN_NAME", name),
         mass_dry,
-        kg_per_l: 0.75,
+        kg_per_l,
         fuel_l,
         brake_base: brake_total,
         pressure: [None, None],
@@ -899,7 +1070,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         bov_threshold: 0.0,
         esp: None,
         susp_damage: None,
-        edl: None,
+        edl,
         ers,
         launch: None,
         // the game's engine defaults (carphys::Physics::starter_torque)
@@ -914,53 +1085,14 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, [f32; 3], Extra), String
         torsion: None,
         box_colliders: Vec::new(),
     };
-    let extra = Extra { anchors, front_share, kn5_to_car, cg_h, tyre_map };
+    let setup = f.ini("setup.ini");
+    let arbs = ["ARB_FRONT", "ARB_REAR"].map(|s| Some([setup.f32(s, "MIN")?, setup.f32(s, "MAX")?, setup.f32_or(s, "STEP", 1000.0)]).filter(|r| r[1] > r[0]));
+    let wings = super::aero::setup_wings(&f.ini("aero.ini"), &setup);
+    p.wing = [0, 1].map(|ax| wings[ax].as_ref().map(|w| w.angle));
+    let extra = Extra { anchors, front_share, kn5_to_car, cg_h, tyre_map, wings, arbs };
     p.ac1 = Some(Box::new(extra.clone()));
     p.sanitise();
     Ok((p, aero, extra))
-}
-
-/// aero.ini's wings at their default angle -> (front lift, rear lift,
-/// drag) per (m/s)^2, N; + downforce. `ride`: static ride height front /
-/// rear, m (the height luts' input).
-fn aero(f: &Files, cgf: f32, wb: f32, ride: [f32; 2]) -> ([f32; 3], Vec<String>) {
-    let a = f.ini("aero.ini");
-    let mut k = [0.0f32; 3];
-    let mut notes = Vec::new();
-    let (zf, zr) = ((1.0 - cgf) * wb, -cgf * wb);
-    for n in 0..16 {
-        let s = format!("WING_{n}");
-        if !a.has(&s) {
-            break;
-        }
-        let area = a.f32_or(&s, "CHORD", 1.0) * a.f32_or(&s, "SPAN", 1.0);
-        let pos = a.vec3(&s, "POSITION").map(Vec3::from).unwrap_or(Vec3::ZERO);
-        let ang = a.f32_or(&s, "ANGLE", 0.0);
-        let at = |key: &str| {
-            let l = f.lut(&a.str_or(&s, key, ""));
-            if l.is_empty() { None } else { Some(lut_at(&l, ang)) }
-        };
-        let cl = at("LUT_AOA_CL").unwrap_or(0.0) * a.f32_or(&s, "CL_GAIN", 1.0);
-        let cd = at("LUT_AOA_CD").unwrap_or(0.0) * a.f32_or(&s, "CD_GAIN", 1.0);
-        // the height luts at the ride height of the wing's end of the car
-        let front = ((pos.z - zr) / (zf - zr)).clamp(0.0, 1.0);
-        let h = ride[0] * front + ride[1] * (1.0 - front);
-        let gh = |key: &str| {
-            let l = f.lut(&a.str_or(&s, key, ""));
-            if l.is_empty() { 1.0 } else { lut_at(&l, h) }
-        };
-        let (gl, gd) = (gh("LUT_GH_CL"), gh("LUT_GH_CD"));
-        let kl = 0.5 * RHO * cl * area * gl;
-        let kd = 0.5 * RHO * cd * area * gd;
-        k[0] += kl * front;
-        k[1] += kl * (1.0 - front);
-        k[2] += kd;
-        notes.push(format!("aero {}: CL {cl:.3} x{gl:.2} CD {cd:.3} x{gd:.2} at {ang:.1} deg, {:.0}% front, h {:.0} mm", a.str_or(&s, "NAME", &s), front * 100.0, h * 1e3));
-    }
-    if a.sections().iter().any(|s| s.starts_with("DYNAMIC_CONTROLLER")) {
-        notes.push("aero: dynamic wing controllers (speed / brake driven angles) not modelled - default angles".into());
-    }
-    (k, notes)
 }
 
 fn sub(d: &[u8], want: u32) -> Option<(usize, usize)> {
@@ -980,7 +1112,7 @@ pub fn print_check(pkg: &Path, name: &str) {
     let name = if super::is_ac1(name) { name.to_string() } else { format!("{}{name}", super::PREFIX) };
     match load(pkg, &name) {
         Err(e) => eprintln!("ac1-check: {e}"),
-        Ok((p, aero, x)) => {
+        Ok((p, (aero, ..), x)) => {
             println!("{} ({}): mass {:.0} kg ({:.0} dry + {:.0} l fuel), CG {:.0}% front {:.3} m high, wheelbase {:.3}, track {:.3}/{:.3}",
                      name, p.screen_name, p.mass, p.mass_dry, p.fuel_l, p.cg_front * 100.0, x.cg_h, p.wheelbase, p.track[0], p.track[1]);
             println!("  anchors {:?}", x.anchors.map(|a| [a.x, a.y, a.z]));
@@ -1028,6 +1160,11 @@ mod tests {
         let c = coilover(&s, "FRONT");
         assert_eq!(shift_point(Some(7000.0), Some(6500.0), 7400.0), 7000.0);
         assert_eq!(shift_point(None, Some(1900.0), 7400.0), 0.95 * 7400.0);
+        // the clutch's window clear of the idle
+        let cw = |t: &str, idle: f32, lim: f32| clutch_window(&Ini::parse(t.as_bytes()), idle, lim);
+        assert_eq!(cw("[AUTOCLUTCH]\nMIN_RPM=100\nMAX_RPM=200\n", 1500.0, 7100.0), (1650.0, 2150.0));
+        assert_eq!(cw("[AUTOCLUTCH]\nMIN_RPM=1200\nMAX_RPM=9000\n", 6000.0, 12_000.0), (6600.0, 9000.0));
+        assert_eq!(cw("[AUTOCLUTCH]\nMIN_RPM=0\nMAX_RPM=3000\n", 900.0, 7000.0), (1500.0, 2500.0));
         assert_eq!(shift_point(Some(7700.0), None, 7000.0), 0.97 * 7000.0);
         // four-wheel drive: AWD's share is percent; AWD2's fronts by a clutch
         let d = Ini::parse(b"[AWD]\nFRONT_SHARE=30\nCENTRE_DIFF_POWER=0.6\nREAR_DIFF_PRELOAD=5\n[AWD2]\nCENTRE_RAMP_TORQUE=77\nCENTRE_MAX_TORQUE=1000\n");
@@ -1063,8 +1200,73 @@ mod tests {
         let t = x + 0.18;
         assert!((c.force(x, 0.0).0 - (t * 10000.0 + 11708.0) * t).abs() < 0.5);
         // a static travel that holds 2700 N sits just under the packer
-        let s0 = static_travel(&c, 2700.0);
+        let s0 = static_travel(&c, None, 2700.0);
         assert!(s0 > 0.0 && s0 < 0.02, "{s0}");
+    }
+
+    #[test]
+    fn aids_and_controllers() {
+        let l = |v: &str| parse_inline_lut(v);
+        let el = Ini::parse(b"[ABS_V2]\nSLIP_RATIO_LIMIT=0.12\nCURVE=(|0=0|1=0.08|2=0.10|3=0.12|4=0.16|)\nPRESENT=1\nACTIVE=1\n[TRACTION_CONTROL]\nSLIP_RATIO_LIMIT=0.1\nCURVE=\nPRESENT=1\nACTIVE=0\n\
+            [EDL]\nPRESENT=1\nACTIVE=1\nMAX_SPIN_POWER=0.8\nMAX_SPIN_COAST=0.1\nBRAKE_TORQUE_POWER=100\nBRAKE_TORQUE_COAST=50\nDEAD_ZONE_POWER=0.3\nDEAD_ZONE_COAST=0.5\n");
+        // loosest first, at the entry the car starts with; one level without a table
+        assert_eq!(aid_levels(&el, "ABS_V2", &l), (vec![0.16, 0.12, 0.10, 0.08], 2));
+        assert_eq!(aid_levels(&el, "TRACTION_CONTROL", &l), (vec![0.1], 0));
+        // the wheel that spins half as fast again is braked by (0.5 - 0.3) / 0.5 of 100 N m
+        let e = edl(&el).unwrap();
+        let t = e.step(5.0, [30.0, 20.0], true);
+        assert!((t[0] - 40.0).abs() < 1e-3 && t[1] == 0.0, "{t:?}");
+        assert_eq!(e.step(5.0, [30.0, 20.0], false), [0.0, 0.0]);
+        // a controller whose input nobody knows reads its table at 0
+        let c = Ini::parse(b"[CONTROLLER_0]\nINPUT=STEER_DEG\nCOMBINATOR=ADD\nLUT=(|0=0|90=0.001|)\nUP_LIMIT=1\nDOWN_LIMIT=-1\n[CONTROLLER_1]\nINPUT=SCRIPT_20\nCOMBINATOR=MULT\nLUT=(|0=0.5|1=9|)\nUP_LIMIT=1\nDOWN_LIMIT=-1\n");
+        let c = super::super::hybrid::controller(Some(c), &l).unwrap();
+        assert_eq!((c.stages[0].input, c.stages[1].input, c.stages[1].konst), (16, 17, 0.5));
+        assert!(super::super::hybrid::controller(None, &l).is_none());
+    }
+
+    #[test]
+    fn weights_as_ac1_shares_them() {
+        let strut = geometry(&Ini::parse(b"[F]\nTYPE=STRUT\nHUB_MASS=50\nTOE_OUT=0.0004\nWBTYRE_STEER=0.1,-0.04,-0.15\n"), "F", 2.0);
+        let dwb = geometry(&Ini::parse(b"[R]\nTYPE=DWB\nHUB_MASS=40\nTOE_OUT=0.0004\nWBTYRE_STEER=0.1,-0.04,0.15\n"), "R", 2.0);
+        // the rod's end goes out in AC1, whichever side of the wheel it is
+        assert_eq!((strut.toe_out_linear, dwb.toe_out_linear), (-0.0004, 0.0004));
+        // a 1000 kg car, 30 of them fuel a metre behind the middle
+        let l = spring_loads(&[strut, dwb], 1000.0, 0.5, 2.5, Vec3::new(0.0, 0.0, -1.0), 30.0);
+        let sprung = 1000.0 - 2.0 * (40.0 + 40.0);
+        assert!((2.0 * (l[0] + l[1]) / G - (sprung + 2.0 * 10.0)).abs() < 0.01);
+        assert!((2.0 * l[1] / G - (0.5 * sprung + 30.0 / 2.5)).abs() < 0.01, "{l:?}");
+        assert_eq!(fuel(&Ini::parse(b"[FUEL_EXT]\nKG_PER_LITER=0.832\n[FUELTANK]\nPOSITION=0,-0.08,-0.20\n")), (0.832, Vec3::new(0.0, -0.08, -0.2)));
+    }
+
+    #[test]
+    fn third_spring() {
+        let s = Ini::parse(b"[FRONT]\nTYPE=DWB\nROD_LENGTH=0.02\nSPRING_RATE=100000\n[HEAVE_FRONT]\nROD_LENGTH=0.01\nSPRING_RATE=120000\nBUMP_STOP_RATE=160000\nBUMPSTOP_UP=0.03\nBUMPSTOP_DN=0.01\nPACKER_RANGE=0.04\nDAMP_BUMP=1500\n[HEAVE_REAR]\nSPRING_RATE=0\n");
+        let c = coilover(&s, "FRONT");
+        let h = heave(&s, "FRONT", c.collar).unwrap();
+        // the packer first (0.04 less the corners' 0.02), at its own rate
+        assert_eq!((h.k, h.collar, h.stop_down.range, h.stop_down.force, h.stop_up.force), (120_000.0, 0.02, 0.01, 500_000.0, 160_000.0));
+        assert!((h.stop_up.range - 0.02).abs() < 1e-6);
+        assert!(heave(&s, "REAR", 0.0).is_none());
+        // it carries its share: 220 N/mm for the wheel, less the 20 mm already on
+        assert!((static_travel(&c, Some(&h), 4840.0) - 0.002).abs() < 1e-4);
+    }
+
+    #[test]
+    fn live_axle_reads_its_rods() {
+        let t = "[REAR]\nTYPE=AXLE\nHUB_MASS=100\nTRACK=1.35\nRIM_OFFSET=0.018\nROD_LENGTH=0.02\nSPRING_RATE=22000\nBUMP_STOP_RATE=50000\nBUMPSTOP_UP=0.12\nPACKER_RANGE=0.12\n\
+            [AXLE]\nLINK_COUNT=4\nJ0_CAR=0.49,-0.02,0.498\nJ0_AXLE=0.49,-0.08,0\nJ1_CAR=-0.49,-0.02,0.498\nJ1_AXLE=-0.49,-0.08,0\nJ2_CAR=0.25,0.075,0.24\nJ2_AXLE=0.25,0.02,0\n\
+            J3_CAR=-0.25,0.075,0.24\nJ3_AXLE=-0.25,0.02,0\nATTACH_REL_POS=0.72\nTORQUE_REACTION=-0.5\n";
+        let s = Ini::parse(t.as_bytes());
+        let g = geometry(&s, "REAR", 4.0);
+        let Some(crate::carphys::Layout::Axle { attach, links, mass, torque_reaction, half_track, .. }) = g.layout.as_deref() else { panic!() };
+        assert_eq!((*attach, links.len(), *mass, *torque_reaction, *half_track), (0.72, 4, 100.0, -0.5, 0.675));
+        // the points as they are, and half the axle a wheel
+        assert_eq!((links[0].1, unsprung(&g)), (Vec3::new(0.49, -0.08, 0.0), 50.0));
+        // the springs' place is read from VERSION 4 on
+        assert!(matches!(geometry(&s, "REAR", 1.0).layout.as_deref(), Some(crate::carphys::Layout::Axle { attach, .. }) if *attach == 1.0));
+        // no packer, stops of the fixed rate
+        let c = coilover(&s, "REAR");
+        assert_eq!((c.stop_up.range, c.stop_up.force), (0.12, 500_000.0));
     }
 
     #[test]

@@ -1150,7 +1150,7 @@ impl RigCar {
         // behind, MX-5 NA 1.0 m) and adds its offset to the inertia.
         // EVOVIEW_FUEL_TANK=0: the fuel inside the chassis box at its centre
         // of mass, as before.
-        let m_fuel = if fuel_tank_on() && p.ac1.is_none() && p.mass_dry > 0.0 { (p.mass - p.mass_dry).clamp(0.0, 0.5 * mass) } else { 0.0 };
+        let m_fuel = if fuel_tank_on() && p.mass_dry > 0.0 { (p.mass - p.mass_dry).clamp(0.0, 0.5 * mass) } else { 0.0 };
         let mut inertia = Vec3::new(
             (mass - m_fuel) / 12.0 * (bx.y * bx.y + bx.z * bx.z) * kbox,
             (mass - m_fuel) / 12.0 * (bx.x * bx.x + bx.z * bx.z) * kbox,
@@ -1203,7 +1203,10 @@ impl RigCar {
         // BasicSuspensionData's hubMass is not read for it.
         // EVOVIEW_REAR_LAYOUT_OLD=1: as before (the axle 0.75 x hubMass,
         // the trailing arm all of it on the hub)
-        let hub_old = hub_mass_old() || p.ac1.is_some();
+        // (AC1's suspensions share their HUB_MASS out the same way, and its
+        // chassis box and fuel tank are the same bodies: acs.exe
+        // Car::calcBodyMass, updateBodyMass, SuspensionStrut's 0.8 / 0.2)
+        let hub_old = hub_mass_old();
         let layout_old = crate::carphys::rear_layout_old();
         let hub_share = |ax: usize| match p.geo[ax].kind {
             crate::carphys::SuspKind::Strut => 0.8,
@@ -1216,7 +1219,7 @@ impl RigCar {
             _ => None,
         };
         let hub_data = |ax: usize| if p.geo[ax].hub_mass > 0.0 { p.geo[ax].hub_mass } else if hub_old { 25.0 } else { 20.0 };
-        let m_unsprung = [0, 1].map(|ax| if hub_old { hub_data(ax) + tyre[ax].map_or(12.0, |t| t.mass) } else { axle_mass(ax).map_or(hub_data(ax) * hub_share(ax), |m| 0.5 * m) });
+        let m_unsprung = [0, 1].map(|ax| if hub_old { axle_mass(ax).map_or(hub_data(ax), |m| 0.5 * m) + tyre[ax].map_or(12.0, |t| t.mass) } else { axle_mass(ax).map_or(hub_data(ax) * hub_share(ax), |m| 0.5 * m) });
         // the strut bodies and the trailing arms hang on the chassis
         let m_strut: f32 = if hub_old { 0.0 } else { [0, 1].iter().map(|&ax| match p.geo[ax].kind {
             crate::carphys::SuspKind::Strut => 2.0 * 0.2 * hub_data(ax),
@@ -1232,7 +1235,7 @@ impl RigCar {
         // WISHBONE", a cast to the plain Suspension class); the front entry's
         // flag gates both axles (FUN_142418da0 reads heave+8 of the front)
         let dw = p.geo.iter().all(|g| g.kind == crate::carphys::SuspKind::DoubleWishbone && g.coil.is_none());
-        let heave = if crate::envc::var_os("EVOVIEW_NO_HEAVE").is_none() && dw && p.heave[0].is_some() && p.ac1.is_none() {
+        let heave = if crate::envc::var_os("EVOVIEW_NO_HEAVE").is_none() && dw && p.heave[0].is_some() {
             p.heave
         } else {
             [None; 2]
@@ -1318,7 +1321,7 @@ impl RigCar {
         // the tank re-massed once a second (FuelTank): the same body at
         // load, its inertia from the one composite formula (the old sum
         // above leaves out the corner bodies' and tank's cross term)
-        let tank_live = fuel_tank_on() && !fuel_tank_old() && p.ac1.is_none() && p.mass_dry > 0.0 && !crate::rigode::OdeRig::enabled();
+        let tank_live = fuel_tank_on() && !fuel_tank_old() && p.mass_dry > 0.0 && !crate::rigode::OdeRig::enabled();
         let mut fuel_tank = tank_live.then(|| FuelTank { origin: Vec3::ZERO, tank: p.tank, m_rest: mass - m_fuel, s1, s2, i_box: inertia_box, kg: m_fuel, timer: 0.0, s2m, hubs: [(0.0, Vec3::ZERO, Mat3::ZERO); 4] });
         if let Some(ft) = fuel_tank.as_ref() {
             inertia = ft.composite(m_fuel).1;
@@ -1477,7 +1480,7 @@ impl RigCar {
         // track, 0.2, 0.5)). On the rods the hubs are bodies of their own
         // and the rig's tensor stays the principal moments (the ODE bodies
         // carry the rest).
-        let hubs: [(f32, Vec3, Mat3); 4] = if links_none && !hub_old && p.ac1.is_none() {
+        let hubs: [(f32, Vec3, Mat3); 4] = if links_none && !hub_old {
             let at = |k: usize| Vec3::new(centres[k].x - origin_local.x, p.base_y[k / 2], centres[k].z - origin_local.z);
             let axle = matches!(p.geo[1].layout.as_deref(), Some(crate::carphys::Layout::Axle { .. })) && !layout_old;
             std::array::from_fn(|k| {
@@ -1529,7 +1532,7 @@ impl RigCar {
             ExplTwist { k: p.chassis_torsion.0, c: p.chassis_torsion.1, share, i_f, i_r, h, phi: 0.0, rate: 0.0 }
         });
         let (kin, kin_toe_x, kin_rack, kin_camber) = kin_tables(p, &centres, cg_local, [0, 1, 2, 3].map(|k| x_static[k] - x_ref[k]), links_none && design);
-        let (camber, toe) = match links.as_mut().filter(|_| design) {
+        let (camber, toe) = match links.as_mut().filter(|_| design || p.ac1.is_some()) {
             Some(l) => {
                 // EVOVIEW_TOE_LIN_ADD="front,rear" (m, diagnostic): added to
                 // each axle's toe_out_linear on the rods
@@ -1619,7 +1622,8 @@ impl RigCar {
             mesh_pitch,
             draw_dx: if wheel_draw_physics() { [0.0; 4] } else { [0, 1, 2, 3].map(|k| mesh_centres[k].x - centres[k].x) },
             coil,
-            heave,
+            // (their travel counts from the design points: an AC1 car's always does)
+            heave: if design || p.ac1.is_some() { heave } else { [None; 2] },
             flexbar,
             twist,
             // EVOVIEW_RIG_ARB_SCALE="front,rear": diagnostic multipliers
@@ -3015,8 +3019,9 @@ impl RigCar {
         if c.shift_up || c.shift_down || c.h_gear.map_or(false, |g| g != 0) {
             self.manual = true;
         }
-        // the DRS shuts on the brakes
-        if self.drs_open && c.brake > 0.05 {
+        // the DRS shuts on the brakes, an AC1 car's in a fast turn too
+        let limit = self.aero_maps.as_ref().map_or(0.0, |m| m.drs_g);
+        if self.drs_open && (c.brake > 0.05 || (limit > 0.0 && self.ctrl_inputs().0[3].abs() > limit)) {
             self.drs_open = false;
         }
         if start_old() {
@@ -3191,7 +3196,8 @@ impl RigCar {
         // controller starts out - +0x13c4 - unless EVOVIEW_KB_CLUTCH=0)
         let launch = self.cl.auto_forced || self.assists.clutch_start || (pedal.is_none() && kb_clutch());
         if auto.is_none() && launch {
-            let (lo, hi) = (self.cl.auto_min_rpm, self.cl.auto_max_rpm.max(self.cl.auto_min_rpm + 1.0));
+            let lo = self.cl.auto_hold_rpm.filter(|_| self.gear > 1).unwrap_or(self.cl.auto_min_rpm);
+            let hi = self.cl.auto_max_rpm.max(lo + 1.0);
             // the window in R / 1st, the anti-stall in the other gears
             // (`auto_clutch_rpm`)
             self.ac_value = auto_clutch_rpm(self.ac_value, self.gear, rpm, kmh, self.thr, lo, hi, dt, autoclutch_rate_old());
@@ -4103,7 +4109,7 @@ impl RigCar {
                 for ax in 0..2 {
                     let (rk, lk) = (ax * 2, ax * 2 + 1);
                     let (ms, mh) = self.damp_mass[ax];
-                    let heave = self.heave[ax].filter(|_| self.design);
+                    let heave = self.heave[ax];
                     let hv = (0.5 * (self.c[lk].x + self.c[rk].x), 0.5 * (self.c[lk].xv + self.c[rk].xv));
                     let (sum, hsum) = damp_step_mean(&self.coil[ax], heave.as_ref(), [(cl[rk].0, cl[rk].1), (cl[lk].0, cl[lk].1)], hv, ms, mh, DT);
                     self.damp_hold[rk] = sum[0];
@@ -4164,7 +4170,7 @@ impl RigCar {
         // each); the flex bars from the hubs' relative tilt
         for ax in 0..2 {
             let (rk, lk) = (ax * 2, ax * 2 + 1);
-            if let (Some(h), true) = (self.heave[ax], self.design) {
+            if let Some(h) = self.heave[ax] {
                 let (x, v) = (0.5 * (self.c[lk].x + self.c[rk].x), 0.5 * (self.c[lk].xv + self.c[rk].xv));
                 let (sp, dmp) = heave_force(&h, &self.coil[ax], x, v);
                 if damp_held {
@@ -6482,6 +6488,15 @@ pub fn flat_pad() -> Ground {
 }
 
 impl RigCar {
+    /// The air's hold now: (downforce, drag) N and the front axle's share of
+    /// the downforce (the sweep's figures)
+    pub fn air_now(&self) -> (f32, f32, f32) {
+        let r = self.rot().transpose();
+        let f = r * (self.aero_hold[0].0 + self.aero_hold[1].0);
+        let m = r * (self.aero_hold[0].1 + self.aero_hold[1].1);
+        (-f.y, -f.z, if f.y.abs() > 1.0 { (m.x / -f.y) / self.phys.wheelbase.max(0.5) + self.phys.cg_front } else { 0.0 })
+    }
+
     /// The aero forces this substep, world frame: (force, torque about the
     /// centre of mass). The lift on the axle lines, the drag at drag_arm.
     fn aero_wrench(&mut self) -> (Vec3, Vec3) {

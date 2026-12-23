@@ -2,6 +2,94 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 cars weigh what they weigh where they weigh it
+
+`src/rigcar.rs`, `src/ac1/cardata.rs`.
+
+- The body of an AC1 car turns as easily as its data says: it had the wheels'
+  weight in it a second time, a fifth too lazy on a middling car. The fuel is
+  a body of its own at [FUELTANK] POSITION, as in both games, and moves the
+  balance as it burns.
+- TOE_OUT is on the wheels (four cars in ten have a tenth of a degree or
+  more); a live axle's wheels stand square on it, whatever STATIC_CAMBER says.
+
+### AC1 cars leave the line
+
+`src/ac1/cardata.rs`.
+
+- The automatic clutch of an AC1 car whose window lies under its idle bites
+  above it, as converted. AC1's engine cannot stall; the game's was dragged to
+  400 rpm and the car crawled for seconds (KTM X-Bow GTX: 100 km/h in 4.3 s,
+  was 7.0).
+
+### Opponents know their AC1 cars
+
+`src/ac1/ai.rs`, `src/ac1/sweep.rs`, `src/aidrv.rs`.
+
+- The game's AI driver plans with what an AC1 car really holds: it is driven on
+  a pad as it loads, for its cornering near 80 and 160 km/h and its braking.
+  Every AC1 car was one of 1.2 g to it: an F1 car crept, an Escort slid off
+  bend after bend. In 100 s round Monza the Escort gets 3.6 km far instead of
+  2.7, a 250F 3.5 for 2.6, the SF70H 5.6 for 5.0. EVOVIEW_AC1_AI=0: as before.
+
+### Wings and anti-roll bars of AC1 cars in the garage
+
+`src/ac1/aero.rs`, `src/ac1/cardata.rs`, `src/pits.rs`.
+
+- The garage menu turns the front and the rear wing of an AC1 car (197 cars
+  have one in their setup.ini) and sets its anti-roll bars, in the car's own
+  range and steps.
+
+### AC1 aids and rear-wheel steering
+
+`src/ac1/cardata.rs`, `src/ac1/hybrid.rs`.
+
+- 34 cars with [ABS_V2] had no ABS at all; it is AC1's newer section for the
+  same thing. An S2000 stops from 100 km/h in 36.6 m, was 45.9.
+- The electronic differential lock brakes a spinning driven wheel (135 cars),
+  the brake balance follows its controller (54), the brakes steer (19) and the
+  rear wheels too (19 cars: a 991's rear slides 1.2 degrees less in a turn).
+- The driver's ABS and TC levels are the car's own table (CURVE), starting at
+  its own limit.
+
+### Third springs for AC1 cars
+
+`src/ac1/cardata.rs`, `src/rigcar.rs`, `src/carphys.rs`.
+
+- The 16 AC1 cars with [HEAVE_FRONT] / [HEAVE_REAR] (F1, LMP1, Indycars) have
+  those springs: under their downforce they sank onto the stops and lost the
+  floor's grip.
+- A setup's wing angle past 45 degrees is taken (a converted GT3 RS lost its
+  rear wing's downforce); a monster truck stands at its own height.
+
+### AC1 live axles
+
+`src/ac1/cardata.rs`, `src/rigcar.rs`.
+
+- The ten AC1 cars with a rigid rear axle (AE86s, Escort, GTA, 250 GTO, 250F..)
+  run it as EVO's: one body on its own rods, springs inboard of the wheels,
+  leaf springs, and the drive's torque that lifts one wheel. They ran as two
+  independent wheels, each with the whole axle's weight. They hold 5 to 30 %
+  more in a turn, and pull to one side off the line, as converted.
+
+### AC1 cars have their wings, active ones too
+
+`src/ac1/aero.rs`, `src/lapsim.rs`.
+
+- An AC1 car's wings and fins act where they sit, at their own height over the
+  road and in the air as it meets them, like an EVO car's; they were three
+  numbers read once at rest. 164 cars have ground effect, 116 lose downforce
+  in a slide, 367 lose it with damage, 75 have fins.
+- Active aero moves: 87 cars turn wings by speed, brake, throttle, steering or
+  sideways g ([DYNAMIC_CONTROLLER_n]: the P1's rear wing rises and tips up as
+  an air brake). The DRS key works on the 9 AC1 cars with drs.ini, and shuts
+  on the brakes or past LIMIT_G.
+- Opponents in AC1 cars have all of it.
+- Cars whose aero.ini cannot be driven as it ships (gains of 750, for a script
+  of their server to set) keep the still figures. EVOVIEW_AC1_WINGS=0: all do.
+- `--ac1-sweep` gives downforce, drag and aero balance at 200 km/h;
+  `--ac1-file "*" <file>...` prints a data file of every AC1 car.
+
 ### AC1 tyres: their own grip by temperature
 
 `src/ac1/cardata.rs`.

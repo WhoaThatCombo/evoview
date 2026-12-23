@@ -1434,6 +1434,8 @@ pub struct Clutch {
     pub auto_forced: bool,
     pub auto_min_rpm: f32,
     pub auto_max_rpm: f32,
+    /// the revs it opens under in 2nd and up; None (EVO's cars): auto_min_rpm
+    pub auto_hold_rpm: Option<f32>,
     pub auto_on_changes: bool,
     /// the clutch through a gear change, (seconds, 1 engaged .. 0 open);
     /// empty = the auto-clutch leaves the clutch alone for that direction
@@ -2079,7 +2081,8 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
         if let Some(v) = ok(s.aero[2 + ax], 5.0, 400.0, "ride height mm") {
             p.ride_h[ax] = Some(v / 1000.0);
         }
-        if let Some(v) = ok(s.aero[4 + ax], -20.0, 45.0, "wing angle") {
+        // (converted AC1 cars set theirs up to 90: the GT3 RS's 50)
+        if let Some(v) = ok(s.aero[4 + ax], -90.0, 90.0, "wing angle") {
             p.wing[ax] = Some(v);
         }
     }
