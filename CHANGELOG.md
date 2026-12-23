@@ -2,6 +2,22 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### T-180s round the Nordschleife
+
+`src/aislide.rs`, `src/aidrv.rs`, `src/ac1/ai.rs`.
+
+11 of the 14 drive 200 s of the Nordschleife without leaving the road, at 204
+km/h; 12 of 14 left it in the slow, bumpy corners of its first 90 s, and three
+of those never got going again. The Augury and the GRX go off once and carry on.
+
+- ⚠ Ours: on a road narrower than 9.5 m they plan on up to a sixth less (all of
+  it at 8.5; the Nordschleife is 8.1). Monza (9.9) and Imola (10.3) as before.
+- The Talon plans on less, and no more than 220 km/h: Monza and Imola without
+  going off, slower at Imola (162 km/h, was 192). At Spa and on the Nordschleife
+  it still goes round.
+- On their own stunt track (Nordic) evoview's simpler driver takes over: the
+  road is steeper than 0.5 there. Both still leave it at its loops.
+
 ### Opponents and laps on AC1 tracks that ship no racing line
 
 `src/ac1/makeline.rs` (new), `src/ac1/trackdata.rs`, `src/race.rs`,

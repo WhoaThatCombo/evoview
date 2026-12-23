@@ -487,6 +487,13 @@ impl Track {
             p.side_n.push(if known { sl.max(1.0) } else { 99.0 });
             p.side_m.push(if known { sr.max(1.0) } else { 99.0 });
         }
+        // ⚠ a stunt road (the T-180s' Nordic: 40 degrees up, 50 across, loops)
+        // is none for the game's AI, whose speeds take it for a flat one: the
+        // T-180s stay on it longer with the simpler driver
+        if p.grade.iter().any(|g| g.abs() > 0.5) {
+            println!("ac1 track: too steep for the game's AI: evoview's line driver");
+            return None;
+        }
         // (the middle one of three: one point's edge is not the road's lean)
         let c = p.camber.clone();
         for k in 1..n.max(1) - 1 {

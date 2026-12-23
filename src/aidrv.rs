@@ -442,6 +442,8 @@ pub struct CarAi {
     pub brake_curve: Vec<(f32, f32)>,
     /// a car steered by its script that goes round by itself (aislide.rs)
     pub loose: bool,
+    /// a car steered by its script, with the nose into the corner (aislide.rs)
+    pub slides: bool,
     /// ⚠ OURS: what the car holds on evoview's pad, where that is less than
     /// its data says (EVOVIEW_AI_MEASURE=0: the data alone, as the game)
     pub held: Option<Box<CarAi>>,
@@ -646,6 +648,14 @@ impl Payload {
         p
     }
 
+    /// The road's width, m: the middle one of its points' (99 when the line
+    /// does not say).
+    pub fn width(&self) -> f32 {
+        let mut w: Vec<f32> = self.side_n.iter().zip(&self.side_m).map(|(a, b)| a + b).collect();
+        w.sort_by(f32::total_cmp);
+        w.get(w.len() / 2).copied().unwrap_or(99.0)
+    }
+
     /// The payloads of the line racing_line reads (same layout choice).
     pub fn load(pkg: &std::path::Path, track: &str) -> Option<Payload> {
         // an AC1 track's from its AI line and its road (EVOVIEW_AC1_LINE_AI=0:
@@ -764,6 +774,15 @@ impl GameAi {
     pub fn new(car: CarAi, pay: Payload) -> GameAi {
         let push = crate::envc::var("EVOVIEW_AI_PUSH").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.8, 1.0);
         let slide = crate::aislide::Slide::new(car.loose);
+        let mut car = car;
+        if car.slides {
+            // a narrow road leaves no room for a slide that grows
+            let k = crate::aislide::for_room(pay.width());
+            for p in car.lat_curve.iter_mut().chain(car.brake_curve.iter_mut()) {
+                p.1 *= k;
+            }
+            println!("ai: a road {:.1} m wide: {:.0} % of the pace a slide holds", pay.width(), k * 100.0);
+        }
         GameAi { car, pay, s: Vec::new(), len: 0.0, metre: Vec::new(), i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO, lat: 0.0, cap: f32::INFINITY, ahead: None, reach: 300.0, slide, brk: BrakeLimit::default(), pedal: 0.0 }
     }
 
@@ -1077,7 +1096,7 @@ impl GameAi {
         let l_ts = 0.1 * v + 2.0;
         let mut vt = self.corner(line, d0 + l_ts, self.car.lat_g(v), false);
         if slides {
-            vt = vt.min(crate::aislide::fastest());
+            vt = vt.min(crate::aislide::fastest(self.car.loose));
         }
         // the braking point
         self.decel_cap = if fixes().decel_cap { Self::brake_cap(td) } else { f32::INFINITY };

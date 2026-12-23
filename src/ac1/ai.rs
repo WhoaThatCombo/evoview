@@ -51,7 +51,7 @@ fn hints_sliding(loose: bool) -> CarAi {
     lat[0].1 *= k.2 / k.0;
     lat[1].1 *= k.2 / k.0;
     // (aidrv.rs takes 0.89 of a lateral curve, and 0.9 x 0.7 of a braking one)
-    CarAi { lat_lo: 2.0 * k.0, lat_hi: 5.0 * k.0, brake_g: 2.5 * k.1, front_slip: 1.92, rear_slip: 1.315, loose, lat_curve: lat, brake_curve: of(4, k.1 / 0.63), ..CarAi::fallback() }
+    CarAi { lat_lo: 2.0 * k.0, lat_hi: 5.0 * k.0, brake_g: 2.5 * k.1, front_slip: 1.92, rear_slip: 1.315, loose, slides: true, lat_curve: lat, brake_curve: of(4, k.1 / 0.63), ..CarAi::fallback() }
 }
 
 /// What one of the game's own cars holds here, for the AI to plan on no more:
