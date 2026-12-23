@@ -424,17 +424,13 @@ pub fn angle(c: &Clock, zenith: f64) -> f32 {
     }
 }
 
-/// Sun colour and strength through the atmosphere at altitude `alt_deg`.
-/// ⚠ Guess (see module docs): Rayleigh + aerosol optical depth at 650 / 550
-/// / 450 nm and Kasten-Young air mass, normalised to a 60-degree sun.
+/// Sun colour and strength on the ground at altitude `alt_deg`: the game's
+/// (skyamb::sun_lux), over the fixed sun's 6 x (1, 0.94, 0.84) that the
+/// tracks multiply it by.
 fn transmittance(alt_deg: f32) -> [f32; 3] {
-    let tau = [0.0503 + 0.0711, 0.1004 + 0.0884, 0.2249 + 0.1146];
-    let air = |h: f32| -> f32 {
-        let h = h.max(-2.5);
-        1.0 / (h.to_radians().sin().max(0.0) + 0.50572 * (h + 6.07995).powf(-1.6364))
-    };
-    let (m, m0) = (air(alt_deg), air(60.0));
-    std::array::from_fn(|i| (-(tau[i] * (m - m0))).exp())
+    let (s, c) = alt_deg.to_radians().sin_cos();
+    let l = crate::skyamb::sun_lux(Vec3::new(c, s, 0.0));
+    [l.x / 6.0, l.y / (6.0 * 0.94), l.z / (6.0 * 0.84)]
 }
 
 fn env_k(name: &str, d: f32) -> f32 {
@@ -459,9 +455,13 @@ impl Sky {
         let malt = 90.0 - mzen as f32;
         let c = curves::EXPOSURE_COMP;
 
-        // direct sun: the disc leaves between +2 and -1 degrees
+        // direct sun: the game's table (the air reddens and dims it), while
+        // its half-degree disc is over the horizon. ⚠ The game's table goes
+        // on to -1.5 deg (refraction), but the light would then come from
+        // under the ground: banked roads turned red. ⚠ It was a fade by eye
+        // from +2 to -1 deg on top of the table: half the light at +0.5.
         let t = transmittance(alt);
-        let up = smoothstep(-1.0, 2.0, alt);
+        let up = smoothstep(-0.27, 0.27, alt);
         let sun_rgb = [t[0] * up, t[1] * up, t[2] * up];
 
         // sky light: full by day, ~10x down per 3 degrees of twilight,
@@ -612,6 +612,7 @@ pub fn now() -> Sky {
         let p: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
         if p.len() == 3 {
             s.sun = Vec3::new(p[0], p[1], p[2]).normalize();
+            s.sun_rgb = transmittance(s.sun.y.asin().to_degrees());
         }
     }
     *CACHE.write().unwrap() = Some((g, s));

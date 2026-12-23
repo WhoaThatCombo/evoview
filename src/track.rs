@@ -1133,6 +1133,8 @@ pub struct FrameUniform {
     pub amb: [[f32; 4]; 4],
     /// night volumes: x multiplier, y gamma, z clamp
     pub amb_night: [f32; 4],
+    /// the sun's light at the cloud deck and at the cirrus (skyamb::high_sun)
+    pub high_sun: [[f32; 4]; 2],
 }
 
 /// Track lamp radiance per unit of LightData intensity: 1 / 4 pi (the game's
@@ -1786,7 +1788,7 @@ impl TrackMatUniform {
         };
         u.emissive = [e[0], e[1], e[2], 0.0];
         let culls = track_cull() && (blend == Blend::Opaque
-            || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface"));
+            || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface" | "crossimpostor" | "impostor"));
         // (ac1) the texture itself glows: w 1 at night, 2 by day as well;
         // + 2: where the roughness map's alpha says
         if let Some(g) = m.colors.get("ac1Glow") {
@@ -1958,6 +1960,25 @@ impl TrackMatUniform {
             u.blue = [p("Base_Roughness", 0.7), p("Detail_Roughness", 1.0), p("Base_NormalScale", 0.75),
                       p("Detail_RoughnessStrenght", 0.5)];
             u.flags = [0.0, 0.0, if s.opacity.is_some() { 1.0 } else { 0.0 }, if grass { 1.0 } else { 0.0 }];
+            // The Imperfections layer (lifts 036c4720, 03ad1530): dirt, oil
+            // and wear in world XZ over everything, its map packed (normal
+            // x y, albedo, AO). Rides in the trees' colour rows, which a road
+            // has no use for: 0 scale x z, normal scale, on; 1 tint, AO; 2
+            // Detail_AmbientOcclusion.
+            let is = v3("Imperfections_BiplanarScale", [0.0, 0.0, 0.0]);
+            let on = |n: &str| p(n, 0.0) > 0.5;
+            let ic = if on("Imperfections_ModulateBaseColor") { m.color(&["Imperfections_Basecolor"], [0.0; 4]) } else { [1.0; 4] };
+            u.vars[0] = [is[0] + 0.01, is[2] + 0.01, p("Imperfections_NormalScale", 0.0),
+                         if on("Imperfections_Enable") { 1.0 } else { 0.0 }];
+            u.vars[1] = [ic[0], ic[1], ic[2],
+                         if on("Imperfections_ModulateAmbientOcclusion") { p("Imperfections_AmbientOcclusion", 0.0) } else { 1.0 }];
+            // (3: the reflectance: Detail_ReflectanceMinMax, Detail_Reflectance,
+            // Detail_ReflectanceUseRoughAsAlpha)
+            let f = |n: &str| if on(n) { 1.0 } else { 0.0 };
+            u.vars[2] = [p("Detail_AmbientOcclusion", 0.0).max(0.0), f("Detail_ModulateAmbientOcclusion"),
+                         f("Base_ModulateRoughness"), f("Detail_ModulateRoughness")];
+            let mm = v2("Detail_ReflectanceMinMax", [0.0, 0.0]);
+            u.vars[3] = [mm[0], mm[1], p("Detail_Reflectance", 0.0), f("Detail_ReflectanceUseRoughAsAlpha")];
             crate::strict::note("TR60", &m.file, "DynamicTrack road: lifted colour recipe");
         }
         if let Ok(f) = crate::envc::var("EVOVIEW_MAT_PARAMS") {
@@ -3215,7 +3236,11 @@ impl TrackRender {
             } else {
                 (None, 0.0, 1.0)
             };
-            let ao_view = if slots.dt { None } else { get(ao_slot, false) };
+            // (a road: its Imperfections_Map rides in the AO slot)
+            let ao_view = if slots.dt { get(m.slot(&["Imperfections_Map"]), false) } else { get(ao_slot, false) };
+            if slots.dt && ao_view.is_none() {
+                u.vars[0][3] = 0.0;
+            }
             // Detail_UseDetailMasks (lift 034e5ce0): the Detail tint fades
             // by 1 - sat(sum of layer weight x that layer's DetailMask.r),
             // a missing mask reading 1 (= the white placeholder). Imola's
@@ -4258,7 +4283,7 @@ impl TrackRender {
                 let fresh = last.dot(d) < 0.99996 || self.pano.frames.get() == 0;
                 self.pano.frames.set(self.pano.frames.get() + 1);
                 [if fresh { 1.0 } else { env_f32("EVOVIEW_PANO_BLEND", 0.3) },
-                 env_f32("EVOVIEW_ATM_K", 12.0) * env_f32("EVOVIEW_SKY", 1.0),
+                 env_f32("EVOVIEW_ATM_K", 1.0) * env_f32("EVOVIEW_SKY", 1.0),
                  env_f32("EVOVIEW_PANO_STEPS", 24.0), crate::rain::cover()]
             },
             atm3: [env_f32("EVOVIEW_CLOUD_SUN", 2.5), env_f32("EVOVIEW_CLOUD_AMB", if self.pano.on { 0.6 } else { 1.0 }),
@@ -4278,6 +4303,11 @@ impl TrackRender {
                 crate::skyamb::rows(d, crate::rain::cover())
             },
             amb_night: [if timed { sky[3][3] } else { 0.0 }, self.night_iv[0], self.night_iv[1], 0.0],
+            high_sun: if timed {
+                [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(crate::sky::now().sun, m, crate::rain::cover()))
+            } else {
+                [[0.0; 4]; 2]
+            },
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
         self.last_frame.set(Some(u));

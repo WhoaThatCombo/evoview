@@ -99,6 +99,8 @@ struct Frame {
     amb: array<vec4<f32>, 4>,
     // night volumes: x multiplier, y gamma, z clamp
     amb_night: vec4<f32>,
+    // the sun as the cloud deck and the cirrus see it (skyamb.rs high_sun)
+    high_sun: array<vec4<f32>, 2>,
 };
 
 struct Lamp {
@@ -713,68 +715,101 @@ fn sky_radiance_old(d: vec3<f32>) -> vec3<f32> {
 
 // --------------------------------------------------- physical sky ----
 //
-// Single scattering through a spherical Rayleigh + Mie + ozone atmosphere
-// (Hillaire 2020's Earth constants), sun transmittance marched per sample,
-// and a flat multiple-scattering term (half the local scattering, isotropic)
-// for the twilight blues. Radiance for a sun of illuminance 1, scaled by
-// frame.atm2.y so a 60-degree sun's zenith matches the gradient sky's.
+// The game's atmosphere (compute 05199eb0 and 051982e0, constants from two
+// frame captures' atmosphericSettings), in its units: 1 = 20000 lux. Lengths
+// in km. Haze is the clear air's x turbidity squared (3 x 3), its phase a
+// table (phaseFunctionLUT) that falls off with the angle, not the usual
+// Henyey-Greenstein; and every point is also lit by the sky around it.
+// Within 3 % of the captured sky cubemap in green and blue; its red is 5-10 %
+// higher (thin cirrus, which is drawn apart here).
 
-const ATM_R0: f32 = 6360000.0;
-const ATM_R1: f32 = 6460000.0;
-const ATM_RAY: vec3<f32> = vec3<f32>(5.802e-6, 13.558e-6, 33.1e-6);
-const ATM_OZ: vec3<f32> = vec3<f32>(0.650e-6, 1.881e-6, 0.085e-6);
-const ATM_MIE_S: f32 = 3.996e-6;
-const ATM_MIE_E: f32 = 4.40e-6;
-// eye altitude above the planet's surface: the track's own height is not
-// known, and a couple of hundred metres is where most circuits sit
-const ATM_EYE: f32 = 200.0;
+const ATM_R0: f32 = 6371.0;
+const ATM_R1: f32 = 6471.0;
+const ATM_RAY: vec3<f32> = vec3<f32>(0.003801866, 0.01355799, 0.0331);
+const ATM_OZ: vec3<f32> = vec3<f32>(0.0004550002, 0.0013167, 0.00005950036);
+const ATM_MIE_S: f32 = 0.003996;
+const ATM_MIE_E: f32 = 0.0037;
+// sunLuminancePeak x globalExposure
+const ATM_SUN: vec3<f32> = vec3<f32>(5.65, 6.05, 6.0);
+// the air lifts the sun by this (the game: 0.022, 0.027, 0.030 for r, g, b)
+const ATM_REFR: vec3<f32> = vec3<f32>(0.022, 0.027, 0.030);
+// eye altitude: the camera's height in the track's own coordinates
+const ATM_EYE: f32 = 0.002;
 
-fn atm_ext(h: f32) -> vec3<f32> {
-    return ATM_RAY * exp(-h / 8000.0) + vec3<f32>(ATM_MIE_E * exp(-h / 1200.0))
-         + ATM_OZ * max(0.0, 1.0 - abs(h - 25000.0) / 15000.0);
+/// Air and haze at `h` km, relative to the ground's.
+fn atm_dens(h: f32) -> vec2<f32> {
+    return exp(-max(h, 0.0) / vec2<f32>(8.4, 1.5)) * vec2<f32>(1.0, 9.0);
 }
 
-/// (near, far) distances from radius `r`, cosine of the zenith angle `mu`,
-/// to the sphere of radius `rad`; both negative when the ray misses.
-fn atm_hit(r: f32, mu: f32, rad: f32) -> vec2<f32> {
+/// Distance from radius `r`, cosine of the zenith angle `mu`, out to the
+/// sphere of radius `rad`.
+fn atm_far(r: f32, mu: f32, rad: f32) -> f32 {
     let b = r * mu;
-    let c = (r - rad) * (r + rad);
-    let d = b * b - c;
-    if (d < 0.0) {
-        return vec2<f32>(-1.0);
-    }
-    let q = sqrt(d);
-    return vec2<f32>(-b - q, -b + q);
+    return -b + sqrt(max(b * b - (r - rad) * (r + rad), 0.0));
 }
 
-/// Sunlight left at radius `r` for a sun at cosine-zenith `mus`.
-fn atm_sun_tr(r: f32, mus: f32) -> vec3<f32> {
-    if (atm_hit(r, mus, ATM_R0).x > 0.0) {
+/// Sunlight reaching radius `r`, cosine-zenith of the (lifted) sun `mus`, for
+/// each colour its own: the game's march, 0.5 km and growing by 1.3 until it
+/// leaves the air. (The game marches on through the ground, in its densest
+/// air: black.)
+fn atm_sun_tr(r: f32, mus: vec3<f32>) -> vec3<f32> {
+    let sees = vec3<f32>(1.0) - vec3<f32>(mus < vec3<f32>(0.0))
+             * vec3<f32>(r * r * (vec3<f32>(1.0) - mus * mus) < vec3<f32>(ATM_R0 * ATM_R0));
+    if (max(sees.x, max(sees.y, sees.z)) < 0.5) {
         return vec3<f32>(0.0);
     }
-    let far = atm_hit(r, mus, ATM_R1).y;
     var od = vec3<f32>(0.0);
-    for (var i = 0; i < 8; i = i + 1) {
-        let f0 = f32(i) / 8.0;
-        let f1 = f32(i + 1) / 8.0;
-        let t = far * (f0 * f0 + f1 * f1) * 0.5;
-        let rr = sqrt(r * r + t * t + 2.0 * r * t * mus);
-        od += atm_ext(rr - ATM_R0) * (far * (f1 * f1 - f0 * f0));
+    var t = 0.0;
+    var ds = 0.5;
+    for (var i = 0; i < 24; i = i + 1) {
+        let h = max(sqrt(max(r * r + t * t + 2.0 * r * t * mus, vec3<f32>(0.0))) - ATM_R0, vec3<f32>(0.0));
+        let q = clamp(abs(h - 24.0) * 0.04, vec3<f32>(0.0), vec3<f32>(1.0));
+        od += (ATM_RAY * exp(-h / 8.4) + 9.0 * ATM_MIE_E * exp(-h / 1.5) + ATM_OZ * (1.0 - q * q * (3.0 - 2.0 * q))) * ds;
+        t += ds;
+        ds *= 1.3;
+        if (h.x > 60.0 && mus.x > 0.0) {
+            break;
+        }
     }
-    return exp(-od);
+    return ATM_SUN * exp(-od) * sees;
 }
 
-/// Sky radiance along `d` for the sun toward `sun` (illuminance 1).
+/// The haze's phase x 4 pi: a fit to the game's table (log within 0.15, the
+/// first degree round the sun aside), x = sqrt(angle / pi).
+fn atm_phase_mie(nu: f32) -> f32 {
+    let x = sqrt(acos(nu) / PI);
+    return exp(((((((448.735 * x - 1857.414) * x + 2968.6325) * x - 2274.1432) * x + 843.8686) * x
+                - 133.9555) * x - 1.8837) * x + 4.4072);
+}
+
+/// The sky's own light round `d`, blurred: the game mixes three levels of
+/// its sky cube (0.7 toward d, 0.3 from behind); here the sky's harmonics
+/// (frame.amb, skyamb.rs: x 1.75, signs turned).
+fn atm_ambient(d: vec3<f32>) -> vec3<f32> {
+    let c = frame.amb[0].rgb * 0.282095;
+    let l = (frame.amb[1].rgb * -d.y + frame.amb[2].rgb * d.z + frame.amb[3].rgb * -d.x) * 0.488603;
+    return (max(c + l, vec3<f32>(0.0)) * 0.7 + max(c - l, vec3<f32>(0.0)) * 0.3) / 1.75;
+}
+
+/// Clear sky radiance along `d` for the sun toward `sun`: the game's view
+/// march (05199eb0). The sunlight at a point is over a round earth, but the
+/// air's density goes by the height over a FLAT one: along the horizon the
+/// haze stays at its ground density to the end, and the light round a low sun
+/// comes through more of it. ⚠ It was by the true height: green and blue
+/// near the setting sun came out up to 1.5x the game's, a pale sunset.
 fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let r0 = ATM_R0 + ATM_EYE;
-    var tmax = atm_hit(r0, d.y, ATM_R1).y;
-    let g = atm_hit(r0, d.y, ATM_R0);
-    if (g.x > 0.0) {
-        tmax = g.x;
-    }
-    let nu = dot(d, sun);
-    let ph_r = 3.0 / (16.0 * PI) * (1.0 + nu * nu);
-    let ph_m = hg(nu, 0.8);
+    // (below the horizon: the horizon's)
+    let dy = max(d.y, 0.0);
+    let tmax = atm_far(r0, dy, ATM_R1);
+    let nu = clamp(dot(d, sun), -1.0, 1.0);
+    let ph_r = ((nu * 0.8 + 0.5) * nu + 1.2) * 0.785398;
+    let ph_m = atm_phase_mie(nu);
+    let amb = atm_ambient(d);
+    let up_r = normalize(sun + vec3<f32>(0.0, ATM_REFR.x, 0.0));
+    let up_g = normalize(sun + vec3<f32>(0.0, ATM_REFR.y, 0.0));
+    let up_b = normalize(sun + vec3<f32>(0.0, ATM_REFR.z, 0.0));
+    let dir = normalize(vec3<f32>(d.x, dy, d.z) + vec3<f32>(0.0, 1e-5, 0.0));
     var l = vec3<f32>(0.0);
     var tr = vec3<f32>(1.0);
     let n = 24;
@@ -783,16 +818,15 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         let f1 = f32(i + 1) / f32(n);
         let t = tmax * (f0 * f0 + f1 * f1) * 0.5;
         let dt = tmax * (f1 * f1 - f0 * f0);
-        let p = vec3<f32>(0.0, r0, 0.0) + d * t;
+        let p = vec3<f32>(0.0, r0, 0.0) + dir * t;
         let rr = length(p);
-        let h = rr - ATM_R0;
-        let sr = ATM_RAY * exp(-h / 8000.0);
-        let sm = ATM_MIE_S * exp(-h / 1200.0);
-        let e = atm_ext(h);
-        let ts = atm_sun_tr(rr, dot(p / rr, sun));
-        let src = ts * (sr * ph_r + vec3<f32>(sm * ph_m) + 0.5 * (sr + vec3<f32>(sm)) / (4.0 * PI));
+        let den = atm_dens(ATM_EYE + dir.y * t);
+        let pn = p / rr;
+        let su = atm_sun_tr(rr, vec3<f32>(dot(pn, up_r), dot(pn, up_g), dot(pn, up_b))) / (4.0 * PI);
+        let src = ATM_MIE_S * den.y * (ph_m * su + amb) + ATM_RAY * (den.x * ph_r) * (su + amb);
+        let e = ATM_RAY * den.x + vec3<f32>(ATM_MIE_E * den.y);
         let st = exp(-e * dt);
-        l += tr * src * (vec3<f32>(1.0) - st) / max(e, vec3<f32>(1e-12));
+        l += tr * src * (vec3<f32>(1.0) - st) / max(e, vec3<f32>(1e-9));
         tr *= st;
     }
     return l;
@@ -1480,7 +1514,22 @@ struct Surface {
     wrap: f32,
     // MicroShadows, blended likewise
     micro: f32,
+    // Reflectance
+    refl: f32,
 };
+
+/// Vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset)
+/// on top of the map's AO, one saturate round it all: sat(intensity x
+/// ao x (offset + colour)) in every material shader of the game (lifts
+/// 034e5ce0, 035578c0, 0377ca30, 038cea10). ⚠ The offset is ADDED: it
+/// is what a fully occluded vertex keeps (0.36 on Imola's poplars).
+/// Subtracted it left 0, and with it neither sky nor sun through the
+/// leaves: the inside and shaded side of trees was black.
+fn vertex_ao(in: VsOut, ao: f32) -> f32 {
+    let ch = i32(mat.vao.w + 0.5);
+    let raw = select(select(select(in.color.a, in.color.b, ch == 2), in.color.g, ch == 1), in.color.r, ch == 0);
+    return clamp(ao * (raw + mat.vao.z) * mat.vao.y, 0.0, 1.0);
+}
 
 /// DynamicTrack, the game's road shader (lift road/lift_036c4720): the
 /// base map is packed (x y normal, z albedo, w roughness), the detail map
@@ -1523,6 +1572,19 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
             vg = mix(1.0, select(vm.g, max(mat.layer_rough.x * vm.g, 0.045), mat.layer_rough.y > 0.5), amt);
         }
     }
+    // dirt and wear over it all (the lift's v953..v974)
+    // the detail map's AO; the vertices' with it only when it is modulated
+    // (Detail_ModulateAmbientOcclusion: the lift's v1617)
+    s.ao = dm.b;
+    if (mat.vars[2].y > 0.5) {
+        s.ao = dm.b * mat.vars[2].x * select(mat.vars[2].x, vertex_ao(in, mat.vars[2].x), mat.vao.x > 0.5);
+    }
+    var imp = vec4<f32>(0.5, 0.5, 1.0, 1.0);
+    if (mat.vars[0].w > 0.5) {
+        imp = textureSample(t_ao, s_wrap, in.world.xz * mat.vars[0].xy);
+        c = c * imp.z * mat.vars[1].rgb;
+        s.ao = s.ao * imp.w * mat.vars[1].w;
+    }
     s.albedo = c;
     s.base_col = c;
     s.wrap = mat.wrap.x;
@@ -1530,12 +1592,20 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.alpha = 1.0;
     let nxy = (bm.xy * 2.0 - 1.0) * mat.blue.z;
     s.n_ts = vec3<f32>(nxy, sqrt(max(1.0 - dot(nxy, nxy), 0.0)));
-    s.rough = clamp(mat.blue.x * (0.5 + bm.w) * mix(1.0, dm.g * mat.blue.y, mat.blue.w) * vg, 0.2, 1.0);
-    s.ao = 1.0;
+    // the lift's v1537..v1640: Base_Roughness x map, the reflectance from it
+    // (rough patches reflect more), then x detail x variation
+    let r0 = clamp(select(bm.w, mat.blue.x * bm.w, mat.vars[2].z > 0.5), 0.045, 1.0);
+    s.refl = select(clamp(mat.vars[3].z, 0.0, 1.0), mix(mat.vars[3].x, mat.vars[3].y, r0) * mat.vars[3].z, mat.vars[3].w > 0.5);
+    s.rough = clamp(r0 * select(dm.g, max(max(mat.blue.y, 0.045) * dm.g, 0.045), mat.vars[2].w > 0.5) * vg, 0.045, 1.0);
     if (mat.green_uv.w > 0.5) {
         let dn = textureSample(t_red_n, s_wrap, wxz).xyz * 2.0 - 1.0;
         // the lift adds (x, -y) of the detail normal to the geometric X / Z
         s.n_world = vec3<f32>(dn.x, 0.0, -dn.y) * mat.green_uv.z * 0.5;
+    }
+    if (mat.vars[0].w > 0.5) {
+        // (its normal the same way; the game turns it onto the surface's)
+        let q = imp.xy * 2.0 - 1.0;
+        s.n_world = s.n_world + vec3<f32>(q.x, 0.0, -q.y) * mat.vars[0].z;
     }
     return s;
 }
@@ -1547,6 +1617,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     var s: Surface;
     s.wrap = mat.wrap.x;
     s.micro = mat.micro.x;
+    s.refl = mat.surf.y;
     s.n_ts = vec3<f32>(0.0, 0.0, 1.0);
     s.rough = mat.surf.x;
     s.ao = 1.0;
@@ -1743,21 +1814,13 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     }
 
     // ---- material AO map (Uber: lerp by strength; Subsurface: x strength) ----
-    if (mat.ao.y > 0.5) {
+    if (mat.ao.y > 0.5 && mat.splat.x < 8.5) {
         let a = clamp(textureSample(t_ao, s_wrap, buv).r, 0.0, 1.0);
         s.ao = select(clamp(a * mat.ao.x, 0.0, 1.0), clamp(1.0 + (a - 1.0) * mat.ao.x, 0.0, 1.0), mat.ao.y < 1.5);
     }
     // ---- vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset) ----
     if (mat.vao.x > 0.5) {
-        let ch = i32(mat.vao.w + 0.5);
-        let raw = select(select(select(in.color.a, in.color.b, ch == 2), in.color.g, ch == 1), in.color.r, ch == 0);
-        // on top of the map's AO, one saturate round it all: sat(intensity x
-        // ao x (offset + colour)) in every material shader of the game (lifts
-        // 034e5ce0, 035578c0, 0377ca30, 038cea10). ⚠ The offset is ADDED: it
-        // is what a fully occluded vertex keeps (0.36 on Imola's poplars).
-        // Subtracted it left 0, and with it neither sky nor sun through the
-        // leaves: the inside and shaded side of trees was black.
-        s.ao = clamp(s.ao * (raw + mat.vao.z) * mat.vao.y, 0.0, 1.0);
+        s.ao = vertex_ao(in, s.ao);
     }
     return s;
 }
@@ -2127,7 +2190,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
     var s = surface(in, ng);
     // rain: darker, glossier, puddles on the flat (wet_amount)
     var wa = vec2<f32>(0.0);
-    var refl_wet = mat.surf.y;
+    var refl_wet = s.refl;
     if (mat.dmask.z < -1.5) {
         if (frame.wet.x > 0.0) {
             let water = road_wet(&s, in.world);
@@ -2534,8 +2597,9 @@ fn clouds(d: vec3<f32>, px: vec2<f32>, steps_in: i32) -> vec4<f32> {
     } else if (mode > 0.5) {
         jit = fract(dither(px) + frame.haze2.z);
     }
-    let sun = frame.sun.xyz;
-    let sun_rad = frame.sun_color.rgb * frame.sun.w * frame.sky[0].w;
+    let hs = frame.high_sun[0];
+    let sun = select(frame.sun.xyz, frame.atm.xyz, hs.w > 0.5);
+    let sun_rad = select(frame.sun_color.rgb * frame.sun.w * frame.sky[0].w, hs.rgb, hs.w > 0.5);
     let mu = dot(d, sun);
     var amb_top = sky_radiance(vec3<f32>(0.0, 1.0, 0.0));
     var amb_bot = sky_radiance(normalize(vec3<f32>(1.0, 0.15, 0.0))) * 0.35;
@@ -2641,8 +2705,9 @@ fn cirrus(d: vec3<f32>, g: vec4<f32>) -> vec4<f32> {
     // thin toward the horizon (long path through haze, and foreshortening)
     let fade = smoothstep(0.01, 0.12, d.y);
     let alpha = m * frame.clouds4.x * fade * 0.85;
-    let sun_rad = frame.sun_color.rgb * frame.sun.w * frame.sky[0].w;
-    let mu = dot(d, frame.sun.xyz);
+    let hs = frame.high_sun[1];
+    let sun_rad = select(frame.sun_color.rgb * frame.sun.w * frame.sky[0].w, hs.rgb, hs.w > 0.5);
+    let mu = dot(d, select(frame.sun.xyz, frame.atm.xyz, hs.w > 0.5));
     // ice crystals: strong forward scatter, bright where the sun is behind
     let phase = mix(hg(mu, 0.2), hg(mu, 0.85), 0.5) * 4.0 * PI;
     let col = sun_rad * phase * 0.06 + sky_radiance(vec3<f32>(0.0, 1.0, 0.0)) * 1.3;

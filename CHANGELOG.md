@@ -21,6 +21,100 @@
 - 204 of 281 converted cars now launch, stop and corner within a few per cent
   of the same car read from AC1's files.
 
+### Sunsets are orange
+
+`src/track.wgsl`, `src/skyamb.rs`, `src/sky.rs`, `src/track.rs`.
+
+- The game's air has its density by the height over a flat ground, not a
+  round one: along the horizon the light comes through more haze. By the true
+  height, green and blue beside a low sun were up to 1.5 times too strong and
+  the sunset pale. Against the game's sums at the sun's +10, +5, +2, 0 and
+  -4 degrees (100 points of the sky as drawn): 1.04 1.02 0.98, nine in ten
+  within 14 %.
+- Clouds take the sun at their own height and glow red after it has set on
+  the ground. ⚠ The game's surfaces do so; its cloud shader was not found.
+- The sun leaves the ground as its disc sets, not by a fade from +2 to -1
+  degrees; sunlight from under the horizon no longer reddens banked roads.
+
+
+### Car lamps shine as strongly as the game's
+
+`src/lights.rs`, `src/fxdata.rs`, `src/render.rs`.
+
+- A lamp or LED on a track is the game's own sum now: mask x colour x
+  intensity x its multiplier over the sun's zenith angle, 1 by day, 0.2
+  (lamps) and 0.3 (LEDs) at night. The curve was read upside down (over the
+  sun's height), and a guess stood in for it: at dusk and at night the 992's
+  light bar glowed at its ends only, dials were too dark to read. The
+  multiplier is 1.0 in the frame data of two midday captures.
+
+
+### Far trees as bright as near ones
+
+`src/track.rs`.
+
+- A tree's billboard shows only its cards' front (cullMode), as in the game;
+  the backs, lit from the wrong side, lay among them. Imola's poplars as
+  billboards had 0.70 of the light of their meshes, now 0.99.
+
+### Cars are lit as in the game
+
+`src/shader.wgsl`.
+
+- On a track a car's light is the game's own car shader now: the same sun and
+  shadow as the track's, not dimmed by the clear coat, with a highlight in the
+  coat, AO as micro-shadow, and the sky at the game's strengths in sun and
+  shade. It was an older recipe of our own. Against the Imola frame capture
+  (linear, share of the game's light): red paint 0.79, now 1.09; blue 0.84,
+  now 1.16; carbon 0.88, now 1.06. ⚠ Tyres are too bright beside it (1.5).
+
+### Asphalt and concrete have their dirt, and shine as in the game
+
+`src/track.wgsl`, `src/track.rs`.
+
+- The road shader's Imperfections layer (dirt, oil and wear in world
+  coordinates: all of the Nordschleife, Imola and the pit lanes) was missing.
+- Its roughness and reflectance are the shader's own sums; they were a guess,
+  and sunlit asphalt lacked half its sheen: Imola's pit lane 0.68 of the
+  game's light, now 0.90. The detail map's AO counts too.
+
+### Textures are read in their own colour space
+
+`src/load.rs`, `src/material.rs`, `src/asset.rs`.
+
+- A texture's file says whether it is sRGB, and the game's hardware goes by
+  that. We went by what the slot is for, so some data maps were read too
+  bright: the concrete of Imola's pit lane was 1.3 times the game's, now 1.00.
+  AO and roughness maps of cars and props too. The format table is read off a
+  frame capture (2432 textures, no exception). EVOVIEW_TEX_SRGB=slot: as
+  before.
+
+### The sky and the sun are the game's own
+
+`src/track.wgsl`, `src/skyamb.rs`, `src/sky.rs`, `src/taa.wgsl`, `src/taa.rs`.
+
+- The game's atmosphere, from its shaders and the constants in two frame
+  captures: three times our haze (squared), its own phase function, and a
+  sky that lights itself. Ours was 1.37 to 1.65 times too bright and pale
+  (Imola 13:00, linear: 0.267 0.452 0.664 for the game's 0.163 0.336 0.515,
+  now 0.155 0.331 0.531), and the auto exposure darkened everything for it.
+- The sun on the ground is its light through that air (4.95 4.55 3.72 at
+  Imola, to the third digit); it was a guess, 21 to 35 % too strong and too
+  blue. Sunsets light the clouds pink from below.
+- The sky's ambient comes from the same sums at every hour, not from a fit
+  to two noons.
+- The near ground haze no longer lies over the day's sky as well: it took
+  16 % of it away.
+
+### Comparing a frame with the game's
+
+`src/post.rs`, `src/render.rs`, `src/camera.rs`, `src/main.rs`.
+
+- EVOVIEW_HDR_DUMP=<file> writes the scene's light before the post chain
+  (with EVOVIEW_BENCH_SHOT_FRAME), EVOVIEW_FLY_UP=x,y,z rolls the camera as a
+  frame capture's, EVOVIEW_DRIVE_LINE=0 leaves the car where EVOVIEW_START
+  put it.
+
 ### AC1 cars steer and grip as their own data says; leaf springs hold the axle
 
 `src/ac1/cardata.rs`, `src/rigwish.rs`, `src/ac1/sweep.rs`.

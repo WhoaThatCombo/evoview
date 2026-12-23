@@ -392,7 +392,7 @@ mod tests {
             Level { width: s, height: s, bytes: (s.div_ceil(4) * s.div_ceil(4) * 16) as u64 }
         }).collect();
         let n = lv.iter().map(|l| l.bytes).sum();
-        TextureEntry { name: "t".into(), format: fmt.into(), width: w, height: w, levels: lv, data: [1000, n] }
+        TextureEntry { name: "t".into(), format: fmt.into(), width: w, height: w, levels: lv, srgb: None, data: [1000, n] }
     }
 
     #[test]
@@ -428,7 +428,7 @@ mod tests {
             let _ = y;
         }
         let t = TextureEntry { name: "ext_lights_f_1".into(), format: "rgba8".into(), width: 16, height: 16,
-                               levels: vec![Level { width: 16, height: 16, bytes: 1024 }], data: [1000, 1024] };
+                               levels: vec![Level { width: 16, height: 16, bytes: 1024 }], srgb: None, data: [1000, 1024] };
         let mut tex = vec![t.clone(), t.clone(), TextureEntry { name: "int_leds_f".into(), ..t.clone() }];
         tex[2].data = [1000, 1024];
         tex[2].name = "int_leds_f".into();

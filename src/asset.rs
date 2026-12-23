@@ -81,6 +81,10 @@ pub struct TextureEntry {
     pub width: u32,
     pub height: u32,
     pub levels: Vec<Level>,
+    /// the file's own format is sRGB / is not (load.rs srgb_of); None: the
+    /// slot decides (AC1, generated textures)
+    #[serde(default)]
+    pub srgb: Option<bool>,
     pub data: [u64; 2],
 }
 

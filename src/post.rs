@@ -210,6 +210,7 @@ pub struct Post {
     ubufs: Vec<wgpu::Buffer>,
     /// TAA writes here; the composite reads it
     pub input: wgpu::TextureView,
+    input_tex: wgpu::Texture,
     mips: Vec<Target>,
     /// the depth of field's blurred chain: [0] half size .. 1x1
     dof_mips: Vec<Target>,
@@ -360,7 +361,8 @@ impl Post {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })).collect();
-        let (input, mips, dof_mips) = Self::targets(device, format, w, h);
+        let (input_tex, mips, dof_mips) = Self::targets(device, format, w, h);
+        let input = input_tex.create_view(&Default::default());
         let lum = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("post lum"),
             size: wgpu::Extent3d { width: LUM_W, height: LUM_H, depth_or_array_layers: 1 },
@@ -393,7 +395,7 @@ impl Post {
             AE_LOG2.store(0f32.to_bits(), Ordering::Relaxed);
         }
         Post {
-            pipe_mip, pipe_up, pipe_out, pipe_lum, bgl, samp, ubufs, input, mips, dof_mips, lum, lum_view, readback,
+            pipe_mip, pipe_up, pipe_out, pipe_lum, bgl, samp, ubufs, input, input_tex, mips, dof_mips, lum, lum_view, readback,
             pending: Arc::new(AtomicBool::new(false)),
             mapped: Arc::new(AtomicBool::new(false)),
             format, size: (w, h), prev_vp: None, obj: None, obj_prev: None, eye: Vec3::ZERO, prev_eye: None, dt: 1.0 / 60.0, black,
@@ -434,18 +436,20 @@ impl Post {
         }
     }
 
-    fn targets(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> (wgpu::TextureView, Vec<Target>, Vec<Target>) {
-        let mk = |label: &str, fmt, w: u32, h: u32| device.create_texture(&wgpu::TextureDescriptor {
+    fn targets(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> (wgpu::Texture, Vec<Target>, Vec<Target>) {
+        let mk_tex = |label: &str, fmt, w: u32, h: u32, usage| device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: fmt,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | usage,
             view_formats: &[],
-        }).create_view(&Default::default());
-        let input = mk("post input", format, w, h);
+        });
+        let mk = |label: &str, fmt, w, h| mk_tex(label, fmt, w, h, wgpu::TextureUsages::empty()).create_view(&Default::default());
+        let copy = if crate::envc::var_os("EVOVIEW_HDR_DUMP").is_some() { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() };
+        let input = mk_tex("post input", format, w, h, copy);
         let mut mips = Vec::new();
         let (mut mw, mut mh) = (w, h);
         for _ in 0..LEVELS {
@@ -471,7 +475,8 @@ impl Post {
             return;
         }
         let (input, mips, dof_mips) = Self::targets(device, self.format, w, h);
-        self.input = input;
+        self.input = input.create_view(&Default::default());
+        self.input_tex = input;
         self.mips = mips;
         self.dof_mips = dof_mips;
         self.size = (w, h);
@@ -850,6 +855,42 @@ impl Post {
         self.prev_vp = Some(vp);
         self.prev_eye = Some(self.eye);
         self.obj_prev = self.obj.map(|o| o.0);
+    }
+
+    /// EVOVIEW_HDR_DUMP: the scene's light as the post chain read it (after
+    /// TAA, AO and fog, before depth of field and the tonemap) to `path`:
+    /// width, height (u32), the exposure in it (f32), 0, then rgba f16 rows.
+    pub fn dump(&self, device: &wgpu::Device, queue: &wgpu::Queue, path: &str) {
+        if self.format != wgpu::TextureFormat::Rgba16Float {
+            eprintln!("EVOVIEW_HDR_DUMP: no HDR scene (EVOVIEW_HDR=0)");
+            return;
+        }
+        let (w, h) = self.size;
+        let row = (w * 8 + 255) / 256 * 256;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hdr dump"),
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::ImageCopyTexture { texture: &self.input_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::ImageCopyBuffer { buffer: &buf, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let data = buf.slice(..).get_mapped_range();
+        let mut out: Vec<u8> = [w.to_le_bytes(), h.to_le_bytes(), game_exposure().unwrap_or(1.0).to_le_bytes(), [0; 4]].concat();
+        for y in 0..h as usize {
+            out.extend_from_slice(&data[y * row as usize..][..w as usize * 8]);
+        }
+        match std::fs::write(path, out) {
+            Ok(()) => println!("hdr dump: {path}"),
+            Err(e) => eprintln!("hdr dump {path}: {e}"),
+        }
     }
 
     /// After the frame's submit: ask for the luminance readback.

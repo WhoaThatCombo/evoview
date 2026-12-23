@@ -428,6 +428,7 @@ pub fn load(folder: &str, layout: Option<&str>, evo: Option<&Path>) -> Result<Lo
             format: t.format,
             width: t.width,
             height: t.height,
+            srgb: None,
             levels: t.levels,
         });
     }

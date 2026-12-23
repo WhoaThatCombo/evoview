@@ -2056,7 +2056,7 @@ pub struct ViewOpts {
     pub track_drive: Option<crate::trackdrive::TrackDrive>,
     /// the track's TV cameras for the driven car (cams.rs)
     pub tv: Option<crate::cams::TvDirector>,
-    /// EVOVIEW_DRIVE_LINE=1: the racing-line driver drives instead of the keys
+    /// EVOVIEW_DRIVE_LINE=1: the racing-line driver drives instead of the keys (0: nobody does)
     pub line_driver: Option<crate::trackdrive::LineDriver>,
     /// the driven car's id (its camera settings in Saved Games)
     pub car_id: Option<String>,
@@ -2981,6 +2981,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         // game frame capture's camera)
         if let Some(fov) = crate::envc::var("EVOVIEW_FLY_FOV").ok().and_then(|v| v.parse::<f32>().ok()) {
             f.fov_y = fov.to_radians();
+        }
+        // EVOVIEW_FLY_UP=x,y,z: that camera's up, when it is rolled
+        if let Ok(s) = crate::envc::var("EVOVIEW_FLY_UP") {
+            let u: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if u.len() == 3 {
+                f.up = glam::Vec3::new(u[0], u[1], u[2]).try_normalize().unwrap_or(glam::Vec3::Y);
+            }
         }
     }
     // the ground under replay cars' wheels, for their grass / dirt effects:
@@ -6004,6 +6011,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if crate::sky::active() {
                                 let a = crate::envc::var("EVOVIEW_EMISSIVE_ADAPT").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.8);
                                 cam_u.fx[63][3] = crate::sky::exposure().max(1e-3).powf(-a);
+                                let k = cam_u.fx[63][3];
+                                crate::lights::outdoor_lamps(&mut cam_u.fx, car_fx.as_deref(), crate::sky::now().zenith, k);
                             }
                         }
                         // the weather everything reads this frame (rain.rs); the
@@ -7678,6 +7687,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // only sees a still state)
                             static DASH_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                             let n = DASH_FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            // EVOVIEW_HDR_DUMP=<file>: that frame's scene light before
+                            // the post chain (post.rs), for comparing with the game's
+                            if let (Ok(f), Some(p)) = (crate::envc::var("EVOVIEW_HDR_DUMP"), post.as_ref()) {
+                                let at = crate::envc::var("EVOVIEW_BENCH_SHOT_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(0u64);
+                                if n == at {
+                                    p.dump(&device, &queue, &f);
+                                }
+                            }
                             if let Ok(dir) = crate::envc::var("EVOVIEW_DASH_DUMP") {
                                 let at = crate::envc::var("EVOVIEW_BENCH_SHOT_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(0u64);
                                 if n == at {

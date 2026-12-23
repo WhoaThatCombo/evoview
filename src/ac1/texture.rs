@@ -154,7 +154,7 @@ fn dds(b: &[u8]) -> Option<Tex> {
                 return None;
             }
             let n: u64 = levels.iter().map(|l| l.bytes).sum();
-            Some(Tex { format: format.into(), width, height, levels, data: body[..n as usize].to_vec() })
+            Some(Tex { format: format.into(), width, height, levels, srgb: None, data: body[..n as usize].to_vec() })
         }
         Kind::Bc2 => {
             let levels = block_levels(width, height, mips, 16, body.len());
@@ -167,7 +167,7 @@ fn dds(b: &[u8]) -> Option<Tex> {
                 let a = bc2_alpha_to_bc3(blk[..8].try_into().unwrap());
                 blk[..8].copy_from_slice(&a);
             }
-            Some(Tex { format: "bc3".into(), width, height, levels, data: out })
+            Some(Tex { format: "bc3".into(), width, height, levels, srgb: None, data: out })
         }
         Kind::Bc5 => {
             let levels = block_levels(width, height, 1, 16, body.len());
@@ -266,7 +266,7 @@ pub fn rgba_with_mips(width: u32, height: u32, rgba: Vec<u8>) -> Tex {
         w = nw;
         h = nh;
     }
-    Tex { format: "rgba8".into(), width, height, levels, data }
+    Tex { format: "rgba8".into(), width, height, levels, srgb: None, data }
 }
 
 /// One or two channels with a box-filtered mip chain: BC4, or BC3 with the
@@ -283,7 +283,7 @@ pub fn packed(width: u32, height: u32, px: Vec<u8>, alpha: Option<Vec<u8>>) -> T
         data.extend_from_slice(c);
     }
     red.levels.iter_mut().for_each(|l| l.bytes *= 2);
-    Tex { format: a.format, width, height, levels: red.levels, data }
+    Tex { format: a.format, width, height, levels: red.levels, srgb: None, data }
 }
 
 /// 16 values as a grey BC1 colour block (4 colour mode).
@@ -330,7 +330,7 @@ fn chain(format: &str, width: u32, height: u32, px: Vec<u8>, block: &impl Fn([u8
         }).collect();
         (w, h, px) = (nw, nh, next);
     }
-    Tex { format: format.into(), width, height, levels, data }
+    Tex { format: format.into(), width, height, levels, srgb: None, data }
 }
 
 /// A BC2 block's explicit alpha (16 texels x 4 bits) as a BC3 alpha block.

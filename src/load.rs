@@ -57,6 +57,18 @@ fn format_of(e: u64) -> Option<(&'static str, u32, u32, u32)> {
     })
 }
 
+/// Whether a format enum is an sRGB format, which the hardware decodes as it
+/// samples: the game's shaders never convert, so this decides, not what the
+/// slot is for. Read off a frame capture: no exception in the 2432 textures
+/// of Imola's frame. None: not seen there (or a float format).
+fn srgb_of(e: u64) -> Option<bool> {
+    match e {
+        3 | 6 | 13 | 17 | 34 => Some(true),
+        2 | 5 | 12 | 16 | 27 | 33 => Some(false),
+        _ => None,
+    }
+}
+
 fn row_bytes(kind: &str, width: u32, bpp: u32) -> usize {
     match kind {
         "bc1" | "bc4" => (((width + 3) / 4).max(1) * 8) as usize,
@@ -762,6 +774,8 @@ pub(crate) struct Tex {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) levels: Vec<Level>,
+    /// whether its format is an sRGB one (srgb_of)
+    pub(crate) srgb: Option<bool>,
     pub(crate) data: Vec<u8>,
 }
 
@@ -1113,6 +1127,7 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex>
 
     Some(Tex {
         format: kind.to_string(),
+        srgb: srgb_of(fmt),
         width: ((w as u32) >> skip).max(1),
         height: ((h as u32) >> skip).max(1),
         levels,
@@ -2686,7 +2701,7 @@ fn sky_textures(vfs: &mut Vfs, env: &mut crate::track::TrackEnv, textures: &mut 
         let mips = vfs.read(&mips_key(&found));
         let Some(t) = read_texture_lod(&hdr, &mips, 0) else { continue };
         let data = add(t.data);
-        textures.push(TextureEntry { name: name.into(), format: t.format, width: t.width, height: t.height, levels: t.levels, data });
+        textures.push(TextureEntry { name: name.into(), format: t.format, width: t.width, height: t.height, levels: t.levels, srgb: t.srgb, data });
         let slot = if name == "cirrus_layer" { &mut env.cirrus_tex } else { &mut env.weather_tex };
         *slot = Some(textures.len() - 1);
     }
@@ -4663,7 +4678,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     format: t.format,
                     width: t.width,
                     height: t.height,
-                    levels: t.levels,
+                    levels: t.levels, srgb: t.srgb,
                     data,
                 });
                 let i = textures.len() - 1;
@@ -4708,7 +4723,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         format: t.format,
                         width: t.width,
                         height: t.height,
-                        levels: t.levels,
+                        levels: t.levels, srgb: t.srgb,
                         data,
                     });
                     let i = textures.len() - 1;
@@ -4759,7 +4774,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                                 let data = add_tex(blob, t.data);
                                 textures.push(TextureEntry {
                                     name, format: t.format, width: t.width,
-                                    height: t.height, levels: t.levels, data,
+                                    height: t.height, levels: t.levels, srgb: t.srgb, data,
                                 });
                                 let i = textures.len() - 1;
                                 tex_index.insert(found.clone(), i);
@@ -4803,7 +4818,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                                 format: t.format,
                                 width: t.width,
                                 height: t.height,
-                                levels: t.levels,
+                                levels: t.levels, srgb: t.srgb,
                                 data,
                             });
                             let i = textures.len() - 1;
@@ -4948,7 +4963,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     format: t.format,
                     width: t.width,
                     height: t.height,
-                    levels: t.levels,
+                    levels: t.levels, srgb: t.srgb,
                     data,
                 });
                 env.pigment_tex = Some(textures.len() - 1);
@@ -5786,7 +5801,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
                     format: t.format,
                     width: t.width,
                     height: t.height,
-                    levels: t.levels,
+                    levels: t.levels, srgb: t.srgb,
                     data,
                 });
                 let i = textures.len() - 1;
@@ -5866,7 +5881,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
                 let data = add(&mut blob, &t.data);
                 textures.push(TextureEntry {
                     name, format: t.format, width: t.width, height: t.height,
-                    levels: t.levels, data,
+                    levels: t.levels, srgb: t.srgb, data,
                 });
                 let i = textures.len() - 1;
                 tex_index.insert(found.clone(), i);
@@ -5902,7 +5917,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         // as BC1 noise (the contact-shadow trap, contact.rs)
         let format = if t.format == "bc1" && i < 2 { "bc4".to_string() } else { t.format };
         let data = add(&mut blob, &t.data);
-        textures.push(TextureEntry { name: n.to_string(), format, width: t.width, height: t.height, levels: t.levels, data });
+        textures.push(TextureEntry { name: n.to_string(), format, width: t.width, height: t.height, levels: t.levels, srgb: t.srgb, data });
         rain_tex[i] = Some(textures.len() - 1);
     }
     // the side windows' streak maps (Rain_RS*), decoded and packed
@@ -7520,7 +7535,7 @@ fn add_contact_decals(
         let data = add(blob, &t.data);
         textures.push(TextureEntry {
             name: base_of(&found).replace(".texture", ""),
-            format: fmt, width: t.width, height: t.height, levels: t.levels, data,
+            format: fmt, width: t.width, height: t.height, levels: t.levels, srgb: t.srgb, data,
         });
         let ti = textures.len() - 1;
         let file = format!("evoview_contact_{name}.material");
@@ -7922,7 +7937,7 @@ pub(crate) fn push_fx_texture(
     }
     textures.push(TextureEntry {
         name: base_of(&found).replace(".texture", ""),
-        format: t.format, width: t.width, height: t.height, levels: t.levels,
+        format: t.format, width: t.width, height: t.height, levels: t.levels, srgb: t.srgb,
         data: [off, t.data.len() as u64],
     });
     let i = textures.len() - 1;

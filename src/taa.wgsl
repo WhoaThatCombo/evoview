@@ -451,8 +451,14 @@ fn vol_fog(q: vec2<i32>, wp: vec3<f32>, sky: bool) -> vec4<f32> {
     var dist = length(dir);
     dir = dir / max(dist, 1e-4);
     if (sky) {
-        // the sky itself already carries the atmosphere: only the near air
-        dist = u.fog.w * 0.45;
+        // the sky already carries the whole atmosphere (track.wgsl): the
+        // near air on top took 16 % of its light away. Not the night's,
+        // which has none: trees would stand out lighter than it (fog.z:
+        // how much of the night it is)
+        if (u.fog.z <= 0.0) {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+        dist = u.fog.w * 0.45 * u.fog.z;
     }
     dist = min(dist, u.fog.w);
     let steps = FOG_STEPS;

@@ -331,7 +331,7 @@ pub fn add(
             let data = add_b(blob, &t.data);
             textures.push(TextureEntry {
                 name: base_name_lower(&found).replace(".texture", ""),
-                format: t.format, width: t.width, height: t.height, levels: t.levels, data,
+                format: t.format, width: t.width, height: t.height, levels: t.levels, srgb: t.srgb, data,
             });
             Some(textures.len() - 1)
         })();

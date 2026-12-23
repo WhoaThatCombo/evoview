@@ -53,7 +53,7 @@ struct U {
     sun: [f32; 4],
     // rgb sun colour, w 1 = on
     sun_col: [f32; 4],
-    // x density /m, y forward g, z sun boost, w max distance m
+    // x density /m, y forward g, z the sky's share (night only), w max distance m
     fog: [f32; 4],
     // rgb ambient (sky) colour, w far cascade present
     amb: [f32; 4],
@@ -615,7 +615,11 @@ impl Taa {
                                                     if self.fog_density > 0.0 { 1.0 } else { 0.0 }]),
             // the game's summer_sunny volumetricfogsettings: forward lobe
             // g 0.8 (phase_directional_g), a sun boost with exponent 25
-            fog: [self.fog_density, 0.8, 1.0, 450.0],
+            fog: [self.fog_density, 0.8, {
+                // the sun from 1 to 8 degrees under: day's sky to night's
+                let t = ((-0.0175 - crate::sky::now().sun.y) / 0.1217).clamp(0.0, 1.0);
+                if crate::sky::active() { t * t * (3.0 - 2.0 * t) } else { 0.0 }
+            }, 450.0],
             amb: self.vol.map_or([0.0; 4], |v| [v.amb[0], v.amb[1], v.amb[2], if v.far { 1.0 } else { 0.0 }]),
             wheels: self.wheels,
             ao: [crate::envc::var("EVOVIEW_AO_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5f32), self.ao_strength, (self.frame % 64) as f32, if self.ao_strength > 0.0 { 1.0 } else { 0.0 }],
