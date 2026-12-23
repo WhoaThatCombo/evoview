@@ -5305,6 +5305,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         c.rpm = f.rpm;
                                         c.wet = fxst.wet;
                                         c.vel = a.td.vel();
+                                        (c.dist, c.other) = (a.td.pos.distance(near_eye), true);
                                         let inv = bm.inverse();
                                         for (k, m) in wm.iter().enumerate() {
                                             c.wheels[k].0 = inv.transform_point3(m.w_axis.truncate()).into();

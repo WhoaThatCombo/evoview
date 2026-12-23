@@ -40,6 +40,10 @@ pub struct CarIn {
     pub scrape_at: [f32; 3],
     pub throttle: f32,
     pub rpm: f32,
+    /// how far from the camera, and is it not the car in focus (the game lets
+    /// fewer particles go then, `GameEmit::share`)
+    pub dist: f32,
+    pub other: bool,
 }
 
 /// A jet's flame as it stands this frame, in the world (carfx.rs `jets`).
@@ -187,7 +191,7 @@ const JET_LIGHT: f32 = 16.0;
 impl CarIn {
     pub fn at(xf: glam::Mat4, smoke: f32) -> CarIn {
         CarIn { xf, vel: glam::Vec3::ZERO, smoke, wheels: [([0.0; 3], 0.0, 0.0); 4], wet: 0.0,
-                scrape: 0.0, scrape_at: [0.0; 3], throttle: 0.0, rpm: 0.0 }
+                scrape: 0.0, scrape_at: [0.0; 3], throttle: 0.0, rpm: 0.0, dist: 0.0, other: false }
     }
 }
 use crate::fxstate::FxState;
@@ -356,6 +360,17 @@ impl Sim {
         // heavy ones land about where the tyre / body meets the ground
         let floor = if def.gravity[1] < -1.0 { pos.y - 0.06 } else { f32::MIN };
         let settle = def.material.water > 0.0;
+        // the game's: sizes in metres, x the strength's curves; nothing
+        // stops it at the road (it fades there)
+        let (mut size0, mut size_end, mut floor, mut vel) = (size0, size_end, floor, vel);
+        if def.by_the_game() {
+            let k = |c: &[crate::fxdata::Curve]| c.first().filter(|c| !c.is_empty()).map_or(1.0, |c| c.eval(strength));
+            size_end = if def.scale_life.enable { end * k(&def.game.scale) } else { size0 * k(&def.game.scale) };
+            size0 *= k(&def.game.scale);
+            life = (life * k(&def.game.life) * if def.game.quality[0] > 0.0 { def.game.quality[0] } else { 1.0 }).max(0.01);
+            vel = inherit + (vel - inherit) * k(&def.game.speed);
+            floor = f32::MIN;
+        }
         self.parts.push(Particle {
             pos: pos.into(),
             vel: vel.into(),
@@ -514,6 +529,19 @@ impl Sim {
                     continue;
                 }
                 let def = &fx.emitter_defs[di];
+                let game = def.by_the_game();
+                // the game's strength of the spray (client exe 20260907
+                // FUN_140d933c0 from the car presenter): the tyre's own speed
+                // over the road, none at 30 km/h, all at 160, x how wet the
+                // tyre is; the body's is the wetter rear tyre's
+                // ⚠ the car's speed here, not the tyre's: no more of it in a
+                // wheelspin
+                let strength = if game && matches!(ty, ET_TYRE_VAPOR | ET_CAR_VAPOR) {
+                    ((speed * 3.6 - 30.0) / 130.0).clamp(0.0, 1.0) * car.wet
+                } else { strength };
+                if strength <= 0.0 {
+                    continue;
+                }
                 // EVOVIEW_SMOKE_RATE: more (or less) smoke than the emitter's own
                 let mut rate = if def.spawn_rate > 0.0 { def.spawn_rate } else { 60.0 } * self.more;
                 if let Some(c) = def.pps_strength.first().filter(|c| !c.is_empty()) {
@@ -527,10 +555,17 @@ impl Sim {
                 } else {
                     rate *= strength;
                 }
+                if game {
+                    // no more than live at once in its own buffer
+                    let life = (def.lifetime[0] + def.lifetime[1]) * 0.5 * def.game.life.first().map_or(1.0, |c| c.eval(strength));
+                    rate = rate.min(def.capacity as f32 / life.max(0.05)) * def.game.share(car.dist, !car.other);
+                }
                 let k = (ci * ns + slot) * nd + di;
                 self.carry[k] += rate * dt;
                 let (at, inherit) = if ty == ET_DEBRIS {
                     (Some(car.scrape_at), car.vel * 0.85)
+                } else if game {
+                    (None, car.vel * def.game.inherit)
                 } else if s.kind == 0 {
                     (None, car.vel * 0.3)
                 } else {
@@ -640,10 +675,20 @@ impl Sim {
         // streak: ~60 ms of the spark's own flight (a camera's smear)
         let streak = if def.path.to_lowercase().contains("spark") { 0.06 } else { 0.0 };
         let sized = !def.scale_life.curve.iter().all(|c| c.is_empty());
-        order.iter().map(|&(_, i)| {
+        let game = def.by_the_game();
+        order.iter().map(|&(d2, i)| {
             let p = &self.parts[i as usize];
             let t = (p.age / p.life).clamp(0.0, 1.0);
             let size = match def.scale_life.at(t, 0.0, 0) {
+                // from the first size to the last along the curve - over the
+                // life, or in seconds (over_absolute_value). ⚠ No curve: a
+                // straight line
+                _ if game => {
+                    let x = if def.scale_life.absolute { p.age } else { t };
+                    let k = if sized { def.scale_life.curve[0].eval(x) } else { x.min(1.0) };
+                    // (its roll at birth is as random a number as any)
+                    (p.size0 + (p.size_end - p.size0) * k).max(0.0) * def.game.near_size(d2.sqrt(), (p.roll_speed * 7.0 + p.life * 91.0).rem_euclid(1.0))
+                }
                 Some(_) if sized => {
                     p.size0 * def.scale_life.curve[0].eval(t).max(0.0)
                 }

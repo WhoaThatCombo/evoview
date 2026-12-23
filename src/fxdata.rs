@@ -473,6 +473,51 @@ impl CurveParam {
     }
 }
 
+/// The rest of a ParticleEmitterData that the game's particle step uses
+/// (compute shaders 03382b50 spawn / move, 03388110 instances). See
+/// `EmitterDef::by_the_game`.
+#[derive(Clone, Debug, Default)]
+pub struct GameEmit {
+    /// over the effect's strength: life, speed, size
+    pub life: Vec<Curve>,
+    pub speed: Vec<Curve>,
+    pub scale: Vec<Curve>,
+    /// inherit_linear_velocity_multiplier
+    pub inherit: f32,
+    /// ParticlesQualitySettings "high": max_lifetime_multiplier (0: 1),
+    /// culling_distance, attenuation_start_distance, _power,
+    /// min_quality_floor, out_of_focus_multiplier
+    pub quality: [f32; 6],
+    /// CameraProximityFade when on: particle_radius, percentage, min_bound,
+    /// start_scale, end_scale
+    pub near: Option<[f32; 5]>,
+}
+
+impl GameEmit {
+    /// The share of its particles an emitter `d` m away lets go: 1 up to the
+    /// start distance, falling to the floor, none past the cull distance.
+    /// `ours`: the car in focus.
+    pub fn share(&self, d: f32, ours: bool) -> f32 {
+        let [_, cull, start, power, floor, focus] = self.quality;
+        if cull > 0.0 && d >= cull {
+            return 0.0;
+        }
+        let k = if cull > start { ((d - start) / (cull - start)).clamp(0.0, 1.0) } else { 0.0 };
+        (1.0 - k).powf(power.max(0.01)).max(floor) * if ours || focus <= 0.0 { 1.0 } else { focus }
+    }
+
+    /// What is left of a card's size `d` m from the camera (`rand` its own
+    /// random number, 0..1). ⚠ The game widens the distance with the field
+    /// of view; here it is that of 60 degrees.
+    pub fn near_size(&self, d: f32, rand: f32) -> f32 {
+        let Some([r, share, min, start, end]) = self.near.filter(|n| rand < n[1]) else { return 1.0 };
+        let _ = share;
+        let r = r.max(0.1);
+        let k = ((d - end * r) / ((start - end) * r).max(0.001)).clamp(0.0, 1.0);
+        k * k * (3.0 - 2.0 * k) * (1.0 - min) + min
+    }
+}
+
 /// ParticleEmitterData (Renderer.proto), the parts the viewer simulates.
 #[derive(Clone, Debug, Default)]
 pub struct EmitterDef {
@@ -496,6 +541,8 @@ pub struct EmitterDef {
     pub scale_life: CurveParam,
     pub speed_life: CurveParam,
     pub tint_life: CurveParam,
+    /// what the game's own particle step reads besides (`GameEmit`)
+    pub game: GameEmit,
     pub pps_strength: Vec<Curve>,
     pub alpha_strength: Vec<Curve>,
     /// air drag 1/s, and the speed it rises with once slow, m/s (a CSP
@@ -637,6 +684,7 @@ pub fn read_emitter(d: &[u8], path: &str, load: &mut dyn FnMut(&str) -> Vec<Curv
                 10 => e.roll_speed = v2(d, x),
                 12 => if let Some(r) = x.range() { let q = vec_of(d, r, 3); e.tint = [q[0], q[1], q[2]] },
                 16 => e.burst = x.f32(),
+                19 => e.game.inherit = x.f32(),
                 _ => {}
             });
         }
@@ -646,7 +694,10 @@ pub fn read_emitter(d: &[u8], path: &str, load: &mut dyn FnMut(&str) -> Vec<Curv
                 let p = read_curve_param(d, x, load);
                 match g {
                     1 => e.pps_strength = p.curve,
+                    2 if p.enable => e.game.life = p.curve,
+                    3 if p.enable => e.game.speed = p.curve,
                     4 if p.enable => e.alpha_strength = p.curve,
+                    6 if p.enable => e.game.scale = p.curve,
                     _ => {}
                 }
             });
@@ -670,12 +721,41 @@ pub fn read_emitter(d: &[u8], path: &str, load: &mut dyn FnMut(&str) -> Vec<Curv
             fields(d, a, b, |g, x| match g {
                 8 => e.spawn_rate = x.f32(),
                 9 => e.capacity = x.f32() as u32,
+                10 => e.game.quality[0] = x.f32(),
+                2..=6 => e.game.quality[g as usize - 1] = x.f32(),
                 _ => {}
             });
+        }
+        33 => {
+            let Some((a, b)) = v.range() else { return };
+            let (mut on, mut n) = (false, [0.0f32; 5]);
+            fields(d, a, b, |g, x| match g {
+                1 => on = x.f32() > 0.5,
+                2..=6 => n[g as usize - 2] = x.f32(),
+                _ => {}
+            });
+            e.game.near = on.then_some(n);
         }
         _ => {}
     });
     (e, mesh)
+}
+
+impl EmitterDef {
+    /// Is it moved, sized and thinned out as the game does it?
+    /// EVOVIEW_SPRAY_DATA=1: rain spray, =all: smoke and dust too.
+    ///
+    /// The step before that took a card's end size as a multiple of its first
+    /// (the shader takes it in metres), so a car's long spray grew to 60 to
+    /// 240 m where the file says 15 to 24, and left out the curves that make
+    /// it smaller, shorter and thinner at low speed.
+    pub fn by_the_game(&self) -> bool {
+        match crate::envc::var("EVOVIEW_SPRAY_DATA").as_deref() {
+            Ok("all") => self.game.quality[1] > 0.0,
+            Ok("1") => self.game.quality[1] > 0.0 && self.path.to_lowercase().contains("spray"),
+            _ => false,
+        }
+    }
 }
 
 /// Which emitter an effect uses: ParticleEmitter packs and the car's list.
@@ -1402,6 +1482,16 @@ pub fn load(vfs: &mut Vfs, wheel_pos: &HashMap<String, [f32; 3]>, blob: &mut Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emitters_thin_out_with_distance_and_near_the_camera() {
+        // spray_car_back_long, high; car_tyre_detail_2's near fade
+        let g = GameEmit { quality: [1.0, 400.0, 50.0, 1.0, 0.5, 0.7], near: Some([0.5, 0.5, 0.0, 1.0, 0.5]), ..Default::default() };
+        assert_eq!([g.share(0.0, true), g.share(50.0, true), g.share(399.0, true), g.share(400.0, true)], [1.0, 1.0, 0.5, 0.0]);
+        assert!((g.share(120.0, true) - 0.8).abs() < 1e-5 && (g.share(10.0, false) - 0.7).abs() < 1e-5);
+        assert_eq!([g.near_size(0.2, 0.1), g.near_size(0.2, 0.9), g.near_size(3.0, 0.1)], [0.0, 1.0, 1.0]);
+        assert_eq!(GameEmit::default().share(1e6, false), 1.0);
+    }
 
     #[test]
     fn smoke_look_reads_its_switches() {

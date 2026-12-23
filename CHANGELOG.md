@@ -2,6 +2,20 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The game's own numbers for the rain spray, to choose
+
+`src/fxdata.rs`, `src/particles.rs`. Off by default: `EVOVIEW_SPRAY_DATA=1`
+(spray), `=all` (smoke and dust too).
+
+- A card's end size is in metres in the game's particle shader; evoview took
+  it as a multiple of the first, so the long spray behind a car grew to 60 to
+  240 m where the file says 15 to 24. That is the veil over the road.
+- The strength of the spray is the game's: none at 30 km/h, full at 160, times
+  the wetness; the emitters' curves for size, life and speed follow it.
+- Emitters let go fewer particles with distance and for other cars, cards near
+  the camera shrink, and the spray takes half the car's speed along.
+- ⚠ The car's speed stands in for the tyre's.
+
 ### Rain spray at a third of the cost
 
 `src/fxgpu.rs`, `src/fxquarter.wgsl`, `src/particles.rs`.
