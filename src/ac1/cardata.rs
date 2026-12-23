@@ -907,6 +907,9 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
         auto_forced: dt.f32_or("AUTOCLUTCH", "FORCED_ON", 0.0) != 0.0,
         auto_min_rpm: window.0,
         auto_max_rpm: window.1,
+        // (rolling, it lets go under AC1's own: an Indycar with an idle of
+        // 6000, in 3rd at 85 km/h, opened and closed it for ever)
+        auto_hold_rpm: dt.f32("AUTOCLUTCH", "MIN_RPM").filter(|v| *v > 0.0 && *v < window.0),
         auto_on_changes: dt.f32_or("AUTOCLUTCH", "USE_ON_CHANGES", 0.0) != 0.0,
         up_profile: prof("UPSHIFT_PROFILE"),
         down_profile: prof("DOWNSHIFT_PROFILE"),

@@ -3196,7 +3196,8 @@ impl RigCar {
         // controller starts out - +0x13c4 - unless EVOVIEW_KB_CLUTCH=0)
         let launch = self.cl.auto_forced || self.assists.clutch_start || (pedal.is_none() && kb_clutch());
         if auto.is_none() && launch {
-            let (lo, hi) = (self.cl.auto_min_rpm, self.cl.auto_max_rpm.max(self.cl.auto_min_rpm + 1.0));
+            let lo = self.cl.auto_hold_rpm.filter(|_| self.gear > 1).unwrap_or(self.cl.auto_min_rpm);
+            let hi = self.cl.auto_max_rpm.max(lo + 1.0);
             // the window in R / 1st, the anti-stall in the other gears
             // (`auto_clutch_rpm`)
             self.ac_value = auto_clutch_rpm(self.ac_value, self.gear, rpm, kmh, self.thr, lo, hi, dt, autoclutch_rate_old());

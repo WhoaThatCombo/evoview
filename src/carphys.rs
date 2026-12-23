@@ -1434,6 +1434,8 @@ pub struct Clutch {
     pub auto_forced: bool,
     pub auto_min_rpm: f32,
     pub auto_max_rpm: f32,
+    /// the revs it opens under in 2nd and up; None (EVO's cars): auto_min_rpm
+    pub auto_hold_rpm: Option<f32>,
     pub auto_on_changes: bool,
     /// the clutch through a gear change, (seconds, 1 engaged .. 0 open);
     /// empty = the auto-clutch leaves the clutch alone for that direction
