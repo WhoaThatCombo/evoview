@@ -46,7 +46,9 @@
 - A car without a bank stays silent and says so once. AC1 cars driven by
   others are not heard yet, nor AC1's own kerb, grass and collision sounds
   (contacts sound as the game's).
-- EVOVIEW_SND_WAV=<file>: the window's car sound into a file, unheard.
+- `--ac1-sound-check`: every AC1 car's bank and engine events;
+  `--sound-levels <car>`: levels and pitch at three engine speeds, in a file;
+  EVOVIEW_SND_WAV=<file>: the window's car sound into a file, unheard.
 
 ### The T-180s' sound
 

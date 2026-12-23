@@ -2166,6 +2166,45 @@ pub fn sound_test(pkg: &Path, model: &str, out: &Path) {
     println!("sound test: {} written", out.display());
 }
 
+/// `--sound-levels <model> --pkg content.kspkg [--redline rpm] [--inside]
+/// [--wav out.wav]`: the car standing, its engine held at 30, 60 and 90 % of
+/// the redline with no, half and full throttle for 1.5 s each, then its horn
+/// and its limiter,
+/// 6 m behind it or in the cockpit; prints when each part is, for comparing
+/// cars' levels and pitch in the file.
+pub fn level_test(pkg: &Path, model: &str, redline: f32, inside: bool, out: &Path) {
+    let mut s = match CarSound::new(pkg, model, &[], None, Some(out)) {
+        Ok(s) => s,
+        Err(e) => return eprintln!("{e}"),
+    };
+    s.fmod.load_samples();
+    // (the car alone)
+    if let Some(a) = s.ambience.take() {
+        s.fmod.stop(a);
+    }
+    let dt = s.fmod.block_seconds();
+    let mut t = 0.0f32;
+    let parts = [0.3f32, 0.6, 0.9].iter().flat_map(|r| [0.0f32, 0.5, 1.0].map(|g| (*r, g, false))).chain([(0.12, 0.0, true), (1.0, 1.0, false)]);
+    for (r, gas, horn) in parts {
+        let (t0, rpm) = (t, r * redline);
+        while t < t0 + 1.5 {
+            let eng = EngSnd { gas, running: true, live: true, ign_on: true, limiter_rpm: redline, ..Default::default() };
+            let f = Feed {
+                rpm, throttle: gas, gear: 1, load_pct: if gas > 0.0 { gas * 100.0 } else { -25.0 }, torque: 300.0 * gas - 40.0,
+                grip: 1.0, wheel_radius: 0.32, horn, eng: Some(eng), onboard: inside,
+                car_pos: [0.0, 0.5, 0.0], car_fwd: [0.0, 0.0, -1.0], car_up: [0.0, 1.0, 0.0],
+                cam_pos: if inside { [0.0, 1.0, 0.0] } else { [0.0, 1.8, 6.0] }, cam_fwd: [0.0, -0.1, -1.0], cam_up: [0.0, 1.0, 0.0],
+                ..Default::default()
+            };
+            s.update(&f, dt);
+            t += dt;
+        }
+        println!("LEVEL {} {t0:.3} {t:.3} | rpm {rpm:.0} throttle {gas}", if horn { "horn".into() } else { format!("{:.0}%/{gas}", r * 100.0) });
+    }
+    s.stop_all();
+    s.fmod.release();
+}
+
 /// `--replay-sound <file.rpy> --pkg content.kspkg [--car n] [--time t]
 /// [--secs s] [--wav out.wav]`: a replay's sound as the viewer plays it -
 /// car n from a chase position 6 m behind, the nearest others as voices -

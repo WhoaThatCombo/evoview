@@ -462,6 +462,18 @@ fn main() {
         let out = PathBuf::from(flag("--wav").unwrap_or_else(|| format!("{model}_sound.wav")));
         return carsound::sound_test(&pkg, &model, &out);
     }
+    if let Some(model) = flag("--sound-levels") {
+        let pkg = PathBuf::from(flag("--pkg").expect("--sound-levels needs --pkg content.kspkg"));
+        let out = PathBuf::from(flag("--wav").unwrap_or_else(|| "levels.wav".into()));
+        let red = flag("--redline").and_then(|v| v.parse().ok()).unwrap_or(7000.0);
+        return carsound::level_test(&pkg, &model, red, args.iter().any(|a| a == "--inside"), &out);
+    }
+    // `--ac1-sound-check [part of a name]`: every AC1 car's bank and its engine
+    // events (ac1sound.rs)
+    if let Some(want) = flag("--ac1-sound-check") {
+        let pkg = PathBuf::from(flag("--pkg").expect("--ac1-sound-check needs --pkg content.kspkg"));
+        return ac1sound::check(pkg.parent().unwrap_or(std::path::Path::new(".")), if want.starts_with("--") { "" } else { &want });
+    }
     if let Some(file) = flag("--replay-sound") {
         let pkg = PathBuf::from(flag("--pkg").expect("--replay-sound needs --pkg content.kspkg"));
         let rep = replay::Replay::load(std::path::Path::new(&file)).expect("replay");

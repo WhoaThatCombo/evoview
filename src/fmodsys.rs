@@ -262,6 +262,17 @@ impl Fmod {
         }
     }
 
+    /// A bank to `unload` again.
+    pub fn load(&self, data: &[u8]) -> Result<Bank, String> {
+        self.load_bank(data)
+    }
+
+    pub fn unload(&self, bank: Bank) {
+        if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Bank) -> c_int>(b"FMOD_Studio_Bank_Unload") } {
+            unsafe { f(bank) };
+        }
+    }
+
     /// Load one more bank (the shared ones: wheel, turbo, environment ...);
     /// returns its event paths. Banks stay loaded.
     pub fn load_extra(&mut self, data: &[u8]) -> Result<Vec<String>, String> {

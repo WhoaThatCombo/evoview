@@ -488,6 +488,74 @@ impl Ac1Sound {
     }
 }
 
+/// `--ac1-sound-check [part of a name] --pkg content.kspkg`: every AC1 car's
+/// bank - found, loaded, its engine events and their parameters there - and
+/// a line for each that is not right.
+pub fn check(game: &Path, want: &str) {
+    let Some(cars) = crate::ac1::install().map(|p| p.join("content").join("cars")) else {
+        eprintln!("no AC1 install");
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&cars).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+    dirs.sort();
+    let out = std::env::temp_dir().join("evoview_ac1_sound_check.wav");
+    let mut fm = match Fmod::new_opts(game, Some(&out)) {
+        Ok(f) => f,
+        Err(e) => return eprintln!("{e}"),
+    };
+    if let Err(e) = common_bank().and_then(|b| fm.load_extra(&b).map(|_| ())) {
+        return eprintln!("{e}");
+    }
+    let (mut n, mut good, mut lent) = (0, 0, 0);
+    let mut have: std::collections::BTreeMap<String, usize> = Default::default();
+    for d in dirs {
+        let name = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if !name.contains(want) {
+            continue;
+        }
+        n += 1;
+        let r = find(&d).and_then(|f| {
+            let b = fm.load(&f.bank)?;
+            let mut bad = Vec::new();
+            for e in ["engine_ext", "engine_int"] {
+                match f.ids.get(e).and_then(|id| fm.event_info(id)) {
+                    None => bad.push(format!("no {e}")),
+                    Some((p, _)) => {
+                        for k in ["rpms", "throttle"] {
+                            if !p.iter().any(|x| x.0 == k) {
+                                bad.push(format!("{e} without {k}"));
+                            }
+                        }
+                        if fm.oneshot(&f.ids[e]) {
+                            bad.push(format!("{e} is empty (its script plays the engine)"));
+                        }
+                    }
+                }
+            }
+            for (e, id) in &f.ids {
+                if fm.event_info(id).is_some() {
+                    *have.entry(e.clone()).or_default() += 1;
+                }
+            }
+            fm.unload(b);
+            if let Some(c) = &f.borrowed {
+                lent += 1;
+                println!("AC1SOUND {name}: plays {c}'s bank");
+            }
+            if bad.is_empty() { Ok(()) } else { Err(bad.join(", ")) }
+        });
+        match r {
+            Ok(()) => good += 1,
+            Err(e) => println!("AC1SOUND {name}: {e}"),
+        }
+    }
+    let mut have: Vec<_> = have.into_iter().filter(|h| h.1 > 2).collect();
+    have.sort_by_key(|h| std::cmp::Reverse(h.1));
+    println!("AC1SOUND {good} of {n} car(s) right, {lent} with another car's bank; events: {}", have.iter().map(|(e, n)| format!("{e} {n}")).collect::<Vec<_>>().join(", "));
+    fm.release();
+    let _ = std::fs::remove_file(out);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
