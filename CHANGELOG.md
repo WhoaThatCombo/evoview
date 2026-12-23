@@ -54,7 +54,8 @@ New `src/terrain.rs`; `src/track.wgsl`, `src/track.rs`, `src/terrainsplat.rs`,
   in its near, middle and far bands; lit, shadowed and hazed like the rest.
 - 230 quadrants of 2 km are 25 GB; small windows of every level scroll with
   the camera instead (a thread reads them). At the Nürburgring car park:
-  6841 to 6892 MB of video memory, no measurable frame time.
+  6841 to 6892 MB of video memory, frame time inside the noise. In the Ahr
+  valley, where the ground fills half the picture: 4.9 to 5.8 ms at 1280x720.
 - A wheel on a road mesh stays on it where the heightfield stands up to 25 cm
   higher (2.8 % of Eifel's road is a centimetre or more under it; the ground
   lies 8 cm lower on average). ⚠ The game collides with both.
