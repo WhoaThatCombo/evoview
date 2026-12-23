@@ -2584,6 +2584,28 @@ pub struct LineDriver {
     /// EVOVIEW_AI=game: the game's AI driver (aidrv.rs) steers and works
     /// the pedals; this driver only backs out of walls and rejoins
     pub game: Option<Box<crate::aidrv::GameAi>>,
+    /// a road that does not lead back to its start (a hill climb): metres
+    /// left to its end at each line point; empty for a lap
+    left: Vec<f32>,
+}
+
+/// Whether a racing line is a road from one place to another (a hill
+/// climb), not a lap.
+pub fn open_line(line: &[Vec3]) -> bool {
+    line.len() >= 8 && line[0].distance(line[line.len() - 1]) > 100.0
+}
+
+/// Metres left to the end at each point of an open line; empty for a lap.
+fn way_left(line: &[Vec3]) -> Vec<f32> {
+    if !open_line(line) {
+        return Vec::new();
+    }
+    let n = line.len();
+    let mut left = vec![0.0; n];
+    for k in (0..n - 1).rev() {
+        left[k] = left[k + 1] + line[k].distance(line[k + 1]);
+    }
+    left
 }
 
 impl LineDriver {
@@ -2593,7 +2615,7 @@ impl LineDriver {
             (None, None) => line,
             (m, w) => kerb_attack(line, m.unwrap_or(0.0), w.unwrap_or(0.0)),
         };
-        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, ahead: None, cleared: false, raw: Vec::new(), dbg: [0.0; 3], plan: Vec::new(), game: None }
+        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, ahead: None, cleared: false, raw: Vec::new(), dbg: [0.0; 3], plan: Vec::new(), game: None, left: Vec::new() }
     }
 
     /// The racing line moved off solid things beside it: the game's ideal
@@ -2800,6 +2822,7 @@ impl LineDriver {
         }
         let half_w = td.slot.centres.iter().map(|c| c.x.abs()).fold(0.6f32, f32::max) + 0.12;
         self.raw = self.line.clone();
+        self.left = way_left(&self.raw);
         if let Some(k) = known.iter().find(|k| k.1 == half_w && k.0 == self.raw) {
             self.line = k.2.clone();
             return;
@@ -2810,6 +2833,22 @@ impl LineDriver {
     }
 
     pub fn controls(&mut self, td: &TrackDrive, dt: f32) -> Controls {
+        let mut c = self.controls_on(td, dt);
+        // the end of a road that is no lap: it stops there (it drove for the
+        // start line across the hill, into the barrier, for good)
+        let end = 25.0;
+        if let Some(&left) = self.left.get(self.i) {
+            if left < end || td.vx * td.vx > 2.0 * 3.0 * (left - end) {
+                self.rest();
+                c.throttle = 0.0;
+                c.brake = if td.vx > 0.5 { 0.6 } else { 0.0 };
+                c.handbrake = td.vx <= 0.5;
+            }
+        }
+        c
+    }
+
+    fn controls_on(&mut self, td: &TrackDrive, dt: f32) -> Controls {
         self.prepare(td, &mut Vec::new());
         // stalled: the starter, as the race AI does (src/race.rs) - the
         // game restarts nothing by itself (rigcar.rs `starter`)
@@ -2822,7 +2861,7 @@ impl LineDriver {
             let n = self.line.len();
             let lost = n > 0 && self.line[self.i % n].distance(td.pos) > 6.0 + self.offset.abs();
             if self.backing <= 0.0 && self.rejoin <= 0.0 && !lost {
-                let line = if crate::aidrv::fixes().raw_line && self.raw.len() == n { &self.raw } else { &self.line };
+                let line = if crate::aidrv::fixes().raw_line && !g.moved_line() && self.raw.len() == n { &self.raw } else { &self.line };
                 // race.rs's offset, speed cap and car ahead go into the
                 // game AI (aidrv::Race; each switch off: as before)
                 let rf = crate::aidrv::race_fixes();
@@ -4056,6 +4095,16 @@ mod tests {
     /// road_noise / road_features (FUN_142b4e520): the noise stays within
     /// +-0.003 a, the features within their bump / dip heights, nothing
     /// without either, and a surface with features has some in 100 m.
+    #[test]
+    fn the_way_left_on_an_open_road() {
+        let road: Vec<Vec3> = (0..100).map(|k| Vec3::new(0.0, 0.0, k as f32 * 2.0)).collect();
+        let l = way_left(&road);
+        assert!((l[0] - 198.0).abs() < 1e-3 && l[99] == 0.0 && l[50] == 98.0);
+        // a lap has no end
+        let ring: Vec<Vec3> = (0..628).map(|k| k as f32 / 100.0).map(|a| Vec3::new(200.0 * a.cos(), 0.0, 200.0 * a.sin())).collect();
+        assert!(way_left(&ring).is_empty());
+    }
+
     #[test]
     fn road_noise_bounds() {
         assert_eq!(road_noise(12.3, -45.6, 0.0, 0.0), 0.0);

@@ -610,6 +610,11 @@ pub struct Payload {
     /// where the line runs over the kerb - and f27 / f28 repeat them)
     pub side_n: Vec<f32>,
     pub side_m: Vec<f32>,
+    /// an AC1 track's: the car follows the line moved off the grass and the
+    /// walls (trackdrive.rs `prepare`), not the line as recorded. Laguna
+    /// Seca's runs a wheel over the inside of turn 2 every lap, a jolt that
+    /// spun the M4 GT3 and the F2004 there
+    pub moved: bool,
 }
 
 impl Payload {
@@ -643,6 +648,14 @@ impl Payload {
 
     /// The payloads of the line racing_line reads (same layout choice).
     pub fn load(pkg: &std::path::Path, track: &str) -> Option<Payload> {
+        // an AC1 track's from its AI line and its road (EVOVIEW_AC1_LINE_AI=0:
+        // none, evoview's line driver drives there, as before)
+        if crate::ac1::is_ac1(track) {
+            if crate::envc::var("EVOVIEW_AC1_LINE_AI").is_ok_and(|v| v == "0") {
+                return None;
+            }
+            return crate::ac1::trackdata::load(track).ok()?.ai_payload();
+        }
         let lay = crate::envc::var("EVOVIEW_LAYOUT").ok().map(|l| l.to_lowercase()).or_else(crate::load::loaded_layout);
         let f = lay.as_deref().and_then(|l| crate::trackdrive::ideal_line_file(pkg, track, Some(l)))
             .or_else(|| crate::trackdrive::ideal_line_file(pkg, track, None))?;
@@ -855,6 +868,11 @@ impl GameAi {
     fn atl(&self, line: &[Vec3], d: f32) -> Vec3 {
         let p = self.at(line, d).0;
         if self.lat == 0.0 { p } else { p + self.left_at(line, d) * self.lat }
+    }
+
+    /// Whether it drives the line as moved off the grass (`Payload::moved`).
+    pub fn moved_line(&self) -> bool {
+        self.pay.moved
     }
 
     /// The room from the line to the track edge at `d`, left / right, m (the

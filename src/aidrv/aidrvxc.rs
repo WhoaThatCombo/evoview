@@ -179,7 +179,7 @@ fn line(straight: f32, r: f32, arc: f32) -> Vec<Vec3> {
 
 fn ai_on(line: &[Vec3], camber: f32, car: CarAi) -> GameAi {
     let n = line.len();
-    let pay = Payload { radius: vec![100.0; n], camber: vec![camber; n], grade: vec![0.0; n], grip: vec![1.0; n], side_n: vec![99.0; n], side_m: vec![99.0; n] };
+    let pay = Payload { radius: vec![100.0; n], camber: vec![camber; n], grade: vec![0.0; n], grip: vec![1.0; n], side_n: vec![99.0; n], side_m: vec![99.0; n], moved: false };
     let mut g = GameAi::new(car, pay);
     g.push = 1.0;
     g.index(line);

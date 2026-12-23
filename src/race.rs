@@ -59,6 +59,8 @@ pub struct Line {
     /// over +-15 m (an offset in a corner changes its radius - inside, the
     /// driver's speed for the line is too fast)
     room: Vec<f32>,
+    /// a road from one place to another, not a lap (trackdrive open_line)
+    open: bool,
 }
 
 impl Line {
@@ -69,7 +71,9 @@ impl Line {
             cum[i] = cum[i - 1] + pts[i - 1].distance(pts[i]);
         }
         let len = if n > 1 { cum[n - 1] + pts[n - 1].distance(pts[0]) } else { 1.0 };
-        let mut l = Line { pts, cum, len: len.max(1.0), room: Vec::new() };
+        let open = crate::trackdrive::open_line(&pts);
+        let len = if open { cum[n - 1] } else { len };
+        let mut l = Line { pts, cum, len: len.max(1.0), room: Vec::new(), open };
         if n > 8 {
             l.room = (0..n).map(|i| {
                 let (a, b) = (l.walk(i, -15.0), l.walk(i, 15.0));
@@ -133,6 +137,9 @@ impl Line {
         let (mut j, mut left) = (j, d.abs());
         while left > 0.0 {
             let k = if d >= 0.0 { (j + 1) % n } else { (j + n - 1) % n };
+            if self.open && j.abs_diff(k) != 1 {
+                break;
+            }
             left -= self.pts[j].distance(self.pts[k]);
             j = k;
         }
@@ -151,7 +158,7 @@ impl Progress {
     fn start(line: &Line, p: Vec3) -> Progress {
         let i = line.nearest(p, 0);
         // a grid slot behind the line has not started its first lap
-        let laps = if line.cum[i] > line.len * 0.5 { -1 } else { 0 };
+        let laps = if line.cum[i] > line.len * 0.5 && !line.open { -1 } else { 0 };
         Progress { i, laps }
     }
 
@@ -401,6 +408,17 @@ impl Race {
             println!("race: the track's grid is {worst:.0} m off the racing line - slots off the line instead");
         }
         let np = line.pts.len();
+        if line.open {
+            // a road that is no lap (a touge): nothing lies behind its start
+            // (behind it was its END, 5 km off, the whole field there). In
+            // two columns up from the start, the first car furthest on
+            return (0..n).map(|k| {
+                let j = line.walk(0, 10.0 + 8.0 * (n - 1 - k) as f32);
+                let side = if k % 2 == 0 { 1.5 } else { -1.5 };
+                let d = line.pts[(j + 3) % np] - line.pts[j];
+                (line.pts[j] + line.left(j) * side, d.x.atan2(d.z))
+            }).collect();
+        }
         let back = if start == Start::Standing { 12.0 } else { 200.0 };
         let gap = if start == Start::Flying { 20.0 } else { 8.0 };
         (0..n).map(|k| {
@@ -767,7 +785,8 @@ impl Race {
         for k in 0..self.ai.len() {
             let m = self.prog[k + 1].value(&self.line) * self.line.len;
             let a = &mut self.ai[k];
-            if m > a.best + 5.0 {
+            // (at the end of a road that is no lap they stand, in a queue)
+            if m > a.best + 5.0 || self.line.open && m > self.line.len - 200.0 {
                 a.best = m;
                 a.slow = 0.0;
             } else {
@@ -1250,5 +1269,30 @@ fn draw_net(hud: &mut crate::hud::Hud, n: &NetHud, aspect: f32) {
             let col = if c == 0 && i == 0 { t::gold(1.0) } else if c == 5 { t::dim(1.0) } else { t::fg(1.0) };
             hud.label(s, x + u(cols[c]), ry, sz, if c <= 1 { Weight::Semibold } else { Weight::Regular }, col);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_road_that_is_no_lap_starts_and_ends_on_the_road() {
+        let pts: Vec<Vec3> = (0..500).map(|k| Vec3::new(0.0, 0.0, k as f32 * 2.0)).collect();
+        let l = Line::new(pts);
+        assert!(l.open && (l.len - 998.0).abs() < 0.1);
+        let s = Race::slots(&l, &[], 11, Start::Standing);
+        assert!(s.iter().all(|(p, yaw)| p.z > 5.0 && p.z < 120.0 && yaw.abs() < 0.01), "{s:?}");
+        assert!(s[0].0.z > s[10].0.z, "the first slot is in front");
+        // the last car near the end is on its first lap, not before it
+        assert_eq!(Progress::start(&l, Vec3::new(0.0, 0.0, 990.0)).laps, 0);
+        assert_eq!(l.walk(490, 500.0), 499);
+        // a lap: the grid stands behind the line, as before
+        let ring: Vec<Vec3> = (0..628).map(|k| k as f32 / 100.0).map(|a| Vec3::new(200.0 * a.cos(), 0.0, 200.0 * a.sin())).collect();
+        let l = Line::new(ring);
+        assert!(!l.open);
+        let s = Race::slots(&l, &[], 3, Start::Standing);
+        assert!(s.iter().all(|(p, _)| p.z < -5.0), "{s:?}");
+        assert_eq!(Progress::start(&l, s[0].0).laps, -1);
     }
 }
