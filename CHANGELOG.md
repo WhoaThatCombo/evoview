@@ -2,6 +2,24 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 cars steer and grip as their own data says; leaf springs hold the axle
+
+`src/ac1/cardata.rs`, `src/rigwish.rs`, `src/ac1/sweep.rs`.
+
+- The front wheels of AC1 cars turn as far as their own rack makes them
+  (LINEAR_STEER_ROD_RATIO). It was EVO's default for all: 1.7 times too far
+  on a Miata, 1.4 on an E30.
+- Each AC1 car has its own tyres' grip, load sensitivity, slip angle at the
+  peak, fall past it and braking extra, in EVO's tyre model at EVO's level
+  (x 0.98); it used to be the nearest EVO tyre's, one number for a family.
+  Heat, wear and the curve up to the peak stay EVO's. EVOVIEW_AC1_GRIP=0: the
+  family's grip as before.
+- A live axle's leaf springs hold it sideways (the game's FUN_1426b8bc0,
+  leafSpringLatK): cars located by them alone (converted 250 GTO, Alfa GTA,
+  Maserati 250F) lost their rear axle on a straight launch.
+- `--ac1-sweep <folder of .kspkg mods>` drives converted cars the same way:
+  of 228, 162 are within a few per cent of the same car read from AC1's files.
+
 ### Hybrids and real turbos for AC1 cars
 
 `src/ac1/hybrid.rs`, `src/ac1/cardata.rs`.
@@ -122,6 +140,31 @@
   the glow of the turbine and of its damaged parts. EVOVIEW_CAR_FX=0: none.
 - EVOVIEW_SCRIPT_KEYS=burner,jacks,left,right,front,rear holds the script's
   buttons in pictures, with the line driver too.
+
+### Shaded trees are green, not black
+
+`src/track.wgsl`.
+
+- The vertex colour's ambient occlusion adds the material's offset, as every
+  material shader of the game does. It was subtracted, so a leaf inside a
+  canopy (Imola's poplars: colour 0, offset 0.001 x 355 = 0.36 of the light)
+  got 0: no sky, and none of the sun that comes through the leaves. The AO
+  map now goes inside the same clamp. Also under roofs and bridges on Uber
+  surfaces: Imola's shaded concrete walls were black.
+- Checked against the game's own shader run on pixels of the Imola frame
+  capture: a tree's shaded side is 0.0163 here and 0.0160 there before haze,
+  sky light, colour and light through the leaves each alike.
+
+### Sky light and AO shadow as the game reads them
+
+`src/track.rs`, `src/track.wgsl`.
+
+- The irradiance volumes' three probe layers are read at 1, 3 and 6.3 m above
+  the ground, where the game's shaders put them, not at the 1.5, 5.5 and
+  13.5 m they were baked at (EVOVIEW_IV_HEIGHTS=baked: as before).
+- MicroShadows, the part of the AO that also shades the sun, is each
+  material's own and blended over the splat layers. It was 0.5 everywhere;
+  most surfaces have 0.225, Imola's poplars 0.9.
 
 ### Force feedback of cars with their own physics script
 

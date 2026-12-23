@@ -318,6 +318,9 @@ pub struct Links {
     /// the axle's torque reaction (AxleSuspensionData f7) when the rear is
     /// one
     torque_reaction: Option<f32>,
+    /// the leaf springs' sideways stiffness, N/m a side (AxleSuspensionData
+    /// f6 leafSpringLatK; 0: rods alone hold the axle). EVOVIEW_AXLE_LEAF=0
+    leaf_k: f32,
     /// the gearbox's output torque this step (engine x clutch x ratio), N m
     drive_torque: f32,
     /// (axledriftxc) each step's torque reaction as applied: the drive
@@ -747,6 +750,10 @@ impl Links {
             chassis_mass(&mut w, body, torsion.as_ref(), mass - arm_mass, inertia);
         }
         // EVOVIEW_AXLE_TORQUE_REACTION=0: none (the axle's other parts stay)
+        let leaf_k = match geo[1].layout.as_deref().filter(|_| axle.is_some()) {
+            Some(Layout::Axle { lat_k, .. }) if crate::envc::var("EVOVIEW_AXLE_LEAF").map_or(true, |v| v != "0") => *lat_k,
+            _ => 0.0,
+        };
         let tr_on = crate::envc::var("EVOVIEW_AXLE_TORQUE_REACTION").map_or(true, |v| v != "0");
         let torque_reaction = match geo[1].layout.as_deref().filter(|_| axle.is_some() && tr_on) {
             Some(Layout::Axle { torque_reaction, .. }) => Some(if axle_links_diag_mode() == "mirror" { -*torque_reaction } else { *torque_reaction }),
@@ -761,7 +768,7 @@ impl Links {
             }
         }
         let stop_group = w.joint_group_create();
-        Some(Links { w, body, torsion, fuel, link, arms, arm_mass, struts, torque_reaction, drive_torque: 0.0, tr_rec: None, last: (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO), stop_group, stops: Vec::new() })
+        Some(Links { w, body, torsion, fuel, link, arms, arm_mass, struts, torque_reaction, leaf_k, drive_torque: 0.0, tr_rec: None, last: (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO), stop_group, stops: Vec::new() })
     }
 
     /// EVOVIEW_STOP_CONTACT=0: no solid bump / droop stops (the stops'
@@ -1375,6 +1382,24 @@ impl Links {
             add(&mut self.w, ax, Vec3::ZERO, qa * Vec3::Z * -t);
             if let Some(r) = self.tr_rec.as_mut() {
                 r.push((self.drive_torque, qc, qa, qc * Vec3::Z * t, qa * Vec3::Z * -t));
+            }
+        }
+        // the leaf springs hold the axle sideways (20261209 FUN_1426b8bc0,
+        // a suspension a side): the spring's seat on the axle, its offset
+        // along the chassis' x from where it is by design x leafSpringLatK,
+        // back on the axle and as much on the chassis, both at the seat. A
+        // car with four rods lengthwise has nothing else for it: the 250
+        // GTO's axle walked out from under it on a straight launch
+        if self.leaf_k != 0.0 {
+            for k in 2..4 {
+                let Spring::Axle { at, base } = self.link[k].spring else { continue };
+                let (hub, car) = (self.link[k].hub, self.chassis(k));
+                let ((pc, qc, _, _), (pa, qa, _, _)) = (self.get(car), self.get(hub));
+                let seat = pa + qa * at;
+                let x = qc * Vec3::X;
+                let f = x * ((seat - pc).dot(x) - base.x) * self.leaf_k;
+                add(&mut self.w, hub, -f, (seat - pa).cross(-f));
+                add(&mut self.w, car, f, (seat - pc).cross(f));
             }
         }
         // the torques come about each wheel centre: on the axle that is

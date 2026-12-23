@@ -403,6 +403,26 @@ fn r11g11b10(u: u32) -> [f32; 3] {
     [f(u & 0x7ff, 6), f((u >> 11) & 0x7ff, 6), f(u >> 22, 5)]
 }
 
+/// The heights above ground at which the game's shaders read a volume's three
+/// probe layers. The layers were baked at `elev` (1.5 / 5.5 / 13.5 m, the
+/// middles of 0-3, 3-8 and 8-19 m), but the lookup (038cea10, every surface
+/// shader) spans the texture over the first two of those bands only: v = h/3
+/// x 0.5 up to 3 m, then 0.5 + (h - 3)/5 x 0.5 (irradianceVolumeLower /
+/// MidElevationMax in the Imola capture). Texel centres at 1/6, 1/2, 5/6 put
+/// the layers at 1, 3 and 6.33 m: tree crowns read the open top layer.
+/// EVOVIEW_IV_HEIGHTS=baked: at the heights they were baked at.
+fn probe_read_heights(elev: [f32; 3]) -> [f32; 3] {
+    if crate::envc::var("EVOVIEW_IV_HEIGHTS").map_or(false, |v| v == "baked") {
+        return elev;
+    }
+    let lower = 2.0 * elev[0];
+    let mid = 2.0 * elev[1] - lower;
+    if !(lower > 0.0 && mid > lower) {
+        return elev;
+    }
+    [lower / 3.0, lower, lower + (mid - lower) * 2.0 / 3.0]
+}
+
 struct Probe {
     pos: [f32; 3],
     tex: String,
@@ -1348,6 +1368,9 @@ pub struct TrackMatUniform {
     /// ShadowCameraFacing_*: x intensity (0 = off), y max, z power;
     /// w Pigment_BaseColorIntensity of the tree colours below
     pub scf: [f32; 4],
+    /// MicroShadows of the base and of the three splat layers: how much of
+    /// the AO's shadow the sun's light takes at a grazing angle
+    pub micro: [f32; 4],
     /// Pigment_ColorVar0..7: each tree of a kind takes one
     pub vars: [[f32; 4]; 8],
 }
@@ -1822,6 +1845,14 @@ impl TrackMatUniform {
         } else {
             [p("LightWrap", p("Base_LightWrap", if kind == 3.0 { 0.5 } else { 0.0 })).clamp(0.0, 1.0); 4]
         };
+        // MicroShadows likewise (lifts 035578c0, 037b7fa0; 0377ca30 and
+        // 038cea10 for Grass / Subsurface): 0.9 on Imola's poplars, 0.225 on
+        // most surfaces. ⚠ AC1 and shaders not lifted keep evoview's 0.5.
+        u.micro = if own && !ac1 && !shader.starts_with("dynamictrack") {
+            let l = |n: &str| p(n, 0.0).clamp(0.0, 1.0);
+            if one { [l("MicroShadows"); 4] }
+            else { [l("Base_MicroShadows"), l("Red_MicroShadows"), l("Green_MicroShadows"), l("Blue_MicroShadows")] }
+        } else { [0.5; 4] };
         let sun_wrap = !ac1 && (one || shader == "uberbiplanarmaterial" || shader == "fence")
             && p("SunElevationParams_LightWrapEnable", 0.0) > 0.5;
         u.gi = [
@@ -2758,7 +2789,10 @@ impl TrackRender {
                 (
                     tex.create_view(&Default::default()),
                     [iv.origin[0], iv.origin[1], 1.0 / wm, 1.0 / dm],
-                    [iv.elev[0], iv.elev[1], iv.elev[2], 1.0],
+                    {
+                        let h = probe_read_heights(iv.elev);
+                        [h[0], h[1], h[2], 1.0]
+                    },
                 )
             }
             None => {
@@ -4633,6 +4667,25 @@ mod tests {
             params: params.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
             colors: colors.iter().map(|(k, v)| (k.to_string(), v.to_vec())).collect(),
         }
+    }
+
+    #[test]
+    fn probe_layers_at_the_games_heights() {
+        // Imola's volumes and the capture's constants (lower 3 m, mid 8 m)
+        let h = probe_read_heights([1.5, 5.5, 13.5]);
+        for (a, b) in h.iter().zip([1.0, 3.0, 3.0 + 5.0 * 2.0 / 3.0]) {
+            assert!((a - b).abs() < 1e-4, "{h:?}");
+        }
+        // nonsense heights stay as they are
+        assert_eq!(probe_read_heights([0.0, 5.5, 13.5]), [0.0, 5.5, 13.5]);
+    }
+
+    #[test]
+    fn micro_shadows_are_the_materials_own() {
+        let u = |s: &str, ps: &[(&str, f32)]| TrackMatUniform::from_entry(&mat(s, ps, &[]), &Slots::default(), false).0.micro;
+        assert_eq!(u("Subsurface", &[("MicroShadows", 0.9), ("Base_MicroShadows", 0.225)]), [0.9; 4]);
+        assert_eq!(u("UberMaterial", &[("MicroShadows", 0.5), ("Base_MicroShadows", 0.225), ("Green_MicroShadows", 1.0)]),
+                   [0.225, 0.0, 1.0, 0.0]);
     }
 
     #[test]
