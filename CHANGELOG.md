@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 aids and rear-wheel steering
+
+`src/ac1/cardata.rs`, `src/ac1/hybrid.rs`.
+
+- 34 cars with [ABS_V2] had no ABS at all; it is AC1's newer section for the
+  same thing. An S2000 stops from 100 km/h in 36.6 m, was 45.9.
+- The electronic differential lock brakes a spinning driven wheel (135 cars),
+  the brake balance follows its controller (54), the brakes steer (19) and the
+  rear wheels too (19 cars: a 991's rear slides 1.2 degrees less in a turn).
+- The driver's ABS and TC levels are the car's own table (CURVE), starting at
+  its own limit.
+
 ### Third springs for AC1 cars
 
 `src/ac1/cardata.rs`, `src/rigcar.rs`, `src/carphys.rs`.

@@ -22,8 +22,11 @@
 //!   [DIFFERENTIAL] POWER / COAST / PRELOAD, [GEARBOX] times and inertia,
 //!   [CLUTCH], [AUTOCLUTCH] (+ its profiles), [AUTOBLIP]
 //! - brakes.ini MAX_TORQUE / FRONT_SHARE / HANDBRAKE_TORQUE
-//! - electronics.ini [ABS] / [TRACTION_CONTROL]: slip limit, rate, min speed
-//!   (AC1 cuts to 0 past the limit: EVO's levels with cut level 0)
+//! - electronics.ini [ABS_V2] or [ABS], [TRACTION_CONTROL]: slip limit (CURVE:
+//!   the levels a driver picks from), rate, channels, min speed (AC1 cuts to 0
+//!   past the limit: EVO's levels with cut level 0); [EDL]
+//! - ctrl_ebb.ini (the brakes' front share), steer_brake_controller.ini,
+//!   ctrl_4ws.ini (the rear wheels' tie rods): EVO's controllers, alike
 //! - aero.ini / drs.ini -> evoview's live wings (aero.rs)
 //! - tyres.ini (the [COMPOUND_DEFAULT] compound): size and carcass only -
 //!   the grip is an EVO compound's (tyremap.rs).
@@ -41,6 +44,32 @@ use std::path::{Path, PathBuf};
 const G: f32 = 9.81;
 /// AC1's air density at 25 C (PhysicsEngine::getAirDensity: 1.2922 - 0.0041 T)
 const RHO: f32 = 1.2922 - 25.0 * 0.0041;
+
+/// An aid's levels, loosest first after "off", and the one the car starts
+/// at: its CURVE's slip ratios (a table by the knob's position), else its one
+/// SLIP_RATIO_LIMIT. 0 when the car has it switched off.
+fn aid_levels(el: &Ini, s: &str, lut: &dyn Fn(&str) -> Vec<(f32, f32)>) -> (Vec<f32>, usize) {
+    let limit = el.f32_or(s, "SLIP_RATIO_LIMIT", 0.15);
+    let mut l: Vec<f32> = el.get(s, "CURVE").filter(|c| !c.is_empty()).map(|c| lut(c)).unwrap_or_default().into_iter().map(|p| p.1).filter(|v| *v > 0.0 && *v < 1.0).collect();
+    if l.is_empty() {
+        l.push(limit);
+    }
+    l.sort_by(|a, b| b.total_cmp(a));
+    l.dedup();
+    let at = (0..l.len()).min_by(|a, b| (l[*a] - limit).abs().total_cmp(&(l[*b] - limit).abs())).unwrap_or(0);
+    (l, if el.f32_or(s, "ACTIVE", 0.0) != 0.0 { at + 1 } else { 0 })
+}
+
+/// [EDL]: the brake that holds a spinning driven wheel. AC1's has no least speed.
+fn edl(el: &Ini) -> Option<crate::evophys::Edl> {
+    let g = |k: &str| el.f32_or("EDL", k, 0.0);
+    if g("PRESENT") == 0.0 || g("ACTIVE") == 0.0 {
+        return None;
+    }
+    let gain = |max: f32, dead: f32| if max > dead { 1.0 / (max - dead) } else { 0.0 };
+    let dead = [g("DEAD_ZONE_POWER"), g("DEAD_ZONE_COAST")];
+    Some(crate::evophys::Edl { torque: [g("BRAKE_TORQUE_POWER"), g("BRAKE_TORQUE_COAST")], dead, gain: [gain(g("MAX_SPIN_POWER"), dead[0]), gain(g("MAX_SPIN_COAST"), dead[1])], min_kmh: 0.0 })
+}
 
 /// The parts of an AC1 car evoview's physics needs beyond `Physics`.
 #[derive(Clone, Debug)]
@@ -826,34 +855,53 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
     };
 
     // ---- brakes, aids ----
+    // the electronic balance (the front share each step in place of
+    // FRONT_SHARE) and the brake that steers, + on the right rear; the front
+    // share keeps to the setup's range (BrakeSystem::step)
+    let controller = |n: &str| super::hybrid::controller(has_ini(n), &|l| f.lut(l));
+    let ebb = controller("ctrl_ebb.ini");
+    let bias = |k: &str, d: f32| f.ini("setup.ini").f32("FRONT_BIAS", k).map_or(d, |v| v * 0.01);
     let br = crate::evophys::Brakes {
         total: brakes.f32("DATA", "MAX_TORQUE").filter(|t| *t > 0.0).unwrap_or(2000.0),
         front_bias: brakes.f32("DATA", "FRONT_SHARE").map(|b| if b > 1.0 { b * 0.01 } else { b }).unwrap_or(0.7),
         handbrake: brakes.f32_or("DATA", "HANDBRAKE_TORQUE", 0.0),
+        ebb_mode: if ebb.is_some() { 2 } else { brakes.has("EBB") as u32 },
+        ebb_mult: brakes.f32_or("EBB", "FRONT_SHARE_MULTIPLIER", 1.1),
+        ebb_ctrls: ebb.into_iter().collect(),
+        steer_brake: controller("steer_brake_controller.ini"),
+        bias_lim: (bias("MIN", 0.0), bias("MAX", 1.0)),
         ..Default::default()
     };
+    let four_ws = controller("ctrl_4ws.ini");
+    let edl = edl(&el);
+    for (on, what) in [(br.ebb_mode != 0, "electronic brake balance"), (br.steer_brake.is_some(), "brake steering"), (four_ws.is_some(), "rear-wheel steering"), (edl.is_some(), "electronic differential lock")] {
+        if on {
+            notes.push(what.into());
+        }
+    }
     let brake_total = br.total;
     let present = |s: &str| el.f32_or(s, "PRESENT", 0.0) != 0.0;
-    let active = |s: &str| el.f32_or(s, "ACTIVE", 0.0) != 0.0;
-    // AC1 ABS / TC: one level that cuts to 0 past the slip limit (level 0 = off)
-    let abs = present("ABS").then(|| {
+    // AC1 ABS / TC: levels that cut to 0 past the slip limit (level 0 = off).
+    // [ABS_V2] stands in for [ABS] and has the channels (ABS::init)
+    let abs_sec = if el.has("ABS_V2") { "ABS_V2" } else { "ABS" };
+    let abs = present(abs_sec).then(|| {
         let mut a = crate::evophys::Abs::default();
-        let sr = el.f32_or("ABS", "SLIP_RATIO_LIMIT", 0.15);
-        a.levels = vec![[0.0; 5], [sr, sr, 0.0, 0.0, 1.0]];
-        a.frequency = el.f32_or("ABS", "RATE_HZ", 50.0).max(1.0);
-        a.channels = 4;
+        let (l, at) = aid_levels(&el, abs_sec, &|v| f.lut(v));
+        a.levels = std::iter::once([0.0; 5]).chain(l.iter().map(|&sr| [sr, sr, 0.0, 0.0, 1.0])).collect();
+        a.frequency = el.f32_or(abs_sec, "RATE_HZ", 50.0).max(1.0);
+        a.channels = if abs_sec == "ABS_V2" { el.f32_or(abs_sec, "CHANNELS", 4.0) as i32 } else { 4 };
         a.min_speed = 20.0 / 3.6;
-        a.level = if active("ABS") { 1 } else { 0 };
+        a.level = at;
         a.mult = [1.0; 4];
         a
     });
     let tc = present("TRACTION_CONTROL").then(|| {
         let mut t = crate::evophys::Tc::default();
-        let sr = el.f32_or("TRACTION_CONTROL", "SLIP_RATIO_LIMIT", 0.15);
-        t.levels = vec![[0.0; 7], [sr, sr, 0.0, 0.0, 0.0, 0.0, 0.0]];
+        let (l, at) = aid_levels(&el, "TRACTION_CONTROL", &|v| f.lut(v));
+        t.levels = std::iter::once([0.0; 7]).chain(l.iter().map(|&sr| [sr, sr, 0.0, 0.0, 0.0, 0.0, 0.0])).collect();
         t.frequency = el.f32_or("TRACTION_CONTROL", "RATE_HZ", 50.0).max(1.0);
         t.min_speed = el.f32_or("TRACTION_CONTROL", "MIN_SPEED_KMH", 0.0) / 3.6;
-        t.level = if active("TRACTION_CONTROL") { 1 } else { 0 };
+        t.level = at;
         t.mult = 1.0;
         t
     });
@@ -896,7 +944,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
         // (left at EVO's 0.003 the front wheels turned 1.7 times too far on a
         // Miata, 1.4 on an E30). A CSP multibody's says nothing of them
         rod_ratio: car.f32("CONTROLS", "LINEAR_STEER_ROD_RATIO").map(f32::abs).filter(|r| (0.0005..0.008).contains(r)).unwrap_or(0.0),
-        four_ws: None,
+        four_ws,
         ff_gamma: 0.0,
         // EVO's EngineData `minimum`: no power under it. AC1's MINIMUM is the
         // idle itself, which EVO cars hold well above theirs (MX-5 NA 500
@@ -962,7 +1010,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
         bov_threshold: 0.0,
         esp: None,
         susp_damage: None,
-        edl: None,
+        edl,
         ers,
         launch: None,
         // the game's engine defaults (carphys::Physics::starter_torque)
@@ -1085,6 +1133,26 @@ mod tests {
         // a static travel that holds 2700 N sits just under the packer
         let s0 = static_travel(&c, None, 2700.0);
         assert!(s0 > 0.0 && s0 < 0.02, "{s0}");
+    }
+
+    #[test]
+    fn aids_and_controllers() {
+        let l = |v: &str| parse_inline_lut(v);
+        let el = Ini::parse(b"[ABS_V2]\nSLIP_RATIO_LIMIT=0.12\nCURVE=(|0=0|1=0.08|2=0.10|3=0.12|4=0.16|)\nPRESENT=1\nACTIVE=1\n[TRACTION_CONTROL]\nSLIP_RATIO_LIMIT=0.1\nCURVE=\nPRESENT=1\nACTIVE=0\n\
+            [EDL]\nPRESENT=1\nACTIVE=1\nMAX_SPIN_POWER=0.8\nMAX_SPIN_COAST=0.1\nBRAKE_TORQUE_POWER=100\nBRAKE_TORQUE_COAST=50\nDEAD_ZONE_POWER=0.3\nDEAD_ZONE_COAST=0.5\n");
+        // loosest first, at the entry the car starts with; one level without a table
+        assert_eq!(aid_levels(&el, "ABS_V2", &l), (vec![0.16, 0.12, 0.10, 0.08], 2));
+        assert_eq!(aid_levels(&el, "TRACTION_CONTROL", &l), (vec![0.1], 0));
+        // the wheel that spins half as fast again is braked by (0.5 - 0.3) / 0.5 of 100 N m
+        let e = edl(&el).unwrap();
+        let t = e.step(5.0, [30.0, 20.0], true);
+        assert!((t[0] - 40.0).abs() < 1e-3 && t[1] == 0.0, "{t:?}");
+        assert_eq!(e.step(5.0, [30.0, 20.0], false), [0.0, 0.0]);
+        // a controller whose input nobody knows reads its table at 0
+        let c = Ini::parse(b"[CONTROLLER_0]\nINPUT=STEER_DEG\nCOMBINATOR=ADD\nLUT=(|0=0|90=0.001|)\nUP_LIMIT=1\nDOWN_LIMIT=-1\n[CONTROLLER_1]\nINPUT=SCRIPT_20\nCOMBINATOR=MULT\nLUT=(|0=0.5|1=9|)\nUP_LIMIT=1\nDOWN_LIMIT=-1\n");
+        let c = super::super::hybrid::controller(Some(c), &l).unwrap();
+        assert_eq!((c.stages[0].input, c.stages[1].input, c.stages[1].konst), (16, 17, 0.5));
+        assert!(super::super::hybrid::controller(None, &l).is_none());
     }
 
     #[test]
