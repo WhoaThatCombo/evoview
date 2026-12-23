@@ -983,6 +983,9 @@ pub struct Controls {
     /// clutch pedal 0 released .. 1 pressed; None = the car's own clutch
     /// (auto for launches) - the rigid-body car only
     pub clutch: Option<f32>,
+    /// held on the grid until the lights go out: the clutch is open, the
+    /// gas only revs the engine
+    pub hold: bool,
     /// paddles, true on the frame they are pressed
     pub shift_up: bool,
     pub shift_down: bool,

@@ -3260,7 +3260,12 @@ impl RigCar {
             (None, None) => 1.0,
         };
         // (the T-180s' script opens it while the car slides backwards)
-        let x = x.min(self.script.as_ref().map_or(1.0, |s| s.push.clutch));
+        let mut x = x.min(self.script.as_ref().map_or(1.0, |s| s.push.clutch));
+        if c.hold {
+            // (the auto-clutch closes from open when the lights go out)
+            self.ac_value = 0.0;
+            x = 0.0;
+        }
         self.clutch_in = x;
         self.clutch_e = self.clutch_curve(x);
     }

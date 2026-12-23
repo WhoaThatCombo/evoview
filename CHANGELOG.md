@@ -2,6 +2,13 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### You can rev on the grid
+
+`src/race.rs`, `src/rigcar.rs`, `src/trackdrive.rs`.
+
+- Until the lights go out the clutch is open and the gas goes to the engine. It
+  was cut off, so every start was from idle.
+
 ### Cars no longer start over a hole
 
 `src/ac1/trackdata.rs`.

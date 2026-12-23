@@ -525,13 +525,14 @@ impl Race {
     }
 
     /// Hold the player on the grid until the lights go out: the handbrake,
-    /// no pedals (an automatic box takes the brake pedal at a standstill as
-    /// reverse - the car would back into the one behind). Behind the
+    /// the clutch open and the gas free to rev; no brake (an automatic box
+    /// takes the brake pedal at a standstill as reverse - the car would back
+    /// into the one behind). Behind the
     /// rolling start's pace the throttle is governed to the field's 90 km/h
     /// (`kmh` = the player's speed), like the pit limiter.
     pub fn filter_player(&self, c: &mut Controls, kmh: f32) {
         if self.held() {
-            c.throttle = 0.0;
+            c.hold = true;
             c.brake = 0.0;
             c.handbrake = true;
             c.handbrake_v = Some(1.0);
