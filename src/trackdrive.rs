@@ -3297,6 +3297,16 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
                 return;
             }
             if crate::envc::var_os("EVOVIEW_RIG_SCRIPT").is_some() {
+                if let Some(wav) = crate::envc::var_os("EVOVIEW_SCRIPT_WAV") {
+                    let dir = crate::ac1::parse(&td.slot.model).and_then(|(f, _)| crate::ac1::car_dir(&f));
+                    let pkg = std::env::args().find(|a| a.to_lowercase().ends_with(".kspkg")).map(std::path::PathBuf::from).unwrap_or_default();
+                    let r = dir.ok_or("not an AC1 car".to_string())
+                        .and_then(|d| crate::scriptsound::wav_test(rc, pkg.parent().unwrap_or(std::path::Path::new(".")), &d, std::path::Path::new(&wav)));
+                    if let Err(e) = r {
+                        println!("SCRIPTWAV {e}");
+                    }
+                    return;
+                }
                 crate::carscript::pad(rc);
                 return;
             }

@@ -2382,28 +2382,25 @@ impl RigCar {
         self.v.dot(self.forward())
     }
 
-    /// A 3 ms step of the car's CSP physics script (carscript.rs): the car's
-    /// state in, its forces into this step's held ones (`aero_hold`), its
-    /// wheel torques and steering kept for the substeps.
-    fn script_step(&mut self, ground: &Ground) {
-        let Some(mut sc) = self.script.take() else { return };
+    /// AC's wheels LF RF LR RR in our order
+    const AC: [usize; 4] = [1, 0, 3, 2];
+
+    /// The car as a CSP script sees it (carscript.rs): `offset` the model's
+    /// origin from the CG, `steers` a car whose script turns its wheels,
+    /// `ground` the road under it as a plane.
+    pub fn csp_state(&self, offset: [f32; 3], steers: bool, ground: Option<([f32; 3], f32)>) -> crate::carscript::State {
         let r = self.rot();
         let (side, up, look) = (r * Vec3::X, r * Vec3::Y, r * Vec3::Z);
         let rt = r.transpose();
-        // the ground under the car, as a plane (jump jacks, ride height)
-        let g = ground.probe(self.cg.x, self.cg.z, self.cg.y + 0.5)
-            .map(|h| (h.n.to_array(), h.n.dot(Vec3::new(self.cg.x, h.y, self.cg.z))));
-        // AC's wheels LF RF LR RR are our 1 0 3 2
-        const AC: [usize; 4] = [1, 0, 3, 2];
-        let st = crate::carscript::State {
+        crate::carscript::State {
             gas: self.thr,
             brake: self.brk,
             clutch: 1.0 - self.script_pedal,
             handbrake: self.hb,
-            steer: if sc.steers() { -self.script_steer } else if self.max_steer > 0.0 { -self.steer / self.max_steer } else { 0.0 },
+            steer: if steers { -self.script_steer } else if self.max_steer > 0.0 { -self.steer / self.max_steer } else { 0.0 },
             rpm: self.rpm,
             gear: self.gear,
-            pos: (self.cg + r * Vec3::from(sc.offset())).to_array(),
+            pos: (self.cg + r * Vec3::from(offset)).to_array(),
             side: side.to_array(),
             up: up.to_array(),
             look: look.to_array(),
@@ -2411,18 +2408,30 @@ impl RigCar {
             v_world: self.v.to_array(),
             w_local: (rt * self.w).to_array(),
             g: (rt * (self.acc_prev + Vec3::Y * G) / G).to_array(),
-            ground: g,
-            wheels: AC.map(|k| {
+            ground,
+            wheels: Self::AC.map(|k| {
                 let c = &self.c[k];
                 if c.on_ground { [c.omega, c.alpha, c.nd, c.fz, c.t_ground, -c.fx] } else { [c.omega, 0.0, 0.0, 0.0, 0.0, 0.0] }
             }),
-        };
+        }
+    }
+
+    /// A 3 ms step of the car's CSP physics script (carscript.rs): the car's
+    /// state in, its forces into this step's held ones (`aero_hold`), its
+    /// wheel torques and steering kept for the substeps.
+    fn script_step(&mut self, ground: &Ground) {
+        let Some(mut sc) = self.script.take() else { return };
+        let r = self.rot();
+        // the ground under the car, as a plane (jump jacks, ride height)
+        let g = ground.probe(self.cg.x, self.cg.z, self.cg.y + 0.5)
+            .map(|h| (h.n.to_array(), h.n.dot(Vec3::new(self.cg.x, h.y, self.cg.z))));
+        let st = self.csp_state(sc.offset(), sc.steers(), g);
         match sc.step(&st, &self.script_keys, DT) {
             Ok(()) => {
                 let p = &sc.push;
                 self.aero_hold[0].0 += r * Vec3::from(p.f);
                 self.aero_hold[0].1 += r * Vec3::from(p.m);
-                for (i, k) in AC.into_iter().enumerate() {
+                for (i, k) in Self::AC.into_iter().enumerate() {
                     self.script_tq[k] = p.wheel[i];
                 }
                 self.script_yaw = p.angles.map(|a| [-a[1], -a[0], -a[3], -a[2]]);

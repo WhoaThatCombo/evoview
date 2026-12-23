@@ -83,6 +83,9 @@ pub enum Class {
     /// ac1: an AC1 dash LED / bar-graph step (digital_instruments.ini): its
     /// EMISSIVE while on, or the mesh shown only while on
     Ac1Led,
+    /// ac1: txDiffuse x the ksEmissive the car's graphics script gives it
+    /// this frame (carfx.rs; fx block rows 21.., rgb)
+    Ac1Script,
 }
 
 /// How many AC1 LEDs the fx block carries: 7 x 4 floats of 20 bits each.
@@ -130,6 +133,9 @@ pub fn classify(m: &MaterialEntry, fx: Option<&CarFx>) -> Class {
     if m.colors.contains_key("ac1Led") {
         return Class::Ac1Led;
     }
+    if m.params.contains_key("ac1Script") {
+        return Class::Ac1Script;
+    }
     if m.colors.contains_key("ac1LightColor") || m.colors.contains_key("ac1BrakeColor") {
         return Class::Ac1Lamp;
     }
@@ -175,7 +181,7 @@ pub fn emissive_slot(m: &MaterialEntry, fx: Option<&CarFx>) -> Option<(usize, bo
         Class::Disc => m.slot(&["Base_EmissiveMap"]).map(|i| (i, false)),
         Class::Led => m.slot(&["Base_EmissiveMap"]).map(|i| (i, true)),
         // no txDiffuse: a white stand-in (material.rs) - the colour alone
-        Class::Ac1Lamp | Class::Ac1Emissive | Class::Ac1Led => m.slot(&["txDiffuse"]).map(|i| (i, true)),
+        Class::Ac1Lamp | Class::Ac1Emissive | Class::Ac1Led | Class::Ac1Script => m.slot(&["txDiffuse"]).map(|i| (i, true)),
         Class::Display(_) | Class::None => None,
     }
 }
@@ -230,6 +236,9 @@ pub fn source(m: &MaterialEntry, fx: Option<&CarFx>) -> LightSrc {
     if let Some(v) = m.colors.get("ac1Led").filter(|v| v.len() >= 4) {
         ac1.insert("ac1Led", [v[0], v[1], v[2]]);
         ac1.insert("ac1LedIndex", [v[3], m.param(&["ac1LedHide"], 0.0), 0.0]);
+    }
+    if class == Class::Ac1Script {
+        ac1.insert("ac1Script", [m.param(&["ac1Script"], 0.0), 0.0, 0.0]);
     }
     LightSrc { class, colors, emissive, ac1 }
 }
@@ -289,6 +298,10 @@ pub fn uniforms(src: &LightSrc) -> (f32, [[f32; 4]; 6], [[f32; 4]; 7], [f32; 4])
             let ix = src.ac1.get("ac1LedIndex").copied().unwrap_or([0.0; 3]);
             out[1] = [ix[0], ix[1], 0.0, 0.0];
             (9.0, out, x, [0.0; 4])
+        }
+        Class::Ac1Script => {
+            out[1][0] = src.ac1.get("ac1Script").map_or(0.0, |v| v[0]);
+            (10.0, out, x, [0.0; 4])
         }
         Class::Ac1Lamp => {
             let c = |k: &str| {
@@ -559,6 +572,16 @@ pub fn disc_glow(fx: Option<&CarFx>, temp_c: f32) -> [f32; 3] {
     }
     let k = c[3].eval(temp_c) * sh.disc_emissive_mult * DISC_GAIN;
     [c[0].eval(temp_c) * k, c[1].eval(temp_c) * k, c[2].eval(temp_c) * k]
+}
+
+/// The glows a car's graphics script asks for (carfx.rs), into the LED colour
+/// rows of the fx block: an AC1 car has none of the game's LEDs.
+pub fn script_glow(b: &mut [[f32; 4]; FX_VEC4], glow: &[[f32; 3]]) {
+    for (r, g) in b[21..].iter_mut().zip(glow.iter().take(crate::carfx::GLOWS)) {
+        for c in 0..3 {
+            r[c] = g[c] * AC1_EMISSIVE_GAIN;
+        }
+    }
 }
 
 /// Number of vec4s in the camera uniform's fx block.

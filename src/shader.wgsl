@@ -1229,10 +1229,14 @@ fn ac1_led_on() -> f32 {
 fn car_emissive(uv: vec2<f32>, obj: vec3<f32>, ai: vec2<f32>) -> vec3<f32> {
     let mode = mat.gl_em.z;
     // an AI car's discs, exhaust, LEDs and screens are not the player's
-    if (mode < 0.5 || (ai.x > 0.5 && mode > 2.5 && mode < 6.5)) {
+    if (mode < 0.5 || (ai.x > 0.5 && ((mode > 2.5 && mode < 6.5) || mode > 9.5))) {
         return vec3<f32>(0.0);
     }
     let e = textureSample(t_emis, samp, uv);
+    if (mode > 9.5) {
+        // ac1: what the car's graphics script asks for (lights.rs script_glow)
+        return e.rgb * camera.fx[21 + i32(mat.emis_f[1].x)].rgb;
+    }
     if (mode > 8.5) {
         // ac1: an AC1 dash LED (ac1/instruments.rs): its EMISSIVE while on
         return e.rgb * mat.emis_f[0].rgb * ac1_led_on();

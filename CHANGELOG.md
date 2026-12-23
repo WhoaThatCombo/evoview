@@ -30,6 +30,42 @@
 - A script's torque on the wheels reaches four-wheel-drive cars: the T-180
   with shaft turbines drives.
 
+### The T-180s' sound
+
+`src/scriptsound.rs`, `src/fmodsys.rs`, `src/render.rs`.
+
+- The events a car's graphics script starts - turbines, fuel pumps, its piston
+  engine, the jump jacks' charge and bang - play from the car's own AC1 bank
+  through the game's FMOD, placed on the car, quieter in the cockpit as the
+  script says, their rpm / throttle / afterburner followed every frame. The
+  bank's events are found by sfx/GUIDs.txt; AC1's common.bank is their mixer.
+- EVOVIEW_SCRIPT_WAV=<file>: that sound into a file, unheard;
+  EVOVIEW_SCRIPT_SOLO=<event>: one event alone.
+
+### The T-180s' jets burn
+
+`src/particles.rs`, `src/fx.wgsl`, `src/track.wgsl`.
+
+- A flame at each exhaust as the graphics script emits it: from 90 % turbine
+  throttle, longer, brighter and with shock diamonds on the afterburner, blue
+  or orange by its temperature, streaming back with the speed. It is a row of
+  soft puffs tied to the car, not particles let go one a frame, so it neither
+  breaks up at 300 km/h nor depends on the frame rate. At night it lights the
+  road behind. The exhaust's thin smoke too.
+- ⚠ CSP documents its flames' settings, not their size, life or brightness in
+  metres and seconds: those are by eye.
+
+### What a scripted car shows: its graphics script
+
+`src/carfx.rs`, `src/carfx.lua`, `src/lights.rs`, `src/ac1/car.rs`.
+
+- An AC1 car with a CSP physics script now runs its graphics script
+  (extension/, named in ext_config.ini) as well, once a frame, in the same
+  kind of sandbox; it reads the physics script's controller inputs. First use:
+  the glow of the turbine and of its damaged parts. EVOVIEW_CAR_FX=0: none.
+- EVOVIEW_SCRIPT_KEYS=burner,jacks,left,right,front,rear holds the script's
+  buttons in pictures, with the line driver too.
+
 ### Force feedback of cars with their own physics script
 
 `src/ffb.rs`, `src/rigcar.rs`.

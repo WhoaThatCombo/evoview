@@ -23,7 +23,7 @@ use wgpu::util::DeviceExt;
 pub const GLOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Flames: Emissive_Intensity (0.05..0.08) * basecolour * texture in the
 /// game's units; scaled to ours by eye.
-const FLAME_GAIN: f32 = 40.0;
+pub const FLAME_GAIN: f32 = 40.0;
 /// Smoke / dust are lit by the studio's ambient; their basecolour * this.
 pub const SMOKE_LIGHT: f32 = 0.55;
 // 5 cars smoking in a replay or donut overran 4096: the cars uploaded last had no smoke
@@ -474,7 +474,7 @@ impl FxGpu {
                     if nrm.is_some() { 1.0 } else { 0.0 },
                     m.refr_rough, if w > 0.0 { m.amb_int.max(1.0) } else { 1.0 }, spray_k, if crate::envc::var("EVOVIEW_SPRAY_GAME").map_or(true, |v| v != "0") { 1.0 } else { 0.0 },
                     if m.smoke.is_some() { 1.0 } else { 0.0 }, s.sun[0], s.sun[1], s.sun[2],
-                    s.sky[0], s.sky[1], if s.smooth { 1.0 } else { 0.0 }, 0.0,
+                    s.sky[0], s.sky[1], if s.smooth { 1.0 } else { 0.0 }, if m.jet { 1.0 } else { 0.0 },
                     s.darken[0], s.darken[1], s.near[0], s.near[1],
                 ];
                 let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

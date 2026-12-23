@@ -2857,6 +2857,30 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         _ => None,
     };
 
+    // a scripted AC1 car's graphics script (carfx.rs) and the sound it makes
+    // (scriptsound.rs, loaded on a thread like the car's; none without speakers)
+    let mut car_gfx = opts.track_drive.as_ref().and(car.fx.as_ref()).and_then(|f| f.script.as_ref()).and_then(|s| match crate::carfx::CarFx::new(s) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            println!("car graphics script: {e}");
+            None
+        }
+    });
+    let mut jet_light: Option<[[f32; 4]; 2]> = None;
+    let mut script_muted = false;
+    let mut script_snd: Option<crate::scriptsound::ScriptSound> = None;
+    let mut script_snd_job = match (car_gfx.as_ref(), opts.pkg.as_ref()) {
+        // (EVOVIEW_SCRIPT_WAV=<file>: into that file, unheard, in a bench run too)
+        (Some(g), Some(pkg)) if crate::envc::var_os("EVOVIEW_SCRIPT_WAV").is_some() || (crate::envc::var_os("EVOVIEW_NO_SOUND").is_none()
+            && !std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--drive-test")) => {
+            let wav = crate::envc::var_os("EVOVIEW_SCRIPT_WAV").map(std::path::PathBuf::from);
+            let (game, dir, events) = (pkg.parent().map(std::path::Path::to_path_buf).unwrap_or_default(), g.src.dir.clone(), g.events.clone());
+            std::thread::Builder::new().name("script sound".into())
+                .spawn(move || crate::scriptsound::ScriptSound::new(&game, &dir, &events, wav.as_deref())).ok()
+        }
+        _ => None,
+    };
+
     let mut dragging = false;
     let mut last_pos: Option<(f64, f64)> = None;
     let mut frames = 0u32;
@@ -3801,6 +3825,16 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         crate::ffb::save_boost(ffb_set.boost);
                                         println!("ffb strength x{:.2}", ffb_set.boost);
                                     }
+                                    KeyCode::KeyM if car_gfx.is_some() => {
+                                        script_muted = !script_muted;
+                                        if let Some(s) = script_snd.as_mut() {
+                                            s.muted = script_muted;
+                                        }
+                                        if let Some(s) = car_snd.as_mut() {
+                                            s.muted = script_muted;
+                                        }
+                                        println!("sound {}", if script_muted { "muted" } else { "on" });
+                                    }
                                     KeyCode::KeyM if car_snd.is_some() => {
                                         if let Some(s) = car_snd.as_mut() {
                                             s.muted = !s.muted;
@@ -4638,7 +4672,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // left / right arrow that way, and - a wheel or a pad
                             // driving - with up / down the front or the rear
                             if td.rig.as_ref().is_some_and(|(rc, _)| rc.script.is_some()) {
-                                c.script.burner = held.contains(&KeyCode::KeyT);
+                                c.script = crate::carscript::env_keys();
+                                c.script.burner |= held.contains(&KeyCode::KeyT);
                                 if held.contains(&KeyCode::KeyJ) {
                                     let free = wi.is_some() || pad_drives;
                                     let s = &mut c.script;
@@ -4784,6 +4819,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     d.rest();
                                 }
                                 c = d.controls(td, dt);
+                                c.script = crate::carscript::env_keys();
                             }
                             // held on the grid until the lights go out
                             if let Some(r) = opts.race.as_ref() {
@@ -5268,6 +5304,32 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             for (k, m) in wm.iter().enumerate() {
                                 cin.wheels[k].0 = inv.transform_point3(m.w_axis.truncate()).into();
                             }
+                            // a scripted car's jet: its graphics script says what of
+                            // it is seen and heard this frame (carfx.rs)
+                            // (paused, it stands as it was)
+                            if !pause.freezes() {
+                                fxg.sim.jets.clear();
+                                jet_light = None;
+                            }
+                            if let (Some(g), Some((rc, _)), false) = (car_gfx.as_mut(), td.rig.as_ref(), pause.freezes()) {
+                                let _t = crate::bench::cpu("car fx script");
+                                let (off, steers, inputs) = rc.script.as_ref().map_or(([0.0; 3], false, [0.0; 24]), |s| (s.offset(), s.steers(), s.push.inputs));
+                                let st = rc.csp_state(off, steers, None);
+                                match g.step(&st, &inputs, &rc.script_keys, fxst.lights > 1, dt) {
+                                    Ok(()) => {
+                                        fxg.sim.jets = g.jets(b, st.v_local);
+                                        jet_light = crate::particles::jets_light(&fxg.sim.jets);
+                                        let m = b * g.turn();
+                                        fxg.sim.script_smoke = g.frame.smokes.iter().map(|s| (s.def,
+                                            m.transform_point3(Vec3::from(s.pos) - Vec3::from(st.v_local) * 0.01),
+                                            m.transform_vector3(s.vel.into()).clamp_length_max(30.0), s.amount)).collect();
+                                    }
+                                    Err(e) => {
+                                        println!("car graphics script stopped: {e} - the car goes on without it");
+                                        (car_gfx, script_snd) = (None, None);
+                                    }
+                                }
+                            }
                             fxg.sim.cars = vec![cin];
                             fxg.sim.cars.extend(ai_smokers);
                             let row = |m: glam::Mat4| -> Vec<f32> {
@@ -5585,6 +5647,30 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 _ => eprintln!("no car sound: its loader stopped"),
                             }
                         }
+                        // the sound of a scripted car's jet (scriptsound.rs)
+                        if script_snd_job.as_ref().map_or(false, |j| j.is_finished()) {
+                            match script_snd_job.take().map(|j| j.join()) {
+                                Some(Ok(Ok(mut s))) => {
+                                    s.volume = crate::envc::var("EVOVIEW_VOLUME").ok().and_then(|v| v.parse().ok()).unwrap_or(0.25);
+                                    s.muted = script_muted;
+                                    script_snd = Some(s);
+                                }
+                                Some(Ok(Err(e))) => eprintln!("no script sound: {e}"),
+                                _ => eprintln!("no script sound: its loader stopped"),
+                            }
+                        }
+                        if let (Some(s), Some(g), Some(td)) = (script_snd.as_mut(), car_gfx.as_ref(), opts.track_drive.as_ref()) {
+                            let _t = crate::bench::cpu("script sound");
+                            let fwd = view_forward(view_proj);
+                            let up_row = view_proj.row(1).truncate();
+                            let ear = crate::scriptsound::Ear {
+                                pos: eye.to_array(),
+                                fwd: fwd.to_array(),
+                                up: (up_row - fwd * up_row.dot(fwd)).normalize_or(Vec3::Y).to_array(),
+                                inside: follow == crate::camera::Follow::Onboard || car_cams.get(cam_sel).map_or(false, |c| c.mode == 1 || c.mode == 4),
+                            };
+                            s.update(&g.frame.sounds, &g.params, td.matrices().0 * g.turn(), td.vel().to_array(), &ear);
+                        }
                         // free-roam traffic spawns out of this camera's sight
                         if let Some(tr) = traffic.as_mut() {
                             tr.look = Some((eye, view_forward(view_proj)));
@@ -5880,6 +5966,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             };
                         }
                         cam_u.fx = crate::lights::fx_block(car_fx.as_deref(), &fxst, opts.start_fly);
+                        if let Some(g) = car_gfx.as_ref() {
+                            crate::lights::script_glow(&mut cam_u.fx, &g.frame.glow);
+                        }
                         crate::grade::follow_sky(&queue, &materials.lut_tex, &mut materials.lut_grade);
                         if let (Some(t), Some(td)) = (track.as_ref(), opts.track_drive.as_ref()) {
                             // the track's lamps on the car, the car's headlights on the track
@@ -5888,6 +5977,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             crate::lights::track_spots(&mut cam_u.fx, &t.lamp_list, m.transform_point3(Vec3::Y * 0.6), night, crate::track::lamp_k());
                             let mut b = crate::track::BEAMS.lock().unwrap();
                             crate::lights::head_beams(car_fx.as_deref(), &fxst, m, &mut b[..2 * crate::track::PLAYER_BEAMS]);
+                            // the jet lights the road behind it (the last beam:
+                            // free roam's farthest traffic car goes without)
+                            if car_gfx.is_some() {
+                                let n = b.len();
+                                if jet_light.is_some() || b[n - 1][3] > 0.5 {
+                                    b[n - 2..].copy_from_slice(&jet_light.unwrap_or_default());
+                                }
+                            }
                         }
                         if opts.race.is_some() || opts.playback.is_some() {
                             // the AI's (and replay cars') lamps: lit at night and in the rain (the
