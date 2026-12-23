@@ -1866,8 +1866,16 @@ impl TrackMatUniform {
         let dm = v2(m, "detailMultiplier", [0.125, 0.125]);
         // detailMultiplier reads as tiles per metre on the tracks surveyed
         // (0.125 = an 8 m tile); keep it in a sane band.
+        // z: how far the finished roughness goes back to the base's own
+        // (Detail_Roughness; a strength of 0 counts as 1), w the same of its
+        // metal (lifts 034e5ce0, 0392e150)
+        let with = |on: &str, s: &str, zero: f32| if det_on && !ac1 && p(on, 0.0) > 0.5 {
+            let v = p(s, 0.0);
+            if v != 0.0 { v } else { zero }
+        } else { 0.0 };
         u.detail = [if det_on { 1.0 } else { 0.0 }, p("Detail_BaseColorMultiplier", 1.0),
-                    dm[0].abs().clamp(0.02, 4.0), 0.35];
+                    with("Detail_Roughness", "Detail_RoughnessStrenght", 1.0),
+                    with("Detail_Metalness", "Detail_MetalnessStrenght", 0.0)];
         let vao_on = p("Vertex_UseVertexAmbientOcclusion", 0.0) > 0.5;
         u.vao = [
             if vao_on { 1.0 } else { 0.0 },
@@ -5039,6 +5047,12 @@ mod tests {
         let t = u("UberInteriorMaterial", &p, &c, Some(0));
         assert_eq!((t.maps[2], t.maps[3], t.vars[5][0]), (1.0, 1.0, 0.4263));
         assert_eq!(u("Grass", &p, &c, Some(0)).maps[2], 0.0);
+        // Paul Ricard's white run-off: 0.7 of the way back to the base's
+        // roughness; a strength of 0 is all the way
+        let p = [("Detail_Enable", 1.0), ("Detail_Roughness", 1.0), ("Detail_RoughnessStrenght", 0.7)];
+        assert_eq!(u("UberBiplanarMaterial", &p, &[], Some(0)).detail[2..], [0.7, 0.0]);
+        assert_eq!(u("UberBiplanarMaterial", &p[..2], &[], Some(0)).detail[2], 1.0);
+        assert_eq!(u("UberBiplanarMaterial", &p[..1], &[], Some(0)).detail[2], 0.0);
     }
 
     #[test]

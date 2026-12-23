@@ -151,7 +151,7 @@ struct TrackMat {
     splat: vec4<f32>,
     // constant weights (Splatmap_Constant) rgb, w vertex colour scale
     splat_const: vec4<f32>,
-    // x detail enable, y detail multiplier, z detail uv scale, w detail strength
+    // x detail enable, y detail multiplier, z the base roughness' share, w its metal's
     detail: vec4<f32>,
     // x vertex AO on, y AO intensity, z AO offset, w AO channel
     vao: vec4<f32>,
@@ -1893,6 +1893,11 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
                           * select(1.0, mat.layer_rough.y, wts.y > 0.003)
                           * select(1.0, mat.layer_rough.z, wts.z > 0.003);
         }
+        // Detail_Roughness: part of the way back to the base's own (the
+        // white run-off at Paul Ricard has layers of roughness 0)
+        if (mat.detail.z != 0.0 && !road && !vehicle) {
+            rgh = rgh + mat.detail.z * (s.rough - rgh);
+        }
         nts = normalize(nts);
         s.albedo = clamp(alb, vec3<f32>(0.0), vec3<f32>(1.0));
         s.rough = clamp(rgh, 0.045, 1.0);
@@ -1905,7 +1910,12 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     }
     if (mode > 0.5 && mode < 8.5) {
         let lm = select(mat.metal.yzw, vec3<f32>(s.metal), mat.metal.yzw < vec3<f32>(0.0));
+        let bm = s.metal;
         s.metal = s.metal * layer_w.w + dot(lm, layer_w.xyz);
+        if (mat.detail.w > 0.0) {
+            // (as the game writes it, all metal where the base shows alone)
+            s.metal = clamp(max(s.metal, mix(mat.detail.w * bm, 1.0, layer_w.w)), 0.0, 1.0);
+        }
     }
     // ---- a prop's colour variant (lift 0392e150) ----
     if (mat.maps.z > 0.0) {

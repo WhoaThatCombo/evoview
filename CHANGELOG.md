@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Detail roughness and metal
+
+`src/track.rs`, `src/track.wgsl`.
+
+- 760 stock materials (Detail_Roughness) take part of their finished
+  roughness, mostly half, back from the base map; 71 likewise their metal.
+  Neither was read: Paul Ricard's white run-off mirrored the clouds like
+  ice.
+
+
 ### Splat layers take the roughness of their maps
 
 `src/material.rs`, `src/track.rs`.
