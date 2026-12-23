@@ -192,6 +192,7 @@ fn detail(vfs: &mut crate::load::Vfs, path: &str) -> Option<Vec<u8>> {
             "bc4" => texture2ddecoder::decode_bc4(d, w, h, &mut px).ok()?,
             "bc6h" => texture2ddecoder::decode_bc6(d, w, h, &mut px, false).ok()?,
             "bc7" => texture2ddecoder::decode_bc7(d, w, h, &mut px).ok()?,
+            "bc5" => texture2ddecoder::decode_bc5(d, w, h, &mut px).ok()?,
             _ => return None,
         }
         out.extend(px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]));
@@ -319,6 +320,20 @@ fn heights(src: &Source, pages: &mut Pages, mip: usize, x: i32, z: i32, w: i32, 
         gz += nz;
     }
     out
+}
+
+impl Source {
+    /// The splatmap at 1 m a texel (the level the game plants by): height x
+    /// 64 in 16 bits, the material in 6, bit 24 a hole, bit 25 kept clear of
+    /// plants, bit 31 nothing there.
+    pub fn texels_1m(&self, x: i32, z: i32, w: i32, h: i32) -> Vec<u32> {
+        self.texels(1, x, z, w, h)
+    }
+
+    /// The same at 0.5 m x 2^`mip` a texel.
+    pub fn texels(&self, mip: usize, x: i32, z: i32, w: i32, h: i32) -> Vec<u32> {
+        heights(self, &mut Pages::default(), mip, x, z, w, h)
+    }
 }
 
 /// The photo's BC1 blocks over the same (all four a multiple of 4 texels).

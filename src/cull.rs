@@ -30,8 +30,50 @@ const VIEW_FAR: f32 = 1000.0;
 /// (1.5 px of radius in a mirror, 2 in the probe).
 const VIEW_SPECK: f32 = 5.0;
 
+/// Set in an instance's number: it is a plant of `Entry::stand` (planting.rs),
+/// not one of the scene's placements.
+const PLANT: u32 = 1 << 31;
+
+/// The plants' LOD distances are this many times the scenery's: the woods
+/// round a road are thousands of trees where a circuit has rows of them, and
+/// at the scenery's own (the 3,000 triangle level to 375 m) they cost 2.5 ms
+/// in the Ahr valley. ⚠ Our choice (the step from the game's Medium LOD
+/// preset to its Low is 0.5). EVOVIEW_PLANT_LOD=x.
+const PLANT_LOD: f32 = 0.3;
+/// A tree of a smaller radius than this is not drawn, px, and undergrowth
+/// (EVOVIEW_PLANT_PX, EVOVIEW_PLANT_LOW_PX; EVOVIEW_PLANT_HIDE=1: none, read
+/// every frame for EVOVIEW_BENCH_AB).
+const PLANT_PIXELS: f32 = 4.0;
+const LOW_PIXELS: f32 = 12.0;
+/// How far a mirror, the rear camera and the reflection probe see plants, m.
+const PLANT_VIEWS: f32 = 300.0;
+/// Plants are drawn in rings this far out, m, every species of a ring before
+/// the next ring: a near tree of one hides the far ones of all.
+const RINGS: [f32; 6] = [120.0, 250.0, 500.0, 1000.0, 1800.0, f32::INFINITY];
+pub type Rings = [u32; RINGS.len()];
+
+fn plant_env(name: &str, v: f32) -> f32 {
+    crate::envc::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(v)
+}
+
 struct Entry {
     gpu: usize,
+    /// the terrain's species this mesh is a level of, and what stands of it
+    /// round the camera now
+    species: Option<usize>,
+    stand: Arc<crate::planting::Stand>,
+    /// the mesh's own sphere for a plant: its centre's height, and a radius
+    /// that holds however it is turned (both x its scale)
+    own: [f32; 2],
+    /// plants the GPU mesh's instance buffer has room for
+    room: usize,
+    /// no placement of the scene's is mirrored (a plant never is)
+    upright: bool,
+    /// its species is a tree (planting.rs)
+    tree: bool,
+    /// `lod` and `band` for the plants (PLANT_LOD)
+    plant_lod: Option<[f32; 2]>,
+    plant_band: Option<Band>,
     /// what the mesh can cover against what its sphere says: the radius of a
     /// disc of half its surface over the sphere's (1 at most). A stretch of
     /// guard rail 130 m long and under a metre high is 0.1.
@@ -102,6 +144,45 @@ impl Entry {
         self.spheres.len() + self.extra.len()
     }
 
+    /// Instance `k`'s bounding sphere.
+    fn sphere(&self, k: u32) -> Vec4 {
+        if k & PLANT == 0 {
+            return self.spheres[k as usize];
+        }
+        self.plant_sphere(&self.stand.plants[(k & !PLANT) as usize])
+    }
+
+    fn plant_sphere(&self, p: &crate::planting::Plant) -> Vec4 {
+        let [x, y, z, s] = p.at;
+        Vec4::new(x, y + self.own[0] * s, z, self.own[1] * s)
+    }
+
+    /// Plants a view has to test: those of the cells its planes and the
+    /// distances `near`..`far` from `eye` reach, and no hill hides; every
+    /// `slice.1`-th cell. The nearest cells first, so they hide the others.
+    fn plants(&self, planes: &[Vec4], eye: Vec3, near: f32, far: f32, slice: (u32, u32), hills: Option<&crate::planting::Horizon>)
+        -> impl Iterator<Item = (u32, usize)> {
+        let mut seen: Vec<(f32, u32, u32)> = self.stand.cells.iter().enumerate().filter_map(|(i, c)| {
+            if i as u32 % slice.1 != slice.0 {
+                return None;
+            }
+            let grow = self.own[1] * c.scale;
+            let (lo, hi) = (c.lo - grow, c.hi + Vec3::new(grow, grow + self.own[0].max(0.0) * c.scale, grow));
+            let near_to = eye.clamp(lo, hi).distance(eye);
+            let far_to = (eye - lo).abs().max((eye - hi).abs()).length();
+            let shown = near_to < far && far_to >= near && !planes.iter().any(|p| {
+                let v = Vec3::new(if p.x > 0.0 { hi.x } else { lo.x }, if p.y > 0.0 { hi.y } else { lo.y }, if p.z > 0.0 { hi.z } else { lo.z });
+                p.truncate().dot(v) + p.w < 0.0
+            }) && !hills.is_some_and(|h| h.hides(eye, (c.lo.x + c.hi.x) * 0.5, (c.lo.z + c.hi.z) * 0.5, hi.y, near_to, far_to));
+            shown.then_some((near_to, c.from, c.to))
+        }).collect();
+        seen.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        seen.into_iter().flat_map(|c| {
+            let ring = RINGS.iter().position(|r| c.0 < *r).unwrap_or(0);
+            (c.1..c.2).map(move |k| (k | PLANT, ring))
+        })
+    }
+
     /// Append rows `ks` (`push_row`; the common case - one tail, no extras -
     /// without the per-row branches).
     fn push_rows(&self, ks: &[u32], out: &mut Vec<f32>) {
@@ -109,7 +190,7 @@ impl Entry {
         if self.tail.len() == 1 && self.extra.is_empty() {
             let t = self.tail[0];
             for &k in ks {
-                out.extend_from_slice(&self.place[k as usize]);
+                out.extend_from_slice(if k & PLANT == 0 { &self.place[k as usize] } else { &self.stand.plants[(k & !PLANT) as usize].m });
                 out.extend_from_slice(&t);
             }
         } else {
@@ -122,7 +203,10 @@ impl Entry {
     /// Append row `k` (past `place`: an `extra` row).
     fn push_row(&self, k: usize, out: &mut Vec<f32>) {
         let n = self.place.len();
-        if k < n {
+        if k as u32 & PLANT != 0 {
+            out.extend_from_slice(&self.stand.plants[k & !PLANT as usize].m);
+            out.extend_from_slice(&self.tail[0]);
+        } else if k < n {
             out.extend_from_slice(&self.place[k]);
             out.extend_from_slice(&self.tail[if self.tail.len() > 1 { k } else { 0 }]);
         } else {
@@ -536,6 +620,11 @@ pub struct Culler {
     max_rows: Option<usize>,
     /// (k, n): `set_far_slice`
     far_slice: (u32, u32),
+    /// what the hills hide of the plants
+    hills: Option<Arc<crate::planting::Horizon>>,
+    /// per GPU mesh with plants: its instances up to the end of each ring
+    /// (and: none of its own placements is mirrored, a tree)
+    pub rings: Vec<(u32, Rings, bool, bool)>,
 }
 
 /// Local bounding sphere of a mesh's positions: AABB centre, max distance.
@@ -621,6 +710,14 @@ impl Culler {
                 }
             };
             entries.push(Entry {
+                species: car.track_env.as_ref().and_then(|t| t.planted.iter().find(|p| p.0 == m.src)).map(|p| p.1),
+                stand: Default::default(),
+                own: [c.y, r + Vec3::new(c.x, 0.0, c.z).length()],
+                room: 0,
+                upright: place.iter().all(|m| Mat4::from_cols_array(m).determinant() > 0.0),
+                tree: false,
+                plant_lod: None,
+                plant_band: None,
                 fill: fill(car, m.src, r),
                 tris: m.draws.iter().map(|d| d.1 / 3).sum(),
                 gpu: gi, spheres, place, tail, extra: Vec::new(), extra_tail: Vec::new(), cast_map: None,
@@ -688,6 +785,8 @@ impl Culler {
             scale: 0.0,
             max_rows: None,
             far_slice: (0, 1),
+            hills: None,
+            rings: Vec::new(),
         }.with_scale(lod_scale(None))
     }
 
@@ -708,10 +807,19 @@ impl Culler {
         }
         for e in self.entries.iter_mut() {
             let Some([a, b]) = e.raw_lod else { continue };
-            let (a, b) = (a * s, b * s);
-            e.lod = Some([a * a, if b.is_finite() { b * b } else { f32::INFINITY }]);
             let f = e.raw_fade;
-            e.band = Band::new([a, b], [f[0], f[1], f[2] * s, f[3]]);
+            // (the distance a prop goes out at stays the scenery's; the
+            // plants' crossfades shrink with their switches, or a level
+            // narrower than its own fade never stands whole)
+            let at = |s: f32, out: f32, wide: f32| {
+                let (a, b) = (a * s, b * s);
+                (Some([a * a, if b.is_finite() { b * b } else { f32::INFINITY }]), Band::new([a, b], [f[0] * wide, f[1] * wide, f[2] * out, f[3]]))
+            };
+            (e.lod, e.band) = at(s, s, 1.0);
+            if e.species.is_some() {
+                let k = plant_env("EVOVIEW_PLANT_LOD", PLANT_LOD);
+                (e.plant_lod, e.plant_band) = at(s * k, s, k);
+            }
             // ⚠ no `e.last.clear()`: update's vis + fade compare already
             // catches every real change, and clearing it re-uploaded every
             // LOD'd instance buffer each frame under a zooming TV camera
@@ -804,6 +912,7 @@ impl Culler {
         } else {
             f32::INFINITY
         };
+        let hidden = plant_env("EVOVIEW_PLANT_HIDE", 0.0) > 0.0;
         self.cast.resize_with(self.entries.len(), Vec::new);
         for v in self.cast.iter_mut() {
             v.clear();
@@ -822,8 +931,13 @@ impl Culler {
             } else {
                 (&[][..], 0..0)
             };
-            for k in cand.iter().copied().chain(all) {
-                let s = &e.spheres[k as usize];
+            let (near, far) = e.plant_lod.map_or((0.0, f32::INFINITY), |[a, b]| (a.sqrt() / lod_scale, b.sqrt() / lod_scale));
+            // (a mirror, the probe: the woods round the car, not the hills)
+            // (and undergrowth casts no shadow)
+            let far = if !e.tree || hidden { 0.0 } else if view_far.is_finite() { far.min(PLANT_VIEWS) } else { far };
+            let plants = e.plants(&planes, focus, near, far, slice, None);
+            for k in cand.iter().copied().chain(all).chain(plants.map(|p| p.0)) {
+                let s = &e.sphere(k);
                 if s.w < min_radius {
                     continue;
                 }
@@ -837,7 +951,7 @@ impl Culler {
                 if planes.iter().any(|p| p.dot(centre) < -s.w) {
                     continue;
                 }
-                if let Some([a, b]) = e.lod {
+                if let Some([a, b]) = if k & PLANT == 0 { e.lod } else { e.plant_lod } {
                     let d2 = s.truncate().distance_squared(focus) * s2;
                     if d2 < a || d2 >= b {
                         continue;
@@ -849,7 +963,7 @@ impl Culler {
             if let Some(t) = to {
                 // to the caster's rows: the same placements, its numbering
                 if let Some(map) = e.cast_map.as_ref().filter(|_| t != ei) {
-                    for k in self.vis.iter_mut() {
+                    for k in self.vis.iter_mut().filter(|k| **k & PLANT == 0) {
                         *k = map[*k as usize];
                     }
                     self.vis.sort_unstable();
@@ -876,13 +990,13 @@ impl Culler {
             let mut n = vis.len();
             if dump && n > 0 {
                 let focal = tiny.map_or(1.0, |t| 1.0 / t.1.max(1e-9));
-                let px = vis.iter().map(|&k| { let s = e.spheres[k as usize]; s.w * focal / s.truncate().distance(focus).max(s.w) }).sum::<f32>() / n as f32;
-                let d = vis.iter().map(|&k| e.spheres[k as usize].truncate().distance(focus)).sum::<f32>() / n as f32;
+                let px = vis.iter().map(|&k| { let s = e.sphere(k); s.w * focal / s.truncate().distance(focus).max(s.w) }).sum::<f32>() / n as f32;
+                let d = vis.iter().map(|&k| e.sphere(k).truncate().distance(focus)).sum::<f32>() / n as f32;
                 println!("TRIV{c} {} {} {} {px:.1} {d:.0} {}", e.tris as u64 * n as u64, e.tris, n, e.name);
             }
             // a single placement with LOD bands gets its own buffer too:
             // the mesh's own one carries the MAIN view's dither-out amount
-            if n > 0 && (e.cast_len() > 1 || e.band.is_some()) {
+            if n > 0 && (e.cast_len() > 1 || e.band.is_some() || e.species.is_some()) {
                 n = n.min(max_rows);
                 if e.shadow_last[c] != *vis {
                     e.shadow_last[c].clone_from(vis);
@@ -890,7 +1004,7 @@ impl Culler {
                     e.push_rows(&vis[..n], &mut self.scratch);
                     let need = (n * 80) as u64;
                     if e.shadow_buf[c].as_ref().map_or(true, |b| b.size() < need) {
-                        let cap = (n + n / 2).max(256).min(e.cast_len()).min(max_rows).max(n);
+                        let cap = (n + n / 2).max(256).min(if e.species.is_some() { max_rows } else { e.cast_len() }).min(max_rows).max(n);
                         e.shadow_buf[c] = Some(device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("shadow-inst"),
                             size: (cap * 80) as u64,
@@ -902,6 +1016,39 @@ impl Culler {
                 }
             }
             e.shadow_count[c] = n as u32;
+        }
+    }
+
+    /// Give the meshes of the terrain's species instance buffers with room
+    /// for plants: `rows` for a tree's level that reaches the distance, a
+    /// sixth of them for the nearer ones and for undergrowth.
+    pub fn make_room(&mut self, device: &wgpu::Device, meshes: &mut [GpuMesh], rows: usize, plan: &crate::planting::Plan) {
+        for e in self.entries.iter_mut().filter(|e| e.species.is_some()) {
+            // (a level only shadows draw is never in the main view)
+            if e.raw_lod.is_some_and(|l| l[0].is_infinite()) {
+                continue;
+            }
+            e.tree = e.species.is_some_and(|k| plan.species[k].tree);
+            e.room = if e.tree && e.raw_lod.map_or(true, |l| l[1].is_infinite()) { rows } else { rows / 6 };
+            meshes[e.gpu].instances = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("plants"),
+                size: ((e.spheres.len() + e.room) * 80) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+    }
+
+    /// What stands of some species now.
+    pub fn plant(&mut self, news: crate::planting::News) {
+        self.hills = news.horizon.or(self.hills.take());
+        for (k, stand) in news.stands {
+            for e in self.entries.iter_mut().filter(|e| e.species == Some(k)) {
+                e.stand = stand.clone();
+                // (the same numbers may be other plants)
+                e.last.clear();
+                e.shadow_last.iter_mut().for_each(|l| l.clear());
+            }
         }
     }
 
@@ -923,7 +1070,7 @@ impl Culler {
         let e = &self.entries[self.entry_of.get(i).copied().flatten()?];
         // (a banded single placement: its own fade-0 copy, not the main
         // buffer - mirrors / probe / rear view drew it main-view dithered)
-        Some((e.shadow_buf[c].as_ref().filter(|_| e.cast_len() > 1 || e.band.is_some()), e.shadow_count[c]))
+        Some((e.shadow_buf[c].as_ref().filter(|_| e.cast_len() > 1 || e.band.is_some() || e.species.is_some()), e.shadow_count[c]))
     }
 
     /// Cull against `view_proj` (wgpu clip space, z in 0..1) for a viewport
@@ -964,6 +1111,9 @@ impl Culler {
             gather(g, &self.entries, |e| e.band.map(|b| [b.lo2, b.hi2]).or(e.lod), 1.0, tiny_run, (0, 1), &mut self.cands);
         }
         let gridded_on = self.grid.is_some();
+        self.rings.clear();
+        let hidden = plant_env("EVOVIEW_PLANT_HIDE", 0.0) > 0.0;
+        let (tree_px, low_px) = (plant_env("EVOVIEW_PLANT_PX", PLANT_PIXELS), plant_env("EVOVIEW_PLANT_LOW_PX", LOW_PIXELS));
         // EVOVIEW_TRI_DUMP=1 (with EVOVIEW_BENCH_HOLD): once, what the main view
         // draws - triangles, a mesh's, placements, their mean radius in px, name
         static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -975,15 +1125,20 @@ impl Culler {
             let (mut px, mut near) = (0.0f32, f32::MAX);
             let gridded = gridded_on && !e.runs.is_empty();
             let (cand, all) = if gridded { (&self.cands[ei][..], 0..0) } else { (&[][..], 0..e.spheres.len() as u32) };
-            for k in cand.iter().copied().chain(all) {
-                let s = &e.spheres[k as usize];
+            let (lo, hi) = e.plant_band.map(|b| (b.lo2, b.hi2)).or(e.plant_lod.map(|l| (l[0], l[1]))).unwrap_or((0.0, f32::INFINITY));
+            let hi = if hidden { 0.0 } else { hi };
+            let (mut left, plants) = (e.room, e.plants(&planes, eye, lo.sqrt(), hi.sqrt(), (0, 1), self.hills.as_deref()));
+            let mut rings = Rings::default();
+            for (k, ring) in cand.iter().copied().chain(all).map(|k| (k, 0)).chain(plants) {
+                let s = &e.sphere(k);
                 let c = s.truncate().extend(1.0);
                 let r = s.w;
                 if planes.iter().any(|p| p.dot(c) < -r) {
                     continue;
                 }
                 let mut out = 0.0f32;
-                if let Some(b) = &e.band {
+                let (band, lod, least) = if k & PLANT == 0 { (&e.band, e.lod, MIN_PIXELS) } else { (&e.plant_band, e.plant_lod, if e.tree { tree_px } else { low_px }) };
+                if let Some(b) = band {
                     let d2 = s.truncate().distance_squared(eye);
                     if d2 < b.lo2 || d2 >= b.hi2 {
                         continue;
@@ -992,27 +1147,42 @@ impl Culler {
                     if out >= 1.0 {
                         continue;
                     }
-                } else if let Some([a, b]) = e.lod {
+                } else if let Some([a, b]) = lod {
                     let d2 = s.truncate().distance_squared(eye);
                     if d2 < a || d2 >= b {
                         continue;
                     }
                 }
                 let w = rows[3].dot(c);
-                if w > r && r * focal < MIN_PIXELS * w {
+                if w > r && r * focal < least * w {
                     continue;
+                }
+                if k & PLANT != 0 {
+                    if left == 0 {
+                        break;
+                    }
+                    left -= 1;
                 }
                 near = near.min(w - r);
                 px += r * focal / w.max(r);
                 self.vis.push(k);
                 self.fade.push(out);
+                rings[ring] += 1;
+            }
+            if e.species.is_some() {
+                let mut n = 0;
+                for r in rings.iter_mut() {
+                    n += *r;
+                    *r = n;
+                }
+                self.rings.push((e.gpu as u32, rings, e.upright, e.tree));
             }
             self.px[e.gpu] = px / self.vis.len().max(1) as f32;
             self.near[e.gpu] = (near, self.fade.iter().any(|&f| f > 0.0));
             total += e.spheres.len();
             shown += self.vis.len();
             if dump {
-                let px = self.vis.iter().map(|&k| { let s = e.spheres[k as usize]; s.w * focal / rows[3].dot(s.truncate().extend(1.0)).max(s.w) }).sum::<f32>() / self.vis.len().max(1) as f32;
+                let px = self.vis.iter().map(|&k| { let s = e.sphere(k); s.w * focal / rows[3].dot(s.truncate().extend(1.0)).max(s.w) }).sum::<f32>() / self.vis.len().max(1) as f32;
                 let tris: u32 = meshes[e.gpu].draws.iter().map(|d| d.1 / 3).sum();
                 println!("TRID {} {} {} {px:.1} {}", tris as u64 * self.vis.len() as u64, tris, self.vis.len(), e.name);
             }
@@ -1022,7 +1192,7 @@ impl Culler {
             }
             // A single un-instanced mesh only needs its count; its one row
             // (identity) is already in the buffer - unless it fades.
-            if e.spheres.len() > 1 || e.band.is_some() {
+            if e.spheres.len() > 1 || e.band.is_some() || e.species.is_some() {
                 self.scratch.clear();
                 e.push_rows(&self.vis, &mut self.scratch);
                 for (row, &f) in self.scratch.chunks_exact_mut(20).zip(&self.fade) {
@@ -1238,6 +1408,7 @@ mod grid_tests {
     pub(super) fn test_entry(spheres: Vec<Vec4>, lod: Option<[f32; 2]>) -> Entry {
         let n = spheres.len();
         Entry {
+            species: None, stand: Default::default(), own: [0.0; 2], room: 0, upright: true, tree: false, plant_lod: None, plant_band: None,
             tris: 1,
             fill: 1.0,
             gpu: 0, spheres, place: Arc::new(vec![[0.0; 16]; n]), tail: vec![[0.0; 4]], extra: Vec::new(),

@@ -424,6 +424,7 @@ fn decode(t: &crate::load::Tex) -> Option<(u32, u32, Vec<u32>)> {
         "bc7" => texture2ddecoder::decode_bc7(data, w, h, &mut px),
         "bc6h" => texture2ddecoder::decode_bc6(data, w, h, &mut px, false),
         "bc4" => texture2ddecoder::decode_bc4(data, w, h, &mut px),
+        "bc5" => texture2ddecoder::decode_bc5(data, w, h, &mut px),
         "bc1" => texture2ddecoder::decode_bc1(data, w, h, &mut px),
         _ => return None,
     };

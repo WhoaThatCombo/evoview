@@ -2,6 +2,14 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The Eifel loads faster
+
+`src/load.rs`.
+
+- From a cold disk: 87 s. The woods had made it 191 (every plant looked for
+  among a million placements, one by one).
+- A track's scene files are read from the disk once, not up to ten times.
+
 ### Opponents brake for what the car can do
 
 `src/aidrv.rs`, `src/ac1/ai.rs`, `src/ac1/sweep.rs`, `src/rigcar.rs`.
@@ -114,6 +122,84 @@ managed 116. Of 267 AC1 cars at Monza, 11 went wrong and 3 do.
   `EVOVIEW_FPS_CAP`. A cap holds each frame for a whole number of refreshes:
   60 on a 165 Hz screen is 55 frames a second, evenly.
 - The wheel's pit buttons work the whole Esc menu.
+
+### Road edges on the free roam map
+
+`src/load.rs`, `src/render.rs`, `src/track.wgsl`.
+
+- 77 materials read a mesh's third or fourth UV set, most of them the free
+  roam map's roads. evoview gave them the second or first: every road there
+  had a ragged black strip along its edge, and the worn layers of the
+  asphalt were stretched. Now each reads its own; the verge crumbles into
+  the grass.
+- The two sets travel in the bone indices of meshes that have no bones, and
+  only where a material reads them (+0.18 GB of video memory on that map).
+
+
+### Hills shade the valleys
+
+New `src/hills.rs`; `src/track.rs`, `src/track.wgsl`, `src/shader.wgsl`,
+`src/render.rs`, `src/terrain.rs`.
+
+- On the free roam map a low sun goes behind the hills: a valley floor lies
+  in their shade while the ridge is still lit. Not through the shadow maps
+  (the near one ends 800 m towards the sun): a thread works out, for every
+  32 m of the 8 km round the camera, the height from which the sun is clear,
+  and a pixel compares its own height with it. Ground, woods, houses and
+  cars alike.
+- ⚠ The cars take one value each frame, the driven car's, for all of them.
+  EVOVIEW_HILLS=0 leaves it out.
+
+
+### Car paint: one reflection, not two
+
+`src/shader.wgsl`.
+
+- Under a clear coat the base layer's own reflection goes, all of it from a
+  coat of 0.5 up, as in the game's paint shader: the coat has taken its
+  place. evoview added both, which put a film of sky blue on every colour.
+- Imola's pit frame, share of the game's light (red, green, blue): red paint
+  1.05 1.63 1.62, now 1.05 1.20 1.17; blue paint 2.08 1.27 1.12, now 0.93
+  1.06 1.06.
+
+
+### Woods, scrub and tall grass on the free roam map
+
+New `src/planting.rs`; `src/cull.rs`, `src/track.rs`, `src/track.wgsl`,
+`src/terrain.rs`, `src/terrainsplat.rs`, `src/load.rs`, `src/render.rs`.
+
+- The terrain file lists what grows on each ground (150 layers in use: aspen,
+  spruce, maple, beech, shrubs, fallen logs, ferns, corn, grasses). They are
+  sown as the game sows them (FUN_140c7e2f0): its tiles, random numbers,
+  noise, density curve, slopes and cleared strips, so a tree stands where the
+  game's does. About 460,000 plants round the camera, kept up by a thread.
+- They join the culler's rows of meshes the map already has (no new textures
+  for the woods). Cells behind a hill are skipped; trees are drawn in rings,
+  nearest first; the ground after them.
+- Cost in the Ahr valley: 1.0 ms at 1280x720 (one held frame, with and
+  without), 6.92 GB of video memory. All tracks: the cutouts' depth pass
+  reads one alpha instead of the whole material.
+- ⚠ Ours, for the cost: levels of detail at 0.3 of the scenery's distances,
+  trees under 4 px and undergrowth under 12 px of radius left out, grass at
+  the game's Medium density, undergrowth without shadows. Not there: the
+  plants' tint noise, colliders, swarms of insects.
+- The thread that sows them gives way to all others and frees the old stands
+  itself, so that new ground does not cost a frame.
+- ⚠ Inside a wood they cost more: 1.6 to 2.6 ms, half of it in the shadow map.
+- EVOVIEW_PLANTS=0 leaves them out (=2: trees only).
+
+
+### Banners, guard rails and signs that were black by day
+
+`src/load.rs`, `src/track.rs`, `src/track.wgsl`, `src/material.rs`,
+`src/terrain.rs`, `src/rain.rs`, `src/vram.rs`.
+
+- Texture format 35 is BC5, the x and y of a normal; it was read as BC7, so
+  86 normal maps held noise. Monza's pit wall banners looked at the ground
+  and got no daylight (the lamps lit them at night), Sebring's guard rails
+  were black, Oulton Park's signs, huts and windows speckled.
+- Normal maps with their own scale and UV set (CustomNormalUV) use them.
+
 
 ### Electric cars do not stall
 

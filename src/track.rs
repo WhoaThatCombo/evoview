@@ -46,6 +46,9 @@ pub struct TrackEnv {
     /// the garages' and tunnels' reflection probes
     pub boxes: crate::boxprobe::BoxProbes,
     pub decals: Option<crate::decals::Decals>,
+    /// (mesh, species of the terrain's `planting::Plan`): stands where that
+    /// species grows, besides its own placements
+    pub planted: Vec<(usize, usize)>,
     pub lat: f64,
     pub lon: f64,
     pub has_geo: bool,
@@ -1515,6 +1518,9 @@ pub struct TrackMatUniform {
     pub place: [[f32; 4]; 4],
     /// the same four: 1 = the picture is there once across (UVcropU), 2 along
     pub crop: [f32; 4],
+    /// the same four's normal maps where they have their own UV
+    /// (CustomNormalUV): xy UVscaleNormal, z UVchannelNormal, w 1
+    pub normal_uv: [[f32; 4]; 4],
 }
 
 /// Where a layer's picture lies (Uber shaders, lift 039143a0): UVscale, then
@@ -1899,6 +1905,10 @@ impl TrackMatUniform {
         if !ac1 && !vehicle && (uber_family(&shader) || shader == "fence" || shader == "dynamictrackmultilayer") {
             for (i, l) in ["Base", "Red", "Green", "Blue"].iter().enumerate() {
                 (u.place[i], u.crop[i]) = uv_place(m, l);
+                if p(&format!("{l}_CustomNormalUV"), 0.0) > 0.5 {
+                    let s = v2(m, &format!("{l}_UVscaleNormal"), [1.0, 1.0]);
+                    u.normal_uv[i] = [s[0], s[1], p(&format!("{l}_UVchannelNormal"), 0.0), 1.0];
+                }
             }
         }
         let (r, ruv, rr) = layer("Red", s.red);
@@ -2321,6 +2331,8 @@ struct TrackMat {
     /// shade() can drop no pixel of it but by a LOD's dither: no cutout, no
     /// grass fade, both sides drawn (track.wgsl NO_DISCARD)
     whole: bool,
+    /// cullMode Front: only its outer side is there
+    single: bool,
 }
 
 pub struct TrackRender {
@@ -2336,6 +2348,12 @@ pub struct TrackRender {
     /// depth Equal (`cut_prepass`); None = one pass, as the other views
     cut_pre: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     once: std::sync::Mutex<Vec<bool>>,
+    /// the main view's plants in rings (cull.rs)
+    rings: std::sync::Mutex<Vec<(u32, crate::cull::Rings, bool, bool)>>,
+    /// the depth, shading and one-pass pipelines of the cutouts with the back
+    /// faces culled, for plants of a single-sided material: a far tree is
+    /// three cards, each there twice, back to back
+    cut_front: Option<[wgpu::RenderPipeline; 3]>,
     /// the grass carpet's depth and shading steps (None: drawn as the other
     /// cutouts)
     carpet_pipes: Option<CarpetPipes>,
@@ -2346,6 +2364,9 @@ pub struct TrackRender {
     view_pipes: Option<[wgpu::RenderPipeline; 4]>,
     /// the free roam map's ground
     ground: Option<crate::terrain::Terrain>,
+    /// what its hills keep the sun from
+    pub hills: Option<crate::hills::Hills>,
+    hills_buf: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
     /// the local reflection probes in the shader's buffer
     boxes: Vec<crate::boxprobe::BoxProbe>,
@@ -3133,6 +3154,8 @@ impl TrackRender {
                 // the tracks' decals (decals.rs)
                 tex_entry(22, wgpu::TextureViewDimension::D2Array),
                 storage_entry(23),
+                // the hills in the sun's way (hills.rs)
+                storage_entry(24),
             ],
         });
         let anim = car.track_env.as_ref().and_then(|e| e.anim.clone());
@@ -3182,6 +3205,8 @@ impl TrackRender {
         // ---- irradiance atlas ----
         let env = car.track_env.as_deref();
         let (box_view, box_buf, boxes) = crate::boxprobe::BoxProbes::upload(env.map(|e| &e.boxes), device, queue);
+        let hills = env.and_then(|e| e.collision.as_ref()).and_then(|c| c.terrain.as_ref()).and_then(|t| t.drawn.clone()).and_then(crate::hills::Hills::new);
+        let hills_buf = crate::hills::buffer(device, hills.is_some());
         let (decal_view, decal_buf) = crate::decals::upload(env.and_then(|e| e.decals.as_ref()), device, queue);
         let (iv_view, iv_origin, iv_elev) = match env.and_then(|e| e.iv.as_ref()) {
             Some(iv) => {
@@ -3331,6 +3356,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
             ],
         });
         // the car's mirrors (render.rs): the same frame, another camera
@@ -3368,6 +3394,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
             ],
         });
 
@@ -3406,6 +3433,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
             ],
         });
 
@@ -3444,6 +3472,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
             ],
         });
 
@@ -3496,6 +3525,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
             ],
         }));
 
@@ -3831,7 +3861,7 @@ impl TrackRender {
                     m.shader.as_deref().unwrap_or("?"));
             }
             let whole = blend == Blend::Opaque && u.surf[3] <= 0.0 && u.flags[3] <= 0.5 && (u.extra[3] + 0.5) as u32 & 48 == 0;
-            mats.push(Some(TrackMat { group, blend, wind: (u.extra[3] as u32 & 8) != 0, whole }));
+            mats.push(Some(TrackMat { group, blend, wind: (u.extra[3] as u32 & 8) != 0, whole, single: (u.extra[3] + 0.5) as u32 & 48 == 16 }));
         }
         crate::perf::vram_note("track: material loop + carpet");
         if crate::envc::var_os("EVOVIEW_VRAM_LOG").is_some() {
@@ -3905,7 +3935,7 @@ impl TrackRender {
         // whose depth was laid down by its own depth pass
         let no_discard: HashMap<String, f64> = [("NO_DISCARD".to_string(), 1.0)].into_iter().collect();
         let no_consts: HashMap<String, f64> = HashMap::new();
-        let make_ep = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>, cmp: wgpu::CompareFunction, nd: bool, vs: &str| {
+        let make_ep = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>, cmp: wgpu::CompareFunction, nd: bool, vs: &str, cull: Option<wgpu::Face>| {
             let mut targets = vec![Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })];
             // blended: covers the reflection change behind by its alpha
             let cover = ssr == Some(false) && blend.is_some();
@@ -3938,7 +3968,7 @@ impl TrackRender {
                     },
                     targets: &targets,
                 }),
-                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: depth_write,
@@ -3956,7 +3986,7 @@ impl TrackRender {
             })
         };
         let make_cmp = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>, cmp: wgpu::CompareFunction|
-            make_ep(label, blend, depth_write, a2c, ssr, cmp, false, "vs_main");
+            make_ep(label, blend, depth_write, a2c, ssr, cmp, false, "vs_main", None);
         // The grass carpet in two steps, in the main view (CarpetPipes)
         let carpet_pipes = || carpet_prepass().then(|| CarpetPipes {
             depth: device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -3989,12 +4019,12 @@ impl TrackRender {
                 multiview: None,
                 cache: None,
             }),
-            shade: make_ep("carpet shade (depth equal)", None, false, false, Some(true), wgpu::CompareFunction::Equal, true, "vs_carpet"),
+            shade: make_ep("carpet shade (depth equal)", None, false, false, Some(true), wgpu::CompareFunction::Equal, true, "vs_carpet", None),
         });
         let make = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>|
             make_cmp(label, blend, depth_write, a2c, ssr, wgpu::CompareFunction::Less);
         let opaque = || make("track opaque", None, true, false, Some(true));
-        let opaque_whole = || make_ep("track opaque (no discard)", None, true, false, Some(true), wgpu::CompareFunction::Less, true, "vs_main");
+        let opaque_whole = || make_ep("track opaque (no discard)", None, true, false, Some(true), wgpu::CompareFunction::Less, true, "vs_main", None);
         // Alpha-to-coverage on cutouts under MSAA: leaf and grass edges get
         // sub-pixel coverage instead of a hard, shimmering discard.
         let cutout = || make("track cutout", None, true, true, Some(true));
@@ -4014,7 +4044,7 @@ impl TrackRender {
         // shading pass blends by it: the first fragment lands whole and
         // sets alpha to 1, later ones change nothing (mode 1). Mode 2 is
         // plain Equal.
-        let cut_pre = || (samples == 1 && cut_prepass() != 0).then(|| (
+        let cut_pre_of = |cull: Option<wgpu::Face>| (samples == 1 && cut_prepass() != 0).then(|| (
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("track cutout depth"),
                 layout: Some(&layout),
@@ -4033,7 +4063,7 @@ impl TrackRender {
                             write_mask: if cut_prepass() == 2 { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALPHA } }))
                         .chain(crate::ssr::extra_targets(false)).collect::<Vec<_>>(),
                 }),
-                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: true,
@@ -4045,13 +4075,20 @@ impl TrackRender {
                 multiview: None,
                 cache: None,
             }),
-            make_cmp("track cutout (depth equal)", (cut_prepass() != 2).then_some(wgpu::BlendState {
+            make_ep("track cutout (depth equal)", (cut_prepass() != 2).then_some(wgpu::BlendState {
                 color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::OneMinusDstAlpha, dst_factor: wgpu::BlendFactor::DstAlpha,
                                               operation: wgpu::BlendOperation::Add },
                 alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::Zero,
                                               operation: wgpu::BlendOperation::Add },
-            }), false, false, Some(true), wgpu::CompareFunction::Equal),
+            }), false, false, Some(true), wgpu::CompareFunction::Equal, false, "vs_main", cull),
         ));
+        let cut_pre = || cut_pre_of(None);
+        // the plants' (TrackRender::cut_front)
+        let cut_front = || env.is_some_and(|e| !e.planted.is_empty()).then(|| {
+            let back = Some(wgpu::Face::Back);
+            let one = make_ep("plants (one pass)", None, true, false, Some(true), wgpu::CompareFunction::Less, false, "vs_main", back);
+            cut_pre_of(back).map(|(a, b)| [a, b, one])
+        }).flatten();
         let shadow_cut = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("track shadow cutout"),
             layout: Some(&layout),
@@ -4190,11 +4227,11 @@ impl TrackRender {
             || make_sky(false),
         );
         let views = crate::ssr::active();
-        let (carpet_pipes, cut_pre, mv_pipes, [opaque, opaque_whole, cutout, blended, sky], view_pipes) = std::thread::scope(|s| {
-            let (a, b, c) = (s.spawn(&carpet_pipes), s.spawn(&cut_pre), s.spawn(&mv_pipes));
+        let (carpet_pipes, cut_pre, cut_front, mv_pipes, [opaque, opaque_whole, cutout, blended, sky], view_pipes) = std::thread::scope(|s| {
+            let (a, b, c, f) = (s.spawn(&carpet_pipes), s.spawn(&cut_pre), s.spawn(&mv_pipes), s.spawn(&cut_front));
             let v = s.spawn(|| views.then(|| crate::render::side_by_side([&v_opaque, &v_cutout, &v_blended, &v_sky])));
             let main = crate::render::side_by_side([&opaque, &opaque_whole, &cutout, &blended, &sky]);
-            (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), main, v.join().unwrap())
+            (a.join().unwrap(), b.join().unwrap(), f.join().unwrap(), c.join().unwrap(), main, v.join().unwrap())
         });
 
         // the free roam map's ground: this shader and frame, its own maps
@@ -4414,6 +4451,10 @@ impl TrackRender {
             cutout,
             cut_pre,
             once: Default::default(),
+            rings: Default::default(),
+            cut_front,
+            hills,
+            hills_buf,
             carpet_pipes,
             blended,
             sky,
@@ -4692,6 +4733,9 @@ impl TrackRender {
                   cam: &crate::render::Uniforms) {
         if let Some(g) = &self.ground {
             g.update(queue, view_proj, eye);
+            if let Some(h) = self.hills.as_ref() {
+                h.update(queue, &self.hills_buf, eye, crate::sky::key_dir());
+            }
         }
         // Time of day (sky.rs). Until one is chosen the block is the fixed
         // calibrated sun at strength 1, so nothing below changes.
@@ -5019,6 +5063,13 @@ impl TrackRender {
         o.extend(once);
     }
 
+    /// The terrain's plants, in rings (`cull::RINGS`), for the main view.
+    pub fn set_rings(&self, rings: &[(u32, crate::cull::Rings, bool, bool)]) {
+        let mut r = self.rings.lock().unwrap_or_else(|e| e.into_inner());
+        r.clear();
+        r.extend_from_slice(rings);
+    }
+
     /// One step of the main view's cutouts, for the bench's split of the main
     /// pass (`CUT_PARTS`): 0 the scenery's depth, 1 its shading, 2 / 3 the
     /// grass carpet's.
@@ -5070,12 +5121,18 @@ impl TrackRender {
         let once = self.once.lock().unwrap_or_else(|e| e.into_inner());
         let one = |gi: usize| two.is_some() && once.get(gi).copied().unwrap_or(false);
         let last: Option<&wgpu::RenderPipeline> = two.map(|_| pipe);
+        let rings = self.rings.lock().unwrap_or_else(|e| e.into_inner());
+        let rings = if view == 0 && phase == Blend::Cutout { &rings[..] } else { &[][..] };
         for (step, pipe) in steps.into_iter().chain([last]).enumerate().filter_map(|(i, p)| Some((i, p?))) {
-        let mut set = false;
+        let (mut set, mut culled) = (false, false);
         let mut last_group = usize::MAX;
         let mut geo: *const wgpu::Buffer = std::ptr::null();
         let list = if part.map_or(true, |p| p == step.min(1)) && !sorted { &lists.phase[phase_index(phase)][..] } else { &[][..] };
-        for (gi, fades) in list.iter().map(|&gi| (gi as usize, true)).chain(order.iter().filter(|_| sorted).map(|o| (o.0 as usize, o.1))) {
+        // plants: their first ring with the others, then all of them ring by ring
+        let further = (1..rings.first().map_or(0, |r| r.1.len())).flat_map(|k| rings.iter().map(move |r| (r.0 as usize, true, k)))
+            .filter(|_| !list.is_empty());
+        for (gi, fades, ring) in list.iter().map(|&gi| (gi as usize, true)).chain(order.iter().filter(|_| sorted).map(|o| (o.0 as usize, o.1)))
+            .map(|(gi, f)| (gi, f, 0)).chain(further) {
             let m = &meshes[gi];
             let Some(extra) = m.extra.as_ref() else { continue };
             // (the pipelines take the mesh's vertex one way or the other)
@@ -5083,7 +5140,11 @@ impl TrackRender {
                 continue;
             }
             let n = count(gi, m.instance_count);
-            if n == 0 {
+            let (from, n, lean) = match rings.iter().find(|r| r.0 as usize == gi) {
+                Some((_, r, up, _)) => (if ring == 0 { 0 } else { r[ring - 1].min(n) }, r[ring].min(n), *up),
+                None => (0, n, false),
+            };
+            if from >= n {
                 continue;
             }
             let mut bound = false;
@@ -5099,6 +5160,12 @@ impl TrackRender {
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, self.view_bg(view), &[]);
                     set = true;
+                }
+                // a single-sided plant through the culling twin
+                let twin = self.cut_front.as_ref().filter(|_| lean && tm.single && two.is_some()).map(|c| &c[step]);
+                if twin.is_some() != culled {
+                    culled = twin.is_some();
+                    pass.set_pipeline(twin.unwrap_or(pipe));
                 }
                 if !bound {
                     // (meshes share their geometry buffers with their
@@ -5122,9 +5189,9 @@ impl TrackRender {
                     pass.set_bind_group(1, &tm.group, &[]);
                     last_group = mi;
                 }
-                pass.draw_indexed(start..start + cnt, 0, 0..n);
+                pass.draw_indexed(start..start + cnt, 0, from..n);
                 n_draws += 1;
-                n_tris += cnt as u64 / 3 * n as u64;
+                n_tris += cnt as u64 / 3 * (n - from) as u64;
             }
         }
         // the carpet: with the other cutouts in each step, or in its own two
@@ -5177,8 +5244,10 @@ impl TrackRender {
             }
         }
         }
-        // (last: what stands on it hides most of it)
-        if let Some(g) = self.ground.as_ref().filter(|_| phase == Blend::Opaque) {
+        // (last: what stands on it hides most of it. In the main view after
+        // the cutouts too: woods cover the hills)
+        let last = if view == 0 { phase == Blend::Cutout && part.map_or(true, |p| p == 3) } else { phase == Blend::Opaque };
+        if let Some(g) = self.ground.as_ref().filter(|_| last) {
             let (d, t) = g.draw(pass, self.view_bg(view), view);
             n_draws += d;
             n_tris += t;

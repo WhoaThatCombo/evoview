@@ -193,6 +193,8 @@ struct TrackMat {
     // where the base's and the layers' pictures lie (track.rs uv_place)
     place: array<vec4<f32>, 4>,
     crop: vec4<f32>,
+    // their normal maps' own UV (track.rs normal_uv)
+    normal_uv: array<vec4<f32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -233,6 +235,13 @@ struct TrackMat {
 // the tracks' colour decals: their pictures, and the grid (decals.rs pack)
 @group(0) @binding(22) var t_decal: texture_2d_array<f32>;
 @group(0) @binding(23) var<storage, read> decals: array<vec4<f32>>;
+// the height from which the sun is clear of the hills (hills.rs)
+struct HillGrid {
+    // x and z of the first cell, 1 / its size, cells a side (0: none)
+    head: vec4<f32>,
+    clear: array<f32>,
+};
+@group(0) @binding(24) var<storage, read> hills: HillGrid;
 
 @group(1) @binding(0) var<uniform> mat: TrackMat;
 @group(1) @binding(1) var s_wrap: sampler;
@@ -291,7 +300,14 @@ struct VsOut {
     // free-roam traffic lamps (traffic_lamp): x FrontLights, y BackLights,
     // z indicator sides lit (1 B > 0.5, 2 the others), w 1 = any lit
     @location(8) @interpolate(flat) lamps: vec4<f32>,
+    // the third and fourth UV set (far_uvs)
+    @location(9) far: vec4<f32>,
 };
+
+/// The third and fourth UV set: in a rigid mesh's bone indices (load.rs).
+fn far_uvs(in: VsIn) -> vec4<f32> {
+    return select(in.bone_idx, vec4<f32>(0.0), dot(in.bone_wgt, vec4<f32>(1.0)) > 0.0001);
+}
 
 fn wind_ch(c: vec4<f32>, ch: f32, k: f32) -> f32 {
     let i = i32(ch + 0.5);
@@ -474,6 +490,7 @@ fn vs_common(in: VsIn) -> VsOut {
     out.uv = in.uv;
     out.tangent = vec4<f32>(tan, tw);
     out.color = in.color;
+    out.far = far_uvs(in);
     out.uv1 = in.uv1;
     // y: the instance's LOD dither-out amount (cull.rs, matrix [0][3])
     // z: the placement's handedness (a mirrored instance turns its winding,
@@ -543,6 +560,8 @@ struct VsOutI {
     @location(7) @interpolate(flat) tint: vec4<f32>,
     // (VsOut's traffic lamps: the shading pass reads them; never lit here)
     @location(8) @interpolate(flat) lamps: vec4<f32>,
+    // the third and fourth UV set (far_uvs)
+    @location(9) far: vec4<f32>,
 };
 
 /// vs_main's world position for an unskinned instance (the carpet's tufts)
@@ -1199,6 +1218,20 @@ fn hero_shadow(world: vec3<f32>, nl: vec3<f32>, ndl: f32) -> f32 {
     return pcf5_hero(uv * sc.x, ndc.z - sc.y * (1.0 + 2.0 * slope));
 }
 
+/// The sun past the hills round about: 1 clear, 0 behind one.
+fn hill_light(w: vec3<f32>) -> f32 {
+    let g = (w.xz - hills.head.xy) * hills.head.z;
+    let n = i32(hills.head.w);
+    if (n == 0 || any(g < vec2<f32>(0.0)) || any(g >= vec2<f32>(f32(n - 1)))) {
+        return 1.0;
+    }
+    let i = vec2<i32>(g);
+    let f = g - vec2<f32>(i);
+    let k = i.y * n + i.x;
+    let c = mix(mix(hills.clear[k], hills.clear[k + 1], f.x), mix(hills.clear[k + n], hills.clear[k + n + 1], f.x), f.y);
+    return smoothstep(c - 1.5, c + 2.0, w.y);
+}
+
 /// Sun shadow from the near map, handing over to the middle cascade at its
 /// edge, that to the far one, and that to lit at the far edge; with the
 /// driven car's own hero map on top. `n` the surface normal, for the
@@ -1210,7 +1243,11 @@ fn sun_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
     // the side of the surface the sun is on (cards are lit from both)
     let nl = n * select(-1.0, 1.0, dot(n, frame.sun.xyz) >= 0.0);
     let ndl = dot(nl, frame.sun.xyz);
-    let hero = hero_shadow(world, nl, ndl);
+    let hill = hill_light(world);
+    if (hill <= 0.0) {
+        return 0.0;
+    }
+    let hero = min(hero_shadow(world, nl, ndl), hill);
     let near = shadow_layer(world, nl, ndl, frame.light_vp, frame.shadow, 0, 0.7);
     if (near.y <= 0.0) {
         return min(near.x, hero);
@@ -1491,6 +1528,9 @@ fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: v
 // ---------------------------------------------------------- materials ----
 
 fn uv_for(channel: f32, in: VsOut) -> vec2<f32> {
+    if (channel > 1.5) {
+        return select(in.far.xy, in.far.zw, channel > 2.5);
+    }
     return select(in.uv, in.uv1, channel > 0.5);
 }
 
@@ -1522,6 +1562,15 @@ fn layer_sample(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k
     }
     let s = select(vec2<f32>(1.0), cfg.xy, abs(cfg.x) > 1e-5);
     return textureSample(tex, s_wrap, placed(uv_for(cfg.w, in) * s, k));
+}
+
+/// A layer's normal map: like its colour, or by its own scale and channel.
+fn layer_normal(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k: i32) -> vec3<f32> {
+    let c = mat.normal_uv[k];
+    if (c.w > 0.5 && cfg.z <= 0.0) {
+        return unpack_normal(textureSample(tex, s_wrap, uv_for(c.z, in) * c.xy));
+    }
+    return unpack_normal(layer_sample(tex, cfg, in, n, k));
 }
 
 fn unpack_normal(s: vec4<f32>) -> vec3<f32> {
@@ -1774,7 +1823,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         }
     }
     if (mat.flags.x > 0.5) {
-        s.n_ts = unpack_normal(flip_sample(t_base_n, buv));
+        s.n_ts = unpack_normal(flip_sample(t_base_n, select(buv, uv_for(mat.normal_uv[0].z, in) * mat.normal_uv[0].xy, mat.normal_uv[0].w > 0.5)));
     }
     if (mat.flags.y > 0.5) {
         s.rough = clamp(flip_sample(t_base_r, buv).r * mat.emit_uv.w, 0.045, 1.0);
@@ -1842,17 +1891,17 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         if (wts.x > 0.003) {
             lr = layer_sample(t_red, mat.red_uv, in, ng, 1).rgb * mat.red.rgb;
             rgh += mat.layer_rough.x * wts.x;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_red_n, mat.red_uv, in, ng, 1)), (nmask & 1u) != 0u) * wts.x;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_red_n, mat.red_uv, in, ng, 1), (nmask & 1u) != 0u) * wts.x;
         }
         if (wts.y > 0.003) {
             lg = layer_sample(t_green, mat.green_uv, in, ng, 2).rgb * mat.green.rgb;
             rgh += mat.layer_rough.y * wts.y;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_green_n, mat.green_uv, in, ng, 2)), (nmask & 2u) != 0u) * wts.y;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_green_n, mat.green_uv, in, ng, 2), (nmask & 2u) != 0u) * wts.y;
         }
         if (wts.z > 0.003) {
             lb = layer_sample(t_blue, mat.blue_uv, in, ng, 3).rgb * mat.blue.rgb;
             rgh += mat.layer_rough.z * wts.z;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), unpack_normal(layer_sample(t_blue_n, mat.blue_uv, in, ng, 3)), (nmask & 4u) != 0u) * wts.z;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_blue_n, mat.blue_uv, in, ng, 3), (nmask & 4u) != 0u) * wts.z;
         }
         var alb: vec3<f32>;
         let road = mat.base.w > 0.5 && mat.base.w < 1.5;
@@ -2259,13 +2308,20 @@ fn fs_pre(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
             discard;
         }
     }
-    var ng = normalize(in.normal);
-    let keep_n = (u32(mat.extra.w) & 4u) != 0u;
-    if (!front && !keep_n) {
-        ng = -ng;
+    // the alpha alone, where that is all it takes (a road or a flipbook
+    // mixes its own)
+    var a = 1.0;
+    if (mat.splat.x > 8.5 || mat.flip.x > 0.5) {
+        var ng = normalize(in.normal);
+        let keep_n = (u32(mat.extra.w) & 4u) != 0u;
+        if (!front && !keep_n) {
+            ng = -ng;
+        }
+        a = surface(in, ng).alpha;
+    } else {
+        a = cut_alpha(in);
     }
-    let s = surface(in, ng);
-    if (mat.surf.w > 0.0 && cutout_drop(in.clip.xy, s.alpha)) {
+    if (mat.surf.w > 0.0 && cutout_drop(in.clip.xy, a)) {
         discard;
     }
     // (only alpha is written, if anything: "no cutout shaded here yet")

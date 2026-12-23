@@ -39,7 +39,11 @@ fn format_of(e: u64) -> Option<(&'static str, u32, u32, u32)> {
         // brake discs, calipers, logos and stitching - all single-channel.
         27 => ("bc4", 4, 512, 256),
         26 => ("bc6h", 8, 256, 256),
-        33 | 34 | 35 => ("bc7", 8, 256, 256),
+        33 | 34 => ("bc7", 8, 256, 256),
+        // ⚠ 35 is BC5, x and y of a normal (86 maps): the same 16 bytes a
+        // block as BC7, and read as that every normal was random. Monza's
+        // pit wall banners looked at the ground: black by day.
+        35 => ("bc5", 8, 256, 256),
         // BC3 (DXT5): the packed particle flipbooks (smoke_3_10x9_packed:
         // RGB shading, A density). Same 16-byte blocks / tiles as BC7.
         17 => ("bc3", 8, 256, 256),
@@ -74,7 +78,7 @@ fn srgb_of(e: u64) -> Option<bool> {
 fn row_bytes(kind: &str, width: u32, bpp: u32) -> usize {
     match kind {
         "bc1" | "bc4" => (((width + 3) / 4).max(1) * 8) as usize,
-        "bc7" | "bc6h" | "bc3" => (((width + 3) / 4).max(1) * 16) as usize,
+        "bc7" | "bc6h" | "bc3" | "bc5" => (((width + 3) / 4).max(1) * 16) as usize,
         _ => (width * bpp / 8) as usize,
     }
 }
@@ -291,6 +295,9 @@ pub struct Lod {
     pub colors: Vec<u8>,
     /// f14: second UV set, 2 f32 per vertex
     pub uv1: Vec<u8>,
+    /// f15 and f16: the third and fourth UV set, 4 f32 per vertex, on a track's
+    /// static mesh whose material reads them (keep_far_uvs)
+    pub far_uvs: Vec<u8>,
     /// f25: fraction of instances this LOD keeps (grass thins with distance)
     pub density: f32,
     /// f23: ditheredLodTransition, metres either side of this LOD's switch-in
@@ -379,7 +386,8 @@ fn instanced_entry(
         tangents: Some(blob_add(blob, &l.tangents)),
         // only an animated prop keeps its skin (track_anim_skin); the rest
         // draw rigid as before
-        bone_idx: skinned(l).then(|| blob_add(blob, &l.bone_idx)),
+        // (a rigid one: its far UV sets in their place, track.wgsl far_uvs)
+        bone_idx: if skinned(l) { Some(blob_add(blob, &l.bone_idx)) } else { (!l.far_uvs.is_empty()).then(|| blob_add(blob, &l.far_uvs)) },
         bone_wgt: skinned(l).then(|| blob_add(blob, &l.bone_wgt)),
         indices: Some(blob_add(blob, bytemuck::cast_slice(&l.indices))),
         xforms,
@@ -552,6 +560,7 @@ fn split_lod(l: &Lod, vpart: &[usize], parts: usize) -> Vec<Option<Lod>> {
             facing: l.facing,
             colors: stream(&l.colors, &map, cnt),
             uv1: stream(&l.uv1, &map, cnt),
+            far_uvs: stream(&l.far_uvs, &map, cnt),
             density: l.density,
             dlt: l.dlt,
             anim: String::new(),
@@ -606,6 +615,47 @@ pub fn read_mesh_lods(d: &[u8]) -> Vec<(f32, Lod)> {
     crate::perf::time("mesh decode", || read_mesh_lods_inner(d, usize::MAX))
 }
 
+/// The third and fourth UV set side by side; one that is missing reads as the
+/// second (or the first).
+fn far_uvs(uv2: &[u8], uv3: &[u8], l: &Lod) -> Vec<u8> {
+    let n = l.positions.len() / 12;
+    if n == 0 || (uv2.len() != n * 8 && uv3.len() != n * 8) {
+        return Vec::new();
+    }
+    let near = if l.uv1.len() == n * 8 { &l.uv1[..] } else { &l.uvs[..] };
+    let of = |s: &[u8], i: usize| -> [u8; 8] {
+        let s = if s.len() == n * 8 { s } else { near };
+        s.get(i * 8..i * 8 + 8).map_or([0; 8], |v| v.try_into().unwrap())
+    };
+    (0..n).flat_map(|i| of(uv2, i).into_iter().chain(of(uv3, i))).collect()
+}
+
+/// Drop a track mesh's third and fourth UV set (32 bytes a vertex in video
+/// memory) unless one of its materials reads them. `known`: by material.
+fn keep_far_uvs(vfs: &mut Vfs, known: &mut HashMap<String, bool>, l: &mut Lod) {
+    if l.far_uvs.is_empty() {
+        return;
+    }
+    let read = l.batches.iter().any(|b| {
+        if let Some(k) = known.get(&b.material) {
+            return *k;
+        }
+        let bytes = vfs.find(&b.material, None).map(|k| vfs.read(&k)).unwrap_or_default();
+        let k = read_material_vfs(vfs, &bytes, &base_of(&b.material)).is_some_and(|m| reads_far_uvs(&m));
+        known.insert(b.material.clone(), k);
+        k
+    });
+    if !read {
+        l.far_uvs = Vec::new();
+    }
+}
+
+fn reads_far_uvs(m: &Mat) -> bool {
+    ["Base", "Red", "Green", "Blue", "Splatmap"].iter().any(|l| {
+        ["UVchannel", "UVchannelNormal"].iter().any(|k| m.params.get(&format!("{l}_{k}")).is_some_and(|v| *v > 1.5))
+    })
+}
+
 /// A mesh LOD made safe to use once, here, rather than at every consumer
 /// (numbers.rs, mirrors.rs, rain.rs, the uploads): vertex streams cut to
 /// whole 4-byte elements (bytemuck casts them), batches past the index
@@ -630,6 +680,30 @@ fn sanitise_lod(lod: &mut Lod) {
     }
 }
 
+fn empty_lod() -> Lod {
+    Lod {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        tangents: Vec::new(),
+        bone_idx: Vec::new(),
+        bone_wgt: Vec::new(),
+        indices: Vec::new(),
+        batches: Vec::new(),
+        bones: Vec::new(),
+        facing: 0,
+        colors: Vec::new(),
+        uv1: Vec::new(),
+        far_uvs: Vec::new(),
+        density: 1.0,
+        dlt: 0.0,
+        anim: String::new(),
+        cast_shadows: false,
+        shadow_lod: 0,
+        shadow_proxy: false,
+    }
+}
+
 fn read_mesh_lods_inner(d: &[u8], max: usize) -> Vec<(f32, Lod)> {
     let mut out: Vec<(f32, Lod)> = Vec::new();
     fields(d, 0, d.len(), |fnum, v| {
@@ -640,28 +714,10 @@ fn read_mesh_lods_inner(d: &[u8], max: usize) -> Vec<(f32, Lod)> {
             Some(r) => r,
             None => return,
         };
-        let mut lod = Lod {
-            positions: Vec::new(),
-            normals: Vec::new(),
-            uvs: Vec::new(),
-            tangents: Vec::new(),
-            bone_idx: Vec::new(),
-            bone_wgt: Vec::new(),
-            indices: Vec::new(),
-            batches: Vec::new(),
-            bones: Vec::new(),
-            facing: 0,
-            colors: Vec::new(),
-            uv1: Vec::new(),
-            density: 1.0,
-            dlt: 0.0,
-            anim: String::new(),
-            cast_shadows: false,
-            shadow_lod: 0,
-            shadow_proxy: false,
-        };
+        let mut lod = empty_lod();
         let mut parents: Vec<(usize, String)> = Vec::new();
         let mut dist = 0.0f32;
+        let mut far = [(0usize, 0usize); 2];
         fields(d, s, e, |lf, lv| {
             if lf == 3 {
                 if let Val::F32(x) = lv {
@@ -707,6 +763,8 @@ fn read_mesh_lods_inner(d: &[u8], max: usize) -> Vec<(f32, Lod)> {
                 11 => lod.indices = varints(&d, a, b),
                 13 => lod.colors = d[a..b].to_vec(),
                 14 => lod.uv1 = d[a..b].to_vec(),
+                15 => far[0] = (a, b),
+                16 => far[1] = (a, b),
                 24 => lod.anim = text(&d, (a, b)),
                 4 => {
                     let mut bt = Batch {
@@ -748,6 +806,7 @@ fn read_mesh_lods_inner(d: &[u8], max: usize) -> Vec<(f32, Lod)> {
                 _ => {}
             }
         });
+        lod.far_uvs = far_uvs(&d[far[0].0..far[0].1], &d[far[1].0..far[1].1], &lod);
         sanitise_lod(&mut lod);
         // resolve parents by name once every bone is known
         let by_name: HashMap<&str, usize> = lod
@@ -868,7 +927,7 @@ fn level_bytes(hdr: &[u8]) -> Option<(Vec<u64>, u32, u32)> {
     if !sane_dims(w, h, mips) {
         return None;
     }
-    let bc = matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3");
+    let bc = matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5");
     let levels: Vec<u64> = (0..mips as u32).map(|m| {
         let (lw, lh) = ((w >> m).max(1), (h >> m).max(1));
         if bc { lw.div_ceil(4) * lh.div_ceil(4) * bpp as u64 * 2 } else { lw * lh * bpp as u64 / 8 }
@@ -985,7 +1044,7 @@ fn mips_skip_bytes(hdr: &[u8], len: usize, skip_mips: u32) -> usize {
         return 0;
     }
     let want = if skip_mips == AUTO_MIP { track_mip_skip(w as u32, h as u32) } else { skip_mips };
-    let skip = if w >= 8 && h >= 8 && matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3") {
+    let skip = if w >= 8 && h >= 8 && matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5") {
         want.min(mips.saturating_sub(1) as u32)
     } else {
         0
@@ -1018,7 +1077,7 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex>
     if !sane_dims(w, h, mips) {
         return None;
     }
-    let block: u32 = if matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3") { 4 } else { 1 };
+    let block: u32 = if matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5") { 4 } else { 1 };
 
     // `AUTO_MIP` means "decide from this texture's own size" - the caller does
     // not know it yet, because the size lives in the header parsed just above.
@@ -1027,7 +1086,7 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex>
     } else {
         skip_mips
     };
-    let skip = if w >= 8 && h >= 8 && matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3") {
+    let skip = if w >= 8 && h >= 8 && matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5") {
         want.min(mips.saturating_sub(1) as u32)
     } else {
         0
@@ -1201,7 +1260,7 @@ pub fn read_cubemap(hdr: &[u8], raw: &[u8]) -> Option<Cube> {
         return None;
     }
     let (kind, bpp, _tw, _th) = format_of(fmt)?;
-    let block: u32 = if matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3") { 4 } else { 1 };
+    let block: u32 = if matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5") { 4 } else { 1 };
 
     // Level sizes, packed with no alignment between them.
     //
@@ -2112,7 +2171,9 @@ impl Vfs {
         let t = std::time::Instant::now();
         let mut r = self.read_inner(key);
         perturb_hooks(key, &mut r);
-        if self.keep.is_some() && !key.ends_with(".texture") && !key.ends_with(".texturemips") {
+        // (a track's scene files are read once a pass, the Eifel's 49 MB ten
+        // times: kept until `drop_prefetched`)
+        if self.keep.is_some() && !key.ends_with(".texture") && !key.ends_with(".texturemips") || key.ends_with(".scene") {
             self.kept_files.insert(key.to_string(), r.clone());
         }
         crate::perf::add("file read", t.elapsed().as_secs_f64());
@@ -2354,9 +2415,13 @@ impl Vfs {
         }
     }
 
-    /// Forget prefetched textures nobody took (after the material pass).
+    /// Forget prefetched textures nobody took (after the material pass), and
+    /// the scene files.
     pub fn drop_prefetched(&mut self) {
         self.decoded = HashMap::new();
+        if self.keep.is_none() {
+            self.kept_files = HashMap::new();
+        }
     }
 
     /// Read and decode `keys` on a few worker threads, ahead of the
@@ -3894,6 +3959,7 @@ fn xform_lod(lod: &Lod, inst: &SceneInst) -> Lod {
         facing: lod.facing,
         colors: lod.colors.clone(),
         uv1: lod.uv1.clone(),
+        far_uvs: lod.far_uvs.clone(),
         density: lod.density,
         dlt: lod.dlt,
         anim: String::new(),    cast_shadows: lod.cast_shadows,
@@ -4160,6 +4226,31 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         t.drawn = crate::terrain::Source::load(vfs, &k, &d, s).map(std::sync::Arc::new);
                         lap("track: terrain maps");
                     }
+                    if let Some(low) = crate::planting::lowest() {
+                        let p = crate::planting::Plan::parse(&d, low, |p| {
+                            let k = vfs.find(p, None)?;
+                            let (m, mut kind) = (vfs.read(&k), 0);
+                            fields(&m, 0, m.len(), |f, v| if let (14, crate::proto::Val::Varint(n)) = (f, v) { kind = n as u32 });
+                            Some(kind)
+                        });
+                        // one of each, far under the ground, so its mesh and
+                        // levels are here; the culler adds where it grows
+                        // (placements of one mesh come in runs, over a million in
+                        // all: each path is looked at once)
+                        let mut placed: std::collections::HashMap<String, String> = Default::default();
+                        let mut last = "";
+                        for i in &insts {
+                            if i.path != last {
+                                last = &i.path;
+                                placed.entry(last.to_lowercase().replace('\\', "/")).or_insert_with(|| last.to_string());
+                            }
+                        }
+                        for s in &p.species {
+                            let path = placed.get(&s.path).unwrap_or(&s.path).clone();
+                            insts.push(SceneInst { path, pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3] });
+                        }
+                        t.plan = (t.drawn.is_some() && !p.species.is_empty()).then(|| std::sync::Arc::new(p));
+                    }
                     std::sync::Arc::new(t)
                 });
             }
@@ -4249,6 +4340,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     }
     // read and decoded side by side, ~128 MB of files at a time, and put
     // into the blob in order
+    let mut far_known: HashMap<String, bool> = HashMap::new();
     let mut ready: std::collections::VecDeque<Option<Lod>> = Default::default();
     for at in 0..todo.len() {
         let (path, key) = (todo[at].0, &todo[at].1);
@@ -4260,6 +4352,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             ready = vfs.read_par(&some, read_mesh).into();
         }
         let Some(mut lod) = ready.pop_front().flatten() else { continue };
+        keep_far_uvs(vfs, &mut far_known, &mut lod);
         let dbg = crate::envc::var("EVOVIEW_MESH_LOG").is_ok();
         if lod.positions.is_empty() || lod.indices.is_empty() {
             if dbg { println!("MESHSKIP empty {path}"); }
@@ -4309,7 +4402,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             normals: Some(add(&mut blob, &lod.normals)),
             uvs: Some(add(&mut blob, &lod.uvs)),
             tangents: Some(add(&mut blob, &lod.tangents)),
-            bone_idx: None,
+            // (the far UV sets, in the bones' place: track.wgsl far_uvs)
+            bone_idx: (!lod.far_uvs.is_empty()).then(|| add(&mut blob, &lod.far_uvs)),
             bone_wgt: None,
             indices: Some(add(&mut blob, bytemuck::cast_slice(&lod.indices))),
             xforms,
@@ -4414,7 +4508,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut dropped_sets = 0usize;
     let mut inst_lods = 0usize;
     let mut carpet: Vec<Vec<MeshEntry>> = Vec::new();
+    // the terrain's species: from which mesh on each set's are
+    let mut set_at: Vec<usize> = Vec::with_capacity(sets.len());
     for (path, set) in &sets {
+        set_at.push(meshes.len());
         if skip_track_mesh(&base_of(path), path) {
             inst_bad += 1;
             continue;
@@ -4437,6 +4534,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         };
         let bytes = vfs.read(&key);
         let mut lods = read_mesh_lods(&bytes);
+        for l in lods.iter_mut() {
+            keep_far_uvs(vfs, &mut far_known, &mut l.1);
+        }
         if lods.is_empty() {
             inst_bad += 1;
             continue;
@@ -4711,6 +4811,16 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         m.lod_fade = [0.0; 4];
                     }
                 }
+            }
+        }
+    }
+    let mut planted: Vec<(usize, usize)> = Vec::new();
+    if let Some(p) = terrain_splat.as_ref().and_then(|t| t.plan.as_ref()) {
+        set_at.push(meshes.len());
+        for (i, (path, _)) in sets.iter().enumerate() {
+            let path = path.replace('\\', "/");
+            if let Some(k) = p.species.iter().position(|s| s.path == path) {
+                planted.extend((set_at[i]..set_at[i + 1]).map(|m| (m, k)));
             }
         }
     }
@@ -5076,6 +5186,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     vfs.drop_prefetched();
     let mut car = Car::from_parts(meshes, textures, materials, blob);
     car.world_uv_scale = world_uv_scale;
+    env.planted = planted;
     car.track_env = Some(Box::new(env));
     // EVOVIEW_STRESS: the track tiled / copied (limit finding)
     crate::stress::track(&mut car);
@@ -7274,6 +7385,7 @@ fn clone_lod(l: &Lod) -> Lod {
         facing: l.facing,
         colors: l.colors.clone(),
         uv1: l.uv1.clone(),
+        far_uvs: l.far_uvs.clone(),
         density: l.density,
         dlt: l.dlt,
         anim: String::new(),    cast_shadows: l.cast_shadows,
@@ -8385,5 +8497,31 @@ mod layout_container_tests {
         assert!(container_for_layout(&c("pitlane_zones_endurance"), Some("endurance")));
         assert!(container_for_layout(&c("bridges_nords"), Some("nordschleife")));
         assert!(!container_for_layout(&c("layout_endurance"), None));
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    /// The third and fourth UV set side by side, a missing one read as the
+    /// second.
+    #[test]
+    fn far_uv_sets() {
+        let f = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let mut l = super::empty_lod();
+        l.positions = f(&[0.0; 6]);
+        l.uvs = f(&[9.0; 4]);
+        l.uv1 = f(&[1.0, 2.0, 3.0, 4.0]);
+        let got = super::far_uvs(&[], &f(&[5.0, 6.0, 7.0, 8.0]), &l);
+        assert_eq!(got, f(&[1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0]));
+        assert!(super::far_uvs(&[], &[], &l).is_empty());
+    }
+    /// Enum 35 is two channels, not a colour: a flat normal reads back flat.
+    #[test]
+    fn packed_normals_are_bc5() {
+        assert_eq!(super::format_of(35).map(|f| f.0), Some("bc5"));
+        let mut px = [0u32; 16];
+        let flat = [128, 128, 0, 0, 0, 0, 0, 0, 128, 128, 0, 0, 0, 0, 0, 0];
+        texture2ddecoder::decode_bc5(&flat, 4, 4, &mut px).unwrap();
+        assert!(px.iter().all(|p| p >> 16 & 255 == 128 && p >> 8 & 255 == 128));
     }
 }

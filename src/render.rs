@@ -1105,6 +1105,9 @@ fn build_scene_impl(
                     verts[o + 12 + k] = bidx[i * 4 + k];
                     verts[o + 16 + k] = bwgt[i * 4 + k];
                 }
+            } else if bidx.len() >= n * 4 && m.uv1.is_some() {
+                // (a track mesh's third and fourth UV set, its weights zero)
+                verts[o + 12..o + 16].copy_from_slice(&bidx[i * 4..i * 4 + 4]);
             }
         }
         tris += (idx.len() / 3) as u32;
@@ -3396,6 +3399,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
             .chain(carcull.lod_meshes())
             .collect();
         crate::perf::time("cull setup", || crate::cull::Culler::build(&car, &meshes, &skip))
+    });
+    // the free roam map's woods and grass (planting.rs)
+    let mut planting = culler.as_mut().and_then(|c| {
+        let t = car.track_env.as_ref()?.collision.as_ref()?.terrain.as_ref()?;
+        let (plan, ground) = (t.plan.clone()?, t.drawn.clone()?);
+        c.make_room(&device, &mut meshes, 12_288, &plan);
+        Some(crate::planting::Planting::new(plan, ground))
     });
     // A lone car (no culler) sorts its opaque draws front to back.
     // EVOVIEW_NO_SORT=1 keeps load order, to compare.
@@ -5883,11 +5893,16 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                         }
                         if let Some(c) = culler.as_mut() {
+                            if let Some(p) = planting.as_mut() {
+                                c.plant(p.update(eye));
+                            }
                             c.update(&queue, &meshes, view_proj, eye, rh);
                             if let Some(t) = track.as_ref() {
                                 // EVOVIEW_CUT_ONCE=px: cutouts of a smaller mean radius in one pass
                                 let px = crate::envc::var("EVOVIEW_CUT_ONCE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(25.0);
-                                t.set_once((0..meshes.len()).map(|gi| c.mean_px(gi) < px));
+                                // (not the trees that grow: their cards stand many deep)
+                                t.set_once((0..meshes.len()).map(|gi| c.mean_px(gi) < px && !c.rings.iter().any(|r| r.0 as usize == gi && r.3)));
+                                t.set_rings(&c.rings);
                                 t.set_order(&meshes, crate::envc::var("EVOVIEW_OPAQUE_WHOLE").map_or(true, |v| v != "0"), &|gi| c.near(gi), &|gi| c.fades(gi));
                             }
                         }
@@ -6193,6 +6208,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // the probe's last mip, once all six faces exist
                             if let Some(p) = probe.as_ref().filter(|p| p.ready()) {
                                 cam_u.clouds[5][2] = (p.mips - 1) as f32;
+                            }
+                            // the hills between the car and the sun (hills.rs)
+                            if let Some(h) = track.as_ref().and_then(|t| t.hills.as_ref()).filter(|_| cam_u.clouds[5][1] > 0.5) {
+                                let at = opts.track_drive.as_ref().map_or(eye, |td| td.matrices().0.transform_point3(Vec3::Y));
+                                cam_u.clouds[5][1] = 2.0 - h.light(at);
                             }
                         }
                         // w: frame number mod 16, the car cutouts' dither shift
