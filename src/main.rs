@@ -77,6 +77,7 @@ mod install;
 mod bench;
 mod submit;
 mod perf;
+mod ac1sound;
 mod carfx;
 mod carscript;
 mod scriptsound;
@@ -1842,7 +1843,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
         if let Some(wav) = flag("--wav") {
             let mut driver = driver.expect("--wav needs the racing-line driver");
             let evs = scene.car.fx.as_ref().map_or(Vec::new(), |f| f.actor.audio_events.clone());
-            let mut s = carsound::CarSound::new(pkg, car_id, &evs, Some(std::path::Path::new(&wav))).expect("sound");
+            let mut s = carsound::CarSound::new(pkg, car_id, &evs, None, Some(std::path::Path::new(&wav))).expect("sound");
             s.set_track(pkg, track);
             s.set_backfire(scene.car.fx.as_ref().and_then(|f| f.backfire.clone()));
             let dt = s.fmod.block_seconds();

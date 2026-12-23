@@ -308,15 +308,21 @@ impl Fmod {
         Some((out, t != 0))
     }
 
-    /// Load master + strings once, then a car bank. Returns the event paths the
-    /// car bank provides.
-    pub fn load_banks(&mut self, master: &[u8], strings: &[u8], car: &[u8])
-                      -> Result<Vec<String>, String> {
+    /// Master + strings alone, once.
+    pub fn load_base(&mut self, master: &[u8], strings: &[u8]) -> Result<(), String> {
         if !self.base_loaded {
             self.load_bank(master)?;
             self.load_bank(strings)?;
             self.base_loaded = true;
         }
+        Ok(())
+    }
+
+    /// Load master + strings once, then a car bank. Returns the event paths the
+    /// car bank provides.
+    pub fn load_banks(&mut self, master: &[u8], strings: &[u8], car: &[u8])
+                      -> Result<Vec<String>, String> {
+        self.load_base(master, strings)?;
         // the previous car's engine kept running, and loading a car again
         // (A -> B -> A) failed as already loaded: its playing instance goes,
         // then its bank
@@ -509,6 +515,12 @@ impl Fmod {
 
     pub fn pvol(&self, i: Inst, v: f32) {
         if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Inst, f32) -> c_int>(b"FMOD_Studio_EventInstance_SetVolume") } {
+            unsafe { f(i, v) };
+        }
+    }
+
+    pub fn pitch(&self, i: Inst, v: f32) {
+        if let Ok(f) = unsafe { self.studio.get::<unsafe extern "C" fn(Inst, f32) -> c_int>(b"FMOD_Studio_EventInstance_SetPitch") } {
             unsafe { f(i, v) };
         }
     }

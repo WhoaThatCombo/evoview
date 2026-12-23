@@ -1499,6 +1499,7 @@ impl TrackDrive {
             cranking,
             live,
             ign_on,
+            grind: rc.missed,
         })
     }
 

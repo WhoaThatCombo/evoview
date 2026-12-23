@@ -2813,6 +2813,15 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut chat_input: Option<String> = None;
     let mut pedals = (0.0f32, 0.0f32, None::<f32>, 0.0f32);
 
+    // a scripted AC1 car's graphics script (carfx.rs); the sound it
+    // makes is part of the car's (ac1sound.rs)
+    let mut car_gfx = opts.track_drive.as_ref().and(car.fx.as_ref()).and_then(|f| f.script.as_ref()).and_then(|s| match crate::carfx::CarFx::new(s) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            println!("car graphics script: {e}");
+            None
+        }
+    });
     // The driven car's sound (carsound.rs): the game's FMOD with every bank
     // the car's events use, fed by the drive model. --no-sound / M mute.
     // FMOD and the car's banks load on a thread (~0.7 s): the first frames
@@ -2843,8 +2852,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
             let evs = car.fx.as_ref().map_or(Vec::new(), |f| f.actor.audio_events.clone());
             let bf = car.fx.as_ref().and_then(|f| f.backfire.clone());
             let (pkg, model, track) = (pkg.clone(), td.slot.model.clone(), opts.track_id.clone());
+            let script = car_gfx.as_ref().map(|g| g.events.clone());
+            // EVOVIEW_SND_WAV=<file>: into that file, unheard, in a bench run too
+            let wav = crate::envc::var_os("EVOVIEW_SND_WAV").map(std::path::PathBuf::from);
             std::thread::Builder::new().name("car sound".into()).spawn(move || {
-                SendSnd(crate::perf::time("init: car sound", || crate::carsound::CarSound::new(&pkg, &model, &evs, None)).map(|mut s| {
+                SendSnd(crate::perf::time("init: car sound", || crate::carsound::CarSound::new(&pkg, &model, &evs, script.as_deref(), wav.as_deref())).map(|mut s| {
                     // the track's sound zones, the backfire's state machine
                     if let Some(t) = track.as_deref() {
                         s.set_track(&pkg, t);
@@ -2857,29 +2869,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         _ => None,
     };
 
-    // a scripted AC1 car's graphics script (carfx.rs) and the sound it makes
-    // (scriptsound.rs, loaded on a thread like the car's; none without speakers)
-    let mut car_gfx = opts.track_drive.as_ref().and(car.fx.as_ref()).and_then(|f| f.script.as_ref()).and_then(|s| match crate::carfx::CarFx::new(s) {
-        Ok(c) => Some(c),
-        Err(e) => {
-            println!("car graphics script: {e}");
-            None
-        }
-    });
     let mut jet_light: Option<[[f32; 4]; 2]> = None;
-    let mut script_muted = false;
-    let mut script_snd: Option<crate::scriptsound::ScriptSound> = None;
-    let mut script_snd_job = match (car_gfx.as_ref(), opts.pkg.as_ref()) {
-        // (EVOVIEW_SCRIPT_WAV=<file>: into that file, unheard, in a bench run too)
-        (Some(g), Some(pkg)) if crate::envc::var_os("EVOVIEW_SCRIPT_WAV").is_some() || (crate::envc::var_os("EVOVIEW_NO_SOUND").is_none()
-            && !std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--drive-test")) => {
-            let wav = crate::envc::var_os("EVOVIEW_SCRIPT_WAV").map(std::path::PathBuf::from);
-            let (game, dir, events) = (pkg.parent().map(std::path::Path::to_path_buf).unwrap_or_default(), g.src.dir.clone(), g.events.clone());
-            std::thread::Builder::new().name("script sound".into())
-                .spawn(move || crate::scriptsound::ScriptSound::new(&game, &dir, &events, wav.as_deref())).ok()
-        }
-        _ => None,
-    };
 
     let mut dragging = false;
     let mut last_pos: Option<(f64, f64)> = None;
@@ -3824,16 +3814,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         ffb_set.boost = (ffb_set.boost * if up { 1.25 } else { 0.8 }).clamp(0.2, 20.0);
                                         crate::ffb::save_boost(ffb_set.boost);
                                         println!("ffb strength x{:.2}", ffb_set.boost);
-                                    }
-                                    KeyCode::KeyM if car_gfx.is_some() => {
-                                        script_muted = !script_muted;
-                                        if let Some(s) = script_snd.as_mut() {
-                                            s.muted = script_muted;
-                                        }
-                                        if let Some(s) = car_snd.as_mut() {
-                                            s.muted = script_muted;
-                                        }
-                                        println!("sound {}", if script_muted { "muted" } else { "on" });
                                     }
                                     KeyCode::KeyM if car_snd.is_some() => {
                                         if let Some(s) = car_snd.as_mut() {
@@ -5326,7 +5306,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     }
                                     Err(e) => {
                                         println!("car graphics script stopped: {e} - the car goes on without it");
-                                        (car_gfx, script_snd) = (None, None);
+                                        car_gfx = None;
                                     }
                                 }
                             }
@@ -5638,7 +5618,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         if car_snd_job.as_ref().map_or(false, |j| j.is_finished()) {
                             match car_snd_job.take().map(|j| j.join()) {
                                 Some(Ok(SendSnd(Ok(mut s)))) => {
-                                    s.muted = std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--drive-test");
+                                    s.muted = crate::envc::var_os("EVOVIEW_SND_WAV").is_none()
+                                        && std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--drive-test");
                                     // a quarter of full scale by default (EVOVIEW_VOLUME 0..1)
                                     s.volume = crate::envc::var("EVOVIEW_VOLUME").ok().and_then(|v| v.parse().ok()).unwrap_or(0.25);
                                     car_snd = Some(s);
@@ -5646,30 +5627,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 Some(Ok(SendSnd(Err(e)))) => eprintln!("no car sound: {e}"),
                                 _ => eprintln!("no car sound: its loader stopped"),
                             }
-                        }
-                        // the sound of a scripted car's jet (scriptsound.rs)
-                        if script_snd_job.as_ref().map_or(false, |j| j.is_finished()) {
-                            match script_snd_job.take().map(|j| j.join()) {
-                                Some(Ok(Ok(mut s))) => {
-                                    s.volume = crate::envc::var("EVOVIEW_VOLUME").ok().and_then(|v| v.parse().ok()).unwrap_or(0.25);
-                                    s.muted = script_muted;
-                                    script_snd = Some(s);
-                                }
-                                Some(Ok(Err(e))) => eprintln!("no script sound: {e}"),
-                                _ => eprintln!("no script sound: its loader stopped"),
-                            }
-                        }
-                        if let (Some(s), Some(g), Some(td)) = (script_snd.as_mut(), car_gfx.as_ref(), opts.track_drive.as_ref()) {
-                            let _t = crate::bench::cpu("script sound");
-                            let fwd = view_forward(view_proj);
-                            let up_row = view_proj.row(1).truncate();
-                            let ear = crate::scriptsound::Ear {
-                                pos: eye.to_array(),
-                                fwd: fwd.to_array(),
-                                up: (up_row - fwd * up_row.dot(fwd)).normalize_or(Vec3::Y).to_array(),
-                                inside: follow == crate::camera::Follow::Onboard || car_cams.get(cam_sel).map_or(false, |c| c.mode == 1 || c.mode == 4),
-                            };
-                            s.update(&g.frame.sounds, &g.params, td.matrices().0 * g.turn(), td.vel().to_array(), &ear);
                         }
                         // free-roam traffic spawns out of this camera's sight
                         if let Some(tr) = traffic.as_mut() {
@@ -5702,6 +5659,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let _t = crate::bench::cpu("car sound");
                             s.contacts_from(td);
                             s.reflections_from(td);
+                            let g = car_gfx.as_ref();
+                            s.script(g, g.map_or(glam::Mat4::IDENTITY, |g| td.matrices().0 * g.turn()), td.vel().to_array(), f.onboard);
                             s.update(&f, dt);
                         }
                         // A follow camera overrides the fly camera rather than
@@ -6242,7 +6201,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     let evs = pb.slots.iter().find(|s| s.cars.contains(&ci)).map_or(Vec::new(), |s| s.audio.clone());
                                     let (pkg, m) = (pkg.clone(), want.clone());
                                     if let Ok(h) = std::thread::Builder::new().name("replay sound".into())
-                                        .spawn(move || SendSnd(crate::carsound::CarSound::new(&pkg, &m, &evs, None))) {
+                                        .spawn(move || SendSnd(crate::carsound::CarSound::new(&pkg, &m, &evs, None, None))) {
                                         rep_snd_job = Some((want.clone(), h));
                                     }
                                 }
