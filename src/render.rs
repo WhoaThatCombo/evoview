@@ -1779,10 +1779,10 @@ pub fn build_pipeline(
         })
     };
     let make = |label, entry, blend, depth_write| make_f(label, entry, blend, depth_write, format, wgpu::CompareFunction::Less, Some(false));
-    let pipeline = make_f("opaque", "fs_main", None, true, format, wgpu::CompareFunction::Less, Some(true));
+    let pipeline = || make_f("opaque", "fs_main", None, true, format, wgpu::CompareFunction::Less, Some(true));
     // The driven car from its cockpit (car_prepass): its opaque parts'
     // depth first, then shaded only where they are the nearest surface.
-    let opaque_eq = make_f("opaque (depth equal)", "fs_main", None, false, format, wgpu::CompareFunction::Equal, Some(true));
+    let opaque_eq = || make_f("opaque (depth equal)", "fs_main", None, false, format, wgpu::CompareFunction::Equal, Some(true));
     let depth_pre = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("car depth prepass"),
         layout: Some(&layout),
@@ -1816,11 +1816,11 @@ pub fn build_pipeline(
         cache: None,
     });
     // Bloom source (fxgpu.rs): emission only, HDR, on the main pass's depth.
-    let glow = make_f("glow", "fs_glow", Some(wgpu::BlendState {
+    let glow = || make_f("glow", "fs_glow", Some(wgpu::BlendState {
         color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
         alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
     }), false, crate::fxgpu::GLOW_FORMAT, wgpu::CompareFunction::LessEqual, None);
-    let blended = make("blended", "fs_main", Some(wgpu::BlendState::ALPHA_BLENDING), false);
+    let blended = || make("blended", "fs_main", Some(wgpu::BlendState::ALPHA_BLENDING), false);
     // Glass, EVO's way (SPEC_evo_shading 4.1): dst = reflection + dst * tint.
     // The game does it in one draw with dual-source blending; two draws of the
     // same few triangles do the same without needing that device feature.
@@ -1829,7 +1829,7 @@ pub fn build_pipeline(
         dst_factor: wgpu::BlendFactor::One,
         operation: wgpu::BlendOperation::Add,
     };
-    let glass_tint = make("glass tint", "fs_glass_tint", Some(wgpu::BlendState {
+    let glass_tint = || make("glass tint", "fs_glass_tint", Some(wgpu::BlendState {
         color: wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::Zero,
             dst_factor: wgpu::BlendFactor::Src,
@@ -1837,7 +1837,7 @@ pub fn build_pipeline(
         },
         alpha: keep_alpha,
     }), false);
-    let glass_add = make("glass add", "fs_main", Some(wgpu::BlendState {
+    let glass_add = || make("glass add", "fs_main", Some(wgpu::BlendState {
         color: wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
             dst_factor: wgpu::BlendFactor::One,
@@ -1845,6 +1845,9 @@ pub fn build_pipeline(
         },
         alpha: keep_alpha,
     }), false);
+    // side by side: with nothing in the driver's shader cache (a first start,
+    // a new driver) each takes seconds to compile
+    let [pipeline, opaque_eq, glow, blended, glass_tint, glass_add] = side_by_side([&pipeline, &opaque_eq, &glow, &blended, &glass_tint, &glass_add]);
     // Depth-only, single-sampled, front faces culled. Culling the FRONT rather
     // than the back pushes the stored depth to the far side of a solid, which
     // is the cheapest way to keep near-flat ground from shadowing itself.
@@ -1898,6 +1901,11 @@ pub fn build_pipeline(
     let shadow_car = shadow_with("shadow (cars)", None, false);
     Pipelines { pipeline, blended, glass_tint, glass_add, shadow: shadow_pipeline, shadow_car, shadow_split, bind_group,
                 light_bind_group, light_buf_far, light_bind_group_far, light_x, bone_bg, glow, opaque_eq, depth_pre }
+}
+
+/// The jobs' results, each made on a thread of its own.
+pub fn side_by_side<T: Send, const N: usize>(jobs: [&(dyn Fn() -> T + Sync); N]) -> [T; N] {
+    std::thread::scope(|s| jobs.map(|j| s.spawn(j)).map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))))
 }
 
 /// What `build_pipeline` hands back. Grew past what a tuple should carry once

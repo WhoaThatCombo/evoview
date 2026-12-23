@@ -3494,7 +3494,7 @@ impl TrackRender {
         let make_cmp = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>, cmp: wgpu::CompareFunction|
             make_ep(label, blend, depth_write, a2c, ssr, cmp, false, "vs_main");
         // The grass carpet in two steps, in the main view (CarpetPipes)
-        let carpet_pipes = carpet_prepass().then(|| CarpetPipes {
+        let carpet_pipes = || carpet_prepass().then(|| CarpetPipes {
             depth: device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("carpet depth"),
                 layout: Some(&layout),
@@ -3529,11 +3529,11 @@ impl TrackRender {
         });
         let make = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>|
             make_cmp(label, blend, depth_write, a2c, ssr, wgpu::CompareFunction::Less);
-        let opaque = make("track opaque", None, true, false, Some(true));
+        let opaque = || make("track opaque", None, true, false, Some(true));
         // Alpha-to-coverage on cutouts under MSAA: leaf and grass edges get
         // sub-pixel coverage instead of a hard, shimmering discard.
-        let cutout = make("track cutout", None, true, true, Some(true));
-        let blended = make("track blended", Some(wgpu::BlendState::ALPHA_BLENDING), false, false, Some(false));
+        let cutout = || make("track cutout", None, true, true, Some(true));
+        let blended = || make("track blended", Some(wgpu::BlendState::ALPHA_BLENDING), false, false, Some(false));
         // The main view's cutouts in two steps (cut_prepass): their depth
         // first, through a fragment stage that only makes shade()'s discards,
         // then shaded at depth Equal without depth writes. A shader that
@@ -3549,7 +3549,7 @@ impl TrackRender {
         // shading pass blends by it: the first fragment lands whole and
         // sets alpha to 1, later ones change nothing (mode 1). Mode 2 is
         // plain Equal.
-        let cut_pre = (samples == 1 && cut_prepass() != 0).then(|| (
+        let cut_pre = || (samples == 1 && cut_prepass() != 0).then(|| (
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("track cutout depth"),
                 layout: Some(&layout),
@@ -3670,7 +3670,7 @@ impl TrackRender {
                 cache: None,
             })
         };
-        let mv_pipes = [make_mv(false), make_mv(true)];
+        let mv_pipes = || [make_mv(false), make_mv(true)];
         let mv_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("track motion"),
             size: 160,
@@ -3716,13 +3716,21 @@ impl TrackRender {
             multiview: None,
             cache: None,
         });
-        let sky = make_sky(true);
-        let view_pipes = crate::ssr::active().then(|| [
-            make("track opaque (views)", None, true, false, None),
-            make("track cutout (views)", None, true, true, None),
-            make("track blended (views)", Some(wgpu::BlendState::ALPHA_BLENDING), false, false, None),
-            make_sky(false),
-        ]);
+        let sky = || make_sky(true);
+        // side by side (see render.rs side_by_side)
+        let (v_opaque, v_cutout, v_blended, v_sky) = (
+            || make("track opaque (views)", None, true, false, None),
+            || make("track cutout (views)", None, true, true, None),
+            || make("track blended (views)", Some(wgpu::BlendState::ALPHA_BLENDING), false, false, None),
+            || make_sky(false),
+        );
+        let views = crate::ssr::active();
+        let (carpet_pipes, cut_pre, mv_pipes, [opaque, cutout, blended, sky], view_pipes) = std::thread::scope(|s| {
+            let (a, b, c) = (s.spawn(&carpet_pipes), s.spawn(&cut_pre), s.spawn(&mv_pipes));
+            let v = s.spawn(|| views.then(|| crate::render::side_by_side([&v_opaque, &v_cutout, &v_blended, &v_sky])));
+            let main = crate::render::side_by_side([&opaque, &cutout, &blended, &sky]);
+            (a.join().unwrap(), b.join().unwrap(), c.join().unwrap(), main, v.join().unwrap())
+        });
 
         // the cloud shadow map: only the frame and the cloud textures (the
         // map itself is not bound while it is drawn)

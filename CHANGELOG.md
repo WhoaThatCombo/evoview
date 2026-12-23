@@ -2,6 +2,14 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The first start compiles its shaders side by side
+
+`src/render.rs`, `src/track.rs`.
+
+- With nothing in the graphics driver's cache (the first start, a new driver)
+  the big pipelines took their turn on one thread. They are compiled at the
+  same time now: Imola's first load 22.5 to 13.8 s. Later loads as before.
+
 ### The grass and the physics ask for less
 
 `src/track.rs`, `src/envc.rs`, `src/rigcar.rs`, `src/trackdrive.rs`.
