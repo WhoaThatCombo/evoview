@@ -1308,3 +1308,20 @@ fn clutch_and_idle() {
         println!("CLIDLE\t{c}\t{idle:.0}\t{:.0}\t{:.0}\t{:.0}\t{}", p.idle_rpm, p.clutch.auto_min_rpm, p.clutch.auto_max_rpm, p.clutch.auto_forced);
     }
 }
+
+/// Every stock car's tyres: size, radial rate, damping, spin inertia, mass
+#[test]
+#[ignore]
+fn tyre_carcass() {
+    let pkg = pkg_path();
+    let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
+    cars.sort();
+    for c in cars {
+        let Ok(mut vfs) = crate::load::package_vfs(&pkg, &c, None) else { continue };
+        let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
+        for ax in 0..2 {
+            let (Some(s), Some(h)) = (p.tyres[ax].and_then(|t| t.sctm), p.thermal[ax].as_ref()) else { continue };
+            println!("CARCASS\t{c}\t{ax}\t{:.3}\t{:.4}\t{:.4}\t{:.0}\t{:.0}\t{:.3}\t{:.1}", h.width, s.radius, h.rim_radius, s.rate, s.damping, s.inertia, s.mass);
+        }
+    }
+}

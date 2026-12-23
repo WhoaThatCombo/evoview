@@ -44,6 +44,26 @@ const COLS: usize = 12;
 const ROWS: usize = 3;
 const N: usize = COLS * ROWS;
 
+/// Where a grip-by-temperature curve is whole: its first and last point at 1
+/// (graining starts below, blistering above; 0 without such a point).
+fn optimum(c: &[(f32, f32)]) -> (f32, f32) {
+    (c.iter().find(|p| p.1 >= 1.0).map_or(0.0, |p| p.0), c.iter().skip(1).rev().find(|p| p.1 >= 1.0).map_or(0.0, |p| p.0))
+}
+
+impl Data {
+    /// Another tyre's grip by temperature, with what is read off it; `dy`:
+    /// its peak friction at 3000 N, `fz0`: its reference load (an AC1 car's
+    /// own, on the EVO compound that lends it the rest).
+    pub fn refit(&mut self, curve: Vec<(f32, f32)>, dy: f32, fz0: f32) {
+        if self.t_lo != 0.0 || self.t_hi != 0.0 {
+            (self.t_lo, self.t_hi) = optimum(&curve);
+        }
+        self.curve = curve;
+        self.softness = (dy - 1.0).max(0.0);
+        self.fz0 = fz0;
+    }
+}
+
 /// TyresCompoundData f5 TyresThermalPatchData, and the tyre's size (f3).
 #[derive(Clone, Debug)]
 pub struct Data {
@@ -272,8 +292,7 @@ impl Data {
             let ky = if f0 > 0.0 { (dy0 as f64 * f0 / f0.powf(ls_y as f64)) as f32 } else { 0.0 };
             ((3000f64.powf(ls_y as f64) * ky as f64 / 3000.0) as f32 - 1.0).max(0.0)
         };
-        let t_lo = curve_pts.iter().find(|p| p.1 >= 1.0).filter(|_| window).map_or(0.0, |p| p.0);
-        let t_hi = curve_pts.iter().skip(1).rev().find(|p| p.1 >= 1.0).filter(|_| window).map_or(0.0, |p| p.0);
+        let (t_lo, t_hi) = if window { optimum(&curve_pts) } else { (0.0, 0.0) };
         let hold_t = curve_pts.iter().skip(1).rev().find(|p| p.1 >= 1.0).map_or(80.0, |p| p.0).min(if blanket > 0.0 { blanket } else { 65.0 });
         Some(Data {
             density: f(110, 1100.0),

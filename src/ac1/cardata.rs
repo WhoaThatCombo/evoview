@@ -703,12 +703,20 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
             }
             ac1_shape(&mut sctm, &tyres, sec, corner[ax]);
         }
-        // the AC1 wheel: its size and carcass
+        // the AC1 wheel: its size, on the EVO family's carcass - radial rate,
+        // damping, and the spin inertia by width x radius^2 - as Kunos did
+        // with the cars both games have (inertia, AC1 -> EVO: MX-5 0.66 ->
+        // 1.70, AE86 0.83 -> 1.70, Supra 1.36 -> 2.36, F2004 1.24 -> 3.28)
+        // and as the converter does. EVOVIEW_AC1_CARCASS=1: AC1's own
+        if crate::envc::var("EVOVIEW_AC1_CARCASS").is_ok_and(|v| v == "1") {
+            sctm.rate = tyres.f32(sec, "RATE").filter(|r| *r > 1000.0).unwrap_or(sctm.rate);
+            sctm.rate_prog = 0.0;
+            sctm.damping = tyres.f32(sec, "DAMP").filter(|r| *r > 0.0).unwrap_or(sctm.damping);
+            sctm.inertia = tyres.f32(sec, "ANGULAR_INERTIA").filter(|r| *r > 0.0).unwrap_or(sctm.inertia);
+        } else if t.width > 0.05 && t.radius > 0.1 {
+            sctm.inertia *= (width[ax] / t.width) * (radius[ax] / t.radius).powi(2);
+        }
         sctm.radius = radius[ax];
-        sctm.rate = tyres.f32(sec, "RATE").filter(|r| *r > 1000.0).unwrap_or(sctm.rate);
-        sctm.rate_prog = 0.0;
-        sctm.damping = tyres.f32(sec, "DAMP").filter(|r| *r > 0.0).unwrap_or(sctm.damping);
-        sctm.inertia = tyres.f32(sec, "ANGULAR_INERTIA").filter(|r| *r > 0.0).unwrap_or(sctm.inertia);
         // AC1's HUB_MASS is the whole unsprung corner (no tyre mass of its own)
         if geo[ax].hub_mass > 0.0 {
             sctm.mass = 0.5;
@@ -726,8 +734,10 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
             // curves are AC1's in form: 0.6 from 250 on most of either)
             let c = f.lut(&tyres.str_or(&format!("THERMAL_{sec}"), "PERFORMANCE_CURVE", ""));
             let peak = c.iter().map(|p| p.1).fold(0.0, f32::max);
-            if c.len() >= 2 && (0.5..=2.0).contains(&peak) && c.iter().all(|p| p.1 >= 0.0) {
-                th.curve = c;
+            // EVOVIEW_AC1_TCURVE=0: the stand-in tyre's
+            let own = crate::envc::var("EVOVIEW_AC1_TCURVE").map_or(true, |v| v != "0");
+            if own && c.len() >= 2 && (0.5..=2.0).contains(&peak) && c.iter().all(|p| p.1 >= 0.0) {
+                th.refit(c, sctm.d_y(3000.0), corner[ax]);
             }
         }
         thermal[ax] = th;

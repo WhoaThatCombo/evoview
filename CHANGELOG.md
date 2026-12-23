@@ -2,6 +2,19 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### AC1 wheels on EVO's carcass
+
+`src/ac1/cardata.rs`, `src/tyretherm.rs`.
+
+- An AC1 car's tyres take the EVO family's radial rate, damping and spin
+  inertia (by width x radius^2), as Kunos' own cars did between the games
+  (MX-5 0.66 -> 1.70 kg m2, F2004 1.24 -> 3.28) and as the converter does:
+  they locked and spun too readily. EVOVIEW_AC1_CARCASS=1: AC1's own.
+- The graining / blistering window, the softness and the reference load go
+  with the car's own temperature curve (they were the stand-in tyre's).
+- 218 of 281 converted cars launch, stop and corner within a few per cent of
+  the same car read from AC1's files.
+
 ### AC1 cars weigh what they weigh where they weigh it
 
 `src/rigcar.rs`, `src/ac1/cardata.rs`.

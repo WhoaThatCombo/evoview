@@ -174,6 +174,7 @@ fn car(s: &Subject, name: &str, ground: &Arc<Ground>) -> Result<(Run, String), S
     if crate::envc::var_os("EVOVIEW_SWEEP_TYRES").is_some() {
         for (ax, t) in p.tyres.iter().enumerate() {
             eprintln!("TYRE {ax} {:#?}", t.and_then(|t| t.sctm));
+            eprintln!("HEAT {ax} {:#?}", p.thermal[ax]);
         }
     }
     // (no brake: the automatic takes it for reverse)
