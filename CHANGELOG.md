@@ -2,12 +2,24 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Car paint: one reflection, not two
+
+`src/shader.wgsl`.
+
+- Under a clear coat the base layer's own reflection goes, all of it from a
+  coat of 0.5 up, as in the game's paint shader: the coat has taken its
+  place. evoview added both, which put a film of sky blue on every colour.
+- Imola's pit frame, share of the game's light (red, green, blue): red paint
+  1.05 1.63 1.62, now 1.05 1.20 1.17; blue paint 2.08 1.27 1.12, now 0.93
+  1.06 1.06.
+
+
 ### Woods, scrub and tall grass on the free roam map
 
 New `src/planting.rs`; `src/cull.rs`, `src/track.rs`, `src/track.wgsl`,
 `src/terrain.rs`, `src/terrainsplat.rs`, `src/load.rs`, `src/render.rs`.
 
-- The terrain file lists what grows on each ground (110 layers in use: aspen,
+- The terrain file lists what grows on each ground (150 layers in use: aspen,
   spruce, maple, beech, shrubs, fallen logs, ferns, corn, grasses). They are
   sown as the game sows them (FUN_140c7e2f0): its tiles, random numbers,
   noise, density curve, slopes and cleared strips, so a tree stands where the

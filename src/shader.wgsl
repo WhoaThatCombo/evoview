@@ -2339,9 +2339,15 @@ fn shade(in: VsOut) -> vec4<f32> {
     let n_dot_v = max(dot(n, v), 1e-4);
     // the driven car on a track is kind 2/3 (it moves), anything else static
     g_geo = vec4<f32>(ssr_oct(n), rough, select(1.0 / 3.0, 2.0 / 3.0, camera.clouds[5].y > 0.5));
-    let f0 = select(mix(vec3<f32>(0.04), albedo, metallic),
+    var f0 = select(mix(vec3<f32>(0.04), albedo, metallic),
                     mix(vec3<f32>(0.16 * refl * refl), albedo, metallic), game_f0);
 
+    if (uber) {
+        // under a clear coat the base's own (dielectric) reflection goes, all
+        // of it from a coat of 0.5 up (03b37950): the coat has taken its
+        // place. Both together put sky blue on every red car.
+        f0 = mix(f0, albedo * metallic, clamp(clearcoat * 2.0, 0.0, 1.0));
+    }
     let r = reflect(-v, n);
     var color: vec3<f32>;
     if (camera.mode.x > 0.5) {
