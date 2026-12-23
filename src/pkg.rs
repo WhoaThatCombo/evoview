@@ -44,6 +44,11 @@ struct Handles {
     more: [std::sync::OnceLock<Option<File>>; 15],
 }
 
+fn stamp_of(f: &File) -> Option<(u64, std::time::SystemTime)> {
+    let m = f.metadata().ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
 impl Handles {
     fn new(path: &Path, first: File) -> std::sync::Arc<Handles> {
         std::sync::Arc::new(Handles { path: path.to_path_buf(), first, more: Default::default() })
@@ -55,7 +60,11 @@ impl Handles {
         thread_local!(static SLOT: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         match SLOT.with(|s| *s) % 16 {
             0 => &self.first,
-            k => self.more[k - 1].get_or_init(|| File::open(&self.path).ok()).as_ref().unwrap_or(&self.first),
+            // (a file put in its place meanwhile is not the one indexed)
+            k => self.more[k - 1].get_or_init(|| {
+                let same = |a: &File, b: &File| Some(stamp_of(a)? == stamp_of(b)?);
+                File::open(&self.path).ok().filter(|f| same(f, &self.first) == Some(true))
+            }).as_ref().unwrap_or(&self.first),
         }
     }
 }

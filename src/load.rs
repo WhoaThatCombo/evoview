@@ -8825,6 +8825,57 @@ mod layout_container_tests {
 
 #[cfg(test)]
 mod format_tests {
+    /// Files read in one go, whole, from a byte on, to a byte and in parts,
+    /// are the files read one by one.
+    #[test]
+    fn a_batch_is_the_files_one_by_one() {
+        const KEY: [u8; 8] = [0xc1, 0x35, 0x11, 0x7d, 0xa9, 0x21, 0x97, 0x9f];
+        let xor = |b: &[u8]| -> Vec<u8> { b.iter().enumerate().map(|(i, x)| x ^ KEY[i % 8]).collect() };
+        let (mut data, mut table) = (Vec::new(), Vec::new());
+        let sizes = [5usize, 0, 70_000, 3, 200_000, 9_000_000, 17, 40_000, 1];
+        for (i, &n) in sizes.iter().enumerate() {
+            let plain = i % 3 == 2;
+            // (every fourth one after a hole too wide to read over)
+            data.resize(data.len() + if i % 4 == 3 { 100_000 } else { 13 }, 0xee);
+            let body: Vec<u8> = (0..n).map(|k| (k * 7 + i * 31 + k / 256) as u8).collect();
+            let mut b = [0u8; 256];
+            let name = format!("content\\tracks\\t\\f{i}.{}", if plain { "texturemips" } else { "mesh" });
+            b[..name.len()].copy_from_slice(name.as_bytes());
+            b[240..244].copy_from_slice(&(n as u32).to_le_bytes());
+            b[248..256].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            table.extend(xor(&b));
+            data.extend(if plain { body } else { xor(&body) });
+        }
+        while table.len() < 64 << 20 {
+            table.extend_from_slice(&KEY.repeat(32));
+        }
+        data.extend(table);
+        let f = std::env::temp_dir().join(format!("evoview_batch_{}.kspkg", std::process::id()));
+        std::fs::write(&f, data).unwrap();
+        let mut vfs = super::Vfs::package_track(crate::pkg::Package::open(&f).unwrap(), "t");
+        let keys: Vec<String> = (0..sizes.len()).map(|i| format!("content/tracks/t/f{i}.{}", if i % 3 == 2 { "texturemips" } else { "mesh" })).collect();
+        let one: Vec<Vec<u8>> = keys.iter().map(|k| vfs.read(k)).collect();
+        assert!(one.iter().zip(&sizes).all(|(o, n)| o.len() == *n) && one[4][300] == (300 * 7 + 4 * 31 + 1) as u8);
+        assert_eq!(vfs.read_par(&keys, |b| b.to_vec()), one);
+        let files: Vec<(&str, usize, usize)> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i * 5, 60_000 + i)).collect();
+        let parts: Vec<Vec<(usize, usize)>> = (0..sizes.len()).map(|i| if i == 5 { vec![(10, 20), (50_000, 50_100)] } else { Vec::new() }).collect();
+        for parts in [&[][..], &parts] {
+            let mut n = 0;
+            vfs.read_batch_parts(&files, parts, |i, b| (i, b.to_vec()), |(i, b)| {
+                n += 1;
+                let end = files[i].2.min(one[i].len());
+                let want = &one[i][files[i].1.min(end)..end];
+                match parts.get(i).filter(|p| !p.is_empty()) {
+                    // (the bytes between the parts were not read)
+                    Some(p) => assert!(b.len() == want.len() && p.iter().all(|&(x, y)| b[x..y] == want[x..y]) && b[30..40] == [0; 10]),
+                    None => assert_eq!(b, want, "file {i}"),
+                }
+            });
+            assert_eq!(n, keys.len());
+        }
+        let _ = std::fs::remove_file(&f);
+    }
+
     /// A texture read without its skipped levels and without the padding of
     /// its small ones is the same texture.
     #[test]

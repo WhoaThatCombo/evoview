@@ -8,7 +8,7 @@
 `src/planting.rs`, `src/replayscene.rs`.
 
 - From a cold file cache (SATA SSD): the free roam map 101 s, now 56; the
-  Nuerburgring 36, now 29; Imola 18, now 14. Peak memory 16.8 GB, now 13.2;
+  Nuerburgring 37, now 29; Imola 18, now 15. Peak memory 16.8 GB, now 13.2;
   10.8, now 8.2; 5.7, now 4.7. The loaded meshes, textures, materials, collision and
   walls are the same byte for byte (EVOVIEW_LOAD_HASH=1 prints their hashes).
 - Every thread reads the archive through a handle of its own: Windows does
