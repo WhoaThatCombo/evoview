@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Opponents in AC1 cars brake for the corner in time
+
+`src/ac1/ai.rs`.
+
+- The AI plans on 0.72 of the car's straight-line stop, 0.9 before: it brakes
+  into the corner, where a light front has less. The small Lotuses, the M3 E30
+  and the F1 GTR no longer run wide of Monza's first chicane; 260 of the 267
+  cars without a script drive its first 70 seconds without leaving the road.
+
 ### Opponents with quick steering stay on the road
 
 `src/aidrv.rs`, `docs/AI_PARITY.md`.

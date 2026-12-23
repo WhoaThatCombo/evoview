@@ -9,13 +9,22 @@ use crate::aidrv::CarAi;
 
 const G: f32 = 9.81;
 
+/// ⚠ OURS: how much of the straight-line stop from 100 the AI plans on. It
+/// brakes into the corner, where a light front has less: on 0.9 the small
+/// Lotuses, the M3 E30 and the F1 GTR ran wide of Monza's first chicane. Less
+/// costs the others nothing (0.5 km/h over a lap), and Kunos' own cars plan on
+/// 0.78 .. 0.87 of their tyres. EVOVIEW_AC1_AI_BRAKE overrides.
+fn brake_of() -> f32 {
+    crate::envc::var("EVOVIEW_AC1_AI_BRAKE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.72)
+}
+
 /// `mass` kg, `brakes`: the wheels' brake torque together over their radius,
 /// N; `k`: the still aero (front and rear downforce, drag per (m/s)^2);
 /// `held`: sweep::holds - g in a turn near 80 and near 160 km/h, and g on the
 /// brakes from 100.
 fn hints(mass: f32, brakes: f32, k: [f32; 3], held: [f32; 3]) -> CarAi {
     // ⚠ OURS: the AI plans on a little less than the car holds
-    let (lo, hi, brake) = (0.97 * held[0], 0.97 * held[1], 0.9 * held[2]);
+    let (lo, hi, brake) = (0.97 * held[0], 0.97 * held[1], brake_of() * held[2]);
     let (v0, v1) = (80.0 / 3.6f32, 160.0 / 3.6f32);
     // downforce goes with v^2: the line through both, flat past 300 km/h
     let lat = |v: f32| (lo + (hi - lo) * (v.min(300.0 / 3.6).powi(2) - v0 * v0).max(0.0) / (v1 * v1 - v0 * v0)).max(0.3);
@@ -35,7 +44,7 @@ pub fn load(pkg: &std::path::Path, car: &str) -> Option<CarAi> {
     let (p, a, _) = super::cardata::load(pkg, car).ok()?;
     let held = super::sweep::holds(&p, &a, car)?;
     let c = hints(p.mass, 2.0 * p.brakes.total / p.tyre_radius.unwrap_or(0.31).max(0.1), a.0, held);
-    println!("ai: {car}: corners at {:.2} g, {:.2} at 200 km/h; brakes at {:.2} g", c.lat_g(20.0), c.lat_g(55.6), 0.9 * held[2]);
+    println!("ai: {car}: corners at {:.2} g, {:.2} at 200 km/h; brakes at {:.2} g", c.lat_g(20.0), c.lat_g(55.6), brake_of() * held[2]);
     Some(c)
 }
 
