@@ -1832,7 +1832,7 @@ impl RigCar {
             // (AC1's engine cannot stall: under MINIMUM it always pushes,
             // cardata's coast hump. EVO's rule killed three stock cars on
             // the spot, their high idle dragged down by the clutch's bite)
-            minimum: if p.ac1.is_some() { -1.0 } else { p.idle_rpm.max(0.0) },
+            minimum: if p.ac1.is_some() || p.electric { -1.0 } else { p.idle_rpm.max(0.0) },
             limiter: p.limiter_rpm.max(3000.0),
             pmax: p.max_power(),
             eng_phase: 0.0,

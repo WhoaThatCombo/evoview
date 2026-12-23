@@ -2,6 +2,14 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Electric cars do not stall
+
+`src/rigcar.rs`.
+
+- The Alpine A290's motor was held to the rule of an engine without a minimum:
+  dead once it touched 0 rpm, so the car crept away from the line at 10 km/h,
+  or not at all uphill. Monza's first 40 s: 104 km/h on average.
+
 ### Opponents in AC1 cars brake for the corner in time
 
 `src/ac1/ai.rs`.
