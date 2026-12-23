@@ -2,6 +2,16 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Big tracks load faster
+
+`src/load.rs`.
+
+- A track's meshes and colliders are read and decoded side by side, and the
+  work done per placement (half a million on the Nurburgring) and per wall
+  triangle no longer looks up the same names again: its static meshes take
+  1.1 s instead of 2.9, its collision 0.8 to 1.1 instead of 1.4. The picture
+  is the same to the last bit.
+
 ### No stop as the lights go out
 
 `src/race.rs`, `src/trackdrive.rs`, `src/aidrv.rs`, `src/main.rs`.
