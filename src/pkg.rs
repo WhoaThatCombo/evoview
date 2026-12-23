@@ -36,8 +36,32 @@ pub struct Entry {
     pub plain: bool,
 }
 
+/// An archive's open file, one handle a thread: Windows does the reads of
+/// one handle one after the other, however many threads ask.
+struct Handles {
+    path: std::path::PathBuf,
+    first: File,
+    more: [std::sync::OnceLock<Option<File>>; 15],
+}
+
+impl Handles {
+    fn new(path: &Path, first: File) -> std::sync::Arc<Handles> {
+        std::sync::Arc::new(Handles { path: path.to_path_buf(), first, more: Default::default() })
+    }
+
+    /// This thread's.
+    fn mine(&self) -> &File {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        thread_local!(static SLOT: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        match SLOT.with(|s| *s) % 16 {
+            0 => &self.first,
+            k => self.more[k - 1].get_or_init(|| File::open(&self.path).ok()).as_ref().unwrap_or(&self.first),
+        }
+    }
+}
+
 pub struct Package {
-    file: File,
+    file: std::sync::Arc<Handles>,
     /// full lowercase entry path -> entry
     pub by_path: HashMap<String, Entry>,
 }
@@ -45,7 +69,7 @@ pub struct Package {
 /// A plain (unencrypted) entry's bytes, readable in parts after the archive
 /// it came from is gone (its own handle on the file).
 pub struct PlainSlice {
-    file: File,
+    file: std::sync::Arc<Handles>,
     offset: u64,
     size: u64,
 }
@@ -54,7 +78,7 @@ impl PlainSlice {
     pub fn open_file(p: &std::path::Path) -> Option<PlainSlice> {
         let file = File::open(p).ok()?;
         let size = file.metadata().ok()?.len();
-        Some(PlainSlice { file, offset: 0, size })
+        Some(PlainSlice { file: Handles::new(p, file), offset: 0, size })
     }
 
     /// bytes `start..start + len`, None past the end or on a failed read
@@ -63,7 +87,7 @@ impl PlainSlice {
             return None;
         }
         let mut v = vec![0u8; len];
-        read_at(&self.file, &mut v, self.offset + start).then_some(v)
+        read_at(self.file.mine(), &mut v, self.offset + start).then_some(v)
     }
 }
 
@@ -85,6 +109,19 @@ fn read_at(f: &File, buf: &mut [u8], offset: u64) -> bool {
     {
         use std::os::unix::fs::FileExt;
         f.read_exact_at(buf, offset).is_ok()
+    }
+}
+
+/// EVOVIEW_IO_LOG=<file>: each read of an archive (start s, seconds taken,
+/// offset, bytes, thread).
+fn io_log(offset: u64, bytes: usize, from: std::time::Instant) {
+    static TO: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<File>>>> = std::sync::OnceLock::new();
+    let to = TO.get_or_init(|| crate::envc::var("EVOVIEW_IO_LOG").ok().and_then(|p| File::create(p).ok()).map(|f| std::sync::Mutex::new(std::io::BufWriter::new(f))));
+    if let Some(mut f) = to.as_ref().and_then(|f| f.lock().ok()) {
+        use std::io::Write;
+        let took = from.elapsed().as_secs_f64();
+        let _ = writeln!(f, "{:.6} {took:.6} {offset} {bytes} {:?}", crate::perf::since_start() - took, std::thread::current().id());
+        let _ = f.flush();
     }
 }
 
@@ -122,7 +159,7 @@ impl Package {
                 let from = index.partition_point(|e| e.0.as_str() < q.as_str());
                 by_path.extend(index[from..].iter().take_while(|e| e.0.starts_with(&q)).cloned());
             }
-            Ok(Package { file, by_path })
+            Ok(Package { file: Handles::new(path, file), by_path })
         })
     }
 }
@@ -244,11 +281,12 @@ impl Package {
     pub fn read(&self, e: Entry) -> Vec<u8> {
         let mut v = vec![0u8; e.size as usize];
         let t = std::time::Instant::now();
-        if !read_at(&self.file, &mut v, e.offset) {
+        if !read_at(self.file.mine(), &mut v, e.offset) {
             return Vec::new();
         }
         crate::perf::add("pkg io", t.elapsed().as_secs_f64());
         crate::perf::add_bytes("pkg io", v.len() as u64);
+        io_log(e.offset, v.len(), t);
         if !e.plain {
             let t = std::time::Instant::now();
             dexor(&mut v, 0);
@@ -257,12 +295,51 @@ impl Package {
         v
     }
 
+    /// `len` bytes of the archive from `offset`, as they lie there: several
+    /// entries that are neighbours in one read (load.rs read_batch).
+    pub fn read_run(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let mut v = vec![0u8; len];
+        let t = std::time::Instant::now();
+        if !read_at(self.file.mine(), &mut v, offset) {
+            return None;
+        }
+        crate::perf::add("pkg io", t.elapsed().as_secs_f64());
+        crate::perf::add_bytes("pkg io", len as u64);
+        io_log(offset, len, t);
+        Some(v)
+    }
+
+    /// The archive from `offset`, `len` long, but only these parts of it
+    /// read; the rest is zero.
+    pub fn read_parts(&self, offset: u64, len: usize, parts: &[(usize, usize)]) -> Option<Vec<u8>> {
+        let mut v = vec![0u8; len];
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        for &(a, b) in parts {
+            if !read_at(self.file.mine(), v.get_mut(a..b)?, offset + a as u64) {
+                return None;
+            }
+            n += b - a;
+        }
+        crate::perf::add("pkg io", t.elapsed().as_secs_f64());
+        crate::perf::add_bytes("pkg io", n as u64);
+        io_log(offset, n, t);
+        Some(v)
+    }
+
+    /// An entry's bytes out of such a run, from `start` on.
+    pub fn unpack(e: Entry, start: usize, raw: &mut [u8]) {
+        if !e.plain {
+            dexor(raw, start % 8);
+        }
+    }
+
     /// A plain entry as a slice of its own (None for an encrypted one).
     pub fn plain_slice(&self, e: Entry) -> Option<PlainSlice> {
         if !e.plain {
             return None;
         }
-        Some(PlainSlice { file: self.file.try_clone().ok()?, offset: e.offset, size: e.size as u64 })
+        Some(PlainSlice { file: self.file.clone(), offset: e.offset, size: e.size as u64 })
     }
 
     /// `read`, but only bytes `start..` of a plain (unencrypted) entry are
@@ -274,11 +351,12 @@ impl Package {
         }
         let mut v = vec![0u8; e.size as usize];
         let t = std::time::Instant::now();
-        if !read_at(&self.file, &mut v[start..], e.offset + start as u64) {
+        if !read_at(self.file.mine(), &mut v[start..], e.offset + start as u64) {
             return Vec::new();
         }
         crate::perf::add("pkg io", t.elapsed().as_secs_f64());
         crate::perf::add_bytes("pkg io", (v.len() - start) as u64);
+        io_log(e.offset + start as u64, v.len() - start, t);
         v
     }
 

@@ -106,7 +106,7 @@ impl Hills {
             s.asked = Some((at, sun));
             let _ = s.ask.send((at, sun));
         }
-        let mut new = if s.held.is_none() { s.got.recv().ok() } else { None };
+        let mut new = if s.held.is_none() { crate::perf::time("first hills (wait)", || s.got.recv().ok()) } else { None };
         while let Ok(g) = s.got.try_recv() {
             new = Some(g);
         }

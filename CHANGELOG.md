@@ -2,6 +2,29 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Tracks load faster, in less memory
+
+`src/load.rs`, `src/pkg.rs`, `src/asset.rs`, `src/render.rs`, `src/track.rs`,
+`src/planting.rs`, `src/replayscene.rs`.
+
+- From a cold file cache (SATA SSD): the free roam map 101 s, now 56; the
+  Nuerburgring 36, now 29; Imola 18, now 14. Peak memory 16.8 GB, now 13.2;
+  10.8, now 8.2; 5.7, now 4.7. The loaded meshes, textures, materials, collision and
+  walls are the same byte for byte (EVOVIEW_LOAD_HASH=1 prints their hashes).
+- Every thread reads the archive through a handle of its own: Windows does
+  the reads of one handle one after the other, so eight threads were one.
+- Files are read in the order they lie on the disk, neighbours in one piece.
+- Read no more: the collision's meshes a second time (they are taken from
+  what is drawn), the coarser LODs of a mesh drawn once, and the padding of
+  small mip levels (each fills a 64 KB page). 16 GB for the free roam map,
+  now 9.
+- The collision and the driving ground are built while the textures are
+  read, the track's pipelines while its textures go up, the first plants
+  while the scene is made (the first frame waited for them, up to 8 s).
+- A track's textures and vertex data are freed one by one as the graphics
+  card has them, not all at the end.
+
+
 ### The Eifel loads faster
 
 `src/load.rs`.

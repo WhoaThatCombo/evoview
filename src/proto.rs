@@ -36,7 +36,7 @@ impl Val {
     }
 }
 
-fn varint(d: &[u8], i: &mut usize) -> Option<u64> {
+pub fn varint(d: &[u8], i: &mut usize) -> Option<u64> {
     let mut r = 0u64;
     let mut s = 0u32;
     loop {

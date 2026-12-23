@@ -165,6 +165,11 @@ fn own_srgb(car: &Car, idx: usize, slot: bool) -> bool {
     car.textures.get(idx).and_then(|t| t.srgb).unwrap_or(slot)
 }
 
+/// Is texture `idx` sampled in one colour space whoever asks (own_srgb)?
+pub(crate) fn one_space(car: &Car, idx: usize) -> bool {
+    own_srgb(car, idx, false) == own_srgb(car, idx, true)
+}
+
 fn wgpu_format(kind: &str, srgb: bool) -> wgpu::TextureFormat {
     match (kind, srgb) {
         ("bc1", true) => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
@@ -462,6 +467,13 @@ pub(crate) static FIRST_LOAD: std::sync::atomic::AtomicBool = std::sync::atomic:
 // atlases - need room in the block too)
 const STAGING_LIMIT: u64 = 96 << 20;
 
+/// The session's first scene is being uploaded: the car it is made from is
+/// dropped right after, so what is up may be freed. (EVOVIEW_STRESS's copies
+/// share one another's bytes.)
+pub(crate) fn first_load() -> bool {
+    FIRST_LOAD.load(std::sync::atomic::Ordering::Relaxed) && crate::stress::opts().is_none()
+}
+
 fn submit_staging(device: &wgpu::Device, queue: &wgpu::Queue) {
     PENDING.store(0, std::sync::atomic::Ordering::Relaxed);
     let t = std::time::Instant::now();
@@ -536,7 +548,7 @@ fn upload_texture(
 ) -> Option<wgpu::Texture> {
     let srgb = own_srgb(car, idx, srgb);
     let t = car.textures.get(idx)?;
-    let data = car.slice(Some(t.data));
+    let data = &car.slice(Some(t.data))[..];
     if data.is_empty() || t.levels.is_empty() {
         return None;
     }

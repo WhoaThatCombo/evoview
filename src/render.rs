@@ -820,6 +820,7 @@ impl GeomArena {
             std::sync::Arc::new(device.create_buffer_init(
                 &wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage }))
         };
+        let t0 = std::time::Instant::now();
         let v = buf("track vertices", bytemuck::cast_slice(&self.verts), wgpu::BufferUsages::VERTEX);
         let e = buf("track vertices (colour, uv1)", bytemuck::cast_slice(&self.extra), wgpu::BufferUsages::VERTEX);
         let i = buf("track indices", bytemuck::cast_slice(&self.idx), wgpu::BufferUsages::INDEX);
@@ -834,6 +835,7 @@ impl GeomArena {
                 Some(buf("track vertices (bones)", bytemuck::cast_slice(&self.bones), wgpu::BufferUsages::VERTEX))
             }
         };
+        crate::perf::add("scene upload: buffers", t0.elapsed().as_secs_f64());
         for &k in &self.members {
             meshes[k].vertices = v.clone();
             meshes[k].indices = i.clone();
@@ -1004,12 +1006,12 @@ fn build_scene_impl(
         let hb = crate::bench::det_bytes;
         for (i, m) in car.meshes.iter().enumerate() {
             println!("DS mesh {i} {} v{} x{} p{:016x} n{:016x} u{:016x} i{:016x} b{:016x} w{:016x} xf{:016x} {:?}", m.name, m.vertices, m.xforms.len(),
-                hb(car.slice(m.positions)), hb(car.slice(m.normals)), hb(car.slice(m.uvs)), hb(car.slice(m.indices)), hb(car.slice(m.bone_idx)), hb(car.slice(m.bone_wgt)),
+                hb(&car.slice(m.positions)), hb(&car.slice(m.normals)), hb(&car.slice(m.uvs)), hb(&car.slice(m.indices)), hb(&car.slice(m.bone_idx)), hb(&car.slice(m.bone_wgt)),
                 hb(bytemuck::cast_slice(&m.xforms)),
                 m.batches.iter().map(|b| format!("{}:{}+{}", b.material, b.start, b.count)).collect::<Vec<_>>());
         }
         for (i, t) in car.textures.iter().enumerate() {
-            println!("DS tex {i} {} {} {}x{} l{} d{:016x}", t.name, t.format, t.width, t.height, t.levels.len(), hb(car.tex_data(t)));
+            println!("DS tex {i} {} {} {}x{} l{} d{:016x}", t.name, t.format, t.width, t.height, t.levels.len(), hb(&car.tex_data(t)));
         }
         for (i, m) in car.materials.iter().enumerate() {
             let mut sl: Vec<_> = m.slots.iter().collect();
@@ -1041,12 +1043,24 @@ fn build_scene_impl(
     // (stands in for an arena mesh's buffers until its chunk is uploaded)
     let mut arena_stub: Option<std::sync::Arc<wgpu::Buffer>> = None;
 
-    for (src_i, m) in car.meshes.iter().enumerate() {
+    // each mesh's vertices as the pipelines want them, made side by side a
+    // few hundred meshes ahead of the uploads
+    struct Ready {
+        verts: Vec<f32>,
+        idx: Vec<u32>,
+        /// the track's second stream, and the first one split
+        extra: Vec<f32>,
+        v12: Vec<f32>,
+        b8: Vec<f32>,
+        lo: Vec3,
+        hi: Vec3,
+    }
+    let make_ready = |m: &crate::asset::MeshEntry| -> Option<Ready> {
         // The rim_blur meshes are the spinning-wheel stand-ins: a smeared disc
         // the game swaps in above a speed threshold. Sitting still they overlay
         // the real rims and read as damage.
         if m.name.contains("rim_blur") || m.name.contains("_belt_off") {
-            continue;
+            return None;
         }
         let pos: Vec<f32> = car.floats(m.positions);
         let nrm: Vec<f32> = car.floats(m.normals);
@@ -1059,12 +1073,9 @@ fn build_scene_impl(
         let idx: Vec<u32> = car.u32s(m.indices);
         let n = m.vertices as usize;
         if n == 0 || idx.is_empty() || pos.len() < n * 3 {
-            continue;
+            return None;
         }
-        if m.xforms.is_empty() {
-            // Instanced props live at the origin in mesh space; their
-            // translations are applied on the GPU.
-        }
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         let mut verts = vec![0f32; n * FLOATS_PER_VERTEX];
         for i in 0..n {
             let p = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
@@ -1110,6 +1121,48 @@ fn build_scene_impl(
                 verts[o + 12..o + 16].copy_from_slice(&bidx[i * 4..i * 4 + 4]);
             }
         }
+        let (mut e, mut v12, mut b8) = (Vec::new(), Vec::new(), Vec::new());
+        if m.colors.is_some() || m.uv1.is_some() {
+            let col: Vec<f32> = car.floats(m.colors);
+            let uv1: Vec<f32> = car.floats(m.uv1);
+            e = vec![0f32; n * crate::track::EXTRA_FLOATS];
+            for i in 0..n {
+                let o = i * crate::track::EXTRA_FLOATS;
+                if col.len() >= n * 4 {
+                    e[o..o + 4].copy_from_slice(&col[i * 4..i * 4 + 4]);
+                } else {
+                    e[o..o + 4].copy_from_slice(&[1.0 / 255.0; 4]);
+                }
+                if uv1.len() >= n * 2 {
+                    e[o + 4] = uv1[i * 2];
+                    e[o + 5] = uv1[i * 2 + 1];
+                }
+            }
+            if split_on && n_track > 0 {
+                v12.reserve(n * SPLIT_FLOATS);
+                b8.reserve(n * BONE_FLOATS);
+                for v in verts.chunks_exact(FLOATS_PER_VERTEX) {
+                    v12.extend_from_slice(&v[..SPLIT_FLOATS]);
+                    b8.extend_from_slice(&v[SPLIT_FLOATS..]);
+                }
+            }
+        }
+        Some(Ready { verts, idx, extra: e, v12, b8, lo, hi })
+    };
+    let pool = crate::simpool::Pool::new(std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 8));
+    let mut ready: std::collections::VecDeque<Option<Ready>> = Default::default();
+    for (src_i, m) in car.meshes.iter().enumerate() {
+        if ready.is_empty() {
+            // (64 MB of vertices at a time)
+            let mut sum = 0usize;
+            let some = car.meshes[src_i..].iter().take(512).take_while(|m| { let go = sum < 64 << 20; sum += m.vertices as usize * 104; go }).count();
+            let mut jobs: Vec<(usize, Option<Ready>)> = (src_i..src_i + some).map(|i| (i, None)).collect();
+            crate::perf::time("scene upload: vertices", || pool.for_each_mut(&mut jobs, |_, (i, r)| *r = make_ready(&car.meshes[*i])));
+            ready = jobs.into_iter().map(|j| j.1).collect();
+        }
+        let Some(Ready { verts, idx, extra: e, v12, b8, lo: l, hi: h }) = ready.pop_front().flatten() else { continue };
+        let n = m.vertices as usize;
+        (lo, hi) = (lo.min(l), hi.max(h));
         tris += (idx.len() / 3) as u32;
         stage((verts.len() + idx.len()) * 4 + m.vertices as usize * 24 + m.xforms.len().max(1) * 80);
         // One draw per material batch. A mesh with no batches is drawn whole
@@ -1135,21 +1188,6 @@ fn build_scene_impl(
         // (its `vertices` is the first split stream: see GpuMesh::split)
         let mut split_only = false;
         if m.colors.is_some() || m.uv1.is_some() {
-            let col: Vec<f32> = car.floats(m.colors);
-            let uv1: Vec<f32> = car.floats(m.uv1);
-            let mut e = vec![0f32; n * crate::track::EXTRA_FLOATS];
-            for i in 0..n {
-                let o = i * crate::track::EXTRA_FLOATS;
-                if col.len() >= n * 4 {
-                    e[o..o + 4].copy_from_slice(&col[i * 4..i * 4 + 4]);
-                } else {
-                    e[o..o + 4].copy_from_slice(&[1.0 / 255.0; 4]);
-                }
-                if uv1.len() >= n * 2 {
-                    e[o + 4] = uv1[i * 2];
-                    e[o + 5] = uv1[i * 2 + 1];
-                }
-            }
             let vbuf_of = |label: &str, f: &[f32]| std::sync::Arc::new(device.create_buffer_init(
                 &wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(f), usage: wgpu::BufferUsages::VERTEX }));
             let stub_of = |stub: &mut Option<std::sync::Arc<wgpu::Buffer>>| stub.get_or_insert_with(|| std::sync::Arc::new(
@@ -1160,15 +1198,6 @@ fn build_scene_impl(
                     mapped_at_creation: false,
                 }))).clone();
             // the two streams of the split layout
-            let (mut v12, mut b8) = (Vec::new(), Vec::new());
-            if split_on && n_track > 0 {
-                v12.reserve(n * SPLIT_FLOATS);
-                b8.reserve(n * BONE_FLOATS);
-                for v in verts.chunks_exact(FLOATS_PER_VERTEX) {
-                    v12.extend_from_slice(&v[..SPLIT_FLOATS]);
-                    b8.extend_from_slice(&v[SPLIT_FLOATS..]);
-                }
-            }
             let pure = !v12.is_empty() && draws.iter().all(|d| d.2 < n_track && !emissive(d.2));
             // free-roam traffic (traffic.rs) keeps its interleaved vertex as
             // well: the motion vectors draw it like a car (motion.rs)
@@ -1241,6 +1270,10 @@ fn build_scene_impl(
                 lo = lo.min(p);
                 hi = hi.max(p);
             }
+        }
+        if m.colors.is_some() && crate::material::first_load() {
+            // (a track mesh's vertex data was wanted here for the last time)
+            car.free(m.normals);
         }
         // car geometry is shared between identical meshes (car_geometry)
         let (vbuf, ibuf) = if in_arena {
@@ -2361,6 +2394,15 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     });
 
     // the first scene's uploads keep their staging small (material::stage)
+    // the free roam map's plants are sown while the scene is made
+    let mut sowing = car.track_env.as_ref().and_then(|e| e.collision.as_ref()?.terrain.as_ref()).and_then(|t| {
+        let (plan, ground) = (t.plan.clone()?, t.drawn.clone()?);
+        let mut p = crate::planting::Planting::new(plan.clone(), ground);
+        if let Some(td) = opts.track_drive.as_ref() {
+            p.prime(td.pos);
+        }
+        Some((p, plan))
+    });
     crate::material::FIRST_LOAD.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut materials = crate::perf::time("materials+tex upload", || {
         Materials::build(&device, &queue, &car)
@@ -3402,10 +3444,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     });
     // the free roam map's woods and grass (planting.rs)
     let mut planting = culler.as_mut().and_then(|c| {
-        let t = car.track_env.as_ref()?.collision.as_ref()?.terrain.as_ref()?;
-        let (plan, ground) = (t.plan.clone()?, t.drawn.clone()?);
+        let (p, plan) = sowing.take()?;
         c.make_room(&device, &mut meshes, 12_288, &plan);
-        Some(crate::planting::Planting::new(plan, ground))
+        Some(p)
     });
     // A lone car (no culler) sorts its opaque draws front to back.
     // EVOVIEW_NO_SORT=1 keeps load order, to compare.

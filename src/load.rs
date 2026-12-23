@@ -369,6 +369,26 @@ fn place_dump(name: &str, positions: &[u8], xforms: &[[f32; 16]]) {
     }
 }
 
+/// What only the graphics card wants of a mesh (all but its positions and
+/// indices) in one loose piece, freed once it is uploaded: normals, uvs,
+/// tangents, colours, the second UV set.
+fn vertex_piece(blob: &mut crate::asset::Blob, l: &Lod) -> [[u64; 2]; 5] {
+    let n = l.positions.len() / 12;
+    // every track mesh gets both, so the track pipeline can always bind them
+    // (white in the engine's colour / 255 units, uv1 = 0)
+    let (col, uv1) = (track_vertex_stream(&l.colors, n, 4, 1.0 / 255.0), track_vertex_stream(&l.uv1, n, 2, 0.0));
+    let parts: [&[u8]; 5] = [&l.normals, &l.uvs, &l.tangents, &col, &uv1];
+    let mut data = Vec::with_capacity(parts.iter().map(|p| p.len().next_multiple_of(4)).sum());
+    let mut at = [[0u64; 2]; 5];
+    for (p, a) in parts.iter().zip(at.iter_mut()) {
+        *a = [data.len() as u64, p.len() as u64];
+        data.extend_from_slice(p);
+        data.resize(data.len().next_multiple_of(4), 0);
+    }
+    let [off, _] = blob.add_loose(data);
+    at.map(|[a, n]| [off + a, n])
+}
+
 fn instanced_entry(
     blob: &mut crate::asset::Blob,
     name: String,
@@ -376,14 +396,15 @@ fn instanced_entry(
     xforms: Vec<[f32; 16]>,
     lod: Option<[f32; 2]>,
 ) -> MeshEntry {
+    let [normals, uvs, tangents, colors, uv1] = vertex_piece(blob, l);
     MeshEntry {
         name,
         vertices: (l.positions.len() / 12) as u32,
         batches: l.batches.clone(),
         positions: Some(blob_add(blob, &l.positions)),
-        normals: Some(blob_add(blob, &l.normals)),
-        uvs: Some(blob_add(blob, &l.uvs)),
-        tangents: Some(blob_add(blob, &l.tangents)),
+        normals: Some(normals),
+        uvs: Some(uvs),
+        tangents: Some(tangents),
         // only an animated prop keeps its skin (track_anim_skin); the rest
         // draw rigid as before
         // (a rigid one: its far UV sets in their place, track.wgsl far_uvs)
@@ -396,8 +417,8 @@ fn instanced_entry(
         lod_fade: [0.0; 4],
         shadow_mesh: None,
         // the track pipeline's second vertex stream, for every LOD level
-        colors: Some(blob_add(blob, &track_vertex_stream(&l.colors, (l.positions.len() / 12) as usize, 4, 1.0 / 255.0))),
-        uv1: Some(blob_add(blob, &track_vertex_stream(&l.uv1, (l.positions.len() / 12) as usize, 2, 0.0))),
+        colors: Some(colors),
+        uv1: Some(uv1),
     }
 }
 
@@ -584,6 +605,31 @@ pub fn read_mesh_out(d: &[u8]) -> (f32, f32) {
     (out, dlo)
 }
 
+/// Where the first LOD (MeshData f5) ends in a mesh file that begins with
+/// `d`; None when that cannot be told from these bytes.
+fn first_lod_end(d: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    loop {
+        let key = crate::proto::varint(d, &mut i)?;
+        match key & 7 {
+            0 => { crate::proto::varint(d, &mut i)?; }
+            1 => i += 8,
+            5 => i += 4,
+            2 => {
+                let n = crate::proto::varint(d, &mut i)? as usize;
+                i = i.checked_add(n)?;
+                if key >> 3 == 5 {
+                    return Some(i);
+                }
+            }
+            _ => return None,
+        }
+        if i >= d.len() {
+            return None;
+        }
+    }
+}
+
 /// MeshData f10 forceShadowLod
 pub fn read_force_shadow_lod(d: &[u8]) -> bool {
     let mut f = false;
@@ -630,13 +676,10 @@ fn far_uvs(uv2: &[u8], uv3: &[u8], l: &Lod) -> Vec<u8> {
     (0..n).flat_map(|i| of(uv2, i).into_iter().chain(of(uv3, i))).collect()
 }
 
-/// Drop a track mesh's third and fourth UV set (32 bytes a vertex in video
-/// memory) unless one of its materials reads them. `known`: by material.
-fn keep_far_uvs(vfs: &mut Vfs, known: &mut HashMap<String, bool>, l: &mut Lod) {
-    if l.far_uvs.is_empty() {
-        return;
-    }
-    let read = l.batches.iter().any(|b| {
+/// Does one of a track mesh's materials read its third or fourth UV set?
+/// (They are 32 bytes a vertex in video memory.) `known`: by material.
+fn wants_far_uvs(vfs: &mut Vfs, known: &mut HashMap<String, bool>, batches: &[Batch]) -> bool {
+    batches.iter().any(|b| {
         if let Some(k) = known.get(&b.material) {
             return *k;
         }
@@ -644,10 +687,7 @@ fn keep_far_uvs(vfs: &mut Vfs, known: &mut HashMap<String, bool>, l: &mut Lod) {
         let k = read_material_vfs(vfs, &bytes, &base_of(&b.material)).is_some_and(|m| reads_far_uvs(&m));
         known.insert(b.material.clone(), k);
         k
-    });
-    if !read {
-        l.far_uvs = Vec::new();
-    }
+    })
 }
 
 fn reads_far_uvs(m: &Mat) -> bool {
@@ -848,6 +888,10 @@ pub(crate) fn read_texture_pub(hdr: &[u8], raw: &[u8]) -> Option<Tex> {
     read_texture(hdr, raw)
 }
 
+/// Build the driving ground with the collision (build_race sets it: a replay
+/// needs none).
+pub static WANT_GROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Extra top mips dropped from a CAR's textures while it loads (replayscene
 /// sets it for the opponents: dozens of liveries at full size filled a 12 GB
 /// card, and every pass slowed ~10x once it paged).
@@ -1019,7 +1063,11 @@ pub(crate) fn mips_key(key: &str) -> String {
 
 /// `skip_mips` drops the largest levels (1 = start at half-res).
 fn read_texture_lod(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex> {
-    crate::perf::time("texture decode", || read_texture_lod_inner(hdr, raw, skip_mips))
+    read_texture_tail(hdr, raw, 0, skip_mips)
+}
+
+fn read_texture_tail(hdr: &[u8], raw: &[u8], base: usize, skip_mips: u32) -> Option<Tex> {
+    crate::perf::time("texture decode", || read_texture_lod_inner(hdr, raw, base, skip_mips))
 }
 
 /// How many leading bytes of a `.texturemips` of `len` bytes
@@ -1060,7 +1108,46 @@ fn mips_skip_bytes(hdr: &[u8], len: usize, skip_mips: u32) -> usize {
     (0..skip).map(pages_of).sum::<usize>() * PAGE
 }
 
-fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex> {
+/// What `read_texture_tail` reads of a `.texturemips` of `len` bytes from byte
+/// `base` on: ranges counted from there, those nearer than RUN_GAP joined.
+/// Empty: all of it (or no telling).
+fn mips_parts(hdr: &[u8], len: usize, skip_mips: u32, base: usize) -> Vec<(usize, usize)> {
+    let (mut w, mut h, mut mips, mut fmt) = (0u64, 0u64, 1u64, 0u64);
+    fields(hdr, 0, hdr.len(), |f, v| if let Val::Varint(n) = v {
+        match f { 1 => w = n, 2 => h = n, 3 => mips = n, 4 => fmt = n, _ => {} }
+    });
+    let Some((kind, bpp, tw, th)) = format_of(fmt) else { return Vec::new() };
+    if !sane_dims(w, h, mips) || (skip_mips == AUTO_MIP) {
+        return Vec::new();
+    }
+    let block: u32 = if matches!(kind, "bc1" | "bc4" | "bc7" | "bc6h" | "bc3" | "bc5") { 4 } else { 1 };
+    let trb = row_bytes(kind, tw, bpp);
+    let (mut out, mut off): (Vec<(usize, usize)>, usize) = (Vec::new(), 0);
+    for m in 0..mips as u32 {
+        let (mw, mh) = (((w as u32) >> m).max(1), ((h as u32) >> m).max(1));
+        for r in 0..mh.div_ceil(th).max(1) {
+            for c in 0..mw.div_ceil(tw).max(1) {
+                if off >= base {
+                    let rows = th.min(mh - r * th).div_ceil(block).max(1) as usize;
+                    let end = off + ((rows - 1) * trb + row_bytes(kind, tw.min(mw - c * tw), bpp)).min(PAGE);
+                    match out.last_mut() {
+                        Some(l) if off - base <= l.1 + RUN_GAP as usize => l.1 = end - base,
+                        _ => out.push((off - base, end - base)),
+                    }
+                }
+                off += PAGE;
+            }
+        }
+    }
+    // (a file that does not hold the whole chain: read_texture_tail finds out
+    // what it holds)
+    if off != len { Vec::new() } else { out }
+}
+
+/// `raw`: the `.texturemips` without its first `base` bytes, which lie in
+/// levels that are skipped (mips_skip_bytes).
+fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], base: usize, skip_mips: u32) -> Option<Tex> {
+    let stored = raw.len() + base;
     let (mut w, mut h, mut mips, mut fmt) = (0u64, 0u64, 1u64, 0u64);
     fields(hdr, 0, hdr.len(), |f, v| {
         if let Val::Varint(n) = v {
@@ -1104,13 +1191,13 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex>
     let mut first = 0u32;
     {
         let mut tail: usize = (0..mips as u32).map(pages_of).sum::<usize>() * PAGE;
-        if raw.len() < tail {
+        if stored < tail {
             let mut m = 0u32;
-            while m + 1 < mips as u32 && tail > raw.len() {
+            while m + 1 < mips as u32 && tail > stored {
                 tail -= pages_of(m) * PAGE;
                 m += 1;
             }
-            if tail == raw.len() {
+            if tail == stored {
                 first = m;
             }
         }
@@ -1123,7 +1210,7 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex>
         let (mut off, mut n) = (0usize, 0usize);
         for m in first..mips as u32 {
             let pages = pages_of(m);
-            if off + pages * PAGE > raw.len() {
+            if off + pages * PAGE > stored {
                 break;
             }
             if m >= skip {
@@ -1145,7 +1232,7 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex>
         let cols = mw.div_ceil(tw).max(1) as usize;
         let rows = mh.div_ceil(th).max(1) as usize;
         let pages = cols * rows;
-        if off + pages * PAGE > raw.len() {
+        if off + pages * PAGE > stored {
             break;
         }
         if m < skip {
@@ -1165,10 +1252,10 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], skip_mips: u32) -> Option<Tex>
                 for y in 0..keep_h {
                     let src = page + y * trb;
                     let dst = (r * (th / block) as usize + y) * rb + c * trb;
-                    if dst + keep_w > need || src + keep_w > raw.len() {
+                    if dst + keep_w > need || src + keep_w > stored {
                         break;
                     }
-                    level[dst..dst + keep_w].copy_from_slice(&raw[src..src + keep_w]);
+                    level[dst..dst + keep_w].copy_from_slice(&raw[src - base..src - base + keep_w]);
                 }
             }
         }
@@ -1902,6 +1989,11 @@ enum Src {
 /// ⚠ Extracting a car folder just to view it costs 200-800 MB per car. Reading
 /// the archive in place means nothing is written to disk at all - so this
 /// exists to keep both paths identical to everything above it.
+/// Neighbours in an archive are read in one piece over a gap this small, up
+/// to a piece this long.
+const RUN_GAP: u64 = 32 << 10;
+const RUN_MAX: u64 = 8 << 20;
+
 pub struct Vfs {
     pkg: Option<crate::pkg::Package>,
     /// packages layered underneath (the base game, for a mod car)
@@ -2183,34 +2275,113 @@ impl Vfs {
     /// `f` of each file's bytes, in order, read and worked by several
     /// threads. For files read once: what is `keep`-kept is not added to.
     fn read_par<T: Send>(&self, keys: &[String], f: impl Fn(&[u8]) -> T + Sync) -> Vec<T> {
-        let one = |key: &String| {
-            if let Some(b) = self.kept_files.get(key) {
-                return f(b);
-            }
-            let t = std::time::Instant::now();
-            let mut r = self.read_inner(key);
-            perturb_hooks(key, &mut r);
-            crate::perf::add("file read", t.elapsed().as_secs_f64());
-            f(&r)
-        };
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 6).min(keys.len());
-        if threads < 2 {
-            return keys.iter().map(one).collect();
-        }
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let mut got: Vec<(usize, T)> = std::thread::scope(|sc| {
-            let ws: Vec<_> = (0..threads).map(|_| sc.spawn(|| {
-                let mut out = Vec::new();
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(k) = keys.get(i) else { break out };
-                    out.push((i, one(k)));
+        let from: Vec<(&str, usize, usize)> = keys.iter().map(|k| (k.as_str(), 0, usize::MAX)).collect();
+        let mut got: Vec<Option<T>> = keys.iter().map(|_| None).collect();
+        self.read_batch(&from, |i, b| (i, f(b)), |(i, t)| got[i] = Some(t));
+        // (a failed read is an empty file, as `read_inner` has it)
+        got.into_iter().map(|t| t.unwrap_or_else(|| f(&[]))).collect()
+    }
+
+    /// Read files, each from one byte of it to another (or its end), and give the bytes of each to
+    /// `work` (on the threads that read) and its result to `done` (here, as
+    /// they come). In the order they lie on the disk, neighbours in one
+    /// read: that is what a SATA disk is fast at.
+    fn read_batch<T: Send>(&self, files: &[(&str, usize, usize)], work: impl Fn(usize, &[u8]) -> T + Sync, done: impl FnMut(T)) {
+        self.read_batch_parts(files, &[], work, done)
+    }
+
+    /// `read_batch`, but of a file with `parts` (counted from its first byte
+    /// asked for) only those are read, the rest is zero.
+    fn read_batch_parts<T: Send>(&self, files: &[(&str, usize, usize)], parts: &[Vec<(usize, usize)>], work: impl Fn(usize, &[u8]) -> T + Sync, mut done: impl FnMut(T)) {
+        let in_parts = |i: usize| parts.get(i).is_some_and(|p| !p.is_empty());
+        // (archive, offset, end, file); a file that is not in an archive: a
+        // run of its own
+        let mut at: Vec<(usize, u64, u64, usize)> = Vec::with_capacity(files.len());
+        let hooked = ["EVOVIEW_PERTURB", "EVOVIEW_READ_DUMP"].iter().any(|v| crate::envc::var_os(v).is_some());
+        for (i, (key, start, end)) in files.iter().enumerate() {
+            at.push(match self.entries.get(*key) {
+                Some(Src::Pkg(e, owner)) if !hooked && !self.kept_files.contains_key(*key) => {
+                    let end = (*end).min(e.size as usize);
+                    let start = (*start).min(end);
+                    (*owner, e.offset + start as u64, e.offset + end as u64, i)
                 }
-            })).collect();
-            ws.into_iter().flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+                _ => (usize::MAX, i as u64 * RUN_MAX, i as u64 * RUN_MAX, i),
+            });
+        }
+        at.sort_unstable();
+        let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+        for (k, f) in at.iter().enumerate() {
+            match runs.last_mut() {
+                Some(r) if f.0 != usize::MAX && !in_parts(f.3) && !in_parts(at[r.start].3) && at[r.start].0 == f.0 && f.1 <= at[k - 1].2 + RUN_GAP && f.2 - at[r.start].1 <= RUN_MAX => r.end = k + 1,
+                _ => runs.push(k..k + 1),
+            }
+        }
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, if parts.is_empty() { 8 } else { 12 }).min(runs.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (at, runs, next, work) = (&at, &runs, &next, &work);
+        std::thread::scope(|sc| {
+            // (a short queue: finished work waits for `done`, not in memory)
+            let (tell, got) = std::sync::mpsc::sync_channel::<T>(16);
+            for _ in 0..threads {
+                let tell = tell.clone();
+                sc.spawn(move || {
+                    while let Some(r) = runs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let fs = &at[r.clone()];
+                        let t = std::time::Instant::now();
+                        let (key, start, end) = files[fs[0].3];
+                        if fs[0].0 == usize::MAX {
+                            let b = self.whole(key);
+                            crate::perf::add("file read", t.elapsed().as_secs_f64());
+                            let _ = tell.send(work(fs[0].3, b.get(start..end.min(b.len())).unwrap_or(&[])));
+                            continue;
+                        }
+                        let (from, to) = (fs[0].1, fs.iter().map(|f| f.2).max().unwrap_or(0));
+                        let pkg = if fs[0].0 == 0 { self.pkg.as_ref() } else { self.extra.get(fs[0].0 - 1) };
+                        let mut run = pkg.and_then(|p| match parts.get(fs[0].3).filter(|p| !p.is_empty()) {
+                            Some(q) => p.read_parts(from, (to - from) as usize, q),
+                            None => p.read_run(from, (to - from) as usize),
+                        }).unwrap_or_default();
+                        crate::perf::add("file read", t.elapsed().as_secs_f64());
+                        for f in fs {
+                            let (key, start, _) = files[f.3];
+                            if files[f.3].2 > 4096 {
+                                self.note_read(key, f.2 - f.1);
+                            }
+                            let b = run.get_mut((f.1 - from) as usize..(f.2 - from) as usize).unwrap_or(&mut []);
+                            if let Some(Src::Pkg(e, _)) = self.entries.get(key) {
+                                crate::pkg::Package::unpack(*e, start, b);
+                            }
+                            let _ = tell.send(work(f.3, b));
+                        }
+                    }
+                });
+            }
+            drop(tell);
+            for t in got {
+                done(t);
+            }
         });
-        got.sort_by_key(|g| g.0);
-        got.into_iter().map(|g| g.1).collect()
+    }
+
+    /// Where the first LOD of each mesh file ends: a mesh drawn once is drawn
+    /// by that one, and the coarser ones after it are a third of its file.
+    fn first_lods<'a>(&self, keys: &'a [String]) -> Vec<(&'a str, usize, usize)> {
+        let mut out: Vec<(&str, usize, usize)> = keys.iter().map(|k| (k.as_str(), 0, usize::MAX)).collect();
+        // (a small file is read sooner than looked into)
+        let big: Vec<usize> = (0..keys.len()).filter(|&i| matches!(self.entries.get(&keys[i]), Some(Src::Pkg(e, _)) if e.size > 256 << 10)).collect();
+        let heads: Vec<(&str, usize, usize)> = big.iter().map(|&i| (keys[i].as_str(), 0, 4096)).collect();
+        self.read_batch(&heads, |i, b| (i, first_lod_end(b)), |(i, end)| if let Some(end) = end { out[big[i]].2 = end });
+        out
+    }
+
+    /// A file's bytes: the copy kept, or read (`read_raw` that keeps nothing).
+    fn whole(&self, key: &str) -> Vec<u8> {
+        if let Some(b) = self.kept_files.get(key) {
+            return b.clone();
+        }
+        let mut r = self.read_inner(key);
+        perturb_hooks(key, &mut r);
+        r
     }
 
     /// The file's size as stored (0: none).
@@ -2223,33 +2394,39 @@ impl Vfs {
         }
     }
 
-    fn read_inner(&self, key: &str) -> Vec<u8> {
+    /// Remember that a file was read, and count its bytes by kind
+    /// (EVOVIEW_IO_BY_EXT).
+    fn note_read(&self, key: &str, bytes: u64) {
         if let Ok(mut r) = self.reads.lock() {
             r.insert(key.to_string());
         }
         if crate::envc::var_os("EVOVIEW_IO_BY_EXT").is_some() {
-            if let Some(Src::Pkg(e, _)) = self.entries.get(key) {
+            if let Some(Src::Pkg(..)) = self.entries.get(key) {
                 let ext = key.rsplit('.').next().unwrap_or("");
                 let name: &'static str = match ext {
                     "texturemips" => "io: texturemips", "texture" => "io: texture", "mesh" => "io: mesh",
                     "scene" => "io: scene", "material" => "io: material", "bank" => "io: bank",
                     "animation" | "anim" => "io: animation", _ => "io: other",
                 };
-                crate::perf::add_bytes(name, e.size as u64);
+                crate::perf::add_bytes(name, bytes);
                 static SEEN: std::sync::Mutex<Option<HashMap<String, (u32, u64)>>> = std::sync::Mutex::new(None);
                 if let Ok(mut g) = SEEN.lock() {
                     let m = g.get_or_insert_with(HashMap::new);
-                    let x = m.entry(key.to_string()).or_insert((0, e.size as u64));
+                    let x = m.entry(key.to_string()).or_insert((0, bytes));
                     x.0 += 1;
                     if x.0 >= 2 {
-                        crate::perf::add_bytes("io: re-read", e.size as u64);
-                        if x.0 == 2 && e.size > 8 << 20 {
-                            eprintln!("IOREREAD {key} {:.1} MB", e.size as f64 / 1048576.0);
+                        crate::perf::add_bytes("io: re-read", bytes);
+                        if x.0 == 2 && bytes > 8 << 20 {
+                            eprintln!("IOREREAD {key} {:.1} MB", bytes as f64 / 1048576.0);
                         }
                     }
                 }
             }
         }
+    }
+
+    fn read_inner(&self, key: &str) -> Vec<u8> {
+        self.note_read(key, match self.entries.get(key) { Some(Src::Pkg(e, _)) => e.size as u64, _ => 0 });
         match self.entries.get(key) {
             Some(Src::File(p)) => std::fs::read(p).unwrap_or_default(),
             Some(Src::Bytes(b)) => b.to_vec(),
@@ -2444,65 +2621,50 @@ impl Vfs {
             return 0;
         }
         let t0 = std::time::Instant::now();
-        let threads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get() / 2)
-            .clamp(1, 6)
-            .min(keys.len());
         // AUTO_MIP: every map's skip decided here, in sorted-key order, from
         // its header - in the workers the 4K budget went to whichever
         // textures were scheduled first, different every run
-        let auto: Vec<(Vec<u8>, u32)> = if skip_mips == AUTO_MIP {
-            let hdrs: Vec<Vec<u8>> = keys.iter().map(|k| self.read_inner(k)).collect();
+        let whole: Vec<(&str, usize, usize)> = keys.iter().map(|k| (k.as_str(), 0, usize::MAX)).collect();
+        let mut hdrs: Vec<Vec<u8>> = vec![Vec::new(); keys.len()];
+        self.read_batch(&whole, |i, b| (i, b.to_vec()), |(i, b)| hdrs[i] = b);
+        let skips: Vec<u32> = if skip_mips == AUTO_MIP {
             // with a VRAM budget (and no EVOVIEW_TEX_LOD): every map at full
             // size, the biggest giving up top levels until they all fit
-            let plan = match self.tex_budget {
-                Some(b) if crate::envc::var_os("EVOVIEW_TEX_LOD").is_none() => Some(plan_track_mips(&hdrs, b)),
-                _ => None,
-            };
-            hdrs.into_iter().enumerate().map(|(i, hdr)| {
-                let s = match &plan {
-                    Some(p) => {
-                        self.planned.insert(keys[i].clone(), p[i]);
-                        p[i]
-                    }
-                    None => concrete_skip(&hdr, AUTO_MIP),
-                };
-                (hdr, s)
-            }).collect()
+            match self.tex_budget {
+                Some(b) if crate::envc::var_os("EVOVIEW_TEX_LOD").is_none() => {
+                    let p = plan_track_mips(&hdrs, b);
+                    self.planned.extend(keys.iter().map(|k| k.to_string()).zip(p.iter().copied()));
+                    p
+                }
+                _ => hdrs.iter().map(|h| concrete_skip(h, AUTO_MIP)).collect(),
+            }
         } else {
-            Vec::new()
+            vec![skip_mips; keys.len()]
         };
-        let auto = &auto;
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let me: &Vfs = self;
-        let results: Vec<(String, Tex)> = std::thread::scope(|sc| {
-            let workers: Vec<_> = (0..threads)
-                .map(|_| {
-                    sc.spawn(|| {
-                        let mut out = Vec::new();
-                        loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(k) = keys.get(i) else { break };
-                            let (hdr, s) = match auto.get(i) {
-                                Some((h, s)) => (h.clone(), *s),
-                                None => (me.read_inner(k), skip_mips),
-                            };
-                            let mips = me.read_mips(&hdr, &mips_key(k), s);
-                            if let Some(t) = read_texture_lod(&hdr, &mips, s) {
-                                out.push(((*k).clone(), t));
-                            }
-                        }
-                        out
-                    })
-                })
-                .collect();
-            workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
+        // the levels kept only: the skipped ones are the front of the file,
+        // and most of its bytes
+        let names: Vec<String> = keys.iter().map(|k| mips_key(k)).collect();
+        let files: Vec<(&str, usize, usize)> = names.iter().enumerate().map(|(i, k)| {
+            let from = match self.entries.get(k) {
+                Some(Src::Pkg(e, _)) if e.plain => mips_skip_bytes(&hdrs[i], e.size as usize, skips[i]),
+                _ => 0,
+            };
+            (k.as_str(), from, usize::MAX)
+        }).collect();
+        let (mut total, mut got) = (0usize, Vec::with_capacity(keys.len()));
+        // and of those only what is used: a level smaller than a page still
+        // fills one, so most of a small texture's file is padding
+        let parts: Vec<Vec<(usize, usize)>> = names.iter().enumerate().map(|(i, k)| match self.entries.get(k) {
+            Some(Src::Pkg(e, _)) if e.plain => mips_parts(&hdrs[i], e.size as usize, skips[i], files[i].1),
+            _ => Vec::new(),
+        }).collect();
+        self.read_batch_parts(&files, &parts, |i, b| (i, read_texture_tail(&hdrs[i], b, files[i].1, skips[i])), |(i, t)| {
+            if let Some(t) = t {
+                total += t.data.len();
+                got.push(((keys[i].clone(), skip_mips), t));
+            }
         });
-        let mut total = 0usize;
-        for (k, t) in results {
-            total += t.data.len();
-            self.decoded.insert((k, skip_mips), t);
-        }
+        self.decoded.extend(got);
         crate::perf::add("texture prefetch (wall)", t0.elapsed().as_secs_f64());
         total
     }
@@ -3014,14 +3176,70 @@ fn build_track_anim(vfs: &mut Vfs, meshes: &[MeshEntry], list: Vec<(usize, Vec<B
     (!out.meshes.is_empty()).then_some(out)
 }
 
-fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_insts: &[(SceneInst, bool)])
+/// An instanced mesh's file, decoded (load_track_opts).
+struct SetFile {
+    lods: Vec<(f32, Lod)>,
+    /// MeshData lodOut, ditheredLodOut
+    out: (f32, f32),
+    force_shadow: bool,
+}
+
+/// A mesh file's first LOD, for the collision: where the drawn mesh's
+/// positions and indices lie in the track's blob, or read for this alone.
+enum Geo {
+    Blob([u64; 2], [u64; 2]),
+    Own(Vec<u8>, Vec<u32>),
+}
+
+impl Geo {
+    fn of<'a>(&'a self, blob: &'a crate::asset::Blob) -> (std::borrow::Cow<'a, [[f32; 3]]>, std::borrow::Cow<'a, [u32]>) {
+        fn cast<T: bytemuck::AnyBitPattern + bytemuck::NoUninit>(b: &[u8]) -> std::borrow::Cow<'_, [T]> {
+            let b = &b[..b.len() / std::mem::size_of::<T>() * std::mem::size_of::<T>()];
+            match bytemuck::try_cast_slice(b) {
+                Ok(s) => s.into(),
+                Err(_) => b.chunks_exact(std::mem::size_of::<T>()).map(bytemuck::pod_read_unaligned).collect::<Vec<T>>().into(),
+            }
+        }
+        match self {
+            Geo::Blob(p, i) => (cast(blob.slice(p[0], p[1])), cast(blob.slice(i[0], i[1]))),
+            Geo::Own(p, i) => (cast(p), i.as_slice().into()),
+        }
+    }
+}
+
+/// The collision's meshes that are not drawn (or were left out), read into
+/// `geo` beside those the drawing passes put there.
+fn collision_meshes(vfs: &Vfs, colliders: &[(SceneInst, String, bool)], wall_insts: &[(SceneInst, bool)], geo: &mut HashMap<String, Geo>) {
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    let (mut paths, mut keys) = (Vec::new(), Vec::new());
+    // (placements of one mesh come in runs)
+    let mut last = "";
+    for path in colliders.iter().map(|c| c.0.path.as_str()).chain(wall_insts.iter().map(|w| w.0.path.as_str())) {
+        if path == last {
+            continue;
+        }
+        last = path;
+        let low = path.to_lowercase();
+        if !geo.contains_key(&low) && seen.insert(low.clone()) {
+            if let Some(k) = vfs.find(path, None) {
+                paths.push(low);
+                keys.push(k);
+            }
+        }
+    }
+    let files = vfs.first_lods(&keys);
+    vfs.read_batch(&files, |i, b| (i, read_mesh(b)), |(i, lod)| if let Some(l) = lod {
+        geo.insert(paths[i].clone(), Geo::Own(l.positions, l.indices));
+    });
+}
+
+fn build_collision(blob: &crate::asset::Blob, geo: &HashMap<String, Geo>, colliders: &[(SceneInst, String, bool)], wall_insts: &[(SceneInst, bool)])
         -> Option<crate::track::Collision> {
     if colliders.is_empty() {
         return None;
     }
     let t0 = std::time::Instant::now();
     let mut c = crate::track::Collision::default();
-    let mut cache: HashMap<String, Option<(Vec<[f32; 3]>, Vec<u32>)>> = HashMap::new();
     // EVOVIEW_WALL_SRC="x,z": which collider / instance made the walls near a point
     let mut tri_src: Vec<(usize, usize, String)> = Vec::new();
     let wall_src: Option<(f32, f32)> = crate::envc::var("EVOVIEW_WALL_SRC").ok().and_then(|v| { let (a, b) = v.split_once(',')?; Some((a.trim().parse().ok()?, b.trim().parse().ok()?)) });
@@ -3039,29 +3257,10 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
             }
         }
     };
-    // their meshes, read side by side
-    let (mut paths, mut keys) = (Vec::new(), Vec::new());
-    for (inst, _, _) in colliders {
-        let low = inst.path.to_lowercase();
-        if !cache.contains_key(&low) {
-            if let Some(k) = vfs.find(&inst.path, None) {
-                paths.push(low.clone());
-                keys.push(k);
-            }
-            cache.insert(low, None);
-        }
-    }
-    let read = vfs.read_par(&keys, |bytes| {
-        let lod = read_mesh(bytes)?;
-        let p: Vec<[f32; 3]> = lod.positions.chunks_exact(12)
-            .map(|q| std::array::from_fn(|i| f32::from_le_bytes(q[i * 4..i * 4 + 4].try_into().unwrap())))
-            .collect();
-        (!p.is_empty() && lod.indices.len() >= 3).then_some((p, lod.indices))
-    });
-    cache.extend(paths.into_iter().zip(read));
     for (inst, surf, hidden) in colliders {
-        let Some((pos, idx)) = cache.get(&inst.path.to_lowercase()).and_then(|m| m.as_ref()) else {
-            if failed.insert(inst.path.to_lowercase()) {
+        let low = inst.path.to_lowercase();
+        let Some((pos, idx)) = geo.get(&low).map(|g| g.of(blob)).filter(|(p, i)| !p.is_empty() && i.len() >= 3) else {
+            if failed.insert(low) {
                 println!("collision: collider mesh {} did not load", inst.path);
             }
             continue;
@@ -3075,7 +3274,7 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
         } as u16;
         let m = inst_matrix(inst);
         let base = c.verts.len() as u32;
-        for p in pos {
+        for p in pos.iter() {
             c.verts.push([
                 m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
                 m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
@@ -3202,14 +3401,10 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
     let n_static_walls = c.walls.len();
     for (inst, hidden) in wall_insts {
         let bb = boxes.entry(inst.path.to_lowercase()).or_insert_with(|| {
-            let k = vfs.find(&inst.path, None)?;
-            let lod = read_mesh(&vfs.read(&k))?;
+            let (vs, _) = geo.get(&inst.path.to_lowercase())?.of(blob);
             // the footprint is what a car can hit: the vertices in the bottom
             // 1.2 m (a tree's trunk, not its 10 m crown - the crown's box
             // reached over Imola's track edge); the height stays the full one
-            let vs: Vec<[f32; 3]> = lod.positions.chunks_exact(12)
-                .map(|q| std::array::from_fn(|i| f32::from_le_bytes(q[i * 4..i * 4 + 4].try_into().unwrap())))
-                .collect();
             let y0 = vs.iter().map(|v| v[1]).fold(f32::MAX, f32::min);
             // ⚠ a tree's lowest leaves and a person's arms reach into the
             // bottom 1.2 m too: Imola's beech_7 measured 4.8 x 5.9 m there
@@ -3221,7 +3416,7 @@ fn build_collision(vfs: &mut Vfs, colliders: &[(SceneInst, String, bool)], wall_
             let band = if (lpath.contains("/vegetation/") || lpath.contains("/characters/"))
                 && crate::envc::var("EVOVIEW_TRUNK_WALLS").as_deref() != Ok("0") { 0.3 } else { 1.2 };
             let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-            for v in &vs {
+            for v in vs.iter() {
                 hi[1] = hi[1].max(v[1]);
                 lo[1] = lo[1].min(v[1]);
                 if v[1] <= y0 + band {
@@ -4008,7 +4203,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
 
     let add = |blob: &mut crate::asset::Blob, data: &[u8]| -> [u64; 2] { blob.add(data) };
     // a decoded texture: its buffer moves into the blob
-    let add_tex = |blob: &mut crate::asset::Blob, data: Vec<u8>| -> [u64; 2] { blob.add_owned(data) };
+    let add_tex = |blob: &mut crate::asset::Blob, data: Vec<u8>| -> [u64; 2] { blob.add_loose(data) };
 
     let scene_too_heavy = |key: &str, sz: u64| -> bool {
         let low = key.to_lowercase();
@@ -4338,30 +4533,32 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         }
         todo.push((path, key));
     }
-    // read and decoded side by side, ~128 MB of files at a time, and put
-    // into the blob in order
+    // read and decoded side by side in the order they lie on the disk, and
+    // put into the blob as they come; the meshes keep their own order
     let mut far_known: HashMap<String, bool> = HashMap::new();
-    let mut ready: std::collections::VecDeque<Option<Lod>> = Default::default();
-    for at in 0..todo.len() {
+    let mut placed: Vec<Option<MeshEntry>> = todo.iter().map(|_| None).collect();
+    let mut far: Vec<(usize, Vec<u8>)> = Vec::new();
+    // where each mesh file's first LOD went, for the collision
+    let mut geo: HashMap<String, Geo> = HashMap::new();
+    let keys: Vec<String> = todo.iter().map(|t| t.1.clone()).collect();
+    let solid: std::collections::HashSet<&str> = colliders.iter().map(|c| c.0.path.as_str()).collect();
+    let files = vfs.first_lods(&keys);
+    vfs.read_batch(&files, |i, b| (i, read_mesh(b)), |(at, lod)| {
         let (path, key) = (todo[at].0, &todo[at].1);
-        if ready.is_empty() {
-            let mut sum = 0u64;
-            let some: Vec<String> = todo[at..].iter().map(|t| t.1.clone())
-                .take_while(|k| { sum += vfs.size_of(k); sum <= 128 << 20 }).collect();
-            let some = if some.is_empty() { vec![key.clone()] } else { some };
-            ready = vfs.read_par(&some, read_mesh).into();
-        }
-        let Some(mut lod) = ready.pop_front().flatten() else { continue };
-        keep_far_uvs(vfs, &mut far_known, &mut lod);
+        let Some(mut lod) = lod else { return };
         let dbg = crate::envc::var("EVOVIEW_MESH_LOG").is_ok();
         if lod.positions.is_empty() || lod.indices.is_empty() {
             if dbg { println!("MESHSKIP empty {path}"); }
-            continue;
+            return;
         }
         lod.batches.retain(|b| !material_is_helper(&b.material));
         if lod.batches.is_empty() || lod_is_helper(&lod) {
             if dbg { println!("MESHSKIP helper {path}"); }
-            continue;
+            // (not drawn, but it may be what the cars drive on)
+            if solid.contains(path.as_str()) {
+                geo.insert(path.to_lowercase(), Geo::Own(lod.positions, lod.indices));
+            }
+            return;
         }
         if dbg { println!("MESHOK {} tris={} span={:.0} {path}",
                           lod.batches.len(), lod.indices.len() / 3,
@@ -4394,16 +4591,17 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             println!("WHERE {:.1} {:.1} {:.1} size {:.0} x{} {} {}", c.x, c.y, c.z, (hi - lo).length(), xforms.len().max(1), base_of(&key), mats.join(","));
         }
         place_dump(&key, &lod.positions, &xforms);
-        meshes.push(MeshEntry {
+        let [normals, uvs, tangents, colors, uv1] = vertex_piece(&mut blob, &lod);
+        let entry = MeshEntry {
             name: base_of(&key),
             vertices: verts as u32,
             batches: lod.batches.clone(),
             positions: Some(add(&mut blob, &lod.positions)),
-            normals: Some(add(&mut blob, &lod.normals)),
-            uvs: Some(add(&mut blob, &lod.uvs)),
-            tangents: Some(add(&mut blob, &lod.tangents)),
-            // (the far UV sets, in the bones' place: track.wgsl far_uvs)
-            bone_idx: (!lod.far_uvs.is_empty()).then(|| add(&mut blob, &lod.far_uvs)),
+            normals: Some(normals),
+            uvs: Some(uvs),
+            tangents: Some(tangents),
+            // (added once their materials are known)
+            bone_idx: None,
             bone_wgt: None,
             indices: Some(add(&mut blob, bytemuck::cast_slice(&lod.indices))),
             xforms,
@@ -4411,12 +4609,24 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             lod: None,
             lod_fade: [0.0; 4],
             shadow_mesh: None,
-            // every track mesh gets both, so the track pipeline can always
-            // bind them (white in the engine's colour/255 units, uv1 = 0)
-            colors: Some(add(&mut blob, &track_vertex_stream(&lod.colors, verts, 4, 1.0 / 255.0))),
-            uv1: Some(add(&mut blob, &track_vertex_stream(&lod.uv1, verts, 2, 0.0))),
-        });
+            colors: Some(colors),
+            uv1: Some(uv1),
+        };
+        if let (Some(p), Some(i)) = (entry.positions, entry.indices) {
+            geo.insert(path.to_lowercase(), Geo::Blob(p, i));
+        }
+        if !lod.far_uvs.is_empty() {
+            far.push((at, std::mem::take(&mut lod.far_uvs)));
+        }
+        placed[at] = Some(entry);
+    });
+    for (at, uvs) in far {
+        // (the far UV sets, in the bones' place: track.wgsl far_uvs)
+        if let Some(m) = placed[at].as_mut().filter(|m| wants_far_uvs(vfs, &mut far_known, &m.batches)) {
+            m.bone_idx = Some(add(&mut blob, &uvs));
+        }
     }
+    meshes.extend(placed.into_iter().flatten());
     println!(
         "scene graph: {} static mesh(es), physics_only skipped {}",
         meshes.len(),
@@ -4510,7 +4720,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut carpet: Vec<Vec<MeshEntry>> = Vec::new();
     // the terrain's species: from which mesh on each set's are
     let mut set_at: Vec<usize> = Vec::with_capacity(sets.len());
-    for (path, set) in &sets {
+    let set_keys: Vec<Option<String>> = sets.iter().map(|(p, _)| vfs.find(p, None).filter(|_| !skip_track_mesh(&base_of(p), p) && !already.contains(&base_of(p)))).collect();
+    let mut ready: std::collections::VecDeque<(usize, SetFile)> = Default::default();
+    for (si, (path, set)) in sets.iter().enumerate() {
         set_at.push(meshes.len());
         if skip_track_mesh(&base_of(path), path) {
             inst_bad += 1;
@@ -4532,10 +4744,29 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             inst_miss += 1;
             continue;
         };
-        let bytes = vfs.read(&key);
-        let mut lods = read_mesh_lods(&bytes);
+        // (read and decoded side by side, 256 MB of files ahead)
+        while ready.front().is_some_and(|r| r.0 < si) {
+            ready.pop_front();
+        }
+        if ready.is_empty() {
+            let mut sum = 0u64;
+            let some: Vec<usize> = (si..sets.len()).filter(|&i| set_keys[i].is_some())
+                .take_while(|&i| { let go = sum == 0 || sum < 256 << 20; sum += vfs.size_of(set_keys[i].as_deref().unwrap_or("")); go }).collect();
+            let keys: Vec<String> = some.iter().filter_map(|&i| set_keys[i].clone()).collect();
+            ready = some.into_iter().zip(vfs.read_par(&keys, |b| SetFile { lods: read_mesh_lods(b), out: read_mesh_out(b), force_shadow: read_force_shadow_lod(b) })).collect();
+        }
+        let SetFile { mut lods, out: mesh_out, force_shadow } = match ready.pop_front() {
+            Some((i, f)) if i == si => f,
+            other => {
+                ready.extend(other);
+                let b = vfs.read(&key);
+                SetFile { lods: read_mesh_lods(&b), out: read_mesh_out(&b), force_shadow: read_force_shadow_lod(&b) }
+            }
+        };
         for l in lods.iter_mut() {
-            keep_far_uvs(vfs, &mut far_known, &mut l.1);
+            if !l.1.far_uvs.is_empty() && !wants_far_uvs(vfs, &mut far_known, &l.1.batches) {
+                l.1.far_uvs = Vec::new();
+            }
         }
         if lods.is_empty() {
             inst_bad += 1;
@@ -4632,7 +4863,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             // how far the game draws the tufts (capped by the vegetation
             // distance, track.rs CarpetSet). Level 0 has no crossfade of its
             // own, so they ride in its lod_fade[2..4] as for scene props.
-            let (out, dlo) = read_mesh_out(&bytes);
+            let (out, dlo) = mesh_out;
             levels[0].lod_fade[2] = out;
             levels[0].lod_fade[3] = dlo;
             let mut last = 0.0f32;
@@ -4690,6 +4921,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         inst_copies += xforms.len();
         place_dump(path, &src.positions, &xforms);
         meshes.push(instanced_entry(&mut blob, base_of(path), &src, xforms.clone(), None));
+        if let Some(MeshEntry { positions: Some(p), indices: Some(i), .. }) = meshes.last() {
+            geo.insert(path.to_lowercase(), Geo::Blob(*p, *i));
+        }
         if skinned(&src) {
             anim_meshes.push((meshes.len() - 1, src.bones.clone(), src.anim.clone()));
         }
@@ -4712,7 +4946,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             let fade = lod_fade_enabled();
             let mut levels: Vec<(f32, Lod)> = Vec::new();
             let scale = lod_dist_scale();
-            let (out, dlo) = if fade { read_mesh_out(&bytes) } else { (0.0, 0.0) };
+            let (out, dlo) = if fade { mesh_out } else { (0.0, 0.0) };
             let out = out * scale;
             let kmin = if fade { lod_dither_min() } else { 0.0 };
             let dlo = dlo.max(out * kmin);
@@ -4737,7 +4971,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             let lod0 = meshes.len() - 1;
             if crate::envc::var("EVOVIEW_LOD_DUMP").is_ok() {
                 eprintln!("LODS {:<60} n={:<6} out={:<7.1} dlo={:<5.1} lod0 dens={:.2} sh{}/{} fsl{} | {}", path, xforms.len(), out, dlo,
-                          src.density, src.cast_shadows as u8, src.shadow_lod, read_force_shadow_lod(&bytes),
+                          src.density, src.cast_shadows as u8, src.shadow_lod, force_shadow,
                           levels.iter().map(|(d, l)| {
                               let ((a0, b0), (a1, b1)) = (bounds(&src.positions), bounds(&l.positions));
                               let off: f32 = (0..3).map(|i| ((a1[i] + b1[i]) - (a0[i] + b0[i])) * 0.5).map(|x| x * x).sum::<f32>().sqrt();
@@ -4769,7 +5003,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 // coarsest body - or not at all without castShadows. So a
                 // prop's shadow does not change shape as its LOD switches.
                 // EVOVIEW_SHADOW_LOD=0: each level casts itself.
-                if read_force_shadow_lod(&bytes) && crate::envc::var("EVOVIEW_SHADOW_LOD").map_or(true, |v| v != "0") {
+                if force_shadow && crate::envc::var("EVOVIEW_SHADOW_LOD").map_or(true, |v| v != "0") {
                     let mut raw_mesh: Vec<(usize, usize)> = vec![(0, lod0)];
                     raw_mesh.extend(raw_of.iter().enumerate().map(|(k, &r)| (r, lod0 + 1 + k)));
                     let casts: Vec<(bool, i32)> = std::iter::once((src.cast_shadows, src.shadow_lod))
@@ -5073,9 +5307,51 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     lap("track: texture list");
     // what VRAM is left for the textures once the geometry is in
     vfs.tex_budget = crate::vram::track_tex_budget(crate::vram::mesh_bytes(&meshes));
-    vfs.prefetch_textures(&keys, AUTO_MIP);
-    vfs.tex_budget = None;
-    lap("track: textures");
+    let mut env = crate::track::load_env(vfs);
+    if env.surface_defs.is_empty() {
+        if let Some((k, d)) = scene_defs {
+            println!("surfaces: {} definition(s) from {k}", d.len());
+            env.surface_defs = d;
+        }
+    }
+    // Untagged ground stands in for the game's terrain where the terrain
+    // carries its own splat surfaces (Eifel): the game collides with the
+    // terrain heightfield and takes the record of the splat material under
+    // the contact; evoview has no heightfield or splat lookup, so untagged
+    // ground gets the record most of the materials share.
+    if !env.surface_defs.iter().any(|d| d.id.is_empty()) {
+        if let Some(mut t) = crate::track::terrain_main_surface(&terrain_surfs) {
+            println!("surfaces: untagged ground = terrain {} (of {} splat material(s)): grip {} damping {} free roam {}",
+                     t.id, terrain_surfs.len(), t.grip, t.damping, t.free_roam);
+            t.id = String::new();
+            env.surface_defs.push(t);
+        }
+    }
+    lap("track: environment");
+    // (a million placements and more: their matrices are in the meshes)
+    drop((sets, set_keys, static_by, ready));
+    collision_meshes(vfs, &colliders, &wall_insts, &mut geo);
+    lap("track: collision meshes");
+    // the collision (and the ground made of it, for a drive) is work for the
+    // processor, the textures for the disk: side by side
+    std::thread::scope(|sc| {
+        let (blob, geo, colliders, wall_insts, defs) = (&blob, &geo, &colliders, &wall_insts, &env.surface_defs);
+        let job = sc.spawn(move || {
+            let mut c = crate::perf::time("collision (thread)", || build_collision(blob, geo, colliders, wall_insts));
+            if let Some(c) = c.as_mut() {
+                c.terrain = terrain_splat;
+            }
+            let want = WANT_GROUND.load(std::sync::atomic::Ordering::Relaxed);
+            let g = c.as_ref().filter(|_| want).map(|c| crate::perf::time("ground (thread)", || std::sync::Arc::new(crate::trackdrive::Ground::new(c, defs))));
+            (c, g)
+        });
+        vfs.prefetch_textures(&keys, AUTO_MIP);
+        vfs.tex_budget = None;
+        lap("track: textures");
+        job.join().map_err(|_| "building the track's collision failed".to_string())
+    }).map(|(c, g)| (env.collision, env.ground) = (c, g))?;
+    drop(geo);
+    lap("track: collision (rest)");
     for path in &mat_paths.clone() {
         push_material(vfs, path, &mut blob, &mut textures, &mut tex_index, &mut materials);
     }
@@ -5128,32 +5404,6 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         materials.len()
     );
     lap("track: materials");
-    let mut env = crate::track::load_env(vfs);
-    if env.surface_defs.is_empty() {
-        if let Some((k, d)) = scene_defs {
-            println!("surfaces: {} definition(s) from {k}", d.len());
-            env.surface_defs = d;
-        }
-    }
-    // Untagged ground stands in for the game's terrain where the terrain
-    // carries its own splat surfaces (Eifel): the game collides with the
-    // terrain heightfield and takes the record of the splat material under
-    // the contact; evoview has no heightfield or splat lookup, so untagged
-    // ground gets the record most of the materials share.
-    if !env.surface_defs.iter().any(|d| d.id.is_empty()) {
-        if let Some(mut t) = crate::track::terrain_main_surface(&terrain_surfs) {
-            println!("surfaces: untagged ground = terrain {} (of {} splat material(s)): grip {} damping {} free roam {}",
-                     t.id, terrain_surfs.len(), t.grip, t.damping, t.free_roam);
-            t.id = String::new();
-            env.surface_defs.push(t);
-        }
-    }
-    lap("track: environment");
-    env.collision = build_collision(vfs, &colliders, &wall_insts);
-    lap("track: collision");
-    if let Some(c) = env.collision.as_mut() {
-        c.terrain = terrain_splat;
-    }
     env.anim = build_track_anim(vfs, &meshes, anim_meshes).map(std::sync::Arc::new);
     env.n_materials = materials.len();
     if !carpet.is_empty() {
@@ -5190,6 +5440,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     car.track_env = Some(Box::new(env));
     // EVOVIEW_STRESS: the track tiled / copied (limit finding)
     crate::stress::track(&mut car);
+    load_hash(&car);
+    load_sizes(&car);
     // ⚠ No studio here. This is the TRACK loader, and the studio cube is the
     // showroom the game paints cars in - an outdoor scene wants its own
     // reflection captures, which are a separate asset.
@@ -5198,6 +5450,77 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         skeleton: Skeleton::build(Vec::new()),
         animations: Vec::new(),
     })
+}
+
+/// EVOVIEW_RAM_LOG=1: what a loaded track's memory is made of.
+fn load_sizes(car: &Car) {
+    if crate::envc::var_os("EVOVIEW_RAM_LOG").is_none() {
+        return;
+    }
+    let mb = |n: u64| n >> 20;
+    let of = |f: &dyn Fn(&MeshEntry) -> Vec<Option<[u64; 2]>>| mb(car.meshes.iter().flat_map(|m| f(m)).flatten().map(|r| r[1]).sum());
+    println!("load sizes, MB: positions {} indices {} other vertex data {} bones / far uvs {} instances {} textures {}",
+             of(&|m| vec![m.positions]), of(&|m| vec![m.indices]), of(&|m| vec![m.normals, m.uvs, m.tangents, m.colors, m.uv1]),
+             of(&|m| vec![m.bone_idx, m.bone_wgt]), mb(car.meshes.iter().map(|m| m.xforms.len() as u64 * 64).sum()),
+             mb(car.textures.iter().map(|t| t.data[1]).sum()));
+    if let Some(c) = car.track_env.as_ref().and_then(|e| e.collision.as_ref()) {
+        println!("load sizes, MB: collision vertices {} triangles {} walls {}", mb(c.verts.len() as u64 * 12), mb(c.tris.len() as u64 * 14),
+                 mb(c.walls.len() as u64 * 42));
+    }
+}
+
+/// EVOVIEW_LOAD_HASH=1: what a track load produced, as numbers to compare
+/// with another build's: the loader may get faster, not different.
+fn load_hash(car: &Car) {
+    use std::hash::Hasher;
+    if crate::envc::var_os("EVOVIEW_LOAD_HASH").is_none() {
+        return;
+    }
+    let new = std::collections::hash_map::DefaultHasher::new;
+    let env = car.track_env.as_ref();
+    let mut h = new();
+    let mesh = |h: &mut std::collections::hash_map::DefaultHasher, m: &MeshEntry| {
+        h.write(m.name.as_bytes());
+        for r in [m.positions, m.normals, m.uvs, m.tangents, m.bone_idx, m.bone_wgt, m.indices, m.colors, m.uv1] {
+            h.write(&car.slice(r));
+        }
+        h.write(bytemuck::cast_slice(&m.xforms));
+        h.write(format!("{:?} {:?} {:?} {} {:?}", m.batches, m.lod, m.lod_fade, m.facing, m.shadow_mesh).as_bytes());
+    };
+    car.meshes.iter().for_each(|m| mesh(&mut h, m));
+    println!("load hash: {} meshes {:016x}", car.meshes.len(), h.finish());
+    if let Some(e) = env {
+        let mut h = new();
+        e.carpet.iter().flatten().for_each(|m| mesh(&mut h, m));
+        h.write(format!("{:?}", e.planted).as_bytes());
+        println!("load hash: carpet, planted {:016x}", h.finish());
+        if let Some(c) = e.collision.as_ref() {
+            let mut h = new();
+            h.write(bytemuck::cast_slice(&c.verts[..]));
+            h.write(bytemuck::cast_slice(&c.tris[..]));
+            h.write(bytemuck::cast_slice(&c.tri_surf[..]));
+            let tris = h.finish();
+            let mut h = new();
+            h.write(bytemuck::cast_slice(&c.walls[..]));
+            h.write(bytemuck::cast_slice(&c.wall_surf[..]));
+            c.wall_src.iter().for_each(|s| h.write(s.as_bytes()));
+            h.write(format!("{:?}", c.surfaces).as_bytes());
+            println!("load hash: collision {} triangles {tris:016x}, {} walls {:016x}", c.tris.len(), c.walls.len(), h.finish());
+        }
+    }
+    let mut h = new();
+    for t in &car.textures {
+        h.write(format!("{} {} {} {} {:?} {:?}", t.name, t.format, t.width, t.height, t.levels, t.srgb).as_bytes());
+        h.write(&car.slice(Some(t.data)));
+    }
+    println!("load hash: {} textures {:016x}", car.textures.len(), h.finish());
+    let mut h = new();
+    for m in &car.materials {
+        let mut s: Vec<String> = m.slots.iter().map(|x| format!("{x:?}")).chain(m.params.iter().map(|x| format!("{x:?}"))).chain(m.colors.iter().map(|x| format!("{x:?}"))).collect();
+        s.sort_unstable();
+        h.write(format!("{} {:?} {s:?}", m.file, m.shader).as_bytes());
+    }
+    println!("load hash: {} materials {:016x}", car.materials.len(), h.finish());
 }
 
 /// Read one car out of an archive. Nothing is written to disk.
@@ -8304,7 +8627,7 @@ pub fn tex_audit(pkg_path: &Path) {
             }
             continue;
         };
-        let Some(t) = read_texture_lod_inner(&hdr, &raw, 0) else {
+        let Some(t) = read_texture_lod_inner(&hdr, &raw, 0, 0) else {
             problem("decode-failed", format!("{w}x{h} {kind}"));
             bump(&mut counts, "decode failed");
             continue;
@@ -8502,6 +8825,50 @@ mod layout_container_tests {
 
 #[cfg(test)]
 mod format_tests {
+    /// A texture read without its skipped levels and without the padding of
+    /// its small ones is the same texture.
+    #[test]
+    fn a_texture_from_its_used_parts() {
+        for fmt in 0..40u64 {
+            let Some((kind, _, tw, th)) = super::format_of(fmt) else { continue };
+            for (w, h) in [(1024u32, 512u32), (300, 200), (2048, 2048)] {
+                let mips = 32 - w.max(h).leading_zeros();
+                let mut hdr = Vec::new();
+                for (f, v) in [(1u8, w as u64), (2, h as u64), (3, mips as u64), (4, fmt)] {
+                    hdr.push(f << 3);
+                    let mut v = v;
+                    while v > 127 {
+                        hdr.push((v & 127) as u8 | 128);
+                        v >>= 7;
+                    }
+                    hdr.push(v as u8);
+                }
+                let pages: u32 = (0..mips).map(|m| (w >> m).max(1).div_ceil(tw) * (h >> m).max(1).div_ceil(th)).sum();
+                let raw: Vec<u8> = (0..pages as usize * super::PAGE).map(|i| (i * 31 + i / 251) as u8 | 1).collect();
+                for skip in [0, 1, 3] {
+                    let base = super::mips_skip_bytes(&hdr, raw.len(), skip);
+                    let parts = super::mips_parts(&hdr, raw.len(), skip, base);
+                    let mut some = vec![0u8; raw.len() - base];
+                    for &(a, b) in &parts {
+                        some[a..b].copy_from_slice(&raw[base + a..base + b]);
+                    }
+                    let (a, b) = (super::read_texture_lod(&hdr, &raw, skip).unwrap(), super::read_texture_tail(&hdr, &some, base, skip).unwrap());
+                    assert!(!parts.is_empty() && a.data == b.data && a.levels.len() == b.levels.len() && a.width == b.width, "{kind} {w}x{h} skip {skip}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_lod_ends_where_the_second_begins() {
+        // f1 a string, f4 a float, two f5 messages
+        let d = [&[0x0a, 2, 1, 2, 0x25, 0, 0, 0, 0, 0x2a, 3, 7, 7, 7][..], &[0x2a, 1, 9]].concat();
+        assert_eq!(super::first_lod_end(&d), Some(14));
+        // the head alone is enough; without the length it is not
+        assert_eq!(super::first_lod_end(&d[..11]), Some(14));
+        assert_eq!(super::first_lod_end(&d[..9]), None);
+    }
+
     /// The third and fourth UV set side by side, a missing one read as the
     /// second.
     #[test]

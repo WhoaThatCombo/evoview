@@ -49,6 +49,9 @@ pub struct TrackEnv {
     /// (mesh, species of the terrain's `planting::Plan`): stands where that
     /// species grows, besides its own placements
     pub planted: Vec<(usize, usize)>,
+    /// the driving ground, when it was built with the collision (load.rs
+    /// WANT_GROUND)
+    pub ground: Option<std::sync::Arc<crate::trackdrive::Ground>>,
     pub lat: f64,
     pub lon: f64,
     pub has_geo: bool,
@@ -3529,6 +3532,9 @@ impl TrackRender {
             ],
         }));
 
+        // The materials (their textures' upload) here, the pipelines beside
+        // them on a thread: neither needs the other.
+        let make_mats = || {
         // ---- materials ----
         let wrap = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("track wrap"),
@@ -3548,11 +3554,19 @@ impl TrackRender {
         crate::perf::vram_note("track: frame/env buffers");
         // The shared texture cache Materials::build filled (material::TexCache):
         // one GPU copy per (texture, sRGB), whoever binds it.
+        let rough_means: std::cell::RefCell<HashMap<usize, Option<f32>>> = Default::default();
         let mut n_get = std::collections::HashSet::new();
         let mut get = |i: Option<usize>, srgb: bool| -> Option<std::sync::Arc<wgpu::TextureView>> {
             let i = i?;
             n_get.insert((i, srgb));
-            materials.textures.get(device, queue, car, i, srgb)
+            let v = materials.textures.get(device, queue, car, i, srgb);
+            // the last use of its bytes, if no other colour space of it can
+            // be asked for (only its mean may be: mean_r)
+            if crate::material::first_load() && crate::material::one_space(car, i) {
+                rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i));
+                car.free(car.textures.get(i).map(|t| t.data));
+            }
+            v
         };
         // which materials does a grass-ish mesh use
         let mut grass_mats: std::collections::HashSet<String> = Default::default();
@@ -3567,7 +3581,6 @@ impl TrackRender {
         }
         let mut mats: Vec<Option<TrackMat>> = Vec::with_capacity(car.materials.len());
         let mut n_splat = 0;
-        let mut rough_means: HashMap<usize, Option<f32>> = HashMap::new();
         for (mi, m) in car.materials.iter().enumerate() {
             if !owned[mi] {
                 mats.push(None);
@@ -3713,7 +3726,7 @@ impl TrackRender {
                         continue;
                     }
                     let Some(i) = m.slot(&[&format!("{l}_RoughnessMap")]) else { continue };
-                    if let Some(r) = *rough_means.entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
+                    if let Some(r) = *rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
                         let c = if pv(&format!("Modulation_{l}Roughness"), 0.0) > 0.5 { pv(&format!("{l}_Roughness"), 0.0) } else { 1.0 };
                         u.layer_rough[k] = (r * c).clamp(0.045, 1.0);
                     }
@@ -3871,7 +3884,9 @@ impl TrackRender {
                      crate::material::TEX_DUP_BYTES.load(Relaxed) as f64 / 1048576.0);
         }
         let uploaded = n_get.len();
-
+            (mats, n_splat, uploaded, wrap)
+        };
+        let make_pipes = || {
         // ---- pipelines ----
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("track shader"),
@@ -4232,6 +4247,13 @@ impl TrackRender {
             let v = s.spawn(|| views.then(|| crate::render::side_by_side([&v_opaque, &v_cutout, &v_blended, &v_sky])));
             let main = crate::render::side_by_side([&opaque, &opaque_whole, &cutout, &blended, &sky]);
             (a.join().unwrap(), b.join().unwrap(), f.join().unwrap(), c.join().unwrap(), main, v.join().unwrap())
+        });
+            (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, opaque_whole, cutout, blended, sky], view_pipes)
+        };
+        let ((mats, n_splat, uploaded, wrap), (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, opaque_whole, cutout, blended, sky], view_pipes)) = std::thread::scope(|s| {
+            let p = s.spawn(|| crate::perf::time("track pipelines (thread)", make_pipes));
+            let m = crate::perf::time("track materials", make_mats);
+            (m, p.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
         });
 
         // the free roam map's ground: this shader and frame, its own maps

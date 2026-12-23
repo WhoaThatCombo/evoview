@@ -317,7 +317,7 @@ fn merge_shared(
         }
         let off = blob.len() as u64;
         let b = src.slice(Some(r));
-        blob.extend_from_slice(b);
+        blob.extend_from_slice(&b);
         [off, b.len() as u64]
     };
     let mut map = Vec::with_capacity(src.textures.len());
@@ -356,7 +356,7 @@ fn merge_shared(
                 let bytes = src.slice(Some(*v));
                 let key = (m.name.clone(), fi, bytes.len() as u64);
                 match geo.get(&key) {
-                    Some(&[off, len]) if blob.get(off as usize..(off + len) as usize) == Some(bytes) => *v = [off, len],
+                    Some(&[off, len]) if blob.get(off as usize..(off + len) as usize) == Some(&bytes[..]) => *v = [off, len],
                     _ => {
                         *v = copy(blob, *v);
                         geo.insert(key, *v);
@@ -963,7 +963,9 @@ impl Scene {
                 std::thread::Builder::new().name("car load".into())
                     .spawn_scoped(sc, || race_cars(pkg, base, model, ai, own)).ok()
             };
+            crate::load::WANT_GROUND.store(true, std::sync::atomic::Ordering::Relaxed);
             let mut t = crate::load::load_track_any(pkg, track, base).map_err(|e| format!("track {track}: {e}"));
+            crate::load::WANT_GROUND.store(false, std::sync::atomic::Ordering::Relaxed);
             crate::perf::stamp("track loaded");
             // said now: the error is returned once the car thread is done
             // (the scope waits for it), 15 s or more with a full grid
@@ -972,7 +974,10 @@ impl Scene {
             }
             // the driving ground (one more thread) while the cars finish:
             // it needs only the colliders; the env comes back with it
-            let ground_job = t.as_mut().ok().and_then(|t| t.car.track_env.take()).map(|e| std::thread::spawn(move || {
+            let ground_job = t.as_mut().ok().and_then(|t| t.car.track_env.take()).map(|mut e| std::thread::spawn(move || {
+                if let Some(g) = e.ground.take() {
+                    return (e, Some(g));
+                }
                 let t0 = std::time::Instant::now();
                 let g = e.collision.as_ref().map(|c| std::sync::Arc::new(crate::trackdrive::Ground::new(c, &e.surface_defs)));
                 crate::perf::add("ground (thread)", t0.elapsed().as_secs_f64());
@@ -1351,7 +1356,7 @@ fn moving_parts(l: &crate::load::Loaded) -> Vec<(usize, Vec<usize>)> {
     let Some(on) = l.skeleton.rig.as_ref().map(|r| r.wing_bones()).filter(|on| on.contains(&true)) else { return Vec::new() };
     let mut out: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
     for (i, m) in l.car.meshes.iter().enumerate() {
-        let ix: &[u8] = l.car.slice(m.bone_idx);
+        let ix: &[u8] = &l.car.slice(m.bone_idx);
         let Some(b) = ix.get(..4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) else { continue };
         if on.get(b).copied().unwrap_or(false) {
             out.entry(b).or_default().push(i);
