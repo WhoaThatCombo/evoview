@@ -554,6 +554,10 @@ pub struct RigCar {
     /// time into the current 3 ms physics step (the engine's state runs
     /// once per step, on its first substep)
     eng_phase: f32,
+    /// a car of the game's AI: its tyres' sideways force x this, and no loss
+    /// of grip with the slip's speed (tyre+0x880; aidrv.rs `ai_grip`). 0: a
+    /// driver of flesh
+    pub ai_grip: f32,
     /// this substep is the first of its 3 ms physics step
     first_sub: bool,
     limiter: f32,
@@ -1836,6 +1840,7 @@ impl RigCar {
             limiter: p.limiter_rpm.max(3000.0),
             pmax: p.max_power(),
             eng_phase: 0.0,
+            ai_grip: 0.0,
             first_sub: true,
             engine_inertia: if p.engine_inertia > 0.0 { p.engine_inertia } else { 0.15 },
             aero,
@@ -2225,6 +2230,71 @@ impl RigCar {
         self.speed().abs() / self.radius(k).max(0.1) * self.ratio().abs() * 60.0 / std::f32::consts::TAU
     }
 
+    /// The engine's torque at these revs and this gas once the turbos have
+    /// spooled, with the boost their controllers ask for (a 488 GTB's data has
+    /// room for three times the boost it is let have).
+    fn full_torque(&self, rpm: f32, gas: f32) -> Option<f32> {
+        self.phys.engine_torque_with(rpm, gas, &self.turbo_target)
+    }
+
+    /// What the driven tyres can push with at `v` m/s, m/s^2: their grip x
+    /// their load, with the downforce there and the weight that goes to them.
+    fn traction(&self, v: f32) -> f32 {
+        let (m, wb) = (self.mass, self.phys.wheelbase.max(0.5));
+        let q = self.rho * self.slip / 1.22 * v * v;
+        let cg = self.phys.cg_front;
+        let (mut push, mut back) = (0.0f32, 1.0f32);
+        for ax in 0..2 {
+            let share = self.driven()[2 * ax] * 2.0;
+            let Some(t) = self.tyre[ax].as_ref().filter(|_| share > 0.0) else { continue };
+            let fz = m * 9.81 * if ax == 0 { cg } else { 1.0 - cg } + self.aero[ax].max(0.0) * q;
+            let mu = t.d_x(fz * 0.5);
+            push += mu * fz / m;
+            back -= mu * self.rest_h / wb * if ax == 0 { -1.0 } else { 1.0 };
+        }
+        push / back.clamp(0.4, 1.6)
+    }
+
+    /// What the game's AI does with the gears now (aigear.rs): `brake` the
+    /// speed it brakes to and how far on that is. None: a car without an engine
+    /// curve or gears.
+    pub fn ai_gear(&self, brake: Option<(f32, f32)>, st: &mut crate::aigear::Down, dt: f32) -> Option<i32> {
+        if self.gear < 1 || self.shift.is_some() {
+            return Some(0);
+        }
+        self.full_torque(self.limiter, 1.0)?;
+        let k = if self.driven()[2] > 0.0 { 2 } else { 0 };
+        let r = self.radius(k).max(0.1);
+        let time = |ms: f32, none: f32| if ms > 0.0 { ms * 0.001 } else { none };
+        let d = crate::aigear::Drive {
+            gears: self.gears.iter().map(|g| (g * self.final_drive).abs().max(1e-3)).collect(),
+            mass: self.mass,
+            radius: r,
+            j_engine: self.engine_inertia + self.cl.inertia,
+            j_wheels: 2.0 * [0, 1].map(|ax| self.tyre[ax].map_or(1.0, |t| t.inertia)).iter().sum::<f32>(),
+            resist: [0.012 * self.mass * 9.81, self.aero[2] * self.rho * self.slip / 1.22],
+            limit: self.limiter * 0.99,
+            low: crate::ailaunch::launch_rpm(&self.phys.torque).min(self.limiter * 0.5),
+            up: time(self.gb.up_time, 0.1),
+            down: time(self.gb.dn_time, 0.15),
+            torque: &|rpm| self.full_torque(rpm, 1.0).unwrap_or(0.0),
+        };
+        let v = self.speed().abs();
+        // (by the engine's revs too once the clutch has them: on its limiter an
+        // engine cuts in and out, and the wheels stay a hair under 0.99 of it -
+        // the R8 LMS GT2 sat in 2nd for good)
+        let (w, eng) = (self.driven_omega().abs(), self.engine_w / self.ratio().abs().max(1e-3));
+        let wheels = if (eng / w.max(0.1) - 1.0).abs() < 0.08 { w.max(eng) } else { w } * r;
+        let cap = self.traction(v);
+        Some(match brake {
+            Some((to, dist)) => -(st.step(&d, self.gear, v, wheels, to, dist, v * dt, cap) as i32),
+            None => {
+                *st = crate::aigear::Down::OFF;
+                d.change(self.gear, v, wheels, cap)
+            }
+        })
+    }
+
     fn ratio(&self) -> f32 {
         match self.gear {
             0 => 0.0,
@@ -2363,7 +2433,7 @@ impl RigCar {
     /// torque x (1 + boost) x the total ratio / the driven wheel's radius)
     /// over the driven tyres' grip (sum of D(Fz) Fz); 1 when either is 0.
     pub fn ai_traction_ratio(&self) -> f32 {
-        let Some(t) = self.phys.engine_torque(self.rpm, 1.0) else { return 1.0 };
+        let Some(t) = self.full_torque(self.rpm, 1.0) else { return 1.0 };
         let sh = self.driven();
         let k = if sh[2] > 0.0 { 2 } else { 0 };
         let f = t * self.ratio().abs() / self.radius(k).max(0.1);
@@ -2386,7 +2456,7 @@ impl RigCar {
         let (mut lo, mut hi) = (0.0f32, 1.0f32);
         for _ in 0..5 {
             let t = (lo + hi) * 0.5;
-            let f = self.phys.engine_torque(self.rpm, t).unwrap_or(0.0) * g / r;
+            let f = self.full_torque(self.rpm, t).unwrap_or(0.0) * g / r;
             if f < drag {
                 lo = t;
             } else {
@@ -3175,7 +3245,11 @@ impl RigCar {
                 if self.gear == 0 && self.shift.is_none() {
                     self.gear = 1;
                 }
-                if self.gear > 0 && self.shift.is_none() && self.game_autoshift() {
+                if let Some(k) = c.ai_gear.filter(|_| self.gear > 0) {
+                    if k != 0 && (k > 0 || self.gear > 1) {
+                        self.request(self.gear + k);
+                    }
+                } else if self.gear > 0 && self.shift.is_none() && self.game_autoshift() {
                     self.auto_gear_game();
                 } else if self.gear > 0 && self.shift.is_none() {
                     let wheel = self.driven_omega().abs() * 60.0 / std::f32::consts::TAU;
@@ -3273,6 +3347,7 @@ impl RigCar {
         };
         // (the T-180s' script opens it while the car slides backwards)
         let mut x = x.min(self.script.as_ref().map_or(1.0, |s| s.push.clutch));
+        self.ai_grip = c.ai_grip;
         if let Some(p) = c.launch {
             self.ac_value = p;
             x = p;
@@ -4640,6 +4715,7 @@ impl RigCar {
                     // EVOVIEW_SCTM_GRIP_OUT=1: the old way (grip 1 into the
                     // model, the forces scaled after).
                     let grip_out = self.sctm_grip_out;
+                    let ai_grip = self.ai_grip;
                     // p[4], the speed the falloff's slip speed and the
                     // trail's fade-in read: the tyre step writes
                     // sqrt(vlong^2 + vlat^2) of the contact in the tyre's
@@ -4650,7 +4726,7 @@ impl RigCar {
                     let tyre_speed = if self.tyre_speed3d { vc.length() } else { (vl * vl + vt * vt).sqrt() };
                     let solve = |sr: f32| {
                         let g_in = if grip_out { 1.0 } else { grip };
-                        let mut o = t.solve(&Input { fz, alpha, sr, camber, speed: tyre_speed, grip: g_in, wet, temp, core_temp, grain, wear: blister, pressure, conc, ..Default::default() });
+                        let mut o = t.solve(&Input { fz, alpha, sr, camber, speed: tyre_speed, grip: g_in, wet, temp, core_temp, grain, wear: blister, pressure, conc, ai: ai_grip > 1.0, ..Default::default() });
                         if grip_out {
                             o.fx *= grip;
                             o.fy *= grip;
@@ -4660,6 +4736,10 @@ impl RigCar {
                     };
                     let sr = relaxed.map_or(((self.c[k].omega * re - vl) / den).clamp(-3.0, 3.0), |r| r.1);
                     let mut o0 = solve(sr);
+                    if ai_grip > 1.0 {
+                        o0.fy *= ai_grip;
+                        o0.c_y *= ai_grip;
+                    }
                     (rec.fx_m, rec.fy_m, rec.dx, rec.dy) = (o0.fx, o0.fy, o0.dx, o0.dy);
                     if crate::envc::is_set!("EVOVIEW_RIG_DBG") && o0.fy.abs() > 3000.0 && alpha.abs() < 0.01 {
                         eprintln!("DBG k {k} fz {fz:.0} alpha {alpha:.5} sr {sr:.4} speed {:.2} grip {grip:.2} -> fx {:.0} fy {:.0}", vc.length(), o0.fx, o0.fy);

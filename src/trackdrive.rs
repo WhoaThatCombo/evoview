@@ -999,6 +999,11 @@ pub struct Controls {
     /// the autopilot drives: the box shifts itself (as for the game's AI),
     /// whatever the player's auto-gear assist says
     pub auto_box: bool,
+    /// the game's AI at its own gears (aigear.rs) with `auto_box`: up (1),
+    /// down (-1) or stay (0) in place of the car's auto-shifter
+    pub ai_gear: Option<i32>,
+    /// what the game gives its AI's tyres (`RigCar::ai_grip`)
+    pub ai_grip: f32,
     /// a real wheel's angle, steering-wheel degrees (+ left): the
     /// rigid-body car turns it through the car's ratio, clamped at its lock
     pub wheel_deg: Option<f32>,

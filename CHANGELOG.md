@@ -2,6 +2,34 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Opponents change gear as the game's do, on the tyres it gives them
+
+New `src/aigear.rs`, `src/aidrv.rs`, `src/rigcar.rs`, `src/sctm.rs`,
+docs/AI_PARITY.md. Beside recordings of the game's own AI at Imola in ten cars
+converted from AC1, evoview driving the same packages.
+
+- **Gears.** They left the box to the car's auto-shifter. The game's race AI does
+  not use it: it changes up at 0.99 of the limiter or where the next gear pushes
+  harder, and on the brakes goes down through the gears so that it leaves the
+  corner in the right one. With a converted car's auto-shifter (which waits for
+  4000 rpm less) they came out of every corner in top gear. `EVOVIEW_AI_GEARS=0`:
+  as before.
+- **Grip.** The game multiplies the sideways force of its AI's tyres by 1.2 on the
+  brakes and at or over the target speed, and takes the loss of grip in a slide
+  away. Theirs too now; the player's tyres are as they were.
+  `EVOVIEW_AI_GRIP=0`: as before.
+- Time over the first 1.1 to 1.8 km from 250 m after the start: E30 7.9 % slower
+  than the game, now 0.8; S2000 5.0, now 0.2; AE86 6.4, now 1.8; the T-180s 7, now
+  2.6. The ten: 4.4 % off on the mean, now 1.8, the worst 2.8.
+- 154 drives of the stock cars alone 133.5, now 134.9 km/h, 267 of AC1 cars 137.2,
+  now 138.6; gone wrong 6, now 5: right now the F40 LM, 595 SS, 190 Evo II and
+  proto Mach 4, wrong the 992 GT3 R Rennsport at Imola's top chicane (it takes it
+  in 1st now), the No Hesi NSX-R in Monza's first and the 1969 Corvette (a slide).
+  Six races of ten opponents: 125 contacts, were 166; none stuck, were 5.
+- ⚠ How early they go down is by the driver's skill in the game; here as most of
+  the ten recorded did. Off the brakes the changes have three rules of ours
+  (docs).
+
 ### Drive a mod car without installing it
 
 `src/pkg.rs`.
