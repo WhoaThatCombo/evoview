@@ -221,6 +221,8 @@ pub struct Editor {
     pic_night: bool,
     /// closed: gone once the picture is made
     leaving: bool,
+    /// frames since the shadows were drawn anew
+    since: u32,
     /// frames still to draw: what is on the screen is settled after them
     awake: u32,
     shadows: bool,
@@ -264,7 +266,7 @@ impl Editor {
         Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
             d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
-            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, awake: 90, shadows: true, quit: false,
+            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
             saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], prof_was: [0.0; 6], through: None,
         }
     }
@@ -575,9 +577,14 @@ impl Editor {
             s.items = items;
         });
         // while something is dragged the shadows follow every few frames
-        if sh && self.inp.left && self.awake % 6 != 0 {
+        // (a long road: now and then)
+        self.since += 1;
+        if sh && self.inp.left && self.since < if self.heavy { 20 } else { 6 } {
             self.shadows = true;
             sh = false;
+        }
+        if sh {
+            self.since = 0;
         }
         f.shadows = sh;
         lap(&mut self.prof, 4);
