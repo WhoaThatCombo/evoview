@@ -1416,7 +1416,8 @@ impl Editor {
             let out = b.out.display().to_string();
             g.line(&out, [r[0] + 80.0 * s, r[1] + 10.0 * s, r[2] - 190.0 * s, 20.0 * s], 11.5, Weight::Regular, t::dim(1.0));
         }
-        let lines = b.lines.lock().unwrap().clone();
+        // (its indented lines are figures for whoever works on the builder)
+        let lines: Vec<String> = b.lines.lock().unwrap().iter().filter(|l| !l.starts_with("  ") || l.trim_start().starts_with(|c: char| c.is_ascii_digit()) || l.to_lowercase().contains("error")).cloned().collect();
         let n = ((r[3] - 52.0 * s) / (17.0 * s)) as usize;
         for (i, l) in lines.iter().skip(lines.len().saturating_sub(n)).enumerate() {
             let low = l.to_lowercase();
