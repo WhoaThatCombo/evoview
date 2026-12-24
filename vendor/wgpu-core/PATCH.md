@@ -1,9 +1,9 @@
 # wgpu-core 22.1.0, patched for evoview
 
 This directory is the published `wgpu-core` 22.1.0 crate (crates.io, MIT OR Apache-2.0, upstream licence files
-kept) with TWO changes, marked `evoview:` in the source: one in `src/device/queue.rs`
+kept) with THREE changes, marked `evoview:` in the source: one in `src/device/queue.rs`
 (`evoview-submit-registry.diff` beside this file), one in `src/device/resource.rs` ("The second change" below,
-`evoview-weak-lists.diff`). `Cargo.toml` wires the copy in:
+`evoview-weak-lists.diff`), one in `src/command/render.rs` ("The third change", `evoview-merge-once.diff`). `Cargo.toml` wires the copy in:
 
 ```toml
 [patch.crates-io]
@@ -74,6 +74,17 @@ that thousands of materials share (white, the flat normal, the shadow map) costs
 free roam map's 2,700 materials spent 2 s in these walks. Patched, a list is walked only when it is full, before
 it would grow: the same entries are found dead, a little later. A dead entry holds the group's empty shell
 (about 1 KB) and never keeps a texture or a buffer; a list has at most twice as many entries as were alive at once.
+
+## The third change: a pass takes a bind group in once
+
+For every `set_bind_group` of a render pass upstream walks all the group's buffers and textures: merges their
+states into the pass's usage scope and looks whether one has to be cleared first. A track material has some twenty
+textures and the free roam map binds one some 8,000 times a frame, most of them more than once: 14 ms of recording,
+the greater part in these walks. Patched, a pass keeps a bit for each group it has taken in and leaves the walk out
+the next time: the scope only ever adds usages, so the same group adds nothing, and a clear asked for is asked for.
+The validation of the dynamic offsets and the Vulkan call stay as they were. The pass's tracker holds the group, so
+its index cannot go to another one meanwhile. The free roam map at 3440x1440: 25.2 -> 20.0 ms a frame, the same
+picture to the bit.
 
 ## Re-applying after a wgpu upgrade
 
