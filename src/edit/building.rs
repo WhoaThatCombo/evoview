@@ -44,6 +44,11 @@ impl Build {
         self.ok.is_none() || self.handing.is_some() || self.starting.is_some()
     }
 
+    /// How far the build is; None when it is over.
+    pub fn part(&self) -> Option<f32> {
+        (self.ok.is_none() || self.handing.is_some()).then(|| self.share())
+    }
+
     pub fn share(&self) -> f32 {
         self.lines.lock().unwrap().iter().rev().find_map(|l| progress(l).map(|p| p.0)).unwrap_or(0.0)
     }
@@ -239,7 +244,7 @@ impl Editor {
         } else {
             // ---- the steps: 0 to come, 1 now, 2 done, 3 went wrong
             let found = match b.found { (0, 0) => "nothing to complain about".to_string(), (0, n) => format!("{n} thing{} only worth a look", if n == 1 { "" } else { "s" }), (n, _) => format!("{n} thing{} to mend, built all the same", if n == 1 { "" } else { "s" }) };
-            let made = match b.ok { None => b.stage(), Some(true) => lines.iter().find(|l| l.starts_with("racing line") || l.starts_with("ground ")).cloned().unwrap_or_default(), Some(false) => lines.iter().rev().find(|l| bad(l)).cloned().unwrap_or_else(|| "the builder stopped without a word".into()) };
+            let made = match b.ok { None => b.stage(), Some(true) => { let km = self.c.world.curves.iter().map(|c| c.len).sum::<f32>() / 1000.0; format!("{km:.1} km of road, {} things and places", self.c.s.objects.len()) } Some(false) => lines.iter().rev().find(|l| bad(l)).cloned().unwrap_or_else(|| "the builder stopped without a word".into()) };
             let into = match (&b.handed, &b.link) {
                 (Some(Ok(a)), _) if !a.message.is_empty() => a.message.clone(),
                 (Some(Ok(a)), _) => if a.game { "the game is open: it reads the new track the next time you load it" } else { "it is in the list of tracks" }.to_string(),

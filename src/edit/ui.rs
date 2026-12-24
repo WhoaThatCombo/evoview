@@ -403,7 +403,7 @@ impl Editor {
             q
         };
         let q = put(92.0);
-        let busy = self.build.as_ref().filter(|b| b.busy()).map(|b| format!("{:.0} %", b.share() * 100.0));
+        let busy = self.build.as_ref().and_then(|b| b.part()).map(|p| format!("{:.0} %", p * 100.0));
         if g.big_button(q, busy.as_deref().unwrap_or("Build"), '\u{E90F}', t::hex(0x3a5f8a, 1.0)) {
             acts.push(Act::Do("build"));
         }

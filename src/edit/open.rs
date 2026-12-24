@@ -90,12 +90,12 @@ pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str
     }
     let mut ed = Editor::new(core);
     let scripted = flag("--edit-script").is_some();
-    if !scripted {
+    if !scripted || crate::envc::var_os("EVOVIEW_EDIT_HOME").is_some() {
         // (a script neither knows nor changes what is remembered of a person)
         ed.known = super::extras::Known::load();
         ed.c.clip_file = ed.known.clip();
         ed.c.sets.extend(ed.known.sets_dir().map_or(Vec::new(), |d| super::sets::own(&d)));
-        ed.steps.on = !ed.known.steps_seen && ed.c.s.base_track().is_none() && ed.c.s.roads.is_empty() && ed.c.s.objects.is_empty();
+        ed.steps.on = !scripted && !ed.known.steps_seen && ed.c.s.base_track().is_none() && ed.c.s.roads.is_empty() && ed.c.s.objects.is_empty();
     }
     if let Some(f) = flag("--edit-script") {
         let t = std::fs::read_to_string(&f).unwrap_or_else(|e| fail(format!("{f}: {e}")));

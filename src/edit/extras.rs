@@ -24,7 +24,8 @@ pub struct Known {
 
 impl Known {
     pub fn load() -> Known {
-        let file = crate::envc::var_os("APPDATA").map(|a| PathBuf::from(a).join("evoview").join("editor.json"));
+        // (EVOVIEW_EDIT_HOME: another folder, for tests)
+        let file = crate::envc::var_os("EVOVIEW_EDIT_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(crate::envc::var_os("APPDATA")?).join("evoview"))).map(|d| d.join("editor.json"));
         Known::from(file)
     }
 
