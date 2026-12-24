@@ -173,7 +173,9 @@ pub fn load_tv(pkg: &std::path::Path, track: &str) -> Vec<TvCam> {
                 return;
             }
             cam.pos = place.transform_point3(cam.pos);
-            cam.seg = cam.seg.map(|(a, b)| (place.transform_point3(a), place.transform_point3(b)));
+            // (⚠ the stretch is in the world's coordinates already, 2 to 5 m
+            // from the road on 14 of 14 tracks; moved too, a wrong camera
+            // covered it: Brands Hatch, Imola's TV2, the Nordschleife)
             if !curve_path.is_empty() {
                 let key = curve_path.to_lowercase();
                 let c = curves.entry(key.clone()).or_insert_with(|| {
@@ -235,22 +237,31 @@ fn ac1_cams(ini: &crate::ac1::ini::Ini, line: &[Vec3]) -> Vec<TvCam> {
 /// camera scenes sit 100 m below its road like its splines (laps.rs), and the
 /// TV view was from under the ground. The median over the stretches the
 /// cameras cover, against the racing line.
+///
+/// Only where that brings the cameras themselves to a camera's height above
+/// the road: Brands Hatch's are right and the stretches 130 m too high, and
+/// the view was from far below the ground.
 fn datum(cams: &[TvCam], line: &[Vec3]) -> f32 {
-    datum_of(cams.iter().filter_map(|c| c.seg).flat_map(|(a, b)| [a, b]), line)
+    let dy = datum_of(cams.iter().filter_map(|c| c.seg).flat_map(|(a, b)| [a, b]), line);
+    let up = |by: f32| (over_road(cams.iter().map(|c| c.pos), line, 300.0).map_or(0.0, |h| h + by) - 8.0).abs();
+    if up(dy) < up(0.0) { dy } else { 0.0 }
+}
+
+/// How high the points are over the road next to them, no further off than
+/// `reach` metres: the median, None without any.
+fn over_road(pts: impl Iterator<Item = Vec3>, line: &[Vec3], reach: f32) -> Option<f32> {
+    let mut h: Vec<f32> = pts.filter_map(|p| {
+        let d2 = |q: &Vec3| (q.x - p.x).powi(2) + (q.z - p.z).powi(2);
+        let q = line.iter().min_by(|a, b| d2(a).total_cmp(&d2(b)))?;
+        (d2(q) < reach * reach).then_some(p.y - q.y)
+    }).collect();
+    h.sort_by(f32::total_cmp);
+    h.get(h.len() / 2).copied()
 }
 
 /// The same for any points beside the road (pits.rs).
 pub fn datum_of(pts: impl Iterator<Item = Vec3>, line: &[Vec3]) -> f32 {
-    let mut off: Vec<f32> = pts.filter_map(|p| {
-        let d2 = |q: &Vec3| (q.x - p.x).powi(2) + (q.z - p.z).powi(2);
-        let q = line.iter().min_by(|a, b| d2(a).total_cmp(&d2(b)))?;
-        (d2(q) < 900.0).then_some(q.y - p.y)
-    }).collect();
-    if off.is_empty() {
-        return 0.0;
-    }
-    off.sort_by(f32::total_cmp);
-    let m = off[off.len() / 2];
+    let m = -over_road(pts, line, 30.0).unwrap_or(0.0);
     if m.abs() > 10.0 { m } else { 0.0 }
 }
 
@@ -310,12 +321,14 @@ pub struct TvDirector {
     pub cur: Option<usize>,
     aim: Vec3,
     aim_v: Vec3,
+    /// where the car was a frame ago
+    was: Vec3,
     fov: f32,
 }
 
 impl TvDirector {
     pub fn new(cams: Vec<TvCam>) -> TvDirector {
-        TvDirector { cams, cur: None, aim: Vec3::ZERO, aim_v: Vec3::ZERO, fov: 30.0 }
+        TvDirector { cams, cur: None, aim: Vec3::ZERO, aim_v: Vec3::ZERO, was: Vec3::ZERO, fov: 30.0 }
     }
 
     /// (view_proj, eye) looking at `target` (the car), `dt` seconds on.
@@ -330,22 +343,28 @@ impl TvDirector {
             None => true,
             Some(c) => c != best && cover_dist(&self.cams[best], target) < cover_dist(&self.cams[c], target) * 0.8 - 2.0,
         };
+        let dt = dt.clamp(0.0, 0.1);
+        // the car's own speed (none across a jump: a reset, another car)
+        let step = target - self.was;
+        self.was = target;
+        let v = if dt > 0.0 && step.length() < 150.0 * dt { step / dt } else { Vec3::ZERO };
         if switch {
             self.cur = Some(best);
-            self.aim = target;
-            self.aim_v = Vec3::ZERO;
+            self.aim = target - v * dt;
+            self.aim_v = v;
         }
         let c = &self.cams[self.cur?];
-        // critically damped spring on the aim point (half-life ~0.12 s)
-        let dt = dt.clamp(0.0, 0.1);
+        // critically damped spring on the aim point (half-life ~0.12 s), beside
+        // the moving car: held against the ground it trailed 0.22 s behind,
+        // and a car passing close by at 110 km/h was out of the picture
         let w = 9.0f32;
-        let x = self.aim - target;
-        let a = -w * w * x - 2.0 * w * self.aim_v;
+        let x = if switch { Vec3::ZERO } else { self.aim - (target - v * dt) };
+        let a = -w * w * x - 2.0 * w * (self.aim_v - v);
         self.aim_v += a * dt;
         self.aim += self.aim_v * dt;
         let dist = c.pos.distance(self.aim);
         let want = eval(&c.fov_curve, dist).unwrap_or(c.fov).clamp(3.0, 70.0);
-        self.fov = if switch { want } else { self.fov + (want - self.fov) * (dt * 4.0).min(1.0) };
+        self.fov = if switch { want } else { self.fov + (want - self.fov) * (dt * 15.0).min(1.0) };
         let proj = Mat4::perspective_infinite_rh(self.fov.to_radians(), aspect.max(0.01), 0.3);
         Some((proj * Mat4::look_at_rh(c.pos, self.aim, Vec3::Y), c.pos))
     }
@@ -392,6 +411,20 @@ mod tests {
         assert_eq!((c.len(), c[0].pos, c[0].name.as_str()), (2, Vec3::new(1.5, 2.0, 3.0), "a"));
         assert!(cover_dist(&c[0], line[30]) < 0.1 && cover_dist(&c[0], line[80]) > 100.0);
         assert_eq!((c[1].path[0], *c[1].path.last().unwrap()), (line[90], line[10]));
+        // the cameras right, the stretches 130 m up (Brands Hatch)
+        let mut odd = cam(119.0);
+        odd.seg = odd.seg.map(|(a, b)| (a + Vec3::Y * 130.0, b + Vec3::Y * 130.0));
+        assert_eq!(datum(&[odd.clone(), odd], &line), 0.0);
+        // a car passing 10 m away at 60 m/s stays in the middle
+        let mut d = TvDirector::new(vec![cam(119.0)]);
+        d.was = Vec3::new(-1.0, 119.5, 10.0);
+        let mut worst = 0.0f32;
+        for k in 0..90 {
+            let p = Vec3::new(k as f32, 119.5, 10.0);
+            let (m, _) = d.view(p, 1.78, 1.0 / 60.0).unwrap();
+            worst = worst.max(m.project_point3(p).x.abs());
+        }
+        assert!(worst < 0.1, "{worst}");
         // one that fits is left alone, and so is a track with no line
         assert_eq!(datum(&[cam(118.0), cam(121.0)], &line), 0.0);
         assert_eq!(datum(&[cam(19.0)], &[]), 0.0);

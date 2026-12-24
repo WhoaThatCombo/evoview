@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### TV cameras where they belong, with the car in the picture
+
+`src/cams.rs`.
+
+- Brands Hatch was filmed from under the ground, and Imola's TV2, Suzuka West's,
+  Mount Panorama's and one Nordschleife set cut to the wrong camera: a camera's
+  stretch of track is in the world's coordinates already, and evoview moved it
+  with the camera (by up to 4.6 km).
+- The aim trailed a passing car by a fifth of a second, and one close by at
+  110 km/h was out of the picture. It moves with the car now, and the zoom
+  follows sooner.
+
 ### Green grass at the Nurburgring, Laguna Seca and in free roam
 
 `src/track.rs`, `src/track.wgsl`.
