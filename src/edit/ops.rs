@@ -30,7 +30,7 @@ impl Core {
         }
     }
 
-    fn next_order(&self, kind: &str) -> i64 {
+    pub fn next_order(&self, kind: &str) -> i64 {
         self.s.objects.iter().filter(|o| o.kind == kind).map(|o| o.f("order", -1.0) as i64).max().unwrap_or(-1) + 1
     }
 
@@ -644,24 +644,35 @@ impl Core {
     }
 
     pub fn copy(&mut self) -> usize {
-        self.clip = self.picked_objects();
-        let n = self.clip.len();
-        if n > 0 {
-            self.say(format!("Copied {n} (Ctrl+V puts them where the mouse is)"));
-        } else {
+        let set = self.take_set("Copied");
+        let n = set.objects.len() + set.roads.len();
+        if n == 0 {
             self.warn("Nothing picked that can be copied");
+            return 0;
         }
+        if let Some(f) = &self.clip_file {
+            // (for the editor of another map)
+            let part = f.with_extension("part");
+            let _ = f.parent().map(std::fs::create_dir_all);
+            if std::fs::write(&part, serde_json::to_vec(&set.to_json()).unwrap()).is_ok() {
+                let _ = std::fs::rename(&part, f);
+            }
+        }
+        self.clip = set;
+        self.say(format!("Copied {n} (Ctrl+V puts them where the mouse is, in this map or another)"));
         n
     }
 
     /// The copied things again, their middle at `at`.
     pub fn paste(&mut self, at: Vec3) -> Vec<String> {
-        if self.clip.is_empty() {
+        // what was copied last, wherever that was
+        let set = self.clip_file.as_ref().and_then(|f| super::sets::Set::read(f)).unwrap_or_else(|| self.clip.clone());
+        if set.is_empty() {
             self.warn("Nothing copied yet");
             return Vec::new();
         }
-        let mid = self.clip.iter().map(|o| o.pos).sum::<Vec3>() / self.clip.len() as f32;
-        self.put_copies(self.clip.clone(), Vec3::new(at.x - mid.x, 0.0, at.z - mid.z), "Paste")
+        let n = set.objects.len() + set.roads.len();
+        self.put_set(&set, at, 0.0, &format!("Paste {n}"))
     }
 
     fn put_copies(&mut self, list: Vec<Object>, d: Vec3, name: &str) -> Vec<String> {

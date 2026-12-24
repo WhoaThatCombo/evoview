@@ -397,7 +397,7 @@ pub struct Junction {
 }
 
 impl Junction {
-    fn from_json(v: &Value) -> Option<Junction> {
+    pub fn from_json(v: &Value) -> Option<Junction> {
         let mut x = v.as_object()?.clone();
         let s = |v: Option<Value>, d: &str| v.and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| d.into());
         let list = |v: Option<Value>| -> Vec<(String, Value)> {
@@ -415,7 +415,7 @@ impl Junction {
         })
     }
 
-    fn to_json(&self) -> Value {
+    pub fn to_json(&self) -> Value {
         let mut m = Map::new();
         m.insert("id".into(), json!(self.id));
         m.insert("pos".into(), vec(self.pos));

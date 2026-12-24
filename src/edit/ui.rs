@@ -52,6 +52,8 @@ pub struct Ui {
     /// no panels (H)
     pub off: bool,
     pub build_open: bool,
+    /// every word of the builder's, not the four steps
+    pub build_details: bool,
     /// what "Check my map" found, and of which state of the map
     pub check: Option<Vec<super::check::Finding>>,
     pub checked: u64,
@@ -59,6 +61,8 @@ pub struct Ui {
     pub before_build: bool,
     /// the picked road from the side
     pub profile: bool,
+    /// the set last put down
+    pub set: usize,
     /// a word beside the mouse
     pub mouse_note: Option<String>,
     /// the library: which group, what is searched
@@ -73,7 +77,7 @@ pub struct Ui {
 }
 
 /// What a panel asked for, done once all are drawn.
-enum Act {
+pub enum Act {
     Tool(Tool),
     Group(usize),
     Pick(Sel, bool),
@@ -216,7 +220,7 @@ impl Editor {
             "redo" => { self.c.redo(); }
             "save" => self.save(),
             "test" => self.test(),
-            "build" => if self.build.as_ref().is_some_and(|b| b.ok.is_none()) { self.ui.build_open = true } else if self.check_first() { self.start_build() },
+            "build" => if self.build.as_ref().is_some_and(|b| b.busy()) { self.ui.build_open = true } else if self.check_first() { self.start_build() },
             "build_now" => self.start_build(),
             "check" => self.check_now(),
             "tool_road" => self.c.set_tool(Tool::Road),
@@ -229,6 +233,22 @@ impl Editor {
             }
             "profile" => self.ui.profile = !self.ui.profile,
             "level_road" => self.level_road(&id),
+            "align" => { self.c.align(false); }
+            "even" => { self.c.align(true); }
+            "sameway" => { self.c.same_way(); }
+            "line" => self.c.opts.line = !self.c.opts.line,
+            "ailap" => self.ai_lap(),
+            "tv" => self.play_cameras(),
+            "rails" => {
+                let all: Vec<String> = if id.is_empty() { self.c.s.roads.iter().map(|r| r.id.clone()).collect() } else { vec![id] };
+                let steps = self.c.undo.steps();
+                let n: usize = all.iter().map(|r| self.c.rail_drops(r)).sum();
+                self.c.undo.join(steps, "Guard rails where it goes down");
+                if n == 0 {
+                    self.c.say("It goes down nowhere beside it without a rail");
+                }
+            }
+            "kerb" => if let Some(Sel::Node(r, n)) = first.clone() { self.c.kerb_here(&r, n); },
             "mirror" => { let r = self.cam.right(); self.c.mirror(r); }
             "turn90" => self.c.turn_by(90.0),
             "top" => self.toggle_top(),
@@ -358,14 +378,14 @@ impl Editor {
             acts.push(Act::Tool(Tool::Select));
         }
         x += 9.0 * s;
-        if tool(g, '\u{2}', "Road", now == Tool::Road, "Draw roads point by point (2)", &mut x) {
+        if tool(g, '\u{2}', "Road", matches!(now, Tool::Road | Tool::Mark(_) | Tool::Piece(_)), "Draw roads point by point (2)", &mut x) {
             acts.push(Act::Tool(Tool::Road));
         }
         if self.c.s.terrain.is_some() && tool(g, '\u{1}', "Ground", matches!(now, Tool::Brush(_) | Tool::Ramp), "Shape and paint the ground (3)", &mut x) {
             acts.push(Act::Tool(Tool::Brush(Brush::Raise)));
         }
         x += 9.0 * s;
-        let in_group = match now { Tool::Place(k) => GROUPS.iter().position(|q| q.2.contains(&KINDS[k].id)), _ => None };
+        let in_group = match now { Tool::Place(k) => GROUPS.iter().position(|q| q.2.contains(&KINDS[k].id)), Tool::Set(_) | Tool::Strew => GROUPS.iter().position(|q| q.0 == "Things"), Tool::Pits => GROUPS.iter().position(|q| q.0 == "Start"), _ => None };
         if let Some(i) = in_group {
             self.ui.group = i;
         }
@@ -383,7 +403,8 @@ impl Editor {
             q
         };
         let q = put(92.0);
-        if g.big_button(q, "Build", '\u{E90F}', t::hex(0x3a5f8a, 1.0)) {
+        let busy = self.build.as_ref().filter(|b| b.busy()).map(|b| format!("{:.0} %", b.share() * 100.0));
+        if g.big_button(q, busy.as_deref().unwrap_or("Build"), '\u{E90F}', t::hex(0x3a5f8a, 1.0)) {
             acts.push(Act::Do("build"));
         }
         g.tip(q, "Make the track for the game (F9)");
@@ -547,7 +568,8 @@ impl Editor {
             y = match self.c.tool {
                 Tool::Select => self.props(g, acts, x, y, iw),
                 Tool::Place(k) => self.place_box(g, acts, &KINDS[k], x, y, iw, r[1] + r[3]),
-                Tool::Road => self.road_box(g, acts, x, y, iw),
+                Tool::Road | Tool::Mark(_) | Tool::Piece(_) => { let y = self.road_box(g, acts, x, y, iw); self.pieces_box(g, acts, x, y, iw) }
+                Tool::Set(_) | Tool::Strew | Tool::Pits => self.group_box(g, acts, x, y, iw, r[1] + r[3]),
                 _ => self.ground_box(g, acts, x, y, iw),
             };
         }
@@ -595,9 +617,10 @@ impl Editor {
         // what a track still needs
         g.title(x, y, "Ready to build?");
         y += 20.0 * s;
+        let line = self.c.lap_line().is_some();
+        let lap_time = if line && self.c.opts.line { self.race_line().map(|l| l.time) } else { None };
         let own = |k: &str| self.c.own.iter().any(|o| o.objects.iter().any(|x| x.kind == k));
         let has = |k: &str| self.c.s.objects.iter().any(|o| o.kind == k) || own(k);
-        let line = self.c.lap_line().is_some();
         // (a yard needs neither a road nor a line)
         let yard = !line && (has("pit_spot") || has("hotlap_start") || has("freeroam_place"));
         for (ok, t1, need, id) in [(line, "A road to drive", !yard, ""), (has("start_line"), "A start line", !yard, "start_line"), (has("grid_spot"), "Grid places", false, "grid_spot"), (has("pit_spot"), "Pit places", false, "pit_spot"),
@@ -624,7 +647,25 @@ impl Editor {
             acts.push(Act::Do("check"));
         }
         g.tip(r, "Looks for what would not work once it is built");
-        y += 30.0 * s;
+        y += 33.0 * s;
+        if line {
+            let b = (w - 3.0 * s) / 2.0;
+            let q = [x, y, b, 28.0 * s];
+            if g.button(q, "Racing line", None, self.c.opts.line) {
+                acts.push(Act::Do("line"));
+            }
+            g.tip(q, "The quickest way round: green where a car pulls, red where it brakes");
+            let q = [x + b + 3.0 * s, y, b, 28.0 * s];
+            if g.button(q, "AI lap", Some('\u{E768}'), false) {
+                acts.push(Act::Do("ailap"));
+            }
+            g.tip(q, "The car drives the lap by itself, timed (Shift+F5)");
+            y += 31.0 * s;
+            if let Some(v) = lap_time {
+                g.line(&format!("A quick road car: about {}", super::racing::clock(v)), [x, y, w, 20.0 * s], 12.0, Weight::Regular, t::label(1.0));
+                y += 23.0 * s;
+            }
+        }
         if line && !has("start_line") {
             y += 6.0 * s;
             if g.big_button([x, y, w, 32.0 * s], "Set up the start for me", '\u{E945}', t::accent(0.95)) {
@@ -723,6 +764,7 @@ impl Editor {
             }
             g.tip(r, tip);
         }
+        let y = self.many_box(g, acts, x, y + 40.0 * s, w) - 40.0 * s;
         let b = (w - 3.0 * s) / 2.0;
         for (i, (icon, name, what, tip)) in [('\u{E8AB}', "Mirror", "mirror", "Left becomes right, as seen from here (M)"), ('\u{E7AD}', "Turn", "turn90", "A quarter turn (R: 15 degrees)")].iter().enumerate() {
             let r = [x + i as f32 * (b + 3.0 * s), y + 40.0 * s, b, 28.0 * s];
@@ -994,6 +1036,71 @@ impl Editor {
         (y + view, got)
     }
 
+    /// The kinds of a group, and the other ways to put things down.
+    fn kind_rows(&mut self, g: &mut Gui, acts: &mut Vec<Act>, now: Option<&str>, x: f32, mut y: f32, w: f32) -> f32 {
+        let s = g.s;
+        let q = &GROUPS[self.ui.group];
+        g.title(x, y, "Put down");
+        y += 20.0 * s;
+        for id in q.2 {
+            let n = kinds::kind(id);
+            let on = Some(n.id) == now;
+            let r = [x - 4.0 * s, y, w + 8.0 * s, 34.0 * s];
+            let over = g.over(r);
+            if on || over {
+                g.round(r, 5.0, if on { t::accent(0.9) } else { t::hex(0x2f3642, 1.0) });
+            }
+            g.icon(n.icon, [x, y, 24.0 * s, r[3]], 15.0, if on { [1.0; 4] } else { t::hex(n.colour, 1.0) });
+            g.line(n.name, [x + 30.0 * s, y + 1.0 * s, w - 30.0 * s, 18.0 * s], 12.5, Weight::Semibold, t::fg(1.0));
+            g.line(n.about, [x + 30.0 * s, y + 16.0 * s, w - 30.0 * s, 16.0 * s], 10.5, Weight::Regular, if on { [1.0, 1.0, 1.0, 0.85] } else { t::dim(1.0) });
+            if over && g.i.click {
+                acts.push(Act::Tool(Tool::Place(kinds::index(n.id))));
+            }
+            y += 36.0 * s;
+        }
+        self.extra_rows(g, acts, q.0, x, y, w)
+    }
+
+    /// Sets, the brush and the pit lane: what of them is chosen.
+    #[allow(clippy::too_many_arguments)]
+    fn group_box(&mut self, g: &mut Gui, acts: &mut Vec<Act>, x: f32, mut y: f32, w: f32, end: f32) -> f32 {
+        let s = g.s;
+        y = self.kind_rows(g, acts, None, x, y, w) + 8.0 * s;
+        match self.c.tool {
+            Tool::Set(k) => self.sets_box(g, acts, k, x, y, w, end),
+            Tool::Strew => {
+                let o = &mut self.c.opts;
+                if let Some(v) = g.slider([x, y, w, 36.0 * s], "radius", "Size", o.radius.min(80.0), 2.0, 80.0, &format!("{:.0} m", o.radius.min(80.0))) {
+                    o.radius = v.round();
+                }
+                y += 40.0 * s;
+                if let Some((v, _)) = g.number([x, y, w, 26.0 * s], "opt_dens", "On 100 m2", o.per_100m2, 0.05, 30.0, 0.05, "") {
+                    o.per_100m2 = v;
+                }
+                y += 34.0 * s;
+                if self.ui.lib_for != "strew" {
+                    self.ui.lib_for = "strew";
+                    self.ui.lib_fav = false;
+                    if self.c.lib.assets.iter().any(|a| a.group == "Plants") {
+                        self.ui.lib_group = Some("Plants".into());
+                    }
+                }
+                let on = self.c.opts.scatter.clone();
+                let (h, got) = self.library(g, x, y, w, end - 20.0 * s, &on);
+                if let Some(a) = got {
+                    self.scatter_flip(a);
+                }
+                h
+            }
+            _ => y + g.wrap("Click on the lap where the pit lane leaves it, then where it comes back - on the side the pits are to lie. Places, garages and the speed zone come by themselves.", x, y, w, 12.0, t::label(1.0)) + 4.0 * s,
+        }
+    }
+
+    fn scatter_flip(&mut self, a: String) {
+        let v = &mut self.c.opts.scatter;
+        match v.iter().position(|q| *q == a) { Some(i) if v.len() > 1 => { v.remove(i); } Some(_) => {} None => v.push(a) }
+    }
+
     /// Putting down: which kind, and its settings.
     #[allow(clippy::too_many_arguments)]
     fn place_box(&mut self, g: &mut Gui, acts: &mut Vec<Act>, k: &'static Kind, x: f32, mut y: f32, w: f32, end: f32) -> f32 {
@@ -1008,29 +1115,12 @@ impl Editor {
             }
         }
         let q = &GROUPS[self.ui.group];
-        g.title(x, y, "Put down");
-        y += 20.0 * s;
-        for id in q.2 {
-            let n = kinds::kind(id);
-            let on = n.id == k.id;
-            let r = [x - 4.0 * s, y, w + 8.0 * s, 34.0 * s];
-            let over = g.over(r);
-            if on || over {
-                g.round(r, 5.0, if on { t::accent(0.9) } else { t::hex(0x2f3642, 1.0) });
-            }
-            g.icon(n.icon, [x, y, 24.0 * s, r[3]], 15.0, if on { [1.0; 4] } else { t::hex(n.colour, 1.0) });
-            g.line(n.name, [x + 30.0 * s, y + 1.0 * s, w - 30.0 * s, 18.0 * s], 12.5, Weight::Semibold, t::fg(1.0));
-            g.line(n.about, [x + 30.0 * s, y + 16.0 * s, w - 30.0 * s, 16.0 * s], 10.5, Weight::Regular, if on { [1.0, 1.0, 1.0, 0.85] } else { t::dim(1.0) });
-            if over && g.i.click {
-                acts.push(Act::Tool(Tool::Place(kinds::index(n.id))));
-            }
-            y += 36.0 * s;
-        }
+        y = self.kind_rows(g, acts, Some(k.id), x, y, w);
         y += 8.0 * s;
         // the usual ones at one press
         let auto: &[(&str, &'static str, &str)] = match q.0 {
             "Start" => &[("Set up the start for me", "auto_start", "Start line, grid, sectors and hot lap start on the longest straight"), ("A pit lane beside it", "auto_pits", "With places, garages and the speed zone")],
-            "Cameras" => &[("Cameras all round the lap", "auto_cams", "Outside every bend, sharing out the lap")],
+            "Cameras" => &[("Cameras all round the lap", "auto_cams", "Outside every bend, sharing out the lap"), ("Play them through", "tv", "They follow a car round the lap, as in a replay")],
             _ => &[],
         };
         for (name, what, tip) in auto {
@@ -1069,6 +1159,11 @@ impl Editor {
                 }
             }
             "prop" => {
+                let snap = self.c.opts.snap;
+                if let Some(v) = g.switch(row(y), "Snap to road edges and fences", snap) {
+                    self.c.opts.snap = v;
+                }
+                y += 32.0 * s;
                 let on = vec![self.c.opts.asset.clone()];
                 let (h, got) = self.library(g, x, y, w, end - 20.0 * s, &on);
                 y = h;
@@ -1097,8 +1192,7 @@ impl Editor {
                 let (h, got) = self.library(g, x, y, w, end - 20.0 * s, &on);
                 y = h;
                 if let Some(a) = got {
-                    let v = &mut self.c.opts.scatter;
-                    match v.iter().position(|q| *q == a) { Some(i) if v.len() > 1 => { v.remove(i); } Some(_) => {} None => v.push(a) }
+                    self.scatter_flip(a);
                 }
             }
             "flyover_camera" => {
@@ -1119,12 +1213,12 @@ impl Editor {
     }
 
     /// Drawing roads: which kind.
-    fn road_box(&mut self, g: &mut Gui, _acts: &mut Vec<Act>, x: f32, mut y: f32, w: f32) -> f32 {
+    fn road_box(&mut self, g: &mut Gui, acts: &mut Vec<Act>, x: f32, mut y: f32, w: f32) -> f32 {
         let s = g.s;
         g.title(x, y, "Draw a road");
         y += 20.0 * s;
         for (i, p) in PRESETS.iter().enumerate() {
-            let on = self.c.opts.preset == i;
+            let on = self.c.opts.preset == i && !matches!(self.c.tool, Tool::Mark(_));
             let r = [x - 4.0 * s, y, w + 8.0 * s, 38.0 * s];
             let over = g.over(r);
             if on || over {
@@ -1151,6 +1245,9 @@ impl Editor {
             g.line(&if p.about.contains(" m ") { p.about.to_string() } else { format!("{:.0} m: {}", p.width, p.about) }, [x + 37.0 * s, y + 19.0 * s, w - 38.0 * s, 16.0 * s], 10.5, Weight::Regular, if on { [1.0, 1.0, 1.0, 0.85] } else { t::dim(1.0) });
             if over && g.i.click {
                 self.c.opts.preset = i;
+                if matches!(self.c.tool, Tool::Mark(_)) {
+                    acts.push(Act::Tool(Tool::Road));
+                }
             }
             y += 40.0 * s;
         }
@@ -1193,6 +1290,10 @@ impl Editor {
             }
             let end = !r.closed && (n == 0 || n + 1 == r.nodes.len());
             if nodes.len() == 1 {
+                if g.button([x, y, w, 28.0 * s], "Kerb in this bend", None, false) {
+                    acts.push(Act::Do("kerb"));
+                }
+                y += 32.0 * s;
                 if g.button([x, y, w, 30.0 * s], if end { "Go on drawing from here" } else { "Cut the road here" }, Some(if end { '\u{E710}' } else { '\u{E8C6}' }), false) {
                     acts.push(Act::Do(if end { "goon" } else { "split" }));
                 }
@@ -1241,8 +1342,17 @@ impl Editor {
             acts.push(Act::Set("traffic", json!(v), true));
         }
         y += 34.0 * s;
+        if roads::is_race(&r) {
+            let all = r.x.get("kerbs").and_then(|k| k.as_str()) != Some("own");
+            if let Some(v) = g.switch(row(y), "Kerbs in every bend", all) {
+                self.c.s.edit_road(id, |r| if v { r.x.remove("kerbs"); } else { r.x.insert("kerbs".into(), json!("own")); });
+                self.c.commit("Kerbs");
+            }
+            g.tip(row(y), "Off: only where a point's \"Kerb in this bend\" puts one");
+            y += 34.0 * s;
+        }
         let banked = r.nodes.iter().any(|n| n.bank != 0.0);
-        let bs: [(&str, char, &'static str); 10] = [
+        let bs: [(&str, char, &'static str); 11] = [
             (if r.closed { "Open the loop" } else { "Close the loop" }, '\u{E72C}', if r.closed { "open" } else { "close" }),
             ("Smooth it", '\u{E9D9}', "smooth"),
             (if banked { "No banking" } else { "Bank bends" }, '\u{E8AD}', if banked { "flat" } else { "bank" }),
@@ -1253,6 +1363,7 @@ impl Editor {
             ("Row right", '\u{E8FD}', "row_right"),
             ("Side view", '\u{E9D2}', "profile"),
             ("On the land", '\u{E896}', "level_road"),
+            ("Rails at drops", '\u{E7BA}', "rails"),
         ];
         for (k, (name, icon, what)) in bs.iter().enumerate() {
             let q = [x + (k % 2) as f32 * (half + 4.0 * s), y + (k / 2) as f32 * 32.0 * s, half, 29.0 * s];
@@ -1264,13 +1375,14 @@ impl Editor {
                 "bank" => "Leans every bend for the speed it is driven at",
                 "join" => "Where it runs across other roads",
                 "profile" => "Its heights seen from the side, to drag up and down (P)",
+                "rails" => "Guard rails wherever it goes down beside the road",
                 "level_road" => "Goes with the hills again, no steeper than 15 %",
                 "lap" => "The AI and the lap time go round this road",
                 "row_left" | "row_right" => "Guard rails, fences or trees all along that side",
                 _ => "",
             });
         }
-        y += 5.0 * 32.0 * s;
+        y += 6.0 * 32.0 * s;
         self.buttons(g, acts, x, y, w)
     }
 
@@ -1345,6 +1457,9 @@ impl Editor {
         if self.play.is_some() {
             return vec![h("Esc", "stop")];
         }
+        if self.tv.is_some() {
+            return vec![h("", &self.tv_said), h("Esc", "stop")];
+        }
         if self.through.is_some() && self.t.drag.is_none() {
             return vec![h("", "Through the TV camera"), h("Right button + W A S D", "move it, then: Put it where I am now"), h("Esc", "back to your own eyes")];
         }
@@ -1390,6 +1505,13 @@ impl Editor {
             Tool::Brush(b) => vec![h("Hold", match b { Brush::Raise => "raise", Brush::Lower => "lower", Brush::Smooth => "smooth", Brush::Flatten => "level to where you pressed", Brush::Noise => "bumps", Brush::Paint => "paint" }),
                                    h("Shift", "the other way"), h("Ctrl", "smooth"), h("[ ]", &format!("size {:.0} m", self.c.opts.radius)), h("Esc", "done")],
             Tool::Ramp => vec![h("Drag", "from the low end to the high end"), h("Esc", "done")],
+            Tool::Mark(_) => vec![h("Click", "paint it here"), h("Hold and drag", "turn it yourself"), h("Esc", "done")],
+            Tool::Piece(2) => vec![h("Click", "on a road or a crossing: it takes its place"), h("Esc", "done")],
+            Tool::Piece(_) => vec![h("Click", "on a road, to the side the new one goes"), h("in the open", "both roads are new"), h("Esc", "done")],
+            Tool::Set(_) => vec![h("Click", "put the set down, its front to the road"), h("Hold and drag", "turn it yourself"), h("Esc", "done")],
+            Tool::Strew => vec![h("Hold", "strew"), h("Shift", "take away"), h("[ ]", &format!("size {:.0} m", self.c.opts.radius.min(80.0))), h("Esc", "done")],
+            Tool::Pits if self.c.draft.is_empty() => vec![h("Click", "where the pit lane leaves the lap"), h("Esc", "done")],
+            Tool::Pits => vec![h("Click", "where it comes back, on the side it is to lie"), h("Backspace", "the first click back"), h("Esc", "stop")],
         }
     }
 
@@ -1469,35 +1591,6 @@ impl Editor {
         }
     }
 
-    fn build_box(&mut self, g: &mut Gui) {
-        let s = g.s;
-        let r = [246.0 * s, g.hh - 330.0 * s, g.w - 246.0 * s - 318.0 * s, 288.0 * s];
-        g.panel(r, 8.0);
-        let Some(b) = &self.build else {
-            self.ui.build_open = false;
-            return;
-        };
-        let running = b.ok.is_none();
-        let title = match b.ok { None => format!("Building... {:.0} s", b.since.elapsed().as_secs_f32()), Some(true) => "Built".into(), Some(false) => "Not built".into() };
-        g.text(&title, r[0] + 14.0 * s, r[1] + 10.0 * s, 14.5, Weight::Semibold, match b.ok { Some(false) => t::red(1.0), Some(true) => t::ok(1.0), None => t::fg(1.0) });
-        if b.ok == Some(true) {
-            let out = b.out.display().to_string();
-            g.line(&out, [r[0] + 80.0 * s, r[1] + 10.0 * s, r[2] - 190.0 * s, 20.0 * s], 11.5, Weight::Regular, t::dim(1.0));
-        }
-        // (its indented lines are figures for whoever works on the builder)
-        let lines: Vec<String> = b.lines.lock().unwrap().iter().filter(|l| !l.starts_with("  ") || l.trim_start().starts_with(|c: char| c.is_ascii_digit()) || l.to_lowercase().contains("error")).cloned().collect();
-        let n = ((r[3] - 52.0 * s) / (17.0 * s)) as usize;
-        for (i, l) in lines.iter().skip(lines.len().saturating_sub(n)).enumerate() {
-            let low = l.to_lowercase();
-            let c = if low.contains("error") || low.contains("could not") || low.contains("fail") { t::red(1.0) } else if low.contains("warn") { t::gold(1.0) } else { t::label(1.0) };
-            g.line(l, [r[0] + 14.0 * s, r[1] + (38.0 + i as f32 * 17.0) * s, r[2] - 28.0 * s, 17.0 * s], 12.0, Weight::Regular, c);
-        }
-        let q = [r[0] + r[2] - 92.0 * s, r[1] + 7.0 * s, 82.0 * s, 26.0 * s];
-        if g.button(q, if running { "Stop" } else { "Close" }, None, false) {
-            if running { self.stop_build() } else { self.ui.build_open = false }
-        }
-    }
-
     fn help_box(&mut self, g: &mut Gui) {
         self.veil(g);
         let s = g.s;
@@ -1511,7 +1604,7 @@ impl Editor {
               ("R / Shift+R", "turn by 15 degrees"), ("M", "mirror"), ("Page up / down", "up and down 10 cm (Shift: 1 m)"), ("End", "down on the ground"), ("G", "things follow the ground, or keep their height")],
             &[("", "Changing"), ("Ctrl+D", "one more of what is picked"), ("Ctrl+C / V", "copy, put where the mouse is"), ("Del", "delete"), ("Ctrl+Z / Y", "undo, do again"), ("Ctrl+S", "save"),
               ("", "Drawing"), ("Enter, double click", "finish an area, a row or a road"), ("Backspace", "the last point back"), ("Esc", "stop, then back to picking"), ("[ ]", "size of the ground tools"),
-              ("Shift / Ctrl", "ground: the other way / smooth"), ("Space", "a view into a flyover; play it"), ("", "Tools"), ("1  2  3", "select, road, ground"), ("F5", "drive the map; Esc comes back"), ("F9", "build the track for the game")],
+              ("Shift / Ctrl", "ground: the other way / smooth"), ("Space", "a view into a flyover; play it"), ("", "Tools"), ("1  2  3", "select, road, ground"), ("F5", "drive the map; Esc comes back"), ("Shift+F5", "the AI drives a lap"), ("F9", "build the track for the game")],
         ];
         for (c, list) in cols.iter().enumerate() {
             let x = r[0] + (26.0 + c as f32 * 438.0) * s;
@@ -1630,7 +1723,7 @@ pub fn labels(e: &Editor, hud: &mut Hud, l: &[([f32; 2], String, C, bool)], boxe
 }
 
 /// While driving: how to come back.
-pub fn driving(hud: &mut Hud, size: (u32, u32)) {
+pub fn driving(hud: &mut Hud, size: (u32, u32), laps: &super::racing::Laps) {
     let s = scale(size);
     let (w, h) = (size.0 as f32, size.1 as f32);
     let m = "Esc: back to the editor, here";
@@ -1638,6 +1731,18 @@ pub fn driving(hud: &mut Hud, size: (u32, u32)) {
     let r = [(w - tw) * 0.5 - 12.0 * s, 10.0 * s, tw + 24.0 * s, 26.0 * s];
     hud.round_rect(r[0] / w, r[1] / h, r[2] / w, r[3] / h, 6.0 * s, t::glass());
     hud.label(m, (r[0] + 12.0 * s) / w, (r[1] + 4.0 * s) / h, 12.5 * s / h, Weight::Semibold, t::fg(1.0));
+    if !laps.any() {
+        return;
+    }
+    // the lap's time, at the top right
+    let clock = super::racing::clock;
+    let r = [w - 236.0 * s, 14.0 * s, 220.0 * s, 92.0 * s];
+    hud.round_rect(r[0] / w, r[1] / h, r[2] / w, r[3] / h, 8.0 * s, t::glass());
+    let mut put = |text: &str, x: f32, y: f32, px: f32, wt: Weight, c: C| { hud.label(text, (r[0] + x * s) / w, (r[1] + y * s) / h, px * s / h, wt, c); };
+    put(&if laps.count > 0 { format!("Lap {}", laps.count + 1) } else if laps.now.is_some() { "Lap 1".into() } else { "To the start line".to_string() }, 14.0, 7.0, 12.0, Weight::Regular, t::label(1.0));
+    put(&laps.now.map_or("-:--.---".into(), clock), 14.0, 22.0, 24.0, Weight::Semibold, t::fg(1.0));
+    put(&format!("Last  {}", laps.last.map_or("-".into(), clock)), 14.0, 64.0, 12.0, Weight::Regular, t::label(1.0));
+    put(&format!("Best  {}", laps.best.map_or("-".into(), clock)), 118.0, 64.0, 12.0, Weight::Regular, t::ok(1.0));
 }
 
 #[cfg(test)]

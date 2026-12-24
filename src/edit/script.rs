@@ -13,6 +13,8 @@
 //!     ramp <x> <z> <x> <z>
 //!     insert <road> <x> <z>   split <road> <n>   close|join|smooth|bank|reverse <road>
 //!     opt <name> <value>   tool <name>   bring [kinds]
+//!     mark <kind> <x> <z> [yaw]   piece <tee|cross|round> <x> <z>   putset <n> <x> <z> [yaw]
+//!     pits <x> <z> <x> <z>   rails <road>   kerb <road> <n>   strew <x> <z>   align | even | sameway
 //!     land <file> [side n] [low n] [high n] ...   osm <file> [reach n] ...
 //!     undo [n]   redo [n]   save   reload   print <id>
 //!     expect <n> <kind | things | roads | joins | removed | picked>
@@ -41,6 +43,11 @@ pub fn tool_of(n: &str) -> Option<Tool> {
         "select" => Tool::Select,
         "road" => Tool::Road,
         "ramp" => Tool::Ramp,
+        "strew" => Tool::Strew,
+        "pits" => Tool::Pits,
+        n if n.starts_with("mark_") => Tool::Mark(super::marks::MARKS.iter().position(|m| m.0 == &n[5..])?),
+        n if n.starts_with("piece_") => Tool::Piece(super::roadwork::PIECES.iter().position(|m| m.0 == &n[6..])?),
+        n if n.starts_with("set_") => Tool::Set(n[4..].parse().ok()?),
         n => match brush_of(n) {
             Some(b) => Tool::Brush(b),
             None => Tool::Place(KINDS.iter().position(|k| k.id == n)?),
@@ -193,6 +200,8 @@ pub fn run(c: &mut Core, line: &str) -> Option<Result<String, String>> {
                     "count" => c.opts.count = num()? as u32,
                     "apart" => c.opts.apart = num()?,
                     "model" => c.opts.model = t,
+                    "snap" => c.opts.snap = t != "0" && t != "off",
+                    "line" => c.opts.line = t != "0" && t != "off",
                     "stick" => c.opts.stick = t != "0" && t != "off",
                     "ramp_width" => c.opts.ramp_width = num()?,
                     k => return Err(format!("no option {k:?}")),
@@ -204,6 +213,40 @@ pub fn run(c: &mut Core, line: &str) -> Option<Result<String, String>> {
                 String::new()
             }
             "bring" => format!("{} brought in", c.bring_in(a)),
+            // mark <kind> <x> <z> [yaw]   piece <tee|cross|round> <x> <z> [yaw]
+            // putset <number> <x> <z> [yaw]
+            "mark" | "piece" | "putset" => {
+                let (p, yaw) = (at(c, f(1)?, f(2)?), f(3).ok());
+                let ok = match cmd {
+                    "mark" => c.mark(first()?, p, yaw, 0.0).is_some(),
+                    "piece" => c.piece(first()?, p, yaw.unwrap_or(0.0)),
+                    _ => {
+                        let set = c.sets.get(f(0)? as usize).cloned().ok_or("no such set")?;
+                        let (p, y) = c.set_at(&set, p, yaw, 0.0);
+                        !c.put_set(&set, p, y, &format!("Put down: {}", set.name)).is_empty()
+                    }
+                };
+                if !ok {
+                    return Err(c.said.take().map_or("nothing came of it".into(), |s| s.0));
+                }
+                String::new()
+            }
+            // pits <x> <z> <x> <z>   rails <road>   kerb <road> <n>
+            // align | even | sameway   strew <x> <z> [calls]
+            "pits" => { let (a, b) = (at(c, f(0)?, f(1)?), at(c, f(2)?, f(3)?)); if !c.pits_between(a, b) { return Err(c.said.take().map_or("no".into(), |s| s.0)); } String::new() }
+            "rails" => format!("{} stretches", c.rail_drops(first()?)),
+            "kerb" => { let n = f(1)? as usize; if !c.kerb_here(first()?, n) { return Err(c.said.take().map_or("no".into(), |s| s.0)); } String::new() }
+            "align" | "even" => { if !c.align(cmd == "even") { return Err("three things are needed".into()); } String::new() }
+            "sameway" => { if !c.same_way() { return Err("two things are needed".into()); } String::new() }
+            "strew" => {
+                let (p, mut seed) = (at(c, f(0)?, f(1)?), 0x1234_5678_9abcu64);
+                let (n, r) = (c.s.objects.len(), c.opts.radius);
+                for _ in 0..f(2).unwrap_or(30.0) as usize {
+                    c.strew(p, r, &mut seed);
+                }
+                c.commit("Strew things");
+                format!("{} things", c.s.objects.len() - n)
+            }
             // land <file> [side n] [across n] [low n] [high n] [times n]
             // [smooth 0..1] [turn 0..3] [east n] [south n] [size w h]
             "land" => {

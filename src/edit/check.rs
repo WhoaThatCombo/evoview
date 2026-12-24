@@ -201,6 +201,17 @@ pub fn check(c: &Core) -> Vec<Finding> {
             out.push(f(format!("{} leaves the map", r.name), true).of(a, b));
         }
     }
+    // ---- where a car would go over the edge
+    if s.terrain.is_some() && w.curves.iter().map(|l| l.len).sum::<f32>() < 40_000.0 {
+        for r in s.roads.iter().filter(|r| r.preset != "pit_lane") {
+            let d = c.drops(&r.id);
+            if let Some((q, deep)) = d.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+                let i = s.roads.iter().position(|x| x.id == r.id).unwrap();
+                let at = w.curves[i].at((q.from + q.to) * 0.5).map_or(Vec3::ZERO, |s| s.pos);
+                out.push(f(format!("{} goes down {deep:.0} m beside the road without a guard rail{}", r.name, if d.len() > 1 { format!(", at {} places", d.len()) } else { String::new() }), false).of(Sel::Road(r.id.clone()), at).mend("Put up rails", "rails"));
+            }
+        }
+    }
     // ---- things in the way of the lap
     if let Some((_, l)) = &lap {
         let mut n = 0;

@@ -380,33 +380,13 @@ impl Scene {
     fn draw_in(&mut self, pass: &mut wgpu::RenderPass, view: usize, reach: f32) {
         let Some(queue) = self.queue.clone() else { return };
         pass.set_bind_group(1, &self.group, &[]);
-        pass.set_vertex_buffer(1, self.one.slice(..));
         let (mut draws, mut tris) = (0u32, 0u64);
-        for (k, c) in &self.chunks {
-            let near = self.eye.clamp(c.lo, c.hi).distance(self.eye);
-            if if view == 0 { !Self::seen(&self.vp, c.lo, c.hi) } else { near > reach || (matches!(k, Key::Sea | Key::Beyond) && view < 4) } {
-                continue;
-            }
-            pass.set_vertex_buffer(0, c.v.slice(..));
-            let (ix, n) = match &c.i {
-                Some((b, n)) => (b, *n),
-                None => {
-                    let size = (c.hi.x - c.lo.x).max(c.hi.z - c.lo.z).max(1.0);
-                    let l = (near / (size * 3.0)).max(1.0).log2() as usize + if view > 1 { 1 } else { 0 };
-                    let (b, n) = &self.lod_ix[l.min(LODS.len() - 1)];
-                    (b, *n)
-                }
-            };
-            pass.set_index_buffer(ix.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..n, 0, 0..1);
-            draws += 1;
-            tris += n as u64 / 3;
-        }
         // the shapes, one kind after the other
         let mut by: std::collections::BTreeMap<(Body, usize), Vec<Inst>> = Default::default();
         let focal = self.vp.row(1).truncate().length();
         let mut n = 0;
-        for (b, m, t) in &self.items {
+        let mut seen: Vec<(f32, u32)> = Vec::new();
+        for (i, (b, m, _)) in self.items.iter().enumerate() {
             let Some(mesh) = self.bodies.get(b) else { continue };
             let p = m.w_axis.truncate();
             let r = mesh.radius * m.x_axis.truncate().length();
@@ -415,10 +395,16 @@ impl Scene {
             if n >= MAX_INST || (view == 0 && (r * focal < d * 0.0016 || !sphere_seen(&self.vp, p, r))) || (view > 0 && (d - r > reach || r < reach * 0.0015)) {
                 continue;
             }
-            let share = r * focal / d.max(0.1);
+            seen.push((d, i as u32));
+            n += 1;
+        }
+        seen.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        for (d, i) in seen {
+            let (b, m, t) = &self.items[i as usize];
+            let mesh = &self.bodies[b];
+            let share = mesh.radius * m.x_axis.truncate().length() * focal / d.max(0.1);
             let l = FAR.iter().filter(|f| share < **f).count() + (view > 1) as usize;
             by.entry((*b, l.min(mesh.lods.len() - 1))).or_default().push(Inst::of(m, *t));
-            n += 1;
         }
         let mut all: Vec<Inst> = Vec::with_capacity(n);
         let mut runs = Vec::new();
@@ -437,6 +423,31 @@ impl Scene {
             pass.draw_indexed(0..*len, 0, at..at + n);
             draws += 1;
             tris += *len as u64 / 3 * n as u64;
+        }
+        // then roads and ground, the near ones first: what lies behind
+        // something is not lit for nothing
+        pass.set_vertex_buffer(1, self.one.slice(..));
+        let mut order: Vec<(f32, &Key, &Chunk)> = self.chunks.iter().map(|(k, c)| (self.eye.clamp(c.lo, c.hi).distance(self.eye) + match k { Key::Road(_) | Key::Junction(_) => 0.0, Key::Sea | Key::Beyond => 1.0e6, _ => 40.0 }, k, c)).collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, k, c) in order {
+            let near = self.eye.clamp(c.lo, c.hi).distance(self.eye);
+            if if view == 0 { !Self::seen(&self.vp, c.lo, c.hi) } else { near > reach || (matches!(k, Key::Sea | Key::Beyond) && view < 4) } {
+                continue;
+            }
+            pass.set_vertex_buffer(0, c.v.slice(..));
+            let (ix, n) = match &c.i {
+                Some((b, n)) => (b, *n),
+                None => {
+                    let size = (c.hi.x - c.lo.x).max(c.hi.z - c.lo.z).max(1.0);
+                    let l = (near / (size * 3.0)).max(1.0).log2() as usize + if view > 1 { 1 } else { 0 };
+                    let (b, n) = &self.lod_ix[l.min(LODS.len() - 1)];
+                    (b, *n)
+                }
+            };
+            pass.set_index_buffer(ix.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..n, 0, 0..1);
+            draws += 1;
+            tris += n as u64 / 3;
         }
         if view == 0 {
             self.drawn = (draws, tris);

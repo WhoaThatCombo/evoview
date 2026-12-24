@@ -93,6 +93,8 @@ pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str
     if !scripted {
         // (a script neither knows nor changes what is remembered of a person)
         ed.known = super::extras::Known::load();
+        ed.c.clip_file = ed.known.clip();
+        ed.c.sets.extend(ed.known.sets_dir().map_or(Vec::new(), |d| super::sets::own(&d)));
         ed.steps.on = !ed.known.steps_seen && ed.c.s.base_track().is_none() && ed.c.s.roads.is_empty() && ed.c.s.objects.is_empty();
     }
     if let Some(f) = flag("--edit-script") {
@@ -103,8 +105,9 @@ pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str
     }
     // a drive with nothing going on around it
     for (k, v) in [("EVOVIEW_FREEROAM", "1"), ("EVOVIEW_RIGCAR", "1"), ("EVOVIEW_AI", "0"),
-                   // (fog at half size left the far hills' edge in steps)
-                   ("EVOVIEW_AOFOG_FULL", "1")] {
+                   // (the thin mist near the ground: at half size it left the far
+                   // hills' edge in steps, at full size it costs a tenth of a frame)
+                   ("EVOVIEW_FOG", "0")] {
         if crate::envc::var_os(k).is_none() {
             crate::envc::set_var(k, v);
         }

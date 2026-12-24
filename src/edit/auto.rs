@@ -107,15 +107,21 @@ impl Core {
             self.warn("A pit lane needs a loop with a straight of 150 m at least");
             return false;
         }
-        let steps = self.undo.steps();
         // the lap's inside: right when it goes round clockwise
         let area: f32 = l.s.windows(2).map(|w| w[0].pos.x * w[1].pos.z - w[1].pos.x * w[0].pos.z).sum();
         let side = if area > 0.0 { 1.0 } else { -1.0 };
         let side = if self.room(&l, from, long, side) { side } else { -side };
-        let w = l.at(from).unwrap().width;
         // out before its middle, back in after it
         let len = long.clamp(150.0, 380.0) + 40.0;
-        let a = from + (long - len) * 0.5;
+        let _ = road;
+        self.lay_pits(&l, from + (long - len) * 0.5, len, side)
+    }
+
+    /// The pit lane itself: out at `a` metres along the lap, back in `len`
+    /// metres on, on a side of it. One step.
+    pub fn lay_pits(&mut self, l: &Arc<Curve>, a: f32, len: f32, side: f32) -> bool {
+        let steps = self.undo.steps();
+        let w = l.at(a).unwrap().width;
         let at = |s: f32, out: f32| l.at(a + s).unwrap().at(side * out, 0.0);
         let far = w * 0.5 + 17.0;
         let pts = [(0.0, w * 0.15), (len * 0.13, far * 0.62), (len * 0.24, far), (len * 0.5, far), (len * 0.76, far), (len * 0.87, far * 0.62), (len, w * 0.15)];
@@ -129,7 +135,6 @@ impl Core {
         self.snap_node(&pit, last);
         self.snap_node(&pit, 0);
         self.commit("Pit lane");
-        let _ = road;
         let i = self.s.roads.iter().position(|r| r.id == pit).unwrap();
         let c = self.world.curves[i].clone();
         // the level middle of it
@@ -163,7 +168,7 @@ impl Core {
     }
 
     /// Is there room for a pit lane on that side: no road, no steep hill?
-    fn room(&self, l: &Curve, from: f32, long: f32, side: f32) -> bool {
+    pub fn room(&self, l: &Curve, from: f32, long: f32, side: f32) -> bool {
         (0..=8).all(|i| {
             let q = l.at(from + long * i as f32 / 8.0).unwrap();
             let p = q.at(side * (q.width * 0.5 + 26.0), 0.0);

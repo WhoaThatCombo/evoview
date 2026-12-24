@@ -36,7 +36,7 @@ pub struct Cam {
 
 const TOP_FOV: f32 = 0.6;
 /// The editor's own view, up and down (radians).
-const OWN_FOV: f32 = 0.87;
+pub const OWN_FOV: f32 = 0.87;
 
 impl Cam {
     fn new() -> Cam {
@@ -139,16 +139,6 @@ struct Gpu {
     overlay: Overlay,
 }
 
-/// The builder at work.
-pub struct Build {
-    pub lines: Arc<Mutex<Vec<String>>>,
-    child: Option<std::process::Child>,
-    /// how it ended
-    pub ok: Option<bool>,
-    pub since: std::time::Instant,
-    pub out: PathBuf,
-}
-
 #[derive(Clone, PartialEq, Debug)]
 pub enum Ask {
     /// changes from last time were not saved
@@ -183,7 +173,7 @@ pub struct Editor {
     /// Test was pressed: as soon as the ground is ready
     pub starting: bool,
     /// the car drives the lap by itself (scripts)
-    auto: bool,
+    pub auto: bool,
     base: Option<Collision>,
     defs: Vec<SurfaceDef>,
     ground: Option<GroundJob>,
@@ -192,7 +182,7 @@ pub struct Editor {
     /// the map the car's ground was made from
     ground_of: u64,
     solid_rev: u64,
-    pub build: Option<Build>,
+    pub build: Option<super::building::Build>,
     pub ask: Option<Ask>,
     pub steps: super::extras::Steps,
     pub known: super::extras::Known,
@@ -203,6 +193,17 @@ pub struct Editor {
     pub bring: Option<super::bring::Bring>,
     pub picking: Option<std::thread::JoinHandle<Option<PathBuf>>>,
     pub play: Option<(String, f32)>,
+    /// the TV cameras following a car round
+    pub tv: Option<super::putting::Tv>,
+    pub tv_said: String,
+    /// the lap's racing line, of which state of the roads
+    pub line: Option<(u64, Arc<super::racing::RaceLine>)>,
+    /// the line the AI is to drive
+    pub auto_line: Option<Arc<super::racing::RaceLine>>,
+    pub laps: super::racing::Laps,
+    pub seed: u64,
+    /// how many of the library's shapes the GPU has
+    shapes: usize,
     script: Option<Script>,
     pub fps: f32,
     /// the lamps are on the GPU
@@ -266,7 +267,7 @@ impl Editor {
         Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
             d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
-            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
+            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
             saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], prof_was: [0.0; 6], through: None,
         }
     }
@@ -310,6 +311,7 @@ impl Editor {
             m.ball(Vec3::ZERO, Vec3::splat(0.22), 1, 0.0, [1.0; 3], super::mesh::mat::GLOW);
             s.body(device, Body::Bulb, &m);
         });
+        self.shapes = self.c.lib.assets.len();
         // (with the ground there, not in the air over it)
         let (eye, at) = super::templates::first_view(&self.c);
         self.cam.look_at(eye, at);
@@ -469,6 +471,11 @@ impl Editor {
                 }
             } else {
                 self.inp.keys.clear();
+                if let Some(p) = td.as_ref().map(|t| t.pos) {
+                    if let Some(t) = self.laps.step(p, dt) {
+                        println!("edit: a lap in {}", super::racing::clock(t));
+                    }
+                }
                 self.driving_hud();
                 return f;
             }
@@ -481,7 +488,7 @@ impl Editor {
                 // (a map with neither roads for it nor a track of its own has none)
                 f.traffic = Some((net, k * crate::traffic::quantity_from_env().unwrap_or(1.0)));
                 if std::mem::take(&mut self.auto) {
-                    f.line = self.c.lap_line().map(|(_, l)| l.s.iter().step_by(3).map(|s| s.pos).collect());
+                    f.line = self.auto_line.take().map(|l| l.p.clone()).or_else(|| self.c.lap_line().map(|(_, l)| l.s.iter().step_by(3).map(|s| s.pos).collect()));
                 }
                 let items = self.items();
                 super::gpu::scene(|s| s.items = items);
@@ -523,6 +530,8 @@ impl Editor {
         self.d3.clear();
         self.mouse(dt);
         self.play_step(dt);
+        self.tv_step(dt);
+        self.draw_line();
         lap(&mut self.prof, 1);
         // what is drawn of the map
         let (mut edited, mut moved, mut tiles) = (false, false, Default::default());
@@ -574,12 +583,17 @@ impl Editor {
         let lamps = (moved || !self.lit).then(|| self.things.lamps(&self.c.s.objects, &self.c.lib));
         self.lit = true;
         super::gpu::scene(|s| {
+            // shapes that came since: road paint in a new width
+            for (i, a) in self.c.lib.assets.iter().enumerate().skip(self.shapes) {
+                s.body(device, Body::Asset(i as u32), &a.mesh);
+            }
             if let Some(l) = lamps {
                 s.set_lamps(l);
             }
             sh |= s.sync(device, &self.c.world, sea, tiles);
             s.items = items;
         });
+        self.shapes = self.c.lib.assets.len();
         // while something is dragged the shadows follow every few frames
         // (a long road: now and then)
         self.since += 1;
@@ -598,7 +612,7 @@ impl Editor {
         self.autosave();
         self.make_ground();
         self.watch_build();
-        if self.cam.moving() || self.starting || self.play.is_some() || self.build.as_ref().is_some_and(|b| b.ok.is_none()) || !self.held.is_empty() || self.inp.left || self.inp.right {
+        if self.cam.moving() || self.starting || self.play.is_some() || self.tv.is_some() || self.build.as_ref().is_some_and(|b| b.busy()) || !self.held.is_empty() || self.inp.left || self.inp.right {
             self.wake();
         }
         self.clear_input();
@@ -915,6 +929,7 @@ impl Editor {
                 }
                 (false, K::KeyH) => self.ui.off = !self.ui.off,
                 (false, K::F1) => self.ui.help = !self.ui.help,
+                (false, K::F5) if shift => self.ai_lap(),
                 (false, K::F5) => self.test(),
                 (false, K::F9) => self.do_named("build"),
                 (false, K::BracketLeft) => self.c.opts.radius = (self.c.opts.radius / 1.2).max(2.0),
@@ -954,6 +969,10 @@ impl Editor {
     fn pic_wanted(&self) -> bool {
         let calm = !self.scripted() && self.awake == 0 && self.ask.is_none() && self.bring.is_none() && self.keep.typing.is_none() && self.c.tool == super::Tool::Select && self.ahead.is_none();
         self.pic_due && (calm || self.leaving) && !self.driving
+    }
+
+    pub fn pic_due(&mut self) {
+        self.pic_due = true;
     }
 
     /// preview.png of the project, for ACECM's page: a good view of the map
@@ -1129,7 +1148,8 @@ impl Editor {
             return false;
         }
         self.starting = false;
-        let Some((at, yaw)) = self.test_place() else {
+        let ai = if self.auto { self.ai_place() } else { None };
+        let Some((at, yaw)) = ai.or_else(|| self.test_place()) else {
             self.c.warn("There is no ground or road here to drive on: point the view at one");
             return false;
         };
@@ -1139,6 +1159,7 @@ impl Editor {
         }
         println!("edit: driving from ({:.1}, {:.1}, {:.1}), heading {yaw:.0}", td.pos.x, td.pos.y, td.pos.z);
         self.held.clear();
+        self.laps = super::racing::Laps::new(&self.c);
         self.driving = true;
         self.steps.driven = true;
         EDITING.store(false, Ordering::Relaxed);
@@ -1156,11 +1177,15 @@ impl Editor {
             .or_else(|| self.c.world.probe(self.cam.pos.x, self.cam.pos.z, f32::MAX).map(|h| h.p));
         let at = ahead.or_else(|| self.c.lap_line().map(|l| l.1.s[0].pos))?;
         let look = if self.cam.top.is_some() { Vec3::new(self.cam.yaw.sin(), 0.0, self.cam.yaw.cos()) } else { f };
-        Some(match self.c.world.along(at, 60.0) {
+        // a yard one looks at is meant; from open country it is the nearest road
+        let yard = self.c.s.terrain.as_ref().and_then(|t| t.sample(at.x, at.z)).is_some_and(|s| matches!(s.2, 6 | 7));
+        let under = Vec3::new(self.cam.pos.x, at.y, self.cam.pos.z);
+        let road = self.c.world.along(at, if yard { 25.0 } else { 300.0 }).or_else(|| self.c.world.along(under, if yard { 0.0 } else { 300.0 }));
+        Some(match road {
             // the way looked, on the right of a road with two directions
             Some(s) => {
                 let back = s.fwd.dot(look) < 0.0;
-                let one_way = self.c.s.roads.iter().zip(&self.c.world.curves).find(|(_, c)| c.nearest(at).is_some_and(|(i, u, _)| c.lerp(i, u).pos.distance(s.pos) < 0.1)).map_or(true, |(r, _)| r.lanes.1 == 0);
+                let one_way = self.c.s.roads.iter().zip(&self.c.world.curves).find(|(_, c)| c.nearest(s.pos).is_some_and(|(i, u, _)| c.lerp(i, u).pos.distance(s.pos) < 0.1)).map_or(true, |(r, _)| r.lanes.1 == 0);
                 let back = back && !one_way;
                 let side = if one_way { 0.0 } else { s.width * 0.25 * if back { -1.0 } else { 1.0 } };
                 (s.at(side, 0.0), yaw_of(if back { -s.fwd } else { s.fwd }))
@@ -1184,94 +1209,11 @@ impl Editor {
 
     fn driving_hud(&mut self) {
         let size = self.size;
+        let laps = self.laps.clone();
         self.with_hud(|_, hud| {
             hud.begin(size.0, size.1);
-            ui::driving(hud, size);
+            ui::driving(hud, size, &laps);
         });
-    }
-
-    // ---------------------------------------------------------- building --
-
-    /// Runs the builder on the saved map.
-    pub fn start_build(&mut self) {
-        if self.build.as_ref().is_some_and(|b| b.ok.is_none()) {
-            return;
-        }
-        if self.c.locked {
-            return self.c.warn("This is one of the game's own tracks: it can be looked at and measured, not built from");
-        }
-        if let Err(e) = self.c.save() {
-            return self.c.warn(e);
-        }
-        self.ui.build_open = true;
-        self.steps.built = true;
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let out = crate::envc::var_os("EVOVIEW_MAP_OUT").map(PathBuf::from).unwrap_or_else(|| self.c.dir.join("build"));
-        let mut b = Build { lines: lines.clone(), child: None, ok: None, since: std::time::Instant::now(), out: out.clone() };
-        let Some(exe) = crate::envc::var_os("EVOVIEW_MAP_BUILDER") else {
-            lines.lock().unwrap().push("The map builder is not set up. Start the editor from ACECM, or set EVOVIEW_MAP_BUILDER to aceconv.exe.".into());
-            b.ok = Some(false);
-            self.build = Some(b);
-            return;
-        };
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.args(["map", "build"]).arg(&self.c.dir).arg(&out).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // no console window
-        }
-        match cmd.spawn() {
-            Ok(mut c) => {
-                fn read(r: Option<impl std::io::Read + Send + 'static>, to: Arc<Mutex<Vec<String>>>) {
-                    if let Some(r) = r {
-                        std::thread::spawn(move || {
-                            use std::io::BufRead;
-                            for l in std::io::BufReader::new(r).lines().map_while(Result::ok) {
-                                // (a progress line rewrites itself)
-                                let l = l.rsplit('\r').next().unwrap_or("").to_string();
-                                to.lock().unwrap().push(l);
-                            }
-                        });
-                    }
-                }
-                read(c.stdout.take(), lines.clone());
-                read(c.stderr.take(), lines);
-                b.child = Some(c);
-            }
-            Err(e) => {
-                lines.lock().unwrap().push(format!("{} could not be started: {e}", exe.to_string_lossy()));
-                b.ok = Some(false);
-            }
-        }
-        self.build = Some(b);
-    }
-
-    fn watch_build(&mut self) {
-        let mut said = None;
-        if let Some(b) = self.build.as_mut().filter(|b| b.ok.is_none()) {
-            if let Some(Ok(Some(st))) = b.child.as_mut().map(|c| c.try_wait()) {
-                b.ok = Some(st.success());
-                said = Some(st.success());
-                println!("edit: the builder ended: {st}");
-            }
-        }
-        match said {
-            Some(true) => self.c.say("The track is built"),
-            Some(false) => self.c.warn("The track could not be built: see the list"),
-            None => {}
-        }
-    }
-
-    pub fn stop_build(&mut self) {
-        if let Some(b) = self.build.as_mut().filter(|b| b.ok.is_none()) {
-            if let Some(c) = b.child.as_mut() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-            b.ok = Some(false);
-            b.lines.lock().unwrap().push("Stopped".into());
-        }
     }
 
     // ----------------------------------------------------------- scripts --
@@ -1420,6 +1362,11 @@ impl Editor {
                     }
                 }
                 "steps" => self.steps.on = true,
+                "ailap" => self.ai_lap(),
+                "tv" => self.play_cameras(),
+                "keepset" => self.keep_set(l.split_once(' ').map_or("", |x| x.1)),
+                "aiopt" => self.c.opts.line = w.get(1) != Some(&"0"),
+                "details" => self.ui.build_details = !self.ui.build_details,
                 "check" => self.check_now(),
                 "ask" => self.ask = Some(if w.get(1) == Some(&"restore") { Ask::Restore } else { Ask::Quit }),
                 "autosave" => {
@@ -1443,7 +1390,7 @@ impl Editor {
                     // until driving | built, 60 s at most
                     let done = match w.get(1).copied() {
                         Some("driving") => self.driving,
-                        Some("built") => self.build.as_ref().map_or(true, |b| b.ok.is_some()),
+                        Some("built") => self.build.as_ref().map_or(true, |b| !b.busy()),
                         _ => true,
                     };
                     if !done && s.ran < 1800.0 {
@@ -1460,6 +1407,7 @@ impl Editor {
                     }
                 }
                 "build" => self.start_build(),
+                "evo" => self.drive_in_evo(),
                 "look" => {
                     let id = w.get(1).copied().unwrap_or("").to_string();
                     self.look_through(&id);

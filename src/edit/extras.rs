@@ -48,6 +48,16 @@ impl Known {
         }
     }
 
+    /// The person's own sets of things.
+    pub fn sets_dir(&self) -> Option<PathBuf> {
+        Some(self.file.as_ref()?.parent()?.join("sets"))
+    }
+
+    /// What was copied last, for the next map.
+    pub fn clip(&self) -> Option<PathBuf> {
+        Some(self.file.as_ref()?.parent()?.join("editor_copied.json"))
+    }
+
     pub fn flip(&mut self, id: &str) {
         if !self.favourites.remove(id) {
             self.favourites.insert(id.into());

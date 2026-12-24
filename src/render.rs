@@ -6769,7 +6769,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // (the effects and the dash screens: on a worker beside the
                         // passes when those are recorded on threads - see `par`)
                         let fx_par = track.is_some() && par_job(0);
-                        if !fx_par {
+                        // (a map being edited: the car is parked out of sight, its
+                        // screens and lamps with it)
+                        let parked = crate::edit::editing();
+                        if !fx_par && !parked {
                             fxg.update(&device, &queue, &mut enc, car_fx.as_deref(), &fxst, dt, [eye.x, eye.y, eye.z]);
                             if let Some(b) = bench.as_mut() { b.mark(&mut enc, "fx"); }
                         }
@@ -7437,7 +7440,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let rec_motion_r = &rec_motion;
                             let mut jobs_par: Vec<Job> = Vec::new();
                             if par {
-                                if fx_par {
+                                if fx_par && !parked {
                                     let (fxg, car_fx, fxst, eye3) = (&mut fxg, car_fx.as_deref(), &fxst, [eye.x, eye.y, eye.z]);
                                     jobs_par.push((0, Box::new(move |e| {
                                         fxg.update(device_r, queue_r, e, car_fx, fxst, dt, eye3);
