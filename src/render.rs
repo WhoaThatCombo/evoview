@@ -3036,7 +3036,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut dragging = false;
     let mut last_pos: Option<(f64, f64)> = None;
     let mut frames = 0u32;
-    let mut fps_t = std::time::Instant::now();
 
     // Free-look mode. The orbit camera stays the default because it frames a
     // car well on load; F swaps to a fly camera for getting inside and under
@@ -4675,8 +4674,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             fps_now = f;
                             fps_frames = 0;
                             fps_clock = std::time::Instant::now();
-                            window.set_title(&format!("{} · {:.0} fps ({:.2} ms)",
-                                opts.title, f, 1000.0 / f.max(1.0)));
+                            // (a drive writes its own, with speed and gear)
+                            if opts.track_drive.is_none() {
+                                window.set_title(&format!("{} · {:.0} fps ({:.2} ms)", opts.title, f, 1000.0 / f.max(1.0)));
+                            }
                         }
                         let _ = fps_now;
 
@@ -8104,6 +8105,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         }
                         if let Some(f) = frame {
                             f.present();
+                            if crate::splash::has_keys() {
+                                window.focus_window();
+                            }
                             crate::splash::close();
                         }
                         if let Some(b) = bench.as_mut() {
@@ -8139,18 +8143,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 elwt.exit();
                                 return;
                             }
-                        }
-
-                        frames += 1;
-                        if fps_t.elapsed().as_secs_f32() >= 1.0 {
-                            window.set_title(&format!(
-                                "evoview - {} tris - {:.0} fps · lighting {}",
-                                total_tris,
-                                frames as f32 / fps_t.elapsed().as_secs_f32(),
-                                if lit { "on" } else { "off" }
-                            ));
-                            frames = 0;
-                            fps_t = std::time::Instant::now();
                         }
                     }
                     _ => {}

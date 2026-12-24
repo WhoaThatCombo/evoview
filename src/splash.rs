@@ -88,6 +88,15 @@ pub fn front() {
     win::front();
 }
 
+/// The first picture is there. True: this window had the keys, and the main
+/// one has to take them before it goes (else another program gets them).
+pub fn has_keys() -> bool {
+    #[cfg(windows)]
+    return win::has_keys();
+    #[cfg(not(windows))]
+    false
+}
+
 pub fn close() {
     #[cfg(windows)]
     win::close();
@@ -125,6 +134,7 @@ mod win {
         fn PostMessageW(h: isize, m: u32, w: usize, l: isize) -> i32;
         fn PostQuitMessage(c: i32);
         fn DestroyWindow(h: isize) -> i32;
+        fn GetForegroundWindow() -> isize;
         fn SetTimer(h: isize, id: usize, ms: u32, f: *const c_void) -> usize;
         fn InvalidateRect(h: isize, r: *const Rect, erase: i32) -> i32;
         fn BeginPaint(h: isize, p: *mut Paint) -> isize;
@@ -253,6 +263,12 @@ mod win {
             // NOACTIVATE | ASYNCWINDOWPOS
             unsafe { SetWindowPos(h, 0, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x4000) };
         }
+    }
+
+    pub fn has_keys() -> bool {
+        let h = WINDOW.load(Relaxed);
+        // SAFETY: takes nothing
+        h != 0 && unsafe { GetForegroundWindow() } == h
     }
 
     pub fn close() {
