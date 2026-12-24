@@ -143,7 +143,7 @@ impl<T: Clone> std::ops::DerefMut for SharedVec<T> {
 }
 
 /// World-space collider triangles, one surface index per triangle.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Collision {
     pub verts: SharedVec<[f32; 3]>,
     pub tris: SharedVec<[u32; 3]>,
@@ -3333,6 +3333,8 @@ impl TrackRender {
             None => (storage("track lamps", &[0u8; 64]), storage("track lamp cells", &[0u8; 8]),
                      storage("track lamp index", &[0u8; 4]), [0.0; 4], [0.0; 2]),
         };
+        // (a map being edited: room for the lamps still to be put down)
+        let (lamp_buf, cell_buf, index_buf) = if crate::edit::on() { crate::edit::gpu::lamp_room(device) } else { (lamp_buf, cell_buf, index_buf) };
         crate::perf::vram_note("track: lamps + storage");
         let pano = SkyPano::new(device);
         let cmap_view = device.create_texture(&wgpu::TextureDescriptor {
@@ -3932,6 +3934,7 @@ impl TrackRender {
                         .unwrap_or_else(|| crate::clouds::track_source(include_str!("track.wgsl")));
                     // TAA resolves the track: its texture LOD bias (taa.rs),
                     // per view from the frame uniform (`lod`)
+                    let src = if crate::edit::on() { format!("{src}\n{}", crate::edit::gpu::WGSL) } else { src };
                     crate::render::prepass_invariant(&crate::taa::with_mip_bias_expr(&src, "lod_bias()"))
                         .replace("const AC1_TRACK: bool = false;", if ac1_track { "const AC1_TRACK: bool = true;" } else { "const AC1_TRACK: bool = false;" })
                         .replace("MV_DEPTH", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
@@ -4311,6 +4314,22 @@ impl TrackRender {
                 label: Some("terrain material"), contents: bytemuck::bytes_of(&u), usage: wgpu::BufferUsages::UNIFORM });
             crate::terrain::Terrain::new(device, queue, src, &frame_bgl, &shader, &wrap, &mat, format, samples)
         });
+        // the track editor's ground, roads and things (src/edit): likewise
+        if crate::edit::on() {
+            use wgpu::util::DeviceExt;
+            let u = TrackMatUniform {
+                base: [1.0, 1.0, 1.0, 0.0],
+                surf: [0.9, 0.3, 1.0, 0.0],
+                gi: [0.0, 0.0, 1.0, 0.0],
+                dmask: [0.0, 1.0, 0.5, 51.0 + 65536.0],
+                extra: [0.0, 0.0, 1.0, 0.0],
+                ..Default::default()
+            };
+            let mat = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("edit material"), contents: bytemuck::bytes_of(&u), usage: wgpu::BufferUsages::UNIFORM });
+            crate::edit::gpu::Scene::make(device, &frame_bgl, &shader, &wrap, &mat, format, samples);
+            crate::edit::gpu::scene(|s| s.lamp_bufs(lamp_buf, cell_buf, index_buf, env.map_or(Vec::new(), |e| e.lights.clone())));
+        }
 
         // the cloud shadow map: only the frame and the cloud textures (the
         // map itself is not bound while it is drawn)
@@ -4733,6 +4752,10 @@ impl TrackRender {
         meshes: &'a [crate::render::GpuMesh],
         inst: &dyn Fn(usize) -> (&'a wgpu::Buffer, u32),
     ) {
+        // the track editor's ground and things cast too (src/edit)
+        if crate::edit::on() {
+            crate::edit::gpu::scene(|s| s.draw_shadow(pass, &self.shadow_bgs[layer.min(2)], layer));
+        }
         let mut set = false;
         let mut geo: *const wgpu::Buffer = std::ptr::null();
         let lists = self.phase_meshes(meshes);
@@ -4793,6 +4816,10 @@ impl TrackRender {
     /// and parameters are reused so track and car shadows agree.
     pub fn update(&self, queue: &wgpu::Queue, view_proj: glam::Mat4, eye: glam::Vec3, lit: bool,
                   cam: &crate::render::Uniforms) {
+        if crate::edit::on() {
+            crate::edit::gpu::scene(|s| s.view(view_proj, eye));
+        }
+        let (lamp_rect, lamp_info) = crate::edit::on().then(|| crate::edit::gpu::scene(|s| s.lamp_head)).flatten().unwrap_or((self.lamp_rect, self.lamp_info));
         if let Some(g) = &self.ground {
             g.update(queue, view_proj, eye);
             if let Some(h) = self.hills.as_ref() {
@@ -4846,9 +4873,9 @@ impl TrackRender {
                     self.facing,
                     if timed { crate::sky::exposure().powf(-env_f32("EVOVIEW_EMISSIVE_ADAPT", 0.8)) } else { 1.0 }],
             sky,
-            lamp_grid: self.lamp_rect,
+            lamp_grid: lamp_rect,
             // night IV: x its curve (10) x EVOVIEW_NIGHT_IV (unit guess)
-            lamps: [self.lamp_info[0], self.lamp_info[1], lamp_k,
+            lamps: [lamp_info[0], lamp_info[1], lamp_k,
                     night * env_f32("EVOVIEW_NIGHT_IV", 0.01)],
             light_vp_far: cam.light_vp_far,
             shadow_far: cam.shadow_far,
@@ -5328,6 +5355,9 @@ impl TrackRender {
             let (d, t) = g.draw(pass, self.view_bg(view), view);
             n_draws += d;
             n_tris += t;
+        }
+        if last && crate::edit::on() {
+            crate::edit::gpu::scene(|s| s.draw(pass, self.view_bg(view), view));
         }
         crate::bench::count_draws(view, n_draws, n_tris);
     }

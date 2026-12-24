@@ -116,6 +116,7 @@ mod track;
 mod mirrors;
 mod probe;
 mod driver;
+mod edit;
 mod carstate;
 mod carphys;
 mod tuning;
@@ -250,6 +251,13 @@ DRIVE (N cycles off / drive / demo; --drive or --demo start in it)
                     clip, needles) + effects (every light function, LEDs, dash,
                     glow, exhaust, textures, glass); records {car, check,
                     severity, detail}; the sheet tiles key poses + effect renders
+
+TRACK EDITOR
+  --edit <project folder>   make or change a map (docs/TRACK_EDITOR.md)
+  --edit-new <template | track folder>   with it: makes the project when it is
+                    not there (new, circuit, touge, drift, straight, island,
+                    or an installed track to change)
+  --edit-script <file>      runs the editor by commands, unseen (src/edit/script.rs)
 
 SETUPS (the car loads its stock setup, as the game does)
   --setup <file | name>   drive with one of your saved setups on top of it:
@@ -635,6 +643,10 @@ fn main() {
     // extracts nothing to disk. Without --car it just lists what is inside.
     if path.extension().map(|e| e == "kspkg").unwrap_or(false) {
         let base = flag("--base").map(PathBuf::from);
+        // `--edit <project folder>`: the track editor (src/edit)
+        if let Some(p) = flag("--edit") {
+            return edit::open::run(&path, base.as_deref(), &p, &flag);
+        }
         // `--track <id> --drive-car <car>`: drive a car on the track
         // (trackdrive.rs). --drive-test SECONDS runs a scripted drive headless
         // and, with --shot, saves a chase-camera still at its end.
@@ -1474,6 +1486,7 @@ fn play_loaded(rep: replay::Replay, mut scene: replayscene::Scene, name: String,
             race: None,
             ai_slots: Vec::new(),
             mp: None,
+            edit: None,
         },
     ));
 }
@@ -2140,6 +2153,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             ai_slots: scene.slots.iter().skip(1).cloned().collect(),
             mp,
             bench,
+            edit: edit::open::take(),
             ..Default::default()
         },
     ));

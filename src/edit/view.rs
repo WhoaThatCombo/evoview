@@ -1,0 +1,1286 @@
+//! The editor's window side: the camera, the keys, a frame of it, driving
+//! the map and building it. render.rs calls `start`, `event`, `frame`,
+//! `draw` and `after`; the mouse on the map is tools.rs, the panels ui.rs.
+
+use super::gpu::{Draw3, Overlay};
+use super::gui::{Input, Keep};
+use super::project::yaw_of;
+use super::things::{Body, Things};
+use super::{library, tools, ui, Core, Sel, EDITING};
+use crate::hud::Hud;
+use crate::track::{Collision, SurfaceDef};
+use crate::trackdrive::{Ground, TrackDrive};
+use glam::{Mat4, Vec3};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::keyboard::{KeyCode, PhysicalKey};
+
+/// The camera: flying, or looking straight down.
+pub struct Cam {
+    pub pos: Vec3,
+    /// radians; 0 looks along +z
+    pub yaw: f32,
+    pub pitch: f32,
+    pub fov: f32,
+    /// metres a second
+    pub speed: f32,
+    vel: Vec3,
+    /// from above: the metres seen from top to bottom
+    pub top: Option<f32>,
+    /// on its way somewhere: from, to, how far (0..1)
+    way: Option<((Vec3, f32, f32), (Vec3, f32, f32), f32)>,
+}
+
+const TOP_FOV: f32 = 0.6;
+/// The editor's own view, up and down (radians).
+const OWN_FOV: f32 = 0.87;
+
+impl Cam {
+    fn new() -> Cam {
+        Cam { pos: Vec3::new(0.0, 40.0, -80.0), yaw: 0.0, pitch: -0.4, fov: OWN_FOV, speed: 40.0, vel: Vec3::ZERO, top: None, way: None }
+    }
+
+    pub fn fwd(&self) -> Vec3 {
+        if self.top.is_some() {
+            return Vec3::NEG_Y;
+        }
+        let (c, s) = (self.pitch.cos(), self.pitch.sin());
+        Vec3::new(self.yaw.sin() * c, s, self.yaw.cos() * c)
+    }
+
+    pub fn right(&self) -> Vec3 {
+        if self.top.is_some() { Vec3::NEG_X } else { self.fwd().cross(Vec3::Y).normalize_or(Vec3::X) }
+    }
+
+    pub fn up(&self) -> Vec3 {
+        if self.top.is_some() { Vec3::Z } else { self.right().cross(self.fwd()) }
+    }
+
+    pub fn look_at(&mut self, eye: Vec3, at: Vec3) {
+        let d = (at - eye).normalize_or(Vec3::Z);
+        (self.pos, self.yaw, self.pitch) = (eye, d.x.atan2(d.z), d.y.clamp(-1.0, 1.0).asin().clamp(-1.54, 1.54));
+        self.way = None;
+        self.top = None;
+        self.vel = Vec3::ZERO;
+    }
+
+    fn angle(&self) -> f32 {
+        if self.top.is_some() { TOP_FOV } else { self.fov }
+    }
+
+    pub fn near(&self) -> f32 {
+        match self.top {
+            // (the hills are nearer than the ground looked at)
+            Some(h) => (h * 0.4).max(1.0),
+            None => 0.2,
+        }
+    }
+
+    pub fn eye(&self) -> Vec3 {
+        match self.top {
+            Some(h) => self.pos + Vec3::Y * (h * 0.5 / (TOP_FOV * 0.5).tan()),
+            None => self.pos,
+        }
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        Mat4::perspective_infinite_rh(self.angle(), aspect, self.near()) * Mat4::look_to_rh(self.eye(), self.fwd(), self.up())
+    }
+
+    /// The way from the eye through a spot of the picture (0..1, y down).
+    pub fn ray(&self, x: f32, y: f32, aspect: f32) -> Vec3 {
+        let t = (self.angle() * 0.5).tan();
+        (self.fwd() + self.right() * ((x * 2.0 - 1.0) * t * aspect) + self.up() * ((1.0 - y * 2.0) * t)).normalize()
+    }
+
+    /// Metres a pixel covers at a distance.
+    pub fn metres_a_pixel(&self, p: Vec3, h: f32) -> f32 {
+        let d = (p - self.eye()).dot(self.fwd()).max(0.1);
+        2.0 * d * (self.angle() * 0.5).tan() / h
+    }
+
+    /// Glides to a view.
+    pub fn go(&mut self, eye: Vec3, at: Vec3) {
+        let from = (self.pos, self.yaw, self.pitch);
+        let top = self.top.is_some();
+        self.look_at(eye, at);
+        if !top {
+            let to = (self.pos, self.yaw, self.pitch);
+            (self.pos, self.yaw, self.pitch) = from;
+            self.way = Some((from, to, 0.0));
+        }
+    }
+
+    pub fn moving(&self) -> bool {
+        self.way.is_some() || self.vel.length() > 0.02
+    }
+}
+
+/// What render.rs has to know after a frame of the editor.
+pub struct Frame {
+    /// the editor's camera; None while driving
+    pub view: Option<(Mat4, Vec3)>,
+    /// what throws shadows has changed
+    pub shadows: bool,
+    /// the driving has just begun: the chase camera
+    pub drive: bool,
+    /// ... and the car is to follow this line by itself
+    pub line: Option<Vec<Vec3>>,
+    pub quit: bool,
+}
+
+struct Gpu {
+    hud: Hud,
+    overlay: Overlay,
+}
+
+/// The builder at work.
+pub struct Build {
+    pub lines: Arc<Mutex<Vec<String>>>,
+    child: Option<std::process::Child>,
+    /// how it ended
+    pub ok: Option<bool>,
+    pub since: std::time::Instant,
+    pub out: PathBuf,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Ask {
+    /// changes from last time were not saved
+    Restore,
+    Quit,
+}
+
+type GroundJob = std::thread::JoinHandle<(u64, Arc<Ground>, f32)>;
+
+pub struct Editor {
+    pub c: Core,
+    pub cam: Cam,
+    pub inp: Input,
+    pub held: HashSet<KeyCode>,
+    pub keep: Keep,
+    pub t: tools::Mouse,
+    pub ui: ui::Ui,
+    pub d3: Draw3,
+    pub things: Things,
+    gpu: Option<Gpu>,
+    pub size: (u32, u32),
+    /// driving the map
+    pub driving: bool,
+    /// Test was pressed: as soon as the ground is ready
+    pub starting: bool,
+    /// the car drives the lap by itself (scripts)
+    auto: bool,
+    base: Option<Collision>,
+    defs: Vec<SurfaceDef>,
+    ground: Option<GroundJob>,
+    /// the map the car's ground was made from
+    ground_of: u64,
+    solid_rev: u64,
+    pub build: Option<Build>,
+    pub ask: Option<Ask>,
+    pub play: Option<(String, f32)>,
+    script: Option<Script>,
+    pub fps: f32,
+    /// the lamps are on the GPU
+    lit: bool,
+    /// frames until the map is made up to date again
+    rest: u32,
+    /// frames still to draw: what is on the screen is settled after them
+    awake: u32,
+    shadows: bool,
+    quit: bool,
+    saved_at: std::time::Instant,
+    autosaved: super::project::State,
+    pub toast: f32,
+    /// a picture to write once this frame is done
+    shot: Option<PathBuf>,
+    /// the TV camera looked through
+    pub through: Option<String>,
+    /// seconds spent on: panels, mouse, map, things, shapes, lines (a script's `times`)
+    prof: [f32; 6],
+    /// where the car is, for a script's log
+    car_said: String,
+}
+
+/// A script being run, a command after the other.
+struct Script {
+    lines: Vec<(usize, String)>,
+    at: usize,
+    wait: u32,
+    failed: u32,
+    /// mouse and key commands spread over frames
+    queue: Vec<Input>,
+    times: Vec<f32>,
+    clock: std::time::Instant,
+    ran: f32,
+    /// nobody touches anything until then: it should stop drawing
+    rest: Option<std::time::Instant>,
+}
+
+impl Editor {
+    pub fn new(c: Core) -> Editor {
+        let mut cam = Cam::new();
+        let (eye, at) = super::templates::first_view(&c);
+        cam.look_at(eye, at);
+        Editor {
+            autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
+            d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
+            ground: None, ground_of: 0, solid_rev: 1, build: None, ask: None, play: None, script: None, fps: 60.0, lit: false, rest: 0, awake: 90, shadows: true, quit: false,
+            saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], through: None,
+        }
+    }
+
+    pub fn set_script(&mut self, text: &str) {
+        let lines = text.lines().enumerate().map(|(n, l)| (n + 1, l.split('#').next().unwrap_or("").trim().to_string())).filter(|l| !l.1.is_empty()).collect();
+        self.script = Some(Script { lines, at: 0, wait: 30, failed: 0, queue: Vec::new(), times: Vec::new(), clock: std::time::Instant::now(), ran: 0.0, rest: None });
+    }
+
+    pub fn scripted(&self) -> bool {
+        self.script.is_some()
+    }
+
+    /// Takes over from the loader: the pipelines, and what the base track is
+    /// driven on.
+    pub fn start(&mut self, device: &wgpu::Device, queue: &Arc<wgpu::Queue>, format: wgpu::TextureFormat, env: Option<&crate::track::TrackEnv>, td: Option<&mut TrackDrive>) {
+        self.gpu = Some(Gpu { hud: Hud::new(device, format), overlay: Overlay::new(device, format) });
+        let based = self.c.s.base_track().is_some();
+        if let (Some(e), true) = (env, based) {
+            self.base = e.collision.clone();
+            self.defs = e.surface_defs.clone();
+        }
+        if let Some(td) = td {
+            if based {
+                self.c.world.base = Some(td.ground.clone());
+                self.c.world.level = td.pos.y;
+                self.ground_of = self.solid_rev;
+            }
+            put_away(td);
+        }
+        let grey = super::mesh::rgb(0x9aa3ad);
+        super::gpu::scene(|s| {
+            s.set_queue(queue.clone());
+            for (i, a) in self.c.lib.assets.iter().enumerate() {
+                s.body(device, Body::Asset(i as u32), &a.mesh);
+            }
+            s.body(device, Body::Car, &library::car_mesh(grey));
+            s.body(device, Body::Person, &library::person_mesh(grey));
+            s.body(device, Body::Camera, &library::camera_mesh(grey));
+            let mut m = super::mesh::Mesh::default();
+            m.ball(Vec3::ZERO, Vec3::splat(0.22), 1, 0.0, [1.0; 3], super::mesh::mat::GLOW);
+            s.body(device, Body::Bulb, &m);
+        });
+        // (with the ground there, not in the air over it)
+        let (eye, at) = super::templates::first_view(&self.c);
+        self.cam.look_at(eye, at);
+        EDITING.store(true, Ordering::Relaxed);
+    }
+
+    /// Something to show: keep drawing for a while.
+    pub fn wake(&mut self) {
+        self.awake = self.awake.max(45);
+    }
+
+    /// Nothing moves and nothing was touched: this frame need not be drawn.
+    pub fn idle(&self) -> bool {
+        let still = self.script.as_ref().map_or(true, |s| s.rest.is_some_and(|t| t > std::time::Instant::now()));
+        !self.driving && self.awake == 0 && still && !self.autosave_due()
+    }
+
+    /// A window event; true when it was the editor's.
+    pub fn event(&mut self, e: &WindowEvent) -> bool {
+        if self.scripted() {
+            return matches!(e, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. });
+        }
+        // (being asked to draw is no reason to draw)
+        if !matches!(e, WindowEvent::RedrawRequested) {
+            self.wake();
+        }
+        if self.driving {
+            // the drive has the keys, but for the way back
+            if let WindowEvent::KeyboardInput { event, .. } = e {
+                if let (PhysicalKey::Code(KeyCode::Escape | KeyCode::F5), ElementState::Pressed, false) = (event.physical_key, event.state, event.repeat) {
+                    self.inp.keys.push(KeyCode::Escape);
+                    return true;
+                }
+            }
+            return false;
+        }
+        match e {
+            WindowEvent::CloseRequested => {
+                if self.c.unsaved() && self.ask != Some(Ask::Quit) {
+                    self.ask = Some(Ask::Quit);
+                    return true;
+                }
+                self.quit = true;
+                false
+            }
+            WindowEvent::Focused(false) => {
+                self.held.clear();
+                (self.inp.ctrl, self.inp.shift, self.inp.alt) = (false, false, false);
+                false
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let down = event.state == ElementState::Pressed;
+                if let PhysicalKey::Code(k) = event.physical_key {
+                    match k {
+                        KeyCode::ControlLeft | KeyCode::ControlRight => self.inp.ctrl = down,
+                        KeyCode::ShiftLeft | KeyCode::ShiftRight => self.inp.shift = down,
+                        KeyCode::AltLeft | KeyCode::AltRight => self.inp.alt = down,
+                        _ => {}
+                    }
+                    if down {
+                        self.held.insert(k);
+                        self.inp.keys.push(k);
+                    } else {
+                        self.held.remove(&k);
+                    }
+                }
+                if down {
+                    if let Some(t) = event.text.as_ref() {
+                        self.inp.text.extend(t.chars().filter(|c| !c.is_control()));
+                    }
+                }
+                true
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let down = *state == ElementState::Pressed;
+                match button {
+                    MouseButton::Left => {
+                        self.inp.left = down;
+                        if down {
+                            self.inp.click = true;
+                            self.inp.double = self.t.last_click.is_some_and(|(t, p)| t.elapsed().as_millis() < 380 && (p[0] - self.inp.m[0]).hypot(p[1] - self.inp.m[1]) < 6.0);
+                            self.t.last_click = if self.inp.double { None } else { Some((std::time::Instant::now(), self.inp.m)) };
+                        } else {
+                            self.inp.up = true;
+                        }
+                    }
+                    MouseButton::Right => {
+                        self.inp.right = down;
+                        if down { self.inp.rclick = true } else { self.inp.rup = true }
+                    }
+                    MouseButton::Middle => self.inp.middle = down,
+                    _ => {}
+                }
+                true
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.inp.m = [position.x as f32, position.y as f32];
+                true
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.inp.wheel += match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn aspect(&self) -> f32 {
+        self.size.0 as f32 / self.size.1.max(1) as f32
+    }
+
+    /// Where a spot of the map is on the screen, pixels.
+    pub fn on_screen(&self, p: Vec3) -> Option<[f32; 2]> {
+        let c = self.cam.view_proj(self.aspect()) * p.extend(1.0);
+        (c.w > self.cam.near()).then(|| [(c.x / c.w * 0.5 + 0.5) * self.size.0 as f32, (0.5 - c.y / c.w * 0.5) * self.size.1 as f32])
+    }
+
+    pub fn mouse_ray(&self) -> (Vec3, Vec3) {
+        (self.cam.eye(), self.cam.ray(self.inp.m[0] / self.size.0 as f32, self.inp.m[1] / self.size.1 as f32, self.aspect()))
+    }
+
+    /// One frame.
+    pub fn frame(&mut self, device: &wgpu::Device, dt: f32, size: (u32, u32), td: Option<&mut TrackDrive>) -> Frame {
+        self.size = size;
+        self.awake = self.awake.saturating_sub(1);
+        self.fps += (1.0 / dt.max(1e-4) - self.fps) * 0.05;
+        let mut f = Frame { view: None, shadows: false, drive: false, line: None, quit: false };
+        if self.t.drag.is_none() {
+            self.c.undo.note(&self.c.sel);
+        }
+        self.run_script(dt);
+        if let Some(td) = td.as_ref().filter(|_| self.driving && self.script.is_some()) {
+            self.car_said = format!("at ({:.1}, {:.1}, {:.1}), {:.0} km/h", td.pos.x, td.pos.y, td.pos.z, td.speed_kmh());
+        }
+        if self.driving {
+            if self.inp.keys.contains(&KeyCode::Escape) {
+                if let Some(td) = td {
+                    self.back_from(td);
+                }
+            } else {
+                self.inp.keys.clear();
+                self.driving_hud();
+                return f;
+            }
+        } else if let Some(td) = td {
+            f.drive = self.test_step(td);
+            if f.drive {
+                f.shadows = true;
+                if std::mem::take(&mut self.auto) {
+                    f.line = self.c.lap_line().map(|(_, l)| l.s.iter().step_by(3).map(|s| s.pos).collect());
+                }
+                let items = self.items();
+                super::gpu::scene(|s| s.items = items);
+                self.clear_input();
+                return f;
+            }
+        }
+        // the panels first: what the mouse does there is not for the map
+        let mut clock = std::time::Instant::now();
+        let mut lap = |p: &mut [f32; 6], k: usize| {
+            let n = std::time::Instant::now();
+            p[k] += (n - std::mem::replace(&mut clock, n)).as_secs_f32();
+        };
+        let mut gpu = self.gpu.take();
+        if let Some(g) = gpu.as_mut() {
+            g.hud.begin(size.0, size.1);
+            self.panels(&mut g.hud, dt);
+        }
+        self.gpu = gpu;
+        lap(&mut self.prof, 0);
+        if self.keep.typing.is_none() && self.ask.is_none() {
+            self.keys();
+            self.fly(dt);
+        }
+        self.d3.clear();
+        self.mouse(dt);
+        self.play_step(dt);
+        lap(&mut self.prof, 1);
+        // what is drawn of the map
+        // (a long road dragged about takes longer to make than a frame: it
+        // then follows the mouse every few frames)
+        self.rest = self.rest.saturating_sub(1);
+        let (mut edited, mut moved) = (false, false);
+        if self.rest == 0 || !self.inp.left {
+            let t = std::time::Instant::now();
+            edited = self.c.world.sync(&self.c.s);
+            lap(&mut self.prof, 2);
+            moved = self.things.sync(&self.c.s.objects, &self.c.lib, &self.c.world);
+            lap(&mut self.prof, 3);
+            self.rest = (t.elapsed().as_secs_f32() / 0.006) as u32;
+        }
+        if edited || moved {
+            self.solid_rev += 1;
+            self.wake();
+        }
+        let sea = self.c.s.meta.get("sea_level").and_then(|v| v.as_f64()).map(|v| v as f32);
+        let items = self.items();
+        let mut sh = std::mem::take(&mut self.shadows) || moved;
+        // the lamps shine as they are put down
+        let lamps = (moved || !self.lit).then(|| self.things.lamps(&self.c.s.objects, &self.c.lib));
+        self.lit = true;
+        super::gpu::scene(|s| {
+            if let Some(l) = lamps {
+                s.set_lamps(l);
+            }
+            sh |= s.sync(device, &self.c.world, sea);
+            s.items = items;
+        });
+        // while something is dragged the shadows follow every few frames
+        if sh && self.inp.left && self.awake % 6 != 0 {
+            self.shadows = true;
+            sh = false;
+        }
+        f.shadows = sh;
+        lap(&mut self.prof, 4);
+        self.draw_map(sea);
+        self.labels();
+        lap(&mut self.prof, 5);
+        self.autosave();
+        self.make_ground();
+        self.watch_build();
+        if self.cam.moving() || self.starting || self.play.is_some() || self.build.as_ref().is_some_and(|b| b.ok.is_none()) || !self.held.is_empty() || self.inp.left || self.inp.right {
+            self.wake();
+        }
+        self.clear_input();
+        f.view = Some((self.cam.view_proj(self.aspect()), self.cam.eye()));
+        f.quit = self.quit;
+        f
+    }
+
+    pub fn with_hud(&mut self, f: impl FnOnce(&mut Editor, &mut Hud)) {
+        if let Some(mut g) = self.gpu.take() {
+            f(self, &mut g.hud);
+            self.gpu = Some(g);
+        }
+    }
+
+    fn clear_input(&mut self) {
+        let i = &mut self.inp;
+        (i.click, i.up, i.rclick, i.rup, i.double, i.wheel) = (false, false, false, false, false, 0.0);
+        i.text.clear();
+        i.keys.clear();
+    }
+
+    /// Every shape on the map with its colour: what is picked is lit, a
+    /// hidden group is left out.
+    fn items(&self) -> Vec<(Body, Mat4, [f32; 4])> {
+        let picked: HashSet<&str> = self.c.sel.iter().map(|s| s.id()).collect();
+        let hot = self.t.hover.as_ref().map(|s| s.id());
+        let mut out = Vec::new();
+        for o in self.c.s.objects.iter() {
+            let k = super::kinds::kind(&o.kind);
+            // driving: only what is really there
+            let mark = (k.shape == super::kinds::Shape::Car && o.kind != "parked_car") || k.shape == super::kinds::Shape::Camera || o.kind == "light";
+            if if self.driving { mark } else { self.ui.hidden.contains(k.group) } {
+                continue;
+            }
+            let on = picked.contains(o.id.as_str());
+            for i in self.things.of(&o.id) {
+                // (looked through, a camera is not in its own way)
+                if i.body == Body::Camera && i.at.w_axis.truncate().distance(self.cam.eye()) < 1.5 {
+                    continue;
+                }
+                let mut t = i.tint;
+                if on {
+                    t = [1.6, 0.75, 0.15, t[3].max(0.55)];
+                } else if hot == Some(o.id.as_str()) {
+                    t = [t[0] * 1.5 + 0.15, t[1] * 1.5 + 0.15, t[2] * 1.5 + 0.15, t[3].max(0.3)];
+                }
+                out.push((i.body, i.at, t));
+            }
+        }
+        out.extend(self.t.ghosts.iter().copied());
+        out
+    }
+
+    /// Over the finished picture: lines and handles, then the panels.
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, depth: Option<&wgpu::TextureView>) {
+        let (vp, near, size, driving) = (self.cam.view_proj(self.aspect()), self.cam.near(), self.size, self.driving);
+        if let Some(g) = self.gpu.as_mut() {
+            if !driving {
+                g.overlay.draw(device, queue, enc, view, depth, vp, near, size, &self.d3);
+            }
+            let n = g.hud.upload(device, queue);
+            g.hud.overlay(enc, view, n);
+        }
+    }
+
+    // -------------------------------------------------------- the camera --
+
+    fn fly(&mut self, dt: f32) {
+        // (an eased way: slow, fast, slow)
+        if let Some((a, b, t)) = self.cam.way.take() {
+            let t = t + dt / 0.45;
+            let e = { let t = t.min(1.0); t * t * (3.0 - 2.0 * t) };
+            let dy = (b.1 - a.1 + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            (self.cam.pos, self.cam.yaw, self.cam.pitch) = (a.0.lerp(b.0, e), a.1 + dy * e, a.2 + (b.2 - a.2) * e);
+            if t < 1.0 {
+                self.cam.way = Some((a, b, t));
+            }
+        }
+        let on = |k: KeyCode| !self.inp.ctrl && self.held.contains(&k);
+        let (mut d, c) = (Vec3::ZERO, &self.cam);
+        let ahead = if c.top.is_some() { Vec3::Z } else { c.fwd() };
+        for (k, v) in [(KeyCode::KeyW, ahead), (KeyCode::ArrowUp, ahead), (KeyCode::KeyS, -ahead), (KeyCode::ArrowDown, -ahead),
+                       (KeyCode::KeyD, c.right()), (KeyCode::ArrowRight, c.right()), (KeyCode::KeyA, -c.right()), (KeyCode::ArrowLeft, -c.right()),
+                       (KeyCode::KeyE, Vec3::Y), (KeyCode::KeyQ, Vec3::NEG_Y)] {
+            if on(k) {
+                d += v;
+            }
+        }
+        let fast = if self.inp.shift { 4.0 } else if self.inp.alt { 0.2 } else { 1.0 };
+        let speed = match self.cam.top {
+            Some(h) => h * 0.9,
+            None => self.cam.speed,
+        };
+        if d != Vec3::ZERO {
+            self.cam.way = None;
+        }
+        let want = d.normalize_or_zero() * speed * fast;
+        self.cam.vel += (want - self.cam.vel) * (1.0 - (-dt * 14.0).exp());
+        if self.cam.vel.length() < 0.01 {
+            self.cam.vel = Vec3::ZERO;
+        }
+        match self.cam.top {
+            Some(h) => {
+                let up = self.cam.vel.y / speed.max(1.0);
+                self.cam.pos += Vec3::new(self.cam.vel.x, 0.0, self.cam.vel.z) * dt;
+                self.cam.top = Some((h * (1.0 + up * dt * 1.5)).clamp(20.0, 20_000.0));
+            }
+            None => self.cam.pos += self.cam.vel * dt,
+        }
+        // not under the ground
+        if self.cam.top.is_none() && self.cam.way.is_none() {
+            if let Some(h) = self.c.world.probe(self.cam.pos.x, self.cam.pos.z, self.cam.pos.y + 1.0) {
+                self.cam.pos.y = self.cam.pos.y.max(h.p.y + 0.4);
+            } else if let Some((y, ..)) = self.c.world.ground.as_ref().and_then(|g| g.sample(self.cam.pos.x, self.cam.pos.z)) {
+                self.cam.pos.y = self.cam.pos.y.max(y + 0.4);
+            }
+        }
+    }
+
+    /// Looks at what is picked (or, with nothing picked, at everything).
+    pub fn focus(&mut self) {
+        self.look_out();
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let mut take = |p: Vec3, r: f32| {
+            lo = lo.min(p - Vec3::splat(r));
+            hi = hi.max(p + Vec3::splat(r));
+        };
+        for s in &self.c.sel {
+            match s {
+                Sel::Object(i) | Sel::Point(i, _) => if let Some(o) = self.c.s.object(i) {
+                    take(o.pos, 3.0);
+                    o.points().into_iter().for_each(|p| take(p, 1.0));
+                },
+                Sel::Road(i) => self.c.s.road(i).into_iter().flat_map(|r| r.nodes.iter()).for_each(|n| take(n.pos, 5.0)),
+                Sel::Node(i, n) => self.c.s.road(i).and_then(|r| r.nodes.get(*n)).into_iter().for_each(|n| take(n.pos, 12.0)),
+            }
+        }
+        if self.c.sel.is_empty() {
+            self.c.s.roads.iter().flat_map(|r| r.nodes.iter()).for_each(|n| take(n.pos, 5.0));
+            self.c.world.guides.iter().flat_map(|g| g.s.iter()).for_each(|n| take(n.pos, 5.0));
+            self.c.s.objects.iter().for_each(|o| take(o.pos, 3.0));
+        }
+        if lo.x > hi.x {
+            return;
+        }
+        let (mid, r) = ((lo + hi) * 0.5, (hi - lo).length() * 0.5);
+        if let Some(h) = self.cam.top.as_mut() {
+            *h = (r * 2.4).max(30.0);
+            self.cam.pos = mid;
+            return;
+        }
+        let mut f = self.cam.fwd();
+        f.y = f.y.clamp(-0.8, -0.35);
+        let d = (r * 1.15 / (self.cam.fov * 0.5).tan()).max(7.0);
+        let mut eye = mid - f.normalize() * d;
+        if let Some(h) = self.c.world.probe(eye.x, eye.z, f32::MAX) {
+            eye.y = eye.y.max(h.p.y + 2.0);
+        }
+        self.cam.go(eye, mid);
+        self.wake();
+    }
+
+    pub fn is_night(&self) -> bool {
+        !(6.0 * 60.0..20.0 * 60.0).contains(&crate::sky::clock().minutes)
+    }
+
+    /// Day or night over the map, to see its lamps.
+    pub fn day_night(&mut self) {
+        let mut c = crate::sky::clock();
+        c.minutes = if self.is_night() { 14.5 * 60.0 } else { 22.5 * 60.0 };
+        crate::sky::set(c);
+        crate::sky::activate();
+        self.shadows = true;
+        self.awake = 120;
+    }
+
+    pub fn toggle_top(&mut self) {
+        self.look_out();
+        match self.cam.top {
+            None => {
+                let f = self.cam.fwd();
+                let at = self.c.world.ray(self.cam.pos, f).map_or(self.cam.pos + f * 60.0, |h| h.p);
+                let h = (at.distance(self.cam.pos) * 1.2).clamp(60.0, 4000.0);
+                self.cam.way = None;
+                (self.cam.pos, self.cam.top) = (at, Some(h));
+            }
+            Some(h) => {
+                let (at, d) = (self.c.world.drop(self.cam.pos + Vec3::Y * 500.0), h * 0.75);
+                let f = Vec3::new(self.cam.yaw.sin(), 0.0, self.cam.yaw.cos());
+                self.cam.look_at(at - f * d * 0.8 + Vec3::Y * d * 0.6, at);
+            }
+        }
+        self.wake();
+    }
+
+    /// The camera where a TV camera of the map stands, looking as it does.
+    pub fn look_through(&mut self, id: &str) {
+        if let Some(o) = self.c.s.object(id).cloned() {
+            let at = super::things::target(&o, &self.c.world);
+            self.cam.go(o.pos, at);
+            self.cam.fov = o.f("fov_near", 40.0).to_radians().clamp(0.05, 1.6);
+            self.through = Some(id.into());
+            self.c.say("Through this camera (move the view, then \"Put it here\")");
+        }
+    }
+
+    /// A TV camera (or the start of a flyover) put where the view is.
+    pub fn put_here(&mut self, id: &str) {
+        let (p, f) = (self.cam.pos, self.cam.fwd());
+        self.c.s.edit(id, |o| {
+            o.pos = p;
+            o.yaw = yaw_of(f);
+        });
+        self.look_out();
+        self.c.share_cameras();
+        self.c.commit("Put the camera here");
+    }
+
+    /// Out of a TV camera, back to the editor's own eyes.
+    pub fn look_out(&mut self) {
+        if self.through.take().is_some() {
+            self.cam.fov = OWN_FOV;
+        }
+    }
+
+    fn play_step(&mut self, dt: f32) {
+        let Some((id, t)) = self.play.clone() else { return };
+        let keys = self.c.s.object(&id).map(|o| tools::flight(o)).unwrap_or_default();
+        let end = keys.last().map_or(0.0, |k| k.3);
+        if keys.len() < 2 || t > end {
+            self.play = None;
+            self.c.say("The flyover is over");
+            return;
+        }
+        let (p, l, fov) = tools::flight_at(&keys, t);
+        self.cam.look_at(p, l);
+        self.cam.fov = fov.to_radians().clamp(0.1, 1.6);
+        self.play = Some((id, t + dt));
+        if self.inp.rclick || self.inp.keys.contains(&KeyCode::Escape) {
+            self.play = None;
+        }
+        if self.play.is_none() {
+            self.cam.fov = OWN_FOV;
+        }
+    }
+
+    // ------------------------------------------------------- the keyboard --
+
+    fn keys(&mut self) {
+        use KeyCode as K;
+        for k in self.inp.keys.clone() {
+            let (ctrl, shift) = (self.inp.ctrl, self.inp.shift);
+            // the list of keys, a flyover playing: only their own keys
+            if self.ui.help && !matches!(k, K::Escape | K::F1) || self.play.is_some() && k != K::Space {
+                continue;
+            }
+            match (ctrl, k) {
+                (true, K::KeyZ) if shift => { self.c.redo(); }
+                (true, K::KeyZ) => { self.c.undo(); }
+                (true, K::KeyY) => { self.c.redo(); }
+                (true, K::KeyS) => self.save(),
+                (true, K::KeyC) => { self.c.copy(); }
+                (true, K::KeyX) => { if self.c.copy() > 0 { self.c.delete(); } }
+                (true, K::KeyV) => match self.t.at {
+                    Some(h) => { self.c.paste(h.p); }
+                    None => self.c.warn("Point at the map first"),
+                },
+                (true, K::KeyD) => { self.c.duplicate(); }
+                (true, K::KeyA) => {
+                    self.c.sel = self.c.s.objects.iter().filter(|o| !self.ui.hidden.contains(super::kinds::kind(&o.kind).group)).map(|o| Sel::Object(o.id.clone())).collect();
+                    self.c.tool = super::Tool::Select;
+                }
+                (false, K::Delete) => { self.c.delete(); }
+                (false, K::Backspace) => self.step_back(),
+                (false, K::KeyF) => self.focus(),
+                (false, K::KeyT) => self.toggle_top(),
+                (false, K::KeyN) => self.day_night(),
+                (false, K::KeyG) => {
+                    self.c.opts.stick = !self.c.opts.stick;
+                    let t = if self.c.opts.stick { "Things follow the ground when moved" } else { "Things keep their height when moved" };
+                    self.c.say(t);
+                }
+                (false, K::End) => self.c.to_ground(),
+                (false, K::KeyR) => self.c.turn_by(if shift { -15.0 } else { 15.0 }),
+                (false, K::PageUp) => self.c.move_by(Vec3::Y * if shift { 1.0 } else { 0.1 }, true),
+                (false, K::PageDown) => self.c.move_by(Vec3::NEG_Y * if shift { 1.0 } else { 0.1 }, true),
+                (false, K::KeyL) => {
+                    if let Some(Sel::Object(i)) = self.c.sel.first().cloned() {
+                        self.look_through(&i);
+                    }
+                }
+                (false, K::KeyH) => self.ui.off = !self.ui.off,
+                (false, K::F1) => self.ui.help = !self.ui.help,
+                (false, K::F5) => self.test(),
+                (false, K::F9) => self.start_build(),
+                (false, K::BracketLeft) => self.c.opts.radius = (self.c.opts.radius / 1.2).max(2.0),
+                (false, K::BracketRight) => self.c.opts.radius = (self.c.opts.radius * 1.2).min(400.0),
+                (false, K::Space) => self.space(),
+                (false, K::Enter | K::NumpadEnter) => self.finish(),
+                (false, K::Escape) => self.escape(),
+                (false, K::Digit1) => self.c.set_tool(super::Tool::Select),
+                (false, K::Digit2) => self.c.set_tool(super::Tool::Road),
+                (false, K::Digit3) => self.c.set_tool(super::Tool::Brush(super::terrain::Brush::Raise)),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn save(&mut self) {
+        match self.c.save() {
+            Ok(()) => self.c.say("Saved"),
+            Err(e) => self.c.warn(e),
+        }
+    }
+
+    pub fn leave(&mut self) {
+        self.quit = true;
+    }
+
+    fn autosave_due(&self) -> bool {
+        self.saved_at.elapsed().as_secs() >= 45 && !self.scripted() && self.c.unsaved() && !self.autosaved.same(&self.c.s)
+    }
+
+    fn autosave(&mut self) {
+        if self.inp.left || !self.autosave_due() {
+            return;
+        }
+        self.saved_at = std::time::Instant::now();
+        self.autosaved = self.c.s.clone();
+        // (beside the window: a big ground takes a moment to write)
+        let (s, d) = (self.c.s.clone(), self.c.dir.clone());
+        std::thread::spawn(move || if let Err(e) = super::project::autosave(&s, &d) { eprintln!("edit: {e}") });
+    }
+
+    // ----------------------------------------------------------- driving --
+
+    /// The driving ground made again on a thread once the map rests.
+    fn make_ground(&mut self) {
+        if self.ground_of == self.solid_rev || self.ground.is_some() || !(self.starting || self.awake < 5) {
+            return;
+        }
+        let (rev, w, objs, base, defs) = (self.solid_rev, self.c.world.clone(), self.c.s.objects.clone(), self.base.clone(), self.defs.clone());
+        // (the library is not cloned: its shapes are)
+        let lib = library::Library { assets: self.c.lib.assets.clone(), from: String::new() };
+        self.ground = std::thread::Builder::new().name("edit ground".into()).spawn(move || {
+            let t = std::time::Instant::now();
+            let (c, d) = w.collision(base.as_ref(), &defs, &objs, &lib);
+            let g = Arc::new(Ground::new(&c, &d));
+            (rev, g, t.elapsed().as_secs_f32())
+        }).ok();
+    }
+
+    /// Drives the map: as soon as its ground is ready.
+    pub fn test(&mut self) {
+        self.look_out();
+        self.c.stop_drawing();
+        self.starting = true;
+        self.wake();
+    }
+
+    fn test_step(&mut self, td: &mut TrackDrive) -> bool {
+        if self.ground.as_ref().is_some_and(|g| g.is_finished()) {
+            if let Some(Ok((rev, g, s))) = self.ground.take().map(|j| j.join()) {
+                println!("edit: the ground to drive on made in {s:.2} s");
+                td.ground = g;
+                self.ground_of = rev;
+            }
+        }
+        if !self.starting || self.ground_of != self.solid_rev {
+            return false;
+        }
+        self.starting = false;
+        let Some((at, yaw)) = self.test_place() else {
+            self.c.warn("There is no ground or road here to drive on: point the view at one");
+            return false;
+        };
+        if !td.place_from(at, yaw.to_radians(), 1.5) {
+            self.c.warn("The car finds no ground there");
+            return false;
+        }
+        println!("edit: driving from ({:.1}, {:.1}, {:.1}), heading {yaw:.0}", td.pos.x, td.pos.y, td.pos.z);
+        self.held.clear();
+        self.driving = true;
+        EDITING.store(false, Ordering::Relaxed);
+        true
+    }
+
+    /// Where a drive starts: a picked place, else the road looked at, else
+    /// the ground there.
+    fn test_place(&self) -> Option<(Vec3, f32)> {
+        if let Some(o) = self.c.sel.first().and_then(|s| self.c.s.object(s.id())).filter(|o| super::kinds::kind(&o.kind).shape == super::kinds::Shape::Car && o.kind != "parked_car") {
+            return Some((o.pos, o.yaw));
+        }
+        let f = self.cam.fwd();
+        let ahead = self.c.world.ray(self.cam.eye(), f).filter(|h| h.on != super::world::On::Nothing).map(|h| h.p)
+            .or_else(|| self.c.world.probe(self.cam.pos.x, self.cam.pos.z, f32::MAX).map(|h| h.p));
+        let at = ahead.or_else(|| self.c.lap_line().map(|l| l.1.s[0].pos))?;
+        let look = if self.cam.top.is_some() { Vec3::new(self.cam.yaw.sin(), 0.0, self.cam.yaw.cos()) } else { f };
+        Some(match self.c.world.along(at, 60.0) {
+            // the way looked, on the right of a road with two directions
+            Some(s) => {
+                let back = s.fwd.dot(look) < 0.0;
+                let one_way = self.c.s.roads.iter().zip(&self.c.world.curves).find(|(_, c)| c.nearest(at).is_some_and(|(i, u, _)| c.lerp(i, u).pos.distance(s.pos) < 0.1)).map_or(true, |(r, _)| r.lanes.1 == 0);
+                let back = back && !one_way;
+                let side = if one_way { 0.0 } else { s.width * 0.25 * if back { -1.0 } else { 1.0 } };
+                (s.at(side, 0.0), yaw_of(if back { -s.fwd } else { s.fwd }))
+            }
+            None => (at, yaw_of(Vec3::new(look.x, 0.0, look.z).normalize_or(Vec3::Z))),
+        })
+    }
+
+    fn back_from(&mut self, td: &mut TrackDrive) {
+        let (p, f) = (td.pos, td.forward());
+        let f = Vec3::new(f.x, 0.0, f.z).normalize_or(Vec3::Z);
+        self.cam.look_at(p - f * 9.0 + Vec3::Y * 4.0, p + f * 6.0);
+        put_away(td);
+        self.driving = false;
+        self.shadows = true;
+        self.held.clear();
+        EDITING.store(true, Ordering::Relaxed);
+        self.c.say("Back at the car's place");
+        self.wake();
+    }
+
+    fn driving_hud(&mut self) {
+        let size = self.size;
+        self.with_hud(|_, hud| {
+            hud.begin(size.0, size.1);
+            ui::driving(hud, size);
+        });
+    }
+
+    // ---------------------------------------------------------- building --
+
+    /// Runs the builder on the saved map.
+    pub fn start_build(&mut self) {
+        if self.build.as_ref().is_some_and(|b| b.ok.is_none()) {
+            return;
+        }
+        if self.c.locked {
+            return self.c.warn("This is one of the game's own tracks: it can be looked at and measured, not built from");
+        }
+        if let Err(e) = self.c.save() {
+            return self.c.warn(e);
+        }
+        self.ui.build_open = true;
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let out = crate::envc::var_os("EVOVIEW_MAP_OUT").map(PathBuf::from).unwrap_or_else(|| self.c.dir.join("build"));
+        let mut b = Build { lines: lines.clone(), child: None, ok: None, since: std::time::Instant::now(), out: out.clone() };
+        let Some(exe) = crate::envc::var_os("EVOVIEW_MAP_BUILDER") else {
+            lines.lock().unwrap().push("The map builder is not set up. Start the editor from ACECM, or set EVOVIEW_MAP_BUILDER to aceconv.exe.".into());
+            b.ok = Some(false);
+            self.build = Some(b);
+            return;
+        };
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["map", "build"]).arg(&self.c.dir).arg(&out).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // no console window
+        }
+        match cmd.spawn() {
+            Ok(mut c) => {
+                fn read(r: Option<impl std::io::Read + Send + 'static>, to: Arc<Mutex<Vec<String>>>) {
+                    if let Some(r) = r {
+                        std::thread::spawn(move || {
+                            use std::io::BufRead;
+                            for l in std::io::BufReader::new(r).lines().map_while(Result::ok) {
+                                // (a progress line rewrites itself)
+                                let l = l.rsplit('\r').next().unwrap_or("").to_string();
+                                to.lock().unwrap().push(l);
+                            }
+                        });
+                    }
+                }
+                read(c.stdout.take(), lines.clone());
+                read(c.stderr.take(), lines);
+                b.child = Some(c);
+            }
+            Err(e) => {
+                lines.lock().unwrap().push(format!("{} could not be started: {e}", exe.to_string_lossy()));
+                b.ok = Some(false);
+            }
+        }
+        self.build = Some(b);
+    }
+
+    fn watch_build(&mut self) {
+        let mut said = None;
+        if let Some(b) = self.build.as_mut().filter(|b| b.ok.is_none()) {
+            if let Some(Ok(Some(st))) = b.child.as_mut().map(|c| c.try_wait()) {
+                b.ok = Some(st.success());
+                said = Some(st.success());
+                println!("edit: the builder ended: {st}");
+            }
+        }
+        match said {
+            Some(true) => self.c.say("The track is built"),
+            Some(false) => self.c.warn("The track could not be built: see the list"),
+            None => {}
+        }
+    }
+
+    pub fn stop_build(&mut self) {
+        if let Some(b) = self.build.as_mut().filter(|b| b.ok.is_none()) {
+            if let Some(c) = b.child.as_mut() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            b.ok = Some(false);
+            b.lines.lock().unwrap().push("Stopped".into());
+        }
+    }
+
+    // ----------------------------------------------------------- scripts --
+
+    /// The script's next commands, until one needs a frame.
+    fn run_script(&mut self, dt: f32) {
+        let Some(mut s) = self.script.take() else { return };
+        // (by the clock: a script's steps are even whatever a frame takes)
+        let now = std::time::Instant::now();
+        s.times.push((now - std::mem::replace(&mut s.clock, now)).as_secs_f32());
+        s.ran += dt;
+        if self.shot.is_some() {
+            // (taken after this frame)
+            self.script = Some(s);
+            return;
+        }
+        if !s.queue.is_empty() {
+            let i = s.queue.remove(0);
+            self.inp = i;
+            self.script = Some(s);
+            return;
+        }
+        if let Some(t) = s.rest {
+            if t > now {
+                self.script = Some(s);
+                return;
+            }
+            println!("EDIT rest: {} frame(s) drawn", s.times.len());
+            s.rest = None;
+        }
+        if s.wait > 0 {
+            s.wait -= 1;
+            self.script = Some(s);
+            return;
+        }
+        while s.at < s.lines.len() {
+            let (n, l) = s.lines[s.at].clone();
+            s.at += 1;
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let f = |i: usize| w.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+            let mut base = self.inp.clone();
+            (base.click, base.up, base.rclick, base.rup, base.double, base.wheel) = Default::default();
+            base.keys.clear();
+            base.text.clear();
+            let mut stop = true;
+            let mut bad: Option<String> = None;
+            match w[0] {
+                "wait" => s.wait = f(1).max(1.0) as u32,
+                "rest" => {
+                    s.times.clear();
+                    s.rest = Some(std::time::Instant::now() + std::time::Duration::from_secs_f32(f(1).clamp(0.5, 60.0)));
+                }
+                "cam" => {
+                    let near = |x: f32, y: f32, z: f32| Vec3::new(x, y + self.c.world.probe(x, z, f32::MAX).map_or(0.0, |h| h.p.y), z);
+                    // (heights over the ground there)
+                    let (a, b) = (near(f(1), f(2), f(3)), near(f(4), f(5), f(6)));
+                    self.cam.look_at(a, b);
+                }
+                "top" => {
+                    self.cam.pos = Vec3::new(f(1), 0.0, f(2));
+                    self.cam.pos.y = self.c.world.probe(f(1), f(2), f32::MAX).map_or(0.0, |h| h.p.y);
+                    self.cam.top = Some(f(3).max(20.0));
+                }
+                "focus" => self.focus(),
+                "shot" => {
+                    let p = PathBuf::from(w[1..].join(" "));
+                    let p = if p.is_absolute() { p } else { crate::envc::var_os("EVOVIEW_EDIT_SHOTS").map(PathBuf::from).unwrap_or_else(|| self.c.dir.clone()).join(p) };
+                    self.shot = Some(p);
+                }
+                // pixels, or a place on the map: mouse @x,z
+                "mouse" | "click" | "press" | "release" | "rclick" | "double" => {
+                    let m = match w.get(1).and_then(|p| p.strip_prefix('@')) {
+                        Some(p) => {
+                            let q: Vec<f32> = p.split(',').filter_map(|v| v.parse().ok()).collect();
+                            let g = self.c.world.drop(Vec3::new(q[0], 1.0e5, q[1]));
+                            self.on_screen(g + Vec3::Y * q.get(2).copied().unwrap_or(0.0))
+                        }
+                        // (or a spot on the handles: ^x,0.8 ^z ^y; ^t,30 the ring at 30 degrees)
+                        None if w.get(1).is_some_and(|p| p.starts_with('^')) => self.handle_spot(&w[1][1..]),
+                        // (or parts of the picture: %0.5,0.5)
+                        None if w.get(1).is_some_and(|p| p.starts_with('%')) => {
+                            let q: Vec<f32> = w[1][1..].split(',').filter_map(|v| v.parse().ok()).collect();
+                            (q.len() == 2).then(|| [q[0] * self.size.0 as f32, q[1] * self.size.1 as f32])
+                        }
+                        None if w.len() > 2 => Some([f(1), f(2)]),
+                        None => Some(self.inp.m),
+                    };
+                    match m {
+                        None => bad = Some("that place is behind the camera".into()),
+                        Some(m) => {
+                            let mv = Input { m, ..base.clone() };
+                            s.queue.push(mv.clone());
+                            let dn = Input { left: true, click: true, double: w[0] == "double", ..mv.clone() };
+                            let up = Input { left: false, up: true, ..mv.clone() };
+                            match w[0] {
+                                "click" | "double" => s.queue.extend([dn, up, Input { left: false, ..mv }]),
+                                "press" => s.queue.extend([dn, Input { left: true, ..mv }]),
+                                "release" => s.queue.extend([up, Input { left: false, ..mv }]),
+                                "rclick" => s.queue.extend([Input { right: true, rclick: true, ..mv.clone() }, Input { right: false, rup: true, ..mv.clone() }, Input { right: false, ..mv }]),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                "wheel" => s.queue.extend([Input { wheel: f(1), ..base.clone() }, base]),
+                "hold" => {
+                    // ctrl, shift, alt or none, until the next one
+                    self.inp.ctrl = w.contains(&"ctrl");
+                    self.inp.shift = w.contains(&"shift");
+                    self.inp.alt = w.contains(&"alt");
+                }
+                "key" => match w.get(1).and_then(|k| key_named(k)) {
+                    Some(k) => s.queue.extend([Input { keys: vec![k], ..base.clone() }, base]),
+                    None => bad = Some("no such key".into()),
+                },
+                "type" => s.queue.extend([Input { text: w[1..].join(" "), ..base.clone() }, base]),
+                "ui" => {
+                    match w.get(1).copied() {
+                        Some("group") => self.ui.group = f(2) as usize,
+                        Some("open") => { self.keep.open.insert(w[2..].join(" ")); }
+                        Some("help") => self.ui.help = !self.ui.help,
+                        Some("hide") => self.ui.off = !self.ui.off,
+                        _ => bad = Some("ui: group, open, help or hide".into()),
+                    }
+                }
+                "ask" => self.ask = Some(if w.get(1) == Some(&"restore") { Ask::Restore } else { Ask::Quit }),
+                "autosave" => {
+                    if let Err(e) = super::project::autosave(&self.c.s, &self.c.dir) {
+                        bad = Some(e);
+                    }
+                }
+                "test" => {
+                    self.auto = w.get(1) == Some(&"auto");
+                    self.test();
+                }
+                // seconds of driving: the car goes by itself (EVOVIEW_DRIVE_LINE)
+                "drive" => {
+                    if self.driving {
+                        s.wait = (f(1) * 60.0) as u32;
+                        println!("EDIT car {}", self.car_said);
+                    } else { bad = Some("not driving".into()) }
+                }
+                "back" => s.queue.push(Input { keys: vec![KeyCode::Escape], ..base }),
+                "until" => {
+                    // until driving | built, 60 s at most
+                    let done = match w.get(1).copied() {
+                        Some("driving") => self.driving,
+                        Some("built") => self.build.as_ref().map_or(true, |b| b.ok.is_some()),
+                        _ => true,
+                    };
+                    if !done && s.ran < 1800.0 {
+                        s.at -= 1;
+                        s.wait = 5;
+                    }
+                }
+                "built" => {
+                    if let Some(b) = &self.build {
+                        b.lines.lock().unwrap().iter().for_each(|l| println!("BUILD {l}"));
+                        if b.ok != Some(true) {
+                            bad = Some("the build failed".into());
+                        }
+                    }
+                }
+                "build" => self.start_build(),
+                "look" => {
+                    let id = w.get(1).copied().unwrap_or("").to_string();
+                    self.look_through(&id);
+                    s.wait = 40;
+                }
+                "view" => {
+                    // the camera's view into a flyover
+                    let (p, f) = (self.cam.pos, self.cam.fwd());
+                    let fov = self.cam.fov.to_degrees();
+                    let id = w.get(1).map(|s| s.to_string());
+                    let at = self.c.world.ray(p, f).map_or(p + f * 60.0, |h| h.p);
+                    println!("  {}", self.c.flyover_key(id.as_deref(), p, at, fov));
+                }
+                // frame times since the last one
+                "times" => {
+                    let mut v = std::mem::take(&mut s.times);
+                    v.drain(..v.len().min(5));
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    if !v.is_empty() {
+                        let mean = v.iter().sum::<f32>() / v.len() as f32;
+                        let (d, t) = super::gpu::scene(|s| s.drawn).unwrap_or_default();
+                        println!("EDIT times {}: {} frames, mean {:.2} ms, 95 % {:.2} ms, worst {:.2} ms; the map {d} draws, {} k triangles", w[1..].join(" "), v.len(), mean * 1e3,
+                                 v[(v.len() - 1) * 95 / 100] * 1e3, v[v.len() - 1] * 1e3, t / 1000);
+                        let p = std::mem::take(&mut self.prof).map(|p| p * 1e3 / v.len() as f32);
+                        println!("     editor: panels {:.2}, mouse {:.2}, map {:.2}, things {:.2}, shapes {:.2}, lines {:.2} ms a frame", p[0], p[1], p[2], p[3], p[4], p[5]);
+                    }
+                }
+                "quit" => {
+                    s.at = s.lines.len();
+                }
+                _ => {
+                    stop = false;
+                    match super::script::run(&mut self.c, &l) {
+                        Some(Ok(r)) => println!("EDIT {n}: {l}{}", if r.is_empty() { String::new() } else { format!(" -> {r}") }),
+                        Some(Err(e)) => bad = Some(e),
+                        None => bad = Some("no such command".into()),
+                    }
+                }
+            }
+            if let Some(e) = bad {
+                println!("EDIT FAILED line {n}: {l}: {e}");
+                s.failed += 1;
+            }
+            if stop && s.at < s.lines.len() {
+                self.script = Some(s);
+                return;
+            }
+        }
+        if self.shot.is_none() && s.queue.is_empty() && s.wait == 0 && s.rest.is_none() {
+            println!("EDIT script done: {} command(s), {} failed", s.lines.len(), s.failed);
+            if s.failed > 0 {
+                super::FAILED.store(true, Ordering::Relaxed);
+            }
+            self.quit = true;
+        }
+        self.script = Some(s);
+    }
+
+    /// After the frame went to the GPU: a script's picture of it.
+    pub fn after(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Texture) {
+        if let Some(p) = self.shot.take() {
+            let (w, h, mut px) = crate::fxgpu::read_rgba(device, queue, target);
+            if matches!(target.format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
+                px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            }
+            crate::shot::write_png(&p, w, h, &px);
+        }
+    }
+}
+
+/// The car out of sight, its wheels with it: 90 km off (`nudge` keeps to the
+/// level).
+fn put_away(td: &mut TrackDrive) {
+    td.nudge(Vec3::new(90_000.0 - td.pos.x, 0.0, 0.0), -td.vel(), 0.0);
+}
+
+fn key_named(n: &str) -> Option<KeyCode> {
+    use KeyCode as K;
+    Some(match n.to_ascii_lowercase().as_str() {
+        "esc" => K::Escape, "enter" => K::Enter, "space" => K::Space, "delete" => K::Delete, "backspace" => K::Backspace, "tab" => K::Tab,
+        "f" => K::KeyF, "t" => K::KeyT, "n" => K::KeyN, "r" => K::KeyR, "g" => K::KeyG, "l" => K::KeyL, "h" => K::KeyH, "z" => K::KeyZ, "y" => K::KeyY, "c" => K::KeyC,
+        "v" => K::KeyV, "d" => K::KeyD, "a" => K::KeyA, "s" => K::KeyS, "x" => K::KeyX, "f1" => K::F1, "f5" => K::F5, "f9" => K::F9, "end" => K::End,
+        "pageup" => K::PageUp, "pagedown" => K::PageDown, "[" => K::BracketLeft, "]" => K::BracketRight, "1" => K::Digit1, "2" => K::Digit2, "3" => K::Digit3,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mouse_ray_and_the_screen_agree() {
+        let mut c = Cam::new();
+        for top in [None, Some(500.0)] {
+            c.look_at(Vec3::new(10.0, 60.0, -30.0), Vec3::new(40.0, 0.0, 70.0));
+            c.top = top;
+            let a = 16.0 / 9.0;
+            for (x, y) in [(0.5, 0.5), (0.1, 0.8), (0.93, 0.35)] {
+                let p = c.eye() + c.ray(x, y, a) * 180.0;
+                let q = c.view_proj(a) * p.extend(1.0);
+                assert!((q.x / q.w * 0.5 + 0.5 - x).abs() < 1e-3 && (0.5 - q.y / q.w * 0.5 - y).abs() < 1e-3, "{top:?} {x} {y}: {q:?}");
+            }
+        }
+        // from above north (+z) is up and +x on the left
+        assert!(c.up().z > 0.99 && c.right().x < -0.99);
+    }
+}
