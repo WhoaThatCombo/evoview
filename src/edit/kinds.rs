@@ -112,8 +112,14 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "person", name: "Person", many: "People", group: "People and cars", icon: '\u{E77B}', colour: 0xe09a7a, shape: Shape::Point, fields: &[f("pose", "Pose", Edit::Pick(POSES))], about: "somebody watching" },
     Kind { id: "crowd", name: "Crowd", many: "Crowds", group: "People and cars", icon: '\u{E716}', colour: 0xe09a7a, shape: Shape::Area, fields: &[
         f("pose", "Pose", Edit::Pick(POSES)), f("per_100m2", "People on 100 m2", Edit::Num(0.5, 200.0, 0.5, "")), SEED], about: "many people in an area" },
+    Kind { id: "walkway", name: "Walking place", many: "Walking places", group: "People and cars", icon: '\u{E805}', colour: 0xe0b27a, shape: Shape::Path, fields: &[f("every", "A group every", Edit::Num(8.0, 500.0, 1.0, "m")), SEED], about: "people walk up and down along a line" },
+    Kind { id: "figure", name: "Animal", many: "Animals", group: "Animals", icon: '\u{E7ED}', colour: 0xb7c47a, shape: Shape::Point, fields: &[f("what", "What", Edit::Pick(super::figures::ANIMAL_NAMES))], about: "cows, deer, birds" },
+    Kind { id: "herd", name: "Herd", many: "Herds", group: "Animals", icon: '\u{E7ED}', colour: 0xb7c47a, shape: Shape::Area, fields: &[
+        f("what", "What", Edit::Pick(super::figures::HERDS)), f("per_100m2", "On 100 m2", Edit::Num(0.05, 5.0, 0.05, "")), SEED], about: "animals grazing on a meadow" },
     Kind { id: "parked_car", name: "Parked car", many: "Parked cars", group: "People and cars", icon: '\u{E804}', colour: 0x8fa3b8, shape: Shape::Car, fields: &[f("model", "Car", Edit::Pick(MODELS))], about: "stands there, cars hit it" },
     Kind { id: "sound", name: "Sound", many: "Sounds", group: "Sounds", icon: '\u{E767}', colour: 0x7ac0c8, shape: Shape::Point, fields: &[f("event", "Sound", Edit::Text), f("radius", "Heard within", Edit::Num(1.0, 1000.0, 5.0, "m"))], about: "a sound that comes from here" },
+    // (a way to draw a crowd: it is a crowd once it is there)
+    Kind { id: "fence_crowd", name: "People at a fence", many: "Crowds", group: "People and cars", icon: '\u{E902}', colour: 0xe09a7a, shape: Shape::Path, fields: &[], about: "draw along the fence: they stand behind it" },
 ];
 
 /// What is not in the table (a newer editor's).
@@ -144,6 +150,9 @@ pub fn make(id: &str, pos: Vec3, yaw: f32) -> Object {
         "light" => vec![("color", json!([1.0, 0.85, 0.6])), ("lumens", json!(8000.0)), ("radius", json!(25.0)), ("cone", json!(120.0)), ("night_only", json!(true))],
         "person" => vec![("pose", json!("stand"))],
         "crowd" => vec![("pose", json!("cheer")), ("per_100m2", json!(25.0)), ("seed", json!(1))],
+        "walkway" => vec![("every", json!(25.0)), ("seed", json!(1))],
+        "figure" => vec![("what", json!("cow"))],
+        "herd" => vec![("what", json!("cows")), ("per_100m2", json!(0.4)), ("seed", json!(1))],
         "parked_car" => vec![("model", json!(""))],
         "sound" => vec![("event", json!("")), ("radius", json!(50.0))],
         _ => vec![],
@@ -169,6 +178,8 @@ pub fn label(o: &Object, lib: &super::library::Library) -> String {
         "freeroam_place" | "flyover_camera" if !o.s("name").is_empty() => o.s("name").to_string(),
         "prop" | "line_of_props" => lib.get(o.s("asset")).map_or_else(|| k.name.to_string(), |(_, a)| if k.shape == Shape::Path { format!("Row: {}", a.name) } else { a.name.clone() }),
         "parked_car" if !o.s("model").is_empty() => MODELS.iter().find(|m| m.0 == o.s("model")).map_or(o.s("model"), |m| m.1).to_string(),
+        "figure" => super::figures::ANIMAL_NAMES.iter().find(|m| m.0 == o.s("what")).map_or(k.name, |m| m.1).to_string(),
+        "person" if o.s("pose") != "stand" => POSES.iter().find(|m| m.0 == o.s("pose")).map_or(k.name, |m| m.1).to_string(),
         _ if k.id.is_empty() => format!("{} ({})", k.name, o.kind),
         _ => format!("{} {}", k.name, o.id.trim_start_matches(|c: char| c.is_ascii_alphabetic())).trim().to_string(),
     }

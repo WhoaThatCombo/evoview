@@ -5960,6 +5960,16 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 (shadow_drawn, mid_drawn, shadow_cache_vp) = (None, None, None);
                                 far_map.redraw();
                             }
+                            if let Some(r) = f.rain {
+                                (fxst.rain, fxst.wet) = (r, if r > 0.0 { 1.0 } else { 0.0 });
+                                crate::rain::start_over(r);
+                                if let Some(d) = drive.as_mut() {
+                                    d.wipers_on = r > 0.0;
+                                }
+                            }
+                            if f.lower {
+                                window.set_minimized(true);
+                            }
                             if f.quit {
                                 elwt.exit();
                             }

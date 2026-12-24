@@ -200,6 +200,9 @@ pub fn run(c: &mut Core, line: &str) -> Option<Result<String, String>> {
                     "count" => c.opts.count = num()? as u32,
                     "apart" => c.opts.apart = num()?,
                     "model" => c.opts.model = t,
+                    "pose" => c.opts.pose = t,
+                    "animal" => c.opts.animal = t,
+                    "herd" => c.opts.herd = t,
                     "snap" => c.opts.snap = t != "0" && t != "off",
                     "line" => c.opts.line = t != "0" && t != "off",
                     "stick" => c.opts.stick = t != "0" && t != "off",
@@ -368,7 +371,9 @@ mod tests {
     fn every_kind_is_put_down_undone_and_kept() {
         let mut c = core("kinds", "empty");
         let mut all = String::new();
-        for k in KINDS {
+        // (a crowd behind a fence is a crowd once it is there)
+        let real = || KINDS.iter().filter(|k| k.id != "fence_crowd");
+        for k in real() {
             use super::super::kinds::Shape::*;
             all += &match k.shape {
                 Area => format!("points {} 0 0 60 0 60 40 0 40\n", k.id),
@@ -383,10 +388,10 @@ mod tests {
         let id = c.sel[0].id().to_string();
         c.flyover_key(Some(&id), Vec3::new(50.0, 20.0, 0.0), Vec3::ZERO, 40.0);
         assert_eq!(c.s.object(&id).unwrap().x["keys"].as_array().unwrap().len(), 2);
-        for k in KINDS {
+        for k in real() {
             assert_eq!(c.s.objects.iter().filter(|o| o.kind == k.id).count(), 1, "{}", k.id);
         }
-        let n = KINDS.len();
+        let n = real().count();
         let full = c.s.to_json();
         run_all(&mut c, &format!("expect {n} things\nsave\nexpect_saved\nselect all\nmove 10 5\nturn 30\nexpect {n} picked\nundo 2")).unwrap();
         assert_eq!(c.s.to_json(), full, "moved, turned and undone: the same");

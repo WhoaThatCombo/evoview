@@ -200,6 +200,28 @@ JSON over HTTP on this PC (the editor speaks to no other). An answer has `ok`
 `built` may take up to two minutes, `drive` one; the editor goes on meanwhile.
 A 404 reads as "this ACECM is older".
 
+## Life
+
+`person`, `crowd` and `parked_car` are shown as the game's own figures and
+cars, a crowd standing exactly as the builder stands it (the same dice,
+`src/edit/figures.rs`).
+
+One kind is new and wants the builder: **`figure`** - one of the game's meshes
+that moves by itself, put down as it is.
+
+| field | |
+|---|---|
+| `pos`, `yaw` | where; not to be put on the ground again (birds are in the air) |
+| `mesh` | the mesh, `content\characters\...`, an ISMesh without a collider as people are |
+| `scale` | its size (the game's own tracks have the cows at 0.41) |
+| `what` | the editor's word for it: `cow`, `cow_lying`, `cow_walking`, `deer`, `deer_crossing`, `pigeons`, `birds`, `bird`, `tube_man` |
+
+`herd` (`points`, `what`, `per_100m2`, `seed`) and `walkway` (`points`,
+`every`, `seed`) are the editor's: when a map is saved they are spread out into
+`figure` and `person` objects, which carry `of`, the id of what they came from.
+The builder takes those like any other and leaves `herd` and `walkway` alone;
+the editor drops everything with `of` when it reads a map, and makes it anew.
+
 ## Road paint and sets
 
 Arrows, zebra crossings, stop and give way lines, parking bays and grid boxes

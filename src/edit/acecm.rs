@@ -109,6 +109,20 @@ fn read(b: &[u8]) -> Result<Answer, String> {
     if a.ok { Ok(a) } else { Err(if a.message.is_empty() { format!("ACECM could not do it ({code})") } else { a.message }) }
 }
 
+/// The game may come before the editor's window: Windows lets only the
+/// program in front give that away.
+pub fn may_come_forward() {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn AllowSetForegroundWindow(process: u32) -> i32;
+        }
+        // (ASFW_ANY)
+        unsafe { AllowSetForegroundWindow(u32::MAX) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

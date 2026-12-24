@@ -90,10 +90,12 @@ pub fn check(c: &Core) -> Vec<Finding> {
             let at = l.s[0].pos;
             let race = id.as_ref().and_then(|i| s.road(i)).map_or(true, |r| !r.traffic || r.markings == "race");
             if !has("start_line") {
-                out.push(f(if race { "There is no start line: no lap is timed" } else { "There is no start line: free driving only" }, race).mend("Set up the start", "auto_start"));
+                // (the builder does that)
+                let what = if race { "Start line, sectors and grid are laid out by themselves. Set them up here if you want them elsewhere" } else { "A start line is laid out by itself. Set it up here if you want it elsewhere" };
+                out.push(f(what, false).mend("Set up the start", "auto_start"));
             }
             if !l.closed && has("start_line") && !has("finish_line") {
-                out.push(Finding { at: Some(l.s[l.s.len() - 1].pos), ..f("The road is no loop and has no finish line: a run never ends", true) }.mend("Set up the start", "auto_start"));
+                out.push(Finding { at: Some(l.s[l.s.len() - 1].pos), ..f("The finish line is laid out by itself, at the end of the road", false) }.mend("Set up the start", "auto_start"));
             }
             let on = |p: Vec3| l.nearest(p).map(|(k, u, side)| { let q = l.lerp(k, u); (q.s, side.abs() - q.width * 0.5, flat(q.pos, p) - side.abs()) });
             for k in ["start_line", "finish_line", "sector_line"] {
@@ -116,7 +118,7 @@ pub fn check(c: &Core) -> Vec<Finding> {
                 }
             }
             if race && l.closed && !has("pit_spot") {
-                out.push(Finding { at: Some(at), ..f("There are no pits: cars start on the grid only", false) }.mend("A pit lane", "auto_pits"));
+                out.push(Finding { at: Some(at), ..f("Pits and a pit lane are laid out by themselves where there is room. Draw them here if you want them elsewhere", false) }.mend("A pit lane", "auto_pits"));
             }
             if !has("tv_camera") {
                 out.push(f("There are no TV cameras: replays only have the car's own", false).mend("Cameras round the lap", "auto_cams"));
@@ -276,7 +278,7 @@ mod tests {
         let mut c = templates::make("empty", project::tmp("check"), "a", "a").unwrap();
         assert!(said(&c).contains("no road"));
         run_all(&mut c, "road race -200 -150 200 -150 300 0 200 150 -200 150 -300 0 close").unwrap();
-        assert!(said(&c).contains("! There is no start line"));
+        assert!(said(&c).contains("Start line, sectors and grid are laid out"));
         c.auto_start();
         assert!(!said(&c).contains("! "), "{}", said(&c));
         // an eight, a place in the air, one past the line, a house on the road

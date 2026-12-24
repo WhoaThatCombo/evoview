@@ -21,6 +21,7 @@ pub mod building;
 pub mod check;
 pub mod curve;
 pub mod extras;
+pub mod figures;
 pub mod gpu;
 pub mod kinds;
 pub mod gui;
@@ -131,6 +132,12 @@ pub struct Opts {
     pub count: u32,
     pub apart: f32,
     pub model: String,
+    /// what a person does; which animal; what a herd is
+    pub pose: String,
+    pub animal: String,
+    pub herd: String,
+    /// how deep people stand behind a fence
+    pub depth: f32,
     /// things follow the ground when moved
     pub stick: bool,
     pub ramp_width: f32,
@@ -144,7 +151,7 @@ impl Default for Opts {
     fn default() -> Opts {
         Opts {
             radius: 30.0, strength: 0.5, hard: 0.2, paint: 2, preset: 0, asset: "tree_oak".into(), row_asset: "armco".into(), row_every: 0.0,
-            scatter: vec!["tree_oak".into(), "tree_beech".into(), "bush".into()], per_100m2: 1.0, count: 1, apart: 8.0, model: String::new(), stick: true, ramp_width: 12.0, snap: false, line: false,
+            scatter: vec!["tree_oak".into(), "tree_beech".into(), "bush".into()], per_100m2: 1.0, count: 1, apart: 8.0, model: String::new(), pose: "stand".into(), animal: "cow".into(), herd: "cows".into(), depth: 3.0, stick: true, ramp_width: 12.0, snap: false, line: false,
         }
     }
 }
@@ -269,7 +276,7 @@ impl Core {
     }
 
     pub fn save(&mut self) -> Result<(), String> {
-        project::save(&self.s, &self.dir)?;
+        project::save(&figures::for_builder(&self.s, &self.world), &self.dir)?;
         marks::write(&self.s, &self.dir).map_err(|e| format!("The road paint could not be written: {e}"))?;
         self.saved = self.s.clone();
         Ok(())

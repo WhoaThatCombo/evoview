@@ -128,7 +128,15 @@ impl Core {
                         }
                     }
                     "light" => o.pos.y += 5.0,
+                    "figure" => {
+                        o.set("what", self.opts.animal.clone());
+                        // (birds are in the air)
+                        if matches!(self.opts.animal.as_str(), "bird" | "birds") {
+                            o.pos.y += 6.0;
+                        }
+                    }
                     "person" => {
+                        o.set("pose", self.opts.pose.clone());
                         if let (Some(s), None) = (road, yaw) {
                             o.yaw = yaw_of(s.pos - at);
                         }
@@ -196,6 +204,19 @@ impl Core {
             self.warn(format!("{}: {need} points at least", k.name));
             return None;
         }
+        if kind == "fence_crowd" {
+            // behind the line: on the side away from the road
+            let (a, b) = (pts[0], pts[1]);
+            let r = right_of((b - a).normalize_or(Vec3::Z));
+            let side = self.world.along((a + b) * 0.5, 120.0).map_or(1.0, |s| if (s.pos - (a + b) * 0.5).dot(r) > 0.0 { -1.0 } else { 1.0 });
+            let area: Vec<Vec3> = super::figures::strip(pts, side, 0.5, 0.5 + self.opts.depth).into_iter().map(|p| self.world.drop(p + Vec3::Y)).collect();
+            let steps = self.undo.steps();
+            let id = self.place_points("crowd", &area)?;
+            self.s.edit(&id, |o| o.set("per_100m2", num(80.0)));
+            self.commit("People");
+            self.undo.join(steps, "Put down: people at a fence");
+            return Some(id);
+        }
         let mid = pts.iter().copied().sum::<Vec3>() / pts.len() as f32;
         let mut o = kinds::make(kind, mid, 0.0);
         match k.shape {
@@ -229,11 +250,14 @@ impl Core {
                 o.set("seed", (self.s.objects.len() as i64 * 37 + 1) % 10_000);
             }
             "crowd" => {
-                if let Some(s) = self.world.along(mid, 80.0) {
-                    o.yaw = yaw_of(s.pos - mid);
-                    o.set("look", vec(s.pos));
-                }
+                // (without a "look" each of them looks at the road nearest)
+                o.set("pose", self.opts.pose.clone());
             }
+            "herd" => {
+                o.set("what", self.opts.herd.clone());
+                o.set("seed", (self.s.objects.len() as i64 * 37 + 1) % 10_000);
+            }
+            "walkway" => o.set("seed", (self.s.objects.len() as i64 * 37 + 1) % 10_000),
             "pit_zone" => {
                 // the lines a car drives in and out over: the area's ends
                 // along the way it lies

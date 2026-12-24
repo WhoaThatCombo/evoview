@@ -33,6 +33,15 @@ pub struct Tv {
     pub speed: f32,
 }
 
+/// When the sun comes up and goes down on the clock's day, in minutes.
+fn sun_times(c: &crate::sky::Clock) -> (f64, f64) {
+    let up = |m: usize| crate::sky::sun_angles(&crate::sky::Clock { minutes: m as f64 * 5.0, ..*c }).1 < 90.0;
+    let day: Vec<bool> = (0..288).map(up).collect();
+    // (where it does not at all: six and six)
+    let turn = |to: bool| (1..288).find(|m| day[*m] == to && day[m - 1] != to).map(|m| m as f64 * 5.0);
+    (turn(true).unwrap_or(360.0), turn(false).unwrap_or(1080.0))
+}
+
 impl Editor {
     /// The place and heading being chosen: a click, turned while held. Some
     /// with true when the button was let go.
@@ -480,6 +489,43 @@ impl Editor {
             g.tip(r, tip);
         }
         y + (MARKS.len().div_ceil(2)) as f32 * 29.0 * s + 6.0 * s
+    }
+
+    /// What the map looks like at another hour, and in the rain. Nothing of
+    /// it is kept in the map.
+    pub fn light_box(&mut self, g: &mut Gui) {
+        let s = g.s;
+        let r = [g.w - (326.0 + 312.0) * s, 64.0 * s, 312.0 * s, 178.0 * s];
+        g.panel(r, 8.0);
+        let (x, w) = (r[0] + 14.0 * s, r[2] - 28.0 * s);
+        let mut y = r[1] + 10.0 * s;
+        g.title(x, y, "Time of day");
+        y += 20.0 * s;
+        let c = crate::sky::clock();
+        let (up, down) = sun_times(&c);
+        let hours = [("Dawn", up + 10.0), ("Day", 14.5 * 60.0), ("Dusk", down - 5.0), ("Night", 22.5 * 60.0_f64.max((down + 60.0) / 22.5))];
+        let names: Vec<&str> = hours.iter().map(|h| h.0).collect();
+        let now = hours.iter().position(|h| (h.1 - c.minutes).abs() < 2.0);
+        let mut set: Option<(f64, f32)> = None;
+        if let Some(i) = g.choice([x, y, w, 27.0 * s], &names, now) {
+            set = Some((hours[i].1, self.rain));
+        }
+        y += 33.0 * s;
+        let m = c.minutes.round() as u32;
+        if let Some(v) = g.slider([x, y, w, 36.0 * s], "light_hour", "Hour", c.minutes as f32 / 60.0, 0.0, 23.95, &format!("{}:{:02}", m / 60, m % 60)) {
+            // (in steps of five minutes)
+            set = Some(((v as f64 * 12.0).round() * 5.0, self.rain));
+        }
+        y += 43.0 * s;
+        g.title(x, y, "Weather");
+        y += 20.0 * s;
+        if let Some(i) = g.choice([x, y, w, 27.0 * s], &["Dry", "Rain", "Heavy rain"], Some(if self.rain <= 0.0 { 0 } else if self.rain < 0.9 { 1 } else { 2 })) {
+            set = Some((c.minutes, [0.0, 0.45, 1.0][i]));
+        }
+        g.tip([x, y, w, 27.0 * s], "Only to look at and to test drive: in the game the session says what the weather is");
+        if let Some((m, rain)) = set {
+            self.light(m, rain);
+        }
     }
 
     /// Several things picked: in a line, the same distance, kept as a set.

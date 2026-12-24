@@ -152,6 +152,7 @@ impl Editor {
                 let r = match i.body {
                     Body::Asset(a) => self.c.lib.assets.get(a as usize).map_or(1.0, |a| a.size.length()),
                     Body::Car => 2.6,
+                    Body::Figure(k) => { let (a, b) = self.figs.size(k); a.abs().max(b.abs()).length() }
                     _ => 1.8,
                 } * i.at.x_axis.truncate().length();
                 let c = i.at.w_axis.truncate() + Vec3::Y * if r > 2.0 { 0.0 } else { 0.5 };
@@ -163,6 +164,7 @@ impl Editor {
                     Body::Asset(a) => self.c.lib.assets.get(a as usize).map_or((Vec3::ZERO, Vec3::ZERO), |a| (a.lo, a.hi)),
                     Body::Car => (Vec3::new(-1.0, 0.0, -2.3), Vec3::new(1.0, 1.4, 2.3)),
                     Body::Person => (Vec3::new(-0.4, 0.0, -0.4), Vec3::new(0.4, 1.8, 0.4)),
+                    Body::Figure(k) => self.figs.size(k),
                     Body::Camera | Body::Bulb => (Vec3::splat(-0.45), Vec3::splat(0.45)),
                 };
                 if let Some(t) = ray_box(&i.at, o, d, lo - 0.1, hi + 0.1) {
@@ -637,7 +639,22 @@ impl Editor {
                         self.d3.line(at + Vec3::Y * 0.1 + f * r, at + Vec3::Y * 0.1 + f * (r + 1.5), 2.5, colour(kind.colour, 0.9));
                     }
                 }
-                "person" => self.t.ghosts.push((Body::Person, place(at, y, 0.0, 0.0, 1.0), t)),
+                "person" | "figure" => {
+                    let y = if kind.id == "person" { yaw.unwrap_or_else(|| self.c.world.along(at, 60.0).map_or(y, |s| yaw_of(s.pos - at))) } else { y };
+                    let mut o = Object::new(kind.id, at, y);
+                    o.set("pose", self.c.opts.pose.clone());
+                    o.set("what", self.c.opts.animal.clone());
+                    let i = if kind.id == "person" { super::figures::person(&o) } else { super::figures::figure(&o) };
+                    self.t.ghosts.push((i.body, i.at, [1.0, 1.0, 1.0, 0.15]));
+                    if let Body::Figure(k) = i.body {
+                        // the way it goes while it moves
+                        let r = i.at.transform_vector3(self.figs.roams(k) * Vec3::new(1.0, 0.0, 1.0));
+                        if r.length() > 1.5 {
+                            self.d3.line(at + Vec3::Y * 0.1, at + r + Vec3::Y * 0.1, 3.0, colour(kind.colour, 1.0));
+                            self.d3.cone(at + r + Vec3::Y * 0.1, r.normalize(), 0.4, 1.0, colour(kind.colour, 1.0));
+                        }
+                    }
+                }
                 "light" => {
                     self.t.ghosts.push((Body::Bulb, Mat4::from_translation(at + Vec3::Y * 5.0), [1.0, 0.85, 0.6, 1.0]));
                     self.d3.line(at, at + Vec3::Y * 5.0, 2.0, colour(kind.colour, 0.8));
@@ -1169,7 +1186,7 @@ impl Editor {
             let k = kinds::kind(&o.kind);
             let lit = self.t.hover.as_ref().is_some_and(|s| s.id() == o.id);
             let on = self.c.sel.iter().any(|s| s.id() == o.id);
-            let quiet = matches!(k.id, "prop" | "line_of_props" | "scatter" | "person" | "crowd" | "parked_car" | "light" | "");
+            let quiet = matches!(k.id, "prop" | "line_of_props" | "scatter" | "person" | "crowd" | "parked_car" | "light" | "figure" | "herd" | "walkway" | "");
             let near = match k.id { "pit_spot" | "grid_spot" => reach.min(130.0), _ => reach };
             if !lit && !(on && self.c.sel.len() < 6) && (quiet || o.pos.distance(eye) > near) {
                 continue;
