@@ -27,6 +27,10 @@ pub struct Object {
 
 /// A number as map.json keeps it: millimetres are enough.
 pub fn num(v: f32) -> Value {
+    // (what is no number would be nothing in the file, and the thing with it)
+    if !v.is_finite() {
+        return json!(0.0);
+    }
     json!((v as f64 * 1000.0).round() / 1000.0)
 }
 
@@ -635,18 +639,55 @@ pub fn clean_id(name: &str) -> String {
     if s.is_empty() { "my_map".into() } else { s }
 }
 
-/// Whole files only: written beside it, then put in its place.
-fn write_whole(p: &Path, b: &[u8]) -> Result<(), String> {
-    let tmp = p.with_extension("tmp");
-    std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp, p)).map_err(|e| format!("could not write {}: {e}", p.display()))
+/// Files of one map written together: all of them beside their places first
+/// (a full disk stops here, with nothing of the old map touched), then put
+/// there.
+fn write_all(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let part = |n: &str| dir.join(format!("{n}.new"));
+    let clear = || files.iter().for_each(|f| { let _ = std::fs::remove_file(part(&f.0)); });
+    for (n, b) in files {
+        let done = std::fs::File::create(part(n)).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(b)?;
+            // (on the disk itself before it takes the old one's place)
+            f.sync_all()
+        });
+        if let Err(e) = done {
+            clear();
+            return Err(format!("could not write {}: {e}", dir.join(n).display()));
+        }
+    }
+    for (n, _) in files {
+        let mut tries = 0;
+        while let Err(e) = std::fs::rename(part(n), dir.join(n)) {
+            // (somebody reads it just now: the builder, a virus scanner)
+            tries += 1;
+            if tries > 40 {
+                clear();
+                return Err(format!("could not write {}: {e}", dir.join(n).display()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    Ok(())
 }
 
 fn stamp() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// How many older versions of a map are kept in its `backup` folder.
-const KEEP: usize = 10;
+/// How many older versions of a map are kept in its `backup` folder: the
+/// newest ones, and of what is older the last one of each day.
+const KEEP: usize = 12;
+const KEEP_DAYS: usize = 14;
+
+/// One write at a time, and how many saves there were: a slower autosave
+/// that comes after a save must not pass for something newer.
+static WRITING: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+pub fn saves() -> u64 {
+    *WRITING.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 /// Reads the project in `dir`.
 pub fn load(dir: &Path) -> Result<State, String> {
@@ -656,59 +697,129 @@ pub fn load(dir: &Path) -> Result<State, String> {
     State::from_json(&v, dir)
 }
 
-/// Writes `s` into `dir`; the map that was there goes to `backup` first.
-pub fn save(s: &State, dir: &Path) -> Result<(), String> {
+/// Reads the project; one that cannot be read comes from its newest version
+/// that can, and what is there is kept. Says so then.
+pub fn load_or_older(dir: &Path) -> Result<(State, Option<String>), String> {
+    let e = match load(dir) {
+        Ok(s) => return Ok((s, None)),
+        Err(e) => e,
+    };
+    if e.contains("newer editor") || e.contains("is not a map project") {
+        return Err(e);
+    }
+    let mut from: Vec<(u64, PathBuf)> = versions(dir);
+    let a = dir.join("autosave");
+    if a.join("map.json").is_file() {
+        from.insert(0, (stamp(), a));
+    }
+    for (at, d) in from {
+        let Ok(s) = load(&d) else { continue };
+        // (what is there now stays, for whoever can mend it)
+        let to = dir.join("backup").join(format!("damaged_{}", stamp()));
+        let _ = std::fs::create_dir_all(&to);
+        for f in FILES {
+            let _ = std::fs::copy(dir.join(f), to.join(f));
+        }
+        return Ok((s, Some(format!("The map could not be read, so this is the version from {}. ({e})", ago(at)))));
+    }
+    Err(e)
+}
+
+const FILES: [&str; 3] = ["map.json", "terrain.f32", "terrain.u8"];
+
+/// "5 minutes ago"
+pub fn ago(at: u64) -> String {
+    let s = stamp().saturating_sub(at);
+    let n = |v: u64, w: &str| format!("{v} {w}{} ago", if v == 1 { "" } else { "s" });
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => n(s / 60, "minute"),
+        3600..=86_399 => n(s / 3600, "hour"),
+        _ => n(s / 86_400, "day"),
+    }
+}
+
+/// The older versions of a map, the newest first.
+pub fn versions(dir: &Path) -> Vec<(u64, PathBuf)> {
+    let mut v: Vec<(u64, PathBuf)> = std::fs::read_dir(dir.join("backup")).map_or(Vec::new(), |d| {
+        d.flatten().filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path()))).filter(|e| e.1.join("map.json").is_file()).collect()
+    });
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v
+}
+
+/// What map.json is at the moment: another program may write it too.
+pub fn seen(dir: &Path) -> Option<(std::time::SystemTime, u64)> {
+    std::fs::metadata(dir.join("map.json")).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
+}
+
+/// Writes `s` into `dir`; the map that was there goes to `backup` first (at
+/// most once a minute, `keep`: in any case).
+pub fn save(s: &State, dir: &Path, keep: bool) -> Result<(), String> {
+    let mut n = WRITING.lock().unwrap_or_else(|p| p.into_inner());
     std::fs::create_dir_all(dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
-    backup(dir);
-    write_into(s, dir)?;
+    backup(dir, keep);
+    write_all(dir, &files(s)?)?;
     // what was not saved is saved now
+    *n += 1;
     let _ = std::fs::remove_dir_all(dir.join("autosave"));
     Ok(())
 }
 
-fn write_into(s: &State, dir: &Path) -> Result<(), String> {
-    if let Some(t) = &s.terrain {
-        for (name, b) in t.files() {
-            write_whole(&dir.join(name), &b)?;
-        }
-    }
+fn files(s: &State) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out: Vec<(String, Vec<u8>)> = s.terrain.iter().flat_map(|t| t.files()).collect();
     let mut txt = serde_json::to_string_pretty(&s.to_json()).map_err(|e| e.to_string())?;
     txt.push('\n');
-    write_whole(&dir.join("map.json"), txt.as_bytes())
+    out.push(("map.json".into(), txt.into_bytes()));
+    Ok(out)
 }
 
-fn backup(dir: &Path) {
-    let from = dir.join("map.json");
-    if !from.is_file() {
-        return;
-    }
+/// A place for one more version: (being written, when it is whole).
+fn next_version(dir: &Path) -> (PathBuf, PathBuf) {
     let root = dir.join("backup");
+    let at = (stamp()..).find(|t| !root.join(t.to_string()).exists()).unwrap();
+    (root.join(format!("{at}.part")), root.join(at.to_string()))
+}
+
+fn backup(dir: &Path, keep: bool) {
+    if !dir.join("map.json").is_file() {
+        return;
+    }
     // one a minute is enough
-    let mut have: Vec<(u64, PathBuf)> = std::fs::read_dir(&root).map_or(Vec::new(), |d| {
-        d.flatten().filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path()))).collect()
-    });
-    have.sort();
-    let now = stamp();
-    if have.last().is_some_and(|h| h.0 + 60 > now) {
+    if !keep && versions(dir).first().is_some_and(|h| h.0 + 60 > stamp()) {
         return;
     }
-    let to = root.join(now.to_string());
-    if std::fs::create_dir_all(&to).is_err() {
-        return;
+    let (part, to) = next_version(dir);
+    let _ = std::fs::remove_dir_all(&part);
+    let whole = std::fs::create_dir_all(&part).is_ok() && FILES.iter().all(|f| !dir.join(f).is_file() || std::fs::copy(dir.join(f), part.join(f)).is_ok()) && std::fs::rename(&part, &to).is_ok();
+    if whole {
+        thin(dir);
+    } else {
+        // (no room: then the older ones are worth all the more)
+        let _ = std::fs::remove_dir_all(&part);
     }
-    for f in ["map.json", "terrain.f32", "terrain.u8"] {
-        let _ = std::fs::copy(dir.join(f), to.join(f));
-    }
-    while have.len() + 1 > KEEP {
-        let _ = std::fs::remove_dir_all(have.remove(0).1);
+}
+
+/// Lets go of versions there are enough of.
+fn thin(dir: &Path) {
+    let mut days = std::collections::BTreeSet::new();
+    for (at, p) in versions(dir).into_iter().skip(KEEP) {
+        if !days.insert(at / 86_400) || days.len() > KEEP_DAYS {
+            let _ = std::fs::remove_dir_all(p);
+        }
     }
 }
 
 /// The unsaved map, beside the saved one, in case evoview is closed or stops.
-pub fn autosave(s: &State, dir: &Path) -> Result<(), String> {
+/// `after`: how many saves there had been when it was taken.
+pub fn autosave(s: &State, dir: &Path, after: u64) -> Result<(), String> {
+    let n = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+    if *n != after {
+        return Ok(());
+    }
     let a = dir.join("autosave");
     std::fs::create_dir_all(&a).map_err(|e| e.to_string())?;
-    write_into(s, &a)
+    write_all(&a, &files(s)?)
 }
 
 /// Changes an earlier run left unsaved (newer than the saved map).
@@ -721,8 +832,44 @@ pub fn unsaved(dir: &Path) -> Option<State> {
     load(&dir.join("autosave")).ok()
 }
 
-pub fn drop_autosave(dir: &Path) {
-    let _ = std::fs::remove_dir_all(dir.join("autosave"));
+/// Somebody does not want these changes: they go to the older versions, not
+/// away. `now`: as the map is this moment, else what was kept of it.
+pub fn put_aside(now: Option<&State>, dir: &Path) {
+    let mut n = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+    let a = dir.join("autosave");
+    let (part, to) = next_version(dir);
+    let done = match now {
+        Some(s) => std::fs::create_dir_all(&part).is_ok() && files(s).and_then(|f| write_all(&part, &f)).is_ok() && std::fs::rename(&part, &to).is_ok(),
+        None => a.join("map.json").is_file() && std::fs::create_dir_all(dir.join("backup")).is_ok() && std::fs::rename(&a, &to).is_ok(),
+    };
+    let _ = std::fs::remove_dir_all(&part);
+    if done {
+        *n += 1;
+        let _ = std::fs::remove_dir_all(&a);
+        thin(dir);
+    }
+}
+
+/// Holds a map: no second editor opens it meanwhile.
+pub struct Held(#[allow(dead_code)] Option<std::fs::File>);
+
+/// None: another editor has it.
+pub fn hold(dir: &Path) -> Option<Held> {
+    let p = dir.join("editor.lock");
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // (for us alone, and gone with us however we end)
+        o.share_mode(0).custom_flags(0x0400_0000);
+    }
+    match o.open(&p) {
+        Ok(f) => Some(Held(Some(f))),
+        // (a folder one cannot write in is no reason not to look)
+        Err(e) if e.raw_os_error() == Some(32) => None,
+        Err(_) => Some(Held(None)),
+    }
 }
 
 #[cfg(test)]
@@ -753,7 +900,7 @@ mod tests {
         assert_eq!(s.objects.len(), 3);
         assert_ne!(s.objects[1].id, "o1", "two things, two ids");
         assert_eq!(s.objects[2].pos, Vec3::new(2.0, 0.0, 0.0));
-        save(&s, &d).unwrap();
+        save(&s, &d, false).unwrap();
         let w: Value = serde_json::from_str(&std::fs::read_to_string(d.join("map.json")).unwrap()).unwrap();
         assert_eq!(w["future"], v["future"]);
         assert_eq!(w["base"], v["base"]);
@@ -776,14 +923,122 @@ mod tests {
     fn autosave_comes_back() {
         let d = tmp("autosave");
         let mut s = State::blank("m", "M", None);
-        save(&s, &d).unwrap();
+        save(&s, &d, false).unwrap();
         assert!(unsaved(&d).is_none());
         s.add(Object::new("pit_spot", Vec3::X, 0.0));
         std::thread::sleep(std::time::Duration::from_millis(30));
-        autosave(&s, &d).unwrap();
+        // (the count is one for all maps here: other tests save meanwhile)
+        let keep = |s: &State| for _ in 0..200 { autosave(s, &d, saves()).unwrap(); if d.join("autosave").join("map.json").is_file() { break } };
+        keep(&s);
         assert_eq!(unsaved(&d).unwrap().objects.len(), 1);
-        save(&s, &d).unwrap();
+        save(&s, &d, false).unwrap();
         assert!(unsaved(&d).is_none());
+        // one that was under way when the map was saved comes too late
+        let before = saves();
+        save(&s, &d, false).unwrap();
+        autosave(&State::blank("old", "old", None), &d, before).unwrap();
+        assert!(unsaved(&d).is_none());
+        // not wanted: among the older versions, not gone
+        s.add(Object::new("pit_spot", Vec3::X, 0.0));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        keep(&s);
+        let n = versions(&d).len();
+        put_aside(None, &d);
+        assert!(unsaved(&d).is_none() && versions(&d).len() == n + 1);
+        assert_eq!(load(&versions(&d)[0].1).unwrap().objects.len(), 2);
+        s.add(Object::new("pit_spot", Vec3::X, 0.0));
+        put_aside(Some(&s), &d);
+        assert_eq!(load(&versions(&d)[0].1).unwrap().objects.len(), 3);
+        assert_eq!(load(&d).unwrap().objects.len(), 1, "the saved map stays as it is");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn with_ground(n: usize) -> State {
+        let mut s = State::blank("m", "M", None);
+        s.terrain = Some(Terrain::flat(n, n, 2.0, 0.0, 0));
+        s
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_the_old_map_whole() {
+        let d = tmp("full");
+        save(&with_ground(65), &d, false).unwrap();
+        let old: Vec<Vec<u8>> = FILES.iter().map(|f| std::fs::read(d.join(f)).unwrap()).collect();
+        // the last of the files cannot be written, as on a disk that is full
+        std::fs::create_dir(d.join("map.json.new")).unwrap();
+        assert!(save(&with_ground(129), &d, true).is_err());
+        assert!(FILES.iter().zip(&old).all(|(f, b)| std::fs::read(d.join(f)).unwrap() == *b));
+        assert!(load(&d).is_ok() && !d.join("terrain.f32.new").exists());
+        std::fs::remove_dir(d.join("map.json.new")).unwrap();
+        save(&with_ground(129), &d, true).unwrap();
+        assert!(load(&d).is_ok());
+        // and the versions can be read
+        assert!(versions(&d).iter().all(|v| load(&v.1).is_ok()) && versions(&d).len() >= 2);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_map_opens_as_its_last_good_version() {
+        let d = tmp("damaged");
+        let mut s = with_ground(65);
+        s.add(Object::new("pit_spot", Vec3::X, 0.0));
+        save(&s, &d, true).unwrap();
+        s.add(Object::new("pit_spot", Vec3::X, 0.0));
+        save(&s, &d, true).unwrap();
+        for bad in ["", "{\"format\": \"acecm-map\", \"obj", "\0\0\0\0"] {
+            std::fs::write(d.join("map.json"), bad).unwrap();
+            let (got, said) = load_or_older(&d).unwrap();
+            assert_eq!(got.objects.len(), 1, "{bad:?}");
+            assert!(said.unwrap().contains("could not be read"));
+        }
+        // the damaged file is kept as well
+        assert!(std::fs::read_dir(d.join("backup")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("damaged_")));
+        // half a ground
+        save(&s, &d, true).unwrap();
+        std::fs::write(d.join("terrain.f32"), [0u8; 10]).unwrap();
+        assert!(load(&d).is_err() && load_or_older(&d).is_ok());
+        // a newer editor's map is no damage: it is left alone
+        let mut v = s.to_json();
+        v["version"] = json!(VERSION + 1);
+        std::fs::write(d.join("map.json"), v.to_string()).unwrap();
+        assert!(load_or_older(&d).err().unwrap().contains("newer"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn versions_are_thinned_but_a_day_keeps_its_last() {
+        let d = tmp("thin");
+        save(&State::blank("m", "M", None), &d, true).unwrap();
+        let now = stamp();
+        for k in 0..60u64 {
+            let p = d.join("backup").join((now - 1000 - k * 7200).to_string());
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("map.json"), "{}").unwrap();
+        }
+        save(&State::blank("m", "M", None), &d, true).unwrap();
+        let v = versions(&d);
+        assert!((KEEP + 3..KEEP + 7).contains(&v.len()), "{}", v.len());
+        assert!(v[v.len() - 1].0 < now - 4 * 86_400);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn one_editor_a_map() {
+        let d = tmp("held");
+        let a = hold(&d).unwrap();
+        assert!(cfg!(not(windows)) || hold(&d).is_none());
+        drop(a);
+        assert!(hold(&d).is_some() && !d.join("editor.lock").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_is_no_number_does_not_lose_the_thing() {
+        let d = tmp("nan");
+        let mut s = State::blank("m", "M", None);
+        s.add(Object::new("pit_spot", Vec3::new(f32::NAN, 1.0, f32::INFINITY), f32::NAN));
+        save(&s, &d, false).unwrap();
+        assert_eq!(load(&d).unwrap().objects.len(), 1);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

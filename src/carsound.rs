@@ -24,9 +24,21 @@ use std::path::Path;
 use crate::fmodsys::{Fmod, Inst};
 
 /// Shared banks the car's events can reference, in load order. free_roam
-/// (100 MB) and gui are left out.
+/// (100 MB) comes only where a zone wants it (want_free_roam); gui is left out.
 const SHARED: &[&str] = &["wheel", "wheel_hub", "turbo", "transmission", "gearbox", "brakes", "backfire",
                           "bodywork", "damage", "environment", "horn", "indicators", "effect_chain"];
+
+/// The events of free_roam.bank.
+const FREE_ROAM: &str = "event:/free_roam/";
+
+/// free_roam.bank on its way in.
+#[derive(Default)]
+struct FreeRoam {
+    pkg: Option<std::path::PathBuf>,
+    asked: bool,
+    read: Option<std::thread::JoinHandle<Option<Vec<u8>>>>,
+    bank: Option<crate::fmodsys::Bank>,
+}
 
 /// One frame of input, in the game's units.
 #[derive(Clone, Copy, Debug, Default)]
@@ -971,6 +983,7 @@ pub struct CarSound {
     /// frame (its volume); the 0.4 s zone mute after the engine comes to
     /// life and last frame's running (CarAudio +0x184 / +0x18c, S)
     zones: Vec<(crate::soundzone::Zone, Option<Inst>)>,
+    free: FreeRoam,
     snap_params: [Option<String>; 2],
     pub zone_vol: Option<f32>,
     zone_mute: f32,
@@ -1318,6 +1331,7 @@ impl CarSound {
             t: 0.0,
             muted: false,
             zones_heard: false,
+            free: Default::default(),
             volume: 1.0,
             ai: AiEngines::default(),
             pkg: pkg.to_path_buf(),
@@ -1383,14 +1397,7 @@ impl CarSound {
         if !snd_on("EVOVIEW_SND_ZONES") {
             return;
         }
-        // a map being edited may have the free roam's sounds (towns, woods,
-        // cows): their bank is in none of the others
-        if crate::edit::on() {
-            let d = crate::pkg::Package::open_filtered(pkg, &[r"content\sfx\free_roam.bank"]).ok().and_then(|p| p.by_path.get(r"content\sfx\free_roam.bank").copied().map(|e| p.read(e)));
-            if let Some(Err(e)) = d.map(|d| self.fmod.load_extra(&d)) {
-                eprintln!("audio: free_roam.bank: {e}");
-            }
-        }
+        self.free.pkg = Some(pkg.to_path_buf());
         let zones = crate::soundzone::load(pkg, track);
         if zones.is_empty() {
             println!("car sound: no sound zones on {track}");
@@ -1399,8 +1406,48 @@ impl CarSound {
         self.set_zones(zones, track);
     }
 
+    /// Towns, woods, cows and the sea have a bank of their own, 100 MB: read on
+    /// a thread and once only, when a zone has one of its events.
+    /// EVOVIEW_SND_FREE_ROAM=0: never, as before.
+    fn want_free_roam(&mut self, zones: &[crate::soundzone::Zone]) {
+        if self.free.asked || !snd_on("EVOVIEW_SND_FREE_ROAM") || !zones.iter().any(|z| z.event.starts_with(FREE_ROAM)) {
+            return;
+        }
+        let Some(pkg) = self.free.pkg.clone() else { return };
+        self.free.asked = true;
+        self.free.read = std::thread::Builder::new().name("free roam sounds".into()).spawn(move || {
+            let key = r"content\sfx\free_roam.bank";
+            let p = crate::pkg::Package::open_filtered(&pkg, &[key]).ok()?;
+            p.by_path.get(key).copied().map(|e| p.read(e))
+        }).ok();
+    }
+
+    /// Its events, once it is in.
+    fn free_roam_in(&mut self) {
+        if self.free.read.as_ref().is_some_and(|j| j.is_finished()) {
+            // (FMOD keeps a copy of its own and loads it on its own thread)
+            if let Some(d) = self.free.read.take().and_then(|j| j.join().ok()).flatten() {
+                self.free.bank = self.fmod.load_extra_async(&d).map_err(|e| eprintln!("audio: free_roam.bank: {e}")).ok();
+            }
+        }
+        let Some(r) = self.free.bank.and_then(|b| self.fmod.bank_events(b)) else { return };
+        self.free.bank = None;
+        match r {
+            Ok(e) => {
+                let mut n = 0;
+                for (z, i) in self.zones.iter_mut().filter(|(z, i)| i.is_none() && !z.trigger && z.event.starts_with(FREE_ROAM)) {
+                    *i = self.fmod.create(&z.event);
+                    n += i.is_some() as u32;
+                }
+                println!("car sound: free_roam.bank is in ({} events), {n} zone(s) have their event now", e.len());
+            }
+            Err(e) => eprintln!("audio: free_roam.bank: {e}"),
+        }
+    }
+
     /// These zones instead of the ones there are (the track editor's map).
     pub fn set_zones(&mut self, zones: Vec<crate::soundzone::Zone>, track: &str) {
+        self.want_free_roam(&zones);
         for (_, i) in std::mem::take(&mut self.zones) {
             if let Some(i) = i {
                 self.fmod.stop_release(i);
@@ -1583,6 +1630,7 @@ impl CarSound {
         let bot_v = self.hits.bottom.map(|t| if t > 0.0 { 1.0 } else { 0.0 });
         let bot = |k: usize| bot_v[k / 2];
         self.t += dt;
+        self.free_roam_in();
         let fm = &self.fmod;
         let d = {
             let v = [f.car_pos[0] - f.cam_pos[0], f.car_pos[1] - f.cam_pos[1], f.car_pos[2] - f.cam_pos[2]];

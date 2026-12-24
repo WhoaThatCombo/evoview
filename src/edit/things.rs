@@ -286,8 +286,9 @@ fn shine(pos: Vec3, dir: Vec3, color: [f32; 3], reach: f32, cone: f32, lumens: f
 
 impl Things {
     /// Everything on the map that shines at night.
-    pub fn lamps(&self, objects: &[Arc<Object>], lib: &Library) -> Vec<TrackLight> {
-        let mut out = Vec::new();
+    pub fn lamps(&self, objects: &[Arc<Object>], lib: &Library, w: &World) -> Vec<TrackLight> {
+        // (a tunnel's shine by day as well)
+        let mut out: Vec<TrackLight> = w.curves.iter().zip(&w.spans).flat_map(|(c, s)| super::spans::lamps(c, s)).map(|p| shine(p, Vec3::NEG_Y, [1.0, 0.9, 0.72], 12.0, 150.0, 4000.0, true)).collect();
         for o in objects {
             if o.kind == "light" {
                 let dir = match o.v("look") {
@@ -402,7 +403,7 @@ mod tests {
         super::super::script::run_all(&mut c, "opt row lamp\npoints line_of_props 0 0 90 0\nplace light 10 50\nplace prop 0 90").unwrap();
         let mut t = Things::default();
         t.sync(&c.s.objects, &c.lib, &c.world);
-        let l = t.lamps(&c.s.objects, &c.lib);
+        let l = t.lamps(&c.s.objects, &c.lib, &c.world);
         assert_eq!(l.len(), t.of("o1").len() + 1);
         // over the side the row faces, pointing down, only at night
         let (p, l0) = (t.of("o1")[0].at.w_axis, l[0]);

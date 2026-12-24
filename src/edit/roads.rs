@@ -258,7 +258,7 @@ fn kerbs(r: &Road, c: &Curve) -> Vec<[bool; 2]> {
 /// the strip beside the road is made of (None: grass). `over`: the height
 /// of a road joined to this one where a spot lies on it: no rail, kerb or strip stands there.
 /// `under`: the road ends on another one, and lies just under it there.
-pub fn mesh(r: &Road, c: &Curve, ground: &dyn Fn(f32, f32) -> Option<u8>, over: &dyn Fn(Vec3) -> Option<f32>, under: bool) -> Mesh {
+pub fn mesh(r: &Road, c: &Curve, ground: &dyn Fn(f32, f32) -> Option<u8>, over: &dyn Fn(Vec3) -> Option<f32>, under: bool, spans: &super::spans::Spans) -> Mesh {
     let mut m = Mesh::default();
     if c.s.len() < 2 {
         return m;
@@ -299,7 +299,7 @@ pub fn mesh(r: &Road, c: &Curve, ground: &dyn Fn(f32, f32) -> Option<u8>, over: 
             let e = edge_at(r, c.s[i].node, side);
             // (nor may its outer edge lie on the other road)
             let out = |d: f32| over(c.s[i].at(side * (c.s[i].width * 0.5 + d), 0.0)).is_some();
-            if open_at(&c.s[i], side, over) || out(1.9) || (e == "pavement" && out(3.4)) {
+            if spans.bored(c.s[i].s) || open_at(&c.s[i], side, over) || out(1.9) || (e == "pavement" && out(3.4)) {
                 return "open".to_string();
             }
             if bend[i][(side > 0.0) as usize] && !matches!(e, "barrier" | "wall" | "pavement") { "kerb".to_string() } else { e.to_string() }
@@ -528,7 +528,7 @@ mod tests {
     #[test]
     fn faces_look_up() {
         let r = road(&[(0.0, 0.0), (0.0, 50.0), (40.0, 90.0)], false);
-        let m = mesh(&r, &Curve::new(&r), &|_, _| None, &|_| None, false);
+        let m = mesh(&r, &Curve::new(&r), &|_, _| None, &|_| None, false, &Default::default());
         let mut n = 0;
         for t in m.i.chunks_exact(3) {
             let p = |i: usize| Vec3::from(m.v[t[i] as usize].p);

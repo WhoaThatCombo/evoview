@@ -3,10 +3,11 @@
 //! All of it is things of the map as if put down by hand.
 
 use super::ops::flat;
-use super::project::{yaw_of, Node};
+use super::project::{yaw_of, Node, Object};
 use super::roads::{self, Curve};
 use super::Core;
 use glam::Vec3;
+use serde_json::json;
 use std::sync::Arc;
 
 /// The longest straight of a line: (from, length), metres.
@@ -117,6 +118,59 @@ impl Core {
         self.lay_pits(&l, from + (long - len) * 0.5, len, side)
     }
 
+    /// The road that is driven is an everyday one, not a race track.
+    pub fn everyday(&self) -> bool {
+        self.lap_line().and_then(|l| l.0).and_then(|i| self.s.road(&i).cloned()).is_some_and(|r| r.traffic && r.markings != "race")
+    }
+
+    /// Houses with their fronts to a road, on both sides of it, where there
+    /// is room. Returns how many.
+    pub fn auto_houses(&mut self, road: &str) -> usize {
+        let Some(i) = self.s.roads.iter().position(|r| r.id == road) else { return 0 };
+        let c = self.world.curves[i].clone();
+        // (homes: what looks at a street and is no hall)
+        let homes: Vec<(String, f32, f32)> = self.lib.assets.iter().filter(|a| a.id.starts_with("house")).map(|a| (a.id.clone(), a.size.x, a.hi.z)).collect();
+        if homes.is_empty() {
+            self.warn("The library has no houses");
+            return 0;
+        }
+        let mut seed = (c.len * 100.0) as u32 ^ 0x5a17;
+        let mut rnd = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 12) as f32 / (1u32 << 20) as f32 };
+        let mut there: Vec<(Vec3, f32)> = self.s.objects.iter().filter(|o| matches!(o.kind.as_str(), "prop" | "freeroam_place" | "parked_car")).map(|o| (o.pos, self.lib.get(o.s("asset")).map_or(4.0, |(_, a)| a.size.x.max(a.size.z) * 0.5))).collect();
+        let mut n = 0;
+        for side in [-1.0f32, 1.0] {
+            let mut at = 14.0 + rnd() * 10.0;
+            while at < c.len - 14.0 {
+                let (id, wide, front) = &homes[(rnd() * homes.len() as f32) as usize % homes.len()];
+                let step = wide + 7.0 + rnd() * 9.0;
+                let back = 5.0 + rnd() * 3.5;
+                let q = c.at(at + wide * 0.5);
+                at += step;
+                let Some(q) = q else { break };
+                let p = self.world.drop(q.at(side * (q.width * 0.5 + 2.0 + back + front), 0.0) + Vec3::Y * 2.0);
+                let r = wide * 0.5 + 1.5;
+                // level enough, clear of every road and of what stands there
+                let y: Vec<f32> = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)].iter().filter_map(|(a, b)| self.world.probe(p.x + a * r, p.z + b * r, p.y + 20.0)).map(|h| h.p.y).collect();
+                let steep = y.iter().any(|h| (h - p.y).abs() > 2.2);
+                let road_near = self.world.curves.iter().any(|c| c.nearest(p).is_some_and(|(k, u, _)| { let s = c.lerp(k, u); flat(s.pos, p) < s.width * 0.5 + r + 1.0 }));
+                if steep || road_near || there.iter().any(|t| flat(t.0, p) < t.1 + r + 1.0) {
+                    continue;
+                }
+                let mut o = Object::new("prop", p, (yaw_of(q.right * -side) * 10.0).round() / 10.0);
+                o.set("asset", json!(id));
+                o.set("solid", json!(true));
+                self.s.add(o);
+                there.push((p, r));
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.sel.clear();
+            self.commit("Houses along the road");
+        }
+        n
+    }
+
     /// The pit lane itself: out at `a` metres along the lap, back in `len`
     /// metres on, on a side of it. One step.
     pub fn lay_pits(&mut self, l: &Arc<Curve>, a: f32, len: f32, side: f32) -> bool {
@@ -201,8 +255,9 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ops::flat;
     use super::super::script::run_all;
-    use super::super::templates;
+    use super::super::{project, templates};
 
     #[test]
     fn a_lap_is_set_up_at_one_press() {
@@ -225,6 +280,23 @@ mod tests {
         // each was one step
         run_all(&mut c, "undo 3").unwrap();
         assert_eq!(c.s.to_json(), before);
+        std::fs::remove_dir_all(&c.dir).unwrap();
+    }
+
+    #[test]
+    fn houses_look_at_their_road_and_leave_room() {
+        let mut c = templates::make("empty", project::tmp("houses"), "a", "a").unwrap();
+        run_all(&mut c, "road two_lane -200 0 200 0\nroad two_lane 0 0 0 150").unwrap();
+        let n = c.auto_houses("r1");
+        assert!(n >= 10, "{n}");
+        for (k, o) in c.s.objects.iter().enumerate() {
+            // off both roads, the front to its own
+            assert!(o.pos.z.abs() > 8.0 && (o.pos.z < 0.0 || o.pos.x.abs() > 6.0), "{:?}", o.pos);
+            assert!(super::super::project::dir_of(o.yaw).z * o.pos.z < 0.0);
+            assert!(c.s.objects[..k].iter().all(|q| flat(q.pos, o.pos) > 8.0));
+        }
+        // once more finds no room for as many
+        assert!(c.auto_houses("r1") < n / 2 && c.everyday());
         std::fs::remove_dir_all(&c.dir).unwrap();
     }
 

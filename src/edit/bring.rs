@@ -244,7 +244,9 @@ impl Core {
                 let (h0, h1) = (level(at[0].pos), level(at[parts].pos));
                 let bent = (1..parts).any(|q| (level(at[q].pos) - (h0 + (h1 - h0) * q as f32 / parts as f32)).abs() > 0.8);
                 let bridge = r.nodes[k].x.contains_key("bridge") && r.nodes[(k + 1) % n].x.contains_key("bridge");
-                if bent || (bridge && d > 90.0) {
+                // (straight on through a hill)
+                let tunnel = super::spans::is(r, k, "tunnel") && super::spans::is(r, k + 1, "tunnel");
+                if (bent && !tunnel) || (bridge && d > 90.0) {
                     for s in &at[1..parts] {
                         let mut q = Node::at(s.pos, r.nodes[k].width);
                         (q.left, q.right) = (r.nodes[k].left.clone(), r.nodes[k].right.clone());
@@ -304,7 +306,9 @@ impl Core {
             for (k, n) in r.nodes.iter().enumerate() {
                 let v = var[i][k];
                 if mine {
-                    g[v].0 = level(n.pos);
+                    // (inside a hill the land over it does not count)
+                    let inside = super::spans::is(r, k, "tunnel") && (k + 1 >= r.nodes.len() || super::spans::is(r, k + 1, "tunnel")) && (k == 0 || super::spans::is(r, k - 1, "tunnel"));
+                    g[v] = (level(n.pos), if inside { 0.001 } else { 1.0 });
                     fixed[v] = false;
                 }
             }

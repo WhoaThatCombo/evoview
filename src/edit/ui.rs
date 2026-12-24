@@ -181,7 +181,12 @@ impl Editor {
 
     fn act(&mut self, a: Act) {
         match a {
-            Act::Tool(t) => self.c.set_tool(t),
+            Act::Tool(t) => {
+                self.c.set_tool(t);
+                if t == Tool::Road {
+                    self.first_road();
+                }
+            }
             Act::Group(i) => {
                 self.ui.group = i;
                 self.c.set_tool(Tool::Place(kinds::index(GROUPS[i].2[0])));
@@ -228,7 +233,12 @@ impl Editor {
             "build" => if self.build.as_ref().is_some_and(|b| b.busy()) { self.ui.build_open = true } else if self.check_first() { self.start_build() },
             "build_now" => self.start_build(),
             "check" => self.check_now(),
-            "tool_road" => self.c.set_tool(Tool::Road),
+            "tool_road" => { self.c.set_tool(Tool::Road); self.first_road(); }
+            "tool_place" => { self.ui.group = GROUPS.iter().position(|q| q.0 == "Free roam").unwrap_or(0); self.c.set_tool(Tool::Place(kinds::index("freeroam_place"))); }
+            "houses" => {
+                let n = self.c.auto_houses(&id);
+                self.c.say(if n > 0 { format!("{n} houses. Ctrl+Z takes them back; again: more, where there is room") } else { "There is no room for houses along this road".into() });
+            }
             "steps_done" => self.steps_end(),
             "steps_open" => self.steps.open = true,
             "close_lap" => {
@@ -246,6 +256,10 @@ impl Editor {
             "line" => self.c.opts.line = !self.c.opts.line,
             "ailap" => self.ai_lap(),
             "tv" => self.play_cameras(),
+            "spans" => match self.c.auto_spans(&id) {
+                (0, 0) => self.c.say("The road is nowhere 3 m over the ground, nor 8 m under it"),
+                (t, b) => self.c.say(format!("{b} bridge{} and {t} tunnel{}", if b == 1 { "" } else { "s" }, if t == 1 { "" } else { "s" })),
+            },
             "rails" => {
                 let all: Vec<String> = if id.is_empty() { self.c.s.roads.iter().map(|r| r.id.clone()).collect() } else { vec![id] };
                 let steps = self.c.undo.steps();
@@ -627,19 +641,22 @@ impl Editor {
         y += 20.0 * s;
         let line = self.c.lap_line().is_some();
         let lap_time = if line && self.c.opts.line { self.race_line().map(|l| l.time) } else { None };
+        let everyday = self.c.everyday();
         let own = |k: &str| self.c.own.iter().any(|o| o.objects.iter().any(|x| x.kind == k));
         let has = |k: &str| self.c.s.objects.iter().any(|o| o.kind == k) || own(k);
         // (a yard needs neither a road nor a line)
         let yard = !line && (has("pit_spot") || has("hotlap_start") || has("freeroam_place"));
         for (ok, t1, need, id) in [(line, "A road to drive", !yard, ""), (has("start_line"), "A start line", false, "start_line"), (has("grid_spot"), "Grid places", false, "grid_spot"), (has("pit_spot"), "Pit places", false, "pit_spot"),
                                    (has("hotlap_start"), "A hot lap start", false, "hotlap_start"), (has("tv_camera"), "TV cameras", false, "tv_camera"), (has("freeroam_place"), "Free roam places", false, "freeroam_place")] {
-            // (a click takes the tool for it)
+            // (a click does it, or takes the tool for it)
+            let does = match id { "start_line" | "grid_spot" | "hotlap_start" if line && !everyday => "auto_start", "pit_spot" if line && !everyday => "auto_pits", "tv_camera" if line => "auto_cams", _ => "" };
             let r = [x - 4.0 * s, y, w + 8.0 * s, 20.0 * s];
             if g.over(r) {
                 g.round(r, 4.0, t::hex(0x2f3642, 1.0));
                 if g.i.click {
-                    acts.push(Act::Tool(if id.is_empty() { Tool::Road } else { Tool::Place(kinds::index(id)) }));
+                    acts.push(if id.is_empty() { Act::Do("tool_road") } else if !ok && !does.is_empty() { Act::Do(does) } else { Act::Tool(Tool::Place(kinds::index(id))) });
                 }
+                g.tip(r, if ok { "Put down more" } else if does.is_empty() { "Click: put it down yourself" } else { "Click: it is set up for you" });
             }
             let c = if ok { t::ok(1.0) } else if need { t::red(1.0) } else { t::dim2(1.0) };
             g.icon(if ok { '\u{E73E}' } else { '\u{E738}' }, [x, y, 16.0 * s, 20.0 * s], 11.0, c);
@@ -680,7 +697,13 @@ impl Editor {
                 y += 23.0 * s;
             }
         }
-        if line && !has("start_line") {
+        if everyday && !has("freeroam_place") && !has("start_line") {
+            y += 6.0 * s;
+            if g.big_button([x, y, w, 32.0 * s], "A place to start from", '\u{E707}', t::accent(0.95)) {
+                acts.push(Act::Do("tool_place"));
+            }
+            y += 34.0 * s;
+        } else if line && !everyday && !has("start_line") {
             y += 6.0 * s;
             if g.big_button([x, y, w, 32.0 * s], "Set up the start for me", '\u{E945}', t::accent(0.95)) {
                 acts.push(Act::Do("auto_start"));
@@ -1094,7 +1117,7 @@ impl Editor {
                     o.radius = v.round();
                 }
                 y += 40.0 * s;
-                if let Some((v, _)) = g.number([x, y, w, 26.0 * s], "opt_dens", "On 100 m2", o.per_100m2, 0.05, 30.0, 0.05, "") {
+                if let Some((v, _)) = g.number([x, y, w, 26.0 * s], "opt_dens", "How dense (on 100 m2)", o.per_100m2, 0.05, 30.0, 0.05, "") {
                     o.per_100m2 = v;
                 }
                 y += 34.0 * s;
@@ -1145,11 +1168,9 @@ impl Editor {
             }
         }
         let q = &GROUPS[self.ui.group];
-        y = self.kind_rows(g, acts, Some(k.id), x, y, w);
-        y += 8.0 * s;
-        // the usual ones at one press
+        // the usual ones at one press, first
         let auto: &[(&str, &'static str, &str)] = match q.0 {
-            "Start" => &[("Set up the start for me", "auto_start", "Start line, grid, sectors and hot lap start on the longest straight"), ("A pit lane beside it", "auto_pits", "With places, garages and the speed zone")],
+            "Start" => &[("Set up the start for me", "auto_start", "Start line, grid, sectors and hot lap start on the longest straight"), ("Lay a pit lane for me", "auto_pits", "Beside the start, with places, garages and the speed zone")],
             "Cameras" => &[("Cameras all round the lap", "auto_cams", "Outside every bend, sharing out the lap"), ("Play them through", "tv", "They follow a car round the lap, as in a replay")],
             _ => &[],
         };
@@ -1164,6 +1185,8 @@ impl Editor {
         if !auto.is_empty() {
             y += 6.0 * s;
         }
+        y = self.kind_rows(g, acts, Some(k.id), x, y, w);
+        y += 8.0 * s;
         let row = |y: f32| [x, y, w, 26.0 * s];
         match k.id {
             "pit_spot" | "grid_spot" | "parked_car" => {
@@ -1253,7 +1276,7 @@ impl Editor {
                 }
             }
             "scatter" => {
-                if let Some((v, _)) = g.number(row(y), "opt_dens", "On 100 m2", self.c.opts.per_100m2, 0.05, 30.0, 0.05, "") {
+                if let Some((v, _)) = g.number(row(y), "opt_dens", "How dense (on 100 m2)", self.c.opts.per_100m2, 0.05, 30.0, 0.05, "") {
                     self.c.opts.per_100m2 = v;
                 }
                 y += 34.0 * s;
@@ -1358,6 +1381,15 @@ impl Editor {
                 y += 31.0 * s + self.drop_h(&did, names.len(), s);
             }
             let end = !r.closed && (n == 0 || n + 1 == r.nodes.len());
+            if nodes.len() == 1 && (r.closed || n + 1 < r.nodes.len()) {
+                g.line("To the next point", row(y), 12.5, Weight::Regular, t::label(1.0));
+                y += 24.0 * s;
+                let now = match self.c.piece_is(id, n) { "bridge" => 1, "tunnel" => 2, _ => 0 };
+                if let Some(i) = g.choice([x, y, w, 26.0 * s], &["on the ground", "a bridge", "a tunnel"], Some(now)) {
+                    self.c.set_piece(id, n, ["", "bridge", "tunnel"][i]);
+                }
+                y += 34.0 * s;
+            }
             if nodes.len() == 1 {
                 if g.button([x, y, w, 28.0 * s], "Kerb in this bend", None, false) {
                     acts.push(Act::Do("kerb"));
@@ -1421,29 +1453,37 @@ impl Editor {
             y += 34.0 * s;
         }
         let banked = r.nodes.iter().any(|n| n.bank != 0.0);
-        let bs: [(&str, char, &'static str); 11] = [
+        let mut bs: Vec<(&str, char, &'static str)> = vec![
             (if r.closed { "Open the loop" } else { "Close the loop" }, '\u{E72C}', if r.closed { "open" } else { "close" }),
             ("Smooth it", '\u{E9D9}', "smooth"),
             (if banked { "No banking" } else { "Bank bends" }, '\u{E8AD}', if banked { "flat" } else { "bank" }),
             ("Join crossings", '\u{E71B}', "join"),
-            ("Turn round", '\u{E8AB}', "reverse"),
-            ("The lap", '\u{E916}', "lap"),
-            ("Row left", '\u{E8FD}', "row_left"),
-            ("Row right", '\u{E8FD}', "row_right"),
+            ("Other way round", '\u{E8AB}', "reverse"),
+            ("Is the lap", '\u{E916}', "lap"),
+            ("Row on the left", '\u{E8FD}', "row_left"),
+            ("Row on the right", '\u{E8FD}', "row_right"),
             ("Side view", '\u{E9D2}', "profile"),
-            ("On the land", '\u{E896}', "level_road"),
+            ("Onto the ground", '\u{E896}', "level_road"),
             ("Rails at drops", '\u{E7BA}', "rails"),
+            ("Bridges, tunnels", '\u{E8AD}', "spans"),
         ];
+        if r.traffic {
+            bs.push(("Houses along it", '\u{E80F}', "houses"));
+        }
         for (k, (name, icon, what)) in bs.iter().enumerate() {
             let q = [x + (k % 2) as f32 * (half + 4.0 * s), y + (k / 2) as f32 * 32.0 * s, half, 29.0 * s];
             if g.button(q, name, Some(*icon), *what == "lap" && lap || *what == "profile" && self.ui.profile) {
                 acts.push(match *what { "row_left" => Act::Row(-1.0), "row_right" => Act::Row(1.0), w => Act::Do(w) });
             }
             g.tip(q, match *what {
+                "houses" => "Homes on both sides, their fronts to the road, where there is room",
+                "reverse" => "It is driven the other way: matters for a race track and a one way street",
+                "open" | "close" => "A road that goes round, or one from here to there",
                 "smooth" => "Takes the bumps out of its height",
                 "bank" => "Leans every bend for the speed it is driven at",
                 "join" => "Where it runs across other roads",
                 "profile" => "Its heights seen from the side, to drag up and down (P)",
+                "spans" => "A bridge where the road is high over the ground, a tunnel where it is deep in a hill",
                 "rails" => "Guard rails wherever it goes down beside the road",
                 "level_road" => "Goes with the hills again, no steeper than 15 %",
                 "lap" => "The AI and the lap time go round this road",
@@ -1451,7 +1491,7 @@ impl Editor {
                 _ => "",
             });
         }
-        y += 6.0 * 32.0 * s;
+        y += bs.len().div_ceil(2) as f32 * 32.0 * s;
         self.buttons(g, acts, x, y, w)
     }
 
@@ -1628,6 +1668,8 @@ impl Editor {
         match self.ask {
             Some(Ask::Share | Ask::Coming) if esc => return (self.ask, self.coming) = (None, None),
             Some(Ask::Tour(n)) => return self.tour_box(g, n),
+            Some(Ask::Versions) if esc => return self.ask = None,
+            Some(Ask::Versions) => return self.versions_box(g),
             Some(Ask::Share) => return self.share_box(g),
             Some(Ask::Coming) => return self.coming_box(g),
             _ => {}
@@ -1637,7 +1679,7 @@ impl Editor {
         g.panel(r, 10.0);
         let quit = self.ask == Some(Ask::Quit);
         g.text(if quit { "Save the map before closing?" } else { "There are changes from last time" }, r[0] + 22.0 * s, r[1] + 18.0 * s, 17.0, Weight::Semibold, t::fg(1.0));
-        g.wrap(if quit { "What you changed since the last save is lost otherwise." } else { "evoview was closed before they were saved. Go on with them, or with the map as it was saved?" },
+        g.wrap(if quit { "Without saving, the changes go to the older versions of this map (F1)." } else { "evoview was closed before they were saved. Go on with them, or with the map as it was saved?" },
                r[0] + 22.0 * s, r[1] + 48.0 * s, r[2] - 44.0 * s, 13.0, t::label(1.0));
         let names: &[&str] = if quit { &["Save", "Do not save", "Back"] } else { &["Go on with them", "The saved map"] };
         let mut x = r[0] + 22.0 * s;
@@ -1653,7 +1695,7 @@ impl Editor {
                         }
                     }
                     (true, 1) => {
-                        super::project::drop_autosave(&self.c.dir);
+                        super::project::put_aside(Some(&self.c.s), &self.c.dir);
                         self.leave();
                     }
                     (false, 0) => {
@@ -1663,7 +1705,7 @@ impl Editor {
                             self.c.say("Your changes are back. Save them with Ctrl+S");
                         }
                     }
-                    (false, _) => super::project::drop_autosave(&self.c.dir),
+                    (false, _) => super::project::put_aside(None, &self.c.dir),
                     _ => {}
                 }
             }
@@ -1707,6 +1749,10 @@ impl Editor {
         }
         if g.button([r[0] + r[2] - 256.0 * s, r[1] + 14.0 * s, 138.0 * s, 28.0 * s], "Show me round", None, false) {
             (self.ui.help, self.ask) = (false, Some(Ask::Tour(0)));
+        }
+        if g.button([r[0] + r[2] - 402.0 * s, r[1] + 14.0 * s, 138.0 * s, 28.0 * s], "Older versions", None, false) {
+            self.ui.help = false;
+            self.show_versions();
         }
     }
 }

@@ -326,8 +326,8 @@ struct Line {
     way: Way,
     rank: u8,
     n: Vec<i64>,
-    /// the first bridge flag is for the piece after point i
-    bridge: Vec<bool>,
+    /// what the piece after point i is: 0 plain, 1 a bridge, 2 a tunnel
+    bridge: Vec<u8>,
 }
 
 impl Line {
@@ -499,14 +499,11 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
     let within = |n: &i64| at.get(n).is_some_and(|p| p.x.abs() <= r && p.y.abs() <= r);
     // ---- roads: what lies inside, in runs
     let mut lines: Vec<Line> = Vec::new();
-    let mut tunnels = 0;
     for w in o.ways.values() {
         let Some(k) = rank(w).filter(|k| *k <= most_rank(take.roads) || *k == 0) else { continue };
-        if w.tags.contains_key("tunnel") && w.tag("tunnel") != "no" {
-            tunnels += 1;
-            continue;
-        }
-        let bridge = w.tags.contains_key("bridge") && w.tag("bridge") != "no";
+        let is = |k: &str| w.tags.contains_key(k) && w.tag(k) != "no";
+        // (a way under a house is no tunnel through a hill)
+        let bridge = if is("tunnel") && w.tag("tunnel") != "building_passage" { 2u8 } else { is("bridge") as u8 };
         let mut run: Vec<i64> = Vec::new();
         let mut flush = |run: &mut Vec<i64>| {
             run.dedup();
@@ -551,9 +548,6 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
     if all > MOST {
         m.notes.push(format!("{:.0} km of roads are too much for one map: the first {:.0} km were taken, the main roads first. A smaller area brings all of them", all / 1000.0, MOST / 1000.0));
     }
-    if tunnels > 0 {
-        m.notes.push(format!("{tunnels} tunnel{} left out", if tunnels > 1 { "s were" } else { " was" }));
-    }
     let u = count(&lines);
     let mut next = 1;
     let mut id = |p: &str| loop {
@@ -577,7 +571,7 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
         let joins: Vec<bool> = l.n.iter().map(|n| u[n] > 1).collect();
         let mut need = joins.clone();
         for i in 1..l.n.len() {
-            // where a bridge begins and ends
+            // where a bridge or a tunnel begins and ends
             need[i] |= l.bridge[i] != l.bridge[i - 1];
         }
         if shut {
@@ -610,8 +604,10 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
         }
         for (k, &i) in src.iter().enumerate() {
             let mut n = Node::at(Vec3::new(p[i].x, 0.0, p[i].y), width);
-            if l.bridge[i] || (i > 0 && l.bridge[i - 1]) {
-                n.x.insert("bridge".into(), json!(true));
+            for (k, what) in [(1, "bridge"), (2, "tunnel")] {
+                if l.bridge[i] == k || (i > 0 && l.bridge[i - 1] == k) {
+                    n.x.insert(what.into(), json!(true));
+                }
             }
             // a real corner: not where roads meet, they need the point itself
             if k > 0 && k + 1 < src.len() && !joins[i] {

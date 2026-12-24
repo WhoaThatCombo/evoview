@@ -350,8 +350,8 @@ impl Editor {
     pub fn extra_rows(&mut self, g: &mut Gui, acts: &mut Vec<Act>, group: &str, x: f32, mut y: f32, w: f32) -> f32 {
         let s = g.s;
         let rows: &[(&str, &str, char, Tool)] = match group {
-            "Things" => &[("Set", "a farm, a car park, a village corner; and your own", '\u{F168}', Tool::Set(usize::MAX)), ("Brush", "trees, bushes and rocks, held down like a spray can", '\u{E771}', Tool::Strew)],
-            "Start" => &[("Pit lane, by two clicks", "where it leaves the lap and where it comes back", '\u{E804}', Tool::Pits)],
+            "Things" => &[("Set", "a farm, a car park, a village corner", '\u{F168}', Tool::Set(usize::MAX)), ("Brush", "strew trees, bushes and rocks", '\u{E771}', Tool::Strew)],
+            "Start" => &[("Pit lane where I click", "where it leaves the lap, then where it comes back", '\u{E804}', Tool::Pits)],
             _ => &[],
         };
         for (name, about, icon, tool) in rows {
