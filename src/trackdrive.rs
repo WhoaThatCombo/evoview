@@ -685,6 +685,14 @@ impl Ground {
         self.with_terrain(h, x, z, top)
     }
 
+    /// A car is at `p`: the terrain's lookup `r` pages of 128 m round it is
+    /// read before anything gets there (`TerrainSplat::ahead`).
+    pub fn ahead(&self, p: Vec3, r: u8) {
+        if let Some((t, _)) = &self.splat {
+            t.ahead(p.x, p.z, r);
+        }
+    }
+
     /// The free roam terrain's heightfield (terrainsplat.rs) beside the
     /// meshes' hit: it is a collider of the game's, so like tagged ground it
     /// wins over an untagged mesh up to 0.5 m above it, else the higher.
@@ -1737,6 +1745,7 @@ impl TrackDrive {
 
     pub fn step(&mut self, c: &Controls, dt: f32) {
         let speed = self.vel().length();
+        self.ground.ahead(self.pos, 3);
         self.reset_ghost.tick(dt, speed);
         if let Some((rc, acc)) = self.rig.as_mut() {
             rc.step(c, dt, &self.ground, acc);

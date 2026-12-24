@@ -474,6 +474,84 @@ fn system32(cell: &'static std::sync::OnceLock<Option<libloading::Library>>, nam
     }).as_ref()
 }
 
+/// What Windows says of memory right now, in MB (cheap: no counters).
+#[derive(Clone, Copy, Default, Debug)]
+#[allow(dead_code)]
+pub struct MemNow {
+    /// RAM nobody uses, and what this process has in RAM
+    pub free: u64,
+    pub ws: u64,
+    /// the VRAM Windows would let us have, and what we have of it
+    pub budget: u64,
+    pub vram: u64,
+    /// system memory the graphics card uses for us: staging, and what did not
+    /// fit in its own
+    pub shared: u64,
+}
+
+pub fn mem_now() -> MemNow {
+    let mut m = MemNow { ws: ram().2 >> 20, ..Default::default() };
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Status {
+            len: u32,
+            load: u32,
+            rest: [u64; 7],
+        }
+        extern "system" {
+            fn GlobalMemoryStatusEx(s: *mut Status) -> i32;
+        }
+        let mut s = Status { len: std::mem::size_of::<Status>() as u32, ..Default::default() };
+        // SAFETY: fills the struct it is given
+        if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 {
+            m.free = s.rest[1] >> 20;
+        }
+        if let Some(v) = video_memory() {
+            (m.budget, m.vram, m.shared) = (v[0] >> 20, v[1] >> 20, v[2] >> 20);
+        }
+    }
+    m
+}
+
+/// This process's [budget, use] of the largest GPU's own memory and its use of
+/// system memory (IDXGIAdapter3::QueryVideoMemoryInfo; microseconds).
+#[cfg(windows)]
+pub fn video_memory() -> Option<[u64; 3]> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    type Query = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+    type Info = unsafe extern "system" fn(*mut c_void, u32, u32, *mut [u64; 4]) -> i32;
+    // SAFETY: a COM object's vtable, one of its own slots
+    let vt = |o: *mut c_void, i: usize| unsafe { *(*(o as *const *const usize)).add(i) };
+    // the adapter as IDXGIAdapter3, kept for the run
+    static A: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let a = (*A.get_or_init(|| {
+        with_adapter(|a, _| {
+            let iid = Guid(0x645967a4, 0x1392, 0x4310, [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd]);
+            let mut out = std::ptr::null_mut();
+            // SAFETY: IUnknown::QueryInterface of a live adapter
+            let q: Query = unsafe { std::mem::transmute(vt(a, 0)) };
+            (unsafe { q(a, &iid, &mut out) } == 0 && !out.is_null()).then_some(out as usize)
+        }).flatten()
+    }))? as *mut c_void;
+    let (mut own, mut sys) = ([0u64; 4], [0u64; 4]);
+    // SAFETY: IDXGIAdapter3 slot 14, on the reference kept above
+    unsafe {
+        let f: Info = std::mem::transmute(vt(a, 14));
+        if f(a, 0, 0, &mut own) != 0 || f(a, 0, 1, &mut sys) != 0 {
+            return None;
+        }
+    }
+    Some([own[0], own[1], sys[1]])
+}
+#[cfg(not(windows))]
+pub fn video_memory() -> Option<[u64; 3]> {
+    None
+}
+
 /// The largest GPU's dedicated memory (DXGI adapter descriptions).
 #[allow(dead_code)]
 pub fn vram_total() -> Option<u64> {
@@ -484,6 +562,13 @@ pub fn vram_total() -> Option<u64> {
 /// name it (`luid_0x<high>_0x<low>`, lower case).
 #[cfg(windows)]
 fn largest_adapter() -> Option<(u64, String)> {
+    with_adapter(|_, d| d.clone())
+}
+
+/// `f` of the GPU with the most memory of its own: the adapter, and (that
+/// memory, its LUID as the counters spell it).
+#[cfg(windows)]
+fn with_adapter<T>(f: impl FnOnce(*mut std::ffi::c_void, &(u64, String)) -> T) -> Option<T> {
     #[repr(C)]
     struct Guid(u32, u16, u16, [u8; 8]);
     #[repr(C)]
@@ -515,29 +600,38 @@ fn largest_adapter() -> Option<(u64, String)> {
     // EnumAdapters1 = 12, IDXGIAdapter1 GetDesc1 = 10, Release = 2); every
     // object obtained is released.
     unsafe {
-        let mut f = std::ptr::null_mut();
-        if CreateDXGIFactory1(&iid, &mut f) != 0 || f.is_null() {
+        let mut fac = std::ptr::null_mut();
+        if CreateDXGIFactory1(&iid, &mut fac) != 0 || fac.is_null() {
             return None;
         }
         let vt = |o: *mut std::ffi::c_void, i: usize| *(*(o as *const *const usize)).add(i);
         let mut best = (0u64, String::new());
+        let mut kept = std::ptr::null_mut();
         for i in 0.. {
             let mut a = std::ptr::null_mut();
-            let e: EnumAdapters1 = std::mem::transmute(vt(f, 12));
-            if e(f, i, &mut a) != 0 || a.is_null() {
+            let e: EnumAdapters1 = std::mem::transmute(vt(fac, 12));
+            if e(fac, i, &mut a) != 0 || a.is_null() {
                 break;
             }
             let mut d: Desc1 = std::mem::zeroed();
             let g: GetDesc1 = std::mem::transmute(vt(a, 10));
             if g(a, &mut d) == 0 && d.dedicated_video as u64 > best.0 {
                 best = (d.dedicated_video as u64, format!("luid_0x{:08x}_0x{:08x}", (d.luid >> 32) as u32, d.luid as u32));
+                std::mem::swap(&mut a, &mut kept);
             }
-            let r: Release = std::mem::transmute(vt(a, 2));
-            r(a);
+            if !a.is_null() {
+                let r: Release = std::mem::transmute(vt(a, 2));
+                r(a);
+            }
         }
-        let r: Release = std::mem::transmute(vt(f, 2));
-        r(f);
-        (best.0 > 0).then_some(best)
+        let out = (best.0 > 0 && !kept.is_null()).then(|| f(kept, &best));
+        if !kept.is_null() {
+            let r: Release = std::mem::transmute(vt(kept, 2));
+            r(kept);
+        }
+        let r: Release = std::mem::transmute(vt(fac, 2));
+        r(fac);
+        out
     }
 }
 #[cfg(not(windows))]

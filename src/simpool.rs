@@ -35,7 +35,23 @@ struct State {
     quit: bool,
 }
 
+/// The pool the render thread shares its own long loops out with (cull.rs):
+/// a quarter of the processors, 2 to 6. EVOVIEW_CULL_THREADS=n.
+pub fn shared() -> &'static Pool {
+    static P: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    P.get_or_init(|| Pool::new(crate::envc::var("EVOVIEW_CULL_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| quarter(2, 6)).clamp(1, 16)))
+}
+
+/// A quarter of the processors, `lo` to `hi`: how many threads one part of a
+/// frame may take, with the recording, the submits, the sound and the
+/// planting beside it.
+pub fn quarter(lo: usize, hi: usize) -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(lo, hi)
+}
+
 struct Shared {
+    /// one caller at a time
+    turn: Mutex<()>,
     state: Mutex<State>,
     /// a job is up (or quit)
     wake: Condvar,
@@ -53,6 +69,7 @@ impl Pool {
     /// `threads` in all, the caller's included (1 = no workers).
     pub fn new(threads: usize) -> Pool {
         let shared = Arc::new(Shared {
+            turn: Mutex::new(()),
             state: Mutex::new(State { job: None, gen: 0, busy: 0, panicked: false, quit: false }),
             wake: Condvar::new(),
             done: Condvar::new(),
@@ -77,6 +94,7 @@ impl Pool {
             items.iter_mut().enumerate().for_each(|(i, x)| f(i, x));
             return;
         }
+        let _turn = self.shared.turn.lock().unwrap_or_else(|p| p.into_inner());
         struct Ptr<T>(*mut T);
         unsafe impl<T: Send> Sync for Ptr<T> {}
         impl<T> Ptr<T> {

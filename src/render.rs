@@ -794,6 +794,8 @@ struct GeomArena {
     /// the meshes (positions in the scene's list) waiting for these buffers
     members: Vec<usize>,
     split: bool,
+    /// its buffers stay in system memory (vram::geometry_in_ram)
+    ram: bool,
 }
 
 const ARENA_BYTES: usize = 64 << 20;
@@ -803,7 +805,7 @@ const ARENA_SPLIT_VERTS: usize = 1 << 19;
 impl GeomArena {
     /// Upload what has been gathered and hand the buffers to its meshes.
     fn new(split: bool) -> Self {
-        GeomArena { verts: Vec::new(), bones: Vec::new(), extra: Vec::new(), idx: Vec::new(), members: Vec::new(), split }
+        GeomArena { verts: Vec::new(), bones: Vec::new(), extra: Vec::new(), idx: Vec::new(), members: Vec::new(), split, ram: false }
     }
 
     /// `zeros`: the bones of a split arena whose meshes have none.
@@ -813,8 +815,10 @@ impl GeomArena {
         if self.members.is_empty() {
             return;
         }
+        let ram = if self.ram { wgpu::BufferUsages::MAP_WRITE } else { wgpu::BufferUsages::empty() };
         let buf = |label: &str, bytes: &[u8], usage| {
-            if let Some(q) = queue {
+            let usage = usage | ram;
+            if let Some(q) = queue.filter(|_| !self.ram) {
                 crate::material::stage(device, q, bytes.len() as u64);
             }
             std::sync::Arc::new(device.create_buffer_init(
@@ -1039,6 +1043,13 @@ fn build_scene_impl(
     // (meshes without bones, and with)
     let mut arena_static = GeomArena::new(true);
     let mut arena_skinned = GeomArena::new(true);
+    // (what a small card has no room for)
+    let mut arena_ram = GeomArena { ram: true, ..GeomArena::new(true) };
+    let in_ram = if n_track > 0 && device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) {
+        crate::vram::geometry_in_ram(&car.meshes)
+    } else {
+        Vec::new()
+    };
     let mut zero_bones: Option<std::sync::Arc<wgpu::Buffer>> = None;
     // (stands in for an arena mesh's buffers until its chunk is uploaded)
     let mut arena_stub: Option<std::sync::Arc<wgpu::Buffer>> = None;
@@ -1063,7 +1074,10 @@ fn build_scene_impl(
         pure: bool,
         /// a bone (or far UV set) that is not 0
         skinned: bool,
+        /// the culler has it for certain (cull.rs Culler::build)
+        culled: bool,
     }
+    let grow = crate::cull::GROW_ROWS.load(std::sync::atomic::Ordering::Relaxed);
     let make_ready = |src_i: usize| -> Option<Ready> {
         let m = &car.meshes[src_i];
         // The rim_blur meshes are the spinning-wheel stand-ins: a smeared disc
@@ -1219,7 +1233,8 @@ fn build_scene_impl(
         }
         let radius = pos[..n * 3].chunks_exact(3)
             .map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).fold(0.0f32, f32::max).sqrt();
-        Some(Ready { verts, idx, extra: e, v12, b8, lo, hi, rows, radius, draws, pure, skinned })
+        let culled = pure && !crate::track::is_animated(car, src_i) && bwgt.iter().all(|&w| w == 0.0) && pos.iter().all(|x| x.is_finite());
+        Some(Ready { verts, idx, extra: e, v12, b8, lo, hi, rows, radius, draws, pure, skinned, culled })
     };
     let pool = crate::simpool::Pool::new(std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 8));
     let mut ready: std::collections::VecDeque<Option<Ready>> = Default::default();
@@ -1232,7 +1247,7 @@ fn build_scene_impl(
             crate::perf::time("scene upload: vertices", || pool.for_each_mut(&mut jobs, |_, (i, r)| *r = make_ready(*i)));
             ready = jobs.into_iter().map(|j| j.1).collect();
         }
-        let Some(Ready { verts, idx, extra: e, v12, b8, lo: l, hi: h, rows: inst_data, radius, mut draws, pure, skinned }) = ready.pop_front().flatten() else { continue };
+        let Some(Ready { verts, idx, extra: e, v12, b8, lo: l, hi: h, rows: inst_data, radius, mut draws, pure, skinned, culled }) = ready.pop_front().flatten() else { continue };
         let n = m.vertices as usize;
         (lo, hi) = (lo.min(l), hi.max(h));
         tris += (idx.len() / 3) as u32;
@@ -1255,7 +1270,7 @@ fn build_scene_impl(
                     mapped_at_creation: false,
                 }))).clone();
             if pure && arena_on && n <= ARENA_SPLIT_VERTS && idx.len() * 4 <= ARENA_BYTES {
-                let a = if skinned { &mut arena_skinned } else { &mut arena_static };
+                let a = if skinned { &mut arena_skinned } else if in_ram.get(src_i) == Some(&true) { &mut arena_ram } else { &mut arena_static };
                 // (a chunk that this mesh would overfill is uploaded first)
                 if a.verts.len() / SPLIT_FLOATS + n > ARENA_SPLIT_VERTS || (a.idx.len() + idx.len()) * 4 > ARENA_BYTES {
                     a.flush(device, queue, &mut meshes, zero_bones.as_ref());
@@ -1344,7 +1359,8 @@ fn build_scene_impl(
             indices: ibuf,
             instances: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("{}-inst", m.name)),
-                contents: bytemuck::cast_slice(&inst_data),
+                // (cull.rs GROW_ROWS: those of the culled scenery as they come in sight)
+                contents: bytemuck::cast_slice(&inst_data[..if grow && culled { inst_data.len().min(crate::cull::ROWS * 20) } else { inst_data.len() }]),
                 // COPY_DST so replay playback can rewrite car transforms every
                 // frame; static scenery simply never writes to it. COPY_SRC:
                 // motion.rs keeps last frame's copy
@@ -1367,6 +1383,7 @@ fn build_scene_impl(
     arena.flush(device, queue, &mut meshes, None);
     arena_static.flush(device, queue, &mut meshes, zero_bones.as_ref());
     arena_skinned.flush(device, queue, &mut meshes, None);
+    arena_ram.flush(device, queue, &mut meshes, zero_bones.as_ref());
     if let Some(m) = mats {
         report_scene(car, &meshes, tris, m);
     }
@@ -2352,6 +2369,8 @@ KEYS
 ";
 
 pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: Vec<crate::load::Animation>, mut opts: ViewOpts) {
+    // from here on a printed line never waits for the disk
+    crate::outpipe::start();
     let event_loop = EventLoop::new().unwrap();
     let mut wb = WindowBuilder::new()
         .with_title(opts.title.clone())
@@ -2471,6 +2490,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         }
     };
     println!("GPU: {} ({:?})", adapter.get_info().name, adapter.get_info().backend);
+    crate::vram::hog(&device, 0);
     // shared with the "mp cars" worker, which uploads a late joiner's meshes,
     // and with the submit thread (submit.rs)
     let mut submitter = if crate::submit::enabled() { crate::submit::Submitter::new(queue.clone()) } else { None };
@@ -2541,6 +2561,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         if crate::grid::wanted() {
             crate::grid::build(&device, &car, &materials)
         } else {
+            crate::cull::GROW_ROWS.store(opts.start_fly && crate::envc::var("EVOVIEW_NO_CULL").is_err() && crate::envc::var_os("EVOVIEW_ROWS_ALL").is_none(), std::sync::atomic::Ordering::Relaxed);
             build_scene_flushing(&device, &queue, &car, Some(&materials))
         }
     });
@@ -5099,6 +5120,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                             drop(seg.replace(crate::bench::cpu("h2 sim")));
                             let _t = crate::bench::cpu("car physics");
+                            // (the traffic round it too)
+                            td.ground.ahead(td.pos, 9);
                             if !pause.freezes() {
                                 td.step(&c, dt);
                             }
@@ -6096,12 +6119,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if let Some(p) = planting.as_mut() {
                                 c.plant(p.update(eye));
                             }
-                            c.update(&queue, &meshes, view_proj, eye, rh);
+                            c.update(&device, &queue, &mut meshes, view_proj, eye, rh);
                             if let Some(t) = track.as_ref() {
                                 // EVOVIEW_CUT_ONCE=px: cutouts of a smaller mean radius in one pass
                                 let px = crate::envc::var("EVOVIEW_CUT_ONCE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(25.0);
                                 // (not the trees that grow: their cards stand many deep)
-                                t.set_once((0..meshes.len()).map(|gi| c.mean_px(gi) < px && !c.rings.iter().any(|r| r.0 as usize == gi && r.3)));
+                                let mut trees = vec![false; meshes.len()];
+                                c.rings.iter().filter(|r| r.3).for_each(|r| trees[r.0 as usize] = true);
+                                t.set_once((0..meshes.len()).map(|gi| c.mean_px(gi) < px && !trees[gi]));
                                 t.set_rings(&c.rings);
                                 t.set_order(&meshes, crate::envc::var("EVOVIEW_OPAQUE_WHOLE").map_or(true, |v| v != "0"), &|gi| c.near(gi), &|gi| c.fades(gi), &|gi| c.upright(gi));
                             }
@@ -6848,6 +6873,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         drop(seg.take());
                         if let Some(b) = bench.as_mut() {
                             b.begin(&mut enc);
+                            crate::vram::touch_hog(&device, &mut enc, b.frame());
                         }
                         // (the effects and the dash screens: on a worker beside the
                         // passes when those are recorded on threads - see `par`)
@@ -7311,6 +7337,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let whole_mat: Vec<bool> = materials.uniforms.iter().map(|u| whole_on && car_whole(u)).collect();
                             let whole_mat = &whole_mat[..];
                             // every non-track mesh in load order (the cars on a track)
+                            // (not each phase through the scenery's thousands)
+                            let others: Vec<u32> = track_r.map_or_else(|| (0..meshes_r.len() as u32).collect(), |t| t.others(meshes_r));
                             macro_rules! generic_draws {
                                 ($pass:ident, $phase:expr) => {{
                                 let (mut n_mesh, mut n_draw) = (0u64, 0u64);
@@ -7318,7 +7346,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 // buffer: bound once for all their meshes)
                                 let mut inst_bound: *const wgpu::Buffer = std::ptr::null();
                                 let mut pipe_cur = 0;
-                                for (mi_mesh, m) in meshes_r.iter().enumerate() {
+                                for (mi_mesh, m) in others.iter().map(|&gi| (gi as usize, &meshes_r[gi as usize])) {
                                     if Some(mi_mesh) == ground_mesh && !ground_on {
                                         continue;
                                     }
@@ -7484,8 +7512,19 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // EVOVIEW_PAR_TRACK=0: with the rest, on this thread.
                             static PAR_TRACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                             let par_track = par_cars && par_job(5) && *PAR_TRACK.get_or_init(|| crate::envc::var("EVOVIEW_PAR_TRACK").map_or(true, |v| v != "0"));
-                            let rec_track = |enc: &mut wgpu::CommandEncoder| {
-                                let _t = crate::bench::cpu("enc track");
+                            // Thousands of draws (the free roam map) are cut into
+                            // two runs, a job each, and what follows them, from
+                            // the cutouts to the track's alpha batches, leaves this
+                            // thread too; the draws' order stays.
+                            // EVOVIEW_PAR_RUNS=0: one job, the rest here.
+                            static PAR_RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                            let runs_on = par_track && !split && par_workers > 3 && *PAR_RUNS.get_or_init(|| crate::envc::var("EVOVIEW_PAR_RUNS").map_or(true, |v| v != "0"));
+                            let draws = |k: usize| track_r.filter(|_| runs_on).map_or(0, |t| t.main_draws(k));
+                            let track_runs = track_r.map_or(Vec::new(), |t| t.cuts(if draws(0) >= MANY_DRAWS { 2 } else { 1 }));
+                            let par_late = draws(1) + draws(2) >= MANY_DRAWS / 2;
+                            // (`run` None: what follows the opaque batches)
+                            let rec_track = |enc: &mut wgpu::CommandEncoder, run: Option<(u64, u64)>| {
+                                let _t = crate::bench::cpu(if run.is_some() { "enc track" } else { "enc late" });
                                 let Some(t) = track_r else { return };
                                 let mut atts = vec![Some(wgpu::RenderPassColorAttachment {
                                     view: main_out,
@@ -7508,16 +7547,28 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     });
                                     pass.set_bind_group(0, bind_group, &[]);
                                     pass.set_bind_group(2, bone_bg, &[]);
-                                    t.draw_phase(&mut pass, meshes_r, Blend::Opaque, &|i, n| culler_r.map_or(n, |c| c.count(i, n)));
+                                    let count = |i: usize, n: u32| culler_r.map_or(n, |c| c.count(i, n));
+                                    match run {
+                                        Some(run) => t.draw_run(&mut pass, meshes_r, &count, run),
+                                        None => {
+                                            t.draw_phase(&mut pass, meshes_r, Blend::Cutout, &count);
+                                            pass.set_bind_group(0, bind_group, &[]);
+                                            pass.set_bind_group(2, bone_bg, &[]);
+                                            pass.set_pipeline(pipeline);
+                                            generic_draws!(pass, Blend::Cutout);
+                                            t.draw_sky(&mut pass);
+                                            t.draw_phase(&mut pass, meshes_r, Blend::Alpha, &count);
+                                        }
+                                    }
                                 }
                                 if split {
                                     crate::bench::mark(enc, "track opaque");
                                 }
                             };
                             // a worker's command buffers in submit order (0 effects
-                            // and dash, 1 shadows, 2 mirrors, 3 probe, 4 cars, 5 the
-                            // track's opaque batches, 6 motion vectors), each with
-                            // the bench marks written into it
+                            // and dash, 1 shadows, 2 mirrors, 3 probe, 4 cars, 5 and
+                            // 6 the track's opaque batches, 7 what follows them,
+                            // MOTION_JOB the motion vectors), each with the bench marks written into it
                             type Recorded = (usize, Option<wgpu::CommandBuffer>, Vec<(usize, &'static str)>);
                             type Job<'j> = (usize, Box<dyn FnOnce(&mut wgpu::CommandEncoder) + Send + 'j>);
                             let rec_motion_r = &rec_motion;
@@ -7551,10 +7602,16 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     jobs_par.push((4, Box::new(|e| rec_cars(e))));
                                 }
                                 if par_track {
-                                    jobs_par.push((5, Box::new(|e| rec_track(e))));
+                                    let rec_track = &rec_track;
+                                    for (k, &r) in track_runs.iter().enumerate() {
+                                        jobs_par.push((5 + k, Box::new(move |e| rec_track(e, Some(r)))));
+                                    }
+                                    if par_late {
+                                        jobs_par.push((7, Box::new(move |e| rec_track(e, None))));
+                                    }
                                 }
                                 if let Some(mo) = motion.as_mut().filter(|_| taa_live && par_job(6)) {
-                                    jobs_par.push((6, Box::new(move |e| rec_motion_r(mo, e))));
+                                    jobs_par.push((MOTION_JOB, Box::new(move |e| rec_motion_r(mo, e))));
                                 }
                                 // what this thread recorded so far goes first
                                 crate::bench::marks_flush();
@@ -7567,20 +7624,20 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                             // each job's place in the frame's order: after `pre`, by
                             // slot; this thread's main pass follows the last of
-                            // slots 0-5, the motion vectors (slot 6) follow that
-                            let mut seq_of = [0u32; 7];
+                            // the track's, the motion vectors follow that
+                            let mut seq_of = [0u32; MOTION_JOB + 1];
                             {
                                 let mut slots: Vec<usize> = jobs_par.iter().map(|j| j.0).collect();
                                 slots.sort();
                                 let mut k = 1u32;
                                 for sl in slots {
-                                    if sl == 6 {
+                                    if sl == MOTION_JOB {
                                         k += 1;
                                     }
                                     seq_of[sl] = k;
                                     k += 1;
                                 }
-                                sub_seq = jobs_par.iter().filter(|j| j.0 < 6).count() as u32 + 1;
+                                sub_seq = jobs_par.iter().filter(|j| j.0 < MOTION_JOB).count() as u32 + 1;
                             }
                             let sub_tx_r = sub_tx.as_ref();
                             let mut recorded: Vec<Recorded> = Vec::new();
@@ -7601,13 +7658,18 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 // shared out by their usual cost (ms of recording,
                                 // roughly), the biggest first, each to the worker
                                 // with the least so far
-                                const COST: [f32; 7] = [1.5, 1.0, 1.7, 1.6, 3.0, 2.5, 1.2];
-                                jobs_par.sort_by(|a, b| COST[b.0].total_cmp(&COST[a.0]));
+                                let mut cost = [1.5, 1.0, 1.7, 1.6, 3.0, 2.5, 2.5, 2.5, 1.2f32];
+                                if par_late || track_runs.len() > 1 {
+                                    // (a draw: 1.5 us)
+                                    cost[5..7].fill(draws(0) as f32 * 1.5e-3 / track_runs.len().max(1) as f32);
+                                    cost[7] = (draws(1) + draws(2)) as f32 * 1.5e-3;
+                                }
+                                jobs_par.sort_by(|a, b| cost[b.0].total_cmp(&cost[a.0]));
                                 let n = par_workers.min(jobs_par.len()).max(1);
                                 let mut groups: Vec<(f32, Vec<Job>)> = (0..n).map(|_| (0.0, Vec::new())).collect();
                                 for j in jobs_par.drain(..) {
                                     let g = groups.iter_mut().min_by(|a, b| a.0.total_cmp(&b.0)).expect("a worker");
-                                    g.0 += COST[j.0];
+                                    g.0 += cost[j.0];
                                     g.1.push(j);
                                 }
                                 for (_, g) in groups {
@@ -7722,7 +7784,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                     }
                     for (idx, phase) in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Glass].iter().enumerate() {
                         // (workers recorded the opaque phase: the cars' pass, then the track's)
-                        if par_track && *phase == Blend::Opaque {
+                        if par_track && *phase == Blend::Opaque || par_late && *phase == Blend::Cutout {
                             continue;
                         }
                         if split && idx > 0 {
@@ -7773,7 +7835,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         }
                         // Track geometry, through its own pipeline; the
                         // sky fills what is left once everything opaque is in.
-                        if let Some(t) = track.as_ref() {
+                        if let Some(t) = track.as_ref().filter(|_| !par_late || *phase == Blend::Glass) {
                             if *phase == Blend::Alpha {
                                 t.draw_sky(&mut pass);
                                 if split {
@@ -7830,7 +7892,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // (the motion vectors after it: see `enc post`)
                             recorded.sort_by_key(|r| r.0);
                             for (slot, cb, marks) in recorded {
-                                if slot == 6 {
+                                if slot == MOTION_JOB {
                                     motion_recorded = Some((cb, marks));
                                 } else {
                                     cmd_bufs.extend(cb);
@@ -8283,7 +8345,7 @@ fn par_enc_workers() -> usize {
     static PAR_ENC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *PAR_ENC.get_or_init(|| {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let want = crate::envc::var("EVOVIEW_PAR_ENC").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4);
+        let want = crate::envc::var("EVOVIEW_PAR_ENC").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(crate::simpool::quarter(4, 6));
         // (never more than half the cores: the simulation has threads too)
         let want = want.min(cores / 2);
         if cores >= 4 { want.min(cores - 1) } else { 0 }
@@ -8301,6 +8363,13 @@ fn par_job(slot: usize) -> bool {
         crate::envc::var("EVOVIEW_PAR_JOBS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(PAR_JOBS)
     }) & (1 << slot) != 0
 }
+
+/// The motion vectors' place among the recorded jobs: the last.
+const MOTION_JOB: usize = 8;
+/// So many draws of the track's opaque scenery are recorded by two threads,
+/// and half as many of the rest leave the render thread (each more command
+/// buffer costs the submit a walk).
+const MANY_DRAWS: u64 = 1500;
 
 /// The passes recorded on workers by default (see `par_job`).
 const PAR_JOBS: u32 = 0b111_1111;

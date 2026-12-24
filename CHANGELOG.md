@@ -2,6 +2,25 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The free roam map: no more hangs, 40 % less time a frame
+
+`src/terrainsplat.rs`, new `src/outpipe.rs`, `src/cull.rs`, `src/simpool.rs`, `src/race.rs`,
+`src/render.rs`, `src/track.rs`, `src/vram.rs`, `vendor/wgpu-core`. The same picture to the bit.
+
+- Now and then a frame took 0.1 to 2 s there. The ground under the wheels was
+  read 19 MB at a time in the middle of the physics step, and with opponents and
+  traffic about, the same pieces again and again. It is read in small pieces now,
+  once, far ahead of the cars.
+- A line written to the log waited for the disk too. A thread writes them.
+- At 3440x1440 with ten opponents and traffic a frame takes 17 ms, was 29. The
+  race tracks are limited by the graphics card there and stay as they were; at a
+  small size a race start with 20 cars takes 7.0 ms, was 8.6.
+- 420 MB less graphics memory there. On a card with 5 GB free the map ran at 5
+  frames a second; it runs as on a large one now, with smaller textures. ⚠ 4 GB
+  are still too few for it.
+- ⚠ A race with opponents no longer depends on how many threads the PC has, but
+  differs by a hair from the ones before.
+
 ### Everything starts sooner, in less memory
 
 New `src/early.rs`, `src/splash.rs`; `src/load.rs`, `src/pkg.rs`, `src/material.rs`,

@@ -1,0 +1,49 @@
+diff --git a/vendor/wgpu-core/src/command/render.rs b/vendor/wgpu-core/src/command/render.rs
+index 130c047..3e4f068 100644
+--- a/vendor/wgpu-core/src/command/render.rs
++++ b/vendor/wgpu-core/src/command/render.rs
+@@ -473,6 +473,10 @@ struct State<'scope, 'snatch_guard, 'cmd_buf, 'raw_encoder, A: HalApi> {
+ 
+     active_occlusion_query: Option<(Arc<QuerySet<A>>, u32)>,
+     active_pipeline_statistics_query: Option<(Arc<QuerySet<A>>, u32)>,
++
++    /// evoview: a bit per bind group (by tracker index) this pass has already
++    /// merged into its usage scope and init actions
++    merged_groups: Vec<u64>,
+ }
+ 
+ impl<'scope, 'snatch_guard, 'cmd_buf, 'raw_encoder, A: HalApi>
+@@ -1658,6 +1662,7 @@ impl Global {
+ 
+                 active_occlusion_query: None,
+                 active_pipeline_statistics_query: None,
++                merged_groups: Vec::new(),
+             };
+ 
+             for command in base.commands {
+@@ -1982,6 +1987,16 @@ fn set_bind_group<A: HalApi>(
+ 
+     bind_group.validate_dynamic_bindings(index, &state.temp_offsets)?;
+ 
++    // evoview: once per pass and bind group is enough: the scope only ever
++    // adds usages, and what the actions below ask for is asked for already.
++    // (The tracker above holds the group, so its index stays its own.)
++    let at = crate::resource::Trackable::tracker_index(bind_group.as_ref()).as_usize();
++    if state.merged_groups.len() <= at / 64 {
++        state.merged_groups.resize(at / 64 + 1, 0);
++    }
++    let first = state.merged_groups[at / 64] & (1 << (at % 64)) == 0;
++
++    if first {
+     // merge the resource tracker in
+     unsafe {
+         state.info.usage_scope.merge_bind_group(&bind_group.used)?;
+@@ -2004,6 +2019,8 @@ fn set_bind_group<A: HalApi>(
+             .pending_discard_init_fixups
+             .extend(state.texture_memory_actions.register_init_action(action));
+     }
++    state.merged_groups[at / 64] |= 1 << (at % 64);
++    }
+ 
+     let pipeline_layout = state.binder.pipeline_layout.clone();
+     let entries = state

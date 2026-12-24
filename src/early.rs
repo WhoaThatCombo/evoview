@@ -44,6 +44,8 @@ pub fn device(adapter: &wgpu::Adapter, bench: bool, fly: bool) -> Result<(wgpu::
         required_features: wgpu::Features::TEXTURE_COMPRESSION_BC
             // SSR's R32Float Hi-Z under auto layouts (ssr.rs)
             | (adapter.features() & wgpu::Features::FLOAT32_FILTERABLE)
+            // geometry a small card has no room for (vram::geometry_in_ram)
+            | (adapter.features() & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
             | if bench { crate::bench::features(adapter) } else { wgpu::Features::empty() }
             // FSR (fsr.rs) runs its fp16 shaders wherever the GPU has them
             // and takes the feature as enabled
