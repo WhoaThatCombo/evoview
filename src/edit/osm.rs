@@ -923,6 +923,29 @@ pub mod tests {
     }
 
     #[test]
+    fn a_tunnel_comes_in_as_one() {
+        let c = LatLon { lat: 50.33, lon: 6.94 };
+        let mut s = String::from("<osm version=\"0.6\">\n");
+        for (i, e) in [-400.0, -150.0, 150.0, 400.0].iter().enumerate() {
+            let p = earth(*e, 0.0, c);
+            s += &format!("<node id=\"{}\" lat=\"{:.8}\" lon=\"{:.8}\"/>\n", i + 1, p.lat, p.lon);
+        }
+        for (id, a, b, t) in [(1, 1, 2, ""), (2, 2, 3, "<tag k=\"tunnel\" v=\"yes\"/><tag k=\"layer\" v=\"-1\"/>"), (3, 3, 4, "<tag k=\"tunnel\" v=\"building_passage\"/>")] {
+            s += &format!("<way id=\"{id}\"><nd ref=\"{a}\"/><nd ref=\"{b}\"/><tag k=\"highway\" v=\"secondary\"/><tag k=\"name\" v=\"Hill Road\"/>{t}</way>\n");
+        }
+        s += "</osm>";
+        let o = read(s.as_bytes()).unwrap();
+        let lib = Library::load(std::path::Path::new("."));
+        let m = make(&o, c, &Take { reach: 1200.0, ..Take::default() }, &lib, &HashSet::new());
+        // one road, and only its middle piece is the tunnel
+        assert_eq!(m.roads.len(), 1);
+        let mut at: Vec<f32> = m.roads[0].nodes.iter().filter(|n| n.x.contains_key("tunnel")).map(|n| n.pos.x).collect();
+        at.sort_by(f32::total_cmp);
+        assert!(at.len() == 2 && (at[0] + 150.0).abs() < 1.0 && (at[1] - 150.0).abs() < 1.0, "{at:?}");
+        assert!(m.roads[0].nodes.iter().all(|n| !n.x.contains_key("bridge")));
+    }
+
+    #[test]
     fn broken_files_say_so() {
         assert!(read(b"PK\x03\x04").is_err());
         assert!(read(b"<html></html>").is_err());
