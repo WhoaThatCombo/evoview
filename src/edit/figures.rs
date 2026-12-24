@@ -51,9 +51,25 @@ pub const ANIMALS: &[(&str, &str, &str, f32, f32)] = &[
     ("bird", "Bird", "animated_various\\pigeons\\bird\\bird_anim", 0.0, 1.0),
     ("tube_man", "Dancing tube man", "animated_various\\skydancer\\skydancerbake", 0.0, 1.0),
 ];
+/// Those to choose from (the game moves loose birds only along a path, so the
+/// builder leaves them out).
 pub const ANIMAL_NAMES: &[(&str, &str)] = &[("cow", "Cow"), ("cow_lying", "Cow, lying"), ("cow_walking", "Cow, walking"), ("deer", "Deer"), ("deer_crossing", "Deer over the road"),
-    ("pigeons", "Pigeons flying up"), ("birds", "A flock of birds"), ("bird", "Bird"), ("tube_man", "Dancing tube man")];
+    ("pigeons", "Pigeons flying up"), ("tube_man", "Dancing tube man")];
 pub const HERDS: &[(&str, &str)] = &[("cows", "Cows"), ("deer", "Deer")];
+
+/// Whether it moves in the game, in words.
+pub fn moves(what: &str) -> &'static str {
+    match what {
+        "cow" => "Stands there and moves its head.",
+        "cow_lying" => "Lies there and moves its head.",
+        "cow_walking" => "Walks 3 m, then begins again.",
+        "deer" => "Stands quite still.",
+        "deer_crossing" => "Runs 18 m, along the arrow, then begins again.",
+        "pigeons" => "Fly up and 60 m away, then begin again.",
+        "tube_man" => "Waves about all the time.",
+        _ => "Not built: the game can only move it along a path, it would hang still in the air.",
+    }
+}
 
 /// The parked cars as the builder has them: model, mesh.
 const PARKED: [(&str, &str); 14] = [

@@ -8,6 +8,7 @@ use super::things::inside;
 use super::world::On;
 use super::{kinds, Core, Sel};
 use glam::{Vec2, Vec3};
+use std::sync::Arc;
 
 pub struct Finding {
     pub what: String,
@@ -213,6 +214,10 @@ pub fn check(c: &Core) -> Vec<Finding> {
                 out.push(f(format!("{} goes down {deep:.0} m beside the road without a guard rail{}", r.name, if d.len() > 1 { format!(", at {} places", d.len()) } else { String::new() }), false).of(Sel::Road(r.id.clone()), at).mend("Put up rails", "rails"));
             }
         }
+    }
+    let birds: Vec<&Arc<Object>> = s.objects.iter().filter(|o| o.kind == "figure" && matches!(o.s("what"), "bird" | "birds")).collect();
+    if let Some(b) = birds.first() {
+        out.push(f(if birds.len() == 1 { "A bird is left out when it is built: it would hang still in the air".to_string() } else { format!("{} birds are left out when it is built: they would hang still in the air", birds.len()) }, false).of(Sel::Object(b.id.clone()), b.pos));
     }
     // ---- things in the way of the lap
     if let Some((_, l)) = &lap {

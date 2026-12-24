@@ -10,6 +10,7 @@
 //! | `GET <address>/state` | | `game`: the game is running |
 //! | `POST <address>/built` | `id`, `name`, `project` (folder), `dir` (the built track) | `game` |
 //! | `POST <address>/drive` | `id` | |
+//! | `POST <address>/share` | `id`, `name`, `dir` (the built track) | `file`: the .acemod it made |
 
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -27,6 +28,7 @@ pub struct Answer {
     pub ok: bool,
     pub message: String,
     pub game: bool,
+    pub file: Option<std::path::PathBuf>,
 }
 
 impl Link {
@@ -69,6 +71,11 @@ impl Link {
         self.ask("built", Some(json!({"id": id, "name": name, "project": project.display().to_string(), "dir": dir.display().to_string()})), 120)
     }
 
+    /// (packing a big track takes its time)
+    pub fn share(&self, id: &str, name: &str, dir: &std::path::Path) -> Result<Answer, String> {
+        self.ask("share", Some(json!({"id": id, "name": name, "dir": dir.display().to_string()})), 600)
+    }
+
     pub fn drive(&self, id: &str) -> Result<Answer, String> {
         self.ask("drive", Some(json!({"id": id})), 60)
     }
@@ -105,6 +112,7 @@ fn read(b: &[u8]) -> Result<Answer, String> {
         ok: v.get("ok").and_then(|v| v.as_bool()).unwrap_or(code == 200),
         message: v.get("message").or(v.get("error")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
         game: v.get("game").and_then(|v| v.as_bool()).unwrap_or(false),
+        file: v.get("file").and_then(|v| v.as_str()).filter(|f| !f.is_empty()).map(Into::into),
     };
     if a.ok { Ok(a) } else { Err(if a.message.is_empty() { format!("ACECM could not do it ({code})") } else { a.message }) }
 }

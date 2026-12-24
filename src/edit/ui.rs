@@ -241,6 +241,7 @@ impl Editor {
             "align" => { self.c.align(false); }
             "even" => { self.c.align(true); }
             "sameway" => { self.c.same_way(); }
+            "share" => self.share(),
             "line" => self.c.opts.line = !self.c.opts.line,
             "ailap" => self.ai_lap(),
             "tv" => self.play_cameras(),
@@ -649,10 +650,16 @@ impl Editor {
         }
         y += 8.0 * s;
         let r = [x, y, w, 30.0 * s];
-        if g.button(r, "Check my map", Some('\u{E9D5}'), self.ui.check.is_some()) {
+        let half = (w - 3.0 * s) / 2.0;
+        if g.button([x, y, half, r[3]], "Check my map", Some('\u{E9D5}'), self.ui.check.is_some()) {
             acts.push(Act::Do("check"));
         }
-        g.tip(r, "Looks for what would not work once it is built");
+        g.tip([x, y, half, r[3]], "Looks for what would not work once it is built");
+        let q = [x + half + 3.0 * s, y, half, r[3]];
+        if g.button(q, "Share", Some('\u{E72D}'), false) {
+            acts.push(Act::Do("share"));
+        }
+        g.tip(q, "The track to drive, or the project to change, as one file");
         y += 33.0 * s;
         if line {
             let b = (w - 3.0 * s) / 2.0;
@@ -708,6 +715,9 @@ impl Editor {
             }
             for f in k.fields {
                 y = self.field(g, acts, f, &o, x, y, w);
+            }
+            if let ("figure", 1) = (o.kind.as_str(), many) {
+                y += g.wrap(super::figures::moves(o.s("what")), x, y, w, 12.0, t::label(1.0)) + 6.0 * s;
             }
             if o.kind == "freeroam_place" && many == 1 {
                 let n = o.x.get("spots").and_then(|v| v.as_array()).map_or(0, |a| a.len());
@@ -1184,6 +1194,9 @@ impl Editor {
                     }
                 }
                 y += list.len().div_ceil(2) as f32 * 28.0 * s + 4.0 * s;
+                if k.id == "figure" {
+                    y += g.wrap(super::figures::moves(&self.c.opts.animal), x, y, w, 12.0, t::label(1.0)) + 4.0 * s;
+                }
             }
             "prop" => {
                 let snap = self.c.opts.snap;
@@ -1579,6 +1592,11 @@ impl Editor {
 
     fn ask_box(&mut self, g: &mut Gui) {
         self.veil(g);
+        match self.ask {
+            Some(Ask::Share) => return self.share_box(g),
+            Some(Ask::Coming) => return self.coming_box(g),
+            _ => {}
+        }
         let s = g.s;
         let r = [(g.w - 460.0 * s) * 0.5, g.hh * 0.36, 460.0 * s, 158.0 * s];
         g.panel(r, 10.0);

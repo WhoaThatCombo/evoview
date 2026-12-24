@@ -150,6 +150,7 @@ editor draws; the project names assets by id. A map maker can add their own
 | `--edit-script <file>` | runs commands unseen and ends; exit code 1 when one failed (`src/edit/script.rs` and `view.rs` list them; `shot x.png` writes a picture into `EVOVIEW_EDIT_SHOTS`) |
 | `EVOVIEW_MAP_BUILDER` | the builder: Build runs `<it> map build <project> <out>`, and its library is what can be put down |
 | `EVOVIEW_MAP_OUT` | `<out>`; else `build` in the project |
+| `EVOVIEW_MAP_PROJECTS` | the folder for maps opened from an .acemap by `--edit <file.acemap>`; else `evoview maps` beside the file |
 | `EVOVIEW_ACECM` | ACECM's address for the editor, `http://127.0.0.1:<port>/<path>`: see below |
 | `EVOVIEW_MAP_LIBRARY` | a library.json to use instead of the builder's |
 
@@ -195,10 +196,28 @@ JSON over HTTP on this PC (the editor speaks to no other). An answer has `ok`
 |---|---|---|
 | `POST <address>/built` | `id`, `name`, `project` (folder), `dir` (the built track) | put the track into the game's mods; `game`: true in the answer when the game is open |
 | `POST <address>/drive` | `id` | start the game with that track, or say in `message` what to press when it is open |
+| `POST <address>/share` | `id`, `name`, `dir` (the built track) | pack the built track as an .acemod and answer with `file`, its whole path; up to ten minutes |
 | `GET <address>/state` | | `game`: true when the game is open (not used yet) |
 
 `built` may take up to two minutes, `drive` one; the editor goes on meanwhile.
 A 404 reads as "this ACECM is older".
+
+## A map as one file (.acemap)
+
+"Share", "Pack the project". An ordinary zip with `map.json`, `terrain.f32`,
+`terrain.u8`, `preview.png` and the map maker's own shapes in `assets/`
+(obj, mtl, glb, gltf, bin, png, jpg, tga). Backups, the built track, other
+files and anything of the game's stay out; paths of the PC it was made on are
+cut to the file's name (in the map, in obj, mtl, gltf and glb), and pictures
+lose what a camera or a program wrote beside them.
+
+It opens when it is dropped on the editor's window (as a new map beside the one
+that is open; the editor starts again with it), or with
+`--edit <file.acemap>`, which is what a double click should run. Only those
+names are unpacked, into a new folder, and it has to be a map that can be read.
+Its `id` becomes the folder's name, so that it never takes the place of another
+map in the game; `packed` in map.json says which file it came from, and the
+same file opens the same folder again.
 
 ## Life
 
@@ -214,7 +233,7 @@ that moves by itself, put down as it is.
 | `pos`, `yaw` | where; not to be put on the ground again (birds are in the air) |
 | `mesh` | the mesh, `content\characters\...`, an ISMesh without a collider as people are |
 | `scale` | its size (the game's own tracks have the cows at 0.41) |
-| `what` | the editor's word for it: `cow`, `cow_lying`, `cow_walking`, `deer`, `deer_crossing`, `pigeons`, `birds`, `bird`, `tube_man` |
+| `what` | the editor's word for it: `cow`, `cow_lying`, `cow_walking`, `deer`, `deer_crossing`, `pigeons`, `tube_man` (older maps may have `bird` and `birds`, which the builder leaves out) |
 
 `herd` (`points`, `what`, `per_100m2`, `seed`) and `walkway` (`points`,
 `every`, `seed`) are the editor's: when a map is saved they are spread out into

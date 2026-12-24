@@ -178,7 +178,7 @@ pub fn label(o: &Object, lib: &super::library::Library) -> String {
         "freeroam_place" | "flyover_camera" if !o.s("name").is_empty() => o.s("name").to_string(),
         "prop" | "line_of_props" => lib.get(o.s("asset")).map_or_else(|| k.name.to_string(), |(_, a)| if k.shape == Shape::Path { format!("Row: {}", a.name) } else { a.name.clone() }),
         "parked_car" if !o.s("model").is_empty() => MODELS.iter().find(|m| m.0 == o.s("model")).map_or(o.s("model"), |m| m.1).to_string(),
-        "figure" => super::figures::ANIMAL_NAMES.iter().find(|m| m.0 == o.s("what")).map_or(k.name, |m| m.1).to_string(),
+        "figure" => super::figures::ANIMALS.iter().find(|m| m.0 == o.s("what")).map_or(k.name, |m| m.1).to_string(),
         "person" if o.s("pose") != "stand" => POSES.iter().find(|m| m.0 == o.s("pose")).map_or(k.name, |m| m.1).to_string(),
         _ if k.id.is_empty() => format!("{} ({})", k.name, o.kind),
         _ => format!("{} {}", k.name, o.id.trim_start_matches(|c: char| c.is_ascii_alphabetic())).trim().to_string(),
