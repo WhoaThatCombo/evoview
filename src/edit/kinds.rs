@@ -113,7 +113,7 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "crowd", name: "Crowd", many: "Crowds", group: "People and cars", icon: '\u{E716}', colour: 0xe09a7a, shape: Shape::Area, fields: &[
         f("pose", "Pose", Edit::Pick(POSES)), f("per_100m2", "People on 100 m2", Edit::Num(0.5, 200.0, 0.5, "")), SEED], about: "many people in an area" },
     Kind { id: "walkway", name: "Walking place", many: "Walking places", group: "People and cars", icon: '\u{E805}', colour: 0xe0b27a, shape: Shape::Path, fields: &[f("every", "A group every", Edit::Num(8.0, 500.0, 1.0, "m")), SEED], about: "people walk up and down along a line" },
-    Kind { id: "figure", name: "Animal", many: "Animals", group: "Animals", icon: '\u{E7ED}', colour: 0xb7c47a, shape: Shape::Point, fields: &[f("what", "What", Edit::Pick(super::figures::ANIMAL_NAMES))], about: "cows, deer, birds" },
+    Kind { id: "figure", name: "Animal", many: "Animals", group: "Animals", icon: '\u{E7ED}', colour: 0xb7c47a, shape: Shape::Point, fields: &[f("what", "What", Edit::Pick(super::figures::ANIMAL_NAMES))], about: "cows, deer, a dancing tube man" },
     Kind { id: "herd", name: "Herd", many: "Herds", group: "Animals", icon: '\u{E7ED}', colour: 0xb7c47a, shape: Shape::Area, fields: &[
         f("what", "What", Edit::Pick(super::figures::HERDS)), f("per_100m2", "On 100 m2", Edit::Num(0.05, 5.0, 0.05, "")), SEED], about: "animals grazing on a meadow" },
     Kind { id: "parked_car", name: "Parked car", many: "Parked cars", group: "People and cars", icon: '\u{E804}', colour: 0x8fa3b8, shape: Shape::Car, fields: &[f("model", "Car", Edit::Pick(MODELS))], about: "stands there, cars hit it" },
@@ -178,7 +178,7 @@ pub fn label(o: &Object, lib: &super::library::Library) -> String {
         "freeroam_place" | "flyover_camera" if !o.s("name").is_empty() => o.s("name").to_string(),
         "prop" | "line_of_props" => lib.get(o.s("asset")).map_or_else(|| k.name.to_string(), |(_, a)| if k.shape == Shape::Path { format!("Row: {}", a.name) } else { a.name.clone() }),
         "parked_car" if !o.s("model").is_empty() => MODELS.iter().find(|m| m.0 == o.s("model")).map_or(o.s("model"), |m| m.1).to_string(),
-        "figure" => super::figures::ANIMAL_NAMES.iter().find(|m| m.0 == o.s("what")).map_or(k.name, |m| m.1).to_string(),
+        "figure" => super::figures::ANIMALS.iter().find(|m| m.0 == o.s("what")).map_or(k.name, |m| m.1).to_string(),
         "person" if o.s("pose") != "stand" => POSES.iter().find(|m| m.0 == o.s("pose")).map_or(k.name, |m| m.1).to_string(),
         _ if k.id.is_empty() => format!("{} ({})", k.name, o.kind),
         _ => format!("{} {}", k.name, o.id.trim_start_matches(|c: char| c.is_ascii_alphabetic())).trim().to_string(),

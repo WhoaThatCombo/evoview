@@ -603,6 +603,13 @@ impl Editor {
         }
     }
 
+    /// The way one of the game's figures goes while it moves, when it goes
+    /// anywhere.
+    fn goes(&self, i: &things::Item) -> Option<Vec3> {
+        let Body::Figure(k) = i.body else { return None };
+        Some(i.at.transform_vector3(self.figs.roams(k) * Vec3::new(1.0, 0.0, 1.0))).filter(|r| r.length() > 1.5)
+    }
+
     /// Shows what a click would put down.
     fn ghost(&mut self, kind: &kinds::Kind, at: Vec3, yaw: Option<f32>, else_yaw: f32) {
         let y = yaw.unwrap_or_else(|| self.c.heading(at, else_yaw));
@@ -646,13 +653,9 @@ impl Editor {
                     o.set("what", self.c.opts.animal.clone());
                     let i = if kind.id == "person" { super::figures::person(&o) } else { super::figures::figure(&o) };
                     self.t.ghosts.push((i.body, i.at, [1.0, 1.0, 1.0, 0.15]));
-                    if let Body::Figure(k) = i.body {
-                        // the way it goes while it moves
-                        let r = i.at.transform_vector3(self.figs.roams(k) * Vec3::new(1.0, 0.0, 1.0));
-                        if r.length() > 1.5 {
-                            self.d3.line(at + Vec3::Y * 0.1, at + r + Vec3::Y * 0.1, 3.0, colour(kind.colour, 1.0));
-                            self.d3.cone(at + r + Vec3::Y * 0.1, r.normalize(), 0.4, 1.0, colour(kind.colour, 1.0));
-                        }
+                    if let Some(r) = self.goes(&i) {
+                        self.d3.line(at + Vec3::Y * 0.1, at + r + Vec3::Y * 0.1, 3.0, colour(kind.colour, 1.0));
+                        self.d3.cone(at + r + Vec3::Y * 0.1, r.normalize(), 0.4, 1.0, colour(kind.colour, 1.0));
                     }
                 }
                 "light" => {
@@ -903,6 +906,13 @@ impl Editor {
             let c = if on { PICKED } else if lit { HOT } else { colour(k.colour, 0.95) };
             let w = if lit { 3.5 } else { 2.0 };
             let far = o.pos.distance(eye);
+            if on && matches!(k.id, "figure" | "person") {
+                let i = if k.id == "person" { super::figures::person(o) } else { super::figures::figure(o) };
+                if let Some(r) = self.goes(&i) {
+                    d.line(o.pos + up, o.pos + r + up, 3.0, c);
+                    d.cone(o.pos + r + up, r.normalize(), 0.4, 1.0, c);
+                }
+            }
             if far > 4000.0 && self.cam.top.is_none() && !lit {
                 continue;
             }

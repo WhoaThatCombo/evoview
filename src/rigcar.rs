@@ -180,7 +180,7 @@ pub struct RigCar {
     pub clutch_locked: bool,
     /// a change in progress: target gear, seconds left, upshift; the gear
     /// it left and the change's length (a DCT blends the two ratios)
-    shift: Option<(i32, f32, bool)>,
+    pub shift: Option<(i32, f32, bool)>,
     shift_from: i32,
     shift_len: f32,
     /// when the automatic box last went up a gear (rig time, s)

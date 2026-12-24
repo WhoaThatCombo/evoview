@@ -21,6 +21,8 @@ pub struct Build {
     pub since: std::time::Instant,
     took: f32,
     pub out: PathBuf,
+    /// the map it was made from
+    pub of: super::project::State,
     /// what "Check my map" had to say: to mend, to look at
     found: (usize, usize),
     link: Option<Link>,
@@ -99,7 +101,7 @@ impl Editor {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let out = crate::envc::var_os("EVOVIEW_MAP_OUT").map(PathBuf::from).unwrap_or_else(|| self.c.dir.join("build"));
         let mut b = Build {
-            lines: lines.clone(), child: None, ok: None, since: std::time::Instant::now(), took: 0.0, out: out.clone(), found: (bad, found.len() - bad),
+            lines: lines.clone(), child: None, ok: None, since: std::time::Instant::now(), took: 0.0, out: out.clone(), of: self.c.s.clone(), found: (bad, found.len() - bad),
             link: Link::from_env(), handing: None, handed: None, starting: None, started: None,
         };
         let Some(exe) = crate::envc::var_os("EVOVIEW_MAP_BUILDER") else {

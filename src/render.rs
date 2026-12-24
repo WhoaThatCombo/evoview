@@ -4932,6 +4932,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // a 15 N m starter needs ~0.8 s to catch
                             c.starter = keys[2] && (!kb_prev[2] || !crate::rigcar::start_old());
                             kb_prev = keys;
+                            // the track editor's test drive: the up arrow goes out of
+                            // neutral by itself (its automatic does, see below)
+                            if let Some(ed) = opts.edit.as_mut() {
+                                ed.by_hand |= pad_drives || wi.as_ref().is_some_and(|w| w.throttle > 0.05 || w.brake > 0.05);
+                                if let (true, Some((rc, _))) = (c.throttle > 0.0, td.rig.as_ref()) {
+                                    c.shift_up |= rc.gear == 0 && rc.shift.is_none() && (rc.manual || !rc.assists.gear);
+                                }
+                            }
                             // a car with its own physics script (carscript.rs): T held
                             // is the afterburner, J the jump jacks: all four, with the
                             // left / right arrow that way, and - a wheel or a pad
@@ -5970,6 +5978,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if f.drive {
                                 (follow, hud_off) = (crate::camera::Follow::Chase, false);
                                 opts.line_driver = f.line.map(crate::trackdrive::LineDriver::new);
+                                // on the keys alone the car changes gear by itself, until
+                                // one is changed by hand
+                                if let Some((rc, _)) = opts.track_drive.as_mut().and_then(|td| td.rig.as_mut()).filter(|_| wheel.is_none() && !pad_drives) {
+                                    (rc.assists.gear, rc.assists.clutch_start, rc.assists.clutch_changes, rc.manual) = (true, true, true, false);
+                                }
                             }
                             // the traffic of the map as it is now, none in the editor
                             if let (Some(tr), Some((net, k))) = (traffic.as_mut(), f.traffic) {

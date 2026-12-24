@@ -34,6 +34,23 @@ fn fail(e: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+/// A word to somebody who double clicked a file and sees no window.
+fn tell(m: &str) {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(owner: isize, text: *const u16, title: *const u16, kind: u32) -> i32;
+        }
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (m, title) = (wide(m), wide("evoview"));
+        // SAFETY: both strings end in 0 and outlive the call
+        unsafe { MessageBoxW(0, m.as_ptr(), title.as_ptr(), 0x30) };
+    }
+    #[cfg(not(windows))]
+    let _ = m;
+}
+
 fn make(pkg: &Path, dir: &Path, what: &str, name: &str) -> Result<Core, String> {
     let id = project::clean_id(&dir.file_name().map_or("my_map".into(), |n| n.to_string_lossy().into_owned()));
     // (the builder's names for them)
@@ -61,6 +78,15 @@ fn make(pkg: &Path, dir: &Path, what: &str, name: &str) -> Result<Core, String> 
 
 pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str) -> Option<String>) {
     let dir = PathBuf::from(dir);
+    // a packed map becomes a project of one's own first
+    let dir = if dir.extension().is_some_and(|e| e.eq_ignore_ascii_case(super::packed::EXT)) {
+        super::packed::open(&dir, &super::share::home(&dir)).unwrap_or_else(|e| {
+            if flag("--edit-script").is_none() {
+                tell(&format!("{} could not be opened.\n\n{e}", dir.file_name().unwrap_or_default().to_string_lossy()));
+            }
+            fail(e)
+        })
+    } else { dir };
     // (map.json itself may be named)
     let dir = if dir.is_file() { dir.parent().map(|p| p.to_path_buf()).unwrap_or(dir) } else { dir };
     let mut core = if dir.join("map.json").is_file() {

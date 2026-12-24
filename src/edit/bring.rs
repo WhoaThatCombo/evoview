@@ -506,6 +506,9 @@ fn load(p: &Path, size: Option<(usize, usize)>) -> Result<Read, String> {
 impl Editor {
     /// Starts reading a file that was picked or dropped on the window.
     pub fn bring_file(&mut self, p: PathBuf) {
+        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case(super::packed::EXT)) {
+            return self.coming_file(p);
+        }
         if self.c.s.base_track().is_some() {
             return self.c.warn("Land and roads from a file need a new map: this one is based on a track");
         }
@@ -747,9 +750,18 @@ impl Editor {
     }
 }
 
-/// Windows' own window for picking a file.
-#[cfg(windows)]
 fn pick_file() -> Option<PathBuf> {
+    file_window("Bring in land or roads", "Land and roads\0*.png;*.tif;*.tiff;*.asc;*.hgt;*.r16;*.raw;*.r32;*.osm\0All files\0*.*\0\0", None)
+}
+
+/// Asks where to put a file, and under which name.
+pub fn save_as(name: &str, ext: &str) -> Option<PathBuf> {
+    file_window("Where to put it", &format!("*.{ext}\0*.{ext}\0\0"), Some((name, ext)))
+}
+
+/// Windows' own window for a file: one that is there, or one to `save`.
+#[cfg(windows)]
+fn file_window(title: &str, filter: &str, save: Option<(&str, &str)>) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     #[repr(C)]
     struct Ofn {
@@ -780,6 +792,7 @@ fn pick_file() -> Option<PathBuf> {
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(o: *mut Ofn) -> i32;
+        fn GetSaveFileNameW(o: *mut Ofn) -> i32;
     }
     #[link(name = "ole32")]
     extern "system" {
@@ -791,9 +804,13 @@ fn pick_file() -> Option<PathBuf> {
         fn GetForegroundWindow() -> isize;
     }
     let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-    let filter = wide("Land and roads\0*.png;*.tif;*.tiff;*.asc;*.hgt;*.r16;*.raw;*.r32;*.osm\0All files\0*.*\0\0");
-    let title = wide("Bring in land or roads\0");
+    let filter = wide(filter);
+    let title = wide(&format!("{title}\0"));
     let mut name = vec![0u16; 4096];
+    let ext = save.map(|s| wide(&format!("{}\0", s.1)));
+    if let Some((n, _)) = save {
+        wide(n).iter().take(200).enumerate().for_each(|(i, c)| name[i] = *c);
+    }
     // SAFETY: every pointer is to a buffer that outlives the call, `size` is
     // the struct's own, and the thread is this function's alone.
     let ok = unsafe {
@@ -808,8 +825,10 @@ fn pick_file() -> Option<PathBuf> {
         o.title = title.as_ptr();
         // explorer style, the file has to be there, the folder of the
         // process stays, no "read only" box
-        o.flags = 0x80000 | 0x1000 | 0x800 | 0x8 | 0x4;
-        let ok = GetOpenFileNameW(&mut o) != 0;
+        o.flags = 0x80000 | 0x800 | 0x8 | 0x4 | if save.is_some() { 0x2 } else { 0x1000 };
+        o.def_ext = ext.as_ref().map_or(std::ptr::null(), |e| e.as_ptr());
+        // (saving: a file of that name is asked about first)
+        let ok = if save.is_some() { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } != 0;
         if com >= 0 {
             CoUninitialize();
         }
@@ -820,7 +839,7 @@ fn pick_file() -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn pick_file() -> Option<PathBuf> {
+fn file_window(_: &str, _: &str, _: Option<(&str, &str)>) -> Option<PathBuf> {
     None
 }
 

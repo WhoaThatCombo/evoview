@@ -31,8 +31,8 @@ pub struct Terrain {
     pub tx: usize,
     pub tz: usize,
     pub tiles: Arc<Vec<Arc<Tile>>>,
-    heights: String,
-    paint: String,
+    pub heights: String,
+    pub paint: String,
     x: Arc<Map<String, Value>>,
 }
 

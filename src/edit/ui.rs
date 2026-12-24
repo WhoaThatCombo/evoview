@@ -241,6 +241,7 @@ impl Editor {
             "align" => { self.c.align(false); }
             "even" => { self.c.align(true); }
             "sameway" => { self.c.same_way(); }
+            "share" => self.share(),
             "line" => self.c.opts.line = !self.c.opts.line,
             "ailap" => self.ai_lap(),
             "tv" => self.play_cameras(),
@@ -649,10 +650,16 @@ impl Editor {
         }
         y += 8.0 * s;
         let r = [x, y, w, 30.0 * s];
-        if g.button(r, "Check my map", Some('\u{E9D5}'), self.ui.check.is_some()) {
+        let half = (w - 3.0 * s) / 2.0;
+        if g.button([x, y, half, r[3]], "Check my map", Some('\u{E9D5}'), self.ui.check.is_some()) {
             acts.push(Act::Do("check"));
         }
-        g.tip(r, "Looks for what would not work once it is built");
+        g.tip([x, y, half, r[3]], "Looks for what would not work once it is built");
+        let q = [x + half + 3.0 * s, y, half, r[3]];
+        if g.button(q, "Share", Some('\u{E72D}'), false) {
+            acts.push(Act::Do("share"));
+        }
+        g.tip(q, "The track to drive, or the project to change, as one file");
         y += 33.0 * s;
         if line {
             let b = (w - 3.0 * s) / 2.0;
@@ -708,6 +715,9 @@ impl Editor {
             }
             for f in k.fields {
                 y = self.field(g, acts, f, &o, x, y, w);
+            }
+            if let ("figure", 1) = (o.kind.as_str(), many) {
+                y += g.wrap(super::figures::moves(o.s("what")), x, y, w, 12.0, t::label(1.0)) + 6.0 * s;
             }
             if o.kind == "freeroam_place" && many == 1 {
                 let n = o.x.get("spots").and_then(|v| v.as_array()).map_or(0, |a| a.len());
@@ -1184,6 +1194,9 @@ impl Editor {
                     }
                 }
                 y += list.len().div_ceil(2) as f32 * 28.0 * s + 4.0 * s;
+                if k.id == "figure" {
+                    y += g.wrap(super::figures::moves(&self.c.opts.animal), x, y, w, 12.0, t::label(1.0)) + 4.0 * s;
+                }
             }
             "prop" => {
                 let snap = self.c.opts.snap;
@@ -1579,6 +1592,14 @@ impl Editor {
 
     fn ask_box(&mut self, g: &mut Gui) {
         self.veil(g);
+        // (the editor's own keys rest meanwhile)
+        let esc = g.i.keys.contains(&winit::keyboard::KeyCode::Escape);
+        match self.ask {
+            Some(Ask::Share | Ask::Coming) if esc => return (self.ask, self.coming) = (None, None),
+            Some(Ask::Share) => return self.share_box(g),
+            Some(Ask::Coming) => return self.coming_box(g),
+            _ => {}
+        }
         let s = g.s;
         let r = [(g.w - 460.0 * s) * 0.5, g.hh * 0.36, 460.0 * s, 158.0 * s];
         g.panel(r, 10.0);
@@ -1750,7 +1771,7 @@ pub fn labels(e: &Editor, hud: &mut Hud, l: &[([f32; 2], String, C, bool)], boxe
 }
 
 /// While driving: how to come back.
-pub fn driving(hud: &mut Hud, size: (u32, u32), laps: &super::racing::Laps) {
+pub fn driving(hud: &mut Hud, size: (u32, u32), laps: &super::racing::Laps, keys: f32) {
     let s = scale(size);
     let (w, h) = (size.0 as f32, size.1 as f32);
     let m = "Esc: back to the editor, here";
@@ -1758,6 +1779,26 @@ pub fn driving(hud: &mut Hud, size: (u32, u32), laps: &super::racing::Laps) {
     let r = [(w - tw) * 0.5 - 12.0 * s, 10.0 * s, tw + 24.0 * s, 26.0 * s];
     hud.round_rect(r[0] / w, r[1] / h, r[2] / w, r[3] / h, 6.0 * s, t::glass());
     hud.label(m, (r[0] + 12.0 * s) / w, (r[1] + 4.0 * s) / h, 12.5 * s / h, Weight::Semibold, t::fg(1.0));
+    if keys > 0.0 {
+        // what drives the car, for who has no wheel
+        let list = [("\u{2191}", "gas"), ("\u{2193}", "brake, then back"), ("\u{2190} \u{2192}", "steer"), ("Space", "handbrake"), ("X  Z", "gear up, down (it changes by itself until you do)"), ("C", "another camera")];
+        let px = 14.0;
+        let cap = |hud: &mut Hud, k: &str| (hud.label_w(k, px * s / h, Weight::Semibold) * w + 16.0 * s).max(30.0 * s);
+        let wide: f32 = list.iter().map(|(k, m)| cap(hud, k) + hud.label_w(m, px * s / h, Weight::Regular) * w + 26.0 * s).sum::<f32>() + 10.0 * s;
+        let r = [(w - wide) * 0.5, 44.0 * s, wide, 42.0 * s];
+        let fade = |c: C, a: f32| [c[0], c[1], c[2], c[3] * a];
+        hud.round_rect(r[0] / w, r[1] / h, r[2] / w, r[3] / h, 8.0 * s, fade(t::hex(0x14171c, 0.88), keys));
+        let mut x = r[0] + 14.0 * s;
+        for (k, m) in list {
+            let c = cap(hud, k);
+            hud.round_rect(x / w, (r[1] + 8.0 * s) / h, c / w, 26.0 * s / h, 5.0 * s, fade(t::hex(0x39414e, 1.0), keys));
+            let kw = hud.label_w(k, px * s / h, Weight::Semibold) * w;
+            hud.label(k, (x + (c - kw) * 0.5) / w, (r[1] + 11.0 * s) / h, px * s / h, Weight::Semibold, t::fg(keys));
+            x += c + 8.0 * s;
+            hud.label(m, x / w, (r[1] + 11.0 * s) / h, px * s / h, Weight::Regular, fade(t::label(1.0), keys));
+            x += hud.label_w(m, px * s / h, Weight::Regular) * w + 18.0 * s;
+        }
+    }
     if !laps.any() {
         return;
     }
