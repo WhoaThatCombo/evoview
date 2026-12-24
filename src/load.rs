@@ -3029,16 +3029,20 @@ fn material_texture_keys(vfs: &mut Vfs, paths: &[String]) -> Vec<String> {
         let mb = vfs.read(path);
         let Some(m) = read_material_vfs(vfs, &mb, &base_of(path)) else { continue };
         let near = parent_of(path).to_string();
-        for (slot, reference) in m.slots.iter() {
+        let nothing = |reference: &str| {
             let low = reference.replace('\\', "/").to_lowercase();
-            if low.contains("default_material") || low.starts_with("editor/")
-                || low.contains("/null.texture") || low.ends_with("null.texture") {
+            low.contains("default_material") || low.starts_with("editor/")
+                || low.contains("/null.texture") || low.ends_with("null.texture")
+        };
+        for (slot, reference) in m.slots.iter() {
+            if nothing(reference) {
                 continue;
             }
             if let Some(found) = vfs.find(reference, Some(&near)) {
                 if vfs.lazy {
                     let track = !vfs.src_prefix.is_empty();
-                    if drawn_slot(slot, track) && !switched_off(&m.params, slot) {
+                    let beside = |s: &str| m.slots.get(s).is_some_and(|r| !nothing(r));
+                    if drawn_slot(slot, track) && !switched_off(&m.params, slot) && !passed_over(slot, track, m.shader.as_deref(), beside) {
                         vfs.drawn.insert(found.clone());
                     } else if track && slot.ends_with("_RoughnessMap") {
                         vfs.meant.insert(found.clone());
@@ -3065,6 +3069,28 @@ fn switched_off(params: &HashMap<String, f32>, slot: &str) -> bool {
     match slot.split_once('_') {
         Some((layer @ ("Base" | "Red" | "Green" | "Blue"), map)) => off(&format!("{layer}_Has{map}")) || layer != "Base" && off(&format!("{layer}_Enable")),
         _ => off(&format!("Has{slot}")),
+    }
+}
+
+/// Is this map left for another one the material has (`beside`)? A track's
+/// tx... slots are what Assetto Corsa's shaders read, kept beside the maps the
+/// game draws; its road shader has maps of its own (track.rs).
+fn passed_over(slot: &str, track: bool, shader: Option<&str>, beside: impl Fn(&str) -> bool) -> bool {
+    if !track {
+        return slot == "Green_AmbientOcclusionMap" && beside("Red_AmbientOcclusionMap");
+    }
+    if shader.is_some_and(|s| s.eq_ignore_ascii_case("DynamicTrack")) && beside("Base_BaseMap") && beside("Detail_Map") {
+        return !["Base_BaseMap", "Detail_Map", "Variation_Map", "Detail_NormalMap", "Imperfections_Map", "PigmentMaskMap"].contains(&slot);
+    }
+    // (the video walls' picture is their txDiffuse)
+    if shader.is_some_and(|s| s.eq_ignore_ascii_case("particle")) {
+        return false;
+    }
+    match slot {
+        "txDiffuse" => beside("Base_BaseColorMap") || beside("BaseColorMap"),
+        "txNormal" => beside("Base_NormalMap") || beside("NormalMap"),
+        "txRoughness" => beside("Base_RoughnessMap") || beside("RoughnessMap"),
+        _ => false,
     }
 }
 
@@ -9217,6 +9243,10 @@ mod format_tests {
         let off = |s: &str| super::switched_off(&p, s);
         assert!(off("Base_NormalMap") && off("Red_BaseColorMap") && off("OpacityMap"));
         assert!(!off("Base_BaseColorMap") && !off("Green_NormalMap") && !off("txDiffuse"));
+        let has = |s: &str| ["Base_BaseColorMap", "Base_BaseMap", "Detail_Map"].contains(&s);
+        assert!(super::passed_over("txDiffuse", true, Some("UberMaterial"), has) && !super::passed_over("txNormal", true, Some("UberMaterial"), has));
+        assert!(super::passed_over("RoughnessMap", true, Some("DynamicTrack"), has) && !super::passed_over("Detail_Map", true, Some("DynamicTrack"), has));
+        assert!(!super::passed_over("txDiffuse", false, Some("UberMaterial"), has));
     }
 
     /// A texture read without its skipped levels and without the padding of
