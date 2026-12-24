@@ -185,6 +185,7 @@ mod pad;
 mod padassist;
 mod pause;
 mod outpipe;
+mod warm;
 mod setup;
 mod freeroam;
 mod traffic;
@@ -315,9 +316,26 @@ EFFECTS (F1 lists every key; env vars for --shot, see fxstate.rs)
 /// Process start, for the headless first-frame timing (EVOVIEW_BENCH).
 pub static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// When the main thread panics, one more line with the reason in it: ACECM
+/// shows a failed drive's last line, and that was "panicked at render.rs:2486".
+fn say_why() {
+    let as_before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| {
+        as_before(i);
+        if std::thread::current().name() == Some("main") {
+            let p = i.payload();
+            let why = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied()).unwrap_or("an unknown fault");
+            eprintln!("evoview could not go on: {why}");
+        }
+    }));
+}
+
 fn main() {
     T0.get_or_init(std::time::Instant::now);
     perf::mark_start();
+    outpipe::start();
+    say_why();
+    warm::own();
     // the menu's saved graphics settings, where no variable says otherwise
     gfxset::startup(&std::env::args().collect::<Vec<_>>());
     // EVOVIEW_UPSCALER=dlss | fsr: its quality mode sets the render scale
@@ -577,13 +595,13 @@ fn main() {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("could not read replay {rp}: {e}");
-                std::process::exit(1);
+                crate::outpipe::exit(1);
             }
         };
         println!("session {:?} on {:?}, server {:?}", rep.session, rep.track, rep.server);
         let Some(rt) = replaytiming::ReplayTiming::compute(&rep, &pkg) else {
             eprintln!("no timing line for this track");
-            std::process::exit(1);
+            crate::outpipe::exit(1);
         };
         let t = flag("--time").and_then(|v| v.parse::<f32>().ok()).unwrap_or(rep.captured() - 0.1);
         let cars: Vec<usize> = (0..rep.cars.len()).filter(|&c| !rep.is_placeholder(c)).collect();
@@ -751,7 +769,7 @@ fn main() {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("could not load track {track_id}: {e}");
-                    std::process::exit(1);
+                    crate::outpipe::exit(1);
                 }
             };
             println!(
@@ -777,7 +795,7 @@ fn main() {
                 .and_then(|mut v| load::load(&mut v));
             let l = l.unwrap_or_else(|e| {
                 eprintln!("could not load ac1:{folder}: {e}");
-                std::process::exit(1);
+                crate::outpipe::exit(1);
             });
             if args.iter().any(|a| a == "--load-only") {
                 return;
@@ -791,7 +809,7 @@ fn main() {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("could not load {car_id}: {e}");
-                    std::process::exit(1);
+                    crate::outpipe::exit(1);
                 }
             };
             if args.iter().any(|a| a == "--list-liveries") {
@@ -807,7 +825,7 @@ fn main() {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("could not load {car_id}: {e}");
-                    std::process::exit(1);
+                    crate::outpipe::exit(1);
                 }
             };
             println!(
@@ -849,7 +867,7 @@ fn main() {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("could not load track folder {}: {e}", path.display());
-                std::process::exit(1);
+                crate::outpipe::exit(1);
             }
         };
         println!(
@@ -873,7 +891,7 @@ fn main() {
         let loaded = livery::Switcher::from_dir(&path, &asset_roots).and_then(|mut sw| {
             if args.iter().any(|a| a == "--list-liveries") {
                 livery::print_list(&sw.list);
-                std::process::exit(0);
+                crate::outpipe::exit(0);
             }
             if interactive {
                 sw.keep_textures();
@@ -886,7 +904,7 @@ fn main() {
             Ok(l) => (l.car, Some(l.skeleton), l.animations),
             Err(e) => {
                 eprintln!("could not load car folder {}: {e}", path.display());
-                std::process::exit(1);
+                crate::outpipe::exit(1);
             }
         }
     } else {
@@ -895,7 +913,7 @@ fn main() {
             Err(e) => {
                 eprintln!("could not load {}: {e}", path.display());
                 eprintln!("pass a car folder (content/cars/<id>) or an .evocar");
-                std::process::exit(1);
+                crate::outpipe::exit(1);
             }
         }
     };
@@ -1013,7 +1031,7 @@ fn run_or_shot(
             println!("cockpit camera at ({:.3}, {:.3}, {:.3})", c.x, c.y, c.z);
         }
         let view = flag("--cam").map(|spec| camfile::view_from(&spec, w as f32 / h as f32, cockpit)
-            .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) }));
+            .unwrap_or_else(|e| { eprintln!("{e}"); crate::outpipe::exit(2) }));
         // --demo T: the scripted drive at T seconds; --frames N --fps F turns
         // it into a numbered sequence (out-0000.png ...) from one upload
         let rig = skeleton.as_ref().and_then(|s| s.rig.as_deref());
@@ -1109,7 +1127,7 @@ fn replay_car(rp: &PathBuf, pkg: &PathBuf, base: Option<&std::path::Path>,
         Ok(r) => r,
         Err(e) => {
             eprintln!("could not read replay {}: {e}", rp.display());
-            std::process::exit(1);
+            crate::outpipe::exit(1);
         }
     };
     let car = flag("--car").and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(|| {
@@ -1121,7 +1139,7 @@ fn replay_car(rp: &PathBuf, pkg: &PathBuf, base: Option<&std::path::Path>,
         Ok(l) => l,
         Err(e) => {
             eprintln!("could not load {model}: {e}");
-            std::process::exit(1);
+            crate::outpipe::exit(1);
         }
     };
     if crate::envc::var_os("EVOVIEW_REPLAY_DUMP").is_some() {
@@ -1140,7 +1158,7 @@ fn replay_car(rp: &PathBuf, pkg: &PathBuf, base: Option<&std::path::Path>,
     let mut feed = drive::ReplayFeed::new(rep, car);
     let Some(rig) = l.skeleton.rig.as_deref() else {
         eprintln!("{model}: no rig");
-        std::process::exit(1);
+        crate::outpipe::exit(1);
     };
     if let Some(out) = flag("--shot") {
         let t: f32 = flag("--time").and_then(|v| v.parse().ok()).unwrap_or(10.0);
@@ -1156,7 +1174,7 @@ fn replay_car(rp: &PathBuf, pkg: &PathBuf, base: Option<&std::path::Path>,
         let pitch = flag("--pitch").and_then(|v| v.parse().ok()).unwrap_or(0.35f32);
         let zoom = flag("--zoom").and_then(|v| v.parse().ok()).unwrap_or(1.0f32);
         let view = flag("--cam").map(|spec| camfile::view(&spec, w as f32 / h as f32)
-            .unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) }));
+            .unwrap_or_else(|e| { eprintln!("{e}"); crate::outpipe::exit(2) }));
         let mut d = drive::Drive::new(rig);
         // settle the springs on the seconds before
         let mut tt = (t - 3.0).max(0.0);
@@ -1206,7 +1224,7 @@ fn fmod_probe(pkg: &PathBuf, model: &str) {
     let dir = pkg.parent().unwrap_or(std::path::Path::new("."));
     let mut p = match pkg::Package::open(pkg) {
         Ok(p) => p,
-        Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+        Err(e) => { eprintln!("{e}"); crate::outpipe::exit(1); }
     };
     let mut grab = |name: &str| -> Vec<u8> {
         match p.by_path.get(&format!("content\\sfx\\{name}")).copied() {
@@ -1221,7 +1239,7 @@ fn fmod_probe(pkg: &PathBuf, model: &str) {
              master.len(), strings.len(), car.len());
     let mut f = match fmodsys::Fmod::new(dir) {
         Ok(f) => f,
-        Err(e) => { eprintln!("FMOD: {e}"); std::process::exit(1); }
+        Err(e) => { eprintln!("FMOD: {e}"); crate::outpipe::exit(1); }
     };
     match f.load_banks(&master, &strings, &car) {
         Ok(events) => {
@@ -1282,7 +1300,7 @@ fn play_donut(pkg: &PathBuf, base: Option<PathBuf>, track: &str, flag: &dyn Fn(&
         Ok(s) => s,
         Err(e) => {
             eprintln!("could not build the donut scene: {e}");
-            std::process::exit(1);
+            crate::outpipe::exit(1);
         }
     };
     let rep = match scene.car.track_env.as_deref().and_then(|e| e.collision.as_ref().map(|c| (c, e.surface_defs.clone()))) {
@@ -1307,7 +1325,7 @@ fn play_convoy(pkg: &PathBuf, base: Option<PathBuf>, track: &str, flag: &dyn Fn(
     let line = trackdrive::racing_line_layout(pkg, track, flag("--layout").as_deref());
     if line.len() < 8 {
         eprintln!("no racing line for {track} (layout {:?})", flag("--layout"));
-        std::process::exit(1);
+        crate::outpipe::exit(1);
     }
     let f2 = |name: &str, d: f32| flag(name).and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
     // start --lead metres before the line point nearest --at
@@ -1332,7 +1350,7 @@ fn play_convoy(pkg: &PathBuf, base: Option<PathBuf>, track: &str, flag: &dyn Fn(
         Ok(s) => s,
         Err(e) => {
             eprintln!("could not build the convoy scene: {e}");
-            std::process::exit(1);
+            crate::outpipe::exit(1);
         }
     };
     // the cars' own footprint (the first model's wheels): an F2004 is
@@ -1381,7 +1399,7 @@ fn play_replay(path: &PathBuf, pkg: &PathBuf, base: Option<PathBuf>) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("could not read replay {}: {e}", path.display());
-            std::process::exit(1);
+            crate::outpipe::exit(1);
         }
     };
     println!(
@@ -1392,7 +1410,7 @@ fn play_replay(path: &PathBuf, pkg: &PathBuf, base: Option<PathBuf>) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("could not build the replay scene: {e}");
-            std::process::exit(1);
+            crate::outpipe::exit(1);
         }
     };
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("replay").to_string();
@@ -1644,12 +1662,12 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
             }
             Err(e2) => {
                 eprintln!("could not load: {e}; ac1: {e2}");
-                std::process::exit(1);
+                crate::outpipe::exit(1);
             }
         },
         Err(e) => {
             eprintln!("could not load: {e}");
-            std::process::exit(1);
+            crate::outpipe::exit(1);
         }
     };
     crate::perf::stamp("scene built");
@@ -1668,7 +1686,7 @@ fn drive_on_track(pkg: &PathBuf, base: Option<&std::path::Path>, track: &str, ca
     let env = scene.car.track_env.as_deref();
     let Some(coll) = env.and_then(|e| e.collision.as_ref()) else {
         eprintln!("{track}: no collision surfaces found");
-        std::process::exit(1);
+        crate::outpipe::exit(1);
     };
     // built on a thread while the cars loaded (Scene::build_race)
     let ground = match scene.ground.take() {
@@ -2193,7 +2211,7 @@ fn dump_replay(path: &PathBuf) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("could not read replay {}: {e}", path.display());
-            std::process::exit(1);
+            crate::outpipe::exit(1);
         }
     };
     // EVOVIEW_REPLAY_JERK=1: how smooth playback is - each car sampled at

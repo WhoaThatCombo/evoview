@@ -2368,9 +2368,10 @@ KEYS
   Esc quit (driving: the pause menu - car setup, pit strategy, back to the pits, quit)
 ";
 
+/// No card with a Vulkan driver, in the player's words.
+const NO_CARD: &str = "no graphics card with a working Vulkan driver was found. Install the newest driver from NVIDIA, AMD or Intel, and start the PC again";
+
 pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: Vec<crate::load::Animation>, mut opts: ViewOpts) {
-    // from here on a printed line never waits for the disk
-    crate::outpipe::start();
     let event_loop = EventLoop::new().unwrap();
     let mut wb = WindowBuilder::new()
         .with_title(opts.title.clone())
@@ -2475,7 +2476,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         Some((s, g)) => (g.instance, s, g.adapter, g.device, g.queue, g.dlss, g.textures),
         None => {
             let instance = crate::early::instance();
-            let surface = instance.create_surface(window.clone()).unwrap();
+            let surface = instance.create_surface(window.clone()).unwrap_or_else(|_| panic!("{NO_CARD}"));
             let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
@@ -2483,9 +2484,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                     force_fallback_adapter: false,
                 })
                 .await
-                .expect("no Vulkan adapter - is the GPU driver installed?");
+                .unwrap_or_else(|| panic!("{NO_CARD}"));
             let (device, queue, dlss) = crate::early::device(&adapter, opts.bench.is_some(), opts.start_fly)
-                .expect("device (does this GPU support BC textures?)");
+                .unwrap_or_else(|e| panic!("the graphics card {} could not be opened. Is it too old, or its driver? ({e})", adapter.get_info().name));
             (instance, surface, adapter, device.into(), queue.into(), dlss, Default::default())
         }
     };
@@ -4774,6 +4775,28 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 carcull.cut();
                             }
                             play_last = Some(play_t);
+                            // the automatic direction picks the car and the shot before
+                            // the cars are put down: which head is hidden hangs on them (it
+                            // was last frame's shot: each cut to the cockpit began with a
+                            // picture from inside the driver's face)
+                            if let Some(tm) = pb.timing.as_ref().filter(|_| rep_cam.auto) {
+                                let cars: Vec<usize> = drivers.iter().map(|d| d.0).collect();
+                                let rows = tm.rows(&cars, play_t);
+                                if let Some(ci) = director.car(&rows, &pb.replay, play_t, drivers.get(watched).map(|d| d.0), tm.race) {
+                                    if let Some(k) = drivers.iter().position(|d| d.0 == ci) {
+                                        watched = k;
+                                    }
+                                }
+                                use crate::director::Shot;
+                                let shot = director.shot(play_t, tv.is_some());
+                                rep_cam.tv = shot == Shot::Tv;
+                                rep_cam.car = 0;
+                                follow = match shot {
+                                    Shot::Tv | Shot::Chase => crate::camera::Follow::Chase,
+                                    Shot::Onboard => crate::camera::Follow::Onboard,
+                                    Shot::Side => crate::camera::Follow::Side,
+                                };
+                            }
                             // Body and the four wheels are separate instance
                             // streams: the wheels steer, spin and follow their
                             // own suspension travel, so they cannot share the
@@ -6073,26 +6096,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // A follow camera overrides the fly camera rather than
                         // replacing it, so C can hand control back without the
                         // free view having moved in the meantime.
-                        if let (Some(pb), true) = (opts.playback.as_ref(), rep_cam.auto) {
-                            if let Some(tm) = pb.timing.as_ref() {
-                                let cars: Vec<usize> = drivers.iter().map(|d| d.0).collect();
-                                let rows = tm.rows(&cars, play_t);
-                                if let Some(ci) = director.car(&rows, &pb.replay, play_t, drivers.get(watched).map(|d| d.0), tm.race) {
-                                    if let Some(k) = drivers.iter().position(|d| d.0 == ci) {
-                                        watched = k;
-                                    }
-                                }
-                                use crate::director::Shot;
-                                let shot = director.shot(play_t, tv.is_some());
-                                rep_cam.tv = shot == Shot::Tv;
-                                rep_cam.car = 0;
-                                follow = match shot {
-                                    Shot::Tv | Shot::Chase => crate::camera::Follow::Chase,
-                                    Shot::Onboard => crate::camera::Follow::Onboard,
-                                    Shot::Side => crate::camera::Follow::Side,
-                                };
-                            }
-                        }
                         if let Some(pb) = opts.playback.as_ref() {
                             DASH_LIVE.store(follow == crate::camera::Follow::Onboard, std::sync::atomic::Ordering::Relaxed);
                             if follow != crate::camera::Follow::Free {
@@ -8198,6 +8201,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // frames later, not when the driver gets to it)
                             device.poll(if crate::bench::exact() { wgpu::Maintain::Wait } else { wgpu::Maintain::Poll });
                         }
+                        static CODE: std::sync::Once = std::sync::Once::new();
+                        CODE.call_once(crate::warm::libraries);
                         if let Some(f) = frame {
                             f.present();
                             if crate::splash::has_keys() {

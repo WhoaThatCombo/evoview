@@ -442,7 +442,7 @@ pub(super) fn run(addr: &str, name: &str, car: &str, look: &[u8], sh: &Arc<Mutex
         *gone2.lock().unwrap() = Some(why);
     }).map_err(|e| e.to_string())?;
 
-    let udp = UdpSocket::bind((BIND_IP, 0)).map_err(|e| e.to_string())?;
+    let udp = UdpSocket::bind((bind_ip(), 0)).map_err(|e| e.to_string())?;
     udp.connect(sa).map_err(|e| e.to_string())?;
     udp.set_nonblocking(true).ok();
     let epoch = *sh.lock().unwrap().epoch.get_or_insert_with(Instant::now);
@@ -1052,16 +1052,17 @@ pub fn host(args: &[String]) {
     };
     if let Err(e) = serve(cfg) {
         eprintln!("evonet server: {e}");
-        std::process::exit(1);
+        crate::outpipe::exit(1);
     }
 }
 
 /// Listen address. Tests stay on loopback: a socket on every interface
 /// makes Windows Firewall prompt for each new test exe path.
-#[cfg(not(test))]
-pub(crate) const BIND_IP: &str = "0.0.0.0";
-#[cfg(test)]
-pub(crate) const BIND_IP: &str = "127.0.0.1";
+/// EVOVIEW_NET_LOCAL=1: this PC only, for a whole session (host, players and
+/// bots).
+pub(crate) fn bind_ip() -> &'static str {
+    if cfg!(test) || crate::envc::var("EVOVIEW_NET_LOCAL").is_ok_and(|v| v != "0") { "127.0.0.1" } else { "0.0.0.0" }
+}
 
 pub fn serve(cfg: HostCfg) -> Result<(), String> {
     if !content_ok(&cfg.track) {
@@ -1070,8 +1071,8 @@ pub fn serve(cfg: HostCfg) -> Result<(), String> {
     if let Some(l) = cfg.layout.as_deref().filter(|l| !ident_ok(l)) {
         return Err(format!("--layout {l:?} is not a layout id"));
     }
-    let tcp = TcpListener::bind((BIND_IP, cfg.port)).map_err(|e| format!("TCP port {}: {e}", cfg.port))?;
-    let udp = UdpSocket::bind((BIND_IP, cfg.port)).map_err(|e| format!("UDP port {}: {e}", cfg.port))?;
+    let tcp = TcpListener::bind((bind_ip(), cfg.port)).map_err(|e| format!("TCP port {}: {e}", cfg.port))?;
+    let udp = UdpSocket::bind((bind_ip(), cfg.port)).map_err(|e| format!("UDP port {}: {e}", cfg.port))?;
     println!("evonet server {:?}: port {} (TCP+UDP), track {}{}, up to {} players, {} Hz",
              cfg.name, cfg.port, cfg.track, cfg.layout.as_deref().map_or(String::new(), |l| format!(" layout {l}")), cfg.max, cfg.rate);
     let first = (cfg.sched.on() && cfg.sched.first() != Kind::Race).then(|| Sess::new(cfg.sched.first(), 0.0, &cfg.sched));

@@ -108,9 +108,9 @@ an RTX 4070):
 | now | 14.7 ms | 15 | 0 | 46 ms |
 | now, again | 16.1 ms | 11 | 2 | 0.42 and 0.73 s |
 
-Of the two in the last run one was the PC's (another program on 26 processors, evoview
-below normal priority); in the other the submit thread stood still in wgpu for 0.4 s,
-the PC 20 % busy: not explained.
+The two of the last run were evoview's own code: Windows reads a program from the disk
+where it first runs, and the disk was another program's. The submit thread stood on the
+first byte of a lock's slow path. All of the code is asked for ahead since (warm.rs).
 
 At 3440x1440 the map took 29.4 ms a frame and takes 17.1, the graphics card's time
 now; Imola with 20 cars at 1280x720 8.6 -> 7.0, the Nurburgring alone 6.2 -> 5.5.
@@ -126,6 +126,8 @@ it did; `EVOVIEW_STALL_STACK`, stallwatch.rs, the threads' stacks):
 
 Rules that follow:
 
+- `std::process::exit` ends the process with the log's last lines unwritten:
+  `outpipe::exit`.
 - **Nothing the simulation asks for is read from the disk in its step.** Read it
   ahead, on a thread, far enough: one read took 3.7 s beside another program.
 - **No lock is held while a pass is recorded** that another pass takes too. Four
