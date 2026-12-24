@@ -3333,6 +3333,8 @@ impl TrackRender {
             None => (storage("track lamps", &[0u8; 64]), storage("track lamp cells", &[0u8; 8]),
                      storage("track lamp index", &[0u8; 4]), [0.0; 4], [0.0; 2]),
         };
+        // (a map being edited: room for the lamps still to be put down)
+        let (lamp_buf, cell_buf, index_buf) = if crate::edit::on() { crate::edit::gpu::lamp_room(device) } else { (lamp_buf, cell_buf, index_buf) };
         crate::perf::vram_note("track: lamps + storage");
         let pano = SkyPano::new(device);
         let cmap_view = device.create_texture(&wgpu::TextureDescriptor {
@@ -4326,6 +4328,7 @@ impl TrackRender {
             let mat = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("edit material"), contents: bytemuck::bytes_of(&u), usage: wgpu::BufferUsages::UNIFORM });
             crate::edit::gpu::Scene::make(device, &frame_bgl, &shader, &wrap, &mat, format, samples);
+            crate::edit::gpu::scene(|s| s.lamp_bufs(lamp_buf, cell_buf, index_buf, env.map_or(Vec::new(), |e| e.lights.clone())));
         }
 
         // the cloud shadow map: only the frame and the cloud textures (the
@@ -4816,6 +4819,7 @@ impl TrackRender {
         if crate::edit::on() {
             crate::edit::gpu::scene(|s| s.view(view_proj, eye));
         }
+        let (lamp_rect, lamp_info) = crate::edit::on().then(|| crate::edit::gpu::scene(|s| s.lamp_head)).flatten().unwrap_or((self.lamp_rect, self.lamp_info));
         if let Some(g) = &self.ground {
             g.update(queue, view_proj, eye);
             if let Some(h) = self.hills.as_ref() {
@@ -4869,9 +4873,9 @@ impl TrackRender {
                     self.facing,
                     if timed { crate::sky::exposure().powf(-env_f32("EVOVIEW_EMISSIVE_ADAPT", 0.8)) } else { 1.0 }],
             sky,
-            lamp_grid: self.lamp_rect,
+            lamp_grid: lamp_rect,
             // night IV: x its curve (10) x EVOVIEW_NIGHT_IV (unit guess)
-            lamps: [self.lamp_info[0], self.lamp_info[1], lamp_k,
+            lamps: [lamp_info[0], lamp_info[1], lamp_k,
                     night * env_f32("EVOVIEW_NIGHT_IV", 0.01)],
             light_vp_far: cam.light_vp_far,
             shadow_far: cam.shadow_far,

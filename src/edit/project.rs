@@ -543,6 +543,13 @@ impl State {
                 m.insert(k.into(), v.clone());
             }
         }
+        // no lap, or one round a road that went: then none is named
+        let new = self.meta.get("base").and_then(|b| b.get("kind")).and_then(|k| k.as_str()) == Some("new");
+        if let Some(Value::Object(l)) = m.get_mut("layout") {
+            if l.get("racing_line").and_then(|v| v.as_str()).is_some_and(|v| v.is_empty() || (new && !self.roads.iter().any(|r| r.id == v))) {
+                l.remove("racing_line");
+            }
+        }
         if let Some(t) = &self.terrain {
             m.insert("terrain".into(), t.to_json());
         }
@@ -567,7 +574,7 @@ impl State {
         let m = json!({
             "format": "acecm-map", "version": VERSION, "id": id, "name": name, "author": "", "description": "",
             "base": base, "place": {"country": "DE", "lat": 50.3, "lon": 6.9},
-            "layout": {"id": "main", "closed": true, "racing_line": ""},
+            "layout": {"id": "main", "closed": true},
             "traffic": {"side": "right", "density": 1.0}, "crowd": {"density": 1.0},
         });
         State {

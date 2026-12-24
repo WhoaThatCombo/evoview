@@ -185,6 +185,8 @@ pub struct Editor {
     pub play: Option<(String, f32)>,
     script: Option<Script>,
     pub fps: f32,
+    /// the lamps are on the GPU
+    lit: bool,
     /// frames until the map is made up to date again
     rest: u32,
     /// frames still to draw: what is on the screen is settled after them
@@ -227,7 +229,7 @@ impl Editor {
         Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
             d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
-            ground: None, ground_of: 0, solid_rev: 1, build: None, ask: None, play: None, script: None, fps: 60.0, rest: 0, awake: 90, shadows: true, quit: false,
+            ground: None, ground_of: 0, solid_rev: 1, build: None, ask: None, play: None, script: None, fps: 60.0, lit: false, rest: 0, awake: 90, shadows: true, quit: false,
             saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], through: None,
         }
     }
@@ -472,7 +474,13 @@ impl Editor {
         let sea = self.c.s.meta.get("sea_level").and_then(|v| v.as_f64()).map(|v| v as f32);
         let items = self.items();
         let mut sh = std::mem::take(&mut self.shadows) || moved;
+        // the lamps shine as they are put down
+        let lamps = (moved || !self.lit).then(|| self.things.lamps(&self.c.s.objects, &self.c.lib));
+        self.lit = true;
         super::gpu::scene(|s| {
+            if let Some(l) = lamps {
+                s.set_lamps(l);
+            }
             sh |= s.sync(device, &self.c.world, sea);
             s.items = items;
         });
@@ -653,6 +661,20 @@ impl Editor {
         self.wake();
     }
 
+    pub fn is_night(&self) -> bool {
+        !(6.0 * 60.0..20.0 * 60.0).contains(&crate::sky::clock().minutes)
+    }
+
+    /// Day or night over the map, to see its lamps.
+    pub fn day_night(&mut self) {
+        let mut c = crate::sky::clock();
+        c.minutes = if self.is_night() { 14.5 * 60.0 } else { 22.5 * 60.0 };
+        crate::sky::set(c);
+        crate::sky::activate();
+        self.shadows = true;
+        self.awake = 120;
+    }
+
     pub fn toggle_top(&mut self) {
         self.look_out();
         match self.cam.top {
@@ -753,6 +775,7 @@ impl Editor {
                 (false, K::Backspace) => self.step_back(),
                 (false, K::KeyF) => self.focus(),
                 (false, K::KeyT) => self.toggle_top(),
+                (false, K::KeyN) => self.day_night(),
                 (false, K::KeyG) => {
                     self.c.opts.stick = !self.c.opts.stick;
                     let t = if self.c.opts.stick { "Things follow the ground when moved" } else { "Things keep their height when moved" };
@@ -1233,7 +1256,7 @@ fn key_named(n: &str) -> Option<KeyCode> {
     use KeyCode as K;
     Some(match n.to_ascii_lowercase().as_str() {
         "esc" => K::Escape, "enter" => K::Enter, "space" => K::Space, "delete" => K::Delete, "backspace" => K::Backspace, "tab" => K::Tab,
-        "f" => K::KeyF, "t" => K::KeyT, "r" => K::KeyR, "g" => K::KeyG, "l" => K::KeyL, "h" => K::KeyH, "z" => K::KeyZ, "y" => K::KeyY, "c" => K::KeyC,
+        "f" => K::KeyF, "t" => K::KeyT, "n" => K::KeyN, "r" => K::KeyR, "g" => K::KeyG, "l" => K::KeyL, "h" => K::KeyH, "z" => K::KeyZ, "y" => K::KeyY, "c" => K::KeyC,
         "v" => K::KeyV, "d" => K::KeyD, "a" => K::KeyA, "s" => K::KeyS, "x" => K::KeyX, "f1" => K::F1, "f5" => K::F5, "f9" => K::F9, "end" => K::End,
         "pageup" => K::PageUp, "pagedown" => K::PageDown, "[" => K::BracketLeft, "]" => K::BracketRight, "1" => K::Digit1, "2" => K::Digit2, "3" => K::Digit3,
         _ => return None,

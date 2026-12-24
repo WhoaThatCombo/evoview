@@ -207,6 +207,7 @@ impl Editor {
             "test" => self.test(),
             "build" => if self.build.as_ref().is_some_and(|b| b.ok.is_none()) { self.ui.build_open = true } else { self.start_build() },
             "top" => self.toggle_top(),
+            "night" => self.day_night(),
             "help" => self.ui.help = true,
             "delete" => { self.c.delete(); }
             "copy" => { self.c.duplicate(); }
@@ -371,7 +372,8 @@ impl Editor {
         for (icon, what, tip) in [('\u{E897}', "help", "All keys (F1)".to_string()), ('\u{E74E}', "save", "Save (Ctrl+S)".into()),
                                   ('\u{E7A6}', "redo", d.as_ref().map_or("Nothing to do again".into(), |n| format!("Do again: {n} (Ctrl+Y)"))),
                                   ('\u{E7A7}', "undo", u.as_ref().map_or("Nothing to undo".into(), |n| format!("Undo: {n} (Ctrl+Z)"))),
-                                  ('\u{E81E}', "top", if self.cam.top.is_some() { "Back into the map (T)".into() } else { "From above (T)".to_string() })] {
+                                  ('\u{E81E}', "top", if self.cam.top.is_some() { "Back into the map (T)".into() } else { "From above (T)".to_string() }),
+                                  if self.is_night() { ('\u{E706}', "night", "By day (N)".to_string()) } else { ('\u{E708}', "night", "By night, with the lamps on (N)".to_string()) }] {
             let q = put(34.0);
             let on = what == "top" && self.cam.top.is_some();
             let dim = (what == "undo" && u.is_none()) || (what == "redo" && d.is_none()) || (what == "save" && !dirty);
@@ -1435,7 +1437,7 @@ impl Editor {
         g.text("Keys and mouse", r[0] + 26.0 * s, r[1] + 18.0 * s, 18.0, Weight::Semibold, t::fg(1.0));
         let cols: [&[(&str, &str)]; 2] = [
             &[("", "Looking round"), ("Right button", "look; with it W A S D fly, Q E down and up"), ("Wheel", "closer; with the right button: how fast you fly"), ("Middle button", "slide the view"),
-              ("Shift / Alt", "fly fast / slow"), ("T", "from above, and back"), ("F", "look at what is picked"), ("L", "look through a TV camera"), ("H", "hide the panels"),
+              ("Shift / Alt", "fly fast / slow"), ("T", "from above, and back"), ("N", "by night, and back"), ("F", "look at what is picked"), ("L", "look through a TV camera"), ("H", "hide the panels"),
               ("", "Picking and moving"), ("Click", "pick; Ctrl+click one more; drag a box over several"), ("Drag", "move on the ground; Ctrl: whole metres"), ("Arrows, ring", "move one way, lift, turn"),
               ("R / Shift+R", "turn by 15 degrees"), ("Page up / down", "up and down 10 cm (Shift: 1 m)"), ("End", "down on the ground"), ("G", "things follow the ground, or keep their height")],
             &[("", "Changing"), ("Ctrl+D", "one more of what is picked"), ("Ctrl+C / V", "copy, put where the mouse is"), ("Del", "delete"), ("Ctrl+Z / Y", "undo, do again"), ("Ctrl+S", "save"),

@@ -5,6 +5,7 @@
 use super::mesh::{mat, rgb, Mesh, V, V_ATTRS};
 use super::terrain::{Terrain, TILE};
 use super::things::Body;
+use crate::track::TrackLight;
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -87,6 +88,22 @@ pub struct Scene {
     vp: Mat4,
     eye: Vec3,
     pub drawn: (u32, u64),
+    lamp_bufs: Option<[wgpu::Buffer; 3]>,
+    /// the lamps of the track the map is based on
+    own_lamps: Vec<TrackLight>,
+    /// all lamps as the track's shader has them, and their grid
+    pub lamp_list: Vec<[f32; 16]>,
+    pub lamp_head: ([f32; 4], [f32; 2]),
+}
+
+/// How many lamps, squares and places in their lists there is room for.
+const LAMPS: (usize, usize, usize) = (8192, 1024 * 1024, 512 * 1024);
+
+/// Room for the lamps of a map: they change while it is edited.
+pub fn lamp_room(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
+    let b = |label, size: usize| device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label), size: size as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    (b("edit lamps", LAMPS.0 * 64), b("edit lamp cells", LAMPS.1 * 8), b("edit lamp index", LAMPS.2 * 4))
 }
 
 /// The ground kinds' colours (linear) and how grassy each is; the builder
@@ -159,6 +176,7 @@ impl Scene {
             pipes: [pipe(crate::ssr::active()), pipe(false)], shadow, group,
             one: buf(device, "edit one", bytemuck::bytes_of(&Inst::of(&Mat4::IDENTITY, [0.0; 4])), BufferUsages::VERTEX),
             inst, queue: None, lod_ix, chunks: HashMap::new(), rims: HashMap::new(), bodies: HashMap::new(), items: Vec::new(), vp: Mat4::IDENTITY, eye: Vec3::ZERO, drawn: (0, 0),
+            lamp_bufs: None, own_lamps: Vec::new(), lamp_list: Vec::new(), lamp_head: Default::default(),
         };
         *SCENE.lock().unwrap() = Some(s);
     }
@@ -166,6 +184,30 @@ impl Scene {
     /// Set once by the editor: the shapes seen go up while passes are recorded.
     pub fn set_queue(&mut self, q: Arc<wgpu::Queue>) {
         self.queue = Some(q);
+    }
+
+    pub fn lamp_bufs(&mut self, lamps: wgpu::Buffer, cells: wgpu::Buffer, index: wgpu::Buffer, own: Vec<TrackLight>) {
+        self.lamp_bufs = Some([lamps, cells, index]);
+        self.own_lamps = own;
+    }
+
+    /// The lamps put down, with the track's own.
+    pub fn set_lamps(&mut self, put: Vec<TrackLight>) {
+        let (Some([lamps, cells, index]), Some(q)) = (&self.lamp_bufs, &self.queue) else { return };
+        let all: Vec<TrackLight> = self.own_lamps.iter().copied().chain(put).take(LAMPS.0).collect();
+        let Some(mut g) = crate::track::lamp_grid(&all) else {
+            (self.lamp_list, self.lamp_head) = Default::default();
+            return;
+        };
+        g.index.truncate(LAMPS.2);
+        for c in &mut g.cells {
+            c[1] = c[1].min((g.index.len() as u32).saturating_sub(c[0]));
+        }
+        q.write_buffer(lamps, 0, bytemuck::cast_slice(&g.lamps));
+        q.write_buffer(cells, 0, bytemuck::cast_slice(&g.cells));
+        q.write_buffer(index, 0, bytemuck::cast_slice(&g.index));
+        self.lamp_head = (g.rect, [g.nz as f32, g.lamps.len() as f32]);
+        self.lamp_list = g.lamps;
     }
 
     pub fn body(&mut self, device: &wgpu::Device, b: Body, m: &Mesh) {

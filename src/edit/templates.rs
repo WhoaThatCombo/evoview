@@ -458,9 +458,20 @@ pub fn first_view(c: &Core) -> (Vec3, Vec3) {
     if let Some(o) = start {
         let f = dir_of(c.heading(o.pos, o.yaw));
         let eye = o.pos - f * 44.0 + right_of(f) * 3.0 + Vec3::Y * 17.0;
-        // (over the trees, where there is a wood)
-        let wood = c.s.objects.iter().any(|w| w.kind == "scatter" && super::things::inside(&w.list("points"), eye.x, eye.z));
-        return (if wood { eye + Vec3::Y * 22.0 } else { eye }, o.pos + f * 22.0);
+        // in a wood it stands over the road, where no tree is
+        if let Some((_, l)) = c.lap_line() {
+            let wood = c.s.objects.iter().filter(|w| w.kind == "scatter").any(|w| {
+                let p = w.list("points");
+                (0..8).any(|k| { let q = eye + dir_of(k as f32 * 45.0) * 15.0; super::things::inside(&p, q.x, q.z) })
+            });
+            if let (true, Some((i, u, _))) = (wood, l.nearest(o.pos)) {
+                let s = l.lerp(i, u).s;
+                if let Some(q) = l.at(if l.closed { s - 40.0 } else { (s - 40.0).max(2.0) }) {
+                    return (q.pos + Vec3::Y * 11.0, o.pos + f * 22.0);
+                }
+            }
+        }
+        return (eye, o.pos + f * 22.0);
     }
     if let Some((_, l)) = c.lap_line() {
         let s = l.s[0];

@@ -5,6 +5,7 @@ use super::kinds::{self, Shape};
 use super::library::{place, Asset, Library};
 use super::project::{dir_of, right_of, yaw_of, Object};
 use super::terrain::noise;
+use crate::track::TrackLight;
 use super::world::{On, World};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
@@ -255,7 +256,59 @@ pub struct Things {
     have: HashMap<String, (Arc<Object>, u64, Arc<Vec<Item>>)>,
 }
 
+/// The lamps in the builder's shapes that shine: where in it, the way down
+/// (z), colour, reach, cone, lumens (its library.rs).
+fn shines(id: &str) -> Vec<(Vec3, Vec3, [f32; 3], f32, f32, f32)> {
+    let down = Vec3::NEG_Y;
+    match id {
+        "lamp" => vec![(Vec3::new(0.0, 8.6, 1.85), down, [1.0, 0.82, 0.58], 24.0, 125.0, 8000.0)],
+        "lamp_double" => [1.85, -1.85].map(|z| (Vec3::new(0.0, 8.6, z), down, [1.0, 0.82, 0.58], 24.0, 125.0, 8000.0)).to_vec(),
+        "floodlight" => vec![(Vec3::new(0.0, 20.0, 0.4), Vec3::new(0.0, -0.75, 0.66), [1.0, 0.97, 0.9], 75.0, 100.0, 60000.0)],
+        "garage" => vec![(Vec3::new(0.0, 3.9, 0.0), down, [1.0, 0.96, 0.88], 9.0, 130.0, 2500.0)],
+        "pit_building" => (0..5).map(|k| (Vec3::new(-12.0 + 6.0 * k as f32, 3.9, 0.0), down, [1.0, 0.96, 0.88], 9.0, 130.0, 2500.0)).collect(),
+        "petrol_station" => [-4.0, 4.0].map(|x| (Vec3::new(x, 4.6, 0.0), down, [1.0, 0.98, 0.93], 14.0, 140.0, 6000.0)).to_vec(),
+        "tunnel" => [-3.0, 3.0].map(|z| (Vec3::new(0.0, 5.9, z), down, [1.0, 0.9, 0.72], 12.0, 150.0, 4000.0)).to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// A lamp as bright and wide as the builder makes it.
+fn shine(pos: Vec3, dir: Vec3, color: [f32; 3], reach: f32, cone: f32, lumens: f32, by_day: bool) -> TrackLight {
+    let outer = (cone.min(160.0) * 0.5).clamp(5.0, 80.0);
+    let base = if reach < 40.0 { 5.0 } else if reach < 80.0 { 75.0 } else { 150.0 };
+    TrackLight {
+        pos: pos.to_array(), dir: dir.normalize_or(Vec3::NEG_Y).to_array(), color, radius: reach,
+        intensity: base * (lumens / 8000.0).clamp(0.02, 60.0).sqrt().clamp(0.3, 3.0),
+        inner: (outer * 0.55).max(1.0), outer, falloff: 2.0, spot: cone < 300.0, always_on: by_day,
+    }
+}
+
 impl Things {
+    /// Everything on the map that shines at night.
+    pub fn lamps(&self, objects: &[Arc<Object>], lib: &Library) -> Vec<TrackLight> {
+        let mut out = Vec::new();
+        for o in objects {
+            if o.kind == "light" {
+                let dir = match o.v("look") {
+                    Some(l) => l - o.pos,
+                    None => {
+                        let p = o.f("pitch", 90.0).to_radians();
+                        dir_of(o.yaw) * p.cos() - Vec3::Y * p.sin()
+                    }
+                };
+                out.push(shine(o.pos, dir, o.list3("color").unwrap_or([1.0, 0.93, 0.82]), o.f("radius", 20.0).clamp(1.0, 400.0), o.f("cone", 360.0), o.f("lumens", 8000.0), !o.b("night_only", true)));
+                continue;
+            }
+            for i in self.of(&o.id) {
+                let Body::Asset(a) = i.body else { break };
+                for (at, dir, c, reach, cone, lm) in lib.assets.get(a as usize).map_or(Vec::new(), |a| shines(&a.id)) {
+                    out.push(shine(i.at.transform_point3(at), i.at.transform_vector3(dir), c, reach, cone, lm, false));
+                }
+            }
+        }
+        out
+    }
+
     /// (id, its items) for every thing; true when any was made anew.
     pub fn sync(&mut self, objects: &[Arc<Object>], lib: &Library, w: &World) -> bool {
         let mut changed = self.have.len() != objects.len();
@@ -339,6 +392,21 @@ mod tests {
         assert!(at(&t, "o1") != was.0 && at(&t, "o2") == was.1);
         assert!(t.of("o1").iter().any(|i| i.at.w_axis.y > 0.5));
         assert!(!t.sync(&c.s.objects, &c.lib, &c.world));
+        std::fs::remove_dir_all(&c.dir).unwrap();
+    }
+
+    #[test]
+    fn lamps_shine_where_they_stand() {
+        let mut c = super::super::templates::make("empty", super::super::project::tmp("lamps"), "t", "t").unwrap();
+        super::super::script::run_all(&mut c, "opt row lamp\npoints line_of_props 0 0 90 0\nplace light 10 50\nplace prop 0 90").unwrap();
+        let mut t = Things::default();
+        t.sync(&c.s.objects, &c.lib, &c.world);
+        let l = t.lamps(&c.s.objects, &c.lib);
+        assert_eq!(l.len(), t.of("o1").len() + 1);
+        // over the side the row faces, pointing down, only at night
+        let (p, l0) = (t.of("o1")[0].at.w_axis, l[0]);
+        assert!((l0.pos[1] - p.y - 8.6).abs() < 0.1 && ((l0.pos[2] - p.z).abs() - 1.85).abs() < 0.1, "{l0:?} {p}");
+        assert!(l0.dir[1] < -0.99 && l0.spot && !l0.always_on);
         std::fs::remove_dir_all(&c.dir).unwrap();
     }
 
