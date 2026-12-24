@@ -174,6 +174,15 @@ pub struct Blob {
     loose: Vec<std::sync::Mutex<Option<std::sync::Arc<Vec<u8>>>>>,
 }
 
+/// Bytes as f32s: where they lie if that is a place for a float, else copied.
+pub fn as_floats(b: &[u8]) -> std::borrow::Cow<'_, [f32]> {
+    let b = &b[..b.len() / 4 * 4];
+    match bytemuck::try_cast_slice(b) {
+        Ok(f) => f.into(),
+        Err(_) => b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>().into(),
+    }
+}
+
 /// Bytes of a blob: a part of it, or a loose piece, which stays while this
 /// is held.
 pub enum Bytes<'a> {
@@ -194,6 +203,31 @@ impl std::ops::Deref for Bytes<'_> {
 /// Set in a loose piece's offsets (the piece's number is where a segment's
 /// is).
 const LOOSE: u64 = 1 << 62;
+
+/// Set in the offset of a texture whose bytes are not held at all: it went to
+/// the graphics card as it was read, or nothing is known to draw it. The rest
+/// is a number of its own; who asks for its bytes after all (`Blob::bytes`)
+/// has them read again (`later`).
+const LATER: u64 = 1 << 63;
+type Again = std::sync::Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
+static AGAIN: std::sync::Mutex<Vec<Again>> = std::sync::Mutex::new(Vec::new());
+
+/// A range of `n` bytes that `again` reads when they are asked for.
+pub fn later(n: u64, again: Again) -> [u64; 2] {
+    let mut a = AGAIN.lock().unwrap_or_else(|e| e.into_inner());
+    a.push(again);
+    [LATER | (a.len() as u64 - 1), n]
+}
+
+/// Is a range one of `later`'s (not to be moved with its blob)?
+pub fn is_later(off: u64) -> bool {
+    off & LATER != 0
+}
+
+/// The scene is on the card and its CPU side dropped: nobody asks any more.
+pub fn forget_later() {
+    AGAIN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
 
 const SEG_SHIFT: u32 = 40;
 /// A mesh chunk's size, and the size from which a piece is a segment of
@@ -250,7 +284,7 @@ impl Blob {
     }
 
     fn loose(&self, off: u64) -> Option<&std::sync::Mutex<Option<std::sync::Arc<Vec<u8>>>>> {
-        (off & LOOSE != 0).then(|| self.loose.get(((off & !LOOSE) >> SEG_SHIFT) as usize)).flatten()
+        (off & (LOOSE | LATER) == LOOSE).then(|| self.loose.get(((off & !LOOSE) >> SEG_SHIFT) as usize)).flatten()
     }
 
     /// Free the loose piece a range lies in; nothing for any other. Its
@@ -263,6 +297,12 @@ impl Blob {
 
     /// `slice`, of a loose piece too.
     pub fn bytes(&self, off: u64, len: u64) -> Bytes<'_> {
+        if is_later(off) {
+            let again = AGAIN.lock().unwrap_or_else(|e| e.into_inner()).get((off & !LATER) as usize).cloned();
+            let b = again.map_or(Vec::new(), |f| crate::perf::time("texture read again", || f()));
+            let n = b.len().min(len as usize);
+            return Bytes::Loose(std::sync::Arc::new(b), 0..n);
+        }
         let Some(l) = self.loose(off) else { return Bytes::Part(self.slice(off, len)) };
         let a = (off & ((1u64 << SEG_SHIFT) - 1)) as usize;
         match l.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -452,5 +492,30 @@ impl Car {
 
     pub fn tex_data(&self, t: &TextureEntry) -> Bytes<'_> {
         self.slice(Some(t.data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_read_when_asked_for() {
+        let mut b = Blob::default();
+        let here = b.add(&[1, 2, 3, 4, 5]);
+        let there = later(3, std::sync::Arc::new(|| vec![7, 8, 9]));
+        assert!(is_later(there[0]) && !is_later(here[0]));
+        assert_eq!(&b.bytes(there[0], there[1])[..], [7, 8, 9]);
+        // (not freed with the loose pieces: it can be asked for again)
+        b.free(there[0]);
+        assert_eq!((&b.bytes(there[0], there[1])[..], &b.bytes(here[0], here[1])[..]), (&[7u8, 8, 9][..], &[1u8, 2, 3, 4, 5][..]));
+    }
+
+    #[test]
+    fn floats_wherever_they_lie() {
+        let v: Vec<u8> = [0.0f32, 1.5, -2.0, 1e9].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let mut odd = vec![0u8];
+        odd.extend(&v);
+        assert_eq!((&as_floats(&v)[..], &as_floats(&odd[1..])[..]), (&[0.0f32, 1.5, -2.0, 1e9][..], &[0.0f32, 1.5, -2.0, 1e9][..]));
     }
 }

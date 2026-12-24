@@ -404,32 +404,38 @@ impl Ground {
         // EVOVIEW_UNTAGGED_WALLS=1: they are again.
         let has_walls = c.surfaces.iter().any(|s| def(s).map_or(false, |d| d.category == 2));
         let untagged_walls = !has_walls || crate::envc::var_os("EVOVIEW_UNTAGGED_WALLS").is_some();
-        let mut dropped = 0usize;
-        let mut wall_grid: CellMap<Vec<u32>> = CellMap::default();
         // EVOVIEW_WALL_DUMP="x,z,r": every wall segment within r m, kept or not
         let dump: Option<(f32, f32, f32)> = crate::envc::var("EVOVIEW_WALL_DUMP").ok().and_then(|v| {
             let p: Vec<f32> = v.split(',').filter_map(|a| a.trim().parse().ok()).collect();
             (p.len() == 3).then(|| (p[0], p[1], p[2]))
         });
+        // ... and every ColliderCategoryObject surface (category 3:
+        // poly, cones, plastic poles and cylinders, mobile barriers,
+        // distance markers - things a car knocks over): a polystyrene
+        // arrow on Fuji's hairpin apex stopped the M4 dead at 65 km/h
+        // every lap. EVOVIEW_OBJECT_WALLS=1: walls again.
+        let object_walls = crate::envc::var_os("EVOVIEW_OBJECT_WALLS").is_some();
+        let no_wall: Vec<bool> = c.surfaces.iter().map(|n| (n.is_empty() && !untagged_walls) || n == "distance_markers"
+            || (!object_walls && def(n).map_or(false, |d| d.category == 3))).collect();
+        let walls = || {
+        let mut dropped = 0usize;
+        let mut wall_grid: CellMap<Vec<u32>> = CellMap::default();
+        // (walls of one mesh follow one another: its name is looked at once)
+        let mut last: (Option<&str>, bool) = (None, false);
         for (wi, w) in c.walls.iter().enumerate() {
             // distance boards (Laguna's distanz_N) stand on the verge as
             // walls no taller than a tyre: cars brushing the edge of the
             // track stopped dead on them at 140 km/h
             // ... and every other track's: dist_100_1, dist50_1, mp-Dist150
-            let board = c.wall_src.get(wi).map_or(false, |s| {
-                let f = s.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
-                f.starts_with("dist") || f.contains("-dist") || f.contains("_dist")
-            });
-            // ... and every ColliderCategoryObject surface (category 3:
-            // poly, cones, plastic poles and cylinders, mobile barriers,
-            // distance markers - things a car knocks over): a polystyrene
-            // arrow on Fuji's hairpin apex stopped the M4 dead at 65 km/h
-            // every lap. EVOVIEW_OBJECT_WALLS=1: walls again.
-            let object_walls = crate::envc::var_os("EVOVIEW_OBJECT_WALLS").is_some();
-            let drop = board || c.wall_surf.get(wi).map_or(false, |&s| c.surfaces.get(s as usize).map_or(false, |n| {
-                (n.is_empty() && !untagged_walls) || n == "distance_markers"
-                    || (!object_walls && def(n).map_or(false, |d| d.category == 3))
-            }));
+            let src: Option<&str> = c.wall_src.get(wi).map(|s| &s[..]);
+            if src != last.0 {
+                last = (src, src.map_or(false, |s| {
+                    let f = s.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+                    f.starts_with("dist") || f.contains("-dist") || f.contains("_dist")
+                }));
+            }
+            let board = last.1;
+            let drop = board || c.wall_surf.get(wi).map_or(false, |&s| no_wall.get(s as usize).copied().unwrap_or(false));
             if let Some((x, z, r)) = dump {
                 let m = ((w[0] + w[2]) * 0.5 - x).hypot((w[1] + w[3]) * 0.5 - z);
                 if m < r {
@@ -452,6 +458,14 @@ impl Ground {
                 }
             }
         }
+            (wall_grid, dropped)
+        };
+        crate::perf::add("ground: grids", t_grid.elapsed().as_secs_f64());
+        let t0 = std::time::Instant::now();
+        let (fine, (wall_grid, dropped)) = std::thread::scope(|s| {
+            let w = s.spawn(walls);
+            ((mode != "0").then(|| Fine::build(&grid, &c.verts, &c.tris)), w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+        });
         if dropped > 0 {
             println!("walls: {dropped} of {} from untagged meshes left out (EVOVIEW_UNTAGGED_WALLS=1 keeps them)", c.walls.len());
         }
@@ -466,7 +480,6 @@ impl Ground {
             b.extend_from_slice(bytemuck::cast_slice(&c.tris));
             let _ = std::fs::write(&p, b);
         }
-        crate::perf::add("ground: grids", t_grid.elapsed().as_secs_f64());
         let t_ode = std::time::Instant::now();
         let mut tagged: Vec<bool> = if crate::envc::var_os("EVOVIEW_UNTAGGED_GROUND").is_some() { vec![false; c.surfaces.len()] } else { c.surfaces.iter().map(|s| !s.is_empty()).collect() };
         // the same triangles the grid keeps (no walls, nothing steep)
@@ -484,8 +497,6 @@ impl Ground {
         });
         crate::perf::add("ground: ode", t_ode.elapsed().as_secs_f64());
         let fine_check = mode == "check";
-        let t0 = std::time::Instant::now();
-        let fine = (mode != "0").then(|| Fine::build(&grid, &c.verts, &c.tris));
         if let Some(f) = fine.as_ref() {
             if crate::simprof::on() {
                 let coarse: usize = grid.values().map(|l| l.len()).sum();

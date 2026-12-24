@@ -78,6 +78,8 @@ mod install;
 mod bench;
 mod submit;
 mod perf;
+mod early;
+mod splash;
 mod ac1sound;
 mod carfx;
 mod carscript;
@@ -619,12 +621,29 @@ fn main() {
         }
         return;
     }
+    // the graphics device opens while the scene is read (early.rs), in a run
+    // that ends in a window
+    let early = |fly: bool, driving: bool| {
+        if !args.iter().any(|a| ["--shot", "--check", "--load-only", "--list-liveries", "--drive-test", "--pit-test", "--setup-test"].contains(&a.as_str())) {
+            if flag("--bench").is_none() {
+                splash::open(flag("--track").or_else(|| flag("--replay").map(|_| "replay".to_string())).as_deref(), flag("--drive-car").or_else(|| flag("--car")).as_deref());
+            }
+            if fly {
+                vram::ask_early();
+            }
+            let track_ac1 = flag("--track").is_some_and(|t| ac1::is_ac1(&t));
+            early::start(flag("--bench").is_some_and(|v| v.parse::<f32>().is_ok()), fly || args_has_fly(), driving, track_ac1);
+        }
+    };
     // `--replay <file>` alone summarises a .rpy; add `--pkg content.kspkg` to
     // load the track and cars it names and actually play it back.
     if let Some(rp) = flag("--replay") {
         let rp = PathBuf::from(rp);
         return match flag("--pkg") {
-            Some(pkg) => play_replay(&rp, &PathBuf::from(pkg), flag("--base").map(PathBuf::from)),
+            Some(pkg) => {
+                early(true, false);
+                play_replay(&rp, &PathBuf::from(pkg), flag("--base").map(PathBuf::from))
+            }
             None => dump_replay(&rp),
         };
     }
@@ -711,9 +730,11 @@ fn main() {
             return play_convoy(&path, base, &track_id, &flag);
         }
         if let (Some(track_id), Some(car_id)) = (flag("--track"), flag("--drive-car")) {
+            early(true, true);
             return drive_on_track(&path, base.as_deref(), &track_id, &car_id, &flag);
         }
         if let Some(track_id) = flag("--track") {
+            early(true, false);
             let world = if args.iter().any(|a| a == "--circuit") {
                 Some(false)
             } else if args.iter().any(|a| a == "--freeroam") {
@@ -764,6 +785,7 @@ fn main() {
             return run_or_shot(l.car, Some(l.skeleton), l.animations, &flag, opts);
         }
         if let Some(car_id) = flag("--car") {
+            early(false, false);
             let mut sw = match livery::Switcher::from_package(&path, &car_id, base.as_deref()) {
                 Ok(s) => s,
                 Err(e) => {
@@ -774,7 +796,9 @@ fn main() {
             if args.iter().any(|a| a == "--list-liveries") {
                 return livery::print_list(&sw.list);
             }
-            let interactive = flag("--shot").is_none() && flag("--bench").is_none() && flag("--check").is_none();
+            // (EVOVIEW_BENCH_LIVERY=1: `livery next` on a bench's stdin too)
+            let interactive = flag("--shot").is_none() && flag("--check").is_none()
+                && (flag("--bench").is_none() || crate::envc::var_os("EVOVIEW_BENCH_LIVERY").is_some());
             if interactive {
                 sw.keep_textures();
             }

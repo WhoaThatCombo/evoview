@@ -59,8 +59,11 @@ ram-trace = []
 [profile.release]
 lto = true
 codegen-units = 1
+# (4 MB of names nothing in it reads)
+strip = "symbols"
 
-# wgpu-core 22.1.0 with one change (vendor/wgpu-core/PATCH.md): Queue::submit
+# wgpu-core 22.1.0 with two changes (vendor/wgpu-core/PATCH.md): its lists of
+# weak references are cleaned when full, not at every entry, and Queue::submit
 # releases the command buffer registry before it walks what the command
 # buffers use, so the passes other threads begin meanwhile do not stall behind
 # the submit thread (src/submit.rs). Drop this and vendor/ when wgpu is upgraded.

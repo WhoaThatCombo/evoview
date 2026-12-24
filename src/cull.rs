@@ -282,7 +282,7 @@ fn tails(car: &Car, src: usize, facing: f32, animated: bool, n: usize) -> Vec<[f
     if animated || car.track_env.is_some() {
         crate::track::skin_rows(car, src, &mut flat);
         if car.track_env.is_some() {
-            crate::track::wind_rows(car, src, &mut flat);
+            crate::track::wind_rows(&car.floats(car.meshes[src].positions), &mut flat);
         }
     }
     flat.chunks_exact(20).map(|r| [r[16], r[17], r[18], r[19]]).collect()
@@ -691,31 +691,41 @@ impl Culler {
         let mut entries = Vec::new();
         // placement lists already built, by (length, sampled hash)
         let mut shared: HashMap<(usize, u64), Vec<Arc<Vec<[f32; 16]>>>> = HashMap::new();
-        for (gi, m) in meshes.iter().enumerate() {
-            if skip.contains(&gi) {
-                continue;
-            }
-            let Some(src) = car.meshes.get(m.src) else { continue };
+        // each mesh's own part of it, side by side
+        struct Made<'a> {
+            src: &'a crate::asset::MeshEntry,
+            c: Vec3,
+            r: f32,
+            xfs: std::borrow::Cow<'a, [[f32; 16]]>,
+            spheres: Vec<glam::Vec4>,
+            tail: Vec<[f32; 4]>,
+            key: (usize, u64),
+            upright: bool,
+            fill: f32,
+        }
+        let make = |gi: usize| -> Option<Made> {
+            let m = &meshes[gi];
+            let src = car.meshes.get(m.src)?;
             // skinned geometry moves; its rest-pose bounds are not safe -
             // except the track's animated props, which stay where they stand
             // (their sphere gets some slack for waving arms and flags)
             let animated = crate::track::is_animated(car, m.src);
             if !animated && src.bone_wgt.is_some() && !car.floats(src.bone_wgt).iter().all(|&w| w == 0.0) {
-                continue;
+                return None;
             }
-            let Some((c, r)) = local_sphere(&car.floats(src.positions)) else { continue };
+            let (c, r) = local_sphere(&car.floats(src.positions))?;
             let r = if animated { r * 1.5 + 0.5 } else { r };
             // Camera-facing cards rotate about their origin in the shader, so
             // bound them by a sphere around the origin instead.
             let (c, r) = if src.facing != 0 { (Vec3::ZERO, c.length() + r) } else { (c, r) };
             let facing = src.facing as f32;
-            let xfs: Vec<[f32; 16]> = if src.xforms.is_empty() {
-                vec![Mat4::IDENTITY.to_cols_array()]
+            let xfs: std::borrow::Cow<[[f32; 16]]> = if src.xforms.is_empty() {
+                vec![Mat4::IDENTITY.to_cols_array()].into()
             } else {
-                src.xforms.clone()
+                (&src.xforms[..]).into()
             };
             let mut spheres = Vec::with_capacity(xfs.len());
-            for xf in &xfs {
+            for xf in xfs.iter() {
                 let mm = Mat4::from_cols_array(xf);
                 let wc = mm.transform_point3(c);
                 let s = mm.x_axis.truncate().length()
@@ -726,6 +736,7 @@ impl Culler {
             let mut tail = tails(car, m.src, facing, animated, xfs.len());
             if tail.windows(2).all(|w| w[0] == w[1]) {
                 tail.truncate(1);
+                tail.shrink_to_fit();
             }
             // the LOD levels of a prop share one placement list
             let key = {
@@ -737,12 +748,20 @@ impl Culler {
                 }
                 (xfs.len(), h)
             };
+            let upright = xfs.iter().all(|m| Mat4::from_cols_array(m).determinant() > 0.0);
+            Some(Made { src, c, r, spheres, tail, key, upright, fill: fill(car, m.src, r), xfs })
+        };
+        let mut made: Vec<(usize, Option<Made>)> = (0..meshes.len()).filter(|gi| !skip.contains(gi)).map(|gi| (gi, None)).collect();
+        crate::simpool::Pool::new(std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 8))
+            .for_each_mut(&mut made, |_, (gi, d)| *d = make(*gi));
+        for (gi, d) in made {
+            let Some(Made { src, c, r, xfs, spheres, tail, key, upright, fill }) = d else { continue };
+            let m = &meshes[gi];
             let same = shared.entry(key).or_default();
-            let flat_bits = |x: &[[f32; 16]]| -> Vec<u32> { x.iter().flat_map(bits).collect() };
-            let place = match same.iter().find(|a| a.len() == xfs.len() && flat_bits(a) == flat_bits(&xfs)) {
+            let place = match same.iter().find(|a| bytemuck::cast_slice::<_, u8>(&a[..]) == bytemuck::cast_slice::<_, u8>(&xfs[..])) {
                 Some(a) => a.clone(),
                 None => {
-                    let a = Arc::new(xfs);
+                    let a = Arc::new(xfs.into_owned());
                     same.push(a.clone());
                     a
                 }
@@ -753,11 +772,11 @@ impl Culler {
                 own: [c.y, r + Vec3::new(c.x, 0.0, c.z).length()],
                 reach: [c.y, r + Vec3::new(c.x, 0.0, c.z).length()],
                 room: 0,
-                upright: place.iter().all(|m| Mat4::from_cols_array(m).determinant() > 0.0),
+                upright,
                 tree: false,
                 plant_lod: None,
                 plant_band: None,
-                fill: fill(car, m.src, r),
+                fill,
                 tris: m.draws.iter().map(|d| d.1 / 3).sum(),
                 gpu: gi, spheres, place, tail, extra: Vec::new(), extra_tail: Vec::new(), cast_map: None,
                 last: Vec::new(), shadow_buf: Default::default(), shadow_count: [0; 6], shadow_last: Default::default(),

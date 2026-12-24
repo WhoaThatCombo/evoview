@@ -4,7 +4,7 @@
 //! exporter de-tiles them, nothing decompresses them. That keeps VRAM use at
 //! the game's own footprint and skips a slow CPU step entirely.
 
-use crate::asset::{Car, MaterialEntry};
+use crate::asset::{Car, MaterialEntry, TextureEntry};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
@@ -288,7 +288,12 @@ pub struct TexCache {
     map: std::sync::Arc<std::sync::Mutex<
         HashMap<(TexKey, bool), Option<(std::sync::Arc<wgpu::Texture>, std::sync::Arc<wgpu::TextureView>)>>,
     >>,
+    /// those `put` here that no material asked for yet
+    waiting: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(TexKey, bool)>>>,
 }
+
+/// `mean_r` of the textures `put` has let go of, by where they came from.
+static MEANS: std::sync::Mutex<Option<HashMap<String, Option<f32>>>> = std::sync::Mutex::new(None);
 
 /// What identifies a texture's CONTENT, so a cache survives a reload of the
 /// same car (livery switching builds a new `Car` with new indices; see
@@ -314,6 +319,42 @@ impl TexCache {
     #[allow(clippy::type_complexity)]
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(TexKey, bool), Option<(std::sync::Arc<wgpu::Texture>, std::sync::Arc<wgpu::TextureView>)>>> {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A texture as it comes off the disk (load.rs), before there is a scene
+    /// to ask for it: up at once if its own colour space is known, so its
+    /// bytes need not be kept. `src`: what Car::tex_src will say of it.
+    /// False: it is not up, and not here.
+    pub fn put(&self, device: &wgpu::Device, queue: &wgpu::Queue, src: &str, t: &TextureEntry, data: &[u8]) -> bool {
+        let Some(srgb) = t.srgb.filter(|_| crate::envc::var("EVOVIEW_TEX_SRGB").map_or(true, |v| v != "slot")) else { return false };
+        let key = ((format!("s:{src}"), t.format.clone(), t.width, t.height, 0), srgb);
+        if self.lock().contains_key(&key) {
+            return true;
+        }
+        let t0 = std::time::Instant::now();
+        let Some(tex) = upload_pixels(device, queue, t, data, srgb) else { return false };
+        TEX_BYTES.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let view = std::sync::Arc::new(tex.create_view(&Default::default()));
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone());
+        self.lock().insert(key, Some((std::sync::Arc::new(tex), view)));
+        know_mean(src.to_string(), t, data);
+        crate::perf::add("tex upload: as read", t0.elapsed().as_secs_f64());
+        true
+    }
+
+    /// Let go of what was `put` here and no material wanted.
+    pub fn drop_waiting(&self) {
+        let w = std::mem::take(&mut *self.waiting.lock().unwrap_or_else(|e| e.into_inner()));
+        *MEANS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if w.is_empty() {
+            return;
+        }
+        let mut m = self.lock();
+        let names: Vec<&str> = w.iter().map(|k| k.0 .0.as_str()).take(4).collect();
+        crate::perf::stamp(&format!("{} texture(s) put up for nothing ({} ...)", w.len(), names.join(", ")));
+        for k in &w {
+            m.remove(k);
+        }
     }
 
     /// Vfs keys of every texture uploaded (see `Vfs::mark_resident`).
@@ -359,8 +400,12 @@ impl TexCache {
         srgb: bool,
     ) -> Option<(std::sync::Arc<wgpu::Texture>, std::sync::Arc<wgpu::TextureView>)> {
         let srgb = own_srgb(car, idx, srgb);
+        if crate::envc::var_os("EVOVIEW_TEX_SLOTS").is_some() {
+            ASKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(idx);
+        }
         let key = (tex_key(car, idx), srgb);
         if let Some(v) = self.lock().get(&key) {
+            self.waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
             crate::perf::add("tex upload: shared", 0.0);
             return v.clone();
         }
@@ -512,7 +557,20 @@ fn flush_staging(device: &wgpu::Device, queue: &wgpu::Queue, bytes: u64) {
 /// 32 px or less.
 pub fn mean_r(car: &Car, idx: usize) -> Option<f32> {
     let t = car.textures.get(idx)?;
-    let data = car.slice(Some(t.data));
+    if let Some(src) = car.tex_src.get(idx).filter(|_| crate::asset::is_later(t.data[0])) {
+        if let Some(m) = MEANS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(src).copied()) {
+            return m;
+        }
+    }
+    mean_of(t, &car.slice(Some(t.data)))
+}
+
+/// Remember the mean of a texture whose bytes are let go (`src`: Car::tex_src).
+pub fn know_mean(src: String, t: &TextureEntry, data: &[u8]) {
+    MEANS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(src, mean_of(t, data));
+}
+
+fn mean_of(t: &TextureEntry, data: &[u8]) -> Option<f32> {
     let mut off = 0usize;
     let mut last = None;
     for l in &t.levels {
@@ -546,9 +604,47 @@ fn upload_texture(
     idx: usize,
     srgb: bool,
 ) -> Option<wgpu::Texture> {
-    let srgb = own_srgb(car, idx, srgb);
     let t = car.textures.get(idx)?;
-    let data = &car.slice(Some(t.data))[..];
+    upload_pixels(device, queue, t, &car.slice(Some(t.data)), own_srgb(car, idx, srgb))
+}
+
+/// EVOVIEW_TEX_SLOTS=1: which of the materials' texture slots were asked for
+/// (load.rs DRAWN_SLOTS): slot, its textures, those asked for, and those
+/// asked for that no other slot has.
+static ASKED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+
+pub fn slot_report(car: &Car, up: &TexCache) {
+    let Some(asked) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let waiting: std::collections::HashSet<String> = up.waiting.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|k| k.0 .0.clone()).collect();
+    let mut of: HashMap<usize, std::collections::BTreeSet<&str>> = HashMap::new();
+    for m in &car.materials {
+        for (s, &i) in &m.slots {
+            of.entry(i).or_default().insert(s);
+        }
+    }
+    let mut by: std::collections::BTreeMap<&str, [usize; 3]> = Default::default();
+    for (i, slots) in &of {
+        for s in slots {
+            let e = by.entry(s).or_default();
+            e[0] += 1;
+            e[1] += asked.contains(i) as usize;
+            e[2] += (asked.contains(i) && slots.len() == 1) as usize;
+        }
+    }
+    for (s, [n, a, own]) in by {
+        println!("TEXSLOT {s} {n} {a} {own}");
+    }
+    // (and what went up as it was read, but is not asked for)
+    for m in &car.materials {
+        for (s, &i) in m.slots.iter().filter(|(_, i)| !asked.contains(i)) {
+            if waiting.contains(&format!("s:{}", car.tex_src.get(i).map_or("", |s| s))) {
+                println!("TEXWASTE {} {s} {} {} {}", car.textures[i].data[1] >> 10, m.shader.as_deref().unwrap_or("-"), m.file, car.textures[i].name);
+            }
+        }
+    }
+}
+
+fn upload_pixels(device: &wgpu::Device, queue: &wgpu::Queue, t: &TextureEntry, data: &[u8], srgb: bool) -> Option<wgpu::Texture> {
     if data.is_empty() || t.levels.is_empty() {
         return None;
     }

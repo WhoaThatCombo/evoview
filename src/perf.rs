@@ -44,6 +44,7 @@ pub fn since_start() -> f64 {
 static PHASES: Mutex<Vec<(&'static str, f64, u32)>> = Mutex::new(Vec::new());
 
 pub fn add(name: &'static str, secs: f64) {
+    crate::splash::over(name);
     let mut p = PHASES.lock().unwrap();
     match p.iter_mut().find(|e| e.0 == name) {
         Some(e) => {
@@ -54,15 +55,36 @@ pub fn add(name: &'static str, secs: f64) {
     }
 }
 
-/// EVOVIEW_LOAD_LOG=1: the start-up as a timeline - `stamp`s, every timed
-/// phase's end and the VRAM checkpoints, in seconds since process start.
+/// EVOVIEW_BOOT_LOG=1 (or EVOVIEW_LOAD_LOG=1): the start-up as a timeline -
+/// `stamp`s, every timed phase's end and the VRAM checkpoints, in seconds
+/// since process start.
 fn load_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::envc::var_os("EVOVIEW_LOAD_LOG").is_some())
+    *ON.get_or_init(|| ["EVOVIEW_BOOT_LOG", "EVOVIEW_LOAD_LOG"].iter().any(|v| crate::envc::var_os(v).is_some()))
+}
+
+/// The steps of one job, one after the other: `lap(name)` books the time
+/// since the last one (phases, and the timeline from 20 ms).
+pub struct Laps(Instant);
+
+impl Laps {
+    pub fn new() -> Laps {
+        Laps(Instant::now())
+    }
+
+    pub fn lap(&mut self, name: &'static str) {
+        let s = self.0.elapsed().as_secs_f64();
+        add(name, s);
+        if load_log() && s > 0.02 {
+            stamp(&format!("{name} ({s:.2} s)"));
+        }
+        self.0 = Instant::now();
+    }
 }
 
 /// A start-up checkpoint (EVOVIEW_LOAD_LOG=1).
 pub fn stamp(what: &str) {
+    crate::splash::over(what);
     if load_log() {
         if crate::envc::var_os("EVOVIEW_RAM_LOG").is_some() {
             let (ws, c) = ram_now();
@@ -79,7 +101,7 @@ pub fn time<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
     let t = Instant::now();
     let r = f();
     add(name, t.elapsed().as_secs_f64());
-    if load_log() && t.elapsed().as_secs_f64() > 0.1 {
+    if load_log() && t.elapsed().as_secs_f64() > 0.02 {
         stamp(&format!("{name} ({:.2} s)", t.elapsed().as_secs_f64()));
     }
     r
