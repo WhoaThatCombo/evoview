@@ -613,8 +613,9 @@ fn upload_texture(
 /// asked for that no other slot has.
 static ASKED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
 
-pub fn slot_report(car: &Car) {
+pub fn slot_report(car: &Car, up: &TexCache) {
     let Some(asked) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let waiting: std::collections::HashSet<String> = up.waiting.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|k| k.0 .0.clone()).collect();
     let mut of: HashMap<usize, std::collections::BTreeSet<&str>> = HashMap::new();
     for m in &car.materials {
         for (s, &i) in &m.slots {
@@ -632,6 +633,14 @@ pub fn slot_report(car: &Car) {
     }
     for (s, [n, a, own]) in by {
         println!("TEXSLOT {s} {n} {a} {own}");
+    }
+    // (and what went up as it was read, but is not asked for)
+    for m in &car.materials {
+        for (s, &i) in m.slots.iter().filter(|(_, i)| !asked.contains(i)) {
+            if waiting.contains(&format!("s:{}", car.tex_src.get(i).map_or("", |s| s))) {
+                println!("TEXWASTE {} {s} {} {} {}", car.textures[i].data[1] >> 10, m.shader.as_deref().unwrap_or("-"), m.file, car.textures[i].name);
+            }
+        }
     }
 }
 

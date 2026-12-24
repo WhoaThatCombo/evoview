@@ -6,9 +6,10 @@
 //! window (there is none yet): `run` checks that, and opens its own as before
 //! where it does not fit. EVOVIEW_EARLY_GPU=0: not at all.
 //!
-//! The same thread then makes every pipeline once (render::rehearse), so a
-//! first start compiles its shaders while the scene is read, not after.
-//! EVOVIEW_REHEARSE=0: not.
+//! On the first start of a build, or with a new driver, the same thread then
+//! makes every pipeline once (render::rehearse), so its shaders are compiled
+//! while the scene is read, not after; %APPDATA%/evoview/shaders.txt remembers
+//! for which that is done. EVOVIEW_REHEARSE=0: never, 1: at every start.
 
 pub struct Gpu {
     pub instance: wgpu::Instance,
@@ -70,6 +71,7 @@ pub fn start(bench: bool, fly: bool, driving: bool, ac1: bool) {
         *u = Up::Opening;
     }
     let rehearse = !off("EVOVIEW_REHEARSE");
+    let always = crate::envc::var("EVOVIEW_REHEARSE").is_ok_and(|v| v == "1");
     let job = std::thread::Builder::new().name("early gpu".into()).spawn(move || {
         let opened = crate::perf::time("device (early thread)", || {
             let instance = instance();
@@ -86,9 +88,17 @@ pub fn start(bench: bool, fly: bool, driving: bool, ac1: bool) {
         set_uploader(opened.as_ref().map(|g| Uploader { device: g.device.clone(), queue: g.queue.clone(), cache: g.textures.clone() }));
         let Some(gpu) = opened else { return };
         let (device, queue, dlss) = (gpu.device.clone(), gpu.queue.clone(), gpu.dlss);
+        let info = gpu.adapter.get_info();
         let _ = tell.send(gpu);
-        if rehearse {
+        if !rehearse {
+            return;
+        }
+        let set = ["EVOVIEW_UPSCALER", "EVOVIEW_TRACK_MSAA", "EVOVIEW_SSR"].map(|v| crate::envc::var(v).unwrap_or_default().to_lowercase());
+        let mut made = Made::read(&format!("{} {} {}", info.name, info.driver, info.driver_info));
+        let what = format!("{fly} {driving} {dlss} {ac1} {set:?}");
+        if always || !made.of.contains(&what) {
             crate::perf::time("pipelines (early thread)", || crate::render::rehearse(&device, &queue, fly, driving, dlss, ac1));
+            made.add(what);
         }
     });
     if let (Ok(mut j), Ok(job)) = (JOB.lock(), job) {
@@ -100,6 +110,41 @@ pub fn start(bench: bool, fly: bool, driving: bool, ac1: bool) {
 /// that ends in a still or a test has none, and reads all it is given.)
 pub fn on() -> bool {
     UP.0.lock().is_ok_and(|u| !matches!(*u, Up::No))
+}
+
+/// What this build's pipelines were made for with this driver: the driver
+/// keeps them, by program, until one of the two changes.
+struct Made {
+    file: Option<std::path::PathBuf>,
+    /// the first line: the build and the driver
+    by: String,
+    of: Vec<String>,
+}
+
+impl Made {
+    fn read(driver: &str) -> Made {
+        let file = crate::envc::var_os("APPDATA").map(|a| std::path::Path::new(&a).join("evoview").join("shaders.txt"));
+        let exe = std::env::current_exe().unwrap_or_default();
+        let when = std::fs::metadata(&exe).ok().and_then(|m| Some((m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())));
+        Self::parse(file, format!("{} {when:?} {driver}", exe.display()).replace('\n', " "))
+    }
+
+    fn parse(file: Option<std::path::PathBuf>, by: String) -> Made {
+        let text = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        let mut lines = text.lines();
+        let of = if lines.next() == Some(by.as_str()) { lines.map(str::to_string).collect() } else { Vec::new() };
+        Made { file, by, of }
+    }
+
+    fn add(&mut self, what: String) {
+        if !self.of.contains(&what) {
+            self.of.push(what);
+        }
+        if let Some(f) = &self.file {
+            let _ = f.parent().map(std::fs::create_dir_all);
+            let _ = std::fs::write(f, format!("{}\n{}\n", self.by, self.of.join("\n")));
+        }
+    }
 }
 
 /// For load.rs: a texture goes to the graphics card as it is read, beside the
@@ -156,5 +201,23 @@ pub fn rehearsed() {
         crate::perf::time("pipelines (wait)", || {
             let _ = j.join();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn remembers_what_was_made() {
+        let f = std::env::temp_dir().join(format!("evoview_made_{}.txt", std::process::id()));
+        let read = |by: &str| super::Made::parse(Some(f.clone()), by.to_string());
+        let mut m = read("build 1, driver 1");
+        assert!(m.of.is_empty());
+        m.add("a car".into());
+        m.add("a drive".into());
+        m.add("a car".into());
+        assert_eq!(read("build 1, driver 1").of, ["a car", "a drive"]);
+        // another build or driver: nothing of it is made
+        assert!(read("build 1, driver 2").of.is_empty());
+        let _ = std::fs::remove_file(&f);
     }
 }

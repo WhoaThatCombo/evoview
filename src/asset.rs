@@ -489,3 +489,28 @@ impl Car {
         self.slice(Some(t.data))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_read_when_asked_for() {
+        let mut b = Blob::default();
+        let here = b.add(&[1, 2, 3, 4, 5]);
+        let there = later(3, std::sync::Arc::new(|| vec![7, 8, 9]));
+        assert!(is_later(there[0]) && !is_later(here[0]));
+        assert_eq!(&b.bytes(there[0], there[1])[..], [7, 8, 9]);
+        // (not freed with the loose pieces: it can be asked for again)
+        b.free(there[0]);
+        assert_eq!((&b.bytes(there[0], there[1])[..], &b.bytes(here[0], here[1])[..]), (&[7u8, 8, 9][..], &[1u8, 2, 3, 4, 5][..]));
+    }
+
+    #[test]
+    fn floats_wherever_they_lie() {
+        let v: Vec<u8> = [0.0f32, 1.5, -2.0, 1e9].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let mut odd = vec![0u8];
+        odd.extend(&v);
+        assert_eq!((&as_floats(&v)[..], &as_floats(&odd[1..])[..]), (&[0.0f32, 1.5, -2.0, 1e9][..], &[0.0f32, 1.5, -2.0, 1e9][..]));
+    }
+}

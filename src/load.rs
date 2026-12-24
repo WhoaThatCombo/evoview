@@ -3038,7 +3038,7 @@ fn material_texture_keys(vfs: &mut Vfs, paths: &[String]) -> Vec<String> {
             if let Some(found) = vfs.find(reference, Some(&near)) {
                 if vfs.lazy {
                     let track = !vfs.src_prefix.is_empty();
-                    if drawn_slot(slot, track) {
+                    if drawn_slot(slot, track) && !switched_off(&m.params, slot) {
                         vfs.drawn.insert(found.clone());
                     } else if track && slot.ends_with("_RoughnessMap") {
                         vfs.meant.insert(found.clone());
@@ -3056,6 +3056,16 @@ fn material_texture_keys(vfs: &mut Vfs, paths: &[String]) -> Vec<String> {
 /// a name missing here costs time and no picture (EVOVIEW_BOOT_LOG names it).
 fn drawn_slot(slot: &str, track: bool) -> bool {
     DRAWN_SLOTS.binary_search(&slot).is_ok() && !(track && CAR_SLOTS.contains(&slot))
+}
+
+/// Does the material say that it does without this map (Red_HasNormalMap 0)
+/// or its layer (Red_Enable 0)?
+fn switched_off(params: &HashMap<String, f32>, slot: &str) -> bool {
+    let off = |name: &str| params.get(name) == Some(&0.0);
+    match slot.split_once('_') {
+        Some((layer @ ("Base" | "Red" | "Green" | "Blue"), map)) => off(&format!("{layer}_Has{map}")) || layer != "Base" && off(&format!("{layer}_Enable")),
+        _ => off(&format!("Has{slot}")),
+    }
 }
 
 /// Those of them only a car's materials draw.
@@ -3298,7 +3308,8 @@ pub fn load_track_dir_opts(
 }
 
 struct SceneInst {
-    path: String,
+    /// (shared by the placements of one set: a million on the free roam map)
+    path: std::sync::Arc<str>,
     pos: [f32; 3],
     euler: [f32; 3],
     scale: [f32; 3],
@@ -3478,7 +3489,7 @@ fn collision_meshes(vfs: &Vfs, colliders: &[(SceneInst, String, bool)], wall_ins
     let (mut paths, mut keys) = (Vec::new(), Vec::new());
     // (placements of one mesh come in runs)
     let mut last = "";
-    for path in colliders.iter().map(|c| c.0.path.as_str()).chain(wall_insts.iter().map(|w| w.0.path.as_str())) {
+    for path in colliders.iter().map(|c| &*c.0.path).chain(wall_insts.iter().map(|w| &*w.0.path)) {
         if path == last {
             continue;
         }
@@ -3552,7 +3563,7 @@ fn build_collision(blob: &crate::asset::Blob, geo: &HashMap<String, Geo>, collid
                 c.tri_surf.push(si);
             }
         }
-        tri_src.push((tri0, c.tris.len(), if *hidden { format!("{} [physics only]", inst.path) } else { inst.path.clone() }));
+        tri_src.push((tri0, c.tris.len(), if *hidden { format!("{} [physics only]", inst.path) } else { inst.path.to_string() }));
     }
     // EVOVIEW_TRI_SRC="x,z": every collider triangle over that point (XZ),
     // its height there and the mesh it came from
@@ -3737,7 +3748,7 @@ fn build_collision(blob: &crate::asset::Blob, geo: &HashMap<String, Geo>, collid
 
 /// A scene node's transform as a matrix (inst_matrix's convention).
 pub fn trs(pos: [f32; 3], euler: [f32; 3], scale: [f32; 3]) -> glam::Mat4 {
-    glam::Mat4::from_cols_array(&inst_matrix(&SceneInst { path: String::new(), pos, euler, scale }))
+    glam::Mat4::from_cols_array(&inst_matrix(&SceneInst { path: "".into(), pos, euler, scale }))
 }
 
 /// `m` back as (pos, euler, scale) for inst_matrix: column lengths are the
@@ -4209,7 +4220,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                     // verges) get the fallback surface "" (trackdrive.rs)
                     if path.to_lowercase().ends_with(".mesh") {
                         g.colliders.push((SceneInst {
-                            path: path.replace('\\', "/"),
+                            path: path.replace('\\', "/").into(),
                             pos: xf.0,
                             euler: xf.1,
                             scale: xf.2,
@@ -4221,7 +4232,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                     }
                     if path.to_lowercase().ends_with(".mesh") {
                         g.statics.push(SceneInst {
-                            path: path.replace('\\', "/"),
+                            path: path.replace('\\', "/").into(),
                             pos: xf.0,
                             euler: xf.1,
                             scale: xf.2,
@@ -4280,7 +4291,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             for i in 0..(pe - ps) / 12 {
                                 let sc = scl_b.filter(|r| r.1 > r.0).map(|r| f3_at(&d[r.0..r.1], i)).unwrap_or([1.0; 3]);
                                 g.wall_insts.push((place(SceneInst {
-                                    path: path.replace('\\', "/"),
+                                    path: path.replace('\\', "/").into(),
                                     pos: f3_at(&d[ps..pe], i),
                                     euler: rot_b.filter(|r| r.1 > r.0).map(|r| f3_at(&d[r.0..r.1], i)).unwrap_or([0.0; 3]),
                                     scale: if sc == [0.0; 3] { [1.0; 3] } else { sc },
@@ -4305,7 +4316,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                         println!("NODESET {path} n={n} node t=({:.1},{:.1},{:.1}) s=({:.2},{:.2},{:.2}) r={:.3?} parent_t=({:.1},{:.1},{:.1}) first=({:.1},{:.1},{:.1})",
                                  tr.x, tr.y, tr.z, s.x, s.y, s.z, r, parent.w_axis.x, parent.w_axis.y, parent.w_axis.z, first[0], first[1], first[2]);
                     }
-                    let path = path.replace('\\', "/");
+                    let path: std::sync::Arc<str> = path.replace('\\', "/").into();
                     for i in 0..n {
                         let mut inst = SceneInst {
                             path: path.clone(),
@@ -4709,14 +4720,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         let mut placed: std::collections::HashMap<String, String> = Default::default();
                         let mut last = "";
                         for i in &insts {
-                            if i.path != last {
+                            if *i.path != *last {
                                 last = &i.path;
                                 placed.entry(last.to_lowercase().replace('\\', "/")).or_insert_with(|| last.to_string());
                             }
                         }
                         for s in &p.species {
                             let path = placed.get(&s.path).unwrap_or(&s.path).clone();
-                            insts.push(SceneInst { path, pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3] });
+                            insts.push(SceneInst { path: path.into(), pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3] });
                         }
                         t.plan = (t.drawn.is_some() && !p.species.is_empty()).then(|| std::sync::Arc::new(p));
                     }
@@ -4744,10 +4755,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     // like the last one is not looked up again)
     let mut last = "";
     for inst in statics.iter().chain(insts.iter()) {
-        if inst.path != last {
+        if *inst.path != *last {
             last = &inst.path;
             if seen_mesh.insert(inst.path.to_lowercase()) {
-                mesh_files.push(inst.path.clone());
+                mesh_files.push(inst.path.to_string());
             }
         }
     }
@@ -4815,7 +4826,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     // where each mesh file's first LOD went, for the collision
     let mut geo: HashMap<String, Geo> = HashMap::new();
     let keys: Vec<String> = todo.iter().map(|t| t.1.clone()).collect();
-    let solid: std::collections::HashSet<&str> = colliders.iter().map(|c| c.0.path.as_str()).collect();
+    let solid: std::collections::HashSet<&str> = colliders.iter().map(|c| &*c.0.path).collect();
     let files = vfs.first_lods(&keys);
     vfs.read_batch(&files, |i, b| (i, read_mesh(b)), |(at, lod)| {
         let (path, key) = (todo[at].0, &todo[at].1);
@@ -9170,6 +9181,14 @@ mod format_tests {
         let one: Vec<Vec<u8>> = keys.iter().map(|k| vfs.read(k)).collect();
         assert!(one.iter().zip(&sizes).all(|(o, n)| o.len() == *n) && one[4][300] == (300 * 7 + 4 * 31 + 1) as u8);
         assert_eq!(vfs.read_par(&keys, |b| b.to_vec()), one);
+        // the table shared by the whole archive says the same
+        let shared = super::Vfs::package_track(crate::pkg::Package::open_whole(&f).unwrap(), "t");
+        assert_eq!(shared.read_starts(&keys, 60_000), one.iter().map(|b| b[..b.len().min(60_000)].to_vec()).collect::<Vec<_>>());
+        for v in [&vfs, &shared, &shared.again()] {
+            assert_eq!(v.own_keys("mesh"), ["f0", "f3", "f4", "f6", "f7"].map(|n| format!("content/tracks/t/{n}.mesh")));
+            assert_eq!(v.list("", "texturemips").len(), 3);
+            assert_eq!(v.find("f4.mesh", None).as_deref(), Some("content/tracks/t/f4.mesh"));
+        }
         let files: Vec<(&str, usize, usize)> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i * 5, 60_000 + i)).collect();
         let parts: Vec<Vec<(usize, usize)>> = (0..sizes.len()).map(|i| if i == 5 { vec![(10, 20), (50_000, 50_100)] } else { Vec::new() }).collect();
         for parts in [&[][..], &parts] {
@@ -9187,6 +9206,17 @@ mod format_tests {
             assert_eq!(n, keys.len());
         }
         let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn which_slots_are_drawn() {
+        assert!(super::DRAWN_SLOTS.windows(2).all(|w| w[0] < w[1]), "looked up by halving");
+        assert!(super::drawn_slot("Red_RoughnessMap", false) && !super::drawn_slot("Red_RoughnessMap", true) && !super::drawn_slot("Damage_Map", false));
+        let p: std::collections::HashMap<String, f32> = [("Base_HasNormalMap", 0.0), ("Red_Enable", 0.0), ("Green_Enable", 1.0), ("HasOpacityMap", 0.0), ("Base_Enable", 0.0)]
+            .map(|(k, v)| (k.to_string(), v)).into();
+        let off = |s: &str| super::switched_off(&p, s);
+        assert!(off("Base_NormalMap") && off("Red_BaseColorMap") && off("OpacityMap"));
+        assert!(!off("Base_BaseColorMap") && !off("Green_NormalMap") && !off("txDiffuse"));
     }
 
     /// A texture read without its skipped levels and without the padding of
@@ -9218,6 +9248,10 @@ mod format_tests {
                     }
                     let (a, b) = (super::read_texture_lod(&hdr, &raw, skip).unwrap(), super::read_texture_tail(&hdr, &some, base, skip).unwrap());
                     assert!(!parts.is_empty() && a.data == b.data && a.levels.len() == b.levels.len() && a.width == b.width, "{kind} {w}x{h} skip {skip}");
+                    // ... and its header says all but the pixels
+                    let h = super::read_texture_head(&hdr, raw.len(), skip).unwrap();
+                    let of = |t: &super::Tex| (t.format.clone(), t.srgb, t.width, t.height, t.levels.iter().map(|l| (l.width, l.height, l.bytes)).collect::<Vec<_>>());
+                    assert!(h.data.is_empty() && of(&h) == of(&a) && a.data.len() as u64 == a.levels.iter().map(|l| l.bytes).sum::<u64>());
                 }
             }
         }

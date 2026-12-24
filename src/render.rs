@@ -3571,7 +3571,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let dbg_tyres: Vec<(String, Vec<f32>, Vec<f32>, Vec<f32>)> = if crate::envc::var_os("EVOVIEW_RENDER_WHEEL_LOG").is_some() {
         car.meshes.iter().filter(|m| m.name.starts_with("tyre_")).map(|m| (m.name.clone(), car.floats(m.positions), car.floats(m.bone_idx), car.floats(m.bone_wgt))).collect()
     } else { Vec::new() };
-    crate::material::slot_report(&car);
+    crate::material::slot_report(&car, &materials.textures);
     drop(car);
     crate::asset::forget_later();
     materials.textures.drop_waiting();
