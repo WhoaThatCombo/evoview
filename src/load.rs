@@ -2991,6 +2991,10 @@ pub fn borrow_sky(pkg: &Path, env: &mut crate::track::TrackEnv, textures: &mut V
 /// `track` is a folder id inside `pkg`, or a path to a loose imported track
 /// folder (then `pkg`, the game's content.kspkg, backs it for shared assets).
 pub fn load_track_any(pkg: &Path, track: &str, base: Option<&Path>) -> Result<Loaded, String> {
+    // a map being made from nothing (src/edit)
+    if track == crate::edit::open::NEW {
+        return crate::edit::open::empty_track(pkg);
+    }
     // ac1: an AC1 track folder [/layout], drawn from its kn5s (src/ac1)
     if let Some((folder, layout)) = crate::ac1::parse(track) {
         return crate::ac1::track::load(&folder, layout.as_deref(), Some(pkg));

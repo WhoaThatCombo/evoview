@@ -2138,6 +2138,8 @@ pub struct ViewOpts {
     pub ai_slots: Vec<crate::replayscene::Slot>,
     /// EVOVIEW_MP: online (mp.rs); the race's cars are the other players
     pub mp: Option<crate::mp::Mp>,
+    /// `--edit`: the track editor over the drive (src/edit)
+    pub edit: Option<Box<crate::edit::view::Editor>>,
 }
 
 impl Default for ViewOpts {
@@ -2165,6 +2167,7 @@ impl Default for ViewOpts {
             race: None,
             ai_slots: Vec::new(),
             mp: None,
+            edit: None,
         }
     }
 }
@@ -3449,6 +3452,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     }
     // by mesh index: a traffic mesh (it moves, so it casts only into the
     // shadow maps redrawn every frame, never into the cached scenery)
+    // the track editor (src/edit) sits on the drive from here on
+    if let Some(ed) = opts.edit.as_mut() {
+        ed.start(&device, &queue, config.format, car.track_env.as_deref(), opts.track_drive.as_mut());
+    }
     let mut is_traffic = vec![false; meshes.len()];
     for &(_, _, gi) in &traffic_gi {
         is_traffic[gi] = true;
@@ -3541,6 +3548,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         .run(move |event, elwt| {
             elwt.set_control_flow(winit::event_loop::ControlFlow::Poll);
             match event {
+                // while a map is edited the mouse and the keys are the editor's
+                Event::WindowEvent { ref event, .. } if opts.edit.as_mut().map_or(false, |ed| ed.event(event)) => {}
                 Event::WindowEvent { event, .. } => match event {
                     WindowEvent::CloseRequested => elwt.exit(),
                     // ⚠ focus lost / window hidden: no force left latched on
@@ -4425,6 +4434,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                             None => cam.zoom(y),
                         }
+                    }
+                    // nothing moves on the map: the picture stays as it is
+                    WindowEvent::RedrawRequested if opts.edit.as_ref().map_or(false, |ed| ed.idle()) => {
+                        std::thread::sleep(std::time::Duration::from_millis(12));
                     }
                     WindowEvent::RedrawRequested => {
                         let _frame_t = crate::bench::cpu("redraw total");
@@ -5848,6 +5861,26 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 l.log(dt, &cam_name(cam_sel), td.speed_kmh(), drawn, view_proj, eye);
                             }
                         }
+                        // the track editor: its camera, or the car it has just let go
+                        if let Some(ed) = opts.edit.as_mut() {
+                            let f = ed.frame(&device, dt, (config.width, config.height), opts.track_drive.as_mut());
+                            if let Some((vp, e)) = f.view {
+                                (view_proj, eye) = (vp, e);
+                                INTERIOR.store(false, std::sync::atomic::Ordering::Relaxed);
+                                DASH_LIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                                hud_off = true;
+                            }
+                            if f.drive {
+                                (follow, hud_off) = (crate::camera::Follow::Chase, false);
+                            }
+                            if f.shadows {
+                                (shadow_drawn, mid_drawn, shadow_cache_vp) = (None, None, None);
+                                far_map.redraw();
+                            }
+                            if f.quit {
+                                elwt.exit();
+                            }
+                        }
                         // the driven car's sound, from this frame's physics and camera
                         if car_snd_job.as_ref().map_or(false, |j| j.is_finished()) {
                             match car_snd_job.take().map(|j| j.join()) {
@@ -5891,6 +5924,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 s.update_ai(&r.sound_cars(), f.cam_pos, dt);
                             }
                             let _t = crate::bench::cpu("car sound");
+                            // (still while its map is edited)
+                            if let Some(ed) = opts.edit.as_ref() {
+                                s.muted = !ed.driving || std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--edit-script");
+                            }
                             s.contacts_from(td);
                             s.reflections_from(td);
                             let g = car_gfx.as_ref();
@@ -7951,6 +7988,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // the replay HUD over the finished frame: drawn in the
                         // main pass it was jittered, fogged and sharpened
                         hud.overlay(&mut enc, &view, hud_n);
+                        if let Some(ed) = opts.edit.as_mut() {
+                            ed.draw(&device, &queue, &mut enc, &view, (samples == 1).then_some(&targets.depth));
+                        }
                         if let Some(b) = bench.as_mut() {
                             b.end(&mut enc, &device, target);
                         }
@@ -7967,6 +8007,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 }
                             }
                         };
+                        if let Some(ed) = opts.edit.as_mut() {
+                            ed.after(&device, &queue, target);
+                        }
                         if let Some(p) = post.as_ref() {
                             p.after_submit();
                             // (exact: the exposure's readback a fixed number of

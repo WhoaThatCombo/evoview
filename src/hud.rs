@@ -61,6 +61,8 @@ pub struct Hud {
 pub enum Weight {
     Regular,
     Semibold,
+    /// pictures: Windows' own Segoe MDL2 Assets (nothing without it)
+    Icon,
 }
 
 /// A rasterised glyph: atlas rect (u0 v0 u1 v1) and its pixel box from the
@@ -260,7 +262,11 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
                 ab_glyph::FontVec::try_from_vec(b).ok()
             })
             .collect();
-        let fonts = if fonts.len() == 2 { fonts } else { Vec::new() };
+        let mut fonts = if fonts.len() == 2 { fonts } else { Vec::new() };
+        if fonts.len() == 2 {
+            fonts.extend(std::fs::read(std::path::Path::new(&dir).join("Fonts").join("segmdl2.ttf")).ok()
+                .and_then(|b| ab_glyph::FontVec::try_from_vec(b).ok()));
+        }
         let mut cpu = vec![0u8; (ATLAS * ATLAS) as usize];
         disc(&mut cpu);
         let capacity = 8192;
@@ -406,6 +412,9 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
     /// Returns its width (a fraction of the screen width).
     fn layout(&mut self, s: &str, x: f32, y: f32, size: f32, wt: Weight, c: Option<[f32; 4]>) -> f32 {
         use ab_glyph::{Font, ScaleFont};
+        if wt == Weight::Icon && self.fonts.len() < 3 {
+            return 0.0;
+        }
         if self.fonts.is_empty() {
             // no Segoe UI: the 5x7 pixel font, its caps ~ the face's
             let h = size * 0.72;

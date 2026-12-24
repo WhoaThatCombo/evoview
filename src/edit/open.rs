@@ -1,0 +1,160 @@
+//! `evoview <content.kspkg> --edit <project folder>`: opens (or makes) a
+//! map and hands it to the drive on a track, which the editor lives in.
+//!
+//!     --edit-new <template | a track's folder>   makes the project when it is not there
+//!     --edit-name <name>       its name then (else the folder's)
+//!     --edit-script <file>     runs commands (script.rs, view.rs) unseen, then ends:
+//!                              exit code 1 when one failed; --size WxH the pictures' size
+//!     --drive-car <car>        the car Test drives
+
+use super::project::{self, State};
+use super::view::{Ask, Editor};
+use super::{base, templates, Core, ON};
+use crate::load::Loaded;
+use crate::track::TrackEnv;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+/// The track name a map from nothing is loaded under (load.rs load_track_any).
+pub const NEW: &str = "edit:new";
+
+struct Given(Box<Editor>);
+// SAFETY: made and taken on the main thread; it only passes through here
+unsafe impl Send for Given {}
+static GIVEN: Mutex<Option<Given>> = Mutex::new(None);
+
+/// The editor for render::run (main.rs drive_on_track).
+pub fn take() -> Option<Box<Editor>> {
+    GIVEN.lock().unwrap().take().map(|g| g.0)
+}
+
+fn fail(e: impl std::fmt::Display) -> ! {
+    eprintln!("edit: {e}");
+    std::process::exit(1);
+}
+
+fn make(pkg: &Path, dir: &Path, what: &str, name: &str) -> Result<Core, String> {
+    let id = project::clean_id(&dir.file_name().map_or("my_map".into(), |n| n.to_string_lossy().into_owned()));
+    let known = |t: &str| templates::TEMPLATES.iter().any(|k| k.0 == t) || t == "new";
+    let mut c = if known(what) {
+        templates::make(what, dir.to_path_buf(), &id, name)?
+    } else {
+        if crate::laps::Src::open(pkg, what).is_none() {
+            return Err(format!("{what:?} is neither a template ({}) nor an installed track", templates::TEMPLATES.iter().map(|t| t.0).collect::<Vec<_>>().join(", ")));
+        }
+        Core::new(dir.to_path_buf(), State::blank(&id, name, Some(what)))
+    };
+    c.save()?;
+    println!("edit: made {} from {what}", dir.display());
+    Ok(c)
+}
+
+pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str) -> Option<String>) {
+    let dir = PathBuf::from(dir);
+    // (map.json itself may be named)
+    let dir = if dir.is_file() { dir.parent().map(|p| p.to_path_buf()).unwrap_or(dir) } else { dir };
+    let mut core = if dir.join("map.json").is_file() {
+        match project::load(&dir) {
+            Ok(s) => Core::new(dir.clone(), s),
+            Err(e) => fail(e),
+        }
+    } else {
+        let what = flag("--edit-new").filter(|w| !w.starts_with("--")).unwrap_or_else(|| fail(format!("there is no map in {} (--edit-new new makes one)", dir.display())));
+        let name = flag("--edit-name").unwrap_or_else(|| {
+            let n = dir.file_name().map_or("My map".into(), |n| n.to_string_lossy().replace('_', " "));
+            n[..1].to_uppercase() + &n[1..]
+        });
+        make(pkg, &dir, &what, &name).unwrap_or_else(|e| fail(e))
+    };
+    ON.store(true, Ordering::Relaxed);
+    let track = core.s.base_track().map_or(NEW.to_string(), str::to_string);
+    if track != NEW {
+        core.own = Arc::new(base::read(pkg, &track));
+        let line = crate::trackdrive::racing_line(pkg, &track);
+        if line.len() > 2 {
+            let closed = !crate::trackdrive::open_line(&line);
+            core.world.guides = vec![Arc::new(guide(&line, closed))];
+        }
+    }
+    let mut ed = Editor::new(core);
+    let scripted = flag("--edit-script").is_some();
+    if let Some(f) = flag("--edit-script") {
+        let t = std::fs::read_to_string(&f).unwrap_or_else(|e| fail(format!("{f}: {e}")));
+        ed.set_script(&t);
+    } else if project::unsaved(&dir).is_some() {
+        ed.ask = Some(Ask::Restore);
+    }
+    // a drive with nothing going on around it
+    for (k, v) in [("EVOVIEW_FREEROAM", "1"), ("EVOVIEW_RIGCAR", "1"), ("EVOVIEW_TRAFFIC", "0"), ("EVOVIEW_AI", "0")] {
+        if crate::envc::var_os(k).is_none() {
+            crate::envc::set_var(k, v);
+        }
+    }
+    let car = flag("--drive-car").unwrap_or_else(|| {
+        let have = crate::load::list_package(pkg).unwrap_or_default();
+        ["ks_mazda_mx5_na", "ks_toyota_gr86"].iter().find(|c| have.iter().any(|h| h == **c)).map(|s| s.to_string())
+            .or_else(|| have.first().cloned()).unwrap_or_else(|| "ks_mazda_mx5_na".into())
+    });
+    println!("edit: {} ({}), {} thing(s), {} road(s); Test drives {car}", ed.c.s.meta_str("name"), if track == NEW { "from nothing" } else { &track }, ed.c.s.objects.len(), ed.c.s.roads.len());
+    *GIVEN.lock().unwrap() = Some(Given(Box::new(ed)));
+    // a script is drawn unseen, as a bench is
+    let unseen = |k: &str| if scripted && k == "--bench" { Some("1000000".to_string()) } else { flag(k) };
+    crate::drive_on_track(pkg, base_pkg, &track, &car, &unseen);
+    if super::FAILED.load(Ordering::Relaxed) {
+        std::process::exit(1);
+    }
+}
+
+/// The base track's racing line as a curve things line up with.
+fn guide(line: &[glam::Vec3], closed: bool) -> super::roads::Curve {
+    let mut s = Vec::with_capacity(line.len() + 1);
+    let mut at = 0.0;
+    let n = line.len();
+    for i in 0..n {
+        let (a, b) = (line[if i > 0 { i - 1 } else if closed { n - 1 } else { 0 }], line[if i + 1 < n { i + 1 } else if closed { 0 } else { i }]);
+        let f = glam::Vec3::new(b.x - a.x, 0.0, b.z - a.z).normalize_or(glam::Vec3::Z);
+        s.push(super::roads::Sample { pos: line[i], fwd: f, right: project::right_of(f), width: 11.0, bank: 0.0, s: at, node: 0, u: 0.0 });
+        at += line[i].distance(line[(i + 1) % n]);
+    }
+    if closed {
+        s.push(super::roads::Sample { s: at, ..s[0] });
+    }
+    super::roads::Curve { len: s.last().map_or(0.0, |s| s.s), s, closed }
+}
+
+/// The world of a map from nothing: the game's sky, the map's place on
+/// earth, and its ground to stand on. The editor draws the rest.
+pub fn empty_track(pkg: &Path) -> Result<Loaded, String> {
+    let mut env = TrackEnv::default();
+    let (mut textures, mut blob) = (Vec::new(), Vec::<u8>::new());
+    crate::load::borrow_sky(pkg, &mut env, &mut textures, &mut |d| {
+        while blob.len() % 16 != 0 {
+            blob.push(0);
+        }
+        let at = blob.len() as u64;
+        blob.extend_from_slice(&d);
+        [at, d.len() as u64]
+    });
+    if let Some(g) = GIVEN.lock().unwrap().as_ref() {
+        let c = &g.0.c;
+        let f = |k: &str, d: f64| c.s.meta.get("place").and_then(|p| p.get(k)).and_then(|v| v.as_f64()).unwrap_or(d);
+        (env.lat, env.lon, env.has_geo) = (f("lat", 50.3), f("lon", 6.9), true);
+        // (its time zone goes by where it lies; Germany's in Europe)
+        env.tz = match c.s.meta.get("place").and_then(|p| p.get("country")).and_then(|v| v.as_str()).unwrap_or("DE") {
+            "IT" => 2, "BE" => 4, "ES" => 5, "FR" => 7, "NL" => 8, "GB" => 9, "HU" => 10, "AT" => 11, "AU" => 12, "ZA" => 14, "JP" => 16, "US" => 17, _ => 3,
+        };
+        crate::sky::place(env.lat, env.lon, env.tz);
+        crate::sky::activate();
+        let (col, defs) = c.world.collision(None, &[], &c.s.objects, &c.lib);
+        env.ground_y = c.world.probe(0.0, 0.0, f32::MAX).map_or(0.0, |h| h.p.y);
+        env.collision = Some(col);
+        env.surface_defs = defs;
+    }
+    // (one material nothing wears: a scene without any has no track to it)
+    env.n_materials = 1;
+    let mats = vec![crate::asset::MaterialEntry { file: "edit".into(), path: "edit".into(), ..Default::default() }];
+    let mut car = crate::asset::Car::from_parts(Vec::new(), textures, mats, blob);
+    car.track_env = Some(Box::new(env));
+    Ok(Loaded { car, skeleton: crate::load::Skeleton::build(Vec::new()), animations: Vec::new() })
+}

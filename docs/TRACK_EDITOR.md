@@ -84,6 +84,23 @@ bytes, the ground kind: 0 grass, 1 dry grass, 2 dirt, 3 gravel, 4 sand, 5 rock,
 | `parked_car` | `model` |
 | `sound` | `event`, `radius` |
 
+### Fields the editor adds
+
+All optional; what does not know them loses nothing.
+
+| where | field | meaning |
+|---|---|---|
+| junction | `through` | `[[road, point number]]`: roads that run on through the crossing, by the point of theirs that lies in it. `ends` holds only real ends (`start`, `end`) and may be empty where two roads cross |
+| prop | `float` | true: held in the air on purpose, not set on the ground |
+| any object | `from_track` | the scene entity of the base track it was made from (its name is in `removed`) |
+| tv_camera | `fixed` | true: `from` / `to` were set by hand; else the editor shares the lap out between the cameras of a set |
+| crowd | `look` | [x,y,z] the people look at |
+| top level | `sea_level` | metres: water at that height round an island |
+
+Positions may lie a little off the built ground: things within 1.5 m of it are
+set on it. The curve of a road is `curve.rs`, the same file in the editor and
+the builder. Rows of things: see `about` in library.json.
+
 ### Asset library
 
 Our own shapes, made by code in the builder (`src/map/library.rs`) so nothing is
