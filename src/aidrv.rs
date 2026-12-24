@@ -98,6 +98,10 @@ pub struct Fixes {
     /// smoothed at dt x 8 - taken here as the tyre's normalised slip, an
     /// identification not checked in the exe)
     pub gas_slip: bool,
+    /// its own gears (aigear.rs), not the car's auto-shifter
+    pub gears: bool,
+    /// the game's help for its AI's tyres (`ai_grip`)
+    pub grip: bool,
     /// EVOVIEW_AI_PAY_RADIUS: the line's own per-point radius (payload f2,
     /// capped at 9999 m) instead of the three-point circle, as the
     /// 20261209 reference lap FUN_1426748a0 builds its corner speeds
@@ -171,6 +175,8 @@ pub fn fixes() -> Fixes {
             raw_line: on("EVOVIEW_AI_RAW_LINE", true),
             gas_gain: on("EVOVIEW_AI_GAS_GAIN", true),
             gas_slip: on("EVOVIEW_AI_GAS_SLIP", false),
+            gears: on("EVOVIEW_AI_GEARS", true),
+            grip: on("EVOVIEW_AI_GRIP", true),
             pay_radius: on("EVOVIEW_AI_PAY_RADIUS", false),
             slip_cap: on("EVOVIEW_AI_SLIP_CAP", true),
             yaw: on("EVOVIEW_AI_YAW", true),
@@ -382,6 +388,25 @@ impl BrakeLimit {
     }
 }
 
+/// The most of `ai_grip`: 1 + the settings' 0.2 (G+0x78); the car's own
+/// ultra_grip (.aicardata f6) if it is less - none has one, and then it is 1.3.
+pub const AI_GRIP: f32 = 1.2;
+
+/// The end of FUN_1424d06a0 (0x1424d2cfe..0x1424d2eb0): what the game's AI has
+/// its tyres' sideways force multiplied by. All of it on the brakes and at or
+/// over the target speed, half with less than three wheels `on` the ground;
+/// 1.001 below the target and in the first 5 s of a race - which still takes the
+/// slide's loss of grip away (over 1: SCTM p[11]).
+pub fn ai_grip(v: f32, target: f32, braking: bool, on: usize, start: bool) -> f32 {
+    if start || v < target && !braking {
+        1.001
+    } else if on < 3 {
+        (AI_GRIP + 1.0) * 0.5
+    } else {
+        AI_GRIP
+    }
+}
+
 /// FUN_1424cc2a0: the steering's yaw-rate term, a fraction of the lock (+
 /// toward `lat` > 0). `v` the speed (m/s), `lat` / `d2` the look-ahead
 /// point's offset across the velocity from the axles' midpoint and its
@@ -537,7 +562,7 @@ impl CarAi {
         }
         let mut c = CarAi::own(pkg, car)?;
         if !crate::envc::var("EVOVIEW_AI_MEASURE").is_ok_and(|v| v == "0") {
-            c.held = crate::ac1::ai::measured(pkg, car).map(Box::new);
+            c.held = crate::ac1::ai::measured(pkg, car, if fixes().grip { AI_GRIP } else { 1.0 }).map(Box::new);
         }
         let plan = |f: &dyn Fn(f32) -> f32| [80.0f32, 140.0, 200.0, 260.0].map(|v| format!("{:.2}", f(v / 3.6))).join(" / ");
         println!("ai: {car}: at 80 / 140 / 200 / 260 km/h it plans to corner at {} g and to brake at {} g", plan(&|v| c.lat_g(v) * c.tyres_hint), plan(&|v| c.plan_decel(v, 1.0, 1.0, f32::INFINITY) / G));
@@ -764,6 +789,8 @@ pub struct GameAi {
     jump: (f32, f32),
     /// a race start under way, and the grid gas' sum (`Fixes::launch`)
     launch: Option<crate::ailaunch::Launch>,
+    /// its changes down in the braking under way (`Fixes::gears`)
+    down: crate::aigear::Down,
     grid_i: f32,
     /// the driven tyres' smoothed slip, 1 the peak (+0xf50)
     nd_d: [f32; 4],
@@ -816,7 +843,7 @@ impl GameAi {
             }
             println!("ai: a road {:.1} m wide: {:.0} % of the pace a slide holds", pay.width(), k * 100.0);
         }
-        GameAi { car, pay, s: Vec::new(), len: 0.0, metre: Vec::new(), i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO, lat: 0.0, cap: f32::INFINITY, ahead: None, gates: Vec::new(), plan: Default::default(), jump: (0.0, 0.0), launch: None, grid_i: 0.0, nd_d: [0.0; 4], reach: 300.0, slide, brk: BrakeLimit::default(), pedal: 0.0 }
+        GameAi { car, pay, s: Vec::new(), len: 0.0, metre: Vec::new(), i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO, lat: 0.0, cap: f32::INFINITY, ahead: None, gates: Vec::new(), plan: Default::default(), jump: (0.0, 0.0), launch: None, down: crate::aigear::Down::OFF, grid_i: 0.0, nd_d: [0.0; 4], reach: 300.0, slide, brk: BrakeLimit::default(), pedal: 0.0 }
     }
 
     fn trace_open() -> Option<std::io::BufWriter<std::fs::File>> {
@@ -1359,6 +1386,10 @@ impl GameAi {
         if self.trace.is_some() {
             self.trace_row(td, line, d0, v, vt, bt, brake, gas, st, l_ts, dt);
         }
+        let on = td.rig.as_ref().map_or(0, |(rc, _)| rc.c.iter().filter(|c| c.fz > 0.0).count());
+        let ai_grip = if fixes().grip { ai_grip(v, vt, brake > 0.0, on, self.launch.is_some()) } else { 0.0 };
+        let to = bt.map(|b| (b.0, b.1)).or((brake > 0.0).then_some((v, 0.0)));
+        let ai_gear = td.rig.as_ref().filter(|_| fixes().gears).and_then(|(rc, _)| rc.ai_gear(to, &mut self.down, dt));
         crate::trackdrive::Controls {
             throttle: gas,
             brake,
@@ -1367,6 +1398,8 @@ impl GameAi {
             launch: clutch,
             analog: td.rig.is_some(),
             auto_box: true,
+            ai_gear,
+            ai_grip,
             ..Default::default()
         }
     }
@@ -1616,6 +1649,16 @@ mod aidrvxc;
 #[cfg(test)]
 mod seg_tests {
     use super::*;
+
+    #[test]
+    fn the_ais_grip() {
+        // speeding up, in a corner, on the brakes, two wheels up, off the grid
+        assert_eq!(ai_grip(30.0, 40.0, false, 4, false), 1.001);
+        assert_eq!(ai_grip(40.0, 40.0, false, 4, false), 1.2);
+        assert_eq!(ai_grip(30.0, 40.0, true, 3, false), 1.2);
+        assert!((ai_grip(40.0, 40.0, false, 2, false) - 1.1).abs() < 1e-6);
+        assert_eq!(ai_grip(40.0, 30.0, true, 4, true), 1.001);
+    }
 
     /// The metre index finds what the search over the whole line did, on
     /// points, between them, on two points in one place and at the ends.

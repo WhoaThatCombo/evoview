@@ -36,12 +36,25 @@ pub struct Entry {
     pub plain: bool,
 }
 
+/// Where the entries of an archive laid over this one (`lay_over`) begin: its
+/// n-th byte is at LAID + n. Far past the end of any file.
+const LAID: u64 = 1 << 52;
+
+/// EVOVIEW_MOD_PKG=<file.kspkg>: a car's package laid over the game's, read
+/// where it is - to drive a mod car that is not installed, as `--drive-car <its id>`.
+fn lay_over() -> Option<&'static Path> {
+    static P: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    P.get_or_init(|| crate::envc::var_os("EVOVIEW_MOD_PKG").filter(|p| !p.is_empty()).map(Into::into)).as_deref()
+}
+
 /// An archive's open file, one handle a thread: Windows does the reads of
 /// one handle one after the other, however many threads ask.
 struct Handles {
     path: std::path::PathBuf,
     first: File,
     more: [std::sync::OnceLock<Option<File>>; 15],
+    /// the archive laid over it
+    over: Option<std::sync::Arc<Handles>>,
 }
 
 fn stamp_of(f: &File) -> Option<(u64, std::time::SystemTime)> {
@@ -51,7 +64,15 @@ fn stamp_of(f: &File) -> Option<(u64, std::time::SystemTime)> {
 
 impl Handles {
     fn new(path: &Path, first: File) -> std::sync::Arc<Handles> {
-        std::sync::Arc::new(Handles { path: path.to_path_buf(), first, more: Default::default() })
+        std::sync::Arc::new(Handles { path: path.to_path_buf(), first, more: Default::default(), over: None })
+    }
+
+    /// Fill `buf` from `offset` of this archive, or of the one laid over it.
+    fn fill(&self, buf: &mut [u8], offset: u64) -> bool {
+        match &self.over {
+            Some(o) if offset >= LAID => read_at(o.mine(), buf, offset - LAID),
+            _ => read_at(self.mine(), buf, offset),
+        }
     }
 
     /// This thread's.
@@ -96,7 +117,7 @@ impl PlainSlice {
             return None;
         }
         let mut v = vec![0u8; len];
-        read_at(self.file.mine(), &mut v, self.offset + start).then_some(v)
+        self.file.fill(&mut v, self.offset + start).then_some(v)
     }
 }
 
@@ -156,6 +177,13 @@ impl Package {
     /// An archive's table (64 MB, ~100k entries) is read once a run: a drive
     /// opens the game's package some forty times, each for a few files.
     pub fn open_filtered(path: &Path, prefixes: &[&str]) -> Result<Self, String> {
+        let over = lay_over().filter(|o| *o != path && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("content.kspkg")));
+        Self::open_laid(path, prefixes, over)
+    }
+
+    /// `open_filtered`, with the entries of the archive `over` before its own.
+    fn open_laid(path: &Path, prefixes: &[&str], over: Option<&Path>) -> Result<Self, String> {
+        let over = over.map(|o| Self::open_laid(o, prefixes, None)).transpose()?;
         crate::perf::time("archive index", || {
             let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let index = index_of(path, &file)?;
@@ -168,7 +196,12 @@ impl Package {
                 let from = index.partition_point(|e| e.0.as_str() < q.as_str());
                 by_path.extend(index[from..].iter().take_while(|e| e.0.starts_with(&q)).cloned());
             }
-            Ok(Package { file: Handles::new(path, file), by_path })
+            let mut file = Handles::new(path, file);
+            if let (Some(o), Some(h)) = (over, std::sync::Arc::get_mut(&mut file)) {
+                by_path.extend(o.by_path.into_iter().map(|(k, e)| (k, Entry { offset: LAID + e.offset, ..e })));
+                h.over = Some(o.file);
+            }
+            Ok(Package { file, by_path })
         })
     }
 }
@@ -290,7 +323,7 @@ impl Package {
     pub fn read(&self, e: Entry) -> Vec<u8> {
         let mut v = vec![0u8; e.size as usize];
         let t = std::time::Instant::now();
-        if !read_at(self.file.mine(), &mut v, e.offset) {
+        if !self.file.fill(&mut v, e.offset) {
             return Vec::new();
         }
         crate::perf::add("pkg io", t.elapsed().as_secs_f64());
@@ -309,7 +342,7 @@ impl Package {
     pub fn read_run(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
         let mut v = vec![0u8; len];
         let t = std::time::Instant::now();
-        if !read_at(self.file.mine(), &mut v, offset) {
+        if !self.file.fill(&mut v, offset) {
             return None;
         }
         crate::perf::add("pkg io", t.elapsed().as_secs_f64());
@@ -325,7 +358,7 @@ impl Package {
         let t = std::time::Instant::now();
         let mut n = 0;
         for &(a, b) in parts {
-            if !read_at(self.file.mine(), v.get_mut(a..b)?, offset + a as u64) {
+            if !self.file.fill(v.get_mut(a..b)?, offset + a as u64) {
                 return None;
             }
             n += b - a;
@@ -360,7 +393,7 @@ impl Package {
         }
         let mut v = vec![0u8; e.size as usize];
         let t = std::time::Instant::now();
-        if !read_at(self.file.mine(), &mut v[start..], e.offset + start as u64) {
+        if !self.file.fill(&mut v[start..], e.offset + start as u64) {
             return Vec::new();
         }
         crate::perf::add("pkg io", t.elapsed().as_secs_f64());
@@ -440,7 +473,16 @@ mod tests {
         other.insert(0, 0);
         std::fs::write(&f, other).unwrap();
         assert_eq!(keys(&super::Package::open(&f).unwrap()), [("content\\n\\new.x".to_string(), 10)]);
-        let _ = std::fs::remove_file(&f);
+        // another laid over it: its files are read from it and win
+        let g = f.with_extension("over.kspkg");
+        let mut mine = make(&["content\\n\\own.texturemips", "content\\n\\new.x"]);
+        mine[..64].fill(7);
+        std::fs::write(&g, mine).unwrap();
+        let p = super::Package::open_laid(&f, &["content\\n\\"], Some(&g)).unwrap();
+        assert_eq!(keys(&p), [("content\\n\\new.x".to_string(), 11), ("content\\n\\own.texturemips".into(), 10)]);
+        assert_eq!(p.read(p.by_path["content\\n\\own.texturemips"]), [7; 10]);
+        drop(p);
+        let _ = (std::fs::remove_file(&f), std::fs::remove_file(&g));
     }
 
     #[test]

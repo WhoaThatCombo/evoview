@@ -56,8 +56,11 @@ fn hints_sliding(loose: bool) -> CarAi {
 
 /// What one of the game's own cars holds here, for the AI to plan on no more:
 /// the SF-25's .aicardata brakes at 6 to 8 g, the G 63's corners at 1.09.
-pub fn measured(pkg: &std::path::Path, car: &str) -> Option<CarAi> {
-    let (held, mass, brakes, aero) = super::sweep::holds_evo(pkg, car)?;
+/// `grip`: what its tyres get more in a corner (aidrv::ai_grip).
+pub fn measured(pkg: &std::path::Path, car: &str, grip: f32) -> Option<CarAi> {
+    let (mut held, mass, brakes, aero) = super::sweep::holds_evo(pkg, car)?;
+    held[0] *= grip;
+    held[1] *= grip;
     Some(hints(mass, brakes, aero, held))
 }
 

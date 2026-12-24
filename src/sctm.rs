@@ -314,11 +314,14 @@ pub struct Input {
     /// - 1/3), 1 even .. 2 all on one. The peaks and the slip stiffness are
     /// read at fz x this.
     pub conc: f32,
+    /// p[11], a car of the game's AI (tyre+0x880 over 1, `RigCar::ai_grip`):
+    /// no fall-off with the slip's speed, no carcass term in the stiffness
+    pub ai: bool,
 }
 
 impl Default for Input {
     fn default() -> Self {
-        Input { fz: 0.0, alpha: 0.0, sr: 0.0, camber: 0.0, speed: 0.0, grip: 1.0, temp: f32::NAN, core_temp: f32::NAN, trail_base: f32::NAN, wear: 0.0, wet: 0.0, grain: 0.0, pressure: 0.0, conc: 1.0 }
+        Input { fz: 0.0, alpha: 0.0, sr: 0.0, camber: 0.0, speed: 0.0, grip: 1.0, temp: f32::NAN, core_temp: f32::NAN, trail_base: f32::NAN, wear: 0.0, wet: 0.0, grain: 0.0, pressure: 0.0, conc: 1.0, ai: false }
     }
 }
 
@@ -568,8 +571,10 @@ impl Sctm {
         let t = |f: &Falloff| if i.temp.is_nan() { f.t_ref } else { i.temp };
         // the peaks the slip stiffness is taken at: before the falloff
         let (mut dy_s, mut dx_s) = (dy, dx);
-        dy = self.falloff_y.apply(v_slip, dy, t(&self.falloff_y));
-        dx = self.falloff_x.apply(v_slip, dx, t(&self.falloff_x));
+        if !i.ai {
+            dy = self.falloff_y.apply(v_slip, dy, t(&self.falloff_y));
+            dx = self.falloff_x.apply(v_slip, dx, t(&self.falloff_x));
+        }
         // standing water (fn 0x142297850, when p[12] > 0): the tread clears
         // grooveFactor of it, less with slip; what it leaves costs WET_K per
         // m/s of patch speed - a slick on a fully wet track has nothing left
@@ -587,7 +592,7 @@ impl Sctm {
         let pk = (1.0 + self.pressure_gain * i.pressure).max(0.1);
         // the carcass temperature's stiffness term (p[15] core T,
         // exp((1 - T / TrefFrictionLimitAngle) x frictionLimitAngleTSensitivity))
-        let st = if self.fla_t_ref != 0.0 && !i.core_temp.is_nan() && !sctm_dbg().2 {
+        let st = if self.fla_t_ref != 0.0 && !i.ai && !i.core_temp.is_nan() && !sctm_dbg().2 {
             ((1.0 - i.core_temp / self.fla_t_ref) * self.fla_t_sens).exp()
         } else {
             1.0
@@ -725,6 +730,19 @@ pub(crate) mod tests {
         let peak = t.solve(&Input { fz: 4000.0, alpha: 10f32.to_radians(), ..Default::default() }).fy;
         let deep = t.solve(&Input { fz: 4000.0, alpha: 60f32.to_radians(), ..Default::default() }).fy;
         assert!(deep < 0.9 * peak && deep > 0.6 * peak, "{peak} {deep}");
+    }
+
+    /// A car of the game's AI keeps its grip in a slide.
+    #[test]
+    fn the_ais_tyre_does_not_fall_off() {
+        let f = Falloff { mu0t: 0.6, sens: 0.2, t_sens: 0.4, t_ref: 70.0, ref_speed: 2.0 };
+        let t = Sctm { falloff_y: f, falloff_x: f, ..tyre() };
+        let i = Input { fz: 4000.0, alpha: 0.6, speed: 40.0, ..Default::default() };
+        let (me, ai) = (t.solve(&i).fy.abs(), t.solve(&Input { ai: true, ..i }).fy.abs());
+        assert!(ai > 1.05 * me && (ai - t.d_y(4000.0) * 4000.0).abs() < 0.02 * ai, "{me} {ai}");
+        // (with little slip there is nothing to lose)
+        let i = Input { alpha: 0.02, speed: 5.0, ..i };
+        assert!((t.solve(&i).fy / t.solve(&Input { ai: true, ..i }).fy - 1.0).abs() < 0.02);
     }
 
     #[test]

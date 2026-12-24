@@ -207,7 +207,7 @@ the pit limiter (gas 0, brake 0.25), per-wheel brake multipliers.
 
 ### Gears ([FUN_142277740])
 
-G+9 = 1: the car's own EVO autoshifter (car+0x7990 = 1, FUN_142405a30) -
+(20260907; 20261209: "The gears" below.) G+9 = 1: the car's own EVO autoshifter (car+0x7990 = 1, FUN_142405a30) -
 every car but the F2004 (+0xdc8). Stances 0 / 1 / 2 never shift. The
 manual path (unused with the autoshifter): upshift at +0xb48 (limiter x
 0.9 or AiGears.upshift_rpm), down at +0xb4c %.
@@ -562,6 +562,95 @@ Over 16 of them everything but the plan: 469, with it 379.
   T-180s are forcedOn and start on the car's own auto-clutch, as recorded.
 - Not ported: the drivers' reaction to the lights (FUN_1424ce690: a random time
   between 0.5 - 0.45 and 1.3 - skill seconds; evoview's go together).
+
+## The gears (2026-12-23, src/aigear.rs, EVOVIEW_AI_GEARS)
+
+"Every car but the F2004 on its own auto-shifter" was September's. In 20261209
+the driver (FUN_1424d3c90) asks FUN_1424d7120 first, and with a race plan that
+one always answers: it switches the car's auto-shifter (car+0x7560) off and takes
+the gear of the plan's station it is at (+0x78 of its 0x7c bytes, FUN_142732670).
+
+- The plan's table of the drivetrain (session record +0x940, FUN_142701df0,
+  renewed every 0.1 s): the ratios, the turning inertia as mass in each gear, the
+  torque at full gas in 64 steps (with the boost), drag and rolling, the limit =
+  **0.99 x the limiter** (+0x78), a change's time up and down (+0x194 / +0x198:
+  gear_up_time / gear_dn_time, 0.1 / 0.15 s without; up is averaged with the
+  changes it has seen).
+- On the gas (FUN_142740970): up when the next gear pushes harder or this one is
+  at the limit (FUN_142745e60). The driver changes when the same holds for the
+  driven wheels' speed (FUN_142745f40) and the plan's next change is up.
+- Down off the brakes: when the best gear (FUN_14272a360) is lower and
+  FUN_1427333a0 says it pays: both gears run 5 s on in steps of 0.1 s, at most
+  what the tyres take, the lower one after gear_dn_time without drive and with
+  another change up when it runs out.
+- On the brakes the plan takes the gears the corner is left in, and
+  FUN_142733730 spreads the changes: each between the place its revs come right
+  and the last that leaves gear_dn_time (x the speed the braking began at) for it
+  and the rest, at latest + (earliest - latest) x k. k = clamp01((1 - x) / 0.4)
+  (FUN_1426fa7c0), x = 0.6 + 0.4 x a smoothed figure of the driver's skill
+  (record +0x7a4, FUN_14270604c; car+0x8ba0): the best drivers change down last.
+- Recorded at Imola (opponents of strength 95 to 100): up at 0.985 to 0.99 of the
+  limiter in all ten cars; k 0.73 on the median of 40 changes down, 0.7 to 0.9 in
+  most, 0.25 to 0.7 in the 917/30 and the T-180s. evoview takes 0.75.
+- evoview's own, marked in the code: the engine's revs count as the wheels' once
+  the clutch is home (on the limiter the wheels stay a hair under 0.99 of it); no
+  change up with the wheels an eighth ahead of the road, or for the push alone
+  before the clutch is home; none back down off the brakes above 0.93 of the limit.
+- Not ported: the plan holds a gear on the limiter where a change up would not pay
+  before the next corner (the long block of FUN_142740970).
+
+## The game's help for its AI's tyres (2026-12-23, `aidrv::ai_grip`, EVOVIEW_AI_GRIP)
+
+The end of FUN_1424d06a0 (0x1424d2cfe..0x1424d2eb0) writes a number to each tyre
+of an AI's car every step (tyre+0x880, car+0x24c0 / +0x3638 / +0x47b0 / +0x5928;
+nothing else but the constructors and the driver's reset writes it):
+
+| when | the number |
+|---|---|
+| below the target speed, off the brakes | 1.001 |
+| the first 5 s of a race | 1.001 |
+| on the brakes, or at or over the target speed | min(1 + G+0x78 0.2, ultra_grip) = **1.2** |
+| the same with less than three wheels on the ground | half of the rest: 1.1 |
+
+ultra_grip is .aicardata f6 (AI +0xb34, loader FUN_1424cb710): 1.3 when absent, as
+in all 77 cars and the converted ones, 0 for -1; never under 1.001 in the end.
+
+What it does in the tyre step (FUN_14261ca80): **the sideways force x it**, not the
+one along; and over 1 (so always, for an AI) the tyre model's flag p[11] - no loss
+of grip with the slip's speed, across or along, no carcass temperature in the slip
+stiffness - and the track's dirt (tyre+0x520) left out of the grip. The aligning
+moment is the plain force's.
+
+So the game's AI corners on up to a fifth more grip than a player has, which is
+why evoview's, on a player's tyres, ran wide at the speeds .aicardata plans.
+
+## Beside the game: ten converted cars at Imola (2026-12-23)
+
+The game's own AI in ten cars converted from AC1, 40 s from the grid, read off the
+HUD; evoview's in the same packages (EVOVIEW_MOD_PKG=<file.kspkg> --drive-car
+<id>, EVOVIEW_START at the game's grid slot), lined up by the distance run. Time
+from 250 m after the start (1.1 to 1.8 km), evoview's more or less:
+
+| | auto-shifter | gears | gears and grip |
+|---|---|---|---|
+| 488 GTB | +2.1 % | +1.3 % | +1.3 % |
+| Aventador SV | +4.0 | +3.6 | +2.2 |
+| M3 E30 | +7.9 | +1.1 | +0.8 |
+| S2000 | +5.0 | +0.9 | +0.2 |
+| AE86 | +6.4 | +1.7 | +1.8 |
+| X-Bow GT4 | +2.1 | +0.2 | -1.9 |
+| TS040 | 0.0 | -1.4 | -1.4 |
+| 917/30 | -1.9 | -1.9 | -2.8 |
+| T-180 Type F | +6.3 | +2.3 | +2.4 |
+| T-180 Mach 6 | +7.8 | +3.0 | +2.8 |
+
+- Full gas in the same gear at the same speed and place, off a change: within 3 %
+  in eight cars (X-Bow 0 to 1 %), TS040 -4 % in 3rd and 4th from 150 to 195 km/h,
+  917/30 +5 % in 2nd (the boost comes up faster).
+- ⚠ Open: on the brakes the game's cars slow less for the same pedal, the more so
+  the stronger their brakes: 0.9 of evoview's in the road cars, 0.8 to 0.9 in the
+  X-Bow and the 917/30, 0.75 in the TS040. Not the tyres' temperature (tried), not
+  the pad's (the TS040 and the X-Bow have no curve).
 
 ## Racecraft: the 20261209 driver and the other cars (2026-12-15, branch parity-aipass)
 
