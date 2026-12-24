@@ -2886,9 +2886,15 @@ impl Physics {
     /// saved copy for the boost ceiling)). The power-based throttle maps
     /// (types 1 and 2) scale the driver's demand by it.
     pub fn max_power(&self) -> f32 {
-        let Some(last) = self.torque.last().map(|p| p.0) else { return 0.0 };
+        self.full_torques().iter().map(|&(r, tq)| ((r * 6.28318) / 60.0) * tq).fold(0.0, |b, p| if b < p { p } else { b })
+    }
+
+    /// The (rpm, N m) `max_power` goes through; the same function keeps the most
+    /// torque and its revs (engine+0x444, +0x44c).
+    pub fn full_torques(&self) -> Vec<(f32, f32)> {
+        let Some(last) = self.torque.last().map(|p| p.0) else { return Vec::new() };
         let mult = self.maps.first().map_or(1.0, |m| m.power_mult);
-        let (mut best, mut i) = (0.0f32, 0i32);
+        let (mut all, mut i) = (Vec::new(), 0i32);
         let mut r = 0.0f32;
         if 0.0 < last {
             loop {
@@ -2905,11 +2911,7 @@ impl Physics {
                     t1.level = 1.0;
                     boost += t1.static_boost(r, 1.0, mb, wg);
                 }
-                let tq = lut_f32(&self.torque, r) * mult * (boost + 1.0);
-                let pw = ((r * 6.28318) / 60.0) * tq;
-                if best < pw {
-                    best = pw;
-                }
+                all.push((r, lut_f32(&self.torque, r) * mult * (boost + 1.0)));
                 i += 50;
                 r = i as f32;
                 if !(r < last) {
@@ -2917,7 +2919,7 @@ impl Physics {
                 }
             }
         }
-        best
+        all
     }
 
     /// Peak of engine_torque at full throttle (diagnostic).

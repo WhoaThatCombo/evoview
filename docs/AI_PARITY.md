@@ -450,6 +450,28 @@ An acceleration-demand controller on the plan:
 - Then the 20260907 tail: gas <= clutch above 10 km/h, wheel brake
   multipliers, stance 0x41 caps.
 
+### Two port errors that shook the wheel (2026-12-23)
+
+Beside the ten recordings evoview's AI worked the wheel two to fifteen times
+rougher than the game's (rms of the steer less its 0.3 s mean, straights and
+corners: 488 0.063 / 0.025, E30 0.048 / 0.014, TS040 0.185 / 0.044, T-180s 0.13 /
+0.009), 12 to 15 times a second. Two causes, neither in the laws:
+
+- **The plan's direction.** FUN_1424cca80 -> FUN_1427369b0 has a place off the
+  spline and a direction between the points' own (payload +0x3c..+0x44) with the
+  offset's slope between the nodes'. evoview took differences over 1 m of the
+  straight pieces between the line's points, 2 to 5 m long: the direction stood
+  still and jumped at every point, and the steady-state term and the yaw-rate
+  term multiply the bend over 4 m. `GameAi::curve` / `way`: a cubic through the
+  points and their directions. Both put right: 0.017, 0.010, 0.061, 0.020.
+- **The rate in the steering PID is smoothed**: FUN_142a2eeb0 has a time constant
+  at +0x10, 0.02 s here (this+0xb48, ctor 0x1424c2110). It went in as it came,
+  which with the first shook a car with stiff dampers off its front wheels (the No
+  Hesi NSX-R at Monza).
+
+Steering at each physics step as the game does, instead of once a frame, was
+tried: no difference in the ten, and light AC1 cars (the 595 SS) shook. Left out.
+
 ## The race plan (2026-12-23, src/aiplan.rs, EVOVIEW_AI_PLAN)
 
 Who and when: the session's planner runs every DAT_146745c00 = 100 ms
@@ -556,12 +578,24 @@ Over 16 of them everything but the plan: 469, with it 379.
 - How long: the car's record +0x630 is 1 on the grid and then the least yet of
   clamp01((36 - v) / 22) (FUN_1427050a0), so a start lasts to 36 m/s.
 - T = the engine's +0x44c (FUN_142701df0 -> FUN_14262c360), beside its peak torque
-  (+0x444). ⚠ Taken as where the torque curve is highest first: it fits all six
-  cars recorded with a clutch of their own (S2000 4750, E30 4750, AE86 4500, X-Bow
-  3000, 917/30 and TS040 6000), to 0.3 % by the gas above T. 488, Aventador and the
+  (+0x444): FUN_14262e1c0 goes up the full-throttle torque, boost included, every 50
+  rpm and keeps the first highest. It fits all six cars recorded with a clutch of
+  their own (S2000 4750, E30 4750, AE86 4500, X-Bow 3000, 917/30 and TS040 6000), to
+  0.3 % by the gas above T. ⚠ evoview looks from the idle revs on: mods have a kick
+  there (the AC1 718 Spyder RS 900 N m at 1000 rpm, idling at 2000), and it went up
+  to 5th at 25 km/h by it. 488, Aventador and the
   T-180s are forcedOn and start on the car's own auto-clutch, as recorded.
 - Not ported: the drivers' reaction to the lights (FUN_1424ce690: a random time
   between 0.5 - 0.45 and 1.3 - skill seconds; evoview's go together).
+- ⚠ Open: the TS040 takes 5.0 s to 100 km/h, 3.3 in the game. The laws give the
+  same revs, gas and clutch as recorded where the tyres hold (6190 rpm: 0.7 g in
+  both). But evoview's rear tyres let go four times in the first second (1.2 to 3 x
+  their peak, their load swinging between 2100 and 3200 N), where the game's do
+  once, and each time the clutch comes back at 0.2 / s only (the PID's 2 x the 0.1
+  its slip is read to). At 25 km/h the car's traction control then shuts the gas,
+  the revs fall under 0.9 T and the clutch opens for good (EVOVIEW_NO_TC=1: 4.2 s).
+  Clutch and gas worked at each physics step: no better. What is missing to go on: a
+  recording of a converted TS040's start with the wheels' speeds and the TC light.
 
 ## The gears (2026-12-23, src/aigear.rs, EVOVIEW_AI_GEARS)
 
@@ -596,8 +630,36 @@ the gear of the plan's station it is at (+0x78 of its 0x7c bytes, FUN_142732670)
   the clutch is home (on the limiter the wheels stay a hair under 0.99 of it); no
   change up with the wheels an eighth ahead of the road, or for the push alone
   before the clutch is home; none back down off the brakes above 0.93 of the limit.
+- The table has the torque of T (+0x7c, see the start) for all revs below it
+  (FUN_142729500): there the clutch slips. Without that the 1969 Corvette left
+  Monza's first chicane in 1st and slid 38 degrees, now 14 in 2nd. ⚠ evoview: T, or
+  0.7 of the limiter: with all of it the T-180s (T at 0.78 and 0.9 of theirs) never
+  went down from 3rd, and the game's do.
+- The table does not know a hybrid's front motors, nor does the game's (it scales
+  the whole of it by the crank's torque as measured, +0x1a4). AC1's R18 e-tron
+  loses 2.5 % by it at Monza: its motors stop at 4210 rpm, which its auto-shifter
+  (up at 3830) stays under and the AI (up at 4500) does not.
 - Not ported: the plan holds a gear on the limiter where a change up would not pay
   before the next corner (the long block of FUN_142740970).
+
+### The gas by what the tyres have (EVOVIEW_AI_GAS_TYRES)
+
+The plan's speeds rise by the least of what the engine gives and what the tyres
+have left beside the corner, (1 - (lateral / grip)^2n)^(1/2n) x 0.95 x the
+mechanical lateral g x the push (FUN_142723bf0, capabilities +0x14, G+0xd8), or by
+the car's own table when it has one. The gas goes by the plan's acceleration a:
+f0 + (1 - f0) a / a_max, f0 the hold throttle, a_max flat out, and a PID on top
+(FUN_1424d06a0). evoview gave all the gas below the target speed and left the rest
+to the wheelspin cap (none at 9.3 % slip, all of it again 0.1 s later): from a slow
+corner in a low gear the gas went on and off ten times a second and the tail
+followed - the 992 GT3 R Rennsport, once it took Imola's top chicane in 1st.
+
+Now no more gas than gives the driven tyres sqrt(1 - side^2) of the grip they have
+under the load they carry, by the engine's torque at these revs; side the plan's
+corner or what they hold sideways now, the larger. ⚠ Evoview's own
+figure of the grip (the game's has no driven axle), no PID, not while the clutch
+slips, nor for a car with motors on the front wheels, which give a tenth at 0.7 gas.
+F40 LM at Imola 148 km/h on the mean (139.5).
 
 ## The game's help for its AI's tyres (2026-12-23, `aidrv::ai_grip`, EVOVIEW_AI_GRIP)
 
@@ -621,6 +683,24 @@ of grip with the slip's speed, across or along, no carcass temperature in the sl
 stiffness - and the track's dirt (tyre+0x520) left out of the grip. The aligning
 moment is the plain force's.
 
+Two things more in that code:
+
+- All of it as well with another car alongside (this+0x1050, FUN_1424cea50: one
+  within 10 m before and behind, to a side). Not ported.
+- The target speed (+0xc80) comes down from the plan's +0xc channel to its +0x4 one
+  as the car turns less than the plan (over 0.05 rad/s, all of it at 0.4) on tyres
+  over half their slip: its guard for running wide. evoview's lift rule stands in.
+
+⚠ Ours: the help goes over 0.2 s (`fade_grip`). The game takes it in one step as the
+brakes come off; in Imola's top chicane, flicked from right to left on the brakes,
+evoview's cars then stepped out: Mustang GT3 38 degrees, 21 with 0.1 s, 17 with 0.2,
+15 with 0.3; the R8 LMS GT2 25, 10, 5, 13.
+
+An AC1 car has no .aicardata; its ultra_grip here comes off the pad
+(`sweep::holds`: how much harder it corners at 80 on the help, 1.12 to 1.2). Under
+1.1 it only shakes on it and gets none: the No Hesi NSX-R, on dampers of 9 kN s/m,
+bounces off its front tyres over 1.15 g and went off at Monza's first chicane.
+
 So the game's AI corners on up to a fifth more grip than a player has, which is
 why evoview's, on a player's tyres, ran wide at the speeds .aicardata plans.
 
@@ -631,26 +711,53 @@ HUD; evoview's in the same packages (EVOVIEW_MOD_PKG=<file.kspkg> --drive-car
 <id>, EVOVIEW_START at the game's grid slot), lined up by the distance run. Time
 from 250 m after the start (1.1 to 1.8 km), evoview's more or less:
 
-| | auto-shifter | gears | gears and grip |
-|---|---|---|---|
-| 488 GTB | +2.1 % | +1.3 % | +1.3 % |
-| Aventador SV | +4.0 | +3.6 | +2.2 |
-| M3 E30 | +7.9 | +1.1 | +0.8 |
-| S2000 | +5.0 | +0.9 | +0.2 |
-| AE86 | +6.4 | +1.7 | +1.8 |
-| X-Bow GT4 | +2.1 | +0.2 | -1.9 |
-| TS040 | 0.0 | -1.4 | -1.4 |
-| 917/30 | -1.9 | -1.9 | -2.8 |
-| T-180 Type F | +6.3 | +2.3 | +2.4 |
-| T-180 Mach 6 | +7.8 | +3.0 | +2.8 |
+| | auto-shifter | gears | gears and grip | steady wheel, gas by the tyres |
+|---|---|---|---|---|
+| 488 GTB | +2.1 % | +1.3 % | +1.3 % | +1.9 % |
+| Aventador SV | +4.0 | +3.6 | +2.2 | +2.2 |
+| M3 E30 | +7.9 | +1.1 | +0.8 | +0.4 |
+| S2000 | +5.0 | +0.9 | +0.2 | -0.3 |
+| AE86 | +6.4 | +1.7 | +1.8 | +1.7 |
+| X-Bow GT4 | +2.1 | +0.2 | -1.9 | -2.3 |
+| TS040 | 0.0 | -1.4 | -1.4 | -2.0 |
+| 917/30 | -1.9 | -1.9 | -2.8 | +0.6 |
+| T-180 Type F | +6.3 | +2.3 | +2.4 | +2.2 |
+| T-180 Mach 6 | +7.8 | +3.0 | +2.8 | +2.8 |
+| the ten, off either way | 4.4 | 1.8 | 1.8 | 1.65 |
 
 - Full gas in the same gear at the same speed and place, off a change: within 3 %
   in eight cars (X-Bow 0 to 1 %), TS040 -4 % in 3rd and 4th from 150 to 195 km/h,
   917/30 +5 % in 2nd (the boost comes up faster).
-- ⚠ Open: on the brakes the game's cars slow less for the same pedal, the more so
-  the stronger their brakes: 0.9 of evoview's in the road cars, 0.8 to 0.9 in the
-  X-Bow and the 917/30, 0.75 in the TS040. Not the tyres' temperature (tried), not
-  the pad's (the TS040 and the X-Bow have no curve).
+### Braking: the pedal is not off (2026-12-23)
+
+The game's cars seemed to slow less for the same pedal (0.9 of evoview's in the road
+cars, 0.75 in the TS040). They do not, by the user's replays of stock cars, straight,
+pedal steady, slope out, g per full pedal:
+
+| | game | evoview |
+|---|---|---|
+| 296 GT3, 120 / 160 km/h, pedal 0.6 | 1.88 / 1.99 | 1.98 at 160 |
+| M4 GT3, 120 / 160 / 200, 0.6 to 0.8 | 1.94 / 1.96 / 2.04 | 1.87 / 1.91 / 1.94 |
+| 992 GT3 RS, 120 / 160, 0.6 | 1.73 / 1.78 | 1.60 / 1.67 |
+| F2004, 200 to 280, 0.6 | 3.5 to 3.6 | 3.78 |
+| Supra, 120 / 160, 0.4 to 0.6 | 1.24 / 1.13 | 1.30 / 1.34 |
+
+(A dozen to 200 samples each; the replays are of builds from April to July.)
+
+In the recordings of the converted cars the two are not the same thing: on the
+brakes the game's AI is on the tyres' limit and its limiter chops the pedal between
+0.55 and 1.0 while the car slows evenly, and the HUD is read six times a second.
+Where the pedal comes off for a corner (under 0.6, falling) the game's cars slow as
+much or more: 488 1.48 to 1.21, Aventador 1.62 to 1.48, AE86 1.66 to 1.85. Neither
+the brake torque nor the discs are off then, in evoview or in the converter; the
+TS040, furthest off, has no disc record at all.
+
+What is left is how hard they stop flat on the brakes: the road cars and T-180s 1.0
+to 1.13 of evoview's, the three race cars without ABS less: X-Bow GT4 1.18 g for
+1.28, 917/30 1.06 for 1.21, TS040 1.31 for 1.49. ⚠ Open: whether their tyres hold
+less along or the limiter stops sooner. A recording of the converted TS040 with each
+wheel's speed or slip ratio at 30 Hz or more would tell, one of a player holding the
+pedal at 0.3 and 0.5 from 200 km/h the rest.
 
 ## Racecraft: the 20261209 driver and the other cars (2026-12-15, branch parity-aipass)
 

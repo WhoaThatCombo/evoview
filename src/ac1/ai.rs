@@ -71,9 +71,20 @@ pub fn load(pkg: &std::path::Path, car: &str) -> Option<CarAi> {
         println!("ai: {car}: steered by its script, driven as the T-180s go{}", if loose { ", carefully: it goes round" } else { "" });
         return Some(hints_sliding(loose));
     }
-    let held = super::sweep::holds(&p, &a, car)?;
-    let c = hints(p.mass, 2.0 * p.brakes.total / p.tyre_radius.unwrap_or(0.31).max(0.1), a.0, held);
-    println!("ai: {car}: corners at {:.2} g, {:.2} at 200 km/h; brakes at {:.2} g", c.lat_g(20.0), c.lat_g(55.6), brake_of() * held[2]);
+    let (held, slip, more) = super::sweep::holds(&p, &a, car)?;
+    let mut c = hints(p.mass, 2.0 * p.brakes.total / p.tyre_radius.unwrap_or(0.31).max(0.1), a.0, held);
+    // the steering reckons with the tyres' slip a g: told more than the car has, it
+    // steers past the answer and back (the NSX-R again at 60 frames a second). ⚠ No
+    // more than 0.85 and 0.75 of what the pad shows, as the game's own slicks have
+    if slip[0] > 0.0 {
+        c.front_slip = c.front_slip.min(0.85 * slip[0]);
+        c.rear_slip = c.rear_slip.min(0.75 * slip[1].max(0.1));
+    }
+    // the help for its tyres is no help to a car it only shakes: an NSX-R on
+    // dampers of 9000 bounces off its front tyres over 1.15 g. One that has not
+    // half of it on the pad gets none
+    c.ultra = if more > 0.5 * (1.0 + crate::aidrv::AI_GRIP) { crate::aidrv::AI_GRIP } else { 1.001 };
+    println!("ai: {car}: corners at {:.2} g, {:.2} at 200 km/h; brakes at {:.2} g; slips {:.2} / {:.2} deg a g, taken as {:.2} / {:.2}; {:.2} of its g with the AI's tyres", c.lat_g(20.0), c.lat_g(55.6), brake_of() * held[2], slip[0], slip[1], c.front_slip, c.rear_slip, more);
     Some(c)
 }
 

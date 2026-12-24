@@ -3521,7 +3521,8 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
             }
         }
     }
-    let dt = 1.0 / 120.0;
+    // EVOVIEW_DRIVE_DT: the frame time the drive is stepped by
+    let dt = crate::envc::var("EVOVIEW_DRIVE_DT").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0 / 120.0);
     let mut t = 0.0f32;
     let mut next = 0.0f32;
     // EVOVIEW_LINE_NEAR="x,z": the racing line's points within 120 m of a spot
