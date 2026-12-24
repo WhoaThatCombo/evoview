@@ -1771,7 +1771,7 @@ pub fn labels(e: &Editor, hud: &mut Hud, l: &[([f32; 2], String, C, bool)], boxe
 }
 
 /// While driving: how to come back.
-pub fn driving(hud: &mut Hud, size: (u32, u32), laps: &super::racing::Laps) {
+pub fn driving(hud: &mut Hud, size: (u32, u32), laps: &super::racing::Laps, keys: f32) {
     let s = scale(size);
     let (w, h) = (size.0 as f32, size.1 as f32);
     let m = "Esc: back to the editor, here";
@@ -1779,6 +1779,26 @@ pub fn driving(hud: &mut Hud, size: (u32, u32), laps: &super::racing::Laps) {
     let r = [(w - tw) * 0.5 - 12.0 * s, 10.0 * s, tw + 24.0 * s, 26.0 * s];
     hud.round_rect(r[0] / w, r[1] / h, r[2] / w, r[3] / h, 6.0 * s, t::glass());
     hud.label(m, (r[0] + 12.0 * s) / w, (r[1] + 4.0 * s) / h, 12.5 * s / h, Weight::Semibold, t::fg(1.0));
+    if keys > 0.0 {
+        // what drives the car, for who has no wheel
+        let list = [("\u{2191}", "gas"), ("\u{2193}", "brake, then back"), ("\u{2190} \u{2192}", "steer"), ("Space", "handbrake"), ("X  Z", "gear up, down (it changes by itself until you do)"), ("C", "another camera")];
+        let px = 14.0;
+        let cap = |hud: &mut Hud, k: &str| (hud.label_w(k, px * s / h, Weight::Semibold) * w + 16.0 * s).max(30.0 * s);
+        let wide: f32 = list.iter().map(|(k, m)| cap(hud, k) + hud.label_w(m, px * s / h, Weight::Regular) * w + 26.0 * s).sum::<f32>() + 10.0 * s;
+        let r = [(w - wide) * 0.5, 44.0 * s, wide, 42.0 * s];
+        let fade = |c: C, a: f32| [c[0], c[1], c[2], c[3] * a];
+        hud.round_rect(r[0] / w, r[1] / h, r[2] / w, r[3] / h, 8.0 * s, fade(t::hex(0x14171c, 0.88), keys));
+        let mut x = r[0] + 14.0 * s;
+        for (k, m) in list {
+            let c = cap(hud, k);
+            hud.round_rect(x / w, (r[1] + 8.0 * s) / h, c / w, 26.0 * s / h, 5.0 * s, fade(t::hex(0x39414e, 1.0), keys));
+            let kw = hud.label_w(k, px * s / h, Weight::Semibold) * w;
+            hud.label(k, (x + (c - kw) * 0.5) / w, (r[1] + 11.0 * s) / h, px * s / h, Weight::Semibold, t::fg(keys));
+            x += c + 8.0 * s;
+            hud.label(m, x / w, (r[1] + 11.0 * s) / h, px * s / h, Weight::Regular, fade(t::label(1.0), keys));
+            x += hud.label_w(m, px * s / h, Weight::Regular) * w + 18.0 * s;
+        }
+    }
     if !laps.any() {
         return;
     }

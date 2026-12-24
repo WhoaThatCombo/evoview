@@ -209,6 +209,10 @@ pub struct Editor {
     pub auto_line: Option<Arc<super::racing::RaceLine>>,
     pub laps: super::racing::Laps,
     pub seed: u64,
+    /// a wheel or a pad drives: its driver knows the way
+    pub by_hand: bool,
+    /// seconds driven, and where it began
+    drove: (f32, Option<Vec3>),
     pub share: super::share::Share,
     pub coming: Option<super::packed::Head>,
     /// the game was started: this window goes down
@@ -285,7 +289,7 @@ impl Editor {
         Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
             d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
-            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, share: Default::default(), coming: None, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
+            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, by_hand: false, drove: (0.0, None), share: Default::default(), coming: None, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
             saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], prof_was: [0.0; 6], through: None,
         }
     }
@@ -490,6 +494,11 @@ impl Editor {
             } else {
                 self.inp.keys.clear();
                 if let Some(p) = td.as_ref().map(|t| t.pos) {
+                    let from = *self.drove.1.get_or_insert(p);
+                    // (the keys stay up until it has got going)
+                    if p.distance(from) > 8.0 || self.drove.0 < 6.0 {
+                        self.drove.0 += dt;
+                    }
                     if let Some(t) = self.laps.step(p, dt) {
                         println!("edit: a lap in {}", super::racing::clock(t));
                     }
@@ -1208,6 +1217,7 @@ impl Editor {
         println!("edit: driving from ({:.1}, {:.1}, {:.1}), heading {yaw:.0}", td.pos.x, td.pos.y, td.pos.z);
         self.held.clear();
         self.laps = super::racing::Laps::new(&self.c);
+        (self.by_hand, self.drove) = (self.auto, (0.0, None));
         self.driving = true;
         self.steps.driven = true;
         EDITING.store(false, Ordering::Relaxed);
@@ -1258,9 +1268,11 @@ impl Editor {
     fn driving_hud(&mut self) {
         let size = self.size;
         let laps = self.laps.clone();
+        // the keys, until somebody has driven a while with them
+        let keys = if self.by_hand { 0.0 } else { (14.0 - self.drove.0).clamp(0.0, 1.0) };
         self.with_hud(|_, hud| {
             hud.begin(size.0, size.1);
-            ui::driving(hud, size, &laps);
+            ui::driving(hud, size, &laps, keys);
         });
     }
 
