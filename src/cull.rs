@@ -638,8 +638,8 @@ pub struct Culler {
     counts: Vec<Option<u32>>,
     /// mean radius of what is drawn of each GPU mesh, px (`mean_px`)
     px: Vec<f32>,
-    /// `near` and `fades` of each GPU mesh
-    near: Vec<(f32, bool)>,
+    /// `near`, `fades` and `upright` of each GPU mesh
+    near: Vec<(f32, bool, bool)>,
     /// GPU mesh -> entry index
     entry_of: Vec<Option<usize>>,
     scratch: Vec<f32>,
@@ -813,7 +813,7 @@ impl Culler {
             entry_of,
             counts: vec![None; meshes.len()],
             px: vec![f32::MAX; meshes.len()],
-            near: vec![(0.0, true); meshes.len()],
+            near: vec![(0.0, true, false); meshes.len()],
             scratch: Vec::new(),
             vis: Vec::new(),
             fade: Vec::new(),
@@ -884,6 +884,11 @@ impl Culler {
     /// Is any placement of GPU mesh `i` dithering in or out of a LOD?
     pub fn fades(&self, i: usize) -> bool {
         self.near.get(i).map_or(true, |n| n.1)
+    }
+
+    /// Is no placement of GPU mesh `i` mirrored?
+    pub fn upright(&self, i: usize) -> bool {
+        self.near.get(i).map_or(false, |n| n.2)
     }
 
     /// How big GPU mesh `i`'s placements are in the main view: their mean
@@ -1229,7 +1234,7 @@ impl Culler {
                 self.rings.push((e.gpu as u32, rings, e.upright, e.tree));
             }
             self.px[e.gpu] = px / self.vis.len().max(1) as f32;
-            self.near[e.gpu] = (near, self.fade.iter().any(|&f| f > 0.0));
+            self.near[e.gpu] = (near, self.fade.iter().any(|&f| f > 0.0), e.upright);
             total += e.spheres.len();
             shown += self.vis.len();
             if dump {

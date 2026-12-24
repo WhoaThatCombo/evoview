@@ -2336,16 +2336,25 @@ struct TrackMat {
     whole: bool,
     /// cullMode Front: only its outer side is there
     single: bool,
+    /// the side it does not show: 0 none, 1 its back, 2 its front
+    face: usize,
 }
 
 pub struct TrackRender {
     opaque: wgpu::RenderPipeline,
     /// `opaque` for what drops no pixel: compiled without the discards, so a
     /// hidden pixel is found hidden before it is shaded
-    opaque_whole: wgpu::RenderPipeline,
+    /// (by the side the card itself culls: `face_index`)
+    opaque_whole: [wgpu::RenderPipeline; 3],
     /// the main view's opaque meshes this frame, nearest first: (GPU mesh, a
-    /// placement of it is dithering). Empty: the scene's order, `opaque` for all
-    order: std::sync::Mutex<Vec<(u32, bool)>>,
+    /// placement of it is dithering, none is mirrored). Empty: the scene's
+    /// order, `opaque` for all
+    order: std::sync::Mutex<Vec<(u32, bool, bool)>>,
+    /// `opaque_whole` for the mirrors and the probe, and the meshes none of
+    /// whose placements is mirrored. (There a level fading in is not
+    /// dithered: nothing to see in a mirror)
+    views_whole: Option<[wgpu::RenderPipeline; 3]>,
+    upright: std::sync::Mutex<Vec<bool>>,
     cutout: wgpu::RenderPipeline,
     /// the main view's cutouts as a depth prepass and a shading pass at
     /// depth Equal (`cut_prepass`); None = one pass, as the other views
@@ -3873,8 +3882,13 @@ impl TrackRender {
                     match blend { Blend::Opaque => "opaque", Blend::Cutout => "cutout", Blend::Alpha => "alpha", _ => "glass" },
                     m.shader.as_deref().unwrap_or("?"));
             }
-            let whole = blend == Blend::Opaque && u.surf[3] <= 0.0 && u.flags[3] <= 0.5 && (u.extra[3] + 0.5) as u32 & 48 == 0;
-            mats.push(Some(TrackMat { group, blend, wind: (u.extra[3] as u32 & 8) != 0, whole, single: (u.extra[3] + 0.5) as u32 & 48 == 16 }));
+            let whole = blend == Blend::Opaque && u.surf[3] <= 0.0 && u.flags[3] <= 0.5;
+            let face = match (u.extra[3] + 0.5) as u32 & 48 {
+                0 => 0,
+                16 => 1,
+                _ => 2,
+            };
+            mats.push(Some(TrackMat { group, blend, wind: (u.extra[3] as u32 & 8) != 0, whole, single: face == 1, face }));
         }
         crate::perf::vram_note("track: material loop + carpet");
         if crate::envc::var_os("EVOVIEW_VRAM_LOG").is_some() {
@@ -4039,7 +4053,12 @@ impl TrackRender {
         let make = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>|
             make_cmp(label, blend, depth_write, a2c, ssr, wgpu::CompareFunction::Less);
         let opaque = || make("track opaque", None, true, false, Some(true));
-        let opaque_whole = || make_ep("track opaque (no discard)", None, true, false, Some(true), wgpu::CompareFunction::Less, true, "vs_main", None);
+        // (a one-sided surface: the card culls its other side, where no
+        // placement is mirrored)
+        const FACES: [Option<wgpu::Face>; 3] = [None, Some(wgpu::Face::Back), Some(wgpu::Face::Front)];
+        let opaque_whole = || FACES.map(|f| make_ep("track opaque (no discard)", None, true, false, Some(true), wgpu::CompareFunction::Less, true, "vs_main", f));
+        let views_whole = || crate::ssr::active().then(|| FACES.map(|f|
+            make_ep("track opaque (views, no discard)", None, true, false, None, wgpu::CompareFunction::Less, true, "vs_main", f)));
         // Alpha-to-coverage on cutouts under MSAA: leaf and grass edges get
         // sub-pixel coverage instead of a hard, shimmering discard.
         let cutout = || make("track cutout", None, true, true, Some(true));
@@ -4242,15 +4261,16 @@ impl TrackRender {
             || make_sky(false),
         );
         let views = crate::ssr::active();
-        let (carpet_pipes, cut_pre, cut_front, mv_pipes, [opaque, opaque_whole, cutout, blended, sky], view_pipes) = std::thread::scope(|s| {
+        let (carpet_pipes, cut_pre, cut_front, mv_pipes, [opaque, cutout, blended, sky], (opaque_whole, views_whole), view_pipes) = std::thread::scope(|s| {
             let (a, b, c, f) = (s.spawn(&carpet_pipes), s.spawn(&cut_pre), s.spawn(&mv_pipes), s.spawn(&cut_front));
             let v = s.spawn(|| views.then(|| crate::render::side_by_side([&v_opaque, &v_cutout, &v_blended, &v_sky])));
-            let main = crate::render::side_by_side([&opaque, &opaque_whole, &cutout, &blended, &sky]);
-            (a.join().unwrap(), b.join().unwrap(), f.join().unwrap(), c.join().unwrap(), main, v.join().unwrap())
+            let (w, vw) = (s.spawn(&opaque_whole), s.spawn(&views_whole));
+            let main = crate::render::side_by_side([&opaque, &cutout, &blended, &sky]);
+            (a.join().unwrap(), b.join().unwrap(), f.join().unwrap(), c.join().unwrap(), main, (w.join().unwrap(), vw.join().unwrap()), v.join().unwrap())
         });
-            (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, opaque_whole, cutout, blended, sky], view_pipes)
+            (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, cutout, blended, sky], (opaque_whole, views_whole), view_pipes)
         };
-        let ((mats, n_splat, uploaded, wrap), (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, opaque_whole, cutout, blended, sky], view_pipes)) = std::thread::scope(|s| {
+        let ((mats, n_splat, uploaded, wrap), (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, cutout, blended, sky], (opaque_whole, views_whole), view_pipes)) = std::thread::scope(|s| {
             let p = s.spawn(|| crate::perf::time("track pipelines (thread)", make_pipes));
             let m = crate::perf::time("track materials", make_mats);
             (m, p.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
@@ -4469,6 +4489,8 @@ impl TrackRender {
         Some(TrackRender {
             opaque,
             opaque_whole,
+            views_whole,
+            upright: Default::default(),
             order: Default::default(),
             cutout,
             cut_pre,
@@ -5064,13 +5086,16 @@ impl TrackRender {
     /// The main view's opaque scenery nearest first (`near`, metres), `fades`:
     /// does a placement of the mesh dither? `on` false: in the scene's order
     /// through one pipeline, as the other views (EVOVIEW_OPAQUE_WHOLE=0).
-    pub fn set_order(&self, meshes: &[crate::render::GpuMesh], on: bool, near: &dyn Fn(usize) -> f32, fades: &dyn Fn(usize) -> bool) {
+    pub fn set_order(&self, meshes: &[crate::render::GpuMesh], on: bool, near: &dyn Fn(usize) -> f32, fades: &dyn Fn(usize) -> bool, upright: &dyn Fn(usize) -> bool) {
         let mut o = self.order.lock().unwrap_or_else(|e| e.into_inner());
         o.clear();
+        let mut u = self.upright.lock().unwrap_or_else(|e| e.into_inner());
+        u.clear();
         if on {
+            u.extend((0..meshes.len()).map(upright));
             let mut v: Vec<(f32, u32)> = self.phase_meshes(meshes).phase[phase_index(Blend::Opaque)].iter().map(|&gi| (near(gi as usize), gi)).collect();
             v.sort_by(|a, b| a.0.total_cmp(&b.0));
-            o.extend(v.into_iter().map(|(_, gi)| (gi, fades(gi as usize))));
+            o.extend(v.into_iter().map(|(_, gi)| (gi, fades(gi as usize), upright(gi as usize))));
         }
     }
 
@@ -5138,7 +5163,13 @@ impl TrackRender {
         // what has none (`set_order`)
         let order = self.order.lock().unwrap_or_else(|e| e.into_inner());
         let sorted = view == 0 && phase == Blend::Opaque && !order.is_empty();
-        let steps = if sorted { [Some(&self.opaque_whole), Some(pipe)] } else { steps };
+        let up = self.upright.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = if sorted {
+            Some(&self.opaque_whole)
+        } else {
+            self.views_whole.as_ref().filter(|_| view != 0 && phase == Blend::Opaque && !up.is_empty())
+        };
+        let steps = if let Some(w) = whole { [Some(&w[0]), Some(pipe)] } else { steps };
         // which cutouts go in one pass after all (`set_once`)
         let once = self.once.lock().unwrap_or_else(|e| e.into_inner());
         let one = |gi: usize| two.is_some() && once.get(gi).copied().unwrap_or(false);
@@ -5146,14 +5177,17 @@ impl TrackRender {
         let rings = self.rings.lock().unwrap_or_else(|e| e.into_inner());
         let rings = if view == 0 && phase == Blend::Cutout { &rings[..] } else { &[][..] };
         for (step, pipe) in steps.into_iter().chain([last]).enumerate().filter_map(|(i, p)| Some((i, p?))) {
-        let (mut set, mut culled) = (false, false);
+        let mut set = false;
+        let mut cur: *const wgpu::RenderPipeline = pipe;
+        // what never drops a pixel, by the side the card culls
+        let sided = whole.filter(|_| step == 0);
         let mut last_group = usize::MAX;
         let mut geo: *const wgpu::Buffer = std::ptr::null();
         let list = if part.map_or(true, |p| p == step.min(1)) && !sorted { &lists.phase[phase_index(phase)][..] } else { &[][..] };
         // plants: their first ring with the others, then all of them ring by ring
-        let further = (1..rings.first().map_or(0, |r| r.1.len())).flat_map(|k| rings.iter().map(move |r| (r.0 as usize, true, k)))
+        let further = (1..rings.first().map_or(0, |r| r.1.len())).flat_map(|k| rings.iter().map(move |r| (r.0 as usize, (true, true), k)))
             .filter(|_| !list.is_empty());
-        for (gi, fades, ring) in list.iter().map(|&gi| (gi as usize, true)).chain(order.iter().filter(|_| sorted).map(|o| (o.0 as usize, o.1)))
+        for (gi, (fades, mirrored), ring) in list.iter().map(|&gi| (gi as usize, (whole.is_none(), !up.get(gi as usize).copied().unwrap_or(false)))).chain(order.iter().filter(|_| sorted).map(|o| (o.0 as usize, (o.1, !o.2))))
             .map(|(gi, f)| (gi, f, 0)).chain(further) {
             let m = &meshes[gi];
             let Some(extra) = m.extra.as_ref() else { continue };
@@ -5175,7 +5209,7 @@ impl TrackRender {
                     continue;
                 }
                 let Some(tm) = self.mats[mi].as_ref() else { continue };
-                if sorted && (tm.whole && !fades) != (step == 0) {
+                if whole.is_some() && (tm.whole && !fades && !(mirrored && tm.face != 0)) != (step == 0) {
                     continue;
                 }
                 if !set {
@@ -5185,9 +5219,10 @@ impl TrackRender {
                 }
                 // a single-sided plant through the culling twin
                 let twin = self.cut_front.as_ref().filter(|_| lean && tm.single && two.is_some()).map(|c| &c[step]);
-                if twin.is_some() != culled {
-                    culled = twin.is_some();
-                    pass.set_pipeline(twin.unwrap_or(pipe));
+                let want = twin.or(sided.map(|s| &s[tm.face])).unwrap_or(pipe);
+                if !std::ptr::eq(cur, want) {
+                    cur = want;
+                    pass.set_pipeline(want);
                 }
                 if !bound {
                     // (meshes share their geometry buffers with their

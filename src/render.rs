@@ -5955,7 +5955,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 // (not the trees that grow: their cards stand many deep)
                                 t.set_once((0..meshes.len()).map(|gi| c.mean_px(gi) < px && !c.rings.iter().any(|r| r.0 as usize == gi && r.3)));
                                 t.set_rings(&c.rings);
-                                t.set_order(&meshes, crate::envc::var("EVOVIEW_OPAQUE_WHOLE").map_or(true, |v| v != "0"), &|gi| c.near(gi), &|gi| c.fades(gi));
+                                t.set_order(&meshes, crate::envc::var("EVOVIEW_OPAQUE_WHOLE").map_or(true, |v| v != "0"), &|gi| c.near(gi), &|gi| c.fades(gi), &|gi| c.upright(gi));
                             }
                         }
                         // (fxgpu.rs's glow pass draws the emissive batches from

@@ -2,6 +2,21 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### One-sided scenery is culled by the graphics card
+
+`src/track.rs`, `src/cull.rs`.
+
+- Nearly every solid material shows one side only, which the shader did by
+  dropping pixels; so no hidden wall or road was found hidden before it was
+  shaded. The card drops the other side itself now, where no placement of the
+  mesh is mirrored: 3440x1440, ten opponents, held frame: 1.3 ms less at Monza,
+  0.9 at the Nurburgring; from the cockpit, mirrors included, 0.5 to 0.7. The
+  same picture on seven tracks. EVOVIEW_OPAQUE_WHOLE=0: as before.
+- Tried and left out: the scenery's depth in a pass of its own before (0.4 ms
+  less at Spa, 0.2 more at Monza).
+- The sky's light over the clouds is kept until the sun moves: 0.5 ms of CPU a
+  frame.
+
 ### You can rev on the grid
 
 `src/race.rs`, `src/rigcar.rs`, `src/trackdrive.rs`.
