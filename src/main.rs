@@ -147,6 +147,8 @@ mod headcam;
 mod clouds;
 mod trackdrive;
 mod aidrv;
+mod ailaunch;
+mod aiplan;
 mod aislide;
 mod racecraft;
 mod wheeldraw;

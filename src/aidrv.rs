@@ -128,17 +128,26 @@ pub struct Fixes {
     /// speed-error term
     pub gas_ff: bool,
     /// EVOVIEW_AI_SS_FF: how much of the 20261209 steady-state steering term.
-    /// ⚠ OURS: 0.6 to 108 km/h, less and less to 216. The game has it follow
-    /// a plan that starts at the car (not ported); on the racing line itself
-    /// all of it (1) turns fast cars in early, the F2004 over Monza's kerb and
-    /// the Tomahawk off the straight, and none of it (0) lets tail-happy cars
-    /// (M4 GT4, Abarth 595) spin in slow corners.
+    /// ⚠ OURS: an AC1 car, whose slip angles per g are guessed from its class
+    /// (`CarAi::guessed`), takes 0.6 to 108 km/h and less and less to 216, with
+    /// the curve that ends short (`ss_line` off): all of it, or that curve put
+    /// right, spins the Abarth 595s out of slow corners.
     /// The term
     /// (FUN_1424c9e10, added to the target in FUN_1424c6b40): the bicycle
     /// model's steer for the line's curvature (wheelbase x curvature + the
     /// front slip angle - the rear's), less the aim angle a car on the line
     /// would already see, so the aim term only corrects the error
     pub ss_ff: f32,
+    /// EVOVIEW_AI_PLAN: it drives the game's race plan (aiplan.rs); =0: the
+    /// line, or the line moved over as a whole
+    pub plan: bool,
+    /// EVOVIEW_AI_LAUNCH: the game's standing start (ailaunch.rs); =0: from
+    /// idle, the car's auto-clutch lets the clutch out
+    pub launch: bool,
+    /// EVOVIEW_AI_SS_LINE: that term's aim curve ends at the line's look-ahead
+    /// point, as the aim's own does (=0: at the aim itself, 0.666 of the way
+    /// there: an angle too small, so the car turned in early)
+    pub ss_line: bool,
     /// EVOVIEW_AI_SLIP_BRAKE: the 20261209 drive's limit on the brake pedal
     /// by how far the tyres slip, see `BrakeLimit`
     pub slip_brake: bool,
@@ -167,7 +176,10 @@ pub fn fixes() -> Fixes {
             yaw: on("EVOVIEW_AI_YAW", true),
             no_rate: on("EVOVIEW_AI_NO_RATE", true),
             gas_ff: on("EVOVIEW_AI_GAS_FF", true),
-            ss_ff: crate::envc::var("EVOVIEW_AI_SS_FF").ok().and_then(|v| v.parse().ok()).unwrap_or(0.6),
+            ss_ff: crate::envc::var("EVOVIEW_AI_SS_FF").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            plan: on("EVOVIEW_AI_PLAN", true),
+            launch: on("EVOVIEW_AI_LAUNCH", true),
+            ss_line: on("EVOVIEW_AI_SS_LINE", true),
             slip_brake: on("EVOVIEW_AI_SLIP_BRAKE", true),
             lift: crate::envc::var("EVOVIEW_AI_LIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.15),
         }
@@ -442,6 +454,8 @@ pub struct CarAi {
     /// AI +0xb58 / +0xb5c)
     pub front_slip: f32,
     pub rear_slip: f32,
+    /// those two are a guess
+    pub guessed: bool,
     /// acc_lateral_curve / acc_braking_curve (m/s against m/s^2)
     pub lat_curve: Vec<(f32, f32)>,
     pub brake_curve: Vec<(f32, f32)>,
@@ -743,6 +757,16 @@ pub struct GameAi {
     pub lat: f32,
     pub cap: f32,
     pub ahead: Option<(f32, f32)>,
+    /// the stretches the other cars take, the plan and what is left of the
+    /// steering target's jump to it (+0xb88, +0xb90) (`Fixes::plan`)
+    pub gates: Vec<crate::aiplan::Gate>,
+    plan: crate::aiplan::Plan,
+    jump: (f32, f32),
+    /// a race start under way, and the grid gas' sum (`Fixes::launch`)
+    launch: Option<crate::ailaunch::Launch>,
+    grid_i: f32,
+    /// the driven tyres' smoothed slip, 1 the peak (+0xf50)
+    nd_d: [f32; 4],
     /// how far ahead the braking run looks, m
     reach: f32,
     slide: crate::aislide::Slide,
@@ -792,7 +816,7 @@ impl GameAi {
             }
             println!("ai: a road {:.1} m wide: {:.0} % of the pace a slide holds", pay.width(), k * 100.0);
         }
-        GameAi { car, pay, s: Vec::new(), len: 0.0, metre: Vec::new(), i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO, lat: 0.0, cap: f32::INFINITY, ahead: None, reach: 300.0, slide, brk: BrakeLimit::default(), pedal: 0.0 }
+        GameAi { car, pay, s: Vec::new(), len: 0.0, metre: Vec::new(), i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO, lat: 0.0, cap: f32::INFINITY, ahead: None, gates: Vec::new(), plan: Default::default(), jump: (0.0, 0.0), launch: None, grid_i: 0.0, nd_d: [0.0; 4], reach: 300.0, slide, brk: BrakeLimit::default(), pedal: 0.0 }
     }
 
     fn trace_open() -> Option<std::io::BufWriter<std::fs::File>> {
@@ -892,10 +916,77 @@ impl GameAi {
         Vec3::Y.cross(Vec3::new(t.x, 0.0, t.z)).normalize_or_zero()
     }
 
-    /// The line at `d` moved sideways by the racecraft's offset `lat`.
+    /// How far beside the line it means to be at `d`: the plan's offset, or
+    /// the racecraft's.
+    fn lat_at(&self, d: f32) -> f32 {
+        if self.plan.is_empty() { return self.lat }
+        let q = self.plan.offset(d);
+        if q.abs() < 1e-3 { 0.0 } else { q }
+    }
+
+    /// The line at `d` moved sideways by that.
     fn atl(&self, line: &[Vec3], d: f32) -> Vec3 {
         let p = self.at(line, d).0;
-        if self.lat == 0.0 { p } else { p + self.left_at(line, d) * self.lat }
+        let q = self.lat_at(d);
+        if q == 0.0 { p } else { p + self.left_at(line, d) * q }
+    }
+
+    /// The way it goes at `d`, for its direction: the plan's, or the line's
+    /// (moved as a whole it has the same).
+    fn way(&self, line: &[Vec3], d: f32) -> Vec3 {
+        if self.plan.is_empty() { self.at(line, d).0 } else { self.atl(line, d) }
+    }
+
+    /// The plan's offset where the car is, on the road: a plan that starts at a
+    /// car beside it does not make that its place.
+    pub fn planned(&self, line: &[Vec3]) -> Option<f32> {
+        if self.plan.is_empty() { return None }
+        let d = self.s.get(self.i).copied().unwrap_or(0.0);
+        let (l, r) = self.edges(line, d);
+        Some(self.plan.offset(d).clamp(-r.max(0.0), l.max(0.0)))
+    }
+
+    /// Someone else drives the car for now: the plan starts at it after.
+    pub fn let_go(&mut self) {
+        self.plan.clear();
+    }
+
+    /// Renews the plan when it is time (`crate::aiplan`).
+    fn replan(&mut self, td: &crate::trackdrive::TrackDrive, line: &[Vec3], d0: f32, vel: Vec3, v: f32, dt: f32) {
+        use crate::aiplan::{Node, HORIZON, STEP};
+        let mut plan = std::mem::take(&mut self.plan);
+        let left = self.left_at(line, d0);
+        let fwd = left.cross(Vec3::Y);
+        let y = (td.pos - self.at(line, d0).0).dot(left);
+        let dy = if v > 3.0 { vel.dot(left) / vel.dot(fwd).max(1.0) } else { 0.0 };
+        let hw = td.footprint().0;
+        let due = plan.is_empty() || plan.age() + dt >= crate::aiplan::RENEW - 1e-4;
+        // the speeds to come, ⚠ evoview's own pass over the line: no faster
+        // than each point's corner allows, nor than it brakes or speeds up to
+        let mut vs: Vec<f32> = Vec::new();
+        if due {
+            let n = (HORIZON * 69.44 / STEP) as usize + 2;
+            vs = (0..n).map(|j| self.corner(line, d0 + j as f32 * STEP, self.car.lat_g(v), false).max(5.0)).collect();
+            let up = 0.5 * G;
+            vs[0] = v.max(5.0);
+            for j in 1..n {
+                vs[j] = vs[j].min((vs[j - 1] * vs[j - 1] + 2.0 * up * STEP).sqrt());
+            }
+            for j in (1..n - 1).rev() {
+                let dec = self.car.plan_decel(vs[j + 1], self.push, 1.0, self.decel_cap);
+                vs[j] = vs[j].min((vs[j + 1] * vs[j + 1] + 2.0 * dec * STEP).sqrt());
+            }
+        }
+        let road = |d: f32| {
+            let j = (((d - d0) / STEP).round().max(0.0) as usize).min(vs.len().saturating_sub(1));
+            let v = vs.get(j).copied().unwrap_or(5.0);
+            let (l, r) = self.edges(line, d);
+            let grip = self.payload(line, d).3;
+            // (the line itself is always allowed: it runs over kerbs)
+            Node { k: 1.0 / self.radius(line, d), lo: (hw - r).min(0.0), hi: (l - hw).max(0.0), v, a: self.car.lat_g(v) * grip * G }
+        };
+        plan.step(d0, self.len, y, dy, v, hw, &self.gates, dt, road);
+        self.plan = plan;
     }
 
     /// Whether it drives the line as moved off the grass (`Payload::moved`).
@@ -936,9 +1027,10 @@ impl GameAi {
 
     /// [FUN_14233fa20]: the circle through the line 8..20 m either side.
     pub fn radius3(&self, line: &[Vec3], d: f32) -> f32 {
-        if self.lat != 0.0 {
+        let lat = self.lat_at(d);
+        if lat != 0.0 || !self.plan.is_empty() {
             // the points with the offset (`Race::offset`)
-            let sp = radius_spacing(self.payload(line, d).0, self.lat);
+            let sp = radius_spacing(self.payload(line, d).0, lat);
             return circum_radius(self.atl(line, d - sp), self.atl(line, d), self.atl(line, d + sp));
         }
         let sp = radius_spacing(self.payload(line, d).0, 0.0);
@@ -997,6 +1089,40 @@ impl GameAi {
         best
     }
 
+    /// Held on the grid: the gas that keeps the revs up for the start.
+    pub fn grid(&mut self, td: &crate::trackdrive::TrackDrive, dt: f32) -> f32 {
+        let Some((rc, _)) = td.rig.as_ref().filter(|_| fixes().launch) else { return 0.0 };
+        if self.launch.is_none() {
+            self.launch = Some(crate::ailaunch::Launch::new(rc.ai_launch_rpm()));
+        }
+        crate::ailaunch::grid_gas(&mut self.grid_i, crate::ailaunch::grid_rpm(rc.limiter_rpm(), self.push), rc.rpm, dt)
+    }
+
+    /// The start under way: (the clutch, the most gas), see ailaunch.rs. None
+    /// for the gas: over.
+    fn start(&mut self, rc: &crate::rigcar::RigCar, dt: f32) -> (Option<f32>, Option<f32>) {
+        let Some(l) = self.launch.as_mut() else { return (None, None) };
+        let sh = rc.drive_shares();
+        let mut slip = 0.0f32;
+        for ax in 0..2 {
+            let (a, b) = (ax * 2, ax * 2 + 1);
+            for w in [a, b] {
+                self.nd_d[w] = slip_smooth(self.nd_d[w], rc.c[w].nd.abs(), dt);
+            }
+            if sh[a] > 0.0 {
+                let (fa, fb) = (rc.c[a].fz.max(0.0), rc.c[b].fz.max(0.0));
+                let s = if fa + fb > 1.0 { (fa * self.nd_d[a] + fb * self.nd_d[b]) / (fa + fb) } else { self.nd_d[a].max(self.nd_d[b]) };
+                slip = slip.max(s);
+            }
+        }
+        let clutch = l.clutch(rc.rpm, rc.ai_road_rpm(), rc.gear == 1, slip, dt);
+        let gas = l.gas(rc.rpm, slip, clutch.unwrap_or(rc.clutch_in), rc.speed().abs(), dt);
+        if gas.is_none() {
+            self.launch = None;
+        }
+        (clutch, gas)
+    }
+
     /// One tick: the controls for the car in `td` on `line`.
     pub fn controls(&mut self, td: &crate::trackdrive::TrackDrive, line: &[Vec3], dt: f32) -> crate::trackdrive::Controls {
         let n = line.len();
@@ -1037,6 +1163,10 @@ impl GameAi {
         self.reach = if slides { 900.0 } else { 300.0 };
         let lock = td.max_steer.to_degrees().max(1.0);
 
+        if fixes().plan && !slides {
+            self.replan(td, line, d0, vel, v, dt);
+        }
+
         // steering
         if v * 3.6 < 5.0 {
             self.pid.reset();
@@ -1045,8 +1175,17 @@ impl GameAi {
         let aim = if fixes().hermite { self.aim(td, line, d0, la, vel, fwd, dt) } else { self.atl(line, d0 + la) };
         let mut target = steer_target(td.pos, fwd, left, aim, lock);
         if fixes().ss_ff > 0.0 {
-            let share = if fixes().ss_ff < 1.0 { fixes().ss_ff * (2.0 - v / 30.0).clamp(0.0, 1.0) } else { 1.0 };
+            let share = if self.car.guessed { fixes().ss_ff.min(0.6) * (2.0 - v / 30.0).clamp(0.0, 1.0) } else { fixes().ss_ff };
             target += share * self.ss_ff(td, line, d0, la, aim, v, lock, dt);
+        }
+        if fixes().plan {
+            // FUN_1424d85d0: what the target jumps by with a new plan (0.06 at
+            // most) goes in over 0.05 s
+            if self.plan.fresh {
+                self.jump.0 += (self.jump.1 - target).clamp(-0.06, 0.06);
+            }
+            self.jump = (self.jump.0 * (-dt / 0.05).exp(), target);
+            target += self.jump.0;
         }
         self.pid.kp = STEER_KP * self.car.steer_gain;
         // set 0, measured -target: the output turns toward the point
@@ -1171,7 +1310,11 @@ impl GameAi {
             gas = 0.0;
         }
         self.dbg2[0] = 1.0;
-        if fixes().slip_cap {
+        // (a start has its own limit on the wheelspin in place of the cap)
+        let (clutch, most) = td.rig.as_ref().map_or((None, None), |(rc, _)| self.start(rc, dt));
+        if let Some(m) = most {
+            gas = gas.min(m);
+        } else if fixes().slip_cap {
             if let Some((rc, _)) = td.rig.as_ref() {
                 // FUN_1424d06a0: the axles' wheelspin, the driven one's cap
                 for ax in 0..2 {
@@ -1221,6 +1364,7 @@ impl GameAi {
             brake,
             steer: st,
             handbrake: false,
+            launch: clutch,
             analog: td.rig.is_some(),
             auto_box: true,
             ..Default::default()
@@ -1296,7 +1440,7 @@ impl GameAi {
         let off = (p0 - pl).dot(lat);
         self.pull += ((-off).clamp(-0.5, 0.5) * 0.5 - self.pull) * 0.2 * dt;
         let p1 = self.atl(line, d0 + la) + lat * self.pull;
-        let t1 = (self.at(line, d0 + la + 1.0).0 - self.at(line, d0 + la - 1.0).0).normalize_or_zero();
+        let t1 = (self.way(line, d0 + la + 1.0) - self.way(line, d0 + la - 1.0)).normalize_or_zero();
         let w = td.rig.as_ref().map_or(Vec3::ZERO, |(rc, _)| rc.w);
         let k = (dt * 2.0).min(1.0);
         self.w_s = self.w_s * (1.0 - k) + w * k;
@@ -1343,8 +1487,7 @@ impl GameAi {
     /// FUN_1424cc2a0 (20261209): the yaw-rate steering term toward the line
     /// point `la` on (FUN_1424cc940: the plan point at the look-ahead, no
     /// Hermite), see `yaw_term`; the load factor (+0xbdc) smoothed at 1 -
-    /// exp(-dt / 0.05) as FUN_1424c9e10 does. The game's plan is the line
-    /// here (the race plans are not ported).
+    /// exp(-dt / 0.05) as FUN_1424c9e10 does.
     #[allow(clippy::too_many_arguments)]
     /// 20261209 FUN_1424c9e10 for this car: see `ss_term`.
     #[allow(clippy::too_many_arguments)]
@@ -1359,7 +1502,7 @@ impl GameAi {
         let (fwd, left) = (td.forward(), td.left());
         let up = fwd.cross(left).normalize_or_zero();
         let flat = |p: Vec3| Vec3::new(p.x, 0.0, p.z);
-        let tan = |d: f32| flat(self.at(line, d + 0.5).0 - self.at(line, d - 0.5).0).normalize_or_zero();
+        let tan = |d: f32| flat(self.way(line, d + 0.5) - self.way(line, d - 0.5)).normalize_or_zero();
         // the line's curvature over the aim's distance ahead (+0xefc)
         let dz = (aim - td.pos).dot(fwd).max(1.0);
         let (t0, t1) = (tan(d0), tan(d0 + dz));
@@ -1384,9 +1527,12 @@ impl GameAi {
         let ar = ss_slip(self.car.rear_slip, self.lf, v, here, rc.axle_peak_slip(1));
         let tau = dt.max(0.017453 * self.car.rear_slip / (self.lf.max(0.1) * G) * v);
         self.ss_ar += (1.0 - (-dt / tau.max(1e-4)).exp()) * (ar - self.ss_ar);
-        // the aim curve from the line point (tangent the line's 0.666 x
-        // 0.665 v on) to the aim, its angle along the line there
-        let h = hermite(pl, aim, ts, ta, (aim - pl).length(), HERMITE_T, HERMITE_K);
+        // the aim curve of a car on the line: from the line's point (tangent
+        // the line's 0.666 x 0.665 v on, where the car's velocity turned by
+        // its yaw rate points) to the line's point `la` on - FUN_1424c6b40
+        // hands the same end point to both - and its angle along the line
+        let to = if fixes().ss_line && !self.car.guessed { self.atl(line, d0 + la) } else { aim };
+        let h = hermite(pl, to, ts, ta, (to - pl).length(), HERMITE_T, HERMITE_K);
         let lat = up.cross(t0);
         let hd = flat(h - pl);
         let theta = hd.dot(lat).atan2(hd.dot(t0));
@@ -1425,8 +1571,8 @@ impl GameAi {
         let (fwd, left) = (td.forward(), td.left());
         let r = rc.w.dot(fwd.cross(left).normalize_or_zero());
         // the line's heading change over 4 m (the plan's +0xbd0)
-        let t0 = (self.at(line, d0 + 0.5).0 - self.at(line, d0 - 0.5).0).normalize_or_zero();
-        let t4 = (self.at(line, d0 + 4.5).0 - self.at(line, d0 + 3.5).0).normalize_or_zero();
+        let t0 = (self.way(line, d0 + 0.5) - self.way(line, d0 - 0.5)).normalize_or_zero();
+        let t4 = (self.way(line, d0 + 4.5) - self.way(line, d0 + 3.5)).normalize_or_zero();
         let kappa = Self::bend(flat(t0), flat(t4), fwd.cross(left).normalize_or_zero());
         let v = vh.length();
         yaw_term(v, lat, d.length_squared(), v * kappa, r, wb, self.car.front_slip, self.lf, lock)

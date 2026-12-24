@@ -986,6 +986,9 @@ pub struct Controls {
     /// held on the grid until the lights go out: the clutch is open, the
     /// gas only revs the engine
     pub hold: bool,
+    /// the AI's own foot on the clutch at a start (ailaunch.rs): 1 let out,
+    /// whatever the auto-clutch would do
+    pub launch: Option<f32>,
     /// paddles, true on the frame they are pressed
     pub shift_up: bool,
     pub shift_down: bool,
@@ -2572,6 +2575,8 @@ pub struct LineDriver {
     /// race.rs's racecraft for the game's AI: the car ahead to slow for
     /// (distance to be at its speed by, its speed; aidrv `GameAi::ahead`)
     pub ahead: Option<(f32, f32)>,
+    /// and the stretches the other cars take, for its plan (aiplan.rs)
+    pub gates: Vec<crate::aiplan::Gate>,
     /// the line has been moved off the walls beside it (clear_walls)
     cleared: bool,
     /// the line as the file has it, before keep_off_grass / clear_walls
@@ -2618,7 +2623,7 @@ impl LineDriver {
             (None, None) => line,
             (m, w) => kerb_attack(line, m.unwrap_or(0.0), w.unwrap_or(0.0)),
         };
-        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, ahead: None, cleared: false, raw: Vec::new(), dbg: [0.0; 3], plan: Vec::new(), game: None, left: Vec::new() }
+        LineDriver { line, i: 0, stuck: 0.0, backing: 0.0, back_steer: 0.0, back_from: Vec3::ZERO, rejoin: 0.0, pace: 1.0, brake_k: 1.0, offset: 0.0, offset_target: 0.0, vcap: f32::INFINITY, ahead: None, gates: Vec::new(), cleared: false, raw: Vec::new(), dbg: [0.0; 3], plan: Vec::new(), game: None, left: Vec::new() }
     }
 
     /// The racing line moved off solid things beside it: the game's ideal
@@ -2870,7 +2875,12 @@ impl LineDriver {
                 let rf = crate::aidrv::race_fixes();
                 g.lat = if rf.offset { self.offset } else { 0.0 };
                 (g.cap, g.ahead) = if rf.follow { (self.vcap, self.ahead) } else { (f32::INFINITY, None) };
+                g.gates.clone_from(&self.gates);
                 let mut c = g.controls(td, line, dt);
+                // (where it is on its plan, for the line driver)
+                if let Some(o) = g.planned(line) {
+                    (self.offset, self.offset_target) = (o, o);
+                }
                 // a speed cap (race.rs: a car ahead, the rolling start)
                 if !rf.follow && self.vcap.is_finite() && td.vx > self.vcap - 2.0 {
                     c.throttle = c.throttle.min(line_c.throttle);
@@ -2879,6 +2889,7 @@ impl LineDriver {
                 self.dbg[0] = g.dbg[0];
                 return Controls { starter, ..c };
             }
+            g.let_go();
         }
         Controls { auto_box: true, starter, ..line_c }
     }

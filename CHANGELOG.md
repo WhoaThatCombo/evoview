@@ -2,6 +2,38 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Opponents drive the game's race plan and start as its drivers do
+
+`src/aiplan.rs`, `src/ailaunch.rs`, `src/aidrv.rs`, `src/racecraft.rs`,
+`src/race.rs`, `src/rigcar.rs`.
+
+- **The plan.** The game's AI steers along a path ten seconds long, made anew
+  every 0.1 s: the offset from the racing line that asks the least extra grip,
+  inside the road and clear of the other cars. evoview moved the whole line over
+  by one offset, at 2.5 m/s, and straight back after a pass. A car now passes
+  along a curve, stays where it is after it, and is back on the line where a
+  corner takes the room. 32 races of ten cars: 759 contacts, were 987 (with all
+  of this; the plan alone 379 for 469 over 16 of them), at the same pace.
+  `EVOVIEW_AI_PLAN=0`: as before.
+- **All of the game's steering term** for the game's cars. Only 0.6 of it was
+  used, and less and less over 108 km/h, because fast cars turned in early with
+  all of it. That was the port: the curve a car on the line would steer along
+  ended short, at 0.666 of its way. AC1 cars, whose slip angles are a guess, keep
+  it as it was (the Abarth 595s spun). `EVOVIEW_AI_SS_LINE=0`: the short curve.
+- The gas still lifts for a front that slides wide: without it 8 of 154 drives go
+  wrong, with it one (an F40 LM slides 32 degrees once and drives on).
+- **The start.** They held 850 rpm on the grid and let the auto-clutch bite. They
+  hold two thirds of the limiter from the first red light, let the clutch out by
+  hand so that it slips at the engine's best torque, and hold the wheelspin with
+  gas and clutch. Beside recordings of the game's AI at Imola the revs are those
+  while it slips (E30 4600 for 4593, S2000 4860 for 4880). 0-100 km/h: Aventador
+  4.5 s (was 6.5, the game 4.0), 488 GTB 4.5 (5.5; 4.2), E30 6.8 (7.5; 6.7),
+  S2000 6.5 (6.8; 6.5), TS040 5.0 (6.5; 3.3). `EVOVIEW_AI_LAUNCH=0`: as before.
+- ⚠ Ours: where the bodies overlap as a car goes past (from both speeds as they
+  are now), how fast a car moves over for another (2.5 m/s), and that the revs of the
+  start are those of the torque curve's first peak - it fits all six cars
+  recorded with a clutch of their own.
+
 ### You can rev on the grid
 
 `src/race.rs`, `src/rigcar.rs`, `src/trackdrive.rs`.

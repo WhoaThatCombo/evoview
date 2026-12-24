@@ -2213,6 +2213,18 @@ impl RigCar {
         self.ac_value = 1.0;
     }
 
+    /// A race start for the game's AI (ailaunch.rs): the revs it pulls away
+    /// at, 0 for a car that works its own clutch.
+    pub fn ai_launch_rpm(&self) -> f32 {
+        if self.cl.auto_forced { 0.0 } else { crate::ailaunch::launch_rpm(&self.phys.torque) }
+    }
+
+    /// The engine's revs with the clutch home at this speed in this gear.
+    pub fn ai_road_rpm(&self) -> f32 {
+        let k = if self.driven()[2] > 0.0 { 2 } else { 0 };
+        self.speed().abs() / self.radius(k).max(0.1) * self.ratio().abs() * 60.0 / std::f32::consts::TAU
+    }
+
     fn ratio(&self) -> f32 {
         match self.gear {
             0 => 0.0,
@@ -3261,6 +3273,10 @@ impl RigCar {
         };
         // (the T-180s' script opens it while the car slides backwards)
         let mut x = x.min(self.script.as_ref().map_or(1.0, |s| s.push.clutch));
+        if let Some(p) = c.launch {
+            self.ac_value = p;
+            x = p;
+        }
         if c.hold {
             // (the auto-clutch closes from open when the lights go out)
             self.ac_value = 0.0;
