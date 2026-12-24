@@ -19,6 +19,8 @@ pub enum Body {
     Camera,
     Person,
     Bulb,
+    /// one of the game's people, animals or parked cars (figures.rs)
+    Figure(u16),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -203,18 +205,17 @@ pub fn items(o: &Object, lib: &Library, w: &World) -> Vec<Item> {
             }
             v
         }
+        Shape::Car if o.kind == "parked_car" => vec![Item { body: Body::Figure(super::figures::car(o)), at: on_slope(o, w), tint: [1.0, 1.0, 1.0, 0.0] }],
         Shape::Car => vec![Item { body: Body::Car, at: on_slope(o, w) * Mat4::from_scale({ let (l, h) = kinds::model_size(o.s("model")); Vec3::new(if l > 1.1 { 1.12 } else { 1.0 }, h, l) }), tint: tint(if o.kind == "parked_car" { 0.6 } else { 0.85 }) }],
         Shape::Camera => vec![Item { body: Body::Camera, at: camera_at(o.pos, target(o, w)), tint: tint(0.7) }],
-        Shape::Point if o.kind == "person" => vec![Item { body: Body::Person, at: place(o.pos, o.yaw, 0.0, 0.0, 1.0), tint: tint(0.0) }],
+        Shape::Point if o.kind == "person" => vec![super::figures::person(o)],
+        Shape::Point if o.kind == "figure" => vec![super::figures::figure(o)],
         Shape::Point if o.kind == "light" => {
             let l = o.list3("color").unwrap_or([1.0, 0.85, 0.6]);
             vec![Item { body: Body::Bulb, at: place(o.pos, o.yaw, 0.0, 0.0, 1.0), tint: [l[0], l[1], l[2], 1.0] }]
         }
-        _ if o.kind == "crowd" => strewn(o, w).into_iter().map(|(p, a, b)| {
-            let look = o.v("look").map_or(o.yaw, |l| yaw_of(l - p));
-            let col = [(a * 7.0).fract(), (b * 5.0).fract(), ((a + b) * 11.0).fract()].map(|x| 0.05 + 0.5 * x);
-            Item { body: Body::Person, at: place(p, look + (a - 0.5) * 50.0, 0.0, 0.0, 0.94 + 0.12 * b), tint: [col[0], col[1], col[2], 0.8] }
-        }).collect(),
+        _ if o.kind == "crowd" => super::figures::crowd(o, w),
+        _ if matches!(o.kind.as_str(), "herd" | "walkway") => super::figures::spread(o, w).iter().map(|q| if q.kind == "person" { super::figures::person(q) } else { super::figures::figure(q) }).collect(),
         _ => library_items(o, lib, w).into_iter().map(|(at, i)| Item { body: Body::Asset(i), at, tint: [1.0, 1.0, 1.0, 0.0] }).collect(),
     }
 }

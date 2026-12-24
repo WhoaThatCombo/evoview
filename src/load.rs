@@ -83,6 +83,10 @@ fn row_bytes(kind: &str, width: u32, bpp: u32) -> usize {
     }
 }
 
+/// The track editor's reader of figures and parked cars.
+#[path = "edit/figure_read.rs"]
+pub mod figure;
+
 // ------------------------------------------------------------------ skeleton --
 
 #[derive(Clone)]

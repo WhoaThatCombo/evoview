@@ -178,6 +178,15 @@ pub fn step_water(dt: f32) {
     });
 }
 
+/// The weather is another one at once (the track editor): as if it had been
+/// like that all along.
+pub fn start_over(r: f32) {
+    with_water(|w| {
+        (w.started, w.wet) = (true, if r > 0.0 { PRESET_WET.max(r * 0.6) } else { 0.0 });
+        w.cells.clear();
+    });
+}
+
 /// How wet the track is for grip (0..1), away from the dry line.
 pub fn track_wetness() -> f32 {
     with_water(|w| if w.started { w.wet } else { w.fixed.unwrap_or(0.0) })

@@ -550,7 +550,14 @@ impl State {
             junctions: Arc::new(junctions), removed: Arc::new(removed), terrain,
         };
         // every thing gets an id nobody else has
-        for o in objects {
+        // (what a herd or a walking place was spread out into is made anew)
+        for mut o in objects.into_iter().filter(|o| !o.x.contains_key("of")) {
+            // (nor the mesh that was named for the builder)
+            if o.kind == "figure" && o.x.contains_key("what") && o.x.contains_key("mesh") {
+                let o = Arc::make_mut(&mut o);
+                o.x.remove("mesh");
+                o.x.remove("scale");
+            }
             if o.id.is_empty() || s.object(&o.id).is_some() {
                 s.add((*o).clone());
             } else {

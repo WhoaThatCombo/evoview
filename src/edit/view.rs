@@ -132,6 +132,10 @@ pub struct Frame {
     /// the traffic starts over: on these lanes (None: the track's own), so much of it
     pub traffic: Option<(Option<crate::traffic::Net>, f32)>,
     pub quit: bool,
+    /// the window makes room for the game
+    pub lower: bool,
+    /// the weather changes: so much rain, at once
+    pub rain: Option<f32>,
 }
 
 struct Gpu {
@@ -202,6 +206,15 @@ pub struct Editor {
     pub auto_line: Option<Arc<super::racing::RaceLine>>,
     pub laps: super::racing::Laps,
     pub seed: u64,
+    /// the game was started: this window goes down
+    pub lower: bool,
+    /// the game's people, animals and cars, as they come
+    pub figs: super::figures::Figures,
+    /// falling rain, 0..1; to be told to the picture
+    pub rain: f32,
+    rain_due: bool,
+    /// the light before the map's picture was taken
+    pic_was: (f64, f32),
     /// how many of the library's shapes the GPU has
     shapes: usize,
     script: Option<Script>,
@@ -267,7 +280,7 @@ impl Editor {
         Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
             d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
-            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
+            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
             saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], prof_was: [0.0; 6], through: None,
         }
     }
@@ -326,7 +339,7 @@ impl Editor {
     /// Nothing moves and nothing was touched: this frame need not be drawn.
     pub fn idle(&self) -> bool {
         let still = self.script.as_ref().map_or(true, |s| s.rest.is_some_and(|t| t > std::time::Instant::now()));
-        !self.driving && self.awake == 0 && self.picking.is_none() && still && !self.autosave_due() && !self.pic_wanted() && self.pic.is_none()
+        !self.driving && self.awake == 0 && self.picking.is_none() && still && !self.figs.busy() && self.rain == 0.0 && !self.autosave_due() && !self.pic_wanted() && self.pic.is_none()
     }
 
     /// A window event; true when it was the editor's.
@@ -452,7 +465,7 @@ impl Editor {
         self.size = size;
         self.awake = self.awake.saturating_sub(1);
         self.fps += (1.0 / dt.max(1e-4) - self.fps) * 0.05;
-        let mut f = Frame { view: None, shadows: false, drive: false, line: None, traffic: None, quit: false };
+        let mut f = Frame { view: None, shadows: false, drive: false, line: None, traffic: None, quit: false, lower: false, rain: std::mem::take(&mut self.rain_due).then_some(self.rain) };
         if self.t.drag.is_none() {
             self.c.undo.note(&self.c.sel);
         }
@@ -490,7 +503,8 @@ impl Editor {
                 if std::mem::take(&mut self.auto) {
                     f.line = self.auto_line.take().map(|l| l.p.clone()).or_else(|| self.c.lap_line().map(|(_, l)| l.s.iter().step_by(3).map(|s| s.pos).collect()));
                 }
-                let items = self.items();
+                let mut items = self.items();
+                self.figs.stand_in(&mut items);
                 super::gpu::scene(|s| s.items = items);
                 self.clear_input();
                 return f;
@@ -577,12 +591,18 @@ impl Editor {
             self.wake();
         }
         let sea = self.c.s.meta.get("sea_level").and_then(|v| v.as_f64()).map(|v| v as f32);
-        let items = self.items();
+        let mut items = self.items();
         let mut sh = std::mem::take(&mut self.shadows) || moved;
         // the lamps shine as they are put down
         let lamps = (moved || !self.lit).then(|| self.things.lamps(&self.c.s.objects, &self.c.lib));
         self.lit = true;
+        self.figs.stand_in(&mut items);
+        let came = self.figs.step();
+        if !came.is_empty() {
+            self.wake();
+        }
         super::gpu::scene(|s| {
+            came.iter().for_each(|(k, m)| s.body(device, Body::Figure(*k), m));
             // shapes that came since: road paint in a new width
             for (i, a) in self.c.lib.assets.iter().enumerate().skip(self.shapes) {
                 s.body(device, Body::Asset(i as u32), &a.mesh);
@@ -615,6 +635,7 @@ impl Editor {
         self.autosave();
         self.make_ground();
         self.watch_build();
+        f.lower = std::mem::take(&mut self.lower);
         if self.cam.moving() || self.starting || self.play.is_some() || self.tv.is_some() || self.build.as_ref().is_some_and(|b| b.busy()) || !self.held.is_empty() || self.inp.left || self.inp.right {
             self.wake();
         }
@@ -810,10 +831,20 @@ impl Editor {
 
     /// Day or night over the map, to see its lamps.
     pub fn day_night(&mut self) {
+        self.light(if self.is_night() { 14.5 * 60.0 } else { 22.5 * 60.0 }, self.rain);
+    }
+
+    /// The time of day and the weather over the map (nothing of the map's).
+    pub fn light(&mut self, minutes: f64, rain: f32) {
         let mut c = crate::sky::clock();
-        c.minutes = if self.is_night() { 14.5 * 60.0 } else { 22.5 * 60.0 };
-        crate::sky::set(c);
-        crate::sky::activate();
+        if (c.minutes - minutes).abs() > 0.01 {
+            c.minutes = minutes.rem_euclid(1440.0);
+            crate::sky::set(c);
+            crate::sky::activate();
+        }
+        if rain != self.rain {
+            (self.rain, self.rain_due) = (rain, true);
+        }
         self.shadows = true;
         self.awake = 120;
     }
@@ -993,10 +1024,12 @@ impl Editor {
                 return false;
             }
             self.pic = Some(0);
-            self.pic_night = self.is_night();
+            let m = crate::sky::clock().minutes;
+            self.pic_night = !(9.0 * 60.0..18.0 * 60.0).contains(&m) || self.rain > 0.0;
             f.shadows = true;
             if self.pic_night {
-                self.day_night();
+                self.pic_was = (m, self.rain);
+                self.light(14.5 * 60.0, 0.0);
             }
         }
         let n = self.pic.unwrap();
@@ -1009,7 +1042,8 @@ impl Editor {
             cam.look_at(eye, at);
             f.view = Some((cam.view_proj(self.aspect()), eye));
             if n == 0 {
-                let items = self.items();
+                let mut items = self.items();
+                self.figs.stand_in(&mut items);
                 super::gpu::scene(|s| s.items = items);
             }
             return true;
@@ -1020,7 +1054,7 @@ impl Editor {
         if n == take + 1 {
             f.shadows = true;
             if std::mem::take(&mut self.pic_night) {
-                self.day_night();
+                self.light(self.pic_was.0, self.pic_was.1);
             }
             self.shadows = false;
         }
@@ -1033,7 +1067,7 @@ impl Editor {
     fn picture_end(&mut self) {
         (self.pic, self.pic_rt, self.shadows) = (None, None, true);
         if std::mem::take(&mut self.pic_night) {
-            self.day_night();
+            self.light(self.pic_was.0, self.pic_was.1);
         }
         self.wake();
     }
@@ -1370,6 +1404,8 @@ impl Editor {
                     }
                 }
                 "steps" => self.steps.on = true,
+                "light" => self.light(f(1) as f64 * 60.0, f(2)),
+                "lightbox" => self.ui.light = !self.ui.light,
                 "ailap" => self.ai_lap(),
                 "tv" => self.play_cameras(),
                 "keepset" => self.keep_set(l.split_once(' ').map_or("", |x| x.1)),

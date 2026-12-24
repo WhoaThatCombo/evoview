@@ -89,6 +89,7 @@ pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str
         }
     }
     let mut ed = Editor::new(core);
+    ed.figs.pkg = Some(pkg.to_path_buf());
     let scripted = flag("--edit-script").is_some();
     if !scripted || crate::envc::var_os("EVOVIEW_EDIT_HOME").is_some() {
         // (a script neither knows nor changes what is remembered of a person)

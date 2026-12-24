@@ -30,7 +30,7 @@ pub const GROUPS: &[(&str, char, &[&str], &str)] = &[
     ("Things", '\u{E7B8}', &["prop", "line_of_props", "scatter"], "Barriers, signs, buildings, trees"),
     ("Cameras", '\u{E714}', &["tv_camera", "flyover_camera"], "TV cameras and flyovers"),
     ("Lights", '\u{EA80}', &["light"], "Lights for the night"),
-    ("Life", '\u{E716}', &["person", "crowd", "parked_car", "sound"], "People, parked cars, sounds"),
+    ("Life", '\u{E716}', &["person", "crowd", "fence_crowd", "walkway", "figure", "herd", "parked_car", "sound"], "People, animals, parked cars, sounds"),
 ];
 
 const GROUND: &[(Tool, &str, char, &str)] = &[
@@ -61,6 +61,8 @@ pub struct Ui {
     pub before_build: bool,
     /// the picked road from the side
     pub profile: bool,
+    /// the light and the weather are being chosen
+    pub light: bool,
     /// the set last put down
     pub set: usize,
     /// a word beside the mouse
@@ -126,6 +128,9 @@ impl Editor {
             self.top(&mut g, &mut acts);
             self.list(&mut g, &mut acts);
             self.right(&mut g, &mut acts);
+        }
+        if self.ui.light && !self.ui.off && !self.filming() {
+            self.light_box(&mut g);
         }
         self.bottom(&mut g);
         g.blocked = false;
@@ -253,6 +258,7 @@ impl Editor {
             "turn90" => self.c.turn_by(90.0),
             "top" => self.toggle_top(),
             "night" => self.day_night(),
+            "light" => self.ui.light = !self.ui.light,
             "file" => self.bring_pick(),
             "help" => self.ui.help = true,
             "delete" => { self.c.delete(); }
@@ -420,9 +426,9 @@ impl Editor {
                                   ('\u{E7A6}', "redo", d.as_ref().map_or("Nothing to do again".into(), |n| format!("Do again: {n} (Ctrl+Y)"))),
                                   ('\u{E7A7}', "undo", u.as_ref().map_or("Nothing to undo".into(), |n| format!("Undo: {n} (Ctrl+Z)"))),
                                   ('\u{E81E}', "top", if self.cam.top.is_some() { "Back into the map (T)".into() } else { "From above (T)".to_string() }),
-                                  if self.is_night() { ('\u{E706}', "night", "By day (N)".to_string()) } else { ('\u{E708}', "night", "By night, with the lamps on (N)".to_string()) }] {
+                                  (if self.rain > 0.0 { '\u{EB42}' } else if self.is_night() { '\u{E708}' } else { '\u{E706}' }, "light", "Time of day and weather (N: day and night)".to_string())] {
             let q = put(34.0);
-            let on = what == "top" && self.cam.top.is_some();
+            let on = (what == "top" && self.cam.top.is_some()) || (what == "light" && self.ui.light);
             let dim = (what == "undo" && u.is_none()) || (what == "redo" && d.is_none()) || (what == "save" && !dirty);
             let over = g.over(q);
             if on || over {
@@ -623,7 +629,7 @@ impl Editor {
         let has = |k: &str| self.c.s.objects.iter().any(|o| o.kind == k) || own(k);
         // (a yard needs neither a road nor a line)
         let yard = !line && (has("pit_spot") || has("hotlap_start") || has("freeroam_place"));
-        for (ok, t1, need, id) in [(line, "A road to drive", !yard, ""), (has("start_line"), "A start line", !yard, "start_line"), (has("grid_spot"), "Grid places", false, "grid_spot"), (has("pit_spot"), "Pit places", false, "pit_spot"),
+        for (ok, t1, need, id) in [(line, "A road to drive", !yard, ""), (has("start_line"), "A start line", false, "start_line"), (has("grid_spot"), "Grid places", false, "grid_spot"), (has("pit_spot"), "Pit places", false, "pit_spot"),
                                    (has("hotlap_start"), "A hot lap start", false, "hotlap_start"), (has("tv_camera"), "TV cameras", false, "tv_camera"), (has("freeroam_place"), "Free roam places", false, "freeroam_place")] {
             // (a click takes the tool for it)
             let r = [x - 4.0 * s, y, w + 8.0 * s, 20.0 * s];
@@ -637,7 +643,7 @@ impl Editor {
             g.icon(if ok { '\u{E73E}' } else { '\u{E738}' }, [x, y, 16.0 * s, 20.0 * s], 11.0, c);
             g.line(t1, [x + 22.0 * s, y, w, 20.0 * s], 12.5, Weight::Regular, t::fg(if ok { 1.0 } else { 0.7 }));
             if !ok && !need {
-                g.right_text("if you like", [x, y, w, 20.0 * s], 11.0, Weight::Regular, t::dim2(1.0));
+                g.right_text(if line && matches!(id, "start_line" | "grid_spot" | "pit_spot" | "hotlap_start") { "by itself" } else { "if you like" }, [x, y, w, 20.0 * s], 11.0, Weight::Regular, t::dim2(1.0));
             }
             y += 21.0 * s;
         }
@@ -1157,6 +1163,27 @@ impl Editor {
                     }
                     y += 31.0 * s + self.drop_h("opt_model", names.len(), s);
                 }
+            }
+            "person" | "crowd" | "fence_crowd" | "figure" | "herd" => {
+                let (list, now, name): (&[(&str, &str)], &str, &str) = match k.id { "figure" => (super::figures::ANIMAL_NAMES, &self.c.opts.animal, "Which"), "herd" => (super::figures::HERDS, &self.c.opts.herd, "Which"), _ => (kinds::POSES, &self.c.opts.pose, "What they do") };
+                let now = list.iter().position(|m| m.0 == now);
+                if k.id == "fence_crowd" {
+                    if let Some((v, _)) = g.number(row(y), "opt_depth", "So deep", self.c.opts.depth, 0.6, 40.0, 0.2, "m") {
+                        self.c.opts.depth = v;
+                    }
+                    y += 31.0 * s;
+                }
+                g.line(name, row(y), 12.5, Weight::Regular, t::label(1.0));
+                y += 24.0 * s;
+                // (all of them to be seen: two and two)
+                let b = (w - 3.0 * s) / 2.0;
+                for (i, (id, n)) in list.iter().enumerate() {
+                    if g.button([x + (i % 2) as f32 * (b + 3.0 * s), y + (i / 2) as f32 * 28.0 * s, b, 25.0 * s], n, None, now == Some(i)) {
+                        let o = &mut self.c.opts;
+                        *(match k.id { "figure" => &mut o.animal, "herd" => &mut o.herd, _ => &mut o.pose }) = id.to_string();
+                    }
+                }
+                y += list.len().div_ceil(2) as f32 * 28.0 * s + 4.0 * s;
             }
             "prop" => {
                 let snap = self.c.opts.snap;

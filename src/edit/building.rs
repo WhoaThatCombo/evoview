@@ -92,6 +92,7 @@ impl Editor {
         }
         self.pic_due();
         self.ui.build_open = true;
+        (self.ui.check, self.ui.before_build) = (None, false);
         self.steps.built = true;
         let found = check(&self.c);
         let bad = found.iter().filter(|f| f.bad).count();
@@ -176,6 +177,8 @@ impl Editor {
                 Ok(a) => (if a.message.is_empty() { "EVO starts with your track".into() } else { a.message.clone() }, false),
                 Err(e) => (e.clone(), true),
             });
+            // (the game is to be seen, not this window)
+            self.lower = a.is_ok();
             b.started = Some(a);
         }
         match said {
@@ -200,6 +203,7 @@ impl Editor {
         let id = self.c.s.meta_str("id").to_string();
         if let Some(b) = self.build.as_mut().filter(|b| b.starting.is_none()) {
             if let Some(k) = b.link.clone() {
+                super::acecm::may_come_forward();
                 b.starting = Some(std::thread::spawn(move || k.drive(&id)));
             }
         }
