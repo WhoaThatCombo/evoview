@@ -5119,6 +5119,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                             drop(seg.replace(crate::bench::cpu("h2 sim")));
                             let _t = crate::bench::cpu("car physics");
+                            // (the traffic round it too)
+                            td.ground.ahead(td.pos, 9);
                             if !pause.freezes() {
                                 td.step(&c, dt);
                             }

@@ -33,7 +33,7 @@
 
 use crate::track::SurfaceDef;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 /// 64 KB texture pages of 128 x 128 four-byte texels.
@@ -48,11 +48,14 @@ const TILE: i32 = 128;
 /// Traffic and opponents stand on more than six, so the physics threw them out
 /// and read them again all the time - in the middle of its step, every other
 /// car waiting: 5 to 20 ms a time, and up to 1.8 s while the disk was busy.
+/// A page a car stands on before it was read is still read there and then (its
+/// step may not depend on the disk), and one such read took 3.7 s beside
+/// another program's work: so they are read far ahead (`TerrainSplat::ahead`).
 struct Pages {
     src: crate::pkg::PlainSlice,
     pages: Box<[OnceLock<Option<Box<[u8]>>>]>,
-    /// a car was on it: the pages around it are asked for
-    around: Box<[AtomicBool]>,
+    /// how far the pages round it were asked for already, in pages
+    around: Box<[AtomicU8]>,
 }
 
 impl Pages {
@@ -75,8 +78,8 @@ pub struct TerrainSplat {
     /// that mip's offset in the .texturemips
     mip_off: u64,
     tiles: Arc<HashMap<(i32, i32), Pages>>,
-    /// (quadrant, page) a car has come to, for the thread that reads ahead
-    ahead: std::sync::mpsc::Sender<((i32, i32), usize)>,
+    /// (x, z, how many pages round it) for the thread that reads ahead
+    asks: std::sync::mpsc::Sender<(f64, f64, i32)>,
     /// what it is drawn from (terrain.rs)
     pub drawn: Option<Arc<crate::terrain::Source>>,
     /// what grows on it (planting.rs)
@@ -168,14 +171,15 @@ impl TerrainSplat {
         let tiles: Arc<HashMap<(i32, i32), Pages>> = Arc::new(tiles.into_iter().map(|(k, src)| (k, Pages {
             src,
             pages: (0..n_pages).map(|_| OnceLock::new()).collect(),
-            around: (0..n_pages).map(|_| AtomicBool::new(false)).collect(),
+            around: (0..n_pages).map(|_| AtomicU8::new(0)).collect(),
         })).collect());
-        let (ahead, asked) = std::sync::mpsc::channel::<((i32, i32), usize)>();
+        let (asks, asked) = std::sync::mpsc::channel::<(f64, f64, i32)>();
+        let at = Lookup { quad: (1u64 << q) as f64, n: 1 << (s - lod), border: 1 << (s - lod - r), cols };
         {
-            let (tiles, border, n) = (tiles.clone(), 1i32 << (s - lod - r), 1i32 << (s - lod));
+            let tiles = tiles.clone();
             let _ = std::thread::Builder::new().name("ground ahead".into()).spawn(move || {
-                for (t, p) in asked {
-                    for (t, p) in neighbours(t, p, cols, border, n) {
+                for (x, z, r) in asked {
+                    for (t, p) in at.round(x, z, r) {
                         if let Some(q) = tiles.get(&t) {
                             q.page(mip_off, p);
                         }
@@ -192,7 +196,7 @@ impl TerrainSplat {
             cols,
             mip_off,
             tiles,
-            ahead,
+            asks,
             drawn: None,
             plan: None,
         })
@@ -228,6 +232,17 @@ impl TerrainSplat {
         Some((t, at(x, t.0), at(z, t.1)))
     }
 
+    /// A car is here: the pages `r` round it (128 m each) are read by a thread,
+    /// the nearest first. Cheap to call at every step: it asks once a page.
+    pub fn ahead(&self, x: f32, z: f32, r: u8) {
+        let (x, z) = (x as f64, z as f64);
+        let Some((t, i, k)) = self.cell(x, z) else { return };
+        let Some(a) = self.tiles.get(&t).and_then(|q| q.around.get(self.page_of(i, k))) else { return };
+        if a.load(Relaxed) < r && a.fetch_max(r, Relaxed) < r {
+            let _ = self.asks.send((x, z, r as i32));
+        }
+    }
+
     /// The splat material under (x, z), if a quadrant covers it.
     pub fn material(&self, x: f32, z: f32) -> Option<usize> {
         let (t, i, k) = self.cell(x as f64, z as f64)?;
@@ -257,11 +272,6 @@ impl TerrainSplat {
         let fz = (z as f64 - t.1 as f64 * self.quad) / step;
         let (i, k) = ((fx.floor() as i32).clamp(0, self.n - 2), (fz.floor() as i32).clamp(0, self.n - 2));
         let (dx, dz) = ((fx - i as f64) as f32, (fz - k as f64) as f32);
-        // the first car on this page: those around it, before it gets there
-        let p = self.page_of(i, k);
-        if q.around.get(p).is_some_and(|a| !a.load(Relaxed) && !a.swap(true, Relaxed)) {
-            let _ = self.ahead.send((t, p));
-        }
         let h = |a: i32, b: i32| -> Option<f32> {
             let t = self.texel(q, a, b)?;
             Some(t.height - if t.hole { 100.0 } else { 0.0 })
@@ -278,24 +288,43 @@ impl TerrainSplat {
     }
 }
 
-/// The pages around page `p` of quadrant `t`, over the quadrants' edges too.
-fn neighbours(t: (i32, i32), p: usize, cols: i32, border: i32, n: i32) -> Vec<((i32, i32), usize)> {
-    // (looked for at half a page's distance: a quadrant's last page is half
-    // its border)
-    let mid = |c: i32| (c * TILE + TILE / 2 - border).clamp(0, n - 1);
-    let (i0, k0) = (mid(p as i32 % cols), mid(p as i32 / cols));
-    let mut out = Vec::with_capacity(16);
-    for dz in -3..=3 {
-        for dx in -3..=3 {
-            let (i, k) = (i0 + dx * TILE / 2, k0 + dz * TILE / 2);
-            let q = (t.0 + i.div_euclid(n), t.1 + k.div_euclid(n));
-            let e = (q, ((border + k.rem_euclid(n)) / TILE * cols + (border + i.rem_euclid(n)) / TILE) as usize);
-            if e != (t, p) && !out.contains(&e) {
-                out.push(e);
+/// Where a place's page is (`TerrainSplat`'s numbers).
+#[derive(Clone, Copy)]
+struct Lookup {
+    quad: f64,
+    n: i32,
+    border: i32,
+    cols: i32,
+}
+
+impl Lookup {
+    fn page(&self, x: f64, z: f64) -> ((i32, i32), usize) {
+        let of = |p: f64| -> (i32, i32) {
+            let t = (p / self.quad).floor();
+            (t as i32, (((p / self.quad - t) * self.n as f64) as i32).clamp(0, self.n - 1))
+        };
+        let ((tx, i), (tz, k)) = (of(x), of(z));
+        ((tx, tz), ((self.border + k) / TILE * self.cols + (self.border + i) / TILE) as usize)
+    }
+
+    /// The pages within `r` pages of (x, z), the nearest first. (Looked for
+    /// every half page: a quadrant's first and last ones are half its border.)
+    fn round(&self, x: f64, z: f64, r: i32) -> Vec<((i32, i32), usize)> {
+        let half = self.quad / self.n as f64 * TILE as f64 * 0.5;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for d in 0..=2 * r {
+            for dz in -d..=d {
+                for dx in (-d..=d).step_by(if dz.abs() == d { 1 } else { 2 * d.max(1) as usize }) {
+                    let e = self.page(x + dx as f64 * half, z + dz as f64 * half);
+                    if seen.insert(e) {
+                        out.push(e);
+                    }
+                }
             }
         }
+        out
     }
-    out
 }
 
 #[cfg(test)]
@@ -304,14 +333,20 @@ mod tests {
 
     #[test]
     fn pages_around_a_car() {
-        // 2048 samples and a border of 64: 17 pages a side
-        let at = |t, x: i32, y: i32| (t, (y * 17 + x) as usize);
-        let v = neighbours((3, -1), 5 * 17 + 8, 17, 64, 2048);
-        assert!([7, 8, 9].iter().all(|&x| [4, 5, 6].iter().all(|&y| (x, y) == (8, 5) || v.contains(&at((3, -1), x, y)))), "{v:?}");
-        // on the last page: the next quadrant's first ones
-        let v = neighbours((3, -1), 5 * 17 + 16, 17, 64, 2048);
+        // 2048 m, 2048 samples and a border of 64: 17 pages a side
+        let l = Lookup { quad: 2048.0, n: 2048, border: 64, cols: 17 };
+        let at = |t: (i32, i32), x: i32, y: i32| (t, (y * 17 + x) as usize);
+        // sample (960, 576) of quadrant (3, -1): page 8, 5
+        let (x, z) = (3.0 * 2048.0 + 960.5, -2048.0 + 576.5);
+        assert_eq!(l.page(x, z), at((3, -1), 8, 5));
+        let v = l.round(x, z, 1);
+        assert_eq!(v[0], at((3, -1), 8, 5));
+        assert!([7, 8, 9].iter().all(|&a| [4, 5, 6].iter().all(|&b| v.contains(&at((3, -1), a, b)))), "{v:?}");
+        assert!(l.round(x, z, 3).len() >= 49);
+        // near its last sample: the next quadrant's first pages
+        let v = l.round(4.0 * 2048.0 - 10.0, z, 1);
         assert!(v.contains(&at((4, -1), 0, 5)) && v.contains(&at((4, -1), 1, 5)) && v.contains(&at((3, -1), 15, 5)), "{v:?}");
-        let v = neighbours((0, 0), 0, 17, 64, 2048);
+        let v = l.round(5.0, 5.0, 1);
         assert!(v.contains(&at((-1, 0), 15, 1)) && v.contains(&at((-1, 0), 16, 0)) && v.contains(&at((0, -1), 1, 16)), "{v:?}");
     }
 
