@@ -1592,7 +1592,10 @@ impl Editor {
 
     fn ask_box(&mut self, g: &mut Gui) {
         self.veil(g);
+        // (the editor's own keys rest meanwhile)
+        let esc = g.i.keys.contains(&winit::keyboard::KeyCode::Escape);
         match self.ask {
+            Some(Ask::Share | Ask::Coming) if esc => return (self.ask, self.coming) = (None, None),
             Some(Ask::Share) => return self.share_box(g),
             Some(Ask::Coming) => return self.coming_box(g),
             _ => {}

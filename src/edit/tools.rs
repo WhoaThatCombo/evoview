@@ -11,7 +11,7 @@ use super::project::{as_vec, dir_of, right_of, yaw_of, Node, Object, State};
 use super::roads::{self, Curve};
 use super::terrain::{Brush, Stroke};
 use super::things::{self, Body};
-use super::view::{Ask, Editor};
+use super::view::Editor;
 use super::world::{Hit, On};
 use super::{Sel, Tool};
 use glam::{Mat4, Vec2, Vec3};
@@ -724,9 +724,7 @@ impl Editor {
     }
 
     pub fn escape(&mut self) {
-        if matches!(self.ask, Some(Ask::Share | Ask::Coming)) {
-            (self.ask, self.coming) = (None, None);
-        } else if self.ui.help {
+        if self.ui.help {
             self.ui.help = false;
         } else if self.through.is_some() {
             self.look_out();
