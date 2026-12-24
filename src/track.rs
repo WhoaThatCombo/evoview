@@ -4801,6 +4801,7 @@ impl TrackRender {
             );
             self.dry_on.set(true);
         }
+        let beams = *BEAMS.lock().unwrap();
         let u = FrameUniform {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
@@ -4867,7 +4868,8 @@ impl TrackRender {
             shadow_mid: cam.shadow_mid,
             light_vp_hero: cam.light_vp_hero,
             shadow_hero: cam.shadow_hero,
-            lod: [crate::taa::mip_bias(), 0.0, 0.0, 0.0],
+            // y: a headlight beam (or a jet) is lit somewhere
+            lod: [crate::taa::mip_bias(), beams.iter().step_by(2).any(|b| b[3] > 0.0) as u32 as f32, 0.0, 0.0],
             atm: {
                 let d = if timed { crate::sky::now().sun } else { self.sun_dir };
                 [d.x, d.y, d.z, if self.pano.on { 1.0 } else { 0.0 }]
@@ -4897,7 +4899,7 @@ impl TrackRender {
                    env_f32("EVOVIEW_SEETHROUGH_MIP_K", 0.0),
                    if timed { crate::sky::curves::GRASS_WRAP.at(crate::sky::now().zenith) } else { 0.1 },
                    if timed { crate::sky::curves::SURFACE_WRAP.at(crate::sky::now().zenith) } else { 0.0 }],
-            beams: *BEAMS.lock().unwrap(),
+            beams,
             amb: {
                 let d = if timed { crate::sky::now().sun } else { self.sun_dir };
                 crate::skyamb::rows(d, crate::rain::cover())
@@ -5404,7 +5406,7 @@ impl TrackRender {
         u.inv_view_proj = view_proj.inverse().to_cols_array_2d();
         u.eye = [eye.x, eye.y, eye.z, 1.0];
         // no TAA there: TAA's sharpening bias only aliased
-        u.lod = [0.0; 4];
+        u.lod[0] = 0.0;
         queue.write_buffer(if rear { &self.rear_buf } else { &self.mirror_buf }, 0, bytemuck::bytes_of(&u));
     }
 
@@ -5431,7 +5433,7 @@ impl TrackRender {
         // unexposed: the car shader reads it as light, and exposes it with
         // the car (HDR, tonemap() then only scales)
         u.grade[0] = 1.0;
-        u.lod = [0.0; 4];
+        u.lod[0] = 0.0;
         queue.write_buffer(&self.probe_buf, 0, bytemuck::bytes_of(&u));
     }
 }

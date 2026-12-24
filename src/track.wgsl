@@ -1042,8 +1042,10 @@ fn haze(p: vec3<f32>) -> vec4<f32> {
     // direction, so distant hills melt into the sky rather than into grey
     let hd = normalize(vec3<f32>(dir.x, max(dir.y, 0.0) * 0.35 + 0.04, dir.z));
     // the haze itself is whiter than the sky behind it (Mie, not Rayleigh)
-    var ins = mix(sky_radiance(hd), vec3<f32>(0.78, 0.80, 0.82) * frame.haze.w, 0.35);
-    if (frame.atm.w > 0.5) {
+    var ins: vec3<f32>;
+    if (frame.atm.w <= 0.5) {
+        ins = mix(sky_radiance(hd), vec3<f32>(0.78, 0.80, 0.82) * frame.haze.w, 0.35);
+    } else {
         // the physical sky's own horizon, a little whiter (aerosol): warm
         // toward a low sun, blue away from it, dim at dusk - the constant
         // grey stayed noon-grey at every hour
@@ -1444,6 +1446,10 @@ fn lamp_falloff(d2: f32, rad: f32, e: f32) -> f32 {
 /// CarShadingGlobalSetting's front lamp: intensity 26 / 4 pi, d^-1.2 out to
 /// 600 m, cone 20..50 degrees. Diffuse only, no shadows.
 fn beam_light(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+    // (none lit: by day)
+    if (frame.lod.y < 0.5) {
+        return vec3<f32>(0.0);
+    }
     var out = 0.0;
     var jet = vec3<f32>(0.0);
     for (var i = 0u; i < 10u; i = i + 1u) {
@@ -2852,9 +2858,11 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // frame.misc.x < 0: the game's lighting (EVOVIEW_GRADE_TRACK=game):
         // its irradiance as is, x1, and its shadow floors
         let game_l = frame.misc.x < 0.0;
-        var irr = iv_irradiance(in.world, n);
+        var irr: vec3<f32>;
         if (game_l) {
             irr = iv_irradiance_game(in.world, ng, n, 2.2);
+        } else {
+            irr = iv_irradiance(in.world, n);
         }
         if (irr.x < 0.0) {
             let sky_up = sky_radiance(vec3<f32>(0.0, 1.0, 0.0));
@@ -2925,13 +2933,14 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         var env_c = sky_avg;
         if (rk < 0.98) {
             var sky_d = sky_radiance(rd);
-            if (frame.atm.w > 0.5) {
+            let no_cl = smoothstep(0.1, 0.35, re) * (1.0 - frame.atm2.w);
+            if (frame.atm.w > 0.5 && no_cl < 1.0) {
                 // glass, wet and polished surfaces mirror the cloud deck too
                 let cl = textureSampleLevel(t_pano_cloud, s_cloud, pano_uv(rd, f32(textureDimensions(t_pano_cloud).y)), 0.0);
                 // (sharp here: a cloud is a few degrees wide, gone in the
                 // reflection of anything rougher than polished - a closed deck
                 // is not)
-                sky_d = mix(sky_d * cl.a + cl.rgb, sky_d, smoothstep(0.1, 0.35, re) * (1.0 - frame.atm2.w));
+                sky_d = mix(sky_d * cl.a + cl.rgb, sky_d, no_cl);
             }
             env_c = mix(sky_d, sky_avg, rk);
         }

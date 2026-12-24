@@ -1716,15 +1716,22 @@ pub fn build_pipeline(
             resource: bone_buf.as_entire_binding(),
         }],
     });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("shader"),
-        // EVOVIEW_SHADER=<path>: load the WGSL from disk instead of the
-        // built-in copy, so shading can be tuned without a rebuild.
-        source: wgpu::ShaderSource::Wgsl(
-            match crate::envc::var("EVOVIEW_SHADER").ok().and_then(|p| std::fs::read_to_string(p).ok()) {
-                Some(src) => prepass_invariant(&car_wgsl(&src)).into(),
-                None => prepass_invariant(&car_wgsl(include_str!("shader.wgsl"))).into(),
-            }),
+    // EVOVIEW_SHADER=<path>: load the WGSL from disk instead of the
+    // built-in copy, so shading can be tuned without a rebuild.
+    let wgsl = match crate::envc::var("EVOVIEW_SHADER").ok().and_then(|p| std::fs::read_to_string(p).ok()) {
+        Some(src) => prepass_invariant(&car_wgsl(&src)),
+        None => prepass_invariant(&car_wgsl(include_str!("shader.wgsl"))),
+    };
+    // (a second module and not an `override`: naga 22 rejects this shader
+    // with one, "Function 'rain_slide' is invalid")
+    let whole_src = wgsl.replace("const NO_DISCARD: bool = false;", "const NO_DISCARD: bool = true;");
+    let module = |label, src: String| device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(src.into()),
+    });
+    let (shader, shader_whole) = std::thread::scope(|s| {
+        let w = s.spawn(|| module("shader (no discard)", whole_src));
+        (module("shader", wgsl), w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("layout"),
@@ -1738,7 +1745,7 @@ pub fn build_pipeline(
     // `ssr`: the main pass's SSR targets after the colour (ssr.rs): Some(true)
     // where the material writes them; see-through surfaces attenuate them
     // (ssr::Behind) - the alpha-blended by coverage, the glass by its tint
-    let make_f = |label, entry: &str, blend: Option<wgpu::BlendState>, depth_write, format, cmp, ssr: Option<bool>| {
+    let make_w = |label, entry: &str, blend: Option<wgpu::BlendState>, depth_write, format, cmp, ssr: Option<bool>, whole: bool| {
         let mut targets = vec![Some(wgpu::ColorTargetState {
             format,
             blend,
@@ -1787,7 +1794,7 @@ pub fn build_pipeline(
                 ],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: if whole { &shader_whole } else { &shader },
                 entry_point: entry,
                 compilation_options: Default::default(),
                 targets: &targets,
@@ -1814,8 +1821,11 @@ pub fn build_pipeline(
             cache: None,
         })
     };
+    let make_f = |label, entry: &str, blend, depth_write, format, cmp, ssr| make_w(label, entry, blend, depth_write, format, cmp, ssr, false);
     let make = |label, entry, blend, depth_write| make_f(label, entry, blend, depth_write, format, wgpu::CompareFunction::Less, Some(false));
     let pipeline = || make_f("opaque", "fs_main", None, true, format, wgpu::CompareFunction::Less, Some(true));
+    // ... for materials that never drop a pixel (`car_whole`)
+    let opaque_whole = || make_w("opaque (no discard)", "fs_main", None, true, format, wgpu::CompareFunction::Less, Some(true), true);
     // The driven car from its cockpit (car_prepass): its opaque parts'
     // depth first, then shaded only where they are the nearest surface.
     let opaque_eq = || make_f("opaque (depth equal)", "fs_main", None, false, format, wgpu::CompareFunction::Equal, Some(true));
@@ -1883,7 +1893,7 @@ pub fn build_pipeline(
     }), false);
     // side by side: with nothing in the driver's shader cache (a first start,
     // a new driver) each takes seconds to compile
-    let [pipeline, opaque_eq, glow, blended, glass_tint, glass_add] = side_by_side([&pipeline, &opaque_eq, &glow, &blended, &glass_tint, &glass_add]);
+    let [pipeline, opaque_eq, opaque_whole, glow, blended, glass_tint, glass_add] = side_by_side([&pipeline, &opaque_eq, &opaque_whole, &glow, &blended, &glass_tint, &glass_add]);
     // Depth-only, single-sampled, front faces culled. Culling the FRONT rather
     // than the back pushes the stored depth to the far side of a solid, which
     // is the cheapest way to keep near-flat ground from shadowing itself.
@@ -1936,7 +1946,7 @@ pub fn build_pipeline(
     // was left, ~15 cm off the road - inside the bias - so cars cast nothing.
     let shadow_car = shadow_with("shadow (cars)", None, false);
     Pipelines { pipeline, blended, glass_tint, glass_add, shadow: shadow_pipeline, shadow_car, shadow_split, bind_group,
-                light_bind_group, light_buf_far, light_bind_group_far, light_x, bone_bg, glow, opaque_eq, depth_pre }
+                light_bind_group, light_buf_far, light_bind_group_far, light_x, bone_bg, glow, opaque_eq, opaque_whole, depth_pre }
 }
 
 /// The jobs' results, each made on a thread of its own.
@@ -1970,6 +1980,8 @@ pub struct Pipelines {
     /// the opaque pipeline at depth Equal, no depth write, and the depth-only
     /// pass before it (`car_prepass`)
     pub opaque_eq: wgpu::RenderPipeline,
+    /// the opaque pipeline without discards (`car_whole`)
+    pub opaque_whole: wgpu::RenderPipeline,
     pub depth_pre: wgpu::RenderPipeline,
 }
 
@@ -1995,6 +2007,12 @@ pub fn prepass_invariant(src: &str) -> String {
 /// two-sided panels in load order, and every one was shaded in full
 /// (car opaque 3.6 ms at 3440x1440 against 0.8 from the chase camera).
 /// EVOVIEW_CAR_PREPASS=0 off, 2 from every camera.
+/// Does an opaque car material never drop a pixel (shader.wgsl shade()'s
+/// discards: a fading rim, an AC1 light bar's steps, a cutout)?
+fn car_whole(u: &crate::material::MaterialUniform) -> bool {
+    u.fx_m[2] < 0.5 && u.gl_em[2] <= 8.5 && u.misc[1] <= 0.5
+}
+
 fn car_prepass() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envc::var("EVOVIEW_CAR_PREPASS").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
@@ -7150,6 +7168,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 }
                             }
                             let pre_mesh = &pre_mesh[..];
+                            // EVOVIEW_CAR_WHOLE=0: every opaque part through the one
+                            // pipeline that can drop pixels
+                            let whole_on = crate::envc::var("EVOVIEW_CAR_WHOLE").map_or(true, |v| v != "0");
+                            let whole_mat: Vec<bool> = materials.uniforms.iter().map(|u| whole_on && car_whole(u)).collect();
+                            let whole_mat = &whole_mat[..];
                             // every non-track mesh in load order (the cars on a track)
                             macro_rules! generic_draws {
                                 ($pass:ident, $phase:expr) => {{
@@ -7157,7 +7180,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 // (the moving cars' rows are in carcull's one
                                 // buffer: bound once for all their meshes)
                                 let mut inst_bound: *const wgpu::Buffer = std::ptr::null();
-                                let mut pipe_eq = false;
+                                let mut pipe_cur = 0;
                                 for (mi_mesh, m) in meshes_r.iter().enumerate() {
                                     if Some(mi_mesh) == ground_mesh && !ground_on {
                                         continue;
@@ -7174,15 +7197,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         None => (&m.instances, 0),
                                     };
                                     let inst = first..first + instances;
-                                    if $phase == Blend::Opaque && !pre_mesh.is_empty() {
-                                        // (prepassed meshes: shaded where they are
-                                        // the depth already there)
-                                        let eq = pre_mesh[mi_mesh];
-                                        if eq != pipe_eq {
-                                            $pass.set_pipeline(if eq { &pipes_all.opaque_eq } else { pipeline });
-                                            pipe_eq = eq;
-                                        }
-                                    }
+                                    // (prepassed meshes: shaded where they are
+                                    // the depth already there)
+                                    let eq = pre_mesh.get(mi_mesh).copied().unwrap_or(false);
                                     $pass.set_vertex_buffer(0, m.vertices.slice(..));
                                     if !std::ptr::eq(inst_bound, inst_buf) {
                                         $pass.set_vertex_buffer(1, inst_buf.slice(..));
@@ -7199,6 +7216,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         }
                                         if mirrors_r.map_or(false, |mr| mr.is_glass(mi_mesh, start)) {
                                             continue;
+                                        }
+                                        if $phase == Blend::Opaque {
+                                            let want = if eq { 1 } else if whole_mat.get(mi).copied().unwrap_or(false) { 2 } else { 0 };
+                                            if want != pipe_cur {
+                                                $pass.set_pipeline([pipeline, &pipes_all.opaque_eq, &pipes_all.opaque_whole][want]);
+                                                pipe_cur = want;
+                                            }
                                         }
                                         $pass.set_bind_group(1, &mat_groups[mi], &[]);
                                         if $phase == Blend::Glass {

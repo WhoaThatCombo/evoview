@@ -1925,9 +1925,13 @@ fn fs_main_ssr(in: VsOut) -> SsrOut {
     return SsrOut(c, vec4<f32>(tonemap(g_env.rgb), g_env.a), g_geo);
 }
 
+/// For materials that never drop a pixel (render.rs `car_whole`): compiled
+/// without the discards a hidden pixel is found hidden before it is shaded.
+const NO_DISCARD: bool = false;
+
 fn shade(in: VsOut) -> vec4<f32> {
     if (!rim_visible(in.clip.xy)) {
-        discard;
+        if (!NO_DISCARD) { discard; }
     }
     let v = normalize(camera.eye.xyz - in.world);
 
@@ -2003,7 +2007,7 @@ fn shade(in: VsOut) -> vec4<f32> {
         albedo = vec3<f32>(0.0);
     }
     if (mat.gl_em.z > 8.5 && mat.emis_f[1].y > 0.5 && ac1_led_on() < 0.5) {
-        discard;
+        if (!NO_DISCARD) { discard; }
     }
     // race-number decal (numbers.rs): soft edges, the depth fade in |w|
     if (mat.layer_pbr[3].w > 0.5) {
@@ -2090,7 +2094,7 @@ fn shade(in: VsOut) -> vec4<f32> {
     // shape in the albedo alpha; without the discard they render as opaque
     // rectangles sitting on the bodywork.
     if (mat.misc.y > 0.5 && cutout_drop(in.clip.xy, alpha)) {
-        discard;
+        if (!NO_DISCARD) { discard; }
     }
 
     var ao = 1.0;

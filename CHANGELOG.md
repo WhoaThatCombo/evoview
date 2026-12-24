@@ -2,6 +2,20 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Less shading for nothing: 1.4 ms a frame
+
+`src/track.wgsl`, `src/shader.wgsl`, `src/render.rs`, `src/track.rs`.
+
+The same picture to the bit, by day, at night, in rain. At 3440x1440 with ten
+opponents, held frame:
+
+- Scenery (0.8 ms): it looked up the light volumes twice and kept one, the
+  haze's sky twice and kept one, the cloud deck for surfaces too rough to show
+  it, and went over ten headlight beams with none lit.
+- Cars (0.6 ms in the chase view): materials that never drop a pixel are
+  compiled without the discards, as the scenery's are, so what another panel
+  hides is not shaded. EVOVIEW_CAR_WHOLE=0: as before.
+
 ### One-sided scenery is culled by the graphics card
 
 `src/track.rs`, `src/cull.rs`.
