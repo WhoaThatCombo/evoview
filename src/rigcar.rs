@@ -551,6 +551,8 @@ pub struct RigCar {
     /// the engine's peak power (W) as the game works it out at the load
     /// (engine+0x440, Physics::max_power)
     pmax: f32,
+    /// the revs its AI pulls away at (ailaunch.rs)
+    ai_low: f32,
     /// time into the current 3 ms physics step (the engine's state runs
     /// once per step, on its first substep)
     eng_phase: f32,
@@ -1839,6 +1841,7 @@ impl RigCar {
             minimum: if p.ac1.is_some() || p.electric { -1.0 } else { p.idle_rpm.max(0.0) },
             limiter: p.limiter_rpm.max(3000.0),
             pmax: p.max_power(),
+            ai_low: crate::ailaunch::launch_rpm(&p.full_torques(), idle_start_rpm(p)),
             eng_phase: 0.0,
             ai_grip: 0.0,
             first_sub: true,
@@ -2221,7 +2224,7 @@ impl RigCar {
     /// A race start for the game's AI (ailaunch.rs): the revs it pulls away
     /// at, 0 for a car that works its own clutch.
     pub fn ai_launch_rpm(&self) -> f32 {
-        if self.cl.auto_forced { 0.0 } else { crate::ailaunch::launch_rpm(&self.phys.torque) }
+        if self.cl.auto_forced { 0.0 } else { self.ai_low }
     }
 
     /// The engine's revs with the clutch home at this speed in this gear.
@@ -2262,6 +2265,63 @@ impl RigCar {
         if self.gear < 1 || self.shift.is_some() {
             return Some(0);
         }
+        let v = self.speed().abs();
+        let r = self.ai_drive(|d| d.radius)?;
+        // (by the engine's revs too once the clutch has them: on its limiter an
+        // engine cuts in and out, and the wheels stay a hair under 0.99 of it -
+        // the R8 LMS GT2 sat in 2nd for good. The driveline's twist can hold it a
+        // seventh ahead of them: so did the 718 GT4s)
+        let (w, eng) = (self.driven_omega().abs(), self.engine_w / self.ratio().abs().max(1e-3));
+        let wheels = if self.clutch_locked { w.max(eng) } else { w } * r;
+        let cap = self.traction(v);
+        self.ai_drive(|d| match brake {
+            Some((to, dist)) => -(st.step(d, self.gear, v, wheels, to, dist, v * dt, cap) as i32),
+            None => {
+                *st = crate::aigear::Down::OFF;
+                d.change(self.gear, v, wheels, w * r > v * 1.125, cap)
+            }
+        })
+    }
+
+    /// The gas that has the driven tyres push with `share` of what they can under
+    /// the load they have now - no more than they have left beside what they hold
+    /// sideways now, in a slide little - at these revs in this gear; 1 while the
+    /// clutch slips. Looked for as `ai_hold_throttle` does: a turbo gives half its
+    /// torque at 0.8 gas.
+    pub fn ai_tyre_gas(&self, share: f32) -> f32 {
+        // (motors on the front wheels take their part by the gas: an R18's give
+        // a tenth at 0.7)
+        let motors = self.ers.as_ref().is_some_and(|e| !e.front.is_empty());
+        if self.clutch_e < 0.99 || self.shift.is_some() || self.gear < 1 || motors {
+            return 1.0;
+        }
+        let k = if self.driven()[2] > 0.0 { 2 } else { 0 };
+        let (g, r) = (self.ratio().abs(), self.radius(k).max(0.1));
+        let sh = self.driven();
+        let (mut grip, mut side) = (0.0f32, 0.0f32);
+        for k in (0..4).filter(|&k| sh[k] > 0.0) {
+            grip += self.tyre_mu(k).unwrap_or(0.0) * self.c[k].fz.max(0.0);
+            side += self.c[k].fy.abs();
+        }
+        let share = share.min((1.0 - (side / grip.max(1.0)).powi(2)).max(0.0).sqrt());
+        // (N at the driven wheels, with what turns the engine itself up)
+        let turning = g * g * (self.engine_inertia + self.cl.inertia) / (r * r);
+        let most = share * grip * (1.0 + turning / self.mass);
+        let force = |gas: f32| self.full_torque(self.rpm, gas).unwrap_or(0.0) * g / r;
+        if force(1.0) <= most {
+            return 1.0;
+        }
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..6 {
+            let t = (lo + hi) * 0.5;
+            if force(t) < most { lo = t } else { hi = t }
+        }
+        hi
+    }
+
+    /// The game AI's table of the drivetrain (aigear.rs). None: a car without an
+    /// engine curve or gears.
+    fn ai_drive<T>(&self, f: impl FnOnce(&crate::aigear::Drive) -> T) -> Option<T> {
         self.full_torque(self.limiter, 1.0)?;
         let k = if self.driven()[2] > 0.0 { 2 } else { 0 };
         let r = self.radius(k).max(0.1);
@@ -2274,25 +2334,12 @@ impl RigCar {
             j_wheels: 2.0 * [0, 1].map(|ax| self.tyre[ax].map_or(1.0, |t| t.inertia)).iter().sum::<f32>(),
             resist: [0.012 * self.mass * 9.81, self.aero[2] * self.rho * self.slip / 1.22],
             limit: self.limiter * 0.99,
-            low: crate::ailaunch::launch_rpm(&self.phys.torque).min(self.limiter * 0.5),
+            low: self.ai_low.min(self.limiter * 0.7),
             up: time(self.gb.up_time, 0.1),
             down: time(self.gb.dn_time, 0.15),
-            torque: &|rpm| self.full_torque(rpm, 1.0).unwrap_or(0.0),
+            torque: &|rpm| self.full_torque(rpm.max(self.idle_start), 1.0).unwrap_or(0.0),
         };
-        let v = self.speed().abs();
-        // (by the engine's revs too once the clutch has them: on its limiter an
-        // engine cuts in and out, and the wheels stay a hair under 0.99 of it -
-        // the R8 LMS GT2 sat in 2nd for good)
-        let (w, eng) = (self.driven_omega().abs(), self.engine_w / self.ratio().abs().max(1e-3));
-        let wheels = if (eng / w.max(0.1) - 1.0).abs() < 0.08 { w.max(eng) } else { w } * r;
-        let cap = self.traction(v);
-        Some(match brake {
-            Some((to, dist)) => -(st.step(&d, self.gear, v, wheels, to, dist, v * dt, cap) as i32),
-            None => {
-                *st = crate::aigear::Down::OFF;
-                d.change(self.gear, v, wheels, cap)
-            }
-        })
+        Some(f(&d))
     }
 
     fn ratio(&self) -> f32 {

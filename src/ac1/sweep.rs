@@ -127,13 +127,19 @@ fn stop(rc: &mut RigCar, name: &str, ground: &Arc<Ground>, log: u32) -> Option<f
 /// the slip angle at it. (A car whose script steers all four wheels corners
 /// sideways: for it a large slip angle is no spin)
 fn turn(rc: &mut RigCar, name: &str, kmh: f32, ground: &Arc<Ground>, log: u32) -> (f32, f32) {
+    turn_axles(rc, name, kmh, ground, log, 0.0, &mut Vec::new())
+}
+
+/// `turn`; into `axles` the g and the front and rear tyres' slip angles (deg, by
+/// their loads) as they go. `grip`: the game's help for its AI's tyres.
+fn turn_axles(rc: &mut RigCar, name: &str, kmh: f32, ground: &Arc<Ground>, log: u32, grip: f32, axles: &mut Vec<[f32; 3]>) -> (f32, f32) {
     rc.roll(kmh / 3.6);
     let (mut held, mut t, mut acc) = (std::collections::VecDeque::new(), 0.0f32, 0.0);
     let (mut last, mut best) = (rc.v, (0.0, 0.0));
     let most = if rc.script.is_some() { 60.0 } else { 15.0 };
     while t < 16.0 && finite(rc) {
         let v = rc.speed() * 3.6;
-        rc.step(&Controls { analog: true, throttle: ((kmh - v) * 0.1 + 0.1).clamp(0.0, 0.8), steer: (t / 14.0).min(1.0), ..Default::default() }, DT, ground, &mut acc);
+        rc.step(&Controls { analog: true, throttle: ((kmh - v) * 0.1 + 0.1).clamp(0.0, 0.8), steer: (t / 14.0).min(1.0), ai_grip: grip, ..Default::default() }, DT, ground, &mut acc);
         t += DT;
         // (what the path bends by, not the yaw: a spin is no cornering)
         let dir = Vec3::new(rc.v.x, 0.0, rc.v.z);
@@ -146,6 +152,8 @@ fn turn(rc: &mut RigCar, name: &str, kmh: f32, ground: &Arc<Ground>, log: u32) -
             held.pop_front();
             let g = held.iter().sum::<f32>() / 100.0;
             let slip = rc.v.dot(rc.left()).atan2(rc.speed()).to_degrees();
+            let ax = |a: usize, b: usize| ((rc.c[a].fz * rc.c[a].alpha + rc.c[b].fz * rc.c[b].alpha) / (rc.c[a].fz + rc.c[b].fz).max(1.0)).to_degrees().abs();
+            axles.push([g, ax(0, 1), ax(2, 3)]);
             if (t / DT).round() as u32 % log == 0 {
                 eprintln!("TURN {name} t {t:4.1} {v:5.1} km/h {g:.2} g slip {slip:+.1} steer {:.1} deg roll {:.1} load {:?} alpha {:?} lean {:?} fy/fz {:?}", rc.steer.to_degrees(), rc.up().angle_between(Vec3::Y).to_degrees(),
                     [0, 1, 2, 3].map(|i| rc.c[i].fz as i32), [0, 1, 2, 3].map(|i| (rc.c[i].alpha.to_degrees() * 10.0).round() / 10.0),
@@ -160,9 +168,15 @@ fn turn(rc: &mut RigCar, name: &str, kmh: f32, ground: &Arc<Ground>, log: u32) -
 }
 
 /// What a car holds on the pad, g: cornering near 80 and near 160 km/h, and
-/// braking from 100 (the AI's figures of an AC1 car, ai.rs).
-pub fn holds(p: &crate::carphys::Physics, a: &crate::lapsim::AeroSet, name: &str) -> Option<[f32; 3]> {
-    held(&Subject { centres: p.ac1.as_ref()?.anchors, p: p.clone(), aero: a.0, maps: a.1.clone(), drs: a.3, info: String::new() }, name)
+/// braking from 100 (the AI's figures of an AC1 car, ai.rs), and how many degrees
+/// the front and the rear tyres slip a g on the way there. Last, how much more it
+/// corners at 80 on the tyres the game gives its AI (aidrv::AI_GRIP).
+pub fn holds(p: &crate::carphys::Physics, a: &crate::lapsim::AeroSet, name: &str) -> Option<([f32; 3], [f32; 2], f32)> {
+    let s = Subject { centres: p.ac1.as_ref()?.anchors, p: p.clone(), aero: a.0, maps: a.1.clone(), drs: a.3, info: String::new() };
+    let (h, slip) = held_slip(&s, name)?;
+    let ground = Arc::new(crate::rigcar::flat_pad());
+    let more = turn_axles(&mut built(&s, name, &ground).ok()?, name, 80.0, &ground, u32::MAX, crate::aidrv::AI_GRIP, &mut Vec::new()).0;
+    Some((h, slip, more / h[0]))
 }
 
 /// The same of one of the game's cars, with its mass, the wheels' brake
@@ -204,10 +218,20 @@ fn figures(pkg: &Path, mods: Option<&Path>) {
 }
 
 fn held(s: &Subject, name: &str) -> Option<[f32; 3]> {
+    held_slip(s, name).map(|h| h.0)
+}
+
+fn held_slip(s: &Subject, name: &str) -> Option<([f32; 3], [f32; 2])> {
     let ground = Arc::new(crate::rigcar::flat_pad());
-    let g = |kmh: f32| Some(turn(&mut built(s, name, &ground).ok()?, name, kmh, &ground, u32::MAX).0).filter(|g| *g > 0.3);
+    let mut ax = Vec::new();
+    let mut g = |kmh: f32| {
+        ax.clear();
+        Some(turn_axles(&mut built(s, name, &ground).ok()?, name, kmh, &ground, u32::MAX, 0.0, &mut ax).0).filter(|g| *g > 0.3)
+    };
+    let (hi, lo) = (g(160.0)?, g(80.0)?);
+    let slip = ax.iter().find(|a| a[0] > 0.6 * lo).map_or([0.0; 2], |a| [a[1] / a[0], a[2] / a[0]]);
     let d = stop(&mut built(s, name, &ground).ok()?, name, &ground, u32::MAX)?;
-    Some([g(80.0)?, g(160.0)?, (100.0f32 / 3.6).powi(2) / (2.0 * d.max(5.0)) / 9.81])
+    Some(([lo, hi, (100.0f32 / 3.6).powi(2) / (2.0 * d.max(5.0)) / 9.81], slip))
 }
 
 /// Does a car its script steers (a T-180) go round with a fifth of the wheel

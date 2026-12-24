@@ -45,10 +45,11 @@ pub fn grid_gas(i: &mut f32, set: f32, rpm: f32, dt: f32) -> f32 {
 }
 
 /// The revs it pulls away at (the capabilities' +0x7c, from the engine's
-/// +0x44c, beside its peak torque +0x444): ⚠ where the torque curve is highest
-/// first, as the recordings have it.
-pub fn launch_rpm(torque: &[(f32, f32)]) -> f32 {
-    torque.iter().fold((0.0, 0.0), |b, &(r, t)| if t > b.1 { (r, t) } else { b }).0
+/// +0x44c, FUN_14262e1c0): where its `torque` with the turbos' boost is highest
+/// first. ⚠ Ours: from the `least` it turns at on - mods have a kick of 900 N m
+/// at 1000 rpm to hold the idle at 2000.
+pub fn launch_rpm(torque: &[(f32, f32)], least: f32) -> f32 {
+    torque.iter().filter(|p| p.0 >= least).fold((0.0, 0.0), |b, &(r, t)| if t > b.1 { (r, t) } else { b }).0
 }
 
 /// One car's start, from the lights to the clutch home.
@@ -144,8 +145,9 @@ mod tests {
 
     #[test]
     fn it_pulls_away_at_the_first_peak() {
-        assert_eq!(launch_rpm(&[(0.0, 100.0), (4500.0, 210.0), (4750.0, 211.0), (5000.0, 210.0), (6500.0, 211.0)]), 4750.0);
-        assert_eq!(launch_rpm(&[]), 0.0);
+        assert_eq!(launch_rpm(&[(0.0, 100.0), (4500.0, 210.0), (4750.0, 211.0), (5000.0, 210.0), (6500.0, 211.0)], 0.0), 4750.0);
+        assert_eq!(launch_rpm(&[(1000.0, 900.0), (2000.0, 97.0), (6000.0, 129.0), (7000.0, 122.0)], 2000.0), 6000.0);
+        assert_eq!(launch_rpm(&[], 0.0), 0.0);
     }
 
     #[test]

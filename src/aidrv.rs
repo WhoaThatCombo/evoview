@@ -39,6 +39,8 @@ pub const LOOKAHEAD_K: f32 = 0.665;
 pub const LOOKAHEAD_MIN: f32 = 5.0;
 pub const STEER_KP: f32 = 0.67;
 pub const STEER_KD: f32 = 0.03;
+/// the time constant of its rate, s (20261209: +0xb48, ctor 0x1424c2110)
+const STEER_TAU: f32 = 0.02;
 pub const STEER_K: f32 = 7.0;
 pub const PUSH_GAMMA: f32 = 1.7;
 
@@ -113,6 +115,9 @@ pub struct Fixes {
     /// fall (AI +0xc60 front / +0xc64 rear); the driven axle's (the larger
     /// on AWD) over 0.06 caps the gas at clamp01(1 - (s - 0.06) x 30)
     pub slip_cap: bool,
+    /// EVOVIEW_AI_GAS_TYRES: no more gas than the driven tyres have grip for
+    /// beside the corner's
+    pub gas_tyres: bool,
     /// EVOVIEW_AI_YAW: the 20261209 steering's yaw-rate term (FUN_1424cc2a0,
     /// on while the global byte +0x1d4 = 1, which the ctor FUN_14255f800
     /// sets), added to the PID's output: the yaw rate of the arc from the
@@ -179,6 +184,7 @@ pub fn fixes() -> Fixes {
             grip: on("EVOVIEW_AI_GRIP", true),
             pay_radius: on("EVOVIEW_AI_PAY_RADIUS", false),
             slip_cap: on("EVOVIEW_AI_SLIP_CAP", true),
+            gas_tyres: on("EVOVIEW_AI_GAS_TYRES", true),
             yaw: on("EVOVIEW_AI_YAW", true),
             no_rate: on("EVOVIEW_AI_NO_RATE", true),
             gas_ff: on("EVOVIEW_AI_GAS_FF", true),
@@ -274,13 +280,21 @@ pub struct Pid {
     pub kd: f32,
     pub i: f32,
     pub prev: f32,
+    /// the rate's time constant (+0x10; 0: as it comes) and the smoothed rate
+    pub tau: f32,
+    pub rate: f32,
 }
 
 impl Pid {
     pub fn step(&mut self, set: f32, meas: f32, dt: f32) -> f32 {
         let err = set - meas;
         self.i += err * dt;
-        let d = if dt > 0.0 { (err - self.prev) / dt } else { 0.0 };
+        let mut d = if dt > 0.0 { (err - self.prev) / dt } else { 0.0 };
+        if self.tau > 0.0 {
+            // FUN_142a2eeb0
+            d = (1.0 - (-dt / self.tau).exp()) * (d - self.rate) + self.rate;
+            self.rate = d;
+        }
         self.prev = err;
         let out = self.kp * err + self.ki * self.i + self.kd * d;
         if out.is_finite() { out } else { self.reset(); 0.0 }
@@ -288,6 +302,7 @@ impl Pid {
     pub fn reset(&mut self) {
         self.i = 0.0;
         self.prev = 0.0;
+        self.rate = 0.0;
     }
 }
 
@@ -397,14 +412,23 @@ pub const AI_GRIP: f32 = 1.2;
 /// over the target speed, half with less than three wheels `on` the ground;
 /// 1.001 below the target and in the first 5 s of a race - which still takes the
 /// slide's loss of grip away (over 1: SCTM p[11]).
-pub fn ai_grip(v: f32, target: f32, braking: bool, on: usize, start: bool) -> f32 {
+pub fn ai_grip(most: f32, v: f32, target: f32, braking: bool, on: usize, start: bool) -> f32 {
+    let most = if most > 0.0 { most.min(AI_GRIP) } else { AI_GRIP };
     if start || v < target && !braking {
         1.001
     } else if on < 3 {
-        (AI_GRIP + 1.0) * 0.5
+        (most + 1.0) * 0.5
     } else {
-        AI_GRIP
+        most
     }
+}
+
+/// The tyres' help from `was` to `now`: up at once, down over 0.2 s. ⚠ OURS: the
+/// game takes it away in one step as the brakes come off in a corner; evoview's
+/// cars then step out (Imola's top chicane: Mustang GT3 38 degrees, 17 with this,
+/// R8 LMS GT2 25 and 12).
+fn fade_grip(was: f32, now: f32, dt: f32) -> f32 {
+    if now >= was { now } else { now + (was - now) * (-dt / 0.2).exp() }
 }
 
 /// FUN_1424cc2a0: the steering's yaw-rate term, a fraction of the lock (+
@@ -484,6 +508,8 @@ pub struct CarAi {
     /// acc_lateral_curve / acc_braking_curve (m/s against m/s^2)
     pub lat_curve: Vec<(f32, f32)>,
     pub brake_curve: Vec<(f32, f32)>,
+    /// ultra_grip: the most `ai_grip` gives its tyres (0: `AI_GRIP`)
+    pub ultra: f32,
     /// a car steered by its script that goes round by itself (aislide.rs)
     pub loose: bool,
     /// a car steered by its script, with the nose into the corner (aislide.rs)
@@ -742,6 +768,10 @@ pub struct GameAi {
     len: f32,
     /// the last point at or before each whole metre (`seg_at`)
     metre: Vec<u32>,
+    /// the tyres' help now (`fade_grip`)
+    help: f32,
+    /// the line's direction at each point (`curve`)
+    tan: Vec<Vec3>,
     /// the last nearest point
     i: usize,
     /// push (AIDriverEvo setSkills +0x24, 0.8..1; 1 = full strength)
@@ -843,7 +873,7 @@ impl GameAi {
             }
             println!("ai: a road {:.1} m wide: {:.0} % of the pace a slide holds", pay.width(), k * 100.0);
         }
-        GameAi { car, pay, s: Vec::new(), len: 0.0, metre: Vec::new(), i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO, lat: 0.0, cap: f32::INFINITY, ahead: None, gates: Vec::new(), plan: Default::default(), jump: (0.0, 0.0), launch: None, down: crate::aigear::Down::OFF, grid_i: 0.0, nd_d: [0.0; 4], reach: 300.0, slide, brk: BrakeLimit::default(), pedal: 0.0 }
+        GameAi { car, pay, s: Vec::new(), len: 0.0, metre: Vec::new(), tan: Vec::new(), help: 0.0, i: 0, push, pid: Pid { kp: STEER_KP, kd: STEER_KD, tau: STEER_TAU, ..Default::default() }, steer: 0.0, dbg: [0.0; 3], decel_cap: f32::INFINITY, w_s: Vec3::ZERO, pull: 0.0, nd_s: [0.0; 4], slip_s: [0.0; 2], lf: 1.0, lim: 0.9, lim_side: 0.0, ss_ar: 0.0, ss_out: 0.0, dbg2: [1.0, 0.0], trace: Self::trace_open(), tick: 0, vprev: Vec3::ZERO, lat: 0.0, cap: f32::INFINITY, ahead: None, gates: Vec::new(), plan: Default::default(), jump: (0.0, 0.0), launch: None, down: crate::aigear::Down::OFF, grid_i: 0.0, nd_d: [0.0; 4], reach: 300.0, slide, brk: BrakeLimit::default(), pedal: 0.0 }
     }
 
     fn trace_open() -> Option<std::io::BufWriter<std::fs::File>> {
@@ -892,6 +922,13 @@ impl GameAi {
             d += line[k].distance(line[(k + 1) % line.len()]);
         }
         self.len = d;
+        // each point's direction: the two pieces beside it, the nearer the more
+        let n = line.len();
+        self.tan = (0..n).map(|k| {
+            let (a, b) = (line[k] - line[(k + n - 1) % n], line[(k + 1) % n] - line[k]);
+            let (la, lb) = (a.length(), b.length());
+            if la < 1e-3 || lb < 1e-3 { (a + b).normalize_or_zero() } else { (a * (lb / la) + b * (la / lb)).normalize_or_zero() }
+        }).collect();
         let mut j = 0;
         self.metre = (0..=d as usize).map(|m| {
             while j + 1 < self.s.len() && self.s[j + 1] <= m as f32 {
@@ -937,9 +974,24 @@ impl GameAi {
         (line[j].lerp(line[(j + 1) % n], f), j, f)
     }
 
+    /// The curve through the line's points at `d` and its direction, both
+    /// without a step anywhere: the game's plan has its place off a spline and
+    /// its direction between the points' own (FUN_1427369b0). Off the straight
+    /// pieces the steering's terms jumped at every point, ten times a second.
+    fn curve(&self, line: &[Vec3], d: f32) -> (Vec3, Vec3) {
+        let (p, j, f) = self.at(line, d);
+        let k = (j + 1) % line.len();
+        let (Some(&ta), Some(&tb)) = (self.tan.get(j), self.tan.get(k)) else { return (p, Vec3::ZERO) };
+        let l = line[j].distance(line[k]);
+        let g = 1.0 - f;
+        // (the cubic less its chord)
+        let off = ta * (l * f * g * g) - tb * (l * f * f * g) + (line[k] - line[j]) * (f * g * (f - g));
+        (p + off, ta.lerp(tb, f).normalize_or_zero())
+    }
+
     /// The line's left (horizontal unit) at distance `d`.
     fn left_at(&self, line: &[Vec3], d: f32) -> Vec3 {
-        let t = self.at(line, d + 1.0).0 - self.at(line, d - 1.0).0;
+        let t = self.curve(line, d).1;
         Vec3::Y.cross(Vec3::new(t.x, 0.0, t.z)).normalize_or_zero()
     }
 
@@ -953,15 +1005,20 @@ impl GameAi {
 
     /// The line at `d` moved sideways by that.
     fn atl(&self, line: &[Vec3], d: f32) -> Vec3 {
-        let p = self.at(line, d).0;
+        let p = self.curve(line, d).0;
         let q = self.lat_at(d);
         if q == 0.0 { p } else { p + self.left_at(line, d) * q }
     }
 
-    /// The way it goes at `d`, for its direction: the plan's, or the line's
-    /// (moved as a whole it has the same).
+    /// The way it goes at `d`: the plan's direction, or the line's (moved as a
+    /// whole it has the same).
     fn way(&self, line: &[Vec3], d: f32) -> Vec3 {
-        if self.plan.is_empty() { self.at(line, d).0 } else { self.atl(line, d) }
+        let t = self.curve(line, d).1;
+        if self.plan.is_empty() { return t }
+        // (over a node's length: its slope without a step)
+        let s = crate::aiplan::STEP;
+        let slope = (self.plan.offset(d + 0.5 * s) - self.plan.offset(d - 0.5 * s)) / s;
+        (t + self.left_at(line, d) * slope).normalize_or_zero()
     }
 
     /// The plan's offset where the car is, on the road: a plan that starts at a
@@ -1333,6 +1390,19 @@ impl GameAi {
         let gain = g15 * (0.4 + 0.6 * lerp);
         let ff = if fixes().gas_ff { td.rig.as_ref().map_or(0.0, |(rc, _)| rc.ai_hold_throttle()) } else { 0.0 };
         let mut gas = (gain * (vt - v) * self.push + ff).clamp(0.0, 1.0);
+        // The plan speeds up by no more than the tyres have left beside the corner
+        // (FUN_142740970), and the gas goes by the plan: the hold throttle for none,
+        // all of it for what the car can do (FUN_1424d06a0). ⚠ Not ported: the PID
+        // on the acceleration that corrects it (+0xc18), and what the tyres have
+        // is evoview's own figure.
+        // (a start holds the wheels by itself, ailaunch.rs)
+        if fixes().gas_tyres && !slides && self.launch.is_none() {
+            if let Some((rc, _)) = td.rig.as_ref() {
+                // (the plan corners at 0.89 of what the car has)
+                let side = 0.89 * v * v / self.radius(line, d0).max(1.0) / (self.car.lat_g(v) * G).max(1.0);
+                gas = gas.min(rc.ai_tyre_gas((1.0 - side * side).max(0.0).sqrt()).max(ff));
+            }
+        }
         if bt.is_some() {
             gas = 0.0;
         }
@@ -1387,7 +1457,8 @@ impl GameAi {
             self.trace_row(td, line, d0, v, vt, bt, brake, gas, st, l_ts, dt);
         }
         let on = td.rig.as_ref().map_or(0, |(rc, _)| rc.c.iter().filter(|c| c.fz > 0.0).count());
-        let ai_grip = if fixes().grip { ai_grip(v, vt, brake > 0.0, on, self.launch.is_some()) } else { 0.0 };
+        let ai_grip = if fixes().grip { ai_grip(self.car.ultra, v, vt, brake > 0.0, on, self.launch.is_some()) } else { 0.0 };
+        self.help = fade_grip(self.help, ai_grip, dt);
         let to = bt.map(|b| (b.0, b.1)).or((brake > 0.0).then_some((v, 0.0)));
         let ai_gear = td.rig.as_ref().filter(|_| fixes().gears).and_then(|(rc, _)| rc.ai_gear(to, &mut self.down, dt));
         crate::trackdrive::Controls {
@@ -1399,7 +1470,7 @@ impl GameAi {
             analog: td.rig.is_some(),
             auto_box: true,
             ai_gear,
-            ai_grip,
+            ai_grip: self.help,
             ..Default::default()
         }
     }
@@ -1466,14 +1537,14 @@ impl GameAi {
     fn aim(&mut self, td: &crate::trackdrive::TrackDrive, line: &[Vec3], d0: f32, la: f32, vel: Vec3, fwd: Vec3, dt: f32) -> Vec3 {
         let p0 = td.pos;
         let pl = self.atl(line, d0);
-        let tl = (self.at(line, d0 + 1.0).0 - self.at(line, d0 - 1.0).0).normalize_or_zero();
+        let tl = self.curve(line, d0).1;
         let lat = Vec3::Y.cross(tl).normalize_or_zero();
         // the car's offset from the line (+0x8620) and the slow pull (from
         // the moved line with the racecraft's offset, `Race::offset`)
         let off = (p0 - pl).dot(lat);
         self.pull += ((-off).clamp(-0.5, 0.5) * 0.5 - self.pull) * 0.2 * dt;
         let p1 = self.atl(line, d0 + la) + lat * self.pull;
-        let t1 = (self.way(line, d0 + la + 1.0) - self.way(line, d0 + la - 1.0)).normalize_or_zero();
+        let t1 = self.way(line, d0 + la);
         let w = td.rig.as_ref().map_or(Vec3::ZERO, |(rc, _)| rc.w);
         let k = (dt * 2.0).min(1.0);
         self.w_s = self.w_s * (1.0 - k) + w * k;
@@ -1498,7 +1569,7 @@ impl GameAi {
             let (pa, j, f) = self.at(line, best.1);
             let n = line.len();
             let ix = self.pj(if f < 0.5 { j } else { (j + 1) % n }, n);
-            let ta = (self.at(line, best.1 + 1.0).0 - self.at(line, best.1 - 1.0).0).normalize_or_zero();
+            let ta = self.curve(line, best.1).1;
             let na = Vec3::Y.cross(ta).normalize_or_zero();
             let lat = (a - pa).dot(na);
             let hw = td.footprint().0;
@@ -1535,7 +1606,7 @@ impl GameAi {
         let (fwd, left) = (td.forward(), td.left());
         let up = fwd.cross(left).normalize_or_zero();
         let flat = |p: Vec3| Vec3::new(p.x, 0.0, p.z);
-        let tan = |d: f32| flat(self.way(line, d + 0.5) - self.way(line, d - 0.5)).normalize_or_zero();
+        let tan = |d: f32| flat(self.way(line, d)).normalize_or_zero();
         // the line's curvature over the aim's distance ahead (+0xefc)
         let dz = (aim - td.pos).dot(fwd).max(1.0);
         let (t0, t1) = (tan(d0), tan(d0 + dz));
@@ -1604,8 +1675,7 @@ impl GameAi {
         let (fwd, left) = (td.forward(), td.left());
         let r = rc.w.dot(fwd.cross(left).normalize_or_zero());
         // the line's heading change over 4 m (the plan's +0xbd0)
-        let t0 = (self.way(line, d0 + 0.5) - self.way(line, d0 - 0.5)).normalize_or_zero();
-        let t4 = (self.way(line, d0 + 4.5) - self.way(line, d0 + 3.5)).normalize_or_zero();
+        let (t0, t4) = (self.way(line, d0), self.way(line, d0 + 4.0));
         let kappa = Self::bend(flat(t0), flat(t4), fwd.cross(left).normalize_or_zero());
         let v = vh.length();
         yaw_term(v, lat, d.length_squared(), v * kappa, r, wb, self.car.front_slip, self.lf, lock)
@@ -1653,11 +1723,15 @@ mod seg_tests {
     #[test]
     fn the_ais_grip() {
         // speeding up, in a corner, on the brakes, two wheels up, off the grid
-        assert_eq!(ai_grip(30.0, 40.0, false, 4, false), 1.001);
-        assert_eq!(ai_grip(40.0, 40.0, false, 4, false), 1.2);
-        assert_eq!(ai_grip(30.0, 40.0, true, 3, false), 1.2);
-        assert!((ai_grip(40.0, 40.0, false, 2, false) - 1.1).abs() < 1e-6);
-        assert_eq!(ai_grip(40.0, 30.0, true, 4, true), 1.001);
+        assert_eq!(ai_grip(0.0, 30.0, 40.0, false, 4, false), 1.001);
+        assert_eq!(ai_grip(1.09, 40.0, 40.0, false, 4, false), 1.09);
+        assert_eq!(ai_grip(1.3, 40.0, 40.0, false, 4, false), 1.2);
+        assert_eq!(fade_grip(1.001, 1.2, 0.01), 1.2);
+        assert!((1.18..1.2).contains(&fade_grip(1.2, 1.001, 0.01)));
+        assert_eq!(ai_grip(0.0, 40.0, 40.0, false, 4, false), 1.2);
+        assert_eq!(ai_grip(0.0, 30.0, 40.0, true, 3, false), 1.2);
+        assert!((ai_grip(0.0, 40.0, 40.0, false, 2, false) - 1.1).abs() < 1e-6);
+        assert_eq!(ai_grip(0.0, 40.0, 30.0, true, 4, true), 1.001);
     }
 
     /// The metre index finds what the search over the whole line did, on
@@ -1700,6 +1774,38 @@ mod seg_tests {
         assert_eq!(back, 1.0);
         // one wheel in the air counts for nothing
         assert_eq!(axle_lock([4000.0, 0.0], [-0.02, -1.0]), 0.02);
+    }
+
+    #[test]
+    fn the_line_bends_without_a_step() {
+        // a circle of 60 m in points 2 to 5 m apart, as the tracks' lines have
+        let mut g = GameAi::new(CarAi::fallback(), Payload::default());
+        let (mut line, mut a, mut k) = (Vec::new(), 0.0f32, 0);
+        while a < std::f32::consts::TAU - 0.04 {
+            line.push(Vec3::new(60.0 * a.cos(), 0.0, 60.0 * a.sin()));
+            a += [2.0, 5.0, 3.0][k % 3] / 60.0;
+            k += 1;
+        }
+        g.index(&line);
+        let up = -Vec3::Y;
+        for i in 0..(g.len as usize - 10) * 4 {
+            let d = i as f32 * 0.25;
+            let (p, t) = g.curve(&line, d);
+            assert!((p.length() - 60.0).abs() < 0.01, "{p} at {d}");
+            assert!(t.dot(p.normalize()).abs() < 0.01);
+            let bend = GameAi::bend(g.way(&line, d), g.way(&line, d + 4.0), up);
+            assert!((bend * 60.0 - 1.0).abs() < 0.12, "{bend} at {d}");
+        }
+    }
+
+    #[test]
+    fn the_steering_rate_is_smoothed() {
+        let mut p = Pid { kd: 0.03, tau: 0.02, ..Default::default() };
+        // a jump of 0.1: not 0.1 / 3 ms at once, and gone in a few hundredths
+        let first = p.step(0.1, 0.0, 0.003);
+        assert!(first > 0.05 && first < 0.2, "{first}");
+        let last = (0..30).fold(0.0, |_, _| p.step(0.1, 0.0, 0.003));
+        assert!(last.abs() < 0.01, "{last}");
     }
 
     #[test]

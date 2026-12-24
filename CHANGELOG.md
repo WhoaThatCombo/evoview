@@ -2,6 +2,38 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Opponents hold the wheel still and the tail in line
+
+`src/aidrv.rs`, `src/aigear.rs`, `src/ailaunch.rs`, `src/rigcar.rs`, `src/carphys.rs`,
+`src/ac1/ai.rs`, `src/ac1/sweep.rs`, docs/AI_PARITY.md.
+
+- **The wheel.** They shook it 12 to 15 times a second, two to fifteen times as much
+  as the game's AI in the same cars. The racing line's direction jumped at each of
+  its points, and the game smooths the rate its steering PID works on, over 0.02 s,
+  which was missed. It moves as in the recordings now.
+- **The gas** out of a corner is no more than the driven tyres have grip for beside
+  the corner's, as the game's race plan has it; it was all or nothing, ten times a
+  second. `EVOVIEW_AI_GAS_TYRES=0`: as before.
+- **Gears.** The torque under the revs a car pulls away at is as the game's plan has
+  it, and those revs are the game's own figure, boost included: the 1969 Corvette
+  takes 2nd out of Monza's first chicane and slides 14 degrees, not 38. A kick in a
+  mod's torque curve below its idle revs is not read (the AC1 718 Spyder RS changed
+  up to 5th at 25 km/h).
+- **Grip.** ⚠ What the game gives its AI's tyres on the brakes goes over 0.2 s, not in
+  one step: they stepped out on it in Imola's top chicane. An AC1 car that only
+  shakes on it gets none: the No Hesi NSX-R goes through Monza's first chicane again.
+- 154 drives of the stock cars alone 134.9, now 136.0 km/h, none goes wrong (1); 267
+  of AC1 cars 138.6, now 139.4, wrong 2 (4), two mods that did before. Beside the
+  game's own AI the ten converted cars are 1.65 % off (1.8). Six races of ten: 132
+  contacts (133), none stuck.
+- Braking was checked against replays of five stock cars: g for the same pedal within
+  5 % in the 296 and M4 GT3, 8 % in the 992 GT3 RS and F2004 (the Supra 5 to 19 %, on
+  twenty samples); what looked like a gap was the pedal of the
+  game's AI, chopped by its limiter.
+- ⚠ Left: the TS040 still takes 5.0 s to 100 km/h from a standing start (3.3 in the
+  game), its rear wheels let go too often; AC1's R18 is 2.5 % slower than on its own
+  auto-shifter, which keeps it under the revs its front motors stop at.
+
 ### Green grass at the Nurburgring, Laguna Seca and in free roam
 
 `src/track.rs`, `src/track.wgsl`.

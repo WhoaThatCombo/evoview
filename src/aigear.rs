@@ -17,8 +17,10 @@ pub struct Drive<'a> {
     pub resist: [f32; 2],
     /// 0.99 of the limiter (+0x78)
     pub limit: f32,
-    /// the revs it pulls away at, below which the clutch slips (⚠ the game reads
-    /// the torque at +0x7c there, whose value for a turbo engine is not known)
+    /// the revs it pulls away at (+0x7c, ailaunch.rs `launch_rpm`), below which the
+    /// clutch slips and the engine has the torque it has there. ⚠ At most 0.7
+    /// of the limiter: the T-180s, whose engines peak at 0.78 of it, never went down
+    /// for a corner here, as the game's do
     pub low: f32,
     /// a change's time up and down, s (+0x194, +0x198)
     pub up: f32,
@@ -47,16 +49,14 @@ impl Drive<'_> {
     fn accel(&self, g: i32, v: f32) -> f32 {
         let r = if g >= 1 && g <= self.gears.len() as i32 { self.gears[g as usize - 1] } else { 0.0 };
         let turning = (r * r * self.j_engine + self.j_wheels) / (self.radius * self.radius);
-        let drive = if r > 0.0 && v < self.top(g) { (self.torque)(self.rpm(g, v)) * r / self.radius } else { 0.0 };
+        let drive = if r > 0.0 && v < self.top(g) { (self.torque)(self.rpm(g, v).max(self.low)) * r / self.radius } else { 0.0 };
         (drive - self.resist[0] - self.resist[1] * v * v) / (self.mass + turning)
     }
 
     /// Does the next gear push harder, or is this one at its end?
     /// (FUN_142745e60, FUN_142745f40)
     pub fn wants_up(&self, g: i32, v: f32) -> bool {
-        // (⚠ with the clutch home: a heavy engine alone would have every gear
-        // better than the last at walking pace)
-        g < self.gears.len() as i32 && (v >= self.top(g) || self.rpm(g, v) >= self.low && self.accel(g + 1, v) > self.accel(g, v))
+        g < self.gears.len() as i32 && (v >= self.top(g) || self.accel(g + 1, v) > self.accel(g, v))
     }
 
     /// The gear that pushes hardest at `v`, FUN_14272a360.
@@ -87,9 +87,10 @@ impl Drive<'_> {
     }
 
     /// +1, -1 or 0 off the brakes, in gear `g` at `v` m/s, the driven wheels
-    /// turning at `wheels` m/s.
+    /// turning at `wheels` m/s (with the engine's revs), `spins`: well ahead of the
+    /// road.
     /// ⚠ Not ported: the plan's wait with a change up shortly before a corner.
-    pub fn change(&self, g: i32, v: f32, wheels: f32, cap: f32) -> i32 {
+    pub fn change(&self, g: i32, v: f32, wheels: f32, spins: bool, cap: f32) -> i32 {
         if g < 1 || self.gears.is_empty() {
             return 0;
         }
@@ -97,7 +98,7 @@ impl Drive<'_> {
         // with the wheels spinning more than an eighth ahead of it - evoview's
         // gas goes on and off there, and in 2nd at 55 km/h a 718 GT4 RS could
         // not shake it off)
-        if self.wants_up(g, wheels) && self.wants_up(g, v * 1.125) {
+        if self.wants_up(g, wheels) && (!spins || self.wants_up(g, v * 1.125)) {
             return 1;
         }
         // (⚠ Ours: nor back down at once, the tyres' slip between the two speeds)
@@ -172,21 +173,21 @@ mod tests {
         let flat = |_: f32| 400.0;
         let d = car(&flat, 0.05);
         let v = |g: i32, rpm: f32| rpm / d.rpm(g, 1.0);
-        assert_eq!(d.change(2, v(2, 7900.0), v(2, 7900.0), 10.0), 0);
-        assert_eq!(d.change(2, v(2, 7930.0), v(2, 7930.0), 10.0), 1);
+        assert_eq!(d.change(2, v(2, 7900.0), v(2, 7900.0), true, 10.0), 0);
+        assert_eq!(d.change(2, v(2, 7930.0), v(2, 7930.0), true, 10.0), 1);
         // down once the lower gear is worth its change back up
-        let down = |d: &Drive| (4000..7920).rev().find(|&r| d.change(3, v(2, r as f32), v(2, r as f32), 10.0) == -1).unwrap_or(0);
+        let down = |d: &Drive| (4000..7920).rev().find(|&r| d.change(3, v(2, r as f32), v(2, r as f32), true, 10.0) == -1).unwrap_or(0);
         let quick = down(&d);
         assert!((6500..7900).contains(&quick), "{quick}");
         // a slow box waits longer
         let slow = down(&car(&flat, 0.3));
         assert!(slow + 300 < quick, "{slow} {quick}");
         // not up into a gear the road is too slow for, wheels spinning
-        assert_eq!(d.change(1, 5.0, v(1, 8000.0), 10.0), 0);
-        assert_eq!(d.change(1, v(1, 6500.0), v(1, 8000.0), 10.0), 0);
-        assert_eq!(d.change(1, v(1, 7300.0), v(1, 8000.0), 10.0), 1);
+        assert_eq!(d.change(1, 5.0, v(1, 8000.0), true, 10.0), 0);
+        assert_eq!(d.change(1, v(1, 6500.0), v(1, 8000.0), true, 10.0), 0);
+        assert_eq!(d.change(1, v(1, 7300.0), v(1, 8000.0), true, 10.0), 1);
         // top gear stays
-        assert_eq!(d.change(4, 90.0, 90.0, 10.0), 0);
+        assert_eq!(d.change(4, 90.0, 90.0, true, 10.0), 0);
     }
 
     #[test]
@@ -216,7 +217,7 @@ mod tests {
         let none_low = |r: f32| (r / 3000.0).min(1.0) * 400.0;
         let d = car(&none_low, 0.05);
         for kmh in [3.0f32, 10.0, 20.0, 30.0] {
-            assert_eq!(d.change(1, kmh / 3.6, kmh / 3.6, 10.0), 0, "{kmh}");
+            assert_eq!(d.change(1, kmh / 3.6, kmh / 3.6, true, 10.0), 0, "{kmh}");
         }
     }
 
@@ -225,6 +226,6 @@ mod tests {
         let falls = |r: f32| if r < 5000.0 { 400.0 } else { 400.0 - (r - 5000.0) * 0.15 };
         let d = car(&falls, 0.05);
         let v = 7000.0 / d.rpm(1, 1.0);
-        assert_eq!(d.change(1, v, v, 10.0), 1);
+        assert_eq!(d.change(1, v, v, true, 10.0), 1);
     }
 }
