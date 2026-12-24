@@ -647,7 +647,7 @@ impl Editor {
         let mut items = self.items();
         let mut sh = std::mem::take(&mut self.shadows) || moved;
         // the lamps shine as they are put down
-        let lamps = (moved || !self.lit).then(|| self.things.lamps(&self.c.s.objects, &self.c.lib, &self.c.world));
+        let lamps = (moved || edited || !self.lit).then(|| self.things.lamps(&self.c.s.objects, &self.c.lib, &self.c.world));
         self.lit = true;
         self.figs.stand_in(&mut items);
         let came = self.figs.step();

@@ -38,6 +38,8 @@ struct FreeRoam {
     asked: bool,
     read: Option<std::thread::JoinHandle<Option<Vec<u8>>>>,
     bank: Option<crate::fmodsys::Bank>,
+    /// ms the handing over took
+    took: f32,
 }
 
 /// One frame of input, in the game's units.
@@ -1427,9 +1429,12 @@ impl CarSound {
         if self.free.read.as_ref().is_some_and(|j| j.is_finished()) {
             // (FMOD keeps a copy of its own and loads it on its own thread)
             if let Some(d) = self.free.read.take().and_then(|j| j.join().ok()).flatten() {
+                let t = std::time::Instant::now();
                 self.free.bank = self.fmod.load_extra_async(&d).map_err(|e| eprintln!("audio: free_roam.bank: {e}")).ok();
+                self.free.took = t.elapsed().as_secs_f32() * 1000.0;
             }
         }
+        let t = std::time::Instant::now();
         let Some(r) = self.free.bank.and_then(|b| self.fmod.bank_events(b)) else { return };
         self.free.bank = None;
         match r {
@@ -1439,7 +1444,7 @@ impl CarSound {
                     *i = self.fmod.create(&z.event);
                     n += i.is_some() as u32;
                 }
-                println!("car sound: free_roam.bank is in ({} events), {n} zone(s) have their event now", e.len());
+                println!("car sound: free_roam.bank is in ({} events), {n} zone(s) have their event now ({:.0} + {:.0} ms of two frames)", e.len(), self.free.took, t.elapsed().as_secs_f32() * 1000.0);
             }
             Err(e) => eprintln!("audio: free_roam.bank: {e}"),
         }

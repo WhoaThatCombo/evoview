@@ -142,7 +142,7 @@ impl Editor {
             0 => ("Draw a road", "Every map begins with one. You draw it from above; T brings you back down.", Some(("Road", '\u{2}', "tool_road"))),
             1 if drawing => ("Close the loop", "Go on clicking. A click on the first point again closes the loop.", None),
             1 => ("Close the loop", "A race track goes round. A road from A to B can stay open.", Some(("Close it", '\u{E72C}', "close_lap"))),
-            2 if self.c.everyday() => ("A place to start from", "Where cars stand when somebody comes to roam here. Beside the road is a good place.", Some(("Put one", '\u{E707}', "tool_place"))),
+            2 if self.c.everyday() => ("A place to start from", "Where cars stand at first when somebody roams here: beside the road.", Some(("Put one", '\u{E707}', "tool_place"))),
             2 => ("Set up the start", "The start line, the grid and the timing lines, on the longest straight.", Some(("Set it up", '\u{E945}', "auto_start"))),
             3 => ("Drive it", "At once, as it is now. Esc brings you back to the editor.", Some(("Test", '\u{E768}', "test"))),
             4 if self.c.everyday() => ("Build it", "Makes the map for the game. Before that: more roads, houses along them, trees, as you like.", Some(("Build", '\u{E90F}', "build"))),

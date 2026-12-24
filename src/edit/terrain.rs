@@ -392,7 +392,15 @@ pub fn bed(t: &Terrain, roads: &[(Arc<Curve>, f32, super::spans::Spans)]) -> Bed
             for j in js {
                 for i in is.clone() {
                     let g = t.world(i, j);
-                    let u = ((g - p).dot(d) / l2).clamp(0.0, 1.0);
+                    let u = (g - p).dot(d) / l2;
+                    // (past a tunnel's mouth the road has no say)
+                    if !spans.bores.is_empty() {
+                        let s = a.s + (b.s - a.s) * u;
+                        if spans.bores.iter().any(|k| s > k.0 + 1.0 && s < k.1 - 1.0) {
+                            continue;
+                        }
+                    }
+                    let u = u.clamp(0.0, 1.0);
                     let c = p + d * u;
                     let half = (a.width + (b.width - a.width) * u) * 0.5;
                     let dist = g.distance(c);
