@@ -1,0 +1,117 @@
+# The track editor
+
+Make and change tracks for Assetto Corsa EVO without knowing its file formats:
+open a map, put things down, press Test, press Build, drive it in the game, host
+it. It is a mode of evoview (which already draws, drives and simulates whole
+tracks); ACECM starts it from its Track editor page and installs the result.
+
+## Who does what
+
+| Part | Where | Job |
+|---|---|---|
+| Editor | evoview `src/edit/` | 3D view, tools, undo, saving the project, driving it at once |
+| Map builder | aceconv `src/map/` | project -> a complete track mod folder |
+| Traffic and people | aceconv `src/map/traffic.rs`, `people.rs` | lane graph, road cache, crowds |
+| Page, install, host | ACECM | projects list, new map, Build, install, free roam servers |
+
+The project folder is the only thing they share. The editor never writes game
+files; the builder never needs the editor.
+
+## Rules
+
+- Never write into the game, or into the track a project is based on.
+- No game content is shipped or copied into a project. A map made from nothing
+  uses our own materials, textures and shapes. A project based on an installed
+  MOD track refers to it; Build makes a new track from a copy on this PC.
+  Kunos's own tracks can be looked at and measured, not built from.
+- Easy first: every tool works with a click and sensible defaults. Things land on
+  the ground by themselves and face along the road. Numbers are there for those
+  who want them. Everything can be undone.
+
+## The project: `<name>/map.json` (version 1)
+
+Kept in `Documents\ACECM maps\<id>\`. Positions are metres in the game's own scene
+coordinates (y up), exactly as stored in a `.scene`; `yaw` is degrees exactly
+as stored there (0 looks along +z, atan2(dx, dz)). Looking along +z, RIGHT is -x.
+Unknown fields are kept when a file is read and written again.
+
+```json
+{
+  "format": "acecm-map", "version": 1,
+  "id": "my_map", "name": "My Map", "author": "", "description": "",
+  "base": {"kind": "new"},
+  "place": {"country": "DE", "lat": 50.3, "lon": 6.9},
+  "layout": {"id": "main", "closed": true, "racing_line": "r1"},
+  "terrain": {"nx": 513, "nz": 513, "cell": 8.0, "x0": -2048.0, "z0": -2048.0,
+              "heights": "terrain.f32", "paint": "terrain.u8"},
+  "roads": [{
+    "id": "r1", "name": "Main road", "preset": "two_lane", "closed": false,
+    "nodes": [{"pos": [0, 0, 0], "width": 7.0, "bank": 0.0, "left": null, "right": null, "tight": false}],
+    "surface": "asphalt", "markings": "two_lane", "edge_left": "grass", "edge_right": "grass",
+    "lanes": {"forward": 1, "back": 1, "speed_kmh": 80}, "traffic": true, "shape_terrain": 12.0
+  }],
+  "junctions": [{"id": "j1", "pos": [0, 0, 0], "ends": [["r1", "start"], ["r2", "end"]], "kind": "give_way"}],
+  "objects": [{"id": "o1", "kind": "pit_spot", "pos": [0, 0, 0], "yaw": 90.0, "order": 0}],
+  "removed": ["name of a scene entity of the base track to leave out"],
+  "traffic": {"side": "right", "density": 1.0},
+  "crowd": {"density": 1.0}
+}
+```
+
+`base`: `{"kind": "new"}`, or `{"kind": "track", "folder": "<folder in mods\\content\\tracks>"}`.
+`terrain`: `heights` = nx*nz f32 (little endian, row by row in +z), `paint` = nx*nz
+bytes, the ground kind: 0 grass, 1 dry grass, 2 dirt, 3 gravel, 4 sand, 5 rock,
+6 asphalt, 7 concrete, 8 forest floor.
+
+### Object kinds
+
+| kind | extra fields |
+|---|---|
+| `pit_spot` | `order` |
+| `grid_spot` | `order` (0 = pole) |
+| `hotlap_start` | |
+| `freeroam_place` | `name`, `type` (parking, gas, garage, landmark), `spots`: [[x,y,z,yaw]...] |
+| `start_line`, `finish_line`, `sector_line` | `left`, `right`: [x,y,z] ends; `order` for sectors |
+| `pit_zone` | `points`: outline; `entry`, `exit` lines; `speed_kmh` |
+| `drs_zone` | `detect`, `start`, `end`: [left, right] ends |
+| `tv_camera` | `target`: "car" or [x,y,z]; `fov_near`, `fov_far`, `from`, `to` (m along the line); `set` |
+| `flyover_camera` | `keys`: [{pos, look, fov, t}] (the shots shown before a session) |
+| `prop` | `asset` (library id), `scale`, `pitch`, `roll`, `solid` |
+| `line_of_props` | `asset`, `points`, `spacing`, `solid` (fences, barriers, cones, lamps, trees along a road) |
+| `scatter` | `assets`, `points` (outline), `per_100m2`, `seed` (woods) |
+| `light` | `color`, `lumens`, `radius`, `cone`, `night_only` |
+| `person`, `crowd` | `pose`; crowd: `points`, `per_100m2`, `seed` |
+| `parked_car` | `model` |
+| `sound` | `event`, `radius` |
+
+### Asset library
+
+Our own shapes, made by code in the builder (`src/map/library.rs`) so nothing is
+copied: barriers (armco, concrete, tyre wall), fence, kerbs, cones, signs,
+marshal post, pit wall, garage, grandstand, house, shed, tower block, lamp, tree, bush,
+rock, bridge, tunnel, petrol station, billboard. The builder writes a preview
+form (`library.json`: id, name, group, size, triangles + colours) that the
+editor draws; the project names assets by id. A map maker can add their own
+`.obj`/`.glb` files in `assets\`.
+
+## Milestones
+
+1. **Change a map you have.** Open an installed mod track; move, add and delete pit
+   and grid places, free roam places, lines, zones, TV and flyover cameras, props and lights;
+   Build makes a new track; drives in evoview and in the game.
+2. **Draw roads.** New map from nothing: ground sculpting and painting, roads as
+   curves with width, banking and kerbs, crossings; the ground follows the road.
+   Racing line for the AI, start line and pits placed by themselves.
+3. **Free roam.** Places to start from, traffic lanes from the roads, parked cars, people,
+   petrol stations; one click to host it.
+4. **Nice to have.** Bridges and tunnels, importing real places from height data and open
+   street maps, importing `.obj`/`.glb`, templates (small circuit, touge, drift
+   lot, city block, island), sharing a map.
+
+## How each part is proven
+
+- Editor: a scripted session (`--edit-script`) that places every kind, undoes, saves,
+  loads and compares; screenshots of every tool.
+- Builder: example projects for each kind; `aceconv validate`; evoview loads the
+  result with no missing files, the AI laps it, nothing falls through the ground.
+- Game: loads as single player, as a server and as free roam.
