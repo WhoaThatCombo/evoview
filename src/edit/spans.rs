@@ -36,9 +36,14 @@ impl Spans {
         self.bores.iter().any(|b| s > b.0 && s < b.1)
     }
 
-    /// The land is left alone there.
-    pub fn free(&self, a: f32, b: f32) -> bool {
-        self.decks.iter().any(|d| a >= d.0 && b <= d.1) || self.bores.iter().any(|d| a >= d.0 + 1.0 && b <= d.1 - 1.0)
+    /// The land is left alone there. (In a tunnel from a square of the ground
+    /// on, `inset`: the cliff over its mouth stands behind the wall.)
+    pub fn free(&self, a: f32, b: f32, inset: f32) -> bool {
+        self.decks.iter().any(|d| a >= d.0 && b <= d.1) || self.inside(a, inset) && self.inside(b, inset)
+    }
+
+    pub fn inside(&self, s: f32, inset: f32) -> bool {
+        self.bores.iter().any(|d| s > d.0 + inset && s < d.1 - inset)
     }
 }
 
@@ -97,10 +102,16 @@ pub fn spans(r: &Road, c: &Curve, land: &Terrain) -> Spans {
 }
 
 /// The hill stays over a tunnel's roof, over a dip in it too.
+/// How far into a tunnel the ground is still cut down to the road.
+pub fn inset(cell: f32) -> f32 {
+    1.0 + cell
+}
+
 pub fn cover(g: &mut Terrain, c: &Curve, s: &Spans) {
+    let inset = inset(g.cell);
     for &(a, b) in &s.bores {
-        let mut at = a + 1.0;
-        while at < b - 1.0 {
+        let mut at = a + inset;
+        while at < b - inset {
             let Some(q) = c.at(at) else { break };
             let (r, y) = (q.width * 0.5 + 1.5, q.pos.y + ROOF + 0.3);
             let p = Vec2::new(q.pos.x, q.pos.z);
@@ -126,7 +137,7 @@ pub fn holes(g: &Terrain, c: &Curve, s: &Spans, out: &mut std::collections::Hash
         let Some(q) = c.at(at) else { continue };
         let f = q.fwd * dir;
         let w = q.width * 0.5 + WALK + 0.9;
-        let far = 3.0 + g.cell * 1.5;
+        let far = 2.0 + g.cell * 2.6;
         let n = |v: f32, o: f32| ((v - o) / g.cell).floor();
         let r = w + far;
         for j in n(q.pos.z - r, g.z0).max(0.0) as usize..=(n(q.pos.z + r, g.z0).max(0.0) as usize).min(g.nz - 2) {
@@ -204,7 +215,7 @@ pub fn mesh(c: &Curve, s: &Spans, g: &Terrain) -> Mesh {
     for (at, dir) in ends(s) {
         let Some(q) = c.at(at) else { continue };
         let f = q.fwd * dir;
-        let deep = 2.9f32.max(1.0 + g.cell * 1.6);
+        let deep = 2.9f32.max(1.5 + g.cell * 2.3);
         let place = |u: f32, d: f32| q.pos + q.right * u + f * d;
         let hill = |u: f32| [0.4, 1.6, deep, deep + 0.8].iter().map(|d| land(place(u, *d))).fold(f32::MIN, f32::max);
         let low = |u: f32| [-0.5f32, 0.4].iter().map(|d| land(place(u, *d))).fold(f32::MAX, f32::min);
@@ -215,8 +226,10 @@ pub fn mesh(c: &Curve, s: &Spans, g: &Terrain) -> Mesh {
             let mut u = w + 1.0;
             while u < w + 45.0 {
                 us.push(side * u);
-                // (where the cutting has run out the wall ends)
-                if u > w + 2.0 && hill(side * u) - low(side * u) < 0.5 {
+                // (where the cutting has run out the wall ends: no more of a
+                // step than the hillside goes up by itself behind it)
+                let rise = land(place(side * u, deep * 2.0 + 2.1)) - land(place(side * u, deep + 0.8));
+                if u > w + 2.0 && hill(side * u) - low(side * u) < 0.5 + rise.max(0.0) * 1.3 {
                     break;
                 }
                 u += 1.5;

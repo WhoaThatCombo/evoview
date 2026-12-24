@@ -821,6 +821,12 @@ fn backup(dir: &Path, keep: bool) {
 
 /// Lets go of versions there are enough of.
 fn thin(dir: &Path) {
+    // (one that was being written when the editor stopped)
+    for e in std::fs::read_dir(dir.join("backup")).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".part") {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
     let mut days = std::collections::BTreeSet::new();
     for (at, p) in versions(dir).into_iter().skip(KEEP) {
         if !days.insert(at / 86_400) || days.len() > KEEP_DAYS {

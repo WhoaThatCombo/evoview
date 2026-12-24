@@ -215,6 +215,8 @@ pub struct Editor {
     pub auto_line: Option<Arc<super::racing::RaceLine>>,
     pub laps: super::racing::Laps,
     pub seed: u64,
+    /// the roads and the ground the lamps were gathered for
+    lamps_rev: u64,
     /// nobody else has this map open
     pub held_map: Option<super::project::Held>,
     /// older versions: when, where, roads and things
@@ -305,7 +307,7 @@ impl Editor {
         Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
             d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
-            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, listen: false, heard: None, held_map: None, versions: Vec::new(), unsafe_now: Default::default(), told_unsafe: false, by_hand: false, drove: (0.0, None), share: Default::default(), coming: None, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
+            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, listen: false, heard: None, lamps_rev: 0, held_map: None, versions: Vec::new(), unsafe_now: Default::default(), told_unsafe: false, by_hand: false, drove: (0.0, None), share: Default::default(), coming: None, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
             saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], prof_was: [0.0; 6], through: None,
         }
     }
@@ -647,7 +649,8 @@ impl Editor {
         let mut items = self.items();
         let mut sh = std::mem::take(&mut self.shadows) || moved;
         // the lamps shine as they are put down
-        let lamps = (moved || edited || !self.lit).then(|| self.things.lamps(&self.c.s.objects, &self.c.lib, &self.c.world));
+        let roads = std::mem::replace(&mut self.lamps_rev, self.c.world.rev) != self.c.world.rev;
+        let lamps = (moved || roads || !self.lit).then(|| self.things.lamps(&self.c.s.objects, &self.c.lib, &self.c.world));
         self.lit = true;
         self.figs.stand_in(&mut items);
         let came = self.figs.step();

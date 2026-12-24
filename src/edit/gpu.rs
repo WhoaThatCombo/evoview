@@ -670,28 +670,38 @@ fn tile_mesh(g: &Terrain, tx: usize, tz: usize) -> Mesh {
     m
 }
 
-/// The open squares of a tile, counted from its corner.
-fn open_in(w: &super::world::World, tx: usize, tz: usize) -> Vec<(u32, u32)> {
+/// The open squares of a tile and of the squares round it, counted from its
+/// corner.
+fn open_in(w: &super::world::World, tx: usize, tz: usize) -> Vec<(i32, i32)> {
     if w.holes.is_empty() {
         return Vec::new();
     }
-    let (i0, j0) = ((tx * TILE) as u32, (tz * TILE) as u32);
-    let mut v: Vec<(u32, u32)> = w.holes.iter().filter(|h| (i0..i0 + TILE as u32).contains(&h.0) && (j0..j0 + TILE as u32).contains(&h.1)).map(|h| (h.0 - i0, h.1 - j0)).collect();
+    let (i0, j0) = ((tx * TILE) as i32, (tz * TILE) as i32);
+    let near = -1..TILE as i32 + 1;
+    let mut v: Vec<(i32, i32)> = w.holes.iter().map(|h| (h.0 as i32 - i0, h.1 as i32 - j0)).filter(|h| near.contains(&h.0) && near.contains(&h.1)).collect();
     v.sort_unstable();
     v
 }
 
 /// The triangles of a tile without some of its squares.
-fn tile_indices_but(open: &[(u32, u32)]) -> Vec<u32> {
+fn tile_indices_but(open: &[(i32, i32)]) -> Vec<u32> {
     let all = tile_indices(1);
     let squares = TILE * TILE * 6;
     let mut v = Vec::with_capacity(all.len());
     for (k, t) in all[..squares].chunks_exact(6).enumerate() {
-        if open.binary_search(&((k % TILE) as u32, (k / TILE) as u32)).is_err() {
+        if open.binary_search(&((k % TILE) as i32, (k / TILE) as i32)).is_err() {
             v.extend(t);
         }
     }
-    v.extend(&all[squares..]);
+    // (nor the skirt beside one, on whichever side of the edge it is)
+    let is = |i: i32, j: i32| open.binary_search(&(i, j)).is_ok();
+    for (n, t) in all[squares..].chunks_exact(6).enumerate() {
+        let (edge, k, along) = (if n < 2 * TILE { 0 } else { TILE as i32 }, (n / 2 % TILE) as i32, n % 2 == 0);
+        let hidden = if along { is(k, edge) || is(k, edge - 1) } else { is(edge, k) || is(edge - 1, k) };
+        if !hidden {
+            v.extend(t);
+        }
+    }
     v
 }
 

@@ -372,6 +372,7 @@ pub fn bed(t: &Terrain, roads: &[(Arc<Curve>, f32, super::spans::Spans)]) -> Bed
     // level past the edge for one square, so no triangle under the road has
     // a corner that is not
     let flat = t.cell * 1.45 + 0.6;
+    let inset = super::spans::inset(t.cell);
     for (c, reach, spans) in roads {
         if *reach <= 0.0 || c.s.len() < 2 {
             continue;
@@ -381,7 +382,7 @@ pub fn bed(t: &Terrain, roads: &[(Arc<Curve>, f32, super::spans::Spans)]) -> Bed
         let mut mine: Vec<Option<Vec<(f32, f32, f32)>>> = vec![None; n];
         for w in c.s.windows(2) {
             let (a, b) = (&w[0], &w[1]);
-            if spans.free(a.s, b.s) {
+            if spans.free(a.s, b.s, inset) {
                 continue;
             }
             let r = a.width.max(b.width) * 0.5 + flat + reach;
@@ -396,7 +397,7 @@ pub fn bed(t: &Terrain, roads: &[(Arc<Curve>, f32, super::spans::Spans)]) -> Bed
                     // (past a tunnel's mouth the road has no say)
                     if !spans.bores.is_empty() {
                         let s = a.s + (b.s - a.s) * u;
-                        if spans.bores.iter().any(|k| s > k.0 + 1.0 && s < k.1 - 1.0) {
+                        if spans.inside(s, inset) {
                             continue;
                         }
                     }
