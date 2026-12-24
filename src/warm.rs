@@ -5,52 +5,52 @@
 //! rare draw, a corner of the graphics driver) is read in the middle of a
 //! drive, and while another program keeps that disk busy the frame waits for
 //! it: 0.42 s measured, the submit thread standing on such a function's first
-//! byte. So a thread asks for all of it: evoview's own (20 MB) as it starts, and
-//! the libraries' once the first frames are drawn. What was read stays in
-//! Windows' file cache at least. EVOVIEW_WARM=0: not at all.
+//! byte. So a thread reads through it once: evoview's own as it starts (20 MB),
+//! the graphics driver's and FMOD's once the first frames are drawn.
+//! EVOVIEW_WARM=0: not at all.
+//!
+//! ⚠ Not with PrefetchVirtualMemory: it holds the process's memory lock while
+//! the disk reads, and every thread that needed a page stood still with it: a
+//! frame of 1.2 s of its own making. A plain read waits alone. And not with
+//! background priority: a thread that needs the same page would wait for a
+//! read that comes after everybody else's.
 
 #[cfg(not(windows))]
 pub fn own() {}
 #[cfg(not(windows))]
 pub fn libraries() {}
 
-fn on() -> bool {
-    crate::envc::var("EVOVIEW_WARM").map_or(true, |v| v != "0")
-}
-
 /// evoview's own code, from the start on.
 #[cfg(windows)]
 pub fn own() {
-    if on() {
-        let _ = std::thread::Builder::new().name("code".into()).spawn(|| modules().first().into_iter().for_each(|m| fetch(&[*m])));
-    }
+    thread(0, |k, _| k == 0);
 }
 
-/// The driver's, FMOD's and Windows' (some 200 to 400 MB with NVIDIA's),
-/// a few seconds from now, behind any other program's reading.
+/// The graphics driver's and the sound's, a few seconds from now.
 #[cfg(windows)]
 pub fn libraries() {
-    if !on() {
+    // (NVIDIA, AMD, Intel; not their shader compilers: the shaders are made)
+    const OURS: [&str; 5] = ["nvoglv", "amdvlk", "igvk", "fmod", "vulkan-1"];
+    thread(2000, |k, name| k > 0 && OURS.iter().any(|o| name.starts_with(o)));
+}
+
+#[cfg(windows)]
+fn thread(wait_ms: u64, which: fn(usize, &str) -> bool) {
+    if crate::envc::var("EVOVIEW_WARM").is_ok_and(|v| v == "0") {
         return;
     }
-    let _ = std::thread::Builder::new().name("code".into()).spawn(|| {
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        // SAFETY: this thread's own priority (0x10000: background, its disk
-        // reads too)
-        unsafe { SetThreadPriority(GetCurrentThread(), 0x0001_0000) };
+    let _ = std::thread::Builder::new().name("code".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
         let t = std::time::Instant::now();
-        let m = modules();
-        // (a module at a time: the next only when this one is there)
-        for k in 1..m.len() {
-            fetch(&m[k..k + 1]);
-        }
-        crate::perf::stamp(&format!("the libraries' code read ({} of them, {} MB, {:.1} s)", m.len(), m.iter().map(|x| x.1).sum::<usize>() >> 20, t.elapsed().as_secs_f32()));
+        let read: usize = modules().into_iter().enumerate().filter(|(k, m)| which(*k, &m.2)).map(|(_, m)| fetch(m.0, m.1)).sum();
+        crate::perf::stamp(&format!("{} MB of code read ahead in {:.2} s", read >> 20, t.elapsed().as_secs_f32()));
     });
 }
 
-/// (address, bytes) of the exe and of every library loaded, the exe first.
+/// (address, bytes, name in small letters) of the exe and of every library
+/// loaded, the exe first.
 #[cfg(windows)]
-fn modules() -> Vec<(usize, usize)> {
+fn modules() -> Vec<(usize, usize, String)> {
     let mut h = [0usize; 1024];
     let mut n = 0u32;
     // SAFETY: Win32 calls on this process, into the arrays they are given
@@ -60,41 +60,51 @@ fn modules() -> Vec<(usize, usize)> {
             return Vec::new();
         }
         h[..(n as usize / 8).min(h.len())].iter().filter_map(|&m| {
-            // MODULEINFO: base, size, entry point
+            // MODULEINFO: base, size (32 bits), entry point
             let mut i = [0usize; 3];
-            (K32GetModuleInformation(me, m, i.as_mut_ptr(), 24) != 0).then_some((i[0], i[1] as u32 as usize))
+            let mut w = [0u16; 128];
+            let k = K32GetModuleBaseNameW(me, m, w.as_mut_ptr(), w.len() as u32) as usize;
+            (K32GetModuleInformation(me, m, i.as_mut_ptr(), 24) != 0)
+                .then(|| (i[0], i[1] as u32 as usize, String::from_utf16_lossy(&w[..k.min(w.len())]).to_lowercase()))
         }).collect()
     }
 }
 
+/// Read it through, 64 KB at a time; the bytes there were.
 #[cfg(windows)]
-fn fetch(ranges: &[(usize, usize)]) {
-    if !ranges.is_empty() {
-        // SAFETY: WIN32_MEMORY_RANGE_ENTRY is (address, bytes); a range that is
-        // no longer mapped only makes the call fail
-        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) };
+fn fetch(at: usize, bytes: usize) -> usize {
+    let mut b = vec![0u8; 64 << 10];
+    let mut sum = 0;
+    for off in (0..bytes).step_by(b.len()) {
+        let mut got = 0usize;
+        // SAFETY: into a buffer of ours. (By the system and not by a pointer:
+        // a library that is unloaded meanwhile, or a page that may not be read,
+        // only makes the call fail)
+        unsafe { ReadProcessMemory(GetCurrentProcess(), at + off, b.as_mut_ptr(), b.len().min(bytes - off), &mut got) };
+        sum += got;
     }
+    sum
 }
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> isize;
-    fn GetCurrentThread() -> isize;
-    fn SetThreadPriority(t: isize, p: i32) -> i32;
-    fn PrefetchVirtualMemory(p: isize, n: usize, r: *const (usize, usize), flags: u32) -> i32;
+    fn ReadProcessMemory(p: isize, from: usize, to: *mut u8, n: usize, got: *mut usize) -> i32;
     fn K32EnumProcessModules(p: isize, m: *mut usize, bytes: u32, need: *mut u32) -> i32;
     fn K32GetModuleInformation(p: isize, m: usize, info: *mut usize, bytes: u32) -> i32;
+    fn K32GetModuleBaseNameW(p: isize, m: usize, name: *mut u16, n: u32) -> u32;
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     #[test]
-    fn finds_and_fetches_its_own_code() {
+    fn finds_and_reads_its_own_code() {
         let m = super::modules();
         let f = super::modules as *const () as usize;
-        assert!(m.len() > 5 && f >= m[0].0 && f < m[0].0 + m[0].1, "{m:x?}");
-        // SAFETY: as in `fetch`
-        assert_ne!(unsafe { super::PrefetchVirtualMemory(super::GetCurrentProcess(), 1, m.as_ptr(), 0) }, 0);
+        assert!(m.len() > 5 && f >= m[0].0 && f < m[0].0 + m[0].1 && m.iter().any(|x| x.2 == "ntdll.dll"), "{m:x?}");
+        assert!(super::fetch(m[0].0, m[0].1) > m[0].1 / 2);
+        // an address with nothing there
+        assert_eq!(super::fetch(0x10, 4096), 0);
     }
 }
