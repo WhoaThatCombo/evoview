@@ -72,8 +72,10 @@ package in Windows' file cache (SATA SSD, 0.4 GB/s).
 | Eifel free roam | 47.5 -> 29.5 | 29.2 -> 15.7 | - | 7547 -> 6451 | 11579 -> 11170 | 5668 -> 5738 |
 
 The frame rate is as before: Imola uncapped, release builds, 30 s each, four
-runs in turn: 10.5 ms a frame, old and new. (Runs of 8 s read 0.3 ms, 3 %, more for
-the new build; the cause was not found, and 30 s runs do not show it.) Paused:
+runs in turn: 10.5 ms a frame, old and new. (Runs of 8 s once read 0.3 ms
+more for the new build. Not found again: 24 s runs are flat from the first second,
+and the same with the textures' early upload off. The VRAM differs by 64 MB from run
+to run: one of the allocator's blocks more or less.) Paused:
 33 ms a frame, was 12. The release exe: 21.4 to 19.2 MB.
 
 Where it goes now, and what to keep in mind:
@@ -93,6 +95,65 @@ Where it goes now, and what to keep in mind:
   `EVOVIEW_FIXED_DT` and `EVOVIEW_VRAM_FREE_MB` pinned (the free VRAM decides
   the textures' size). The Nurburgring and the free roam map have two or three
   outcomes a few levels apart in the build before this.
+
+## The free roam map (Eifel)
+
+A drive along the Nordschleife's line on it, 5 minutes, ten opponents and
+traffic, 1280x720, uncapped, the PC doing other work as well (a Ryzen 5950X,
+an RTX 4070):
+
+| | mean | over 33 ms | over 60 ms | worst |
+|---|---|---|---|---|
+| before | 30.0 to 31.5 ms | 691 to 2986 frames | 79 to 88 | 0.7 to 4.1 s |
+| now | 14.7 ms | 15 | 0 | 46 ms |
+| now, again | 16.1 ms | 11 | 2 | 0.42 and 0.73 s |
+
+Of the two in the last run one was the PC's (another program on 26 processors, evoview
+below normal priority); in the other the submit thread stood still in wgpu for 0.4 s,
+the PC 20 % busy: not explained.
+
+At 3440x1440 the map took 29.4 ms a frame and takes 17.1, the graphics card's time
+now; Imola with 20 cars at 1280x720 8.6 -> 7.0, the Nurburgring alone 6.2 -> 5.5.
+
+What the hangs were (`EVOVIEW_BENCH_HITCH=25` logs every slower frame with what
+it did; `EVOVIEW_STALL_STACK`, stallwatch.rs, the threads' stacks):
+
+- **The ground lookup** (terrainsplat.rs) read whole 19 MB quadrants behind one
+  lock and kept six; ten opponents and the traffic stand on more. Now 64 KB
+  pages, kept, read ahead: 9 pages of 128 m round the player, 3 round the others.
+- **A printed line** waited for the disk (outpipe.rs). The bench's own hitch
+  lines did, too: the seconds-long "encode" frames were these.
+
+Rules that follow:
+
+- **Nothing the simulation asks for is read from the disk in its step.** Read it
+  ahead, on a thread, far enough: one read took 3.7 s beside another program.
+- **No lock is held while a pass is recorded** that another pass takes too. Four
+  mutexes in `draw_phase_part` had made the parallel recording take turns; they
+  are read locks now.
+- A draw costs 1.5 us of recording, most of it the bind group's textures
+  (vendor/wgpu-core/PATCH.md, "The third change"). Over MANY_DRAWS (render.rs) the
+  opaque scenery is recorded in two runs.
+- Loops over all meshes: the map has 25,000. `TrackRender::others` lists those that
+  are not the scenery's.
+
+### Too little graphics memory
+
+Past what the card has it is a cliff: Windows pages whole blocks for every pass.
+The map at 1920x1080 with memory taken away (`EVOVIEW_VRAM_HOG_MB`), ms a frame:
+
+| free for evoview | before | now |
+|---|---|---|
+| 9.3 GB | 14.1 | 14.2 (7.6 GB used, was 8.0) |
+| 6.9 GB | - | 15.7 |
+| 4.9 to 5.3 GB (a 6 GB card) | 199 | 13.2 |
+| 2.9 to 3.2 GB (a 4 GB card) | 363 | 182 |
+
+The textures shrink first (down to 512 MB), then the geometry that is read least
+stays in system memory (`vram::geometry_in_ram`): 0.9 GB of it costs 1 ms, 2.3 GB
+43 ms. When another program takes 4 GB in the middle of a drive, Windows pages for
+2 s once and goes on at 31 ms; moving geometry ourselves then was worse, and was
+dropped.
 
 ## Baseline vs now
 
@@ -165,7 +226,8 @@ off:
 ## Rules for new passes and features
 
 - **Instance buffers are compacted.** On tracks, `m.instances` holds only the
-  instances visible to the camera. Draw with
+  instances visible to the camera, and has room for no more than that (it grows,
+  cull.rs GROW_ROWS). Draw with
   `culler.count(i, m.instance_count)`, never `m.instance_count`. A pass with a
   different view, like the shadow pass, needs its own culled set: copy
   `Culler::update_shadow` / `Culler::shadow`.

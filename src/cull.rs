@@ -642,9 +642,10 @@ pub struct Culler {
     near: Vec<(f32, bool, bool)>,
     /// GPU mesh -> entry index
     entry_of: Vec<Option<usize>>,
-    scratch: Vec<f32>,
-    vis: Vec<u32>,
-    fade: Vec<f32>,
+    /// scratch of the threads that share the entries out (`PARTS`)
+    parts: Vec<Part>,
+    /// scratch: what each entry shows in a view, before `cast`
+    own: Vec<Vec<u32>>,
     /// shadow cascades: per entry, the instances it casts for (sources
     /// redirected by shadow_to)
     cast: Vec<Vec<u32>>,
@@ -663,6 +664,43 @@ pub struct Culler {
     /// per GPU mesh with plants: its instances up to the end of each ring
     /// (and: none of its own placements is mirrored, a tree)
     pub rings: Vec<(u32, Rings, bool, bool)>,
+}
+
+/// The entries are culled in this many pieces per thread, each by whichever
+/// thread is free (simpool.rs): a piece keeps its order and touches its own
+/// entries only, so what is drawn does not depend on the threads.
+const PARTS: usize = 4;
+
+/// One piece's scratch, and what the main view gets from it.
+#[derive(Default)]
+struct Part {
+    scratch: Vec<f32>,
+    vis: Vec<u32>,
+    fade: Vec<f32>,
+    rings: Vec<(u32, Rings, bool, bool)>,
+    /// (GPU mesh, instances, mean radius in px, `near`)
+    drawn: Vec<(usize, u32, f32, (f32, bool, bool))>,
+    /// (shown, total)
+    stats: (usize, usize),
+    /// instance buffers that were too small, made anew
+    grown: Vec<(usize, wgpu::Buffer)>,
+}
+
+/// The session's scenery is culled, so a mesh's instance buffer begins with
+/// room for ROWS and grows to what is in sight at once (`Culler::update`),
+/// instead of a row for each of its placements: 790 MB of buffers on the free
+/// roam map, of which a hundred were written. Set by render::run for the first
+/// scene. EVOVIEW_ROWS_ALL=1: a row for each, as before.
+pub static GROW_ROWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub const ROWS: usize = 32;
+
+fn rows_buffer(device: &wgpu::Device, rows: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("instances"),
+        size: (rows * 80) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
 }
 
 /// Local bounding sphere of a mesh's positions: AABB centre, max distance.
@@ -833,9 +871,8 @@ impl Culler {
             counts: vec![None; meshes.len()],
             px: vec![f32::MAX; meshes.len()],
             near: vec![(0.0, true, false); meshes.len()],
-            scratch: Vec::new(),
-            vis: Vec::new(),
-            fade: Vec::new(),
+            parts: Vec::new(),
+            own: Vec::new(),
             cast: Vec::new(),
             stats: (0, 0),
             log_eye: None,
@@ -983,14 +1020,19 @@ impl Culler {
         if let Some(g) = self.grid.as_ref() {
             gather(g, &self.entries, |e| e.lod, s2, tiny_run, slice, &mut self.cands);
         }
-        let mut seen = SeenCells::default();
         let most = if view_far.is_finite() { PLANT_VIEWS } else { f32::INFINITY };
-        for ei in 0..self.entries.len() {
-            let e = &self.entries[ei];
-            self.vis.clear();
-            let gridded = self.grid.is_some() && !e.runs.is_empty();
+        let pool = crate::simpool::shared();
+        let size = self.entries.len().div_ceil(pool.threads() * PARTS).max(1);
+        self.own.resize_with(self.entries.len(), Vec::new);
+        let (entries, cands, on_grid) = (&self.entries, &self.cands, self.grid.is_some());
+        pool.for_each_mut(&mut self.own.chunks_mut(size).collect::<Vec<_>>(), |wi, out| {
+        let mut seen = SeenCells::default();
+        for (ei, vis) in out.iter_mut().enumerate().map(|(i, v)| (wi * size + i, v)) {
+            let e = &entries[ei];
+            vis.clear();
+            let gridded = on_grid && !e.runs.is_empty();
             let (cand, all) = if gridded {
-                (&self.cands[ei][..], 0..0)
+                (&cands[ei][..], 0..0)
             } else if ei as u32 % slice.1 == slice.0 {
                 (&[][..], 0..e.spheres.len() as u32)
             } else {
@@ -1023,22 +1065,26 @@ impl Culler {
                         continue;
                     }
                 }
-                self.vis.push(k);
+                vis.push(k);
             }
+        }
+        });
+        for ei in 0..self.entries.len() {
+            let (e, vis) = (&self.entries[ei], &mut self.own[ei]);
             let to = if redirect { e.shadow_to.unwrap_or(Some(ei)) } else { Some(ei) };
             if let Some(t) = to {
                 // to the caster's rows: the same placements, its numbering
                 if let Some(map) = e.cast_map.as_ref().filter(|_| t != ei) {
-                    for k in self.vis.iter_mut().filter(|k| **k & PLANT == 0) {
+                    for k in vis.iter_mut().filter(|k| **k & PLANT == 0) {
                         *k = map[*k as usize];
                     }
-                    self.vis.sort_unstable();
-                    self.vis.dedup();
+                    vis.sort_unstable();
+                    vis.dedup();
                 }
                 if self.cast[t].is_empty() {
-                    std::mem::swap(&mut self.cast[t], &mut self.vis);
+                    std::mem::swap(&mut self.cast[t], vis);
                 } else {
-                    self.cast[t].extend_from_slice(&self.vis);
+                    self.cast[t].extend_from_slice(vis);
                     self.cast[t].sort_unstable();
                     self.cast[t].dedup();
                 }
@@ -1052,7 +1098,11 @@ impl Culler {
         static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let dump = c > 1 && c != 5 && crate::bench::held() && crate::envc::var_os("EVOVIEW_TRI_DUMP").is_some()
             && DUMPED.fetch_or(1 << c, std::sync::atomic::Ordering::Relaxed) & (1 << c) == 0;
-        for (e, vis) in self.entries.iter_mut().zip(self.cast.iter()) {
+        self.parts.resize_with(self.entries.len().div_ceil(size), Default::default);
+        let mut work: Vec<_> = self.entries.chunks_mut(size).zip(self.cast.chunks(size)).zip(self.parts.iter_mut()).collect();
+        pool.for_each_mut(&mut work, |_, ((entries, cast), part)| {
+        let scratch = &mut part.scratch;
+        for (e, vis) in entries.iter_mut().zip(cast.iter()) {
             let mut n = vis.len();
             if dump && n > 0 {
                 let focal = tiny.map_or(1.0, |t| 1.0 / t.1.max(1e-9));
@@ -1066,8 +1116,8 @@ impl Culler {
                 n = n.min(max_rows);
                 if e.shadow_last[c] != *vis {
                     e.shadow_last[c].clone_from(vis);
-                    self.scratch.clear();
-                    e.push_rows(&vis[..n], &mut self.scratch);
+                    scratch.clear();
+                    e.push_rows(&vis[..n], scratch);
                     let need = (n * 80) as u64;
                     if e.shadow_buf[c].as_ref().map_or(true, |b| b.size() < need) {
                         let cap = (n + n / 2).max(256).min(if e.species.is_some() { max_rows } else { e.cast_len() }).min(max_rows).max(n);
@@ -1078,11 +1128,12 @@ impl Culler {
                             mapped_at_creation: false,
                         }));
                     }
-                    queue.write_buffer(e.shadow_buf[c].as_ref().unwrap(), 0, bytemuck::cast_slice(&self.scratch));
+                    queue.write_buffer(e.shadow_buf[c].as_ref().unwrap(), 0, bytemuck::cast_slice(scratch));
                 }
             }
             e.shadow_count[c] = n as u32;
         }
+        });
     }
 
     /// Give the meshes of the terrain's species instance buffers with room
@@ -1103,12 +1154,9 @@ impl Culler {
             }
             e.tree = e.species.is_some_and(|k| plan.species[k].tree);
             e.room = if e.tree && e.raw_lod.map_or(true, |l| l[1].is_infinite()) { rows } else { rows / 6 };
-            meshes[e.gpu].instances = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("plants"),
-                size: ((e.spheres.len() + e.room) * 80) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            if !GROW_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
+                meshes[e.gpu].instances = rows_buffer(device, e.spheres.len() + e.room);
+            }
         }
     }
 
@@ -1148,7 +1196,7 @@ impl Culler {
 
     /// Cull against `view_proj` (wgpu clip space, z in 0..1) for a viewport
     /// `height` pixels tall, and rewrite the instance buffers that changed.
-    pub fn update(&mut self, queue: &wgpu::Queue, meshes: &[GpuMesh], view_proj: Mat4, eye: Vec3,
+    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, meshes: &mut [GpuMesh], view_proj: Mat4, eye: Vec3,
                   height: u32) {
         let _t = crate::bench::cpu("cull main");
         let rows = [view_proj.row(0), view_proj.row(1), view_proj.row(2), view_proj.row(3)];
@@ -1171,7 +1219,6 @@ impl Culler {
         // the game's lodDistanceScale follows the main view's vertical fov
         let fov_y = 2.0 * (1.0 / rows[1].truncate().length().max(1e-6)).atan();
         self.set_scale(lod_scale(Some(fov_y)));
-        let (mut shown, mut total) = (0usize, 0usize);
         if lod_log() {
             self.log_switches(&planes, rows[3], focal, eye);
         }
@@ -1192,16 +1239,27 @@ impl Culler {
         static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let dump = crate::bench::held() && crate::envc::var_os("EVOVIEW_TRI_DUMP").is_some()
             && !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let pool = crate::simpool::shared();
+        let size = self.entries.len().div_ceil(pool.threads() * PARTS).max(1);
+        self.parts.resize_with(self.entries.len().div_ceil(size), Default::default);
+        let (cands, hills) = (&self.cands, self.hills.as_deref());
+        let rows_of: &[GpuMesh] = meshes;
+        let mut work: Vec<(&mut [Entry], &mut Part)> = self.entries.chunks_mut(size).zip(self.parts.iter_mut()).collect();
+        pool.for_each_mut(&mut work, |wi, (entries, part)| {
         let mut seen = SeenCells::default();
-        for (ei, e) in self.entries.iter_mut().enumerate() {
-            self.vis.clear();
-            self.fade.clear();
+        let Part { scratch, vis, fade, rings: all_rings, drawn, stats: (shown, total), grown } = &mut **part;
+        (*shown, *total) = (0, 0);
+        all_rings.clear();
+        drawn.clear();
+        for (ei, e) in entries.iter_mut().enumerate().map(|(i, e)| (wi * size + i, e)) {
+            vis.clear();
+            fade.clear();
             let (mut px, mut near) = (0.0f32, f32::MAX);
             let gridded = gridded_on && !e.runs.is_empty();
-            let (cand, all) = if gridded { (&self.cands[ei][..], 0..0) } else { (&[][..], 0..e.spheres.len() as u32) };
+            let (cand, all) = if gridded { (&cands[ei][..], 0..0) } else { (&[][..], 0..e.spheres.len() as u32) };
             let (lo, hi) = e.plant_band.map(|b| (b.lo2, b.hi2)).or(e.plant_lod.map(|l| (l[0], l[1]))).unwrap_or((0.0, f32::INFINITY));
             let hi = if hidden { 0.0 } else { hi };
-            let cells = if hi > 0.0 { seen.of(e, &planes, eye, f32::INFINITY, (0, 1), self.hills.as_deref()) } else { &[] };
+            let cells = if hi > 0.0 { seen.of(e, &planes, eye, f32::INFINITY, (0, 1), hills) } else { &[] };
             let (mut left, plants) = (e.room, e.plants(cells, lo.sqrt(), hi.sqrt()));
             let mut rings = Rings::default();
             for (k, ring) in cand.iter().copied().chain(all).map(|k| (k, 0)).chain(plants) {
@@ -1240,8 +1298,8 @@ impl Culler {
                 }
                 near = near.min(w - r);
                 px += r * focal / w.max(r);
-                self.vis.push(k);
-                self.fade.push(out);
+                vis.push(k);
+                fade.push(out);
                 rings[ring] += 1;
             }
             if e.species.is_some() {
@@ -1250,35 +1308,56 @@ impl Culler {
                     n += *r;
                     *r = n;
                 }
-                self.rings.push((e.gpu as u32, rings, e.upright, e.tree));
+                all_rings.push((e.gpu as u32, rings, e.upright, e.tree));
             }
-            self.px[e.gpu] = px / self.vis.len().max(1) as f32;
-            self.near[e.gpu] = (near, self.fade.iter().any(|&f| f > 0.0), e.upright);
-            total += e.spheres.len();
-            shown += self.vis.len();
+            drawn.push((e.gpu, vis.len() as u32, px / vis.len().max(1) as f32, (near, fade.iter().any(|&f| f > 0.0), e.upright)));
+            *total += e.spheres.len();
+            *shown += vis.len();
             if dump {
-                let px = self.vis.iter().map(|&k| { let s = e.sphere(k); s.w * focal / rows[3].dot(s.truncate().extend(1.0)).max(s.w) }).sum::<f32>() / self.vis.len().max(1) as f32;
-                let tris: u32 = meshes[e.gpu].draws.iter().map(|d| d.1 / 3).sum();
-                println!("TRID {} {} {} {px:.1} {}", tris as u64 * self.vis.len() as u64, tris, self.vis.len(), e.name);
+                let px = vis.iter().map(|&k| { let s = e.sphere(k); s.w * focal / rows[3].dot(s.truncate().extend(1.0)).max(s.w) }).sum::<f32>() / vis.len().max(1) as f32;
+                let tris: u32 = rows_of[e.gpu].draws.iter().map(|d| d.1 / 3).sum();
+                println!("TRID {} {} {} {px:.1} {}", tris as u64 * vis.len() as u64, tris, vis.len(), e.name);
             }
-            self.counts[e.gpu] = Some(self.vis.len() as u32);
-            if self.vis.is_empty() || (self.vis == e.last && self.fade == e.last_fade) {
+            if vis.is_empty() || (*vis == e.last && *fade == e.last_fade) {
                 continue;
             }
             // A single un-instanced mesh only needs its count; its one row
             // (identity) is already in the buffer - unless it fades.
             if e.spheres.len() > 1 || e.band.is_some() || e.species.is_some() {
-                self.scratch.clear();
-                e.push_rows(&self.vis, &mut self.scratch);
-                for (row, &f) in self.scratch.chunks_exact_mut(20).zip(&self.fade) {
+                scratch.clear();
+                e.push_rows(vis, scratch);
+                for (row, &f) in scratch.chunks_exact_mut(20).zip(fade.iter()) {
                     // the matrix's unused [0][3]: the shader reads it as the
                     // instance's dither-out amount (track.wgsl lod_dither)
                     row[3] = f;
                 }
-                queue.write_buffer(&meshes[e.gpu].instances, 0, bytemuck::cast_slice(&self.scratch));
+                let have = &rows_of[e.gpu].instances;
+                if have.size() < (vis.len() * 80) as u64 {
+                    let b = rows_buffer(device, (vis.len() + vis.len() / 2).min(e.spheres.len() + e.room).max(vis.len()));
+                    queue.write_buffer(&b, 0, bytemuck::cast_slice(scratch));
+                    grown.push((e.gpu, b));
+                } else {
+                    queue.write_buffer(have, 0, bytemuck::cast_slice(scratch));
+                }
             }
-            std::mem::swap(&mut e.last, &mut self.vis);
-            std::mem::swap(&mut e.last_fade, &mut self.fade);
+            std::mem::swap(&mut e.last, vis);
+            std::mem::swap(&mut e.last_fade, fade);
+        }
+        });
+        drop(work);
+        let (mut shown, mut total) = (0usize, 0usize);
+        for p in &mut self.parts {
+            for (gi, b) in p.grown.drain(..) {
+                meshes[gi].instances = b;
+            }
+            self.rings.extend_from_slice(&p.rings);
+            for &(gi, n, px, near) in &p.drawn {
+                self.counts[gi] = Some(n);
+                self.px[gi] = px;
+                self.near[gi] = near;
+            }
+            shown += p.stats.0;
+            total += p.stats.1;
         }
         self.stats = (shown, total);
     }

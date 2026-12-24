@@ -184,6 +184,7 @@ mod wheel;
 mod pad;
 mod padassist;
 mod pause;
+mod outpipe;
 mod setup;
 mod freeroam;
 mod traffic;

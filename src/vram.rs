@@ -121,10 +121,92 @@ pub fn ask_early() {
     }
 }
 
+/// EVOVIEW_VRAM_HOG_MB=n: take that much of the card's memory and use it every
+/// frame, to see what a smaller card does (the plan is told).
+/// EVOVIEW_VRAM_HOG_AT=frame: only from there on, as another program would
+/// (the plan is not told).
+static HOG: std::sync::Mutex<Vec<wgpu::Buffer>> = std::sync::Mutex::new(Vec::new());
+
+fn hog_mb() -> u64 {
+    crate::envc::var("EVOVIEW_VRAM_HOG_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+fn hog_at() -> u64 {
+    crate::envc::var("EVOVIEW_VRAM_HOG_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+pub fn hog(device: &wgpu::Device, frame: u64) {
+    if frame != hog_at() {
+        return;
+    }
+    if let (n @ 1.., Ok(mut h)) = (hog_mb().div_ceil(256), HOG.lock()) {
+        h.extend((0..n).map(|_| device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hog"),
+            size: 256 << 20,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })));
+        println!("vram: {} MB held back (EVOVIEW_VRAM_HOG_MB)", n * 256);
+    }
+}
+
+pub fn touch_hog(device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, frame: u64) {
+    if frame > 0 {
+        hog(device, frame);
+    }
+    if let (1.., Ok(h)) = (hog_mb(), HOG.lock()) {
+        h.iter().for_each(|b| enc.clear_buffer(b, 0, Some(4096)));
+    }
+}
+
+/// Bytes of the track's geometry the card has no room for (`track_tex_budget`).
+static GEO_OVER: AtomicU64 = AtomicU64::new(0);
+
+/// Which of a track's meshes stay in system memory, where the card reads them
+/// over PCIe: those it reads least, until the rest fits. Empty: none.
+///
+/// ⚠ Left to Windows the same shortage is a cliff: it pages whole 64 MB blocks
+/// in and out for every pass (the free roam map's 2.9 GB of geometry on a card
+/// with 3 GB free: see PERF.md). A vertex read from system memory costs some
+/// ten times one from the card's own, but only a few MB of what stays there is
+/// near enough to be drawn in a frame. EVOVIEW_GEO_RAM_MB=n: so much of it.
+///
+/// ⚠ Only at the load. Tried and dropped: moving chunks while driving when
+/// Windows' budget shrinks (another program takes memory). Each move was a hang
+/// of 650 ms, and it ended at 290 ms a frame where Windows, left alone, paged
+/// for 2 s once and went on at 31 ms.
+pub fn geometry_in_ram(meshes: &[crate::asset::MeshEntry]) -> Vec<bool> {
+    let over = crate::envc::var("EVOVIEW_GEO_RAM_MB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(GEO_OVER.load(Relaxed), |mb| mb << 20);
+    if over == 0 {
+        return Vec::new();
+    }
+    let bytes = |m: &crate::asset::MeshEntry| mesh_bytes(std::slice::from_ref(m));
+    // how often a place on the map is near enough to one of its placements to
+    // draw it: their number x the ring its detail level is drawn in
+    let mut by: Vec<(f32, usize)> = meshes.iter().enumerate()
+        .filter(|(_, m)| m.colors.is_some() || m.uv1.is_some())
+        .map(|(i, m)| {
+            let [a, b] = m.lod.unwrap_or([0.0, f32::INFINITY]).map(|d| d.min(4000.0));
+            (m.xforms.len().max(1) as f32 * (b * b - a * a).max(0.0), i)
+        }).collect();
+    by.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut out, mut sum) = (vec![false; meshes.len()], 0u64);
+    for (_, i) in by {
+        if sum >= over {
+            break;
+        }
+        out[i] = true;
+        sum += bytes(&meshes[i]);
+    }
+    println!("vram: {:.0} MB of the track's geometry stay in system memory", sum as f64 / MB);
+    out
+}
+
 /// Free VRAM for this process, total (bytes).
 fn free_total() -> Option<(f64, f64)> {
     let asked = ASKED.lock().ok().and_then(|mut a| a.take());
     let (free, total) = asked.and_then(|j| j.join().ok().flatten()).or_else(crate::perf::vram_free_for_us)?;
+    let free = free.saturating_sub(if hog_at() == 0 { hog_mb() << 20 } else { 0 });
     let free = crate::envc::var("EVOVIEW_VRAM_FREE_MB").ok().and_then(|v| v.parse::<f64>().ok()).map_or(free as f64, |m| m * MB);
     Some((free, total as f64))
 }
@@ -313,8 +395,11 @@ pub fn track_tex_budget(mesh: u64) -> Option<u64> {
     let budget = free - track_margin - rest;
     println!("vram: {:.0} MB free; track geometry {:.0} MB, frame + reserve {:.0} MB, other cars {:.0} MB -> {:.0} MB for its textures",
              free / MB, mesh as f64 / MB, (rest - 1.13 * mesh as f64 - cars) / MB, cars / MB, budget / MB);
-    // never below 512 MB: past that the track is unreadable anyway, and
-    // paging a little beats a smeared world
+    // never below 512 MB: past that the track is unreadable anyway; geometry
+    // makes room instead (`geometry_in_ram`; most of the margin is for what
+    // others may take later, and Windows sees to that)
+    let over = 512.0 * MB - budget - 0.6 * track_margin;
+    GEO_OVER.store(over.clamp(0.0, 0.8 * mesh as f64) as u64, Relaxed);
     Some(budget.max(512.0 * MB) as u64)
 }
 
