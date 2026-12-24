@@ -475,6 +475,11 @@ impl Bench {
     }
 
     /// Call right after the frame's command encoder is created.
+    /// Frames begun before this one.
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+
     pub fn begin(&mut self, enc: &mut wgpu::CommandEncoder) {
         let now = Instant::now();
         if self.start.is_none() {

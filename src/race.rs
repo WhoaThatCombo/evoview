@@ -367,7 +367,8 @@ impl Race {
         let mut prog = vec![Progress::start(&line, player.pos)];
         prog.extend(ai.iter().map(|a| Progress::start(&line, a.td.pos)));
         let threads = crate::envc::var("EVOVIEW_AI_THREADS").ok().and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(if n >= 4 { 3 } else { 1 }).clamp(1, 8);
+            // (three on up to twelve processors, a field of ten or more on six)
+            .unwrap_or(if n >= 4 { crate::simpool::quarter(3, 6).min(n.div_ceil(2)).max(3) } else { 1 }).clamp(1, 8);
         println!("race: {n} AI, {:?} start, player P{} of {}, pace {lo:.2}-{hi:.2}, {} model, {} thread(s)",
                  start, pp + 1, n + 1, if ai.first().map_or(false, |a| a.td.rig.is_some()) { "rig" } else { "simple" }, threads);
         for (i, a) in ai.iter().enumerate() {
@@ -675,25 +676,17 @@ impl Race {
             self.ai.iter_mut().enumerate().for_each(|(k, a)| work(k, a));
         } else if let Some(p) = self.pool.as_ref() {
             // ⚠ The ODE port's random numbers (quickstep's constraint order)
-            // are per thread (ode/math.rs SEED). A thread spawned for the
-            // step began at seed 0 and stepped its share of the cars in
-            // order, so a rig car's result depends on the cars before it
-            // in its share, and the player's car (this thread) on nobody.
-            // The pool's threads live on and this thread joins in: rig cars
-            // go round in the same shares, each from seed 0, and this
-            // thread's seed is put back. (A simple-model car draws none:
-            // those are handed out one by one.)
+            // are per thread (ode/math.rs SEED). Every car's step begins at
+            // seed 0 and the cars are handed out one by one: a race comes out
+            // the same with any number of threads. (Whole shares of the field
+            // began at 0 before, so a car's result hung on the cars before it
+            // in its share.) This thread's seed is put back: the player's car
+            // depends on nobody.
             let seed = crate::ode::math::rand_get_seed();
-            if self.ai.iter().any(|a| a.td.rig.is_some()) {
-                let per = self.ai.len().div_ceil(self.threads);
-                let mut shares: Vec<&mut [Ai]> = self.ai.chunks_mut(per).collect();
-                p.for_each_mut(&mut shares, |c, share| {
-                    crate::ode::math::rand_set_seed(0);
-                    share.iter_mut().enumerate().for_each(|(k, a)| work(c * per + k, a));
-                });
-            } else {
-                p.for_each_mut(&mut self.ai, work);
-            }
+            p.for_each_mut(&mut self.ai, |k, a| {
+                crate::ode::math::rand_set_seed(0);
+                work(k, a);
+            });
             crate::ode::math::rand_set_seed(seed);
         } else {
             let per = self.ai.len().div_ceil(self.threads);
