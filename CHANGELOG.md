@@ -11,7 +11,11 @@
   read 19 MB at a time in the middle of the physics step, and with opponents and
   traffic about, the same pieces again and again. It is read in small pieces now,
   once, far ahead of the cars.
-- A line written to the log waited for the disk too. A thread writes them.
+- A line written to the log waited for the disk too. A thread writes them. Nor
+  does a full disk end evoview any more.
+- Rarely used parts of evoview and of the graphics driver were read from the disk
+  when first needed, 0.1 to 0.7 s if that was busy. They are read at the start.
+- When evoview cannot start, the last line of its log says why in plain words.
 - At 3440x1440 with ten opponents and traffic a frame takes 17 ms, was 29. The
   race tracks are limited by the graphics card there and stay as they were; at a
   small size a race start with 20 cars takes 7.0 ms, was 8.6.
