@@ -262,7 +262,8 @@ see below), each on by default and "0" restoring the aidrv2 port:
 | switch | default | what |
 |---|---|---|
 | EVOVIEW_AI_SLIP_CAP | on | the wheelspin cap of FUN_1424d06a0: the driven axle's load-weighted relaxed slip ratio (tyre+0x3b0 x v / max(v, 10), clamp01; 20 ms rise / 80 ms fall) past 0.06 caps the gas at clamp01(1 - (s - 0.06) x 30) |
-| EVOVIEW_AI_SS_FF | on | FUN_1424c9e10, the steady-state steering term added to the target (FUN_1424c6b40): (wheelbase x curvature + front slip angle - rear slip angle) in steer units, less the aim angle a car on the line would see (the Hermite from the line point, + the rear axle's offset and slip), x clamp01((v - 10) / 10); the slip angles from steer.front_slip_deg_per_g / rear_slip_deg_per_g (3.65 / 2.41 when absent), the rear's smoothed |
+| EVOVIEW_AI_PLAN / _LAUNCH / _SS_LINE | on | "The race plan" and "The standing start" below |
+| EVOVIEW_AI_SS_FF | 1 | FUN_1424c9e10, the steady-state steering term added to the target (FUN_1424c6b40): (wheelbase x curvature + front slip angle - rear slip angle) in steer units, less the aim angle a car on the line would see (the Hermite from the line point, + the rear axle's offset and slip), x clamp01((v - 10) / 10); the slip angles from steer.front_slip_deg_per_g / rear_slip_deg_per_g (3.65 / 2.41 when absent), the rear's smoothed |
 | EVOVIEW_AI_YAW | on | FUN_1424cc2a0, the yaw-rate term added to the PID output |
 | EVOVIEW_AI_NO_RATE | on | FUN_1424c85d0's limiter: no rate limit, the clamp 0.9 opening to 1 at 0.11 / s on one side (=0: the 20260907 rate limit and +-0.9) |
 | EVOVIEW_AI_GAS_FF | on | a hold-throttle feedforward added to the P term (FUN_142693250's bisection against the static aero drag; the game's resistance figure FUN_14253a800 and its accel-demand PID are not ported) |
@@ -385,7 +386,7 @@ fallback").
   7.0, or the car's (car+400)+0x24 when positive, x FUN_1424b6b20); plus
   FUN_1424c9e10, a lateral-offset term from the plan (curvature,
   the front / rear slip angle gradients, the load factor, decaying at
-  exp(-dt / max(DAT_146745c00 / 1000, 0.01))) - not ported. +0x330 = the target.
+  exp(-dt / max(DAT_146745c00 / 1000, 0.01))): `ss_term`. +0x330 = the target.
 - The target jump smoother: on a plan change +0xb88 += clamp(previous
   target - target, -0.06, 0.06), decaying x exp(-dt / 0.05).
 - **The PID** (FUN_1424cc850): kp = FUN_1424ce5a0 = G+0x6c 0.67 x +0xb54
@@ -448,6 +449,119 @@ An acceleration-demand controller on the plan:
   +0xc30 (0.5 / 2).
 - Then the 20260907 tail: gas <= clutch above 10 km/h, wheel brake
   multipliers, stance 0x41 caps.
+
+## The race plan (2026-12-23, src/aiplan.rs, EVOVIEW_AI_PLAN)
+
+Who and when: the session's planner runs every DAT_146745c00 = 100 ms
+(FUN_1427066e0 starts it as a task, FUN_1426dc3c0 / FUN_1426ecb30 /
+FUN_1426f0ac0 -> FUN_1426f5380). For each car it first solves the corridor
+(FUN_1426f7850), then the plans (FUN_1426f6a00): the start state
+(FUN_1426fe1f0 -> FUN_1426fe6d0, FUN_1427034e0), the path (FUN_142737200) and
+the speeds on it (FUN_14273eb20). With no car moved by 5 cm for three rounds it
+only renews its clock (FUN_1426f9490).
+
+**The plan does not start at the car.** With G+0x128 = 1 (ctor) the new plan
+starts at the offset the last plan has where the car is. The car's own place is
+taken only when there is no last plan there, or when the car has been more than
+two half widths off it, and would still be in 0.665 s, for 0.665 s (G+0x90,
+G+0x129; FUN_142737200's +0x20 timer). A car on a free road is therefore steered
+along the racing line, as evoview's was.
+
+The path: nodes at the spline's points and some between them (finest near the
+car, G+0x110 4 / G+0x114 32), to 10.08 s x clamp(v, 27.8, 69.4) ahead (session
++0x24). The unknown is the offset q from the ideal line; FUN_1427245e0 finds the
+least of (G+0xec = 1, box constraints by an active set)
+
+    sum w (q'' + k^2 q)^2 ds + sum q'^2 ds + sum c (q - q_last)^2 ds
+
+- k = the line's curvature (node +0x80); w = (v^2 x G+0x100 / a)^2, v and a the
+  last plan's speed and lateral grip there (channels +0x4, +0x44 x 9.806; G+0xf0,
+  G+0x104 on); c = 1 / (max(5, v)^2 x G+0x108 2.25 x the last plan's age), from
+  max(5, 0.665 v) m on (G+0x107);
+- q at the car fixed, the bend there free (G+0xfc = 0); the last node fixed at
+  the first guess: the last plan's q, beyond it the string pulled tight through
+  the road with slope 0 where nothing bends it;
+- lo..hi = the payload's side widths less the half width, less the gates of the
+  other cars (restrictions of 0x50 bytes, FUN_142721550). A plan started anew at
+  the car also gets the band it can reach (1.1 x its grip over 0.1 s: G+0x11c,
+  G+0x120). Not ported.
+So an offset stays until an edge or a gate takes it. The two terms that would
+pull it to the line's own bend (G+0xf4, G+0xf8) are 0 in the ctor.
+
+The speeds (FUN_14272ab30 samples the plan every 3 m, 4 under load;
+FUN_142740970): corner speeds from the plan's own curvature, ten passes, then
+forward and back like the reference lap FUN_1426748a0. Not ported: evoview's
+driver reads its corner speeds off the plan's points as before, and
+`GameAi::replan` has its own pass for the w and a above.
+
+evoview's differences: nodes every 4 m; the road always leaves room for the
+line itself; the gates are racecraft.rs's (beside a car from the bodies' first
+overlap to their last, `beside`), moved over at 2.5 m/s.
+
+### The steady-state term's port error (EVOVIEW_AI_SS_LINE)
+
+FUN_1424c6b40 hands FUN_1424c9e10 the plan's look-ahead **point** (its param_2)
+as the end of the curve a car on the plan would aim along. The port handed it
+the aim itself, 0.666 of the way there: the angle taken off was too small and a
+car on the line was steered in early, the more the faster. That is why all of
+the term put the F2004 over Monza's kerb, not the missing plan.
+
+### Results
+
+77 stock cars alone, 90 s at Monza and Imola, against the build before (mean
+speed, drives with a car over 6 m off the line, slides over 30 deg or stops):
+
+| | mean km/h | gone wrong |
+|---|---|---|
+| before: 0.6 of the term, fading, lift rule | 133.7 | 0 |
+| all of the term, curve ended short, no lift rule | 133.2 | 5 |
+| all, curve put right, no lift rule | 133.7 | 4 |
+| all, curve put right, lift rule | 133.5 | 2 |
+| that and the plan (now) | 133.5 | 1 (the F40 LM slides 32 deg once at Imola) |
+| that without the lift rule | 133.5 | 8 |
+
+So the lift rule (evoview's own) stays: it stands in for the game's speed plan,
+which is what is left to port. The AC1 cars' slip angles per g are guessed from
+their class; the Abarth 595s spin with all of the term and with the curve put
+right, so AC1 cars keep the term as it was (`CarAi::guessed`).
+
+32 races of ten stock cars, 150 s at Monza, Imola, Brands Hatch and Laguna Seca
+(contacts, of them with the player's car, which has no racecraft; cars put back;
+the opponents' distance together):
+
+| | contacts | player's | put back | km |
+|---|---|---|---|---|
+| before | 987 | 648 | 4 | 1648 |
+| plan, steering, start | 759 | 441 | 3 | 1646 |
+
+Over 16 of them everything but the plan: 469, with it 379.
+
+
+## The standing start (2026-12-23, src/ailaunch.rs, EVOVIEW_AI_LAUNCH)
+
+- **The grid** (FUN_1424c5e70, stance 0x3e, in N or 1st): the gas by a PID
+  (+0xbfc: 0.0005 / 0.00005 / 0.00001) toward min(limiter x (0.6 + 0.15 x
+  max(0.5, driver+0x28) x driver+0x24), +0xf00); brake 0.25; clutch 0.
+- **The clutch** (FUN_1424d4680), unless the car is electric or its AutoClutch
+  is forcedOn (+0xf3c, ctor 0x1424c26a5): with T the capabilities' +0x7c, the
+  most it lets out is a = clamp01((rpm - 0.9 T) / T / 0.1). It lets out at 3 / s;
+  from the first time the driven tyres' slip passes 1.2 it goes back 0.08 and a
+  PID (+0xc30: 0.5 / 2, half life 0.3 s) holds the slip at 1.2 (read as
+  1.1..1.7). Once T <= the revs of the car's speed in 1st, or out of 1st, it
+  goes home at 3 / s.
+- **The gas** (FUN_1424d06a0): while it slips, at most 1 - ((rpm - T) / T) / 0.1
+  (+0xf4c = T). From the lights until its factor (+0xf58) is 1 again, a PID on
+  the slip (+0xc28: 0.3 / 8, slip read as 0.2..2.2 against 1.2) takes the place
+  of the wheelspin cap, coming in as the clutch closes from 0.9.
+- How long: the car's record +0x630 is 1 on the grid and then the least yet of
+  clamp01((36 - v) / 22) (FUN_1427050a0), so a start lasts to 36 m/s.
+- T = the engine's +0x44c (FUN_142701df0 -> FUN_14262c360), beside its peak torque
+  (+0x444). ⚠ Taken as where the torque curve is highest first: it fits all six
+  cars recorded with a clutch of their own (S2000 4750, E30 4750, AE86 4500, X-Bow
+  3000, 917/30 and TS040 6000), to 0.3 % by the gas above T. 488, Aventador and the
+  T-180s are forcedOn and start on the car's own auto-clutch, as recorded.
+- Not ported: the drivers' reaction to the lights (FUN_1424ce690: a random time
+  between 0.5 - 0.45 and 1.3 - skill seconds; evoview's go together).
 
 ## Racecraft: the 20261209 driver and the other cars (2026-12-15, branch parity-aipass)
 

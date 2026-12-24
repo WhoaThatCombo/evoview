@@ -524,6 +524,11 @@ impl Race {
         self.go.is_none() && self.start == Start::Standing
     }
 
+    /// Held, and the drivers have their engines up: ⚠ from the first red light.
+    fn lit(&self) -> bool {
+        self.held() && self.lights().is_some_and(|l| l.0 > 0)
+    }
+
     /// Hold the player on the grid until the lights go out: the handbrake,
     /// the clutch open and the gas free to rev; no brake (an automatic box
     /// takes the brake pedal at a standstill as reverse - the car would back
@@ -634,6 +639,7 @@ impl Race {
         }
         // controls and physics: each car alone, so in parallel
         let held = self.held();
+        let lit = self.lit();
         self.tick = self.tick.wrapping_add(1);
         let (far2, tick, ppos) = (self.far_m.map(|m| m * m), self.tick as usize, player.pos);
         let work = |k: usize, a: &mut Ai| {
@@ -650,7 +656,9 @@ impl Race {
             let t = scope(Id::Controls);
             a.ctl = if held {
                 a.drv.rest();
-                Controls { handbrake: true, auto_box: true, ..Default::default() }
+                // (the game's AI revs its engine for the start)
+                let gas = if lit { a.drv.game.as_mut().map(|g| g.grid(&a.td, dt)) } else { None };
+                Controls { handbrake: true, auto_box: true, hold: gas.is_some(), throttle: gas.unwrap_or(0.0), ..Default::default() }
             } else {
                 a.drv.controls(&a.td, dt)
             };
@@ -1028,6 +1036,7 @@ fn racecraft_one(line: &Line, snaps: &[crate::racecraft::Snap], k: usize, a: &mu
     a.pass = None;
     a.drv.offset_target = out.lat;
     a.drv.ahead = out.ahead;
+    a.drv.gates = out.gates;
     a.drv.vcap = if rolling { 25.0 } else { f32::INFINITY };
 }
 
@@ -1077,6 +1086,10 @@ pub fn test_run(race: &mut Race, player: &mut TrackDrive, mut drv: LineDriver, s
         }
         let mut c = drv.controls(player, dt);
         race.filter_player(&mut c, player.speed_kmh());
+        if race.held() {
+            // (it starts as the others do)
+            c.throttle = drv.game.as_mut().filter(|_| race.lit()).map_or(0.0, |g| g.grid(player, dt));
+        }
         {
             let _t = crate::simprof::scope(crate::simprof::Id::Player);
             player.step(&c, dt);

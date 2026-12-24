@@ -17,9 +17,10 @@
 //! the corridor's path and speed with the gates and the car ahead in it.
 //! The steering then follows the corridor plan (FUN_1424d85d0).
 //!
-//! evoview: race.rs gives each game-AI car a lateral offset from the line
-//! (the corridor's path, aidrv `GameAi::lat`) and a car-ahead target for
-//! the braking run (`GameAi::ahead`), from `decide` below.
+//! evoview: race.rs gives each game-AI car the stretches the others take
+//! (`Out::gates`, for its plan, aiplan.rs; with EVOVIEW_AI_PLAN=0 one lateral
+//! offset from the line, aidrv `GameAi::lat`) and a car-ahead target for the
+//! braking run (`GameAi::ahead`), from `decide` below.
 //!
 //! Switch: EVOVIEW_AI_RACECRAFT=0 puts the game-AI cars back on race.rs's
 //! own passing / following rules (`traffic_one`).
@@ -198,13 +199,27 @@ pub fn follow_gap(v: f32) -> f32 {
 }
 
 /// The decision for car `k` this tick.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Out {
     /// the lateral offset wanted (m, + left)
     pub lat: f32,
     /// the car to slow for: (distance to the point to be at his speed by,
     /// his speed)
     pub ahead: Option<(f32, f32)>,
+    /// the stretches ahead the other cars take, for the plan (aiplan.rs)
+    pub gates: Vec<crate::aiplan::Gate>,
+}
+
+/// The stretch of my way car `b`, `ds` m on, is beside me, m from here, its
+/// speed and mine kept, as far as the horizon `hz` s: from the bodies' first
+/// overlap to their last.
+pub fn beside(me: &Snap, b: &Snap, ds: f32, hz: f32) -> (f32, f32) {
+    let (near, far) = (ds - me.front - b.rear, ds + b.front + me.rear);
+    let dv = me.v - b.v;
+    let t = |x: f32| if dv.abs() > 0.1 { x / dv } else if x > 0.0 { f32::INFINITY } else { 0.0 };
+    let (t0, t1) = if dv >= 0.0 { (t(near), if dv > 0.1 { t(far) } else { f32::INFINITY }) } else { (0.0, t(near)) };
+    let t0 = t0.clamp(0.0, hz);
+    (t0 * me.v, t1.clamp(t0 + 0.5, t0.max(hz) + 0.5) * me.v)
 }
 
 /// One car's racecraft: classes every other car (FUN_1427923b0), attacks
@@ -221,6 +236,7 @@ pub fn decide(cars: &[Snap], k: usize, base: f32, len: f32, recs: &mut Vec<Rec>,
     let mut want = base;
     let mut ahead: Option<(f32, f32)> = None;
     let mut gates: Vec<(f32, f32)> = Vec::new();
+    let mut plan: Vec<crate::aiplan::Gate> = Vec::new();
     // the attacked car, if any: (index, gap)
     let mut target: Option<(usize, f32)> = None;
     for (b, o) in cars.iter().enumerate() {
@@ -244,7 +260,10 @@ pub fn decide(cars: &[Snap], k: usize, base: f32, len: f32, recs: &mut Vec<Rec>,
             }
             r.class = Class::Alongside;
             r.grace = 0.0;
-            gates.push((r.side, gate(&me, o, r.side, clear)));
+            let g = gate(&me, o, r.side, clear);
+            gates.push((r.side, g));
+            let x1 = beside(&me, o, ds, hz).1;
+            plan.push(crate::aiplan::Gate { x0: 0.0, x1, to: g, left: r.side > 0.0 });
             continue;
         }
         if ds <= 0.0 {
@@ -325,6 +344,8 @@ pub fn decide(cars: &[Snap], k: usize, base: f32, len: f32, recs: &mut Vec<Rec>,
     if let Some((b, _)) = target {
         let o = &cars[b];
         want = gate(&me, o, recs[b].side, clear);
+        let (x0, x1) = beside(&me, o, wrap_ds(me.s, o.s, len), hz);
+        plan.push(crate::aiplan::Gate { x0, x1, to: want, left: recs[b].side > 0.0 });
     }
     // the alongside gates: my side of each
     for (side, g) in gates {
@@ -332,7 +353,7 @@ pub fn decide(cars: &[Snap], k: usize, base: f32, len: f32, recs: &mut Vec<Rec>,
     }
     // inside the track: the edges less my half width
     let (lo, hi) = (-(me.edge_r - me.hw).max(0.0), (me.edge_l - me.hw).max(0.0));
-    Out { lat: want.clamp(lo, hi), ahead }
+    Out { lat: want.clamp(lo, hi), ahead, gates: plan }
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ fn hints(mass: f32, brakes: f32, k: [f32; 3], held: [f32; 3]) -> CarAi {
     let curve = |f: &dyn Fn(f32) -> f32, of: f32| (0..=11).map(|i| i as f32 * 10.0).map(|v| (v, f(v) * G / of)).collect::<Vec<_>>();
     // degrees of slip a g: the game's road tyres, its slicks
     let (front_slip, rear_slip) = if lo <= 1.3 { (3.88, 2.50) } else { (1.92, 1.315) };
-    CarAi { lat_lo: lo, lat_hi: lat(100.0), brake_g: brake / 1.05, front_slip, rear_slip, lat_curve: curve(&lat, 0.89), brake_curve: curve(&slow, 0.63), ..CarAi::fallback() }
+    CarAi { lat_lo: lo, lat_hi: lat(100.0), brake_g: brake / 1.05, front_slip, rear_slip, guessed: true, lat_curve: curve(&lat, 0.89), brake_curve: curve(&slow, 0.63), ..CarAi::fallback() }
 }
 
 /// The same for a car whose script steers its wheels (a T-180). Its corners
