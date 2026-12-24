@@ -1057,6 +1057,12 @@ fn build_scene_impl(
         /// its instance rows, and how far from its origin it reaches
         rows: Vec<f32>,
         radius: f32,
+        /// (first index, count, material)
+        draws: Vec<(u32, u32, usize)>,
+        /// only the track pipelines draw it: `verts` is empty then
+        pure: bool,
+        /// a bone (or far UV set) that is not 0
+        skinned: bool,
     }
     let make_ready = |src_i: usize| -> Option<Ready> {
         let m = &car.meshes[src_i];
@@ -1066,22 +1072,72 @@ fn build_scene_impl(
         if m.name.contains("rim_blur") || m.name.contains("_belt_off") {
             return None;
         }
-        let pos: Vec<f32> = car.floats(m.positions);
-        let nrm: Vec<f32> = car.floats(m.normals);
-        let uvs: Vec<f32> = car.floats(m.uvs);
-        let tan: Vec<f32> = car.floats(m.tangents);
+        let raw = [m.positions, m.normals, m.uvs, m.tangents, m.bone_idx, m.bone_wgt].map(|r| car.slice(r));
         // The engine stores bone indices as f32, so both skin arrays are just
         // four floats per vertex.
-        let bidx: Vec<f32> = car.floats(m.bone_idx);
-        let bwgt: Vec<f32> = car.floats(m.bone_wgt);
+        let [pos, nrm, uvs, tan, bidx, bwgt] = [0, 1, 2, 3, 4, 5].map(|k: usize| crate::asset::as_floats(&raw[k]));
         let idx: Vec<u32> = car.u32s(m.indices);
         let n = m.vertices as usize;
         if n == 0 || idx.is_empty() || pos.len() < n * 3 {
             return None;
         }
+        // One draw per material batch. A mesh with no batches is drawn whole
+        // with the fallback material rather than dropped.
+        let mut draws: Vec<(u32, u32, usize)> = m
+            .batches
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.count > 0 && b.start as usize + b.count as usize <= idx.len()) // widened: u32 sum wraps
+            .map(|(k, b)| {
+                let mi = if defer { k } else { mats.map(|x| x.lookup(&b.material)).unwrap_or(0) };
+                (b.start, b.count, mi)
+            })
+            .collect();
+        if draws.is_empty() {
+            draws.push((0, idx.len() as u32, if defer { usize::MAX } else { mats.map(|x| x.fallback).unwrap_or(0) }));
+        }
+        // the two streams of the split layout (free-roam traffic keeps its
+        // interleaved vertex as well: the motion vectors draw it like a car)
+        let split = (m.colors.is_some() || m.uv1.is_some()) && split_on && n_track > 0;
+        let pure = split && !m.name.starts_with("traffic:") && draws.iter().all(|d| d.2 < n_track && !emissive(d.2));
+        let skins = bidx.len() >= n * 4 && bwgt.len() >= n * 4;
+        let far = !skins && bidx.len() >= n * 4 && m.uv1.is_some();
+        let skinned = split && (skins && (bidx[..n * 4].iter().any(|&x| x != 0.0) || bwgt[..n * 4].iter().any(|&x| x != 0.0))
+            || far && bidx[..n * 4].iter().any(|&x| x != 0.0));
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        let mut verts = vec![0f32; n * FLOATS_PER_VERTEX];
-        for i in 0..n {
+        let (mut v12, mut b8) = (Vec::new(), Vec::new());
+        let mut verts = Vec::new();
+        if pure {
+            // (straight into them: a free roam map has 30 million vertices)
+            let flat = nrm.len() < n * 3;
+            v12.reserve_exact(n * SPLIT_FLOATS);
+            for i in 0..n {
+                let p = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
+                if m.xforms.is_empty() && !m.name.starts_with("contact_") {
+                    lo = lo.min(Vec3::from(p));
+                    hi = hi.max(Vec3::from(p));
+                }
+                v12.extend_from_slice(&p);
+                v12.extend_from_slice(if flat { &[0.0, 1.0, 0.0] } else { &nrm[i * 3..i * 3 + 3] });
+                v12.extend_from_slice(if uvs.len() >= n * 2 { &uvs[i * 2..i * 2 + 2] } else { &[0.0; 2] });
+                v12.extend_from_slice(if tan.len() >= n * 4 { &tan[i * 4..i * 4 + 4] } else { &[0.0; 4] });
+            }
+            // (a mesh in a chunk without bones has none of its own)
+            if skinned || !arena_on || n > ARENA_SPLIT_VERTS || idx.len() * 4 > ARENA_BYTES {
+                b8 = vec![0f32; n * BONE_FLOATS];
+                for (i, b) in b8.chunks_exact_mut(BONE_FLOATS).enumerate() {
+                    if skins || far {
+                        b[..4].copy_from_slice(&bidx[i * 4..i * 4 + 4]);
+                    }
+                    if skins {
+                        b[4..].copy_from_slice(&bwgt[i * 4..i * 4 + 4]);
+                    }
+                }
+            }
+        } else {
+            verts = vec![0f32; n * FLOATS_PER_VERTEX];
+        }
+        for i in 0..if pure { 0 } else { n } {
             let p = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
             // Contact-shadow decals are wider than the car; framing on them
             // would move the camera and the floor.
@@ -1115,20 +1171,20 @@ fn build_scene_impl(
             }
             // Unskinned geometry (tyres, the studio floor) keeps zero weights,
             // which the shader reads as "leave this vertex alone".
-            if bidx.len() >= n * 4 && bwgt.len() >= n * 4 {
+            if skins {
                 for k in 0..4 {
                     verts[o + 12 + k] = bidx[i * 4 + k];
                     verts[o + 16 + k] = bwgt[i * 4 + k];
                 }
-            } else if bidx.len() >= n * 4 && m.uv1.is_some() {
+            } else if far {
                 // (a track mesh's third and fourth UV set, its weights zero)
                 verts[o + 12..o + 16].copy_from_slice(&bidx[i * 4..i * 4 + 4]);
             }
         }
-        let (mut e, mut v12, mut b8) = (Vec::new(), Vec::new(), Vec::new());
+        let mut e = Vec::new();
         if m.colors.is_some() || m.uv1.is_some() {
-            let col: Vec<f32> = car.floats(m.colors);
-            let uv1: Vec<f32> = car.floats(m.uv1);
+            let raw = [m.colors, m.uv1].map(|r| car.slice(r));
+            let (col, uv1) = (crate::asset::as_floats(&raw[0]), crate::asset::as_floats(&raw[1]));
             e = vec![0f32; n * crate::track::EXTRA_FLOATS];
             for i in 0..n {
                 let o = i * crate::track::EXTRA_FLOATS;
@@ -1142,7 +1198,7 @@ fn build_scene_impl(
                     e[o + 5] = uv1[i * 2 + 1];
                 }
             }
-            if split_on && n_track > 0 {
+            if split && !pure {
                 v12.reserve(n * SPLIT_FLOATS);
                 b8.reserve(n * BONE_FLOATS);
                 for v in verts.chunks_exact(FLOATS_PER_VERTEX) {
@@ -1161,9 +1217,9 @@ fn build_scene_impl(
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        let radius = verts.chunks_exact(FLOATS_PER_VERTEX)
+        let radius = pos[..n * 3].chunks_exact(3)
             .map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).fold(0.0f32, f32::max).sqrt();
-        Some(Ready { verts, idx, extra: e, v12, b8, lo, hi, rows, radius })
+        Some(Ready { verts, idx, extra: e, v12, b8, lo, hi, rows, radius, draws, pure, skinned })
     };
     let pool = crate::simpool::Pool::new(std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 8));
     let mut ready: std::collections::VecDeque<Option<Ready>> = Default::default();
@@ -1176,26 +1232,11 @@ fn build_scene_impl(
             crate::perf::time("scene upload: vertices", || pool.for_each_mut(&mut jobs, |_, (i, r)| *r = make_ready(*i)));
             ready = jobs.into_iter().map(|j| j.1).collect();
         }
-        let Some(Ready { verts, idx, extra: e, v12, b8, lo: l, hi: h, rows: inst_data, radius }) = ready.pop_front().flatten() else { continue };
+        let Some(Ready { verts, idx, extra: e, v12, b8, lo: l, hi: h, rows: inst_data, radius, mut draws, pure, skinned }) = ready.pop_front().flatten() else { continue };
         let n = m.vertices as usize;
         (lo, hi) = (lo.min(l), hi.max(h));
         tris += (idx.len() / 3) as u32;
-        stage((verts.len() + idx.len()) * 4 + m.vertices as usize * 24 + m.xforms.len().max(1) * 80);
-        // One draw per material batch. A mesh with no batches is drawn whole
-        // with the fallback material rather than dropped.
-        let mut draws: Vec<(u32, u32, usize)> = m
-            .batches
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.count > 0 && b.start as usize + b.count as usize <= idx.len()) // widened: u32 sum wraps
-            .map(|(k, b)| {
-                let mi = if defer { k } else { mats.map(|x| x.lookup(&b.material)).unwrap_or(0) };
-                (b.start, b.count, mi)
-            })
-            .collect();
-        if draws.is_empty() {
-            draws.push((0, idx.len() as u32, if defer { usize::MAX } else { mats.map(|x| x.fallback).unwrap_or(0) }));
-        }
+        stage((n * FLOATS_PER_VERTEX + idx.len()) * 4 + m.vertices as usize * 24 + m.xforms.len().max(1) * 80);
         // Track meshes carry a second vertex stream (vertex colour + uv1)
         // for the track pipeline.
         let mut extra = None;
@@ -1213,13 +1254,7 @@ fn build_scene_impl(
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
                     mapped_at_creation: false,
                 }))).clone();
-            // the two streams of the split layout
-            let pure = !v12.is_empty() && draws.iter().all(|d| d.2 < n_track && !emissive(d.2));
-            // free-roam traffic (traffic.rs) keeps its interleaved vertex as
-            // well: the motion vectors draw it like a car (motion.rs)
-            let moving = m.name.starts_with("traffic:");
-            if pure && !moving && arena_on && n <= ARENA_SPLIT_VERTS && idx.len() * 4 <= ARENA_BYTES {
-                let skinned = b8.iter().any(|&x| x != 0.0);
+            if pure && arena_on && n <= ARENA_SPLIT_VERTS && idx.len() * 4 <= ARENA_BYTES {
                 let a = if skinned { &mut arena_skinned } else { &mut arena_static };
                 // (a chunk that this mesh would overfill is uploaded first)
                 if a.verts.len() / SPLIT_FLOATS + n > ARENA_SPLIT_VERTS || (a.idx.len() + idx.len()) * 4 > ARENA_BYTES {
@@ -1253,7 +1288,7 @@ fn build_scene_impl(
                 // car pipelines as well (a batch of another material, or an
                 // emissive one) - then the interleaved vertex stays too.
                 split = Some((vbuf_of(&m.name, &v12), vbuf_of("track vertices (bones)", &b8)));
-                split_only = pure && !moving;
+                split_only = pure;
                 extra = Some(vbuf_of(&format!("{}-extra", m.name), &e));
             } else if arena_on && verts.len() * 4 <= ARENA_BYTES && idx.len() * 4 <= ARENA_BYTES {
                 // (a chunk that this mesh would overfill is uploaded first)
@@ -2325,6 +2360,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         wb = wb.with_active(false).with_window_level(winit::window::WindowLevel::AlwaysOnBottom);
     }
     let window = Arc::new(wb.build(&event_loop).unwrap());
+    crate::splash::front();
     // EVOVIEW_WHEEL=1: a force-feedback wheel drives the car (wheel.rs, ffb.rs)
     let mut wheel = if opts.track_drive.is_some() && crate::envc::var_os("EVOVIEW_WHEEL").is_some() {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -2412,8 +2448,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // this window
     let early = crate::early::take(opts.bench.is_some(), opts.start_fly)
         .and_then(|g| Some((g.instance.create_surface(window.clone()).ok().filter(|s| g.adapter.is_surface_supported(s))?, g)));
-    let (_instance, surface, adapter, device, queue, dlss_device) = match early {
-        Some((s, g)) => (g.instance, s, g.adapter, g.device, g.queue, g.dlss),
+    let (_instance, surface, adapter, device, queue, dlss_device, textures) = match early {
+        Some((s, g)) => (g.instance, s, g.adapter, g.device, g.queue, g.dlss, g.textures),
         None => {
             let instance = crate::early::instance();
             let surface = instance.create_surface(window.clone()).unwrap();
@@ -2427,7 +2463,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                 .expect("no Vulkan adapter - is the GPU driver installed?");
             let (device, queue, dlss) = crate::early::device(&adapter, opts.bench.is_some(), opts.start_fly)
                 .expect("device (does this GPU support BC textures?)");
-            (instance, surface, adapter, device.into(), queue.into(), dlss)
+            (instance, surface, adapter, device.into(), queue.into(), dlss, Default::default())
         }
     };
     println!("GPU: {} ({:?})", adapter.get_info().name, adapter.get_info().backend);
@@ -2495,7 +2531,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // the first scene's uploads keep their staging small (material::stage)
     crate::material::FIRST_LOAD.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut materials = crate::perf::time("materials+tex upload", || {
-        Materials::build(&device, &queue, &car)
+        Materials::build_reusing(&device, &queue, &car, textures)
     });
     let (mut meshes, mut lo, mut hi, total_tris) = crate::perf::time("scene upload", || {
         if crate::grid::wanted() {
@@ -3535,7 +3571,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let dbg_tyres: Vec<(String, Vec<f32>, Vec<f32>, Vec<f32>)> = if crate::envc::var_os("EVOVIEW_RENDER_WHEEL_LOG").is_some() {
         car.meshes.iter().filter(|m| m.name.starts_with("tyre_")).map(|m| (m.name.clone(), car.floats(m.positions), car.floats(m.bone_idx), car.floats(m.bone_wgt))).collect()
     } else { Vec::new() };
+    crate::material::slot_report(&car);
     drop(car);
+    crate::asset::forget_later();
+    materials.textures.drop_waiting();
     crate::material::FIRST_LOAD.store(false, std::sync::atomic::Ordering::Relaxed);
     // light matrix the shadow map was last drawn with
     let mut shadow_drawn: Option<glam::Mat4> = None;
@@ -4524,6 +4563,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     hi = nhi;
                                     shadow_invalid = true;
                                     drop(l);
+                                    crate::asset::forget_later();
                                     opts.title = format!("{livery_base_title} · {}", sw.label());
                                     window.set_title(&opts.title);
                                     println!("{} - switched in {:.0} ms (load {:.0} ms)",
@@ -8007,6 +8047,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         }
                         if let Some(f) = frame {
                             f.present();
+                            crate::splash::close();
                         }
                         if let Some(b) = bench.as_mut() {
                             b.after_present(&device);
@@ -8068,7 +8109,18 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                     }
                 }
                 Event::AboutToWait => {
-                    if let Some(budget) = frame_budget.or_else(|| drive_pace.as_ref().map(|p| std::time::Duration::from_secs_f32(p.period() * 0.97))) {
+                    let budget = frame_budget.or_else(|| drive_pace.as_ref().map(|p| std::time::Duration::from_secs_f32(p.period() * 0.97)));
+                    // paused, or down in the task bar: a picture that stands
+                    // still, or none, needs no 82 a second (online the others
+                    // see us move)
+                    let rest = if opts.mp.is_some() || (bench.is_some() && crate::envc::var_os("EVOVIEW_BENCH_REST").is_none()) {
+                        None
+                    } else if window.is_minimized() == Some(true) {
+                        Some(std::time::Duration::from_millis(66))
+                    } else {
+                        pause.open.then(|| std::time::Duration::from_millis(33))
+                    };
+                    if let Some(budget) = budget.max(rest) {
                         let slept_from = std::time::Instant::now();
                         // A plain sleep, not ControlFlow::WaitUntil: winit's
                         // wait rounds to the 15.6 ms Windows timer tick and a

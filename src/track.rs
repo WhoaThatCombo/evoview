@@ -1040,13 +1040,14 @@ fn build_atlas(vfs: &mut Vfs, probes: &[Probe], night_iv: [f32; 2]) -> Option<Iv
     let mut count = 0usize;
     let mut decoded: Vec<(usize, usize, Vec<[f32; 3]>, Vec<f32>, Option<Vec<[f32; 3]>>)> = Vec::new();
     let mut n_night = 0usize;
-    let mut read_iv = |vfs: &mut Vfs, tex: &str| -> Option<Vec<[f32; 3]>> {
-        if tex.is_empty() {
-            return None;
-        }
-        let found = vfs.find(&format!("{}mips", tex), None)?;
-        let raw = vfs.read(&found);
-        if raw.len() < 64 * 3 * 16 * 4 {
+    // (hundreds of small files: read side by side, as they lie on the disk)
+    const BYTES: usize = 64 * 3 * 16 * 4;
+    let file = |vfs: &Vfs, tex: &str| if tex.is_empty() { None } else { vfs.find(&format!("{tex}mips"), None) };
+    let keys: Vec<String> = probes.iter().flat_map(|p| [&p.tex, &p.night]).filter_map(|t| file(vfs, t)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let raws: std::collections::HashMap<&str, Vec<u8>> = keys.iter().map(|k| k.as_str()).zip(vfs.read_starts(&keys, BYTES)).collect();
+    let read_iv = |vfs: &Vfs, tex: &str| -> Option<Vec<[f32; 3]>> {
+        let raw = raws.get(file(vfs, tex)?.as_str())?;
+        if raw.len() < BYTES {
             return None;
         }
         Some(raw

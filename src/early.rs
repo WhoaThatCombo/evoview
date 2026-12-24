@@ -15,6 +15,8 @@ pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: std::sync::Arc<wgpu::Device>,
     pub queue: std::sync::Arc<wgpu::Queue>,
+    /// the textures that went up while they were read (`uploader`)
+    pub textures: crate::material::TexCache,
     /// opened by dlss.rs, with NGX's extensions
     pub dlss: bool,
     /// what it was opened for (`start`)
@@ -64,6 +66,9 @@ pub fn start(bench: bool, fly: bool, driving: bool, ac1: bool) {
         return;
     }
     let (tell, got) = std::sync::mpsc::channel();
+    if let Ok(mut u) = UP.0.lock() {
+        *u = Up::Opening;
+    }
     let rehearse = !off("EVOVIEW_REHEARSE");
     let job = std::thread::Builder::new().name("early gpu".into()).spawn(move || {
         let opened = crate::perf::time("device (early thread)", || {
@@ -74,8 +79,11 @@ pub fn start(bench: bool, fly: bool, driving: bool, ac1: bool) {
                 force_fallback_adapter: false,
             }))?;
             let (device, queue, dlss) = device(&adapter, bench, fly).ok()?;
-            Some(Gpu { instance, adapter, device: device.into(), queue: queue.into(), dlss, asked: (bench, fly) })
+            Some(Gpu { instance, adapter, device: device.into(), queue: queue.into(), textures: Default::default(), dlss, asked: (bench, fly) })
         });
+        // the scene's uploads keep their staging small (material::stage)
+        crate::material::FIRST_LOAD.store(true, std::sync::atomic::Ordering::Relaxed);
+        set_uploader(opened.as_ref().map(|g| Uploader { device: g.device.clone(), queue: g.queue.clone(), cache: g.textures.clone() }));
         let Some(gpu) = opened else { return };
         let (device, queue, dlss) = (gpu.device.clone(), gpu.queue.clone(), gpu.dlss);
         let _ = tell.send(gpu);
@@ -88,10 +96,53 @@ pub fn start(bench: bool, fly: bool, driving: bool, ac1: bool) {
     }
 }
 
+/// Is a window's device being opened, or open and not taken over yet? (A run
+/// that ends in a still or a test has none, and reads all it is given.)
+pub fn on() -> bool {
+    UP.0.lock().is_ok_and(|u| !matches!(*u, Up::No))
+}
+
+/// For load.rs: a texture goes to the graphics card as it is read, beside the
+/// next ones' reading, and is not held in memory until the renderer starts.
+#[derive(Clone)]
+pub struct Uploader {
+    pub device: std::sync::Arc<wgpu::Device>,
+    pub queue: std::sync::Arc<wgpu::Queue>,
+    pub cache: crate::material::TexCache,
+}
+
+enum Up {
+    No,
+    Opening,
+    Open(Uploader),
+}
+static UP: (std::sync::Mutex<Up>, std::sync::Condvar) = (std::sync::Mutex::new(Up::No), std::sync::Condvar::new());
+
+fn set_uploader(u: Option<Uploader>) {
+    if let Ok(mut up) = UP.0.lock() {
+        *up = u.map_or(Up::No, Up::Open);
+    }
+    UP.1.notify_all();
+}
+
+/// The device being opened, once it is open; None where there is none, or the
+/// renderer has it already.
+pub fn uploader() -> Option<Uploader> {
+    let mut up = UP.0.lock().ok()?;
+    loop {
+        match &*up {
+            Up::No => return None,
+            Up::Open(u) => return Some(u.clone()),
+            Up::Opening => up = UP.1.wait(up).ok()?,
+        }
+    }
+}
+
 /// What `start` opened, once it is there; None: nothing that fits.
 pub fn take(bench: bool, fly: bool) -> Option<Gpu> {
     let (got, job) = JOB.lock().ok()?.take()?;
     let gpu = got.recv().ok().filter(|g| g.asked == (bench, fly));
+    set_uploader(None);
     if let Ok(mut r) = REHEARSAL.lock() {
         *r = Some(job);
     }

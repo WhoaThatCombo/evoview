@@ -79,6 +79,7 @@ mod bench;
 mod submit;
 mod perf;
 mod early;
+mod splash;
 mod ac1sound;
 mod carfx;
 mod carscript;
@@ -616,6 +617,9 @@ fn main() {
     // that ends in a window
     let early = |fly: bool, driving: bool| {
         if !args.iter().any(|a| ["--shot", "--check", "--load-only", "--list-liveries", "--drive-test", "--pit-test", "--setup-test"].contains(&a.as_str())) {
+            if flag("--bench").is_none() {
+                splash::open(flag("--track").or_else(|| flag("--replay").map(|_| "replay".to_string())).as_deref(), flag("--drive-car").or_else(|| flag("--car")).as_deref());
+            }
             if fly {
                 vram::ask_early();
             }
@@ -780,7 +784,9 @@ fn main() {
             if args.iter().any(|a| a == "--list-liveries") {
                 return livery::print_list(&sw.list);
             }
-            let interactive = flag("--shot").is_none() && flag("--bench").is_none() && flag("--check").is_none();
+            // (EVOVIEW_BENCH_LIVERY=1: `livery next` on a bench's stdin too)
+            let interactive = flag("--shot").is_none() && flag("--check").is_none()
+                && (flag("--bench").is_none() || crate::envc::var_os("EVOVIEW_BENCH_LIVERY").is_some());
             if interactive {
                 sw.keep_textures();
             }

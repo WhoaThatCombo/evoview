@@ -259,7 +259,9 @@ fn merge_at(
     }
     for t in &src.textures {
         let mut t = t.clone();
-        t.data[0] += blob_off;
+        if !crate::asset::is_later(t.data[0]) {
+            t.data[0] += blob_off;
+        }
         textures.push(t);
     }
     for m in &src.materials {
@@ -1165,6 +1167,7 @@ struct RaceCars {
 fn race_cars(pkg: &Path, base: Option<&Path>, model: &str, ai: &[String], own: &[Option<Vec<u8>>]) -> Result<RaceCars, String> {
     let open = |model: &str| open_car(pkg, model, base);
     let mut vfs = open(model)?;
+    vfs.first_load();
     let loaded = crate::load::load(&mut vfs).map_err(|e| format!("car {model}: {e}"))?;
     crate::perf::stamp("player car loaded");
     let (mut meshes, mut textures, mut materials, mut tex_src, mut blob) = (Vec::new(), Vec::new(), Vec::new(), Vec::<String>::new(), Vec::new());

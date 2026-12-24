@@ -44,6 +44,7 @@ pub fn since_start() -> f64 {
 static PHASES: Mutex<Vec<(&'static str, f64, u32)>> = Mutex::new(Vec::new());
 
 pub fn add(name: &'static str, secs: f64) {
+    crate::splash::over(name);
     let mut p = PHASES.lock().unwrap();
     match p.iter_mut().find(|e| e.0 == name) {
         Some(e) => {
@@ -83,6 +84,7 @@ impl Laps {
 
 /// A start-up checkpoint (EVOVIEW_LOAD_LOG=1).
 pub fn stamp(what: &str) {
+    crate::splash::over(what);
     if load_log() {
         if crate::envc::var_os("EVOVIEW_RAM_LOG").is_some() {
             let (ws, c) = ram_now();
