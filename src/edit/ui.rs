@@ -52,11 +52,19 @@ pub struct Ui {
     /// no panels (H)
     pub off: bool,
     pub build_open: bool,
+    /// what "Check my map" found, and of which state of the map
+    pub check: Option<Vec<super::check::Finding>>,
+    pub checked: u64,
+    /// it was asked for by Build
+    pub before_build: bool,
+    /// the picked road from the side
+    pub profile: bool,
     /// a word beside the mouse
     pub mouse_note: Option<String>,
     /// the library: which group, what is searched
     lib_group: Option<String>,
     lib_for: &'static str,
+    lib_fav: bool,
     search: String,
     /// an open list of choices: the field it is for
     pick: Option<String>,
@@ -138,7 +146,8 @@ impl Editor {
                 // (a long one in smaller letters)
                 let px = (13.5 * w * 0.8 / g.text_w(&m, 13.5, Weight::Semibold).max(1.0)).clamp(9.0, 13.5);
                 let tw = g.text_w(&m, px, Weight::Semibold);
-                let r = [(w - tw) * 0.5 - 16.0 * s, h - 84.0 * s, tw + 32.0 * s, 34.0 * s];
+                let up = if self.ui.build_open { 372.0 } else if self.ui.check.is_some() { 350.0 } else if self.ui.profile { 262.0 } else if self.steps.on { 176.0 } else { 84.0 };
+                let r = [(w - tw) * 0.5 - 16.0 * s, h - up * s, tw + 32.0 * s, 34.0 * s];
                 let bg = if bad { t::hex(0x8f2a22, 0.96 * a) } else { t::hex(0x2a303b, 0.96 * a) };
                 g.round(r, 8.0, bg);
                 g.centre(&m, r, px, Weight::Semibold, t::fg(a));
@@ -199,7 +208,7 @@ impl Editor {
         }
     }
 
-    fn do_named(&mut self, w: &str) {
+    pub fn do_named(&mut self, w: &str) {
         let first = self.c.sel.first().cloned();
         let id = first.as_ref().map(|s| s.id().to_string()).unwrap_or_default();
         match w {
@@ -207,7 +216,21 @@ impl Editor {
             "redo" => { self.c.redo(); }
             "save" => self.save(),
             "test" => self.test(),
-            "build" => if self.build.as_ref().is_some_and(|b| b.ok.is_none()) { self.ui.build_open = true } else { self.start_build() },
+            "build" => if self.build.as_ref().is_some_and(|b| b.ok.is_none()) { self.ui.build_open = true } else if self.check_first() { self.start_build() },
+            "build_now" => self.start_build(),
+            "check" => self.check_now(),
+            "tool_road" => self.c.set_tool(Tool::Road),
+            "steps_done" => self.steps_end(),
+            "steps_open" => self.steps.open = true,
+            "close_lap" => {
+                if let Some(i) = self.c.lap_line().and_then(|l| l.0) {
+                    self.c.close_road(&i);
+                }
+            }
+            "profile" => self.ui.profile = !self.ui.profile,
+            "level_road" => self.level_road(&id),
+            "mirror" => { let r = self.cam.right(); self.c.mirror(r); }
+            "turn90" => self.c.turn_by(90.0),
             "top" => self.toggle_top(),
             "night" => self.day_night(),
             "file" => self.bring_pick(),
@@ -595,8 +618,15 @@ impl Editor {
             }
             y += 21.0 * s;
         }
+        y += 8.0 * s;
+        let r = [x, y, w, 30.0 * s];
+        if g.button(r, "Check my map", Some('\u{E9D5}'), self.ui.check.is_some()) {
+            acts.push(Act::Do("check"));
+        }
+        g.tip(r, "Looks for what would not work once it is built");
+        y += 30.0 * s;
         if line && !has("start_line") {
-            y += 8.0 * s;
+            y += 6.0 * s;
             if g.big_button([x, y, w, 32.0 * s], "Set up the start for me", '\u{E945}', t::accent(0.95)) {
                 acts.push(Act::Do("auto_start"));
             }
@@ -693,7 +723,15 @@ impl Editor {
             }
             g.tip(r, tip);
         }
-        y + 40.0 * s
+        let b = (w - 3.0 * s) / 2.0;
+        for (i, (icon, name, what, tip)) in [('\u{E8AB}', "Mirror", "mirror", "Left becomes right, as seen from here (M)"), ('\u{E7AD}', "Turn", "turn90", "A quarter turn (R: 15 degrees)")].iter().enumerate() {
+            let r = [x + i as f32 * (b + 3.0 * s), y + 40.0 * s, b, 28.0 * s];
+            if g.button(r, name, Some(*icon), false) {
+                acts.push(Act::Do(what));
+            }
+            g.tip(r, tip);
+        }
+        y + 72.0 * s
     }
 
     fn camera_buttons(&mut self, g: &mut Gui, acts: &mut Vec<Act>, o: &super::project::Object, x: f32, mut y: f32, w: f32) -> f32 {
@@ -886,6 +924,17 @@ impl Editor {
         let groups = self.c.lib.groups();
         if q.is_empty() {
             let mut cx = x;
+            if !self.known.favourites.is_empty() {
+                let r = [cx, y, 26.0 * s, 22.0 * s];
+                g.round(r, 11.0, if self.ui.lib_fav { t::accent(0.9) } else if g.over(r) { t::hex(0x39414e, 1.0) } else { t::hex(0x2a303b, 1.0) });
+                g.icon('\u{E735}', r, 11.0, t::fg(1.0));
+                g.tip(r, "Your favourites");
+                if g.over(r) && g.i.click {
+                    self.ui.lib_fav = true;
+                    g.k.scroll.insert("lib", 0.0);
+                }
+                cx += 30.0 * s;
+            }
             for n in &groups {
                 let bw = g.text_w(n, 11.5, Weight::Semibold) + 14.0 * s;
                 if cx + bw > x + w {
@@ -893,12 +942,13 @@ impl Editor {
                     y += 25.0 * s;
                 }
                 let r = [cx, y, bw, 22.0 * s];
-                let me = self.ui.lib_group.as_ref().unwrap_or(&groups[0]) == n;
+                let me = !self.ui.lib_fav && self.ui.lib_group.as_ref().unwrap_or(&groups[0]) == n;
                 let over = g.over(r);
                 g.round(r, 11.0, if me { t::accent(0.9) } else if over { t::hex(0x39414e, 1.0) } else { t::hex(0x2a303b, 1.0) });
                 g.centre(n, r, 11.5, Weight::Semibold, t::fg(1.0));
                 if over && g.i.click {
                     self.ui.lib_group = Some(n.clone());
+                    self.ui.lib_fav = false;
                     g.k.scroll.insert("lib", 0.0);
                 }
                 cx += bw + 4.0 * s;
@@ -906,7 +956,7 @@ impl Editor {
             y += 29.0 * s;
         }
         let group = self.ui.lib_group.clone().unwrap_or_else(|| groups.first().cloned().unwrap_or_default());
-        let list: Vec<_> = self.c.lib.assets.iter().filter(|a| if q.is_empty() { a.group == group } else { a.name.to_lowercase().contains(&q) || a.id.contains(&q) }).cloned().collect();
+        let list: Vec<_> = self.c.lib.assets.iter().filter(|a| if q.is_empty() && self.ui.lib_fav { self.known.favourites.contains(&a.id) } else if q.is_empty() { a.group == group } else { a.name.to_lowercase().contains(&q) || a.id.contains(&q) }).cloned().collect();
         let rh = 30.0 * s;
         let view = (list.len() as f32 * rh).min((end - y).max(rh * 3.0));
         let most = list.len() as f32 * rh - view;
@@ -922,9 +972,18 @@ impl Editor {
             let over = g.over(r);
             g.round(r, 5.0, if me { t::accent(0.85) } else if over { t::hex(0x39414e, 1.0) } else { t::hex(0x242932, 1.0) });
             shape(g, [r[0] + 4.0 * s, r[1] + 1.0 * s, 26.0 * s, r[3] - 2.0 * s], a);
-            g.line(&a.name, [r[0] + 37.0 * s, r[1], w - 110.0 * s, r[3]], 12.5, Weight::Semibold, t::fg(1.0));
-            g.right_text(&format!("{:.0} x {:.0} x {:.0} m", a.size.x.max(1.0), a.size.z.max(1.0), a.size.y.max(1.0)), [r[0], r[1], r[2] - 7.0 * s, r[3]], 10.5, Weight::Regular, t::label(if me { 1.0 } else { 0.75 }));
-            if over && g.i.click {
+            // a star for the ones used all the time
+            let star = [r[0] + r[2] - 24.0 * s, r[1], 22.0 * s, r[3]];
+            let liked = self.known.favourites.contains(&a.id);
+            if liked || over {
+                g.icon(if liked { '\u{E735}' } else { '\u{E734}' }, star, 12.0, if liked { t::gold(1.0) } else { t::label(1.0) });
+                g.tip(star, if liked { "No favourite any more" } else { "A favourite" });
+            }
+            g.line(&a.name, [r[0] + 37.0 * s, r[1], w - 132.0 * s, r[3]], 12.5, Weight::Semibold, t::fg(1.0));
+            g.right_text(&format!("{:.0} x {:.0} x {:.0} m", a.size.x.max(1.0), a.size.z.max(1.0), a.size.y.max(1.0)), [r[0], r[1], r[2] - 27.0 * s, r[3]], 10.5, Weight::Regular, t::label(if me { 1.0 } else { 0.75 }));
+            if g.over(star) && g.i.click {
+                self.known.flip(&a.id);
+            } else if over && g.i.click {
                 got = Some(a.id.clone());
             }
         }
@@ -942,6 +1001,7 @@ impl Editor {
         // (a wood is made of plants, a row mostly of rails)
         if self.ui.lib_for != k.id {
             self.ui.lib_for = k.id;
+            self.ui.lib_fav = false;
             let want = match k.id { "scatter" => "Plants", "line_of_props" => "Barriers", _ => "" };
             if self.c.lib.assets.iter().any(|a| a.group == want) {
                 self.ui.lib_group = Some(want.into());
@@ -1182,7 +1242,7 @@ impl Editor {
         }
         y += 34.0 * s;
         let banked = r.nodes.iter().any(|n| n.bank != 0.0);
-        let bs: [(&str, char, &'static str); 8] = [
+        let bs: [(&str, char, &'static str); 10] = [
             (if r.closed { "Open the loop" } else { "Close the loop" }, '\u{E72C}', if r.closed { "open" } else { "close" }),
             ("Smooth it", '\u{E9D9}', "smooth"),
             (if banked { "No banking" } else { "Bank bends" }, '\u{E8AD}', if banked { "flat" } else { "bank" }),
@@ -1191,22 +1251,26 @@ impl Editor {
             ("The lap", '\u{E916}', "lap"),
             ("Row left", '\u{E8FD}', "row_left"),
             ("Row right", '\u{E8FD}', "row_right"),
+            ("Side view", '\u{E9D2}', "profile"),
+            ("On the land", '\u{E896}', "level_road"),
         ];
         for (k, (name, icon, what)) in bs.iter().enumerate() {
             let q = [x + (k % 2) as f32 * (half + 4.0 * s), y + (k / 2) as f32 * 32.0 * s, half, 29.0 * s];
-            if g.button(q, name, Some(*icon), *what == "lap" && lap) {
+            if g.button(q, name, Some(*icon), *what == "lap" && lap || *what == "profile" && self.ui.profile) {
                 acts.push(match *what { "row_left" => Act::Row(-1.0), "row_right" => Act::Row(1.0), w => Act::Do(w) });
             }
             g.tip(q, match *what {
                 "smooth" => "Takes the bumps out of its height",
                 "bank" => "Leans every bend for the speed it is driven at",
                 "join" => "Where it runs across other roads",
+                "profile" => "Its heights seen from the side, to drag up and down (P)",
+                "level_road" => "Goes with the hills again, no steeper than 15 %",
                 "lap" => "The AI and the lap time go round this road",
                 "row_left" | "row_right" => "Guard rails, fences or trees all along that side",
                 _ => "",
             });
         }
-        y += 4.0 * 32.0 * s;
+        y += 5.0 * 32.0 * s;
         self.buttons(g, acts, x, y, w)
     }
 
@@ -1437,14 +1501,14 @@ impl Editor {
     fn help_box(&mut self, g: &mut Gui) {
         self.veil(g);
         let s = g.s;
-        let r = [(g.w - 900.0 * s) * 0.5, (g.hh - 560.0 * s) * 0.5, 900.0 * s, 560.0 * s];
+        let r = [(g.w - 900.0 * s) * 0.5, (g.hh - 606.0 * s) * 0.5, 900.0 * s, 606.0 * s];
         g.panel(r, 10.0);
         g.text("Keys and mouse", r[0] + 26.0 * s, r[1] + 18.0 * s, 18.0, Weight::Semibold, t::fg(1.0));
         let cols: [&[(&str, &str)]; 2] = [
             &[("", "Looking round"), ("Right button", "look; with it W A S D fly, Q E down and up"), ("Wheel", "closer; with the right button: how fast you fly"), ("Middle button", "slide the view"),
-              ("Shift / Alt", "fly fast / slow"), ("T", "from above, and back"), ("N", "by night, and back"), ("F", "look at what is picked"), ("L", "look through a TV camera"), ("H", "hide the panels"),
+              ("Shift / Alt", "fly fast / slow"), ("T", "from above, and back"), ("N", "by night, and back"), ("F", "look at what is picked"), ("L", "look through a TV camera"), ("P", "a road's heights from the side"), ("H", "hide the panels"),
               ("", "Picking and moving"), ("Click", "pick; Ctrl+click one more; drag a box over several"), ("Drag", "move on the ground; Ctrl: whole metres"), ("Arrows, ring", "move one way, lift, turn"),
-              ("R / Shift+R", "turn by 15 degrees"), ("Page up / down", "up and down 10 cm (Shift: 1 m)"), ("End", "down on the ground"), ("G", "things follow the ground, or keep their height")],
+              ("R / Shift+R", "turn by 15 degrees"), ("M", "mirror"), ("Page up / down", "up and down 10 cm (Shift: 1 m)"), ("End", "down on the ground"), ("G", "things follow the ground, or keep their height")],
             &[("", "Changing"), ("Ctrl+D", "one more of what is picked"), ("Ctrl+C / V", "copy, put where the mouse is"), ("Del", "delete"), ("Ctrl+Z / Y", "undo, do again"), ("Ctrl+S", "save"),
               ("", "Drawing"), ("Enter, double click", "finish an area, a row or a road"), ("Backspace", "the last point back"), ("Esc", "stop, then back to picking"), ("[ ]", "size of the ground tools"),
               ("Shift / Ctrl", "ground: the other way / smooth"), ("Space", "a view into a flyover; play it"), ("", "Tools"), ("1  2  3", "select, road, ground"), ("F5", "drive the map; Esc comes back"), ("F9", "build the track for the game")],
@@ -1533,7 +1597,7 @@ pub fn labels(e: &Editor, hud: &mut Hud, l: &[([f32; 2], String, C, bool)], boxe
     let edge = 60.0 * s;
     // (the panels are drawn already: names stay clear of them)
     let covered = e.ask.is_some() || e.ui.help || e.bring.is_some();
-    let low = if e.ui.build_open { 334.0 } else { 40.0 };
+    let low = if e.ui.build_open { 334.0 } else if e.ui.check.is_some() { 300.0 } else if e.ui.profile { 226.0 } else { 40.0 };
     let clear = |x: f32, y: f32, tw: f32| !covered && y > edge && y < h - low * s && (e.ui.off || (x - tw * 0.5 > 244.0 * s && x + tw * 0.5 < w - 308.0 * s));
     let mut put: Vec<[f32; 4]> = Vec::new();
     for (p, text, c, lit) in l.iter().filter(|x| x.3).chain(l.iter().filter(|x| !x.3)) {

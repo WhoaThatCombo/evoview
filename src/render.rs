@@ -5875,6 +5875,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 (follow, hud_off) = (crate::camera::Follow::Chase, false);
                                 opts.line_driver = f.line.map(crate::trackdrive::LineDriver::new);
                             }
+                            // the traffic of the map as it is now, none in the editor
+                            if let (Some(tr), Some((net, k))) = (traffic.as_mut(), f.traffic) {
+                                tr.restart(net, k);
+                                // (gone at once, or their shadows stay)
+                                for &(_, _, gi) in &traffic_gi {
+                                    meshes[gi].instance_count = 0;
+                                }
+                            }
                             if f.shadows {
                                 (shadow_drawn, mid_drawn, shadow_cache_vp) = (None, None, None);
                                 far_map.redraw();

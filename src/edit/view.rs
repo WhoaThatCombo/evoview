@@ -129,6 +129,8 @@ pub struct Frame {
     pub drive: bool,
     /// ... and the car is to follow this line by itself
     pub line: Option<Vec<Vec3>>,
+    /// the traffic starts over: on these lanes (None: the track's own), so much of it
+    pub traffic: Option<(Option<crate::traffic::Net>, f32)>,
     pub quit: bool,
 }
 
@@ -185,11 +187,18 @@ pub struct Editor {
     base: Option<Collision>,
     defs: Vec<SurfaceDef>,
     ground: Option<GroundJob>,
+    /// the traffic's lanes being made for a drive
+    lanes: Option<std::thread::JoinHandle<crate::traffic::Net>>,
     /// the map the car's ground was made from
     ground_of: u64,
     solid_rev: u64,
     pub build: Option<Build>,
     pub ask: Option<Ask>,
+    pub steps: super::extras::Steps,
+    pub known: super::extras::Known,
+    pub lift: Option<super::extras::Lift>,
+    /// a place to show on the map this frame
+    pub mark: Option<Vec3>,
     /// land or roads being brought in from a file (bring.rs)
     pub bring: Option<super::bring::Bring>,
     pub picking: Option<std::thread::JoinHandle<Option<PathBuf>>>,
@@ -255,7 +264,7 @@ impl Editor {
         Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
             d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
-            ground: None, ground_of: 0, solid_rev: 1, build: None, ask: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, awake: 90, shadows: true, quit: false,
+            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, awake: 90, shadows: true, quit: false,
             saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], prof_was: [0.0; 6], through: None,
         }
     }
@@ -439,7 +448,7 @@ impl Editor {
         self.size = size;
         self.awake = self.awake.saturating_sub(1);
         self.fps += (1.0 / dt.max(1e-4) - self.fps) * 0.05;
-        let mut f = Frame { view: None, shadows: false, drive: false, line: None, quit: false };
+        let mut f = Frame { view: None, shadows: false, drive: false, line: None, traffic: None, quit: false };
         if self.t.drag.is_none() {
             self.c.undo.note(&self.c.sel);
         }
@@ -454,6 +463,7 @@ impl Editor {
             if self.inp.keys.contains(&KeyCode::Escape) {
                 if let Some(td) = td {
                     self.back_from(td);
+                    f.traffic = Some((None, 0.0));
                 }
             } else {
                 self.inp.keys.clear();
@@ -464,6 +474,10 @@ impl Editor {
             f.drive = self.test_step(td);
             if f.drive {
                 f.shadows = true;
+                let k = self.c.s.meta.get("traffic").and_then(|t| t.get("density")).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                let net = self.lanes.take().and_then(|j| j.join().ok());
+                // (a map with neither roads for it nor a track of its own has none)
+                f.traffic = Some((net, k * crate::traffic::quantity_from_env().unwrap_or(1.0)));
                 if std::mem::take(&mut self.auto) {
                     f.line = self.c.lap_line().map(|(_, l)| l.s.iter().step_by(3).map(|s| s.pos).collect());
                 }
@@ -483,6 +497,9 @@ impl Editor {
         if let Some(g) = gpu.as_mut() {
             g.hud.begin(size.0, size.1);
             self.panels(&mut g.hud, dt);
+            self.steps_box(&mut g.hud, dt);
+            self.check_box(&mut g.hud, dt);
+            self.profile_box(&mut g.hud, dt);
             self.bring_box(&mut g.hud, dt);
         }
         self.gpu = gpu;
@@ -747,6 +764,11 @@ impl Editor {
         }
     }
 
+    /// Counts up with every change of the map.
+    pub fn solid_rev(&self) -> u64 {
+        self.solid_rev << 20 | self.c.undo.steps() as u64 & 0xf_ffff
+    }
+
     pub fn is_night(&self) -> bool {
         !(6.0 * 60.0..20.0 * 60.0).contains(&crate::sky::clock().minutes)
     }
@@ -862,6 +884,8 @@ impl Editor {
                 (false, K::KeyF) => self.focus(),
                 (false, K::KeyT) => self.toggle_top(),
                 (false, K::KeyN) => self.day_night(),
+                (false, K::KeyM) => { let r = self.cam.right(); self.c.mirror(r); }
+                (false, K::KeyP) => self.ui.profile = !self.ui.profile,
                 (false, K::KeyG) => {
                     self.c.opts.stick = !self.c.opts.stick;
                     let t = if self.c.opts.stick { "Things follow the ground when moved" } else { "Things keep their height when moved" };
@@ -879,7 +903,7 @@ impl Editor {
                 (false, K::KeyH) => self.ui.off = !self.ui.off,
                 (false, K::F1) => self.ui.help = !self.ui.help,
                 (false, K::F5) => self.test(),
-                (false, K::F9) => self.start_build(),
+                (false, K::F9) => self.do_named("build"),
                 (false, K::BracketLeft) => self.c.opts.radius = (self.c.opts.radius / 1.2).max(2.0),
                 (false, K::BracketRight) => self.c.opts.radius = (self.c.opts.radius * 1.2).min(400.0),
                 (false, K::Space) => self.space(),
@@ -1061,6 +1085,17 @@ impl Editor {
         self.look_out();
         self.c.stop_drawing();
         self.starting = true;
+        let plan = super::lanes::plan(&self.c);
+        if plan.is_some() || self.c.s.base_track().is_none() {
+            self.lanes = Some(std::thread::spawn(move || {
+                let t = std::time::Instant::now();
+                let n = crate::traffic::Net::from_scene(&plan.map_or(Vec::new(), |p| p.scene()));
+                if !n.lanes.is_empty() {
+                    println!("edit: traffic in {:.2} s: {}", t.elapsed().as_secs_f32(), n.report());
+                }
+                n
+            }));
+        }
         self.wake();
     }
 
@@ -1072,7 +1107,7 @@ impl Editor {
                 self.ground_of = rev;
             }
         }
-        if !self.starting || self.ground_of != self.solid_rev {
+        if !self.starting || self.ground_of != self.solid_rev || self.lanes.as_ref().is_some_and(|j| !j.is_finished()) {
             return false;
         }
         self.starting = false;
@@ -1087,6 +1122,7 @@ impl Editor {
         println!("edit: driving from ({:.1}, {:.1}, {:.1}), heading {yaw:.0}", td.pos.x, td.pos.y, td.pos.z);
         self.held.clear();
         self.driving = true;
+        self.steps.driven = true;
         EDITING.store(false, Ordering::Relaxed);
         true
     }
@@ -1150,6 +1186,7 @@ impl Editor {
             return self.c.warn(e);
         }
         self.ui.build_open = true;
+        self.steps.built = true;
         let lines = Arc::new(Mutex::new(Vec::new()));
         let out = crate::envc::var_os("EVOVIEW_MAP_OUT").map(PathBuf::from).unwrap_or_else(|| self.c.dir.join("build"));
         let mut b = Build { lines: lines.clone(), child: None, ok: None, since: std::time::Instant::now(), out: out.clone() };
@@ -1364,6 +1401,8 @@ impl Editor {
                         s.wait = 5;
                     }
                 }
+                "steps" => self.steps.on = true,
+                "check" => self.check_now(),
                 "ask" => self.ask = Some(if w.get(1) == Some(&"restore") { Ask::Restore } else { Ask::Quit }),
                 "autosave" => {
                     if let Err(e) = super::project::autosave(&self.c.s, &self.c.dir) {
@@ -1496,7 +1535,7 @@ fn key_named(n: &str) -> Option<KeyCode> {
     use KeyCode as K;
     Some(match n.to_ascii_lowercase().as_str() {
         "esc" => K::Escape, "enter" => K::Enter, "space" => K::Space, "delete" => K::Delete, "backspace" => K::Backspace, "tab" => K::Tab,
-        "f" => K::KeyF, "t" => K::KeyT, "n" => K::KeyN, "r" => K::KeyR, "g" => K::KeyG, "l" => K::KeyL, "h" => K::KeyH, "z" => K::KeyZ, "y" => K::KeyY, "c" => K::KeyC,
+        "f" => K::KeyF, "t" => K::KeyT, "n" => K::KeyN, "m" => K::KeyM, "p" => K::KeyP, "r" => K::KeyR, "g" => K::KeyG, "l" => K::KeyL, "h" => K::KeyH, "z" => K::KeyZ, "y" => K::KeyY, "c" => K::KeyC,
         "v" => K::KeyV, "d" => K::KeyD, "a" => K::KeyA, "s" => K::KeyS, "x" => K::KeyX, "f1" => K::F1, "f5" => K::F5, "f9" => K::F9, "end" => K::End,
         "pageup" => K::PageUp, "pagedown" => K::PageDown, "[" => K::BracketLeft, "]" => K::BracketRight, "1" => K::Digit1, "2" => K::Digit2, "3" => K::Digit3,
         _ => return None,

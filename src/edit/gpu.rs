@@ -274,6 +274,7 @@ impl Scene {
                 any |= self.mesh_chunk(device, Key::Beyond, from, &far.mesh(g, sea));
                 self.far = Some(far);
             }
+            let mut todo: Vec<(usize, usize, usize)> = Vec::new();
             for tz in 0..g.tz {
                 for tx in 0..g.tx {
                     if tx * TILE + 1 >= g.nx || tz * TILE + 1 >= g.nz {
@@ -292,6 +293,22 @@ impl Scene {
                             continue;
                         }
                     }
+                    todo.push((tx, tz, from));
+                }
+            }
+            // (several at once: a wide brush changes a dozen a frame)
+            let want: Vec<(usize, usize)> = todo.iter().filter(|t| !ahead.contains_key(&(t.1 * g.tx + t.0))).map(|t| (t.0, t.1)).collect();
+            if want.len() > 2 {
+                let parts = want.len().div_ceil(4);
+                let made: Vec<(usize, Mesh)> = std::thread::scope(|s| {
+                    let jobs: Vec<_> = want.chunks(parts).map(|w| s.spawn(move || w.iter().map(|t| (t.1 * g.tx + t.0, tile_mesh(g, t.0, t.1))).collect::<Vec<_>>())).collect();
+                    jobs.into_iter().filter_map(|j| j.join().ok()).flatten().collect()
+                });
+                ahead.extend(made);
+            }
+            {
+                for (tx, tz, from) in todo {
+                    let k = Key::Tile(tz * g.tx + tx);
                     let m = ahead.remove(&(tz * g.tx + tx)).unwrap_or_else(|| tile_mesh(g, tx, tz));
                     let (lo, hi) = m.bounds();
                     // (a tile is always as long: a brush writes into the one there)

@@ -423,6 +423,81 @@ impl Core {
         }
     }
 
+    /// What is picked, seen in a mirror: `n` is the way left and right swap.
+    pub fn mirror(&mut self, n: Vec3) -> bool {
+        let Some(c) = self.middle() else { return false };
+        // along the map's own directions
+        let n = if n.x.abs() >= n.z.abs() { Vec3::X } else { Vec3::Z };
+        for s in self.sel.clone() {
+            match &s {
+                Sel::Object(i) => { self.s.edit(i, |o| o.mirror(c, n)); }
+                Sel::Road(i) => {
+                    self.s.edit_road(i, |r| {
+                        for q in &mut r.nodes {
+                            q.pos -= n * (2.0 * (q.pos - c).dot(n));
+                            q.bank = -q.bank;
+                            std::mem::swap(&mut q.left, &mut q.right);
+                        }
+                        std::mem::swap(&mut r.edge_left, &mut r.edge_right);
+                    });
+                }
+                Sel::Node(i, k) => { self.s.edit_road(i, |r| if let Some(q) = r.nodes.get_mut(*k) { q.pos -= n * (2.0 * (q.pos - c).dot(n)) }); }
+                Sel::Point(..) => {}
+            }
+        }
+        let name = self.count_name("Mirror");
+        self.end_move(&name);
+        true
+    }
+
+    /// The points of other roads that lie in the same crossing go to `y`.
+    pub fn lift_joined(&mut self, road: &str, node: usize, y: f32) {
+        let number = |s: &State, id: &str, e: &Value| -> Option<usize> {
+            match e.as_str() { Some("start") => Some(0), Some("end") => Some(s.road(id)?.nodes.len() - 1), _ => node_no(e) }
+        };
+        for j in self.s.junctions.clone().iter() {
+            if !j.ends.iter().any(|(id, e)| id == road && number(&self.s, id, e) == Some(node)) {
+                continue;
+            }
+            for (id, e) in j.ends.iter().filter(|e| e.0 != road) {
+                if let Some(k) = number(&self.s, id, e) {
+                    self.s.edit_road(id, |r| if let Some(n) = r.nodes.get_mut(k) { n.pos.y = y });
+                }
+            }
+        }
+    }
+
+    /// Two points beside the same road: what lies between them along it.
+    pub fn along_edge(&self, a: Vec3, b: Vec3) -> Vec<Vec3> {
+        let near = |c: &Curve, p: Vec3| -> Option<(f32, f32, f32)> {
+            let (k, u, side) = c.nearest(p)?;
+            let q = c.lerp(k, u);
+            let out = side.abs() - q.width * 0.5;
+            ((-0.5..6.0).contains(&out) && (flat(q.pos, p) - side.abs()).abs() < 1.0).then_some((q.s, side.signum(), out))
+        };
+        for c in &self.world.curves {
+            let (Some(p), Some(q)) = (near(c, a), near(c, b)) else { continue };
+            if p.1 != q.1 {
+                continue;
+            }
+            // the shorter way round a loop
+            let mut d = q.0 - p.0;
+            if c.closed {
+                d = (d + c.len * 0.5).rem_euclid(c.len) - c.len * 0.5;
+            }
+            if d.abs() < 14.0 || d.abs() > 1500.0 {
+                return Vec::new();
+            }
+            let n = (d.abs() / 9.0).round().max(1.0) as usize;
+            return (1..n).filter_map(|i| {
+                let t = i as f32 / n as f32;
+                let s = c.at(p.0 + d * t)?;
+                Some(self.world.drop(s.at(p.1 * (s.width * 0.5 + p.2 + (q.2 - p.2) * t), 0.0) + Vec3::Y))
+            }).collect();
+        }
+        Vec::new()
+    }
+
     /// What was moved is one step; roads brought to others are joined.
     pub fn end_move(&mut self, name: &str) {
         for s in self.sel.clone() {

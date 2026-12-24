@@ -675,6 +675,14 @@ impl Net {
         Ok(Self::build(roads, juncs, stats))
     }
 
+    /// The lanes of a scene in memory (a map being edited, src/edit/lanes).
+    pub fn from_scene(d: &[u8]) -> Net {
+        let files = Files { pkg: None, dir: None, root: String::new() };
+        let (mut roads, mut juncs, mut stats) = (Vec::new(), Vec::new(), NetStats::default());
+        walk_scene(&files, "", d, Mat4::IDENTITY, 0, &mut Vec::new(), &mut roads, &mut juncs, &mut stats);
+        Self::build(roads, juncs, stats)
+    }
+
     fn build(mut roads: Vec<RoadActor>, juncs: Vec<JunctionActor>, mut stats: NetStats) -> Net {
         let min_w = min_lane_width();
         let mut lanes: Vec<Lane> = Vec::new();
@@ -1111,12 +1119,15 @@ pub fn prepare(pkg: &Path, track: &str, free_roam: bool) {
     let t0 = std::time::Instant::now();
     let files = Files::open(pkg, track);
     let set = Settings::load(&files);
+    // (a map being edited: its lanes come when it is driven, the vehicles now)
+    let edit = crate::edit::on();
     if set.vehicles.is_empty() {
         println!("traffic: no vehicles in the traffic settings - off");
         return;
     }
     let net = match Net::load(&files) {
         Ok(n) if !n.spawn.is_empty() => n,
+        _ if edit => Net::from_scene(&[]),
         Ok(_) => {
             println!("traffic: {track} has no traffic lanes - off");
             return;
@@ -1330,6 +1341,16 @@ impl Traffic {
             run: Run { spawned: 0, despawned: 0, dead_end: 0, forced: 0, overlap_max: 0, yields: 0, hits: 0 },
             first: true, on_lane: HashMap::new(), night: 0.0, clock: 0.0, look: None,
         }
+    }
+
+    /// Starts over: no cars, and on other lanes when there are some.
+    pub fn restart(&mut self, net: Option<Net>, quantity: f32) {
+        if let Some(n) = net {
+            self.net = n;
+        }
+        self.cars.clear();
+        self.on_lane.clear();
+        (self.t_spawn, self.first, self.quantity) = (0.0, true, quantity);
     }
 
     fn rand(&mut self) -> f32 {

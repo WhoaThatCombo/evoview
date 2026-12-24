@@ -16,11 +16,14 @@
 pub mod auto;
 pub mod base;
 pub mod bring;
+pub mod check;
 pub mod curve;
+pub mod extras;
 pub mod gpu;
 pub mod kinds;
 pub mod gui;
 pub mod land;
+pub mod lanes;
 pub mod library;
 pub mod mesh;
 pub mod open;
