@@ -44,6 +44,7 @@ pub mod sets;
 pub mod share;
 pub mod templates;
 pub mod sounds;
+pub mod spans;
 pub mod terrain;
 pub mod tour;
 pub mod things;
@@ -180,6 +181,8 @@ pub struct Core {
     pub drawing: Option<(String, bool)>,
     /// copied things
     pub clip: sets::Set,
+    /// map.json as we read or wrote it last
+    pub disk: Option<(std::time::SystemTime, u64)>,
     /// where they are kept for the next map, too
     pub clip_file: Option<PathBuf>,
     /// the sets to put down: those that come with it, then the own ones
@@ -209,8 +212,9 @@ impl Core {
         }
         let mut c = Core {
             undo: Undo::new(&s), saved: s.clone(), s, dir, sel: Vec::new(), tool: Tool::Select, opts, world: World::new(), lib,
-            draft: Vec::new(), drawing: None, clip: Default::default(), clip_file: None, sets: Vec::new(), said: None, own: Default::default(), locked: false, lazy: false,
+            draft: Vec::new(), drawing: None, clip: Default::default(), disk: None, clip_file: None, sets: Vec::new(), said: None, own: Default::default(), locked: false, lazy: false,
         };
+        c.disk = project::seen(&c.dir);
         c.need_marks();
         c.sets = sets::delivered(&|a| c.lib.get(a).is_some());
         c.world.sync(&c.s);
@@ -282,7 +286,10 @@ impl Core {
     }
 
     pub fn save(&mut self) -> Result<(), String> {
-        project::save(&figures::for_builder(&self.s, &self.world), &self.dir)?;
+        // (written by something else since: that version is kept)
+        let other = self.disk.is_some() && self.disk != project::seen(&self.dir);
+        project::save(&figures::for_builder(&self.s, &self.world), &self.dir, other)?;
+        self.disk = project::seen(&self.dir);
         marks::write(&self.s, &self.dir).map_err(|e| format!("The road paint could not be written: {e}"))?;
         self.saved = self.s.clone();
         Ok(())

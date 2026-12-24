@@ -238,6 +238,10 @@ pub fn run(c: &mut Core, line: &str) -> Option<Result<String, String>> {
             // align | even | sameway   strew <x> <z> [calls]
             "pits" => { let (a, b) = (at(c, f(0)?, f(1)?), at(c, f(2)?, f(3)?)); if !c.pits_between(a, b) { return Err(c.said.take().map_or("no".into(), |s| s.0)); } String::new() }
             "rails" => format!("{} stretches", c.rail_drops(first()?)),
+            // piece_is <road> <n> <bridge|tunnel|ground>   spans <road>
+            "piece_is" => { let n = f(1)? as usize; let w = *a.get(2).ok_or("what?")?; c.set_piece(first()?, n, if w == "ground" { "" } else { w }); c.said.as_ref().map_or(String::new(), |s| s.0.clone()) }
+            "houses" => format!("{} houses", c.auto_houses(first()?)),
+            "spans" => format!("{:?} tunnels and bridges", c.auto_spans(first()?)),
             "kerb" => { let n = f(1)? as usize; if !c.kerb_here(first()?, n) { return Err(c.said.take().map_or("no".into(), |s| s.0)); } String::new() }
             "align" | "even" => { if !c.align(cmd == "even") { return Err("three things are needed".into()); } String::new() }
             "sameway" => { if !c.same_way() { return Err("two things are needed".into()); } String::new() }

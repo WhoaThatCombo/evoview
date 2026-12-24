@@ -203,7 +203,9 @@ impl Editor {
         });
         match made {
             Ok(()) => {
-                super::project::drop_autosave(&self.c.dir);
+                if self.c.unsaved() {
+                    super::project::put_aside(Some(&self.c.s), &self.c.dir);
+                }
                 self.leave();
             }
             Err(e) => self.c.warn(e),

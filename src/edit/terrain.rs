@@ -363,7 +363,8 @@ pub struct Bed {
 
 /// Under a road the ground is level with it, and beside it goes back to what
 /// it was within the road's `shape_terrain`.
-pub fn bed(t: &Terrain, roads: &[(Arc<Curve>, f32)]) -> Bed {
+/// (Not where a road runs over a bridge or through a tunnel.)
+pub fn bed(t: &Terrain, roads: &[(Arc<Curve>, f32, super::spans::Spans)]) -> Bed {
     let n = t.tiles.len();
     // (weight x height, weight, share, the lowest road over it)
     type Sum = Vec<(f32, f32, f32, f32)>;
@@ -371,7 +372,8 @@ pub fn bed(t: &Terrain, roads: &[(Arc<Curve>, f32)]) -> Bed {
     // level past the edge for one square, so no triangle under the road has
     // a corner that is not
     let flat = t.cell * 1.45 + 0.6;
-    for (c, reach) in roads {
+    let inset = super::spans::inset(t.cell);
+    for (c, reach, spans) in roads {
         if *reach <= 0.0 || c.s.len() < 2 {
             continue;
         }
@@ -380,6 +382,9 @@ pub fn bed(t: &Terrain, roads: &[(Arc<Curve>, f32)]) -> Bed {
         let mut mine: Vec<Option<Vec<(f32, f32, f32)>>> = vec![None; n];
         for w in c.s.windows(2) {
             let (a, b) = (&w[0], &w[1]);
+            if spans.free(a.s, b.s, inset) {
+                continue;
+            }
             let r = a.width.max(b.width) * 0.5 + flat + reach;
             let (p, q) = (Vec2::new(a.pos.x, a.pos.z), Vec2::new(b.pos.x, b.pos.z));
             let d = q - p;
@@ -388,7 +393,15 @@ pub fn bed(t: &Terrain, roads: &[(Arc<Curve>, f32)]) -> Bed {
             for j in js {
                 for i in is.clone() {
                     let g = t.world(i, j);
-                    let u = ((g - p).dot(d) / l2).clamp(0.0, 1.0);
+                    let u = (g - p).dot(d) / l2;
+                    // (past a tunnel's mouth the road has no say)
+                    if !spans.bores.is_empty() {
+                        let s = a.s + (b.s - a.s) * u;
+                        if spans.inside(s, inset) {
+                            continue;
+                        }
+                    }
+                    let u = u.clamp(0.0, 1.0);
                     let c = p + d * u;
                     let half = (a.width + (b.width - a.width) * u) * 0.5;
                     let dist = g.distance(c);
@@ -482,7 +495,7 @@ impl Bed {
 /// The ground with the roads laid into it.
 #[cfg(test)]
 pub fn shaped(t: &Terrain, roads: &[(Arc<Curve>, f32)]) -> Terrain {
-    bed(t, roads).lay(t, None)
+    bed(t, &roads.iter().map(|r| (r.0.clone(), r.1, Default::default())).collect::<Vec<_>>()).lay(t, None)
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ use libloading::{Library, Symbol};
 const FMOD_VERSION: c_uint = 0x0002_0313;
 
 type Sys = *mut c_void;
-type Bank = *mut c_void;
+pub type Bank = *mut c_void;
 type Desc = *mut c_void;
 pub type Inst = *mut c_void;
 

@@ -62,6 +62,11 @@ impl Known {
         Some(self.file.as_ref()?.parent()?.join("sets"))
     }
 
+    /// Where a map goes that cannot be saved in its own folder.
+    pub fn rescue_dir(&self) -> Option<PathBuf> {
+        Some(self.file.as_ref()?.parent()?.join("rescued"))
+    }
+
     /// What was copied last, for the next map.
     pub fn clip(&self) -> Option<PathBuf> {
         Some(self.file.as_ref()?.parent()?.join("editor_copied.json"))
@@ -103,12 +108,14 @@ impl Editor {
         let drawing = self.c.drawing.is_some() || !self.c.draft.is_empty();
         let road = self.c.s.roads.iter().any(|r| r.nodes.len() > 2);
         let lap = self.c.lap_line();
-        let shut = lap.as_ref().is_some_and(|l| l.1.closed) || self.steps.open;
+        // (an everyday road need not go round, and cars start from a place)
+        let everyday = self.c.everyday();
+        let shut = lap.as_ref().is_some_and(|l| l.1.closed) || self.steps.open || (everyday && !drawing);
         if !road || (drawing && !shut) {
             if road { 1 } else { 0 }
         } else if !shut {
             1
-        } else if !self.c.s.objects.iter().any(|o| o.kind == "start_line") {
+        } else if !self.c.s.objects.iter().any(|o| o.kind == "start_line" || (everyday && o.kind == "freeroam_place")) {
             2
         } else if !self.steps.driven {
             3
@@ -132,12 +139,14 @@ impl Editor {
         let drawing = self.c.drawing.is_some() || !self.c.draft.is_empty();
         let (title, text, button): (&str, &str, Option<(&str, char, &str)>) = match now {
             0 if self.c.tool == Tool::Road => ("Draw a road", "Click on the grass where it goes, point by point. The points can be moved later.", None),
-            0 => ("Draw a road", "Every map begins with one. T shows the map from above, that makes it easier.", Some(("Road", '\u{2}', "tool_road"))),
+            0 => ("Draw a road", "Every map begins with one. You draw it from above; T brings you back down.", Some(("Road", '\u{2}', "tool_road"))),
             1 if drawing => ("Close the loop", "Go on clicking. A click on the first point again closes the loop.", None),
             1 => ("Close the loop", "A race track goes round. A road from A to B can stay open.", Some(("Close it", '\u{E72C}', "close_lap"))),
+            2 if self.c.everyday() => ("A place to start from", "Where cars stand at first when somebody roams here: beside the road.", Some(("Put one", '\u{E707}', "tool_place"))),
             2 => ("Set up the start", "The start line, the grid and the timing lines, on the longest straight.", Some(("Set it up", '\u{E945}', "auto_start"))),
             3 => ("Drive it", "At once, as it is now. Esc brings you back to the editor.", Some(("Test", '\u{E768}', "test"))),
-            4 => ("Build it", "Makes the track for the game. Before that: cameras, pits, trees and houses, as you like.", Some(("Build", '\u{E90F}', "build"))),
+            4 if self.c.everyday() => ("Build it", "Makes the map for the game. Before that: more roads, houses along them, trees, as you like.", Some(("Build", '\u{E90F}', "build"))),
+            4 => ("Build it", "Makes the track for the game. Before that: pits, cameras, trees and stands, as you like.", Some(("Build", '\u{E90F}', "build"))),
             _ => ("That is all there is to it", "Things, cameras and people are in the tools at the top. F1 shows all keys.", Some(("Done", '\u{E73E}', "steps_done"))),
         };
         let bw = 640.0 * s;
@@ -158,7 +167,7 @@ impl Editor {
         }
         let skip = [r[0] + bw - 146.0 * s, r[1] + 43.0 * s, 132.0 * s, 18.0 * s];
         if now < 5 {
-            let words = if now == 1 && !drawing { "Leave it open" } else { "I know my way" };
+            let words = if now == 1 && !drawing { "Leave it open" } else { "Hide these steps" };
             g.centre(words, skip, 11.0, Weight::Regular, if g.over(skip) { t::fg(1.0) } else { t::dim(1.0) });
             if g.over(skip) && g.i.click {
                 act = Some(if now == 1 && !drawing { "steps_open" } else { "steps_done" });
@@ -177,6 +186,59 @@ impl Editor {
         self.known.steps_seen = true;
         self.known.save();
         self.wake();
+    }
+
+    // ---------------------------------------------------- older versions --
+
+    pub fn show_versions(&mut self) {
+        let list = super::project::versions(&self.c.dir);
+        self.versions = list.into_iter().take(12).filter_map(|(at, p)| {
+            let v: Value = serde_json::from_slice(&std::fs::read(p.join("map.json")).ok()?).ok()?;
+            let n = |k: &str| v.get(k).and_then(|a| a.as_array()).map_or(0, |a| a.iter().filter(|o| o.get("of").is_none()).count());
+            Some((at, p, n("roads"), n("objects")))
+        }).collect();
+        self.ask = Some(super::view::Ask::Versions);
+        self.wake();
+    }
+
+    pub fn versions_box(&mut self, g: &mut Gui) {
+        let s = g.s;
+        let n = self.versions.len();
+        let r = [(g.w - 520.0 * s) * 0.5, g.hh * 0.16, 520.0 * s, (132.0 + 32.0 * n.max(1) as f32) * s];
+        g.panel(r, 10.0);
+        let (x, w) = (r[0] + 24.0 * s, r[2] - 48.0 * s);
+        g.text("Older versions of this map", x, r[1] + 16.0 * s, 18.0, Weight::Semibold, t::fg(1.0));
+        g.wrap("Kept each time it is saved, and when changes were not wanted. Taking one is a step like any other: Ctrl+Z brings back what is here now.", x, r[1] + 44.0 * s, w, 12.0, t::label(1.0));
+        let mut y = r[1] + 82.0 * s;
+        if n == 0 {
+            g.line("There are none yet.", [x, y, w, 26.0 * s], 12.5, Weight::Regular, t::dim(1.0));
+        }
+        let mut take = None;
+        for (i, (at, _, roads, things)) in self.versions.iter().enumerate() {
+            g.line(&super::project::ago(*at), [x, y, 160.0 * s, 27.0 * s], 13.0, Weight::Semibold, t::fg(1.0));
+            g.line(&format!("{roads} road{}, {things} thing{}", if *roads == 1 { "" } else { "s" }, if *things == 1 { "" } else { "s" }), [x + 160.0 * s, y, 200.0 * s, 27.0 * s], 12.5, Weight::Regular, t::label(1.0));
+            if g.button([x + w - 90.0 * s, y, 90.0 * s, 27.0 * s], "Take it", None, false) {
+                take = Some(i);
+            }
+            y += 32.0 * s;
+        }
+        if g.button([r[0] + r[2] - 114.0 * s, r[1] + r[3] - 42.0 * s, 90.0 * s, 30.0 * s], "Close", None, false) {
+            self.ask = None;
+        }
+        if let Some(i) = take {
+            self.ask = None;
+            match super::project::load(&self.versions[i].1) {
+                Ok(st) => {
+                    self.c.stop_drawing();
+                    self.c.s = st;
+                    self.c.sel.clear();
+                    self.c.need_marks();
+                    self.c.commit("An older version");
+                    self.c.say(format!("The version from {}. Ctrl+Z goes back to the other", super::project::ago(self.versions[i].0)));
+                }
+                Err(e) => self.c.warn(format!("That version cannot be read: {e}")),
+            }
+        }
     }
 
     // ---------------------------------------------------------- the checks --

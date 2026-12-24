@@ -832,7 +832,16 @@ impl Editor {
         let drawing = self.c.drawing.is_some() || !self.c.draft.is_empty();
         // not drawing: points of roads can be taken and moved as when picking
         if !drawing && (matches!(self.t.drag, Some(Drag::Items { .. })) || (i.click && free && matches!(self.t.hover, Some(Sel::Node(..))) && !self.free_end())) {
-            return self.select(free);
+            let clicked = i.up && matches!(self.t.drag, Some(Drag::Items { moved: false, .. }));
+            self.select(free);
+            // a click that moved nothing: a road branches off at that point
+            if let (true, Some(Sel::Node(r, n))) = (clicked, self.c.sel.first().cloned()) {
+                if let Some(p) = self.c.s.road(&r).and_then(|r| r.nodes.get(n)).map(|n| n.pos) {
+                    self.c.road_click(p);
+                    self.c.say("A road branches off here: click where it goes");
+                }
+            }
+            return;
         }
         let Some(h) = self.t.at.filter(|_| free) else { return };
         let me = self.c.drawing.as_ref().map(|d| d.0.clone());
@@ -871,7 +880,15 @@ impl Editor {
             if i.double && drawing {
                 return self.finish();
             }
+            let open = self.c.drawing.as_ref().map(|d| d.0.clone());
             self.c.road_click(h.p);
+            // the loop is closed: no other road begins with the next click
+            if open.and_then(|id| self.c.s.road(&id).map(|r| r.closed)) == Some(true) {
+                let said = self.c.said.take();
+                self.c.set_tool(Tool::Select);
+                self.c.sel.clear();
+                self.c.said = said;
+            }
         }
     }
 

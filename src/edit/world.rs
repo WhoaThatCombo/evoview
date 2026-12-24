@@ -66,6 +66,11 @@ pub struct World {
     pub meshes: Vec<Arc<Mesh>>,
     junctions: Vec<Arc<Junction>>,
     pub junction_meshes: Vec<Arc<Mesh>>,
+    /// per road: where it runs over and through the land, how that looks
+    pub spans: Vec<super::spans::Spans>,
+    pub span_meshes: Vec<Arc<Mesh>>,
+    /// squares of the ground that are open: a tunnel's mouth
+    pub holes: std::collections::HashSet<(u32, u32)>,
     /// the ground as drawn: the map's with the roads laid in
     pub ground: Option<Terrain>,
     raw: Option<Terrain>,
@@ -87,6 +92,7 @@ impl World {
     pub fn new() -> World {
         World {
             joins: Vec::new(), join_keys: HashMap::new(), roads: Vec::new(), curves: Vec::new(), meshes: Vec::new(), junctions: Vec::new(), junction_meshes: Vec::new(),
+            spans: Vec::new(), span_meshes: Vec::new(), holes: Default::default(),
             ground: None, raw: None, bed: Default::default(), grid: Default::default(), base: None, guides: Vec::new(), level: 0.0, rev: 0, log: Vec::new(), log_from: 0,
         }
     }
@@ -157,7 +163,17 @@ impl World {
             }
             self.grid = Arc::new(grid);
         }
-        if !same_roads || !same_j {
+        // where roads run over and through the land: by the land as it is
+        // without them
+        let spans: Vec<super::spans::Spans> = self.roads.iter().zip(&self.curves).map(|(r, c)| s.terrain.as_ref().map_or(Default::default(), |t| super::spans::spans(r, c, t))).collect();
+        let same_spans = spans == self.spans || (spans.len() != self.spans.len() && same_roads);
+        for (i, (a, m)) in spans.iter().zip(made.iter_mut()).enumerate() {
+            if self.spans.get(i).is_some_and(|b| b != a) || (self.spans.len() != spans.len() && !a.none()) {
+                *m = None;
+            }
+        }
+        self.spans = spans;
+        if !same_roads || !same_j || !same_spans {
             self.junctions = s.junctions.to_vec();
             // what each road is joined to; a road whose joins (or the roads
             // there) are others now is drawn anew
@@ -197,10 +213,10 @@ impl World {
             self.ground = raw.as_ref().map(|t| {
                 let grid = |a: &Terrain| (a.nx, a.nz, a.cell, a.x0, a.z0);
                 let fits = was.0.as_ref().is_some_and(|o| grid(o) == grid(t));
-                self.bed = if same_roads && fits {
+                self.bed = if same_roads && same_spans && fits {
                     was.1.clone()
                 } else {
-                    let list: Vec<(Arc<Curve>, f32)> = self.curves.iter().cloned().zip(self.roads.iter().map(|r| r.shape_terrain)).collect();
+                    let list: Vec<(Arc<Curve>, f32, super::spans::Spans)> = self.curves.iter().zip(&self.roads).zip(&self.spans).map(|((c, r), s)| (c.clone(), r.shape_terrain, s.clone())).collect();
                     let mut b = terrain::bed(t, &list);
                     if fits {
                         b.settle(&was.1);
@@ -210,6 +226,21 @@ impl World {
                 self.bed.lay(t, match (&was.0, &was.2) { (Some(r), Some(g)) if fits => Some((r, &was.1, g)), _ => None })
             });
             self.raw = raw;
+            // over the tunnels, and at their mouths
+            self.holes.clear();
+            let mut meshes = Vec::with_capacity(self.curves.len());
+            let none = Arc::new(Mesh::default());
+            for (c, s) in self.curves.iter().zip(&self.spans) {
+                match self.ground.as_mut().filter(|_| !s.none()) {
+                    Some(g) => {
+                        super::spans::cover(g, c, s);
+                        super::spans::holes(g, c, s, &mut self.holes);
+                        meshes.push(Arc::new(super::spans::mesh(c, s, g)));
+                    }
+                    None => meshes.push(none.clone()),
+                }
+            }
+            self.span_meshes = meshes;
         }
         self.rev += 1;
         near.iter_mut().for_each(|n| *n = (n.0 - Vec2::splat(20.0), n.1 + Vec2::splat(20.0)));
@@ -242,7 +273,7 @@ impl World {
 
     fn road_mesh(&self, i: usize, land: Option<&Terrain>) -> Mesh {
         let j = &self.joins[i];
-        roads::mesh(&self.roads[i], &self.curves[i], &|x, z| land?.sample(x, z).map(|h| h.2), &|p| self.on_joined(i, p), j.iter().any(|j| j.ends_here))
+        roads::mesh(&self.roads[i], &self.curves[i], &|x, z| land?.sample(x, z).map(|h| h.2), &|p| self.on_joined(i, p), j.iter().any(|j| j.ends_here), self.spans.get(i).unwrap_or(&Default::default()))
     }
 
     /// How high a road joined to road `i` is at `p`, if `p` lies on one near
@@ -413,6 +444,9 @@ impl World {
             }
             for j in 0..g.nz - 1 {
                 for i in 0..g.nx - 1 {
+                    if self.holes.contains(&(i as u32, j as u32)) {
+                        continue;
+                    }
                     let a = base + (j * g.nx + i) as u32;
                     let n = g.nx as u32;
                     let s = index[&g.kind(i, j)];
@@ -434,13 +468,16 @@ impl World {
             for side in [-1.0f32, 1.0] {
                 for w in k.s.windows(2) {
                     let e = roads::edge_at(r, w[0].node, side);
-                    if (e == "barrier" || e == "wall") && !roads::open_at(&w[0], side, &|p| self.on_joined(ri, p)) {
+                    if (e == "barrier" || e == "wall") && !self.spans[ri].bored(w[0].s) && !roads::open_at(&w[0], side, &|p| self.on_joined(ri, p)) {
                         let at = |s: &roads::Sample| s.at(side * (s.width * 0.5 + roads::barrier_out(e == "wall")), 0.0);
                         let (a, b) = (at(&w[0]), at(&w[1]));
                         wall(a, b, a.y.min(b.y) - 0.3, a.y.max(b.y) + 0.9);
                     }
                 }
             }
+        }
+        for (c, s) in self.curves.iter().zip(&self.spans) {
+            super::spans::walls(c, s, &mut wall);
         }
         for (m, a) in super::things::placed(objects, lib, self) {
             let Some(a) = a.filter(|a| a.solid) else { continue };

@@ -153,6 +153,8 @@ pub enum Ask {
     /// sharing the map; a map somebody sent (share.rs)
     Share,
     Coming,
+    /// the older versions of the map
+    Versions,
     /// the first start's tour, which step (tour.rs)
     Tour(u8),
 }
@@ -213,6 +215,15 @@ pub struct Editor {
     pub auto_line: Option<Arc<super::racing::RaceLine>>,
     pub laps: super::racing::Laps,
     pub seed: u64,
+    /// the roads and the ground the lamps were gathered for
+    lamps_rev: u64,
+    /// nobody else has this map open
+    pub held_map: Option<super::project::Held>,
+    /// older versions: when, where, roads and things
+    pub versions: Vec<(u64, PathBuf, usize, usize)>,
+    /// an autosave that did not work: said once
+    unsafe_now: Arc<std::sync::Mutex<Option<String>>>,
+    told_unsafe: bool,
     /// the map is heard while it is edited; the state it was made from
     pub listen: bool,
     heard: Option<super::project::State>,
@@ -296,7 +307,7 @@ impl Editor {
         Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
             d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
-            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, listen: false, heard: None, by_hand: false, drove: (0.0, None), share: Default::default(), coming: None, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
+            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, listen: false, heard: None, lamps_rev: 0, held_map: None, versions: Vec::new(), unsafe_now: Default::default(), told_unsafe: false, by_hand: false, drove: (0.0, None), share: Default::default(), coming: None, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
             saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], prof_was: [0.0; 6], through: None,
         }
     }
@@ -381,6 +392,12 @@ impl Editor {
                 self.picture_end();
             }
         }
+        // closing the window during a drive: back to the map first, and asked
+        if self.driving && matches!(e, WindowEvent::CloseRequested) && self.c.unsaved() {
+            self.inp.keys.push(KeyCode::Escape);
+            self.ask = Some(Ask::Quit);
+            return true;
+        }
         if self.driving {
             // the drive has the keys, but for the way back
             if let WindowEvent::KeyboardInput { event, .. } = e {
@@ -396,6 +413,10 @@ impl Editor {
                 if self.c.unsaved() && self.ask != Some(Ask::Quit) {
                     self.ask = Some(Ask::Quit);
                     return true;
+                }
+                // (closed again while it was asked: kept all the same)
+                if self.c.unsaved() {
+                    super::project::put_aside(Some(&self.c.s), &self.c.dir);
                 }
                 if self.pic_due && !self.leaving {
                     self.leave();
@@ -628,7 +649,8 @@ impl Editor {
         let mut items = self.items();
         let mut sh = std::mem::take(&mut self.shadows) || moved;
         // the lamps shine as they are put down
-        let lamps = (moved || !self.lit).then(|| self.things.lamps(&self.c.s.objects, &self.c.lib));
+        let roads = std::mem::replace(&mut self.lamps_rev, self.c.world.rev) != self.c.world.rev;
+        let lamps = (moved || roads || !self.lit).then(|| self.things.lamps(&self.c.s.objects, &self.c.lib, &self.c.world));
         self.lit = true;
         self.figs.stand_in(&mut items);
         let came = self.figs.step();
@@ -886,6 +908,15 @@ impl Editor {
         self.awake = 120;
     }
 
+    /// The first road is drawn from above: from the grass one sees nothing of
+    /// where it goes.
+    pub fn first_road(&mut self) {
+        if self.c.s.roads.is_empty() && self.c.s.base_track().is_none() && self.cam.top.is_none() {
+            self.toggle_top();
+            self.cam.top = Some(650.0);
+        }
+    }
+
     pub fn toggle_top(&mut self) {
         self.look_out();
         match self.cam.top {
@@ -1014,7 +1045,7 @@ impl Editor {
                 (false, K::Enter | K::NumpadEnter) => self.finish(),
                 (false, K::Escape) => self.escape(),
                 (false, K::Digit1) => self.c.set_tool(super::Tool::Select),
-                (false, K::Digit2) => self.c.set_tool(super::Tool::Road),
+                (false, K::Digit2) => self.do_named("tool_road"),
                 (false, K::Digit3) => self.c.set_tool(super::Tool::Brush(super::terrain::Brush::Raise)),
                 _ => {}
             }
@@ -1027,7 +1058,11 @@ impl Editor {
                 self.c.say("Saved");
                 self.pic_due = true;
             }
-            Err(e) => self.c.warn(e),
+            Err(e) => {
+                // somewhere at least: beside the settings, which may be on another disk
+                let copy = self.known.rescue_dir().map(|d| d.join(format!("{}_{}", self.c.s.meta_str("id"), std::process::id()))).filter(|d| super::project::save(&self.c.s, d, false).is_ok());
+                self.c.warn(match copy { Some(d) => format!("{e}. A copy of the map as it is now is in {}", d.display()), None => e });
+            }
         }
     }
 
@@ -1164,18 +1199,35 @@ impl Editor {
     }
 
     fn autosave_due(&self) -> bool {
-        self.saved_at.elapsed().as_secs() >= 45 && !self.scripted() && self.c.unsaved() && !self.autosaved.same(&self.c.s)
+        self.saved_at.elapsed().as_secs() >= 30 && !self.scripted() && self.c.unsaved() && !self.autosaved.same(&self.c.s)
     }
 
     fn autosave(&mut self) {
+        if let Some(e) = self.unsafe_now.lock().unwrap().take().filter(|_| !self.told_unsafe) {
+            self.told_unsafe = true;
+            self.c.warn(format!("Your changes cannot be kept safe meanwhile: {e}. Save the map somewhere with room"));
+        }
         if self.inp.left || !self.autosave_due() {
+            return;
+        }
+        self.keep_safe();
+    }
+
+    /// The map as it is, beside the saved one: at any moment there may be no
+    /// other.
+    fn keep_safe(&mut self) {
+        if self.scripted() || !self.c.unsaved() || self.autosaved.same(&self.c.s) {
             return;
         }
         self.saved_at = std::time::Instant::now();
         self.autosaved = self.c.s.clone();
         // (beside the window: a big ground takes a moment to write)
         let (s, d) = (self.c.s.clone(), self.c.dir.clone());
-        std::thread::spawn(move || if let Err(e) = super::project::autosave(&s, &d) { eprintln!("edit: {e}") });
+        let (after, bad) = (super::project::saves(), self.unsafe_now.clone());
+        std::thread::spawn(move || if let Err(e) = super::project::autosave(&s, &d, after) {
+            eprintln!("edit: {e}");
+            *bad.lock().unwrap() = Some(e);
+        });
     }
 
     // ----------------------------------------------------------- driving --
@@ -1198,6 +1250,8 @@ impl Editor {
 
     /// Drives the map: as soon as its ground is ready.
     pub fn test(&mut self) {
+        // (nothing is kept while it is driven, and the physics is another program)
+        self.keep_safe();
         self.look_out();
         self.c.stop_drawing();
         self.starting = true;
@@ -1362,6 +1416,11 @@ impl Editor {
                     let (a, b) = (near(f(1), f(2), f(3)), near(f(4), f(5), f(6)));
                     self.cam.look_at(a, b);
                 }
+                // (as it is, not over the ground: into a tunnel)
+                "eye" => {
+                    self.cam.top = None;
+                    self.cam.look_at(Vec3::new(f(1), f(2), f(3)), Vec3::new(f(4), f(5), f(6)));
+                }
                 "top" => {
                     self.cam.pos = Vec3::new(f(1), 0.0, f(2));
                     self.cam.pos.y = self.c.world.probe(f(1), f(2), f32::MAX).map_or(0.0, |h| h.p.y);
@@ -1454,12 +1513,13 @@ impl Editor {
                 "check" => self.check_now(),
                 "listen" => self.listen = !self.listen,
                 "tour" => self.ask = Some(Ask::Tour(f(1) as u8)),
+                "versions" => self.show_versions(),
                 "share" => self.share(),
                 "sharetrack" => self.share_track(),
                 "packto" => self.share_project(Some(l.split_once(' ').map_or("", |x| x.1.trim()).into())),
                 "ask" => self.ask = Some(if w.get(1) == Some(&"restore") { Ask::Restore } else { Ask::Quit }),
                 "autosave" => {
-                    if let Err(e) = super::project::autosave(&self.c.s, &self.c.dir) {
+                    if let Err(e) = super::project::autosave(&self.c.s, &self.c.dir, super::project::saves()) {
                         bad = Some(e);
                     }
                 }

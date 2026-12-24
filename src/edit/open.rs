@@ -89,10 +89,21 @@ pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str
     } else { dir };
     // (map.json itself may be named)
     let dir = if dir.is_file() { dir.parent().map(|p| p.to_path_buf()).unwrap_or(dir) } else { dir };
-    let mut core = if dir.join("map.json").is_file() {
-        match project::load(&dir) {
-            Ok(s) => Core::new(dir.clone(), s),
-            Err(e) => fail(e),
+    let scripted = flag("--edit-script").is_some();
+    let lost = |e: String| -> ! {
+        if !scripted {
+            tell(&e);
+        }
+        fail(e)
+    };
+    let mut said = None;
+    let mut core = if dir.join("map.json").exists() {
+        match project::load_or_older(&dir) {
+            Ok((s, m)) => {
+                said = m;
+                Core::new(dir.clone(), s)
+            }
+            Err(e) => lost(format!("This map cannot be opened: {e}")),
         }
     } else {
         let what = flag("--edit-new").filter(|w| !w.starts_with("--")).unwrap_or_else(|| fail(format!("there is no map in {} (--edit-new new makes one)", dir.display())));
@@ -114,9 +125,14 @@ pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str
             core.world.guides = vec![Arc::new(guide(&line, closed))];
         }
     }
+    let Some(held) = project::hold(&dir) else { lost("This map is open in another editor window already. Go on there, or close that one first.".into()) };
+    if let Some(m) = said {
+        println!("edit: {m}");
+        core.warn(m);
+    }
     let mut ed = Editor::new(core);
+    ed.held_map = Some(held);
     ed.figs.pkg = Some(pkg.to_path_buf());
-    let scripted = flag("--edit-script").is_some();
     if !scripted || crate::envc::var_os("EVOVIEW_EDIT_HOME").is_some() {
         // (a script neither knows nor changes what is remembered of a person)
         ed.known = super::extras::Known::load();

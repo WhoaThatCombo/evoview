@@ -93,7 +93,7 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "start_line", name: "Start line", many: "Start lines", group: "Lines and zones", icon: '\u{E7C1}', colour: 0xffffff, shape: Shape::Line, fields: &[], about: "the lap time starts here" },
     Kind { id: "finish_line", name: "Finish line", many: "Finish lines", group: "Lines and zones", icon: '\u{E7C1}', colour: 0xe5534b, shape: Shape::Line, fields: &[], about: "only where the end is not the start: a hill climb" },
     Kind { id: "sector_line", name: "Sector line", many: "Sector lines", group: "Lines and zones", icon: '\u{E7C1}', colour: 0xe2d04a, shape: Shape::Line, fields: &[f("order", "Sector", Edit::Int(1, 9))], about: "a time in between" },
-    Kind { id: "pit_zone", name: "Pit lane", many: "Pit lanes", group: "Lines and zones", icon: '\u{E81E}', colour: 0x4aa3e2, shape: Shape::Area, fields: &[f("speed_kmh", "Speed limit", Edit::Num(20.0, 200.0, 5.0, "km/h"))], about: "the area with the pit speed limit" },
+    Kind { id: "pit_zone", name: "Pit speed zone", many: "Pit speed zones", group: "Lines and zones", icon: '\u{E81E}', colour: 0x4aa3e2, shape: Shape::Area, fields: &[f("speed_kmh", "Speed limit", Edit::Num(20.0, 200.0, 5.0, "km/h"))], about: "the area with the pit speed limit" },
     Kind { id: "drs_zone", name: "DRS zone", many: "DRS zones", group: "Lines and zones", icon: '\u{E945}', colour: 0x57b37c, shape: Shape::Lines3, fields: &[], about: "where the rear wing may open" },
     Kind { id: "tv_camera", name: "TV camera", many: "TV cameras", group: "Cameras", icon: '\u{E714}', colour: 0xe07a3a, shape: Shape::Camera, fields: &[
         f("fov_near", "View, car close", Edit::Num(3.0, 90.0, 1.0, "deg")), f("fov_far", "View, car far", Edit::Num(1.0, 90.0, 1.0, "deg")),
@@ -103,9 +103,9 @@ pub const KINDS: &[Kind] = &[
         f("asset", "What", Edit::Asset), f("scale", "Size", Edit::Num(0.1, 20.0, 0.05, "x")), f("pitch", "Tilt forward", Edit::Num(-90.0, 90.0, 1.0, "deg")),
         f("roll", "Tilt sideways", Edit::Num(-90.0, 90.0, 1.0, "deg")), SOLID], about: "one thing from the library" },
     Kind { id: "line_of_props", name: "Row of things", many: "Rows of things", group: "Things", icon: '\u{E8FD}', colour: 0x9fb4c8, shape: Shape::Path, fields: &[
-        f("asset", "What", Edit::Asset), f("spacing", "Every", Edit::Num(0.5, 200.0, 0.5, "m")), SOLID], about: "fences, guard rails, cones, lamps, trees along a line" },
+        f("asset", "What", Edit::Asset), f("spacing", "Every", Edit::Num(0.5, 200.0, 0.5, "m")), SOLID], about: "fences, guard rails, lamps, trees in a line" },
     Kind { id: "scatter", name: "Wood", many: "Woods", group: "Things", icon: '\u{EC0A}', colour: 0x6fa04a, shape: Shape::Area, fields: &[
-        f("assets", "What", Edit::Assets), f("per_100m2", "How many on 100 m2", Edit::Num(0.05, 30.0, 0.05, "")), SEED], about: "trees, bushes or rocks strewn over an area" },
+        f("assets", "What", Edit::Assets), f("per_100m2", "How dense (on 100 m2)", Edit::Num(0.05, 30.0, 0.05, "")), SEED], about: "trees, bushes or rocks over an area" },
     Kind { id: "light", name: "Light", many: "Lights", group: "Lights", icon: '\u{E793}', colour: 0xffd66b, shape: Shape::Point, fields: &[
         f("color", "Colour", Edit::Colour), f("lumens", "Brightness", Edit::Num(50.0, 200000.0, 50.0, "lm")), f("radius", "Reaches", Edit::Num(1.0, 200.0, 1.0, "m")),
         f("cone", "Cone", Edit::Num(5.0, 360.0, 5.0, "deg")), f("night_only", "Only at night", Edit::Yes)], about: "lights the ground at night" },

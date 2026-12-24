@@ -58,6 +58,8 @@ pub enum Key {
     Tile(usize),
     Road(usize),
     Junction(usize),
+    /// a road's bridges and tunnels
+    Span(usize),
     Sea,
     /// the land beyond the map's edge
     Beyond,
@@ -258,12 +260,16 @@ impl Scene {
         for (i, m) in w.junction_meshes.iter().enumerate() {
             any |= self.mesh_chunk(device, Key::Junction(i), Arc::as_ptr(m) as usize, m);
         }
-        let (nr, nj) = (w.meshes.len(), w.junction_meshes.len());
+        for (i, m) in w.span_meshes.iter().enumerate() {
+            any |= self.mesh_chunk(device, Key::Span(i), Arc::as_ptr(m) as usize, m);
+        }
+        let (nr, nj, ns) = (w.meshes.len(), w.junction_meshes.len(), w.span_meshes.len());
         let tiles = w.ground.as_ref().map_or(0, |g| g.tiles.len());
         let n0 = self.chunks.len();
         self.chunks.retain(|k, _| match k {
             Key::Road(i) => *i < nr,
             Key::Junction(i) => *i < nj,
+            Key::Span(i) => *i < ns,
             Key::Tile(i) => *i < tiles,
             Key::Sea => sea.is_some(),
             Key::Beyond => tiles > 0,
@@ -296,15 +302,18 @@ impl Scene {
                     if tx * TILE + 1 >= g.nx || tz * TILE + 1 >= g.nz {
                         continue;
                     }
-                    let from = tile_from(g, tx, tz);
+                    let open = open_in(w, tx, tz);
+                    let from = tile_from(g, tx, tz) ^ open.iter().fold(0usize, |a, h| a.rotate_left(5).wrapping_mul(0x100_0193) ^ (h.0 as usize * 131 + h.1 as usize + 7));
                     let k = Key::Tile(tz * g.tx + tx);
                     if self.chunks.get(&k).is_some_and(|c| c.from == from) {
                         continue;
                     }
                     // (a brush next door changes it only if it came to the edge)
                     let now = (Arc::as_ptr(&g.tiles[tz * g.tx + tx]) as usize, rim(g, tx, tz));
-                    if self.rims.insert(tz * g.tx + tx, now) == Some(now) {
-                        if let Some(c) = self.chunks.get_mut(&k) {
+                    let as_it_was = self.rims.insert(tz * g.tx + tx, now) == Some(now);
+                    // (nor with an opening in it, now or before)
+                    if as_it_was && open.is_empty() {
+                        if let Some(c) = self.chunks.get_mut(&k).filter(|c| c.i.is_none()) {
                             c.from = from;
                             continue;
                         }
@@ -340,6 +349,14 @@ impl Scene {
                         continue;
                     }
                     let (lo, hi) = m.bounds();
+                    let open = open_in(w, tx, tz);
+                    if !open.is_empty() {
+                        // (a mouth in it: triangles of its own)
+                        let i = tile_indices_but(&open);
+                        self.chunks.insert(k, Chunk { from, v: buf(device, "edit ground", bytemuck::cast_slice(&m.v), wgpu::BufferUsages::VERTEX), i: Some((buf(device, "edit ground", bytemuck::cast_slice(&i), wgpu::BufferUsages::INDEX), i.len() as u32)), lo, hi });
+                        any = true;
+                        continue;
+                    }
                     // (a tile is always as long: a brush writes into the one there)
                     if let (Some(c), Some(q)) = (self.chunks.get_mut(&k).filter(|c| c.i.is_none()), self.queue.as_ref()) {
                         q.write_buffer(&c.v, 0, bytemuck::cast_slice(&m.v));
@@ -352,7 +369,7 @@ impl Scene {
             }
         }
         if any {
-            self.held = (w.ground.as_ref().map(|g| g.tiles.clone()), w.meshes.clone(), w.junction_meshes.clone());
+            self.held = (w.ground.as_ref().map(|g| g.tiles.clone()), w.meshes.iter().chain(&w.span_meshes).cloned().collect(), w.junction_meshes.clone());
         }
         any
     }
@@ -427,7 +444,7 @@ impl Scene {
         // then roads and ground, the near ones first: what lies behind
         // something is not lit for nothing
         pass.set_vertex_buffer(1, self.one.slice(..));
-        let mut order: Vec<(f32, &Key, &Chunk)> = self.chunks.iter().map(|(k, c)| (self.eye.clamp(c.lo, c.hi).distance(self.eye) + match k { Key::Road(_) | Key::Junction(_) => 0.0, Key::Sea | Key::Beyond => 1.0e6, _ => 40.0 }, k, c)).collect();
+        let mut order: Vec<(f32, &Key, &Chunk)> = self.chunks.iter().map(|(k, c)| (self.eye.clamp(c.lo, c.hi).distance(self.eye) + match k { Key::Road(_) | Key::Junction(_) | Key::Span(_) => 0.0, Key::Sea | Key::Beyond => 1.0e6, _ => 40.0 }, k, c)).collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (_, k, c) in order {
             let near = self.eye.clamp(c.lo, c.hi).distance(self.eye);
@@ -651,6 +668,41 @@ fn tile_mesh(g: &Terrain, tx: usize, tz: usize) -> Mesh {
         point(TILE, k, down);
     }
     m
+}
+
+/// The open squares of a tile and of the squares round it, counted from its
+/// corner.
+fn open_in(w: &super::world::World, tx: usize, tz: usize) -> Vec<(i32, i32)> {
+    if w.holes.is_empty() {
+        return Vec::new();
+    }
+    let (i0, j0) = ((tx * TILE) as i32, (tz * TILE) as i32);
+    let near = -1..TILE as i32 + 1;
+    let mut v: Vec<(i32, i32)> = w.holes.iter().map(|h| (h.0 as i32 - i0, h.1 as i32 - j0)).filter(|h| near.contains(&h.0) && near.contains(&h.1)).collect();
+    v.sort_unstable();
+    v
+}
+
+/// The triangles of a tile without some of its squares.
+fn tile_indices_but(open: &[(i32, i32)]) -> Vec<u32> {
+    let all = tile_indices(1);
+    let squares = TILE * TILE * 6;
+    let mut v = Vec::with_capacity(all.len());
+    for (k, t) in all[..squares].chunks_exact(6).enumerate() {
+        if open.binary_search(&((k % TILE) as i32, (k / TILE) as i32)).is_err() {
+            v.extend(t);
+        }
+    }
+    // (nor the skirt beside one, on whichever side of the edge it is)
+    let is = |i: i32, j: i32| open.binary_search(&(i, j)).is_ok();
+    for (n, t) in all[squares..].chunks_exact(6).enumerate() {
+        let (edge, k, along) = (if n < 2 * TILE { 0 } else { TILE as i32 }, (n / 2 % TILE) as i32, n % 2 == 0);
+        let hidden = if along { is(k, edge) || is(k, edge - 1) } else { is(edge, k) || is(edge - 1, k) };
+        if !hidden {
+            v.extend(t);
+        }
+    }
+    v
 }
 
 /// The triangles of a tile taking every `s`-th point.
