@@ -151,6 +151,7 @@ editor draws; the project names assets by id. A map maker can add their own
 | `EVOVIEW_MAP_BUILDER` | the builder: Build runs `<it> map build <project> <out>`, and its library is what can be put down |
 | `EVOVIEW_MAP_OUT` | `<out>`; else `build` in the project |
 | `EVOVIEW_MAP_PROJECTS` | the folder for maps opened from an .acemap by `--edit <file.acemap>`; else `evoview maps` beside the file |
+| `EVOVIEW_MAP_TRACKS` | the folder of the installed tracks: a map opened from an .acemap takes none of their ids |
 | `EVOVIEW_ACECM` | ACECM's address for the editor, `http://127.0.0.1:<port>/<path>`: see below |
 | `EVOVIEW_MAP_LIBRARY` | a library.json to use instead of the builder's |
 
@@ -211,11 +212,11 @@ files and anything of the game's stay out; paths of the PC it was made on are
 cut to the file's name (in the map, in obj, mtl, gltf and glb), and pictures
 lose what a camera or a program wrote beside them.
 
-It opens when it is dropped on the editor's window (as a new map beside the one
+It opens when it is dropped on ACECM's window or on the editor's (as a new map beside the one
 that is open; the editor starts again with it), or with
 `--edit <file.acemap>`, which is what a double click should run. Only those
 names are unpacked, into a new folder, and it has to be a map that can be read.
-Its `id` becomes the folder's name, so that it never takes the place of another
+It gets an `id` no map there and no installed track has, so that it never takes the place of another
 map in the game; `packed` in map.json says which file it came from, and the
 same file opens the same folder again.
 

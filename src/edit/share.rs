@@ -67,7 +67,7 @@ impl Editor {
         self.share.job = Some(std::thread::spawn(move || {
             let to = match to { Some(t) => t, None => super::bring::save_as(&name, packed::EXT)? };
             Some(std::fs::write(&to, &b).map_err(|e| format!("The file could not be written: {e}")).map(|_| {
-                let mut m = format!("The map is packed ({}). Dropped on the editor's window it opens there.", if b.len() < 1_000_000 { format!("{} KB", b.len().div_ceil(1000)) } else { format!("{:.1} MB", b.len() as f32 / 1e6) });
+                let mut m = format!("The map is packed ({}). Dropped on the editor's window, or on ACECM's, it opens.", if b.len() < 1_000_000 { format!("{} KB", b.len().div_ceil(1000)) } else { format!("{:.1} MB", b.len() as f32 / 1e6) });
                 if !left.is_empty() {
                     m += &format!(" Left out, as they are no shapes or pictures: {}.", left.join(", "));
                 }
