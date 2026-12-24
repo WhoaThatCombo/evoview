@@ -34,8 +34,33 @@ pub struct Hit {
     pub on: On,
 }
 
+/// A road joined to one: which, where, and whether the one asked for ends there.
+#[derive(Clone, Copy, Debug)]
+struct Join {
+    road: usize,
+    at: Vec3,
+    ends_here: bool,
+}
+
+fn joined(i: usize, roads: &[Arc<Road>], js: &[Arc<Junction>]) -> Vec<Join> {
+    let mut out = Vec::new();
+    for j in js {
+        let Some(me) = j.ends.iter().find(|e| e.0 == roads[i].id) else { continue };
+        for e in j.ends.iter().filter(|e| e.0 != roads[i].id) {
+            if let Some(road) = roads.iter().position(|r| r.id == e.0) {
+                // (one ends on the other: the one that ends gives way)
+                let gives = super::ops::node_no(&me.1).is_none() && super::ops::node_no(&e.1).is_some();
+                out.push(Join { road, at: j.pos, ends_here: gives });
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct World {
+    joins: Vec<Vec<Join>>,
+    join_keys: HashMap<usize, Vec<(usize, Vec3, bool, usize)>>,
     roads: Vec<Arc<Road>>,
     pub curves: Vec<Arc<Curve>>,
     pub meshes: Vec<Arc<Mesh>>,
@@ -44,6 +69,7 @@ pub struct World {
     /// the ground as drawn: the map's with the roads laid in
     pub ground: Option<Terrain>,
     raw: Option<Terrain>,
+    bed: terrain::Bed,
     grid: Arc<HashMap<(i32, i32), Vec<(u32, u32)>>>,
     pub base: Option<Arc<Ground>>,
     /// the way round the track the map is based on
@@ -57,8 +83,8 @@ pub struct World {
 impl World {
     pub fn new() -> World {
         World {
-            roads: Vec::new(), curves: Vec::new(), meshes: Vec::new(), junctions: Vec::new(), junction_meshes: Vec::new(),
-            ground: None, raw: None, grid: Default::default(), base: None, guides: Vec::new(), level: 0.0, rev: 0,
+            joins: Vec::new(), join_keys: HashMap::new(), roads: Vec::new(), curves: Vec::new(), meshes: Vec::new(), junctions: Vec::new(), junction_meshes: Vec::new(),
+            ground: None, raw: None, bed: Default::default(), grid: Default::default(), base: None, guides: Vec::new(), level: 0.0, rev: 0,
         }
     }
 
@@ -74,6 +100,7 @@ impl World {
         if same_roads && same_j && same_t {
             return false;
         }
+        let mut made: Vec<Option<Arc<Mesh>>> = self.meshes.iter().cloned().map(Some).collect();
         if !same_roads {
             let old: HashMap<*const Road, usize> = self.roads.iter().enumerate().map(|(i, r)| (Arc::as_ptr(r), i)).collect();
             let (mut c, mut m) = (Vec::new(), Vec::new());
@@ -81,16 +108,15 @@ impl World {
                 match old.get(&Arc::as_ptr(r)) {
                     Some(&i) => {
                         c.push(self.curves[i].clone());
-                        m.push(self.meshes[i].clone());
+                        m.push(Some(self.meshes[i].clone()));
                     }
                     None => {
-                        let k = Curve::new(r);
-                        m.push(Arc::new(roads::mesh(r, &k)));
-                        c.push(Arc::new(k));
+                        m.push(None);
+                        c.push(Arc::new(Curve::new(r)));
                     }
                 }
             }
-            (self.curves, self.meshes, self.roads) = (c, m, s.roads.to_vec());
+            (self.curves, made, self.roads) = (c, m, s.roads.to_vec());
             let mut grid: HashMap<(i32, i32), Vec<(u32, u32)>> = HashMap::new();
             for (ri, c) in self.curves.iter().enumerate() {
                 for i in 0..c.s.len().saturating_sub(1) {
@@ -108,27 +134,75 @@ impl World {
         }
         if !same_roads || !same_j {
             self.junctions = s.junctions.to_vec();
+            // what each road is joined to; a road whose joins (or the roads
+            // there) are others now is drawn anew
+            let joins: Vec<Vec<Join>> = (0..self.roads.len()).map(|i| joined(i, &self.roads, &self.junctions)).collect();
+            for (i, j) in joins.iter().enumerate() {
+                let now: Vec<(usize, Vec3, bool, usize)> = j.iter().map(|j| (Arc::as_ptr(&self.curves[j.road]) as usize, j.at, j.ends_here, j.road)).collect();
+                let was = self.join_keys.get(&(Arc::as_ptr(&self.roads[i]) as usize));
+                if was != Some(&now) && !(was.is_none() && now.is_empty()) {
+                    made[i] = None;
+                }
+            }
+            self.join_keys = joins.iter().enumerate().map(|(i, j)| (Arc::as_ptr(&self.roads[i]) as usize, j.iter().map(|j| (Arc::as_ptr(&self.curves[j.road]) as usize, j.at, j.ends_here, j.road)).collect())).collect();
+            self.joins = joins;
+            self.meshes = (0..self.roads.len()).map(|i| made[i].take().unwrap_or_else(|| Arc::new(self.road_mesh(i, s.terrain.as_ref())))).collect();
             self.junction_meshes = self.junctions.iter().map(|j| Arc::new(roads::junction_mesh(j, &self.roads, &self.curves))).collect();
         }
-        if !same_roads || !same_t {
-            self.raw = s.terrain.clone();
-            let list: Vec<(Arc<Curve>, f32)> = self.curves.iter().cloned().zip(self.roads.iter().map(|r| r.shape_terrain)).collect();
-            let new = self.raw.as_ref().map(|t| terrain::shaped(t, &list));
-            // a tile that came out the same stays the same one
-            self.ground = match (new, &self.ground) {
-                (Some(mut n), Some(o)) if n.tiles.len() == o.tiles.len() => {
-                    for (a, b) in Arc::make_mut(&mut n.tiles).iter_mut().zip(o.tiles.iter()) {
-                        if !Arc::ptr_eq(a, b) && **a == **b {
-                            *a = b.clone();
-                        }
+        // where the paint changed, the strips beside the roads there go with it
+        if let (true, false, Some(old), Some(new)) = (same_roads, same_t, &self.raw, &s.terrain) {
+            if old.tiles.len() == new.tiles.len() && old.nx == new.nx {
+                let side = terrain::TILE as f32 * new.cell;
+                let gone: std::collections::HashSet<(i32, i32)> = old.tiles.iter().zip(new.tiles.iter()).enumerate()
+                    .filter(|(_, (a, b))| !Arc::ptr_eq(a, b) && a.paint != b.paint).map(|(i, _)| ((i % new.tx) as i32, (i / new.tx) as i32)).collect();
+                let mut redo = Vec::new();
+                for (i, c) in self.curves.iter().enumerate().filter(|_| !gone.is_empty()) {
+                    if c.s.iter().step_by(4).any(|s| gone.contains(&(((s.pos.x - new.x0) / side) as i32, ((s.pos.z - new.z0) / side) as i32))) {
+                        redo.push(i);
                     }
-                    Some(n)
                 }
-                (n, _) => n,
-            };
+                for i in redo {
+                    self.meshes[i] = Arc::new(self.road_mesh(i, s.terrain.as_ref()));
+                }
+            }
+        }
+        if !same_roads || !same_t {
+            let was = (self.raw.take(), std::mem::take(&mut self.bed), self.ground.take());
+            let raw = s.terrain.clone();
+            self.ground = raw.as_ref().map(|t| {
+                let grid = |a: &Terrain| (a.nx, a.nz, a.cell, a.x0, a.z0);
+                let fits = was.0.as_ref().is_some_and(|o| grid(o) == grid(t));
+                self.bed = if same_roads && fits {
+                    was.1.clone()
+                } else {
+                    let list: Vec<(Arc<Curve>, f32)> = self.curves.iter().cloned().zip(self.roads.iter().map(|r| r.shape_terrain)).collect();
+                    let mut b = terrain::bed(t, &list);
+                    if fits {
+                        b.settle(&was.1);
+                    }
+                    b
+                };
+                self.bed.lay(t, match (&was.0, &was.2) { (Some(r), Some(g)) if fits => Some((r, &was.1, g)), _ => None })
+            });
+            self.raw = raw;
         }
         self.rev += 1;
         true
+    }
+
+    fn road_mesh(&self, i: usize, land: Option<&Terrain>) -> Mesh {
+        let j = &self.joins[i];
+        roads::mesh(&self.roads[i], &self.curves[i], &|x, z| land?.sample(x, z).map(|h| h.2), &|p| self.on_joined(i, p), j.iter().any(|j| j.ends_here))
+    }
+
+    /// Whether `p` lies on a road joined to road `i`, near where they join.
+    fn on_joined(&self, i: usize, p: Vec3) -> bool {
+        self.joins[i].iter().any(|j| {
+            super::ops::flat(j.at, p) < 90.0 && self.curves[j.road].nearest(p).is_some_and(|(k, u, side)| {
+                let s = self.curves[j.road].lerp(k, u);
+                side.abs() < s.width * 0.5 && super::ops::flat(s.pos, p) < s.width * 0.5 + 0.1 && (s.pos.y - p.y).abs() < 2.5
+            })
+        })
     }
 
     /// The road surface at a spot, no higher than `top`.
@@ -257,7 +331,7 @@ impl World {
             (mat::GRASS, "GRASS", 3, 0.6, 0.0, 1.0), (1, "GRASS", 3, 0.6, 0.0, 1.0), (mat::DIRT, "DIRT", 4, 0.72, 0.0, 1.0),
             (mat::GRAVEL, "GRAVEL", 4, 0.66, 0.05, 1.0), (mat::SAND, "SAND", 4, 0.55, 0.1, 1.0), (5, "ROCK", 0, 0.8, 0.0, 0.2),
             (mat::ASPHALT, "ROAD", 0, 1.0, 0.0, 0.0), (mat::CONCRETE, "CONCRETE", 0, 0.98, 0.0, 0.0), (8, "FOREST", 3, 0.6, 0.0, 1.0),
-            (mat::KERB, "KERB", 2, 0.95, 0.0, 0.0), (mat::PAVING, "CONCRETE", 0, 0.98, 0.0, 0.0), (mat::COBBLES, "COBBLES", 0, 0.92, 0.0, 0.0),
+            (mat::GROUND, "GRASS", 3, 0.6, 0.0, 1.0), (mat::KERB, "KERB", 2, 0.95, 0.0, 0.0), (mat::PAVING, "CONCRETE", 0, 0.98, 0.0, 0.0), (mat::COBBLES, "COBBLES", 0, 0.92, 0.0, 0.0),
         ] {
             let id = format!("MAP_{id}");
             let i = c.surfaces.iter().position(|s| *s == id).unwrap_or_else(|| {
@@ -306,11 +380,11 @@ impl World {
             c.wall_surf.push(u16::MAX);
         };
         // the rails beside the roads
-        for (r, k) in self.roads.iter().zip(&self.curves) {
+        for (ri, (r, k)) in self.roads.iter().zip(&self.curves).enumerate() {
             for side in [-1.0f32, 1.0] {
                 for w in k.s.windows(2) {
                     let e = roads::edge_at(r, w[0].node, side);
-                    if e == "barrier" || e == "wall" {
+                    if (e == "barrier" || e == "wall") && !roads::open_at(&w[0], side, &|p| self.on_joined(ri, p)) {
                         let at = |s: &roads::Sample| s.at(side * (s.width * 0.5 + roads::barrier_out(e == "wall")), 0.0);
                         let (a, b) = (at(&w[0]), at(&w[1]));
                         wall(a, b, a.y.min(b.y) - 0.3, a.y.max(b.y) + 0.9);
@@ -320,14 +394,13 @@ impl World {
         }
         for (m, a) in super::things::placed(objects, lib, self) {
             let Some(a) = a.filter(|a| a.solid) else { continue };
-            // a tree is hit at its trunk
-            let (lo, hi) = (a.lo, a.hi);
-            let (lo, hi) = if a.wild && a.size.y > 3.0 { (Vec3::new(-0.25, 0.0, -0.25), Vec3::new(0.25, 3.0, 0.25)) } else { (lo, hi) };
             let y = m.transform_point3(Vec3::ZERO).y;
             let s = m.y_axis.truncate().length();
-            let p = [(lo.x, lo.z), (hi.x, lo.z), (hi.x, hi.z), (lo.x, hi.z)].map(|(x, z)| m.transform_point3(Vec3::new(x, 0.0, z)));
-            for k in 0..4 {
-                wall(p[k], p[(k + 1) % 4], y + lo.y * s, y + hi.y * s);
+            for (lo, hi) in &a.hits {
+                let p = [(lo.x, lo.z), (hi.x, lo.z), (hi.x, hi.z), (lo.x, hi.z)].map(|(x, z)| m.transform_point3(Vec3::new(x, 0.0, z)));
+                for k in 0..4 {
+                    wall(p[k], p[(k + 1) % 4], y + lo.y * s, y + hi.y * s);
+                }
             }
         }
         (c, defs)
@@ -368,6 +441,36 @@ mod tests {
         assert!(r.p.distance(Vec3::new(1.0, 5.0, 3.0)) < 0.1, "{:?}", r.p);
         assert!(w.along(Vec3::new(3.0, 5.0, 0.0), 10.0).unwrap().fwd.z > 0.99);
         assert!(w.ray(Vec3::Y * 50.0, Vec3::Y).is_none());
+    }
+
+    #[test]
+    fn only_what_changed_is_made_again() {
+        let mut c = super::super::templates::make("touge", super::super::project::tmp("inc"), "inc", "inc").unwrap();
+        let n = c.world.ground.as_ref().unwrap().tiles.len();
+        let changed = |a: &Terrain, b: &Terrain| a.tiles.iter().zip(b.tiles.iter()).filter(|(a, b)| !Arc::ptr_eq(a, b)).count();
+        // a small brush far from the road, one on it, a point of the road moved
+        for (what, most, f) in [
+            ("brush", 4, &(|c: &mut super::super::Core| { let _ = super::super::script::run(c, "opt radius 12"); let _ = super::super::script::run(c, "brush raise 800 0 0.1"); }) as &dyn Fn(&mut super::super::Core)),
+            ("node", n / 3, &|c| { c.sel = vec![super::super::Sel::Node("r1".into(), 12)]; c.move_by(Vec3::new(3.0, 0.0, 2.0), true); }),
+        ] {
+            let was = c.world.ground.clone().unwrap();
+            let t0 = std::time::Instant::now();
+            f(&mut c);
+            let t = t0.elapsed();
+            let k = changed(&was, c.world.ground.as_ref().unwrap());
+            println!("{what}: {k} of {n} tiles in {t:.1?}");
+            assert!(k > 0 && k <= most, "{what}: {k} of {n} tiles");
+        }
+        // and it is what making all of it would give
+        let mut w = World::new();
+        w.sync(&c.s);
+        let (a, b) = (w.ground.unwrap(), c.world.ground.clone().unwrap());
+        for j in (0..a.nz).step_by(3) {
+            for i in (0..a.nx).step_by(3) {
+                assert!((a.h(i, j) - b.h(i, j)).abs() < 0.01, "{i} {j}: {} {}", a.h(i, j), b.h(i, j));
+            }
+        }
+        std::fs::remove_dir_all(&c.dir).unwrap();
     }
 
     #[test]

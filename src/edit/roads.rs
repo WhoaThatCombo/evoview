@@ -17,6 +17,8 @@ pub struct Sample {
     pub right: Vec3,
     pub width: f32,
     pub bank: f32,
+    /// 1 / radius, positive in a left bend
+    pub curv: f32,
     /// metres from the start
     pub s: f32,
     /// the node this lies after, and how far on to the next (0..1)
@@ -53,6 +55,7 @@ impl Curve {
             right: -Vec3::from(s.left),
             width: s.half * 2.0,
             bank: s.bank.to_degrees(),
+            curv: s.curv,
             s: s.s,
             node: (s.node as usize).min(nodes.len().saturating_sub(1)),
             u: s.node.fract(),
@@ -210,11 +213,51 @@ pub fn is_race(r: &Road) -> bool {
     r.markings == "race" || r.preset.contains("race") || r.preset.contains("circuit")
 }
 
-/// The bends of a race track, where kerbs lie.
-const KERB_BEND: f32 = 140.0;
+/// Bends of a race track tighter than this have kerbs.
+const KERB_BEND: f32 = 190.0;
 
-/// What is drawn of a road.
-pub fn mesh(r: &Road, c: &Curve) -> Mesh {
+/// Where a race track's kerbs lie, [left, right] a sample: inside every bend
+/// and outside its exit, as the builder lays them (its roadmesh.rs).
+fn kerbs(r: &Road, c: &Curve) -> Vec<[bool; 2]> {
+    let n = c.s.len();
+    let mut want = vec![[false; 2]; n];
+    if !is_race(r) {
+        return want;
+    }
+    let bent = |s: &Sample| s.curv.abs() > 1.0 / KERB_BEND;
+    let mut i = 0;
+    while i < n {
+        if !bent(&c.s[i]) {
+            i += 1;
+            continue;
+        }
+        let left = c.s[i].curv > 0.0;
+        let mut j = i;
+        while j + 1 < n && bent(&c.s[j + 1]) && (c.s[j + 1].curv > 0.0) == left {
+            j += 1;
+        }
+        let long = c.s[j].s - c.s[i].s;
+        if long > 14.0 {
+            let (a, b) = (c.s[i].s + long * 0.18, c.s[j].s - long * 0.12);
+            (i..=j).filter(|k| c.s[*k].s >= a && c.s[*k].s <= b).for_each(|k| want[k][!left as usize] = true);
+            let (a, b) = (c.s[j].s - long.min(60.0) * 0.12, c.s[j].s + (long * 0.5).clamp(14.0, 34.0));
+            for k in 0..n {
+                let s = c.s[k].s;
+                if (s >= a && s <= b) || (c.closed && s + c.len >= a && s + c.len <= b) {
+                    want[k][left as usize] = true;
+                }
+            }
+        }
+        i = j + 1;
+    }
+    want
+}
+
+/// What is drawn of a road. `ground`: the kind of the ground at a spot, which
+/// the strip beside the road is made of (None: grass). `over`: whether a spot
+/// lies on a road joined to this one: no rail, kerb or strip stands there.
+/// `under`: the road ends on another one, and lies just under it there.
+pub fn mesh(r: &Road, c: &Curve, ground: &dyn Fn(f32, f32) -> Option<u8>, over: &dyn Fn(Vec3) -> bool, under: bool) -> Mesh {
     let mut m = Mesh::default();
     if c.s.len() < 2 {
         return m;
@@ -235,7 +278,8 @@ pub fn mesh(r: &Road, c: &Curve) -> Mesh {
         let n = (nrm(s) - s.fwd * slope).normalize();
         let h = s.width * 0.5;
         for side in [-h, 0.0, h] {
-            m.push(s.at(side, 0.0), n, [1.0; 3], sm, [side, s.s], [h, mk + lanes * 0.01]);
+            let at = s.at(side, 0.0);
+            m.push(if under && over(at) { at - Vec3::Y * 0.035 } else { at }, n, [1.0; 3], sm, [side, s.s], [h, mk + lanes * 0.01]);
         }
         if i > 0 {
             let b = base + (i as u32 - 1) * 3;
@@ -246,12 +290,14 @@ pub fn mesh(r: &Road, c: &Curve) -> Mesh {
         }
     }
     // the sides, a run at a time of one kind
-    let race = is_race(r);
-    let bend: Vec<bool> = (0..c.s.len()).map(|i| race && c.radius(i) < KERB_BEND).collect();
+    let bend = kerbs(r, c);
     for side in [-1.0f32, 1.0] {
         let what = |i: usize| {
+            if open_at(&c.s[i], side, over) {
+                return "open".to_string();
+            }
             let e = edge_at(r, c.s[i].node, side);
-            if bend[i] && e == "grass" { "kerb".to_string() } else { e.to_string() }
+            if bend[i][(side > 0.0) as usize] && !matches!(e, "barrier" | "wall" | "pavement") { "kerb".to_string() } else { e.to_string() }
         };
         let mut i = 0;
         while i + 1 < c.s.len() {
@@ -261,6 +307,10 @@ pub fn mesh(r: &Road, c: &Curve) -> Mesh {
                 j += 1;
             }
             let run = &c.s[i..=j];
+            if e == "open" {
+                i = j;
+                continue;
+            }
             let pts = rim(&e, &r.surface);
             for w in pts.windows(2) {
                 let (a, b) = (w[0], w[1]);
@@ -269,8 +319,17 @@ pub fn mesh(r: &Road, c: &Curve) -> Mesh {
                 for s in run {
                     let h = s.width * 0.5;
                     let n = (Vec3::Y * d.x - s.right * side * d.y).normalize();
+                    // (one kind across the strip: that where the ground begins)
+                    let kind = (a.2 == mat::GRASS).then(|| { let q = s.at(side * (h + pts[pts.len() - 1].0 + 1.0), 0.0); ground(q.x, q.z) }).flatten();
                     for p in [a, b] {
-                        m.push(s.at(side * (h + p.0), p.1), n, p.3, a.2, [side * p.0, s.s], [h, 0.0]);
+                        let at = s.at(side * (h + p.0), p.1);
+                        match kind {
+                            Some(k) => {
+                                let (col, grass) = super::gpu::ground_colour(k);
+                                m.push(at, n, col, mat::GROUND, [grass, 0.0], [0.0; 2]);
+                            }
+                            None => { m.push(at, n, p.3, a.2, [side * p.0, s.s], [h, 0.0]); }
+                        }
                     }
                 }
                 for k in 0..run.len() as u32 - 1 {
@@ -285,6 +344,11 @@ pub fn mesh(r: &Road, c: &Curve) -> Mesh {
         }
     }
     m
+}
+
+/// Whether another road runs in or out over this side here.
+pub fn open_at(s: &Sample, side: f32, over: &dyn Fn(Vec3) -> bool) -> bool {
+    over(s.at(side * (s.width * 0.5 + 0.7), 0.0))
 }
 
 /// Where a guard rail or a wall beside the road stands (from its edge).
@@ -364,6 +428,11 @@ pub fn junction_mesh(j: &Junction, roads: &[Arc<Road>], curves: &[Arc<Curve>]) -
         arms.push((out.x.atan2(out.z), [l, r]));
     }
     if arms.len() < 2 {
+        return m;
+    }
+    // one that slides into another needs no open space between them
+    let slides = (0..arms.len()).any(|i| (0..i).any(|j| { let d = (arms[i].0 - arms[j].0).rem_euclid(std::f32::consts::TAU); d.min(std::f32::consts::TAU - d) < 0.65 }));
+    if slides {
         return m;
     }
     arms.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -452,7 +521,7 @@ mod tests {
     #[test]
     fn faces_look_up() {
         let r = road(&[(0.0, 0.0), (0.0, 50.0), (40.0, 90.0)], false);
-        let m = mesh(&r, &Curve::new(&r));
+        let m = mesh(&r, &Curve::new(&r), &|_, _| None, &|_| false, false);
         let mut n = 0;
         for t in m.i.chunks_exact(3) {
             let p = |i: usize| Vec3::from(m.v[t[i] as usize].p);

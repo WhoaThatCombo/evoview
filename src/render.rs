@@ -2224,7 +2224,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let event_loop = EventLoop::new().unwrap();
     let mut wb = WindowBuilder::new()
         .with_title(opts.title.clone())
-        .with_inner_size(winit::dpi::LogicalSize::new(1400, 850));
+        .with_inner_size(winit::dpi::LogicalSize::new(1400, 850))
+        .with_maximized(opts.edit.is_some() && opts.bench.is_none());
     if opts.bench.is_some() {
         // the bench renders offscreen at its own size; the window is a stub
         wb = wb.with_inner_size(winit::dpi::PhysicalSize::new(480, 270));
@@ -5872,6 +5873,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                             if f.drive {
                                 (follow, hud_off) = (crate::camera::Follow::Chase, false);
+                                opts.line_driver = f.line.map(crate::trackdrive::LineDriver::new);
                             }
                             if f.shadows {
                                 (shadow_drawn, mid_drawn, shadow_cache_vp) = (None, None, None);

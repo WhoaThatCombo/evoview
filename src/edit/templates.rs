@@ -69,11 +69,14 @@ fn set_layout(c: &mut Core, road: &str, closed: bool) {
     c.s.set_meta("layout", json!({"id": "main", "closed": closed, "racing_line": road}));
 }
 
-/// A thing beside a road at `s` metres: `side` to the right of its middle.
-fn beside(c: &mut Core, road: &str, s: f32, side: f32, asset: &str, turn: f32) {
+/// A thing beside a road at `s` metres, its front `out` metres from the
+/// road's edge (negative: on the left; 0: over the middle), looking at it.
+fn beside(c: &mut Core, road: &str, s: f32, out: f32, asset: &str, turn: f32) {
     let i = c.s.roads.iter().position(|r| r.id == road).unwrap();
     let Some(q) = c.world.curves[i].at(s) else { return };
     let was = std::mem::replace(&mut c.opts.asset, asset.into());
+    let front = c.lib.get(asset).map_or(0.0, |(_, a)| if a.chain { a.hi.x } else { a.hi.z });
+    let side = if out == 0.0 { 0.0 } else { out.signum() * (q.width * 0.5 + out.abs() + front) };
     let p = c.world.drop(q.at(side, 0.0));
     let yaw = yaw_of(q.right * if side > 0.0 { -1.0 } else { 1.0 }) + turn;
     c.place("prop", p, Some(yaw), 0.0);
@@ -171,14 +174,14 @@ fn circuit(dir: PathBuf, mut s: State) -> Core {
     zone.extend((0..=9).rev().map(|i| pk.at(45.0 + i as f32 * (pk.len - 90.0) / 9.0).unwrap().at(-5.5, 0.0)));
     c.place_points("pit_zone", &zone);
     for i in 0..13 {
-        beside(&mut c, &pit, 64.0 + i as f32 * 9.0, -12.0, "garage", 0.0);
+        beside(&mut c, &pit, 64.0 + i as f32 * 9.0, -3.0, "garage", 0.0);
     }
     for i in 0..3 {
-        beside(&mut c, &main, 10.0 + i as f32 * 26.0, 24.0, "grandstand", 0.0);
+        beside(&mut c, &main, 10.0 + i as f32 * 26.0, 9.0, "grandstand", 0.0);
     }
     beside(&mut c, &main, 61.0, 0.0, "start_gantry", 90.0);
     for (s, a) in [(240.0, "board_100"), (290.0, "board_50")] {
-        beside(&mut c, &main, s, 10.0, a, 0.0);
+        beside(&mut c, &main, s, 3.0, a, 90.0);
     }
     cameras(&mut c, &main, 230.0);
     for (x, z, r, p) in [(-150.0, -90.0, 95.0, 0.9), (200.0, -210.0, 55.0, 0.8), (430.0, 60.0, 85.0, 1.1), (60.0, 180.0, 45.0, 0.8), (-300.0, 340.0, 130.0, 1.0), (-520.0, -60.0, 80.0, 1.2), (460.0, -330.0, 100.0, 1.0)] {
@@ -259,10 +262,10 @@ fn touge(dir: PathBuf, mut s: State) -> Core {
             }
         }
     }
-    for i in 0..16 {
-        let a = i as f32 * 2.4;
-        let q = Vec2::new((a * 1.31).sin() * 620.0, -650.0 + i as f32 * 85.0);
-        wood(&mut c, q, 105.0, 1.0, &["tree_spruce", "tree_beech", "tree_pine"]);
+    for i in 0..22 {
+        let a = i as f32 * 2.399;
+        let q = Vec2::new(a.sin() * (330.0 + 300.0 * (i as f32 * 0.7).cos().abs()), -700.0 + i as f32 * 66.0);
+        wood(&mut c, q, 125.0, 0.9, &["tree_spruce", "tree_beech", "tree_pine"]);
     }
     c.opts.row_asset = "armco".into();
     c
@@ -349,7 +352,7 @@ fn straight(dir: PathBuf, mut s: State) -> Core {
     c.opts.count = 1;
     beside(&mut c, &main, 141.0, 0.0, "start_gantry", 90.0);
     for i in 0..2 {
-        beside(&mut c, &main, 170.0 + i as f32 * 26.0, 24.0, "grandstand", 0.0);
+        beside(&mut c, &main, 170.0 + i as f32 * 26.0, 6.0, "grandstand", 0.0);
     }
     cameras(&mut c, &main, 300.0);
     for z in [-500.0, -150.0, 200.0, 560.0] {
@@ -420,13 +423,13 @@ fn island(dir: PathBuf, mut s: State) -> Core {
         for i in 0..9 {
             let side = if i % 2 == 0 { 1.0 } else { -1.0 };
             let what = if (i + k) % 5 == 3 { "shed" } else { "house_a" };
-            beside(&mut c, &ring, s + (i / 2) as f32 * 21.0, side * (15.0 + (i % 3) as f32 * 2.0), what, 0.0);
+            beside(&mut c, &ring, s + (i / 2) as f32 * 21.0, side * (6.0 + (i % 3) as f32 * 2.0), what, 0.0);
         }
         for i in 0..5 {
-            beside(&mut c, &ring, s - 6.0 + i as f32 * 26.0, 5.2, "lamp", 0.0);
+            beside(&mut c, &ring, s - 6.0 + i as f32 * 26.0, 1.5, "lamp", 0.0);
         }
         if k % 2 == 0 {
-            beside(&mut c, &ring, s - 32.0, 17.0, "petrol_station", 90.0);
+            beside(&mut c, &ring, s - 40.0, 5.0, "petrol_station", 0.0);
         }
         let p = on_road(&c, &ring, s - 14.0, 0.0);
         let id = c.place("freeroam_place", p, None, 0.0).remove(0);

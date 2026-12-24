@@ -662,6 +662,8 @@ impl Editor {
     pub fn escape(&mut self) {
         if self.ui.help {
             self.ui.help = false;
+        } else if self.through.is_some() {
+            self.look_out();
         } else if self.t.drag.is_some() {
             self.t.drag = None;
             self.c.revert();
@@ -865,7 +867,8 @@ impl Editor {
                 Shape::Area => {
                     let p: Vec<Vec3> = o.list("points").iter().map(|p| *p + up).collect();
                     let g = self.on_ground(&p);
-                    d.path(&g, true, w, c);
+                    let quiet = !lit && o.kind != "pit_zone";
+                    d.path(&g, true, if quiet { 1.5 } else { w }, if quiet { [c[0], c[1], c[2], 0.4] } else { c });
                     if on || o.kind == "pit_zone" {
                         d.area(&p, [c[0], c[1], c[2], if on { 0.16 } else { 0.10 }]);
                     }
@@ -886,7 +889,7 @@ impl Editor {
                 }
                 Shape::Camera => {
                     let at = things::target(o, &self.c.world);
-                    if lit || far < 1500.0 {
+                    if (lit || far < 1500.0) && far > 1.5 {
                         let foot = self.c.world.drop(o.pos);
                         d.line(foot, o.pos, 1.5, [c[0], c[1], c[2], 0.6]);
                         let fov = o.f("fov_near", 40.0).to_radians();

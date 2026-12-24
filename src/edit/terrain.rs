@@ -353,25 +353,31 @@ impl Terrain {
 /// How far under a road the ground lies.
 pub const UNDER: f32 = 0.12;
 
-/// The ground with the roads laid into it: under a road level with it, and
-/// beside it back to what was there within the road's `shape_terrain`.
-pub fn shaped(t: &Terrain, roads: &[(Arc<Curve>, f32)]) -> Terrain {
-    if roads.is_empty() {
-        return t.clone();
-    }
-    // per point: what each road near it wants, weighed; under a road the
-    // lowest one (a bridge's road does not lift the ground under it)
-    let mut near: std::collections::HashMap<u32, (f32, f32, f32, f32)> = Default::default();
+/// What the roads want of the ground: per tile, for each point the height
+/// and how much of it (0: nothing, 1: all). It goes by the roads alone, so
+/// shaping the ground does not make it again.
+#[derive(Clone, Default)]
+pub struct Bed {
+    pub tiles: Vec<Option<Arc<Vec<(f32, f32)>>>>,
+}
+
+/// Under a road the ground is level with it, and beside it goes back to what
+/// it was within the road's `shape_terrain`.
+pub fn bed(t: &Terrain, roads: &[(Arc<Curve>, f32)]) -> Bed {
+    let n = t.tiles.len();
+    // (weight x height, weight, share, the lowest road over it)
+    type Sum = Vec<(f32, f32, f32, f32)>;
+    let mut sum: Vec<Option<Sum>> = vec![None; n];
+    // level past the edge for one square, so no triangle under the road has
+    // a corner that is not
+    let flat = t.cell * 1.45 + 0.6;
     for (c, reach) in roads {
         if *reach <= 0.0 || c.s.len() < 2 {
             continue;
         }
-        // level past the edge for one square, so no triangle under the road
-        // has a corner that is not
-        let flat = t.cell * 1.45 + 0.6;
         // this road's closest place to each point: how far, its height, how
         // far past the level strip
-        let mut mine: std::collections::HashMap<u32, (f32, f32, f32)> = Default::default();
+        let mut mine: Vec<Option<Vec<(f32, f32, f32)>>> = vec![None; n];
         for w in c.s.windows(2) {
             let (a, b) = (&w[0], &w[1]);
             let r = a.width.max(b.width) * 0.5 + flat + reach;
@@ -389,7 +395,7 @@ pub fn shaped(t: &Terrain, roads: &[(Arc<Curve>, f32)]) -> Terrain {
                     if dist > half + flat + reach {
                         continue;
                     }
-                    let e = mine.entry((j * t.nx + i) as u32).or_insert((f32::MAX, 0.0, 0.0));
+                    let e = &mut mine[(j / TILE) * t.tx + i / TILE].get_or_insert_with(|| vec![(f32::MAX, 0.0, 0.0); TILE * TILE])[(j % TILE) * TILE + i % TILE];
                     if dist >= e.0 {
                         continue;
                     }
@@ -402,34 +408,81 @@ pub fn shaped(t: &Terrain, roads: &[(Arc<Curve>, f32)]) -> Terrain {
                 }
             }
         }
-        for (k, (_, y, over)) in mine {
-            let e = near.entry(k).or_insert((0.0, 0.0, 0.0, f32::MAX));
-            if over == 0.0 {
-                e.3 = e.3.min(y);
+        for (m, s) in mine.into_iter().zip(&mut sum) {
+            let Some(m) = m else { continue };
+            let s = s.get_or_insert_with(|| vec![(0.0, 0.0, 0.0, f32::MAX); TILE * TILE]);
+            for ((dist, y, over), e) in m.into_iter().zip(s) {
+                if dist == f32::MAX {
+                    continue;
+                }
+                // under a road the lowest one counts: a bridge's road does
+                // not lift the ground under it
+                if over == 0.0 {
+                    e.3 = e.3.min(y);
+                }
+                // roads that meet share the ground between them
+                let w = 1.0 / (over + 0.05).powi(2);
+                e.0 += w * y;
+                e.1 += w;
+                e.2 = e.2.max(1.0 - over / reach);
             }
-            // roads that meet share the ground between them
-            let w = 1.0 / (over + 0.05).powi(2);
-            e.0 += w * y;
-            e.1 += w;
-            e.2 = e.2.max(1.0 - over / reach);
         }
     }
-    let mut out = t.clone();
-    let mut by_tile: std::collections::HashMap<usize, Vec<(u32, f32, f32)>> = Default::default();
-    for (k, (y, w, m, low)) in near {
-        let (i, j) = (k as usize % t.nx, k as usize / t.nx);
-        by_tile.entry((j / TILE) * t.tx + i / TILE).or_default().push((((j % TILE) * TILE + i % TILE) as u32, if low < f32::MAX { low } else { y / w }, m.clamp(0.0, 1.0)));
+    Bed {
+        tiles: sum.into_iter().map(|s| s.map(|s| Arc::new(s.into_iter().map(|(y, w, m, low)| {
+            let m = m.clamp(0.0, 1.0);
+            (if low < f32::MAX { low } else if w > 0.0 { y / w } else { 0.0 }, m * m * (3.0 - 2.0 * m))
+        }).collect()))).collect(),
     }
-    let tiles = Arc::make_mut(&mut out.tiles);
-    for (ti, pts) in by_tile {
-        let mut n = (*tiles[ti]).clone();
-        for (k, y, m) in pts {
-            let h = &mut n.h[k as usize];
-            *h += (y - *h) * (m * m * (3.0 - 2.0 * m));
+}
+
+impl Bed {
+    /// Tiles as good as the ones of `old` become those.
+    pub fn settle(&mut self, old: &Bed) {
+        if old.tiles.len() != self.tiles.len() {
+            return;
         }
-        tiles[ti] = Arc::new(n);
+        for (a, b) in self.tiles.iter_mut().zip(&old.tiles) {
+            if let (Some(x), Some(y)) = (&a, b) {
+                if x.iter().zip(y.iter()).all(|(p, q)| (p.0 - q.0).abs() < 0.002 && (p.1 - q.1).abs() < 0.001) {
+                    *a = b.clone();
+                }
+            }
+        }
     }
-    out
+
+    /// The ground with the roads laid in; tiles nothing changed for are the
+    /// ones of `old` (the ground, the bed and what came of them last time).
+    pub fn lay(&self, t: &Terrain, old: Option<(&Terrain, &Bed, &Terrain)>) -> Terrain {
+        let mut out = t.clone();
+        let same = |a: &Option<Arc<Vec<(f32, f32)>>>, b: &Option<Arc<Vec<(f32, f32)>>>| match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let old = old.filter(|o| o.0.tiles.len() == t.tiles.len() && o.1.tiles.len() == t.tiles.len() && o.2.tiles.len() == t.tiles.len());
+        let tiles = Arc::make_mut(&mut out.tiles);
+        for (i, b) in self.tiles.iter().enumerate() {
+            if let Some((r, s, g)) = old.filter(|o| Arc::ptr_eq(&o.0.tiles[i], &t.tiles[i]) && same(&o.1.tiles[i], b)) {
+                let _ = (r, s);
+                tiles[i] = g.tiles[i].clone();
+                continue;
+            }
+            let Some(b) = b else { continue };
+            let mut n = (*tiles[i]).clone();
+            for (h, (y, m)) in n.h.iter_mut().zip(b.iter()) {
+                *h += (y - *h) * m;
+            }
+            tiles[i] = Arc::new(n);
+        }
+        out
+    }
+}
+
+/// The ground with the roads laid into it.
+#[cfg(test)]
+pub fn shaped(t: &Terrain, roads: &[(Arc<Curve>, f32)]) -> Terrain {
+    bed(t, roads).lay(t, None)
 }
 
 #[cfg(test)]

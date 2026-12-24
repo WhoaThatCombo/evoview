@@ -3,8 +3,6 @@
 //! in one vertex buffer and one small shader. Clickable regions are
 //! registered while drawing (`hotspot`), so they cannot disagree with it.
 
-use wgpu::util::DeviceExt;
-
 /// What a click on the overlay asks for.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
@@ -601,14 +599,16 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
         }
         if n > self.capacity {
             self.capacity = n.next_power_of_two();
-            self.buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            // (room for all of `capacity`: made as long as the first frame
+            // over it, the next one a little longer did not fit)
+            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("hud"),
-                contents: bytemuck::cast_slice(&self.verts),
+                size: (self.capacity * FLOATS_PER_VERT * 4) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             });
-        } else {
-            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.verts));
         }
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.verts));
         n as u32
     }
 

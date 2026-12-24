@@ -35,10 +35,12 @@ pub struct Cam {
 }
 
 const TOP_FOV: f32 = 0.6;
+/// The editor's own view, up and down (radians).
+const OWN_FOV: f32 = 0.87;
 
 impl Cam {
     fn new() -> Cam {
-        Cam { pos: Vec3::new(0.0, 40.0, -80.0), yaw: 0.0, pitch: -0.4, fov: 0.87, speed: 40.0, vel: Vec3::ZERO, top: None, way: None }
+        Cam { pos: Vec3::new(0.0, 40.0, -80.0), yaw: 0.0, pitch: -0.4, fov: OWN_FOV, speed: 40.0, vel: Vec3::ZERO, top: None, way: None }
     }
 
     pub fn fwd(&self) -> Vec3 {
@@ -125,6 +127,8 @@ pub struct Frame {
     pub shadows: bool,
     /// the driving has just begun: the chase camera
     pub drive: bool,
+    /// ... and the car is to follow this line by itself
+    pub line: Option<Vec<Vec3>>,
     pub quit: bool,
 }
 
@@ -168,6 +172,8 @@ pub struct Editor {
     pub driving: bool,
     /// Test was pressed: as soon as the ground is ready
     pub starting: bool,
+    /// the car drives the lap by itself (scripts)
+    auto: bool,
     base: Option<Collision>,
     defs: Vec<SurfaceDef>,
     ground: Option<GroundJob>,
@@ -179,6 +185,8 @@ pub struct Editor {
     pub play: Option<(String, f32)>,
     script: Option<Script>,
     pub fps: f32,
+    /// frames until the map is made up to date again
+    rest: u32,
     /// frames still to draw: what is on the screen is settled after them
     awake: u32,
     shadows: bool,
@@ -188,6 +196,10 @@ pub struct Editor {
     pub toast: f32,
     /// a picture to write once this frame is done
     shot: Option<PathBuf>,
+    /// the TV camera looked through
+    pub through: Option<String>,
+    /// where the car is, for a script's log
+    car_said: String,
 }
 
 /// A script being run, a command after the other.
@@ -199,6 +211,8 @@ struct Script {
     /// mouse and key commands spread over frames
     queue: Vec<Input>,
     times: Vec<f32>,
+    clock: std::time::Instant,
+    ran: f32,
 }
 
 impl Editor {
@@ -208,15 +222,15 @@ impl Editor {
         cam.look_at(eye, at);
         Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
-            d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, base: None, defs: Vec::new(),
-            ground: None, ground_of: 0, solid_rev: 1, build: None, ask: None, play: None, script: None, fps: 60.0, awake: 90, shadows: true, quit: false,
-            saved_at: std::time::Instant::now(), toast: 0.0, shot: None,
+            d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
+            ground: None, ground_of: 0, solid_rev: 1, build: None, ask: None, play: None, script: None, fps: 60.0, rest: 0, awake: 90, shadows: true, quit: false,
+            saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), through: None,
         }
     }
 
     pub fn set_script(&mut self, text: &str) {
         let lines = text.lines().enumerate().map(|(n, l)| (n + 1, l.split('#').next().unwrap_or("").trim().to_string())).filter(|l| !l.1.is_empty()).collect();
-        self.script = Some(Script { lines, at: 0, wait: 30, failed: 0, queue: Vec::new(), times: Vec::new() });
+        self.script = Some(Script { lines, at: 0, wait: 30, failed: 0, queue: Vec::new(), times: Vec::new(), clock: std::time::Instant::now(), ran: 0.0 });
     }
 
     pub fn scripted(&self) -> bool {
@@ -266,7 +280,7 @@ impl Editor {
 
     /// Nothing moves and nothing was touched: this frame need not be drawn.
     pub fn idle(&self) -> bool {
-        !self.driving && self.awake == 0 && self.script.is_none()
+        !self.driving && self.awake == 0 && self.script.is_none() && !self.autosave_due()
     }
 
     /// A window event; true when it was the editor's.
@@ -378,8 +392,11 @@ impl Editor {
         self.size = size;
         self.awake = self.awake.saturating_sub(1);
         self.fps += (1.0 / dt.max(1e-4) - self.fps) * 0.05;
-        let mut f = Frame { view: None, shadows: false, drive: false, quit: false };
+        let mut f = Frame { view: None, shadows: false, drive: false, line: None, quit: false };
         self.run_script(dt);
+        if let Some(td) = td.as_ref().filter(|_| self.driving && self.script.is_some()) {
+            self.car_said = format!("at ({:.1}, {:.1}, {:.1}), {:.0} km/h", td.pos.x, td.pos.y, td.pos.z, td.speed_kmh());
+        }
         if self.driving {
             if self.inp.keys.contains(&KeyCode::Escape) {
                 if let Some(td) = td {
@@ -394,6 +411,11 @@ impl Editor {
             f.drive = self.test_step(td);
             if f.drive {
                 f.shadows = true;
+                if std::mem::take(&mut self.auto) {
+                    f.line = self.c.lap_line().map(|(_, l)| l.s.iter().step_by(3).map(|s| s.pos).collect());
+                }
+                let items = self.items();
+                super::gpu::scene(|s| s.items = items);
                 self.clear_input();
                 return f;
             }
@@ -413,8 +435,16 @@ impl Editor {
         self.mouse(dt);
         self.play_step(dt);
         // what is drawn of the map
-        let edited = self.c.world.sync(&self.c.s);
-        let moved = self.things.sync(&self.c.s.objects, &self.c.lib, &self.c.world);
+        // (a long road dragged about takes longer to make than a frame: it
+        // then follows the mouse every few frames)
+        self.rest = self.rest.saturating_sub(1);
+        let (mut edited, mut moved) = (false, false);
+        if self.rest == 0 || !self.inp.left {
+            let t = std::time::Instant::now();
+            edited = self.c.world.sync(&self.c.s);
+            moved = self.things.sync(&self.c.s.objects, &self.c.lib, &self.c.world);
+            self.rest = (t.elapsed().as_secs_f32() / 0.006) as u32;
+        }
         if edited || moved {
             self.solid_rev += 1;
             self.wake();
@@ -467,11 +497,18 @@ impl Editor {
         let hot = self.t.hover.as_ref().map(|s| s.id());
         let mut out = Vec::new();
         for o in self.c.s.objects.iter() {
-            if self.ui.hidden.contains(super::kinds::kind(&o.kind).group) {
+            let k = super::kinds::kind(&o.kind);
+            // driving: only what is really there
+            let mark = (k.shape == super::kinds::Shape::Car && o.kind != "parked_car") || k.shape == super::kinds::Shape::Camera || o.kind == "light";
+            if if self.driving { mark } else { self.ui.hidden.contains(k.group) } {
                 continue;
             }
             let on = picked.contains(o.id.as_str());
             for i in self.things.of(&o.id) {
+                // (looked through, a camera is not in its own way)
+                if i.body == Body::Camera && i.at.w_axis.truncate().distance(self.cam.eye()) < 1.5 {
+                    continue;
+                }
                 let mut t = i.tint;
                 if on {
                     t = [1.6, 0.75, 0.15, t[3].max(0.55)];
@@ -553,6 +590,7 @@ impl Editor {
 
     /// Looks at what is picked (or, with nothing picked, at everything).
     pub fn focus(&mut self) {
+        self.look_out();
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         let mut take = |p: Vec3, r: f32| {
             lo = lo.min(p - Vec3::splat(r));
@@ -594,6 +632,7 @@ impl Editor {
     }
 
     pub fn toggle_top(&mut self) {
+        self.look_out();
         match self.cam.top {
             None => {
                 let f = self.cam.fwd();
@@ -616,6 +655,8 @@ impl Editor {
         if let Some(o) = self.c.s.object(id).cloned() {
             let at = super::things::target(&o, &self.c.world);
             self.cam.go(o.pos, at);
+            self.cam.fov = o.f("fov_near", 40.0).to_radians().clamp(0.05, 1.6);
+            self.through = Some(id.into());
             self.c.say("Through this camera (move the view, then \"Put it here\")");
         }
     }
@@ -627,8 +668,16 @@ impl Editor {
             o.pos = p;
             o.yaw = yaw_of(f);
         });
+        self.look_out();
         self.c.share_cameras();
         self.c.commit("Put the camera here");
+    }
+
+    /// Out of a TV camera, back to the editor's own eyes.
+    pub fn look_out(&mut self) {
+        if self.through.take().is_some() {
+            self.cam.fov = OWN_FOV;
+        }
     }
 
     fn play_step(&mut self, dt: f32) {
@@ -648,7 +697,7 @@ impl Editor {
             self.play = None;
         }
         if self.play.is_none() {
-            self.cam.fov = 0.87;
+            self.cam.fov = OWN_FOV;
         }
     }
 
@@ -724,14 +773,15 @@ impl Editor {
         self.quit = true;
     }
 
+    fn autosave_due(&self) -> bool {
+        self.saved_at.elapsed().as_secs() >= 45 && !self.scripted() && self.c.unsaved() && !self.autosaved.same(&self.c.s)
+    }
+
     fn autosave(&mut self) {
-        if self.saved_at.elapsed().as_secs() < 45 || self.inp.left || self.scripted() {
+        if self.inp.left || !self.autosave_due() {
             return;
         }
         self.saved_at = std::time::Instant::now();
-        if !self.c.unsaved() || self.autosaved.same(&self.c.s) {
-            return;
-        }
         self.autosaved = self.c.s.clone();
         // (beside the window: a big ground takes a moment to write)
         let (s, d) = (self.c.s.clone(), self.c.dir.clone());
@@ -758,6 +808,7 @@ impl Editor {
 
     /// Drives the map: as soon as its ground is ready.
     pub fn test(&mut self) {
+        self.look_out();
         self.c.stop_drawing();
         self.starting = true;
         self.wake();
@@ -842,6 +893,9 @@ impl Editor {
         if self.build.as_ref().is_some_and(|b| b.ok.is_none()) {
             return;
         }
+        if self.c.locked {
+            return self.c.warn("This is one of the game's own tracks: it can be looked at and measured, not built from");
+        }
         if let Err(e) = self.c.save() {
             return self.c.warn(e);
         }
@@ -920,7 +974,10 @@ impl Editor {
     /// The script's next commands, until one needs a frame.
     fn run_script(&mut self, dt: f32) {
         let Some(mut s) = self.script.take() else { return };
-        s.times.push(dt);
+        // (by the clock: a script's steps are even whatever a frame takes)
+        let now = std::time::Instant::now();
+        s.times.push((now - std::mem::replace(&mut s.clock, now)).as_secs_f32());
+        s.ran += dt;
         if self.shot.is_some() {
             // (taken after this frame)
             self.script = Some(s);
@@ -1016,10 +1073,16 @@ impl Editor {
                         _ => bad = Some("ui: group, open, help or hide".into()),
                     }
                 }
-                "test" => self.test(),
+                "test" => {
+                    self.auto = w.get(1) == Some(&"auto");
+                    self.test();
+                }
                 // seconds of driving: the car goes by itself (EVOVIEW_DRIVE_LINE)
                 "drive" => {
-                    if self.driving { s.wait = (f(1) * 60.0) as u32 } else { bad = Some("not driving".into()) }
+                    if self.driving {
+                        s.wait = (f(1) * 60.0) as u32;
+                        println!("EDIT car {}", self.car_said);
+                    } else { bad = Some("not driving".into()) }
                 }
                 "back" => s.queue.push(Input { keys: vec![KeyCode::Escape], ..base }),
                 "until" => {
@@ -1029,8 +1092,7 @@ impl Editor {
                         Some("built") => self.build.as_ref().map_or(true, |b| b.ok.is_some()),
                         _ => true,
                     };
-                    let t: f32 = s.times.iter().rev().take(100_000).sum();
-                    if !done && t < 600.0 {
+                    if !done && s.ran < 1800.0 {
                         s.at -= 1;
                         s.wait = 5;
                     }

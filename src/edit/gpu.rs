@@ -386,11 +386,11 @@ fn beyond(g: &Terrain, sea: Option<f32>) -> Mesh {
             let (e, o) = (at(i + 1, *r) - at((i + n - 1) % n, *r), at(i, r + 20.0 + r * 0.2) - at(i, (r - r * 0.2).max(0.0)));
             let nn = e.cross(o).normalize_or(Vec3::Y);
             let (x, z) = rim[i % n];
-            let (c, grass) = ground_colour(if sea.is_some() { 4 } else { g.kind(x, z).min(1) });
+            let (c, grass) = ground_colour(match (sea.is_some(), g.kind(x, z)) { (true, _) => 4, (_, k @ (0 | 1 | 8)) => k, _ => 0 });
             m.push(p, if nn.y < 0.0 { -nn } else { nn }, c, mat::GROUND, [grass, 0.0], [0.0; 2]);
             if k > 0 && i > 0 {
                 let q = ((k * (n + 1)) + i) as u32;
-                m.quad(q - 1, q, q - (n as u32 + 1), q - (n as u32 + 2));
+                m.quad(q - 1, q - (n as u32 + 2), q - (n as u32 + 1), q);
             }
         }
     }

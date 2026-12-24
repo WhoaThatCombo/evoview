@@ -56,6 +56,7 @@ pub struct Ui {
     pub mouse_note: Option<String>,
     /// the library: which group, what is searched
     lib_group: Option<String>,
+    lib_for: &'static str,
     search: String,
     /// an open list of choices: the field it is for
     pick: Option<String>,
@@ -523,7 +524,7 @@ impl Editor {
     }
 
     /// Nothing picked: the map itself.
-    fn map_box(&mut self, g: &mut Gui, _acts: &mut Vec<Act>, x: f32, mut y: f32, w: f32) -> f32 {
+    fn map_box(&mut self, g: &mut Gui, acts: &mut Vec<Act>, x: f32, mut y: f32, w: f32) -> f32 {
         let s = g.s;
         g.title(x, y, "The map");
         y += 22.0 * s;
@@ -566,8 +567,18 @@ impl Editor {
         let own = |k: &str| self.c.own.iter().any(|o| o.objects.iter().any(|x| x.kind == k));
         let has = |k: &str| self.c.s.objects.iter().any(|o| o.kind == k) || own(k);
         let line = self.c.lap_line().is_some();
-        for (ok, t1, need) in [(line, "A road to drive", true), (has("start_line"), "A start line", true), (has("grid_spot"), "Grid places", false), (has("pit_spot"), "Pit places", false),
-                               (has("hotlap_start"), "A hot lap start", false), (has("tv_camera"), "TV cameras", false), (has("freeroam_place"), "Free roam places", false)] {
+        // (a yard needs neither a road nor a line)
+        let yard = !line && (has("pit_spot") || has("hotlap_start") || has("freeroam_place"));
+        for (ok, t1, need, id) in [(line, "A road to drive", !yard, ""), (has("start_line"), "A start line", !yard, "start_line"), (has("grid_spot"), "Grid places", false, "grid_spot"), (has("pit_spot"), "Pit places", false, "pit_spot"),
+                                   (has("hotlap_start"), "A hot lap start", false, "hotlap_start"), (has("tv_camera"), "TV cameras", false, "tv_camera"), (has("freeroam_place"), "Free roam places", false, "freeroam_place")] {
+            // (a click takes the tool for it)
+            let r = [x - 4.0 * s, y, w + 8.0 * s, 20.0 * s];
+            if g.over(r) {
+                g.round(r, 4.0, t::hex(0x2f3642, 1.0));
+                if g.i.click {
+                    acts.push(Act::Tool(if id.is_empty() { Tool::Road } else { Tool::Place(kinds::index(id)) }));
+                }
+            }
             let c = if ok { t::ok(1.0) } else if need { t::red(1.0) } else { t::dim2(1.0) };
             g.icon(if ok { '\u{E73E}' } else { '\u{E738}' }, [x, y, 16.0 * s, 20.0 * s], 11.0, c);
             g.line(t1, [x + 22.0 * s, y, w, 20.0 * s], 12.5, Weight::Regular, t::fg(if ok { 1.0 } else { 0.7 }));
@@ -914,6 +925,14 @@ impl Editor {
     #[allow(clippy::too_many_arguments)]
     fn place_box(&mut self, g: &mut Gui, acts: &mut Vec<Act>, k: &'static Kind, x: f32, mut y: f32, w: f32, end: f32) -> f32 {
         let s = g.s;
+        // (a wood is made of plants, a row mostly of rails)
+        if self.ui.lib_for != k.id {
+            self.ui.lib_for = k.id;
+            let want = match k.id { "scatter" => "Plants", "line_of_props" => "Barriers", _ => "" };
+            if self.c.lib.assets.iter().any(|a| a.group == want) {
+                self.ui.lib_group = Some(want.into());
+            }
+        }
         let q = &GROUPS[self.ui.group];
         g.title(x, y, "Put down");
         y += 20.0 * s;
@@ -1227,6 +1246,9 @@ impl Editor {
         let h = |k: &'static str, w: &str| (k, w.to_string());
         if self.play.is_some() {
             return vec![h("Esc", "stop")];
+        }
+        if self.through.is_some() && self.t.drag.is_none() {
+            return vec![h("", "Through the TV camera"), h("Right button + W A S D", "move it, then: Put it where I am now"), h("Esc", "back to your own eyes")];
         }
         match (&self.t.drag, self.c.tool) {
             (Some(Drag::Look), _) => return vec![h("W A S D", "fly"), h("Q E", "down, up"), h("Shift", "fast"), h("Wheel", &format!("speed: {:.0} m/s", self.cam.speed))],

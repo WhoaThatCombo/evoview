@@ -25,6 +25,9 @@ pub struct Asset {
     pub chain: bool,
     /// a plant or a rock: woods are made of them
     pub wild: bool,
+    /// what a car runs into: a box round each of its bodies that comes down
+    /// to a car's height (a gantry's posts, not its beam)
+    pub hits: Vec<(Vec3, Vec3)>,
     /// its corners
     pub lo: Vec3,
     pub hi: Vec3,
@@ -151,6 +154,19 @@ fn read(b: &[u8]) -> Result<Vec<Asset>, String> {
         let k = if cols.iter().any(|c| *c > 1.0) { 1.0 / 255.0 } else { 1.0 };
         let per = if nt > 0 && cols.len() % nt == 0 && cols.len() / nt >= 3 && cols.len() / nt <= 4 { cols.len() / nt } else { 0 };
         let pv = if per == 0 && nv > 0 && cols.len() % nv == 0 && cols.len() / nv >= 3 { cols.len() / nv } else { 0 };
+        // plants are soft: one light over the corners faces share
+        let plant = s("group").eq_ignore_ascii_case("plants");
+        let mut round: Vec<Vec3> = vec![Vec3::ZERO; if plant { nv } else { 0 }];
+        if plant {
+            let p = |i: usize| Vec3::new(verts[i * 3], verts[i * 3 + 1], verts[i * 3 + 2]);
+            let mut same: std::collections::HashMap<[i32; 3], Vec3> = Default::default();
+            let key = |i: usize| p(i).to_array().map(|x| (x * 100.0).round() as i32);
+            for t in tris.chunks_exact(3).filter(|t| t.iter().all(|i| *i < nv)) {
+                let n = (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0]));
+                t.iter().for_each(|i| *same.entry(key(*i)).or_default() += n);
+            }
+            (0..nv).for_each(|i| round[i] = same.get(&key(i)).copied().unwrap_or(Vec3::Y).normalize_or(Vec3::Y));
+        }
         let mut m = Mesh::default();
         for t in 0..nt {
             let ix = [tris[t * 3], tris[t * 3 + 1], tris[t * 3 + 2]];
@@ -167,7 +183,7 @@ fn read(b: &[u8]) -> Result<Vec<Asset>, String> {
                 };
                 // (written as seen on a screen)
                 let col = col.map(|c| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) });
-                let v = m.push(p[c], n, col, mat::PLAIN, [0.0; 2], [0.0; 2]);
+                let v = if plant { m.push(p[c], round[ix[c]], col.map(|c| c * 1.35), mat::LEAF, [0.0; 2], [0.0; 2]) } else { m.push(p[c], n, col, mat::PLAIN, [0.0; 2], [0.0; 2]) };
                 m.i.push(v);
             }
         }
@@ -185,7 +201,7 @@ fn read(b: &[u8]) -> Result<Vec<Asset>, String> {
             solid: a.get("solid").and_then(|v| v.as_bool()).unwrap_or(true),
             chain: a.get("chain").and_then(|v| v.as_bool()).unwrap_or(false),
             wild: matches!(group.as_str(), "Plants" | "Rocks"),
-            lo: m.bounds().0, hi: m.bounds().1,
+            hits: bodies(&m), lo: m.bounds().0, hi: m.bounds().1,
             spacing: a.get("spacing").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
             id, group, size, mesh: m,
         });
@@ -235,9 +251,45 @@ fn own(project: &Path) -> Vec<Asset> {
             continue;
         }
         let (lo, hi) = m.bounds();
-        out.push(Asset { id: stem.clone(), name: stem, group: "My own".into(), size: hi - lo, mesh: m, solid: true, spacing: 0.0, chain: false, wild: false, lo, hi });
+        out.push(Asset { id: stem.clone(), name: stem, group: "My own".into(), size: hi - lo, hits: bodies(&m), mesh: m, solid: true, spacing: 0.0, chain: false, wild: false, lo, hi });
     }
     out
+}
+
+/// A box round each connected body of a shape that a car can reach.
+fn bodies(m: &Mesh) -> Vec<(Vec3, Vec3)> {
+    // corners at one place are one
+    let mut at: std::collections::HashMap<[i32; 3], usize> = Default::default();
+    let mut up: Vec<usize> = Vec::new();
+    let id: Vec<usize> = m.v.iter().map(|v| *at.entry(v.p.map(|x| (x * 200.0).round() as i32)).or_insert_with(|| { up.push(up.len()); up.len() - 1 })).collect();
+    fn root(up: &mut [usize], mut i: usize) -> usize {
+        while up[i] != i {
+            up[i] = up[up[i]];
+            i = up[i];
+        }
+        i
+    }
+    for t in m.i.chunks_exact(3) {
+        let a = root(&mut up, id[t[0] as usize]);
+        for k in [t[1], t[2]] {
+            let b = root(&mut up, id[k as usize]);
+            up[b] = a;
+        }
+    }
+    let mut by: std::collections::BTreeMap<usize, (Vec3, Vec3)> = Default::default();
+    for (v, i) in m.v.iter().zip(&id) {
+        let e = by.entry(root(&mut up, *i)).or_insert((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)));
+        *e = (e.0.min(v.p.into()), e.1.max(v.p.into()));
+    }
+    // (kerb-high and flat ones are driven over)
+    let mut b: Vec<(Vec3, Vec3)> = by.into_values().filter(|(lo, hi)| lo.y < 1.1 && hi.y > 0.28).collect();
+    if b.len() > 24 {
+        b = vec![b.iter().fold(b[0], |a, x| (a.0.min(x.0), a.1.max(x.1)))];
+    }
+    // one inside another says nothing new
+    let all = b.clone();
+    b.retain(|x| !all.iter().any(|y| y != x && y.0.cmple(x.0).all() && y.1.cmpge(x.1).all()));
+    b
 }
 
 fn stand_ins() -> Vec<Asset> {
@@ -253,7 +305,7 @@ fn stand_ins() -> Vec<Asset> {
             m = n;
         }
         let (lo, hi) = m.bounds();
-        out.push(Asset { id: id.into(), name: name.into(), group: group.into(), size: hi - lo, mesh: m, solid, spacing, chain, wild: matches!(group, "Plants" | "Rocks"), lo, hi });
+        out.push(Asset { id: id.into(), name: name.into(), group: group.into(), size: hi - lo, hits: bodies(&m), mesh: m, solid, spacing, chain, wild: matches!(group, "Plants" | "Rocks"), lo, hi });
     };
     let (white, red, steel, conc, wood) = (rgb(0xe8e8e4), rgb(0xb3261e), rgb(0x9aa0a6), rgb(0xb0aca4), rgb(0x6b4f34));
     let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
@@ -557,9 +609,16 @@ mod tests {
     fn stand_ins_are_whole() {
         let l = stand_ins();
         assert!(l.len() > 25);
+        // under a start gantry there is room for a car
+        let g = l.iter().find(|a| a.id == "start_gantry").unwrap();
+        assert_eq!(g.hits.len(), 2);
+        assert!(g.hits.iter().all(|h| h.0.x > 5.0 || h.1.x < -5.0));
+        let t = l.iter().find(|a| a.id == "tree_oak").unwrap();
+        assert!(t.hits.len() == 1 && t.hits[0].1.x < 0.5, "{:?}", t.hits);
         for a in &l {
             assert!(a.size.min_element() > 0.01 && !a.mesh.i.is_empty(), "{}", a.id);
             assert!(a.mesh.bounds().0.y > -0.8, "{} stands on the ground", a.id);
+            assert!(!a.solid || !a.hits.is_empty(), "{} can be hit", a.id);
         }
     }
 }

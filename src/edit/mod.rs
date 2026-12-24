@@ -143,6 +143,9 @@ pub struct Core {
     pub said: Option<(String, bool)>,
     /// what the base track has of its own (base.rs)
     pub own: Arc<Vec<base::Own>>,
+    /// the base is one of the game's own tracks: to look at and measure, not
+    /// to build from
+    pub locked: bool,
 }
 
 impl Core {
@@ -159,7 +162,7 @@ impl Core {
         }
         let mut c = Core {
             undo: Undo::new(&s), saved: s.clone(), s, dir, sel: Vec::new(), tool: Tool::Select, opts, world: World::new(), lib,
-            draft: Vec::new(), drawing: None, clip: Vec::new(), said: None, own: Default::default(),
+            draft: Vec::new(), drawing: None, clip: Vec::new(), said: None, own: Default::default(), locked: false,
         };
         c.world.sync(&c.s);
         c
