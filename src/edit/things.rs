@@ -251,7 +251,7 @@ impl Object {
 }
 
 /// The items of every thing, kept until the thing (or the ground) changes.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Things {
     have: HashMap<String, (Arc<Object>, u64, Arc<Vec<Item>>)>,
 }

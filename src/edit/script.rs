@@ -13,6 +13,7 @@
 //!     ramp <x> <z> <x> <z>
 //!     insert <road> <x> <z>   split <road> <n>   close|join|smooth|bank|reverse <road>
 //!     opt <name> <value>   tool <name>   bring [kinds]
+//!     land <file> [side n] [low n] [high n] ...   osm <file> [reach n] ...
 //!     undo [n]   redo [n]   save   reload   print <id>
 //!     expect <n> <kind | things | roads | joins | removed | picked>
 //!     expect_saved   the file read again is the same map
@@ -203,6 +204,32 @@ pub fn run(c: &mut Core, line: &str) -> Option<Result<String, String>> {
                 String::new()
             }
             "bring" => format!("{} brought in", c.bring_in(a)),
+            // land <file> [side n] [across n] [low n] [high n] [times n]
+            // [smooth 0..1] [turn 0..3] [east n] [south n] [size w h]
+            "land" => {
+                let p = std::path::Path::new(first()?);
+                let opt = |k: &str| a.iter().position(|x| *x == k).and_then(|i| a.get(i + 1)).and_then(|v| v.parse::<f32>().ok());
+                let size = a.iter().position(|x| *x == "size").and_then(|i| Some((a.get(i + 1)?.parse().ok()?, a.get(i + 2)?.parse().ok()?)));
+                let h = super::land::read(p, size)?;
+                let mut q = super::land::Fit::of(&h);
+                for (k, v) in [("side", &mut q.side), ("across", &mut q.across), ("low", &mut q.low), ("high", &mut q.high), ("times", &mut q.steep), ("smooth", &mut q.smooth), ("east", &mut q.east), ("south", &mut q.south)] {
+                    if let Some(n) = opt(k) {
+                        *v = n;
+                    }
+                }
+                q.turn = opt("turn").unwrap_or(0.0) as u8;
+                c.bring_land(&h, &q)?
+            }
+            // osm <file> [roads 0..2] [reach n] [houses 0] [woods 0]
+            "osm" => {
+                let b = std::fs::read(first()?).map_err(|e| format!("osm: {e}"))?;
+                let opt = |k: &str| a.iter().position(|x| *x == k).and_then(|i| a.get(i + 1)).and_then(|v| v.parse::<f32>().ok());
+                let mut q = super::osm::Take::default();
+                q.roads = opt("roads").unwrap_or(1.0) as u8;
+                q.reach = opt("reach").unwrap_or(q.reach);
+                (q.houses, q.woods) = (opt("houses") != Some(0.0), opt("woods") != Some(0.0));
+                c.bring_osm(&super::osm::read(&b)?, &q)?
+            }
             "print" => {
                 let i = first()?;
                 c.s.object(i).map(|o| o.to_json().to_string()).or_else(|| c.s.road(i).map(|r| r.to_json().to_string())).ok_or(format!("nothing is called {i:?}"))?

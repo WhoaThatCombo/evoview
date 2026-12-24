@@ -5875,6 +5875,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 (follow, hud_off) = (crate::camera::Follow::Chase, false);
                                 opts.line_driver = f.line.map(crate::trackdrive::LineDriver::new);
                             }
+                            // the traffic of the map as it is now, none in the editor
+                            if let (Some(tr), Some((net, k))) = (traffic.as_mut(), f.traffic) {
+                                tr.restart(net, k);
+                                // (gone at once, or their shadows stay)
+                                for &(_, _, gi) in &traffic_gi {
+                                    meshes[gi].instance_count = 0;
+                                }
+                            }
                             if f.shadows {
                                 (shadow_drawn, mid_drawn, shadow_cache_vp) = (None, None, None);
                                 far_map.redraw();
@@ -6717,7 +6725,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             pause.draw(&mut hud, aspect);
                         }
                         let hud_n = hud.upload(&device, &queue);
-                        let frame = match bench_rt.as_ref() {
+                        // (a map's picture for its page: into a texture of its own)
+                        let unseen = opts.edit.as_mut().and_then(|ed| ed.picture_target(&device, config.width, config.height, config.format));
+                        let unseen = unseen.as_deref();
+                        let frame = match unseen.or(bench_rt.as_ref()) {
                             Some(_) => None,
                             None => match surface.get_current_texture() {
                                 Ok(f) => Some(f),
@@ -6732,7 +6743,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 }
                             },
                         };
-                        let target = match (frame.as_ref(), bench_rt.as_ref()) {
+                        let target = match (frame.as_ref(), unseen.or(bench_rt.as_ref())) {
                             (Some(f), _) => &f.texture,
                             (None, Some(t)) => t,
                             (None, None) => unreachable!(),

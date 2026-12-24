@@ -211,6 +211,37 @@ impl Object {
         }
     }
 
+    /// Seen in a mirror that stands at `c` with its face along `n`.
+    pub fn mirror(&mut self, c: Vec3, n: Vec3) {
+        let flip = |p: Vec3| p - n * (2.0 * (p - c).dot(n));
+        let turn = |y: f32| { let d = dir_of(y); wrap_deg(yaw_of(d - n * (2.0 * d.dot(n)))) };
+        self.pos = flip(self.pos);
+        self.yaw = turn(self.yaw);
+        self.edit_points(|_, p| *p = flip(*p));
+        // what was left is right now
+        if let (Some(l), Some(r)) = (self.x.get("left").cloned(), self.x.get("right").cloned()) {
+            self.x.insert("left".into(), r);
+            self.x.insert("right".into(), l);
+        }
+        for k in ["detect", "start", "end", "entry", "exit"] {
+            if let Some(Value::Array(a)) = self.x.get_mut(k) {
+                a.reverse();
+            }
+        }
+        // (a row's front is to the left of the way it is drawn)
+        if self.kind == "line_of_props" {
+            let p: Vec<Vec3> = self.list("points").into_iter().rev().collect();
+            self.set_list("points", &p);
+        }
+        if let Some(Value::Array(a)) = self.x.get_mut("spots") {
+            for s in a.iter_mut().filter_map(|s| s.as_array_mut()) {
+                if let Some(y) = s.get(3).and_then(|y| y.as_f64()) {
+                    s[3] = num(turn(y as f32));
+                }
+            }
+        }
+    }
+
     /// `pos` back in the middle of a line's or an area's points.
     pub fn centre(&mut self) {
         let k = if self.x.contains_key("points") { "points" } else { "" };

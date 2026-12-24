@@ -295,10 +295,12 @@ pub fn mesh(r: &Road, c: &Curve, ground: &dyn Fn(f32, f32) -> Option<u8>, over: 
     let bend = kerbs(r, c);
     for side in [-1.0f32, 1.0] {
         let what = |i: usize| {
-            if open_at(&c.s[i], side, over) {
+            let e = edge_at(r, c.s[i].node, side);
+            // (nor may its outer edge lie on the other road)
+            let out = |d: f32| over(c.s[i].at(side * (c.s[i].width * 0.5 + d), 0.0)).is_some();
+            if open_at(&c.s[i], side, over) || out(1.9) || (e == "pavement" && out(3.4)) {
                 return "open".to_string();
             }
-            let e = edge_at(r, c.s[i].node, side);
             if bend[i][(side > 0.0) as usize] && !matches!(e, "barrier" | "wall" | "pavement") { "kerb".to_string() } else { e.to_string() }
         };
         let mut i = 0;
@@ -308,8 +310,10 @@ pub fn mesh(r: &Road, c: &Curve, ground: &dyn Fn(f32, f32) -> Option<u8>, over: 
             while j + 1 < c.s.len() && what(j) == e {
                 j += 1;
             }
-            let run = &c.s[i..=j];
-            if e == "open" {
+            // (up to where it opens, not into it)
+            let last = if e != "open" && j > i + 1 && what(j) == "open" { j - 1 } else { j };
+            let run = &c.s[i..=last];
+            if e == "open" || (j == i + 1 && what(j) == "open") {
                 i = j;
                 continue;
             }

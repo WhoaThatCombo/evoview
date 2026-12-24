@@ -452,6 +452,71 @@ fn island(dir: PathBuf, mut s: State) -> Core {
     c
 }
 
+/// A view that shows the map well, for its picture: of many, the one with the
+/// most road and things in it that no hill hides.
+pub fn postcard(c: &Core) -> (Vec3, Vec3) {
+    let lap = c.lap_line().map(|x| x.1);
+    let mut road: Vec<Vec3> = c.world.curves.iter().flat_map(|k| k.s.iter().step_by(5).map(|s| s.pos)).collect();
+    if let (true, Some(l)) = (road.is_empty(), &lap) {
+        road = l.s.iter().step_by(5).map(|s| s.pos).collect();
+    }
+    let stands = |k: &str| matches!(k, "prop" | "parked_car" | "scatter" | "crowd" | "line_of_props");
+    let things: Vec<Vec3> = c.s.objects.iter().filter(|o| stands(&o.kind)).map(|o| o.pos).collect();
+    let mut focus: Vec<Vec3> = c.s.objects.iter().filter(|o| matches!(o.kind.as_str(), "start_line" | "freeroam_place")).take(3).map(|o| o.pos).collect();
+    if let Some(l) = &lap {
+        focus.extend((0..8).filter_map(|i| l.at(l.len * i as f32 / 8.0)).map(|s| s.pos));
+    }
+    let all = if road.is_empty() { &things } else { &road };
+    if !all.is_empty() {
+        focus.push(all.iter().sum::<Vec3>() / all.len() as f32);
+    }
+    // (up to 600 of each: a picture is chosen in a few milliseconds)
+    let thin = |v: Vec<Vec3>| -> Vec<Vec3> { let k = (v.len() / 600).max(1); v.into_iter().step_by(k).collect() };
+    let (road, things) = (thin(road), thin(things));
+    let mut found: Vec<(f32, Vec3, Vec3)> = Vec::new();
+    for at in &focus {
+        for k in 0..12 {
+            let f = dir_of(k as f32 * 30.0 + 7.0);
+            for d in [70.0f32, 130.0, 240.0, 450.0, 800.0] {
+                let mut eye = *at - f * d + Vec3::Y * d * 0.34;
+                if let Some(y) = c.land(eye) {
+                    eye.y = eye.y.max(y + 14.0);
+                }
+                let vp = glam::Mat4::perspective_infinite_rh(0.87, 16.0 / 9.0, 0.5) * glam::Mat4::look_at_rh(eye, *at, Vec3::Y);
+                let mut seen = [[0u8; 24]; 14];
+                let mut mark = |p: &Vec3, v: u8, reach: f32| {
+                    let q = vp * p.extend(1.0);
+                    if q.w > 5.0 && q.w < reach {
+                        let (x, y) = ((q.x / q.w * 0.5 + 0.5) * 24.0, (0.5 - q.y / q.w * 0.5) * 14.0);
+                        if x >= 0.0 && y >= 0.0 && x < 24.0 && y < 14.0 {
+                            let s = &mut seen[y as usize][x as usize];
+                            *s = (*s).max(v);
+                        }
+                    }
+                };
+                things.iter().for_each(|p| mark(p, 2, 450.0));
+                road.iter().for_each(|p| mark(p, 3, 1500.0));
+                let score = seen.iter().flatten().map(|s| *s as f32).sum::<f32>();
+                found.push((score, eye, *at));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // hidden behind a hill, or with a tree before the eye: the next one
+    let best = found.iter().take(40).map(|(s, eye, at)| {
+        let clear = (1..12).filter(|i| {
+            let p = eye.lerp(*at, *i as f32 / 12.0);
+            c.land(p).map_or(true, |y| y < p.y - 0.5)
+        }).count() as f32 / 11.0;
+        let tree = c.s.objects.iter().any(|w| w.kind == "scatter" && c.land(*eye).is_some_and(|y| eye.y - y < 24.0) && super::things::inside(&w.list("points"), eye.x, eye.z));
+        (s * clear * if tree { 0.4 } else { 1.0 }, *eye, *at)
+    }).max_by(|a, b| a.0.total_cmp(&b.0));
+    match best {
+        Some((s, eye, at)) if s > 0.0 => (eye, at),
+        _ => first_view(c),
+    }
+}
+
 /// Where the camera starts on a map: over its start, or its middle.
 pub fn first_view(c: &Core) -> (Vec3, Vec3) {
     let start = c.s.objects.iter().find(|o| o.kind == "start_line").or_else(|| c.s.objects.iter().find(|o| matches!(o.kind.as_str(), "grid_spot" | "hotlap_start" | "pit_spot" | "freeroam_place")));

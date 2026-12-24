@@ -6,7 +6,7 @@ use super::mesh::{mat, rgb, Mesh, V, V_ATTRS};
 use super::terrain::{Terrain, TILE};
 use super::things::Body;
 use crate::track::TrackLight;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
@@ -64,11 +64,14 @@ pub enum Key {
 }
 
 struct BodyMesh {
-    v: wgpu::Buffer,
-    i: wgpu::Buffer,
-    n: u32,
+    /// as it is, and with less in it for farther away
+    lods: Vec<(wgpu::Buffer, wgpu::Buffer, u32)>,
     radius: f32,
 }
+
+/// From which share of half the picture's height down a shape is drawn with
+/// less in it.
+const FAR: [f32; 2] = [0.13, 0.035];
 
 pub struct Scene {
     pipes: [wgpu::RenderPipeline; 2],
@@ -82,6 +85,12 @@ pub struct Scene {
     chunks: HashMap<Key, Chunk>,
     /// per tile: itself and the points beside it, as it was last made
     rims: HashMap<usize, (usize, u64)>,
+    far: Option<Far>,
+    /// tiles made but not yet sent: what they are made of, the mesh
+    late: HashMap<usize, (usize, Mesh)>,
+    /// what the chunks were made of, kept: they are told apart by where they
+    /// lie in memory, and that must not be given to something new meanwhile
+    held: (Option<Arc<Vec<Arc<super::terrain::Tile>>>>, Vec<Arc<Mesh>>, Vec<Arc<Mesh>>),
     bodies: HashMap<Body, BodyMesh>,
     /// everything standing on the map: where, how large, its colour
     pub items: Vec<(Body, Mat4, [f32; 4])>,
@@ -175,7 +184,7 @@ impl Scene {
         let s = Scene {
             pipes: [pipe(crate::ssr::active()), pipe(false)], shadow, group,
             one: buf(device, "edit one", bytemuck::bytes_of(&Inst::of(&Mat4::IDENTITY, [0.0; 4])), BufferUsages::VERTEX),
-            inst, queue: None, lod_ix, chunks: HashMap::new(), rims: HashMap::new(), bodies: HashMap::new(), items: Vec::new(), vp: Mat4::IDENTITY, eye: Vec3::ZERO, drawn: (0, 0),
+            inst, queue: None, lod_ix, chunks: HashMap::new(), rims: HashMap::new(), far: None, late: HashMap::new(), held: Default::default(), bodies: HashMap::new(), items: Vec::new(), vp: Mat4::IDENTITY, eye: Vec3::ZERO, drawn: (0, 0),
             lamp_bufs: None, own_lamps: Vec::new(), lamp_list: Vec::new(), lamp_head: Default::default(),
         };
         *SCENE.lock().unwrap() = Some(s);
@@ -212,11 +221,16 @@ impl Scene {
 
     pub fn body(&mut self, device: &wgpu::Device, b: Body, m: &Mesh) {
         let (lo, hi) = m.bounds();
-        self.bodies.insert(b, BodyMesh {
-            v: buf(device, "edit body", bytemuck::cast_slice(&m.v), wgpu::BufferUsages::VERTEX),
-            i: buf(device, "edit body", bytemuck::cast_slice(&m.i), wgpu::BufferUsages::INDEX),
-            n: m.i.len() as u32, radius: lo.abs().max(hi.abs()).length(),
-        });
+        let up = |m: &Mesh| (buf(device, "edit body", bytemuck::cast_slice(&m.v), wgpu::BufferUsages::VERTEX), buf(device, "edit body", bytemuck::cast_slice(&m.i), wgpu::BufferUsages::INDEX), m.i.len() as u32);
+        let mut lods = vec![up(m)];
+        for cells in [9.0, 5.0] {
+            let c = m.coarse(cells);
+            let last = lods[lods.len() - 1].2;
+            if m.i.len() > 300 && !c.i.is_empty() && (c.i.len() as u32) < last * 3 / 4 {
+                lods.push(up(&c));
+            }
+        }
+        self.bodies.insert(b, BodyMesh { lods, radius: lo.abs().max(hi.abs()).length() });
     }
 
     fn mesh_chunk(&mut self, device: &wgpu::Device, k: Key, from: usize, m: &Mesh) -> bool {
@@ -235,7 +249,8 @@ impl Scene {
     }
 
     /// The map's roads and ground as they are now; true when any changed.
-    pub fn sync(&mut self, device: &wgpu::Device, w: &super::world::World, sea: Option<f32>) -> bool {
+    /// `ahead`: tiles of this very ground made on another thread.
+    pub fn sync(&mut self, device: &wgpu::Device, w: &super::world::World, sea: Option<f32>, mut ahead: Tiles) -> bool {
         let mut any = false;
         for (i, m) in w.meshes.iter().enumerate() {
             any |= self.mesh_chunk(device, Key::Road(i), Arc::as_ptr(m) as usize, m);
@@ -268,34 +283,62 @@ impl Scene {
             let edge = |t: usize| t % g.tx == 0 || t % g.tx + 1 >= g.tx - 1 || t / g.tx == 0 || t / g.tx + 1 >= g.tz - 1;
             let from = g.tiles.iter().enumerate().filter(|(i, _)| edge(*i)).fold(sea.map_or(1, |s| s.to_bits() as usize), |a, (_, t)| a.rotate_left(9).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ Arc::as_ptr(t) as usize);
             if self.chunks.get(&Key::Beyond).map_or(true, |c| c.from != from) {
-                any |= self.mesh_chunk(device, Key::Beyond, from, &beyond(g, sea));
+                let far = self.far.take().filter(|f| f.grid == (g.nx, g.nz, g.cell, g.x0, g.z0)).unwrap_or_else(|| Far::new(g));
+                any |= self.mesh_chunk(device, Key::Beyond, from, &far.mesh(g, sea));
+                self.far = Some(far);
             }
-            // a tile is made of itself and the points along its neighbours
-            let ptr = |x: i64, z: i64| if x < 0 || z < 0 || x >= g.tx as i64 || z >= g.tz as i64 { 0 } else { Arc::as_ptr(&g.tiles[z as usize * g.tx + x as usize]) as usize };
+            // what was put off last time, if it still is what is wanted
+            let mut late = std::mem::take(&mut self.late);
+            let calm = !ahead.is_empty() || !late.is_empty();
+            let mut todo: Vec<(usize, usize, usize)> = Vec::new();
             for tz in 0..g.tz {
                 for tx in 0..g.tx {
                     if tx * TILE + 1 >= g.nx || tz * TILE + 1 >= g.nz {
                         continue;
                     }
-                    let mut from = 0usize;
-                    for dz in -1..=1i64 {
-                        for dx in -1..=1i64 {
-                            from = from.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ptr(tx as i64 + dx, tz as i64 + dz);
-                        }
-                    }
+                    let from = tile_from(g, tx, tz);
                     let k = Key::Tile(tz * g.tx + tx);
                     if self.chunks.get(&k).is_some_and(|c| c.from == from) {
                         continue;
                     }
                     // (a brush next door changes it only if it came to the edge)
-                    let now = (ptr(tx as i64, tz as i64), rim(g, tx, tz));
+                    let now = (Arc::as_ptr(&g.tiles[tz * g.tx + tx]) as usize, rim(g, tx, tz));
                     if self.rims.insert(tz * g.tx + tx, now) == Some(now) {
                         if let Some(c) = self.chunks.get_mut(&k) {
                             c.from = from;
                             continue;
                         }
                     }
-                    let m = tile_mesh(g, tx, tz);
+                    todo.push((tx, tz, from));
+                }
+            }
+            for (tx, tz, from) in &todo {
+                let i = tz * g.tx + tx;
+                if let Some((_, m)) = late.remove(&i).filter(|l| l.0 == *from && !ahead.contains_key(&i)) {
+                    ahead.insert(i, m);
+                }
+            }
+            // (several at once: a wide brush changes a dozen a frame)
+            let want: Vec<(usize, usize)> = todo.iter().filter(|t| !ahead.contains_key(&(t.1 * g.tx + t.0))).map(|t| (t.0, t.1)).collect();
+            if want.len() > 2 {
+                let parts = want.len().div_ceil(4);
+                let made: Vec<(usize, Mesh)> = std::thread::scope(|s| {
+                    let jobs: Vec<_> = want.chunks(parts).map(|w| s.spawn(move || w.iter().map(|t| (t.1 * g.tx + t.0, tile_mesh(g, t.0, t.1))).collect::<Vec<_>>())).collect();
+                    jobs.into_iter().filter_map(|j| j.join().ok()).flatten().collect()
+                });
+                ahead.extend(made);
+            }
+            {
+                for (n, (tx, tz, from)) in todo.into_iter().enumerate() {
+                    let k = Key::Tile(tz * g.tx + tx);
+                    let m = ahead.remove(&(tz * g.tx + tx)).unwrap_or_else(|| tile_mesh(g, tx, tz));
+                    if calm && n >= 14 && self.chunks.contains_key(&k) {
+                        // enough to send for one frame: the rest in the next
+                        self.rims.remove(&(tz * g.tx + tx));
+                        self.late.insert(tz * g.tx + tx, (from, m));
+                        any = true;
+                        continue;
+                    }
                     let (lo, hi) = m.bounds();
                     // (a tile is always as long: a brush writes into the one there)
                     if let (Some(c), Some(q)) = (self.chunks.get_mut(&k).filter(|c| c.i.is_none()), self.queue.as_ref()) {
@@ -307,6 +350,9 @@ impl Scene {
                     any = true;
                 }
             }
+        }
+        if any {
+            self.held = (w.ground.as_ref().map(|g| g.tiles.clone()), w.meshes.clone(), w.junction_meshes.clone());
         }
         any
     }
@@ -357,7 +403,7 @@ impl Scene {
             tris += n as u64 / 3;
         }
         // the shapes, one kind after the other
-        let mut by: std::collections::BTreeMap<Body, Vec<Inst>> = Default::default();
+        let mut by: std::collections::BTreeMap<(Body, usize), Vec<Inst>> = Default::default();
         let focal = self.vp.row(1).truncate().length();
         let mut n = 0;
         for (b, m, t) in &self.items {
@@ -369,7 +415,9 @@ impl Scene {
             if n >= MAX_INST || (view == 0 && (r * focal < d * 0.0016 || !sphere_seen(&self.vp, p, r))) || (view > 0 && (d - r > reach || r < reach * 0.0015)) {
                 continue;
             }
-            by.entry(*b).or_default().push(Inst::of(m, *t));
+            let share = r * focal / d.max(0.1);
+            let l = FAR.iter().filter(|f| share < **f).count() + (view > 1) as usize;
+            by.entry((*b, l.min(mesh.lods.len() - 1))).or_default().push(Inst::of(m, *t));
             n += 1;
         }
         let mut all: Vec<Inst> = Vec::with_capacity(n);
@@ -383,12 +431,12 @@ impl Scene {
             pass.set_vertex_buffer(1, self.inst[view].slice(..));
         }
         for (b, at, n) in runs {
-            let m = &self.bodies[&b];
-            pass.set_vertex_buffer(0, m.v.slice(..));
-            pass.set_index_buffer(m.i.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..m.n, 0, at..at + n);
+            let (v, i, len) = &self.bodies[&b.0].lods[b.1];
+            pass.set_vertex_buffer(0, v.slice(..));
+            pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..*len, 0, at..at + n);
             draws += 1;
-            tris += m.n as u64 / 3 * n as u64;
+            tris += *len as u64 / 3 * n as u64;
         }
         if view == 0 {
             self.drawn = (draws, tris);
@@ -416,43 +464,116 @@ fn sphere_seen(vp: &Mat4, p: Vec3, r: f32) -> bool {
     [w + x, w - x, w + y, w - y, w].iter().all(|pl| pl.dot(p.extend(1.0)) > -r * pl.truncate().length())
 }
 
-/// The land past the map's edge, 5 km on: so no map ends in the sky.
-fn beyond(g: &Terrain, sea: Option<f32>) -> Mesh {
-    let mut m = Mesh::default();
-    let step = (((g.nx.max(g.nz) - 1) as f32 / 160.0).ceil() as usize).max(1);
-    let mut rim: Vec<(usize, usize)> = Vec::new();
-    let (a, b) = (g.nx - 1, g.nz - 1);
-    rim.extend((0..a).step_by(step).map(|i| (i, 0)));
-    rim.extend((0..b).step_by(step).map(|j| (a, j)));
-    rim.extend((0..a).step_by(step).map(|i| (a - i, b)));
-    rim.extend((0..b).step_by(step).map(|j| (0, b - j)));
-    let mean = rim.iter().map(|(i, j)| g.h(*i, *j)).sum::<f32>() / rim.len() as f32;
-    let mid = g.world(0, 0) + g.size() * 0.5;
-    let rings = [0.0f32, 60.0, 200.0, 500.0, 1100.0, 2400.0, 5000.0];
-    let at = |i: usize, r: f32| {
-        let (x, z) = rim[i % rim.len()];
-        let p = g.world(x, z);
-        let q = p + (p - mid).normalize_or_zero() * r;
-        let k = (r / 700.0).min(1.0);
-        let far = if sea.is_some() { mean.min(sea.unwrap_or(0.0) - 6.0) } else { mean + super::terrain::hills(q.x, q.y, 900.0, 4, 77) * 45.0 + r * 0.008 };
-        Vec3::new(q.x, g.h(x, z) + (far - g.h(x, z)) * k * k * (3.0 - 2.0 * k), q.y)
-    };
-    let n = rim.len();
-    for (k, r) in rings.iter().enumerate() {
-        for i in 0..=n {
-            let p = at(i, *r);
-            let (e, o) = (at(i + 1, *r) - at((i + n - 1) % n, *r), at(i, r + 20.0 + r * 0.2) - at(i, (r - r * 0.2).max(0.0)));
-            let nn = e.cross(o).normalize_or(Vec3::Y);
-            let (x, z) = rim[i % n];
-            let (c, grass) = ground_colour(match (sea.is_some(), g.kind(x, z)) { (true, _) => 4, (_, k @ (0 | 1 | 8)) => k, _ => 0 });
-            m.push(p, if nn.y < 0.0 { -nn } else { nn }, c, mat::GROUND, [grass, 0.0], [0.0; 2]);
-            if k > 0 && i > 0 {
-                let q = ((k * (n + 1)) + i) as u32;
-                m.quad(q - 1, q - (n as u32 + 2), q - (n as u32 + 1), q);
+/// The land past the map's edge, 5 km on: so no map ends in the sky. Where
+/// its points are and the hills there, made once for a size of map.
+struct Far {
+    grid: (usize, usize, f32, f32, f32),
+    rim: Vec<(usize, usize)>,
+    rings: Vec<f32>,
+    /// ring by ring: where, the hills there, and how far it is fields
+    at: Vec<(Vec2, f32, f32)>,
+}
+
+impl Far {
+    fn new(g: &Terrain) -> Far {
+        let step = (((g.nx.max(g.nz) - 1) as f32 / 160.0).ceil() as usize).max(1);
+        let mut rim: Vec<(usize, usize)> = Vec::new();
+        let (a, b) = (g.nx - 1, g.nz - 1);
+        rim.extend((0..a).step_by(step).map(|i| (i, 0)));
+        rim.extend((0..b).step_by(step).map(|j| (a, j)));
+        rim.extend((0..a).step_by(step).map(|i| (a - i, b)));
+        rim.extend((0..b).step_by(step).map(|j| (0, b - j)));
+        // close together near the map, never so far apart that a hill falls
+        // between two (the horizon stood in steps)
+        let mut rings = vec![0.0f32];
+        while rings[rings.len() - 1] < 5000.0 {
+            let r = rings[rings.len() - 1];
+            rings.push(r + (r * 0.16).clamp(14.0, 170.0));
+        }
+        let mid = g.world(0, 0) + g.size() * 0.5;
+        let smooth = |a: f32, b: f32, x: f32| { let t = ((x - a) / (b - a)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
+        let mut at = Vec::with_capacity(rings.len() * rim.len());
+        for r in &rings {
+            for (x, z) in &rim {
+                let p = g.world(*x, *z);
+                let q = p + (p - mid).normalize_or_zero() * *r;
+                let near = super::terrain::hills(q.x, q.y, 900.0, if *r < 1500.0 { 4 } else { 2 }, 77) * 30.0;
+                let wide = super::terrain::hills(q.x, q.y, 3100.0, 2, 78) * 75.0 * smooth(300.0, 3000.0, *r);
+                at.push((q, near + wide + r * 0.006, smooth(0.0, 0.25, super::terrain::hills(q.x, q.y, 420.0, 3, 79))));
+            }
+        }
+        Far { grid: (g.nx, g.nz, g.cell, g.x0, g.z0), rim, rings, at }
+    }
+
+    fn mesh(&self, g: &Terrain, sea: Option<f32>) -> Mesh {
+        let n = self.rim.len();
+        let edge: Vec<f32> = self.rim.iter().map(|(i, j)| g.h(*i, *j)).collect();
+        let mean = edge.iter().sum::<f32>() / n as f32;
+        let mut m = Mesh { v: Vec::with_capacity(self.at.len() + self.rings.len()), i: Vec::with_capacity(self.at.len() * 6) };
+        let height = |k: usize, i: usize| {
+            let t = (self.rings[k] / 700.0).min(1.0);
+            let far = match sea { Some(s) => mean.min(s - 6.0), None => mean + self.at[k * n + i].1 };
+            edge[i] + (far - edge[i]) * t * t * (3.0 - 2.0 * t)
+        };
+        let at = |k: usize, i: usize| { let i = i % n; let q = self.at[k * n + i].0; Vec3::new(q.x, height(k, i), q.y) };
+        let field = [ground_colour(0), ground_colour(1)];
+        for k in 0..self.rings.len() {
+            // the edge's own ground goes over into meadows and fields
+            let own = 1.0 - (self.rings[k] / 160.0).min(1.0);
+            for i in 0..=n {
+                let p = at(k, i);
+                let e = at(k, i + 1) - at(k, i + n - 1);
+                let o = at((k + 1).min(self.rings.len() - 1), i) - at(k.saturating_sub(1), i);
+                let nn = e.cross(o).normalize_or(Vec3::Y);
+                let (x, z) = self.rim[i % n];
+                let (c, grass) = if sea.is_some() { ground_colour(4) } else {
+                    let (a, f) = (ground_colour(g.kind(x, z)), self.at[k * n + i % n].2);
+                    let far = std::array::from_fn::<f32, 3, _>(|q| field[0].0[q] + (field[1].0[q] - field[0].0[q]) * f);
+                    (std::array::from_fn(|q| far[q] + (a.0[q] - far[q]) * own), field[0].1 + (a.1 - field[0].1) * own)
+                };
+                m.push(p, if nn.y < 0.0 { -nn } else { nn }, c, mat::GROUND, [grass, 0.0], [0.0; 2]);
+                if k > 0 && i > 0 {
+                    let q = ((k * (n + 1)) + i) as u32;
+                    m.quad(q - 1, q - (n as u32 + 2), q - (n as u32 + 1), q);
+                }
+            }
+        }
+        m
+    }
+}
+
+/// Meshes of the ground's tiles by their number.
+pub type Tiles = HashMap<usize, Mesh>;
+
+/// What a tile is made of: itself and the points along its neighbours.
+fn tile_from(g: &Terrain, tx: usize, tz: usize) -> usize {
+    let ptr = |x: i64, z: i64| if x < 0 || z < 0 || x >= g.tx as i64 || z >= g.tz as i64 { 0 } else { Arc::as_ptr(&g.tiles[z as usize * g.tx + x as usize]) as usize };
+    let mut from = 0usize;
+    for dz in -1..=1i64 {
+        for dx in -1..=1i64 {
+            from = from.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ptr(tx as i64 + dx, tz as i64 + dz);
+        }
+    }
+    from
+}
+
+/// The tiles of `g` that are others than in `was`, made beside the window.
+pub fn tiles_ahead(was: Option<&Terrain>, g: &Terrain) -> Tiles {
+    let was = was.filter(|w| (w.tx, w.tz, w.nx, w.nz) == (g.tx, g.tz, g.nx, g.nz));
+    let mut out = Tiles::new();
+    let Some(was) = was else { return out };
+    for tz in 0..g.tz {
+        for tx in 0..g.tx {
+            let i = tz * g.tx + tx;
+            if tx * TILE + 1 >= g.nx || tz * TILE + 1 >= g.nz || tile_from(was, tx, tz) == tile_from(g, tx, tz) {
+                continue;
+            }
+            if !Arc::ptr_eq(&was.tiles[i], &g.tiles[i]) || rim(was, tx, tz) != rim(g, tx, tz) {
+                out.insert(i, tile_mesh(g, tx, tz));
             }
         }
     }
-    m
+    out
 }
 
 /// The points round a tile that are not its own but shape its edge.

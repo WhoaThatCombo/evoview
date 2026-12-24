@@ -91,6 +91,18 @@ impl World {
         }
     }
 
+    /// Is it what `s` makes: the roads / the crossings and the ground?
+    pub fn fits(&self, s: &State) -> (bool, bool) {
+        let roads = self.roads.len() == s.roads.len() && self.roads.iter().zip(s.roads.iter()).all(|(a, b)| Arc::ptr_eq(a, b));
+        let j = self.junctions.len() == s.junctions.len() && self.junctions.iter().zip(s.junctions.iter()).all(|(a, b)| Arc::ptr_eq(a, b));
+        let t = match (&self.raw, &s.terrain) {
+            (Some(a), Some(b)) => a.same(b),
+            (None, None) => true,
+            _ => false,
+        };
+        (roads, j && t)
+    }
+
     /// Brings everything up to `s`; true when a road or the ground changed.
     pub fn sync(&mut self, s: &State) -> bool {
         let same_roads = self.roads.len() == s.roads.len() && self.roads.iter().zip(s.roads.iter()).all(|(a, b)| Arc::ptr_eq(a, b));

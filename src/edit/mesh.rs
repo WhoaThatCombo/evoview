@@ -72,6 +72,43 @@ impl Mesh {
         self.quad(q[0], q[1], q[2], q[3]);
     }
 
+    /// The same shape with less in it, for far away: points that lie in one
+    /// of `cells` cubes along its longest side become one.
+    pub fn coarse(&self, cells: f32) -> Mesh {
+        let (lo, hi) = self.bounds();
+        let size = ((hi - lo).max_element() / cells).max(0.05);
+        let cube = |v: &V| ((Vec3::from(v.p) - lo) / size).to_array().map(|x| x as u16);
+        // where the points of a cube are, on average
+        let mut mid: std::collections::HashMap<[u16; 3], (Vec3, f32)> = Default::default();
+        for v in &self.v {
+            let e = mid.entry(cube(v)).or_default();
+            e.0 += Vec3::from(v.p);
+            e.1 += 1.0;
+        }
+        let mut out = Mesh::default();
+        // (sides that look different ways and different colours stay apart)
+        let mut made: std::collections::HashMap<([u16; 3], [i8; 3], [u8; 4]), u32> = Default::default();
+        let mut one = |v: &V| {
+            let c = cube(v);
+            let k = (c, [0, 1, 2].map(|k| (v.n[k] as f32 / 64.0).round() as i8), [v.c[0] >> 5, v.c[1] >> 5, v.c[2] >> 5, v.c[3]]);
+            *made.entry(k).or_insert_with(|| {
+                let (s, n) = mid[&c];
+                out.v.push(V { p: (s / n).to_array(), ..*v });
+                out.v.len() as u32 - 1
+            })
+        };
+        let mut idx = Vec::new();
+        for t in self.i.chunks_exact(3) {
+            let q = [0, 1, 2].map(|k| &self.v[t[k] as usize]);
+            let c = q.map(cube);
+            if c[0] != c[1] && c[1] != c[2] && c[0] != c[2] {
+                idx.extend(q.map(&mut one));
+            }
+        }
+        out.i = idx;
+        out
+    }
+
     /// A box round `c`, its half sizes along right, up and forward.
     pub fn cuboid(&mut self, c: Vec3, right: Vec3, fwd: Vec3, half: Vec3, col: [f32; 3], m: u8) {
         let up = right.cross(fwd).normalize_or_zero();

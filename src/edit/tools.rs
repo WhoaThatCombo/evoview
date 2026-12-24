@@ -458,7 +458,7 @@ impl Editor {
                         self.c.shifted(&from, mv, stick);
                     }
                     if i.up {
-                        self.c.end_move("Move");
+                        self.end_drag("Move");
                         return;
                     }
                 }
@@ -488,7 +488,7 @@ impl Editor {
                     }
                 }
                 if i.up {
-                    self.c.end_move(match axis { Axis::Turn => "Turn", Axis::Up => "Lift", _ => "Move" });
+                    self.end_drag(match axis { Axis::Turn => "Turn", Axis::Up => "Lift", _ => "Move" });
                     return;
                 }
                 self.t.drag = Some(Drag::Handle { axis, from, c, start });
@@ -540,6 +540,11 @@ impl Editor {
                     }
                     if i.double && self.c.draft.len() >= 2 {
                         return self.finish();
+                    }
+                    // (a row beside a road goes with it)
+                    if let ("line_of_props", Some(a)) = (kind.id, self.c.draft.last().copied()) {
+                        let between = self.c.along_edge(a, h.p);
+                        self.c.draft.extend(between);
                     }
                     self.c.draft.push(h.p);
                     if kind.shape == Shape::Lines3 && self.c.draft.len() == 3 {
@@ -684,6 +689,8 @@ impl Editor {
             self.ui.help = false;
         } else if self.through.is_some() {
             self.look_out();
+        } else if self.ui.check.is_some() {
+            (self.ui.check, self.ui.before_build) = (None, false);
         } else if self.t.drag.is_some() {
             self.t.drag = None;
             self.c.revert();
@@ -845,6 +852,11 @@ impl Editor {
         let hot = self.t.hover.as_ref().map(|s| s.id());
         let eye = self.cam.eye();
         let up = Vec3::Y * 0.12;
+        if let Some(p) = self.mark.take() {
+            // where the mouse is in the side view
+            d.ring(p + up, Vec3::X, Vec3::Z, 3.0, 3.0, WHITE);
+            d.line(p, p + Vec3::Y * 12.0, 3.0, WHITE);
+        }
         for o in self.c.s.objects.iter() {
             let k = kinds::kind(&o.kind);
             if self.ui.hidden.contains(k.group) {

@@ -15,14 +15,20 @@
 
 pub mod auto;
 pub mod base;
+pub mod bring;
+pub mod check;
 pub mod curve;
+pub mod extras;
 pub mod gpu;
 pub mod kinds;
 pub mod gui;
+pub mod land;
+pub mod lanes;
 pub mod library;
 pub mod mesh;
 pub mod open;
 pub mod ops;
+pub mod osm;
 pub mod project;
 pub mod roads;
 pub mod script;
@@ -147,6 +153,8 @@ pub struct Core {
     /// the base is one of the game's own tracks: to look at and measure, not
     /// to build from
     pub locked: bool,
+    /// the window brings `world` up to date itself, on a thread
+    pub lazy: bool,
 }
 
 impl Core {
@@ -163,7 +171,7 @@ impl Core {
         }
         let mut c = Core {
             undo: Undo::new(&s), saved: s.clone(), s, dir, sel: Vec::new(), tool: Tool::Select, opts, world: World::new(), lib,
-            draft: Vec::new(), drawing: None, clip: Vec::new(), said: None, own: Default::default(), locked: false,
+            draft: Vec::new(), drawing: None, clip: Vec::new(), said: None, own: Default::default(), locked: false, lazy: false,
         };
         c.world.sync(&c.s);
         c
@@ -179,8 +187,15 @@ impl Core {
 
     /// One undo step of what was changed.
     pub fn commit(&mut self, name: &str) -> bool {
-        self.world.sync(&self.s);
+        self.fresh();
         self.undo.commit(name, &self.s, &self.sel)
+    }
+
+    /// The world as the map is now (unless the window sees to it).
+    pub fn fresh(&mut self) {
+        if !self.lazy || self.world.curves.len() != self.s.roads.len() {
+            self.world.sync(&self.s);
+        }
     }
 
     /// Back to the last step: a drag given up.

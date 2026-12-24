@@ -361,6 +361,11 @@ impl Car {
         }
     }
 
+    /// More data for it: where it lies (a texture added later).
+    pub fn add_data(&mut self, d: &[u8]) -> [u64; 2] {
+        self.blob.add(d)
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if bytes.len() < 24 || &bytes[0..8] != b"EVOCAR01" {
