@@ -516,6 +516,10 @@ impl Editor {
             self.keys();
             self.fly(dt);
         }
+        if self.through.is_some() && self.c.tool != super::Tool::Select {
+            // (a tool is used with one's own eyes: a flyover's view as well)
+            self.look_out();
+        }
         self.d3.clear();
         self.mouse(dt);
         self.play_step(dt);
