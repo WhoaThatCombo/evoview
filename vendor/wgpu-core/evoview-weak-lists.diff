@@ -1,0 +1,38 @@
+--- a/src/device/resource.rs
++++ b/src/device/resource.rs
+@@ -1296,7 +1296,10 @@
+             let mut views = texture.views.lock();
+ 
+             // Remove stale weak references
+-            views.retain(|view| view.strong_count() > 0);
++            // evoview: when the list is full, not at every view (PATCH.md, 2)
++            if views.len() == views.capacity() {
++                views.retain(|view| view.strong_count() > 0);
++            }
+ 
+             views.push(Arc::downgrade(&view));
+         }
+@@ -2296,7 +2299,10 @@
+             let mut bind_groups = range.texture.bind_groups.lock();
+ 
+             // Remove stale weak references
+-            bind_groups.retain(|bg| bg.strong_count() > 0);
++            // evoview: when the list is full, not at every group (PATCH.md, 2)
++            if bind_groups.len() == bind_groups.capacity() {
++                bind_groups.retain(|bg| bg.strong_count() > 0);
++            }
+ 
+             bind_groups.push(weak_ref.clone());
+         }
+@@ -2304,7 +2310,10 @@
+             let mut bind_groups = range.buffer.bind_groups.lock();
+ 
+             // Remove stale weak references
+-            bind_groups.retain(|bg| bg.strong_count() > 0);
++            // evoview: when the list is full, not at every group (PATCH.md, 2)
++            if bind_groups.len() == bind_groups.capacity() {
++                bind_groups.retain(|bg| bg.strong_count() > 0);
++            }
+ 
+             bind_groups.push(weak_ref.clone());
+         }
