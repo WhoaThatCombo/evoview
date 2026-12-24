@@ -165,11 +165,42 @@ pub fn turned(m: &AeroMaps, which: &[usize], deg: f32) -> AeroSet {
     AeroMaps::of_wings(ws, m.drs_g)
 }
 
+/// The gains (lift, drag) a car's own script gives wing `n` while it drives:
+/// `ac.setWingGain(n, cl, cd)` with plain numbers.
+fn script_gain(script: &str, n: usize) -> Option<(f32, f32)> {
+    script.split("setWingGain").skip(1).find_map(|c| {
+        let args = c.trim_start().strip_prefix('(')?.split(')').next()?;
+        let v: Vec<f32> = args.split(',').map_while(|x| x.trim().parse().ok()).collect();
+        match v[..] {
+            [w, l, d] if w == n as f32 && l.abs() <= 10.0 && (0.0..=10.0).contains(&d) => Some((l, d)),
+            _ => None,
+        }
+    })
+}
+
+/// 78 cars of the library stand still by a wing of gain 750 (a drag area of
+/// 500 m^2) until their script gives it the gains they drive with. Two set the
+/// drag to 0, next to no air resistance: those keep their curve as it is.
+fn free_wings(ws: &mut [LiveWing], script: &str) -> Option<String> {
+    let mut said = None;
+    for (n, w) in ws.iter_mut().enumerate().filter(|(_, w)| !w.vertical && w.cd_gain * w.area.abs() >= 100.0) {
+        if let Some((l, d)) = script_gain(script, n) {
+            said = Some(format!("aero {}: held the car with gain {:.0}, has its script's now: {l} lift, {} drag", w.name, w.cd_gain, if d > 0.0 { d } else { 1.0 }));
+            (w.cl_gain, w.cd_gain) = (l, if d > 0.0 { d } else { 1.0 });
+            w.scale();
+        }
+    }
+    said
+}
+
 /// A car's aero from its data, and what to say of it.
 pub fn load(f: &Files, rest: &Rest) -> (AeroSet, Vec<String>) {
     let (a, d) = (f.ini("aero.ini"), f.ini("drs.ini"));
-    let ws = wings(&a, &d, rest, &|v| f.lut(v));
+    let mut ws = wings(&a, &d, rest, &|v| f.lut(v));
     let mut notes = Vec::new();
+    if let Some(s) = f.get("script.lua") {
+        notes.extend(free_wings(&mut ws, &String::from_utf8_lossy(s.as_ref())));
+    }
     for w in &ws {
         let k = w.still(w.a0);
         notes.push(format!("aero {}: {:.1} N down, {:.1} N drag at 100 km/h at {:.1} deg, {:.0}% front, {:.0} mm up{}{}{}", w.name, k.0 * 771.6, k.1 * 771.6, w.a0,
@@ -177,10 +208,8 @@ pub fn load(f: &Files, rest: &Rest) -> (AeroSet, Vec<String>) {
             if w.ctrls.is_empty() { String::new() } else { format!(", {} controller(s) from {:.1} deg", w.ctrls.len(), w.base) },
             w.drs.map_or(String::new(), |(m, e, an)| if m == 1 { format!(", DRS {an:.1} deg") } else { format!(", DRS x{e:.2}") })));
     }
-    // no car has 20 m^2 of drag (road cars 0.5..1, prototypes 1..3): 78 of the
-    // library ship wings of gain 750, for a script of their server to set
-    // right. Live wings that size throw the car about; the still figures hold
-    // it where it stands, as before
+    // no car has 20 m^2 of drag (road cars 0.5..1, prototypes 1..3). Live wings
+    // that size throw the car about; the still figures hold it where it stands
     let cda: f32 = ws.iter().map(|w| w.still(w.base).1).sum::<f32>() / 0.61;
     let shut = cda > 20.0;
     if shut {
@@ -213,6 +242,16 @@ mod tests {
         [DYNAMIC_CONTROLLER_0]\nWING=1\nCOMBINATOR=MULT \nINPUT=SPEED_KMH\nLUT=(|0=0|50=0.5|)\nFILTER=0.98\nUP_LIMIT=60\nDOWN_LIMIT=0\n\
         [DYNAMIC_CONTROLLER_1]\nWING=1\nCOMBINATOR=ADD\nINPUT=BRAKE\nLUT=(|0=0|1=20|)\nFILTER=0.9\nUP_LIMIT=40\nDOWN_LIMIT=0\n\
         [DYNAMIC_CONTROLLER_2]\nWING=0\nCOMBINATOR=ADD\nINPUT=LIGHT_EXTRA_A\nLUT=(|0=0|1=9|)\nFILTER=0.9\nUP_LIMIT=40\nDOWN_LIMIT=0\n";
+
+    #[test]
+    fn a_held_car_gets_its_scripts_gains() {
+        let a = Ini::parse(b"[WING_0]\nNAME=BODY\nCHORD=1\nSPAN=2\nLUT_AOA_CL=(|0=0.1|)\nLUT_AOA_CD=(|0=0.35|)\nCL_GAIN=750\nCD_GAIN=750\n");
+        for (script, cd) in [("if x then ac.setWingGain(0,1.429,1.429) end", 1.429), ("ac.setWingGain(0,1,0)", 1.0), ("ac.setWingGain(0,n,n)", 750.0), ("", 750.0)] {
+            let mut w = wings(&a, &Ini::parse(b""), &REST, &lut);
+            assert_eq!(free_wings(&mut w, script).is_some(), cd < 750.0);
+            assert!((w[0].still(0.0).1 - 0.61 * 2.0 * 0.35 * cd).abs() < 1e-3 * cd, "{script}: {:?}", w[0].still(0.0));
+        }
+    }
 
     #[test]
     fn wings_read_and_controlled() {
