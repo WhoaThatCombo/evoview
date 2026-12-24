@@ -701,7 +701,16 @@ pub fn load(dir: &Path) -> Result<State, String> {
 /// that can, and what is there is kept. Says so then.
 pub fn load_or_older(dir: &Path) -> Result<(State, Option<String>), String> {
     let e = match load(dir) {
-        Ok(s) => return Ok((s, None)),
+        Ok(s) => {
+            // (what was not understood would be gone with the next save)
+            let n = unread(dir);
+            if n == 0 {
+                return Ok((s, None));
+            }
+            let _one = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+            backup(dir, true);
+            return Ok((s, Some(format!("{n} part{} of this map could not be read and {} left out. The map as it was is among its older versions (F1)", if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" }))));
+        }
         Err(e) => e,
     };
     if e.contains("newer editor") || e.contains("is not a map project") {
@@ -723,6 +732,16 @@ pub fn load_or_older(dir: &Path) -> Result<(State, Option<String>), String> {
         return Ok((s, Some(format!("The map could not be read, so this is the version from {}. ({e})", ago(at)))));
     }
     Err(e)
+}
+
+/// How many things, roads, road points and crossings of a map.json cannot be
+/// read.
+fn unread(dir: &Path) -> usize {
+    let Some(v) = std::fs::read(dir.join("map.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return 0 };
+    let list = |v: &Value, k: &str| v.get(k).and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    list(&v, "objects").iter().filter(|o| Object::from_json(o).is_none()).count()
+        + list(&v, "junctions").iter().filter(|o| Junction::from_json(o).is_none()).count()
+        + list(&v, "roads").iter().map(|r| match Road::from_json(r) { Some(q) => list(r, "nodes").len() - q.nodes.len(), None => 1 }).sum::<usize>()
 }
 
 const FILES: [&str; 3] = ["map.json", "terrain.f32", "terrain.u8"];
@@ -1019,6 +1038,22 @@ mod tests {
         let v = versions(&d);
         assert!((KEEP + 3..KEEP + 7).contains(&v.len()), "{}", v.len());
         assert!(v[v.len() - 1].0 < now - 4 * 86_400);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_told_and_kept() {
+        let d = tmp("unread");
+        let v = json!({"format": "acecm-map", "id": "a", "name": "A", "base": {"kind": "new"},
+            "objects": [{"id": "o1", "kind": "pit_spot", "pos": [1, 2, 3]}, {"id": "o2", "pos": [1, 2, 3]}],
+            "roads": [{"id": "r1", "nodes": [{"pos": [0, 0, 0]}, {"pos": [null, 0, 0]}, {"pos": [9, 0, 0]}]}]});
+        std::fs::write(d.join("map.json"), v.to_string()).unwrap();
+        // (no version in it: an old one)
+        let (s, said) = load_or_older(&d).unwrap();
+        assert!(s.objects.len() == 1 && s.roads[0].nodes.len() == 2 && said.unwrap().starts_with("2 parts"));
+        save(&s, &d, false).unwrap();
+        assert_eq!(std::fs::read_to_string(versions(&d)[0].1.join("map.json")).unwrap(), v.to_string());
+        assert!(load_or_older(&d).unwrap().1.is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

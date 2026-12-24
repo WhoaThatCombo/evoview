@@ -155,8 +155,26 @@ editor draws; the project names assets by id. A map maker can add their own
 | `EVOVIEW_ACECM` | ACECM's address for the editor, `http://127.0.0.1:<port>/<path>`: see below |
 | `EVOVIEW_MAP_LIBRARY` | a library.json to use instead of the builder's |
 
-The project folder also holds `backup\` (the last 10 saved versions) and, while
-something is not saved, `autosave\`.
+## What keeps a map safe
+
+- The files of a map are written beside the old ones first (`*.new`) and take
+  their places together: a full disk or a crash leaves the old map whole.
+- `backup\<seconds since 1970>\` holds older versions, only whole ones: the
+  newest 12, and of older ones the last of each day, 14 days. "Older versions"
+  in the F1 window lists them; taking one is a step that Ctrl+Z takes back.
+- `autosave\` holds changes that are not saved, every 30 seconds and before
+  each test drive. The next start offers them.
+- Changes somebody does not want ("Do not save", "The saved map") go to the
+  older versions.
+- A `map.json` that cannot be read is kept as `backup\damaged_<time>\`, and the
+  newest version that can be read opens. Parts nobody can read are told, and
+  the file as it was is kept. A map of a newer editor is refused and left alone.
+- A `map.json` that another program wrote meanwhile is kept before it is
+  written over.
+- `editor.lock` is there while an editor has the map open; a second one says so
+  and ends.
+- When the folder cannot be written, a copy goes to
+  `%APPDATA%\evoview\rescued\`, and the window says where.
 
 ## Real places
 
@@ -241,6 +259,16 @@ that moves by itself, put down as it is.
 `figure` and `person` objects, which carry `of`, the id of what they came from.
 The builder takes those like any other and leaves `herd` and `walkway` alone;
 the editor drops everything with `of` when it reads a map, and makes it anew.
+
+## Bridges and tunnels
+
+Road points `bridge: true` and `tunnel: true`: the stretch between two such
+points next to each other is one. Where it really is goes by the land without
+the road, as in the builder (`src/edit/spans.rs`): a bridge where the road is
+more than 0.9 m over it, a tunnel where 6.7 m of it or more lie over the road.
+"To the next point" in a road point's panel marks them; "Bridges, tunnels" in a
+road's panel puts them where the land asks for them. An .osm file's bridges and
+tunnels come with it.
 
 ## Sounds
 
