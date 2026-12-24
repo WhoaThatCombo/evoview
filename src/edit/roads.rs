@@ -254,10 +254,10 @@ fn kerbs(r: &Road, c: &Curve) -> Vec<[bool; 2]> {
 }
 
 /// What is drawn of a road. `ground`: the kind of the ground at a spot, which
-/// the strip beside the road is made of (None: grass). `over`: whether a spot
-/// lies on a road joined to this one: no rail, kerb or strip stands there.
+/// the strip beside the road is made of (None: grass). `over`: the height
+/// of a road joined to this one where a spot lies on it: no rail, kerb or strip stands there.
 /// `under`: the road ends on another one, and lies just under it there.
-pub fn mesh(r: &Road, c: &Curve, ground: &dyn Fn(f32, f32) -> Option<u8>, over: &dyn Fn(Vec3) -> bool, under: bool) -> Mesh {
+pub fn mesh(r: &Road, c: &Curve, ground: &dyn Fn(f32, f32) -> Option<u8>, over: &dyn Fn(Vec3) -> Option<f32>, under: bool) -> Mesh {
     let mut m = Mesh::default();
     if c.s.len() < 2 {
         return m;
@@ -279,7 +279,9 @@ pub fn mesh(r: &Road, c: &Curve, ground: &dyn Fn(f32, f32) -> Option<u8>, over: 
         let h = s.width * 0.5;
         for side in [-h, 0.0, h] {
             let at = s.at(side, 0.0);
-            m.push(if under && over(at) { at - Vec3::Y * 0.035 } else { at }, n, [1.0; 3], sm, [side, s.s], [h, mk + lanes * 0.01]);
+            // (just under the other road's own surface, however it leans)
+            let lies = if under { over(at) } else { None };
+            m.push(lies.map_or(at, |y| Vec3::new(at.x, y - 0.035, at.z)), n, [1.0; 3], sm, [side, s.s], [h, mk + lanes * 0.01]);
         }
         if i > 0 {
             let b = base + (i as u32 - 1) * 3;
@@ -347,8 +349,8 @@ pub fn mesh(r: &Road, c: &Curve, ground: &dyn Fn(f32, f32) -> Option<u8>, over: 
 }
 
 /// Whether another road runs in or out over this side here.
-pub fn open_at(s: &Sample, side: f32, over: &dyn Fn(Vec3) -> bool) -> bool {
-    over(s.at(side * (s.width * 0.5 + 0.7), 0.0))
+pub fn open_at(s: &Sample, side: f32, over: &dyn Fn(Vec3) -> Option<f32>) -> bool {
+    over(s.at(side * (s.width * 0.5 + 0.7), 0.0)).is_some()
 }
 
 /// Where a guard rail or a wall beside the road stands (from its edge).
@@ -521,7 +523,7 @@ mod tests {
     #[test]
     fn faces_look_up() {
         let r = road(&[(0.0, 0.0), (0.0, 50.0), (40.0, 90.0)], false);
-        let m = mesh(&r, &Curve::new(&r), &|_, _| None, &|_| false, false);
+        let m = mesh(&r, &Curve::new(&r), &|_, _| None, &|_| None, false);
         let mut n = 0;
         for t in m.i.chunks_exact(3) {
             let p = |i: usize| Vec3::from(m.v[t[i] as usize].p);

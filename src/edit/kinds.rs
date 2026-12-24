@@ -41,8 +41,6 @@ pub enum Edit {
     Asset,
     /// several ids of it
     Assets,
-    /// a car's id
-    Car,
 }
 
 pub struct Field {
@@ -71,7 +69,17 @@ pub struct Kind {
 }
 
 pub const PLACE_TYPES: &[(&str, &str)] = &[("parking", "Car park"), ("gas", "Petrol station"), ("garage", "Garage"), ("landmark", "Sight")];
-pub const POSES: &[(&str, &str)] = &[("stand", "Standing"), ("sit", "Sitting"), ("cheer", "Cheering"), ("lean", "Leaning"), ("marshal", "Marshal")];
+/// What people do, and the cars that can be parked: the builder's own lists
+/// (its people.rs).
+pub const POSES: &[(&str, &str)] = &[("stand", "Standing"), ("sit", "Sitting"), ("cheer", "Cheering"), ("fan", "Fan"), ("flag", "Waving a flag"), ("phone", "On the phone"),
+    ("film", "Filming"), ("talk", "Talking"), ("walk", "Walking"), ("dog", "With a dog"), ("marshal", "Marshal"), ("photographer", "Photographer"), ("worker", "Road worker"), ("medic", "Medic"), ("mechanic", "Mechanic")];
+pub const MODELS: &[(&str, &str)] = &[("", "Any car"), ("golf", "VW Golf"), ("audi", "Audi Sportback"), ("bmw", "BMW coupe"), ("bmw_e30", "BMW M3 E30"), ("fiat", "Fiat 695"), ("hyundai", "Hyundai i30"),
+    ("mercedes", "Mercedes A45"), ("nissan", "Nissan GT-R"), ("porsche", "Porsche 911"), ("toyota", "Toyota GR86"), ("van", "Van"), ("truck", "Truck"), ("truck_low", "Truck, low"), ("camper", "Camper")];
+
+/// How long and how high a parked car stands next to a usual one.
+pub fn model_size(id: &str) -> (f32, f32) {
+    match id { "van" => (1.3, 1.65), "truck" | "truck_low" => (1.45, 1.9), "camper" => (1.75, 2.0), "fiat" => (0.84, 1.05), _ => (1.0, 1.0) }
+}
 
 const ORDER: Field = f("order", "Number", Edit::Order);
 const SEED: Field = f("seed", "Mix", Edit::Int(0, 9999));
@@ -104,7 +112,7 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "person", name: "Person", many: "People", group: "People and cars", icon: '\u{E77B}', colour: 0xe09a7a, shape: Shape::Point, fields: &[f("pose", "Pose", Edit::Pick(POSES))], about: "somebody watching" },
     Kind { id: "crowd", name: "Crowd", many: "Crowds", group: "People and cars", icon: '\u{E716}', colour: 0xe09a7a, shape: Shape::Area, fields: &[
         f("pose", "Pose", Edit::Pick(POSES)), f("per_100m2", "People on 100 m2", Edit::Num(0.5, 200.0, 0.5, "")), SEED], about: "many people in an area" },
-    Kind { id: "parked_car", name: "Parked car", many: "Parked cars", group: "People and cars", icon: '\u{E804}', colour: 0x8fa3b8, shape: Shape::Car, fields: &[f("model", "Car", Edit::Car)], about: "stands there, cars hit it" },
+    Kind { id: "parked_car", name: "Parked car", many: "Parked cars", group: "People and cars", icon: '\u{E804}', colour: 0x8fa3b8, shape: Shape::Car, fields: &[f("model", "Car", Edit::Pick(MODELS))], about: "stands there, cars hit it" },
     Kind { id: "sound", name: "Sound", many: "Sounds", group: "Sounds", icon: '\u{E767}', colour: 0x7ac0c8, shape: Shape::Point, fields: &[f("event", "Sound", Edit::Text), f("radius", "Heard within", Edit::Num(1.0, 1000.0, 5.0, "m"))], about: "a sound that comes from here" },
 ];
 
@@ -160,7 +168,7 @@ pub fn label(o: &Object, lib: &super::library::Library) -> String {
         "pit_spot" | "grid_spot" | "sector_line" => format!("{} {}", k.name, o.f("order", 0.0) as i64 + (o.kind != "sector_line") as i64),
         "freeroam_place" | "flyover_camera" if !o.s("name").is_empty() => o.s("name").to_string(),
         "prop" | "line_of_props" => lib.get(o.s("asset")).map_or_else(|| k.name.to_string(), |(_, a)| if k.shape == Shape::Path { format!("Row: {}", a.name) } else { a.name.clone() }),
-        "parked_car" if !o.s("model").is_empty() => o.s("model").to_string(),
+        "parked_car" if !o.s("model").is_empty() => MODELS.iter().find(|m| m.0 == o.s("model")).map_or(o.s("model"), |m| m.1).to_string(),
         _ if k.id.is_empty() => format!("{} ({})", k.name, o.kind),
         _ => format!("{} {}", k.name, o.id.trim_start_matches(|c: char| c.is_ascii_alphabetic())).trim().to_string(),
     }

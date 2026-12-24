@@ -250,6 +250,21 @@ impl Editor {
         ring.windows(2).any(|w| seg_dist(m, w[0], w[1]) < 7.0 * px).then_some(Axis::Turn)
     }
 
+    /// Where a spot of the handles is on the screen (scripts): `x,0.8` along
+    /// an arrow, `t,30` on the ring.
+    pub fn handle_spot(&self, s: &str) -> Option<[f32; 2]> {
+        let c = self.handles()?;
+        let r = self.handle_size(c);
+        let (a, k) = s.split_once(',')?;
+        let k: f32 = k.parse().ok()?;
+        self.on_screen(c + match a {
+            "x" => Vec3::X * r * k,
+            "z" => Vec3::Z * r * k,
+            "y" => Vec3::Y * r * k,
+            _ => dir_of(k) * r * 0.78,
+        })
+    }
+
     /// How far along a handle the mouse is.
     fn along(&self, axis: Axis, c: Vec3) -> f32 {
         let (o, d) = self.mouse_ray();

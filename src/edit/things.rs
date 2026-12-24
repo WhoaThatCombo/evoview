@@ -202,7 +202,7 @@ pub fn items(o: &Object, lib: &Library, w: &World) -> Vec<Item> {
             }
             v
         }
-        Shape::Car => vec![Item { body: Body::Car, at: on_slope(o, w), tint: tint(if o.kind == "parked_car" { 0.6 } else { 0.85 }) }],
+        Shape::Car => vec![Item { body: Body::Car, at: on_slope(o, w) * Mat4::from_scale({ let (l, h) = kinds::model_size(o.s("model")); Vec3::new(if l > 1.1 { 1.12 } else { 1.0 }, h, l) }), tint: tint(if o.kind == "parked_car" { 0.6 } else { 0.85 }) }],
         Shape::Camera => vec![Item { body: Body::Camera, at: camera_at(o.pos, target(o, w)), tint: tint(0.7) }],
         Shape::Point if o.kind == "person" => vec![Item { body: Body::Person, at: place(o.pos, o.yaw, 0.0, 0.0, 1.0), tint: tint(0.0) }],
         Shape::Point if o.kind == "light" => {

@@ -446,7 +446,7 @@ impl Editor {
         g.k.scroll.insert("list", at);
         let first = (at / rh) as usize;
         let y0 = r[1] + head;
-        for (i, q) in rows.iter().enumerate().skip(first).take((view / rh) as usize) {
+        for (i, q) in rows.iter().enumerate().skip(first).take((view / rh + 0.01) as usize) {
             let y = y0 + (i - first) as f32 * rh;
             let row = [r[0] + 5.0 * s, y, r[2] - 10.0 * s, rh - 1.0 * s];
             let on = q.sel.as_ref().is_some_and(|x| self.c.sel.contains(x));
@@ -780,10 +780,9 @@ impl Editor {
                     acts.push(Act::Set(f.key, json!(v), true));
                 }
             }
-            Edit::Text | Edit::Car => {
+            Edit::Text => {
                 g.line(f.name, r, 12.5, Weight::Regular, t::label(1.0));
-                let ghost = if f.edit == Edit::Car { "any car" } else { "..." };
-                if let Some(v) = g.field([x + 84.0 * s, y, w - 84.0 * s, r[3]], &id, o.s(f.key), ghost) {
+                if let Some(v) = g.field([x + 84.0 * s, y, w - 84.0 * s, r[3]], &id, o.s(f.key), "...") {
                     acts.push(Act::Set(f.key, json!(v), true));
                 }
             }
@@ -996,10 +995,12 @@ impl Editor {
                 }
                 if k.id == "parked_car" {
                     g.line("Car", row(y), 12.5, Weight::Regular, t::label(1.0));
-                    if let Some(v) = g.field([x + 84.0 * s, y, w - 84.0 * s, 26.0 * s], "opt_model", &o.model.clone(), "any car") {
-                        o.model = v;
+                    let now = kinds::MODELS.iter().position(|m| m.0 == o.model);
+                    let names: Vec<&str> = kinds::MODELS.iter().map(|m| m.1).collect();
+                    if let Some(i) = self.drop(g, [x + 104.0 * s, y, w - 104.0 * s, 26.0 * s], "opt_model", &names, now) {
+                        self.c.opts.model = kinds::MODELS[i].0.into();
                     }
-                    y += 31.0 * s;
+                    y += 31.0 * s + self.drop_h("opt_model", names.len(), s);
                 }
             }
             "prop" => {
@@ -1424,7 +1425,6 @@ impl Editor {
         if g.button(q, if running { "Stop" } else { "Close" }, None, false) {
             if running { self.stop_build() } else { self.ui.build_open = false }
         }
-        self.wake();
     }
 
     fn help_box(&mut self, g: &mut Gui) {
@@ -1515,7 +1515,9 @@ pub fn labels(e: &Editor, hud: &mut Hud, l: &[([f32; 2], String, C, bool)], boxe
     let (w, h) = (e.size.0 as f32, e.size.1 as f32);
     let edge = 60.0 * s;
     // (the panels are drawn already: names stay clear of them)
-    let clear = |x: f32, y: f32, tw: f32| y > edge && y < h - 40.0 * s && (e.ui.off || (x - tw * 0.5 > 244.0 * s && x + tw * 0.5 < w - 308.0 * s));
+    let covered = e.ask.is_some() || e.ui.help;
+    let low = if e.ui.build_open { 334.0 } else { 40.0 };
+    let clear = |x: f32, y: f32, tw: f32| !covered && y > edge && y < h - low * s && (e.ui.off || (x - tw * 0.5 > 244.0 * s && x + tw * 0.5 < w - 308.0 * s));
     let mut put: Vec<[f32; 4]> = Vec::new();
     for (p, text, c, lit) in l.iter().filter(|x| x.3).chain(l.iter().filter(|x| !x.3)) {
         let px = if *lit { 13.0 } else { 11.5 };

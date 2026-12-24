@@ -64,6 +64,14 @@ impl Undo {
         Some((st.name, st.before, st.sel))
     }
 
+    /// What is picked now, between two steps: undoing the next one picks it
+    /// again.
+    pub fn note(&mut self, sel: &[Sel]) {
+        if self.last_sel != sel {
+            self.last_sel = sel.to_vec();
+        }
+    }
+
     pub fn steps(&self) -> usize {
         self.back.len()
     }

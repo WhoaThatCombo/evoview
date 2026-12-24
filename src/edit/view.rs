@@ -198,6 +198,8 @@ pub struct Editor {
     shot: Option<PathBuf>,
     /// the TV camera looked through
     pub through: Option<String>,
+    /// seconds spent on: panels, mouse, map, things, shapes, lines (a script's `times`)
+    prof: [f32; 6],
     /// where the car is, for a script's log
     car_said: String,
 }
@@ -213,6 +215,8 @@ struct Script {
     times: Vec<f32>,
     clock: std::time::Instant,
     ran: f32,
+    /// nobody touches anything until then: it should stop drawing
+    rest: Option<std::time::Instant>,
 }
 
 impl Editor {
@@ -224,13 +228,13 @@ impl Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
             d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
             ground: None, ground_of: 0, solid_rev: 1, build: None, ask: None, play: None, script: None, fps: 60.0, rest: 0, awake: 90, shadows: true, quit: false,
-            saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), through: None,
+            saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], through: None,
         }
     }
 
     pub fn set_script(&mut self, text: &str) {
         let lines = text.lines().enumerate().map(|(n, l)| (n + 1, l.split('#').next().unwrap_or("").trim().to_string())).filter(|l| !l.1.is_empty()).collect();
-        self.script = Some(Script { lines, at: 0, wait: 30, failed: 0, queue: Vec::new(), times: Vec::new(), clock: std::time::Instant::now(), ran: 0.0 });
+        self.script = Some(Script { lines, at: 0, wait: 30, failed: 0, queue: Vec::new(), times: Vec::new(), clock: std::time::Instant::now(), ran: 0.0, rest: None });
     }
 
     pub fn scripted(&self) -> bool {
@@ -252,7 +256,7 @@ impl Editor {
                 self.c.world.level = td.pos.y;
                 self.ground_of = self.solid_rev;
             }
-            td.pos = Vec3::new(0.0, -5000.0, 0.0);
+            put_away(td);
         }
         let grey = super::mesh::rgb(0x9aa3ad);
         super::gpu::scene(|s| {
@@ -280,7 +284,8 @@ impl Editor {
 
     /// Nothing moves and nothing was touched: this frame need not be drawn.
     pub fn idle(&self) -> bool {
-        !self.driving && self.awake == 0 && self.script.is_none() && !self.autosave_due()
+        let still = self.script.as_ref().map_or(true, |s| s.rest.is_some_and(|t| t > std::time::Instant::now()));
+        !self.driving && self.awake == 0 && still && !self.autosave_due()
     }
 
     /// A window event; true when it was the editor's.
@@ -288,7 +293,10 @@ impl Editor {
         if self.scripted() {
             return matches!(e, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::CursorMoved { .. });
         }
-        self.wake();
+        // (being asked to draw is no reason to draw)
+        if !matches!(e, WindowEvent::RedrawRequested) {
+            self.wake();
+        }
         if self.driving {
             // the drive has the keys, but for the way back
             if let WindowEvent::KeyboardInput { event, .. } = e {
@@ -393,6 +401,9 @@ impl Editor {
         self.awake = self.awake.saturating_sub(1);
         self.fps += (1.0 / dt.max(1e-4) - self.fps) * 0.05;
         let mut f = Frame { view: None, shadows: false, drive: false, line: None, quit: false };
+        if self.t.drag.is_none() {
+            self.c.undo.note(&self.c.sel);
+        }
         self.run_script(dt);
         if let Some(td) = td.as_ref().filter(|_| self.driving && self.script.is_some()) {
             self.car_said = format!("at ({:.1}, {:.1}, {:.1}), {:.0} km/h", td.pos.x, td.pos.y, td.pos.z, td.speed_kmh());
@@ -421,12 +432,18 @@ impl Editor {
             }
         }
         // the panels first: what the mouse does there is not for the map
+        let mut clock = std::time::Instant::now();
+        let mut lap = |p: &mut [f32; 6], k: usize| {
+            let n = std::time::Instant::now();
+            p[k] += (n - std::mem::replace(&mut clock, n)).as_secs_f32();
+        };
         let mut gpu = self.gpu.take();
         if let Some(g) = gpu.as_mut() {
             g.hud.begin(size.0, size.1);
             self.panels(&mut g.hud, dt);
         }
         self.gpu = gpu;
+        lap(&mut self.prof, 0);
         if self.keep.typing.is_none() && self.ask.is_none() {
             self.keys();
             self.fly(dt);
@@ -434,6 +451,7 @@ impl Editor {
         self.d3.clear();
         self.mouse(dt);
         self.play_step(dt);
+        lap(&mut self.prof, 1);
         // what is drawn of the map
         // (a long road dragged about takes longer to make than a frame: it
         // then follows the mouse every few frames)
@@ -442,7 +460,9 @@ impl Editor {
         if self.rest == 0 || !self.inp.left {
             let t = std::time::Instant::now();
             edited = self.c.world.sync(&self.c.s);
+            lap(&mut self.prof, 2);
             moved = self.things.sync(&self.c.s.objects, &self.c.lib, &self.c.world);
+            lap(&mut self.prof, 3);
             self.rest = (t.elapsed().as_secs_f32() / 0.006) as u32;
         }
         if edited || moved {
@@ -462,8 +482,10 @@ impl Editor {
             sh = false;
         }
         f.shadows = sh;
+        lap(&mut self.prof, 4);
         self.draw_map(sea);
         self.labels();
+        lap(&mut self.prof, 5);
         self.autosave();
         self.make_ground();
         self.watch_build();
@@ -869,7 +891,7 @@ impl Editor {
         let (p, f) = (td.pos, td.forward());
         let f = Vec3::new(f.x, 0.0, f.z).normalize_or(Vec3::Z);
         self.cam.look_at(p - f * 9.0 + Vec3::Y * 4.0, p + f * 6.0);
-        td.pos = Vec3::new(0.0, -5000.0, 0.0);
+        put_away(td);
         self.driving = false;
         self.shadows = true;
         self.held.clear();
@@ -989,6 +1011,14 @@ impl Editor {
             self.script = Some(s);
             return;
         }
+        if let Some(t) = s.rest {
+            if t > now {
+                self.script = Some(s);
+                return;
+            }
+            println!("EDIT rest: {} frame(s) drawn", s.times.len());
+            s.rest = None;
+        }
         if s.wait > 0 {
             s.wait -= 1;
             self.script = Some(s);
@@ -1007,6 +1037,10 @@ impl Editor {
             let mut bad: Option<String> = None;
             match w[0] {
                 "wait" => s.wait = f(1).max(1.0) as u32,
+                "rest" => {
+                    s.times.clear();
+                    s.rest = Some(std::time::Instant::now() + std::time::Duration::from_secs_f32(f(1).clamp(0.5, 60.0)));
+                }
                 "cam" => {
                     let near = |x: f32, y: f32, z: f32| Vec3::new(x, y + self.c.world.probe(x, z, f32::MAX).map_or(0.0, |h| h.p.y), z);
                     // (heights over the ground there)
@@ -1032,6 +1066,8 @@ impl Editor {
                             let g = self.c.world.drop(Vec3::new(q[0], 1.0e5, q[1]));
                             self.on_screen(g + Vec3::Y * q.get(2).copied().unwrap_or(0.0))
                         }
+                        // (or a spot on the handles: ^x,0.8 ^z ^y; ^t,30 the ring at 30 degrees)
+                        None if w.get(1).is_some_and(|p| p.starts_with('^')) => self.handle_spot(&w[1][1..]),
                         // (or parts of the picture: %0.5,0.5)
                         None if w.get(1).is_some_and(|p| p.starts_with('%')) => {
                             let q: Vec<f32> = w[1][1..].split(',').filter_map(|v| v.parse().ok()).collect();
@@ -1076,6 +1112,12 @@ impl Editor {
                         Some("help") => self.ui.help = !self.ui.help,
                         Some("hide") => self.ui.off = !self.ui.off,
                         _ => bad = Some("ui: group, open, help or hide".into()),
+                    }
+                }
+                "ask" => self.ask = Some(if w.get(1) == Some(&"restore") { Ask::Restore } else { Ask::Quit }),
+                "autosave" => {
+                    if let Err(e) = super::project::autosave(&self.c.s, &self.c.dir) {
+                        bad = Some(e);
                     }
                 }
                 "test" => {
@@ -1134,6 +1176,8 @@ impl Editor {
                         let (d, t) = super::gpu::scene(|s| s.drawn).unwrap_or_default();
                         println!("EDIT times {}: {} frames, mean {:.2} ms, 95 % {:.2} ms, worst {:.2} ms; the map {d} draws, {} k triangles", w[1..].join(" "), v.len(), mean * 1e3,
                                  v[(v.len() - 1) * 95 / 100] * 1e3, v[v.len() - 1] * 1e3, t / 1000);
+                        let p = std::mem::take(&mut self.prof).map(|p| p * 1e3 / v.len() as f32);
+                        println!("     editor: panels {:.2}, mouse {:.2}, map {:.2}, things {:.2}, shapes {:.2}, lines {:.2} ms a frame", p[0], p[1], p[2], p[3], p[4], p[5]);
                     }
                 }
                 "quit" => {
@@ -1157,7 +1201,7 @@ impl Editor {
                 return;
             }
         }
-        if self.shot.is_none() && s.queue.is_empty() && s.wait == 0 {
+        if self.shot.is_none() && s.queue.is_empty() && s.wait == 0 && s.rest.is_none() {
             println!("EDIT script done: {} command(s), {} failed", s.lines.len(), s.failed);
             if s.failed > 0 {
                 super::FAILED.store(true, Ordering::Relaxed);
@@ -1177,6 +1221,12 @@ impl Editor {
             crate::shot::write_png(&p, w, h, &px);
         }
     }
+}
+
+/// The car out of sight, its wheels with it: 90 km off (`nudge` keeps to the
+/// level).
+fn put_away(td: &mut TrackDrive) {
+    td.nudge(Vec3::new(90_000.0 - td.pos.x, 0.0, 0.0), -td.vel(), 0.0);
 }
 
 fn key_named(n: &str) -> Option<KeyCode> {

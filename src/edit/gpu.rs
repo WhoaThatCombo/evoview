@@ -79,6 +79,8 @@ pub struct Scene {
     queue: Option<Arc<wgpu::Queue>>,
     lod_ix: Vec<(wgpu::Buffer, u32)>,
     chunks: HashMap<Key, Chunk>,
+    /// per tile: itself and the points beside it, as it was last made
+    rims: HashMap<usize, (usize, u64)>,
     bodies: HashMap<Body, BodyMesh>,
     /// everything standing on the map: where, how large, its colour
     pub items: Vec<(Body, Mat4, [f32; 4])>,
@@ -156,7 +158,7 @@ impl Scene {
         let s = Scene {
             pipes: [pipe(crate::ssr::active()), pipe(false)], shadow, group,
             one: buf(device, "edit one", bytemuck::bytes_of(&Inst::of(&Mat4::IDENTITY, [0.0; 4])), BufferUsages::VERTEX),
-            inst, queue: None, lod_ix, chunks: HashMap::new(), bodies: HashMap::new(), items: Vec::new(), vp: Mat4::IDENTITY, eye: Vec3::ZERO, drawn: (0, 0),
+            inst, queue: None, lod_ix, chunks: HashMap::new(), rims: HashMap::new(), bodies: HashMap::new(), items: Vec::new(), vp: Mat4::IDENTITY, eye: Vec3::ZERO, drawn: (0, 0),
         };
         *SCENE.lock().unwrap() = Some(s);
     }
@@ -243,9 +245,23 @@ impl Scene {
                     if self.chunks.get(&k).is_some_and(|c| c.from == from) {
                         continue;
                     }
+                    // (a brush next door changes it only if it came to the edge)
+                    let now = (ptr(tx as i64, tz as i64), rim(g, tx, tz));
+                    if self.rims.insert(tz * g.tx + tx, now) == Some(now) {
+                        if let Some(c) = self.chunks.get_mut(&k) {
+                            c.from = from;
+                            continue;
+                        }
+                    }
                     let m = tile_mesh(g, tx, tz);
                     let (lo, hi) = m.bounds();
-                    self.chunks.insert(k, Chunk { from, v: buf(device, "edit ground", bytemuck::cast_slice(&m.v), wgpu::BufferUsages::VERTEX), i: None, lo, hi });
+                    // (a tile is always as long: a brush writes into the one there)
+                    if let (Some(c), Some(q)) = (self.chunks.get_mut(&k).filter(|c| c.i.is_none()), self.queue.as_ref()) {
+                        q.write_buffer(&c.v, 0, bytemuck::cast_slice(&m.v));
+                        (c.from, c.lo, c.hi) = (from, lo, hi);
+                    } else {
+                        self.chunks.insert(k, Chunk { from, v: buf(device, "edit ground", bytemuck::cast_slice(&m.v), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST), i: None, lo, hi });
+                    }
                     any = true;
                 }
             }
@@ -397,19 +413,50 @@ fn beyond(g: &Terrain, sea: Option<f32>) -> Mesh {
     m
 }
 
+/// The points round a tile that are not its own but shape its edge.
+fn rim(g: &Terrain, tx: usize, tz: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut put = |i: usize, j: usize| {
+        let (i, j) = (i.min(g.nx - 1), j.min(g.nz - 1));
+        (g.h(i, j).to_bits(), g.kind(i, j)).hash(&mut h);
+    };
+    let (i0, j0) = (tx * TILE, tz * TILE);
+    for k in 0..TILE + 3 {
+        let (i, j) = ((i0 + k).saturating_sub(1), (j0 + k).saturating_sub(1));
+        put(i, j0.saturating_sub(1));
+        put(i0.saturating_sub(1), j);
+        for o in 0..2 {
+            put(i, j0 + TILE + o);
+            put(i0 + TILE + o, j);
+        }
+    }
+    h.finish()
+}
+
 /// One tile's points: 65 x 65, and a skirt round it that hides the cracks
 /// between two steps of detail.
 fn tile_mesh(g: &Terrain, tx: usize, tz: usize) -> Mesh {
-    let mut m = Mesh::default();
+    let mut m = Mesh { v: Vec::with_capacity((TILE + 1) * (TILE + 5)), i: Vec::new() };
     let (i0, j0) = (tx * TILE, tz * TILE);
-    let h = |i: i64, j: i64| g.h(i.clamp(0, g.nx as i64 - 1) as usize, j.clamp(0, g.nz as i64 - 1) as usize);
+    // the heights with one more all round, for the normals
+    const W: usize = TILE + 3;
+    let mut hs = vec![0.0f32; W * W];
+    for b in 0..W {
+        let j = (j0 + b).saturating_sub(1).min(g.nz - 1);
+        for a in 0..W {
+            hs[b * W + a] = g.h((i0 + a).saturating_sub(1).min(g.nx - 1), j);
+        }
+    }
+    let colours: [([f32; 3], f32); 9] = std::array::from_fn(|k| ground_colour(k as u8));
+    let (ni, nj) = ((g.nx - 1 - i0).min(TILE), (g.nz - 1 - j0).min(TILE));
     let mut point = |i: usize, j: usize, down: f32| {
-        let (i, j) = ((i0 + i).min(g.nx - 1), (j0 + j).min(g.nz - 1));
-        let (a, b) = (i as i64, j as i64);
-        let n = Vec3::new(h(a - 1, b) - h(a + 1, b), 2.0 * g.cell, h(a, b - 1) - h(a, b + 1)).normalize();
-        let (c, grass) = ground_colour(g.kind(i, j));
-        let p = g.world(i, j);
-        m.push(Vec3::new(p.x, h(a, b) - down, p.y), n, c, mat::GROUND, [grass, 0.0], [0.0; 2]);
+        let (i, j) = (i.min(ni), j.min(nj));
+        let k = (j + 1) * W + i + 1;
+        let n = Vec3::new(hs[k - 1] - hs[k + 1], 2.0 * g.cell, hs[k - W] - hs[k + W]).normalize();
+        let (c, grass) = colours[(g.kind(i0 + i, j0 + j) as usize).min(8)];
+        let p = g.world(i0 + i, j0 + j);
+        m.push(Vec3::new(p.x, hs[k] - down, p.y), n, c, mat::GROUND, [grass, 0.0], [0.0; 2]);
     };
     for j in 0..=TILE {
         for i in 0..=TILE {

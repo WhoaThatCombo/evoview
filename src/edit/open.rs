@@ -36,11 +36,20 @@ fn fail(e: impl std::fmt::Display) -> ! {
 
 fn make(pkg: &Path, dir: &Path, what: &str, name: &str) -> Result<Core, String> {
     let id = project::clean_id(&dir.file_name().map_or("my_map".into(), |n| n.to_string_lossy().into_owned()));
+    // (the builder's names for them)
+    let what = match what { "small_circuit" => "circuit", "drift_lot" => "drift", w => w };
     let known = |t: &str| templates::TEMPLATES.iter().any(|k| k.0 == t) || t == "new";
     let mut c = if known(what) {
         templates::make(what, dir.to_path_buf(), &id, name)?
     } else {
         if crate::laps::Src::open(pkg, what).is_none() {
+            // one only the builder has (a city block)
+            if let Some(exe) = crate::envc::var_os("EVOVIEW_MAP_BUILDER") {
+                let ok = std::process::Command::new(exe).args(["map", "new"]).arg(dir).args(["--name", name, "--template", what]).status().is_ok_and(|s| s.success());
+                if ok && dir.join("map.json").is_file() {
+                    return Ok(Core::new(dir.to_path_buf(), project::load(dir)?));
+                }
+            }
             return Err(format!("{what:?} is neither a template ({}) nor an installed track", templates::TEMPLATES.iter().map(|t| t.0).collect::<Vec<_>>().join(", ")));
         }
         Core::new(dir.to_path_buf(), State::blank(&id, name, Some(what)))

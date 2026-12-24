@@ -13,7 +13,7 @@
 //!     ramp <x> <z> <x> <z>
 //!     insert <road> <x> <z>   split <road> <n>   close|join|smooth|bank|reverse <road>
 //!     opt <name> <value>   tool <name>   bring [kinds]
-//!     undo [n]   redo [n]   save   reload
+//!     undo [n]   redo [n]   save   reload   print <id>
 //!     expect <n> <kind | things | roads | joins | removed | picked>
 //!     expect_saved   the file read again is the same map
 
@@ -50,6 +50,7 @@ pub fn tool_of(n: &str) -> Option<Tool> {
 /// Runs one command; the answer is for the log. None: not one of these.
 pub fn run(c: &mut Core, line: &str) -> Option<Result<String, String>> {
     let w: Vec<&str> = line.split_whitespace().collect();
+    c.undo.note(&c.sel);
     let Some((&cmd, a)) = w.split_first() else { return Some(Ok(String::new())) };
     let f = |i: usize| -> Result<f32, String> { a.get(i).ok_or(format!("{cmd}: a number is missing"))?.parse::<f32>().map_err(|_| format!("{cmd}: {:?} is not a number", a[i])) };
     let nums = |from: usize| -> Vec<f32> { a.iter().skip(from).filter_map(|x| x.parse().ok()).collect() };
@@ -202,6 +203,10 @@ pub fn run(c: &mut Core, line: &str) -> Option<Result<String, String>> {
                 String::new()
             }
             "bring" => format!("{} brought in", c.bring_in(a)),
+            "print" => {
+                let i = first()?;
+                c.s.object(i).map(|o| o.to_json().to_string()).or_else(|| c.s.road(i).map(|r| r.to_json().to_string())).ok_or(format!("nothing is called {i:?}"))?
+            }
             "undo" | "redo" => {
                 for _ in 0..f(0).unwrap_or(1.0) as usize {
                     if !(if cmd == "undo" { c.undo() } else { c.redo() }) {
@@ -397,6 +402,8 @@ mod tests {
         let p = c.s.object("o7").unwrap().list("points");
         assert_eq!((p[2].x, p[2].z), (70.0, 70.0));
         run_all(&mut c, "select point o7 2\ndelete\nexpect 1 scatter\nselect point o7 1\ndelete\nexpect 0 scatter").unwrap();
+        run_all(&mut c, "select kind prop\ndelete\nundo").unwrap();
+        assert_eq!(c.sel.len(), 6, "what was deleted is picked again");
         run_all(&mut c, "select kind prop\nset scale 2.5\nset solid false").unwrap();
         assert!(c.s.objects.iter().all(|o| o.f("scale", 0.0) == 2.5 && !o.b("solid", true)));
         done(c);

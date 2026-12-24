@@ -233,13 +233,13 @@ impl World {
         roads::mesh(&self.roads[i], &self.curves[i], &|x, z| land?.sample(x, z).map(|h| h.2), &|p| self.on_joined(i, p), j.iter().any(|j| j.ends_here))
     }
 
-    /// Whether `p` lies on a road joined to road `i`, near where they join.
-    fn on_joined(&self, i: usize, p: Vec3) -> bool {
-        self.joins[i].iter().any(|j| {
-            super::ops::flat(j.at, p) < 90.0 && self.curves[j.road].nearest(p).is_some_and(|(k, u, side)| {
-                let s = self.curves[j.road].lerp(k, u);
-                side.abs() < s.width * 0.5 && super::ops::flat(s.pos, p) < s.width * 0.5 + 0.1 && (s.pos.y - p.y).abs() < 2.5
-            })
+    /// How high a road joined to road `i` is at `p`, if `p` lies on one near
+    /// where they join.
+    fn on_joined(&self, i: usize, p: Vec3) -> Option<f32> {
+        self.joins[i].iter().filter(|j| super::ops::flat(j.at, p) < 90.0).find_map(|j| {
+            let (k, u, side) = self.curves[j.road].nearest(p)?;
+            let s = self.curves[j.road].lerp(k, u);
+            (side.abs() < s.width * 0.5 && super::ops::flat(s.pos, p) < s.width * 0.5 + 0.1 && (s.pos.y - p.y).abs() < 2.5).then(|| s.at(side, 0.0).y)
         })
     }
 
@@ -439,6 +439,15 @@ impl World {
                 for k in 0..4 {
                     wall(p[k], p[(k + 1) % 4], y + lo.y * s, y + hi.y * s);
                 }
+            }
+        }
+        // and into parked cars
+        for o in objects.iter().filter(|o| o.kind == "parked_car") {
+            let (long, high) = super::kinds::model_size(o.s("model"));
+            let (f, r) = (super::project::dir_of(o.yaw) * 2.2 * long, super::project::right_of(super::project::dir_of(o.yaw)) * 0.95);
+            let p = [o.pos + f + r, o.pos + f - r, o.pos - f - r, o.pos - f + r];
+            for k in 0..4 {
+                wall(p[k], p[(k + 1) % 4], o.pos.y - 0.2, o.pos.y + 1.4 * high);
             }
         }
         (c, defs)
