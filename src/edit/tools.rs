@@ -288,7 +288,7 @@ impl Editor {
         let (dx, dy) = (i.m[0] - self.t.last[0], i.m[1] - self.t.last[1]);
         self.t.last = i.m;
         let (o, d) = self.mouse_ray();
-        let free = !self.t.over_ui && self.ask.is_none() && self.play.is_none();
+        let free = !self.t.over_ui && self.ask.is_none() && self.play.is_none() && self.tv.is_none();
         self.t.at = if free || self.t.drag.is_some() { self.c.world.ray(o, d) } else { None };
         // the camera's own buttons
         if free && self.t.drag.is_none() {
@@ -350,6 +350,11 @@ impl Editor {
             Tool::Brush(b) => self.brush(b, free, dt),
             Tool::Ramp => self.ramp(free),
             Tool::Road => self.road(free),
+            Tool::Mark(k) => self.marking(k, free),
+            Tool::Piece(k) => self.piecing(k, free),
+            Tool::Set(k) => self.setting(k, free),
+            Tool::Strew => self.strewing(free),
+            Tool::Pits => self.pitting(free),
         }
         if i.up && !matches!(self.t.drag, Some(Drag::Look | Drag::Pan)) {
             self.t.drag = None;
@@ -456,6 +461,14 @@ impl Editor {
                         }
                         let stick = self.c.opts.stick;
                         self.c.shifted(&from, mv, stick);
+                        // one thing alone snaps, if that is wanted
+                        if let (true, [Sel::Object(id)]) = (self.c.opts.snap, self.c.sel.clone().as_slice()) {
+                            if let Some(o) = self.c.s.object(id).filter(|o| o.kind == "prop").cloned() {
+                                if let Some((p, y)) = self.c.snap_prop(o.s("asset"), o.pos, Some(id)) {
+                                    self.c.s.edit(id, |o| (o.pos, o.yaw) = (p, y));
+                                }
+                            }
+                        }
                     }
                     if i.up {
                         self.end_drag("Move");
@@ -569,6 +582,12 @@ impl Editor {
                         *y = Some(if i.ctrl { (v / 15.0).round() * 15.0 } else { v });
                     }
                     (at, yaw, held) = (*a, *y, true);
+                }
+                // (snapped to a road's edge, or to the piece before)
+                if let ("prop", true, None) = (kind.id, self.c.opts.snap, yaw) {
+                    if let Some((p, y)) = self.c.snap_prop(&self.c.opts.asset, at, None) {
+                        (at, yaw) = (p, Some(y));
+                    }
                 }
                 if held && i.up {
                     let ids = self.c.place(kind.id, at, yaw, view_yaw);

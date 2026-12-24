@@ -13,9 +13,11 @@
 //! - script.rs   the same by name, for --edit-script and the tests
 //! - view.rs, tools.rs, ui.rs, gpu.rs  the camera, the mouse, the panels, the drawing
 
+pub mod acecm;
 pub mod auto;
 pub mod base;
 pub mod bring;
+pub mod building;
 pub mod check;
 pub mod curve;
 pub mod extras;
@@ -25,13 +27,18 @@ pub mod gui;
 pub mod land;
 pub mod lanes;
 pub mod library;
+pub mod marks;
 pub mod mesh;
 pub mod open;
 pub mod ops;
 pub mod osm;
 pub mod project;
+pub mod putting;
+pub mod racing;
 pub mod roads;
+pub mod roadwork;
 pub mod script;
+pub mod sets;
 pub mod templates;
 pub mod terrain;
 pub mod things;
@@ -93,6 +100,16 @@ pub enum Tool {
     Brush(terrain::Brush),
     Ramp,
     Road,
+    /// paint on the road (its number in marks::MARKS)
+    Mark(usize),
+    /// a crossing or a roundabout (roadwork::PIECES)
+    Piece(usize),
+    /// a set of things (its number in Core::sets)
+    Set(usize),
+    /// things strewn with a brush
+    Strew,
+    /// a pit lane: where it leaves the lap, then where it comes back
+    Pits,
 }
 
 /// What the tools are set to.
@@ -117,13 +134,17 @@ pub struct Opts {
     /// things follow the ground when moved
     pub stick: bool,
     pub ramp_width: f32,
+    /// things snap to road edges and to each other
+    pub snap: bool,
+    /// the lap's racing line is shown
+    pub line: bool,
 }
 
 impl Default for Opts {
     fn default() -> Opts {
         Opts {
             radius: 30.0, strength: 0.5, hard: 0.2, paint: 2, preset: 0, asset: "tree_oak".into(), row_asset: "armco".into(), row_every: 0.0,
-            scatter: vec!["tree_oak".into(), "tree_beech".into(), "bush".into()], per_100m2: 1.0, count: 1, apart: 8.0, model: String::new(), stick: true, ramp_width: 12.0,
+            scatter: vec!["tree_oak".into(), "tree_beech".into(), "bush".into()], per_100m2: 1.0, count: 1, apart: 8.0, model: String::new(), stick: true, ramp_width: 12.0, snap: false, line: false,
         }
     }
 }
@@ -144,8 +165,12 @@ pub struct Core {
     pub draft: Vec<Vec3>,
     /// the road being drawn, and whether at its start
     pub drawing: Option<(String, bool)>,
-    /// copied things, and the middle of them
-    pub clip: Vec<project::Object>,
+    /// copied things
+    pub clip: sets::Set,
+    /// where they are kept for the next map, too
+    pub clip_file: Option<PathBuf>,
+    /// the sets to put down: those that come with it, then the own ones
+    pub sets: Vec<sets::Set>,
     /// what happened, for the message line: the text, whether it is a problem
     pub said: Option<(String, bool)>,
     /// what the base track has of its own (base.rs)
@@ -171,8 +196,10 @@ impl Core {
         }
         let mut c = Core {
             undo: Undo::new(&s), saved: s.clone(), s, dir, sel: Vec::new(), tool: Tool::Select, opts, world: World::new(), lib,
-            draft: Vec::new(), drawing: None, clip: Vec::new(), said: None, own: Default::default(), locked: false, lazy: false,
+            draft: Vec::new(), drawing: None, clip: Default::default(), clip_file: None, sets: Vec::new(), said: None, own: Default::default(), locked: false, lazy: false,
         };
+        c.need_marks();
+        c.sets = sets::delivered(&|a| c.lib.get(a).is_some());
         c.world.sync(&c.s);
         c
     }
@@ -243,6 +270,7 @@ impl Core {
 
     pub fn save(&mut self) -> Result<(), String> {
         project::save(&self.s, &self.dir)?;
+        marks::write(&self.s, &self.dir).map_err(|e| format!("The road paint could not be written: {e}"))?;
         self.saved = self.s.clone();
         Ok(())
     }

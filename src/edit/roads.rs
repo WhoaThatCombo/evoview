@@ -221,7 +221,8 @@ const KERB_BEND: f32 = 190.0;
 fn kerbs(r: &Road, c: &Curve) -> Vec<[bool; 2]> {
     let n = c.s.len();
     let mut want = vec![[false; 2]; n];
-    if !is_race(r) {
+    // (a race track whose kerbs are only where they were put)
+    if !is_race(r) || r.x.get("kerbs").and_then(|k| k.as_str()) == Some("own") {
         return want;
     }
     let bent = |s: &Sample| s.curv.abs() > 1.0 / KERB_BEND;

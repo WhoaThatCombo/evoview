@@ -24,7 +24,8 @@ pub struct Known {
 
 impl Known {
     pub fn load() -> Known {
-        let file = crate::envc::var_os("APPDATA").map(|a| PathBuf::from(a).join("evoview").join("editor.json"));
+        // (EVOVIEW_EDIT_HOME: another folder, for tests)
+        let file = crate::envc::var_os("EVOVIEW_EDIT_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(crate::envc::var_os("APPDATA")?).join("evoview"))).map(|d| d.join("editor.json"));
         Known::from(file)
     }
 
@@ -46,6 +47,16 @@ impl Known {
         if let Err(e) = std::fs::write(f, serde_json::to_vec_pretty(&v).unwrap()) {
             eprintln!("edit: {} could not be written: {e}", f.display());
         }
+    }
+
+    /// The person's own sets of things.
+    pub fn sets_dir(&self) -> Option<PathBuf> {
+        Some(self.file.as_ref()?.parent()?.join("sets"))
+    }
+
+    /// What was copied last, for the next map.
+    pub fn clip(&self) -> Option<PathBuf> {
+        Some(self.file.as_ref()?.parent()?.join("editor_copied.json"))
     }
 
     pub fn flip(&mut self, id: &str) {

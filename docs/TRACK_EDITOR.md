@@ -96,6 +96,8 @@ All optional; what does not know them loses nothing.
 | tv_camera | `fixed` | true: `from` / `to` were set by hand; else the editor shares the lap out between the cameras of a set |
 | crowd | `look` | [x,y,z] the people look at |
 | top level | `origin` | {lat, lon, height}: the place on earth of x = 0, z = 0, and how high level 0 is over the sea; +x is east, -z is north |
+| road | `kerbs` | "own": a race track whose kerbs are only where a point's `left` / `right` says "kerb", not in every bend |
+| prop | `strewn` | true: came from the brush (which takes only those away again) |
 | road | `source` | "osm": came from an OpenStreetMap file |
 | road point | `bridge` | true: the road is a bridge from here to the next such point |
 | top level | `sea_level` | metres: water at that height round an island |
@@ -148,6 +150,7 @@ editor draws; the project names assets by id. A map maker can add their own
 | `--edit-script <file>` | runs commands unseen and ends; exit code 1 when one failed (`src/edit/script.rs` and `view.rs` list them; `shot x.png` writes a picture into `EVOVIEW_EDIT_SHOTS`) |
 | `EVOVIEW_MAP_BUILDER` | the builder: Build runs `<it> map build <project> <out>`, and its library is what can be put down |
 | `EVOVIEW_MAP_OUT` | `<out>`; else `build` in the project |
+| `EVOVIEW_ACECM` | ACECM's address for the editor, `http://127.0.0.1:<port>/<path>`: see below |
 | `EVOVIEW_MAP_LIBRARY` | a library.json to use instead of the builder's |
 
 The project folder also holds `backup\` (the last 10 saved versions) and, while
@@ -180,4 +183,35 @@ The project folder also gets `preview.png` (640 x 360) after a save.
   the place. Build shows it first when something is wrong.
 - What the editor remembers of a person (favourite things, that the first steps
   were seen) is in `%APPDATA%\evoview\editor.json`.
+
+## From the editor into the game
+
+Build saves, checks, runs the builder and then, when ACECM started the editor
+and gave its address in `EVOVIEW_ACECM`, hands the track over. All of it is
+JSON over HTTP on this PC (the editor speaks to no other). An answer has `ok`
+(true or false) and `message`, words for the map maker; other fields are extra.
+
+| request | body | what it is to do |
+|---|---|---|
+| `POST <address>/built` | `id`, `name`, `project` (folder), `dir` (the built track) | put the track into the game's mods; `game`: true in the answer when the game is open |
+| `POST <address>/drive` | `id` | start the game with that track, or say in `message` what to press when it is open |
+| `GET <address>/state` | | `game`: true when the game is open (not used yet) |
+
+`built` may take up to two minutes, `drive` one; the editor goes on meanwhile.
+A 404 reads as "this ACECM is older".
+
+## Road paint and sets
+
+Arrows, zebra crossings, stop and give way lines, parking bays and grid boxes
+are flat shapes the editor makes in the width they are needed in:
+`mark_zebra_70` is a zebra crossing for a road 7.0 m wide. A map that uses them
+has them as `assets\mark_*.obj` with `road_paint.mtl`, so the builder needs to
+know nothing about them; they are props with `solid` false, `pitch` and `roll`
+lying on the road.
+
+A set (`%APPDATA%\evoview\sets\*.json`) is `{"format": "acecm-map-set",
+"version": 1, "name", "about", "objects", "roads", "junctions"}`: things as in
+map.json round their own middle, every height over the ground there. What was
+copied last lies beside it (`editor_copied.json`), so it can be pasted into
+another map.
 
