@@ -236,7 +236,7 @@ impl Editor {
 
     /// The line over the road: green where a car pulls, red where it brakes.
     pub fn draw_line(&mut self) {
-        if !self.c.opts.line || self.inp.left && matches!(self.t.drag, Some(Drag::Items { .. } | Drag::Handle { .. })) {
+        if !self.c.opts.line || self.filming() || self.inp.left && matches!(self.t.drag, Some(Drag::Items { .. } | Drag::Handle { .. })) {
             return;
         }
         let Some(l) = self.race_line() else { return };

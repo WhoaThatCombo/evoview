@@ -148,6 +148,8 @@ pub fn clock(t: f32) -> String {
 pub struct Laps {
     /// the start and the finish line: left and right end
     lines: Vec<(Vec3, Vec3)>,
+    /// those in between, each with the time it was last crossed at
+    sectors: Vec<((Vec3, Vec3), Option<f32>)>,
     was: Option<Vec3>,
     /// seconds since the line; None before the first time over it
     pub now: Option<f32>,
@@ -161,11 +163,19 @@ impl Laps {
         let of = |k: &str| c.s.objects.iter().find(|o| o.kind == k).and_then(|o| Some((o.v("left")?, o.v("right")?)));
         let start = of("start_line");
         let end = of("finish_line").filter(|_| c.lap_line().is_some_and(|l| !l.1.closed));
-        Laps { lines: start.into_iter().chain(end).collect(), ..Default::default() }
+        let mut sectors: Vec<_> = c.s.objects.iter().filter(|o| o.kind == "sector_line").filter_map(|o| Some((o.f("order", 1.0), (o.v("left")?, o.v("right")?)))).collect();
+        sectors.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Laps { lines: start.into_iter().chain(end).collect(), sectors: sectors.into_iter().map(|s| (s.1, None)).collect(), ..Default::default() }
     }
 
     pub fn any(&self) -> bool {
         !self.lines.is_empty()
+    }
+
+    /// How long each sector took so far; the last one ends at the line.
+    pub fn splits(&self) -> Vec<Option<f32>> {
+        let mut was = Some(0.0);
+        self.sectors.iter().map(|s| { let d = s.1.zip(was).map(|(t, w)| t - w); was = s.1; d }).collect()
     }
 
     /// The car is at `p` now. Some: a lap (or run) is over, its time.
@@ -188,7 +198,13 @@ impl Laps {
         if let Some(n) = &mut self.now {
             *n += dt;
         }
+        for k in 0..self.sectors.len() {
+            if let (Some(t), Some(n)) = (over(&self.sectors[k].0), self.now) {
+                self.sectors[k].1 = Some(n - dt * (1.0 - t));
+            }
+        }
         let (i, t) = hit?;
+        self.sectors.iter_mut().filter(|_| i == 0).for_each(|s| s.1 = None);
         let end = i == 1 || self.lines.len() == 1;
         let done = self.now.filter(|n| end && *n > 5.0).map(|n| n - dt * (1.0 - t));
         if let Some(d) = done {
@@ -295,6 +311,16 @@ mod tests {
             got.extend(t.step(l.at(from + k as f32 * 0.5).unwrap().pos, 0.01));
         }
         assert_eq!(got.len(), 2);
+        // (0.2 of a lap past the line: no sector yet or the first; none is
+        // longer than the lap)
+        assert_eq!(t.splits().len(), 2);
+        assert!(t.splits().iter().flatten().all(|s| (0.1..l.len / 50.0).contains(s)), "{:?}", t.splits());
+        // half a lap more: both are there, in order
+        let on = from + (l.len * 2.2 / 0.5).floor() * 0.5;
+        for k in 0..(l.len * 0.65 / 0.5) as usize {
+            t.step(l.at(on + k as f32 * 0.5).unwrap().pos, 0.01);
+        }
+        assert!(t.splits().iter().all(|s| s.is_some_and(|s| s > 0.1)), "{:?}", t.splits());
         assert!(got.iter().all(|g| (g - l.len / 50.0).abs() < 0.05), "{got:?} {}", l.len / 50.0);
         // backwards over it is no lap
         let mut t = Laps::new(&c);

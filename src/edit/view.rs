@@ -606,8 +606,11 @@ impl Editor {
         }
         f.shadows = sh;
         lap(&mut self.prof, 4);
-        self.draw_map(sea);
-        self.labels();
+        // (a flyover and the TV cameras show the map as the game will)
+        if !self.filming() {
+            self.draw_map(sea);
+            self.labels();
+        }
         lap(&mut self.prof, 5);
         self.autosave();
         self.make_ground();
@@ -628,6 +631,11 @@ impl Editor {
         }
     }
 
+    /// A flyover or the TV cameras are played.
+    pub fn filming(&self) -> bool {
+        self.play.is_some() || self.tv.is_some()
+    }
+
     fn clear_input(&mut self) {
         let i = &mut self.inp;
         (i.click, i.up, i.rclick, i.rup, i.double, i.wheel) = (false, false, false, false, false, 0.0);
@@ -645,7 +653,7 @@ impl Editor {
             let k = super::kinds::kind(&o.kind);
             // driving: only what is really there
             let mark = (k.shape == super::kinds::Shape::Car && o.kind != "parked_car") || k.shape == super::kinds::Shape::Camera || o.kind == "light";
-            if if self.driving || self.pic.is_some() { mark } else { self.ui.hidden.contains(k.group) } {
+            if if self.driving || self.pic.is_some() || self.filming() { mark } else { self.ui.hidden.contains(k.group) } {
                 continue;
             }
             let on = picked.contains(o.id.as_str());
@@ -655,7 +663,7 @@ impl Editor {
                     continue;
                 }
                 let mut t = i.tint;
-                if on && self.pic.is_none() {
+                if on && self.pic.is_none() && !self.filming() {
                     t = [1.6, 0.75, 0.15, t[3].max(0.55)];
                 } else if hot == Some(o.id.as_str()) {
                     // (a whole wood lit up is too much)

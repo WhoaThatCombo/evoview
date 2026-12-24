@@ -122,7 +122,7 @@ impl Editor {
         if matches!(self.t.drag, Some(_)) {
             g.blocked = true;
         }
-        if !self.ui.off {
+        if !self.ui.off && !self.filming() {
             self.top(&mut g, &mut acts);
             self.list(&mut g, &mut acts);
             self.right(&mut g, &mut acts);
@@ -662,7 +662,7 @@ impl Editor {
             g.tip(q, "The car drives the lap by itself, timed (Shift+F5)");
             y += 31.0 * s;
             if let Some(v) = lap_time {
-                g.line(&format!("A quick road car: about {}", super::racing::clock(v)), [x, y, w, 20.0 * s], 12.0, Weight::Regular, t::label(1.0));
+                g.line(&format!("A fast car: about {}", super::racing::clock(v)), [x, y, w, 20.0 * s], 12.0, Weight::Regular, t::label(1.0));
                 y += 23.0 * s;
             }
         }
@@ -1736,13 +1736,17 @@ pub fn driving(hud: &mut Hud, size: (u32, u32), laps: &super::racing::Laps) {
     }
     // the lap's time, at the top right
     let clock = super::racing::clock;
-    let r = [w - 236.0 * s, 14.0 * s, 220.0 * s, 92.0 * s];
+    let splits = laps.splits();
+    let r = [w - 236.0 * s, 14.0 * s, 220.0 * s, if splits.is_empty() { 92.0 } else { 112.0 } * s];
     hud.round_rect(r[0] / w, r[1] / h, r[2] / w, r[3] / h, 8.0 * s, t::glass());
     let mut put = |text: &str, x: f32, y: f32, px: f32, wt: Weight, c: C| { hud.label(text, (r[0] + x * s) / w, (r[1] + y * s) / h, px * s / h, wt, c); };
     put(&if laps.count > 0 { format!("Lap {}", laps.count + 1) } else if laps.now.is_some() { "Lap 1".into() } else { "To the start line".to_string() }, 14.0, 7.0, 12.0, Weight::Regular, t::label(1.0));
     put(&laps.now.map_or("-:--.---".into(), clock), 14.0, 22.0, 24.0, Weight::Semibold, t::fg(1.0));
     put(&format!("Last  {}", laps.last.map_or("-".into(), clock)), 14.0, 64.0, 12.0, Weight::Regular, t::label(1.0));
     put(&format!("Best  {}", laps.best.map_or("-".into(), clock)), 118.0, 64.0, 12.0, Weight::Regular, t::ok(1.0));
+    for (i, d) in splits.iter().enumerate().take(3) {
+        put(&format!("S{} {}", i + 1, d.map_or("-".into(), |d| format!("{d:.2}"))), 14.0 + i as f32 * 66.0, 84.0, 12.0, Weight::Regular, t::fg(0.9));
+    }
 }
 
 #[cfg(test)]
