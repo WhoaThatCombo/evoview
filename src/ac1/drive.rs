@@ -26,7 +26,7 @@ pub fn physics(pkg: &Path, car: &str) -> Option<(Physics, crate::lapsim::AeroSet
         }
         Err(e) => {
             eprintln!("ac1 car {car}: {e}");
-            std::process::exit(1);
+            crate::outpipe::exit(1);
         }
     }
 }

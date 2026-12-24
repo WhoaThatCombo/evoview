@@ -469,7 +469,7 @@ pub fn write_png(out: &Path, width: u32, height: u32, pixels: &[u8]) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("cannot write {}: {e}", out.display());
-            std::process::exit(2);
+            crate::outpipe::exit(2);
         }
     };
     let mut e = png::Encoder::new(std::io::BufWriter::new(file), width, height);

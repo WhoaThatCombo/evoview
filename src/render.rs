@@ -2368,9 +2368,10 @@ KEYS
   Esc quit (driving: the pause menu - car setup, pit strategy, back to the pits, quit)
 ";
 
+/// No card with a Vulkan driver, in the player's words.
+const NO_CARD: &str = "no graphics card with a working Vulkan driver was found. Install the newest driver from NVIDIA, AMD or Intel, and start the PC again";
+
 pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: Vec<crate::load::Animation>, mut opts: ViewOpts) {
-    // from here on a printed line never waits for the disk
-    crate::outpipe::start();
     let event_loop = EventLoop::new().unwrap();
     let mut wb = WindowBuilder::new()
         .with_title(opts.title.clone())
@@ -2475,7 +2476,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         Some((s, g)) => (g.instance, s, g.adapter, g.device, g.queue, g.dlss, g.textures),
         None => {
             let instance = crate::early::instance();
-            let surface = instance.create_surface(window.clone()).unwrap();
+            let surface = instance.create_surface(window.clone()).unwrap_or_else(|_| panic!("{NO_CARD}"));
             let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
@@ -2483,9 +2484,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                     force_fallback_adapter: false,
                 })
                 .await
-                .expect("no Vulkan adapter - is the GPU driver installed?");
+                .unwrap_or_else(|| panic!("{NO_CARD}"));
             let (device, queue, dlss) = crate::early::device(&adapter, opts.bench.is_some(), opts.start_fly)
-                .expect("device (does this GPU support BC textures?)");
+                .unwrap_or_else(|e| panic!("the graphics card {} could not be opened. Is it too old, or its driver? ({e})", adapter.get_info().name));
             (instance, surface, adapter, device.into(), queue.into(), dlss, Default::default())
         }
     };
@@ -8198,6 +8199,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // frames later, not when the driver gets to it)
                             device.poll(if crate::bench::exact() { wgpu::Maintain::Wait } else { wgpu::Maintain::Poll });
                         }
+                        static CODE: std::sync::Once = std::sync::Once::new();
+                        CODE.call_once(crate::warm::libraries);
                         if let Some(f) = frame {
                             f.present();
                             if crate::splash::has_keys() {

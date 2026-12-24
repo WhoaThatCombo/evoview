@@ -31,7 +31,7 @@ pub fn take() -> Option<Box<Editor>> {
 
 fn fail(e: impl std::fmt::Display) -> ! {
     eprintln!("edit: {e}");
-    std::process::exit(1);
+    crate::outpipe::exit(1);
 }
 
 /// A word to somebody who double clicked a file and sees no window.
@@ -150,7 +150,7 @@ pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str
     let unseen = |k: &str| if scripted && k == "--bench" { Some("1000000".to_string()) } else { flag(k) };
     crate::drive_on_track(pkg, base_pkg, &track, &car, &unseen);
     if super::FAILED.load(Ordering::Relaxed) {
-        std::process::exit(1);
+        crate::outpipe::exit(1);
     }
 }
 

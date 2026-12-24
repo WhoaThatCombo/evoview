@@ -6902,7 +6902,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     if let Ok(mode) = crate::envc::var("EVOVIEW_RENDER_AUDIT") {
         render_audit(vfs, &car, &mesh_audit, &unresolved);
         if mode == "exit" {
-            std::process::exit(0);
+            crate::outpipe::exit(0);
         }
     }
     Ok(Loaded {

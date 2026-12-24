@@ -900,6 +900,20 @@ impl Mp {
         let smooth = interp_delay() > 0.0;
         // evonet: every car at one server time (stamps are server time)
         let common = g.net.as_ref().filter(|n| n.synced).map(|n| now + n.off - n.delay);
+        // EVOVIEW_MP_TRACE: where each car is drawn at which server time, and
+        // ours now: two players' traces must agree (tools/mp_agree.py)
+        if let (Some(t), true) = (common, crate::envc::var_os("EVOVIEW_MP_TRACE").is_some()) {
+            let mut l = String::new();
+            if let (Some(s), Some(n)) = (g.me.as_ref(), g.net.as_ref()) {
+                l += &format!("MPT {} {:.4} {:.3} {:.3} {:.3}\n", g.slot, g.me_t + n.off, s.pos.x, s.pos.y, s.pos.z);
+            }
+            for n in g.ai.iter().filter_map(|a| a.1) {
+                if let Some(s) = g.hist.get(&n).and_then(|h| h.at(t)) {
+                    l += &format!("MPT {n} {t:.4} {:.3} {:.3} {:.3}\n", s.pos.x, s.pos.y, s.pos.z);
+                }
+            }
+            print!("{l}");
+        }
         let g = &mut *g;
         g.ai.iter().map(|a| a.1.and_then(|n| {
             let r = g.remotes.get(&n).copied()?;
@@ -1349,7 +1363,7 @@ fn run(addr: &str, user: &str, name: &str, fs: &[u8], mech: &str, sh: &Mutex<Sha
     let log = crate::envc::var_os("EVOVIEW_MP_LOG").is_some();
     let mut tcp = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
     tcp.set_nodelay(true).ok();
-    let udp = UdpSocket::bind((evonet::BIND_IP, 0)).map_err(|e| e.to_string())?;
+    let udp = UdpSocket::bind((evonet::bind_ip(), 0)).map_err(|e| e.to_string())?;
     udp.connect(addr).map_err(|e| e.to_string())?;
     udp.set_nonblocking(true).ok();
     let send = |tcp: &mut TcpStream, name: &str, msg: &[u8]| -> Result<(), String> {
