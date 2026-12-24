@@ -43,13 +43,31 @@ fn ed_band(x: f32, a: f32, b: f32) -> f32 {
     return clamp((x - a) / w + 0.5, 0.0, 1.0) * clamp((b - x) / w + 0.5, 0.0, 1.0);
 }
 
+fn ed_hash(i: vec2<i32>) -> f32 {
+    var h = bitcast<u32>(i.x) * 0x9E3779B1u ^ bitcast<u32>(i.y) * 0x85EBCA77u;
+    h = (h ^ (h >> 15u)) * 0x2C1B3C6Du;
+    h = (h ^ (h >> 12u)) * 0x297A2D39u;
+    return f32((h ^ (h >> 15u)) >> 8u) / 16777215.0;
+}
+
+/// Value noise, 0..1, a bump a unit. (Whole numbers hashed: far from the
+/// origin a sine of them came out another one from cell to cell, and the
+/// ground looked shingled.)
+fn ed_vnoise(p: vec2<f32>) -> f32 {
+    let c = floor(p);
+    let i = vec2<i32>(c);
+    let f = p - c;
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(ed_hash(i), ed_hash(i + vec2<i32>(1, 0)), u.x), mix(ed_hash(i + vec2<i32>(0, 1)), ed_hash(i + vec2<i32>(1, 1)), u.x), u.y);
+}
+
 /// Noise that goes away before it is finer than a pixel. Two layers, each
 /// turned its own way, so no rows show.
 fn ed_noise(p: vec2<f32>, size: f32, foot: f32) -> f32 {
     let q = p / size;
     let a = vec2<f32>(q.x * 0.8 + q.y * 0.6, q.y * 0.8 - q.x * 0.6);
     let b = vec2<f32>(q.x * 0.38 - q.y * 0.92, q.y * 0.38 + q.x * 0.92) * 1.37 + vec2<f32>(17.3, 5.1);
-    return (vnoise(a) + vnoise(b) - 1.0) * 0.62 * clamp(1.6 - 2.0 * foot / size, 0.0, 1.0);
+    return (ed_vnoise(a) + ed_vnoise(b) - 1.0) * 0.62 * clamp(1.6 - 2.0 * foot / size, 0.0, 1.0);
 }
 
 fn ed_surface(in: VsOut) -> Surface {

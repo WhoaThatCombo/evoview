@@ -194,7 +194,10 @@ fn read(b: &[u8]) -> Result<Vec<Asset>, String> {
             m.block(Vec3::ZERO, size.max(Vec3::splat(0.05)), [0.45; 3], mat::PLAIN);
         }
         let g = s("group");
-        let group = if g.is_empty() { "Other".into() } else { g[..1].to_uppercase() + &g[1..] };
+        let group = {
+            let mut c = g.chars();
+            c.next().map_or("Other".into(), |f| f.to_uppercase().chain(c).collect::<String>())
+        };
         let name = s("name");
         out.push(Asset {
             name: if name.is_empty() { id.clone() } else { name },

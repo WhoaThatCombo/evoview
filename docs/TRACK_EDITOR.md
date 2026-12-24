@@ -132,3 +132,20 @@ editor draws; the project names assets by id. A map maker can add their own
 - Builder: example projects for each kind; `aceconv validate`; evoview loads the
   result with no missing files, the AI laps it, nothing falls through the ground.
 - Game: loads as single player, as a server and as free roam.
+
+## Starting the editor
+
+`evoview <content.kspkg> --edit <project folder>`
+
+| | |
+|---|---|
+| `--edit-new <what>` | makes the project when the folder has none: `new`, `circuit`, `touge`, `drift`, `straight`, `island`, or the folder name of an installed track |
+| `--edit-name <name>` | the new map's name |
+| `--drive-car <car>` | the car Test drives |
+| `--edit-script <file>` | runs commands unseen and ends; exit code 1 when one failed (`src/edit/script.rs` and `view.rs` list them; `shot x.png` writes a picture into `EVOVIEW_EDIT_SHOTS`) |
+| `EVOVIEW_MAP_BUILDER` | the builder: Build runs `<it> map build <project> <out>`, and its library is what can be put down |
+| `EVOVIEW_MAP_OUT` | `<out>`; else `build` in the project |
+| `EVOVIEW_MAP_LIBRARY` | a library.json to use instead of the builder's |
+
+The project folder also holds `backup\` (the last 10 saved versions) and, while
+something is not saved, `autosave\`.

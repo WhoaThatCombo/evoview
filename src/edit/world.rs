@@ -78,13 +78,16 @@ pub struct World {
     pub level: f32,
     /// counts up with every change of the roads / the ground
     pub rev: u64,
+    /// where the last changes were: (rev, from, to)
+    log: Vec<(u64, Vec2, Vec2)>,
+    log_from: u64,
 }
 
 impl World {
     pub fn new() -> World {
         World {
             joins: Vec::new(), join_keys: HashMap::new(), roads: Vec::new(), curves: Vec::new(), meshes: Vec::new(), junctions: Vec::new(), junction_meshes: Vec::new(),
-            ground: None, raw: None, bed: Default::default(), grid: Default::default(), base: None, guides: Vec::new(), level: 0.0, rev: 0,
+            ground: None, raw: None, bed: Default::default(), grid: Default::default(), base: None, guides: Vec::new(), level: 0.0, rev: 0, log: Vec::new(), log_from: 0,
         }
     }
 
@@ -100,8 +103,17 @@ impl World {
         if same_roads && same_j && same_t {
             return false;
         }
+        let was_ground = self.ground.clone();
         let mut made: Vec<Option<Arc<Mesh>>> = self.meshes.iter().cloned().map(Some).collect();
+        let mut near: Vec<(Vec2, Vec2)> = Vec::new();
+        let span = |c: &Curve| c.s.iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(a, b), s| (a.min(Vec2::new(s.pos.x, s.pos.z)), b.max(Vec2::new(s.pos.x, s.pos.z))));
         if !same_roads {
+            // the roads that go and the ones that come
+            for (r, c) in self.roads.iter().zip(&self.curves) {
+                if !s.roads.iter().any(|n| Arc::ptr_eq(n, r)) {
+                    near.push(span(c));
+                }
+            }
             let old: HashMap<*const Road, usize> = self.roads.iter().enumerate().map(|(i, r)| (Arc::as_ptr(r), i)).collect();
             let (mut c, mut m) = (Vec::new(), Vec::new());
             for r in s.roads.iter() {
@@ -113,6 +125,7 @@ impl World {
                     None => {
                         m.push(None);
                         c.push(Arc::new(Curve::new(r)));
+                        near.push(span(&c[c.len() - 1]));
                     }
                 }
             }
@@ -187,7 +200,32 @@ impl World {
             self.raw = raw;
         }
         self.rev += 1;
+        near.iter_mut().for_each(|n| *n = (n.0 - Vec2::splat(20.0), n.1 + Vec2::splat(20.0)));
+        // the ground's tiles that are others now
+        if let Some(g) = &self.ground {
+            let side = Vec2::splat(terrain::TILE as f32 * g.cell);
+            let was = was_ground.as_ref().filter(|w| w.tiles.len() == g.tiles.len());
+            for i in 0..g.tiles.len() {
+                if was.map_or(true, |w| !Arc::ptr_eq(&w.tiles[i], &g.tiles[i])) {
+                    let lo = Vec2::new(g.x0, g.z0) + Vec2::new((i % g.tx) as f32, (i / g.tx) as f32) * side;
+                    near.push((lo, lo + side));
+                }
+            }
+        }
+        let rev = self.rev;
+        self.log.extend(near.into_iter().map(|(a, b)| (rev, a, b)));
+        let n = self.log.len();
+        if n > 4096 {
+            // (older ones are taken as everywhere)
+            self.log_from = self.log[n - 2048].0;
+            self.log.drain(..n - 2048);
+        }
         true
+    }
+
+    /// Did the ground or a road change within a box since `rev`?
+    pub fn changed(&self, rev: u64, lo: Vec2, hi: Vec2) -> bool {
+        rev < self.log_from || self.log.iter().rev().take_while(|l| l.0 > rev).any(|l| l.1.x <= hi.x && l.2.x >= lo.x && l.1.y <= hi.y && l.2.y >= lo.y)
     }
 
     fn road_mesh(&self, i: usize, land: Option<&Terrain>) -> Mesh {

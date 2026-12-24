@@ -408,6 +408,11 @@ impl Editor {
                     }
                     if !self.c.sel.contains(&s) {
                         self.c.sel = vec![s.clone()];
+                        // a road or a wood is picked before it can be dragged
+                        // off: not by a careless click
+                        if matches!(&s, Sel::Road(_)) || self.c.s.object(s.id()).is_some_and(|o| matches!(kinds::kind(&o.kind).shape, Shape::Area | Shape::Path)) {
+                            return;
+                        }
                     }
                     let level = self.c.middle().map_or(0.0, |m| m.y);
                     let at = self.grab(o, d, level);

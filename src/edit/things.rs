@@ -264,6 +264,17 @@ impl Things {
             if old.is_some_and(|h| Arc::ptr_eq(&h.0, o) && h.1 == w.rev) {
                 continue;
             }
+            // the ground changed, but not where this is
+            if let Some(h) = self.have.get_mut(&o.id).filter(|h| Arc::ptr_eq(&h.0, o)) {
+                let mut p = o.points();
+                p.push(o.pos);
+                let far = glam::Vec2::splat(if o.kind == "tv_camera" { 170.0 } else { 6.0 });
+                let (lo, hi) = p.iter().fold((glam::Vec2::splat(f32::MAX), glam::Vec2::splat(f32::MIN)), |(a, b), p| (a.min(glam::Vec2::new(p.x, p.z)), b.max(glam::Vec2::new(p.x, p.z))));
+                if !w.changed(h.1, lo - far, hi + far) {
+                    h.1 = w.rev;
+                    continue;
+                }
+            }
             changed = true;
             let v = Arc::new(items(o, lib, w));
             self.have.insert(o.id.clone(), (o.clone(), w.rev, v));
@@ -313,6 +324,22 @@ mod tests {
         // its front is on the left of the way it goes: +z looking along ... -x's left
         let a = place(Vec3::ZERO, yaw_of(Vec3::Z) + 90.0, 0.0, 0.0, 1.0).transform_vector3(Vec3::Z);
         assert!((a + right_of(Vec3::Z)).length() < 1e-5);
+    }
+
+    #[test]
+    fn only_things_where_the_ground_changed_are_made_again() {
+        let mut c = super::super::templates::make("empty", super::super::project::tmp("things"), "t", "t").unwrap();
+        super::super::script::run_all(&mut c, "points scatter 0 0 50 0 50 50 0 50\npoints scatter 300 300 350 300 350 350 300 350").unwrap();
+        let mut t = Things::default();
+        assert!(t.sync(&c.s.objects, &c.lib, &c.world));
+        let at = |t: &Things, i: &str| t.have[i].2.as_ptr();
+        let was = (at(&t, "o1"), at(&t, "o2"));
+        super::super::script::run_all(&mut c, "opt radius 20\nbrush raise 20 20 0.5").unwrap();
+        assert!(t.sync(&c.s.objects, &c.lib, &c.world));
+        assert!(at(&t, "o1") != was.0 && at(&t, "o2") == was.1);
+        assert!(t.of("o1").iter().any(|i| i.at.w_axis.y > 0.5));
+        assert!(!t.sync(&c.s.objects, &c.lib, &c.world));
+        std::fs::remove_dir_all(&c.dir).unwrap();
     }
 
     #[test]

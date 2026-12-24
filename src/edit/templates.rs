@@ -457,7 +457,7 @@ pub fn first_view(c: &Core) -> (Vec3, Vec3) {
     let start = c.s.objects.iter().find(|o| o.kind == "start_line").or_else(|| c.s.objects.iter().find(|o| matches!(o.kind.as_str(), "grid_spot" | "hotlap_start" | "pit_spot" | "freeroam_place")));
     if let Some(o) = start {
         let f = dir_of(c.heading(o.pos, o.yaw));
-        return (o.pos - f * 45.0 + right_of(f) * 14.0 + Vec3::Y * 20.0, o.pos + f * 25.0);
+        return (o.pos - f * 44.0 + right_of(f) * 3.0 + Vec3::Y * 17.0, o.pos + f * 22.0);
     }
     if let Some((_, l)) = c.lap_line() {
         let s = l.s[0];

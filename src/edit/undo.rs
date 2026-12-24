@@ -64,6 +64,18 @@ impl Undo {
         Some((st.name, st.before, st.sel))
     }
 
+    pub fn steps(&self) -> usize {
+        self.back.len()
+    }
+
+    /// Makes one step called `name` of everything after the first `from`.
+    pub fn join(&mut self, from: usize, name: &str) {
+        if self.back.len() > from {
+            self.back.truncate(from + 1);
+            self.back[from].name = name.into();
+        }
+    }
+
     /// What Undo and Redo would take back or do again.
     pub fn names(&self) -> (Option<&str>, Option<&str>) {
         (self.back.last().map(|s| s.name.as_str()), self.fwd.last().map(|s| s.name.as_str()))

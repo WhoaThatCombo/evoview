@@ -63,7 +63,8 @@ pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str
         let what = flag("--edit-new").filter(|w| !w.starts_with("--")).unwrap_or_else(|| fail(format!("there is no map in {} (--edit-new new makes one)", dir.display())));
         let name = flag("--edit-name").unwrap_or_else(|| {
             let n = dir.file_name().map_or("My map".into(), |n| n.to_string_lossy().replace('_', " "));
-            n[..1].to_uppercase() + &n[1..]
+            let mut c = n.chars();
+            c.next().map_or("My map".into(), |f| f.to_uppercase().chain(c).collect())
         });
         make(pkg, &dir, &what, &name).unwrap_or_else(|e| fail(e))
     };

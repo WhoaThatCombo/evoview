@@ -1032,6 +1032,11 @@ impl Editor {
                             let g = self.c.world.drop(Vec3::new(q[0], 1.0e5, q[1]));
                             self.on_screen(g + Vec3::Y * q.get(2).copied().unwrap_or(0.0))
                         }
+                        // (or parts of the picture: %0.5,0.5)
+                        None if w.get(1).is_some_and(|p| p.starts_with('%')) => {
+                            let q: Vec<f32> = w[1][1..].split(',').filter_map(|v| v.parse().ok()).collect();
+                            (q.len() == 2).then(|| [q[0] * self.size.0 as f32, q[1] * self.size.1 as f32])
+                        }
                         None if w.len() > 2 => Some([f(1), f(2)]),
                         None => Some(self.inp.m),
                     };

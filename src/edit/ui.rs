@@ -267,6 +267,9 @@ impl Editor {
                 self.c.share_cameras();
                 self.c.commit("Share the lap between the cameras");
             }
+            "auto_start" => { self.c.auto_start(); }
+            "auto_pits" => { self.c.auto_pits(); }
+            "auto_cams" => { self.c.auto_cameras(); }
             "flip" => {
                 self.c.s.edit(&id, |o| {
                     let p: Vec<Vec3> = o.list("points").into_iter().rev().collect();
@@ -586,6 +589,13 @@ impl Editor {
                 g.right_text("if you like", [x, y, w, 20.0 * s], 11.0, Weight::Regular, t::dim2(1.0));
             }
             y += 21.0 * s;
+        }
+        if line && !has("start_line") {
+            y += 8.0 * s;
+            if g.big_button([x, y, w, 32.0 * s], "Set up the start for me", '\u{E945}', t::accent(0.95)) {
+                acts.push(Act::Do("auto_start"));
+            }
+            y += 34.0 * s;
         }
         y
     }
@@ -953,6 +963,23 @@ impl Editor {
             y += 36.0 * s;
         }
         y += 8.0 * s;
+        // the usual ones at one press
+        let auto: &[(&str, &'static str, &str)] = match q.0 {
+            "Start" => &[("Set up the start for me", "auto_start", "Start line, grid, sectors and hot lap start on the longest straight"), ("A pit lane beside it", "auto_pits", "With places, garages and the speed zone")],
+            "Cameras" => &[("Cameras all round the lap", "auto_cams", "Outside every bend, sharing out the lap")],
+            _ => &[],
+        };
+        for (name, what, tip) in auto {
+            let r = [x, y, w, 30.0 * s];
+            if g.button(r, name, Some('\u{E945}'), false) {
+                acts.push(Act::Do(what));
+            }
+            g.tip(r, tip);
+            y += 34.0 * s;
+        }
+        if !auto.is_empty() {
+            y += 6.0 * s;
+        }
         let row = |y: f32| [x, y, w, 26.0 * s];
         match k.id {
             "pit_spot" | "grid_spot" | "parked_car" => {
@@ -1089,7 +1116,7 @@ impl Editor {
             y += 31.0 * s;
             for (key, name, v) in [("left", "Left from here", &q.left), ("right", "Right from here", &q.right)] {
                 g.line(name, row(y), 12.5, Weight::Regular, t::label(1.0));
-                let mut names = vec!["as the road"];
+                let mut names = vec!["as before"];
                 names.extend(EDGES.iter().map(|e| e.1));
                 let now = v.as_ref().map_or(Some(0), |v| EDGES.iter().position(|e| e.0 == v).map(|i| i + 1));
                 let did = format!("{id}_{n}_{key}");
@@ -1259,7 +1286,7 @@ impl Editor {
         }
         match self.c.tool {
             Tool::Select => match (&self.t.hover, self.c.sel.is_empty()) {
-                (Some(Sel::Road(_)), _) => vec![h("Click", "pick the road"), h("Double click", "a new point here"), h("Drag", "move it all"), h("Right button", "look round")],
+                (Some(Sel::Road(_)), _) => vec![h("Click", "pick the road, then drag its points"), h("Double click", "a new point here"), h("Right button", "look round")],
                 (Some(q), _) if own_no(q).is_some() => vec![h("Click", "the track's own: a click makes it yours to move or delete")],
                 (Some(_), _) => vec![h("Click", "pick it"), h("Ctrl+Click", "one more"), h("Drag", "move it"), h("Double click", "go there"), h("Right button", "look round")],
                 (None, false) => vec![h("Drag the arrows", "move"), h("the ring", "turn"), h("Ctrl+D", "one more"), h("Del", "delete"), h("F", "look at it"), h("Esc", "let go")],
@@ -1472,6 +1499,10 @@ fn shape(g: &mut Gui, r: [f32; 4], a: &super::library::Asset) {
 }
 
 fn field_name(k: &str) -> String {
+    if let Some(n) = [("yaw", "heading"), ("left", "left side"), ("right", "right side"), ("edge_left", "left side"), ("edge_right", "right side"), ("tight", "sharp corner"), ("bank", "banking"),
+                         ("speed_kmh", "speed limit"), ("shape_terrain", "ground beside it"), ("preset", "kind of road")].iter().find(|n| n.0 == k) {
+        return n.1.into();
+    }
     KINDS.iter().flat_map(|q| q.fields).find(|f| f.key == k).map_or_else(|| k.replace('_', " "), |f| f.name.to_lowercase())
 }
 
