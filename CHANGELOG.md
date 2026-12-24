@@ -2,6 +2,37 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Everything starts sooner, in less memory
+
+New `src/early.rs`, `src/splash.rs`; `src/load.rs`, `src/pkg.rs`, `src/material.rs`,
+`src/render.rs`, `src/cull.rs`, `src/track.rs`, `src/trackdrive.rs`, `vendor/wgpu-core`.
+The same picture to the bit, and the same driving. M4 GT3, 1280x720, medians of
+three, from a cold file cache (SATA SSD) and a warm one:
+
+| | cold, s | warm, s | first start, s | peak RAM, MB | peak commit, MB | VRAM, MB |
+|---|---|---|---|---|---|---|
+| M4 GT3 alone | 4.4 -> 2.3 | 2.6 -> 1.2 | 5.0 -> 2.9 | 968 -> 674 | 1558 -> 1275 | 586 -> 586 |
+| Imola | 12.1 -> 8.1 | 6.0 -> 2.6 | 17.0 -> 5.7 | 3225 -> 1756 | 4952 -> 4292 | 2696 -> 2759 |
+| Mugello (mod) | 6.9 -> 3.3 | 4.5 -> 2.5 | - | 1432 -> 982 | 2539 -> 2329 | 1242 -> 1321 |
+| Nurburgring | 26.3 -> 16.6 | 12.3 -> 6.5 | - | 5514 -> 3123 | 8301 -> 7751 | 4662 -> 4662 |
+| Eifel free roam | 47.5 -> 29.5 | 29.2 -> 15.7 | - | 7547 -> 6451 | 11579 -> 11170 | 5668 -> 5738 |
+
+- Vulkan is opened as the load starts, not after it (0.7 to 0.9 s), and every
+  pipeline is made once meanwhile: the first start of a new build or driver no
+  longer waits for its shaders after the scene is read: Imola 17 s, now 5.7.
+- A track's and the driven car's textures go to the graphics card as they are
+  read, beside the next ones' reading, and are not held in memory; those no
+  shader draws are not read.
+- The track's light, lamps, decals and animations are read beside its meshes;
+  the package's table is read by eight threads and held once, not per car and
+  track; culling and instance data are made on several threads.
+- wgpu walked every user of a shared texture each time it got one more
+  (vendor/wgpu-core/PATCH.md).
+- A small window says what is loading from the first tenth of a second on
+  (EVOVIEW_SPLASH=0: none).
+- Paused, or minimised, offline: 30 and 15 frames a second at most.
+- EVOVIEW_BOOT_LOG=1 prints the start-up as a timeline.
+
 ### TV cameras where they belong, with the car in the picture
 
 `src/cams.rs`.

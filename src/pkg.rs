@@ -21,7 +21,6 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 const KEY: [u8; 8] = [0xc1, 0x35, 0x11, 0x7d, 0xa9, 0x21, 0x97, 0x9f];
@@ -90,10 +89,13 @@ impl Handles {
     }
 }
 
+#[derive(Clone)]
 pub struct Package {
     file: std::sync::Arc<Handles>,
     /// full lowercase entry path -> entry
     pub by_path: HashMap<String, Entry>,
+    /// `open_whole`: every entry, in place of `by_path`
+    pub whole: Option<Index>,
 }
 
 /// A plain (unencrypted) entry's bytes, readable in parts after the archive
@@ -201,13 +203,38 @@ impl Package {
                 by_path.extend(o.by_path.into_iter().map(|(k, e)| (k, Entry { offset: LAID + e.offset, ..e })));
                 h.over = Some(o.file);
             }
-            Ok(Package { file, by_path })
+            Ok(Package { file, by_path, whole: None })
         })
+    }
+
+    /// All of the archive, as the shared index and no `by_path` of its own
+    /// (100k names copied): for load.rs, which makes its own table of it.
+    pub fn open_whole(path: &Path) -> Result<Self, String> {
+        if lay_over().is_some() {
+            return Self::open(path);
+        }
+        crate::perf::time("archive index", || {
+            let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let index = index_of(path, &file)?;
+            Ok(Package { file: Handles::new(path, file), by_path: HashMap::new(), whole: Some(index) })
+        })
+    }
+
+    /// Is there an entry that starts with `prefix` (lowercase, backslashes)
+    /// and is as `ok` wants it?
+    pub fn any_under(&self, prefix: &str, ok: impl Fn(&str) -> bool) -> bool {
+        match &self.whole {
+            Some(ix) => {
+                let from = ix.partition_point(|e| e.0.as_str() < prefix);
+                ix[from..].iter().take_while(|e| e.0.starts_with(prefix)).any(|e| ok(&e.0))
+            }
+            None => self.by_path.keys().any(|k| k.starts_with(prefix) && ok(k)),
+        }
     }
 }
 
 /// Every file entry of an archive, by its lowercase path, sorted.
-type Index = std::sync::Arc<Vec<(String, Entry)>>;
+pub type Index = std::sync::Arc<Vec<(String, Entry)>>;
 
 /// The archive's index: the one read before if the file is still the same
 /// (path, length, time written), else read now. (Others wait for the read
@@ -227,94 +254,80 @@ fn index_of(path: &Path, file: &File) -> Result<Index, String> {
     Ok(index)
 }
 
-/// The table at the archive's end.
-fn read_index(mut file: &File, total: u64) -> Result<Vec<(String, Entry)>, String> {
+/// The table at the archive's end, read and decoded by several threads.
+fn read_index(file: &File, total: u64) -> Result<Vec<(String, Entry)>, String> {
     if total <= TABLE {
         return Err("file is too small to be a .kspkg".into());
     }
     let table_start = total - TABLE;
-    file.seek(SeekFrom::Start(table_start)).map_err(|e| e.to_string())?;
-
-    // Empty buckets are one repeating pattern; skipping them before
-    // decrypting is what keeps indexing to a couple of seconds.
-    let fillers: Vec<[u8; 8]> = (0..8)
-        .map(|ph| {
-            let mut t = [0u8; 8];
-            for (i, b) in t.iter_mut().enumerate() {
-                *b = KEY[(i + ph) % 8];
+    const PIECE: usize = 4 << 20;
+    let n = TABLE as usize / PIECE;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut pieces: Vec<(usize, Result<Vec<(String, Entry)>, String>)> = std::thread::scope(|s| {
+        let work: Vec<_> = (0..8).map(|_| s.spawn(|| {
+            let (mut buf, mut out) = (vec![0u8; PIECE], Vec::new());
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k >= n {
+                    return out;
+                }
+                let ok = read_at(file, &mut buf, table_start + (k * PIECE) as u64);
+                out.push((k, if ok { Ok(read_buckets(&buf, table_start)) } else { Err("its table cannot be read".to_string()) }));
             }
-            t
-        })
-        .collect();
-
+        })).collect();
+        work.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    pieces.sort_by_key(|p| p.0);
     let mut out: Vec<(String, Entry)> = Vec::new();
-    let mut buf = vec![0u8; BUCKET * 4096];
-    // one scratch bucket, reused for every entry
-    let mut dec = [0u8; BUCKET];
-    let mut rel = 0usize;
-    loop {
-        // ⚠ fill the whole chunk: one `read` may return a count that is
-        // not a multiple of 256, and the tail bucket was skipped and
-        // every later one parsed misaligned
-        let mut n = 0;
-        while n < buf.len() {
-            match file.read(&mut buf[n..]) {
-                Ok(0) => break,
-                Ok(k) => n += k,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        if n == 0 {
-            break;
-        }
-        for i in (0..n.saturating_sub(BUCKET - 1)).step_by(BUCKET) {
-            let pos = rel + i;
-            let raw = &buf[i..i + BUCKET];
-            let head: [u8; 8] = raw[0..8].try_into().unwrap();
-            if fillers.contains(&head) && raw[8..64].iter().all(|_| true) {
-                // cheap check on the first 8 bytes, then confirm
-                let ph = pos % 8;
-                let mut t = [0u8; 8];
-                for (k, b) in t.iter_mut().enumerate() {
-                    *b = KEY[(k + ph) % 8];
-                }
-                if head == t {
-                    continue;
-                }
-            }
-            dec.copy_from_slice(raw);
-            dexor(&mut dec, pos % 8);
-            let end = match dec.iter().position(|&c| c == 0) {
-                Some(0) | None => continue,
-                Some(e) => e,
-            };
-            let Ok(p) = std::str::from_utf8(&dec[..end]) else { continue };
-            if !p.contains('\\') {
-                continue;
-            }
-            let size = u32::from_le_bytes(dec[240..244].try_into().unwrap());
-            if size == 0 {
-                continue;               // directory entry
-            }
-            let offset = u64::from_le_bytes(dec[248..256].try_into().unwrap());
-            // ⚠ only entries inside the data region: a corrupt or hostile
-            // one had `read` zero-allocate up to 4 GB before failing
-            if !entry_fits(offset, size, table_start) {
-                continue;
-            }
-            let low = p.to_lowercase();
-            let plain = low.ends_with(".texturemips");
-            out.push((low, Entry { offset, size, plain }));
-        }
-        rel += n;
+    for (_, p) in pieces {
+        out.append(&mut p?);
     }
-    // (a path twice: the later bucket's, as a map would have it)
+    // (a path twice: the later bucket's, as a map would have it. Each piece
+    // is sorted already: the sort only merges them)
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out.reverse();
     out.dedup_by(|a, b| a.0 == b.0);
     out.reverse();
     Ok(out)
+}
+
+/// The entries of a piece of the table that starts on a key's first byte,
+/// sorted.
+fn read_buckets(buf: &[u8], table_start: u64) -> Vec<(String, Entry)> {
+    let mut out: Vec<(String, Entry)> = Vec::new();
+    for raw in buf.chunks_exact(BUCKET) {
+        // an empty bucket: zeros, which the key's own bytes are. Skipping
+        // them before decrypting is what keeps indexing quick.
+        if raw[..8] == KEY {
+            continue;
+        }
+        let mut dec = [0u8; BUCKET];
+        dec.copy_from_slice(raw);
+        dexor(&mut dec, 0);
+        let end = match dec.iter().position(|&c| c == 0) {
+            Some(0) | None => continue,
+            Some(e) => e,
+        };
+        let Ok(p) = std::str::from_utf8(&dec[..end]) else { continue };
+        if !p.contains('\\') {
+            continue;
+        }
+        let size = u32::from_le_bytes(dec[240..244].try_into().unwrap());
+        if size == 0 {
+            continue;               // directory entry
+        }
+        let offset = u64::from_le_bytes(dec[248..256].try_into().unwrap());
+        // ⚠ only entries inside the data region: a corrupt or hostile
+        // one had `read` zero-allocate up to 4 GB before failing
+        if !entry_fits(offset, size, table_start) {
+            continue;
+        }
+        let low = p.to_lowercase();
+        let plain = low.ends_with(".texturemips");
+        out.push((low, Entry { offset, size, plain }));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 impl Package {

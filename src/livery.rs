@@ -120,6 +120,7 @@ pub struct Switcher {
     pub cur: usize,
     /// car id or folder name, for the title
     pub name: String,
+    loaded: bool,
 }
 
 impl Switcher {
@@ -142,7 +143,7 @@ impl Switcher {
             .map(|k| stem_of(&k))
             .and_then(|s| list.iter().position(|l| l.stem == s))
             .unwrap_or_else(|| current_index(&list));
-        Switcher { vfs, list, cur, name }
+        Switcher { vfs, list, cur, name, loaded: false }
     }
 
     /// Keep decoded textures between loads (interactive viewer only: a
@@ -157,7 +158,12 @@ impl Switcher {
             crate::envc::set_var("EVOVIEW_VISUAL", &l.stem);
         }
         let before = crate::perf::phases();
+        if !self.loaded {
+            self.vfs.first_load();
+        }
+        self.loaded = true;
         let r = crate::load::load(&mut self.vfs);
+        self.vfs.early = false;
         // EVOVIEW_LIVERY_PERF=1: where a (re)load spent its time
         if crate::envc::var_os("EVOVIEW_LIVERY_PERF").is_some() {
             for (n, s, c) in crate::perf::phases() {

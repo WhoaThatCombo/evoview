@@ -580,9 +580,7 @@ pub fn skin_rows(car: &Car, src: usize, rows: &mut [f32]) {
 
 /// Write each instance's mesh height bounds (rows floats 18 / 19: local
 /// min / max y) for the wind's height falloff.
-pub fn wind_rows(car: &Car, src: usize, rows: &mut [f32]) {
-    let Some(m) = car.meshes.get(src) else { return };
-    let pos = car.floats(m.positions);
+pub fn wind_rows(pos: &[f32], rows: &mut [f32]) {
     let (mut lo, mut hi) = (f32::MAX, f32::MIN);
     for p in pos.chunks_exact(3) {
         lo = lo.min(p[1]);
@@ -605,6 +603,7 @@ pub fn is_animated(car: &Car, src: usize) -> bool {
 pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
     let mut env = TrackEnv::default();
     let t0 = std::time::Instant::now();
+    let mut laps = crate::perf::Laps::new();
     let roots: Vec<String> = vfs
         .own_keys("scene")
         .into_iter()
@@ -765,6 +764,7 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
             }
         });
     }
+    laps.lap("env: root scenes");
     // Spa's root scene sits 100 m below its road (as cams.rs and laps.rs
     // found of its cameras and splines): the ground heights its irradiance
     // columns carry against the racing line. ⚠ The whole track read the
@@ -784,6 +784,7 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
         }
         boxes.iter_mut().for_each(|(b, _)| b.pos[1] += dy);
     }
+    laps.lap("env: line");
     if crate::envc::var("EVOVIEW_BOX_PROBES").map_or(true, |v| v != "0") {
         let mut names = Vec::new();
         for (p, tex) in boxes {
@@ -794,6 +795,7 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
             println!("track env: {} local reflection probe(s), {} cubemap(s)", env.boxes.probes.len(), env.boxes.cubes.len());
         }
     }
+    laps.lap("env: cubemaps");
     if !probes.is_empty() {
         env.iv = build_atlas(vfs, &probes, crate::skyamb::night_params(env.night_gamma, env.night_clamp));
         if let Some(iv) = &env.iv {
@@ -819,7 +821,9 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
                  crate::sky::TZ_NAMES.get(env.tz as usize).unwrap_or(&"?"));
         crate::sky::place(env.lat, env.lon, env.tz);
     }
+    laps.lap("env: light volumes");
     env.lights = load_lights(vfs);
+    laps.lap("env: lamps");
     env.decals = crate::decals::load(vfs).filter(|_| crate::envc::var("EVOVIEW_DECALS").map_or(true, |v| v != "0"));
     if dy != 0.0 {
         // the root scene's lamps with it, those in containers are right
@@ -829,7 +833,9 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
             }
         }
     }
+    laps.lap("env: decals");
     env.cloud_noise = load_cloud_noise(vfs);
+    laps.lap("env: cloud noise");
     if env.cloud_noise.is_some() {
         println!("track env: cloud noise 512x512x64 BC6H");
     }
@@ -1034,13 +1040,14 @@ fn build_atlas(vfs: &mut Vfs, probes: &[Probe], night_iv: [f32; 2]) -> Option<Iv
     let mut count = 0usize;
     let mut decoded: Vec<(usize, usize, Vec<[f32; 3]>, Vec<f32>, Option<Vec<[f32; 3]>>)> = Vec::new();
     let mut n_night = 0usize;
-    let mut read_iv = |vfs: &mut Vfs, tex: &str| -> Option<Vec<[f32; 3]>> {
-        if tex.is_empty() {
-            return None;
-        }
-        let found = vfs.find(&format!("{}mips", tex), None)?;
-        let raw = vfs.read(&found);
-        if raw.len() < 64 * 3 * 16 * 4 {
+    // (hundreds of small files: read side by side, as they lie on the disk)
+    const BYTES: usize = 64 * 3 * 16 * 4;
+    let file = |vfs: &Vfs, tex: &str| if tex.is_empty() { None } else { vfs.find(&format!("{tex}mips"), None) };
+    let keys: Vec<String> = probes.iter().flat_map(|p| [&p.tex, &p.night]).filter_map(|t| file(vfs, t)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let raws: std::collections::HashMap<&str, Vec<u8>> = keys.iter().map(|k| k.as_str()).zip(vfs.read_starts(&keys, BYTES)).collect();
+    let read_iv = |vfs: &Vfs, tex: &str| -> Option<Vec<[f32; 3]>> {
+        let raw = raws.get(file(vfs, tex)?.as_str())?;
+        if raw.len() < BYTES {
             return None;
         }
         Some(raw

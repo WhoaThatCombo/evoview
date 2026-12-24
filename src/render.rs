@@ -1054,30 +1054,90 @@ fn build_scene_impl(
         b8: Vec<f32>,
         lo: Vec3,
         hi: Vec3,
+        /// its instance rows, and how far from its origin it reaches
+        rows: Vec<f32>,
+        radius: f32,
+        /// (first index, count, material)
+        draws: Vec<(u32, u32, usize)>,
+        /// only the track pipelines draw it: `verts` is empty then
+        pure: bool,
+        /// a bone (or far UV set) that is not 0
+        skinned: bool,
     }
-    let make_ready = |m: &crate::asset::MeshEntry| -> Option<Ready> {
+    let make_ready = |src_i: usize| -> Option<Ready> {
+        let m = &car.meshes[src_i];
         // The rim_blur meshes are the spinning-wheel stand-ins: a smeared disc
         // the game swaps in above a speed threshold. Sitting still they overlay
         // the real rims and read as damage.
         if m.name.contains("rim_blur") || m.name.contains("_belt_off") {
             return None;
         }
-        let pos: Vec<f32> = car.floats(m.positions);
-        let nrm: Vec<f32> = car.floats(m.normals);
-        let uvs: Vec<f32> = car.floats(m.uvs);
-        let tan: Vec<f32> = car.floats(m.tangents);
+        let raw = [m.positions, m.normals, m.uvs, m.tangents, m.bone_idx, m.bone_wgt].map(|r| car.slice(r));
         // The engine stores bone indices as f32, so both skin arrays are just
         // four floats per vertex.
-        let bidx: Vec<f32> = car.floats(m.bone_idx);
-        let bwgt: Vec<f32> = car.floats(m.bone_wgt);
+        let [pos, nrm, uvs, tan, bidx, bwgt] = [0, 1, 2, 3, 4, 5].map(|k: usize| crate::asset::as_floats(&raw[k]));
         let idx: Vec<u32> = car.u32s(m.indices);
         let n = m.vertices as usize;
         if n == 0 || idx.is_empty() || pos.len() < n * 3 {
             return None;
         }
+        // One draw per material batch. A mesh with no batches is drawn whole
+        // with the fallback material rather than dropped.
+        let mut draws: Vec<(u32, u32, usize)> = m
+            .batches
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.count > 0 && b.start as usize + b.count as usize <= idx.len()) // widened: u32 sum wraps
+            .map(|(k, b)| {
+                let mi = if defer { k } else { mats.map(|x| x.lookup(&b.material)).unwrap_or(0) };
+                (b.start, b.count, mi)
+            })
+            .collect();
+        if draws.is_empty() {
+            draws.push((0, idx.len() as u32, if defer { usize::MAX } else { mats.map(|x| x.fallback).unwrap_or(0) }));
+        }
+        // the two streams of the split layout (free-roam traffic keeps its
+        // interleaved vertex as well: the motion vectors draw it like a car)
+        let split = (m.colors.is_some() || m.uv1.is_some()) && split_on && n_track > 0;
+        let pure = split && !m.name.starts_with("traffic:") && draws.iter().all(|d| d.2 < n_track && !emissive(d.2));
+        let skins = bidx.len() >= n * 4 && bwgt.len() >= n * 4;
+        let far = !skins && bidx.len() >= n * 4 && m.uv1.is_some();
+        let skinned = split && (skins && (bidx[..n * 4].iter().any(|&x| x != 0.0) || bwgt[..n * 4].iter().any(|&x| x != 0.0))
+            || far && bidx[..n * 4].iter().any(|&x| x != 0.0));
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        let mut verts = vec![0f32; n * FLOATS_PER_VERTEX];
-        for i in 0..n {
+        let (mut v12, mut b8) = (Vec::new(), Vec::new());
+        let mut verts = Vec::new();
+        if pure {
+            // (straight into them: a free roam map has 30 million vertices)
+            let flat = nrm.len() < n * 3;
+            v12.reserve_exact(n * SPLIT_FLOATS);
+            for i in 0..n {
+                let p = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
+                if m.xforms.is_empty() && !m.name.starts_with("contact_") {
+                    lo = lo.min(Vec3::from(p));
+                    hi = hi.max(Vec3::from(p));
+                }
+                v12.extend_from_slice(&p);
+                v12.extend_from_slice(if flat { &[0.0, 1.0, 0.0] } else { &nrm[i * 3..i * 3 + 3] });
+                v12.extend_from_slice(if uvs.len() >= n * 2 { &uvs[i * 2..i * 2 + 2] } else { &[0.0; 2] });
+                v12.extend_from_slice(if tan.len() >= n * 4 { &tan[i * 4..i * 4 + 4] } else { &[0.0; 4] });
+            }
+            // (a mesh in a chunk without bones has none of its own)
+            if skinned || !arena_on || n > ARENA_SPLIT_VERTS || idx.len() * 4 > ARENA_BYTES {
+                b8 = vec![0f32; n * BONE_FLOATS];
+                for (i, b) in b8.chunks_exact_mut(BONE_FLOATS).enumerate() {
+                    if skins || far {
+                        b[..4].copy_from_slice(&bidx[i * 4..i * 4 + 4]);
+                    }
+                    if skins {
+                        b[4..].copy_from_slice(&bwgt[i * 4..i * 4 + 4]);
+                    }
+                }
+            }
+        } else {
+            verts = vec![0f32; n * FLOATS_PER_VERTEX];
+        }
+        for i in 0..if pure { 0 } else { n } {
             let p = [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]];
             // Contact-shadow decals are wider than the car; framing on them
             // would move the camera and the floor.
@@ -1111,20 +1171,20 @@ fn build_scene_impl(
             }
             // Unskinned geometry (tyres, the studio floor) keeps zero weights,
             // which the shader reads as "leave this vertex alone".
-            if bidx.len() >= n * 4 && bwgt.len() >= n * 4 {
+            if skins {
                 for k in 0..4 {
                     verts[o + 12 + k] = bidx[i * 4 + k];
                     verts[o + 16 + k] = bwgt[i * 4 + k];
                 }
-            } else if bidx.len() >= n * 4 && m.uv1.is_some() {
+            } else if far {
                 // (a track mesh's third and fourth UV set, its weights zero)
                 verts[o + 12..o + 16].copy_from_slice(&bidx[i * 4..i * 4 + 4]);
             }
         }
-        let (mut e, mut v12, mut b8) = (Vec::new(), Vec::new(), Vec::new());
+        let mut e = Vec::new();
         if m.colors.is_some() || m.uv1.is_some() {
-            let col: Vec<f32> = car.floats(m.colors);
-            let uv1: Vec<f32> = car.floats(m.uv1);
+            let raw = [m.colors, m.uv1].map(|r| car.slice(r));
+            let (col, uv1) = (crate::asset::as_floats(&raw[0]), crate::asset::as_floats(&raw[1]));
             e = vec![0f32; n * crate::track::EXTRA_FLOATS];
             for i in 0..n {
                 let o = i * crate::track::EXTRA_FLOATS;
@@ -1138,7 +1198,7 @@ fn build_scene_impl(
                     e[o + 5] = uv1[i * 2 + 1];
                 }
             }
-            if split_on && n_track > 0 {
+            if split && !pure {
                 v12.reserve(n * SPLIT_FLOATS);
                 b8.reserve(n * BONE_FLOATS);
                 for v in verts.chunks_exact(FLOATS_PER_VERTEX) {
@@ -1147,7 +1207,19 @@ fn build_scene_impl(
                 }
             }
         }
-        Some(Ready { verts, idx, extra: e, v12, b8, lo, hi })
+        let mut rows = pack_instances(&m.xforms, m.facing);
+        crate::track::skin_rows(car, src_i, &mut rows);
+        if car.track_env.is_some() {
+            crate::track::wind_rows(&pos, &mut rows);
+        }
+        for xf in m.xforms.iter().step_by((m.xforms.len() / 32).max(1)) {
+            let p = Vec3::new(xf[12], xf[13], xf[14]);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let radius = pos[..n * 3].chunks_exact(3)
+            .map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).fold(0.0f32, f32::max).sqrt();
+        Some(Ready { verts, idx, extra: e, v12, b8, lo, hi, rows, radius, draws, pure, skinned })
     };
     let pool = crate::simpool::Pool::new(std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 8));
     let mut ready: std::collections::VecDeque<Option<Ready>> = Default::default();
@@ -1155,31 +1227,16 @@ fn build_scene_impl(
         if ready.is_empty() {
             // (64 MB of vertices at a time)
             let mut sum = 0usize;
-            let some = car.meshes[src_i..].iter().take(512).take_while(|m| { let go = sum < 64 << 20; sum += m.vertices as usize * 104; go }).count();
+            let some = car.meshes[src_i..].iter().take(512).take_while(|m| { let go = sum < 64 << 20; sum += m.vertices as usize * 104 + m.xforms.len() * 80; go }).count();
             let mut jobs: Vec<(usize, Option<Ready>)> = (src_i..src_i + some).map(|i| (i, None)).collect();
-            crate::perf::time("scene upload: vertices", || pool.for_each_mut(&mut jobs, |_, (i, r)| *r = make_ready(&car.meshes[*i])));
+            crate::perf::time("scene upload: vertices", || pool.for_each_mut(&mut jobs, |_, (i, r)| *r = make_ready(*i)));
             ready = jobs.into_iter().map(|j| j.1).collect();
         }
-        let Some(Ready { verts, idx, extra: e, v12, b8, lo: l, hi: h }) = ready.pop_front().flatten() else { continue };
+        let Some(Ready { verts, idx, extra: e, v12, b8, lo: l, hi: h, rows: inst_data, radius, mut draws, pure, skinned }) = ready.pop_front().flatten() else { continue };
         let n = m.vertices as usize;
         (lo, hi) = (lo.min(l), hi.max(h));
         tris += (idx.len() / 3) as u32;
-        stage((verts.len() + idx.len()) * 4 + m.vertices as usize * 24 + m.xforms.len().max(1) * 80);
-        // One draw per material batch. A mesh with no batches is drawn whole
-        // with the fallback material rather than dropped.
-        let mut draws: Vec<(u32, u32, usize)> = m
-            .batches
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.count > 0 && b.start as usize + b.count as usize <= idx.len()) // widened: u32 sum wraps
-            .map(|(k, b)| {
-                let mi = if defer { k } else { mats.map(|x| x.lookup(&b.material)).unwrap_or(0) };
-                (b.start, b.count, mi)
-            })
-            .collect();
-        if draws.is_empty() {
-            draws.push((0, idx.len() as u32, if defer { usize::MAX } else { mats.map(|x| x.fallback).unwrap_or(0) }));
-        }
+        stage((n * FLOATS_PER_VERTEX + idx.len()) * 4 + m.vertices as usize * 24 + m.xforms.len().max(1) * 80);
         // Track meshes carry a second vertex stream (vertex colour + uv1)
         // for the track pipeline.
         let mut extra = None;
@@ -1197,13 +1254,7 @@ fn build_scene_impl(
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
                     mapped_at_creation: false,
                 }))).clone();
-            // the two streams of the split layout
-            let pure = !v12.is_empty() && draws.iter().all(|d| d.2 < n_track && !emissive(d.2));
-            // free-roam traffic (traffic.rs) keeps its interleaved vertex as
-            // well: the motion vectors draw it like a car (motion.rs)
-            let moving = m.name.starts_with("traffic:");
-            if pure && !moving && arena_on && n <= ARENA_SPLIT_VERTS && idx.len() * 4 <= ARENA_BYTES {
-                let skinned = b8.iter().any(|&x| x != 0.0);
+            if pure && arena_on && n <= ARENA_SPLIT_VERTS && idx.len() * 4 <= ARENA_BYTES {
                 let a = if skinned { &mut arena_skinned } else { &mut arena_static };
                 // (a chunk that this mesh would overfill is uploaded first)
                 if a.verts.len() / SPLIT_FLOATS + n > ARENA_SPLIT_VERTS || (a.idx.len() + idx.len()) * 4 > ARENA_BYTES {
@@ -1237,7 +1288,7 @@ fn build_scene_impl(
                 // car pipelines as well (a batch of another material, or an
                 // emissive one) - then the interleaved vertex stays too.
                 split = Some((vbuf_of(&m.name, &v12), vbuf_of("track vertices (bones)", &b8)));
-                split_only = pure && !moving;
+                split_only = pure;
                 extra = Some(vbuf_of(&format!("{}-extra", m.name), &e));
             } else if arena_on && verts.len() * 4 <= ARENA_BYTES && idx.len() * 4 <= ARENA_BYTES {
                 // (a chunk that this mesh would overfill is uploaded first)
@@ -1257,18 +1308,6 @@ fn build_scene_impl(
                 in_arena = true;
             } else {
                 extra = Some(vbuf_of(&format!("{}-extra", m.name), &e));
-            }
-        }
-        let mut inst_data = pack_instances(&m.xforms, m.facing);
-        crate::track::skin_rows(car, src_i, &mut inst_data);
-        if car.track_env.is_some() {
-            crate::track::wind_rows(car, src_i, &mut inst_data);
-        }
-        if !m.xforms.is_empty() {
-            for xf in m.xforms.iter().step_by((m.xforms.len() / 32).max(1)) {
-                let p = Vec3::new(xf[12], xf[13], xf[14]);
-                lo = lo.min(p);
-                hi = hi.max(p);
             }
         }
         if m.colors.is_some() && crate::material::first_load() {
@@ -1322,8 +1361,7 @@ fn build_scene_impl(
             src: src_i,
             extra,
             split,
-            radius: verts.chunks_exact(FLOATS_PER_VERTEX)
-                .map(|v| v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).fold(0.0f32, f32::max).sqrt(),
+            radius,
         });
     }
     arena.flush(device, queue, &mut meshes, None);
@@ -1949,6 +1987,99 @@ pub fn build_pipeline(
                 light_bind_group, light_buf_far, light_bind_group_far, light_x, bone_bg, glow, opaque_eq, opaque_whole, depth_pre }
 }
 
+/// How the frame is drawn - samples a pixel, the format the scene is drawn in -
+/// and the switches the shaders are made with. Before the first pipeline.
+fn frame_setup(device: &wgpu::Device, fly: bool, driving: bool, dlss: bool, format: wgpu::TextureFormat) -> (u32, wgpu::TextureFormat) {
+    // Tracks used to run without MSAA: every foliage card, fence and kerb edge
+    // crawled and the user read it as "track quality is far below cars".
+    // 4x everywhere; EVOVIEW_TRACK_MSAA=1 trades it back for speed.
+    let samples = if fly {
+        // EVOVIEW_TRACK_MSAA = 1 | 4 (default 4; WebGPU only guarantees 1 and 4)
+        // driving: 1 (TAA anti-aliases; 4x cost 3 ms at 3440x1440 and the
+        // frame no longer fit its vsync slot)
+        match crate::envc::var("EVOVIEW_TRACK_MSAA").ok().as_deref() {
+            // DLSS / FSR take the aliased, jittered frame (and a single-sample depth)
+            _ if dlss || crate::fsr::wanted() => 1,
+            Some("1") => 1,
+            Some("4") => 4,
+            _ if driving => 1,
+            _ => 4,
+        }
+    } else {
+        4
+    };
+    // Driving: 24 cloud steps instead of 40 (TAA integrates the per-frame
+    // dither; ~2 ms at 3440x1440). EVOVIEW_CLOUD_STEPS still wins.
+    if driving && crate::envc::var_os("EVOVIEW_CLOUD_STEPS").is_none() {
+        crate::envc::set_var("EVOVIEW_CLOUD_STEPS", "24");
+    }
+    // and 12 fog steps / 8 AO samples instead of 24 / 12 (taa.wgsl; the
+    // history averages the per-frame jitter of both)
+    if driving {
+        for (k, v) in [("EVOVIEW_FOG_STEPS", "12"), ("EVOVIEW_AO_SAMPLES", "8")] {
+            if crate::envc::var_os(k).is_none() {
+                crate::envc::set_var(k, v);
+            }
+        }
+    }
+    // HDR on tracks (EVOVIEW_HDR=0 off): every pipeline drawing into the
+    // main pass targets scene_format
+    let hdr = fly && crate::envc::var("EVOVIEW_HDR").map_or(true, |v| v != "0");
+    HDR.store(hdr, std::sync::atomic::Ordering::Relaxed);
+    let scene_format = if hdr { HDR_FORMAT } else { format };
+    // screen-space reflections (ssr.rs): the HDR scene, single-sampled (driving,
+    // or EVOVIEW_TRACK_MSAA=1), through TAA; every main-pass pipeline then
+    // declares its two extra targets
+    crate::ssr::set_active(hdr && samples == 1 && crate::ssr::wanted()
+        && device.features().contains(wgpu::Features::FLOAT32_FILTERABLE));
+    (samples, scene_format)
+}
+
+/// Every pipeline made once for a scene of nothing, while the real one is
+/// still being read (early.rs), and dropped: with nothing in the graphics
+/// driver's cache - the first start of a build, a new driver - it takes
+/// seconds to compile them, and finds them when `run` asks for the same.
+pub fn rehearse(device: &wgpu::Device, queue: &wgpu::Queue, fly: bool, driving: bool, dlss: bool, ac1: bool) {
+    let out = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let (samples, scene_format) = frame_setup(device, fly, driving, dlss, out);
+    let mut car = Car::from_parts(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // (only its layouts are used: no tables of its own, no global changed)
+    car.appended = true;
+    if fly {
+        car.materials.push(crate::asset::MaterialEntry {
+            file: "none.material".into(), path: String::new(), shader: None, slots: Default::default(), params: Default::default(),
+            colors: ac1.then(|| ("ac1Tone".to_string(), vec![0.0; 4])).into_iter().collect(),
+        });
+        car.track_env = Some(Box::new(crate::track::TrackEnv { n_materials: 1, planted: vec![(0, 0)], ..Default::default() }));
+    }
+    let mats = Materials::build(device, queue, &car);
+    let uniform = |label| device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label), size: std::mem::size_of::<Uniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let (camera, light) = (uniform("camera"), uniform("light camera"));
+    let bones = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("bones"), size: ((MAX_BONES + crate::tyreflex::MATS) * 64) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+    let (shadow, samp, _, _) = shadow_target_tex(device, 16);
+    let hero = hero_shadow_target(device, 16);
+    let clouds = crate::clouds::CloudGpu::new(device, queue, &car);
+    let streaks = crate::rain::streak_view(device, queue, None);
+    std::thread::scope(|s| {
+        s.spawn(|| build_pipeline(device, scene_format, &camera, samples, &mats.layout, &bones, &mats.env_view, &mats.env_samp, &mats.brdf_view,
+                                  &mats.lut_view, &shadow, &hero, &samp, &light, &clouds, None, [None; 3], None, &streaks));
+        s.spawn(|| crate::fxgpu::FxGpu::new(device, queue, &car, &mats, scene_format, samples, &camera));
+        s.spawn(|| crate::hud::Hud::new(device, out));
+        if fly {
+            s.spawn(|| crate::track::TrackRender::new(device, queue, &car, scene_format, samples, &shadow, &hero, &samp, &mats.lut_view, &mats, &clouds));
+            s.spawn(|| crate::rainfall::Rainfall::new(device, scene_format));
+            s.spawn(|| crate::taa::Taa::new(device, scene_format, 64, 64, 64, 64, samples));
+            s.spawn(|| crate::ssr::active().then(|| crate::ssr::Ssr::new(device, scene_format, 64, 64)));
+            s.spawn(|| crate::motion::Motion::new(device, 64, 64, samples, dlss || crate::fsr::wanted(), bones.size()));
+            s.spawn(|| crate::post::Post::new(device, scene_format, out, 64, 64, samples, &mats.lut_view));
+        }
+    });
+}
+
 /// The jobs' results, each made on a thread of its own.
 pub fn side_by_side<T: Send, const N: usize>(jobs: [&(dyn Fn() -> T + Sync); N]) -> [T; N] {
     std::thread::scope(|s| jobs.map(|j| s.spawn(j)).map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))))
@@ -2233,6 +2364,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         wb = wb.with_active(false).with_window_level(winit::window::WindowLevel::AlwaysOnBottom);
     }
     let window = Arc::new(wb.build(&event_loop).unwrap());
+    crate::splash::front();
     // EVOVIEW_WHEEL=1: a force-feedback wheel drives the car (wheel.rs, ffb.rs)
     let mut wheel = if opts.track_drive.is_some() && crate::envc::var_os("EVOVIEW_WHEEL").is_some() {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -2316,56 +2448,31 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     }
     let t_device = std::time::Instant::now();
 
-    // Vulkan explicitly: pinning the backend keeps behaviour identical rather
-    // than silently falling back to DX12 on some machines.
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
-        ..Default::default()
-    });
-    let surface = instance.create_surface(window.clone()).unwrap();
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        })
-        .await
-        .expect("no Vulkan adapter - is the GPU driver installed?");
+    // opened while the scene was read (early.rs), if that one can show on
+    // this window
+    let early = crate::early::take(opts.bench.is_some(), opts.start_fly)
+        .and_then(|g| Some((g.instance.create_surface(window.clone()).ok().filter(|s| g.adapter.is_surface_supported(s))?, g)));
+    let (_instance, surface, adapter, device, queue, dlss_device, textures) = match early {
+        Some((s, g)) => (g.instance, s, g.adapter, g.device, g.queue, g.dlss, g.textures),
+        None => {
+            let instance = crate::early::instance();
+            let surface = instance.create_surface(window.clone()).unwrap();
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                })
+                .await
+                .expect("no Vulkan adapter - is the GPU driver installed?");
+            let (device, queue, dlss) = crate::early::device(&adapter, opts.bench.is_some(), opts.start_fly)
+                .expect("device (does this GPU support BC textures?)");
+            (instance, surface, adapter, device.into(), queue.into(), dlss, Default::default())
+        }
+    };
     println!("GPU: {} ({:?})", adapter.get_info().name, adapter.get_info().backend);
-
-    // BC1/BC7 come straight from the game; without this feature they cannot
-    // be uploaded at all and every texture would need CPU decompression.
-    let dev_desc = wgpu::DeviceDescriptor {
-        label: Some("device"),
-        required_features: wgpu::Features::TEXTURE_COMPRESSION_BC
-            // SSR's R32Float Hi-Z under auto layouts (ssr.rs)
-            | (adapter.features() & wgpu::Features::FLOAT32_FILTERABLE)
-            | if opts.bench.is_some() {
-                crate::bench::features(&adapter)
-            } else {
-                wgpu::Features::empty()
-            }
-            // FSR (fsr.rs) runs its fp16 shaders wherever the GPU has them
-            // and takes the feature as enabled
-            | if crate::fsr::wanted() { adapter.features() & wgpu::Features::SHADER_F16 } else { wgpu::Features::empty() },
-        required_limits: crate::render::limits(&adapter),
-        memory_hints: crate::render::memory_hints(),
-    };
-    // EVOVIEW_UPSCALER=dlss on a track: the device carries NGX's extensions
-    // (dlss.rs); None falls back to the plain device and TAA
-    let dlss_dev = if opts.start_fly { crate::dlss::request_device(&adapter, &dev_desc) } else { None };
-    let dlss_device = dlss_dev.is_some();
-    let (device, queue) = match dlss_dev {
-        Some(dq) => dq,
-        None => adapter
-            .request_device(&dev_desc, None)
-            .await
-            .expect("device (does this GPU support BC textures?)"),
-    };
     // shared with the "mp cars" worker, which uploads a late joiner's meshes,
     // and with the submit thread (submit.rs)
-    let device = std::sync::Arc::new(device);
-    let queue = std::sync::Arc::new(queue);
     let mut submitter = if crate::submit::enabled() { crate::submit::Submitter::new(queue.clone()) } else { None };
     crate::perf::add("device init", t_device.elapsed().as_secs_f64());
 
@@ -2428,7 +2535,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // the first scene's uploads keep their staging small (material::stage)
     crate::material::FIRST_LOAD.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut materials = crate::perf::time("materials+tex upload", || {
-        Materials::build(&device, &queue, &car)
+        Materials::build_reusing(&device, &queue, &car, textures)
     });
     let (mut meshes, mut lo, mut hi, total_tris) = crate::perf::time("scene upload", || {
         if crate::grid::wanted() {
@@ -2511,44 +2618,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         contents: bytemuck::cast_slice(&bone_init),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
     });
-    // Tracks used to run without MSAA: every foliage card, fence and kerb edge
-    // crawled and the user read it as "track quality is far below cars".
-    // 4x everywhere; EVOVIEW_TRACK_MSAA=1 trades it back for speed.
-    let samples = if opts.start_fly {
-        // EVOVIEW_TRACK_MSAA = 1 | 4 (default 4; WebGPU only guarantees 1 and 4)
-        // driving: 1 (TAA anti-aliases; 4x cost 3 ms at 3440x1440 and the
-        // frame no longer fit its vsync slot)
-        match crate::envc::var("EVOVIEW_TRACK_MSAA").ok().as_deref() {
-            // DLSS / FSR take the aliased, jittered frame (and a single-sample depth)
-            _ if dlss_device || crate::fsr::wanted() => 1,
-            Some("1") => 1,
-            Some("4") => 4,
-            _ if opts.track_drive.is_some() => 1,
-            _ => 4,
-        }
-    } else {
-        4
-    };
+    let (samples, scene_format) = frame_setup(&device, opts.start_fly, opts.track_drive.is_some(), dlss_device, format);
+    let hdr = HDR.load(std::sync::atomic::Ordering::Relaxed);
     // Cars get the game's hero shadow: a map fitted to the car, redrawn only
     // when the pose changes (shadow_invalid), since the car is static.
     let hero_on = !opts.start_fly && crate::envc::var("EVOVIEW_NO_SHADOW").is_err()
         && crate::envc::var("EVOVIEW_NO_HERO").is_err();
     let shadows_on = (opts.start_fly && crate::envc::var("EVOVIEW_NO_SHADOW").is_err()) || hero_on;
     let mut last_pose: Vec<[f32; 16]> = Vec::new();
-    // Driving: 24 cloud steps instead of 40 (TAA integrates the per-frame
-    // dither; ~2 ms at 3440x1440). EVOVIEW_CLOUD_STEPS still wins.
-    if opts.track_drive.is_some() && crate::envc::var_os("EVOVIEW_CLOUD_STEPS").is_none() {
-        crate::envc::set_var("EVOVIEW_CLOUD_STEPS", "24");
-    }
-    // and 12 fog steps / 8 AO samples instead of 24 / 12 (taa.wgsl; the
-    // history averages the per-frame jitter of both)
-    if opts.track_drive.is_some() {
-        for (k, v) in [("EVOVIEW_FOG_STEPS", "12"), ("EVOVIEW_AO_SAMPLES", "8")] {
-            if crate::envc::var_os(k).is_none() {
-                crate::envc::set_var(k, v);
-            }
-        }
-    }
     let shadow_dim = if hero_on { hero_dim() } else { SHADOW_DIM };
     let (shadow_view, shadow_samp, shadow_layers, shadow_tex) = shadow_target_tex(&device, shadow_dim);
     // Driving: the near cascade's scenery is drawn once into this cache per
@@ -2601,16 +2678,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     crate::perf::vram_note("before clouds");
     let clouds = crate::clouds::CloudGpu::new(&device, &queue, &car);
     crate::perf::vram_note("clouds");
-    // HDR on tracks (EVOVIEW_HDR=0 off): every pipeline drawing into the
-    // main pass targets scene_format
-    let hdr = opts.start_fly && crate::envc::var("EVOVIEW_HDR").map_or(true, |v| v != "0");
-    HDR.store(hdr, std::sync::atomic::Ordering::Relaxed);
-    let scene_format = if hdr { HDR_FORMAT } else { format };
-    // screen-space reflections (ssr.rs): the HDR scene, single-sampled (driving,
-    // or EVOVIEW_TRACK_MSAA=1), through TAA; every main-pass pipeline then
-    // declares its two extra targets
-    crate::ssr::set_active(hdr && samples == 1 && crate::ssr::wanted()
-        && device.features().contains(wgpu::Features::FLOAT32_FILTERABLE));
     // what the rain drops on the glass refract (rain.rs), single-sample only
     let no_refract = crate::envc::var_os("EVOVIEW_NO_REFRACT").is_some();
     // ⚠ sized for the monitor, not the window: it is bound into the main
@@ -2634,6 +2701,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         && crate::envc::var("EVOVIEW_PROBE").map_or(true, |v| v != "0"))
         .then(|| crate::probe::Probe::new(&device, &queue, scene_format, samples));
     crate::perf::vram_note("probe");
+    crate::early::rehearsed();
     let pipes = crate::perf::time("pipeline creation", || {
         build_pipeline(
             &device, scene_format, &uniform_buf, samples, &materials.layout, &bone_buf,
@@ -2968,7 +3036,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut dragging = false;
     let mut last_pos: Option<(f64, f64)> = None;
     let mut frames = 0u32;
-    let mut fps_t = std::time::Instant::now();
 
     // Free-look mode. The orbit camera stays the default because it frames a
     // car well on load; F swaps to a fly camera for getting inside and under
@@ -3511,7 +3578,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let dbg_tyres: Vec<(String, Vec<f32>, Vec<f32>, Vec<f32>)> = if crate::envc::var_os("EVOVIEW_RENDER_WHEEL_LOG").is_some() {
         car.meshes.iter().filter(|m| m.name.starts_with("tyre_")).map(|m| (m.name.clone(), car.floats(m.positions), car.floats(m.bone_idx), car.floats(m.bone_wgt))).collect()
     } else { Vec::new() };
+    crate::material::slot_report(&car, &materials.textures);
     drop(car);
+    crate::asset::forget_later();
+    materials.textures.drop_waiting();
     crate::material::FIRST_LOAD.store(false, std::sync::atomic::Ordering::Relaxed);
     // light matrix the shadow map was last drawn with
     let mut shadow_drawn: Option<glam::Mat4> = None;
@@ -4506,6 +4576,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     hi = nhi;
                                     shadow_invalid = true;
                                     drop(l);
+                                    crate::asset::forget_later();
                                     opts.title = format!("{livery_base_title} · {}", sw.label());
                                     window.set_title(&opts.title);
                                     println!("{} - switched in {:.0} ms (load {:.0} ms)",
@@ -4603,8 +4674,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             fps_now = f;
                             fps_frames = 0;
                             fps_clock = std::time::Instant::now();
-                            window.set_title(&format!("{} · {:.0} fps ({:.2} ms)",
-                                opts.title, f, 1000.0 / f.max(1.0)));
+                            // (a drive writes its own, with speed and gear)
+                            if opts.track_drive.is_none() {
+                                window.set_title(&format!("{} · {:.0} fps ({:.2} ms)", opts.title, f, 1000.0 / f.max(1.0)));
+                            }
                         }
                         let _ = fps_now;
 
@@ -8035,6 +8108,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         }
                         if let Some(f) = frame {
                             f.present();
+                            if crate::splash::has_keys() {
+                                window.focus_window();
+                            }
+                            crate::splash::close();
                         }
                         if let Some(b) = bench.as_mut() {
                             b.after_present(&device);
@@ -8070,18 +8147,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 return;
                             }
                         }
-
-                        frames += 1;
-                        if fps_t.elapsed().as_secs_f32() >= 1.0 {
-                            window.set_title(&format!(
-                                "evoview - {} tris - {:.0} fps · lighting {}",
-                                total_tris,
-                                frames as f32 / fps_t.elapsed().as_secs_f32(),
-                                if lit { "on" } else { "off" }
-                            ));
-                            frames = 0;
-                            fps_t = std::time::Instant::now();
-                        }
                     }
                     _ => {}
                 },
@@ -8096,7 +8161,18 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                     }
                 }
                 Event::AboutToWait => {
-                    if let Some(budget) = frame_budget.or_else(|| drive_pace.as_ref().map(|p| std::time::Duration::from_secs_f32(p.period() * 0.97))) {
+                    let budget = frame_budget.or_else(|| drive_pace.as_ref().map(|p| std::time::Duration::from_secs_f32(p.period() * 0.97)));
+                    // paused, or down in the task bar: a picture that stands
+                    // still, or none, needs no 82 a second (online the others
+                    // see us move)
+                    let rest = if opts.mp.is_some() || (bench.is_some() && crate::envc::var_os("EVOVIEW_BENCH_REST").is_none()) {
+                        None
+                    } else if window.is_minimized() == Some(true) {
+                        Some(std::time::Duration::from_millis(66))
+                    } else {
+                        pause.open.then(|| std::time::Duration::from_millis(33))
+                    };
+                    if let Some(budget) = budget.max(rest) {
                         let slept_from = std::time::Instant::now();
                         // A plain sleep, not ControlFlow::WaitUntil: winit's
                         // wait rounds to the 15.6 ms Windows timer tick and a

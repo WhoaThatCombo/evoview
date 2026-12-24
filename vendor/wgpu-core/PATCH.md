@@ -1,8 +1,9 @@
 # wgpu-core 22.1.0, patched for evoview
 
 This directory is the published `wgpu-core` 22.1.0 crate (crates.io, MIT OR Apache-2.0, upstream licence files
-kept) with ONE change, in `src/device/queue.rs`, marked `evoview:` in the source. The change alone is
-`evoview-submit-registry.diff` beside this file. `Cargo.toml` wires the copy in:
+kept) with TWO changes, marked `evoview:` in the source: one in `src/device/queue.rs`
+(`evoview-submit-registry.diff` beside this file), one in `src/device/resource.rs` ("The second change" below,
+`evoview-weak-lists.diff`). `Cargo.toml` wires the copy in:
 
 ```toml
 [patch.crates-io]
@@ -65,10 +66,19 @@ Checked in evoview on the Nordschleife with 23, 100 and 200 cars, the 53-car rep
 mid-session, submit thread on and off: no panic, no validation error, frame captures identical within the
 scene's run-to-run noise (`L:/evoview_work/stress/OPT_SUBMIT.md`, section 7).
 
+## The second change: lists of weak references are cleaned when full
+
+Every texture and buffer keeps a list of weak references to the bind groups (and views) made of it, only used
+when it is destroyed by hand. Upstream walks the whole list for dead entries each time one is added: a texture
+that thousands of materials share (white, the flat normal, the shadow map) costs more with each of them, and the
+free roam map's 2,700 materials spent 2 s in these walks. Patched, a list is walked only when it is full, before
+it would grow: the same entries are found dead, a little later. A dead entry holds the group's empty shell
+(about 1 KB) and never keeps a texture or a buffer; a list has at most twice as many entries as were alive at once.
+
 ## Re-applying after a wgpu upgrade
 
 - wgpu 23 and later pass command buffers to the queue as `Arc`s and no longer hold the registry across this
   loop; check `queue_submit` in the new version - most likely this directory and the `[patch]` section can
   simply be deleted (and THIRD-PARTY-NOTICES.md's "Vendored source" entry with them).
-- For another 22.x: copy the published crate here, apply `evoview-submit-registry.diff` (`patch -p1`), keep this
-  file and the diff.
+- For another 22.x: copy the published crate here, apply both diffs (`patch -p1`), keep this
+  file and them.

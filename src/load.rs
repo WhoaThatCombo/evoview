@@ -1147,7 +1147,16 @@ fn mips_parts(hdr: &[u8], len: usize, skip_mips: u32, base: usize) -> Vec<(usize
 /// `raw`: the `.texturemips` without its first `base` bytes, which lie in
 /// levels that are skipped (mips_skip_bytes).
 fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], base: usize, skip_mips: u32) -> Option<Tex> {
-    let stored = raw.len() + base;
+    read_texture_of(hdr, Some(raw), raw.len() + base, base, skip_mips)
+}
+
+/// A texture without its pixels, from its header and how many bytes its
+/// `.texturemips` has.
+fn read_texture_head(hdr: &[u8], stored: usize, skip_mips: u32) -> Option<Tex> {
+    read_texture_of(hdr, None, stored, 0, skip_mips)
+}
+
+fn read_texture_of(hdr: &[u8], raw: Option<&[u8]>, stored: usize, base: usize, skip_mips: u32) -> Option<Tex> {
     let (mut w, mut h, mut mips, mut fmt) = (0u64, 0u64, 1u64, 0u64);
     fields(hdr, 0, hdr.len(), |f, v| {
         if let Val::Varint(n) = v {
@@ -1221,7 +1230,8 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], base: usize, skip_mips: u32) -
         }
         n
     };
-    let mut out: Vec<u8> = Vec::with_capacity(total);
+    let mut out: Vec<u8> = if raw.is_some() { vec![0u8; total] } else { Vec::new() };
+    let mut filled = 0usize;
     let mut levels = Vec::new();
     let mut off = 0usize;
     for m in first..mips as u32 {
@@ -1242,7 +1252,13 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], base: usize, skip_mips: u32) -
         let rb = row_bytes(kind, mw, bpp);
         let need = rb * (mh.div_ceil(block).max(1)) as usize;
         let trb = row_bytes(kind, tw, bpp);
-        let mut level = vec![0u8; need];
+        levels.push(Level { width: mw, height: mh, bytes: need as u64 });
+        let Some(raw) = raw else {
+            off += pages * PAGE;
+            continue;
+        };
+        let level = &mut out[filled..filled + need];
+        filled += need;
         for r in 0..rows {
             for c in 0..cols {
                 let page = off + (r * cols + c) * PAGE;
@@ -1259,8 +1275,6 @@ fn read_texture_lod_inner(hdr: &[u8], raw: &[u8], base: usize, skip_mips: u32) -
                 }
             }
         }
-        out.extend_from_slice(&level);
-        levels.push(Level { width: mw, height: mh, bytes: need as u64 });
         off += pages * PAGE;
     }
     // ⚠ Formats 5 and 6 are B8G8R8A8 (2 / 3 are R8G8B8A8): read as RGBA the
@@ -1969,6 +1983,7 @@ pub fn read_animation(d: &[u8], name: &str) -> Option<Animation> {
 // ------------------------------------------------------------------ assembly --
 
 /// Where a file lives: on disk, or inside a .kspkg.
+#[derive(Clone)]
 enum Src {
     File(PathBuf),
     /// An archive entry and which archive holds it: 0 = the car's own
@@ -1994,13 +2009,50 @@ enum Src {
 const RUN_GAP: u64 = 32 << 10;
 const RUN_MAX: u64 = 8 << 20;
 
+#[derive(Clone, Default)]
+struct Table {
+    /// virtual path (lowercase, '/' separators) -> where to get the bytes
+    entries: HashMap<String, Src>,
+    by_base: HashMap<String, Vec<String>>,
+}
+
+impl Table {
+    /// Of a whole archive: a drive opens the game's twice, for its car and
+    /// its track, side by side, and both use the one made first.
+    fn of(index: &crate::pkg::Index) -> std::sync::Arc<Table> {
+        type Made = (std::sync::Weak<Vec<(String, crate::pkg::Entry)>>, std::sync::Weak<Table>);
+        static MADE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((i, t)) = made.as_ref().and_then(|(i, t)| Some((i.upgrade()?, t.upgrade()?))) {
+            if std::sync::Arc::ptr_eq(&i, index) {
+                return t;
+            }
+        }
+        let keys: Vec<String> = index.iter().map(|e| e.0.replace('\\', "/")).collect();
+        let (entries, by_base) = std::thread::scope(|s| {
+            let e = s.spawn(|| keys.iter().zip(index.iter()).map(|(k, e)| (k.clone(), Src::Pkg(e.1, 0))).collect());
+            // ⚠ in key order: which of the files of one name `find` picks
+            // is by their order here
+            let mut order: Vec<&String> = keys.iter().collect();
+            order.sort();
+            let mut by_base: HashMap<String, Vec<String>> = HashMap::new();
+            for k in order {
+                by_base.entry(base_of(k)).or_default().push(k.clone());
+            }
+            (e.join().unwrap_or_else(|e| std::panic::resume_unwind(e)), by_base)
+        });
+        let t = std::sync::Arc::new(Table { entries, by_base });
+        *made = Some((std::sync::Arc::downgrade(index), std::sync::Arc::downgrade(&t)));
+        t
+    }
+}
+
 pub struct Vfs {
     pkg: Option<crate::pkg::Package>,
     /// packages layered underneath (the base game, for a mod car)
     extra: Vec<crate::pkg::Package>,
-    /// virtual path (lowercase, '/' separators) -> where to get the bytes
-    entries: HashMap<String, Src>,
-    by_base: HashMap<String, Vec<String>>,
+    /// where every file is (shared by the Vfs of one archive)
+    table: std::sync::Arc<Table>,
     /// prefix every car-relative lookup sits under ("" for a folder)
     root: String,
     /// Textures decoded ahead of use by `prefetch_textures`, keyed by
@@ -2027,6 +2079,28 @@ pub struct Vfs {
     pub tex_budget: Option<u64>,
     /// AUTO_MIP textures' skips as planned to that budget (vfs key -> skip)
     planned: HashMap<String, u32>,
+    /// the keys under `root`, sorted, made when first asked for: a car's
+    /// load lists its folders some hundred times, and each time went over
+    /// all 100k names of the archive
+    under_root: std::sync::OnceLock<Vec<String>>,
+    /// This Vfs's textures go to the graphics card as they are read (early.rs
+    /// uploader): `prefetch_textures`. Set for a session's first load.
+    pub early: bool,
+    /// ... and those nothing draws are not read
+    pub lazy: bool,
+    /// what the textures' `Car::tex_src` starts with ("track:"): a track's
+    /// are not taken for an opponent's of the same file, two mips down
+    pub src_prefix: &'static str,
+    /// with `lazy`: the textures some material draws (`drawn_slot`) ...
+    drawn: std::collections::HashSet<String>,
+    /// ... those only the mean of is wanted (material::mean_r) ...
+    meant: std::collections::HashSet<String>,
+    /// ... the levels left out of each one that is not held here ...
+    skips: HashMap<(String, u32), u32>,
+    /// ... with `keep`, the headers of those ...
+    heads: HashMap<(String, u32), Tex>,
+    /// ... and who reads one again (asset::later)
+    second: Option<std::sync::Arc<Vfs>>,
 }
 
 /// ⚠ Never bind the EDITOR's placeholder textures. Materials whose real map
@@ -2071,17 +2145,55 @@ fn sorted_by_key(mut v: Vec<(String, crate::pkg::Entry)>) -> Vec<(String, crate:
 impl Vfs {
     fn insert(&mut self, key: String, src: Src) {
         // (an override of a key already present keeps its one index entry)
-        if !self.entries.contains_key(&key) {
+        let t = std::sync::Arc::make_mut(&mut self.table);
+        if !t.entries.contains_key(&key) {
             let base = key.rsplit('/').next().unwrap_or("").to_string();
-            self.by_base.entry(base).or_default().push(key.clone());
+            t.by_base.entry(base).or_default().push(key.clone());
+            self.under_root.take();
         }
-        self.entries.insert(key, src);
+        t.entries.insert(key, src);
+    }
+
+    /// The same files read by another thread: nothing read or decoded here
+    /// comes along.
+    pub fn again(&self) -> Self {
+        Vfs {
+            pkg: self.pkg.clone(),
+            extra: self.extra.clone(),
+            table: self.table.clone(),
+            root: self.root.clone(),
+            decoded: HashMap::new(),
+            keep: None,
+            kept_files: HashMap::new(),
+            resident: std::collections::HashSet::new(),
+            listed: Default::default(),
+            reads: Default::default(),
+            tex_budget: None,
+            planned: HashMap::new(),
+            under_root: Default::default(),
+            early: false,
+            lazy: false,
+            src_prefix: self.src_prefix,
+            drawn: Default::default(),
+            meant: Default::default(),
+            skips: HashMap::new(),
+            heads: HashMap::new(),
+            second: None,
+        }
+    }
+
+    /// A session's first load, which the renderer is waiting for: see `early`
+    /// and `lazy`. EVOVIEW_TEX_EARLY=0: every texture read, and uploaded from
+    /// memory by the renderer.
+    pub fn first_load(&mut self) {
+        let on = crate::early::on() && crate::envc::var("EVOVIEW_TEX_EARLY").map_or(true, |v| v != "0");
+        (self.early, self.lazy) = (on, on);
     }
 
     /// ac1: the AC1 car folder this Vfs was opened on (a kn5 at its top),
     /// None for every EVO car.
     pub fn ac1_car_dir(&self) -> Option<PathBuf> {
-        self.entries.iter().find_map(|(k, src)| match src {
+        self.table.entries.iter().find_map(|(k, src)| match src {
             Src::File(p) if !k.contains('/') && k.ends_with(".kn5") => p.parent().map(Path::to_path_buf),
             _ => None,
         })
@@ -2092,8 +2204,7 @@ impl Vfs {
         let mut v = Vfs {
             pkg: None,
             extra: Vec::new(),
-            entries: HashMap::new(),
-            by_base: HashMap::new(),
+            table: Default::default(),
             root: String::new(),
             decoded: HashMap::new(),
             keep: None,
@@ -2103,6 +2214,15 @@ impl Vfs {
             reads: Default::default(),
             tex_budget: None,
             planned: HashMap::new(),
+            under_root: Default::default(),
+            early: false,
+            lazy: false,
+            src_prefix: "",
+            drawn: Default::default(),
+            meant: Default::default(),
+            skips: HashMap::new(),
+            heads: HashMap::new(),
+            second: None,
         };
         let mut files = Vec::new();
         collect_all(dir, &mut files);
@@ -2144,7 +2264,7 @@ impl Vfs {
             .iter()
             .map(|(k, e)| (k.replace('\\', "/").to_lowercase(), *e))
             .filter(|(k, _)| prefixes.iter().any(|p| k.starts_with(p)))
-            .filter(|(k, _)| !self.entries.contains_key(k))
+            .filter(|(k, _)| !self.table.entries.contains_key(k))
             .collect();
         let add = sorted_by_key(add);
         let owner = self.extra.len() + 1;
@@ -2193,7 +2313,7 @@ impl Vfs {
             .by_path
             .iter()
             .map(|(k, e)| (k.replace('\\', "/").to_lowercase(), *e))
-            .filter(|(k, _)| !self.entries.contains_key(k))
+            .filter(|(k, _)| !self.table.entries.contains_key(k))
             .collect();
         let add = sorted_by_key(add);
         let owner = self.extra.len() + 1;
@@ -2222,8 +2342,7 @@ impl Vfs {
 
     fn package_prefix_inner(pkg: crate::pkg::Package, root: String) -> Self {
         let mut v = Vfs {
-            entries: HashMap::new(),
-            by_base: HashMap::new(),
+            table: Default::default(),
             root,
             pkg: None,
             extra: Vec::new(),
@@ -2235,7 +2354,21 @@ impl Vfs {
             reads: Default::default(),
             tex_budget: None,
             planned: HashMap::new(),
+            under_root: Default::default(),
+            early: false,
+            lazy: false,
+            src_prefix: "",
+            drawn: Default::default(),
+            meant: Default::default(),
+            skips: HashMap::new(),
+            heads: HashMap::new(),
+            second: None,
         };
+        if let Some(ix) = &pkg.whole {
+            v.table = Table::of(ix);
+            v.pkg = Some(pkg);
+            return v;
+        }
         let own: Vec<(String, crate::pkg::Entry)> = pkg.by_path.iter().map(|(path, e)| (path.replace('\\', "/"), *e)).collect();
         for (path, e) in sorted_by_key(own) {
             v.insert(path, Src::Pkg(e, 0));
@@ -2282,6 +2415,14 @@ impl Vfs {
         got.into_iter().map(|t| t.unwrap_or_else(|| f(&[]))).collect()
     }
 
+    /// The first `n` bytes of each file, or all of a shorter one.
+    pub fn read_starts(&self, keys: &[String], n: usize) -> Vec<Vec<u8>> {
+        let files: Vec<(&str, usize, usize)> = keys.iter().map(|k| (k.as_str(), 0, n)).collect();
+        let mut got = vec![Vec::new(); keys.len()];
+        self.read_batch(&files, |i, b| (i, b.to_vec()), |(i, b)| got[i] = b);
+        got
+    }
+
     /// Read files, each from one byte of it to another (or its end), and give the bytes of each to
     /// `work` (on the threads that read) and its result to `done` (here, as
     /// they come). In the order they lie on the disk, neighbours in one
@@ -2299,7 +2440,7 @@ impl Vfs {
         let mut at: Vec<(usize, u64, u64, usize)> = Vec::with_capacity(files.len());
         let hooked = ["EVOVIEW_PERTURB", "EVOVIEW_READ_DUMP"].iter().any(|v| crate::envc::var_os(v).is_some());
         for (i, (key, start, end)) in files.iter().enumerate() {
-            at.push(match self.entries.get(*key) {
+            at.push(match self.table.entries.get(*key) {
                 Some(Src::Pkg(e, owner)) if !hooked && !self.kept_files.contains_key(*key) => {
                     let end = (*end).min(e.size as usize);
                     let start = (*start).min(end);
@@ -2348,7 +2489,7 @@ impl Vfs {
                                 self.note_read(key, f.2 - f.1);
                             }
                             let b = run.get_mut((f.1 - from) as usize..(f.2 - from) as usize).unwrap_or(&mut []);
-                            if let Some(Src::Pkg(e, _)) = self.entries.get(key) {
+                            if let Some(Src::Pkg(e, _)) = self.table.entries.get(key) {
                                 crate::pkg::Package::unpack(*e, start, b);
                             }
                             let _ = tell.send(work(f.3, b));
@@ -2368,7 +2509,7 @@ impl Vfs {
     fn first_lods<'a>(&self, keys: &'a [String]) -> Vec<(&'a str, usize, usize)> {
         let mut out: Vec<(&str, usize, usize)> = keys.iter().map(|k| (k.as_str(), 0, usize::MAX)).collect();
         // (a small file is read sooner than looked into)
-        let big: Vec<usize> = (0..keys.len()).filter(|&i| matches!(self.entries.get(&keys[i]), Some(Src::Pkg(e, _)) if e.size > 256 << 10)).collect();
+        let big: Vec<usize> = (0..keys.len()).filter(|&i| matches!(self.table.entries.get(&keys[i]), Some(Src::Pkg(e, _)) if e.size > 256 << 10)).collect();
         let heads: Vec<(&str, usize, usize)> = big.iter().map(|&i| (keys[i].as_str(), 0, 4096)).collect();
         self.read_batch(&heads, |i, b| (i, first_lod_end(b)), |(i, end)| if let Some(end) = end { out[big[i]].2 = end });
         out
@@ -2386,7 +2527,7 @@ impl Vfs {
 
     /// The file's size as stored (0: none).
     fn size_of(&self, key: &str) -> u64 {
-        match self.entries.get(key) {
+        match self.table.entries.get(key) {
             Some(Src::Pkg(e, _)) => e.size as u64,
             Some(Src::File(p)) => std::fs::metadata(p).map_or(0, |m| m.len()),
             Some(Src::Bytes(b)) => b.len() as u64,
@@ -2401,7 +2542,7 @@ impl Vfs {
             r.insert(key.to_string());
         }
         if crate::envc::var_os("EVOVIEW_IO_BY_EXT").is_some() {
-            if let Some(Src::Pkg(..)) = self.entries.get(key) {
+            if let Some(Src::Pkg(..)) = self.table.entries.get(key) {
                 let ext = key.rsplit('.').next().unwrap_or("");
                 let name: &'static str = match ext {
                     "texturemips" => "io: texturemips", "texture" => "io: texture", "mesh" => "io: mesh",
@@ -2426,8 +2567,8 @@ impl Vfs {
     }
 
     fn read_inner(&self, key: &str) -> Vec<u8> {
-        self.note_read(key, match self.entries.get(key) { Some(Src::Pkg(e, _)) => e.size as u64, _ => 0 });
-        match self.entries.get(key) {
+        self.note_read(key, match self.table.entries.get(key) { Some(Src::Pkg(e, _)) => e.size as u64, _ => 0 });
+        match self.table.entries.get(key) {
             Some(Src::File(p)) => std::fs::read(p).unwrap_or_default(),
             Some(Src::Bytes(b)) => b.to_vec(),
             Some(Src::Pkg(e, owner)) => {
@@ -2448,7 +2589,7 @@ impl Vfs {
     /// A plain entry (a `.texturemips`, a loose file) readable in parts
     /// later without the Vfs (the terrain's splat quadrants).
     pub fn plain_slice(&self, key: &str) -> Option<crate::pkg::PlainSlice> {
-        match self.entries.get(key)? {
+        match self.table.entries.get(key)? {
             Src::File(p) => crate::pkg::PlainSlice::open_file(p),
             Src::Pkg(e, 0) => self.pkg.as_ref()?.plain_slice(*e),
             Src::Pkg(e, k) => self.extra.get(k - 1)?.plain_slice(*e),
@@ -2462,7 +2603,7 @@ impl Vfs {
     /// zero. Anything but a plain package entry holding the whole chain is
     /// read whole, as before.
     fn read_mips(&self, hdr: &[u8], key: &str, skip_mips: u32) -> Vec<u8> {
-        let Some(Src::Pkg(e, owner)) = self.entries.get(key) else { return self.read_inner(key) };
+        let Some(Src::Pkg(e, owner)) = self.table.entries.get(key) else { return self.read_inner(key) };
         let e = *e;
         let start = mips_skip_bytes(hdr, e.size as usize, skip_mips);
         if start == 0 || !e.plain {
@@ -2485,7 +2626,7 @@ impl Vfs {
     /// has been read.
     pub fn audit_files(&self) -> Vec<(String, bool)> {
         let r = self.reads.lock().map(|r| r.clone()).unwrap_or_default();
-        let mut out: Vec<(String, bool)> = self.entries.keys()
+        let mut out: Vec<(String, bool)> = self.table.entries.keys()
             .filter(|k| k.starts_with(&self.root))
             .map(|k| (k.clone(), r.contains(k)))
             .collect();
@@ -2509,10 +2650,10 @@ impl Vfs {
     pub fn put_key(&mut self, key: &str, bytes: Vec<u8>) {
         let key = key.replace('\\', "/").to_lowercase();
         self.kept_files.remove(&key);
-        if !self.entries.contains_key(&key) {
+        if !self.table.entries.contains_key(&key) {
             self.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
         } else {
-            self.entries.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
+            std::sync::Arc::make_mut(&mut self.table).entries.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
         }
         self.forget_lists();
     }
@@ -2522,16 +2663,16 @@ impl Vfs {
     pub fn add_file(&mut self, rel: &str, bytes: Vec<u8>) {
         let key = format!("{}{}", self.root, rel.replace('\\', "/").to_lowercase());
         self.kept_files.remove(&key);
-        if !self.entries.contains_key(&key) {
+        if !self.table.entries.contains_key(&key) {
             self.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
         } else {
-            self.entries.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
+            std::sync::Arc::make_mut(&mut self.table).entries.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
         }
         self.forget_lists();
     }
 
     pub fn exists(&self, key: &str) -> bool {
-        self.entries.contains_key(key)
+        self.table.entries.contains_key(key)
     }
 
     /// Read and decode one `.texture` (+ its `.texturemips`), using a
@@ -2554,9 +2695,45 @@ impl Vfs {
             }
         };
         if let (Some(k), Some(t)) = (self.keep.as_mut(), t.as_ref()) {
-            k.insert(id, t.clone());
+            if t.data.is_empty() && !t.levels.is_empty() {
+                self.heads.insert(id, t.clone());
+            } else {
+                k.insert(id, t.clone());
+            }
         }
         t
+    }
+
+    /// A texture at full size, by a reference to it, and its key.
+    fn full_texture(&self, reference: &str) -> Option<(String, Tex)> {
+        let k = self.find(reference, None)?;
+        let t = read_texture_lod(&self.whole(&k), &self.whole(&mips_key(&k)), 0)?;
+        Some((k, t))
+    }
+
+    /// Where the bytes of a texture that `texture` gave as a header only are
+    /// said to be; None: it has them.
+    fn elsewhere(&mut self, key: &str, skip_mips: u32, t: &Tex) -> Option<[u64; 2]> {
+        let &skip = self.skips.get(&(key.to_string(), skip_mips)).filter(|_| t.data.is_empty() && !t.levels.is_empty())?;
+        if self.second.is_none() {
+            self.second = Some(std::sync::Arc::new(self.again()));
+        }
+        let (v, key) = (self.second.clone()?, key.to_string());
+        Some(crate::asset::later(t.levels.iter().map(|l| l.bytes).sum(), std::sync::Arc::new(move || {
+            crate::perf::stamp(&format!("read again: {key}"));
+            let hdr = v.whole(&key);
+            read_texture_lod(&hdr, &v.read_mips(&hdr, &mips_key(&key), skip), skip).map_or(Vec::new(), |t| t.data)
+        })))
+    }
+
+    /// Read files that are wanted one by one soon, side by side; they are
+    /// kept until `drop_prefetched`.
+    fn read_ahead(&mut self, keys: &[String]) {
+        let mut keys: Vec<String> = keys.iter().filter(|k| !self.kept_files.contains_key(*k)).cloned().collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let got = self.read_par(&keys, |b| b.to_vec());
+        self.kept_files.extend(keys.into_iter().zip(got));
     }
 
     /// Keep every decoded texture (and every other file read) for later
@@ -2570,6 +2747,12 @@ impl Vfs {
     pub fn mark_resident(&mut self, keys: &[String]) {
         let Some(keep) = self.keep.as_mut() else { return };
         for k in keys {
+            let heads: Vec<(String, u32)> = self.heads.keys().filter(|h| h.0 == *k).cloned().collect();
+            for h in heads {
+                if let Some(t) = self.heads.remove(&h) {
+                    keep.insert(h, t);
+                }
+            }
             if self.resident.insert(k.clone()) {
                 for ((kk, _), t) in keep.iter_mut() {
                     if kk == k {
@@ -2611,7 +2794,7 @@ impl Vfs {
     pub fn prefetch_textures(&mut self, keys: &[String], skip_mips: u32) -> usize {
         let mut keys: Vec<&String> = keys
             .iter()
-            .filter(|k| self.entries.contains_key(k.as_str()))
+            .filter(|k| self.table.entries.contains_key(k.as_str()))
             .filter(|k| !self.decoded.contains_key(&((*k).clone(), skip_mips)))
             .filter(|k| !self.keep.as_ref().map_or(false, |m| m.contains_key(&((*k).clone(), skip_mips))))
             .collect();
@@ -2621,6 +2804,7 @@ impl Vfs {
             return 0;
         }
         let t0 = std::time::Instant::now();
+        let up = if self.early { crate::early::uploader() } else { None };
         // AUTO_MIP: every map's skip decided here, in sorted-key order, from
         // its header - in the workers the 4K budget went to whichever
         // textures were scheduled first, different every run
@@ -2643,23 +2827,73 @@ impl Vfs {
         };
         // the levels kept only: the skipped ones are the front of the file,
         // and most of its bytes
+        let (mut total, mut got) = (0usize, Vec::with_capacity(keys.len()));
+        // what nothing draws: its header, and no more
+        let mut skips = skips;
+        if self.lazy {
+            let mut at = 0;
+            let mut kept = Vec::new();
+            // (their small levels are enough for the mean)
+            let small: Vec<(usize, String, u32)> = keys.iter().enumerate().filter(|(_, k)| self.meant.contains(**k) && !self.drawn.contains(**k)).filter_map(|(i, k)| {
+                let t = read_texture_head(&hdrs[i], self.size_of(&mips_key(k)) as usize, skips[i])?;
+                let far = t.levels.iter().position(|l| l.width.max(l.height) <= 32).unwrap_or(t.levels.len().saturating_sub(1));
+                Some((i, mips_key(k), skips[i] + far as u32))
+            }).collect();
+            let from: Vec<usize> = small.iter().map(|(i, k, s)| match self.table.entries.get(k) {
+                Some(Src::Pkg(e, _)) if e.plain => mips_skip_bytes(&hdrs[*i], e.size as usize, *s),
+                _ => 0,
+            }).collect();
+            let files: Vec<(&str, usize, usize)> = small.iter().zip(&from).map(|(s, &f)| (s.1.as_str(), f, usize::MAX)).collect();
+            // (a level that small is a page, and no other is looked at)
+            let page: Vec<Vec<(usize, usize)>> = from.iter().map(|&f| if f > 0 { vec![(0, PAGE)] } else { Vec::new() }).collect();
+            self.read_batch_parts(&files, &page, |j, b| (j, read_texture_tail(&hdrs[small[j].0], b, from[j], small[j].2)), |(j, t)| {
+                if let Some(t) = t {
+                    let e = TextureEntry { name: String::new(), format: t.format, width: t.width, height: t.height, levels: t.levels, srgb: t.srgb, data: [0; 2] };
+                    crate::material::know_mean(format!("{}{}", self.src_prefix, keys[small[j].0]), &e, &t.data);
+                }
+            });
+            for (i, k) in keys.iter().enumerate() {
+                self.skips.insert(((*k).clone(), skip_mips), skips[i]);
+                if !self.drawn.contains(*k) {
+                    if let Some(t) = read_texture_head(&hdrs[i], self.size_of(&mips_key(k)) as usize, skips[i]) {
+                        got.push((((*k).clone(), skip_mips), t));
+                        continue;
+                    }
+                }
+                kept.push(i);
+            }
+            for &i in &kept {
+                (keys[at], skips[at]) = (keys[i], skips[i]);
+                hdrs.swap(at, i);
+                at += 1;
+            }
+            keys.truncate(at);
+            hdrs.truncate(at);
+            skips.truncate(at);
+        }
         let names: Vec<String> = keys.iter().map(|k| mips_key(k)).collect();
         let files: Vec<(&str, usize, usize)> = names.iter().enumerate().map(|(i, k)| {
-            let from = match self.entries.get(k) {
+            let from = match self.table.entries.get(k) {
                 Some(Src::Pkg(e, _)) if e.plain => mips_skip_bytes(&hdrs[i], e.size as usize, skips[i]),
                 _ => 0,
             };
             (k.as_str(), from, usize::MAX)
         }).collect();
-        let (mut total, mut got) = (0usize, Vec::with_capacity(keys.len()));
         // and of those only what is used: a level smaller than a page still
         // fills one, so most of a small texture's file is padding
-        let parts: Vec<Vec<(usize, usize)>> = names.iter().enumerate().map(|(i, k)| match self.entries.get(k) {
+        let parts: Vec<Vec<(usize, usize)>> = names.iter().enumerate().map(|(i, k)| match self.table.entries.get(k) {
             Some(Src::Pkg(e, _)) if e.plain => mips_parts(&hdrs[i], e.size as usize, skips[i], files[i].1),
             _ => Vec::new(),
         }).collect();
         self.read_batch_parts(&files, &parts, |i, b| (i, read_texture_tail(&hdrs[i], b, files[i].1, skips[i])), |(i, t)| {
-            if let Some(t) = t {
+            if let Some(mut t) = t {
+                if let Some(u) = up.as_ref().filter(|_| !t.levels.is_empty()) {
+                    let e = TextureEntry { name: base_of(keys[i]).replace(".texture", ""), format: t.format.clone(), width: t.width, height: t.height,
+                                           levels: t.levels.clone(), srgb: t.srgb, data: [0; 2] };
+                    if u.cache.put(&u.device, &u.queue, &format!("{}{}", self.src_prefix, keys[i]), &e, &t.data) {
+                        t.data = Vec::new();
+                    }
+                }
                 total += t.data.len();
                 got.push(((keys[i].clone(), skip_mips), t));
             }
@@ -2675,10 +2909,9 @@ impl Vfs {
     /// would be planted on the drift map.
     pub fn own_keys(&self, ext: &str) -> Vec<String> {
         let dot = format!(".{}", ext.to_lowercase());
-        let mut out: Vec<String> = self
-            .entries
+        self.starting(&self.root)
             .iter()
-            .filter(|(k, src)| {
+            .filter(|k| {
                 if !k.ends_with(&dot) {
                     return false;
                 }
@@ -2686,15 +2919,22 @@ impl Vfs {
                 if low.contains("/irradiance") || low.contains("/physics") {
                     return false;
                 }
-                if !self.root.is_empty() {
-                    return low.starts_with(&self.root);
-                }
-                matches!(src, Src::File(_))
+                !self.root.is_empty() || matches!(self.table.entries.get(*k), Some(Src::File(_)))
             })
-            .map(|(k, _)| k.clone())
-            .collect();
-        out.sort();
-        out
+            .cloned()
+            .collect()
+    }
+
+    /// The keys that start with `want` (which starts with the root), sorted.
+    fn starting(&self, want: &str) -> &[String] {
+        let all = self.under_root.get_or_init(|| {
+            let mut v: Vec<String> = self.table.entries.keys().filter(|k| k.starts_with(&self.root)).cloned().collect();
+            v.sort_unstable();
+            v
+        });
+        let from = all.partition_point(|k| k.as_str() < want);
+        let n = all[from..].partition_point(|k| k.starts_with(want));
+        &all[from..from + n]
     }
 
     /// Files anywhere under `<car>/<subdir>` with the given extension.
@@ -2735,14 +2975,7 @@ impl Vfs {
             format!("{}{}/", self.root, subdir.to_lowercase())
         };
         let dot = format!(".{}", ext.to_lowercase());
-        let mut out: Vec<String> = self
-            .entries
-            .keys()
-            .filter(|k| k.starts_with(&want) && k.ends_with(&dot))
-            .cloned()
-            .collect();
-        out.sort();
-        out
+        self.starting(&want).iter().filter(|k| k.ends_with(&dot)).cloned().collect()
     }
 
     /// Files directly under `<car>/<subdir>` with the given extension.
@@ -2757,15 +2990,7 @@ impl Vfs {
             format!("{}{}/", self.root, subdir.to_lowercase())
         };
         let dot = format!(".{}", ext.to_lowercase());
-        let mut out: Vec<String> = self
-            .entries
-            .keys()
-            .filter(|k| k.starts_with(&want) && k.ends_with(&dot))
-            .filter(|k| !k[want.len()..].contains('/'))
-            .cloned()
-            .collect();
-        out.sort();
-        out
+        self.starting(&want).iter().filter(|k| k.ends_with(&dot) && !k[want.len()..].contains('/')).cloned().collect()
     }
 
     /// Resolve an engine reference by file name. `near` (a material's own
@@ -2774,7 +2999,7 @@ impl Vfs {
     pub fn find(&self, reference: &str, near: Option<&str>) -> Option<String> {
         let rel = reference.replace('\\', "/").to_lowercase();
         let base = rel.rsplit('/').next()?.to_string();
-        let hits = self.by_base.get(&base)?;
+        let hits = self.table.by_base.get(&base)?;
         if let Some(n) = near {
             if let Some(h) = hits.iter().find(|k| parent_of(k) == n) {
                 return Some(h.clone());
@@ -2798,24 +3023,96 @@ impl Vfs {
 /// Anything this misses (sibling / companion lookups, tyre overrides) is
 /// simply decoded later, in line.
 fn material_texture_keys(vfs: &mut Vfs, paths: &[String]) -> Vec<String> {
+    vfs.read_ahead(paths);
     let mut keys = Vec::new();
     for path in paths {
         let mb = vfs.read(path);
         let Some(m) = read_material_vfs(vfs, &mb, &base_of(path)) else { continue };
         let near = parent_of(path).to_string();
-        for reference in m.slots.values() {
+        let nothing = |reference: &str| {
             let low = reference.replace('\\', "/").to_lowercase();
-            if low.contains("default_material") || low.starts_with("editor/")
-                || low.contains("/null.texture") || low.ends_with("null.texture") {
+            low.contains("default_material") || low.starts_with("editor/")
+                || low.contains("/null.texture") || low.ends_with("null.texture")
+        };
+        for (slot, reference) in m.slots.iter() {
+            if nothing(reference) {
                 continue;
             }
             if let Some(found) = vfs.find(reference, Some(&near)) {
+                if vfs.lazy {
+                    let track = !vfs.src_prefix.is_empty();
+                    let beside = |s: &str| m.slots.get(s).is_some_and(|r| !nothing(r));
+                    if drawn_slot(slot, track) && !switched_off(&m.params, slot) && !passed_over(slot, track, m.shader.as_deref(), beside) {
+                        vfs.drawn.insert(found.clone());
+                    } else if track && slot.ends_with("_RoughnessMap") {
+                        vfs.meant.insert(found.clone());
+                    }
+                }
                 keys.push(found);
             }
         }
     }
     keys
 }
+
+/// Is a material's texture in this slot known to be drawn? The others are not
+/// read until someone asks for their pixels all the same (Vfs::elsewhere), so
+/// a name missing here costs time and no picture (EVOVIEW_BOOT_LOG names it).
+fn drawn_slot(slot: &str, track: bool) -> bool {
+    DRAWN_SLOTS.binary_search(&slot).is_ok() && !(track && CAR_SLOTS.contains(&slot))
+}
+
+/// Does the material say that it does without this map (Red_HasNormalMap 0)
+/// or its layer (Red_Enable 0)?
+fn switched_off(params: &HashMap<String, f32>, slot: &str) -> bool {
+    let off = |name: &str| params.get(name) == Some(&0.0);
+    match slot.split_once('_') {
+        Some((layer @ ("Base" | "Red" | "Green" | "Blue"), map)) => off(&format!("{layer}_Has{map}")) || layer != "Base" && off(&format!("{layer}_Enable")),
+        _ => off(&format!("Has{slot}")),
+    }
+}
+
+/// Is this map left for another one the material has (`beside`)? A track's
+/// tx... slots are what Assetto Corsa's shaders read, kept beside the maps the
+/// game draws; its road shader has maps of its own (track.rs).
+fn passed_over(slot: &str, track: bool, shader: Option<&str>, beside: impl Fn(&str) -> bool) -> bool {
+    if !track {
+        return slot == "Green_AmbientOcclusionMap" && beside("Red_AmbientOcclusionMap");
+    }
+    if shader.is_some_and(|s| s.eq_ignore_ascii_case("DynamicTrack")) && beside("Base_BaseMap") && beside("Detail_Map") {
+        return !["Base_BaseMap", "Detail_Map", "Variation_Map", "Detail_NormalMap", "Imperfections_Map", "PigmentMaskMap"].contains(&slot);
+    }
+    // (the video walls' picture is their txDiffuse)
+    if shader.is_some_and(|s| s.eq_ignore_ascii_case("particle")) {
+        return false;
+    }
+    match slot {
+        "txDiffuse" => beside("Base_BaseColorMap") || beside("BaseColorMap"),
+        "txNormal" => beside("Base_NormalMap") || beside("NormalMap"),
+        "txRoughness" => beside("Base_RoughnessMap") || beside("RoughnessMap"),
+        _ => false,
+    }
+}
+
+/// Those of them only a car's materials draw.
+const CAR_SLOTS: &[&str] = &[
+    "Red_RoughnessMap", "Green_RoughnessMap", "Blue_RoughnessMap", "Red_AmbientOcclusionMap",
+    "Green_AmbientOcclusionMap", "Dirt_Map", "txAO",
+];
+
+const DRAWN_SLOTS: &[&str] = &[
+    "AlbedoMap", "AmbientOcclusionMap", "BaseColorMap", "Base_AmbientOcclusionMap", "Base_BaseColorMap",
+    "Base_BaseMap", "Base_ClearCoatMap", "Base_ClearCoatNormalMap", "Base_EmissiveMap", "Base_MetalnessMap",
+    "Base_NormalMap", "Base_OpacityMap", "Base_RoughnessMap", "Blue_BaseColorMap", "Blue_ClearCoatNormalMap",
+    "Blue_DetailMaskMap", "Blue_NormalMap", "Blue_RoughnessMap", "DetailMap", "Detail_Map",
+    "Detail_NormalMap", "DiffuseMap", "Dirt_Map", "EmissiveMap", "FunctionMask1", "FunctionMask2",
+    "GlobalAo_AmbientOcclusionMap", "Green_AmbientOcclusionMap", "Green_BaseColorMap",
+    "Green_ClearCoatNormalMap", "Green_DetailMaskMap", "Green_NormalMap", "Green_RoughnessMap",
+    "Imperfections_Map", "LedMask", "MetalnessMap", "NormalMap", "OpacityMap", "PigmentMaskMap",
+    "Red_AmbientOcclusionMap", "Red_BaseColorMap", "Red_ClearCoatNormalMap", "Red_DetailMaskMap",
+    "Red_NormalMap", "Red_RoughnessMap", "RoughnessMap", "SpatMap", "SplatMap", "SubsurfaceColorMap",
+    "Variation_Map", "ksDiffuse", "txAO", "txDetail", "txDiffuse", "txNormal", "txOpacity", "txRoughness",
+];
 
 /// File name of a vfs key, lowercase.
 pub(crate) fn base_of(key: &str) -> String {
@@ -2942,14 +3239,8 @@ pub fn load_track_from_package_opts(
     world: Option<bool>,
 ) -> Result<Loaded, String> {
     TRACK_4K_SEEN.store(0, std::sync::atomic::Ordering::Relaxed);
-    let pkg = crate::pkg::Package::open(pkg_path)?;
-    let want = folder.to_lowercase();
-    if !pkg.tracks().iter().any(|t| t.eq_ignore_ascii_case(&want))
-        && !pkg.by_path.keys().any(|p| {
-            p.replace('\\', "/").to_lowercase()
-                .starts_with(&format!("content/tracks/{want}/"))
-        })
-    {
+    let pkg = crate::pkg::Package::open_whole(pkg_path)?;
+    if !pkg.any_under(&format!("content\\tracks\\{}\\", folder.to_lowercase().replace('/', "\\")), |_| true) {
         return Err(format!("{folder} is not in {}", pkg_path.display()));
     }
     let mut vfs = Vfs::package_track(pkg, folder);
@@ -2966,17 +3257,18 @@ pub fn load_track_from_package_opts(
 /// (clouds_settings/setting_1 weatherMapPath: cloud cover and rain, laid over
 /// the world by clouds.rs) and the cirrus layer, drawn by the track sky as a
 /// high deck over the volumetric clouds.
-fn sky_textures(vfs: &mut Vfs, env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
-    for (path, name) in [("content/weather/weather_map6.texture", "weather_map6"), ("content/weather/clouds/cirrus_layer.texture", "cirrus_layer")] {
-        let Some(found) = vfs.find(path, None) else { continue };
-        let hdr = vfs.read(&found);
-        let mips = vfs.read(&mips_key(&found));
-        let Some(t) = read_texture_lod(&hdr, &mips, 0) else { continue };
+fn sky_textures(read: [Option<Tex>; 2], env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
+    for (t, name) in read.into_iter().zip(["weather_map6", "cirrus_layer"]) {
+        let Some(t) = t else { continue };
         let data = add(t.data);
         textures.push(TextureEntry { name: name.into(), format: t.format, width: t.width, height: t.height, levels: t.levels, srgb: t.srgb, data });
         let slot = if name == "cirrus_layer" { &mut env.cirrus_tex } else { &mut env.weather_tex };
         *slot = Some(textures.len() - 1);
     }
+}
+
+fn read_sky(vfs: &Vfs) -> [Option<Tex>; 2] {
+    ["content/weather/weather_map6.texture", "content/weather/clouds/cirrus_layer.texture"].map(|p| vfs.full_texture(p).map(|t| t.1))
 }
 
 /// The game's clouds for a track that is not the game's (AC1): the noise
@@ -2985,7 +3277,7 @@ pub fn borrow_sky(pkg: &Path, env: &mut crate::track::TrackEnv, textures: &mut V
     let Ok(p) = crate::pkg::Package::open(pkg) else { return };
     let mut vfs = Vfs::package_track(p, "common_assets");
     env.cloud_noise = crate::track::load_cloud_noise(&mut vfs);
-    sky_textures(&mut vfs, env, textures, add);
+    sky_textures(read_sky(&vfs), env, textures, add);
 }
 
 /// `track` is a folder id inside `pkg`, or a path to a loose imported track
@@ -3046,7 +3338,8 @@ pub fn load_track_dir_opts(
 }
 
 struct SceneInst {
-    path: String,
+    /// (shared by the placements of one set: a million on the free roam map)
+    path: std::sync::Arc<str>,
     pos: [f32; 3],
     euler: [f32; 3],
     scale: [f32; 3],
@@ -3131,21 +3424,29 @@ fn mat3_vec(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
 /// Every collider mesh baked to world space (trackdrive.rs builds its grid
 /// from this). One triangle list for the whole track, a surface per triangle.
 /// The animated props' clips and bone slots (track.rs TrackAnim).
-fn build_track_anim(vfs: &mut Vfs, meshes: &[MeshEntry], list: Vec<(usize, Vec<Bone>, String)>)
+fn build_track_anim(vfs: &Vfs, meshes: &[MeshEntry], list: Vec<(usize, Vec<Bone>, String)>)
         -> Option<crate::track::TrackAnim> {
     if list.is_empty() {
         return None;
     }
+    // each clip once, read and parsed side by side
+    let mut seen = std::collections::HashSet::new();
+    let paths: Vec<(&String, String)> = list.iter().map(|l| &l.2).filter(|p| seen.insert(p.to_lowercase()))
+        .filter_map(|p| Some((p, vfs.find(&p.replace('\\', "/"), None)?))).collect();
+    let files: Vec<(&str, usize, usize)> = paths.iter().map(|p| (p.1.as_str(), 0, usize::MAX)).collect();
+    let mut read: Vec<Option<Animation>> = paths.iter().map(|_| None).collect();
+    vfs.read_batch(&files, |i, b| (i, read_animation(b, paths[i].0)), |(i, a)| read[i] = a);
     let mut clips: Vec<Animation> = Vec::new();
-    let mut clip_of: HashMap<String, Option<usize>> = HashMap::new();
+    let mut clip_of: HashMap<String, usize> = HashMap::new();
+    for ((p, _), a) in paths.iter().zip(read) {
+        if let Some(a) = a {
+            clip_of.insert(p.to_lowercase(), clips.len());
+            clips.push(a);
+        }
+    }
     let mut out = crate::track::TrackAnim::default();
     for (mi, bones, path) in list {
-        let ci = *clip_of.entry(path.to_lowercase()).or_insert_with(|| {
-            let k = vfs.find(&path.replace('\\', "/"), None)?;
-            let a = read_animation(&vfs.read(&k), &path)?;
-            clips.push(a);
-            Some(clips.len() - 1)
-        });
+        let ci = clip_of.get(&path.to_lowercase()).copied();
         let Some(ci) = ci else { continue };
         // a few phase-shifted copies, so a stand of identical spectators
         // does not wave in lockstep
@@ -3218,7 +3519,7 @@ fn collision_meshes(vfs: &Vfs, colliders: &[(SceneInst, String, bool)], wall_ins
     let (mut paths, mut keys) = (Vec::new(), Vec::new());
     // (placements of one mesh come in runs)
     let mut last = "";
-    for path in colliders.iter().map(|c| c.0.path.as_str()).chain(wall_insts.iter().map(|w| w.0.path.as_str())) {
+    for path in colliders.iter().map(|c| &*c.0.path).chain(wall_insts.iter().map(|w| &*w.0.path)) {
         if path == last {
             continue;
         }
@@ -3292,7 +3593,7 @@ fn build_collision(blob: &crate::asset::Blob, geo: &HashMap<String, Geo>, collid
                 c.tri_surf.push(si);
             }
         }
-        tri_src.push((tri0, c.tris.len(), if *hidden { format!("{} [physics only]", inst.path) } else { inst.path.clone() }));
+        tri_src.push((tri0, c.tris.len(), if *hidden { format!("{} [physics only]", inst.path) } else { inst.path.to_string() }));
     }
     // EVOVIEW_TRI_SRC="x,z": every collider triangle over that point (XZ),
     // its height there and the mesh it came from
@@ -3477,7 +3778,7 @@ fn build_collision(blob: &crate::asset::Blob, geo: &HashMap<String, Geo>, collid
 
 /// A scene node's transform as a matrix (inst_matrix's convention).
 pub fn trs(pos: [f32; 3], euler: [f32; 3], scale: [f32; 3]) -> glam::Mat4 {
-    glam::Mat4::from_cols_array(&inst_matrix(&SceneInst { path: String::new(), pos, euler, scale }))
+    glam::Mat4::from_cols_array(&inst_matrix(&SceneInst { path: "".into(), pos, euler, scale }))
 }
 
 /// `m` back as (pos, euler, scale) for inst_matrix: column lengths are the
@@ -3949,7 +4250,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                     // verges) get the fallback surface "" (trackdrive.rs)
                     if path.to_lowercase().ends_with(".mesh") {
                         g.colliders.push((SceneInst {
-                            path: path.replace('\\', "/"),
+                            path: path.replace('\\', "/").into(),
                             pos: xf.0,
                             euler: xf.1,
                             scale: xf.2,
@@ -3961,7 +4262,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                     }
                     if path.to_lowercase().ends_with(".mesh") {
                         g.statics.push(SceneInst {
-                            path: path.replace('\\', "/"),
+                            path: path.replace('\\', "/").into(),
                             pos: xf.0,
                             euler: xf.1,
                             scale: xf.2,
@@ -4020,7 +4321,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             for i in 0..(pe - ps) / 12 {
                                 let sc = scl_b.filter(|r| r.1 > r.0).map(|r| f3_at(&d[r.0..r.1], i)).unwrap_or([1.0; 3]);
                                 g.wall_insts.push((place(SceneInst {
-                                    path: path.replace('\\', "/"),
+                                    path: path.replace('\\', "/").into(),
                                     pos: f3_at(&d[ps..pe], i),
                                     euler: rot_b.filter(|r| r.1 > r.0).map(|r| f3_at(&d[r.0..r.1], i)).unwrap_or([0.0; 3]),
                                     scale: if sc == [0.0; 3] { [1.0; 3] } else { sc },
@@ -4045,7 +4346,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                         println!("NODESET {path} n={n} node t=({:.1},{:.1},{:.1}) s=({:.2},{:.2},{:.2}) r={:.3?} parent_t=({:.1},{:.1},{:.1}) first=({:.1},{:.1},{:.1})",
                                  tr.x, tr.y, tr.z, s.x, s.y, s.z, r, parent.w_axis.x, parent.w_axis.y, parent.w_axis.z, first[0], first[1], first[2]);
                     }
-                    let path = path.replace('\\', "/");
+                    let path: std::sync::Arc<str> = path.replace('\\', "/").into();
                     for i in 0..n {
                         let mut inst = SceneInst {
                             path: path.clone(),
@@ -4192,12 +4493,14 @@ pub fn load_track(vfs: &mut Vfs) -> Result<Loaded, String> {
 }
 
 pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, String> {
+    // (hashes and tiles want every byte here)
+    if crate::envc::var_os("EVOVIEW_LOAD_HASH").is_none() && crate::stress::opts().is_none() {
+        vfs.first_load();
+    }
+    vfs.src_prefix = "track:";
     // per-section load timings for --bench (track load, phase by phase)
-    let mut lap_t = std::time::Instant::now();
-    let mut lap = |name: &'static str| {
-        crate::perf::add(name, lap_t.elapsed().as_secs_f64());
-        lap_t = std::time::Instant::now();
-    };
+    let mut laps = crate::perf::Laps::new();
+    let mut lap = |name: &'static str| laps.lap(name);
     // (in chunks and whole decoded buffers, not one Vec: asset::Blob)
     let mut blob = crate::asset::Blob::default();
     let mut meshes: Vec<MeshEntry> = Vec::new();
@@ -4237,6 +4540,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             || ((low.contains("/misc_") || low.contains("do_not_use")) && sz > 4_000_000)
     };
 
+    // the light, lamps, decals and sky of its scenes: beside the meshes,
+    // which take longer
+    let env_job = {
+        let mut vfs = vfs.again();
+        std::thread::Builder::new().name("track env".into())
+            .spawn(move || crate::perf::time("environment (thread)", || crate::track::load_env(&mut vfs)))
+            .map_err(|e| e.to_string())?
+    };
     let mesh_count = vfs.own_keys("mesh").len();
     let huge_track = mesh_count >= 1200;
     // ⚠ This cap DROPS geometry, keeping only the largest meshes by file
@@ -4439,14 +4750,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         let mut placed: std::collections::HashMap<String, String> = Default::default();
                         let mut last = "";
                         for i in &insts {
-                            if i.path != last {
+                            if *i.path != *last {
                                 last = &i.path;
                                 placed.entry(last.to_lowercase().replace('\\', "/")).or_insert_with(|| last.to_string());
                             }
                         }
                         for s in &p.species {
                             let path = placed.get(&s.path).unwrap_or(&s.path).clone();
-                            insts.push(SceneInst { path, pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3] });
+                            insts.push(SceneInst { path: path.into(), pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3] });
                         }
                         t.plan = (t.drawn.is_some() && !p.species.is_empty()).then(|| std::sync::Arc::new(p));
                     }
@@ -4474,10 +4785,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     // like the last one is not looked up again)
     let mut last = "";
     for inst in statics.iter().chain(insts.iter()) {
-        if inst.path != last {
+        if *inst.path != *last {
             last = &inst.path;
             if seen_mesh.insert(inst.path.to_lowercase()) {
-                mesh_files.push(inst.path.clone());
+                mesh_files.push(inst.path.to_string());
             }
         }
     }
@@ -4491,7 +4802,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             .iter()
             .map(|k| {
                 let resolved = vfs.find(k, None).unwrap_or_else(|| k.clone());
-                let n = match vfs.entries.get(&resolved) {
+                let n = match vfs.table.entries.get(&resolved) {
                     Some(Src::Pkg(e, _)) => e.size,
                     Some(Src::File(p)) => {
                         std::fs::metadata(p).map(|m| m.len() as u32).unwrap_or(0)
@@ -4545,7 +4856,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     // where each mesh file's first LOD went, for the collision
     let mut geo: HashMap<String, Geo> = HashMap::new();
     let keys: Vec<String> = todo.iter().map(|t| t.1.clone()).collect();
-    let solid: std::collections::HashSet<&str> = colliders.iter().map(|c| c.0.path.as_str()).collect();
+    let solid: std::collections::HashSet<&str> = colliders.iter().map(|c| &*c.0.path).collect();
     let files = vfs.first_lods(&keys);
     vfs.read_batch(&files, |i, b| (i, read_mesh(b)), |(at, lod)| {
         let (path, key) = (todo[at].0, &todo[at].1);
@@ -5116,7 +5427,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     continue;
                 };
                 let name = base_of(&found).replace(".texture", "");
-                let data = add_tex(blob, t.data);
+                let data = vfs.elsewhere(&found, AUTO_MIP, &t).unwrap_or_else(|| add_tex(blob, t.data));
                 textures.push(TextureEntry {
                     name,
                     format: t.format,
@@ -5161,7 +5472,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 } else {
                     let Some(t) = vfs.texture(&found, AUTO_MIP) else { continue };
                     let name = base_of(&found).replace(".texture", "");
-                    let data = add_tex(blob, t.data);
+                    let data = vfs.elsewhere(&found, AUTO_MIP, &t).unwrap_or_else(|| add_tex(blob, t.data));
                     textures.push(TextureEntry {
                         name,
                         format: t.format,
@@ -5215,7 +5526,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         } else {
                             vfs.texture(&found, AUTO_MIP).map(|t| {
                                 let name = base_of(&found).replace(".texture", "");
-                                let data = add_tex(blob, t.data);
+                                let data = vfs.elsewhere(&found, AUTO_MIP, &t).unwrap_or_else(|| add_tex(blob, t.data));
                                 textures.push(TextureEntry {
                                     name, format: t.format, width: t.width,
                                     height: t.height, levels: t.levels, srgb: t.srgb, data,
@@ -5256,7 +5567,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     } else {
                         vfs.texture(&found, AUTO_MIP).map(|t| {
                             let name = base_of(&found).replace(".texture", "");
-                            let data = add_tex(blob, t.data);
+                            let data = vfs.elsewhere(&found, AUTO_MIP, &t).unwrap_or_else(|| add_tex(blob, t.data));
                             textures.push(TextureEntry {
                                 name,
                                 format: t.format,
@@ -5311,7 +5622,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     lap("track: texture list");
     // what VRAM is left for the textures once the geometry is in
     vfs.tex_budget = crate::vram::track_tex_budget(crate::vram::mesh_bytes(&meshes));
-    let mut env = crate::track::load_env(vfs);
+    lap("track: VRAM query");
+    let mut env = env_job.join().map_err(|_| "reading the track's light failed".to_string())?;
     if env.surface_defs.is_empty() {
         if let Some((k, d)) = scene_defs {
             println!("surfaces: {} definition(s) from {k}", d.len());
@@ -5338,7 +5650,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     lap("track: collision meshes");
     // the collision (and the ground made of it, for a drive) is work for the
     // processor, the textures for the disk: side by side
-    std::thread::scope(|sc| {
+    let ((c, g), (anim, pigment, sky)) = std::thread::scope(|sc| {
+        // (the last few files, beside the many textures)
+        let (v, meshes, pigment) = (vfs.again(), &meshes, env.pigment_path.clone());
+        let last = sc.spawn(move || (build_track_anim(&v, meshes, anim_meshes), pigment.and_then(|p| v.full_texture(&p)), read_sky(&v)));
         let (blob, geo, colliders, wall_insts, defs) = (&blob, &geo, &colliders, &wall_insts, &env.surface_defs);
         let job = sc.spawn(move || {
             let mut c = crate::perf::time("collision (thread)", || build_collision(blob, geo, colliders, wall_insts));
@@ -5352,8 +5667,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         vfs.prefetch_textures(&keys, AUTO_MIP);
         vfs.tex_budget = None;
         lap("track: textures");
-        job.join().map_err(|_| "building the track's collision failed".to_string())
-    }).map(|(c, g)| (env.collision, env.ground) = (c, g))?;
+        let ground = job.join().map_err(|_| "building the track's collision failed".to_string())?;
+        Ok::<_, String>((ground, last.join().map_err(|_| "reading the track's animations failed".to_string())?))
+    })?;
+    (env.collision, env.ground) = (c, g);
     drop(geo);
     lap("track: collision (rest)");
     for path in &mat_paths.clone() {
@@ -5408,7 +5725,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         materials.len()
     );
     lap("track: materials");
-    env.anim = build_track_anim(vfs, &meshes, anim_meshes).map(std::sync::Arc::new);
+    env.anim = anim.map(std::sync::Arc::new);
     env.n_materials = materials.len();
     if !carpet.is_empty() {
         println!("grass carpet: {} set(s), {} tuft(s)",
@@ -5417,28 +5734,29 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     env.carpet = carpet;
     // The pigment map (SceneGraphicsSettings.pigment) tints grass cards by
     // the ground under them; it is a plain texture, carried like any other.
-    if let Some(pp) = env.pigment_path.clone() {
-        if let Some(found) = vfs.find(&pp, None) {
-            let hdr = vfs.read(&found);
-            let mips = vfs.read(&mips_key(&found));
-            if let Some(t) = read_texture_lod(&hdr, &mips, 0) {
-                let data = add_tex(&mut blob, t.data);
-                textures.push(TextureEntry {
-                    name: base_of(&found).replace(".texture", ""),
-                    format: t.format,
-                    width: t.width,
-                    height: t.height,
-                    levels: t.levels, srgb: t.srgb,
-                    data,
-                });
-                env.pigment_tex = Some(textures.len() - 1);
-            }
-        }
+    if let Some((found, t)) = pigment {
+        let data = add_tex(&mut blob, t.data);
+        textures.push(TextureEntry {
+            name: base_of(&found).replace(".texture", ""),
+            format: t.format,
+            width: t.width,
+            height: t.height,
+            levels: t.levels, srgb: t.srgb,
+            data,
+        });
+        env.pigment_tex = Some(textures.len() - 1);
     }
-    sky_textures(vfs, &mut env, &mut textures, &mut |d| add_tex(&mut blob, d));
+    sky_textures(sky, &mut env, &mut textures, &mut |d| add_tex(&mut blob, d));
     lap("track: animation, sky");
     vfs.drop_prefetched();
     let mut car = Car::from_parts(meshes, textures, materials, blob);
+    if vfs.lazy {
+        // (the graphics card has them by these names)
+        car.tex_src = vec![String::new(); car.textures.len()];
+        for (k, &i) in tex_index.iter().filter(|(_, &i)| crate::asset::is_later(car.textures[i].data[0])) {
+            car.tex_src[i] = format!("{}{k}", vfs.src_prefix);
+        }
+    }
     car.world_uv_scale = world_uv_scale;
     env.planted = planted;
     car.track_env = Some(Box::new(env));
@@ -5542,8 +5860,9 @@ pub fn package_vfs(
     car_id: &str,
     base: Option<&Path>,
 ) -> Result<Vfs, String> {
-    let pkg = crate::pkg::Package::open(pkg_path)?;
-    if !pkg.cars().iter().any(|c| c.eq_ignore_ascii_case(car_id)) {
+    let pkg = crate::pkg::Package::open_whole(pkg_path)?;
+    let id = car_id.to_lowercase();
+    if id.starts_with("common") || !pkg.any_under(&format!("content\\cars\\{id}\\"), |k| k.contains("\\meshes\\") && k.ends_with(".mesh")) {
         return Err(format!("{car_id} is not in {}", pkg_path.display()));
     }
     let mut vfs = Vfs::package(pkg, car_id);
@@ -5562,6 +5881,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         return crate::ac1::car::load(vfs, &dir);
     }
 
+    let mut laps = crate::perf::Laps::new();
     let mut blob: Vec<u8> = Vec::new();
     let mut meshes: Vec<MeshEntry> = Vec::new();
     let mut textures: Vec<TextureEntry> = Vec::new();
@@ -5723,18 +6043,34 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         (n.contains("_rim"), n)
     });
 
+    laps.lap("car: what is fitted");
+    // read and decoded side by side, and of a car that is drawn by its first
+    // LOD alone no more than that (a livery switch wants the files kept)
+    let coarse = CAR_LODS.with(|c| c.get()) && crate::envc::var("EVOVIEW_CAR_LOD").map_or(true, |v| v != "0");
+    let left_out = |name: &str| (name.contains("_rim") && name.contains("blur")) || name.contains("collider");
+    let mut ahead: HashMap<String, (Option<Lod>, Vec<(f32, Lod)>)> = HashMap::new();
+    if vfs.keep.is_none() {
+        let keys: Vec<String> = mesh_files.iter().filter(|k| !left_out(&base_of(k))).cloned().collect();
+        let files = if coarse { keys.iter().map(|k| (k.as_str(), 0, usize::MAX)).collect() } else { vfs.first_lods(&keys) };
+        vfs.read_batch(&files, |i, b| (i, read_mesh(b), if coarse { read_mesh_lods(b) } else { Vec::new() }),
+                       |(i, l, more)| { ahead.insert(keys[i].clone(), (l, more)); });
+    }
+
     for key in &mesh_files.clone() {
         let name = base_of(key);
         // rim_blur is the spinning-wheel stand-in and overlays the real rim
         // ⚠ Match "blur" ANYWHERE, not "rim_blur": a car with wheel options
         // names the style in between (rim_ade_blur_static), and a blur mesh
         // that slips through is a smeared disc drawn over the real rim.
-        if (name.contains("_rim") && name.contains("blur")) || name.contains("collider") {
+        if left_out(&name) {
             mesh_audit.push((key.clone(), if name.contains("collider") { "skip: collider" } else { "skip: rim blur" }));
             continue;
         }
-        let bytes = vfs.read(key);
-        let mut lod = match read_mesh(&bytes) {
+        let (lod, more) = ahead.remove(key).unwrap_or_else(|| {
+            let b = vfs.read(key);
+            (read_mesh(&b), if coarse { read_mesh_lods(&b) } else { Vec::new() })
+        });
+        let mut lod = match lod {
             Some(l) => l,
             None => {
                 mesh_audit.push((key.clone(), "SKIP: unreadable mesh"));
@@ -5779,13 +6115,12 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         stock_lods.push((name.clone(), lod));
         // the coarser LODs (CAR_LODS), skinned to the same bones by name; a
         // LOD naming a bone LOD0 does not have is left out
-        if CAR_LODS.with(|c| c.get())
-            && crate::envc::var("EVOVIEW_CAR_LOD").map_or(true, |v| v != "0") {
+        if coarse {
             // a LOD that keeps over 40% of the last kept one's triangles
             // costs its memory for little (an M4 GT3's body LOD1 is 54% of
             // LOD0): skipped, the finer one draws on to the next
             let mut last = lod0_len;
-            for (k, (dist, mut l)) in read_mesh_lods(&bytes).into_iter().enumerate().skip(1) {
+            for (k, (dist, mut l)) in more.into_iter().enumerate().skip(1) {
                 if l.positions.is_empty() || l.indices.is_empty() || dist <= 0.0 || l.indices.len() * 5 > last * 2 {
                     continue;
                 }
@@ -5800,6 +6135,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         }
     }
 
+    laps.lap("car: meshes");
     // ---- wheels ----------------------------------------------------------
     // Corners come from the SKELETON, not from which rim files happen to
     // exist: a car whose .rimmesh names only the front pair still has four
@@ -6207,6 +6543,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         }
     }
 
+    laps.lap("car: parts, wheels");
     // ---- the driver, seated and posed (driver.rs) ----
     // Its rig joins the car skeleton (bones `drv:*`) so carrig.rs can steer,
     // pedal and shift it; past MAX_BONES it stays baked and static.
@@ -6263,6 +6600,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         });
     }
 
+    laps.lap("car: driver");
     // ---- materials ----
     let mut mat_paths = vfs.list_rec("materials", "material");
     // livery materials replace the car's own, so they must come last
@@ -6294,10 +6632,12 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     };
     let (drv_paths, car_paths): (Vec<String>, Vec<String>) =
         mat_paths.iter().cloned().partition(|p| drv_skip(p) == lod + 1);
+    laps.lap("car: material list");
     let keys = material_texture_keys(vfs, &car_paths);
     let mut bytes = vfs.prefetch_textures(&keys, lod);
     let keys = material_texture_keys(vfs, &drv_paths);
     bytes += vfs.prefetch_textures(&keys, lod + 1);
+    laps.lap("car: textures");
     // with room for what comes after the materials' textures (the effects',
     // decals, numbers: tens of MB): at exactly `bytes` the first of those
     // doubled the blob - 1064 MB allocated, and 532 copied, for a GT3's 571
@@ -6334,7 +6674,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
                     println!("car texture {:5}x{:<5} fmt {:2} {} {}", t.width, t.height, t.format, slot, found);
                 }
                 let name = base_of(&found).replace(".texture", "");
-                let data = add(&mut blob, &t.data);
+                let data = vfs.elsewhere(&found, skip, &t).unwrap_or_else(|| add(&mut blob, &t.data));
                 textures.push(TextureEntry {
                     name,
                     format: t.format,
@@ -6417,7 +6757,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
             } else {
                 let Some(t) = vfs.texture(&found, CAR_TEX_SKIP.load(std::sync::atomic::Ordering::Relaxed)) else { continue };
                 let name = base_of(&found).replace(".texture", "");
-                let data = add(&mut blob, &t.data);
+                let data = vfs.elsewhere(&found, CAR_TEX_SKIP.load(std::sync::atomic::Ordering::Relaxed), &t).unwrap_or_else(|| add(&mut blob, &t.data));
                 textures.push(TextureEntry {
                     name, format: t.format, width: t.width, height: t.height,
                     levels: t.levels, srgb: t.srgb, data,
@@ -6441,10 +6781,12 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         u.truncate(14);
         println!("  {}", u.join(", "));
     }
+    laps.lap("car: materials");
     apply_paints(vfs, &mut materials);
     add_contact_decals(vfs, &wheel_pos, &mut meshes, &mut textures, &mut materials, &mut blob);
     // race numbers, projected onto the bodywork (numbers.rs)
     crate::numbers::add(vfs, &skel_now.index, &skel_now.bind, &mut meshes, &mut textures, &mut materials, &mut blob);
+    laps.lap("car: paints, decals, numbers");
     // the shared windshield rain maps (rain.rs)
     let mut rain_tex = [None; 3];
     for (i, n) in ["rain_drop_mask", "rain_drop_alpha", "rain_drop_nm"].iter().enumerate() {
@@ -6471,6 +6813,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     let nms: Vec<Tex> = flows.iter().filter_map(|f| streak_tex(&format!("side_rain_flow{f}_nm"))).collect();
     let rain_streaks = crate::rain::pack_streaks(&masks, &nms).map(std::sync::Arc::new);
 
+    laps.lap("car: rain maps");
     // ---- animations ----
     let mut anim_keys = vfs.list_rec("animations", "animation");
     if anim_keys.is_empty() {
@@ -6520,14 +6863,17 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     if crate::envc::var_os("EVOVIEW_WHEEL_AUDIT").is_some() {
         wheel_audit(&wheel_src, &meshes, &materials, &textures, &tyre_maps);
     }
+    laps.lap("car: animations");
     let mut skeleton = Skeleton::build(skeleton_bones);
     let rig = crate::carrig::Rig::build(vfs, &skeleton, &meshes, &blob);
     skeleton.rig = Some(Box::new(rig));
+    laps.lap("car: rig");
     // lights, LEDs, displays, particles (fxdata.rs) - adds its textures
     let mut fx = crate::fxdata::load(vfs, &wheel_pos, &mut blob, &mut textures, &mut tex_index);
     if let Some(f) = fx.as_mut() {
         f.unresolved = unresolved.clone();
     }
+    laps.lap("car: effects");
     vfs.drop_prefetched();
     // (the room reserved above, and any doubling past it, given back)
     blob.shrink_to_fit();
@@ -6544,6 +6890,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     car.brdf = brdf_lut(vfs);
     car.rain_tex = rain_tex;
     car.rain_streaks = rain_streaks;
+    laps.lap("car: rest");
     if flex_corners.iter().any(Option::is_some) {
         car.tyre_flex = flex_mask(vfs, flex_mat.as_deref())
             .map(|mask| std::sync::Arc::new(crate::tyreflex::TyreFlex { mask, corners: flex_corners }));
@@ -7491,7 +7838,7 @@ fn fitted_tyre_textures(vfs: &mut Vfs) -> Option<Option<String>> {
                 compound = x;
             }
         });
-        let mut all: Vec<String> = vfs.entries.keys()
+        let mut all: Vec<String> = vfs.table.entries.keys()
             .filter(|k| k.ends_with(".tyretextures")).cloned().collect();
         all.sort();
         let mut hits = Vec::new();
@@ -7933,7 +8280,7 @@ fn tyre_textures(vfs: &mut Vfs) -> HashMap<String, String> {
         }
     }
     let mut hits: Vec<String> = vfs
-        .entries
+        .table.entries
         .keys()
         .filter(|k| k.ends_with(".tyretextures"))
         .cloned()
@@ -8478,15 +8825,18 @@ pub(crate) fn push_fx_texture(
         return Some(i);
     }
     let t = vfs.texture(&found, 0)?;
-    let off = blob.len() as u64;
-    blob.extend_from_slice(&t.data);
-    while blob.len() % 4 != 0 {
-        blob.push(0);
-    }
+    let data = vfs.elsewhere(&found, 0, &t).unwrap_or_else(|| {
+        let off = blob.len() as u64;
+        blob.extend_from_slice(&t.data);
+        while blob.len() % 4 != 0 {
+            blob.push(0);
+        }
+        [off, t.data.len() as u64]
+    });
     textures.push(TextureEntry {
         name: base_of(&found).replace(".texture", ""),
         format: t.format, width: t.width, height: t.height, levels: t.levels, srgb: t.srgb,
-        data: [off, t.data.len() as u64],
+        data,
     });
     let i = textures.len() - 1;
     tex_index.insert(found, i);
@@ -8861,6 +9211,14 @@ mod format_tests {
         let one: Vec<Vec<u8>> = keys.iter().map(|k| vfs.read(k)).collect();
         assert!(one.iter().zip(&sizes).all(|(o, n)| o.len() == *n) && one[4][300] == (300 * 7 + 4 * 31 + 1) as u8);
         assert_eq!(vfs.read_par(&keys, |b| b.to_vec()), one);
+        // the table shared by the whole archive says the same
+        let shared = super::Vfs::package_track(crate::pkg::Package::open_whole(&f).unwrap(), "t");
+        assert_eq!(shared.read_starts(&keys, 60_000), one.iter().map(|b| b[..b.len().min(60_000)].to_vec()).collect::<Vec<_>>());
+        for v in [&vfs, &shared, &shared.again()] {
+            assert_eq!(v.own_keys("mesh"), ["f0", "f3", "f4", "f6", "f7"].map(|n| format!("content/tracks/t/{n}.mesh")));
+            assert_eq!(v.list("", "texturemips").len(), 3);
+            assert_eq!(v.find("f4.mesh", None).as_deref(), Some("content/tracks/t/f4.mesh"));
+        }
         let files: Vec<(&str, usize, usize)> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i * 5, 60_000 + i)).collect();
         let parts: Vec<Vec<(usize, usize)>> = (0..sizes.len()).map(|i| if i == 5 { vec![(10, 20), (50_000, 50_100)] } else { Vec::new() }).collect();
         for parts in [&[][..], &parts] {
@@ -8878,6 +9236,21 @@ mod format_tests {
             assert_eq!(n, keys.len());
         }
         let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn which_slots_are_drawn() {
+        assert!(super::DRAWN_SLOTS.windows(2).all(|w| w[0] < w[1]), "looked up by halving");
+        assert!(super::drawn_slot("Red_RoughnessMap", false) && !super::drawn_slot("Red_RoughnessMap", true) && !super::drawn_slot("Damage_Map", false));
+        let p: std::collections::HashMap<String, f32> = [("Base_HasNormalMap", 0.0), ("Red_Enable", 0.0), ("Green_Enable", 1.0), ("HasOpacityMap", 0.0), ("Base_Enable", 0.0)]
+            .map(|(k, v)| (k.to_string(), v)).into();
+        let off = |s: &str| super::switched_off(&p, s);
+        assert!(off("Base_NormalMap") && off("Red_BaseColorMap") && off("OpacityMap"));
+        assert!(!off("Base_BaseColorMap") && !off("Green_NormalMap") && !off("txDiffuse"));
+        let has = |s: &str| ["Base_BaseColorMap", "Base_BaseMap", "Detail_Map"].contains(&s);
+        assert!(super::passed_over("txDiffuse", true, Some("UberMaterial"), has) && !super::passed_over("txNormal", true, Some("UberMaterial"), has));
+        assert!(super::passed_over("RoughnessMap", true, Some("DynamicTrack"), has) && !super::passed_over("Detail_Map", true, Some("DynamicTrack"), has));
+        assert!(!super::passed_over("txDiffuse", false, Some("UberMaterial"), has));
     }
 
     /// A texture read without its skipped levels and without the padding of
@@ -8909,6 +9282,10 @@ mod format_tests {
                     }
                     let (a, b) = (super::read_texture_lod(&hdr, &raw, skip).unwrap(), super::read_texture_tail(&hdr, &some, base, skip).unwrap());
                     assert!(!parts.is_empty() && a.data == b.data && a.levels.len() == b.levels.len() && a.width == b.width, "{kind} {w}x{h} skip {skip}");
+                    // ... and its header says all but the pixels
+                    let h = super::read_texture_head(&hdr, raw.len(), skip).unwrap();
+                    let of = |t: &super::Tex| (t.format.clone(), t.srgb, t.width, t.height, t.levels.iter().map(|l| (l.width, l.height, l.bytes)).collect::<Vec<_>>());
+                    assert!(h.data.is_empty() && of(&h) == of(&a) && a.data.len() as u64 == a.levels.iter().map(|l| l.bytes).sum::<u64>());
                 }
             }
         }
