@@ -16,6 +16,8 @@
 - Rarely used parts of evoview and of the graphics driver were read from the disk
   when first needed, 0.1 to 0.7 s if that was busy. They are read at the start.
 - When evoview cannot start, the last line of its log says why in plain words.
+- Replays: a cut to the cockpit no longer begins with a picture from inside the
+  driver's face.
 - At 3440x1440 with ten opponents and traffic a frame takes 17 ms, was 29. The
   race tracks are limited by the graphics card there and stay as they were; at a
   small size a race start with 20 cars takes 7.0 ms, was 8.6.
