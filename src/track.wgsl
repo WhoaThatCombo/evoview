@@ -38,7 +38,8 @@ struct Frame {
     shadow: vec4<f32>,
     // the lead's grade: x exposure, y 1 = use the LUT, z which LUT
     grade: vec4<f32>,
-    // pigment map: x min x, y min z, z 1/size x, w 1/size z (0 = none)
+    // pigment map: x min x, y min z, z 1/size x, w 1/size z (0 = none;
+    // negative: repeated, -zw times a metre)
     pigment: vec4<f32>,
     // x debug view: 0 off, 1 albedo, 2 irradiance, 3 AO, 4 normal, 5 sun shadow
     // y 1 = cutouts use alpha-to-coverage (MSAA), z 1 = honour camera facing
@@ -1657,6 +1658,19 @@ fn ac1_toned() -> bool {
     return AC1_TRACK && (u32(mat.extra.w + 0.5) & 4096u) != 0u;
 }
 
+/// The colour of the ground at world `xz`, as the grass on it takes it (the
+/// game's grass vertex shader, 0348d0d0).
+fn ground_pigment(xz: vec2<f32>) -> vec3<f32> {
+    let p = frame.pigment;
+    if (p.z > 0.0) {
+        return textureSampleLevel(t_pigment, s_clamp, (xz - p.xy) * p.zw, 0.0).rgb;
+    }
+    if (p.z < 0.0) {
+        return textureSampleLevel(t_pigment, s_wrap, xz * -p.zw, 0.0).rgb;
+    }
+    return vec3<f32>(0.5);
+}
+
 struct Surface {
     albedo: vec3<f32>,
     // the base map colour before the splat layers (debug view 6)
@@ -1802,13 +1816,9 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.alpha = base.a * mat.dmask.y;
     if (mat.extra.x > 0.5) {
         // grass cards take the colour of the ground they stand on
-        var pig = vec3<f32>(0.5);
-        if (frame.pigment.z > 0.0) {
-            let puv = vec2<f32>((in.world.x - frame.pigment.x) * frame.pigment.z,
-                                (in.world.z - frame.pigment.y) * frame.pigment.w);
-            pig = textureSampleLevel(t_pigment, s_clamp, puv, 0.0).rgb;
-        }
-        s.albedo = min(s.albedo * pig, vec3<f32>(1.0));
+        // (as much as the material wants: Pigment_BaseColorIntensity)
+        let pig = ground_pigment(in.world.xz);
+        s.albedo = min(s.albedo * mix(vec3<f32>(1.0), pig, mat.scf.w), vec3<f32>(1.0));
     } else if (mat.gi.w > 0.5) {
         // a tree's own colour variant
         s.albedo = min(s.albedo * mix(vec3<f32>(1.0), in.tint.rgb, mat.scf.w), vec3<f32>(1.0));
@@ -1818,13 +1828,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     if (mat.splat.x < 0.5 && mat.blue.w > 0.5 && mat.base.w > 2.5 && mat.base.w < 3.5) {
         var tint = vec3<f32>(1.0);
         if (mat.extra.x > 0.5) {
-            var pig = vec3<f32>(0.5);
-            if (frame.pigment.z > 0.0) {
-                let puv = vec2<f32>((in.world.x - frame.pigment.x) * frame.pigment.z,
-                                    (in.world.z - frame.pigment.y) * frame.pigment.w);
-                pig = textureSampleLevel(t_pigment, s_clamp, puv, 0.0).rgb;
-            }
-            tint = mix(vec3<f32>(1.0), pig, mat.extra.y);
+            tint = mix(vec3<f32>(1.0), ground_pigment(in.world.xz), mat.extra.y);
         }
         if (mat.extra.x < 0.5 && mat.gi.w > 0.5) {
             tint = mix(vec3<f32>(1.0), in.tint.rgb, mat.extra.y);
@@ -3027,8 +3031,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         if (dbg == 6) { o = s.base_col; }
         // the pigment map (the ground's colour as the grass sees it)
         if (dbg == 9) {
-            let puv = (in.world.xz - frame.pigment.xy) * frame.pigment.zw;
-            o = textureSampleLevel(t_pigment, s_clamp, puv, 0.0).rgb;
+            o = ground_pigment(in.world.xz);
         }
         // the dry line (red) over the wetness the shading uses (green)
         if (dbg == 7) { o = vec3<f32>(max(dry_line(in.world), 0.0), frame.wet.x, max(-dry_line(in.world), 0.0)); }

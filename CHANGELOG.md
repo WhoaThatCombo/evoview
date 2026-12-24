@@ -2,6 +2,18 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Green grass at the Nurburgring, Laguna Seca and in free roam
+
+`src/track.rs`, `src/track.wgsl`.
+
+- Their grass was near black, and from a trackside camera the hillsides had dark
+  patches all over. Grass takes the colour of the ground from a map laid over
+  the track; these three repeat a small one all over the world instead
+  (Pigment.world_align), and evoview took one grey pixel of it for all. As the
+  game's grass vertex shader does it now (0348d0d0).
+- The materials say how much of that colour they take
+  (Pigment_BaseColorIntensity, 0.75 to 0.8 there): it was always all of it.
+
 ### Less shading for nothing: 1.4 ms a frame
 
 `src/track.wgsl`, `src/shader.wgsl`, `src/render.rs`, `src/track.rs`.

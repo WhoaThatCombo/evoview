@@ -74,6 +74,9 @@ pub struct TrackEnv {
     /// size x, size z) from its transform
     pub pigment_path: Option<String>,
     pub pigment_rect: [f32; 4],
+    /// Pigment.world_align: not laid over the track but repeated all over the
+    /// world, this many times a metre (x, z)
+    pub pigment_tile: Option<[f32; 2]>,
     /// index into Car::textures once the loader has read it
     pub pigment_tex: Option<usize>,
     /// Ground-cover grass with ALL its instances (blob ranges into the Car);
@@ -624,6 +627,7 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
                     (4, Val::Bytes(a, b)) => {
                         let mut pos = [0.0f32; 3];
                         let mut scale = [1.0f32; 3];
+                        let (mut align, mut tile) = (false, [0.0f32; 2]);
                         fields(&d, a, b, |pf, pv| match (pf, pv) {
                             (1, Val::Bytes(x, y)) => fields(&d, x, y, |tf, tv| {
                                 if let Some((i, j)) = tv.range() {
@@ -635,12 +639,15 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
                                 }
                             }),
                             (2, Val::Bytes(x, y)) => env.pigment_path = Some(text(&d, (x, y))),
+                            (3, v) => align = matches!(v, Val::Varint(n) if n != 0),
+                            (4, Val::Bytes(x, y)) => fields(&d, x, y, |tf, tv| if let 1 | 2 = tf { tile[tf as usize - 1] = tv.f32() }),
                             _ => {}
                         });
                         // the transform scales a unit [-1, 1] quad: scale is
                         // the HALF size (Road Atlanta: +-548 x +-1096 m)
                         env.pigment_rect = [pos[0] - scale[0], pos[2] - scale[2],
                                             (scale[0] * 2.0).max(1.0), (scale[2] * 2.0).max(1.0)];
+                        env.pigment_tile = (align && tile[0] > 0.0 && tile[1] > 0.0).then_some(tile);
                     }
                     _ => {}
                 });
@@ -2183,7 +2190,7 @@ impl TrackMatUniform {
                 *v = m.color(&[&format!("Pigment_ColorVar{i}")], [0.0; 4]);
             }
         }
-        u.scf[3] = if foliage { p("Pigment_BaseColorIntensity", 0.0).clamp(0.0, 1.0) } else { 0.0 };
+        u.scf[3] = if foliage || pigment { p("Pigment_BaseColorIntensity", if pigment { 1.0 } else { 0.0 }).clamp(0.0, 1.0) } else { 0.0 };
         // Props in several colours (lift 0392e150): the same eight, through a
         // mask map's channel (instance % 3)
         let env_uber = !ac1 && shader.starts_with("uber") && !shader.contains("vehicle");
@@ -3291,6 +3298,7 @@ impl TrackRender {
             .and_then(|e| e.pigment_tex)
             .and_then(|i| crate::material::upload(device, queue, car, i, true));
         let pigment = match (env, pig_view.is_some()) {
+            (Some(e), true) if e.pigment_tile.is_some() => e.pigment_tile.map_or([0.0; 4], |t| [0.0, 0.0, -t[0], -t[1]]),
             (Some(e), true) => [e.pigment_rect[0], e.pigment_rect[1],
                                 1.0 / e.pigment_rect[2], 1.0 / e.pigment_rect[3]],
             _ => [0.0; 4],
@@ -5532,6 +5540,10 @@ mod tests {
         assert_eq!((u.wrap[0], u.gi), (1.0, [0.0, 1.0, 0.0, 1.0]));
         // cullMode 0: single-sided
         assert_eq!(u.extra[3] as u32 & 48, 16);
+        // the ground's colour in full, or as much as the material says
+        assert_eq!(u.scf[3], 1.0);
+        let m = mat("Grass", &[("Pigment_Enable", 1.0), ("Pigment_BaseColorIntensity", 0.8)], &[]);
+        assert_eq!(TrackMatUniform::from_entry(&m, &Slots { base: Some(0), ..Default::default() }, true).0.scf[3], 0.8);
     }
 
     #[test]
