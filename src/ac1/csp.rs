@@ -406,10 +406,11 @@ impl Config {
                 }
             } else if s.is("MATERIAL_ADJUSTMENT_") {
                 let who = Filter::of(s);
-                // (a season, rain: not on)
-                let on = gate(s.get("CONDITION"), all).map_or(0.0, |g| g.0);
+                // (a season's are left out: whether summer is on or off
+                // sets the drift track's grass and walls apart by half)
+                let on = gate(s.get("CONDITION"), all).map(|g| g.0);
                 let set: Vec<(String, f32)> = s.keys.iter().filter(|k| k.0.to_ascii_uppercase().starts_with("KEY_")).filter_map(|(k, name)| {
-                    let n = &k[4..];
+                    let (n, on) = (&k[4..], on?);
                     // (off: a number, or ORIGINAL = as the model has it)
                     let off = s.get(&format!("VALUE_{n}_OFF")).or_else(|| s.get(&format!("OFF_VALUE_{n}")));
                     if on < 0.5 {
@@ -735,7 +736,8 @@ mod tests {
             [SHADER_REPLACEMENT_...]\nMATERIALS=tree_ash\nSHADER=ksMultilayer\nPROP_...=ksAmbient, 0.9\n\
             [MATERIAL_ADJUSTMENT_0]\nMATERIALS=tree?\nKEY_0=ksDiffuse\nVALUE_0=0.04\nVALUE_0_OFF=0.11\nKEY_1=ksSpecular\nVALUE_1=1\nVALUE_1_OFF=ORIGINAL\n\
             KEY_2=ksAlphaRef\nVALUE_2=0\nVALUE_2_OFF=-193\nCONDITION=NIGHT_SMOOTH\n\
-            [MATERIAL_ADJUSTMENT_1]\nMATERIALS=grass\nKEY_0=ksDiffuse\nVALUE_0=0.1\nOFF_VALUE_0=0.25\nCONDITION=SEASON_SUMMER\n\
+            [MATERIAL_ADJUSTMENT_1]\nMATERIALS=grass\nKEY_0=ksDiffuse\nVALUE_0=0.1\nOFF_VALUE_0=0.25\nCONDITION=WET\n\
+            [MATERIAL_ADJUSTMENT_3]\nMATERIALS=grass\nKEY_0=ksDiffuse\nVALUE_0=0.1\nOFF_VALUE_0=0.7\nCONDITION=SEASON_SUMMER\n\
             [CONDITION_1]\nNAME=TREE_FIX\nINPUT=SUN\nLUT=(|0=1.5|70=1.5|70=1.1|180=1.1)\n\
             [MATERIAL_ADJUSTMENT_2]\nMATERIALS=wood\nKEY_0=ksAmbient\nVALUE_0=0.2\nKEY_1=ksSpecular\nVALUE_1=0.1\nCONDITION=TREE_FIX\n");
         let c = Config::from_sections(&s);

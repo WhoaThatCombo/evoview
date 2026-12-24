@@ -3894,6 +3894,7 @@ impl TrackRender {
         let uploaded = n_get.len();
             (mats, n_splat, uploaded, wrap)
         };
+        let ac1_track = car.materials.iter().any(|m| m.colors.contains_key("ac1Tone"));
         let make_pipes = || {
         // ---- pipelines ----
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -3910,6 +3911,7 @@ impl TrackRender {
                     // TAA resolves the track: its texture LOD bias (taa.rs),
                     // per view from the frame uniform (`lod`)
                     crate::render::prepass_invariant(&crate::taa::with_mip_bias_expr(&src, "lod_bias()"))
+                        .replace("const AC1_TRACK: bool = false;", if ac1_track { "const AC1_TRACK: bool = true;" } else { "const AC1_TRACK: bool = false;" })
                         .replace("MV_DEPTH", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
                         // EVOVIEW_PANO_VIEW=0: every direction of the cloud
                         // panorama refreshed at the in-view rate

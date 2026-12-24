@@ -1642,6 +1642,15 @@ fn dither(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
 }
 
+/// An AC1 track (track.rs writes true for one): the game's own pay nothing
+/// for its branches.
+const AC1_TRACK: bool = false;
+
+/// ac1: the sss row is AC1's tone curve (ac1/material.rs `tone`; extra.w bit 12).
+fn ac1_toned() -> bool {
+    return AC1_TRACK && (u32(mat.extra.w + 0.5) & 4096u) != 0u;
+}
+
 struct Surface {
     albedo: vec3<f32>,
     // the base map colour before the splat layers (debug view 6)
@@ -1861,6 +1870,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         // either a normalised weighted SUM, or (Splatmap_MultiplyBaseColor) a
         // PRODUCT of lerp(1, layer, w) terms.
         let flags = u32(mat.extra.w + 0.5);
+        let top = select(1.0, 8.0, ac1_toned());
         // bit 7: TrafficVehicleMaterial, UberVehicleMaterial's splat (SPEC_uber
         // 3 / 5): no layer dropped, no contrast, Base -> Red -> Green -> Blue
         // each a lerp by its own saturated weight, later layers on top
@@ -1942,7 +1952,8 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         // ---- Detail (lift of 0x034e5ce0, end of the material block) ----
         // NOT a detail texture: the BASE map (the big baked colour, or the
         // kerb paint) re-tints whatever the layers made, scaled by
-        // Detail_BaseColorMultiplier, faded out where the base itself shows:
+        // Detail_BaseColorMultiplier, faded out where the base itself shows
+        // (ac1: may pass 1, its tone curve comes after: shade):
         //   out = saturate(layers * lerp(M * base, 1, base_weight))
         // This is what turns a brown grass tile green and a concrete grain
         // into blue/yellow kerbs.
@@ -1958,7 +1969,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
                 if (wts.z > 0.003) { ms += layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).r * wts.z; }
                 mk = 1.0 - clamp(ms / wsum, 0.0, 1.0);
             }
-            alb = clamp(alb * (k + (vec3<f32>(1.0) - k) * mk), vec3<f32>(0.0), vec3<f32>(1.0));
+            alb = clamp(alb * (k + (vec3<f32>(1.0) - k) * mk), vec3<f32>(0.0), vec3<f32>(top));
         }
         rgh = rgh / wsum;
         s.wrap = (mat.wrap.x * wbase + dot(mat.wrap.yzw, wts)) / wsum;
@@ -1975,7 +1986,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             rgh = rgh + mat.detail.z * (s.rough - rgh);
         }
         nts = normalize(nts);
-        s.albedo = clamp(alb, vec3<f32>(0.0), vec3<f32>(1.0));
+        s.albedo = clamp(alb, vec3<f32>(0.0), vec3<f32>(top));
         s.rough = clamp(rgh, 0.045, 1.0);
         s.n_ts = nts;
     }
@@ -2634,7 +2645,7 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         ng = -ng;
     }
     var s = surface(in, ng);
-    if ((u32(mat.extra.w + 0.5) & 4096u) != 0u) {
+    if (ac1_toned()) {
         // ac1: AC1's tones out of our tone curve (ac1/material.rs TONE; the
         // sss row carries it); base_col keeps the colour before it, for
         // what glows
@@ -2842,7 +2853,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // AO micro-shadow on the sun term
         let ms = mix(1.0, pow(clamp(nol / max(sqrt(1.0 - s.ao), 0.001), 0.0, 1.0), 2.0), s.micro);
         // ac1: ksDiffuse is the sun's share and ksAmbient the sky's
-        let share = select(vec2<f32>(1.0), mat.sss.zw, (u32(mat.extra.w + 0.5) & 4096u) != 0u);
+        let share = select(vec2<f32>(1.0), mat.sss.zw, ac1_toned());
         color = (s.albedo * share.x * fd + d_ggx * vis * f * s.spec * ks) * nol * sun_e * shadow * ms;
         // Grass subsurface (lift 0350dcb0): the sun through the blades, a
         // lobe exp(power (v.-l - 1)) round the sun seen through them, half

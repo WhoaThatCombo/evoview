@@ -24,8 +24,8 @@
   grass, 0.64) is no longer cut off at a white of 1.
 - A track's CSP config sets ksAmbient, ksDiffuse and the like for whole
   materials: read, as it is by day (Glen Sheil's woods, Irohazaka's trees,
-  Melbourne's grass and roads, the drag strip, Barcelona). A rule for a season
-  or for rain gives its value for "off". ⚠ Not where it brings another shader
+  Melbourne's grass and roads, the drag strip). A rule for rain gives its
+  value for "off". ⚠ Not a season's, and not where it brings another shader
   (Miami's asphalt) or names meshes.
 - ⚠ The tone curve as a power of 1.4 to 1.5, off a picture's light at 14:00.
 
