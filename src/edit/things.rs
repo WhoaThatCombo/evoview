@@ -215,7 +215,7 @@ pub fn items(o: &Object, lib: &Library, w: &World) -> Vec<Item> {
             vec![Item { body: Body::Bulb, at: place(o.pos, o.yaw, 0.0, 0.0, 1.0), tint: [l[0], l[1], l[2], 1.0] }]
         }
         _ if o.kind == "crowd" => super::figures::crowd(o, w),
-        _ if matches!(o.kind.as_str(), "herd" | "walkway") => super::figures::spread(o, w).iter().map(|q| if q.kind == "person" { super::figures::person(q) } else { super::figures::figure(q) }).collect(),
+        _ if matches!(o.kind.as_str(), "herd" | "walkway") => super::figures::spread(o, w).iter().filter(|q| q.kind != "sound").map(|q| if q.kind == "person" { super::figures::person(q) } else { super::figures::figure(q) }).collect(),
         _ => library_items(o, lib, w).into_iter().map(|(at, i)| Item { body: Body::Asset(i), at, tint: [1.0, 1.0, 1.0, 0.0] }).collect(),
     }
 }

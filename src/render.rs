@@ -3012,6 +3012,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // capture sets; the handle moves to the render thread once, whole
     unsafe impl Send for SendSnd {}
     let mut car_snd: Option<crate::carsound::CarSound> = None;
+    // the sounds of the map being edited, for when that is in
+    let mut edit_zones: Option<Vec<crate::soundzone::Zone>> = None;
     // A replay's sound: the watched car's (carsound.rs, as driving: engine
     // inside / outside, wheels, wind) built on a thread for its model and
     // rebuilt when the watched car is another model, the old one playing
@@ -6003,6 +6005,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     d.wipers_on = r > 0.0;
                                 }
                             }
+                            edit_zones = f.sounds.or(edit_zones.take());
                             if f.lower {
                                 window.set_minimized(true);
                             }
@@ -6055,7 +6058,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let _t = crate::bench::cpu("car sound");
                             // (still while its map is edited)
                             if let Some(ed) = opts.edit.as_ref() {
-                                s.muted = !ed.driving || std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--edit-script");
+                                let quiet = std::env::args().any(|a| a == "--no-sound" || a == "--bench" || a == "--edit-script") && crate::envc::var_os("EVOVIEW_SND_WAV").is_none();
+                                (s.muted, s.zones_heard) = (!ed.driving || quiet, ed.listen && !quiet);
+                                if let Some(z) = edit_zones.take() {
+                                    s.set_zones(z, "the map");
+                                }
                             }
                             s.contacts_from(td);
                             s.reflections_from(td);

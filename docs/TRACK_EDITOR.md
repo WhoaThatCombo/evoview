@@ -241,6 +241,23 @@ that moves by itself, put down as it is.
 The builder takes those like any other and leaves `herd` and `walkway` alone;
 the editor drops everything with `of` when it reads a map, and makes it anew.
 
+## Sounds
+
+A `sound` object is one of the game's own sounds at a place: `event`, `radius`
+(m), `volume` (1 = as it is). The list to choose from (`src/edit/sounds.rs`) is
+what the game's own tracks place, with the radius they give it. When a map is
+saved the editor adds what the builder needs to know:
+
+| field | |
+|---|---|
+| `bank` | the bank the event is in: `environment.bank` or `free_roam.bank` |
+| `fade` | true: ZoneSoundData field 24 (use fading) - loud within 0.7 of the radius, gone at it. All of the game's zones of these events have it except the whoosh |
+
+Crowds of 12 people and more and cow herds are heard by themselves: they are
+spread out into a `sound` with `of` as well, unless their `heard` is false.
+In the editor "Listen from here" plays the map's sounds where one looks from; a
+test drive has them too.
+
 ## Road paint and sets
 
 Arrows, zebra crossings, stop and give way lines, parking bays and grid boxes

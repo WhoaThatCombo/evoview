@@ -19,6 +19,8 @@ pub struct Known {
     pub favourites: BTreeSet<String>,
     /// the first steps were done or put away
     pub steps_seen: bool,
+    /// the tour of the window was shown
+    pub tour_seen: bool,
     file: Option<PathBuf>,
 }
 
@@ -34,6 +36,7 @@ impl Known {
         Known {
             favourites: v.get("favourites").and_then(|a| a.as_array()).map_or(BTreeSet::new(), |a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()),
             steps_seen: v.get("steps_seen").and_then(|b| b.as_bool()).unwrap_or(false),
+            tour_seen: v.get("tour_seen").and_then(|b| b.as_bool()).unwrap_or(false),
             file,
         }
     }
@@ -43,10 +46,15 @@ impl Known {
         if let Some(d) = f.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        let v = json!({"favourites": self.favourites, "steps_seen": self.steps_seen});
+        let v = json!({"favourites": self.favourites, "steps_seen": self.steps_seen, "tour_seen": self.tour_seen});
         if let Err(e) = std::fs::write(f, serde_json::to_vec_pretty(&v).unwrap()) {
             eprintln!("edit: {} could not be written: {e}", f.display());
         }
+    }
+
+    /// (without a file there is nobody to remember it for: a script)
+    pub fn tour_due(&self) -> bool {
+        self.file.is_some() && !self.tour_seen
     }
 
     /// The person's own sets of things.

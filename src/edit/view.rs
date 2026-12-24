@@ -136,6 +136,8 @@ pub struct Frame {
     pub lower: bool,
     /// the weather changes: so much rain, at once
     pub rain: Option<f32>,
+    /// the map's sounds, when they are others
+    pub sounds: Option<Vec<crate::soundzone::Zone>>,
 }
 
 struct Gpu {
@@ -151,6 +153,8 @@ pub enum Ask {
     /// sharing the map; a map somebody sent (share.rs)
     Share,
     Coming,
+    /// the first start's tour, which step (tour.rs)
+    Tour(u8),
 }
 
 /// The map brought up to date on a thread: a long road dragged about takes
@@ -209,6 +213,9 @@ pub struct Editor {
     pub auto_line: Option<Arc<super::racing::RaceLine>>,
     pub laps: super::racing::Laps,
     pub seed: u64,
+    /// the map is heard while it is edited; the state it was made from
+    pub listen: bool,
+    heard: Option<super::project::State>,
     /// a wheel or a pad drives: its driver knows the way
     pub by_hand: bool,
     /// seconds driven, and where it began
@@ -289,7 +296,7 @@ impl Editor {
         Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
             d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
-            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, by_hand: false, drove: (0.0, None), share: Default::default(), coming: None, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
+            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, listen: false, heard: None, by_hand: false, drove: (0.0, None), share: Default::default(), coming: None, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
             saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], prof_was: [0.0; 6], through: None,
         }
     }
@@ -345,10 +352,21 @@ impl Editor {
         self.awake = self.awake.max(45);
     }
 
+    /// The sounds of the map, when they changed since they were last asked
+    /// for and somebody hears them.
+    fn sounds(&mut self) -> Option<Vec<crate::soundzone::Zone>> {
+        let still = self.heard.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(&h.objects, &self.c.s.objects));
+        if still || !(self.listen || self.driving) || self.inp.left {
+            return None;
+        }
+        self.heard = Some(self.c.s.clone());
+        Some(super::sounds::zones(&super::figures::for_builder(&self.c.s, &self.c.world)))
+    }
+
     /// Nothing moves and nothing was touched: this frame need not be drawn.
     pub fn idle(&self) -> bool {
         let still = self.script.as_ref().map_or(true, |s| s.rest.is_some_and(|t| t > std::time::Instant::now()));
-        !self.driving && self.awake == 0 && self.picking.is_none() && still && !self.share.busy() && !self.share.then && !self.figs.busy() && self.rain == 0.0 && !self.autosave_due() && !self.pic_wanted() && self.pic.is_none()
+        !self.driving && self.awake == 0 && self.picking.is_none() && still && !self.listen && !self.share.busy() && !self.share.then && !self.figs.busy() && self.rain == 0.0 && !self.autosave_due() && !self.pic_wanted() && self.pic.is_none()
     }
 
     /// A window event; true when it was the editor's.
@@ -474,7 +492,7 @@ impl Editor {
         self.size = size;
         self.awake = self.awake.saturating_sub(1);
         self.fps += (1.0 / dt.max(1e-4) - self.fps) * 0.05;
-        let mut f = Frame { view: None, shadows: false, drive: false, line: None, traffic: None, quit: false, lower: false, rain: std::mem::take(&mut self.rain_due).then_some(self.rain) };
+        let mut f = Frame { view: None, shadows: false, drive: false, line: None, traffic: None, quit: false, lower: false, rain: std::mem::take(&mut self.rain_due).then_some(self.rain), sounds: None };
         if self.t.drag.is_none() {
             self.c.undo.note(&self.c.sel);
         }
@@ -510,6 +528,8 @@ impl Editor {
             f.drive = self.test_step(td);
             if f.drive {
                 f.shadows = true;
+                self.heard = None;
+                f.sounds = self.sounds();
                 let k = self.c.s.meta.get("traffic").and_then(|t| t.get("density")).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
                 let net = self.lanes.take().and_then(|j| j.join().ok());
                 // (a map with neither roads for it nor a track of its own has none)
@@ -650,6 +670,8 @@ impl Editor {
         self.make_ground();
         self.watch_build();
         self.share_step();
+        self.tour_step();
+        f.sounds = self.sounds();
         f.lower = std::mem::take(&mut self.lower);
         if self.cam.moving() || self.starting || self.play.is_some() || self.tv.is_some() || self.build.as_ref().is_some_and(|b| b.busy()) || !self.held.is_empty() || self.inp.left || self.inp.right {
             self.wake();
@@ -1430,6 +1452,8 @@ impl Editor {
                 "aiopt" => self.c.opts.line = w.get(1) != Some(&"0"),
                 "details" => self.ui.build_details = !self.ui.build_details,
                 "check" => self.check_now(),
+                "listen" => self.listen = !self.listen,
+                "tour" => self.ask = Some(Ask::Tour(f(1) as u8)),
                 "share" => self.share(),
                 "sharetrack" => self.share_track(),
                 "packto" => self.share_project(Some(l.split_once(' ').map_or("", |x| x.1.trim()).into())),

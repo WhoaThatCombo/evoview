@@ -552,6 +552,9 @@ impl State {
         // every thing gets an id nobody else has
         // (what a herd or a walking place was spread out into is made anew)
         for mut o in objects.into_iter().filter(|o| !o.x.contains_key("of")) {
+            if o.kind == "sound" {
+                super::sounds::untell(Arc::make_mut(&mut o));
+            }
             // (nor the mesh that was named for the builder)
             if o.kind == "figure" && o.x.contains_key("what") && o.x.contains_key("mesh") {
                 let o = Arc::make_mut(&mut o);
