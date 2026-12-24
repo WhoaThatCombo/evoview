@@ -1779,7 +1779,10 @@ impl TrackMatUniform {
         } else {
             tint
         };
-        u.base = [tint[0].min(2.0), tint[1].min(2.0), tint[2].min(2.0), kind];
+        // (an AC1 material lit well past its neighbours: its tone curve
+        // brings it back under 1)
+        let top = if p("ac1", 0.0) > 0.5 { 8.0 } else { 2.0 };
+        u.base = [tint[0].min(top), tint[1].min(top), tint[2].min(top), kind];
         // the colour's alpha (lift 034e5ce0: the base alpha is Base_Basecolor.w
         // x map.a under Modulation_BaseBaseColor, .w alone without a map):
         // dropped, every untextured glass (Imola's glass.material, the trucks'
@@ -2109,7 +2112,9 @@ impl TrackMatUniform {
                 // terrain have the roughness-normalised Burley term
                 | (((!ac1 && !vehicle && (uber_family(&shader) || shader == "fence" || shader.starts_with("dynamictrack"))) as u32) << 10)
                 // bit 11: takes the track's decals (decals.rs)
-                | (((!ac1 && !vehicle && (uber_family(&shader) || shader.starts_with("dynamictrack"))) as u32) << 11)) as f32,
+                | (((!ac1 && !vehicle && (uber_family(&shader) || shader.starts_with("dynamictrack"))) as u32) << 11)
+                // bit 12 (ac1): the sss row is ac1/material.rs `tone`
+                | ((m.colors.contains_key("ac1Tone") as u32) << 12)) as f32,
         ];
         // Light wrap: Grass / Subsurface have one, the Uber family and Fence
         // one per splat layer, blended by the layers' weights; absent = 0.
@@ -2215,6 +2220,9 @@ impl TrackMatUniform {
                      if foliage { p("Subsurface_HeightShadowFactor", 0.0) } else { 0.0 },
                      if ao { p("Subsurface_AmbientOcclusionIntensity", 0.0) } else { 1.0 },
                      if ao { p("Subsurface_AmbientOcclusionOffset", 0.0) } else { 1.0 }];
+        }
+        if let Some(t) = m.colors.get("ac1Tone") {
+            u.sss = std::array::from_fn(|k| t[k]);
         }
         if foliage && p("ShadowCameraFacing_Enable", 0.0) > 0.5 {
             u.scf = [p("ShadowCameraFacing_Intensity", 0.0).max(0.0), p("ShadowCameraFacing_Max", 0.0).clamp(0.0, 1.0),
@@ -3900,6 +3908,7 @@ impl TrackRender {
         let uploaded = n_get.len();
             (mats, n_splat, uploaded, wrap)
         };
+        let ac1_track = car.materials.iter().any(|m| m.colors.contains_key("ac1Tone"));
         let make_pipes = || {
         // ---- pipelines ----
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -3916,6 +3925,7 @@ impl TrackRender {
                     // TAA resolves the track: its texture LOD bias (taa.rs),
                     // per view from the frame uniform (`lod`)
                     crate::render::prepass_invariant(&crate::taa::with_mip_bias_expr(&src, "lod_bias()"))
+                        .replace("const AC1_TRACK: bool = false;", if ac1_track { "const AC1_TRACK: bool = true;" } else { "const AC1_TRACK: bool = false;" })
                         .replace("MV_DEPTH", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
                         // EVOVIEW_PANO_VIEW=0: every direction of the cloud
                         // panorama refreshed at the in-view rate

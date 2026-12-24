@@ -63,6 +63,33 @@ opponents, held frame:
   start are those of the torque curve's first peak - it fits all six cars
   recorded with a clutch of their own.
 
+### AC1 tracks keep AC1's contrast
+
+`src/ac1/material.rs`, `src/ac1/csp.rs`, `src/ac1/track.rs`, `src/track.wgsl`,
+`src/track.rs`. Every AC1 layout here beside AC1's own picture of it.
+
+- AC1 puts texture x light on the screen nearly as it is stored. We decode the
+  texture to light and send it through the game's steep tone curve: half as
+  bright a surface came out at a third of the tone instead of over half. Roads,
+  hedges, banks and walls were nearly black, asphalt all grain. A texel's light
+  now goes by AC1's tone (track.wgsl, 12th bit of extra.w), its colour as before.
+  This was so for ksTree by its texture's mean; it is all materials now, texel
+  by texel.
+- ksDiffuse is a material's share of the sun and ksAmbient its share of the
+  sky. One number stood for both: tree cards of 0.25 and 0.75 were black
+  silhouettes from their shaded side (autodromo_magione, courtland_al33).
+- Every track stands at one exposure: those with low numbers all over (Ebisu
+  0.13, Montreal 0.2; Kunos 0.3 to 0.4) were that much darker. AC1's automatic
+  exposure makes up for it.
+- A material whose number is far above its neighbours' (Alabama's road and
+  grass, 0.64) is no longer cut off at a white of 1.
+- A track's CSP config sets ksAmbient, ksDiffuse and the like for whole
+  materials: read, as it is by day (Glen Sheil's woods, Irohazaka's trees,
+  Melbourne's grass and roads, the drag strip). A rule for rain gives its
+  value for "off". ⚠ Not a season's, and not where it brings another shader
+  (Miami's asphalt) or names meshes.
+- ⚠ The tone curve as a power of 1.4 to 1.5, off a picture's light at 14:00.
+
 ### You can rev on the grid
 
 `src/race.rs`, `src/rigcar.rs`, `src/trackdrive.rs`.
