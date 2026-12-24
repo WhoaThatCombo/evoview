@@ -71,6 +71,11 @@ package in Windows' file cache (SATA SSD, 0.4 GB/s).
 | Nurburgring | 26.3 -> 16.6 | 12.3 -> 6.5 | - | 5514 -> 3123 | 8301 -> 7751 | 4662 -> 4662 |
 | Eifel free roam | 47.5 -> 29.5 | 29.2 -> 15.7 | - | 7547 -> 6451 | 11579 -> 11170 | 5668 -> 5738 |
 
+The frame rate is as before: Imola uncapped, release builds, 30 s each, four
+runs in turn: 10.5 ms a frame, old and new. (Runs of 8 s read 0.3 ms more: the
+sound is still loading in the first of them, after a shorter load.) Paused:
+33 ms a frame, was 12. The release exe: 21.4 to 19.2 MB.
+
 Where it goes now, and what to keep in mind:
 
 - `EVOVIEW_BOOT_LOG=1` prints the timeline, `--bench` the time of each phase
