@@ -65,6 +65,29 @@ impl Set {
         Some(s)
     }
 
+    /// The same, turned round its middle.
+    fn turned(mut self, deg: f32) -> Set {
+        let turn = |p: Vec3| { let mut q = Object::new("", p, 0.0); q.turn(Vec3::ZERO, deg); q.pos };
+        for o in &mut self.objects {
+            o.pos = turn(o.pos);
+            o.yaw = wrap_deg(o.yaw + deg);
+            o.edit_points(|_, p| *p = turn(*p));
+            if let Some(l) = o.v("look") {
+                o.set("look", vec(turn(l)));
+            }
+            if let Some(Value::Array(a)) = o.x.get_mut("spots") {
+                for s in a.iter_mut().filter_map(|s| s.as_array_mut()) {
+                    if let Some(y) = s.get(3).and_then(|y| y.as_f64()) {
+                        s[3] = super::project::num(wrap_deg(y as f32 + deg));
+                    }
+                }
+            }
+        }
+        self.roads.iter_mut().flat_map(|r| r.nodes.iter_mut()).for_each(|n| n.pos = turn(n.pos));
+        self.junctions.iter_mut().for_each(|j| j.pos = turn(j.pos));
+        self
+    }
+
     /// From its middle to its farthest thing.
     pub fn reach(&self) -> f32 {
         self.objects.iter().flat_map(|o| std::iter::once(o.pos).chain(o.points())).chain(self.roads.iter().flat_map(|r| r.nodes.iter().map(|n| n.pos))).map(|p| flat(p, Vec3::ZERO)).fold(2.0, f32::max)
@@ -191,17 +214,24 @@ impl Core {
         s
     }
 
+    /// What is picked as a set for keeps: its front is the side to the road.
+    pub fn keep(&self, name: &str) -> Set {
+        let s = self.take_set(name);
+        let mid = self.middle().unwrap_or(Vec3::ZERO);
+        let near = s.roads.is_empty() && self.world.along(mid, s.reach() + 30.0).is_some();
+        if !near { return s }
+        let yaw = self.set_at(&s, mid, None, 0.0).1;
+        s.turned(-yaw)
+    }
+
     /// Puts a set down with its middle at `at`, turned to `yaw`. One step;
     /// what came is picked.
     pub fn put_set(&mut self, set: &Set, at: Vec3, yaw: f32, name: &str) -> Vec<String> {
         if set.is_empty() {
             return Vec::new();
         }
-        let turn = |p: Vec3| {
-            let mut q = Object::new("", p, 0.0);
-            q.turn(Vec3::ZERO, yaw);
-            q.pos + Vec3::new(at.x, 0.0, at.z)
-        };
+        let set = &set.clone().turned(yaw);
+        let turn = |p: Vec3| p + Vec3::new(at.x, 0.0, at.z);
         let mut new: HashMap<String, String> = HashMap::new();
         let mut ids = Vec::new();
         for r in &set.roads {
@@ -231,17 +261,9 @@ impl Core {
             let w = &self.world;
             let on = |p: Vec3| { let q = turn(p); let y = w.probe(q.x, q.z, at.y + 40.0).map_or(at.y, |h| h.p.y); Vec3::new(q.x, y + p.y, q.z) };
             o.pos = on(o.pos);
-            o.yaw = wrap_deg(o.yaw + yaw);
             o.edit_points(|_, p| *p = on(*p));
             if let Some(l) = o.v("look") {
                 o.set("look", vec(on(l)));
-            }
-            if let Some(Value::Array(a)) = o.x.get_mut("spots") {
-                for s in a.iter_mut().filter_map(|s| s.as_array_mut()) {
-                    if let Some(y) = s.get(3).and_then(|y| y.as_f64()) {
-                        s[3] = super::project::num(wrap_deg(y as f32 + yaw));
-                    }
-                }
             }
             if o.s("asset").starts_with("mark_") {
                 let n = self.world.probe(o.pos.x, o.pos.z, o.pos.y + 1.0).map_or(Vec3::Y, |h| h.n);
@@ -446,6 +468,15 @@ mod tests {
         assert!(j.ends.iter().all(|e| b.s.road(&e.0).is_some()) && ids.contains(&j.ends[0].0));
         run_all(&mut b, "undo").unwrap();
         assert_eq!(b.s.to_json(), before);
+        // one for keeps: a house that looks at its road looks at the next one
+        run_all(&mut a, "delete\nroad two_lane 0 -200 0 200\nopt asset house_a").unwrap();
+        let p = a.world.drop(Vec3::new(20.0, 50.0, 0.0));
+        let id = a.place("prop", p, Some(-90.0), 0.0)[0].clone();
+        let p = a.world.drop(Vec3::new(24.0, 50.0, 14.0));
+        let id2 = a.place("prop", p, Some(-90.0), 0.0)[0].clone();
+        a.sel = vec![Sel::Object(id), Sel::Object(id2)];
+        let k = a.keep("two");
+        assert!(k.objects.iter().all(|o| o.yaw.abs() < 1.0), "{:?}", k.objects.iter().map(|o| o.yaw).collect::<Vec<_>>());
         assert!(Set::from_json(&json!({"format": "else"})).is_none());
         for c in [&a, &b] {
             std::fs::remove_dir_all(&c.dir).unwrap();

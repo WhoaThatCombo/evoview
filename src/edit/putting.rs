@@ -407,7 +407,7 @@ impl Editor {
         if name.is_empty() {
             return;
         }
-        let mut set = self.c.take_set(name);
+        let mut set = self.c.keep(name);
         if set.is_empty() {
             return self.c.warn("Pick the things that belong together first");
         }
