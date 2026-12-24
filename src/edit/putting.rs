@@ -327,7 +327,8 @@ impl Editor {
         v.look += (aim - v.look) * (1.0 - (-dt * 14.0).exp());
         self.cam.look_at(o.pos, v.look);
         self.cam.fov = v.fov.to_radians().clamp(0.03, 1.6);
-        // the car it films
+        // the car it films, with its shadow under it
+        self.shadows = true;
         self.t.ghosts.push((Body::Car, super::library::place(p, yaw_of(way), 0.0, 0.0, 1.0), [0.75, 0.05, 0.04, 0.9]));
         self.tv_said = format!("{}   {}   {:.0} km/h", kinds::label(&o, &self.c.lib), racing::clock(v.t.rem_euclid(l.time.max(1.0))), kmh * 3.6);
         self.tv = Some(v);

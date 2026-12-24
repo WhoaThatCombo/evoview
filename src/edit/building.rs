@@ -258,6 +258,10 @@ impl Editor {
                 (if b.ok == Some(true) { "Built" } else { "Building" }, made, match b.ok { None => 1, Some(true) => 2, Some(false) => 3 }),
                 (if b.link.is_some() { "In the game" } else { "Finished track" }, into, match (&b.handed, b.ok) { (Some(Err(_)), _) => 3, (Some(_), _) => 2, (None, Some(true)) => if b.handing.is_some() { 1 } else { 2 }, _ => 0 }),
             ];
+            let steps = steps.into_iter().chain(b.started.as_ref().map(|a| match a {
+                Ok(a) => ("EVO", if a.message.is_empty() { "starts with your track".to_string() } else { a.message.clone() }, 2),
+                Err(e) => ("EVO", e.clone(), 3),
+            })).collect::<Vec<_>>();
             let mut y = top;
             for (name, what, state) in &steps {
                 let (icon, c) = match state { 0 => ('\u{EA3A}', t::dim2(1.0)), 1 => ('\u{E72A}', t::accent(1.0)), 2 => ('\u{E73E}', t::ok(1.0)), _ => ('\u{E711}', t::red(1.0)) };

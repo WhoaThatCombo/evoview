@@ -226,7 +226,7 @@ pub struct Editor {
     since: u32,
     /// frames still to draw: what is on the screen is settled after them
     awake: u32,
-    shadows: bool,
+    pub shadows: bool,
     quit: bool,
     saved_at: std::time::Instant,
     autosaved: super::project::State,
