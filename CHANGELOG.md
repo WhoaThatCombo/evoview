@@ -2,6 +2,13 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Drive a mod car without installing it
+
+`src/pkg.rs`.
+
+EVOVIEW_MOD_PKG=<file.kspkg> lays a car's package over the game's, read where it
+is: `--drive-car <its id>` then finds it, its AI data too.
+
 ### One-sided scenery is culled by the graphics card
 
 `src/track.rs`, `src/cull.rs`.
