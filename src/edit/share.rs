@@ -107,7 +107,7 @@ impl Editor {
         let (link, busy) = (Link::from_env().is_some(), self.share.busy());
         let mut y = r[1] + 58.0 * s;
         let rows = [
-            ("The track, to drive", if link { "One .acemod file. Whoever has ACECM installs it with a double click and drives." } else { "One .acemod file, made by ACECM: start the editor from there." }, if self.built_as_it_is() { "Pack the track" } else { "Build and pack" }, link),
+            ("The track, to drive", if link { "One .acemod file. Whoever has ACECM drops it on ACECM's window and drives." } else { "One .acemod file, made by ACECM: start the editor from there." }, if self.built_as_it_is() { "Pack the track" } else { "Build and pack" }, link),
             ("The project, to change", "One .acemap file for this editor: your map with your own shapes. Nothing of the game's files and no folder names of your PC are in it.", "Pack the project", true),
         ];
         let mut go = None;

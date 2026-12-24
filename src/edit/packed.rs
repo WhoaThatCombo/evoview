@@ -326,6 +326,11 @@ pub fn look(file: &Path) -> Result<Head, String> {
 /// Makes a project of it in `into`; the same file again: the one it made
 /// before. Returns the project's folder.
 pub fn open(file: &Path, into: &Path) -> Result<PathBuf, String> {
+    // (ACECM says where the game's own-made tracks are)
+    open_beside(file, into, crate::envc::var_os("EVOVIEW_MAP_TRACKS").map(PathBuf::from).as_deref())
+}
+
+fn open_beside(file: &Path, into: &Path, tracks: Option<&Path>) -> Result<PathBuf, String> {
     let b = whole(file)?;
     let l = list(&b)?;
     let mut v = map_of(&b, &l)?;
@@ -333,19 +338,18 @@ pub fn open(file: &Path, into: &Path) -> Result<PathBuf, String> {
     let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("map").chars().take(60).collect::<String>();
     let id = project::clean_id(&name);
     std::fs::create_dir_all(into).map_err(|e| format!("could not make {}: {e}", into.display()))?;
-    let mut n = 1;
-    let (id, dir) = loop {
-        let q = if n == 1 { id.clone() } else { format!("{id}_{n}") };
-        let d = into.join(&q);
-        if !d.exists() {
-            break (q, d);
-        }
-        let same = std::fs::read(d.join("map.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|m| m.get("packed").and_then(|p| p.as_str()) == Some(&mark));
-        if same {
+    // the maps that are here: a folder's name says nothing about the id
+    let mut used = Vec::new();
+    for d in std::fs::read_dir(into).into_iter().flatten().flatten().map(|e| e.path()) {
+        let Some(m) = std::fs::read(d.join("map.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+        if m.get("packed").and_then(|p| p.as_str()) == Some(&mark) {
             return Ok(d);
         }
-        n += 1;
-    };
+        used.extend(m.get("id").and_then(|i| i.as_str()).map(String::from));
+    }
+    let free = |q: &String| !used.contains(q) && !into.join(q).exists() && !tracks.is_some_and(|t| t.join(q).exists());
+    let id = std::iter::once(id.clone()).chain((2..).map(|n| format!("{id}_{n}"))).find(free).unwrap_or(id);
+    let dir = into.join(&id);
     // (its id is the game's name for it: one nobody here has)
     v["id"] = json!(id);
     v["packed"] = json!(mark);
@@ -444,6 +448,14 @@ mod tests {
         c.s.set_meta("author", json!("me"));
         std::fs::write(&f, pack(&c).unwrap().0).unwrap();
         assert!(open(&f, &d.join("maps")).unwrap().ends_with("mine_yours_2"));
+        // a map with that id in a folder of another name, and a track in the game
+        let into = d.join("named");
+        std::fs::create_dir_all(into.join("Mine & yours")).unwrap();
+        std::fs::write(into.join("Mine & yours").join("map.json"), r#"{"id": "mine_yours"}"#).unwrap();
+        std::fs::create_dir_all(d.join("tracks").join("mine_yours_2")).unwrap();
+        let q = open_beside(&f, &into, Some(&d.join("tracks"))).unwrap();
+        assert!(q.ends_with("mine_yours_3") && project::load(&q).unwrap().meta_str("id") == "mine_yours_3");
+        assert_eq!(open_beside(&f, &into, Some(&d.join("tracks"))).unwrap(), q);
         std::fs::remove_dir_all(&c.dir).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
     }
