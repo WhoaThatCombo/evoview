@@ -679,7 +679,7 @@ impl Fit {
 
     /// The distance between two points of the ground.
     pub fn cell(&self) -> f32 {
-        [1.0f32, 2.0, 4.0, 8.0, 16.0].into_iter().find(|c| self.side / c <= 1024.0 + 1.0).unwrap_or(16.0)
+        [1.0f32, 2.0, 4.0, 8.0, 16.0].into_iter().find(|c| self.side / c <= if *c < 2.0 { 1025.0 } else { 1290.0 }).unwrap_or(16.0)
     }
 }
 

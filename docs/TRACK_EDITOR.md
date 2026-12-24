@@ -170,3 +170,14 @@ land is best brought in first: roads are then laid over it, no steeper than 15 %
 as high as each other where they meet, and bridges over what they cross.
 The project folder also gets `preview.png` (640 x 360) after a save.
 
+## Testing and checking
+
+- Test (F5) drives the map as it is, with the traffic it will have: the lanes
+  come from the builder's own rules (`src/edit/lanes/traffic.rs` is its
+  `src/map/traffic.rs`; take it over again when that changes), the cars from
+  evoview's traffic. `EVOVIEW_TRAFFIC=0` starts without (and a little faster).
+- "Check my map" lists what would not work once built, each line with a jump to
+  the place. Build shows it first when something is wrong.
+- What the editor remembers of a person (favourite things, that the first steps
+  were seen) is in `%APPDATA%\evoview\editor.json`.
+

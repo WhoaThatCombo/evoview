@@ -366,7 +366,7 @@ impl Editor {
             g.line(&format!("{:.0} m along, {:.1} m high, {up:+.0} %", c.len * k as f32 / cols as f32, at[k].0.y), [q[0], r[1] + r[3] - 19.0 * s, q[2], 16.0 * s], 11.0, Weight::Regular, t::label(1.0));
             self.mark = Some(at[k].0);
         } else if self.lift.is_none() {
-            g.line("Drag a point up or down. Green is the land.", [q[0], r[1] + r[3] - 19.0 * s, q[2], 16.0 * s], 11.0, Weight::Regular, t::dim(1.0));
+            g.line("Drag a point up or down (Shift: finer). Green is the land.", [q[0], r[1] + r[3] - 19.0 * s, q[2], 16.0 * s], 11.0, Weight::Regular, t::dim(1.0));
         }
         let over = g.over(r);
         if let (true, Some((n, m, y))) = (g.i.click && self.lift.is_none(), hot) {
@@ -375,7 +375,8 @@ impl Editor {
             self.c.sel = vec![Sel::Node(id.clone(), n)];
         }
         if let Some(l) = self.lift.clone() {
-            let v = ((l.y + (l.mouse - g.i.m[1]) * l.view.0) * 20.0).round() / 20.0;
+            // (Shift: ten times finer)
+            let v = ((l.y + (l.mouse - g.i.m[1]) * l.view.0 * if g.i.shift { 0.1 } else { 1.0 }) * 20.0).round() / 20.0;
             g.line(&format!("{v:.2} m high"), [q[0], r[1] + r[3] - 19.0 * s, q[2], 16.0 * s], 11.5, Weight::Semibold, t::fg(1.0));
             let was = r0.nodes.get(l.node).map_or(v, |n| n.pos.y);
             if (was - v).abs() > 1e-4 && (l.mouse - g.i.m[1]).abs() > 1.0 {

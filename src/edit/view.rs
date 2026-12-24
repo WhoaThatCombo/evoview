@@ -322,7 +322,7 @@ impl Editor {
     /// Nothing moves and nothing was touched: this frame need not be drawn.
     pub fn idle(&self) -> bool {
         let still = self.script.as_ref().map_or(true, |s| s.rest.is_some_and(|t| t > std::time::Instant::now()));
-        !self.driving && self.awake == 0 && self.picking.is_none() && still && !self.autosave_due() && !self.pic_due && self.pic.is_none()
+        !self.driving && self.awake == 0 && self.picking.is_none() && still && !self.autosave_due() && !self.pic_wanted() && self.pic.is_none()
     }
 
     /// A window event; true when it was the editor's.
@@ -633,7 +633,9 @@ impl Editor {
                 if on && self.pic.is_none() {
                     t = [1.6, 0.75, 0.15, t[3].max(0.55)];
                 } else if hot == Some(o.id.as_str()) {
-                    t = [t[0] * 1.5 + 0.15, t[1] * 1.5 + 0.15, t[2] * 1.5 + 0.15, t[3].max(0.3)];
+                    // (a whole wood lit up is too much)
+                    let k = if matches!(o.kind.as_str(), "scatter" | "crowd") { 0.08 } else { 0.3 };
+                    t = [t[0] * 1.5 + 0.15, t[1] * 1.5 + 0.15, t[2] * 1.5 + 0.15, t[3].max(k)];
                 }
                 out.push((i.body, i.at, t));
             }
@@ -937,14 +939,19 @@ impl Editor {
 
     // ---------------------------------------------------- the map's picture --
 
+    /// Now is a good moment for it.
+    fn pic_wanted(&self) -> bool {
+        let calm = !self.scripted() && self.awake == 0 && self.ask.is_none() && self.bring.is_none() && self.keep.typing.is_none() && self.c.tool == super::Tool::Select && self.ahead.is_none();
+        self.pic_due && (calm || self.leaving) && !self.driving
+    }
+
     /// preview.png of the project, for ACECM's page: a good view of the map
     /// with nothing of the editor in it. Drawn into a texture nobody sees, in
     /// a moment nothing is touched. True while it is being made.
     fn picture_step(&mut self, f: &mut Frame) -> bool {
         const TAKE: u32 = 8;
-        let calm = !self.scripted() && self.awake == 0 && self.ask.is_none() && self.bring.is_none() && self.keep.typing.is_none() && self.c.tool == super::Tool::Select && self.ahead.is_none();
         if self.pic.is_none() {
-            if !self.pic_due || !(calm || self.leaving) || self.driving {
+            if !self.pic_wanted() {
                 return false;
             }
             self.pic = Some(0);
@@ -1521,6 +1528,10 @@ impl Editor {
                 px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
             }
             crate::shot::write_png(&p, w, h, &px);
+            if let Some(s) = self.script.as_mut() {
+                // (writing the picture is not a slow frame)
+                s.clock = std::time::Instant::now();
+            }
         }
     }
 }

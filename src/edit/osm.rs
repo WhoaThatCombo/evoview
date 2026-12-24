@@ -677,7 +677,7 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
     };
     // ---- houses
     if take.houses {
-        let homes: Vec<&std::sync::Arc<super::library::Asset>> = ["house_a", "house_b", "house_c", "shed", "barn", "shop", "tower_block", "warehouse"].iter().filter_map(|i| lib.assets.iter().find(|a| a.id == *i)).collect();
+        let homes: Vec<&std::sync::Arc<super::library::Asset>> = ["house_a", "house_b", "house_c", "house_d", "house_e", "house_f", "house_g", "house_h", "house_i", "shed", "garage_small", "barn", "stable", "shop", "bakery", "inn", "church", "tower_block", "warehouse"].iter().filter_map(|i| lib.assets.iter().find(|a| a.id == *i)).collect();
         let mut found: Vec<(f32, Object)> = Vec::new();
         for w in o.ways.values().filter(|w| w.tags.contains_key("building") && w.tag("building") != "no") {
             let p: Vec<Vec2> = w.nodes.iter().filter_map(|n| at.get(n)).copied().collect();
@@ -698,8 +698,10 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
                 let mut off = (long / (l * k)).ln().abs() + (short / (s * k)).ln().abs();
                 off += high.map_or(if a.hi.y > 20.0 { 1.5 } else { 0.0 }, |h| (h / (a.hi.y * k)).ln().abs() * 0.7);
                 off += match (kind, a.id.as_str()) {
-                    ("garage" | "garages" | "shed" | "hut" | "roof", "shed") | ("barn" | "farm_auxiliary" | "stable", "barn") | ("industrial" | "warehouse" | "commercial", "warehouse") | ("retail" | "supermarket", "shop") => -0.5,
-                    ("house" | "detached" | "residential" | "yes", "shop" | "warehouse") if long < 25.0 => 0.6,
+                    ("church" | "chapel" | "cathedral", "church") => -3.0,
+                    (_, "church") => 5.0,
+                    ("garage" | "garages", "garage_small") | ("hotel" | "pub", "inn") | ("shed" | "hut" | "roof" | "garage", "shed") | ("stable", "stable") | ("barn" | "farm_auxiliary", "barn") | ("industrial" | "warehouse" | "commercial", "warehouse") | ("retail" | "supermarket", "shop") => -0.5,
+                    ("house" | "detached" | "residential" | "yes", "shop" | "warehouse" | "bakery" | "stable" | "barn" | "inn") if long < 25.0 => 0.6,
                     _ => 0.0,
                 };
                 (off, a, k, sx >= sz)
@@ -713,6 +715,12 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
             let front = if pick.3 { along.perp() } else { along };
             let front = if front.dot(to) < 0.0 { -front } else { front };
             let _ = long_way;
+            // (the shape can be deeper than the house was, or a corner nearer)
+            let u = to.normalize_or_zero();
+            let deep = (front.dot(u).abs() * (pick.1.hi.z - pick.1.lo.z) + front.perp().dot(u).abs() * (pick.1.hi.x - pick.1.lo.x)) * 0.5 * pick.2;
+            if edge < deep + 0.8 {
+                continue;
+            }
             let mut b = Object::new("prop", Vec3::new(mid.x, 0.0, mid.y), (yaw_of(Vec3::new(front.x, 0.0, front.y)) * 10.0).round() / 10.0);
             b.set("asset", json!(pick.1.id));
             b.set("solid", json!(true));
@@ -792,8 +800,8 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
         }
         if take.woods && wood(t) {
             let g = |k: &str| t.get(k).map_or("", |s| s.as_str());
-            let mut kinds = if g("natural") == "scrub" { have(&["bush", "hedge"]) } else if g("leaf_type") == "needleleaved" { have(&["tree_spruce", "tree_pine"]) }
-                else if g("leaf_type") == "broadleaved" { have(&["tree_oak", "tree_beech", "tree_birch", "bush"]) } else { have(&["tree_oak", "tree_beech", "tree_spruce", "tree_birch"]) };
+            let mut kinds = if g("natural") == "scrub" { have(&["bush", "bush_big"]) } else if g("leaf_type") == "needleleaved" { have(&["tree_spruce", "tree_pine"]) }
+                else if g("leaf_type") == "broadleaved" { have(&["tree_oak", "tree_beech", "tree_small", "bush_big"]) } else { have(&["tree_oak", "tree_beech", "tree_spruce", "tree_small"]) };
             if kinds.is_empty() {
                 kinds = lib.assets.iter().filter(|a| a.wild && a.group == "Plants").take(3).map(|a| a.id.clone()).collect();
             }

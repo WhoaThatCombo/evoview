@@ -898,6 +898,59 @@ mod tests {
     }
 
     #[test]
+    fn no_grass_comes_through_the_roads() {
+        let c = LatLon { lat: 50.33, lon: 6.94 };
+        let d = project::tmp("poke");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("hills.tif"), land_file(c)).unwrap();
+        let mut m = templates::make("empty", d.join("map"), "m", "m").unwrap();
+        run_all(&mut m, &format!("land {} side 2560 times 1.6 smooth 0", d.join("hills.tif").display())).unwrap();
+        // crooked streets over the hills, all joined
+        for k in 0..4 {
+            let at = |i: usize| (i as f32 * 130.0 - 260.0, k as f32 * 130.0 - 200.0 + ((i * 7 + k * 5) % 5) as f32 * 11.0);
+            let line = |f: &dyn Fn(usize) -> (f32, f32)| (0..5).map(|i| { let p = f(i); format!("{} {}", p.0, p.1) }).collect::<Vec<_>>().join(" ");
+            run_all(&mut m, &format!("road city {}\nroad two_lane {}", line(&at), line(&|i| { let p = at(i); (p.1 + 7.0, p.0 + 3.0) }))).unwrap();
+        }
+        for i in 1..=8 {
+            let _ = m.join_crossings(&format!("r{i}"));
+        }
+        let ids: HashSet<String> = m.s.roads.iter().map(|r| r.id.clone()).collect();
+        m.lay_roads(&ids);
+        assert!(m.s.junctions.len() >= 10, "{}", m.s.junctions.len());
+        let (all, bad) = pokes(&m);
+        assert!(bad.len() * 2000 < all, "{} of {all}: {:?}", bad.len(), &bad[..bad.len().min(6)]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    #[ignore = "where the ground comes through the roads of EVOVIEW_POKE=<project folder>"]
+    fn grass_on_roads_of() {
+        let d = PathBuf::from(std::env::var("EVOVIEW_POKE").unwrap());
+        let m = super::super::Core::new(d.clone(), project::load(&d).unwrap());
+        let (all, bad) = pokes(&m);
+        println!("{} of {all}", bad.len());
+        bad.iter().take(20).for_each(|b| println!("{} at {:.1}: {:.2} m, {:?}", m.s.roads[b.0].name, b.1, b.2, m.s.roads[b.0].id));
+    }
+
+    /// Places on roads where the ground is over them: road, place, how much.
+    fn pokes(m: &super::super::Core) -> (usize, Vec<(usize, Vec3, f32)>) {
+        let (mut all, mut bad) = (0, Vec::new());
+        for (i, c) in m.world.curves.iter().enumerate() {
+            for s in c.s.iter() {
+                for k in -6..=6 {
+                    let p = s.at(k as f32 / 6.0 * (s.width * 0.5 - 0.15), 0.0);
+                    all += 1;
+                    if let Some(h) = m.world.probe(p.x, p.z, p.y + 5.0).filter(|h| matches!(h.on, super::super::world::On::Ground(_))) {
+                        bad.push((i, p, h.p.y - p.y));
+                    }
+                }
+            }
+        }
+        bad.sort_by(|a, b| b.2.total_cmp(&a.2));
+        (all, bad)
+    }
+
+    #[test]
     #[ignore = "writes the files the pictures are taken with: EVOVIEW_BRING_FILES=<folder>"]
     fn write_test_files() {
         let d = PathBuf::from(std::env::var("EVOVIEW_BRING_FILES").unwrap());

@@ -64,11 +64,14 @@ pub enum Key {
 }
 
 struct BodyMesh {
-    v: wgpu::Buffer,
-    i: wgpu::Buffer,
-    n: u32,
+    /// as it is, and with less in it for farther away
+    lods: Vec<(wgpu::Buffer, wgpu::Buffer, u32)>,
     radius: f32,
 }
+
+/// From which share of half the picture's height down a shape is drawn with
+/// less in it.
+const FAR: [f32; 2] = [0.13, 0.035];
 
 pub struct Scene {
     pipes: [wgpu::RenderPipeline; 2],
@@ -83,6 +86,11 @@ pub struct Scene {
     /// per tile: itself and the points beside it, as it was last made
     rims: HashMap<usize, (usize, u64)>,
     far: Option<Far>,
+    /// tiles made but not yet sent: what they are made of, the mesh
+    late: HashMap<usize, (usize, Mesh)>,
+    /// what the chunks were made of, kept: they are told apart by where they
+    /// lie in memory, and that must not be given to something new meanwhile
+    held: (Option<Arc<Vec<Arc<super::terrain::Tile>>>>, Vec<Arc<Mesh>>, Vec<Arc<Mesh>>),
     bodies: HashMap<Body, BodyMesh>,
     /// everything standing on the map: where, how large, its colour
     pub items: Vec<(Body, Mat4, [f32; 4])>,
@@ -176,7 +184,7 @@ impl Scene {
         let s = Scene {
             pipes: [pipe(crate::ssr::active()), pipe(false)], shadow, group,
             one: buf(device, "edit one", bytemuck::bytes_of(&Inst::of(&Mat4::IDENTITY, [0.0; 4])), BufferUsages::VERTEX),
-            inst, queue: None, lod_ix, chunks: HashMap::new(), rims: HashMap::new(), far: None, bodies: HashMap::new(), items: Vec::new(), vp: Mat4::IDENTITY, eye: Vec3::ZERO, drawn: (0, 0),
+            inst, queue: None, lod_ix, chunks: HashMap::new(), rims: HashMap::new(), far: None, late: HashMap::new(), held: Default::default(), bodies: HashMap::new(), items: Vec::new(), vp: Mat4::IDENTITY, eye: Vec3::ZERO, drawn: (0, 0),
             lamp_bufs: None, own_lamps: Vec::new(), lamp_list: Vec::new(), lamp_head: Default::default(),
         };
         *SCENE.lock().unwrap() = Some(s);
@@ -213,11 +221,16 @@ impl Scene {
 
     pub fn body(&mut self, device: &wgpu::Device, b: Body, m: &Mesh) {
         let (lo, hi) = m.bounds();
-        self.bodies.insert(b, BodyMesh {
-            v: buf(device, "edit body", bytemuck::cast_slice(&m.v), wgpu::BufferUsages::VERTEX),
-            i: buf(device, "edit body", bytemuck::cast_slice(&m.i), wgpu::BufferUsages::INDEX),
-            n: m.i.len() as u32, radius: lo.abs().max(hi.abs()).length(),
-        });
+        let up = |m: &Mesh| (buf(device, "edit body", bytemuck::cast_slice(&m.v), wgpu::BufferUsages::VERTEX), buf(device, "edit body", bytemuck::cast_slice(&m.i), wgpu::BufferUsages::INDEX), m.i.len() as u32);
+        let mut lods = vec![up(m)];
+        for cells in [9.0, 5.0] {
+            let c = m.coarse(cells);
+            let last = lods[lods.len() - 1].2;
+            if m.i.len() > 300 && !c.i.is_empty() && (c.i.len() as u32) < last * 3 / 4 {
+                lods.push(up(&c));
+            }
+        }
+        self.bodies.insert(b, BodyMesh { lods, radius: lo.abs().max(hi.abs()).length() });
     }
 
     fn mesh_chunk(&mut self, device: &wgpu::Device, k: Key, from: usize, m: &Mesh) -> bool {
@@ -274,6 +287,9 @@ impl Scene {
                 any |= self.mesh_chunk(device, Key::Beyond, from, &far.mesh(g, sea));
                 self.far = Some(far);
             }
+            // what was put off last time, if it still is what is wanted
+            let mut late = std::mem::take(&mut self.late);
+            let calm = !ahead.is_empty() || !late.is_empty();
             let mut todo: Vec<(usize, usize, usize)> = Vec::new();
             for tz in 0..g.tz {
                 for tx in 0..g.tx {
@@ -296,6 +312,12 @@ impl Scene {
                     todo.push((tx, tz, from));
                 }
             }
+            for (tx, tz, from) in &todo {
+                let i = tz * g.tx + tx;
+                if let Some((_, m)) = late.remove(&i).filter(|l| l.0 == *from && !ahead.contains_key(&i)) {
+                    ahead.insert(i, m);
+                }
+            }
             // (several at once: a wide brush changes a dozen a frame)
             let want: Vec<(usize, usize)> = todo.iter().filter(|t| !ahead.contains_key(&(t.1 * g.tx + t.0))).map(|t| (t.0, t.1)).collect();
             if want.len() > 2 {
@@ -307,9 +329,16 @@ impl Scene {
                 ahead.extend(made);
             }
             {
-                for (tx, tz, from) in todo {
+                for (n, (tx, tz, from)) in todo.into_iter().enumerate() {
                     let k = Key::Tile(tz * g.tx + tx);
                     let m = ahead.remove(&(tz * g.tx + tx)).unwrap_or_else(|| tile_mesh(g, tx, tz));
+                    if calm && n >= 14 && self.chunks.contains_key(&k) {
+                        // enough to send for one frame: the rest in the next
+                        self.rims.remove(&(tz * g.tx + tx));
+                        self.late.insert(tz * g.tx + tx, (from, m));
+                        any = true;
+                        continue;
+                    }
                     let (lo, hi) = m.bounds();
                     // (a tile is always as long: a brush writes into the one there)
                     if let (Some(c), Some(q)) = (self.chunks.get_mut(&k).filter(|c| c.i.is_none()), self.queue.as_ref()) {
@@ -321,6 +350,9 @@ impl Scene {
                     any = true;
                 }
             }
+        }
+        if any {
+            self.held = (w.ground.as_ref().map(|g| g.tiles.clone()), w.meshes.clone(), w.junction_meshes.clone());
         }
         any
     }
@@ -371,7 +403,7 @@ impl Scene {
             tris += n as u64 / 3;
         }
         // the shapes, one kind after the other
-        let mut by: std::collections::BTreeMap<Body, Vec<Inst>> = Default::default();
+        let mut by: std::collections::BTreeMap<(Body, usize), Vec<Inst>> = Default::default();
         let focal = self.vp.row(1).truncate().length();
         let mut n = 0;
         for (b, m, t) in &self.items {
@@ -383,7 +415,9 @@ impl Scene {
             if n >= MAX_INST || (view == 0 && (r * focal < d * 0.0016 || !sphere_seen(&self.vp, p, r))) || (view > 0 && (d - r > reach || r < reach * 0.0015)) {
                 continue;
             }
-            by.entry(*b).or_default().push(Inst::of(m, *t));
+            let share = r * focal / d.max(0.1);
+            let l = FAR.iter().filter(|f| share < **f).count() + (view > 1) as usize;
+            by.entry((*b, l.min(mesh.lods.len() - 1))).or_default().push(Inst::of(m, *t));
             n += 1;
         }
         let mut all: Vec<Inst> = Vec::with_capacity(n);
@@ -397,12 +431,12 @@ impl Scene {
             pass.set_vertex_buffer(1, self.inst[view].slice(..));
         }
         for (b, at, n) in runs {
-            let m = &self.bodies[&b];
-            pass.set_vertex_buffer(0, m.v.slice(..));
-            pass.set_index_buffer(m.i.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..m.n, 0, at..at + n);
+            let (v, i, len) = &self.bodies[&b.0].lods[b.1];
+            pass.set_vertex_buffer(0, v.slice(..));
+            pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..*len, 0, at..at + n);
             draws += 1;
-            tris += m.n as u64 / 3 * n as u64;
+            tris += *len as u64 / 3 * n as u64;
         }
         if view == 0 {
             self.drawn = (draws, tris);
