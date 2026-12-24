@@ -6717,7 +6717,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             pause.draw(&mut hud, aspect);
                         }
                         let hud_n = hud.upload(&device, &queue);
-                        let frame = match bench_rt.as_ref() {
+                        // (a map's picture for its page: into a texture of its own)
+                        let unseen = opts.edit.as_mut().and_then(|ed| ed.picture_target(&device, config.width, config.height, config.format));
+                        let unseen = unseen.as_deref();
+                        let frame = match unseen.or(bench_rt.as_ref()) {
                             Some(_) => None,
                             None => match surface.get_current_texture() {
                                 Ok(f) => Some(f),
@@ -6732,7 +6735,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 }
                             },
                         };
-                        let target = match (frame.as_ref(), bench_rt.as_ref()) {
+                        let target = match (frame.as_ref(), unseen.or(bench_rt.as_ref())) {
                             (Some(f), _) => &f.texture,
                             (None, Some(t)) => t,
                             (None, None) => unreachable!(),

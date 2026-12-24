@@ -105,7 +105,7 @@ impl Editor {
         }
         let inp = self.inp.clone();
         let mut acts = Vec::new();
-        let mut g = Gui { h: hud, i: &inp, k: &mut keep, s, w, hh: h, dt, panels: Vec::new(), blocked: self.ask.is_some() || self.ui.help };
+        let mut g = Gui { h: hud, i: &inp, k: &mut keep, s, w, hh: h, dt, panels: Vec::new(), blocked: self.ask.is_some() || self.ui.help || self.bring.is_some() };
         // while the camera is turned or something dragged the panels sleep
         if matches!(self.t.drag, Some(_)) {
             g.blocked = true;
@@ -128,18 +128,20 @@ impl Editor {
         }
         // the message of the moment
         if let Some((m, bad)) = self.c.said.take() {
+            self.toast = (if bad { 6.0 } else { 3.2 } as f32).max(m.len() as f32 * 0.055);
             self.ui.said = Some((m, bad));
-            self.toast = if bad { 6.0 } else { 3.2 };
         }
         if self.toast > 0.0 {
             self.toast -= dt;
             if let Some((m, bad)) = self.ui.said.clone() {
                 let a = (self.toast * 3.0).min(1.0);
-                let tw = g.text_w(&m, 13.5, Weight::Semibold);
+                // (a long one in smaller letters)
+                let px = (13.5 * w * 0.8 / g.text_w(&m, 13.5, Weight::Semibold).max(1.0)).clamp(9.0, 13.5);
+                let tw = g.text_w(&m, px, Weight::Semibold);
                 let r = [(w - tw) * 0.5 - 16.0 * s, h - 84.0 * s, tw + 32.0 * s, 34.0 * s];
                 let bg = if bad { t::hex(0x8f2a22, 0.96 * a) } else { t::hex(0x2a303b, 0.96 * a) };
                 g.round(r, 8.0, bg);
-                g.centre(&m, r, 13.5, Weight::Semibold, t::fg(a));
+                g.centre(&m, r, px, Weight::Semibold, t::fg(a));
                 self.wake();
             }
         }
@@ -208,6 +210,7 @@ impl Editor {
             "build" => if self.build.as_ref().is_some_and(|b| b.ok.is_none()) { self.ui.build_open = true } else { self.start_build() },
             "top" => self.toggle_top(),
             "night" => self.day_night(),
+            "file" => self.bring_pick(),
             "help" => self.ui.help = true,
             "delete" => { self.c.delete(); }
             "copy" => { self.c.duplicate(); }
@@ -1085,7 +1088,7 @@ impl Editor {
                 }
             }
             g.line(p.name, [x + 37.0 * s, y + 2.0 * s, w - 40.0 * s, 19.0 * s], 12.5, Weight::Semibold, t::fg(1.0));
-            g.line(&format!("{:.0} m: {}", p.width, p.about), [x + 37.0 * s, y + 19.0 * s, w - 38.0 * s, 16.0 * s], 10.5, Weight::Regular, if on { [1.0, 1.0, 1.0, 0.85] } else { t::dim(1.0) });
+            g.line(&if p.about.contains(" m ") { p.about.to_string() } else { format!("{:.0} m: {}", p.width, p.about) }, [x + 37.0 * s, y + 19.0 * s, w - 38.0 * s, 16.0 * s], 10.5, Weight::Regular, if on { [1.0, 1.0, 1.0, 0.85] } else { t::dim(1.0) });
             if over && g.i.click {
                 self.c.opts.preset = i;
             }
@@ -1226,6 +1229,7 @@ impl Editor {
             }
         }
         y += 110.0 * s;
+        y = file_button(g, acts, x, y, w);
         let o = &mut self.c.opts;
         if now == Tool::Ramp {
             if let Some(v) = g.slider([x, y, w, 36.0 * s], "ramp_w", "Width", o.ramp_width, 3.0, 100.0, &format!("{:.0} m", o.ramp_width)) {
@@ -1501,6 +1505,16 @@ fn shape(g: &mut Gui, r: [f32; 4], a: &super::library::Asset) {
     }
 }
 
+/// Real land and roads: the way to a file, wherever it helps.
+fn file_button(g: &mut Gui, acts: &mut Vec<Act>, x: f32, y: f32, w: f32) -> f32 {
+    let r = [x, y, w, 30.0 * g.s];
+    if g.button(r, "Bring in a real place...", Some('\u{E909}'), false) {
+        acts.push(Act::Do("file"));
+    }
+    g.tip(r, "Land from a height map, roads from an OpenStreetMap file. Files can also be dropped on the window");
+    y + 40.0 * g.s
+}
+
 fn field_name(k: &str) -> String {
     if let Some(n) = [("yaw", "heading"), ("left", "left side"), ("right", "right side"), ("edge_left", "left side"), ("edge_right", "right side"), ("tight", "sharp corner"), ("bank", "banking"),
                          ("speed_kmh", "speed limit"), ("shape_terrain", "ground beside it"), ("preset", "kind of road")].iter().find(|n| n.0 == k) {
@@ -1518,7 +1532,7 @@ pub fn labels(e: &Editor, hud: &mut Hud, l: &[([f32; 2], String, C, bool)], boxe
     let (w, h) = (e.size.0 as f32, e.size.1 as f32);
     let edge = 60.0 * s;
     // (the panels are drawn already: names stay clear of them)
-    let covered = e.ask.is_some() || e.ui.help;
+    let covered = e.ask.is_some() || e.ui.help || e.bring.is_some();
     let low = if e.ui.build_open { 334.0 } else { 40.0 };
     let clear = |x: f32, y: f32, tw: f32| !covered && y > edge && y < h - low * s && (e.ui.off || (x - tw * 0.5 > 244.0 * s && x + tw * 0.5 < w - 308.0 * s));
     let mut put: Vec<[f32; 4]> = Vec::new();

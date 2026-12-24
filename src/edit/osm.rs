@@ -1,0 +1,932 @@
+//! Roads, houses and woods from an OpenStreetMap export (.osm, its XML), in
+//! metres round a place on earth. Only a file is read, nothing is fetched.
+
+use super::land::{local, LatLon};
+use super::library::Library;
+use super::project::{dir_of, yaw_of, Junction, Node, Object, Road};
+use super::roads::{Preset, PRESETS};
+use super::things::inside;
+use glam::{Vec2, Vec3};
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Clone, Debug, Default)]
+pub struct Way {
+    pub nodes: Vec<i64>,
+    pub tags: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Osm {
+    pub nodes: HashMap<i64, LatLon>,
+    /// (kept by number: one file always gives the same roads)
+    pub ways: BTreeMap<i64, Way>,
+    /// areas made of several ways: their tags and outer ways
+    pub areas: Vec<(HashMap<String, String>, Vec<i64>)>,
+    /// crossings with lights, stop signs
+    pub signs: HashMap<i64, String>,
+}
+
+impl Way {
+    fn tag(&self, k: &str) -> &str {
+        self.tags.get(k).map_or("", |s| s.as_str())
+    }
+
+    fn yes(&self, k: &str) -> bool {
+        matches!(self.tag(k), "yes" | "true" | "1")
+    }
+}
+
+/// `&amp;` and friends.
+fn text(s: &str) -> String {
+    if !s.contains('&') {
+        return s.into();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let Some(e) = rest.char_indices().take(12).find(|c| c.1 == ';').map(|c| c.0) else { break };
+        let c = match &rest[1..e] {
+            "amp" => Some('&'), "lt" => Some('<'), "gt" => Some('>'), "quot" => Some('"'), "apos" => Some('\''),
+            n => n.strip_prefix("#x").map(|h| u32::from_str_radix(h, 16).ok()).or_else(|| n.strip_prefix('#').map(|d| d.parse().ok())).flatten().and_then(char::from_u32),
+        };
+        match c { Some(c) => out.push(c), None => out.push_str(&rest[..=e]) }
+        rest = &rest[e + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The attributes of a tag's inside: name="value" ...
+fn attrs<'a>(mut s: &'a str, mut f: impl FnMut(&'a str, &'a str)) {
+    while let Some(e) = s.find('=') {
+        let k = s[..e].trim();
+        let r = s[e + 1..].trim_start();
+        let Some(q) = r.chars().next().filter(|c| *c == '"' || *c == '\'') else { return };
+        let Some(end) = r[1..].find(q) else { return };
+        f(k, &r[1..1 + end]);
+        s = &r[end + 2..];
+    }
+}
+
+pub fn read(b: &[u8]) -> Result<Osm, String> {
+    let t = std::str::from_utf8(b).map(std::borrow::Cow::Borrowed).unwrap_or_else(|_| String::from_utf8_lossy(b));
+    if !t.trim_start_matches('\u{feff}').trim_start().starts_with('<') || !t.contains("<osm") {
+        return Err("This is no .osm file (the XML that OpenStreetMap's Export gives)".into());
+    }
+    let mut o = Osm::default();
+    enum In {
+        Node(i64),
+        Way(i64, Way),
+        Rel(HashMap<String, String>, Vec<i64>),
+        Not,
+    }
+    let mut now = In::Not;
+    let mut rest: &str = &t;
+    while let Some(i) = rest.find('<') {
+        rest = &rest[i + 1..];
+        if rest.starts_with("!--") {
+            rest = rest.find("-->").map_or("", |e| &rest[e + 3..]);
+            continue;
+        }
+        // (a > inside a value does not end the tag)
+        let mut q = None;
+        let Some(end) = rest.bytes().position(|c| match (q, c) {
+            (None, b'>') => true,
+            (None, b'"' | b'\'') => { q = Some(c); false }
+            (Some(x), c) if x == c => { q = None; false }
+            _ => false,
+        }) else { break };
+        let tag = &rest[..end];
+        rest = &rest[end + 1..];
+        let alone = tag.ends_with('/');
+        let tag = tag.trim_end_matches('/');
+        let (name, inside) = tag.split_once(|c: char| c.is_whitespace()).unwrap_or((tag, ""));
+        match name {
+            "node" => {
+                let (mut id, mut lat, mut lon) = (None, None, None);
+                attrs(inside, |k, v| match k { "id" => id = v.parse().ok(), "lat" => lat = v.parse::<f64>().ok(), "lon" => lon = v.parse::<f64>().ok(), _ => {} });
+                if let (Some(id), Some(lat), Some(lon)) = (id, lat, lon) {
+                    if lat.abs() <= 90.0 && lon.abs() <= 180.0 {
+                        o.nodes.insert(id, LatLon { lat, lon });
+                    }
+                    now = if alone { In::Not } else { In::Node(id) };
+                }
+            }
+            "way" | "relation" => {
+                let mut id = 0;
+                attrs(inside, |k, v| if k == "id" { id = v.parse().unwrap_or(0) });
+                now = if alone { In::Not } else if name == "way" { In::Way(id, Way::default()) } else { In::Rel(HashMap::new(), Vec::new()) };
+            }
+            "nd" => if let In::Way(_, w) = &mut now {
+                attrs(inside, |k, v| if let ("ref", Ok(n)) = (k, v.parse()) { w.nodes.push(n) });
+            },
+            "member" => if let In::Rel(_, m) = &mut now {
+                let (mut way, mut id, mut role) = (false, 0, "");
+                attrs(inside, |k, v| match k { "type" => way = v == "way", "ref" => id = v.parse().unwrap_or(0), "role" => role = v, _ => {} });
+                if way && matches!(role, "outer" | "") {
+                    m.push(id);
+                }
+            },
+            "tag" => {
+                let (mut key, mut val) = ("", "");
+                attrs(inside, |k, v| match k { "k" => key = v, "v" => val = v, _ => {} });
+                match &mut now {
+                    In::Way(_, w) => { w.tags.insert(text(key), text(val)); }
+                    In::Rel(t, _) => { t.insert(text(key), text(val)); }
+                    In::Node(id) if key == "highway" && matches!(val, "traffic_signals" | "stop" | "give_way" | "mini_roundabout") => { o.signs.insert(*id, val.into()); }
+                    _ => {}
+                }
+            }
+            "/node" => now = In::Not,
+            "/way" => if let In::Way(id, w) = std::mem::replace(&mut now, In::Not) {
+                if w.nodes.len() > 1 {
+                    o.ways.insert(id, w);
+                }
+            },
+            "/relation" => if let In::Rel(t, m) = std::mem::replace(&mut now, In::Not) {
+                if t.get("type").is_some_and(|t| t == "multipolygon" || t == "boundary") {
+                    o.areas.push((t, m));
+                }
+            },
+            _ => {}
+        }
+    }
+    if o.ways.is_empty() {
+        return Err("There are no roads or areas in this .osm file".into());
+    }
+    Ok(o)
+}
+
+/// What of a file is brought in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Take {
+    /// 0: main roads, 1: all roads, 2: with yards' and field tracks
+    pub roads: u8,
+    pub houses: bool,
+    pub woods: bool,
+    /// from the middle to a side of the square taken, metres
+    pub reach: f32,
+}
+
+impl Default for Take {
+    fn default() -> Take {
+        Take { roads: 1, houses: true, woods: true, reach: 1000.0 }
+    }
+}
+
+/// What came out of it: heights are all 0, `Core::lay_roads` sets them.
+#[derive(Default)]
+pub struct Made {
+    pub roads: Vec<Road>,
+    pub junctions: Vec<Junction>,
+    pub objects: Vec<Object>,
+    /// ground kinds over areas
+    pub paint: Vec<(u8, Vec<Vec3>)>,
+    /// the longest race track, if there is one
+    pub race: Option<String>,
+    pub notes: Vec<String>,
+}
+
+/// How much a road matters: smaller is more; None: not for cars.
+fn rank(w: &Way) -> Option<u8> {
+    let r = match w.tag("highway") {
+        "raceway" => 0,
+        "motorway" | "trunk" => 1,
+        "motorway_link" | "trunk_link" | "primary" => 2,
+        "primary_link" | "secondary" | "secondary_link" => 3,
+        "tertiary" | "tertiary_link" => 4,
+        "unclassified" | "residential" | "living_street" | "road" => 5,
+        "service" => 6,
+        "track" => 7,
+        _ => return None,
+    };
+    let no = |k: &str| matches!(w.tag(k), "no" | "private" if k != "access") || (k == "access" && w.tag(k) == "no");
+    (!w.yes("area") && !no("motor_vehicle") && !no("access")).then_some(r)
+}
+
+pub fn most_rank(take: u8) -> u8 {
+    match take { 0 => 4, 1 => 5, _ => 7 }
+}
+
+impl Osm {
+    /// The middle of what matters: the race track, else all roads.
+    pub fn centre(&self) -> Option<LatLon> {
+        let of = |f: &dyn Fn(&Way) -> bool| {
+            let (mut a, mut b, mut n) = (LatLon { lat: 90.0, lon: 180.0 }, LatLon { lat: -90.0, lon: -180.0 }, 0);
+            for p in self.ways.values().filter(|w| f(w)).flat_map(|w| &w.nodes).filter_map(|n| self.nodes.get(n)) {
+                a = LatLon { lat: a.lat.min(p.lat), lon: a.lon.min(p.lon) };
+                b = LatLon { lat: b.lat.max(p.lat), lon: b.lon.max(p.lon) };
+                n += 1;
+            }
+            (n > 1).then(|| LatLon { lat: (a.lat + b.lat) * 0.5, lon: (a.lon + b.lon) * 0.5 })
+        };
+        of(&|w| rank(w) == Some(0)).or_else(|| of(&|w| rank(w).is_some())).or_else(|| of(&|_| true))
+    }
+
+    /// From the middle to the farthest road, metres.
+    pub fn reach(&self, c: LatLon) -> f32 {
+        self.ways.values().filter(|w| rank(w).is_some()).flat_map(|w| &w.nodes).filter_map(|n| self.nodes.get(n)).map(|p| {
+            let (e, n) = local(*p, c);
+            e.abs().max(n.abs()) as f32
+        }).fold(0.0, f32::max)
+    }
+
+    /// Roads, houses, woods within reach.
+    pub fn count(&self, c: LatLon, take: &Take) -> (usize, usize, usize) {
+        let near = |w: &Way| w.nodes.iter().filter_map(|n| self.nodes.get(n)).any(|p| { let (e, n) = local(*p, c); e.abs().max(n.abs()) as f32 <= take.reach });
+        let n = |f: &dyn Fn(&Way) -> bool| self.ways.values().filter(|w| f(w) && near(w)).count();
+        (n(&|w| rank(w).is_some_and(|r| r <= most_rank(take.roads))), n(&|w| w.tags.contains_key("building")), n(&|w| wood(&w.tags)) + self.areas.iter().filter(|a| wood(&a.0)).count())
+    }
+
+    /// Metres east (+x) and south (+z) of the middle.
+    fn place(&self, n: i64, c: LatLon) -> Option<Vec2> {
+        let (e, no) = local(*self.nodes.get(&n)?, c);
+        Some(Vec2::new(e as f32, -no as f32))
+    }
+}
+
+fn wood(t: &HashMap<String, String>) -> bool {
+    let g = |k: &str| t.get(k).map_or("", |s| s.as_str());
+    matches!(g("landuse"), "forest") || matches!(g("natural"), "wood" | "scrub")
+}
+
+/// The ground kind of an area.
+fn ground_kind(t: &HashMap<String, String>) -> Option<u8> {
+    let g = |k: &str| t.get(k).map_or("", |s| s.as_str());
+    Some(match (g("landuse"), g("natural"), g("amenity")) {
+        ("forest", ..) | (_, "wood", _) => 8,
+        ("farmland" | "farmyard" | "vineyard" | "orchard", ..) => 1,
+        (_, "sand" | "beach" | "dune", _) => 4,
+        (_, "bare_rock" | "scree" | "cliff", _) => 5,
+        (_, "heath" | "scrub", _) => 1,
+        (_, _, "parking") => 6,
+        ("quarry", ..) => 3,
+        _ => return None,
+    })
+}
+
+/// "7.5", "24'", "7,5 m" in metres.
+fn metres(s: &str) -> Option<f32> {
+    let n: String = s.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | ',')).collect();
+    let v: f32 = n.replace(',', ".").parse().ok()?;
+    Some(if s.contains('\'') || s.contains("ft") { v * 0.3048 } else { v })
+}
+
+fn preset(id: &str) -> &'static Preset {
+    PRESETS.iter().find(|p| p.id == id).unwrap_or(&PRESETS[1])
+}
+
+/// A road of the map with what its tags say.
+fn road_of(w: &Way) -> Road {
+    let h = w.tag("highway");
+    let way1 = w.yes("oneway") || w.tag("oneway") == "-1" || matches!(h, "motorway" | "motorway_link") || matches!(w.tag("junction"), "roundabout" | "circular") || h == "raceway";
+    let lanes: Option<u32> = w.tag("lanes").parse().ok().filter(|n| (1..=8).contains(n));
+    let loose = matches!(w.tag("surface"), "gravel" | "unpaved" | "ground" | "dirt" | "earth" | "grass" | "fine_gravel" | "compacted" | "sand" | "mud" | "pebblestone") || (h == "track" && w.tag("surface").is_empty() && w.tag("tracktype") != "grade1");
+    let town = matches!(h, "residential" | "living_street") || matches!(w.tag("sidewalk"), "both" | "left" | "right" | "yes") || (w.yes("lit") && !matches!(h, "motorway" | "trunk" | "raceway"));
+    let p = match h {
+        "raceway" => preset("race"),
+        "motorway" | "trunk" if way1 => preset("motorway"),
+        _ if loose => preset("gravel"),
+        "service" | "track" => preset("narrow"),
+        _ if town => preset("city"),
+        _ => preset("two_lane"),
+    };
+    let mut r = p.road("");
+    let n = lanes.unwrap_or(match h { "motorway" | "trunk" if way1 => 2, "raceway" => 1, _ if way1 => 1, "service" | "track" => 1, _ => 2 });
+    let each = if matches!(h, "motorway" | "trunk") { 3.6 } else { 3.1 };
+    let by_class = match h {
+        "raceway" => 12.0, "motorway" | "trunk" => n as f32 * each + 2.5, "service" => 4.2, "track" => 3.4, "living_street" => 5.0,
+        "residential" | "unclassified" => (n as f32 * 2.9).max(4.0), "primary" | "secondary" => n as f32 * 3.4 + 0.6, _ => n as f32 * each + if way1 { 1.0 } else { 0.3 },
+    };
+    let width = metres(w.tag("width")).filter(|v| (2.5..=30.0).contains(v)).unwrap_or(by_class).clamp(3.0, 30.0);
+    r.nodes = vec![Node::at(Vec3::ZERO, (width * 10.0).round() / 10.0)];
+    r.lanes = if way1 { (n.min(3), 0) } else { ((n / 2).max(1), (n / 2).max(1)) };
+    if h != "raceway" {
+        r.markings = if width < 5.2 || loose { "none" } else if way1 { if n > 1 { "one_way" } else { "edge_lines" } } else { "two_lane" }.into();
+        r.shape_terrain = if rank(w).unwrap_or(9) <= 3 { 14.0 } else { 8.0 };
+    }
+    let speed = w.tag("maxspeed");
+    if let Some(v) = metres(speed).filter(|v| (5.0..=300.0).contains(v)) {
+        r.speed_kmh = if speed.contains("mph") { (v * 1.609).round() } else { v };
+    } else if h == "residential" || town {
+        r.speed_kmh = 50.0;
+    }
+    r.traffic = !matches!(h, "raceway" | "track" | "service");
+    r.name = [w.tag("name"), w.tag("ref")].into_iter().find(|s| !s.is_empty()).map_or_else(|| match h {
+        "raceway" => "Race track", "motorway" => "Motorway", "service" => "Yard road", "track" => "Field track", "motorway_link" | "trunk_link" | "primary_link" => "Slip road", _ => "Road",
+    }.to_string(), |s| s.to_string());
+    r
+}
+
+/// A run of points on its way to become a road.
+struct Line {
+    way: Way,
+    rank: u8,
+    n: Vec<i64>,
+    /// the first bridge flag is for the piece after point i
+    bridge: Vec<bool>,
+}
+
+impl Line {
+    fn turned(&mut self) {
+        self.n.reverse();
+        self.bridge.reverse();
+        if self.bridge.len() > 1 {
+            self.bridge.rotate_left(1);
+        }
+    }
+}
+
+/// Ends that go on into each other become one road.
+fn merge(lines: Vec<Line>, at: &dyn Fn(i64) -> Vec2) -> Vec<Line> {
+    let mut lines: Vec<Option<Line>> = lines.into_iter().map(Some).collect();
+    let mut ends: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    let mut uses: HashMap<i64, usize> = HashMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        let l = l.as_ref().unwrap();
+        for (k, n) in l.n.iter().enumerate() {
+            *uses.entry(*n).or_default() += if k == 0 || k + 1 == l.n.len() { 1 } else { 2 };
+        }
+        if l.n[0] != l.n[l.n.len() - 1] {
+            ends.entry(l.n[0]).or_default().push(i);
+            ends.entry(l.n[l.n.len() - 1]).or_default().push(i);
+        }
+    }
+    let one = |w: &Way| w.yes("oneway") || w.tag("highway") == "motorway" || w.tag("junction") == "roundabout";
+    let mut into: Vec<usize> = (0..lines.len()).collect();
+    fn root(into: &[usize], mut i: usize) -> usize { while into[i] != i { i = into[i]; } i }
+    for (node, list) in &ends {
+        loop {
+            // the two that go on into each other the straightest
+            let mut live: Vec<usize> = list.iter().map(|i| root(&into, *i)).filter(|i| lines[*i].as_ref().is_some_and(|l| l.n[0] == *node || l.n[l.n.len() - 1] == *node)).collect();
+            live.sort_unstable();
+            live.dedup();
+            let alone = uses[node] == 2;
+            let mut best: Option<(f32, usize, usize)> = None;
+            for (x, &a) in live.iter().enumerate() {
+                for &b in &live[x + 1..] {
+                    let (la, lb) = (lines[a].as_ref().unwrap(), lines[b].as_ref().unwrap());
+                    if la.n[0] == la.n[la.n.len() - 1] || lb.n[0] == lb.n[lb.n.len() - 1] {
+                        continue;
+                    }
+                    let away = |l: &Line| (at(if l.n[0] == *node { l.n[1] } else { l.n[l.n.len() - 2] }) - at(*node)).normalize_or_zero();
+                    let turn = away(la).dot(away(lb));
+                    let same = la.way.tag("highway") == lb.way.tag("highway") && one(&la.way) == one(&lb.way)
+                        && (la.way.tag("name") == lb.way.tag("name") || la.way.tag("name").is_empty() || lb.way.tag("name").is_empty());
+                    // one way roads: head to tail
+                    let flow = !one(&la.way) || (la.n[0] == *node) != (lb.n[0] == *node);
+                    let ring = |l: &Line| l.way.tag("junction") == "roundabout";
+                    if same && flow && ring(la) == ring(lb) && turn < if alone { 0.5 } else { -0.7 } && best.map_or(true, |q| turn < q.0) {
+                        best = Some((turn, a, b));
+                    }
+                }
+            }
+            let Some((_, a, b)) = best else { break };
+            let (mut la, mut lb) = (lines[a].take().unwrap(), lines[b].take().unwrap());
+            if one(&la.way) {
+                if la.n[0] == *node {
+                    std::mem::swap(&mut la, &mut lb);
+                }
+            } else {
+                if la.n[0] == *node { la.turned(); }
+                if lb.n[0] != *node { lb.turned(); }
+            }
+            let k = la.n.len() - 1;
+            la.bridge[k] = lb.bridge[0];
+            la.n.extend(&lb.n[1..]);
+            la.bridge.extend(&lb.bridge[1..]);
+            la.rank = la.rank.min(lb.rank);
+            for (k, v) in lb.way.tags {
+                la.way.tags.entry(k).or_insert(v);
+            }
+            lines[a] = Some(la);
+            into[b] = a;
+        }
+    }
+    lines.into_iter().flatten().collect()
+}
+
+/// Which points a line needs to stay within `off` metres of itself.
+fn thin(p: &[Vec2], keep: &[bool], off: f32) -> Vec<bool> {
+    let mut out = keep.to_vec();
+    let n = p.len();
+    (out[0], out[n - 1]) = (true, true);
+    let mut todo: Vec<(usize, usize)> = Vec::new();
+    let mut a = 0;
+    for i in 1..n {
+        if out[i] {
+            todo.push((a, i));
+            a = i;
+        }
+    }
+    while let Some((a, b)) = todo.pop() {
+        let d = p[b] - p[a];
+        let far = (a + 1..b).map(|i| {
+            let u = ((p[i] - p[a]).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0);
+            (p[i].distance(p[a] + d * u), i)
+        }).max_by(|x, y| x.0.total_cmp(&y.0));
+        if let Some((f, i)) = far.filter(|x| x.0 > off) {
+            let _ = f;
+            out[i] = true;
+            todo.push((a, i));
+            todo.push((i, b));
+        }
+    }
+    out
+}
+
+/// Cuts an outline to a square round the middle.
+fn cut(p: &[Vec2], r: f32) -> Vec<Vec2> {
+    let mut p = p.to_vec();
+    for (axis, sign) in [(0, 1.0f32), (0, -1.0), (1, 1.0), (1, -1.0)] {
+        let d = |q: &Vec2| r - q[axis] * sign;
+        let mut out = Vec::with_capacity(p.len() + 4);
+        for i in 0..p.len() {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            let (da, db) = (d(&a), d(&b));
+            if da >= 0.0 {
+                out.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                out.push(a + (b - a) * (da / (da - db)));
+            }
+        }
+        p = out;
+        if p.len() < 3 {
+            return Vec::new();
+        }
+    }
+    p
+}
+
+fn area(p: &[Vec2]) -> f32 {
+    (0..p.len()).map(|i| p[i].perp_dot(p[(i + 1) % p.len()])).sum::<f32>().abs() * 0.5
+}
+
+/// The smallest rectangle round an outline: middle, way of its long side,
+/// long and short side.
+fn rect(p: &[Vec2]) -> Option<(Vec2, Vec2, f32, f32)> {
+    let mut best: Option<(f32, Vec2, Vec2, f32, f32)> = None;
+    for i in 0..p.len() {
+        let u = (p[(i + 1) % p.len()] - p[i]).normalize_or_zero();
+        if u == Vec2::ZERO {
+            continue;
+        }
+        let v = u.perp();
+        let (a, b) = p.iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(a, b), q| { let w = Vec2::new(q.dot(u), q.dot(v)); (a.min(w), b.max(w)) });
+        let s = b - a;
+        if best.map_or(true, |x| s.x * s.y < x.0) {
+            let m = (a + b) * 0.5;
+            best = Some((s.x * s.y, u * m.x + v * m.y, u, s.x, s.y));
+        }
+    }
+    best.map(|(_, m, u, a, b)| if a >= b { (m, u, a, b) } else { (m, u.perp(), b, a) })
+}
+
+/// The file as things of the map round `c`. `busy`: ids in use.
+pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<String>) -> Made {
+    let mut m = Made::default();
+    let r = take.reach;
+    let mut at: HashMap<i64, Vec2> = HashMap::new();
+    for n in o.ways.values().flat_map(|w| &w.nodes) {
+        if let Some(p) = o.place(*n, c) {
+            at.insert(*n, p);
+        }
+    }
+    let within = |n: &i64| at.get(n).is_some_and(|p| p.x.abs() <= r && p.y.abs() <= r);
+    // ---- roads: what lies inside, in runs
+    let mut lines: Vec<Line> = Vec::new();
+    let mut tunnels = 0;
+    for w in o.ways.values() {
+        let Some(k) = rank(w).filter(|k| *k <= most_rank(take.roads) || *k == 0) else { continue };
+        if w.tags.contains_key("tunnel") && w.tag("tunnel") != "no" {
+            tunnels += 1;
+            continue;
+        }
+        let bridge = w.tags.contains_key("bridge") && w.tag("bridge") != "no";
+        let mut run: Vec<i64> = Vec::new();
+        let mut flush = |run: &mut Vec<i64>| {
+            run.dedup();
+            if run.len() > 1 {
+                let mut l = Line { way: w.clone(), rank: k, bridge: vec![bridge; run.len()], n: std::mem::take(run) };
+                if w.tag("oneway") == "-1" {
+                    l.turned();
+                    l.way.tags.insert("oneway".into(), "yes".into());
+                }
+                lines.push(l);
+            }
+            run.clear();
+        };
+        for n in &w.nodes {
+            if within(n) { run.push(*n) } else { flush(&mut run) }
+        }
+        flush(&mut run);
+    }
+    let lines = merge(lines, &|n| at[&n]);
+    let length = |l: &Line| l.n.windows(2).map(|w| at[&w[0]].distance(at[&w[1]])).sum::<f32>();
+    // what is shared is a crossing
+    let count = |lines: &[Line]| {
+        let mut u: HashMap<i64, usize> = HashMap::new();
+        for l in lines {
+            let shut = l.n[0] == l.n[l.n.len() - 1];
+            for n in &l.n[shut as usize..] {
+                *u.entry(*n).or_default() += 1;
+            }
+        }
+        u
+    };
+    // stubs into nothing are left out, then the least roads when it is too much
+    let u = count(&lines);
+    let mut lines: Vec<Line> = lines.into_iter().filter(|l| {
+        let free = |n: i64| u[&n] < 2;
+        length(l) >= if l.rank >= 5 && (free(l.n[0]) || free(l.n[l.n.len() - 1])) { 25.0 } else { 6.0 }
+    }).collect();
+    lines.sort_by(|a, b| (a.rank, a.n[0]).cmp(&(b.rank, b.n[0])));
+    let (mut sum, all) = (0.0, lines.iter().map(&length).sum::<f32>());
+    const MOST: f32 = 90_000.0;
+    lines.retain(|l| { sum += length(l); sum <= MOST });
+    if all > MOST {
+        m.notes.push(format!("{:.0} km of roads are too much for one map: the first {:.0} km were taken, the main roads first. A smaller area brings all of them", all / 1000.0, MOST / 1000.0));
+    }
+    if tunnels > 0 {
+        m.notes.push(format!("{tunnels} tunnel{} left out", if tunnels > 1 { "s were" } else { " was" }));
+    }
+    let u = count(&lines);
+    let mut next = 1;
+    let mut id = |p: &str| loop {
+        let s = format!("{p}{next}");
+        next += 1;
+        if !busy.contains(&s) {
+            return s;
+        }
+    };
+    // (crossing -> the roads there, by which point)
+    let mut meets: BTreeMap<i64, Vec<(String, serde_json::Value)>> = BTreeMap::new();
+    let mut race: Option<(f32, String)> = None;
+    for l in &lines {
+        let mut l = Line { way: l.way.clone(), rank: l.rank, n: l.n.clone(), bridge: l.bridge.clone() };
+        let shut = l.n.len() > 4 && l.n[0] == l.n[l.n.len() - 1];
+        if shut {
+            l.n.pop();
+            l.bridge.pop();
+        }
+        let p: Vec<Vec2> = l.n.iter().map(|n| at[n]).collect();
+        let joins: Vec<bool> = l.n.iter().map(|n| u[n] > 1).collect();
+        let mut need = joins.clone();
+        for i in 1..l.n.len() {
+            // where a bridge begins and ends
+            need[i] |= l.bridge[i] != l.bridge[i - 1];
+        }
+        if shut {
+            need[l.n.len() / 2] = true;
+        }
+        let keep = thin(&p, &need, if l.rank == 0 { 0.35 } else { 0.6 });
+        let mut road = road_of(&l.way);
+        let width = road.nodes[0].width;
+        road.nodes.clear();
+        road.id = id("r");
+        road.closed = shut;
+        let mut src: Vec<usize> = Vec::new();
+        for i in 0..p.len() {
+            if !keep[i] {
+                continue;
+            }
+            // points on top of each other bend a curve badly
+            if let Some(&k) = src.last() {
+                if p[k].distance(p[i]) < 3.5 {
+                    if joins[i] && !joins[k] && src.len() > 1 { src.pop(); } else if !joins[i] && i + 1 != p.len() { continue; }
+                }
+            }
+            src.push(i);
+        }
+        if shut && src.len() > 3 && p[src[0]].distance(p[src[src.len() - 1]]) < 3.5 && !joins[src[src.len() - 1]] {
+            src.pop();
+        }
+        if src.len() < 2 || (shut && src.len() < 3) {
+            continue;
+        }
+        for (k, &i) in src.iter().enumerate() {
+            let mut n = Node::at(Vec3::new(p[i].x, 0.0, p[i].y), width);
+            if l.bridge[i] || (i > 0 && l.bridge[i - 1]) {
+                n.x.insert("bridge".into(), json!(true));
+            }
+            // a real corner: not where roads meet, they need the point itself
+            if k > 0 && k + 1 < src.len() && !joins[i] {
+                let (a, b) = (p[i] - p[src[k - 1]], p[src[k + 1]] - p[i]);
+                n.tight = a.normalize_or_zero().dot(b.normalize_or_zero()) < 0.5 && a.length().min(b.length()) > width * 2.6;
+            }
+            road.nodes.push(n);
+            if joins[i] {
+                let e = if shut { json!(k.to_string()) } else if k == 0 { json!("start") } else if k + 1 == src.len() { json!("end") } else { json!(k.to_string()) };
+                meets.entry(l.n[i]).or_default().push((road.id.clone(), e));
+            }
+        }
+        if l.rank == 0 && shut {
+            let d = length(&l);
+            if race.as_ref().map_or(true, |r| d > r.0) {
+                race = Some((d, road.id.clone()));
+            }
+        }
+        m.roads.push(road);
+    }
+    m.race = race.map(|r| r.1);
+    for (n, mut ends) in meets {
+        let mut seen = HashSet::new();
+        ends.retain(|e| seen.insert(e.0.clone()));
+        if ends.len() < 2 {
+            continue;
+        }
+        let kind = match o.signs.get(&n).map(|s| s.as_str()) { Some("traffic_signals") => "lights", Some("stop") => "stop", _ => "give_way" };
+        let p = at[&n];
+        m.junctions.push(Junction { id: id("j"), pos: Vec3::new(p.x, 0.0, p.y), ends, kind: kind.into(), x: Default::default() });
+    }
+    // ---- a net over the roads, to keep things off them
+    const CELL: f32 = 40.0;
+    let mut net: HashMap<(i32, i32), Vec<(Vec2, Vec2, f32)>> = HashMap::new();
+    for road in &m.roads {
+        let q: Vec<Vec2> = road.nodes.iter().map(|n| Vec2::new(n.pos.x, n.pos.z)).collect();
+        for w in q.windows(2) {
+            let k = (w[0].distance(w[1]) / CELL).ceil().max(1.0) as usize;
+            for i in 0..k {
+                let (a, b) = (w[0].lerp(w[1], i as f32 / k as f32), w[0].lerp(w[1], (i + 1) as f32 / k as f32));
+                let c = (a + b) * 0.5 / CELL;
+                net.entry((c.x.floor() as i32, c.y.floor() as i32)).or_default().push((a, b, road.nodes[0].width * 0.5));
+            }
+        }
+    }
+    // (how far from a road's edge, and the way there)
+    let road_at = |p: Vec2| -> Option<(f32, Vec2)> {
+        let c = (p / CELL).floor();
+        let mut best: Option<(f32, Vec2)> = None;
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                for (a, b, h) in net.get(&(c.x as i32 + dx, c.y as i32 + dz)).into_iter().flatten() {
+                    let d = *b - *a;
+                    let q = *a + d * ((p - *a).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0);
+                    let e = p.distance(q) - h;
+                    if best.map_or(true, |x| e < x.0) {
+                        best = Some((e, q - p));
+                    }
+                }
+            }
+        }
+        best
+    };
+    // ---- houses
+    if take.houses {
+        let homes: Vec<&std::sync::Arc<super::library::Asset>> = ["house_a", "house_b", "house_c", "shed", "barn", "shop", "tower_block", "warehouse"].iter().filter_map(|i| lib.assets.iter().find(|a| a.id == *i)).collect();
+        let mut found: Vec<(f32, Object)> = Vec::new();
+        for w in o.ways.values().filter(|w| w.tags.contains_key("building") && w.tag("building") != "no") {
+            let p: Vec<Vec2> = w.nodes.iter().filter_map(|n| at.get(n)).copied().collect();
+            if p.len() < 4 || p.iter().any(|q| q.x.abs() > r || q.y.abs() > r) || homes.is_empty() {
+                continue;
+            }
+            let Some((mid, along, long, short)) = rect(&p) else { continue };
+            if area(&p) < 12.0 {
+                continue;
+            }
+            let high = metres(w.tag("height")).or_else(|| w.tag("building:levels").parse::<f32>().ok().map(|n| n * 3.0 + 1.5));
+            let kind = w.tag("building");
+            // the shape most like it, a little larger or smaller
+            let pick = homes.iter().map(|a| {
+                let (sx, sz) = (a.hi.x - a.lo.x, a.hi.z - a.lo.z);
+                let (l, s) = (sx.max(sz), sx.min(sz));
+                let k = ((long * short) / (l * s).max(1.0)).sqrt().clamp(0.6, 1.8);
+                let mut off = (long / (l * k)).ln().abs() + (short / (s * k)).ln().abs();
+                off += high.map_or(if a.hi.y > 20.0 { 1.5 } else { 0.0 }, |h| (h / (a.hi.y * k)).ln().abs() * 0.7);
+                off += match (kind, a.id.as_str()) {
+                    ("garage" | "garages" | "shed" | "hut" | "roof", "shed") | ("barn" | "farm_auxiliary" | "stable", "barn") | ("industrial" | "warehouse" | "commercial", "warehouse") | ("retail" | "supermarket", "shop") => -0.5,
+                    ("house" | "detached" | "residential" | "yes", "shop" | "warehouse") if long < 25.0 => 0.6,
+                    _ => 0.0,
+                };
+                (off, a, k, sx >= sz)
+            }).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+            let Some((edge, to)) = road_at(mid) else { continue };
+            if edge < short * 0.5 + 0.8 {
+                continue;
+            }
+            // its front to the road, square with its outline
+            let long_way = Vec3::new(along.x, 0.0, along.y);
+            let front = if pick.3 { along.perp() } else { along };
+            let front = if front.dot(to) < 0.0 { -front } else { front };
+            let _ = long_way;
+            let mut b = Object::new("prop", Vec3::new(mid.x, 0.0, mid.y), (yaw_of(Vec3::new(front.x, 0.0, front.y)) * 10.0).round() / 10.0);
+            b.set("asset", json!(pick.1.id));
+            b.set("solid", json!(true));
+            if (pick.2 - 1.0).abs() > 0.04 {
+                b.set("scale", super::project::num((pick.2 * 100.0).round() / 100.0));
+            }
+            found.push((edge, b));
+        }
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        const HOUSES: usize = 1500;
+        if found.len() > HOUSES {
+            m.notes.push(format!("{} houses: the {HOUSES} nearest to a road were taken", found.len()));
+        }
+        // (standing in each other they look broken)
+        let mut taken: HashMap<(i32, i32), Vec<(Vec2, f32)>> = HashMap::new();
+        for (_, mut b) in found.into_iter().take(HOUSES) {
+            let p = Vec2::new(b.pos.x, b.pos.z);
+            let size = lib.assets.iter().find(|a| a.id == b.s("asset")).map_or(4.0, |a| (a.hi.x - a.lo.x).min(a.hi.z - a.lo.z) * 0.5) * b.f("scale", 1.0);
+            let c = ((p.x / CELL).floor() as i32, (p.y / CELL).floor() as i32);
+            if (-1..=1).any(|x| (-1..=1).any(|z| taken.get(&(c.0 + x, c.1 + z)).is_some_and(|l| l.iter().any(|q| q.0.distance(p) < (q.1 + size) * 0.8)))) {
+                continue;
+            }
+            taken.entry(c).or_default().push((p, size));
+            b.id = id("o");
+            m.objects.push(b);
+        }
+    }
+    // ---- areas: closed ways, and rings put together from several
+    let mut shapes: Vec<(&HashMap<String, String>, Vec<Vec2>)> = Vec::new();
+    let useful = |t: &HashMap<String, String>| wood(t) || ground_kind(t).is_some();
+    for w in o.ways.values().filter(|w| w.nodes.len() > 3 && w.nodes[0] == w.nodes[w.nodes.len() - 1] && useful(&w.tags)) {
+        shapes.push((&w.tags, w.nodes[1..].iter().filter_map(|n| at.get(n)).copied().collect()));
+    }
+    for (t, ways) in o.areas.iter().filter(|a| useful(&a.0)) {
+        let mut parts: Vec<Vec<i64>> = ways.iter().filter_map(|w| o.ways.get(w)).map(|w| w.nodes.clone()).collect();
+        while let Some(mut ring) = parts.pop() {
+            while ring[0] != ring[ring.len() - 1] {
+                let end = ring[ring.len() - 1];
+                let Some(k) = parts.iter().position(|p| p[0] == end || p[p.len() - 1] == end) else { break };
+                let mut p = parts.swap_remove(k);
+                if p[0] != end {
+                    p.reverse();
+                }
+                ring.extend(&p[1..]);
+            }
+            if ring.len() > 3 && ring[0] == ring[ring.len() - 1] {
+                shapes.push((t, ring[1..].iter().filter_map(|n| at.get(n)).copied().collect()));
+            }
+        }
+    }
+    let have = |l: &[&str]| -> Vec<String> { l.iter().filter(|i| lib.assets.iter().any(|a| a.id == **i)).map(|s| s.to_string()).collect() };
+    let mut woods: Vec<(f32, Vec<Vec3>, Vec<String>)> = Vec::new();
+    for (t, p) in shapes {
+        let p = cut(&p, r);
+        if p.len() < 3 || area(&p) < 60.0 {
+            continue;
+        }
+        // (an outline needs no more points than one can see)
+        let mut off = 2.0;
+        let q = loop {
+            let mut ring = p.clone();
+            ring.push(p[0]);
+            let mut half = vec![false; ring.len()];
+            half[ring.len() / 2] = true;
+            let k = thin(&ring, &half, off);
+            let q: Vec<Vec3> = ring.iter().zip(&k).take(ring.len() - 1).filter(|x| *x.1).map(|x| Vec3::new(x.0.x, 0.0, x.0.y)).collect();
+            if q.len() <= 64 {
+                break q;
+            }
+            off *= 1.6;
+        };
+        if q.len() < 3 {
+            continue;
+        }
+        if let Some(k) = ground_kind(t) {
+            m.paint.push((k, q.clone()));
+        }
+        if take.woods && wood(t) {
+            let g = |k: &str| t.get(k).map_or("", |s| s.as_str());
+            let mut kinds = if g("natural") == "scrub" { have(&["bush", "hedge"]) } else if g("leaf_type") == "needleleaved" { have(&["tree_spruce", "tree_pine"]) }
+                else if g("leaf_type") == "broadleaved" { have(&["tree_oak", "tree_beech", "tree_birch", "bush"]) } else { have(&["tree_oak", "tree_beech", "tree_spruce", "tree_birch"]) };
+            if kinds.is_empty() {
+                kinds = lib.assets.iter().filter(|a| a.wild && a.group == "Plants").take(3).map(|a| a.id.clone()).collect();
+            }
+            woods.push((area(&p), q, kinds));
+        }
+    }
+    // large areas under small ones
+    m.paint.sort_by(|a, b| { let s = |p: &[Vec3]| area(&p.iter().map(|v| Vec2::new(v.x, v.z)).collect::<Vec<_>>()); s(&b.1).total_cmp(&s(&a.1)) });
+    let sum: f32 = woods.iter().map(|w| w.0).sum();
+    // so many trees a map can have
+    let per = (22_000.0 / (sum / 100.0).max(1.0)).min(1.0);
+    for (k, (_, q, kinds)) in woods.into_iter().enumerate() {
+        let mut b = Object::new("scatter", Vec3::ZERO, 0.0);
+        b.set_list("points", &q);
+        b.centre();
+        b.set("assets", json!(kinds));
+        b.set("per_100m2", super::project::num((per * 100.0).round().max(1.0) / 100.0));
+        b.set("seed", json!(k + 1));
+        b.id = id("o");
+        m.objects.push(b);
+    }
+    let _ = (dir_of, inside);
+    m
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::super::land::{earth, tests::hill};
+    use super::*;
+
+    /// A small town: a main road, two streets crossing it, a ring, a bridge
+    /// road, a field track, houses, a wood of two ways, a race track.
+    pub fn town(c: LatLon) -> String {
+        let mut s = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- made by a test --><osm version=\"0.6\">\n");
+        let mut nodes: Vec<(i64, f64, f64, &str)> = Vec::new();
+        for i in 0..=40 {
+            // the main road, a gentle S
+            nodes.push((100 + i, -800.0 + 40.0 * i as f64, 60.0 * ((i as f64) * 0.16).sin(), if i == 20 { "traffic_signals" } else { "" }));
+        }
+        nodes.extend([(201, 0.0, -500.0, ""), (202, 0.0, -250.0, ""), (203, 0.0, 250.0, ""), (204, 10.0, 500.0, "")]);
+        nodes.extend([(301, -400.0, -400.0, ""), (302, -400.0, 400.0, "")]);
+        for i in 0..12 {
+            let a = i as f64 / 12.0 * std::f64::consts::TAU;
+            nodes.push((400 + i, 300.0 + 20.0 * a.cos(), -300.0 + 20.0 * a.sin(), ""));
+        }
+        nodes.extend([(501, 280.0, -120.0, ""), (601, 60.0, 100.0, ""), (602, 75.0, 100.0, ""), (603, 75.0, 110.0, ""), (604, 60.0, 110.0, ""), (605, -60.0, 90.0, ""), (606, -40.0, 90.0, ""), (607, -40.0, 130.0, ""), (608, -60.0, 130.0, "")]);
+        nodes.extend([(701, 400.0, 200.0, ""), (702, 700.0, 200.0, ""), (703, 700.0, 450.0, ""), (704, 400.0, 450.0, "")]);
+        for i in 0..24 {
+            let a = i as f64 / 24.0 * std::f64::consts::TAU;
+            nodes.push((800 + i, -550.0 + 220.0 * a.cos(), 700.0 + 120.0 * a.sin(), ""));
+        }
+        for (id, e, n, t) in &nodes {
+            let p = earth(*e, *n, c);
+            if t.is_empty() { s += &format!(" <node id=\"{id}\" lat=\"{:.8}\" lon=\"{:.8}\"/>\n", p.lat, p.lon) } else {
+                s += &format!(" <node id=\"{id}\" lat=\"{:.8}\" lon=\"{:.8}\"><tag k=\"highway\" v=\"{t}\"/></node>\n", p.lat, p.lon);
+            }
+        }
+        let mut way = |id: i64, n: Vec<i64>, tags: &[(&str, &str)]| {
+            s += &format!(" <way id=\"{id}\">\n");
+            n.iter().for_each(|n| s += &format!("  <nd ref=\"{n}\"/>\n"));
+            tags.iter().for_each(|(k, v)| s += &format!("  <tag k=\"{k}\" v=\"{v}\"/>\n"));
+            s += " </way>\n";
+        };
+        // (cut in two in the middle, as they come)
+        way(1, (100..=115).collect(), &[("highway", "secondary"), ("name", "High &amp; Low Street"), ("maxspeed", "60")]);
+        way(2, (115..=140).collect(), &[("highway", "secondary"), ("name", "High &amp; Low Street"), ("maxspeed", "60")]);
+        way(3, vec![201, 202, 120], &[("highway", "residential"), ("name", "Mill Lane")]);
+        way(4, vec![120, 203, 204], &[("highway", "residential"), ("name", "Mill Lane")]);
+        way(5, vec![301, 302], &[("highway", "tertiary"), ("bridge", "yes"), ("layer", "1"), ("width", "6.5 m")]);
+        way(6, (400..412).chain([400]).collect(), &[("highway", "tertiary"), ("junction", "roundabout")]);
+        way(7, vec![501, 403], &[("highway", "track")]);
+        way(8, vec![601, 602, 603, 604, 601], &[("building", "house")]);
+        way(9, vec![605, 606, 607, 608, 605], &[("building", "industrial")]);
+        way(10, vec![701, 702, 703], &[]);
+        way(11, vec![703, 704, 701], &[]);
+        way(12, (800..824).chain([800]).collect(), &[("highway", "raceway"), ("oneway", "yes")]);
+        way(13, vec![204, 601], &[("highway", "footway")]);
+        s += " <relation id=\"1\"><member type=\"way\" ref=\"10\" role=\"outer\"/><member type=\"way\" ref=\"11\" role=\"outer\"/><tag k=\"type\" v=\"multipolygon\"/><tag k=\"natural\" v=\"wood\"/></relation>\n</osm>\n";
+        s
+    }
+
+    #[test]
+    fn a_town_comes_in() {
+        let c = LatLon { lat: 50.33, lon: 6.94 };
+        let o = read(town(c).as_bytes()).unwrap();
+        let lib = Library::load(std::path::Path::new("."));
+        let m = make(&o, c, &Take { roads: 1, houses: true, woods: true, reach: 1200.0 }, &lib, &HashSet::from(["r1".to_string()]));
+        // the two halves of a street are one road, the field track is not taken
+        let names: Vec<&str> = m.roads.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(m.roads.len(), 5, "{names:?}");
+        let main = m.roads.iter().find(|r| r.name == "High & Low Street").unwrap();
+        assert!(m.roads.iter().all(|r| r.id != "r1") && main.speed_kmh == 60.0 && main.nodes[0].width > 7.0);
+        let long: f32 = main.nodes.windows(2).map(|w| w[0].pos.distance(w[1].pos)).sum();
+        assert!((1600.0..1680.0).contains(&long) && main.nodes.len() < 41, "{long} {}", main.nodes.len());
+        // east is +x, north is -z
+        assert!(main.nodes[0].pos.x < -790.0 && main.nodes[main.nodes.len() - 1].pos.x > 790.0);
+        // they cross at the lights, and both run on through
+        assert_eq!(m.junctions.len(), 1);
+        let j = &m.junctions[0];
+        assert!(j.kind == "lights" && j.ends.len() == 2 && j.ends.iter().all(|e| super::super::ops::node_no(&e.1).is_some()), "{j:?}");
+        for (id, n) in &j.ends {
+            let r = m.roads.iter().find(|r| r.id == *id).unwrap();
+            assert!(r.nodes[super::super::ops::node_no(n).unwrap()].pos.distance(j.pos) < 0.01);
+        }
+        let over = m.roads.iter().find(|r| r.nodes[0].x.contains_key("bridge")).unwrap();
+        assert_eq!(over.nodes[0].width, 6.5);
+        let ring: Vec<&Road> = m.roads.iter().filter(|r| r.closed).collect();
+        assert_eq!(ring.len(), 2);
+        assert_eq!(m.race.as_deref(), ring.iter().find(|r| r.preset == "race").map(|r| r.id.as_str()));
+        // houses and the wood
+        let of = |k: &str| m.objects.iter().filter(|o| o.kind == k).collect::<Vec<_>>();
+        assert_eq!((of("prop").len(), of("scatter").len()), (2, 1));
+        let p = of("scatter")[0].list("points");
+        assert!(p.len() == 4 && inside(&p, 550.0, -300.0) && !inside(&p, 550.0, 300.0), "{p:?}");
+        assert_eq!(m.paint.len(), 1);
+        // with field tracks: one more, joined to the ring
+        let m = make(&o, c, &Take { roads: 2, houses: false, woods: false, reach: 1200.0 }, &lib, &HashSet::new());
+        assert_eq!((m.roads.len(), m.junctions.len(), m.objects.len()), (6, 2, 0));
+        // a small square cuts them off at its edge
+        let m = make(&o, c, &Take { reach: 300.0, ..Take::default() }, &lib, &HashSet::new());
+        assert!(m.roads.iter().flat_map(|r| &r.nodes).all(|n| n.pos.x.abs() <= 300.0 && n.pos.z.abs() <= 300.0));
+        let _ = hill;
+    }
+
+    #[test]
+    fn broken_files_say_so() {
+        assert!(read(b"PK\x03\x04").is_err());
+        assert!(read(b"<html></html>").is_err());
+        assert!(read(b"<osm></osm>").is_err());
+        let t = town(LatLon { lat: 1.0, lon: 1.0 });
+        for n in (0..t.len()).step_by(37) {
+            let _ = read(&t.as_bytes()[..n]);
+        }
+        assert_eq!(text("a &amp;&#x41;&#66; &no; & b"), "a &AB &no; & b");
+    }
+}

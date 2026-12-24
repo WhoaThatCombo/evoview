@@ -920,7 +920,7 @@ impl Core {
         if r.closed || (n != 0 && n + 1 != r.nodes.len()) {
             return;
         }
-        self.world.sync(&self.s);
+        self.fresh();
         let Some((other, p, along)) = self.road_near(r.nodes[n].pos, Some(id)) else { return };
         let oi = self.s.roads.iter().position(|r| r.id == other).unwrap();
         let c = self.world.curves[oi].clone();
@@ -951,7 +951,7 @@ impl Core {
             None => js.push(Arc::new(Junction { id: self.s.free_id("j"), pos: p, ends: vec![theirs, mine], kind: "give_way".into(), x: Default::default() })),
         }
         self.s.junctions = Arc::new(js);
-        self.world.sync(&self.s);
+        self.fresh();
         self.say("The roads are joined");
     }
 
@@ -988,7 +988,7 @@ impl Core {
         if out.len() != self.s.junctions.len() || out.iter().zip(self.s.junctions.iter()).any(|(a, b)| !Arc::ptr_eq(a, b)) {
             self.s.junctions = Arc::new(out);
         }
-        self.world.sync(&self.s);
+        self.fresh();
     }
 
     /// Joins `id` with every road it runs across on the same level.

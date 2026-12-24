@@ -97,7 +97,9 @@ pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str
         ed.ask = Some(Ask::Restore);
     }
     // a drive with nothing going on around it
-    for (k, v) in [("EVOVIEW_FREEROAM", "1"), ("EVOVIEW_RIGCAR", "1"), ("EVOVIEW_TRAFFIC", "0"), ("EVOVIEW_AI", "0")] {
+    for (k, v) in [("EVOVIEW_FREEROAM", "1"), ("EVOVIEW_RIGCAR", "1"), ("EVOVIEW_TRAFFIC", "0"), ("EVOVIEW_AI", "0"),
+                   // (fog at half size left the far hills' edge in steps)
+                   ("EVOVIEW_AOFOG_FULL", "1")] {
         if crate::envc::var_os(k).is_none() {
             crate::envc::set_var(k, v);
         }

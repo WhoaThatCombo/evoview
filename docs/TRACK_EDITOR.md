@@ -95,6 +95,9 @@ All optional; what does not know them loses nothing.
 | any object | `from_track` | the scene entity of the base track it was made from (its name is in `removed`) |
 | tv_camera | `fixed` | true: `from` / `to` were set by hand; else the editor shares the lap out between the cameras of a set |
 | crowd | `look` | [x,y,z] the people look at |
+| top level | `origin` | {lat, lon, height}: the place on earth of x = 0, z = 0, and how high level 0 is over the sea; +x is east, -z is north |
+| road | `source` | "osm": came from an OpenStreetMap file |
+| road point | `bridge` | true: the road is a bridge from here to the next such point |
 | top level | `sea_level` | metres: water at that height round an island |
 
 Positions may lie a little off the built ground: things within 1.5 m of it are
@@ -149,3 +152,21 @@ editor draws; the project names assets by id. A map maker can add their own
 
 The project folder also holds `backup\` (the last 10 saved versions) and, while
 something is not saved, `autosave\`.
+
+## Real places
+
+"Bring in a real place..." (in the Ground and Road tools), or a file dropped on
+the window. Nothing is fetched: the files come from the disk.
+
+| file | |
+|---|---|
+| `.tif` | GeoTIFF: 8, 16, 32 bit, whole or decimal, plain, LZW, deflate, PackBits; degrees, UTM or web map metres are understood, other systems count as metres without a place |
+| `.asc`, `.hgt` | ESRI grids, SRTM squares (the name says where) |
+| `.png`, `.r16`, `.raw` | grey: how wide, how low and how high it is, is asked |
+| `.osm` | OpenStreetMap's own export: roads with width, lanes, surface, speed, crossings, bridges; houses; woods |
+
+Where both a height map and the roads know their place they fit together. The
+land is best brought in first: roads are then laid over it, no steeper than 15 %,
+as high as each other where they meet, and bridges over what they cross.
+The project folder also gets `preview.png` (640 x 360) after a save.
+

@@ -458,7 +458,7 @@ impl Editor {
                         self.c.shifted(&from, mv, stick);
                     }
                     if i.up {
-                        self.c.end_move("Move");
+                        self.end_drag("Move");
                         return;
                     }
                 }
@@ -488,7 +488,7 @@ impl Editor {
                     }
                 }
                 if i.up {
-                    self.c.end_move(match axis { Axis::Turn => "Turn", Axis::Up => "Lift", _ => "Move" });
+                    self.end_drag(match axis { Axis::Turn => "Turn", Axis::Up => "Lift", _ => "Move" });
                     return;
                 }
                 self.t.drag = Some(Drag::Handle { axis, from, c, start });
