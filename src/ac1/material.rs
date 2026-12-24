@@ -60,38 +60,53 @@ pub fn usual_level(all: impl Iterator<Item = f32>) -> f32 {
 /// A track material's tint. AC1 multiplies texture and light in gamma space:
 /// half of ksDiffuse is a fifth of the light, not half. Linear, Akina's trees
 /// (0.11 beside the road's 0.17) came out a third too light.
-/// ⚠ The usual level itself stays linear: it stands for the exposure.
 fn track_tint(k: f32, usual: f32) -> f32 {
-    track_strength(k, usual).clamp(0.02, 1.0)
+    track_strength(k, usual).clamp(0.02, 8.0)
 }
 
-/// A ksTree material's factor on `track_tint`'s usual 2.5 x level, from its
-/// level over the track's usual one and its texture's mean (0..1, as stored).
+/// What an AC1 colour is raised to on its way to our light, and the texture
+/// that comes out as it went in: a road's, at the track's usual level.
 ///
-/// AC1's pixel shader: texture x (ambient x ksAmbient + sun x ksDiffuse x
-/// N.L), no shadow, and that number goes to the screen by the default filter's
-/// gamma of 1.2. So a crown stands beside sunlit road at (the ratio of the two
-/// numbers)^(1 / 1.2). Here the texture is decoded to light (^2.2) and the
-/// game's tone curve is steeper than AC1's: a tenth of the road's light came
-/// out at a fifth of its tone, a twentieth at a twelfth, and dark crowns, a
-/// texture of 0.2 at a level of 0.8, stood nearly black (ek_tsuchisaka 16
-/// beside a road of 192; AC1's own picture of it 18 to 23 beside 110).
-/// ⚠ The tone curve as a power of 1.5, read off a picture at 14:00; the road's
-/// texture as 0.45 (Spa's 0.52, Deals Gap's 0.40).
-pub fn tree_strength(level: f32, mean: f32) -> f32 {
-    let q = (mean / ROAD_TEXTURE * level).clamp(0.01, 1.0);
-    let light = q.powf(1.5 / 1.2);
-    (light / (mean / ROAD_TEXTURE).max(0.05).powf(2.2)).clamp(0.05, 6.0)
-}
-
+/// AC1's pixel shader makes texture x (ambient x ksAmbient + sun x ksDiffuse x
+/// N.L) of the numbers as they are stored, and the result goes to the screen
+/// by the default filter's gamma of 1.2: a surface of half the number stands
+/// at (1/2)^(1 / 1.2) = 0.56 of the other's tone. Here a texture is decoded to
+/// light (^2.2) and the game's tone curve is steep: that surface came out at
+/// 0.35. Dark roads, hedges and walls were nearly black, asphalt all grain. So
+/// a texel's light is (texture x level)^TONE beside the road's (track.wgsl
+/// shade). Its hue and saturation stay as decoded: AC1 shows a crown's red over
+/// green as its texture has it (^0.9 to 1), and so do we with the ^2.2; bent
+/// as well, all grass went grey.
+/// ⚠ The tone curve as a power of 1.4 to 1.5 where a sunlit scene lies (read
+/// off a frame's light against its picture at 14:00); the road's texture as
+/// 0.45 (Spa's 0.52, Deals Gap's 0.40).
+pub const TONE: f32 = 1.25;
 const ROAD_TEXTURE: f32 = 0.45;
+
+/// For track.wgsl, on a colour that is already texture^2.2 x `track_strength`:
+/// the light that stays as it is, the power round it, and the material's share
+/// of the sun and of the sky's light. AC1 lights with ksDiffuse and ksAmbient
+/// apart: leaves of 0.25 and 0.75 are as light from the shaded side as a road
+/// of 0.45 in the sun (black silhouettes when one number stood for both).
+pub fn tone(m: &Material) -> [f32; 4] {
+    let (k, lit) = (level(m), |n: &str| prop(m, n).unwrap_or(0.4).max(0.0));
+    let share = |v: f32| if k > 1e-3 { (v / k).powf(TONE).min(3.0) } else { 1.0 };
+    [2.5 * EXPOSED * ROAD_TEXTURE.powf(2.2), TONE / 2.2, share(lit("ksDiffuse")), share(lit("ksAmbient"))]
+}
 
 /// The same with no ceiling: layered ground is dark (two maps multiplied) and
 /// may go past 1. Held at 1, Spa's verge stayed a third darker than the tufts
 /// AC1 lights to the very same tone.
 fn track_strength(k: f32, usual: f32) -> f32 {
-    2.5 * usual * (k / usual).powf(2.2)
+    2.5 * EXPOSED * (k / usual).powf(2.2)
 }
+
+/// The level the usual one of any track is drawn at: AC1's automatic exposure
+/// makes up for the difference. ⚠ A track as dark as Ebisu (0.13) or Montreal
+/// (0.2) stood in our light a half or two thirds as bright as a Kunos one; in
+/// AC1's own pictures Montreal's road (133) is lighter than Laguna Seca's (102)
+/// or the drift track's (85), whose level is 0.35. 0.3 is Spa's and Monza's.
+const EXPOSED: f32 = 0.3;
 
 /// Roughness of a Phong lobe `exp` at strength `spec` with a sharp reflection
 /// of up to `fresnel_max`.
@@ -306,10 +321,6 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
             // Not ksGrass: with the floor its tufts glowed in tree shade
             if sh.starts_with("kstree") {
                 params.insert("ac1SoftShadow".into(), 1.0);
-                // (its tint wants the texture's mean: ac1/track.rs)
-                if let For::Track { level: usual } = target {
-                    params.insert("ac1TreeLevel".into(), level(m) / usual);
-                }
             }
             shader = if foliage {
                 "Subsurface".into()
@@ -342,6 +353,9 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
                 params.insert("Modulation_BaseBaseColor".into(), 1.0);
             }
             colors.insert("Base_Basecolor".into(), vec![pb.tint, pb.tint, pb.tint, 1.0]);
+            if pb.metal == 0.0 {
+                colors.insert("ac1Tone".into(), tone(m).to_vec());
+            }
             params.insert("Base_Roughness".into(), pb.rough);
             params.insert("Base_Reflectance".into(), pb.reflectance);
             params.insert("Base_NormalScale".into(), 1.0);
@@ -388,7 +402,7 @@ pub fn map(m: &Material, path: &str, tex: &mut dyn FnMut(&str) -> Option<usize>,
                 // to the power 2.2
                 params.insert("Detail_Enable".into(), 1.0);
                 let over = match target {
-                    For::Track { level: usual } => (track_strength(level(m), usual) / pb.tint).clamp(1.0, 2.5),
+                    For::Track { level: usual } => (track_strength(level(m), usual) / pb.tint).clamp(1.0, 4.0),
                     For::Car => 1.0,
                 };
                 params.insert("Detail_BaseColorMultiplier".into(), magic.powf(2.2) * over);
@@ -504,11 +518,10 @@ mod tests {
         assert!((level(&mat("ksPerPixelAT", &[("ksAmbient", 0.4), ("ksDiffuse", 0.2)], &[], 0, true)) - 0.257).abs() < 1e-3);
         assert_eq!(usual_level([0.16, 0.6, 0.17, 0.0, 0.11].into_iter()), 0.17);
         assert_eq!(usual_level(std::iter::empty()), 0.4);
-        // the usual one as before, a darker one darker than its share
-        assert!((track_tint(0.17, 0.17) - 0.425).abs() < 1e-4);
-        let tree = track_tint(0.11, 0.17);
-        assert!(tree > 0.14 && tree < 0.18, "{tree}");
-        assert_eq!(track_tint(0.6, 0.4), 1.0);
+        // the usual one, a darker one darker than its share
+        assert!((track_tint(0.17, 0.17) - 0.75).abs() < 1e-4);
+        assert!((track_tint(0.11, 0.17) / 0.75 - (0.11f32 / 0.17).powf(2.2)).abs() < 1e-4);
+        assert_eq!(track_tint(0.8, 0.1), 8.0);
         // Spa's verge and the tufts on it, as AC1 lights them (gamma space)
         let (ground, tuft) = (0.262f32.powf(2.2) * track_strength(0.4, 0.3), 0.551f32.powf(2.2) * track_strength(0.19, 0.3));
         assert!((ground / tuft - 1.0).abs() < 0.05, "{ground} {tuft}");
@@ -551,17 +564,27 @@ mod tests {
         let tr = map(&tree, "p", &mut tex, For::Track { level: 0.4 });
         assert_eq!(tr.shader.as_deref(), Some("Subsurface"));
         assert_eq!(tr.params["blendMode"], 2.0);
-        assert_eq!(tr.params["ac1TreeLevel"], 1.0);
+        assert_eq!(tr.colors["ac1Tone"], tone(&tree).to_vec());
     }
 
     #[test]
-    fn tree_light_by_ac1s_tone() {
-        // as bright as the road's texture at the road's level: as the road
-        assert!((tree_strength(1.0, ROAD_TEXTURE) - 1.0).abs() < 1e-5);
-        // the light that comes out (strength x the decoded texture) falls by
-        // AC1's tone, whether the texture or the level is the dark one
-        let light = |l: f32, m: f32| tree_strength(l, m) * (m / ROAD_TEXTURE).powf(2.2);
-        assert!((light(0.5, ROAD_TEXTURE) - light(1.0, ROAD_TEXTURE * 0.5)).abs() < 1e-4);
-        assert!((light(0.85, 0.22) - 0.334).abs() < 0.01);
+    fn light_by_ac1s_tone() {
+        // what track.wgsl makes of a texture at a level
+        let light = |k: f32, tex: f32, usual: f32| {
+            let [pivot, power, ..] = tone(&mat("ksPerPixel", &[], &[], 0, false));
+            pivot * (tex.powf(2.2) * track_strength(k, usual) / pivot).powf(power)
+        };
+        // the road at the track's usual level: as it was
+        let road = light(0.17, ROAD_TEXTURE, 0.17);
+        assert!((road - EXPOSED * 2.5 * ROAD_TEXTURE.powf(2.2)).abs() < 1e-5);
+        assert!((road - light(0.4, ROAD_TEXTURE, 0.4)).abs() < 1e-5);
+        // as much ambient as diffuse: neither gets more than its share
+        let [.., sun, sky] = tone(&mat("ksPerPixel", &[("ksAmbient", 0.2), ("ksDiffuse", 0.2)], &[], 0, false));
+        assert!((sun - 1.0).abs() < 1e-5 && (sky - 1.0).abs() < 1e-5);
+        let [.., sun, sky] = tone(&mat("ksPerPixelAT", &[("ksAmbient", 0.75), ("ksDiffuse", 0.25)], &[], 0, true));
+        assert!(sun < 0.6 && sky > 2.0, "{sun} {sky}");
+        // half the number, texture or level: half the number to the 1.25
+        assert!((light(0.17, ROAD_TEXTURE * 0.5, 0.17) / road - 0.5f32.powf(TONE)).abs() < 1e-4);
+        assert!((light(0.085, ROAD_TEXTURE, 0.17) / road - 0.5f32.powf(TONE)).abs() < 1e-4);
     }
 }

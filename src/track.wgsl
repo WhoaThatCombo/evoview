@@ -2634,6 +2634,14 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         ng = -ng;
     }
     var s = surface(in, ng);
+    if ((u32(mat.extra.w + 0.5) & 4096u) != 0u) {
+        // ac1: AC1's tones out of our tone curve (ac1/material.rs TONE; the
+        // sss row carries it); base_col keeps the colour before it, for
+        // what glows
+        s.base_col = s.albedo;
+        let y = max(dot(s.albedo, LUM709), 1e-4);
+        s.albedo = min(s.albedo * pow(y / mat.sss.x, mat.sss.y - 1.0), vec3<f32>(1.0));
+    }
     s.spec = mat.extra.z;
     s.glow_t = vec4<f32>(1.0);
     if (mat.emissive.w < -1.5) {
@@ -2833,7 +2841,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         }
         // AO micro-shadow on the sun term
         let ms = mix(1.0, pow(clamp(nol / max(sqrt(1.0 - s.ao), 0.001), 0.0, 1.0), 2.0), s.micro);
-        color = (s.albedo * fd + d_ggx * vis * f * s.spec * ks) * nol * sun_e * shadow * ms;
+        // ac1: ksDiffuse is the sun's share and ksAmbient the sky's
+        let share = select(vec2<f32>(1.0), mat.sss.zw, (u32(mat.extra.w + 0.5) & 4096u) != 0u);
+        color = (s.albedo * share.x * fd + d_ggx * vis * f * s.spec * ks) * nol * sun_e * shadow * ms;
         // Grass subsurface (lift 0350dcb0): the sun through the blades, a
         // lobe exp(power (v.-l - 1)) round the sun seen through them, half
         // of it, over pi, in the sun's shadow
@@ -2894,7 +2904,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // (default 0; grass 0.25, sand and trees up to 1) ...
         let into = dot(rr, ng);
         let gi_occ = clamp(into * mat.gi.x + 1.0, 0.0, 1.0);
-        color += s.albedo * amb * (vec3<f32>(1.0) - fss) * mb * diff_shadow * gi_occ * gi_occ;
+        color += s.albedo * share.y * amb * (vec3<f32>(1.0) - fss) * mb * diff_shadow * gi_occ * gi_occ;
         // ambient specular: the sky, occluded by how much sky the volume sees
         let rd = normalize(vec3<f32>(rr.x, max(rr.y, 0.02), rr.z));
         var sky_occ = clamp(dot(amb, vec3<f32>(0.333)) / max(frame.haze.w * 0.45, 1e-3), 0.1, 1.0);
@@ -2974,7 +2984,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         }
         if (mat.emissive.w > 0.5) {
             let day = abs(mat.emissive.w - 2.0) < 0.5 || mat.emissive.w > 3.5;
-            glow *= s.albedo * select(1.2 * frame.sky[2].w, mix(4.0, 1.2, frame.sky[2].w), day);
+            glow *= s.base_col * select(1.2 * frame.sky[2].w, mix(4.0, 1.2, frame.sky[2].w), day);
             // + 2: CSP's glow mask, in the roughness map's alpha
             if (mat.emissive.w > 2.5) {
                 glow *= s.glow_t.a;

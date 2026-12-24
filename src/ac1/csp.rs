@@ -8,6 +8,8 @@
 //! - `[LIGHT_...]`: a lamp at POSITION; `[LIGHT_SERIES_...]`: one lamp per
 //!   lamp head of the meshes / materials it names;
 //! - `[MATERIAL_ADJUSTMENT_...]` with the key ksEmissive: what glows;
+//! - `[MATERIAL_ADJUSTMENT_...]` and `[SHADER_REPLACEMENT_...]`: ksAmbient,
+//!   ksDiffuse and the like, set anew for whole materials;
 //! - `[MODEL_REPLACEMENT_...]` INSERT / HIDE: extra models (the lamp posts of
 //!   Spa, the Nordschleife ...) and the objects they stand in for;
 //! - `[CONDITION_...]`: on at night, always, or by season (left out);
@@ -172,6 +174,14 @@ struct Series {
     pieces: u32,
 }
 
+/// Shader properties set anew, by day.
+struct PropRule {
+    who: Filter,
+    /// the shader they are for, where the section names one
+    shader: Option<String>,
+    set: Vec<(String, f32)>,
+}
+
 /// Extra models and hidden objects of one of the track's own models.
 struct Replace {
     file: String,
@@ -184,6 +194,7 @@ pub struct Config {
     lamps: Vec<TrackLight>,
     series: Vec<Series>,
     glows: Vec<GlowRule>,
+    props: Vec<PropRule>,
     replace: Vec<Replace>,
 }
 
@@ -325,6 +336,15 @@ fn lamp(s: &Section, gain: f32, all: &[Section]) -> Option<TrackLight> {
     })
 }
 
+/// The properties material.rs reads, spelled its way; the patch's own tokens
+/// (ksAlphaRef -193 and the like) are none.
+fn surface_prop(name: &str, v: f32) -> Option<(String, f32)> {
+    const KNOWN: [&str; 12] = ["ksDiffuse", "ksAmbient", "ksSpecular", "ksSpecularEXP", "ksAlphaRef", "fresnelC",
+        "fresnelEXP", "fresnelMaxLevel", "magicMult", "multR", "multG", "multB"];
+    let k = KNOWN.iter().find(|k| k.eq_ignore_ascii_case(name.trim()))?;
+    (v.is_finite() && v >= 0.0).then(|| (k.to_string(), v))
+}
+
 impl Config {
     pub fn load(dir: &Path, layout: &str) -> Config {
         if crate::envc::var("EVOVIEW_AC1_CSP").is_ok_and(|v| v == "0") {
@@ -339,8 +359,8 @@ impl Config {
         for r in &mut c.replace {
             r.insert = r.insert.take().map(|p| here.join(p)).filter(|p| p.is_file());
         }
-        println!("ac1 track: {}: {} lamp(s), {} series, {} glow rule(s), {} model change(s)",
-            path.display(), c.lamps.len(), c.series.len(), c.glows.len(), c.replace.len());
+        println!("ac1 track: {}: {} lamp(s), {} series, {} glow rule(s), {} material rule(s), {} model change(s)",
+            path.display(), c.lamps.len(), c.series.len(), c.glows.len(), c.props.len(), c.replace.len());
         c
     }
 
@@ -377,8 +397,33 @@ impl Config {
                     }
                     _ => {}
                 }
+            } else if s.is("SHADER_REPLACEMENT_") {
+                // PROP_n = name, value
+                let set: Vec<(String, f32)> = s.keys.iter().filter(|k| k.0.to_ascii_uppercase().starts_with("PROP_"))
+                    .filter_map(|k| k.1.split_once(',')).filter_map(|(n, v)| surface_prop(n, leading_f32(v)?)).collect();
+                if !set.is_empty() {
+                    c.props.push(PropRule { who: Filter::of(s), shader: s.get("SHADER").map(|v| v.trim().into()), set });
+                }
             } else if s.is("MATERIAL_ADJUSTMENT_") {
                 let who = Filter::of(s);
+                // (a season, rain: not on)
+                let on = gate(s.get("CONDITION"), all).map_or(0.0, |g| g.0);
+                let set: Vec<(String, f32)> = s.keys.iter().filter(|k| k.0.to_ascii_uppercase().starts_with("KEY_")).filter_map(|(k, name)| {
+                    let n = &k[4..];
+                    // (off: a number, or ORIGINAL = as the model has it)
+                    let off = s.get(&format!("VALUE_{n}_OFF")).or_else(|| s.get(&format!("OFF_VALUE_{n}")));
+                    if on < 0.5 {
+                        return surface_prop(name, leading_f32(off?)?);
+                    }
+                    // ⚠ a condition past 1 with no value for "off" is read as a
+                    // factor (Irohazaka's TREE_FIX, 1.5 with the sun up)
+                    let light = ["ksDiffuse", "ksAmbient"].iter().any(|l| l.eq_ignore_ascii_case(name));
+                    let k = if light && off.is_none() { on.clamp(1.0, 2.0) } else { 1.0 };
+                    surface_prop(name, s.f32(&format!("VALUE_{n}"))? * k)
+                }).collect();
+                if !set.is_empty() {
+                    c.props.push(PropRule { who: who.clone(), shader: None, set });
+                }
                 for (k, _) in s.keys.iter().filter(|k| k.0.to_ascii_uppercase().starts_with("KEY_") && k.1.eq_ignore_ascii_case("ksEmissive")) {
                     let n = &k[4..];
                     let Some((mut day, night)) = gate(s.get("CONDITION"), all) else { continue };
@@ -418,6 +463,22 @@ impl Config {
     /// Is object `node` of model `file` taken away?
     pub fn hidden(&self, file: &str, node: &str) -> bool {
         self.replace.iter().any(|r| r.hide.iter().any(|h| wild(h, node)) && wild(&r.file, file))
+    }
+
+    /// A material as the config sets it by day. ⚠ Rules that name meshes
+    /// alone are left out (a material is drawn one way here), and those that
+    /// come with another shader and its textures (Miami's asphalt).
+    pub fn adjust(&self, m: &mut rustyac_content::kn5::Material) {
+        let (name, shader) = (m.name.display().into_owned(), m.shader.display().into_owned());
+        let hit = |p: &&PropRule| p.who.material(&name, &shader) && p.shader.as_ref().map_or(true, |s| s.eq_ignore_ascii_case(&shader));
+        for (key, value) in self.props.iter().filter(hit).flat_map(|p| &p.set) {
+            match m.properties.iter_mut().find(|p| p.name.display().eq_ignore_ascii_case(key)) {
+                Some(p) => p.value = *value,
+                None => m.properties.push(rustyac_content::kn5::ShaderProperty {
+                    name: key.as_str().into(), value: *value, value2: [0.0; 2], value3: [0.0; 3], value4: [0.0; 4],
+                }),
+            }
+        }
     }
 
     /// What a mesh glows with, and whether that is by its own name (its
@@ -666,5 +727,29 @@ mod tests {
         assert_eq!(c.glow("sign", "x", "s"), Some((Glow { rgb: [2.0; 3], day: true }, true)));
         assert_eq!(c.glow("m", "x", "s"), None);
         assert!(c.hidden("a.kn5", "house_12") && !c.hidden("a.kn5", "box12"));
+    }
+
+    #[test]
+    fn materials_as_the_config_sets_them() {
+        let s = sections("[SHADER_REPLACEMENT_...]\nMATERIALS=tree_ash\nPROP_...=ksAmbient, 0.25\nPROP_...=ksDiffuse, 0.20\nPROP_0=offsetDSpeed, 1, 0\n\
+            [SHADER_REPLACEMENT_...]\nMATERIALS=tree_ash\nSHADER=ksMultilayer\nPROP_...=ksAmbient, 0.9\n\
+            [MATERIAL_ADJUSTMENT_0]\nMATERIALS=tree?\nKEY_0=ksDiffuse\nVALUE_0=0.04\nVALUE_0_OFF=0.11\nKEY_1=ksSpecular\nVALUE_1=1\nVALUE_1_OFF=ORIGINAL\n\
+            KEY_2=ksAlphaRef\nVALUE_2=0\nVALUE_2_OFF=-193\nCONDITION=NIGHT_SMOOTH\n\
+            [MATERIAL_ADJUSTMENT_1]\nMATERIALS=grass\nKEY_0=ksDiffuse\nVALUE_0=0.1\nOFF_VALUE_0=0.25\nCONDITION=SEASON_SUMMER\n\
+            [CONDITION_1]\nNAME=TREE_FIX\nINPUT=SUN\nLUT=(|0=1.5|70=1.5|70=1.1|180=1.1)\n\
+            [MATERIAL_ADJUSTMENT_2]\nMATERIALS=wood\nKEY_0=ksAmbient\nVALUE_0=0.2\nKEY_1=ksSpecular\nVALUE_1=0.1\nCONDITION=TREE_FIX\n");
+        let c = Config::from_sections(&s);
+        let mut m = rustyac_content::kn5::Material { name: "Tree_Ash".into(), shader: "ksTree".into(), alpha_blend_mode: 0, alpha_tested: true,
+            depth_mode: 0, properties: Vec::new(), textures: Vec::new() };
+        c.adjust(&mut m);
+        let got: Vec<(String, f32)> = m.properties.iter().map(|p| (p.name.display().into_owned(), p.value)).collect();
+        assert_eq!(got, [("ksAmbient".to_string(), 0.25), ("ksDiffuse".to_string(), 0.11)]);
+        let set = |n: &str| {
+            let mut m = rustyac_content::kn5::Material { name: n.into(), properties: Vec::new(), ..m.clone() };
+            c.adjust(&mut m);
+            m.properties.iter().map(|p| p.value).collect::<Vec<f32>>()
+        };
+        assert_eq!(set("grass"), [0.25]);
+        assert!((set("wood")[0] - 0.3).abs() < 1e-6 && set("wood")[1] == 0.1);
     }
 }

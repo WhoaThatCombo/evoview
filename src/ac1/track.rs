@@ -308,6 +308,7 @@ pub fn load(folder: &str, layout: Option<&str>, evo: Option<&Path>) -> Result<Lo
             kn5scene::load_textures(&mut shared, names, &paths, max_dim, &format!("ac1:{tag}"), &mut |d: Vec<u8>| push(&mut blob, &d), &mut textures, &mut tex_src);
         }
         k.mem = None;
+        k.materials.iter_mut().for_each(|m| csp.adjust(m));
         spent[2] += t_tex.elapsed().as_secs_f32();
         kn5s.push((model.file.clone(), k));
     }
@@ -391,15 +392,6 @@ pub fn load(folder: &str, layout: Option<&str>, evo: Option<&Path>) -> Result<Lo
             for (c, v) in c.iter_mut().zip(&v[..3]) {
                 *c *= (1.0 + gain * (v - 0.5)).clamp(0.2, 2.0).powf(2.2);
             }
-        }
-    }
-    // ksTree: its light by the texture it multiplies (material.rs)
-    for m in materials.iter_mut() {
-        let Some(level) = m.params.remove("ac1TreeLevel") else { continue };
-        let mean = m.slots.get("Base_BaseColorMap").and_then(|&i| textures.get(i)).and_then(|t| mean_opaque(t, &blob)).unwrap_or(0.25);
-        let k = super::material::tree_strength(level, mean);
-        if let Some(c) = m.colors.get_mut("Base_Basecolor") {
-            c[..3].fill(2.5 * usual * k);
         }
     }
     // ⚠ the other opaque shaders: the diffuse map's alpha masks the specular
@@ -559,20 +551,6 @@ fn mean_rgba(t: &crate::asset::TextureEntry, blob: &[u8]) -> Option<[f32; 4]> {
     }
     let n = (px.len() as f32 * 255.0).max(1.0);
     Some(s.map(|v| v / n))
-}
-
-/// The mean brightness (0..1, as stored) of a cutout's texels that are drawn.
-fn mean_opaque(t: &crate::asset::TextureEntry, blob: &[u8]) -> Option<f32> {
-    let (_, _, px) = level_pixels(t, blob, &|l| l.width <= 256)?;
-    let (mut s, mut n) = (0.0f32, 0.0f32);
-    for p in &px {
-        let [b, g, r, a] = p.to_le_bytes();
-        if a > 127 {
-            s += (r as f32 + g as f32 + b as f32) / 765.0;
-            n += 1.0;
-        }
-    }
-    (n > 16.0).then(|| s / n)
 }
 
 /// The first (largest) level that passes `want`, else the smallest, decoded
