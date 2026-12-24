@@ -25,20 +25,41 @@
 //!   record of texel (border + i, border + k)'s material.
 //!
 //! evoview's ground (trackdrive.rs) now holds this heightfield beside the
-//! track's meshes, read a quadrant at a time on first use, and a hit on it
+//! track's meshes, read a page (128 m square) at a time, the ones around a
+//! car's before it gets there (`Pages`), and a hit on it
 //! or on an untagged mesh takes the record of the splat material there.
 //! EVOVIEW_SPLAT_OLD=1: no heightfield, and untagged ground takes the
 //! terrain's most common record everywhere, as before.
 
 use crate::track::SurfaceDef;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 
 /// 64 KB texture pages of 128 x 128 four-byte texels.
 const PAGE: u64 = 65536;
 const TILE: i32 = 128;
-/// decoded quadrants kept (one is 2176^2 x 4 bytes = 19 MB)
-const KEEP: usize = 6;
+
+/// One quadrant's lookup mip, its pages read when they are wanted and kept: 64
+/// KB for each 128 m square somebody drove over (all the roads of the Eifel:
+/// 160 MB).
+///
+/// ⚠ They were whole quadrants of 19 MB behind one lock, six of them kept.
+/// Traffic and opponents stand on more than six, so the physics threw them out
+/// and read them again all the time - in the middle of its step, every other
+/// car waiting: 5 to 20 ms a time, and up to 1.8 s while the disk was busy.
+struct Pages {
+    src: crate::pkg::PlainSlice,
+    pages: Box<[OnceLock<Option<Box<[u8]>>>]>,
+    /// a car was on it: the pages around it are asked for
+    around: Box<[AtomicBool]>,
+}
+
+impl Pages {
+    fn page(&self, off: u64, p: usize) -> Option<&[u8]> {
+        self.pages.get(p)?.get_or_init(|| self.src.read(off + p as u64 * PAGE, PAGE as usize).map(Vec::into_boxed_slice)).as_deref()
+    }
+}
 
 pub struct TerrainSplat {
     /// the terrain's splat materials in order: (name, record)
@@ -51,11 +72,11 @@ pub struct TerrainSplat {
     border: i32,
     /// pages a row at the lookup's mip
     cols: i32,
-    /// that mip's offset and length in the .texturemips
+    /// that mip's offset in the .texturemips
     mip_off: u64,
-    mip_len: usize,
-    tiles: HashMap<(i32, i32), crate::pkg::PlainSlice>,
-    cache: Mutex<Vec<((i32, i32), Option<Arc<Vec<u8>>>)>>,
+    tiles: Arc<HashMap<(i32, i32), Pages>>,
+    /// (quadrant, page) a car has come to, for the thread that reads ahead
+    ahead: std::sync::mpsc::Sender<((i32, i32), usize)>,
     /// what it is drawn from (terrain.rs)
     pub drawn: Option<Arc<crate::terrain::Source>>,
     /// what grows on it (planting.rs)
@@ -143,6 +164,25 @@ impl TerrainSplat {
         let mip_off: u64 = (0..lod).map(|m| pages(m) * PAGE).sum();
         let w = w0 >> lod;
         let cols = ((w + TILE as i64 - 1) / TILE as i64) as i32;
+        let n_pages = pages(lod) as usize;
+        let tiles: Arc<HashMap<(i32, i32), Pages>> = Arc::new(tiles.into_iter().map(|(k, src)| (k, Pages {
+            src,
+            pages: (0..n_pages).map(|_| OnceLock::new()).collect(),
+            around: (0..n_pages).map(|_| AtomicBool::new(false)).collect(),
+        })).collect());
+        let (ahead, asked) = std::sync::mpsc::channel::<((i32, i32), usize)>();
+        {
+            let (tiles, border, n) = (tiles.clone(), 1i32 << (s - lod - r), 1i32 << (s - lod));
+            let _ = std::thread::Builder::new().name("ground ahead".into()).spawn(move || {
+                for (t, p) in asked {
+                    for (t, p) in neighbours(t, p, cols, border, n) {
+                        if let Some(q) = tiles.get(&t) {
+                            q.page(mip_off, p);
+                        }
+                    }
+                }
+            });
+        }
         let mats = crate::track::terrain_surfaces_indexed(terrain);
         Some(TerrainSplat {
             mats,
@@ -151,9 +191,8 @@ impl TerrainSplat {
             border: 1 << (s - lod - r),
             cols,
             mip_off,
-            mip_len: (pages(lod) * PAGE) as usize,
             tiles,
-            cache: Mutex::new(Vec::new()),
+            ahead,
             drawn: None,
             plan: None,
         })
@@ -163,34 +202,16 @@ impl TerrainSplat {
         self.tiles.len()
     }
 
-    /// One quadrant's lookup mip, read on first use (the game streams its
-    /// heightfields around the cars too).
-    fn tile(&self, t: (i32, i32)) -> Option<Arc<Vec<u8>>> {
-        let mut c = self.cache.lock().ok()?;
-        if let Some(i) = c.iter().position(|(k, _)| *k == t) {
-            let e = c.remove(i);
-            let v = e.1.clone();
-            c.push(e);
-            return v;
-        }
-        let v = self.tiles.get(&t)
-            .and_then(|p| p.read(self.mip_off, self.mip_len))
-            .map(Arc::new);
-        if c.len() >= KEEP {
-            c.remove(0);
-        }
-        c.push((t, v.clone()));
-        v
+    /// The texel of sample (i, k) of a quadrant (FUN_141928390).
+    fn texel(&self, q: &Pages, i: i32, k: i32) -> Option<Texel> {
+        let (x, y) = (self.border + i, self.border + k);
+        let d = q.page(self.mip_off, self.page_of(i, k))?;
+        let o = ((x % TILE) + TILE * (y % TILE)) as usize * 4;
+        Some(decode(u32::from_le_bytes(d.get(o..o + 4)?.try_into().ok()?)))
     }
 
-    /// The texel of sample (i, k) of quadrant t (FUN_141928390).
-    fn texel(&self, t: (i32, i32), i: i32, k: i32) -> Option<Texel> {
-        let d = self.tile(t)?;
-        let (x, y) = (self.border + i, self.border + k);
-        let o = ((y / TILE) * self.cols + x / TILE) as usize * PAGE as usize
-            + ((x % TILE) + TILE * (y % TILE)) as usize * 4;
-        let b = d.get(o..o + 4)?;
-        Some(decode(u32::from_le_bytes(b.try_into().ok()?)))
+    fn page_of(&self, i: i32, k: i32) -> usize {
+        ((self.border + k) / TILE * self.cols + (self.border + i) / TILE) as usize
     }
 
     /// The quadrant over (x, z) and the sample the surface lookup takes
@@ -210,7 +231,11 @@ impl TerrainSplat {
     /// The splat material under (x, z), if a quadrant covers it.
     pub fn material(&self, x: f32, z: f32) -> Option<usize> {
         let (t, i, k) = self.cell(x as f64, z as f64)?;
-        let m = self.texel(t, i, k)?.mat as usize;
+        self.mat_at(self.tiles.get(&t)?, i, k)
+    }
+
+    fn mat_at(&self, q: &Pages, i: i32, k: i32) -> Option<usize> {
+        let m = self.texel(q, i, k)?.mat as usize;
         (m < self.mats.len()).then_some(m)
     }
 
@@ -226,16 +251,19 @@ impl TerrainSplat {
     /// game's surface lookup takes it (`material`).
     pub fn ground(&self, x: f32, z: f32) -> Option<(f32, glam::Vec3, usize)> {
         let t = ((x as f64 / self.quad).floor() as i32, (z as f64 / self.quad).floor() as i32);
-        if !self.tiles.contains_key(&t) {
-            return None;
-        }
+        let q = self.tiles.get(&t)?;
         let step = self.quad / (self.n - 1) as f64;
         let fx = (x as f64 - t.0 as f64 * self.quad) / step;
         let fz = (z as f64 - t.1 as f64 * self.quad) / step;
         let (i, k) = ((fx.floor() as i32).clamp(0, self.n - 2), (fz.floor() as i32).clamp(0, self.n - 2));
         let (dx, dz) = ((fx - i as f64) as f32, (fz - k as f64) as f32);
+        // the first car on this page: those around it, before it gets there
+        let p = self.page_of(i, k);
+        if q.around.get(p).is_some_and(|a| !a.load(Relaxed) && !a.swap(true, Relaxed)) {
+            let _ = self.ahead.send((t, p));
+        }
         let h = |a: i32, b: i32| -> Option<f32> {
-            let t = self.texel(t, a, b)?;
+            let t = self.texel(q, a, b)?;
             Some(t.height - if t.hole { 100.0 } else { 0.0 })
         };
         let (h00, h10, h01, h11) = (h(i, k)?, h(i + 1, k)?, h(i, k + 1)?, h(i + 1, k + 1)?);
@@ -245,13 +273,47 @@ impl TerrainSplat {
         } else {
             (h11 + (h01 - h11) * (1.0 - dx) + (h10 - h11) * (1.0 - dz), glam::Vec3::new((h01 - h11) / s, 1.0, (h10 - h11) / s))
         };
-        Some((y, n.normalize(), self.material(x, z)?))
+        let (_, mi, mk) = self.cell(x as f64, z as f64)?;
+        Some((y, n.normalize(), self.mat_at(q, mi, mk)?))
     }
+}
+
+/// The pages around page `p` of quadrant `t`, over the quadrants' edges too.
+fn neighbours(t: (i32, i32), p: usize, cols: i32, border: i32, n: i32) -> Vec<((i32, i32), usize)> {
+    // (looked for at half a page's distance: a quadrant's last page is half
+    // its border)
+    let mid = |c: i32| (c * TILE + TILE / 2 - border).clamp(0, n - 1);
+    let (i0, k0) = (mid(p as i32 % cols), mid(p as i32 / cols));
+    let mut out = Vec::with_capacity(16);
+    for dz in -3..=3 {
+        for dx in -3..=3 {
+            let (i, k) = (i0 + dx * TILE / 2, k0 + dz * TILE / 2);
+            let q = (t.0 + i.div_euclid(n), t.1 + k.div_euclid(n));
+            let e = (q, ((border + k.rem_euclid(n)) / TILE * cols + (border + i.rem_euclid(n)) / TILE) as usize);
+            if e != (t, p) && !out.contains(&e) {
+                out.push(e);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_around_a_car() {
+        // 2048 samples and a border of 64: 17 pages a side
+        let at = |t, x: i32, y: i32| (t, (y * 17 + x) as usize);
+        let v = neighbours((3, -1), 5 * 17 + 8, 17, 64, 2048);
+        assert!([7, 8, 9].iter().all(|&x| [4, 5, 6].iter().all(|&y| (x, y) == (8, 5) || v.contains(&at((3, -1), x, y)))), "{v:?}");
+        // on the last page: the next quadrant's first ones
+        let v = neighbours((3, -1), 5 * 17 + 16, 17, 64, 2048);
+        assert!(v.contains(&at((4, -1), 0, 5)) && v.contains(&at((4, -1), 1, 5)) && v.contains(&at((3, -1), 15, 5)), "{v:?}");
+        let v = neighbours((0, 0), 0, 17, 64, 2048);
+        assert!(v.contains(&at((-1, 0), 15, 1)) && v.contains(&at((-1, 0), 16, 0)) && v.contains(&at((0, -1), 1, 16)), "{v:?}");
+    }
 
     #[test]
     fn texel_fields() {

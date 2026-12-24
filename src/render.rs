@@ -2352,6 +2352,8 @@ KEYS
 ";
 
 pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: Vec<crate::load::Animation>, mut opts: ViewOpts) {
+    // from here on a printed line never waits for the disk
+    crate::outpipe::start();
     let event_loop = EventLoop::new().unwrap();
     let mut wb = WindowBuilder::new()
         .with_title(opts.title.clone())

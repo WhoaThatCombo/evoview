@@ -300,8 +300,16 @@ fn hitch(frame: u64, t: f32, ms: f64) {
         let busy = 100.0 * (1.0 - at.idle.saturating_sub(was.idle) as f64 / at.total.saturating_sub(was.total).max(1) as f64);
         // (the time of day too, UTC, to lay beside other programs' logs)
         let c = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() % 86400);
-        println!("hitch: frame {frame} at {t:.2} s, {:02}:{:02}:{:02}: {ms:.1} ms, this thread ran {:.0} ms of it, {} page faults, machine {busy:.0} % busy, took in: {notes}[{}]",
-                 c / 3600, c / 60 % 60, c % 60, cycles / sys.1.max(1.0), at.faults.wrapping_sub(was.faults), top.join(", "));
+        let m = crate::perf::mem_now();
+        println!("hitch: frame {frame} at {t:.2} s, {:02}:{:02}:{:02}: {ms:.1} ms, this thread ran {:.0} ms of it, {} page faults, machine {busy:.0} % busy, took in: {notes}[{}] mem {} free {} ws, vram {} of {} + {} shared",
+                 c / 3600, c / 60 % 60, c % 60, cycles / sys.1.max(1.0), at.faults.wrapping_sub(was.faults), top.join(", "),
+                 m.free, m.ws, m.vram, m.budget, m.shared);
+    }
+    // the same every five seconds, so what led up to a hang can be seen
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if t as u32 >= NEXT.load(std::sync::atomic::Ordering::Relaxed) {
+        NEXT.store(t as u32 / 5 * 5 + 5, std::sync::atomic::Ordering::Relaxed);
+        println!("mem: {t:.0} s {:?}", crate::perf::mem_now());
     }
     sys.0 = at;
     *prev = now;
