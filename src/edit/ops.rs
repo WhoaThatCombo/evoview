@@ -128,6 +128,12 @@ impl Core {
                         }
                     }
                     "light" => o.pos.y += 5.0,
+                    "sound" => {
+                        let s = &super::sounds::SOUNDS[self.opts.sound];
+                        o.set("event", json!(s.event));
+                        o.set("radius", num(s.radius));
+                        o.pos.y += 2.0;
+                    }
                     "figure" => {
                         o.set("what", self.opts.animal.clone());
                         // (birds are in the air)
@@ -760,6 +766,10 @@ impl Core {
                                 o.turn(c, d);
                             }
                             _ => {
+                                // (another sound reaches as far as that one does)
+                                if let ("event", Some(s)) = (key, v.as_str().and_then(super::sounds::sound)) {
+                                    o.set("radius", num(s.radius));
+                                }
                                 if key == "from" || key == "to" {
                                     o.set("fixed", true);
                                 }

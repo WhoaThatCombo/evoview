@@ -944,6 +944,8 @@ pub struct CarSound {
     trace: Option<std::io::BufWriter<std::fs::File>>,
     t: f32,
     pub muted: bool,
+    /// the zones are heard all the same (listening while a map is edited)
+    pub zones_heard: bool,
     pub volume: f32,
     /// the opponents' engines (race.rs)
     pub ai: AiEngines,
@@ -1315,6 +1317,7 @@ impl CarSound {
             }),
             t: 0.0,
             muted: false,
+            zones_heard: false,
             volume: 1.0,
             ai: AiEngines::default(),
             pkg: pkg.to_path_buf(),
@@ -1380,9 +1383,30 @@ impl CarSound {
         if !snd_on("EVOVIEW_SND_ZONES") {
             return;
         }
+        // a map being edited may have the free roam's sounds (towns, woods,
+        // cows): their bank is in none of the others
+        if crate::edit::on() {
+            let d = crate::pkg::Package::open_filtered(pkg, &[r"content\sfx\free_roam.bank"]).ok().and_then(|p| p.by_path.get(r"content\sfx\free_roam.bank").copied().map(|e| p.read(e)));
+            if let Some(Err(e)) = d.map(|d| self.fmod.load_extra(&d)) {
+                eprintln!("audio: free_roam.bank: {e}");
+            }
+        }
         let zones = crate::soundzone::load(pkg, track);
         if zones.is_empty() {
             println!("car sound: no sound zones on {track}");
+            return;
+        }
+        self.set_zones(zones, track);
+    }
+
+    /// These zones instead of the ones there are (the track editor's map).
+    pub fn set_zones(&mut self, zones: Vec<crate::soundzone::Zone>, track: &str) {
+        for (_, i) in std::mem::take(&mut self.zones) {
+            if let Some(i) = i {
+                self.fmod.stop_release(i);
+            }
+        }
+        if zones.is_empty() {
             return;
         }
         let names: Vec<String> = self.fmod.global_params().into_iter().map(|p| p.0).collect();
@@ -1602,7 +1626,7 @@ impl CarSound {
                     if z.speed_update {
                         fm.pset(i, "speed", f.speed_kmh.abs());
                     }
-                    fm.pvol(i, v * master * solo("ambience"));
+                    fm.pvol(i, v * if self.zones_heard { self.volume } else { master } * solo("ambience"));
                 }
             }
             for (k, p) in self.snap_params.iter().enumerate() {

@@ -43,7 +43,9 @@ pub mod script;
 pub mod sets;
 pub mod share;
 pub mod templates;
+pub mod sounds;
 pub mod terrain;
+pub mod tour;
 pub mod things;
 pub mod tools;
 pub mod ui;
@@ -138,6 +140,8 @@ pub struct Opts {
     pub pose: String,
     pub animal: String,
     pub herd: String,
+    /// which sound (its number in sounds::SOUNDS)
+    pub sound: usize,
     /// how deep people stand behind a fence
     pub depth: f32,
     /// things follow the ground when moved
@@ -153,7 +157,7 @@ impl Default for Opts {
     fn default() -> Opts {
         Opts {
             radius: 30.0, strength: 0.5, hard: 0.2, paint: 2, preset: 0, asset: "tree_oak".into(), row_asset: "armco".into(), row_every: 0.0,
-            scatter: vec!["tree_oak".into(), "tree_beech".into(), "bush".into()], per_100m2: 1.0, count: 1, apart: 8.0, model: String::new(), pose: "stand".into(), animal: "cow".into(), herd: "cows".into(), depth: 3.0, stick: true, ramp_width: 12.0, snap: false, line: false,
+            scatter: vec!["tree_oak".into(), "tree_beech".into(), "bush".into()], per_100m2: 1.0, count: 1, apart: 8.0, model: String::new(), pose: "stand".into(), animal: "cow".into(), herd: "cows".into(), sound: 1, depth: 3.0, stick: true, ramp_width: 12.0, snap: false, line: false,
         }
     }
 }

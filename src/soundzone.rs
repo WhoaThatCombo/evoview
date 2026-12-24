@@ -125,6 +125,16 @@ fn edge_dist(p: Vec2, poly: &[Vec2]) -> f32 {
 }
 
 impl Zone {
+    /// A round zone at a place (the track editor's `sound` objects): with
+    /// `fading` loud within 0.7 of its radius and gone at it, as the game's
+    /// own are.
+    pub fn sphere(name: &str, event: &str, at: Vec3, radius: f32, fading: bool, max_vol: f32) -> Zone {
+        Zone {
+            name: name.into(), kind: 0, event: event.into(), polygon: false, radius, scale: [0.7; 2], offset: [0.0; 2], max_vol, render_h: 0.0,
+            focused_only: false, speed_update: false, fading, trigger: false, m: Mat4::from_translation(at), guid: 0, outer: Vec::new(), inner: Vec::new(), ymin: 0.0, ymax: 0.0,
+        }
+    }
+
     /// The zone's volume at `p` (S FUN_141ba2ea0, its value only).
     pub fn volume(&self, p: Vec3) -> f32 {
         let v = if !self.polygon {

@@ -151,6 +151,7 @@ editor draws; the project names assets by id. A map maker can add their own
 | `EVOVIEW_MAP_BUILDER` | the builder: Build runs `<it> map build <project> <out>`, and its library is what can be put down |
 | `EVOVIEW_MAP_OUT` | `<out>`; else `build` in the project |
 | `EVOVIEW_MAP_PROJECTS` | the folder for maps opened from an .acemap by `--edit <file.acemap>`; else `evoview maps` beside the file |
+| `EVOVIEW_MAP_TRACKS` | the folder of the installed tracks: a map opened from an .acemap takes none of their ids |
 | `EVOVIEW_ACECM` | ACECM's address for the editor, `http://127.0.0.1:<port>/<path>`: see below |
 | `EVOVIEW_MAP_LIBRARY` | a library.json to use instead of the builder's |
 
@@ -211,11 +212,11 @@ files and anything of the game's stay out; paths of the PC it was made on are
 cut to the file's name (in the map, in obj, mtl, gltf and glb), and pictures
 lose what a camera or a program wrote beside them.
 
-It opens when it is dropped on the editor's window (as a new map beside the one
+It opens when it is dropped on ACECM's window or on the editor's (as a new map beside the one
 that is open; the editor starts again with it), or with
 `--edit <file.acemap>`, which is what a double click should run. Only those
 names are unpacked, into a new folder, and it has to be a map that can be read.
-Its `id` becomes the folder's name, so that it never takes the place of another
+It gets an `id` no map there and no installed track has, so that it never takes the place of another
 map in the game; `packed` in map.json says which file it came from, and the
 same file opens the same folder again.
 
@@ -240,6 +241,23 @@ that moves by itself, put down as it is.
 `figure` and `person` objects, which carry `of`, the id of what they came from.
 The builder takes those like any other and leaves `herd` and `walkway` alone;
 the editor drops everything with `of` when it reads a map, and makes it anew.
+
+## Sounds
+
+A `sound` object is one of the game's own sounds at a place: `event`, `radius`
+(m), `volume` (1 = as it is). The list to choose from (`src/edit/sounds.rs`) is
+what the game's own tracks place, with the radius they give it. When a map is
+saved the editor adds what the builder needs to know:
+
+| field | |
+|---|---|
+| `bank` | the bank the event is in: `environment.bank` or `free_roam.bank` |
+| `fade` | true: ZoneSoundData field 24 (use fading) - loud within 0.7 of the radius, gone at it. All of the game's zones of these events have it except the whoosh |
+
+Crowds of 12 people and more and cow herds are heard by themselves: they are
+spread out into a `sound` with `of` as well, unless their `heard` is false.
+In the editor "Listen from here" plays the map's sounds where one looks from; a
+test drive has them too.
 
 ## Road paint and sets
 

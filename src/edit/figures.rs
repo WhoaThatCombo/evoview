@@ -250,7 +250,21 @@ pub fn spread(o: &Object, w: &World) -> Vec<Object> {
         q.set("of", json!(o.id));
         out.push(q);
     };
+    // what it is heard as, from its middle
+    let heard = |many: usize| -> Option<Object> {
+        let p = o.list("points");
+        let (lo, hi) = p.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), v| (a.min(*v), b.max(*v)));
+        let (s, r) = super::sounds::of_life(o, many, super::ops::flat(lo, hi))?;
+        let mut q = super::sounds::object(s.event, (lo + hi) * 0.5 + Vec3::Y * 1.5, r);
+        (q.id, _) = (format!("{}_heard", o.id), q.set("of", json!(o.id)));
+        Some(q)
+    };
     match o.kind.as_str() {
+        "crowd" => {
+            // (as many as were asked for: counting them costs more than it tells)
+            let p = o.list("points");
+            return heard((area(&p) / 100.0 * o.f("per_100m2", 12.0)) as usize).into_iter().collect();
+        }
         "herd" => {
             let way = fnv(&o.id) as f32 % 360.0;
             let mut have: Vec<Vec3> = Vec::new();
@@ -263,6 +277,7 @@ pub fn spread(o: &Object, w: &World) -> Vec<Object> {
                 // (more or less the same way, as they graze)
                 put("figure", "what", what, p, way + (b - 0.5) * 220.0);
             }
+            out.extend(heard(have.len()));
         }
         "walkway" => {
             let line = o.list("points");
@@ -294,7 +309,7 @@ pub fn spread(o: &Object, w: &World) -> Vec<Object> {
 /// herds and walking places are made of.
 pub fn for_builder(s: &super::project::State, w: &World) -> super::project::State {
     let mut s = s.clone();
-    if !s.objects.iter().any(|o| matches!(o.kind.as_str(), "figure" | "herd" | "walkway")) {
+    if !s.objects.iter().any(|o| matches!(o.kind.as_str(), "figure" | "herd" | "walkway" | "crowd" | "sound")) {
         return s;
     }
     let extra: Vec<Object> = s.objects.iter().flat_map(|o| spread(o, w)).collect();
@@ -305,6 +320,9 @@ pub fn for_builder(s: &super::project::State, w: &World) -> super::project::Stat
         let o = std::sync::Arc::make_mut(o);
         o.set("mesh", json!(f.mesh));
         o.set("scale", num(f.size));
+    }
+    for o in list.iter_mut().filter(|o| o.kind == "sound") {
+        super::sounds::tell(std::sync::Arc::make_mut(o));
     }
     s
 }

@@ -242,6 +242,7 @@ impl Editor {
             "even" => { self.c.align(true); }
             "sameway" => { self.c.same_way(); }
             "share" => self.share(),
+            "listen" => self.listen = !self.listen,
             "line" => self.c.opts.line = !self.c.opts.line,
             "ailap" => self.ai_lap(),
             "tv" => self.play_cameras(),
@@ -716,6 +717,9 @@ impl Editor {
             for f in k.fields {
                 y = self.field(g, acts, f, &o, x, y, w);
             }
+            if matches!(o.kind.as_str(), "sound" | "crowd" | "herd") {
+                y = self.listen_button(g, acts, x, y, w);
+            }
             if let ("figure", 1) = (o.kind.as_str(), many) {
                 y += g.wrap(super::figures::moves(o.s("what")), x, y, w, 12.0, t::label(1.0)) + 6.0 * s;
             }
@@ -1112,6 +1116,16 @@ impl Editor {
         }
     }
 
+    /// Hearing the map from where one looks.
+    fn listen_button(&mut self, g: &mut Gui, acts: &mut Vec<Act>, x: f32, y: f32, w: f32) -> f32 {
+        let r = [x, y, w, 28.0 * g.s];
+        if g.button(r, if self.listen { "Listening from here" } else { "Listen from here" }, Some('\u{E767}'), self.listen) {
+            acts.push(Act::Do("listen"));
+        }
+        g.tip(r, "The map's sounds as they are heard where you look from");
+        y + 34.0 * g.s
+    }
+
     fn scatter_flip(&mut self, a: String) {
         let v = &mut self.c.opts.scatter;
         match v.iter().position(|q| *q == a) { Some(i) if v.len() > 1 => { v.remove(i); } Some(_) => {} None => v.push(a) }
@@ -1197,6 +1211,21 @@ impl Editor {
                 if k.id == "figure" {
                     y += g.wrap(super::figures::moves(&self.c.opts.animal), x, y, w, 12.0, t::label(1.0)) + 4.0 * s;
                 }
+            }
+            "sound" => {
+                g.line("Which", row(y), 12.5, Weight::Regular, t::label(1.0));
+                y += 24.0 * s;
+                let b = (w - 3.0 * s) / 2.0;
+                for (i, q) in super::sounds::SOUNDS.iter().enumerate() {
+                    if g.button([x + (i % 2) as f32 * (b + 3.0 * s), y + (i / 2) as f32 * 28.0 * s, b, 25.0 * s], q.name, None, self.c.opts.sound == i) {
+                        self.c.opts.sound = i;
+                    }
+                }
+                y += super::sounds::SOUNDS.len().div_ceil(2) as f32 * 28.0 * s + 4.0 * s;
+                let q = &super::sounds::SOUNDS[self.c.opts.sound];
+                y += g.wrap(&format!("{} Heard within {:.0} m.", q.about, q.radius), x, y, w, 12.0, t::label(1.0)) + 6.0 * s;
+                y += g.wrap("Crowds and cow herds are heard by themselves.", x, y, w, 12.0, t::dim(1.0)) + 6.0 * s;
+                y = self.listen_button(g, acts, x, y, w);
             }
             "prop" => {
                 let snap = self.c.opts.snap;
@@ -1591,11 +1620,14 @@ impl Editor {
     }
 
     fn ask_box(&mut self, g: &mut Gui) {
-        self.veil(g);
+        if !matches!(self.ask, Some(Ask::Tour(_))) {
+            self.veil(g);
+        }
         // (the editor's own keys rest meanwhile)
         let esc = g.i.keys.contains(&winit::keyboard::KeyCode::Escape);
         match self.ask {
             Some(Ask::Share | Ask::Coming) if esc => return (self.ask, self.coming) = (None, None),
+            Some(Ask::Tour(n)) => return self.tour_box(g, n),
             Some(Ask::Share) => return self.share_box(g),
             Some(Ask::Coming) => return self.coming_box(g),
             _ => {}
@@ -1672,6 +1704,9 @@ impl Editor {
         }
         if g.button([r[0] + r[2] - 110.0 * s, r[1] + 14.0 * s, 92.0 * s, 28.0 * s], "Close", None, false) {
             self.ui.help = false;
+        }
+        if g.button([r[0] + r[2] - 256.0 * s, r[1] + 14.0 * s, 138.0 * s, 28.0 * s], "Show me round", None, false) {
+            (self.ui.help, self.ask) = (false, Some(Ask::Tour(0)));
         }
     }
 }

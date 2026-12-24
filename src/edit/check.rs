@@ -215,6 +215,9 @@ pub fn check(c: &Core) -> Vec<Finding> {
             }
         }
     }
+    for o in s.objects.iter().filter(|o| o.kind == "sound" && !o.s("event").starts_with("event:/")) {
+        out.push(f("A sound has nothing to play: choose one in its panel".to_string(), false).of(Sel::Object(o.id.clone()), o.pos));
+    }
     let birds: Vec<&Arc<Object>> = s.objects.iter().filter(|o| o.kind == "figure" && matches!(o.s("what"), "bird" | "birds")).collect();
     if let Some(b) = birds.first() {
         out.push(f(if birds.len() == 1 { "A bird is left out when it is built: it would hang still in the air".to_string() } else { format!("{} birds are left out when it is built: they would hang still in the air", birds.len()) }, false).of(Sel::Object(b.id.clone()), b.pos));
