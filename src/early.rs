@@ -73,6 +73,16 @@ pub fn start(bench: bool, fly: bool, driving: bool, ac1: bool) {
     let rehearse = !off("EVOVIEW_REHEARSE");
     let always = crate::envc::var("EVOVIEW_REHEARSE").is_ok_and(|v| v == "1");
     let job = std::thread::Builder::new().name("early gpu".into()).spawn(move || {
+        // (a driver that panics here must not leave the loaders waiting)
+        struct Closed;
+        impl Drop for Closed {
+            fn drop(&mut self) {
+                if UP.0.lock().is_ok_and(|u| matches!(*u, Up::Opening)) {
+                    set_uploader(None);
+                }
+            }
+        }
+        let _closed = Closed;
         let opened = crate::perf::time("device (early thread)", || {
             let instance = instance();
             let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -101,8 +111,9 @@ pub fn start(bench: bool, fly: bool, driving: bool, ac1: bool) {
             made.add(what);
         }
     });
-    if let (Ok(mut j), Ok(job)) = (JOB.lock(), job) {
-        *j = Some((got, job));
+    match (JOB.lock(), job) {
+        (Ok(mut j), Ok(job)) => *j = Some((got, job)),
+        _ => set_uploader(None),
     }
 }
 

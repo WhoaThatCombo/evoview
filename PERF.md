@@ -56,6 +56,39 @@ against a run with the feature switched off.
 it too. `bench.py` sets `EVOVIEW_MAX_FPS=0` for its runs. If you run
 `--bench` by hand, set it yourself.
 
+## Start-up
+
+Seconds from the start of the process to the first frame, and the most memory
+in use on the way (working set). M4 GT3, 1280x720, medians of 3, the old and
+the new build in turn on a PC doing other work as well; cold: nothing of the
+package in Windows' file cache (SATA SSD, 0.4 GB/s).
+
+| | cold, s | warm, s | first start, s | peak RAM, MB | peak commit, MB | VRAM, MB |
+|---|---|---|---|---|---|---|
+| M4 GT3 alone | 4.4 -> 2.3 | 2.6 -> 1.2 | 5.0 -> 2.9 | 968 -> 674 | 1558 -> 1275 | 586 -> 586 |
+| Imola | 12.1 -> 8.1 | 6.0 -> 2.6 | 17.0 -> 5.7 | 3225 -> 1756 | 4952 -> 4292 | 2696 -> 2759 |
+| Mugello (mod) | 6.9 -> 3.3 | 4.5 -> 2.5 | - | 1432 -> 982 | 2539 -> 2329 | 1242 -> 1321 |
+| Nurburgring | 26.3 -> 16.6 | 12.3 -> 6.5 | - | 5514 -> 3123 | 8301 -> 7751 | 4662 -> 4662 |
+| Eifel free roam | 47.5 -> 29.5 | 29.2 -> 15.7 | - | 7547 -> 6451 | 11579 -> 11170 | 5668 -> 5738 |
+
+Where it goes now, and what to keep in mind:
+
+- `EVOVIEW_BOOT_LOG=1` prints the timeline, `--bench` the time of each phase
+  (a phase on a thread of its own overlaps the others).
+- From a cold cache the disk is what is waited for: count bytes first
+  (`EVOVIEW_IO_BY_EXT=1`, `EVOVIEW_IO_LOG=<file>`), then seconds.
+- **A new texture slot in a shader** goes into `DRAWN_SLOTS` (load.rs). Left
+  out, its textures still show, but each is read by itself when the material is
+  made: the boot log says "read again".
+- **A new pipeline** goes into `render::rehearse`, or a first start compiles it
+  while the user waits.
+- Anything that wants a texture's bytes on the CPU gets them through
+  `Car::slice` as before, but it costs another read of the file.
+- Nothing in here may change a frame: compare `--bench-shot` with
+  `EVOVIEW_FIXED_DT` and `EVOVIEW_VRAM_FREE_MB` pinned (the free VRAM decides
+  the textures' size). The Nurburgring and the free roam map have two or three
+  outcomes a few levels apart in the build before this.
+
 ## Baseline vs now
 
 - **Baseline:** `tools/bench_baseline.json` = 1e5506d (before the game-look
