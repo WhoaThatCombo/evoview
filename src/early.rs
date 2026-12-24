@@ -1,0 +1,109 @@
+//! The graphics device, opened while the scene is still being read.
+//!
+//! Vulkan's instance and device take 0.7 to 0.9 s to open and need nothing of
+//! the scene, so a thread opens them as the load starts and `render::run`
+//! takes them over. The thread cannot ask for an adapter that shows on the
+//! window (there is none yet): `run` checks that, and opens its own as before
+//! where it does not fit. EVOVIEW_EARLY_GPU=0: not at all.
+//!
+//! The same thread then makes every pipeline once (render::rehearse), so a
+//! first start compiles its shaders while the scene is read, not after.
+//! EVOVIEW_REHEARSE=0: not.
+
+pub struct Gpu {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: std::sync::Arc<wgpu::Device>,
+    pub queue: std::sync::Arc<wgpu::Queue>,
+    /// opened by dlss.rs, with NGX's extensions
+    pub dlss: bool,
+    /// what it was opened for (`start`)
+    asked: (bool, bool),
+}
+
+type Job = (std::sync::mpsc::Receiver<Gpu>, std::thread::JoinHandle<()>);
+static JOB: std::sync::Mutex<Option<Job>> = std::sync::Mutex::new(None);
+static REHEARSAL: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+pub fn instance() -> wgpu::Instance {
+    // Vulkan explicitly: pinning the backend keeps behaviour identical rather
+    // than silently falling back to DX12 on some machines.
+    wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN, ..Default::default() })
+}
+
+/// The device of `run`: `bench` counts its passes' time, `fly` is a track
+/// (DLSS may want its own).
+pub fn device(adapter: &wgpu::Adapter, bench: bool, fly: bool) -> Result<(wgpu::Device, wgpu::Queue, bool), wgpu::RequestDeviceError> {
+    // BC1/BC7 come straight from the game; without this feature they cannot
+    // be uploaded at all and every texture would need CPU decompression.
+    let desc = wgpu::DeviceDescriptor {
+        label: Some("device"),
+        required_features: wgpu::Features::TEXTURE_COMPRESSION_BC
+            // SSR's R32Float Hi-Z under auto layouts (ssr.rs)
+            | (adapter.features() & wgpu::Features::FLOAT32_FILTERABLE)
+            | if bench { crate::bench::features(adapter) } else { wgpu::Features::empty() }
+            // FSR (fsr.rs) runs its fp16 shaders wherever the GPU has them
+            // and takes the feature as enabled
+            | if crate::fsr::wanted() { adapter.features() & wgpu::Features::SHADER_F16 } else { wgpu::Features::empty() },
+        required_limits: crate::render::limits(adapter),
+        memory_hints: crate::render::memory_hints(),
+    };
+    // EVOVIEW_UPSCALER=dlss on a track: the device carries NGX's extensions
+    // (dlss.rs); None falls back to the plain device and TAA
+    if let Some((d, q)) = if fly { crate::dlss::request_device(adapter, &desc) } else { None } {
+        return Ok((d, q, true));
+    }
+    pollster::block_on(adapter.request_device(&desc, None)).map(|(d, q)| (d, q, false))
+}
+
+/// Begin opening the device for a `run` with these options; `driving` and
+/// `ac1` (one of its tracks) say which shaders it will want.
+pub fn start(bench: bool, fly: bool, driving: bool, ac1: bool) {
+    let off = |v: &str| crate::envc::var(v).is_ok_and(|v| v == "0");
+    if off("EVOVIEW_EARLY_GPU") {
+        return;
+    }
+    let (tell, got) = std::sync::mpsc::channel();
+    let rehearse = !off("EVOVIEW_REHEARSE");
+    let job = std::thread::Builder::new().name("early gpu".into()).spawn(move || {
+        let opened = crate::perf::time("device (early thread)", || {
+            let instance = instance();
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))?;
+            let (device, queue, dlss) = device(&adapter, bench, fly).ok()?;
+            Some(Gpu { instance, adapter, device: device.into(), queue: queue.into(), dlss, asked: (bench, fly) })
+        });
+        let Some(gpu) = opened else { return };
+        let (device, queue, dlss) = (gpu.device.clone(), gpu.queue.clone(), gpu.dlss);
+        let _ = tell.send(gpu);
+        if rehearse {
+            crate::perf::time("pipelines (early thread)", || crate::render::rehearse(&device, &queue, fly, driving, dlss, ac1));
+        }
+    });
+    if let (Ok(mut j), Ok(job)) = (JOB.lock(), job) {
+        *j = Some((got, job));
+    }
+}
+
+/// What `start` opened, once it is there; None: nothing that fits.
+pub fn take(bench: bool, fly: bool) -> Option<Gpu> {
+    let (got, job) = JOB.lock().ok()?.take()?;
+    let gpu = got.recv().ok().filter(|g| g.asked == (bench, fly));
+    if let Ok(mut r) = REHEARSAL.lock() {
+        *r = Some(job);
+    }
+    gpu
+}
+
+/// Wait for the pipelines still being made: `run` would only compile the
+/// same ones a second time beside them.
+pub fn rehearsed() {
+    if let Some(j) = REHEARSAL.lock().ok().and_then(|mut r| r.take()) {
+        crate::perf::time("pipelines (wait)", || {
+            let _ = j.join();
+        });
+    }
+}

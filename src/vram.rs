@@ -111,9 +111,20 @@ fn margin() -> f64 {
     crate::envc::var("EVOVIEW_VRAM_MARGIN_MB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(800.0) * MB
 }
 
+/// The first `free_total`, asked for as the load starts: Windows takes most
+/// of a second to open its GPU counters.
+static ASKED: std::sync::Mutex<Option<std::thread::JoinHandle<Option<(u64, u64)>>>> = std::sync::Mutex::new(None);
+
+pub fn ask_early() {
+    if let (true, Ok(mut a)) = (on(), ASKED.lock()) {
+        *a = std::thread::Builder::new().name("vram".into()).spawn(|| crate::perf::time("VRAM query (thread)", crate::perf::vram_free_for_us)).ok();
+    }
+}
+
 /// Free VRAM for this process, total (bytes).
 fn free_total() -> Option<(f64, f64)> {
-    let (free, total) = crate::perf::vram_free_for_us()?;
+    let asked = ASKED.lock().ok().and_then(|mut a| a.take());
+    let (free, total) = asked.and_then(|j| j.join().ok().flatten()).or_else(crate::perf::vram_free_for_us)?;
     let free = crate::envc::var("EVOVIEW_VRAM_FREE_MB").ok().and_then(|v| v.parse::<f64>().ok()).map_or(free as f64, |m| m * MB);
     Some((free, total as f64))
 }

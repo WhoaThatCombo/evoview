@@ -1969,6 +1969,7 @@ pub fn read_animation(d: &[u8], name: &str) -> Option<Animation> {
 // ------------------------------------------------------------------ assembly --
 
 /// Where a file lives: on disk, or inside a .kspkg.
+#[derive(Clone)]
 enum Src {
     File(PathBuf),
     /// An archive entry and which archive holds it: 0 = the car's own
@@ -1994,13 +1995,50 @@ enum Src {
 const RUN_GAP: u64 = 32 << 10;
 const RUN_MAX: u64 = 8 << 20;
 
+#[derive(Clone, Default)]
+struct Table {
+    /// virtual path (lowercase, '/' separators) -> where to get the bytes
+    entries: HashMap<String, Src>,
+    by_base: HashMap<String, Vec<String>>,
+}
+
+impl Table {
+    /// Of a whole archive: a drive opens the game's twice, for its car and
+    /// its track, side by side, and both use the one made first.
+    fn of(index: &crate::pkg::Index) -> std::sync::Arc<Table> {
+        type Made = (std::sync::Weak<Vec<(String, crate::pkg::Entry)>>, std::sync::Weak<Table>);
+        static MADE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((i, t)) = made.as_ref().and_then(|(i, t)| Some((i.upgrade()?, t.upgrade()?))) {
+            if std::sync::Arc::ptr_eq(&i, index) {
+                return t;
+            }
+        }
+        let keys: Vec<String> = index.iter().map(|e| e.0.replace('\\', "/")).collect();
+        let (entries, by_base) = std::thread::scope(|s| {
+            let e = s.spawn(|| keys.iter().zip(index.iter()).map(|(k, e)| (k.clone(), Src::Pkg(e.1, 0))).collect());
+            // ⚠ in key order: which of the files of one name `find` picks
+            // is by their order here
+            let mut order: Vec<&String> = keys.iter().collect();
+            order.sort();
+            let mut by_base: HashMap<String, Vec<String>> = HashMap::new();
+            for k in order {
+                by_base.entry(base_of(k)).or_default().push(k.clone());
+            }
+            (e.join().unwrap_or_else(|e| std::panic::resume_unwind(e)), by_base)
+        });
+        let t = std::sync::Arc::new(Table { entries, by_base });
+        *made = Some((std::sync::Arc::downgrade(index), std::sync::Arc::downgrade(&t)));
+        t
+    }
+}
+
 pub struct Vfs {
     pkg: Option<crate::pkg::Package>,
     /// packages layered underneath (the base game, for a mod car)
     extra: Vec<crate::pkg::Package>,
-    /// virtual path (lowercase, '/' separators) -> where to get the bytes
-    entries: HashMap<String, Src>,
-    by_base: HashMap<String, Vec<String>>,
+    /// where every file is (shared by the Vfs of one archive)
+    table: std::sync::Arc<Table>,
     /// prefix every car-relative lookup sits under ("" for a folder)
     root: String,
     /// Textures decoded ahead of use by `prefetch_textures`, keyed by
@@ -2027,6 +2065,10 @@ pub struct Vfs {
     pub tex_budget: Option<u64>,
     /// AUTO_MIP textures' skips as planned to that budget (vfs key -> skip)
     planned: HashMap<String, u32>,
+    /// the keys under `root`, sorted, made when first asked for: a car's
+    /// load lists its folders some hundred times, and each time went over
+    /// all 100k names of the archive
+    under_root: std::sync::OnceLock<Vec<String>>,
 }
 
 /// ⚠ Never bind the EDITOR's placeholder textures. Materials whose real map
@@ -2071,17 +2113,39 @@ fn sorted_by_key(mut v: Vec<(String, crate::pkg::Entry)>) -> Vec<(String, crate:
 impl Vfs {
     fn insert(&mut self, key: String, src: Src) {
         // (an override of a key already present keeps its one index entry)
-        if !self.entries.contains_key(&key) {
+        let t = std::sync::Arc::make_mut(&mut self.table);
+        if !t.entries.contains_key(&key) {
             let base = key.rsplit('/').next().unwrap_or("").to_string();
-            self.by_base.entry(base).or_default().push(key.clone());
+            t.by_base.entry(base).or_default().push(key.clone());
+            self.under_root.take();
         }
-        self.entries.insert(key, src);
+        t.entries.insert(key, src);
+    }
+
+    /// The same files read by another thread: nothing read or decoded here
+    /// comes along.
+    pub fn again(&self) -> Self {
+        Vfs {
+            pkg: self.pkg.clone(),
+            extra: self.extra.clone(),
+            table: self.table.clone(),
+            root: self.root.clone(),
+            decoded: HashMap::new(),
+            keep: None,
+            kept_files: HashMap::new(),
+            resident: std::collections::HashSet::new(),
+            listed: Default::default(),
+            reads: Default::default(),
+            tex_budget: None,
+            planned: HashMap::new(),
+            under_root: self.under_root.clone(),
+        }
     }
 
     /// ac1: the AC1 car folder this Vfs was opened on (a kn5 at its top),
     /// None for every EVO car.
     pub fn ac1_car_dir(&self) -> Option<PathBuf> {
-        self.entries.iter().find_map(|(k, src)| match src {
+        self.table.entries.iter().find_map(|(k, src)| match src {
             Src::File(p) if !k.contains('/') && k.ends_with(".kn5") => p.parent().map(Path::to_path_buf),
             _ => None,
         })
@@ -2092,8 +2156,7 @@ impl Vfs {
         let mut v = Vfs {
             pkg: None,
             extra: Vec::new(),
-            entries: HashMap::new(),
-            by_base: HashMap::new(),
+            table: Default::default(),
             root: String::new(),
             decoded: HashMap::new(),
             keep: None,
@@ -2103,6 +2166,7 @@ impl Vfs {
             reads: Default::default(),
             tex_budget: None,
             planned: HashMap::new(),
+            under_root: Default::default(),
         };
         let mut files = Vec::new();
         collect_all(dir, &mut files);
@@ -2144,7 +2208,7 @@ impl Vfs {
             .iter()
             .map(|(k, e)| (k.replace('\\', "/").to_lowercase(), *e))
             .filter(|(k, _)| prefixes.iter().any(|p| k.starts_with(p)))
-            .filter(|(k, _)| !self.entries.contains_key(k))
+            .filter(|(k, _)| !self.table.entries.contains_key(k))
             .collect();
         let add = sorted_by_key(add);
         let owner = self.extra.len() + 1;
@@ -2193,7 +2257,7 @@ impl Vfs {
             .by_path
             .iter()
             .map(|(k, e)| (k.replace('\\', "/").to_lowercase(), *e))
-            .filter(|(k, _)| !self.entries.contains_key(k))
+            .filter(|(k, _)| !self.table.entries.contains_key(k))
             .collect();
         let add = sorted_by_key(add);
         let owner = self.extra.len() + 1;
@@ -2222,8 +2286,7 @@ impl Vfs {
 
     fn package_prefix_inner(pkg: crate::pkg::Package, root: String) -> Self {
         let mut v = Vfs {
-            entries: HashMap::new(),
-            by_base: HashMap::new(),
+            table: Default::default(),
             root,
             pkg: None,
             extra: Vec::new(),
@@ -2235,7 +2298,13 @@ impl Vfs {
             reads: Default::default(),
             tex_budget: None,
             planned: HashMap::new(),
+            under_root: Default::default(),
         };
+        if let Some(ix) = &pkg.whole {
+            v.table = Table::of(ix);
+            v.pkg = Some(pkg);
+            return v;
+        }
         let own: Vec<(String, crate::pkg::Entry)> = pkg.by_path.iter().map(|(path, e)| (path.replace('\\', "/"), *e)).collect();
         for (path, e) in sorted_by_key(own) {
             v.insert(path, Src::Pkg(e, 0));
@@ -2299,7 +2368,7 @@ impl Vfs {
         let mut at: Vec<(usize, u64, u64, usize)> = Vec::with_capacity(files.len());
         let hooked = ["EVOVIEW_PERTURB", "EVOVIEW_READ_DUMP"].iter().any(|v| crate::envc::var_os(v).is_some());
         for (i, (key, start, end)) in files.iter().enumerate() {
-            at.push(match self.entries.get(*key) {
+            at.push(match self.table.entries.get(*key) {
                 Some(Src::Pkg(e, owner)) if !hooked && !self.kept_files.contains_key(*key) => {
                     let end = (*end).min(e.size as usize);
                     let start = (*start).min(end);
@@ -2348,7 +2417,7 @@ impl Vfs {
                                 self.note_read(key, f.2 - f.1);
                             }
                             let b = run.get_mut((f.1 - from) as usize..(f.2 - from) as usize).unwrap_or(&mut []);
-                            if let Some(Src::Pkg(e, _)) = self.entries.get(key) {
+                            if let Some(Src::Pkg(e, _)) = self.table.entries.get(key) {
                                 crate::pkg::Package::unpack(*e, start, b);
                             }
                             let _ = tell.send(work(f.3, b));
@@ -2368,7 +2437,7 @@ impl Vfs {
     fn first_lods<'a>(&self, keys: &'a [String]) -> Vec<(&'a str, usize, usize)> {
         let mut out: Vec<(&str, usize, usize)> = keys.iter().map(|k| (k.as_str(), 0, usize::MAX)).collect();
         // (a small file is read sooner than looked into)
-        let big: Vec<usize> = (0..keys.len()).filter(|&i| matches!(self.entries.get(&keys[i]), Some(Src::Pkg(e, _)) if e.size > 256 << 10)).collect();
+        let big: Vec<usize> = (0..keys.len()).filter(|&i| matches!(self.table.entries.get(&keys[i]), Some(Src::Pkg(e, _)) if e.size > 256 << 10)).collect();
         let heads: Vec<(&str, usize, usize)> = big.iter().map(|&i| (keys[i].as_str(), 0, 4096)).collect();
         self.read_batch(&heads, |i, b| (i, first_lod_end(b)), |(i, end)| if let Some(end) = end { out[big[i]].2 = end });
         out
@@ -2386,7 +2455,7 @@ impl Vfs {
 
     /// The file's size as stored (0: none).
     fn size_of(&self, key: &str) -> u64 {
-        match self.entries.get(key) {
+        match self.table.entries.get(key) {
             Some(Src::Pkg(e, _)) => e.size as u64,
             Some(Src::File(p)) => std::fs::metadata(p).map_or(0, |m| m.len()),
             Some(Src::Bytes(b)) => b.len() as u64,
@@ -2401,7 +2470,7 @@ impl Vfs {
             r.insert(key.to_string());
         }
         if crate::envc::var_os("EVOVIEW_IO_BY_EXT").is_some() {
-            if let Some(Src::Pkg(..)) = self.entries.get(key) {
+            if let Some(Src::Pkg(..)) = self.table.entries.get(key) {
                 let ext = key.rsplit('.').next().unwrap_or("");
                 let name: &'static str = match ext {
                     "texturemips" => "io: texturemips", "texture" => "io: texture", "mesh" => "io: mesh",
@@ -2426,8 +2495,8 @@ impl Vfs {
     }
 
     fn read_inner(&self, key: &str) -> Vec<u8> {
-        self.note_read(key, match self.entries.get(key) { Some(Src::Pkg(e, _)) => e.size as u64, _ => 0 });
-        match self.entries.get(key) {
+        self.note_read(key, match self.table.entries.get(key) { Some(Src::Pkg(e, _)) => e.size as u64, _ => 0 });
+        match self.table.entries.get(key) {
             Some(Src::File(p)) => std::fs::read(p).unwrap_or_default(),
             Some(Src::Bytes(b)) => b.to_vec(),
             Some(Src::Pkg(e, owner)) => {
@@ -2448,7 +2517,7 @@ impl Vfs {
     /// A plain entry (a `.texturemips`, a loose file) readable in parts
     /// later without the Vfs (the terrain's splat quadrants).
     pub fn plain_slice(&self, key: &str) -> Option<crate::pkg::PlainSlice> {
-        match self.entries.get(key)? {
+        match self.table.entries.get(key)? {
             Src::File(p) => crate::pkg::PlainSlice::open_file(p),
             Src::Pkg(e, 0) => self.pkg.as_ref()?.plain_slice(*e),
             Src::Pkg(e, k) => self.extra.get(k - 1)?.plain_slice(*e),
@@ -2462,7 +2531,7 @@ impl Vfs {
     /// zero. Anything but a plain package entry holding the whole chain is
     /// read whole, as before.
     fn read_mips(&self, hdr: &[u8], key: &str, skip_mips: u32) -> Vec<u8> {
-        let Some(Src::Pkg(e, owner)) = self.entries.get(key) else { return self.read_inner(key) };
+        let Some(Src::Pkg(e, owner)) = self.table.entries.get(key) else { return self.read_inner(key) };
         let e = *e;
         let start = mips_skip_bytes(hdr, e.size as usize, skip_mips);
         if start == 0 || !e.plain {
@@ -2485,7 +2554,7 @@ impl Vfs {
     /// has been read.
     pub fn audit_files(&self) -> Vec<(String, bool)> {
         let r = self.reads.lock().map(|r| r.clone()).unwrap_or_default();
-        let mut out: Vec<(String, bool)> = self.entries.keys()
+        let mut out: Vec<(String, bool)> = self.table.entries.keys()
             .filter(|k| k.starts_with(&self.root))
             .map(|k| (k.clone(), r.contains(k)))
             .collect();
@@ -2509,10 +2578,10 @@ impl Vfs {
     pub fn put_key(&mut self, key: &str, bytes: Vec<u8>) {
         let key = key.replace('\\', "/").to_lowercase();
         self.kept_files.remove(&key);
-        if !self.entries.contains_key(&key) {
+        if !self.table.entries.contains_key(&key) {
             self.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
         } else {
-            self.entries.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
+            std::sync::Arc::make_mut(&mut self.table).entries.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
         }
         self.forget_lists();
     }
@@ -2522,16 +2591,16 @@ impl Vfs {
     pub fn add_file(&mut self, rel: &str, bytes: Vec<u8>) {
         let key = format!("{}{}", self.root, rel.replace('\\', "/").to_lowercase());
         self.kept_files.remove(&key);
-        if !self.entries.contains_key(&key) {
+        if !self.table.entries.contains_key(&key) {
             self.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
         } else {
-            self.entries.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
+            std::sync::Arc::make_mut(&mut self.table).entries.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
         }
         self.forget_lists();
     }
 
     pub fn exists(&self, key: &str) -> bool {
-        self.entries.contains_key(key)
+        self.table.entries.contains_key(key)
     }
 
     /// Read and decode one `.texture` (+ its `.texturemips`), using a
@@ -2611,7 +2680,7 @@ impl Vfs {
     pub fn prefetch_textures(&mut self, keys: &[String], skip_mips: u32) -> usize {
         let mut keys: Vec<&String> = keys
             .iter()
-            .filter(|k| self.entries.contains_key(k.as_str()))
+            .filter(|k| self.table.entries.contains_key(k.as_str()))
             .filter(|k| !self.decoded.contains_key(&((*k).clone(), skip_mips)))
             .filter(|k| !self.keep.as_ref().map_or(false, |m| m.contains_key(&((*k).clone(), skip_mips))))
             .collect();
@@ -2645,7 +2714,7 @@ impl Vfs {
         // and most of its bytes
         let names: Vec<String> = keys.iter().map(|k| mips_key(k)).collect();
         let files: Vec<(&str, usize, usize)> = names.iter().enumerate().map(|(i, k)| {
-            let from = match self.entries.get(k) {
+            let from = match self.table.entries.get(k) {
                 Some(Src::Pkg(e, _)) if e.plain => mips_skip_bytes(&hdrs[i], e.size as usize, skips[i]),
                 _ => 0,
             };
@@ -2654,7 +2723,7 @@ impl Vfs {
         let (mut total, mut got) = (0usize, Vec::with_capacity(keys.len()));
         // and of those only what is used: a level smaller than a page still
         // fills one, so most of a small texture's file is padding
-        let parts: Vec<Vec<(usize, usize)>> = names.iter().enumerate().map(|(i, k)| match self.entries.get(k) {
+        let parts: Vec<Vec<(usize, usize)>> = names.iter().enumerate().map(|(i, k)| match self.table.entries.get(k) {
             Some(Src::Pkg(e, _)) if e.plain => mips_parts(&hdrs[i], e.size as usize, skips[i], files[i].1),
             _ => Vec::new(),
         }).collect();
@@ -2675,10 +2744,9 @@ impl Vfs {
     /// would be planted on the drift map.
     pub fn own_keys(&self, ext: &str) -> Vec<String> {
         let dot = format!(".{}", ext.to_lowercase());
-        let mut out: Vec<String> = self
-            .entries
+        self.starting(&self.root)
             .iter()
-            .filter(|(k, src)| {
+            .filter(|k| {
                 if !k.ends_with(&dot) {
                     return false;
                 }
@@ -2686,15 +2754,22 @@ impl Vfs {
                 if low.contains("/irradiance") || low.contains("/physics") {
                     return false;
                 }
-                if !self.root.is_empty() {
-                    return low.starts_with(&self.root);
-                }
-                matches!(src, Src::File(_))
+                !self.root.is_empty() || matches!(self.table.entries.get(*k), Some(Src::File(_)))
             })
-            .map(|(k, _)| k.clone())
-            .collect();
-        out.sort();
-        out
+            .cloned()
+            .collect()
+    }
+
+    /// The keys that start with `want` (which starts with the root), sorted.
+    fn starting(&self, want: &str) -> &[String] {
+        let all = self.under_root.get_or_init(|| {
+            let mut v: Vec<String> = self.table.entries.keys().filter(|k| k.starts_with(&self.root)).cloned().collect();
+            v.sort_unstable();
+            v
+        });
+        let from = all.partition_point(|k| k.as_str() < want);
+        let n = all[from..].partition_point(|k| k.starts_with(want));
+        &all[from..from + n]
     }
 
     /// Files anywhere under `<car>/<subdir>` with the given extension.
@@ -2735,14 +2810,7 @@ impl Vfs {
             format!("{}{}/", self.root, subdir.to_lowercase())
         };
         let dot = format!(".{}", ext.to_lowercase());
-        let mut out: Vec<String> = self
-            .entries
-            .keys()
-            .filter(|k| k.starts_with(&want) && k.ends_with(&dot))
-            .cloned()
-            .collect();
-        out.sort();
-        out
+        self.starting(&want).iter().filter(|k| k.ends_with(&dot)).cloned().collect()
     }
 
     /// Files directly under `<car>/<subdir>` with the given extension.
@@ -2757,15 +2825,7 @@ impl Vfs {
             format!("{}{}/", self.root, subdir.to_lowercase())
         };
         let dot = format!(".{}", ext.to_lowercase());
-        let mut out: Vec<String> = self
-            .entries
-            .keys()
-            .filter(|k| k.starts_with(&want) && k.ends_with(&dot))
-            .filter(|k| !k[want.len()..].contains('/'))
-            .cloned()
-            .collect();
-        out.sort();
-        out
+        self.starting(&want).iter().filter(|k| k.ends_with(&dot) && !k[want.len()..].contains('/')).cloned().collect()
     }
 
     /// Resolve an engine reference by file name. `near` (a material's own
@@ -2774,7 +2834,7 @@ impl Vfs {
     pub fn find(&self, reference: &str, near: Option<&str>) -> Option<String> {
         let rel = reference.replace('\\', "/").to_lowercase();
         let base = rel.rsplit('/').next()?.to_string();
-        let hits = self.by_base.get(&base)?;
+        let hits = self.table.by_base.get(&base)?;
         if let Some(n) = near {
             if let Some(h) = hits.iter().find(|k| parent_of(k) == n) {
                 return Some(h.clone());
@@ -2942,14 +3002,8 @@ pub fn load_track_from_package_opts(
     world: Option<bool>,
 ) -> Result<Loaded, String> {
     TRACK_4K_SEEN.store(0, std::sync::atomic::Ordering::Relaxed);
-    let pkg = crate::pkg::Package::open(pkg_path)?;
-    let want = folder.to_lowercase();
-    if !pkg.tracks().iter().any(|t| t.eq_ignore_ascii_case(&want))
-        && !pkg.by_path.keys().any(|p| {
-            p.replace('\\', "/").to_lowercase()
-                .starts_with(&format!("content/tracks/{want}/"))
-        })
-    {
+    let pkg = crate::pkg::Package::open_whole(pkg_path)?;
+    if !pkg.any_under(&format!("content\\tracks\\{}\\", folder.to_lowercase().replace('/', "\\")), |_| true) {
         return Err(format!("{folder} is not in {}", pkg_path.display()));
     }
     let mut vfs = Vfs::package_track(pkg, folder);
@@ -4189,11 +4243,8 @@ pub fn load_track(vfs: &mut Vfs) -> Result<Loaded, String> {
 
 pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, String> {
     // per-section load timings for --bench (track load, phase by phase)
-    let mut lap_t = std::time::Instant::now();
-    let mut lap = |name: &'static str| {
-        crate::perf::add(name, lap_t.elapsed().as_secs_f64());
-        lap_t = std::time::Instant::now();
-    };
+    let mut laps = crate::perf::Laps::new();
+    let mut lap = |name: &'static str| laps.lap(name);
     // (in chunks and whole decoded buffers, not one Vec: asset::Blob)
     let mut blob = crate::asset::Blob::default();
     let mut meshes: Vec<MeshEntry> = Vec::new();
@@ -4233,6 +4284,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             || ((low.contains("/misc_") || low.contains("do_not_use")) && sz > 4_000_000)
     };
 
+    // the light, lamps, decals and sky of its scenes: beside the meshes,
+    // which take longer
+    let env_job = {
+        let mut vfs = vfs.again();
+        std::thread::Builder::new().name("track env".into())
+            .spawn(move || crate::perf::time("environment (thread)", || crate::track::load_env(&mut vfs)))
+            .map_err(|e| e.to_string())?
+    };
     let mesh_count = vfs.own_keys("mesh").len();
     let huge_track = mesh_count >= 1200;
     // ⚠ This cap DROPS geometry, keeping only the largest meshes by file
@@ -4487,7 +4546,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             .iter()
             .map(|k| {
                 let resolved = vfs.find(k, None).unwrap_or_else(|| k.clone());
-                let n = match vfs.entries.get(&resolved) {
+                let n = match vfs.table.entries.get(&resolved) {
                     Some(Src::Pkg(e, _)) => e.size,
                     Some(Src::File(p)) => {
                         std::fs::metadata(p).map(|m| m.len() as u32).unwrap_or(0)
@@ -5307,7 +5366,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     lap("track: texture list");
     // what VRAM is left for the textures once the geometry is in
     vfs.tex_budget = crate::vram::track_tex_budget(crate::vram::mesh_bytes(&meshes));
-    let mut env = crate::track::load_env(vfs);
+    lap("track: VRAM query");
+    let mut env = env_job.join().map_err(|_| "reading the track's light failed".to_string())?;
     if env.surface_defs.is_empty() {
         if let Some((k, d)) = scene_defs {
             println!("surfaces: {} definition(s) from {k}", d.len());
@@ -5538,8 +5598,9 @@ pub fn package_vfs(
     car_id: &str,
     base: Option<&Path>,
 ) -> Result<Vfs, String> {
-    let pkg = crate::pkg::Package::open(pkg_path)?;
-    if !pkg.cars().iter().any(|c| c.eq_ignore_ascii_case(car_id)) {
+    let pkg = crate::pkg::Package::open_whole(pkg_path)?;
+    let id = car_id.to_lowercase();
+    if id.starts_with("common") || !pkg.any_under(&format!("content\\cars\\{id}\\"), |k| k.contains("\\meshes\\") && k.ends_with(".mesh")) {
         return Err(format!("{car_id} is not in {}", pkg_path.display()));
     }
     let mut vfs = Vfs::package(pkg, car_id);
@@ -5558,6 +5619,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         return crate::ac1::car::load(vfs, &dir);
     }
 
+    let mut laps = crate::perf::Laps::new();
     let mut blob: Vec<u8> = Vec::new();
     let mut meshes: Vec<MeshEntry> = Vec::new();
     let mut textures: Vec<TextureEntry> = Vec::new();
@@ -5719,6 +5781,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         (n.contains("_rim"), n)
     });
 
+    laps.lap("car: what is fitted");
     for key in &mesh_files.clone() {
         let name = base_of(key);
         // rim_blur is the spinning-wheel stand-in and overlays the real rim
@@ -5796,6 +5859,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         }
     }
 
+    laps.lap("car: meshes");
     // ---- wheels ----------------------------------------------------------
     // Corners come from the SKELETON, not from which rim files happen to
     // exist: a car whose .rimmesh names only the front pair still has four
@@ -6203,6 +6267,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         }
     }
 
+    laps.lap("car: parts, wheels");
     // ---- the driver, seated and posed (driver.rs) ----
     // Its rig joins the car skeleton (bones `drv:*`) so carrig.rs can steer,
     // pedal and shift it; past MAX_BONES it stays baked and static.
@@ -6259,6 +6324,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         });
     }
 
+    laps.lap("car: driver");
     // ---- materials ----
     let mut mat_paths = vfs.list_rec("materials", "material");
     // livery materials replace the car's own, so they must come last
@@ -6290,10 +6356,12 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     };
     let (drv_paths, car_paths): (Vec<String>, Vec<String>) =
         mat_paths.iter().cloned().partition(|p| drv_skip(p) == lod + 1);
+    laps.lap("car: material list");
     let keys = material_texture_keys(vfs, &car_paths);
     let mut bytes = vfs.prefetch_textures(&keys, lod);
     let keys = material_texture_keys(vfs, &drv_paths);
     bytes += vfs.prefetch_textures(&keys, lod + 1);
+    laps.lap("car: textures");
     // with room for what comes after the materials' textures (the effects',
     // decals, numbers: tens of MB): at exactly `bytes` the first of those
     // doubled the blob - 1064 MB allocated, and 532 copied, for a GT3's 571
@@ -6437,10 +6505,12 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
         u.truncate(14);
         println!("  {}", u.join(", "));
     }
+    laps.lap("car: materials");
     apply_paints(vfs, &mut materials);
     add_contact_decals(vfs, &wheel_pos, &mut meshes, &mut textures, &mut materials, &mut blob);
     // race numbers, projected onto the bodywork (numbers.rs)
     crate::numbers::add(vfs, &skel_now.index, &skel_now.bind, &mut meshes, &mut textures, &mut materials, &mut blob);
+    laps.lap("car: paints, decals, numbers");
     // the shared windshield rain maps (rain.rs)
     let mut rain_tex = [None; 3];
     for (i, n) in ["rain_drop_mask", "rain_drop_alpha", "rain_drop_nm"].iter().enumerate() {
@@ -6467,6 +6537,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     let nms: Vec<Tex> = flows.iter().filter_map(|f| streak_tex(&format!("side_rain_flow{f}_nm"))).collect();
     let rain_streaks = crate::rain::pack_streaks(&masks, &nms).map(std::sync::Arc::new);
 
+    laps.lap("car: rain maps");
     // ---- animations ----
     let mut anim_keys = vfs.list_rec("animations", "animation");
     if anim_keys.is_empty() {
@@ -6516,14 +6587,17 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     if crate::envc::var_os("EVOVIEW_WHEEL_AUDIT").is_some() {
         wheel_audit(&wheel_src, &meshes, &materials, &textures, &tyre_maps);
     }
+    laps.lap("car: animations");
     let mut skeleton = Skeleton::build(skeleton_bones);
     let rig = crate::carrig::Rig::build(vfs, &skeleton, &meshes, &blob);
     skeleton.rig = Some(Box::new(rig));
+    laps.lap("car: rig");
     // lights, LEDs, displays, particles (fxdata.rs) - adds its textures
     let mut fx = crate::fxdata::load(vfs, &wheel_pos, &mut blob, &mut textures, &mut tex_index);
     if let Some(f) = fx.as_mut() {
         f.unresolved = unresolved.clone();
     }
+    laps.lap("car: effects");
     vfs.drop_prefetched();
     // (the room reserved above, and any doubling past it, given back)
     blob.shrink_to_fit();
@@ -6540,6 +6614,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
     car.brdf = brdf_lut(vfs);
     car.rain_tex = rain_tex;
     car.rain_streaks = rain_streaks;
+    laps.lap("car: rest");
     if flex_corners.iter().any(Option::is_some) {
         car.tyre_flex = flex_mask(vfs, flex_mat.as_deref())
             .map(|mask| std::sync::Arc::new(crate::tyreflex::TyreFlex { mask, corners: flex_corners }));
@@ -7487,7 +7562,7 @@ fn fitted_tyre_textures(vfs: &mut Vfs) -> Option<Option<String>> {
                 compound = x;
             }
         });
-        let mut all: Vec<String> = vfs.entries.keys()
+        let mut all: Vec<String> = vfs.table.entries.keys()
             .filter(|k| k.ends_with(".tyretextures")).cloned().collect();
         all.sort();
         let mut hits = Vec::new();
@@ -7929,7 +8004,7 @@ fn tyre_textures(vfs: &mut Vfs) -> HashMap<String, String> {
         }
     }
     let mut hits: Vec<String> = vfs
-        .entries
+        .table.entries
         .keys()
         .filter(|k| k.ends_with(".tyretextures"))
         .cloned()
