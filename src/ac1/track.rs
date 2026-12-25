@@ -150,6 +150,10 @@ pub fn load(folder: &str, layout: Option<&str>, evo: Option<&Path>) -> Result<Lo
     let dir = super::track_dir(folder).ok_or_else(|| format!("ac1 track {folder}: not in the AC1 install"))?;
     let tf = files(&dir, layout)?;
     let tag = if tf.layout.is_empty() { folder.to_string() } else { format!("{folder}/{}", tf.layout) };
+    let sky = evo.map(|p| {
+        let p = p.to_path_buf();
+        std::thread::spawn(move || crate::load::BorrowedSky::read(&p))
+    });
     let max_dim = crate::envc::var("EVOVIEW_AC1_TEX_MAX").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
 
     // about the size of the files; doubling as it grew, Shutoko's 3 GB held 6
@@ -483,8 +487,8 @@ pub fn load(folder: &str, layout: Option<&str>, evo: Option<&Path>) -> Result<Lo
     let masks = t_masks.elapsed().as_secs_f32();
     let n_meshes = meshes.len();
     let mut env = crate::track::TrackEnv::default();
-    if let Some(pkg) = evo {
-        crate::load::borrow_sky(pkg, &mut env, &mut textures, &mut |d| push(&mut blob, &d));
+    if let Some(s) = sky.and_then(|s| s.join().ok().flatten()) {
+        s.put(&mut env, &mut textures, &mut |d| push(&mut blob, &d));
     }
     let size = blob.len();
     let mut car = Car::from_parts(meshes, textures, materials, blob);

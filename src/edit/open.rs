@@ -207,8 +207,6 @@ fn guide(line: &[glam::Vec3], closed: bool) -> super::roads::Curve {
     super::roads::Curve { len: s.last().map_or(0.0, |s| s.s), s, closed }
 }
 
-/// The world of a map from nothing: the game's sky, the map's place on
-/// earth, and its ground to stand on. The editor draws the rest.
 /// The game's traffic vehicles, for driving the map among them (traffic.rs
 /// says which): a track folder with nothing in it, loaded with them.
 fn vehicles(pkg: &Path) -> Option<crate::asset::Car> {
@@ -224,14 +222,22 @@ fn vehicles(pkg: &Path) -> Option<crate::asset::Car> {
     (!car.meshes.is_empty() && !car.materials.is_empty()).then_some(car)
 }
 
+/// The world of a map from nothing: the game's sky, the map's place on
+/// earth, and its ground to stand on. The editor draws the rest.
 pub fn empty_track(pkg: &Path) -> Result<Loaded, String> {
     let mut env = TrackEnv::default();
     // (one material nothing wears: a scene without any has no track to it)
     let dummy = crate::asset::MaterialEntry { file: "edit".into(), path: "edit".into(), ..Default::default() };
-    let mut car = vehicles(pkg).unwrap_or_else(|| crate::asset::Car::from_parts(Vec::new(), Vec::new(), vec![dummy], Vec::<u8>::new()));
-    let mut textures = std::mem::take(&mut car.textures);
-    crate::load::borrow_sky(pkg, &mut env, &mut textures, &mut |d| car.add_data(&d));
-    car.textures = textures;
+    let (car, sky) = std::thread::scope(|s| {
+        let sky = s.spawn(|| crate::load::BorrowedSky::read(pkg));
+        (vehicles(pkg), sky.join().ok().flatten())
+    });
+    let mut car = car.unwrap_or_else(|| crate::asset::Car::from_parts(Vec::new(), Vec::new(), vec![dummy], Vec::<u8>::new()));
+    if let Some(sky) = sky {
+        let mut textures = std::mem::take(&mut car.textures);
+        sky.put(&mut env, &mut textures, &mut |d| car.add_data(&d));
+        car.textures = textures;
+    }
     if let Some(g) = GIVEN.lock().unwrap().as_ref() {
         let c = &g.0.c;
         let f = |k: &str, d: f64| c.s.meta.get("place").and_then(|p| p.get(k)).and_then(|v| v.as_f64()).unwrap_or(d);
@@ -242,7 +248,7 @@ pub fn empty_track(pkg: &Path) -> Result<Loaded, String> {
         };
         crate::sky::place(env.lat, env.lon, env.tz);
         crate::sky::activate();
-        let (col, defs) = c.world.collision(None, &[], &c.s.objects, &c.lib);
+        let (col, defs) = crate::perf::time("edit: collision", || c.world.collision(None, &[], &c.s.objects, &c.lib));
         env.ground_y = c.world.probe(0.0, 0.0, f32::MAX).map_or(0.0, |h| h.p.y);
         env.collision = Some(col);
         env.surface_defs = defs;

@@ -644,14 +644,16 @@ fn main() {
     // that ends in a window
     let early = |fly: bool, driving: bool| {
         if !args.iter().any(|a| ["--shot", "--check", "--load-only", "--list-liveries", "--drive-test", "--pit-test", "--setup-test"].contains(&a.as_str())) {
-            if flag("--bench").is_none() {
+            // (the editor asks and says things of its own before its window)
+            if flag("--bench").is_none() && flag("--edit").is_none() {
                 splash::open(flag("--track").or_else(|| flag("--replay").map(|_| "replay".to_string())).as_deref(), flag("--drive-car").or_else(|| flag("--car")).as_deref());
             }
             if fly {
                 vram::ask_early();
             }
             let track_ac1 = flag("--track").is_some_and(|t| ac1::is_ac1(&t));
-            early::start(flag("--bench").is_some_and(|v| v.parse::<f32>().is_ok()), fly || args_has_fly(), driving, track_ac1);
+            // (an editor script is drawn as a bench is: edit::open::run)
+            early::start(flag("--bench").is_some_and(|v| v.parse::<f32>().is_ok()) || flag("--edit-script").is_some(), fly || args_has_fly(), driving, track_ac1);
         }
     };
     // `--replay <file>` alone summarises a .rpy; add `--pkg content.kspkg` to
@@ -680,6 +682,7 @@ fn main() {
         let base = flag("--base").map(PathBuf::from);
         // `--edit <project folder>`: the track editor (src/edit)
         if let Some(p) = flag("--edit") {
+            early(true, true);
             return edit::open::run(&path, base.as_deref(), &p, &flag);
         }
         // `--track <id> --drive-car <car>`: drive a car on the track
@@ -786,6 +789,7 @@ fn main() {
         // ac1: an AC1 car in the showroom (src/ac1); no livery switcher -
         // EVOVIEW_AC1_SKIN picks the skin
         if let Some((folder, _)) = flag("--car").as_deref().and_then(crate::ac1::parse) {
+            early(false, false);
             let l = crate::ac1::car_dir(&folder)
                 .ok_or_else(|| format!("{folder}: not in the AC1 install"))
                 .and_then(|d| load::car_dir_vfs(&d, &[]))
@@ -852,6 +856,7 @@ fn main() {
     }
 
     if path.is_dir() && args.iter().any(|a| a == "--track") {
+        early(true, false);
         let base = flag("--base").map(PathBuf::from);
         let world = if args.iter().any(|a| a == "--circuit") {
             Some(false)
@@ -885,6 +890,7 @@ fn main() {
     let interactive = flag("--shot").is_none() && flag("--bench").is_none() && flag("--check").is_none();
     let mut switcher = None;
     let (car, skeleton, animations) = if path.is_dir() {
+        early(false, false);
         let loaded = livery::Switcher::from_dir(&path, &asset_roots).and_then(|mut sw| {
             if args.iter().any(|a| a == "--list-liveries") {
                 livery::print_list(&sw.list);

@@ -3260,13 +3260,26 @@ fn read_sky(vfs: &Vfs) -> [Option<Tex>; 2] {
     ["content/weather/weather_map6.texture", "content/weather/clouds/cirrus_layer.texture"].map(|p| vfs.full_texture(p).map(|t| t.1))
 }
 
-/// The game's clouds for a track that is not the game's (AC1): the noise
-/// volume and the two weather maps, out of content.kspkg.
-pub fn borrow_sky(pkg: &Path, env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
-    let Ok(p) = crate::pkg::Package::open(pkg) else { return };
-    let mut vfs = Vfs::package_track(p, "common_assets");
-    env.cloud_noise = crate::track::load_cloud_noise(&mut vfs);
-    sky_textures(read_sky(&vfs), env, textures, add);
+/// The game's clouds for a track that is not the game's (AC1, a map from
+/// nothing): the noise volume and the two weather maps, out of content.kspkg.
+/// They need nothing of the track, so a thread reads them beside it.
+pub struct BorrowedSky {
+    noise: Option<Vec<u8>>,
+    maps: [Option<Tex>; 2],
+}
+
+impl BorrowedSky {
+    pub fn read(pkg: &Path) -> Option<BorrowedSky> {
+        crate::perf::time("env: borrowed sky", || {
+            let mut vfs = Vfs::package_track(crate::pkg::Package::open(pkg).ok()?, "common_assets");
+            Some(BorrowedSky { noise: crate::track::load_cloud_noise(&mut vfs), maps: read_sky(&vfs) })
+        })
+    }
+
+    pub fn put(self, env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
+        env.cloud_noise = self.noise;
+        sky_textures(self.maps, env, textures, add);
+    }
 }
 
 /// `track` is a folder id inside `pkg`, or a path to a loose imported track
