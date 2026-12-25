@@ -1082,7 +1082,9 @@ impl Editor {
                 g.tip(star, if liked { "No favourite any more" } else { "A favourite" });
             }
             g.line(&a.name, [r[0] + 37.0 * s, r[1], w - 132.0 * s, r[3]], 12.5, Weight::Semibold, t::fg(1.0));
-            g.right_text(&format!("{:.0} x {:.0} x {:.0} m", a.size.x.max(1.0), a.size.z.max(1.0), a.size.y.max(1.0)), [r[0], r[1], r[2] - 27.0 * s, r[3]], 10.5, Weight::Regular, t::label(if me { 1.0 } else { 0.75 }));
+            let most = a.size.max_element();
+            let size = if most < 1.0 { format!("{:.0} cm", most * 100.0) } else if most < 4.0 { format!("{:.1} x {:.1} x {:.1} m", a.size.x, a.size.z, a.size.y) } else { format!("{:.0} x {:.0} x {:.0} m", a.size.x.max(1.0), a.size.z.max(1.0), a.size.y.max(1.0)) };
+            g.right_text(&size, [r[0], r[1], r[2] - 27.0 * s, r[3]], 10.5, Weight::Regular, t::label(if me { 1.0 } else { 0.75 }));
             if g.over(star) && g.i.click {
                 self.known.flip(&a.id);
             } else if over && g.i.click {
@@ -1777,35 +1779,11 @@ impl Editor {
 
 /// A thing of the library, small, from the side.
 fn shape(g: &mut Gui, r: [f32; 4], a: &super::library::Asset) {
-    let (lo, hi) = (a.lo, a.hi);
-    let turn = |p: Vec3| {
-        // from a little above and to one side
-        let (x, z) = (p.x * 0.82 + p.z * 0.57, -p.x * 0.57 + p.z * 0.82);
-        (x, -p.y + z * 0.28, z)
-    };
-    let c: Vec<(f32, f32, f32)> = (0..8).map(|i| turn(Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z }))).collect();
-    let (x0, x1) = c.iter().fold((f32::MAX, f32::MIN), |q, p| (q.0.min(p.0), q.1.max(p.0)));
-    let (y0, y1) = c.iter().fold((f32::MAX, f32::MIN), |q, p| (q.0.min(p.1), q.1.max(p.1)));
-    let k = (r[2] / (x1 - x0).max(0.01)).min(r[3] / (y1 - y0).max(0.01));
-    let (cx, cy) = (r[0] + r[2] * 0.5 - (x0 + x1) * 0.5 * k, r[1] + r[3] * 0.5 - (y0 + y1) * 0.5 * k);
-    // far to near; a big shape every few triangles
-    let step = (a.mesh.i.len() / 3 / 220).max(1);
-    let mut ts: Vec<(f32, [(f32, f32); 3], C)> = a.mesh.i.chunks_exact(3).step_by(step).filter_map(|t| {
-        let v = [0, 1, 2].map(|i| &a.mesh.v[t[i] as usize]);
-        let p = v.map(|v| turn(v.p.into()));
-        let n = (Vec3::from(v[1].p) - Vec3::from(v[0].p)).cross(Vec3::from(v[2].p) - Vec3::from(v[0].p)).normalize_or_zero();
-        // (the camera looks along -z of the turned frame, a little down)
-        if n.dot(Vec3::new(0.55, 0.28, 0.79)) < 0.0 {
-            return None;
-        }
-        let l = 0.45 + 0.75 * n.dot(Vec3::new(0.35, 0.8, 0.45)).max(0.0);
-        let q = v[0].c;
-        let col = [q[0], q[1], q[2]].map(|c| (c as f32 / 255.0 * l * 1.5 + 0.01).min(1.0));
-        Some((p[0].2 + p[1].2 + p[2].2, p.map(|p| ((cx + p.0 * k) / g.w, (cy + p.1 * k) / g.hh)), [col[0], col[1], col[2], 1.0]))
-    }).collect();
-    ts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, p, c) in ts {
-        g.h.tri(p, c);
+    let (w, h) = (super::library::ICON.0 as f32, super::library::ICON.1 as f32);
+    let k = (r[2] / w).min(r[3] / h);
+    let (x, y) = (r[0] + (r[2] - w * k) * 0.5, r[1] + (r[3] - h * k) * 0.5);
+    for (row, from, to, c) in a.icon() {
+        g.rect([x + *from as f32 * k, y + *row as f32 * k, (to - from) as f32 * k, k], c.map(|c| c as f32 / 255.0));
     }
 }
 

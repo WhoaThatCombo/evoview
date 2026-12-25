@@ -97,7 +97,7 @@ pub fn asset(id: &str) -> Option<Asset> {
     }
     let (lo, hi) = m.bounds();
     let name = MARKS.iter().find(|x| x.0 == kind)?.1;
-    Some(Asset { id: id.into(), name: name.into(), group: "Road paint".into(), size: hi - lo, mesh: m, solid: false, spacing: 0.0, chain: false, wild: false, hits: Vec::new(), lo, hi })
+    Some(Asset { id: id.into(), name: name.into(), group: "Road paint".into(), size: hi - lo, mesh: m, solid: false, spacing: 0.0, chain: false, wild: false, hits: Vec::new(), lo, hi, icon: Default::default() })
 }
 
 /// Its pieces, for showing it before it is painted.

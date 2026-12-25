@@ -98,6 +98,8 @@ impl Set {
 pub fn delivered(has: &dyn Fn(&str) -> bool) -> Vec<Set> {
     let o = |kind: &str, x: f32, z: f32, yaw: f32| Object::new(kind, Vec3::new(x, 0.0, z), yaw);
     let p = |a: &str, x: f32, z: f32, yaw: f32| { let mut q = o("prop", x, z, yaw); q.set("asset", json!(a)); q };
+    // the game's own where it is there, else ours
+    let or = |a: &'static str, b: &'static str| if has(a) { a } else { b };
     let row = |a: &str, pts: &[(f32, f32)]| { let mut q = o("line_of_props", 0.0, 0.0, 0.0); q.set("asset", json!(a)); q.set_list("points", &pts.iter().map(|p| Vec3::new(p.0, 0.0, p.1)).collect::<Vec<_>>()); q.centre(); q };
     let who = |pose: &str, x: f32, z: f32, yaw: f32| { let mut q = o("person", x, z, yaw); q.set("pose", json!(pose)); q };
     let car = |m: &str, x: f32, z: f32, yaw: f32| { let mut q = o("parked_car", x, z, yaw); q.set("model", json!(m)); q };
@@ -114,19 +116,21 @@ pub fn delivered(has: &dyn Fn(&str) -> bool) -> Vec<Set> {
     let all: Vec<(&str, &str, Vec<Object>)> = vec![
         ("Pit box", "a garage with its place, tyres and mechanics", vec![
             p("garage", 0.0, -5.0, 0.0), o("pit_spot", 0.0, 3.6, 90.0), who("mechanic", 1.9, 0.9, 20.0), who("mechanic", -1.7, 1.2, -30.0), p("cone", 2.7, 1.2, 0.0), p("cone", -2.7, 1.2, 0.0), p("bin", 2.5, -0.3, 0.0),
+            p("game_tool_trolley_red", -2.7, -0.4, 0.0), p("game_parts_trolley", -1.6, -0.9, 90.0), p("game_fire_extinguisher", 2.1, -0.9, 0.0),
         ]),
         ("Paddock", "tents, trucks and containers behind the pits", vec![
-            p("tent", -9.0, 0.0, 0.0), p("tent", -2.0, 0.0, 0.0), p("tent", 5.0, 0.0, 0.0), car("truck", -9.0, -9.0, 90.0), car("truck", 1.0, -9.0, 90.0), p("container", 11.5, -7.0, 0.0), p("container", 15.0, -7.0, 0.0),
+            p(or("game_open_gazebo_blue", "tent"), -9.0, 0.0, 0.0), p(or("game_open_gazebo_white", "tent"), -2.0, 0.0, 0.0), p(or("game_open_gazebo_red", "tent"), 5.0, 0.0, 0.0),
+            p(or("game_team_truck", "container"), -4.0, -9.0, 90.0), p("game_flight_case", -4.6, -3.0, 20.0), p("game_generator", -11.6, -3.0, 0.0), p("game_paddock_flag", 7.6, 4.4, 0.0), p("container", 11.5, -7.0, 0.0), p("container", 15.0, -7.0, 0.0),
             car("van", 12.0, 1.0, 20.0), who("mechanic", -6.0, 3.6, 10.0), who("talk", 1.6, 4.4, -30.0), who("phone", 9.0, 4.6, 60.0), p("banner", 0.0, 7.0, 0.0), p("bin", 8.6, 2.4, 0.0),
         ]),
         ("Marshal post", "a post behind a barrier, with its marshals", vec![
-            p("marshal_post", 0.0, -2.0, 0.0), who("marshal", 1.8, 0.0, 0.0), who("flag", -1.6, 0.1, 10.0), row("tyre_wall", &[(6.0, 2.0), (-6.0, 2.0)]),
+            p("marshal_post", 0.0, -2.0, 0.0), who("marshal", 1.8, 0.0, 0.0), who("flag", -1.6, 0.1, 10.0), row(or("game_tyre_stack_black", "tyre_wall"), &[(6.0, 2.0), (-6.0, 2.0)]), p("game_light_panel_left", 3.6, 0.6, 0.0), p("game_fire_extinguisher", -2.8, -0.6, 0.0),
         ]),
         ("Grandstand corner", "seats, people on the grass and a fence", vec![
             p("bleachers", -8.0, -5.0, 0.0), p("bleachers", 4.0, -5.0, 0.0), crowd(&[(-14.0, 1.2), (10.0, 1.2), (10.0, 4.0), (-14.0, 4.0)], (0.0, 60.0)), row("catch_fence", &[(14.0, 6.5), (-18.0, 6.5)]), p("bin", 10.6, -1.6, 0.0), who("photographer", 12.0, 5.0, 0.0), p("banner", -16.0, 1.0, 30.0),
         ]),
         ("Farm", "house, barn, animals' fence and a garden", vec![
-            p("house_a", -13.0, 0.0, 0.0), p("barn", 12.0, -12.0, 90.0), p("shed", 2.0, -14.0, 0.0), p("well", -3.0, -3.0, 0.0), p("log_pile", -6.5, -7.5, 90.0), p("hay_bale", 6.0, -3.0, 20.0), p("hay_bale", 7.6, -3.6, 70.0), p("hay_bale", 6.8, -1.4, 0.0),
+            p("house_a", -13.0, 0.0, 0.0), p("barn", 12.0, -12.0, 90.0), p("shed", 2.0, -14.0, 0.0), p("well", -3.0, -3.0, 0.0), p("log_pile", -6.5, -7.5, 90.0), p("hay_bale", 6.0, -3.0, 20.0), p("hay_bale", 7.6, -3.6, 70.0), p("hay_bale", 6.8, -1.4, 0.0), p("game_tractor", 16.0, -1.5, 25.0), p("game_plough", 20.0, -4.0, 60.0),
             row("fence_wood", &[(-24.0, -24.0), (24.0, -24.0), (24.0, 4.0), (6.0, 6.0)]), row("fence_wood", &[(-24.0, -24.0), (-24.0, 6.0), (-6.0, 7.0)]), car("van", 1.0, 1.0, 35.0), p("tree_oak", -20.0, -15.0, 0.0), p("tree_small", -19.0, 3.0, 40.0), p("garden_bed", -20.0, -5.0, 0.0), who("worker", 3.8, -6.5, 120.0), who("dog", -5.0, 2.5, 60.0),
         ]),
         ("Village corner", "houses round a bakery, a bus stop, neighbours", vec![
@@ -157,10 +161,24 @@ pub fn delivered(has: &dyn Fn(&str) -> bool) -> Vec<Set> {
             p("petrol_station", 0.0, -8.0, 0.0), car("audi", -1.7, -8.0, 0.0), who("stand", -3.2, -9.0, 80.0), p("lamp", 13.0, 1.0, 0.0), p("bin", 7.0, -14.0, 0.0),
         ]),
         ("Rest place", "benches under trees by the road", vec![
-            p("bench", -2.5, 0.0, 0.0), p("bench", 2.5, 0.0, 0.0), p("bin", 5.0, 0.0, 0.0), p("tree_beech", -7.0, -4.0, 0.0), p("tree_oak", 6.5, -5.5, 70.0), p("bush", 0.0, -3.5, 0.0), p("bush", 3.0, -4.0, 80.0), who("sit", -2.5, 0.1, 0.0), who("phone", 0.0, 1.6, 40.0), car("camper", 12.0, 0.5, 90.0),
+            p("bench", -2.5, 0.0, 0.0), p("bench", 2.5, 0.0, 0.0), p("bin", 5.0, 0.0, 0.0), p("tree_beech", -7.0, -4.0, 0.0), p("tree_oak", 6.5, -5.5, 70.0), p("bush", 0.0, -3.5, 0.0), p("bush", 3.0, -4.0, 80.0), p("game_picnic_table", -5.4, 1.6, 20.0), who("sit", -2.5, 0.1, 0.0), who("phone", 0.0, 1.6, 40.0), car("camper", 12.0, 0.5, 90.0),
         ]),
         ("Roadworks", "cones, barriers and the man with the shovel", vec![
-            p("sign_danger", 16.0, 0.0, 90.0), row("plastic_barrier", &[(9.0, 1.2), (-9.0, 1.2)]), p("cone", 12.0, 1.0, 0.0), p("cone", 14.0, 0.6, 0.0), p("cone", -11.0, 1.0, 0.0), p("container", -4.0, -4.5, 90.0), car("truck_low", 5.0, -4.0, 90.0), who("worker", 0.0, -0.8, 0.0), who("worker", 2.2, -1.4, -60.0), who("phone", -7.0, -1.2, 30.0),
+            p("sign_danger", 16.0, 0.0, 90.0), row(or("game_work_barrier_orange", "plastic_barrier"), &[(9.0, 1.2), (-9.0, 1.2)]), p("game_skid_loader", -1.0, -4.6, 60.0), p("game_sand_heap", -9.5, -3.5, 0.0), p("game_cement_mixer", 2.4, -4.6, 200.0), p("cone", 12.0, 1.0, 0.0), p("cone", 14.0, 0.6, 0.0), p("cone", -11.0, 1.0, 0.0), p("container", -4.0, -8.5, 90.0), car("truck_low", 7.5, -4.0, 90.0), who("worker", 0.0, -0.8, 0.0), who("worker", 2.2, -1.4, -60.0), who("phone", -7.0, -1.2, 30.0),
+        ]),
+        ("Fan zone", "a big screen, tables, parasols and flags", vec![
+            p("game_big_screen", 0.0, -9.0, 0.0), p("game_picnic_table", -5.0, -1.0, 10.0), p("game_picnic_table", 0.5, 0.4, -15.0), p("game_picnic_table", 5.2, -1.2, 30.0), p("game_parasol_green", -7.6, 0.6, 0.0), p("game_parasol_white", 3.0, 2.2, 0.0),
+            p("game_open_gazebo_red", -11.0, -4.5, 90.0), p("game_open_gazebo_white", 11.0, -4.5, -90.0), p("game_paddock_flag", -8.0, -8.0, 0.0), p("game_paddock_flag", 8.0, -8.0, 0.0), p("game_waste_bin_big", 9.0, 1.6, 0.0), p("game_toilet_cabin", 13.0, 0.6, -90.0), p("game_toilet_cabin", 13.0, 2.4, -90.0),
+            row("game_crowd_barrier", &[(12.0, 5.0), (-12.0, 5.0)]), who("talk", -2.4, 1.4, 160.0), who("stand", 2.0, -2.4, 180.0), who("cheer", -1.0, -3.0, 180.0), who("phone", 7.0, 1.0, 200.0),
+        ]),
+        ("Building site", "scaffold, diggers and heaps behind a fence", vec![
+            p("game_scaffold_wide", -5.0, -9.0, 0.0), p("game_telehandler", 5.0, -8.0, -60.0), p("game_skid_loader", -1.0, -3.0, 40.0), p("game_gravel_heap", 9.0, -2.0, 0.0), p("game_brick_heap", -9.0, -3.5, 0.0), p("game_cement_mixer", -5.6, -3.0, 120.0),
+            p("game_loaded_pallet", -3.4, -6.0, 10.0), p("game_timber_pack", 1.6, -6.4, 80.0), p("game_skip_green", 11.0, -10.0, 0.0), p("game_toilet_cabin", -11.0, -8.5, 90.0), p("game_wheelbarrow", -7.0, -1.6, 200.0),
+            row("game_site_fence", &[(13.0, 1.5), (-13.0, 1.5)]), who("worker", -4.0, -1.4, 0.0), who("worker", 1.0, -1.0, -60.0), who("phone", 4.0, -2.6, 90.0),
+        ]),
+        ("Playground", "slide, swings and a bench for the grown-ups", vec![
+            p("game_slide_and_swing", -4.0, -5.0, 0.0), p("game_see_saws", 3.4, -3.0, 20.0), p("game_climbing_frame", 7.0, -6.0, -20.0), p("bench", 0.0, 1.0, 180.0), p("bin", 2.0, 1.2, 0.0), p("tree_beech", -9.0, -1.0, 0.0), p("tree_oak", 10.0, -1.0, 60.0),
+            row("picket_fence", &[(12.0, 3.0), (-12.0, 3.0)]), who("sit", 0.0, 1.0, 180.0), who("talk", 4.0, 0.2, 200.0),
         ]),
     ];
     let have = |q: &Object| { let a = q.s("asset"); a.is_empty() || a.starts_with("mark_") || has(a) };
@@ -481,6 +499,22 @@ mod tests {
         for c in [&a, &b] {
             std::fs::remove_dir_all(&c.dir).unwrap();
         }
+    }
+
+    /// A map with every set on it, to look at: EVOVIEW_MAP_LIBRARY, SETS_MAP=<folder>
+    #[test]
+    #[ignore = "writes a map: EVOVIEW_MAP_LIBRARY, SETS_MAP"]
+    fn a_map_of_all_sets() {
+        let dir = std::path::PathBuf::from(std::env::var("SETS_MAP").unwrap());
+        let mut c = templates::make("empty", dir.clone(), "sets_test", "Sets test").unwrap();
+        c.lib = super::super::library::Library::load(&dir);
+        let all = delivered(&|a| c.lib.get(a).is_some());
+        for (i, s) in all.iter().enumerate() {
+            let at = Vec3::new((i % 4) as f32 * 62.0 - 93.0, 0.0, (i / 4) as f32 * 62.0);
+            println!("{} at {:.0} {:.0}", s.name, at.x, at.z);
+            c.put_set(s, at, 0.0, &s.name);
+        }
+        super::super::project::save(&super::super::figures::for_builder(&c.s, &c.world), &dir, false).unwrap();
     }
 
     #[test]

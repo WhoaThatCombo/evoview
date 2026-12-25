@@ -31,6 +31,83 @@ pub struct Asset {
     /// its corners
     pub lo: Vec3,
     pub hi: Vec3,
+    /// its little picture, made the first time it is wanted
+    pub icon: std::sync::OnceLock<Icon>,
+}
+
+/// A small picture of a thing: runs of one colour (row, from, to), red, green,
+/// blue and how much of it is covered.
+pub type Icon = Vec<(u8, u8, u8, [u8; 4])>;
+pub const ICON: (usize, usize) = (44, 38);
+
+impl Asset {
+    /// Its picture, from a little above and to one side, every triangle of it.
+    pub fn icon(&self) -> &Icon {
+        self.icon.get_or_init(|| {
+            const FINE: usize = 3;
+            let (w, h) = (ICON.0 * FINE, ICON.1 * FINE);
+            let turn = |p: Vec3| {
+                let (x, z) = (p.x * 0.82 + p.z * 0.57, -p.x * 0.57 + p.z * 0.82);
+                Vec3::new(x, -p.y * 0.96 + z * 0.28, z * 0.96 + p.y * 0.28)
+            };
+            let p: Vec<Vec3> = self.mesh.v.iter().map(|v| turn(v.p.into())).collect();
+            let (lo, hi) = p.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), v| (a.min(*v), b.max(*v)));
+            let k = ((w - 2) as f32 / (hi.x - lo.x).max(0.01)).min((h - 2) as f32 / (hi.y - lo.y).max(0.01));
+            let at = |v: Vec3| Vec3::new(w as f32 * 0.5 + (v.x - (lo.x + hi.x) * 0.5) * k, h as f32 * 0.5 + (v.y - (lo.y + hi.y) * 0.5) * k, v.z);
+            let mut px = vec![(f32::MIN, [0.0f32; 3]); w * h];
+            for t in self.mesh.i.chunks_exact(3) {
+                let v = [0, 1, 2].map(|i| &self.mesh.v[t[i] as usize]);
+                let q = [0, 1, 2].map(|i| at(p[t[i] as usize]));
+                let n = (Vec3::from(v[1].p) - Vec3::from(v[0].p)).cross(Vec3::from(v[2].p) - Vec3::from(v[0].p)).normalize_or_zero();
+                let d = (q[1].x - q[0].x) * (q[2].y - q[0].y) - (q[2].x - q[0].x) * (q[1].y - q[0].y);
+                if d.abs() < 1e-5 {
+                    continue;
+                }
+                let l = (0.45 + 0.75 * n.dot(Vec3::new(0.35, 0.8, 0.45)).max(0.0)) * 1.5;
+                let col = [0, 1, 2].map(|i| v[0].c[i] as f32 / 255.0 * l + 0.015);
+                let (x0, x1) = (q[0].x.min(q[1].x).min(q[2].x).floor().max(0.0) as usize, q[0].x.max(q[1].x).max(q[2].x).ceil().min(w as f32 - 1.0) as usize);
+                let (y0, y1) = (q[0].y.min(q[1].y).min(q[2].y).floor().max(0.0) as usize, q[0].y.max(q[1].y).max(q[2].y).ceil().min(h as f32 - 1.0) as usize);
+                // (thin bars do not fall between the points)
+                let near = -(0.35 * ((q[1] - q[0]).truncate().length().max((q[2] - q[0]).truncate().length())) / d.abs()).min(0.5);
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let (ex, ey) = (x as f32 + 0.5 - q[0].x, y as f32 + 0.5 - q[0].y);
+                        let a = (ex * (q[2].y - q[0].y) - (q[2].x - q[0].x) * ey) / d;
+                        let b = ((q[1].x - q[0].x) * ey - ex * (q[1].y - q[0].y)) / d;
+                        if a < near || b < near || a + b > 1.0 - near {
+                            continue;
+                        }
+                        let z = q[0].z + (q[1].z - q[0].z) * a + (q[2].z - q[0].z) * b;
+                        if z > px[y * w + x].0 {
+                            px[y * w + x] = (z, col);
+                        }
+                    }
+                }
+            }
+            let mut out: Icon = Vec::new();
+            for y in 0..ICON.1 {
+                for x in 0..ICON.0 {
+                    let (mut c, mut n) = ([0.0f32; 3], 0.0f32);
+                    for i in 0..FINE * FINE {
+                        let q = px[(y * FINE + i / FINE) * w + x * FINE + i % FINE];
+                        if q.0 > f32::MIN {
+                            (0..3).for_each(|k| c[k] += q.1[k]);
+                            n += 1.0;
+                        }
+                    }
+                    if n == 0.0 {
+                        continue;
+                    }
+                    let c = [c[0] / n, c[1] / n, c[2] / n, n / (FINE * FINE) as f32].map(|v| (v.min(1.0) * 255.0) as u8);
+                    match out.last_mut() {
+                        Some(l) if l.0 as usize == y && l.2 as usize == x && (0..4).all(|k| l.3[k].abs_diff(c[k]) < 7) => l.2 += 1,
+                        _ => out.push((y as u8, x as u8, x as u8 + 1, c)),
+                    }
+                }
+            }
+            out
+        })
+    }
 }
 
 pub struct Library {
@@ -206,7 +283,7 @@ fn read(b: &[u8]) -> Result<Vec<Asset>, String> {
             wild: matches!(group.as_str(), "Plants" | "Rocks"),
             hits: bodies(&m), lo: m.bounds().0, hi: m.bounds().1,
             spacing: a.get("spacing").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-            id, group, size, mesh: m,
+            id, group, size, mesh: m, icon: Default::default(),
         });
     }
     if out.is_empty() { Err("no assets in it".into()) } else { Ok(out) }
@@ -254,7 +331,7 @@ fn own(project: &Path) -> Vec<Asset> {
             continue;
         }
         let (lo, hi) = m.bounds();
-        out.push(Asset { id: stem.clone(), name: stem, group: "My own".into(), size: hi - lo, hits: bodies(&m), mesh: m, solid: true, spacing: 0.0, chain: false, wild: false, lo, hi });
+        out.push(Asset { id: stem.clone(), name: stem, group: "My own".into(), size: hi - lo, hits: bodies(&m), mesh: m, solid: true, spacing: 0.0, chain: false, wild: false, lo, hi, icon: Default::default() });
     }
     out
 }
@@ -308,7 +385,7 @@ fn stand_ins() -> Vec<Asset> {
             m = n;
         }
         let (lo, hi) = m.bounds();
-        out.push(Asset { id: id.into(), name: name.into(), group: group.into(), size: hi - lo, hits: bodies(&m), mesh: m, solid, spacing, chain, wild: matches!(group, "Plants" | "Rocks"), lo, hi });
+        out.push(Asset { id: id.into(), name: name.into(), group: group.into(), size: hi - lo, hits: bodies(&m), mesh: m, solid, spacing, chain, wild: matches!(group, "Plants" | "Rocks"), lo, hi, icon: Default::default() });
     };
     let (white, red, steel, conc, wood) = (rgb(0xe8e8e4), rgb(0xb3261e), rgb(0x9aa0a6), rgb(0xb0aca4), rgb(0x6b4f34));
     let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);

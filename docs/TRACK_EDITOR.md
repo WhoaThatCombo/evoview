@@ -138,6 +138,11 @@ form (`library.json`: id, name, group, size, triangles + colours) that the
 editor draws; the project names assets by id. A map maker can add their own
 `.obj`/`.glb` files in `assets\`.
 
+Where the game is installed the builder adds 256 of the game's own things
+(ids `game_...`: barriers, start lights, pit gear, tents, vehicles, rocks). The
+project holds only the id, the built track names the game's mesh; the light
+shapes for the editor are read from the installed game.
+
 ## Milestones
 
 1. **Change a map you have.** Open an installed mod track; move, add and delete pit

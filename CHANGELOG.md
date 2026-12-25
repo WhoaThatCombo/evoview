@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Track editor: the game's own things
+
+- 256 of the game's own models can be put on a map: tyre walls, start lights,
+  pit gear, tents, vehicles, lamps that light up at night, rocks, signs. They
+  come from the installed game; a map only names them.
+- The ready-made sets use them. New sets: fan zone, building site, playground.
+- The little pictures in the list show the whole thing, sizes are given in
+  centimetres and tenths where that matters.
+
 ### Track editor: the game's own tracks as a start, another car for the test drive
 
 New `src/edit/scenery.rs`, `src/edit/cars.rs`; `src/edit/curve.rs`, `src/cull.rs`, `src/load.rs`.
