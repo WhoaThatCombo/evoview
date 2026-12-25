@@ -1,6 +1,8 @@
 //! The Rust side of tools/ode_oracle: the same scenario as oracle.cpp on
-//! the port, printed the same way. `ODE_ORACLE=<path to ode_oracle.exe>
-//! cargo test ode::oracle` runs both and fails on the first differing bit.
+//! the port, printed the same way. The
+//! tests hold the output against a digest of the C library's own;
+//! `ODE_ORACLE=<path to ode_oracle.exe> cargo test ode::oracle` runs both
+//! and fails on the first differing bit.
 
 use super::joints::*;
 use super::math::*;
@@ -532,21 +534,32 @@ pub fn trimesh_scenario(steps: usize) -> String {
 
 #[test]
 fn trimesh_matches_ode_0_15_2() {
-    let steps = oracle_steps().min(100);
+    let steps = oracle_steps(100);
     let ours = trimesh_scenario(steps);
-    compare(&ours, &[&steps.to_string(), "trimesh"]);
+    compare(&ours, steps, "trimesh", 0x8be3ea67a308ddb7);
 }
 
-fn compare(ours: &str, args: &[&str]) {
+/// What the port printed, against ODE itself. `real`: FNV-1a of what ODE
+/// 0.15.2 (ode_oracle.exe) prints for the test's own number of steps, so the
+/// test says something without the exe too. With ODE_ORACLE set the two are
+/// compared line by line, which shows where they part.
+fn compare(ours: &str, steps: usize, name: &str, real: u64) {
     let Ok(exe) = crate::envc::var("ODE_ORACLE") else {
-        eprintln!("ODE_ORACLE not set: ran the scenario only");
+        if crate::envc::var_os("ODE_ORACLE_STEPS").is_none() {
+            let h = ours.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+            assert_eq!(h, real, "not what ODE 0.15.2 gives: ODE_ORACLE=<ode_oracle.exe> (tools/ode_oracle/build.sh) shows the first line that differs");
+        }
         return;
     };
-    let o = std::process::Command::new(exe).args(args).output().expect("run ode_oracle");
-    let theirs = String::from_utf8(o.stdout).unwrap();
+    let mut c = std::process::Command::new(exe);
+    c.arg(steps.to_string());
+    if !name.is_empty() {
+        c.arg(name);
+    }
+    let theirs = String::from_utf8(c.output().expect("run ode_oracle").stdout).unwrap();
     if let Ok(p) = crate::envc::var("ODE_ORACLE_DUMP") {
-        let _ = std::fs::write(format!("{p}.{}.rs.txt", args.len()), ours);
-        let _ = std::fs::write(format!("{p}.{}.c.txt", args.len()), &theirs);
+        let _ = std::fs::write(format!("{p}.{name}.rs.txt"), ours);
+        let _ = std::fs::write(format!("{p}.{name}.c.txt"), &theirs);
     }
     for (n, (a, b)) in ours.lines().zip(theirs.lines()).enumerate() {
         assert_eq!(a, b, "first difference at output line {}", n + 1);
@@ -554,35 +567,22 @@ fn compare(ours: &str, args: &[&str]) {
     assert_eq!(ours.lines().count(), theirs.lines().count());
 }
 
-fn oracle_steps() -> usize {
-    crate::envc::var("ODE_ORACLE_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(400)
+fn oracle_steps(d: usize) -> usize {
+    crate::envc::var("ODE_ORACLE_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(d)
 }
 
 #[test]
 fn collision_matches_ode_0_15_2() {
-    let steps = oracle_steps();
+    let steps = oracle_steps(400);
     let ours = collide_scenario(steps);
-    compare(&ours, &[&steps.to_string(), "collide"]);
+    compare(&ours, steps, "collide", 0x8e097a9fbef70b3e);
 }
 
 #[test]
 fn matches_ode_0_15_2() {
-    let steps = crate::envc::var("ODE_ORACLE_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(400);
+    let steps = oracle_steps(400);
     let ours = scenario(steps);
-    let Ok(exe) = crate::envc::var("ODE_ORACLE") else {
-        eprintln!("ODE_ORACLE not set: ran the scenario only");
-        return;
-    };
-    let o = std::process::Command::new(exe).arg(steps.to_string()).output().expect("run ode_oracle");
-    let theirs = String::from_utf8(o.stdout).unwrap();
-    if let Ok(p) = crate::envc::var("ODE_ORACLE_DUMP") {
-        let _ = std::fs::write(format!("{p}.rs.txt"), &ours);
-        let _ = std::fs::write(format!("{p}.c.txt"), &theirs);
-    }
-    for (n, (a, b)) in ours.lines().zip(theirs.lines()).enumerate() {
-        assert_eq!(a, b, "first difference at output line {} (each step is 1 + 11 lines)", n + 1);
-    }
-    assert_eq!(ours.lines().count(), theirs.lines().count());
+    compare(&ours, steps, "", 0xd58d38e702f5fd5e);
 }
 
 fn query(w: &mut World, out: &mut String, tag: char, q: usize, a: usize, b: usize, maxc: i32) {
@@ -778,23 +778,23 @@ pub fn shapes_scenario(steps: usize) -> String {
 
 #[test]
 fn shapes_match_ode_0_15_2() {
-    let steps = oracle_steps().min(150);
+    let steps = oracle_steps(150);
     let ours = shapes_scenario(steps);
-    compare(&ours, &[&steps.to_string(), "shapes"]);
+    compare(&ours, steps, "shapes", 0x6630e95b69e64eb5);
 }
 
 #[test]
 fn quadtree_space_matches_ode_0_15_2() {
-    let steps = oracle_steps();
+    let steps = oracle_steps(400);
     let ours = collide_scenario_in(steps, 1);
-    compare(&ours, &[&steps.to_string(), "quadtree"]);
+    compare(&ours, steps, "quadtree", 0x7c2d3207e7620865);
 }
 
 #[test]
 fn sap_space_matches_ode_0_15_2() {
-    let steps = oracle_steps();
+    let steps = oracle_steps(400);
     let ours = collide_scenario_in(steps, 2);
-    compare(&ours, &[&steps.to_string(), "sap"]);
+    compare(&ours, steps, "sap", 0x154b1d75bac6b346);
 }
 
 pub fn ttl_scenario(steps: usize) -> String {
@@ -845,9 +845,9 @@ pub fn ttl_scenario(steps: usize) -> String {
 
 #[test]
 fn trimesh_trimesh_matches_ode_0_15_2() {
-    let steps = oracle_steps().min(200);
+    let steps = oracle_steps(200);
     let ours = ttl_scenario(steps);
-    compare(&ours, &[&steps.to_string(), "ttl"]);
+    compare(&ours, steps, "ttl", 0x1dd7b3239227182b);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1015,7 +1015,7 @@ pub fn joints_scenario(steps: usize) -> String {
 
 #[test]
 fn joints_match_ode_0_15_2() {
-    let steps = oracle_steps();
+    let steps = oracle_steps(400);
     let ours = joints_scenario(steps);
-    compare(&ours, &[&steps.to_string(), "joints"]);
+    compare(&ours, steps, "joints", 0xaf3a54be8f10a8d7);
 }
