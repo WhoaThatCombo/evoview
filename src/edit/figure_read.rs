@@ -125,8 +125,9 @@ pub fn read(vfs: &mut Vfs, path: &str, part: f32, most: usize) -> Option<Model> 
         let Some(m) = m else { continue };
         let slot = |want: &[&str]| slots_in_order(&m.slots).into_iter().find(|s| { let k = s.0.to_lowercase(); want.iter().any(|w| k.contains(w)) }).map(|s| s.1);
         let tex = slot(&["albedo", "diffuse", "basecolor"]).and_then(|t| vfs.find(&t, None)).and_then(|k| vfs.texture(&k, 0)).and_then(|t| small(&t));
-        // (a colour of its own: a car's paint)
-        let own = m.colors.iter().filter(|c| { let k = c.0.to_lowercase(); k.contains("albedo") || k.contains("basecolor") || k.contains("diffuse") }).map(|c| c.1.clone()).find(|c| c.len() >= 3).map_or([1.0f32; 3], |c| [c[0], c[1], c[2]].map(|x| x.clamp(0.0, 1.0)));
+        // (a colour of its own: a car's paint; the first by name, or a map's
+        // cars changed colour from one start to the next)
+        let own = m.colors.iter().filter(|c| { let k = c.0.to_lowercase(); k.contains("albedo") || k.contains("basecolor") || k.contains("diffuse") }).filter(|c| c.1.len() >= 3).min_by_key(|c| c.0).map(|c| c.1).map_or([1.0f32; 3], |c| [c[0], c[1], c[2]].map(|x| x.clamp(0.0, 1.0)));
         for &i in tri.iter().filter(|i| (**i as usize) < n) {
             let i = i as usize;
             let c = match &tex {

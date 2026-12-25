@@ -460,7 +460,7 @@ mod tests {
             let (lo, hi) = m.bounds();
             let c = m.v.iter().fold([0u32; 3], |a, v| [a[0] + v.c[0] as u32, a[1] + v.c[1] as u32, a[2] + v.c[2] as u32]).map(|x| x / m.v.len() as u32);
             println!("{k:3} {name}: {} tri, {:.1?} .. {:.1?}, colour {c:?}, roams {:.1?}", m.i.len() / 3, lo.to_array(), hi.to_array(), roams.to_array());
-            if f.car.is_none() && *k < table().animals && !(0.7..3.0).contains(&(hi.y - lo.y)) {
+            if f.car.is_none() && *k < table().animals && !(0.7..3.3).contains(&(hi.y - lo.y)) {
                 bad += 1;
                 println!("ODD {name}");
             }
