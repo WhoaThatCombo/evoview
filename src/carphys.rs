@@ -26,7 +26,7 @@
 //! wheel as (Wx + x, ...).
 
 use crate::load::Vfs;
-use crate::proto::{fields, text, Val};
+use crate::proto::{fields, text, vec3, Val};
 use glam::Vec3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -609,16 +609,6 @@ pub struct Physics {
     pub ac1: Option<Box<crate::ac1::cardata::Extra>>,
 }
 
-fn v3(d: &[u8], s: usize, e: usize) -> Vec3 {
-    let mut v = Vec3::ZERO;
-    fields(d, s, e, |f, x| {
-        if (1..=3).contains(&f) {
-            v[(f - 1) as usize] = x.f32();
-        }
-    });
-    v
-}
-
 fn sub(d: &[u8], s: usize, e: usize, want: u32) -> Option<(usize, usize)> {
     let mut hit = None;
     fields(d, s, e, |f, v| {
@@ -675,7 +665,7 @@ pub fn setup_caster_on() -> bool {
 /// point. The other layouts have no such point and keep theirs.
 fn read_geometry_cast(d: &[u8], s: usize, e: usize, caster: Option<f32>) -> Geometry {
     let mut g = Geometry::empty();
-    let pt = |m: (usize, usize), f: u32| sub(d, m.0, m.1, f).map(|r| v3(d, r.0, r.1));
+    let pt = |m: (usize, usize), f: u32| sub(d, m.0, m.1, f).map(|r| vec3(d, r.0, r.1));
     // the strut top as the data has it, before the caster: the spring's
     // table and line below read it again from `d`
     let mut raw_top: Option<Vec3> = None;
@@ -747,7 +737,7 @@ fn read_geometry_cast(d: &[u8], s: usize, e: usize, caster: Option<f32>) -> Geom
                 let (mut car, mut axle) = (Vec::new(), Vec::new());
                 fields(d, m.0, m.1, |lf, lv| {
                     if let (3 | 4, Some(r)) = (lf, lv.range()) {
-                        if lf == 3 { car.push(v3(d, r.0, r.1)) } else { axle.push(v3(d, r.0, r.1)) }
+                        if lf == 3 { car.push(vec3(d, r.0, r.1)) } else { axle.push(vec3(d, r.0, r.1)) }
                     }
                 });
                 let n = (f32_of(d, m.0, m.1, 2).unwrap_or(0.0).max(0.0) as usize).min(car.len()).min(axle.len());
@@ -797,7 +787,7 @@ fn read_geometry_cast(d: &[u8], s: usize, e: usize, caster: Option<f32>) -> Geom
                 let (mut car, mut tyre) = (Vec::new(), Vec::new());
                 fields(d, m.0, m.1, |lf, lv| {
                     if let (1 | 2, Some(r)) = (lf, lv.range()) {
-                        if lf == 1 { car.push(v3(d, r.0, r.1)) } else { tyre.push(v3(d, r.0, r.1)) }
+                        if lf == 1 { car.push(vec3(d, r.0, r.1)) } else { tyre.push(vec3(d, r.0, r.1)) }
                     }
                 });
                 g.layout = Some(Box::new(Layout::MultiLink(car.into_iter().zip(tyre).collect())));
@@ -871,7 +861,7 @@ fn kin_def(d: &[u8], g: &Geometry, strut: Option<(usize, usize)>, ml_new: Option
         (SuspKind::Strut, _) => {
             let ((wbf, wbr, ball), (t0, t1), top) = (g.low?, g.steer?, g.strut_top?);
             let m = strut?;
-            let pt = |f: u32| sub(d, m.0, m.1, f).map(|x| sh(v3(d, x.0, x.1)));
+            let pt = |f: u32| sub(d, m.0, m.1, f).map(|x| sh(vec3(d, x.0, x.1)));
             // the strut's point on the hub (f2 tyreStrut)
             let hub_pt = pt(2)?;
             let mut r = vec![(wbr, ball)];
@@ -900,7 +890,7 @@ fn kin_def(d: &[u8], g: &Geometry, strut: Option<(usize, usize)>, ml_new: Option
             let mut tie = None;
             fields(d, m.0, m.1, |k, v| {
                 let Some(q) = v.range() else { return };
-                let pt = |f: u32| sub(d, q.0, q.1, f).map(|x| v3(d, x.0, x.1));
+                let pt = |f: u32| sub(d, q.0, q.1, f).map(|x| vec3(d, x.0, x.1));
                 match k {
                     1 => {
                         if let (Some(a), Some(b)) = (pt(1), pt(2)) {
@@ -944,7 +934,7 @@ fn spring_table(d: &[u8], f: u32, m: (usize, usize), sh: &impl Fn(Vec3) -> Vec3)
 /// body mount, bottom).
 fn spring_def(d: &[u8], f: u32, m: (usize, usize), sh: &impl Fn(Vec3) -> Vec3) -> Option<(crate::suspkin::Linkage, Vec3, crate::suspkin::Bottom)> {
     use crate::suspkin::{Bottom, Linkage};
-    let pt = |m: (usize, usize), k: u32| sub(d, m.0, m.1, k).map(|r| sh(v3(d, r.0, r.1)));
+    let pt = |m: (usize, usize), k: u32| sub(d, m.0, m.1, k).map(|r| sh(vec3(d, r.0, r.1)));
     let mut l = Linkage::default();
     let (top, bottom) = match f {
         3 | 9 => {
@@ -1192,7 +1182,7 @@ impl Turbo {
     }
 }
 
-fn lut(l: &[(f32, f32)], x: f32) -> f32 {
+pub(crate) fn lut(l: &[(f32, f32)], x: f32) -> f32 {
     match l.len() {
         0 => 0.0,
         1 => l[0].1,
@@ -1253,8 +1243,8 @@ impl BoxCollider {
     pub fn read(d: &[u8], s: usize, e: usize) -> BoxCollider {
         let mut b = BoxCollider::default();
         fields(d, s, e, |f, v| match (f, v.range()) {
-            (1, Some((x, y))) => b.center = v3(d, x, y),
-            (2, Some((x, y))) => b.size = v3(d, x, y),
+            (1, Some((x, y))) => b.center = vec3(d, x, y),
+            (2, Some((x, y))) => b.size = vec3(d, x, y),
             (3, None) => b.pitch = v.f32() * 0.017453,
             _ => {}
         });
@@ -3039,7 +3029,7 @@ impl Physics {
                 p.slip_speed = f32_of(&d, s, e, 2).unwrap_or(0.0);
                 fields(&d, s, e, |g, w| {
                     if let (5, Some((a, b))) = (g, w.range()) {
-                        p.aero_pts.push(sub(&d, a, b, 1).map_or(Vec3::ZERO, |r| v3(&d, r.0, r.1)));
+                        p.aero_pts.push(sub(&d, a, b, 1).map_or(Vec3::ZERO, |r| vec3(&d, r.0, r.1)));
                     }
                 });
             }
@@ -3049,19 +3039,19 @@ impl Physics {
                     if let Some(k) = f32_of(&d, s, e, 8).filter(|k| (0.3..1.5).contains(k)) { p.kg_per_l = k; }
                     if let Some(r) = sub(&d, s, e, 2) { p.screen_name = text(&d, r); }
                     if let Some(r) = sub(&d, s, e, 9) {
-                        let b = v3(&d, r.0, r.1);
+                        let b = vec3(&d, r.0, r.1);
                         if b.min_element() > 0.1 { p.body_box = b; }
                     }
                     if let Some(r) = sub(&d, s, e, 4) {
-                        p.tank = v3(&d, r.0, r.1);
+                        p.tank = vec3(&d, r.0, r.1);
                     }
                     p.pickup_h = [f32_of(&d, s, e, 10).unwrap_or(0.0), f32_of(&d, s, e, 11).unwrap_or(0.0)];
                     // EVOVIEW_RIG_TORSION_K: a test multiplier on both (default 1)
                     let tk: f32 = crate::envc::var("EVOVIEW_RIG_TORSION_K").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
                     p.chassis_torsion = (f32_of(&d, s, e, 14).unwrap_or(0.0) * tk, f32_of(&d, s, e, 15).unwrap_or(0.0) * tk);
                     if let Some(r) = sub(&d, s, e, 18) {
-                        let pos = sub(&d, r.0, r.1, 1).map_or(Vec3::ZERO, |q| v3(&d, q.0, q.1));
-                        let rot = sub(&d, r.0, r.1, 2).map_or(Vec3::ZERO, |q| v3(&d, q.0, q.1));
+                        let pos = sub(&d, r.0, r.1, 1).map_or(Vec3::ZERO, |q| vec3(&d, q.0, q.1));
+                        let rot = sub(&d, r.0, r.1, 2).map_or(Vec3::ZERO, |q| vec3(&d, q.0, q.1));
                         p.mesh_offset = Some((pos, rot.x.to_radians()));
                     }
                 }

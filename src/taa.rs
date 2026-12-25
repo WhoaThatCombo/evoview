@@ -233,10 +233,6 @@ fn halton(i: u32, b: u32) -> f32 {
     r
 }
 
-fn env_f(k: &str, d: f32) -> f32 {
-    crate::envc::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
-}
-
 impl Taa {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32, rw: u32, rh: u32, samples: u32) -> Taa {
         let src = include_str!("taa.wgsl")
@@ -254,15 +250,15 @@ impl Taa {
             // EVOVIEW_AO_POW, _AO_BIAS, _AO_SUNLIT; EVOVIEW_CONTACT=0 off,
             // EVOVIEW_CONTACT_STEPS / _PX / _LEN / _THICK (march steps, render px,
             // max m, surface thickness m)
-            .replace("AO_POW", &format!("{:.3}", env_f("EVOVIEW_AO_POW", 2.5)))
-            .replace("AO_BIAS", &format!("{:.3}", env_f("EVOVIEW_AO_BIAS", 0.1)))
-            .replace("AO_SUNLIT", &format!("{:.3}", env_f("EVOVIEW_AO_SUNLIT", 0.6).clamp(0.0, 1.0)))
+            .replace("AO_POW", &format!("{:.3}", crate::envc::f32_or("EVOVIEW_AO_POW", 2.5)))
+            .replace("AO_BIAS", &format!("{:.3}", crate::envc::f32_or("EVOVIEW_AO_BIAS", 0.1)))
+            .replace("AO_SUNLIT", &format!("{:.3}", crate::envc::f32_or("EVOVIEW_AO_SUNLIT", 0.6).clamp(0.0, 1.0)))
             .replace("CS_STEPS", &(if crate::envc::var("EVOVIEW_CONTACT").map_or(false, |v| v == "0") { 0 }
-                                   else { env_f("EVOVIEW_CONTACT_STEPS", 12.0).clamp(1.0, 64.0) as u32 }).to_string())
-            .replace("CS_PX", &format!("{:.3}", env_f("EVOVIEW_CONTACT_PX", 40.0)))
-            .replace("CS_MAXLEN", &format!("{:.3}", env_f("EVOVIEW_CONTACT_LEN", 1.0)))
-            .replace("CS_THICKK", &format!("{:.4}", env_f("EVOVIEW_CONTACT_THICK_K", 0.001)))
-            .replace("CS_THICK", &format!("{:.3}", env_f("EVOVIEW_CONTACT_THICK", 0.05)))
+                                   else { crate::envc::f32_or("EVOVIEW_CONTACT_STEPS", 12.0).clamp(1.0, 64.0) as u32 }).to_string())
+            .replace("CS_PX", &format!("{:.3}", crate::envc::f32_or("EVOVIEW_CONTACT_PX", 40.0)))
+            .replace("CS_MAXLEN", &format!("{:.3}", crate::envc::f32_or("EVOVIEW_CONTACT_LEN", 1.0)))
+            .replace("CS_THICKK", &format!("{:.4}", crate::envc::f32_or("EVOVIEW_CONTACT_THICK_K", 0.001)))
+            .replace("CS_THICK", &format!("{:.3}", crate::envc::f32_or("EVOVIEW_CONTACT_THICK", 0.05)))
             .replace("THIN_KEEP", if crate::envc::var("EVOVIEW_TAA_THIN").map_or(true, |v| v != "0") { "true" } else { "false" })
             .replace("MV_DEBUG", if crate::envc::var_os("EVOVIEW_MOTION_DEBUG").is_some() { "true" } else { "false" })
             .replace("AO_CAR_W", &format!("{:.3}", crate::envc::var("EVOVIEW_AO_CAR_W").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.2)))

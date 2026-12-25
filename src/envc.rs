@@ -43,6 +43,11 @@ macro_rules! not_off {
 
 pub(crate) use {is_set, not_off, once};
 
+/// A number, `d` where it is unset or none.
+pub fn f32_or(k: &str, d: f32) -> f32 {
+    var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+}
+
 /// Bumped by every change: a thread's own copies (`NEAR`) are good while it
 /// stands still.
 static GEN: AtomicU64 = AtomicU64::new(1);

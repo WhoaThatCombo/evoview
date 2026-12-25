@@ -106,6 +106,39 @@ pub fn fields<F: FnMut(u32, Val)>(d: &[u8], start: usize, end: usize, mut f: F) 
     }
 }
 
+/// The last field `want` of the message at a..b as a number.
+pub fn f32_at(d: &[u8], a: usize, b: usize, want: u32) -> Option<f32> {
+    let mut hit = None;
+    fields(d, a, b, |f, v| {
+        if f == want {
+            hit = Some(v.f32());
+        }
+    });
+    hit
+}
+
+/// The first sub-message `want` of the message at a..b.
+pub fn sub(d: &[u8], a: usize, b: usize, want: u32) -> Option<(usize, usize)> {
+    let mut hit = None;
+    fields(d, a, b, |f, v| {
+        if f == want && hit.is_none() {
+            hit = v.range();
+        }
+    });
+    hit
+}
+
+/// A Vector3 message {1 x, 2 y, 3 z}, an unset part 0.
+pub fn vec3(d: &[u8], a: usize, b: usize) -> glam::Vec3 {
+    let mut v = glam::Vec3::ZERO;
+    fields(d, a, b, |f, x| {
+        if (1..=3).contains(&f) {
+            v[(f - 1) as usize] = x.f32();
+        }
+    });
+    v
+}
+
 pub fn text(d: &[u8], r: (usize, usize)) -> String {
     // a range that is not one of this buffer's is empty, not a panic
     String::from_utf8_lossy(d.get(r.0..r.1).unwrap_or(&[])).into_owned()

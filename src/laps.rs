@@ -622,10 +622,6 @@ impl Default for Timer {
     }
 }
 
-fn env_f(k: &str, d: f32) -> f32 {
-    crate::envc::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
-}
-
 /// The time at `d` m into a lap from a trace (linear between samples).
 fn trace_at(tr: &[f32], d: f32) -> Option<f32> {
     if tr.len() < 2 || d < 0.0 {
@@ -894,7 +890,7 @@ impl Timer {
         // track limits
         if wheels_off {
             self.off_t += dt;
-            if self.off_t >= env_f("EVOVIEW_CUT_SECS", 0.1) && !self.invalid {
+            if self.off_t >= crate::envc::f32_or("EVOVIEW_CUT_SECS", 0.1) && !self.invalid {
                 self.invalid = true;
                 if !self.quiet { println!("laps: lap {} invalid (all four wheels off at {:.0} m)", self.lap_no(), self.dist); }
             }
@@ -952,7 +948,7 @@ impl Timer {
     /// Which wheels are off the track: past the limit splines by the margin,
     /// else on grass / sand.
     pub fn wheels_off(&mut self, tt: &TimingTrack, ground: &crate::trackdrive::Ground, wheels: &[Vec3; 4]) -> bool {
-        let margin = env_f("EVOVIEW_CUT_MARGIN", 1.2);
+        let margin = crate::envc::f32_or("EVOVIEW_CUT_MARGIN", 1.2);
         match tt.limits.as_ref() {
             Some((l, sl, r, sr)) => {
                 let mut all = true;

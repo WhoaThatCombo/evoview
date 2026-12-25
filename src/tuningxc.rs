@@ -17,7 +17,7 @@
 //! EVOVIEW_MECH / EVOVIEW_VISUAL / EVOVIEW_TUNING_* must be unset).
 
 use super::*;
-use crate::proto::{fields, Val};
+use crate::proto::{fields, text, Val};
 
 #[path = "tuningxc_expect.rs"]
 mod expect;

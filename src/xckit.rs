@@ -82,28 +82,6 @@ pub fn getf(d: &[u8], a: usize, b: usize, want: u32) -> f32 {
     v
 }
 
-/// `getf`, None without one.
-pub fn getf_opt(d: &[u8], a: usize, b: usize, want: u32) -> Option<f32> {
-    let mut v = None;
-    fields(d, a, b, |f, x| {
-        if f == want {
-            v = Some(x.f32());
-        }
-    });
-    v
-}
-
-/// The first sub-message `want`, and all of them.
-pub fn sub1(d: &[u8], a: usize, b: usize, want: u32) -> Option<(usize, usize)> {
-    let mut out = None;
-    fields(d, a, b, |f, x| {
-        if f == want && out.is_none() {
-            out = x.range();
-        }
-    });
-    out
-}
-
 pub fn subs(d: &[u8], a: usize, b: usize, want: u32) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     fields(d, a, b, |f, x| {

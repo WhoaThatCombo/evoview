@@ -50,7 +50,7 @@
 //! Every car change goes through `apply` (one Change at a time): that is the
 //! single place a merge with the setups work hooks in.
 
-use crate::proto::{fields, text, Val};
+use crate::proto::{f32_at, fields, sub, text, Val};
 use crate::trackdrive::{Controls, TrackDrive};
 use glam::{Mat4, Vec3, Vec4};
 use std::collections::HashMap;
@@ -578,28 +578,8 @@ pub struct PitCar {
     pub aero_src: Option<(crate::load::Vfs, crate::carphys::Physics)>,
 }
 
-fn sub(d: &[u8], a: usize, b: usize, want: u32) -> Option<(usize, usize)> {
-    let mut hit = None;
-    fields(d, a, b, |f, v| {
-        if f == want && hit.is_none() {
-            hit = v.range();
-        }
-    });
-    hit
-}
-
-fn f32_in(d: &[u8], a: usize, b: usize, want: u32) -> Option<f32> {
-    let mut hit = None;
-    fields(d, a, b, |f, v| {
-        if f == want {
-            hit = Some(v.f32());
-        }
-    });
-    hit
-}
-
 fn range_of(d: &[u8], (a, b): (usize, usize)) -> Range {
-    Range { step: f32_in(d, a, b, 1).unwrap_or(0.1), min: f32_in(d, a, b, 2).unwrap_or(0.0), max: f32_in(d, a, b, 3).unwrap_or(0.0) }
+    Range { step: f32_at(d, a, b, 1).unwrap_or(0.1), min: f32_at(d, a, b, 2).unwrap_or(0.0), max: f32_at(d, a, b, 3).unwrap_or(0.0) }
 }
 
 impl PitCar {
@@ -607,7 +587,7 @@ impl PitCar {
         let cd = vfs.read(&p.source);
         // CarData f1 general {5 fuel, 6 maxFuel, 8 kgPerLiter}, f16 setupLimits
         let g = sub(&cd, 0, cd.len(), 1);
-        let gf = |f: u32| g.and_then(|(a, b)| f32_in(&cd, a, b, f)).filter(|x| *x > 0.0);
+        let gf = |f: u32| g.and_then(|(a, b)| f32_at(&cd, a, b, f)).filter(|x| *x > 0.0);
         let max_fuel = gf(6).unwrap_or(60.0);
         let kg_per_l = gf(8).unwrap_or(0.75);
         let mut lim_path = None;
@@ -617,10 +597,10 @@ impl PitCar {
         let (mut fuel, mut psi_fl) = (None, Vec::new());
         if !p.setup_source.is_empty() {
             let sd = vfs.read(&p.setup_source);
-            fuel = sub(&sd, 0, sd.len(), 7).and_then(|(a, b)| f32_in(&sd, a, b, 1));
+            fuel = sub(&sd, 0, sd.len(), 7).and_then(|(a, b)| f32_at(&sd, a, b, 1));
             fields(&sd, 0, sd.len(), |f, v| {
                 if let (4, Some((a, b))) = (f, v.range()) {
-                    psi_fl.push(f32_in(&sd, a, b, 1).unwrap_or(0.0));
+                    psi_fl.push(f32_at(&sd, a, b, 1).unwrap_or(0.0));
                 }
             });
         }

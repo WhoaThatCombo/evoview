@@ -43,9 +43,6 @@ const GAME_IX: [usize; 4] = [1, 0, 3, 2];
 /// steering arm)
 const RACK_PER_RAD: f32 = 0.12;
 
-fn env_t(k: &str, d: f32) -> f32 {
-    crate::envc::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
-}
 const SUB: usize = 2;
 /// Substeps per 3 ms game step: SUB, or EVOVIEW_RIG_SUB (an experiment).
 /// The game runs its car step once and ODE's dWorldQuickStep once per 3 ms
@@ -1594,7 +1591,7 @@ impl RigCar {
             therm: [0, 1, 2, 3].map(|k| p.thermal[k / 2].as_ref().filter(|_| crate::envc::var_os("EVOVIEW_NO_TYRE_T").is_none()).map(|d| {
                 // the tyre init (FUN_142620920) starts them at the air, then
                 // setCompound (FUN_142622250) at the blanket's (`start_t`)
-                let air = env_t("EVOVIEW_AIR_T", 26.0);
+                let air = crate::envc::f32_or("EVOVIEW_AIR_T", 26.0);
                 let t0 = crate::envc::var("EVOVIEW_TYRE_T0").ok().and_then(|v| v.parse().ok())
                     .unwrap_or(d.start_t());
                 let mut t = crate::tyretherm::Tyre::new(d, t0, air);
@@ -1610,8 +1607,8 @@ impl RigCar {
             // the PhysicsEngine ctor's defaults (20261209 FUN_1424f4eb0):
             // ambient +0x3c0 = 26 C, road +0x3c8 = 30 C (20260907 0x142294130:
             // 26 / 32).
-            air_t: env_t("EVOVIEW_AIR_T", 26.0),
-            road_t: env_t("EVOVIEW_ROAD_T", f32::NAN),
+            air_t: crate::envc::f32_or("EVOVIEW_AIR_T", 26.0),
+            road_t: crate::envc::f32_or("EVOVIEW_ROAD_T", f32::NAN),
             // EVOVIEW_TYRE_T_MODEL=1: the falloff runs on the thermal model's
             // tread temperature (the game's p[14]). Safe for slicks now (their
             // muTSensitivity is 0 in the game - no temperature effect); road
@@ -1640,10 +1637,10 @@ impl RigCar {
             tc_yaw_prev: 0.0,
             oversteer: 0.0,
             vib_phase: 0.0,
-            vib_gain: env_t("EVOVIEW_FLATSPOT_FFB", 0.05),
+            vib_gain: crate::envc::f32_or("EVOVIEW_FLATSPOT_FFB", 0.05),
             m_unsprung,
             hub_ride: crate::envc::var("EVOVIEW_RIG_HUBRIDE").map_or(true, |v| v != "0"),
-            drive_eff: env_t("EVOVIEW_RIG_DRIVE_EFF", 1.0),
+            drive_eff: crate::envc::f32_or("EVOVIEW_RIG_DRIVE_EFF", 1.0),
             camber_w,
             camber,
             toe,
@@ -1714,7 +1711,7 @@ impl RigCar {
             blip_rec: None,
             tr_rec: None,
             brake_heat: {
-                let air = env_t("EVOVIEW_AIR_T", 25.0);
+                let air = crate::envc::f32_or("EVOVIEW_AIR_T", 25.0);
                 let on = crate::envc::var("EVOVIEW_BRAKE_HEAT").map_or(true, |v| v != "0");
                 // ours FR FL RR RL <- the game's FL FR RL RR
                 [1usize, 0, 3, 2].map(|gi| {
@@ -1723,10 +1720,10 @@ impl RigCar {
                     on.then(|| { let h = crate::evophys::BrakeHeat::new(&d, air, duct); (d, h) })
                 })
             },
-            brake_wear: env_t("EVOVIEW_BRAKE_WEAR", 1.0),
+            brake_wear: crate::envc::f32_or("EVOVIEW_BRAKE_WEAR", 1.0),
             // the air's density (FUN_1424fe590): 1.2922 - 0.0041 x ambient -
             // 0.0001333 x altitude, at the PhysicsEngine's 26 C ambient
-            rho: 1.2922 - 0.0041 * env_t("EVOVIEW_AIR_T", 26.0) - 0.0001333 * env_t("EVOVIEW_ALT", 0.0),
+            rho: 1.2922 - 0.0041 * crate::envc::f32_or("EVOVIEW_AIR_T", 26.0) - 0.0001333 * crate::envc::f32_or("EVOVIEW_ALT", 0.0),
             thr_state: 0.0,
             lim_cut: None,
             wakes: Vec::new(),
@@ -9315,7 +9312,7 @@ pub(crate) fn axle_pair(kind: crate::evophys::DiffKind, lock: f32, m: f32, d_ope
 
 fn diff_scale() -> f32 {
     static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_t("EVOVIEW_RIG_DIFF_SCALE", 1.0))
+    *V.get_or_init(|| crate::envc::f32_or("EVOVIEW_RIG_DIFF_SCALE", 1.0))
 }
 
 /// One scripted run of `stick_test`.

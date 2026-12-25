@@ -46,10 +46,6 @@ pub fn advance(dt: f32) {
     SIM_T.store(t.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-fn env_f32(name: &str, d: f32) -> f32 {
-    crate::envc::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
-}
-
 impl CloudGpu {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, car: &Car) -> CloudGpu {
         use wgpu::util::DeviceExt;
@@ -120,18 +116,18 @@ impl CloudGpu {
     ///   take the outdoor car path, -, -
     pub fn block(&self) -> [[f32; 4]; 6] {
         [
-            [env_f32("EVOVIEW_CLOUD_BASE", 1100.0) * (1.0 - 0.45 * crate::rain::cover()),
-             env_f32("EVOVIEW_CLOUD_THICK", 1000.0),
+            [crate::envc::f32_or("EVOVIEW_CLOUD_BASE", 1100.0) * (1.0 - 0.45 * crate::rain::cover()),
+             crate::envc::f32_or("EVOVIEW_CLOUD_THICK", 1000.0),
              // rain: a closed deck
-             env_f32("EVOVIEW_CLOUDS", 0.294) + (0.72 - env_f32("EVOVIEW_CLOUDS", 0.294)).max(0.0) * crate::rain::cover(),
-             env_f32("EVOVIEW_CLOUD_DENSITY", 0.125) * (1.0 + 1.5 * crate::rain::cover())],
+             crate::envc::f32_or("EVOVIEW_CLOUDS", 0.294) + (0.72 - crate::envc::f32_or("EVOVIEW_CLOUDS", 0.294)).max(0.0) * crate::rain::cover(),
+             crate::envc::f32_or("EVOVIEW_CLOUD_DENSITY", 0.125) * (1.0 + 1.5 * crate::rain::cover())],
             [1.0, 35.053, 0.223, 0.081],
             [time(), 6.0, 2.0, if self.has_noise { 1.0 } else { 0.0 }],
-            [env_f32("EVOVIEW_CIRRUS", 0.55), 8000.0, if self.has_cirrus { 1.0 } else { 0.0 },
-             env_f32("EVOVIEW_CLOUD_SHADOW", 0.85)],
-            [if self.has_weather && env_f32("EVOVIEW_WEATHER_MAP", 1.0) > 0.5 { 1.0 } else { 0.0 },
+            [crate::envc::f32_or("EVOVIEW_CIRRUS", 0.55), 8000.0, if self.has_cirrus { 1.0 } else { 0.0 },
+             crate::envc::f32_or("EVOVIEW_CLOUD_SHADOW", 0.85)],
+            [if self.has_weather && crate::envc::f32_or("EVOVIEW_WEATHER_MAP", 1.0) > 0.5 { 1.0 } else { 0.0 },
              // w: the multi-scatter octaves' extinction step (EVOVIEW_CLOUD_MS)
-             200_000.0, 30_000.0, env_f32("EVOVIEW_CLOUD_MS", 0.3)],
+             200_000.0, 30_000.0, crate::envc::f32_or("EVOVIEW_CLOUD_MS", 0.3)],
             [self.ground, if self.cars_only && crate::envc::var_os("EVOVIEW_OLD_CAR_OUTDOOR").is_none() { 1.0 } else { 0.0 },
              0.0, 0.0],
         ]

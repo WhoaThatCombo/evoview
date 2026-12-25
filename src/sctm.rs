@@ -13,7 +13,7 @@
 //! temperature). Inputs whose meaning is not pinned down (the pressure / p[10] terms, the +0x98 speed term) are documented on
 //! `Input` and default to neutral.
 
-use crate::proto::fields;
+use crate::proto::{f32_at, fields};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Falloff {
@@ -350,16 +350,6 @@ pub struct Output {
     /// |F| / |slip| once that is lower (past the peak)
     pub c_y: f32,
     pub c_x: f32,
-}
-
-fn f32_at(d: &[u8], a: usize, b: usize, want: u32) -> Option<f32> {
-    let mut hit = None;
-    fields(d, a, b, |f, v| {
-        if f == want {
-            hit = Some(v.f32());
-        }
-    });
-    hit
 }
 
 fn sub(d: &[u8], want: u32) -> Option<(usize, usize)> {

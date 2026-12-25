@@ -30,7 +30,7 @@
 //! data allows, i.e. a lower bound.
 
 use crate::carphys::{read_curve, Physics};
-use crate::proto::{fields, text};
+use crate::proto::{f32_at, fields, sub, text};
 use glam::Vec3;
 
 struct Wing {
@@ -356,26 +356,6 @@ fn lut(c: &[(f32, f32)], x: f32) -> f32 {
         }
     }
     c[c.len() - 1].1
-}
-
-fn sub_range(d: &[u8], a: usize, b: usize, want: u32) -> Option<(usize, usize)> {
-    let mut hit = None;
-    fields(d, a, b, |f, v| {
-        if f == want && hit.is_none() {
-            hit = v.range();
-        }
-    });
-    hit
-}
-
-fn f32_at(d: &[u8], a: usize, b: usize, want: u32) -> Option<f32> {
-    let mut hit = None;
-    fields(d, a, b, |f, v| {
-        if f == want {
-            hit = Some(v.f32());
-        }
-    });
-    hit
 }
 
 /// (front wing angle, rear wing angle, front ride height m, rear ride height m,
@@ -714,7 +694,7 @@ pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
                     _ => {}
                 });
                 pdmg.push((cl.len() == 4 && cd.len() == 4).then(|| ([cl[0], cl[1], cl[2], cl[3]], [cd[0], cd[1], cd[2], cd[3]])));
-                let pos = sub_range(&cd_bytes, c, e, 1);
+                let pos = sub(&cd_bytes, c, e, 1);
                 let at = |k: u32| pos.and_then(|(i, j)| f32_at(&cd_bytes, i, j, k));
                 points.push(at(3).unwrap_or(f32::NAN));
                 pts.push(Vec3::new(at(1).unwrap_or(0.0), at(2).unwrap_or(0.0), at(3).unwrap_or(0.0)));
@@ -799,7 +779,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
             (3, Some((c, e))) => blobs.push(cd_bytes[c..e].to_vec()),
             (4, Some((c, e))) => fins.push(cd_bytes[c..e].to_vec()),
             (5, Some((c, e))) => {
-                let z = sub_range(&cd_bytes, c, e, 1).and_then(|(i, j)| f32_at(&cd_bytes, i, j, 3)).unwrap_or(f32::NAN);
+                let z = sub(&cd_bytes, c, e, 1).and_then(|(i, j)| f32_at(&cd_bytes, i, j, 3)).unwrap_or(f32::NAN);
                 let gain = point_gains(&cd_bytes, c, e);
                 pterms.push(point_terms(&cd_bytes, c, e));
                 points.push((z, gain[0]));

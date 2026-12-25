@@ -44,7 +44,7 @@
 use crate::carphys::{Geometry, Physics, SuspKind};
 use crate::carstate::CarState;
 use crate::load::{base_of, read_animation, Animation, Skeleton, Vfs, IDENTITY};
-use crate::proto::{fields, text, Val};
+use crate::proto::{fields, text, vec3, Val};
 use glam::{Mat4, Quat, Vec3};
 
 pub const CORNERS: [&str; 4] = ["LF", "RF", "LR", "RR"];
@@ -429,16 +429,6 @@ fn vec2_list(d: &[u8], s: usize, e: usize, want: u32) -> Vec<(f32, f32)> {
     });
     out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     out
-}
-
-fn vec3_of(d: &[u8], s: usize, e: usize) -> Vec3 {
-    let mut v = Vec3::ZERO;
-    fields(d, s, e, |f, x| {
-        if (1..=3).contains(&f) {
-            v[(f - 1) as usize] = x.f32();
-        }
-    });
-    v
 }
 
 struct RawSlot {
@@ -1783,17 +1773,17 @@ fn read_movable(d: &[u8], s: usize, e: usize, skel: &Skeleton) -> Movable {
             fields(d, a, b, |g, w| match (g, w) {
                 (301, x) => o.speed_min = x.f32(),
                 (302, x) => o.speed_max = x.f32(),
-                (303, Val::Bytes(x, y)) => o.freq = vec3_of(d, x, y),
-                (304, Val::Bytes(x, y)) => o.rot = vec3_of(d, x, y),
-                (305, Val::Bytes(x, y)) => o.trans = vec3_of(d, x, y),
+                (303, Val::Bytes(x, y)) => o.freq = vec3(d, x, y),
+                (304, Val::Bytes(x, y)) => o.rot = vec3(d, x, y),
+                (305, Val::Bytes(x, y)) => o.trans = vec3(d, x, y),
                 _ => {}
             });
             m.osc.push(o);
         }
         (400, x) => m.g_min = x.f32(),
         (401, x) => m.g_max = x.f32(),
-        (402, Val::Bytes(a, b)) => m.g_rot = vec3_of(d, a, b),
-        (404, Val::Bytes(a, b)) => m.g_trans = vec3_of(d, a, b),
+        (402, Val::Bytes(a, b)) => m.g_rot = vec3(d, a, b),
+        (404, Val::Bytes(a, b)) => m.g_trans = vec3(d, a, b),
         _ => {}
     });
     m.bone = skel.index.get(&m.bone_name).copied();

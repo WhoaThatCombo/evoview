@@ -115,26 +115,22 @@ impl Default for Params {
     }
 }
 
-fn env(k: &str, d: f32) -> f32 {
-    crate::envc::var(k).ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(d)
-}
-
 impl Params {
     pub fn from_env() -> Params {
         let d = Params::default();
         Params {
             on: crate::envc::var("EVOVIEW_PAD_ASSIST").map_or(true, |v| v != "0"),
-            target: env("EVOVIEW_PAD_TARGET", d.target).clamp(0.3, 2.0),
-            filter: env("EVOVIEW_PAD_FILTER", d.filter).clamp(0.0, 1.0),
-            dynamic: env("EVOVIEW_PAD_DYNAMIC", d.dynamic).clamp(0.0, 1.0),
-            self_steer: env("EVOVIEW_PAD_SELF_STEER", d.self_steer).clamp(0.0, 1.0),
-            damping: env("EVOVIEW_PAD_DAMPING", d.damping).clamp(0.0, 2.0),
-            self_max: env("EVOVIEW_PAD_SELF_MAX", d.self_max).clamp(0.0, 90.0),
-            counter: env("EVOVIEW_PAD_COUNTERSTEER", d.counter).clamp(-1.0, 1.0),
-            rear_guard: env("EVOVIEW_PAD_REAR_GUARD", d.rear_guard).clamp(0.0, 5.0),
-            self_knee: env("EVOVIEW_PAD_SELF_KNEE", d.self_knee).clamp(1.0, 90.0),
-            lead: env("EVOVIEW_PAD_LEAD", d.lead).clamp(0.0, 1.0),
-            self_filter: env("EVOVIEW_PAD_SELF_FILTER", d.self_filter).clamp(0.0, 1.0),
+            target: crate::pad::env("EVOVIEW_PAD_TARGET", d.target).clamp(0.3, 2.0),
+            filter: crate::pad::env("EVOVIEW_PAD_FILTER", d.filter).clamp(0.0, 1.0),
+            dynamic: crate::pad::env("EVOVIEW_PAD_DYNAMIC", d.dynamic).clamp(0.0, 1.0),
+            self_steer: crate::pad::env("EVOVIEW_PAD_SELF_STEER", d.self_steer).clamp(0.0, 1.0),
+            damping: crate::pad::env("EVOVIEW_PAD_DAMPING", d.damping).clamp(0.0, 2.0),
+            self_max: crate::pad::env("EVOVIEW_PAD_SELF_MAX", d.self_max).clamp(0.0, 90.0),
+            counter: crate::pad::env("EVOVIEW_PAD_COUNTERSTEER", d.counter).clamp(-1.0, 1.0),
+            rear_guard: crate::pad::env("EVOVIEW_PAD_REAR_GUARD", d.rear_guard).clamp(0.0, 5.0),
+            self_knee: crate::pad::env("EVOVIEW_PAD_SELF_KNEE", d.self_knee).clamp(1.0, 90.0),
+            lead: crate::pad::env("EVOVIEW_PAD_LEAD", d.lead).clamp(0.0, 1.0),
+            self_filter: crate::pad::env("EVOVIEW_PAD_SELF_FILTER", d.self_filter).clamp(0.0, 1.0),
         }
     }
 }

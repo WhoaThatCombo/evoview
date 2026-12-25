@@ -100,7 +100,7 @@ impl Default for Shape {
     }
 }
 
-fn env(k: &str, d: f32) -> f32 {
+pub(crate) fn env(k: &str, d: f32) -> f32 {
     crate::envc::var(k).ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(d)
 }
 

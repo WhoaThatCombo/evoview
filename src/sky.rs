@@ -407,10 +407,6 @@ fn transmittance(alt_deg: f32) -> [f32; 3] {
     [l.x / 6.0, l.y / (6.0 * 0.94), l.z / (6.0 * 0.84)]
 }
 
-fn env_k(name: &str, d: f32) -> f32 {
-    crate::envc::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
-}
-
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -441,7 +437,7 @@ impl Sky {
         // sky light: full by day, ~10x down per 3 degrees of twilight,
         // starlight + glow floor at night
         let day_sky = 0.35 + 0.65 * smoothstep(0.0, 35.0, alt);
-        let sky_k = if alt >= 0.0 { day_sky } else { (0.35 * 10f32.powf(alt / 3.0)).max(env_k("EVOVIEW_NIGHT_SKY", 4.0e-5)) };
+        let sky_k = if alt >= 0.0 { day_sky } else { (0.35 * 10f32.powf(alt / 3.0)).max(crate::envc::f32_or("EVOVIEW_NIGHT_SKY", 4.0e-5)) };
         let golden = 1.0 - smoothstep(0.0, 12.0, alt);
         let dusk = 1.0 - smoothstep(-8.0, 0.0, alt);
         let zenith_rgb = mix3(mix3([0.38, 0.56, 0.92], [0.30, 0.42, 0.78], golden), [0.10, 0.16, 0.42], dusk);
@@ -449,7 +445,7 @@ impl Sky {
 
         // moonlight: ~1/400000 of the sun is real; the game boosts nights
         // with exposure, so this is about what stays visible after it
-        let moon_k = env_k("EVOVIEW_MOON", 3.0e-5) * smoothstep(-1.0, 5.0, malt);
+        let moon_k = crate::envc::f32_or("EVOVIEW_MOON", 3.0e-5) * smoothstep(-1.0, 5.0, malt);
 
         // auto exposure, the game's way with a modelled average: adapt to
         // the scene, clamped by the preset's min / max brightness, then
@@ -459,7 +455,7 @@ impl Sky {
         // there all day). DAY_LUM is how far above: it decides how late in
         // the dusk the exposure starts to open up. 300 = from about the horizon
         // the horizon, fitted by eye (strict SKY2).
-        let lum = env_k("EVOVIEW_DAY_LUM", 300.0) * (0.6 * sun_rgb[1] + 0.4 * sky_k + 0.6 * moon_k);
+        let lum = crate::envc::f32_or("EVOVIEW_DAY_LUM", 300.0) * (0.6 * sun_rgb[1] + 0.4 * sky_k + 0.6 * moon_k);
         let adapted = lum.clamp(curves::MIN_BRIGHTNESS.at(ang).min(curves::MAX_BRIGHTNESS.at(ang)),
                                 curves::MAX_BRIGHTNESS.at(ang).max(0.05));
         let day_adapted = 10.0f32;
@@ -468,7 +464,7 @@ impl Sky {
         // scene itself is darker. Without the game's real scene average
         // the compensation curve alone overexposes the dusk ~3x.
         let scene = (0.6 * sun_rgb[1] + 0.4 * sky_k + 0.6 * moon_k).max(1e-6);
-        let exposure = game.min(env_k("EVOVIEW_DUSK_CAP", 0.7) / scene).max(1.0f32.min(game));
+        let exposure = game.min(crate::envc::f32_or("EVOVIEW_DUSK_CAP", 0.7) / scene).max(1.0f32.min(game));
 
         Sky {
             clock,
@@ -627,7 +623,7 @@ pub fn ae_clamp() -> (f32, f32, f32) {
         let s = now();
         (s.ae_lum, s.ae_min, s.ae_max)
     } else {
-        (env_k("EVOVIEW_DAY_LUM", 300.0), 0.05, 10.0)
+        (crate::envc::f32_or("EVOVIEW_DAY_LUM", 300.0), 0.05, 10.0)
     }
 }
 

@@ -95,10 +95,6 @@ fn targets_with(env: Option<Option<wgpu::BlendState>>) -> Vec<Option<wgpu::Color
     ]
 }
 
-fn env_f32(k: &str, d: f32) -> f32 {
-    crate::envc::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct U {
@@ -227,12 +223,12 @@ impl Ssr {
             obj: None,
             obj_prev: None,
             rsize: (rw, rh),
-            cutoff: env_f32("EVOVIEW_SSR_CUTOFF", 0.2),
-            thick: env_f32("EVOVIEW_SSR_THICK", 0.02),
-            steps: env_f32("EVOVIEW_SSR_STEPS", 64.0),
-            strength: env_f32("EVOVIEW_SSR_STRENGTH", 1.0),
-            hist_w: env_f32("EVOVIEW_SSR_HIST", 0.15),
-            blur: env_f32("EVOVIEW_SSR_BLUR", 4.0),
+            cutoff: crate::envc::f32_or("EVOVIEW_SSR_CUTOFF", 0.2),
+            thick: crate::envc::f32_or("EVOVIEW_SSR_THICK", 0.02),
+            steps: crate::envc::f32_or("EVOVIEW_SSR_STEPS", 64.0),
+            strength: crate::envc::f32_or("EVOVIEW_SSR_STRENGTH", 1.0),
+            hist_w: crate::envc::f32_or("EVOVIEW_SSR_HIST", 0.15),
+            blur: crate::envc::f32_or("EVOVIEW_SSR_BLUR", 4.0),
         };
         println!("ssr: on (cutoff alpha {}, {} steps; EVOVIEW_SSR=0 off)", s.cutoff, s.steps);
         s

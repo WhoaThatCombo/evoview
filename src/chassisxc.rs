@@ -39,11 +39,10 @@
 //! game's content.kspkg; EVOVIEW_PKG overrides the path;
 //! EVOVIEW_XCHECK_CARS=a,b limits the cars).
 
-use crate::xckit::{fleet, getf, ground_of, new_rig, sub1};
-use super::{BoxMesh, Controls, FlexBar, RigCar, DT, TORSION_DEG};
+use crate::xckit::{fleet, getf, ground_of, new_rig};
+use super::{BoxMesh, Controls, FlexBar, DT, TORSION_DEG};
 use crate::carphys::{Layout, SuspKind};
-use crate::proto::fields;
-use crate::trackdrive::Ground;
+use crate::proto::sub as sub1;
 use glam::{Mat3, Quat, Vec3};
 
 /// The car's raw data the game reads here.

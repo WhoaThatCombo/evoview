@@ -32,10 +32,10 @@
 //! game's content.kspkg; EVOVIEW_PKG overrides the path;
 //! EVOVIEW_XCHECK_CARS=a,b limits the cars).
 
-use crate::xckit::{fleet, getf_opt as getf, new_rig, sub1};
-use super::{RigCar, DT};
+use crate::xckit::{fleet, new_rig};
+use super::DT;
 use crate::carphys::{Layout, SuspKind};
-use crate::proto::fields;
+use crate::proto::{f32_at as getf, sub as sub1};
 use crate::trackdrive::{Controls, Ground};
 use glam::{DMat3, DVec3, Vec3};
 

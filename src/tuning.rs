@@ -67,7 +67,6 @@
 //! before. EVOVIEW_TUNING_PARTS=0: the base data alone (no assembly).
 
 use crate::load::Vfs;
-use crate::proto::text;
 use std::cell::Cell;
 
 /// EVOVIEW_TUNING_PARTS=0: no tuning part, the car's base data only.
@@ -116,14 +115,6 @@ fn read_varint(d: &[u8], i: &mut usize) -> Option<u64> {
     }
 }
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
 impl Msg {
     pub(crate) fn parse(d: &[u8]) -> Msg {
         let mut out = Vec::new();
@@ -160,9 +151,9 @@ impl Msg {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for f in &self.0 {
-            put_varint(&mut out, ((f.num as u64) << 3) | f.wt as u64);
+            crate::load::put_varint(&mut out, ((f.num as u64) << 3) | f.wt as u64);
             if f.wt == 2 {
-                put_varint(&mut out, f.body.len() as u64);
+                crate::load::put_varint(&mut out, f.body.len() as u64);
             }
             out.extend_from_slice(&f.body);
         }

@@ -182,7 +182,7 @@ pub fn game_ae_average(ae: &GameAe, lums: &[f32]) -> f32 {
 /// matched Imola frames; see docs/LOOK_PARITY.md).
 pub fn game_units() -> f32 {
     static K: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *K.get_or_init(|| env_f("EVOVIEW_GAME_UNITS", 1.0))
+    *K.get_or_init(|| crate::envc::f32_or("EVOVIEW_GAME_UNITS", 1.0))
 }
 
 /// The game's auto exposure drives the outdoor exposure (with the game's
@@ -191,10 +191,6 @@ pub fn game_ae_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::grade::track_uses_game_grade()
         && crate::envc::var("EVOVIEW_GAME_AE").map_or(true, |v| v != "0"))
-}
-
-fn env_f(name: &str, d: f32) -> f32 {
-    crate::envc::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
 struct Target {
@@ -406,10 +402,10 @@ impl Post {
             mapped: Arc::new(AtomicBool::new(false)),
             format, size: (w, h), prev_vp: None, obj: None, obj_prev: None, eye: Vec3::ZERO, prev_eye: None, dt: 1.0 / 60.0, black,
 
-            veil: env_f("EVOVIEW_VEIL", 1.0),
+            veil: crate::envc::f32_or("EVOVIEW_VEIL", 1.0),
             // off: Natural 7 (Josh's preset) has no eyeParameters, so the
             // game draws no eye-focus vignette. EVOVIEW_VIGNETTE=1 brings it back.
-            vignette: env_f("EVOVIEW_VIGNETTE", 0.0),
+            vignette: crate::envc::f32_or("EVOVIEW_VIGNETTE", 0.0),
             // 0.5. ⚠ Was 1.0, tuned on edge sharpness alone: against a 4x
             // supersampled no-TAA reference of the same moving frame it put
             // 1.25x the reference's fine-detail energy on screen and the
@@ -417,14 +413,14 @@ impl Post {
             // read low-quality / compressed. 0.5 lands on the reference's
             // detail (1.01x) with the best match to it (correlation 0.794
             // vs 0.762; road 0.889 vs 0.856). gfx/score.py measures it.
-            sharpen: env_f("EVOVIEW_SHARPEN", 0.5),
-            brightness: env_f("EVOVIEW_BRIGHTNESS", 1.0),
+            sharpen: crate::envc::f32_or("EVOVIEW_SHARPEN", 0.5),
+            brightness: crate::envc::f32_or("EVOVIEW_BRIGHTNESS", 1.0),
             // the shutter as a share of a 60 Hz frame (4 ms), whatever the
             // frame rate: it was a share of the frame itself, so the smear
             // grew as fps fell. Camera rotation blurs at 35 %: turning in a
             // corner smeared the whole screen.
-            motion_blur: env_f("EVOVIEW_MOTION_BLUR", 0.25),
-            blur_rot: env_f("EVOVIEW_BLUR_ROT", 0.35),
+            motion_blur: crate::envc::f32_or("EVOVIEW_MOTION_BLUR", 0.25),
+            blur_rot: crate::envc::f32_or("EVOVIEW_BLUR_ROT", 0.35),
             mv_blur: crate::envc::var("EVOVIEW_MOTION_BLUR_MV").map_or(true, |v| v != "0"),
             ae,
             dof: None,
@@ -432,8 +428,8 @@ impl Post {
             // off by default: next to the game they crushed the shade and
             // read as a filter (user, 2026-11-03: 'a lot different from the
             // real game in a worse way, kinda depressing')
-            clarity: env_f("EVOVIEW_CLARITY", 0.0),
-            shafts: env_f("EVOVIEW_SHAFTS", 0.0),
+            clarity: crate::envc::f32_or("EVOVIEW_CLARITY", 0.0),
+            shafts: crate::envc::f32_or("EVOVIEW_SHAFTS", 0.0),
             ae_log2: 0.0,
             game_adapted: 0.0,
             game_mult_copied: 0.0,
@@ -613,7 +609,7 @@ impl Post {
         // frame (measured on the calibrated sunny Monza view: -3.1 at x1)
         // HDR measures linear light: the same calibrated frame is -2.84
         let hdr = crate::render::HDR.load(Ordering::Relaxed);
-        let target = env_f("EVOVIEW_AE_TARGET", if hdr { -2.85 } else { -3.0 });
+        let target = crate::envc::f32_or("EVOVIEW_AE_TARGET", if hdr { -2.85 } else { -3.0 });
         let mut err = (target - avg).clamp(-2.0, 2.0);
         // ⚠ The game divides by the adapted average CLAMPED to the preset's
         // [minBrightness, maxBrightness] (natural7 by day: 0.05..10). A day
@@ -820,7 +816,7 @@ impl Post {
             u.veil[1] = 0.0;
         }
         if look_on && chain > CLARITY_MIP {
-            u.look = [self.clarity, env_f("EVOVIEW_CLARITY_MID", 0.5), 0.0, 0.0];
+            u.look = [self.clarity, crate::envc::f32_or("EVOVIEW_CLARITY_MID", 0.5), 0.0, 0.0];
             // the sun as a point at infinity: on screen when in front
             let sd = crate::sky::key_dir();
             if crate::envc::var_os("EVOVIEW_SHAFT_LOG").is_some() {

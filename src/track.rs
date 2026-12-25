@@ -1257,7 +1257,7 @@ pub struct FrameUniform {
 /// Track lamp radiance per unit of LightData intensity: 1 / 4 pi (the game's
 /// light buffer, two captures). EVOVIEW_LAMP_K overrides.
 pub fn lamp_k() -> f32 {
-    env_f32("EVOVIEW_LAMP_K", 0.25 / std::f32::consts::PI)
+    crate::envc::f32_or("EVOVIEW_LAMP_K", 0.25 / std::f32::consts::PI)
 }
 
 /// How many headlight beams light the track: the player's PLAYER_BEAMS, then
@@ -1348,8 +1348,8 @@ impl SkyPano {
         // EVOVIEW_SKY_MODEL=old: the gradient sky, clouds marched per pixel
         let on = crate::envc::var("EVOVIEW_SKY_MODEL").map_or(true, |v| v != "old");
         let (w, h, sky_w, sky_h) = if on {
-            (env_f32("EVOVIEW_PANO_W", 4096.0) as u32, env_f32("EVOVIEW_PANO_H", 1024.0) as u32,
-             env_f32("EVOVIEW_ATM_W", 512.0) as u32, env_f32("EVOVIEW_ATM_H", 256.0) as u32)
+            (crate::envc::f32_or("EVOVIEW_PANO_W", 4096.0) as u32, crate::envc::f32_or("EVOVIEW_PANO_H", 1024.0) as u32,
+             crate::envc::f32_or("EVOVIEW_ATM_W", 512.0) as u32, crate::envc::f32_or("EVOVIEW_ATM_H", 256.0) as u32)
         } else {
             (1, 1, 1, 1)
         };
@@ -1857,7 +1857,7 @@ impl TrackMatUniform {
         // leaf card thresholded at 0.05 would otherwise dither its whole
         // empty rectangle at 40 %). EVOVIEW_CUTOUT_DITHER=0: the old hard
         // threshold.
-        let dith = blend == Blend::Cutout && env_f32("EVOVIEW_CUTOUT_DITHER", 1.0) > 0.5;
+        let dith = blend == Blend::Cutout && crate::envc::f32_or("EVOVIEW_CUTOUT_DITHER", 1.0) > 0.5;
         let a2_scale = if !dith { 0.0 } else {
             let s = if a2c >= 0.0 && a2s > 0.0 { a2s } else { 2.0 };
             s.max(0.5 / cutoff.max(0.01)).max(0.5 / (1.0 - cutoff).max(0.01))
@@ -2624,7 +2624,7 @@ struct CarpetSet {
 /// is not known.
 fn grass_density() -> f32 {
     static K: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *K.get_or_init(|| env_f32("EVOVIEW_GRASS_DENSITY", 1.0).max(0.0))
+    *K.get_or_init(|| crate::envc::f32_or("EVOVIEW_GRASS_DENSITY", 1.0).max(0.0))
 }
 
 /// Draw the grass carpet as far as the game does: each tuft set to its
@@ -2817,7 +2817,7 @@ impl CarpetSet {
         // the old 4 m a tuft's crossfade (2 m / 5 m wide) jumped a whole
         // band in one update, so the grass switched in visible bursts.
         static STEP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        let step = *STEP.get_or_init(|| env_f32("EVOVIEW_CARPET_STEP", 1.0));
+        let step = *STEP.get_or_init(|| crate::envc::f32_or("EVOVIEW_CARPET_STEP", 1.0));
         let Some(l) = self.last_eye.get() else { return true };
         // the scale within 2 %: a TV camera eases its FOV every frame,
         // and an exact compare re-walked the whole carpet each frame
@@ -3047,10 +3047,6 @@ fn carpet_lod_scale(s: f32) -> f32 {
 fn cut_prepass() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envc::var("EVOVIEW_CUT_PREPASS").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
-}
-
-fn env_f32(name: &str, d: f32) -> f32 {
-    crate::envc::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
 
 impl TrackRender {
@@ -4507,8 +4503,8 @@ impl TrackRender {
             Some(ae) => ae,
             None if crate::envc::var("EVOVIEW_SUN_GEO").is_ok() => {
                 let lat = env.filter(|e| e.has_geo).map(|e| e.lat).unwrap_or(45.0);
-                sun_direction(lat, env_f32("EVOVIEW_SUN_DAY", 160.0) as f64,
-                              env_f32("EVOVIEW_SUN_HOUR", 15.5) as f64)
+                sun_direction(lat, crate::envc::f32_or("EVOVIEW_SUN_DAY", 160.0) as f64,
+                              crate::envc::f32_or("EVOVIEW_SUN_HOUR", 15.5) as f64)
             }
             None => {
                 let d = crate::render::SUN.normalize();
@@ -4563,8 +4559,8 @@ impl TrackRender {
             frame_buf,
             mats,
             sun_dir,
-            sun_e: env_f32("EVOVIEW_SUN_E", 6.0),
-            exposure: env_f32("EVOVIEW_TRACK_EXPOSURE", 1.0),
+            sun_e: crate::envc::f32_or("EVOVIEW_SUN_E", 6.0),
+            exposure: crate::envc::f32_or("EVOVIEW_TRACK_EXPOSURE", 1.0),
             // 9 (was 2.75): sunlit / shaded ground is ~3.4:1 in the game's own
             // track previews (Monza tarmac, Spa grass); 2.75 gave ~8.9:1 and
             // shade went near black
@@ -4572,15 +4568,15 @@ impl TrackRender {
             // other view (shade near sunlit, contrast 2.7 vs the game's 6);
             // 3.5 with the vivid grade lands Monza / Laguna on the previews'
             // contrast and saturation
-            ambient: env_f32("EVOVIEW_TRACK_AMBIENT", 3.5),
+            ambient: crate::envc::f32_or("EVOVIEW_TRACK_AMBIENT", 3.5),
             // ⚠ Was 0.0007/m from the camera outwards, which washed every
             // hill past ~1.5 km into milk. The game holds haze off until the
             // track's haze_start_distance and sets a per-track density; the
             // unit of that density is not known, so evoview keeps its own
             // scale and follows the track's ratio to Spa's 0.01 (strict TR20).
-            haze_density: env_f32("EVOVIEW_HAZE", 0.0004)
+            haze_density: crate::envc::f32_or("EVOVIEW_HAZE", 0.0004)
                 * env.and_then(|e| e.haze_k).map_or(1.0, |k| (k / 0.01).clamp(0.25, 4.0)),
-            haze_start: env_f32("EVOVIEW_HAZE_START",
+            haze_start: crate::envc::f32_or("EVOVIEW_HAZE_START",
                                 env.and_then(|e| e.haze_start).unwrap_or(500.0)),
             haze_base: env.map(|e| e.ground_y).unwrap_or(0.0),
             iv_origin,
@@ -4657,7 +4653,7 @@ impl TrackRender {
     ) {
         static ON: std::sync::OnceLock<(bool, f32)> = std::sync::OnceLock::new();
         let (on, wind_m) = *ON.get_or_init(|| (crate::envc::var("EVOVIEW_MOTION_TRACK").map_or(true, |v| v != "0"),
-                                               env_f32("EVOVIEW_MOTION_WIND", 0.0)));
+                                               crate::envc::f32_or("EVOVIEW_MOTION_WIND", 0.0)));
         let wind = wind_m > 0.0;
         if !on {
             return;
@@ -4862,15 +4858,15 @@ impl TrackRender {
             eye: [eye.x, eye.y, eye.z, 1.0],
             sun: [sun_dir.x, sun_dir.y, sun_dir.z, self.sun_e * sky[0][3]],
             sun_color: [sun_col[0], sun_col[1], sun_col[2], self.exposure],
-            haze: [self.haze_density * (1.0 + 3.0 * crate::rain::rain()), env_f32("EVOVIEW_HAZE_H", 180.0), self.haze_base,
-                   env_f32("EVOVIEW_SKY", 1.0) * sky_k],
+            haze: [self.haze_density * (1.0 + 3.0 * crate::rain::rain()), crate::envc::f32_or("EVOVIEW_HAZE_H", 180.0), self.haze_base,
+                   crate::envc::f32_or("EVOVIEW_SKY", 1.0) * sky_k],
             iv_origin: self.iv_origin,
             iv_elev: self.iv_elev,
             // negative: the game's lighting (`amb` follows the sky itself;
             // EVOVIEW_GAME_AMBIENT scales it for A/B)
-            misc: [if crate::grade::track_uses_game_grade() { -env_f32("EVOVIEW_GAME_AMBIENT", 1.0) } else { self.ambient * sky_k }, if lit && self.lit { 1.0 } else { 0.0 },
-                   env_f32("EVOVIEW_GRASS_FADE0", self.grass_fade(view_proj)[0]),
-                   env_f32("EVOVIEW_GRASS_FADE1", self.grass_fade(view_proj)[1])],
+            misc: [if crate::grade::track_uses_game_grade() { -crate::envc::f32_or("EVOVIEW_GAME_AMBIENT", 1.0) } else { self.ambient * sky_k }, if lit && self.lit { 1.0 } else { 0.0 },
+                   crate::envc::f32_or("EVOVIEW_GRASS_FADE0", self.grass_fade(view_proj)[0]),
+                   crate::envc::f32_or("EVOVIEW_GRASS_FADE1", self.grass_fade(view_proj)[1])],
             light_vp: cam.light_vp,
             shadow: cam.shadow,
             grade: cam.grade,
@@ -4878,14 +4874,14 @@ impl TrackRender {
             // w: emissive scale. The viewer's emissives are set by eye for the
             // daylight exposure; under the ~1000x night exposure they would
             // blow out, so they are divided back by most of it (strict SKY3).
-            debug: [env_f32("EVOVIEW_TRACK_DEBUG", 0.0), if self.a2c { 1.0 } else { 0.0 },
+            debug: [crate::envc::f32_or("EVOVIEW_TRACK_DEBUG", 0.0), if self.a2c { 1.0 } else { 0.0 },
                     self.facing,
-                    if timed { crate::sky::exposure().powf(-env_f32("EVOVIEW_EMISSIVE_ADAPT", 0.8)) } else { 1.0 }],
+                    if timed { crate::sky::exposure().powf(-crate::envc::f32_or("EVOVIEW_EMISSIVE_ADAPT", 0.8)) } else { 1.0 }],
             sky,
             lamp_grid: lamp_rect,
             // night IV: x its curve (10) x EVOVIEW_NIGHT_IV (unit guess)
             lamps: [lamp_info[0], lamp_info[1], lamp_k,
-                    night * env_f32("EVOVIEW_NIGHT_IV", 0.01)],
+                    night * crate::envc::f32_or("EVOVIEW_NIGHT_IV", 0.01)],
             light_vp_far: cam.light_vp_far,
             shadow_far: cam.shadow_far,
             // y: EVOVIEW_CLOUD_STEPS (cloud raymarch steps, 0 = 40), + 1000 x
@@ -4899,7 +4895,7 @@ impl TrackRender {
             haze2: {
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                [self.haze_start, env_f32("EVOVIEW_CLOUD_STEPS", 0.0) + 1000.0 * env_f32("EVOVIEW_CLOUD_NOISE",
+                [self.haze_start, crate::envc::f32_or("EVOVIEW_CLOUD_STEPS", 0.0) + 1000.0 * crate::envc::f32_or("EVOVIEW_CLOUD_NOISE",
                      if crate::dlss::wanted() { 2.0 } else { 0.0 }),
                  (n as f64 * 0.618_033_988_75).fract() as f32, (n % 4096) as f32]
             },
@@ -4938,19 +4934,19 @@ impl TrackRender {
                 let last = self.pano.sun.replace(d);
                 let fresh = last.dot(d) < 0.99996 || self.pano.frames.get() == 0;
                 self.pano.frames.set(self.pano.frames.get() + 1);
-                [if fresh { 1.0 } else { env_f32("EVOVIEW_PANO_BLEND", 0.3) },
-                 env_f32("EVOVIEW_ATM_K", 1.0) * env_f32("EVOVIEW_SKY", 1.0),
-                 env_f32("EVOVIEW_PANO_STEPS", 24.0), crate::rain::cover()]
+                [if fresh { 1.0 } else { crate::envc::f32_or("EVOVIEW_PANO_BLEND", 0.3) },
+                 crate::envc::f32_or("EVOVIEW_ATM_K", 1.0) * crate::envc::f32_or("EVOVIEW_SKY", 1.0),
+                 crate::envc::f32_or("EVOVIEW_PANO_STEPS", 24.0), crate::rain::cover()]
             },
-            atm3: [env_f32("EVOVIEW_CLOUD_SUN", 2.5), env_f32("EVOVIEW_CLOUD_AMB", if self.pano.on { 0.6 } else { 1.0 }),
-                   env_f32("EVOVIEW_CLOUD_SUN_EXT", 1.0), env_f32("EVOVIEW_CLOUD_POWDER", 0.5)],
+            atm3: [crate::envc::f32_or("EVOVIEW_CLOUD_SUN", 2.5), crate::envc::f32_or("EVOVIEW_CLOUD_AMB", if self.pano.on { 0.6 } else { 1.0 }),
+                   crate::envc::f32_or("EVOVIEW_CLOUD_SUN_EXT", 1.0), crate::envc::f32_or("EVOVIEW_CLOUD_POWDER", 0.5)],
             // ⚠ The 0.16 extinction scale is a guess (strict SKY4); seen
             // through, it gave thin, fuzzy, uniformly white puffs. Real
             // cumulus is optically thick (crisp edges, grey bases): 8x as
             // seen. The ground shadow keeps the old scale.
             // y: the share of TAA's mip bias see-through materials take (lod_bias)
-            atm4: [if self.pano.on { env_f32("EVOVIEW_CLOUD_VIEW_DENSITY", 8.0) } else { 1.0 },
-                   env_f32("EVOVIEW_SEETHROUGH_MIP_K", 0.0),
+            atm4: [if self.pano.on { crate::envc::f32_or("EVOVIEW_CLOUD_VIEW_DENSITY", 8.0) } else { 1.0 },
+                   crate::envc::f32_or("EVOVIEW_SEETHROUGH_MIP_K", 0.0),
                    if timed { crate::sky::curves::GRASS_WRAP.at(crate::sky::now().zenith) } else { 0.1 },
                    if timed { crate::sky::curves::SURFACE_WRAP.at(crate::sky::now().zenith) } else { 0.0 }],
             beams,
@@ -4991,7 +4987,7 @@ impl TrackRender {
             s.misc[3] = 1.0e9;
             queue.write_buffer(&self.shadow_bufs[i], 0, bytemuck::bytes_of(&s));
         }
-        let radius = env_f32("EVOVIEW_GRASS_FADE1", 1.0e9);
+        let radius = crate::envc::f32_or("EVOVIEW_GRASS_FADE1", 1.0e9);
         let s = carpet_scale(view_proj);
         // the view cone for the carpet's cell culling (EVOVIEW_CARPET_CULL=0
         // uploads all round, as before): forward, and the half-angle to the

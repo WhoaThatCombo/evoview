@@ -58,9 +58,6 @@
 //! limits the cars).
 
 use crate::xckit::{fleet, getf, lut, new_rig, subs};
-use super::RigCar;
-use crate::proto::fields;
-use glam::Vec3;
 
 fn sub1(d: &[u8], a: usize, b: usize, want: u32) -> Option<(usize, usize)> {
     subs(d, a, b, want).first().copied()

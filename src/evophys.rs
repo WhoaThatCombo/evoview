@@ -13,27 +13,7 @@
 //! Sign convention: travel `x` and velocity `v` are positive in compression
 //! (bump); forces are positive pushing the wheel away from the body.
 
-use crate::proto::fields;
-
-fn f32_at(d: &[u8], a: usize, b: usize, want: u32) -> Option<f32> {
-    let mut hit = None;
-    fields(d, a, b, |f, v| {
-        if f == want {
-            hit = Some(v.f32());
-        }
-    });
-    hit
-}
-
-fn sub(d: &[u8], a: usize, b: usize, want: u32) -> Option<(usize, usize)> {
-    let mut hit = None;
-    fields(d, a, b, |f, v| {
-        if f == want && hit.is_none() {
-            hit = v.range();
-        }
-    });
-    hit
-}
+use crate::proto::{f32_at, fields, sub};
 
 /// BumpStopData {1 Range, 2 Reference, 3 Force, 4 Gamma, 5 length, 6 damping}
 #[derive(Clone, Copy, Debug, Default)]
@@ -1608,7 +1588,7 @@ impl DynCtrl {
                 st.konst
             } else {
                 let x = inp.0.get(st.input as usize).copied().unwrap_or(0.0);
-                lut_lin(&st.lut, x)
+                crate::carphys::lut(&st.lut, x)
             };
             let dv = v - st.cur;
             if dv.abs() >= 0.001 {
@@ -1625,25 +1605,6 @@ impl DynCtrl {
             }
         }
         acc
-    }
-}
-
-fn lut_lin(l: &[(f32, f32)], x: f32) -> f32 {
-    match l.len() {
-        0 => 0.0,
-        1 => l[0].1,
-        _ => {
-            if x <= l[0].0 {
-                return l[0].1;
-            }
-            for w in l.windows(2) {
-                if x <= w[1].0 {
-                    let t = (x - w[0].0) / (w[1].0 - w[0].0).max(1e-6);
-                    return w[0].1 + (w[1].1 - w[0].1) * t;
-                }
-            }
-            l[l.len() - 1].1
-        }
     }
 }
 
@@ -2419,7 +2380,7 @@ impl Ers {
         // the front motors, ahead of every gate
         let mut front = [0.0f32; 2];
         if !self.front_lut.is_empty() && load[0] + load[1] > 0.0 {
-            let t = lut_lin(&self.front_lut, front_w * 60.0 / std::f32::consts::TAU) * cf;
+            let t = crate::carphys::lut(&self.front_lut, front_w * 60.0 / std::f32::consts::TAU) * cf;
             let s = ((load[0] / (load[0] + load[1]) - 0.5) * self.tv_bias + 0.5).clamp(0.0, 1.0);
             front = [t * s, t * (1.0 - s)];
         }
@@ -2443,9 +2404,9 @@ impl Ers {
         }
         let mut regen = 0.0;
         if c < 0.0 && !full && !lap_full && !self.coast_lut.is_empty() {
-            regen = lut_lin(&self.coast_lut, rpm) * c * 0.5;
+            regen = crate::carphys::lut(&self.coast_lut, rpm) * c * 0.5;
         }
-        let mut deploy = if c > 0.0 { lut_lin(&self.torque_lut, rpm) * c } else { 0.0 };
+        let mut deploy = if c > 0.0 { crate::carphys::lut(&self.torque_lut, rpm) * c } else { 0.0 };
         let p = (deploy + regen) * w + pf;
         let mut heat_in = 0.0;
         if !full && !lap_full {
@@ -2500,7 +2461,7 @@ impl Ers {
         let full = self.charge >= self.capacity;
         let lap_full = self.max_charge_lap > 0.0 && self.charged_lap > self.max_charge_lap;
         if c < 0.0 && !full && !lap_full && !self.coast_lut.is_empty() {
-            regen = lut_lin(&self.coast_lut, rpm) * c * 0.5;
+            regen = crate::carphys::lut(&self.coast_lut, rpm) * c * 0.5;
             let got = (-regen * w * 0.5).max(0.0) * dt;
             self.charged_lap += got;
             self.charge = (self.charge + got + heat * dt).min(self.capacity);
@@ -2511,10 +2472,10 @@ impl Ers {
             c = o;
         }
         // deploy
-        let mut deploy = if c > 0.0 { lut_lin(&self.torque_lut, rpm) * c } else { 0.0 };
+        let mut deploy = if c > 0.0 { crate::carphys::lut(&self.torque_lut, rpm) * c } else { 0.0 };
         let mut front = [0.0f32; 2];
         if cf > 0.0 && !self.front_lut.is_empty() {
-            let t = lut_lin(&self.front_lut, front_w * 60.0 / std::f32::consts::TAU) * cf;
+            let t = crate::carphys::lut(&self.front_lut, front_w * 60.0 / std::f32::consts::TAU) * cf;
             let s = if load[0] + load[1] > 0.0 { ((load[0] / (load[0] + load[1]) - 0.5) * self.tv_bias + 0.5).clamp(0.0, 1.0) } else { 0.5 };
             front = [t * s, t * (1.0 - s)];
         }
