@@ -78,7 +78,22 @@ and the same with the textures' early upload off. The VRAM differs by 64 MB from
 to run: one of the allocator's blocks more or less.) Paused:
 33 ms a frame, was 12. The release exe: 21.4 to 19.2 MB.
 
+The editor, an AC1 car and a loose track folder opened the graphics card only
+when the scene was there, until 25 December 2026 (seconds, medians of 3, quick
+builds; warm unless it says cold):
+
+| | before | now |
+|---|---|---|
+| editor, a map from nothing | 3.8 (cold 5.4) | 2.4 (cold 3.5) |
+| editor, a map on Monza | 4.6 (cold 10.1) | 3.2 (cold 8.1) |
+| an AC1 car alone (cold) | 1.27 | 0.75 |
+| an AC1 track with a car (cold) | 2.2 | 1.7 |
+| a loose track folder | 2.4 | 1.6 |
+
 Where it goes now, and what to keep in mind:
+
+- **A new way into `render::run`** calls `early` (main.rs) before it reads
+  anything, or its user waits for the graphics card after the load.
 
 - `EVOVIEW_BOOT_LOG=1` prints the timeline, `--bench` the time of each phase
   (a phase on a thread of its own overlaps the others).
@@ -95,6 +110,15 @@ Where it goes now, and what to keep in mind:
   `EVOVIEW_FIXED_DT` and `EVOVIEW_VRAM_FREE_MB` pinned (the free VRAM decides
   the textures' size). The Nurburgring and the free roam map have two or three
   outcomes a few levels apart in the build before this.
+
+## Build times
+
+The quick build (no LTO, 64 units, incremental, 6 jobs) after one changed line
+takes 37 to 39 s whatever the file: rustc keeps all of the crate's
+`alloc::vec` and `core::iter` code in one unit each, nearly every change touches
+both, and each is 15 s of one thread. More units do not split them (256: 37 s),
+opt-level 2 is no quicker and 1 takes 31 to 34 s. Only a second crate would.
+`cargo check` answers in 20 s, the linker takes under 2 s.
 
 ## The free roam map (Eifel)
 

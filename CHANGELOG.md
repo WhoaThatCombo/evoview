@@ -2,6 +2,15 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Quicker to open, and a clean-up
+
+- The track editor opens in about two thirds of the time it took, an AC1 car
+  alone and a mod track in the viewer as well.
+- Static cars on a map keep their colour from one start of the editor to the
+  next.
+- Gone: the `.evocar` format, the `EVOVIEW_*_OLD` switches (each brought back
+  an older behaviour for a comparison) and code nothing used.
+
 ### Track editor: the game's own things
 
 - 256 of the game's own models can be put on a map: tyre walls, start lights,
