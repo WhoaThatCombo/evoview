@@ -245,7 +245,7 @@ pub fn check(c: &Core) -> Vec<Finding> {
             out.push(f(format!("... and {} more things stand on the road", n - 5), true));
         }
     }
-    for o in s.objects.iter().filter(|o| !cars.iter().any(|q| q.id == o.id) && o.x.get("from_track").is_none() && off(o.pos)).take(3) {
+    for o in s.objects.iter().filter(|o| !cars.iter().any(|q| q.id == o.id) && o.x.get("from_track").is_none() && o.kind != "scenery" && off(o.pos)).take(3) {
         out.push(f(format!("{} is outside the map", name(o)), false).of(Sel::Object(o.id.clone()), o.pos));
     }
     for j in s.junctions.iter() {

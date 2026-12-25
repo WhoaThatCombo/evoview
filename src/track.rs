@@ -127,6 +127,12 @@ impl<T> Clone for SharedVec<T> {
     }
 }
 
+impl<T> From<Vec<T>> for SharedVec<T> {
+    fn from(v: Vec<T>) -> Self {
+        SharedVec(std::sync::Arc::new(v))
+    }
+}
+
 impl<T> std::ops::Deref for SharedVec<T> {
     type Target = Vec<T>;
     #[inline]

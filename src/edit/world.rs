@@ -61,7 +61,7 @@ fn joined(i: usize, roads: &[Arc<Road>], js: &[Arc<Junction>]) -> Vec<Join> {
 pub struct World {
     joins: Vec<Vec<Join>>,
     join_keys: HashMap<usize, Vec<(usize, Vec3, bool, usize)>>,
-    roads: Vec<Arc<Road>>,
+    pub roads: Vec<Arc<Road>>,
     pub curves: Vec<Arc<Curve>>,
     pub meshes: Vec<Arc<Mesh>>,
     junctions: Vec<Arc<Junction>>,
@@ -142,7 +142,10 @@ impl World {
                     }
                     None => {
                         m.push(None);
-                        c.push(Arc::new(Curve::new(r)));
+                        c.push(Arc::new(match (&self.base, &s.terrain) {
+                            (Some(b), None) => Curve::laid(r, &|x, y, z| b.probe(x, z, y).map(|h| h.y)),
+                            _ => Curve::new(r),
+                        }));
                         near.push(span(&c[c.len() - 1]));
                     }
                 }
@@ -273,7 +276,10 @@ impl World {
 
     fn road_mesh(&self, i: usize, land: Option<&Terrain>) -> Mesh {
         let j = &self.joins[i];
-        roads::mesh(&self.roads[i], &self.curves[i], &|x, z| land?.sample(x, z).map(|h| h.2), &|p| self.on_joined(i, p), j.iter().any(|j| j.ends_here), self.spans.get(i).unwrap_or(&Default::default()))
+        roads::mesh(&self.roads[i], &self.curves[i], &|x, z| match land {
+            Some(t) => t.sample(x, z).map(|h| h.2),
+            None => self.base.as_ref()?.paint_at(x, z, self.curves[i].nearest(Vec3::new(x, 0.0, z)).map_or(f32::MAX, |(k, u, _)| self.curves[i].lerp(k, u).pos.y + 2.0)),
+        }, &|p| self.on_joined(i, p), j.iter().any(|j| j.ends_here), self.spans.get(i).unwrap_or(&Default::default()))
     }
 
     /// How high a road joined to road `i` is at `p`, if `p` lies on one near

@@ -2,6 +2,22 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Track editor: the game's own tracks as a start, another car for the test drive
+
+New `src/edit/scenery.rs`, `src/edit/cars.rs`; `src/edit/curve.rs`, `src/cull.rs`, `src/load.rs`.
+
+- A map can be made from one of the game's own tracks. It becomes a track of its
+  own; the game's stays as it is. It is shared as a project, which holds only
+  the changes.
+- The scenery of the track a map is based on can be changed: click a tree, a
+  barrier or a stand to move, turn, copy or delete it. "Cleared area" takes away
+  everything inside an outline and opens the invisible walls there.
+- Roads can be drawn on such a track. They lie along its ground, take on what is
+  beside them, and nothing grows through them.
+- The car beside Test (F6) chooses what is driven, from all cars on the PC. The
+  editor starts again with it, at the same spot, with unsaved changes kept.
+- Only what the chosen layout has of its own is offered for change.
+
 ### The free roam map: no more hangs, 40 % less time a frame
 
 `src/terrainsplat.rs`, new `src/outpipe.rs`, `src/cull.rs`, `src/simpool.rs`, `src/race.rs`,

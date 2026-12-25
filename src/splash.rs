@@ -36,7 +36,7 @@ static DONE: AtomicU32 = AtomicU32::new(0);
 static TEXT: Mutex<(String, &'static str)> = Mutex::new((String::new(), ""));
 
 /// "ks_bmw_m4_gt3" as a name to read.
-fn title(id: &str) -> String {
+pub fn title(id: &str) -> String {
     let id = id.rsplit(['/', '\\', ':']).next().unwrap_or(id);
     let words: Vec<String> = id.trim_start_matches("ks_").split('_').filter(|w| !w.is_empty()).map(|w| {
         // (short ones and those with a figure in them are model names)

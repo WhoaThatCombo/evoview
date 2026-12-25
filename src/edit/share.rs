@@ -41,6 +41,10 @@ impl Editor {
 
     /// The built track as one file, by ACECM; built first when it is not.
     pub fn share_track(&mut self) {
+        // (a track made from one of the game's holds files of the game's)
+        if self.c.locked {
+            return self.c.warn("This map is made from one of the game's own tracks: share the project, it holds only your changes");
+        }
         let Some(k) = Link::from_env() else { return self.c.warn("Start the editor from ACECM to pack a track") };
         if !self.built_as_it_is() {
             self.share.then = true;
@@ -107,7 +111,7 @@ impl Editor {
         let (link, busy) = (Link::from_env().is_some(), self.share.busy());
         let mut y = r[1] + 58.0 * s;
         let rows = [
-            ("The track, to drive", if link { "One .acemod file. Whoever has ACECM drops it on ACECM's window and drives." } else { "One .acemod file, made by ACECM: start the editor from there." }, if self.built_as_it_is() { "Pack the track" } else { "Build and pack" }, link),
+            ("The track, to drive", if self.c.locked { "Not for a map made from one of the game's own tracks, as it would hold the game's files. Share the project below: whoever opens and builds it gets the same track." } else if link { "One .acemod file. Whoever has ACECM drops it on ACECM's window and drives." } else { "One .acemod file, made by ACECM: start the editor from there." }, if self.built_as_it_is() { "Pack the track" } else { "Build and pack" }, link && !self.c.locked),
             ("The project, to change", "One .acemap file for this editor: your map with your own shapes. Nothing of the game's files and no folder names of your PC are in it.", "Pack the project", true),
         ];
         let mut go = None;
@@ -215,17 +219,32 @@ impl Editor {
 
 /// This very program with another map.
 fn start_with(dir: &Path) -> Result<(), String> {
+    start(dir, None)
+}
+
+/// This very program with the same map, another car, and the view as it is.
+pub fn start_again(dir: &Path, car: &str, view: &str) -> Result<(), String> {
+    start(dir, Some((car, view)))
+}
+
+fn start(dir: &Path, again: Option<(&str, &str)>) -> Result<(), String> {
     let mut args: Vec<std::ffi::OsString> = Vec::new();
     let mut it = std::env::args_os().skip(1);
     while let Some(a) = it.next() {
         match a.to_str() {
             Some("--edit") => { it.next(); args.extend(["--edit".into(), dir.as_os_str().to_owned()]); }
             Some("--edit-new" | "--edit-name") => { it.next(); }
+            Some("--drive-car") if again.is_some() => { it.next(); }
             _ => args.push(a),
         }
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe).args(args).spawn().map(|_| ()).map_err(|e| format!("The editor could not be started again: {e}"))
+    let mut c = std::process::Command::new(exe);
+    c.args(args);
+    if let Some((car, view)) = again {
+        c.args(["--drive-car", car]).env(super::cars::AGAIN, view);
+    }
+    c.spawn().map(|_| ()).map_err(|e| format!("The editor could not be started again: {e}"))
 }
 
 /// The file in its folder, in Windows' own window.

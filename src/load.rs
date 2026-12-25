@@ -4722,6 +4722,24 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     }
 
     lap("track: scene files");
+    if crate::edit::on() {
+        // (the track editor moves and copies them: src/edit/scenery.rs)
+        use crate::edit::scenery::{keep, sort_of, Placed, Sort, PARKED, SPARE};
+        let felt: HashMap<(String, [i32; 3]), &String> = colliders.iter().map(|c| ((c.0.path.to_lowercase(), c.0.pos.map(|v| (v * 100.0).round() as i32)), &c.1)).collect();
+        let hard: std::collections::HashSet<String> = wall_insts.iter().map(|w| w.0.path.to_lowercase()).collect();
+        let at = |i: &SceneInst| glam::Mat4::from_cols_array(&inst_matrix(i));
+        keep(statics.iter().map(|i| Placed { path: i.path.clone(), at: at(i), set: false, surface: felt.get(&(i.path.to_lowercase(), i.pos.map(|v| (v * 100.0).round() as i32))).filter(|s| !s.is_empty()).map(|s| s.to_string()) })
+            .chain(insts.iter().map(|i| Placed { path: i.path.clone(), at: at(i), set: true, surface: hard.contains(&i.path.to_lowercase()).then(|| "wall".to_string()) })));
+        let mut names: Vec<std::sync::Arc<str>> = Vec::new();
+        for i in &insts {
+            if names.last() != Some(&i.path) && sort_of(&i.path) != Sort::Grass && !names.contains(&i.path) {
+                names.push(i.path.clone());
+            }
+        }
+        for n in names {
+            insts.extend((0..SPARE).map(|k| SceneInst { path: n.clone(), pos: [0.0, PARKED - k as f32, 0.0], euler: [0.0; 3], scale: [1.0; 3] }));
+        }
+    }
     let mut world_uv_scale = 0.0f32;
     let mut terrain_splat: Option<std::sync::Arc<crate::terrainsplat::TerrainSplat>> = None;
     for t in &terrain_paths {

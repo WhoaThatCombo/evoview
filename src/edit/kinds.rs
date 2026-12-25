@@ -106,6 +106,9 @@ pub const KINDS: &[Kind] = &[
         f("asset", "What", Edit::Asset), f("spacing", "Every", Edit::Num(0.5, 200.0, 0.5, "m")), SOLID], about: "fences, guard rails, lamps, trees in a line" },
     Kind { id: "scatter", name: "Wood", many: "Woods", group: "Things", icon: '\u{EC0A}', colour: 0x6fa04a, shape: Shape::Area, fields: &[
         f("assets", "What", Edit::Assets), f("per_100m2", "How dense (on 100 m2)", Edit::Num(0.05, 30.0, 0.05, "")), SEED], about: "trees, bushes or rocks over an area" },
+    Kind { id: "scenery", name: "The track's own", many: "The track's own things", group: "Changed on the track", icon: '\u{E7B8}', colour: 0xc8a27a, shape: Shape::Point, fields: &[f("scale", "Size", Edit::Num(0.1, 10.0, 0.05, "x"))], about: "a thing of the track, moved or copied" },
+    Kind { id: "clear_area", name: "Cleared area", many: "Cleared areas", group: "Changed on the track", icon: '\u{E75C}', colour: 0xe5534b, shape: Shape::Area, fields: &[
+        f("plants", "Trees and grass go", Edit::Yes), f("things", "Things go", Edit::Yes), f("people", "People go", Edit::Yes), f("walls", "Walls open", Edit::Yes)], about: "takes away what the track has here" },
     Kind { id: "light", name: "Light", many: "Lights", group: "Lights", icon: '\u{E793}', colour: 0xffd66b, shape: Shape::Point, fields: &[
         f("color", "Colour", Edit::Colour), f("lumens", "Brightness", Edit::Num(50.0, 200000.0, 50.0, "lm")), f("radius", "Reaches", Edit::Num(1.0, 200.0, 1.0, "m")),
         f("cone", "Cone", Edit::Num(5.0, 360.0, 5.0, "deg")), f("night_only", "Only at night", Edit::Yes)], about: "lights the ground at night" },
@@ -147,6 +150,7 @@ pub fn make(id: &str, pos: Vec3, yaw: f32) -> Object {
         "prop" => vec![("asset", json!("")), ("scale", json!(1.0)), ("pitch", json!(0.0)), ("roll", json!(0.0)), ("solid", json!(true))],
         "line_of_props" => vec![("asset", json!("")), ("spacing", json!(4.0)), ("solid", json!(true))],
         "scatter" => vec![("assets", json!([])), ("per_100m2", json!(1.0)), ("seed", json!(1))],
+        "clear_area" => vec![("plants", json!(true)), ("things", json!(true)), ("people", json!(true)), ("walls", json!(true))],
         "light" => vec![("color", json!([1.0, 0.85, 0.6])), ("lumens", json!(8000.0)), ("radius", json!(25.0)), ("cone", json!(120.0)), ("night_only", json!(true))],
         "person" => vec![("pose", json!("stand"))],
         "crowd" => vec![("pose", json!("cheer")), ("per_100m2", json!(25.0)), ("seed", json!(1))],
@@ -177,6 +181,7 @@ pub fn label(o: &Object, lib: &super::library::Library) -> String {
         "pit_spot" | "grid_spot" | "sector_line" => format!("{} {}", k.name, o.f("order", 0.0) as i64 + (o.kind != "sector_line") as i64),
         "freeroam_place" | "flyover_camera" if !o.s("name").is_empty() => o.s("name").to_string(),
         "prop" | "line_of_props" => lib.get(o.s("asset")).map_or_else(|| k.name.to_string(), |(_, a)| if k.shape == Shape::Path { format!("Row: {}", a.name) } else { a.name.clone() }),
+        "scenery" => super::scenery::title(o.s("mesh")),
         "parked_car" if !o.s("model").is_empty() => MODELS.iter().find(|m| m.0 == o.s("model")).map_or(o.s("model"), |m| m.1).to_string(),
         "figure" => super::figures::ANIMALS.iter().find(|m| m.0 == o.s("what")).map_or(k.name, |m| m.1).to_string(),
         "person" if o.s("pose") != "stand" => POSES.iter().find(|m| m.0 == o.s("pose")).map_or(k.name, |m| m.1).to_string(),

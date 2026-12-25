@@ -117,6 +117,13 @@ pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str
     ON.store(true, Ordering::Relaxed);
     let track = core.s.base_track().map_or(NEW.to_string(), str::to_string);
     if track != NEW {
+        // the layout the map changes
+        if let Some(l) = core.s.meta.get("layout").and_then(|l| l.get("id")).and_then(|v| v.as_str()).filter(|l| {
+            let there = || crate::laps::Src::open(pkg, &track).is_some_and(|s| s.keys().iter().any(|k| k.eq_ignore_ascii_case(&format!("containers\\layout_{l}.scene"))));
+            !l.is_empty() && crate::envc::var_os("EVOVIEW_LAYOUT").is_none() && there()
+        }) {
+            crate::envc::set_var("EVOVIEW_LAYOUT", l);
+        }
         core.own = Arc::new(base::read(pkg, &track));
         core.locked = crate::load::list_tracks(pkg).is_ok_and(|t| t.iter().any(|t| t.eq_ignore_ascii_case(&track)));
         let line = crate::trackdrive::racing_line(pkg, &track);
@@ -143,6 +150,15 @@ pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str
     if let Some(f) = flag("--edit-script") {
         let t = std::fs::read_to_string(&f).unwrap_or_else(|e| fail(format!("{f}: {e}")));
         ed.set_script(&t);
+    } else if let Some(v) = crate::envc::var("EVOVIEW_EDIT_AGAIN").ok().filter(|v| !v.is_empty()) {
+        // (cars.rs AGAIN: the same person at the same map, in another car)
+        ed.again = Some(v);
+        crate::envc::set_var("EVOVIEW_EDIT_AGAIN", "");
+        if let Some(s) = project::unsaved(&dir) {
+            ed.c.s = s;
+            ed.c.commit("Changes from before");
+        }
+        ed.steps.on = false;
     } else if project::unsaved(&dir).is_some() {
         ed.ask = Some(Ask::Restore);
     }
@@ -155,11 +171,15 @@ pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str
             crate::envc::set_var(k, v);
         }
     }
-    let car = flag("--drive-car").unwrap_or_else(|| {
-        let have = crate::load::list_package(pkg).unwrap_or_default();
-        ["ks_mazda_mx5_na", "ks_toyota_gr86"].iter().find(|c| have.iter().any(|h| h == **c)).map(|s| s.to_string())
-            .or_else(|| have.first().cloned()).unwrap_or_else(|| "ks_mazda_mx5_na".into())
-    });
+    let car = match flag("--drive-car") {
+        Some(c) => c,
+        None => super::cars::first(&crate::load::list_package(pkg).unwrap_or_default(), None, ed.known.car.as_deref()),
+    };
+    ed.cars.now = car.clone();
+    if ed.again.is_some() {
+        let m = format!("Test drives the {} now", ed.car_name());
+        ed.c.say(m);
+    }
     println!("edit: {} ({}), {} thing(s), {} road(s); Test drives {car}", ed.c.s.meta_str("name"), if track == NEW { "from nothing" } else { &track }, ed.c.s.objects.len(), ed.c.s.roads.len());
     *GIVEN.lock().unwrap() = Some(Given(Box::new(ed)));
     // a script is drawn unseen, as a bench is

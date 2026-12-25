@@ -86,9 +86,6 @@ impl Editor {
         if self.build.as_ref().is_some_and(|b| b.busy()) {
             return;
         }
-        if self.c.locked {
-            return self.c.warn("This is one of the game's own tracks: it can be looked at and measured, not built from");
-        }
         if let Err(e) = self.c.save() {
             return self.c.warn(e);
         }

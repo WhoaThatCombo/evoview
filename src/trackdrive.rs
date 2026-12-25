@@ -664,6 +664,13 @@ impl Ground {
         self.probe_ti(x, z, top, 1e-4).map(|(h, _)| self.splat_hit(h, x, z))
     }
 
+    /// What lies on the ground at (x, z), as a map's paint has it: grass 0,
+    /// sand 4, paved 6.
+    pub fn paint_at(&self, x: f32, z: f32, top: f32) -> Option<u8> {
+        let h = self.probe(x, z, top)?;
+        Some(match self.kind.get(h.surf as usize) { Some(3) => 0, Some(4) => 4, _ if self.names.get(h.surf as usize).map_or(true, |n| n.is_empty()) => 0, _ => 6 })
+    }
+
     /// An untagged hit at (x, z) on the free roam terrain takes the surface
     /// of the splat material there (the game's terrain heightfield's
     /// surface lookup FUN_1427e3da0 / FUN_1419279a0, terrainsplat.rs).

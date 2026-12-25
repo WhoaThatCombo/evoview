@@ -21,9 +21,13 @@ files; the builder never needs the editor.
 
 - Never write into the game, or into the track a project is based on.
 - No game content is shipped or copied into a project. A map made from nothing
-  uses our own materials, textures and shapes. A project based on an installed
-  MOD track refers to it; Build makes a new track from a copy on this PC.
-  Kunos's own tracks can be looked at and measured, not built from.
+  uses our own materials, textures and shapes. A project based on a track
+  refers to it; Build makes a new track on this PC, under its own name. The one
+  it is based on is never changed.
+- A track made from one of the game's own goes on using the game's meshes and
+  textures where they are; only its small files (scenes, AI lines) are copied.
+  It is shared as a project (`.acemap`), which holds only the changes, and not
+  as a built track.
 - Easy first: every tool works with a click and sensible defaults. Things land on
   the ground by themselves and face along the road. Numbers are there for those
   who want them. Everything can be undone.
@@ -58,7 +62,8 @@ Unknown fields are kept when a file is read and written again.
 }
 ```
 
-`base`: `{"kind": "new"}`, or `{"kind": "track", "folder": "<folder in mods\\content\\tracks>"}`.
+`base`: `{"kind": "new"}`, or `{"kind": "track", "folder": "<folder in mods\\content\\tracks, or of one of the game's own tracks>"}`.
+With a base `layout.id` names the layout the changes go into (`containers\\layout_<id>.scene`).
 `terrain`: `heights` = nx*nz f32 (little endian, row by row in +z), `paint` = nx*nz
 bytes, the ground kind: 0 grass, 1 dry grass, 2 dirt, 3 gravel, 4 sand, 5 rock,
 6 asphalt, 7 concrete, 8 forest floor.
@@ -83,6 +88,23 @@ bytes, the ground kind: 0 grass, 1 dry grass, 2 dirt, 3 gravel, 4 sand, 5 rock,
 | `person`, `crowd` | `pose`; crowd: `points`, `per_100m2`, `seed` |
 | `parked_car` | `model` |
 | `sound` | `event`, `radius` |
+
+### The scenery of a base track
+
+The track's own trees, barriers, stands and signs can be picked like the map's
+own things. The same rules hold in the editor (`src/edit/scenery.rs`) and in the
+builder (`src/map/scenery.rs`).
+
+| | |
+|---|---|
+| `removed`: `"<mesh path> @ x y z"` | the thing of that mesh which stands there (within 16 cm) is left out |
+| object `scenery` | one of them, moved or copied: `mesh`, `was` (where the track has it), `pivot` (the point it is held by), `yaw0` (its turn then), `scale`, `many` (one of many of its mesh: only those can be copied); `pos` and `yaw` say where it is now. It keeps its collider and distances |
+| object `clear_area` | `points`; takes away what the track has inside: `plants`, `things`, `people`; `walls` opens the invisible walls there. A mesh of its own goes only when it lies wholly inside; what is driven on always stays |
+
+Roads on a base track are laid along its ground (`curve.rs` `lay`), 4 cm over it
+and leaning with it: the track's ground cannot be shaped. Where a point is
+lifted by more than 1.2 m, or between two points marked `bridge`, the road stays
+up on pillars.
 
 ### Fields the editor adds
 
@@ -146,7 +168,7 @@ editor draws; the project names assets by id. A map maker can add their own
 |---|---|
 | `--edit-new <what>` | makes the project when the folder has none: `new`, `circuit`, `touge`, `drift`, `straight`, `island`, or the folder name of an installed track |
 | `--edit-name <name>` | the new map's name |
-| `--drive-car <car>` | the car Test drives |
+| `--drive-car <car>` | the car Test drives; without it the one picked last (F6, or the car beside Test) |
 | `--edit-script <file>` | runs commands unseen and ends; exit code 1 when one failed (`src/edit/script.rs` and `view.rs` list them; `shot x.png` writes a picture into `EVOVIEW_EDIT_SHOTS`) |
 | `EVOVIEW_MAP_BUILDER` | the builder: Build runs `<it> map build <project> <out>`, and its library is what can be put down |
 | `EVOVIEW_MAP_OUT` | `<out>`; else `build` in the project |
@@ -216,6 +238,7 @@ JSON over HTTP on this PC (the editor speaks to no other). An answer has `ok`
 | `POST <address>/built` | `id`, `name`, `project` (folder), `dir` (the built track) | put the track into the game's mods; `game`: true in the answer when the game is open |
 | `POST <address>/drive` | `id` | start the game with that track, or say in `message` what to press when it is open |
 | `POST <address>/share` | `id`, `name`, `dir` (the built track) | pack the built track as an .acemod and answer with `file`, its whole path; up to ten minutes |
+| `POST <address>/cars` | `{}` | the cars there are to test drive: `cars`: [{`id`, `name`, `mod`, `ac1`}]; without it the game's own are listed |
 | `GET <address>/state` | | `game`: true when the game is open (not used yet) |
 
 `built` may take up to two minutes, `drive` one; the editor goes on meanwhile.

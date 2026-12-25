@@ -8,7 +8,7 @@ use crate::laps::{actors, sub, Src};
 use crate::proto::{fields, text, Val};
 use glam::{Mat4, Vec3};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// One entity of the track (or a few that belong together), as things.
@@ -28,6 +28,24 @@ fn vec3(d: &[u8], r: (usize, usize)) -> Vec3 {
     let mut v = [0.0f32; 3];
     fields(d, r.0, r.1, |f, x| if (1..=3).contains(&f) { v[f as usize - 1] = x.f32() });
     v.into()
+}
+
+/// The containers of one layout of a track of the game's own, by their names
+/// (`system\\track_containers.table`): what another layout has is not shown.
+fn of_layout(pkg: &Path, track: &str, layout: &str) -> Option<HashSet<String>> {
+    const TABLE: &str = "system\\track_containers.table";
+    let p = crate::pkg::Package::open_filtered(pkg, &[TABLE]).ok()?;
+    let d = p.read(*p.by_path.get(TABLE)?);
+    let root = format!("content\\tracks\\{}\\containers\\", track.to_lowercase());
+    let own = format!("{root}layout_{}.scene", layout.to_lowercase());
+    // (rows of one layout share its name; the one with its container tells it)
+    let mut rows: Vec<(String, String, Vec<String>)> = Vec::new();
+    for r in sub(&d, (0, d.len()), 2).into_iter().flat_map(|t| sub(&d, t, 3)).flat_map(|l| sub(&d, l, 8)) {
+        let s = |n: u32| sub(&d, r, n).first().map_or(String::new(), |x| text(&d, *x));
+        rows.push((s(10), s(14), sub(&d, r, 11).into_iter().map(|x| text(&d, x).to_lowercase()).collect()));
+    }
+    let me = rows.iter().find(|r| r.2.contains(&own)).map(|r| (r.0.clone(), r.1.clone()))?;
+    Some(rows.iter().filter(|r| (&r.0, &r.1) == (&me.0, &me.1)).flat_map(|r| &r.2).filter_map(|p| p.strip_prefix(&root).map(str::to_string)).collect())
 }
 
 /// The long middle line of a gate's outline: a line across the road is kept
@@ -64,10 +82,14 @@ pub fn read(pkg: &Path, track: &str) -> Vec<Own> {
     let mut out: Vec<Own> = Vec::new();
     // the pit lane's areas: (what it is, its name, outline, speed)
     let mut pit: Vec<(u64, String, Vec<Vec3>, Option<String>)> = Vec::new();
-    let want = |k: &str| ["spawn", "pit", "zone", "timeline", "camera"].iter().any(|w| k.contains(w)) && !k.contains("sequence") && !k.contains("vr_camera");
+    let listed = crate::envc::var("EVOVIEW_LAYOUT").ok().filter(|l| !l.is_empty()).and_then(|l| of_layout(pkg, track, &l));
+    let want = |k: &str| ["spawn", "grid", "hotlap", "pit", "zone", "timeline", "camera"].iter().any(|w| k.contains(w)) && !k.contains("sequence") && !k.contains("vr_camera") && !k.contains("rolling");
     for k in keys.iter().filter(|k| k.starts_with("containers\\") && k.ends_with(".scene") && want(k)) {
         // (a container the track does not place is not in the game either)
         if !placed.is_empty() && !placed.contains_key(&base(k)) {
+            continue;
+        }
+        if listed.as_ref().is_some_and(|l| !l.contains(&base(k))) {
             continue;
         }
         let Some(d) = src.read(k) else { continue };
@@ -102,6 +124,11 @@ pub fn read(pkg: &Path, track: &str) -> Vec<Own> {
                 let mut o = Object::new(kind, at, yaw_of(f));
                 if kind != "hotlap_start" {
                     o.set("order", slot);
+                }
+                // (the game's tracks have the two halves of a pit place apart,
+                // under one number: where one stops, and the garage)
+                if let ("pit_spot", [t @ (4 | 5)]) = (kind, &types[..]) {
+                    o.set("place", if *t == 4 { "lane" } else { "box" });
                 }
                 out.push(Own { names: vec![name.to_string()], objects: vec![o] });
             }

@@ -135,6 +135,8 @@ struct Entry {
     tris: u32,
     /// world-space bounding spheres, one per instance (xyz centre, w radius)
     spheres: Vec<Vec4>,
+    /// the mesh's own, unturned (only kept for the track editor)
+    balls: Option<Vec4>,
     /// The instance rows (16 matrix floats + facing, bone base, wind
     /// height bounds), same order, as the placements' matrices - ONE list
     /// (the same Arc) for every LOD level of a prop standing at the same
@@ -146,6 +148,8 @@ struct Entry {
     /// Shadow caster rows past `place`: placements of levels that send their
     /// casters here (shadow_to) where this mesh itself does not stand.
     extra: Vec<[f32; 16]>,
+    /// those as the scene had them, once `rearrange` changed some
+    extra_was: Option<Vec<[f32; 16]>>,
     extra_tail: Vec<[f32; 4]>,
     /// This level's instance -> its caster's row in the shadow_to mesh, when
     /// that does not stand at the same places (None: the same index).
@@ -187,6 +191,8 @@ struct Entry {
     order: Vec<u32>,
     /// mesh name (EVOVIEW_LOD_LOG)
     name: String,
+    /// a placement of it is not where the scene had it (`rearrange`)
+    moved: bool,
 }
 
 impl Entry {
@@ -496,8 +502,15 @@ fn grid_entries(entries: &mut [Entry]) -> Option<Grid> {
             }
         }
     }
-    // each occupied cell's (entry, run) refs
     if let Some(g) = grid.as_mut() {
+        link(g, entries);
+    }
+    grid
+}
+
+/// Each occupied cell's (entry, run) refs.
+fn link(g: &mut Grid, entries: &[Entry]) {
+    {
         let n = g.boxes.len();
         let mut at = vec![0u32; n + 1];
         for e in entries.iter() {
@@ -520,7 +533,6 @@ fn grid_entries(entries: &mut [Entry]) -> Option<Grid> {
         g.at = at;
         g.refs = refs;
     }
-    grid
 }
 
 /// Per gridded entry: the instances in cells that passed this update and
@@ -664,6 +676,12 @@ pub struct Culler {
     /// per GPU mesh with plants: its instances up to the end of each ring
     /// (and: none of its own placements is mirrored, a tree)
     pub rings: Vec<(u32, Rings, bool, bool)>,
+    /// placements changed by the track editor: entry, number, its sphere and
+    /// row before
+    changed: Vec<(usize, usize, Vec4, [f32; 16])>,
+    /// ... and those the cleared areas hide, and which areas they were
+    mown: Vec<(usize, usize, Vec4)>,
+    areas: Vec<crate::edit::scenery::Area>,
 }
 
 /// The entries are culled in this many pieces per thread, each by whichever
@@ -816,7 +834,7 @@ impl Culler {
                 plant_band: None,
                 fill,
                 tris: m.draws.iter().map(|d| d.1 / 3).sum(),
-                gpu: gi, spheres, place, tail, extra: Vec::new(), extra_tail: Vec::new(), cast_map: None,
+                gpu: gi, balls: crate::edit::on().then(|| c.extend(r)), spheres, place, tail, extra: Vec::new(), extra_was: None, extra_tail: Vec::new(), cast_map: None,
                 last: Vec::new(), shadow_buf: Default::default(), shadow_count: [0; 6], shadow_last: Default::default(),
                 lod: None,
                 band: None,
@@ -829,6 +847,7 @@ impl Culler {
                 run_r: Vec::new(),
                 order: Vec::new(),
                 name: src.name.clone(),
+                moved: false,
             });
         }
         // EVOVIEW_CULL_GRID=0: test every instance in every view
@@ -882,7 +901,104 @@ impl Culler {
             far_slice: (0, 1),
             hills: None,
             rings: Vec::new(),
+            changed: Vec::new(),
+            mown: Vec::new(),
+            areas: Vec::new(),
         }.with_scale(lod_scale(None))
+    }
+
+    /// The track editor has moved, copied and taken away some of the scenery
+    /// (src/edit/scenery.rs): draws it so, from the scene as it was loaded.
+    pub fn rearrange(&mut self, c: &crate::edit::scenery::Changes) {
+        use crate::edit::scenery::{sort_of, Sort};
+        let mut touched = std::collections::HashSet::new();
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            if let Some(w) = e.extra_was.take() {
+                e.extra = w;
+                touched.insert(i);
+            }
+        }
+        for (e, k, s, m) in self.changed.drain(..).rev() {
+            let x = &mut self.entries[e];
+            x.spheres[k] = s;
+            if x.place[k] != m {
+                Arc::make_mut(&mut x.place)[k] = m;
+            }
+            touched.insert(e);
+        }
+        const GONE: Vec4 = Vec4::new(0.0, -1.0e9, 0.0, 0.0);
+        // (a level's or a shadow's name goes on after a #)
+        let names: Vec<String> = self.entries.iter().map(|e| crate::edit::scenery::base_name(e.name.split('#').next().unwrap_or(""))).collect();
+        // ---- areas: what stands in many places by where it stands (gone
+        // through again only when they are others: a million tufts of grass)
+        let fresh = self.areas != c.areas;
+        if fresh {
+            for (e, k, s) in self.mown.drain(..) {
+                self.entries[e].spheres[k] = s;
+                touched.insert(e);
+            }
+            self.areas = c.areas.clone();
+        }
+        let paths: HashMap<&str, Sort> = c.sorts.iter().map(|(n, p)| (n.as_str(), sort_of(p))).collect();
+        for a in c.areas.iter().filter(|_| fresh) {
+            let (lo, hi) = a.bounds();
+            for (i, e) in self.entries.iter_mut().enumerate().filter(|(_, e)| e.spheres.len() > 1) {
+                if !a.takes(paths.get(names[i].as_str()).copied().unwrap_or(Sort::Grass)) {
+                    continue;
+                }
+                for k in 0..e.spheres.len() {
+                    let (x, z) = (e.place[k][12], e.place[k][14]);
+                    if x >= lo.x && x <= hi.x && z >= lo.z && z <= hi.z && e.spheres[k] != GONE && crate::edit::things::inside(&a.p, x, z) {
+                        self.mown.push((i, k, e.spheres[k]));
+                        e.spheres[k] = GONE;
+                        touched.insert(i);
+                    }
+                }
+            }
+        }
+        // ---- single ones
+        let mut by: HashMap<&str, Vec<&crate::edit::scenery::Change>> = HashMap::new();
+        c.list.iter().for_each(|x| by.entry(x.name.as_str()).or_default().push(x));
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            let Some(l) = by.get(names[i].as_str()) else { continue };
+            for k in 0..e.spheres.len() {
+                let p = Vec3::new(e.place[k][12], e.place[k][13], e.place[k][14]);
+                let Some(x) = l.iter().find(|x| x.was.distance_squared(p) < 0.16 * 0.16) else { continue };
+                // (a copy of one that an area has cleared is still a copy)
+                self.changed.push((i, k, e.spheres[k], e.place[k]));
+                touched.insert(i);
+                let Some(to) = x.to else { e.spheres[k] = GONE; continue };
+                // the ball round it, from the mesh's own
+                let from = Mat4::from_cols_array(&e.place[k]);
+                let s = |m: &Mat4| m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length()).max(1e-6);
+                let old = self.changed.last().map(|c| c.2).filter(|s| *s != GONE).unwrap_or(e.balls.map_or(GONE, |b| from.transform_point3(b.truncate()).extend(b.w * s(&from))));
+                let c = to.transform_point3(from.inverse().transform_point3(old.truncate()));
+                e.spheres[k] = c.extend(old.w / s(&from) * s(&to));
+                Arc::make_mut(&mut e.place)[k] = to.to_cols_array();
+                e.moved = true;
+                // (its cell of the grid is the old one: tested one by one now)
+                (e.runs, e.run_r, e.order) = Default::default();
+            }
+            let was = e.extra.clone();
+            let mut any = false;
+            for r in e.extra.iter_mut() {
+                let p = Vec3::new(r[12], r[13], r[14]);
+                if let Some(x) = l.iter().find(|x| x.was.distance_squared(p) < 0.16 * 0.16) {
+                    *r = x.to.unwrap_or(Mat4::from_scale(Vec3::splat(1e-6))).to_cols_array();
+                    any = true;
+                }
+            }
+            e.extra_was = any.then_some(was);
+        }
+        // (the grid no longer leads to those tested one by one)
+        if let Some(g) = self.grid.as_mut() {
+            link(g, &self.entries);
+        }
+        for i in touched {
+            let e = &mut self.entries[i];
+            e.last = vec![u32::MAX];
+            e.shadow_last.iter_mut().for_each(|l| *l = vec![u32::MAX]);
+        }
     }
 
     /// Rebuild every LOD band for lodDistanceScale `s` (switch distances and
@@ -1112,7 +1228,7 @@ impl Culler {
             }
             // a single placement with LOD bands gets its own buffer too:
             // the mesh's own one carries the MAIN view's dither-out amount
-            if n > 0 && (e.cast_len() > 1 || e.band.is_some() || e.species.is_some()) {
+            if n > 0 && (e.cast_len() > 1 || e.band.is_some() || e.species.is_some() || e.moved) {
                 n = n.min(max_rows);
                 if e.shadow_last[c] != *vis {
                     e.shadow_last[c].clone_from(vis);
@@ -1323,7 +1439,7 @@ impl Culler {
             }
             // A single un-instanced mesh only needs its count; its one row
             // (identity) is already in the buffer - unless it fades.
-            if e.spheres.len() > 1 || e.band.is_some() || e.species.is_some() {
+            if e.spheres.len() > 1 || e.band.is_some() || e.species.is_some() || e.moved {
                 scratch.clear();
                 e.push_rows(vis, scratch);
                 for (row, &f) in scratch.chunks_exact_mut(20).zip(fade.iter()) {
@@ -1565,7 +1681,7 @@ mod grid_tests {
             species: None, stand: Default::default(), own: [0.0; 2], reach: [0.0; 2], room: 0, upright: true, tree: false, plant_lod: None, plant_band: None,
             tris: 1,
             fill: 1.0,
-            gpu: 0, spheres, place: Arc::new(vec![[0.0; 16]; n]), tail: vec![[0.0; 4]], extra: Vec::new(),
+            gpu: 0, balls: None, moved: false, extra_was: None, spheres, place: Arc::new(vec![[0.0; 16]; n]), tail: vec![[0.0; 4]], extra: Vec::new(),
             extra_tail: Vec::new(), cast_map: None, last: Vec::new(), shadow_buf: Default::default(),
             shadow_count: [0; 6], shadow_last: Default::default(), lod, raw_lod: None, raw_fade: [0.0; 4],
             shadow_to: None, shadow_src: None, band: None, last_fade: Vec::new(), runs: Vec::new(),

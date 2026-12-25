@@ -29,6 +29,7 @@ pub struct Answer {
     pub message: String,
     pub game: bool,
     pub file: Option<std::path::PathBuf>,
+    pub cars: Value,
 }
 
 impl Link {
@@ -76,6 +77,17 @@ impl Link {
         self.ask("share", Some(json!({"id": id, "name": name, "dir": dir.display().to_string()})), 600)
     }
 
+    /// All one can drive on this PC, with their names.
+    pub fn cars(&self) -> Result<Vec<super::cars::Entry>, String> {
+        let a = self.ask("cars", Some(json!({})), 60)?;
+        Ok(a.cars.as_array().into_iter().flatten().filter_map(|c| {
+            let s = |k: &str| c.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let is = |k: &str| c.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+            let (id, name) = (s("id"), s("name"));
+            (!id.is_empty()).then(|| super::cars::Entry { name: if name.is_empty() { crate::splash::title(&id) } else { name }, what: if is("ac1") { "AC1" } else if is("mod") { "mod" } else { "" }, id })
+        }).collect())
+    }
+
     pub fn drive(&self, id: &str) -> Result<Answer, String> {
         self.ask("drive", Some(json!({"id": id})), 60)
     }
@@ -113,6 +125,7 @@ fn read(b: &[u8]) -> Result<Answer, String> {
         message: v.get("message").or(v.get("error")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
         game: v.get("game").and_then(|v| v.as_bool()).unwrap_or(false),
         file: v.get("file").and_then(|v| v.as_str()).filter(|f| !f.is_empty()).map(Into::into),
+        cars: v.get("cars").cloned().unwrap_or(Value::Null),
     };
     if a.ok { Ok(a) } else { Err(if a.message.is_empty() { format!("ACECM could not do it ({code})") } else { a.message }) }
 }

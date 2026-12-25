@@ -3546,6 +3546,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // shadow maps redrawn every frame, never into the cached scenery)
     // the track editor (src/edit) sits on the drive from here on
     if let Some(ed) = opts.edit.as_mut() {
+        if ed.c.s.base_track().is_some() {
+            ed.scenery = std::sync::Arc::new(crate::edit::scenery::Scenery::measure(&car));
+        }
         ed.start(&device, &queue, config.format, car.track_env.as_deref(), opts.track_drive.as_mut());
     }
     let mut is_traffic = vec![false; meshes.len()];
@@ -6027,6 +6030,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 if let Some(d) = drive.as_mut() {
                                     d.wipers_on = r > 0.0;
                                 }
+                            }
+                            if let (Some(x), Some(c)) = (&f.scenery, culler.as_mut()) {
+                                c.rearrange(x);
                             }
                             edit_zones = f.sounds.or(edit_zones.take());
                             if f.lower {

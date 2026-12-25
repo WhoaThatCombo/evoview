@@ -136,6 +136,8 @@ pub struct Frame {
     pub lower: bool,
     /// the weather changes: so much rain, at once
     pub rain: Option<f32>,
+    /// the track's own scenery, when some of it is moved or gone
+    pub scenery: Option<super::scenery::Changes>,
     /// the map's sounds, when they are others
     pub sounds: Option<Vec<crate::soundzone::Zone>>,
 }
@@ -153,6 +155,8 @@ pub enum Ask {
     /// sharing the map; a map somebody sent (share.rs)
     Share,
     Coming,
+    /// the car for test drives (cars.rs)
+    Car,
     /// the older versions of the map
     Versions,
     /// the first start's tour, which step (tour.rs)
@@ -262,12 +266,21 @@ pub struct Editor {
     pic_night: bool,
     /// closed: gone once the picture is made
     leaving: bool,
+    pub cars: super::cars::Cars,
+    /// the base track's things, which of them the map leaves out, and what
+    /// that was made from
+    pub scenery: Arc<super::scenery::Scenery>,
+    pub scenery_gone: HashSet<String>,
+    scenery_of: Option<super::project::State>,
+    scenery_now: super::scenery::Changes,
+    /// where the editor before this one looked from
+    pub again: Option<String>,
     /// frames since the shadows were drawn anew
     since: u32,
     /// frames still to draw: what is on the screen is settled after them
     awake: u32,
     pub shadows: bool,
-    quit: bool,
+    pub quit: bool,
     saved_at: std::time::Instant,
     autosaved: super::project::State,
     pub toast: f32,
@@ -307,7 +320,7 @@ impl Editor {
         Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
             d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
-            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, listen: false, heard: None, lamps_rev: 0, held_map: None, versions: Vec::new(), unsafe_now: Default::default(), told_unsafe: false, by_hand: false, drove: (0.0, None), share: Default::default(), coming: None, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, since: 0, awake: 90, shadows: true, quit: false,
+            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, listen: false, heard: None, lamps_rev: 0, held_map: None, versions: Vec::new(), unsafe_now: Default::default(), told_unsafe: false, by_hand: false, drove: (0.0, None), share: Default::default(), coming: None, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, cars: Default::default(), again: None, scenery: Default::default(), scenery_gone: Default::default(), scenery_of: None, scenery_now: Default::default(), since: 0, awake: 90, shadows: true, quit: false,
             saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], prof_was: [0.0; 6], through: None,
         }
     }
@@ -333,6 +346,8 @@ impl Editor {
         if let Some(td) = td {
             if based {
                 self.c.world.base = Some(td.ground.clone());
+                // (its roads lie on it: made again with it there)
+                self.c.world.roads.clear();
                 self.c.world.level = td.pos.y;
                 self.ground_of = self.solid_rev;
             }
@@ -355,6 +370,9 @@ impl Editor {
         // (with the ground there, not in the air over it)
         let (eye, at) = super::templates::first_view(&self.c);
         self.cam.look_at(eye, at);
+        if let Some(v) = self.again.take() {
+            self.view_as(&v);
+        }
         EDITING.store(true, Ordering::Relaxed);
     }
 
@@ -513,7 +531,7 @@ impl Editor {
         self.size = size;
         self.awake = self.awake.saturating_sub(1);
         self.fps += (1.0 / dt.max(1e-4) - self.fps) * 0.05;
-        let mut f = Frame { view: None, shadows: false, drive: false, line: None, traffic: None, quit: false, lower: false, rain: std::mem::take(&mut self.rain_due).then_some(self.rain), sounds: None };
+        let mut f = Frame { scenery: None, view: None, shadows: false, drive: false, line: None, traffic: None, quit: false, lower: false, rain: std::mem::take(&mut self.rain_due).then_some(self.rain), sounds: None };
         if self.t.drag.is_none() {
             self.c.undo.note(&self.c.sel);
         }
@@ -692,6 +710,9 @@ impl Editor {
         self.make_ground();
         self.watch_build();
         self.share_step();
+        self.cars_step();
+        f.scenery = self.scenery_step();
+        f.shadows |= f.scenery.is_some() && !self.inp.left;
         self.tour_step();
         f.sounds = self.sounds();
         f.lower = std::mem::take(&mut self.lower);
@@ -1037,6 +1058,7 @@ impl Editor {
                 (false, K::KeyH) => self.ui.off = !self.ui.off,
                 (false, K::F1) => self.ui.help = !self.ui.help,
                 (false, K::F5) if shift => self.ai_lap(),
+                (false, K::F6) => self.show_cars(),
                 (false, K::F5) => self.test(),
                 (false, K::F9) => self.do_named("build"),
                 (false, K::BracketLeft) => self.c.opts.radius = (self.c.opts.radius / 1.2).max(2.0),
@@ -1232,16 +1254,58 @@ impl Editor {
 
     // ----------------------------------------------------------- driving --
 
+    /// One of the track's things becomes the map's.
+    pub fn take_thing(&mut self, i: usize) {
+        let Some(p) = self.scenery.list.get(i) else { return };
+        let k = super::scenery::key(&p.path, p.at.w_axis.truncate());
+        self.c.take_scenery(self.scenery.object(i), k);
+        self.wake();
+    }
+
+    /// What is changed about the track's scenery, when that is not what is
+    /// drawn already.
+    fn scenery_step(&mut self) -> Option<super::scenery::Changes> {
+        if self.scenery.list.is_empty() {
+            return None;
+        }
+        let same = self.scenery_of.as_ref().is_some_and(|s| Arc::ptr_eq(&s.objects, &self.c.s.objects) && Arc::ptr_eq(&s.removed, &self.c.s.removed) && Arc::ptr_eq(&s.roads, &self.c.s.roads));
+        if same {
+            return None;
+        }
+        let any = |s: &super::project::State| !s.roads.is_empty() || s.objects.iter().any(|o| matches!(o.kind.as_str(), "scenery" | "clear_area")) || s.removed.iter().any(|r| r.contains(" @ "));
+        let due = any(&self.c.s) || self.scenery_of.as_ref().is_some_and(any);
+        let was_due = self.scenery_of.is_some();
+        self.scenery_of = Some(self.c.s.clone());
+        if !(due || !was_due && !self.scenery_now.areas.is_empty()) {
+            return None;
+        }
+        self.scenery_gone = self.c.s.removed.iter().cloned().collect();
+        let mown = self.c.world.curves.iter().flat_map(|c| super::scenery::mown(c)).collect();
+        let was = std::mem::take(&mut self.scenery_now.areas);
+        self.scenery_now = self.scenery.changes(&self.c.s, mown);
+        // (a million tufts of grass are not gone through while an outline or a
+        // road is dragged: once it is let go)
+        if self.inp.left && was != self.scenery_now.areas {
+            self.scenery_now.areas = was;
+            self.scenery_of = None;
+        }
+        self.solid_rev += 1;
+        self.wake();
+        Some(self.scenery_now.clone())
+    }
+
     /// The driving ground made again on a thread once the map rests.
     fn make_ground(&mut self) {
         if self.ground_of == self.solid_rev || self.ground.is_some() || !(self.starting || self.awake < 5) {
             return;
         }
         let (rev, w, objs, base, defs) = (self.solid_rev, self.c.world.clone(), self.c.s.objects.clone(), self.base.clone(), self.defs.clone());
+        let (things, ch) = (self.scenery.clone(), self.scenery_now.clone());
         // (the library is not cloned: its shapes are)
         let lib = library::Library { assets: self.c.lib.assets.clone(), from: String::new() };
         self.ground = std::thread::Builder::new().name("edit ground".into()).spawn(move || {
             let t = std::time::Instant::now();
+            let base = base.map(|b| if ch.list.is_empty() && ch.areas.is_empty() { b } else { things.solid(&b, &ch) });
             let (c, d) = w.collision(base.as_ref(), &defs, &objs, &lib);
             let g = Arc::new(Ground::new(&c, &d));
             (rev, g, t.elapsed().as_secs_f32())
@@ -1514,6 +1578,19 @@ impl Editor {
                 "listen" => self.listen = !self.listen,
                 "tour" => self.ask = Some(Ask::Tour(f(1) as u8)),
                 "versions" => self.show_versions(),
+                // takething <x> <z> [part of its name]: the nearest of the track's things
+                "takething" => {
+                    let p = Vec3::new(f(1), 0.0, f(2));
+                    let n = w.get(3).copied().unwrap_or("");
+                    let i = (0..self.scenery.list.len()).filter(|i| self.scenery.list[*i].path.to_lowercase().contains(n))
+                        .min_by(|a, b| { let d = |i: &usize| super::ops::flat(self.scenery.list[*i].at.w_axis.truncate(), p); d(a).total_cmp(&d(b)) });
+                    match i {
+                        Some(i) => { println!("edit: took {} at {:.1?}", self.scenery.list[i].path, self.scenery.list[i].at.w_axis.truncate()); self.take_thing(i) }
+                        None => bad = Some("no such thing".into()),
+                    }
+                }
+                "cars" => self.show_cars(),
+                "usecar" => self.take_car(w.get(1).copied().unwrap_or("")),
                 "share" => self.share(),
                 "sharetrack" => self.share_track(),
                 "packto" => self.share_project(Some(l.split_once(' ').map_or("", |x| x.1.trim()).into())),

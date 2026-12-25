@@ -18,6 +18,7 @@ pub mod auto;
 pub mod base;
 pub mod bring;
 pub mod building;
+pub mod cars;
 pub mod check;
 pub mod curve;
 pub mod extras;
@@ -39,6 +40,7 @@ pub mod putting;
 pub mod racing;
 pub mod roads;
 pub mod roadwork;
+pub mod scenery;
 pub mod script;
 pub mod sets;
 pub mod share;
@@ -191,8 +193,8 @@ pub struct Core {
     pub said: Option<(String, bool)>,
     /// what the base track has of its own (base.rs)
     pub own: Arc<Vec<base::Own>>,
-    /// the base is one of the game's own tracks: to look at and measure, not
-    /// to build from
+    /// the base is one of the game's own tracks: the built map goes on using
+    /// the game's files, so it is shared as a project only
     pub locked: bool,
     /// the window brings `world` up to date itself, on a thread
     pub lazy: bool,

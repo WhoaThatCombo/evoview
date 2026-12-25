@@ -674,6 +674,9 @@ impl Core {
     }
 
     pub fn copy(&mut self) -> usize {
+        if self.no_copies() {
+            return 0;
+        }
         let set = self.take_set("Copied");
         let n = set.objects.len() + set.roads.len();
         if n == 0 {
@@ -725,6 +728,9 @@ impl Core {
 
     /// The picked things once more beside themselves; a picked road as well.
     pub fn duplicate(&mut self) -> Vec<String> {
+        if self.no_copies() {
+            return Vec::new();
+        }
         let list = self.picked_objects();
         if let ([Sel::Road(i)], true) = (self.sel.as_slice(), list.is_empty()) {
             let Some(mut r) = self.s.road(i).map(|r| (**r).clone()) else { return Vec::new() };
@@ -1262,6 +1268,45 @@ impl Core {
             self.sel = ids.into_iter().map(Sel::Object).collect();
             self.commit("Bring in one of the track's own");
         }
+    }
+
+    /// A thing of the track's scenery made a thing of the map, and picked.
+    pub fn take_scenery(&mut self, mut o: Object, key: String) {
+        o.id = String::new();
+        let id = self.s.add(o);
+        let gone = Arc::make_mut(&mut self.s.removed);
+        if !gone.contains(&key) {
+            gone.push(key);
+        }
+        self.sel = vec![Sel::Object(id)];
+        self.commit("Take one of the track's things");
+    }
+
+    /// The picked things of the track stand where the track has them again.
+    pub fn scenery_back(&mut self) {
+        let l: Vec<Object> = self.picked_objects().into_iter().filter(|o| o.kind == "scenery").collect();
+        let mut n = 0;
+        for o in &l {
+            let Some(was) = o.v("was") else { continue };
+            let key = super::scenery::key(o.s("mesh"), was);
+            // (copies of it go on; the first of them is the thing itself no more)
+            Arc::make_mut(&mut self.s.removed).retain(|r| *r != key);
+            Arc::make_mut(&mut self.s.objects).retain(|q| q.id != o.id);
+            n += 1;
+        }
+        if n > 0 {
+            self.sel.clear();
+            self.commit("Back where the track has it");
+        }
+    }
+
+    /// Meshes made where they stand are moved, not copied.
+    fn no_copies(&mut self) -> bool {
+        let bad = self.picked_objects().iter().any(|o| o.kind == "scenery" && !o.b("many", false));
+        if bad {
+            self.warn("The track has only one of this, as a part of its own: it can be moved or deleted, not copied");
+        }
+        bad
     }
 
     /// Makes the base track's own places, lines, cameras (of `kinds`, all

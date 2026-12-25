@@ -61,6 +61,11 @@ fn own_sel(i: usize) -> Sel {
     Sel::Object(format!("\u{1}{i}"))
 }
 
+/// One of the track's things (scenery.rs), not yet the map's.
+pub fn scene_no(s: &Sel) -> Option<usize> {
+    s.id().strip_prefix('\u{2}')?.parse().ok()
+}
+
 pub fn own_no(s: &Sel) -> Option<usize> {
     s.id().strip_prefix('\u{1}')?.parse().ok()
 }
@@ -171,6 +176,13 @@ impl Editor {
                     take(t);
                 }
             }
+            if x.kind == "scenery" {
+                if let (Some(at), Some((lo, hi))) = (self.scenery.now(x), self.scenery.size(x.s("mesh"))) {
+                    if let Some(t) = ray_box(&at, o, d, lo - 0.1, hi + 0.1) {
+                        take(t);
+                    }
+                }
+            }
             let k = kinds::kind(&x.kind);
             if matches!(k.shape, Shape::Point | Shape::Camera | Shape::Flight | Shape::Car) && near(x.pos, 13.0).is_some() {
                 take(x.pos.distance(o));
@@ -206,6 +218,12 @@ impl Editor {
         }
         if let Some(b) = best {
             return Some(b.1);
+        }
+        // its trees, barriers, stands
+        if self.c.tool == Tool::Select && !self.scenery.list.is_empty() {
+            if let Some((i, _)) = self.scenery.hit(o, d, far * 1.02 + 0.5, &self.scenery_gone) {
+                return Some(Sel::Object(format!("\u{2}{i}")));
+            }
         }
         let g = self.t.at?;
         if let On::Road(i, ..) = g.on {
@@ -403,6 +421,7 @@ impl Editor {
             }
             match self.t.hover.clone() {
                 Some(s) if own_no(&s).is_some() => self.c.bring_one(own_no(&s).unwrap()),
+                Some(s) if scene_no(&s).is_some() => self.take_thing(scene_no(&s).unwrap()),
                 Some(s) => {
                     // a double click: a road gets a point there, anything else is gone to
                     if i.double {
@@ -1036,6 +1055,20 @@ impl Editor {
                 }
             }
         }
+        // its things: the one under the mouse, and the picked ones
+        if let Some(i) = self.t.hover.as_ref().and_then(scene_no) {
+            if let Some(p) = self.scenery.list.get(i) {
+                if let Some((lo, hi)) = self.scenery.size(&p.path) {
+                    wire_box(&mut d, &p.at, lo, hi, HOT, 1.5);
+                }
+            }
+        }
+        for o in self.c.s.objects.iter().filter(|o| o.kind == "scenery") {
+            let c = if picked.contains(o.id.as_str()) { PICKED } else if hot == Some(o.id.as_str()) { HOT } else { continue };
+            if let (Some(at), Some((lo, hi))) = (self.scenery.now(o), self.scenery.size(o.s("mesh"))) {
+                wire_box(&mut d, &at, lo, hi, c, 2.0);
+            }
+        }
         // the base track's own places and lines, still its own
         for (i, w) in self.c.own.iter().enumerate().filter(|(i, _)| self.c.own_left(*i)) {
             let hot = self.t.hover.as_ref().and_then(own_no) == Some(i);
@@ -1227,6 +1260,9 @@ impl Editor {
             if let Some(s) = self.on_screen(o.pos + Vec3::Y * 2.1) {
                 out.push((s, format!("{} (the track's own)", kinds::label(o, &self.c.lib)), [0.62, 0.70, 0.80, 1.0], true));
             }
+        }
+        if let Some(p) = self.t.hover.as_ref().and_then(scene_no).and_then(|i| self.scenery.list.get(i)) {
+            out.push(([self.inp.m[0], self.inp.m[1] - 26.0 * self.px()], format!("{} (the track's own: click to take it)", super::scenery::title(&p.path)), [0.62, 0.70, 0.80, 1.0], true));
         }
         if let Some(Sel::Road(r) | Sel::Node(r, _)) = &self.t.hover {
             if let Some(r) = self.c.s.road(r) {

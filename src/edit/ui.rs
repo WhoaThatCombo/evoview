@@ -27,7 +27,7 @@ pub fn scale(size: (u32, u32)) -> f32 {
 pub const GROUPS: &[(&str, char, &[&str], &str)] = &[
     ("Start", '\u{E7C1}', &["start_line", "grid_spot", "hotlap_start", "pit_spot", "pit_zone", "sector_line", "finish_line", "drs_zone"], "Start line, grid, pits, sectors"),
     ("Free roam", '\u{E707}', &["freeroam_place"], "Places to start from"),
-    ("Things", '\u{E7B8}', &["prop", "line_of_props", "scatter"], "Barriers, signs, buildings, trees"),
+    ("Things", '\u{E7B8}', &["prop", "line_of_props", "scatter", "clear_area"], "Barriers, signs, buildings, trees"),
     ("Cameras", '\u{E714}', &["tv_camera", "flyover_camera"], "TV cameras and flyovers"),
     ("Lights", '\u{EA80}', &["light"], "Lights for the night"),
     ("Life", '\u{E716}', &["person", "crowd", "fence_crowd", "walkway", "figure", "herd", "parked_car", "sound"], "People, animals, parked cars, sounds"),
@@ -230,6 +230,8 @@ impl Editor {
             "redo" => { self.c.redo(); }
             "save" => self.save(),
             "test" => self.test(),
+            "cars" => self.show_cars(),
+            "scenery_back" => self.c.scenery_back(),
             "build" => if self.build.as_ref().is_some_and(|b| b.busy()) { self.ui.build_open = true } else if self.check_first() { self.start_build() },
             "build_now" => self.start_build(),
             "check" => self.check_now(),
@@ -435,6 +437,15 @@ impl Editor {
             acts.push(Act::Do("test"));
         }
         g.tip(q, "Drive the map now, from where you look (F5)");
+        let car = self.car_name();
+        let q = put(30.0);
+        let over = g.over(q);
+        g.round(q, 6.0, if over { t::hex(0x39414e, 1.0) } else { t::hex(0x2a303b, 1.0) });
+        g.icon('\u{E804}', q, 16.0, t::fg(1.0));
+        g.tip(q, &format!("Test drives the {car}. Click for another car (F6)"));
+        if over && g.i.click {
+            acts.push(Act::Do("cars"));
+        }
         put(4.0);
         let (u, d) = self.c.undo.names();
         let (u, d) = (u.map(str::to_string), d.map(str::to_string));
@@ -764,6 +775,12 @@ impl Editor {
                 }
                 y += 34.0 * s;
             }
+            if o.kind == "scenery" {
+                if g.button([x, y, w, 28.0 * s], "Back where the track has it", Some('\u{E7A7}'), false) {
+                    acts.push(Act::Do("scenery_back"));
+                }
+                y += 34.0 * s;
+            }
             if matches!(k.shape, Shape::Area | Shape::Path) && many == 1 {
                 let n = self.things.of(&o.id).len();
                 let a = if k.shape == Shape::Area { format!("{:.0} m2", things::area(&o.list("points"))) } else { format!("{:.0} m", o.list("points").windows(2).map(|p| p[0].distance(p[1])).sum::<f32>()) };
@@ -1085,7 +1102,7 @@ impl Editor {
         let q = &GROUPS[self.ui.group];
         g.title(x, y, "Put down");
         y += 20.0 * s;
-        for id in q.2 {
+        for id in q.2.iter().filter(|i| **i != "clear_area" || self.c.s.base_track().is_some()) {
             let n = kinds::kind(id);
             let on = Some(n.id) == now;
             let r = [x - 4.0 * s, y, w + 8.0 * s, 34.0 * s];
@@ -1668,7 +1685,8 @@ impl Editor {
         match self.ask {
             Some(Ask::Share | Ask::Coming) if esc => return (self.ask, self.coming) = (None, None),
             Some(Ask::Tour(n)) => return self.tour_box(g, n),
-            Some(Ask::Versions) if esc => return self.ask = None,
+            Some(Ask::Versions | Ask::Car) if esc => return self.ask = None,
+            Some(Ask::Car) => return self.cars_box(g),
             Some(Ask::Versions) => return self.versions_box(g),
             Some(Ask::Share) => return self.share_box(g),
             Some(Ask::Coming) => return self.coming_box(g),
@@ -1905,7 +1923,7 @@ mod tests {
     #[test]
     fn every_kind_can_be_put_down_from_the_bar() {
         for k in KINDS {
-            assert_eq!(GROUPS.iter().filter(|g| g.2.contains(&k.id)).count(), 1, "{}", k.id);
+            assert_eq!(GROUPS.iter().filter(|g| g.2.contains(&k.id)).count(), (k.id != "scenery") as usize, "{}", k.id);
         }
         for g in GROUPS {
             assert!(g.2.iter().all(|i| !kinds::kind(i).id.is_empty()));

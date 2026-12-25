@@ -45,10 +45,29 @@ impl Curve {
         Curve::through(&r.nodes, r.closed)
     }
 
+    /// Over the ground of the track a map is based on, as the builder lays it
+    /// (aceconv src/map/over.rs).
+    pub fn laid(r: &Road, ground: &dyn Fn(f32, f32, f32) -> Option<f32>) -> Curve {
+        let up: Vec<bool> = r.nodes.iter().map(|n| ground(n.pos.x, n.pos.y + 0.5, n.pos.z).is_some_and(|y| n.pos.y - y > 1.2)).collect();
+        let br: Vec<bool> = r.nodes.iter().map(|n| n.x.get("bridge").and_then(|b| b.as_bool()).unwrap_or(false)).collect();
+        let (n, closed) = (r.nodes.len(), r.closed && r.nodes.len() > 2);
+        let air = |node: f32| {
+            let a = (node as usize).min(n - 1);
+            let b = if closed { (a + 1) % n } else { (a + 1).min(n - 1) };
+            up[a] || up[b] || (br[a] && br[b])
+        };
+        Curve::made(&r.nodes, r.closed, &|l| curve::lay(l, closed, &air, ground))
+    }
+
     pub fn through(nodes: &[Node], closed: bool) -> Curve {
+        Curve::made(nodes, closed, &|_| {})
+    }
+
+    fn made(nodes: &[Node], closed: bool, lay: &dyn Fn(&mut [curve::Station])) -> Curve {
         let k: Vec<curve::Knot> = nodes.iter()
             .map(|n| curve::Knot { pos: n.pos.to_array(), width: n.width, bank: n.bank, tight: n.tight }).collect();
-        let st = curve::stations(&k, closed);
+        let mut st = curve::stations(&k, closed);
+        lay(&mut st);
         let mut s: Vec<Sample> = st.iter().map(|s| Sample {
             pos: s.pos.into(),
             fwd: Vec3::new(s.fwd[0], 0.0, s.fwd[2]).normalize_or(Vec3::Z),
