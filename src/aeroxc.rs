@@ -41,40 +41,10 @@
 //! content.kspkg; EVOVIEW_PKG overrides the path; EVOVIEW_XCHECK_CARS=a,b
 //! limits the cars).
 
+use crate::xckit::{getf, lut, pkg_path, subs};
 use super::{RigCar, DT};
 use crate::proto::{fields, Val};
 use glam::{DMat3, DVec3, Quat, Vec3};
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
-
-/// FUN_142a2b2f0: the game's curve lookup in f32, clamped at both ends; an
-/// empty curve reads 0
-fn lut(c: &[(f32, f32)], x: f32) -> f32 {
-    if c.is_empty() {
-        return 0.0;
-    }
-    if !(c[0].0 < x) {
-        return c[0].1;
-    }
-    for i in 1..c.len() {
-        if x <= c[i].0 {
-            return ((c[i].1 - c[i - 1].1) * (x - c[i - 1].0)) / (c[i].0 - c[i - 1].0) + c[i - 1].1;
-        }
-    }
-    c[c.len() - 1].1
-}
-
-fn getf(d: &[u8], a: usize, b: usize, want: u32) -> f32 {
-    let mut v = 0.0;
-    fields(d, a, b, |f, x| {
-        if f == want {
-            v = x.f32();
-        }
-    });
-    v
-}
 
 fn geti(d: &[u8], a: usize, b: usize, want: u32) -> i64 {
     let mut v = 0i64;
@@ -88,18 +58,6 @@ fn geti(d: &[u8], a: usize, b: usize, want: u32) -> i64 {
         }
     });
     v
-}
-
-fn subs(d: &[u8], a: usize, b: usize, want: u32) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    fields(d, a, b, |f, x| {
-        if f == want {
-            if let Some(r) = x.range() {
-                out.push(r);
-            }
-        }
-    });
-    out
 }
 
 fn gets(d: &[u8], a: usize, b: usize, want: u32) -> String {

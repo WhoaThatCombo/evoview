@@ -33,12 +33,9 @@
 //! `cargo test --release tcxc -- --ignored --nocapture` (needs the game's
 //! content.kspkg; EVOVIEW_PKG overrides the path).
 
+use crate::xckit::pkg_path;
 use crate::evophys::Tc;
 
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
 
 /// x86 maxss as the decompile's vmaxss_avx(x, 0): x if x > 0, else 0 (NaN
 /// too)

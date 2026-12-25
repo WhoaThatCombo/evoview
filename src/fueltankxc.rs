@@ -32,54 +32,15 @@
 //! game's content.kspkg; EVOVIEW_PKG overrides the path;
 //! EVOVIEW_XCHECK_CARS=a,b limits the cars).
 
+use crate::xckit::{fleet, getf_opt as getf, new_rig, sub1};
 use super::{RigCar, DT};
 use crate::carphys::{Layout, SuspKind};
 use crate::proto::fields;
 use crate::trackdrive::{Controls, Ground};
 use glam::{DMat3, DVec3, Vec3};
 
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
-
-fn getf(d: &[u8], a: usize, b: usize, want: u32) -> Option<f32> {
-    let mut v = None;
-    fields(d, a, b, |f, x| {
-        if f == want {
-            v = Some(x.f32());
-        }
-    });
-    v
-}
-
-fn sub1(d: &[u8], a: usize, b: usize, want: u32) -> Option<(usize, usize)> {
-    let mut out = None;
-    fields(d, a, b, |f, x| {
-        if f == want && out.is_none() {
-            out = x.range();
-        }
-    });
-    out
-}
-
 fn vec3(d: &[u8], r: Option<(usize, usize)>) -> Vec3 {
     r.map_or(Vec3::ZERO, |(a, b)| Vec3::new(getf(d, a, b, 1).unwrap_or(0.0), getf(d, a, b, 2).unwrap_or(0.0), getf(d, a, b, 3).unwrap_or(0.0)))
-}
-
-fn fleet() -> (std::path::PathBuf, Vec<String>) {
-    let pkg = pkg_path();
-    let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
-    let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
-    cars.retain(|c| c.starts_with("ks_") && (only.is_empty() || only.contains(c)));
-    cars.sort();
-    (pkg, cars)
-}
-
-fn new_rig(p: &crate::carphys::Physics) -> RigCar {
-    let (wb, tf, tr) = (p.wheelbase.max(2.0), p.track[0].max(1.2), p.track[1].max(1.2));
-    let r = 0.33;
-    let centres = [Vec3::new(-tf / 2.0, r, wb / 2.0), Vec3::new(tf / 2.0, r, wb / 2.0), Vec3::new(-tr / 2.0, r, -wb / 2.0), Vec3::new(tr / 2.0, r, -wb / 2.0)];
-    RigCar::new(p, centres, 0.5, p.wheel_lock_deg().to_radians(), 0.0, [0.0; 3])
 }
 
 /// The car's raw GeneralCarData / SuspensionsData the game reads here.

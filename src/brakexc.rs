@@ -35,23 +35,8 @@
 //! `cargo test --release brakexc -- --ignored --nocapture` (needs the game's
 //! content.kspkg; EVOVIEW_PKG overrides the path).
 
+use crate::xckit::{lut, pkg_path};
 use crate::evophys::{Abs, BrakeDisc, BrakeHeat, BrakeIn, Brakes, Tc};
-
-/// FUN_142a2b2f0: the game's curve lookup, in f32 (clamped at both ends)
-fn lut(c: &[(f32, f32)], x: f32) -> f32 {
-    if c.is_empty() {
-        return 0.0;
-    }
-    if !(c[0].0 < x) {
-        return c[0].1;
-    }
-    for i in 1..c.len() {
-        if x <= c[i].0 {
-            return ((c[i].1 - c[i - 1].1) * (x - c[i - 1].0)) / (c[i].0 - c[i - 1].0) + c[i - 1].1;
-        }
-    }
-    c[c.len() - 1].1
-}
 
 /// vminss / vmaxss as the decompile writes them: `if 1 <= x {1} else {x}`
 /// then max(that, 0)
@@ -443,10 +428,6 @@ impl GTc {
         }
         self.active = false;
     }
-}
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
 }
 
 #[derive(Default, Clone)]

@@ -45,6 +45,7 @@
 //!
 //! `cargo test --release toe718xc -- --include-ignored --nocapture`
 
+use crate::xckit::{fleet, new_rig};
 use super::{RigCar, STOP_MIN};
 use crate::evophys::{BumpStop, Coilover};
 use glam::{Quat, Vec3};
@@ -84,26 +85,6 @@ fn toe718xc_depths() {
     }
     println!("TOE718XC depths: worst |evoview - game| {worst:e} m");
     assert!(worst < 1e-7);
-}
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
-
-fn fleet() -> (std::path::PathBuf, Vec<String>) {
-    let pkg = pkg_path();
-    let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
-    let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
-    cars.retain(|c| c.starts_with("ks_") && (only.is_empty() || only.contains(c)));
-    cars.sort();
-    (pkg, cars)
-}
-
-fn new_rig(p: &crate::carphys::Physics) -> RigCar {
-    let (wb, tf, tr) = (p.wheelbase.max(2.0), p.track[0].max(1.2), p.track[1].max(1.2));
-    let r = 0.33;
-    let c = [Vec3::new(-tf / 2.0, r, wb / 2.0), Vec3::new(tf / 2.0, r, wb / 2.0), Vec3::new(-tr / 2.0, r, -wb / 2.0), Vec3::new(tr / 2.0, r, -wb / 2.0)];
-    RigCar::new(p, c, 0.5, p.wheel_lock_deg().to_radians(), 0.0, [0.0; 3])
 }
 
 #[test]

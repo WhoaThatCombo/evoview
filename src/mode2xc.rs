@@ -54,13 +54,10 @@
 //!
 //! `cargo test --release mode2xc -- --include-ignored --nocapture`
 
+use crate::xckit::pkg_path;
 use super::squatxc::{d3, game_split};
 use super::{flat_pad, pad_roll, Controls, RigCar, SplitRec, DT};
 use glam::{DMat3, Vec3};
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
 
 /// FWD (Mini, Golf GTI Mk1 strut), RWD (M4 GT3, MX-5 NA), AWD (RS 3)
 fn cars() -> Vec<String> {

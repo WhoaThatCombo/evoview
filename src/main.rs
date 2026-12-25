@@ -70,6 +70,8 @@ mod cluster;
 mod motion;
 mod carcull;
 mod envc;
+#[cfg(test)]
+mod xckit;
 mod dlss;
 mod fsr;
 mod install;

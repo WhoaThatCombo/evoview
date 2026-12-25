@@ -55,6 +55,7 @@
 //! every car (needs the game's content.kspkg; EVOVIEW_PKG overrides the
 //! path; EVOVIEW_XCHECK_CARS=a,b limits the cars).
 
+use crate::xckit::{fleet, new_rig};
 use super::{Controls, KpDef, RackRec, RigCar, DT};
 use crate::proto::fields;
 use crate::trackdrive::Ground;
@@ -107,26 +108,6 @@ const G_LOAD_NORM: bool = false;
 const G_SLEW_ON: bool = false;
 /// the closest-approach helper's epsilon, DAT_146035820
 const G_EPS: f64 = 1e-6;
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
-
-fn fleet() -> (std::path::PathBuf, Vec<String>) {
-    let pkg = pkg_path();
-    let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
-    let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
-    cars.retain(|c| c.starts_with("ks_") && (only.is_empty() || only.contains(c)));
-    cars.sort();
-    (pkg, cars)
-}
-
-fn new_rig(p: &crate::carphys::Physics) -> RigCar {
-    let (wb, tf, tr) = (p.wheelbase.max(2.0), p.track[0].max(1.2), p.track[1].max(1.2));
-    let r = 0.33;
-    let centres = [Vec3::new(-tf / 2.0, r, wb / 2.0), Vec3::new(tf / 2.0, r, wb / 2.0), Vec3::new(-tr / 2.0, r, -wb / 2.0), Vec3::new(tr / 2.0, r, -wb / 2.0)];
-    RigCar::new(p, centres, 0.5, p.wheel_lock_deg().to_radians(), 0.0, [0.0; 3])
-}
 
 // =====================================================================
 // The rack: the game's suspensions

@@ -19,6 +19,7 @@
 //! `cargo test --release sctm_xcheck -- --ignored --nocapture` (needs the
 //! game's content.kspkg; EVOVIEW_PKG overrides the path).
 
+use crate::xckit::pkg_path;
 use crate::proto::fields;
 use crate::sctm::{Input, Sctm};
 
@@ -383,10 +384,6 @@ fn peak_mu(f: &dyn Fn(f32) -> f64, fz: f32) -> (f64, f32) {
         }
     }
     best
-}
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
 }
 
 #[test]

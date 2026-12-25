@@ -1,20 +1,8 @@
 //! Wheel kinematics cross-check (test only): see the module's tests.
 
+pub(super) use crate::xckit::{fleet, new_rig};
 use super::RigCar;
 use crate::carphys::{Layout, SuspKind};
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
-
-pub(super) fn fleet() -> (std::path::PathBuf, Vec<String>) {
-    let pkg = pkg_path();
-    let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
-    let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
-    cars.retain(|c| c.starts_with("ks_") && (only.is_empty() || only.contains(c)));
-    cars.sort();
-    (pkg, cars)
-}
 
 pub(super) fn kind_name(g: &crate::carphys::Geometry) -> String {
     match (g.kind, g.layout.as_deref()) {
@@ -42,13 +30,6 @@ fn suspgeo_inventory() {
         };
         println!("SUSPGEO-INV {car} front {} rear {} steer {} links {links}", kind_name(&p.geo[0]), kind_name(&p.geo[1]), p.geo[0].steer.is_some());
     }
-}
-
-pub(super) fn new_rig(p: &crate::carphys::Physics) -> RigCar {
-    let (wb, tf, tr) = (p.wheelbase.max(2.0), p.track[0].max(1.2), p.track[1].max(1.2));
-    let r = 0.33;
-    let c = [glam::Vec3::new(-tf / 2.0, r, wb / 2.0), glam::Vec3::new(tf / 2.0, r, wb / 2.0), glam::Vec3::new(-tr / 2.0, r, -wb / 2.0), glam::Vec3::new(tr / 2.0, r, -wb / 2.0)];
-    RigCar::new(p, c, 0.5, p.wheel_lock_deg().to_radians(), 0.0, [0.0; 3])
 }
 
 /// The game's wheel pose at travel `y` (m over the design point) and a

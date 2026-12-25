@@ -45,12 +45,9 @@
 //! game's content.kspkg; EVOVIEW_PKG overrides the path;
 //! EVOVIEW_XCHECK_CARS=a,b another set of cars).
 
+use crate::xckit::pkg_path;
 use super::{flat_pad, Controls, RigCar, TyreRec, DT};
 use glam::Vec3;
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
 
 fn cars() -> Vec<String> {
     crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect())

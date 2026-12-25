@@ -39,51 +39,12 @@
 //! game's content.kspkg; EVOVIEW_PKG overrides the path;
 //! EVOVIEW_XCHECK_CARS=a,b limits the cars).
 
+use crate::xckit::{fleet, getf, ground_of, new_rig, sub1};
 use super::{BoxMesh, Controls, FlexBar, RigCar, DT, TORSION_DEG};
 use crate::carphys::{Layout, SuspKind};
 use crate::proto::fields;
 use crate::trackdrive::Ground;
 use glam::{Mat3, Quat, Vec3};
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
-
-fn getf(d: &[u8], a: usize, b: usize, want: u32) -> f32 {
-    let mut v = 0.0;
-    fields(d, a, b, |f, x| {
-        if f == want {
-            v = x.f32();
-        }
-    });
-    v
-}
-
-fn sub1(d: &[u8], a: usize, b: usize, want: u32) -> Option<(usize, usize)> {
-    let mut out = None;
-    fields(d, a, b, |f, x| {
-        if f == want && out.is_none() {
-            out = x.range();
-        }
-    });
-    out
-}
-
-fn fleet() -> (std::path::PathBuf, Vec<String>) {
-    let pkg = pkg_path();
-    let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
-    let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
-    cars.retain(|c| c.starts_with("ks_") && (only.is_empty() || only.contains(c)));
-    cars.sort();
-    (pkg, cars)
-}
-
-fn new_rig(p: &crate::carphys::Physics) -> RigCar {
-    let (wb, tf, tr) = (p.wheelbase.max(2.0), p.track[0].max(1.2), p.track[1].max(1.2));
-    let r = 0.33;
-    let centres = [Vec3::new(-tf / 2.0, r, wb / 2.0), Vec3::new(tf / 2.0, r, wb / 2.0), Vec3::new(-tr / 2.0, r, -wb / 2.0), Vec3::new(tr / 2.0, r, -wb / 2.0)];
-    RigCar::new(p, centres, 0.5, p.wheel_lock_deg().to_radians(), 0.0, [0.0; 3])
-}
 
 /// The car's raw data the game reads here.
 struct Raw {
@@ -255,31 +216,6 @@ fn chassisxc_torsion_build() {
     }
     println!("CHASSISXC torsion build: {n} cars, {} with differences {bad:?}", bad.len());
     assert!(bad.is_empty(), "torsion build differs on {bad:?}");
-}
-
-/// A ground of 0.25 m triangles over 24 x 24 m around the origin at
-/// height f(x, z) (one tagged surface).
-fn ground_of(f: impl Fn(f32, f32) -> f32) -> Ground {
-    let (n, s) = (96usize, 0.25f32);
-    let mut c = crate::track::Collision { surfaces: vec!["xc_asphalt".into()], ..Default::default() };
-    let o = -(n as f32) * s * 0.5;
-    for j in 0..=n {
-        for i in 0..=n {
-            let (x, z) = (o + i as f32 * s, o + j as f32 * s);
-            c.verts.push([x, f(x, z), z]);
-        }
-    }
-    for j in 0..n {
-        for i in 0..n {
-            let a = (j * (n + 1) + i) as u32;
-            let (b, d, e) = (a + 1, a + n as u32 + 1, a + n as u32 + 2);
-            c.tris.push([a, d, b]);
-            c.tris.push([b, d, e]);
-            c.tri_surf.push(0);
-            c.tri_surf.push(0);
-        }
-    }
-    Ground::new(&c, &[])
 }
 
 /// The chassis at rest on synthetic grounds - flat (static), a 4 % bank

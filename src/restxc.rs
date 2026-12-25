@@ -7,54 +7,11 @@
 //! content.kspkg; EVOVIEW_PKG overrides the path; EVOVIEW_XCHECK_CARS=a,b
 //! limits the cars).
 
+use crate::xckit::ground_of;
+pub(super) use crate::xckit::{fleet, new_rig};
 use super::{Controls, RigCar, DT};
 use crate::trackdrive::Ground;
 use glam::Vec3;
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
-
-pub(super) fn fleet() -> (std::path::PathBuf, Vec<String>) {
-    let pkg = pkg_path();
-    let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
-    let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
-    cars.retain(|c| c.starts_with("ks_") && (only.is_empty() || only.contains(c)));
-    cars.sort();
-    (pkg, cars)
-}
-
-pub(super) fn new_rig(p: &crate::carphys::Physics) -> RigCar {
-    let (wb, tf, tr) = (p.wheelbase.max(2.0), p.track[0].max(1.2), p.track[1].max(1.2));
-    let r = 0.33;
-    let centres = [Vec3::new(-tf / 2.0, r, wb / 2.0), Vec3::new(tf / 2.0, r, wb / 2.0), Vec3::new(-tr / 2.0, r, -wb / 2.0), Vec3::new(tr / 2.0, r, -wb / 2.0)];
-    RigCar::new(p, centres, 0.5, p.wheel_lock_deg().to_radians(), 0.0, [0.0; 3])
-}
-
-/// A ground of 0.25 m triangles over 24 x 24 m around the origin at
-/// height f(x, z) (one tagged surface), as chassisxc's.
-fn ground_of(f: impl Fn(f32, f32) -> f32) -> Ground {
-    let (n, s) = (96usize, 0.25f32);
-    let mut c = crate::track::Collision { surfaces: vec!["xc_asphalt".into()], ..Default::default() };
-    let o = -(n as f32) * s * 0.5;
-    for j in 0..=n {
-        for i in 0..=n {
-            let (x, z) = (o + i as f32 * s, o + j as f32 * s);
-            c.verts.push([x, f(x, z), z]);
-        }
-    }
-    for j in 0..n {
-        for i in 0..n {
-            let a = (j * (n + 1) + i) as u32;
-            let (b, d, e) = (a + 1, a + n as u32 + 1, a + n as u32 + 2);
-            c.tris.push([a, d, b]);
-            c.tris.push([b, d, e]);
-            c.tri_surf.push(0);
-            c.tri_surf.push(0);
-        }
-    }
-    Ground::new(&c, &[])
-}
 
 /// the grounds: chassisxc's 4 % bank and 30 mm warp, and a 10 % slope
 /// (nose up)

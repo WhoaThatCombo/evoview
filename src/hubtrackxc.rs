@@ -25,19 +25,10 @@
 //! game's content.kspkg; EVOVIEW_PKG overrides the path,
 //! EVOVIEW_XCHECK_CARS=a,b limits the cars).
 
+use crate::xckit::sub1;
 use super::suspgeo::fleet;
 use crate::proto::{fields, Val};
 use glam::{DVec3, Quat, Vec3};
-
-fn sub1(d: &[u8], a: usize, b: usize, want: u32) -> Option<(usize, usize)> {
-    let mut out = None;
-    fields(d, a, b, |f, x| {
-        if f == want && out.is_none() {
-            out = x.range();
-        }
-    });
-    out
-}
 
 fn getf(d: &[u8], a: usize, b: usize, want: u32) -> Option<f64> {
     let mut v = None;

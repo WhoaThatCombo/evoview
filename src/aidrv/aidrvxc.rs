@@ -41,6 +41,7 @@
 //!
 //! `cargo test --release aidrvxc -- --include-ignored --nocapture`
 
+use crate::xckit::pkg_path;
 use super::*;
 
 fn close(a: f32, b: f64, what: &str) {
@@ -452,10 +453,6 @@ fn aidrvxc_ss_term() {
         let g = game(v, k, l, df, -th, ar, af, lock, kp, kk);
         assert!((ours as f64 + g).abs() <= 1e-4 * g.abs().max(1.0), "ss term: ours {ours} game {g}");
     }
-}
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
 }
 
 #[test]

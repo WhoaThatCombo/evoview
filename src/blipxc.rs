@@ -56,12 +56,9 @@
 //!
 //! `cargo test --release blipxc -- --include-ignored --nocapture`
 
+use crate::xckit::pkg_path;
 use super::{flat_pad, pad_roll, Controls, RigCar, DT};
 use std::f32::consts::TAU;
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
 
 fn cars() -> Vec<String> {
     if let Ok(v) = crate::envc::var("EVOVIEW_XCHECK_CARS") {

@@ -57,52 +57,10 @@
 //! content.kspkg; EVOVIEW_PKG overrides the path; EVOVIEW_XCHECK_CARS=a,b
 //! limits the cars).
 
+use crate::xckit::{fleet, getf, lut, new_rig, subs};
 use super::RigCar;
 use crate::proto::fields;
 use glam::Vec3;
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
-
-/// FUN_142a2b2f0: the game's curve lookup in f32, clamped at both ends
-fn lut(c: &[(f32, f32)], x: f32) -> f32 {
-    if c.is_empty() {
-        return 0.0;
-    }
-    if !(c[0].0 < x) {
-        return c[0].1;
-    }
-    for i in 1..c.len() {
-        if x <= c[i].0 {
-            return ((c[i].1 - c[i - 1].1) * (x - c[i - 1].0)) / (c[i].0 - c[i - 1].0) + c[i - 1].1;
-        }
-    }
-    c[c.len() - 1].1
-}
-
-/// proto3 scalar (absent = 0)
-fn getf(d: &[u8], a: usize, b: usize, want: u32) -> f32 {
-    let mut v = 0.0;
-    fields(d, a, b, |f, x| {
-        if f == want {
-            v = x.f32();
-        }
-    });
-    v
-}
-
-fn subs(d: &[u8], a: usize, b: usize, want: u32) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    fields(d, a, b, |f, x| {
-        if f == want {
-            if let Some(r) = x.range() {
-                out.push(r);
-            }
-        }
-    });
-    out
-}
 
 fn sub1(d: &[u8], a: usize, b: usize, want: u32) -> Option<(usize, usize)> {
     subs(d, a, b, want).first().copied()
@@ -366,13 +324,6 @@ fn heave_rt(h: &crate::evophys::Coilover, wheel: &crate::evophys::Coilover) -> c
     h
 }
 
-fn new_rig(p: &crate::carphys::Physics) -> RigCar {
-    let (wb, tf, tr) = (p.wheelbase.max(2.0), p.track[0].max(1.2), p.track[1].max(1.2));
-    let r = 0.33;
-    let centres = [Vec3::new(-tf / 2.0, r, wb / 2.0), Vec3::new(tf / 2.0, r, wb / 2.0), Vec3::new(-tr / 2.0, r, -wb / 2.0), Vec3::new(tr / 2.0, r, -wb / 2.0)];
-    RigCar::new(p, centres, 0.5, p.wheel_lock_deg().to_radians(), 0.0, [0.0; 3])
-}
-
 struct Car {
     p: crate::carphys::Physics,
     /// FL, RL (evoview keeps one coilover per axle, from the left wheel)
@@ -467,15 +418,6 @@ fn load_car(pkg: &std::path::Path, car: &str) -> Option<Car> {
         }
         Some(Car { p, g, g_right, heave, arb: arbv, flex, lock, ratio, rod, setup_ratio, mass, cg })
     }
-}
-
-fn fleet() -> (std::path::PathBuf, Vec<String>) {
-    let pkg = pkg_path();
-    let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
-    let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
-    cars.retain(|c| c.starts_with("ks_") && (only.is_empty() || only.contains(c)));
-    cars.sort();
-    (pkg, cars)
 }
 
 /// the loader: each parameter evoview runs against the game's

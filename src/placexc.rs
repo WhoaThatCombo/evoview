@@ -8,34 +8,10 @@
 //! path; EVOVIEW_XCHECK_CARS=a,b sets the cars, default the M4 GT3 and the
 //! MX-5 NA).
 
+use crate::xckit::ground_of;
 use super::{ground_frame, Controls, Ground};
 use crate::rigcar::{RigCar, DT};
 use glam::Vec3;
-
-/// A ground of 0.25 m triangles over 24 x 24 m around the origin at
-/// height f(x, z) (one tagged surface), as restxc's.
-fn ground_of(f: impl Fn(f32, f32) -> f32) -> Ground {
-    let (n, s) = (96usize, 0.25f32);
-    let mut c = crate::track::Collision { surfaces: vec!["xc_asphalt".into()], ..Default::default() };
-    let o = -(n as f32) * s * 0.5;
-    for j in 0..=n {
-        for i in 0..=n {
-            let (x, z) = (o + i as f32 * s, o + j as f32 * s);
-            c.verts.push([x, f(x, z), z]);
-        }
-    }
-    for j in 0..n {
-        for i in 0..n {
-            let a = (j * (n + 1) + i) as u32;
-            let (b, d, e) = (a + 1, a + n as u32 + 1, a + n as u32 + 2);
-            c.tris.push([a, d, b]);
-            c.tris.push([b, d, e]);
-            c.tri_surf.push(0);
-            c.tri_surf.push(0);
-        }
-    }
-    Ground::new(&c, &[])
-}
 
 /// tan 13 deg: the Eifel hillside that launched the car
 const G13: f32 = 0.2309;

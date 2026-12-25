@@ -45,13 +45,10 @@
 //!      the solver's noise) and with neither the asymmetry nor the
 //!      reaction the car must run straight.
 
+use crate::xckit::pkg_path;
 use super::{flat_pad, Controls, RigCar, DT};
 use crate::carphys::{Layout, Physics, SuspKind};
 use glam::{DQuat, DVec3, Vec3};
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
 
 /// the five cars with a live rear axle (AxleSuspensionData; none has one in
 /// front)

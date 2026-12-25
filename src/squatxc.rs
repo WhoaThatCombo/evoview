@@ -56,12 +56,9 @@
 //!
 //! `cargo test --release squatxc -- --include-ignored --nocapture`
 
+use crate::xckit::{fleet, pkg_path};
 use super::{flat_pad, hub_moment_split, pad_roll, Controls, RigCar, SplitRec, DT};
 use glam::{DMat3, DVec3, Mat3, Vec3};
-
-fn pkg_path() -> std::path::PathBuf {
-    crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
-}
 
 fn cars() -> Vec<String> {
     crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect())
@@ -296,15 +293,6 @@ fn squatxc_rig() {
     assert!(bad.is_empty(), "the rig's split differs from the game's: {bad:?}");
 }
 
-fn fleet_all() -> (std::path::PathBuf, Vec<String>) {
-    let pkg = pkg_path();
-    let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
-    let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
-    cars.retain(|c| c.starts_with("ks_") && (only.is_empty() || only.contains(c)));
-    cars.sort();
-    (pkg, cars)
-}
-
 /// the first message `want` under d[a..b]
 fn msg(d: &[u8], a: usize, b: usize, want: u32) -> Option<(usize, usize)> {
     let mut out = None;
@@ -358,7 +346,7 @@ pub(super) fn top_point(geo: &[u8]) -> Option<(u32, DVec3)> {
 #[test]
 #[ignore]
 fn squatxc_caster() {
-    let (pkg, cars) = fleet_all();
+    let (pkg, cars) = fleet();
     let on = crate::carphys::setup_caster_on();
     let (mut n, mut moved, mut worst) = (0, 0, 0.0f64);
     let mut bad = Vec::new();
