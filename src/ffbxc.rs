@@ -525,8 +525,7 @@ impl Gap {
 }
 
 /// Every car's front tyre evaluations over the three runs, evoview's rack
-/// contribution against the game's from the same recorded state; then the
-/// same with the old axis / normal (EVOVIEW_FFB_AXIS_OLD / _NRAW_OLD).
+/// contribution against the game's from the same recorded state.
 #[test]
 #[ignore]
 fn ffbxc_rack() {
@@ -551,26 +550,16 @@ fn ffbxc_rack() {
         };
         // FR (ours 0) as the data, FL (ours 1) mirrored
         let gsk = [gs.clone(), gs.mirrored()];
-        let mut runs_by = Vec::new();
-        for old in [false, true] {
-            let mut rc = new_rig(&p);
-            rc.ffb_axis_old = old;
-            rc.ffb_nraw_old = old;
-            runs_by.push(drive_runs(&mut rc, &pad, &bumpy));
-        }
-        let links = runs_by[0][0].1.first().map_or(false, |r| r.links);
-        for (ri, (run, recs)) in runs_by[0].iter().enumerate() {
+        let runs = drive_runs(&mut new_rig(&p), &pad, &bumpy);
+        let links = runs[0].1.first().map_or(false, |r| r.links);
+        for (run, recs) in &runs {
             let mut g = Gap::default();
             for r in recs {
                 g.add(game_contrib(&gsk[r.k], r), r.contrib as f64, axis_gap(&gsk[r.k], r));
             }
-            let mut b = Gap::default();
-            for r in &runs_by[1][ri].1 {
-                b.add(game_contrib(&gsk[r.k], r), r.contrib as f64, axis_gap(&gsk[r.k], r));
-            }
-            println!("FFBXC {car} | {} | {} | {run} | {} | {:.3} ({:.3}) | {:.0} | {:.4} / {:.3}{} || {:.2}, {:.3}, {:.2}",
+            println!("FFBXC {car} | {} | {} | {run} | {} | {:.3} ({:.3}) | {:.0} | {:.4} / {:.3}{}",
                 gsk[0].name(), links, g.n, g.max, g.rms(), g.scale, g.ang, g.off,
-                if g.no_axis > 0 { format!(" ({} bare Mz)", g.no_axis) } else { String::new() }, b.max, b.ang, b.off);
+                if g.no_axis > 0 { format!(" ({} bare Mz)", g.no_axis) } else { String::new() });
             // f32 world-frame products: allow 0.05 % of the rack's size + 0.5 N m
             if g.max > 0.5 + 5e-4 * g.scale {
                 fails.push(format!("{car} {run}: {:.2} N m of {:.0}", g.max, g.scale));
@@ -945,7 +934,7 @@ struct Step {
 /// evoview's chain over the same steps: ffb::Ffb (+ the effects, the stop
 /// and the device as render.rs / wheel.rs run them); per step the device
 /// magnitude and damper, both ways, and the force before the device.
-fn run_chain(s: &GSet, enh: crate::ffb::Enhance, lock: f32, steps: &[Step], old: bool) -> Vec<((i32, f32), (i32, f32))> {
+fn run_chain(s: &GSet, enh: crate::ffb::Enhance, lock: f32, steps: &[Step]) -> Vec<((i32, f32), (i32, f32))> {
     let set = crate::ffb::Settings {
         gain: s.gain,
         smooth: s.k,
@@ -955,7 +944,6 @@ fn run_chain(s: &GSet, enh: crate::ffb::Enhance, lock: f32, steps: &[Step], old:
         fade_kmh: s.fade_kmh,
         fade_floor: s.fade_floor,
         enh,
-        stop_old: old,
         ..Default::default()
     };
     let mut gst = GFfb::default();
@@ -975,7 +963,7 @@ fn run_chain(s: &GSet, enh: crate::ffb::Enhance, lock: f32, steps: &[Step], old:
         let (f, d) = g_update_ffb(&mut gst, s, i);
         let game = g_set_ff(s, f, d, off);
         // evoview: the flat spots come off the rack in rigcar
-        let flat = super::flat_spot_rack(&mut phase, [i.w[0] as f32, i.w[1] as f32], i.flat[0].max(i.flat[1]) as f32, i.blister.iter().fold(0.0f64, |a, b| a.max(*b)) as f32, s.vib, [i.load[0] as f32, i.load[1] as f32], DT, old);
+        let flat = super::flat_spot_rack(&mut phase, [i.w[0] as f32, i.w[1] as f32], i.flat[0].max(i.flat[1]) as f32, i.blister.iter().fold(0.0f64, |a, b| a.max(*b)) as f32, s.vib, [i.load[0] as f32, i.load[1] as f32], DT);
         let tyres = st.fx.tyres.map(|(l, sf, nd)| (l as f32, sf.unwrap_or((0.0, 0.0)), nd as f32));
         efx.step(&crate::ffb::FxIn::from_tyres(st.fx.speed, st.fx.up_g as f32, st.fx.abs, &tyres), DT);
         ev.fx = efx.offset(&set);
@@ -1085,7 +1073,7 @@ fn ffbxc_chain() {
     let lock = 0.3f32;
     let mut bad = Vec::new();
     for (name, s, e, steps) in scenarios() {
-        let rows = run_chain(&s, e, lock, &steps, false);
+        let rows = run_chain(&s, e, lock, &steps);
         let mut worst = (0i32, 0usize, 0.0f32);
         for (k, ((gm, gd), (em, ed))) in rows.iter().enumerate() {
             let dm = (gm - em).abs();
@@ -1095,9 +1083,7 @@ fn ffbxc_chain() {
             }
             worst.2 = worst.2.max((gd - ed).abs());
         }
-        let old = run_chain(&s, e, lock, &steps, true);
-        let ow = rows.iter().zip(&old).map(|((g, _), (_, (o, _)))| (g.0 - o).abs()).max().unwrap_or(0);
-        println!("FFBXC chain {name}: max |device| diff {} (step {}), damper {:.2e}; with the old switches {}", worst.0, worst.1, worst.2, ow);
+        println!("FFBXC chain {name}: max |device| diff {} (step {}), damper {:.2e}", worst.0, worst.1, worst.2);
         if worst.0 > 1 || worst.2 > 1e-6 {
             let k = worst.1;
             bad.push(format!("{name}: step {k} game {:?} evoview {:?}", rows[k].0, rows[k].1));
@@ -1126,7 +1112,7 @@ fn ffbxc_stop() {
 
 /// The rack (N m) and the device (DirectInput / 10000 at gain 1, the
 /// game's chain) held on a 50 m circle at 60 km/h (0.57 g), the last 3 s of
-/// 12; before = EVOVIEW_FFB_AXIS_OLD / _NRAW_OLD / _FLAT_OLD.
+/// 12.
 #[test]
 #[ignore]
 fn ffbxc_circle() {
@@ -1141,9 +1127,9 @@ fn ffbxc_circle() {
             "road"
         }
     };
-    // (class, front, rack before, after, device before, after)
-    let mut rows: Vec<(&str, String, f32, f32, f32, f32)> = Vec::new();
-    println!("FFBXC circle: car | class | front | ffMult | lat g | rack N m before -> after | device before -> after");
+    // (class, front, rack, device)
+    let mut rows: Vec<(&str, String, f32, f32)> = Vec::new();
+    println!("FFBXC circle: car | class | front | ffMult | lat g | rack N m | device");
     for car in &cars {
         let Ok(mut vfs) = crate::load::package_vfs(&pkg, car, None) else { continue };
         let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
@@ -1153,12 +1139,8 @@ fn ffbxc_circle() {
             KpDef::StrutMl { .. } => "strut-ML".into(),
             KpDef::MlNew { .. } => "ML-new".into(),
         });
-        let mut res = [(0.0f32, 0.0f32, 0.0f32); 2];
-        for (j, old) in [true, false].into_iter().enumerate() {
+        let res = {
             let mut rc = new_rig(&p);
-            rc.ffb_axis_old = old;
-            rc.ffb_nraw_old = old;
-            rc.ffb_flat_old = old;
             let set = crate::ffb::Settings::default();
             let mut ffb = crate::ffb::Ffb::default();
             let mut acc = 0.0;
@@ -1178,7 +1160,7 @@ fn ffbxc_circle() {
                 st = (st + 4.0 * (1.0 / r0 - rc.w.dot(rc.up()) / v) * DT).clamp(-rc.max_steer, rc.max_steer);
                 let c = Controls { throttle: (err * 0.5).clamp(0.0, 1.0), brake: (-err * 0.3).clamp(0.0, 1.0), steer: st / rc.max_steer.max(1e-3), analog: true, ..Default::default() };
                 rc.step(&c, DT, &pad, &mut acc);
-                let mut inp = rc.ffb_in(&set);
+                let mut inp = rc.ffb_in();
                 inp.rack = rc.mz_mean();
                 let o = ffb.step(&set, &inp, DT);
                 if i as f32 * DT >= 9.0 {
@@ -1189,10 +1171,10 @@ fn ffbxc_circle() {
                 }
             }
             let k = k.max(1) as f64;
-            res[j] = ((sr / k) as f32, (sd / k) as f32, (sg / k) as f32);
-        }
-        println!("FFBXC {car} | {} | {front} | {:.2} | {:.2} | {:+.0} -> {:+.0} | {:+.3} -> {:+.3}", class(car), p.ff_mult, res[1].2, res[0].0, res[1].0, res[0].1, res[1].1);
-        rows.push((class(car), front, res[0].0, res[1].0, res[0].1, res[1].1));
+            ((sr / k) as f32, (sd / k) as f32, (sg / k) as f32)
+        };
+        println!("FFBXC {car} | {} | {front} | {:.2} | {:.2} | {:+.0} | {:+.3}", class(car), p.ff_mult, res.2, res.0, res.1);
+        rows.push((class(car), front, res.0, res.1));
     }
     for cl in ["race", "road", "open-wheel"] {
         for fr in ["DW", "strut", "strut-ML", "ML-new", "other"] {
@@ -1200,14 +1182,13 @@ fn ffbxc_circle() {
             if sel.is_empty() {
                 continue;
             }
-            let med = |f: &dyn Fn(&&(&str, String, f32, f32, f32, f32)) -> f32| {
+            let med = |f: &dyn Fn(&&(&str, String, f32, f32)) -> f32| {
                 let mut v: Vec<f32> = sel.iter().map(f).collect();
                 v.sort_by(|x, y| x.partial_cmp(y).unwrap());
                 v[v.len() / 2]
             };
-            let dmax = sel.iter().map(|r| ((r.3 - r.2) / r.2.abs().max(1.0)).abs()).fold(0.0f32, f32::max);
-            println!("FFBXC class {cl} / {fr}: {} cars, rack median {:+.0} -> {:+.0} N m, device median {:+.3} -> {:+.3}, largest rack change {:.1} %",
-                sel.len(), med(&|r| r.2), med(&|r| r.3), med(&|r| r.4), med(&|r| r.5), dmax * 100.0);
+            println!("FFBXC class {cl} / {fr}: {} cars, rack median {:+.0} N m, device median {:+.3}",
+                sel.len(), med(&|r| r.2), med(&|r| r.3));
         }
     }
 }

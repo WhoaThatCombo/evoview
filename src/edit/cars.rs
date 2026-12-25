@@ -108,11 +108,6 @@ impl Editor {
         }
     }
 
-    /// For a script: how many cars the search finds; None while they are asked for.
-    pub fn cars_found(&self, q: &str) -> Option<usize> {
-        (self.cars.asked.is_none() && !self.cars.list.is_empty()).then(|| found(&self.cars.list, q).len())
-    }
-
     pub fn cars_box(&mut self, g: &mut Gui) {
         let s = g.s;
         let r = [(g.w - 480.0 * s) * 0.5, g.hh * 0.12, 480.0 * s, g.hh * 0.74];

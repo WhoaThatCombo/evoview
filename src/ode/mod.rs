@@ -5,6 +5,9 @@
 //! The port follows ODE's code expression by expression so the results
 //! match the C library bit for bit; tools/ode_oracle checks that against
 //! the real 0.15.2 built from source.
+//!
+//! The port is of the library, not of what evoview calls: the joints, shapes
+//! and spaces nothing asks for yet are here and tested as well.
 #![allow(dead_code)]
 
 pub mod api;
@@ -19,9 +22,5 @@ pub mod world;
 #[cfg(test)]
 mod oracle;
 
-#[allow(unused_imports)]
-pub use joints::{Contact, Feedback, JointType};
-#[allow(unused_imports)]
-pub use math::{Mass, Real, M3, V3};
-#[allow(unused_imports)]
+pub use math::Mass;
 pub use world::{BodyId, GroupId, JointId, World};

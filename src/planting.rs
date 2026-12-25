@@ -496,14 +496,12 @@ pub struct Planting {
     last: Option<Vec3>,
     /// the first plants have been handed out
     begun: bool,
-    pub species: usize,
 }
 
 impl Planting {
     pub fn new(plan: Arc<Plan>, ground: Arc<crate::terrain::Source>) -> Planting {
         let (ask, asked) = std::sync::mpsc::channel::<Vec3>();
         let (tell, news) = std::sync::mpsc::channel();
-        let species = plan.species.len();
         std::thread::Builder::new().name("planting".into()).spawn(move || {
             // the game's GrassDensity: Low 0.05, Medium 0.1, High 0.2, Ultra 0.4
             let grass = crate::envc::var("EVOVIEW_PLANT_GRASS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1);
@@ -523,7 +521,7 @@ impl Planting {
                 }
             }
         }).expect("planting thread");
-        Planting { ask, news, last: None, begun: false, species }
+        Planting { ask, news, last: None, begun: false }
     }
 
     /// Begin where the camera will be, while the rest of the scene is still

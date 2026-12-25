@@ -16,11 +16,9 @@
 //! Points come in the CG frame (x left, y up, z forward); the data is for
 //! the right-hand (-x) wheel, mirrored on x for the left (carphys keeps x
 //! inboard-positive, the game negates x when the hub sits at +x).
-//!
 //! The rear may also be one of the layouts below, built as the game builds
-//! them (20260907; the 20261209 builds match, joint ctors one vtable slot
-//! on), when the front is a double wishbone (EVOVIEW_REAR_LAYOUT_OLD=1:
-//! those cars take the explicit integrator as before):
+//! them (20260907; the 20261209 builds match, joint ctors one vtable slot on),
+//! when the front is a double wishbone:
 //!
 //! - trailing arm (SuspensionTrailingArm ctor 0x142428b90, joints
 //!   0x142429b60; 20261209 0x1426b90e0 / 0x1426b9ef0): an arm body
@@ -176,14 +174,10 @@ pub struct Kin {
     pub travel: f32,
     pub rate: f32,
     /// the spring's line (top on the chassis, bottom on the hub side), its
-    /// unit axis bottom -> top, and the share of the bottom force the hub
-    /// takes at `bottom` (the rest goes into the arm's body pivot `pivot`;
-    /// 1 unless EVOVIEW_COIL_SHARE_OLD=1)
+    /// unit axis bottom -> top
     pub top: Vec3,
     pub bottom: Vec3,
     pub axis: Vec3,
-    pub hub_share: f32,
-    pub pivot: Vec3,
     /// spring force per unit of the rig's (wheel-rate) force
     pub per_wheel: f32,
     /// steering axis: lower ball (world) and unit direction up it
@@ -233,19 +227,10 @@ struct Torsion {
     c: f64,
     /// the main (front) body's share of the chassis mass
     share: f32,
-    /// the second body's mass and inertia: (1 - share) of the chassis
-    /// alone - the fuel is a body welded to the main one (Sept
-    /// 0x14221e010: car+0x370 fixed to car+0x360), so the main body takes
-    /// it and its burn (EVOVIEW_TORSION_SPLIT_OLD=1: the share of
-    /// everything, fuel in, as before - then None)
+    /// the second body's mass and inertia: (1 - share) of the chassis alone -
+    /// the fuel is a body welded to the main one (Sept 0x14221e010: car+0x370
+    /// fixed to car+0x360), so the main body takes it and its burn
     rear_mass: Option<(f32, Vec3)>,
-}
-
-/// EVOVIEW_TORSION_SPLIT_OLD=1: the two chassis bodies' split as before -
-/// the share from the design points against the centre of mass with the
-/// fuel and corner bodies in, and that share of the fuel on the main body
-pub fn torsion_split_old() -> bool {
-    crate::envc::var_os("EVOVIEW_TORSION_SPLIT_OLD").is_some()
 }
 
 /// EVOVIEW_RODS_ALL: which of the layouts the rods rig did not build
@@ -340,41 +325,9 @@ pub struct Links {
 }
 
 impl Links {
-    /// EVOVIEW_COIL_SHARE_OLD=1: the wishbone coilover's bottom force split
-    /// as a lever - its fraction t on the hub at the lower ball joint, the
-    /// rest into the chassis at the arm's body pivot - as before. The game
-    /// (SuspensionWishboneCoil slot 0xe0, 20260907 FUN_142433150, 20261209
-    /// FUN_1426c3a70) pushes (spring + damping) x the unit line on the
-    /// chassis at the top mount (body vt+0x150 / Dec +0x178,
-    /// dBodyAddForceAtPos) and all of it, negated, on the hub body at the
-    /// virtual-arm point itself (slot 0x20, FUN_142433440 / FUN_1426c3b60:
-    /// the hub's addForceAtPos at susp+0x38 / Dec +0x48, the point
-    /// FUN_142432410 puts at fraction t along the arm and d off it). The
-    /// lever split lost the d x F couple whenever the mount sits off the
-    /// arm's line (the 296 GT3: a pitch couple that stood the car 50 / 50
-    /// on its wheels instead of its data's 45 / 55).
-    pub fn coil_share_old() -> bool {
-        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *V.get_or_init(|| crate::envc::var("EVOVIEW_COIL_SHARE_OLD").is_ok_and(|v| v != "0"))
-    }
-
-    pub fn arb_coil_old() -> bool {
-        crate::envc::is_set!("EVOVIEW_ARB_COIL_OLD")
-    }
-
-    /// EVOVIEW_ARB_AXIS_OLD=1: the bar on a coilover or strut corner pushes
-    /// along the spring's line, as before. Default: along the up axis of
-    /// the body the corner hangs on, as the game's bar step does (20261209
-    /// FUN_142697a20, 20260907 FUN_142406040: the body's matrix from vt+0x68,
-    /// its y column, normalised)
-    pub fn arb_axis_old() -> bool {
-        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *V.get_or_init(|| crate::envc::var_os("EVOVIEW_ARB_AXIS_OLD").is_some())
-    }
-
     /// The line the anti-roll bar pushes a hub along (unit, world)
     pub fn arb_dir(kn: &Kin) -> Vec3 {
-        if Self::arb_axis_old() { kn.axis } else { kn.up }
+        kn.up
     }
 
     pub fn enabled() -> bool {
@@ -411,7 +364,7 @@ impl Links {
     }
 
     /// None unless the front is a double wishbone with tie rods and the
-    /// rear one too, or (unless EVOVIEW_REAR_LAYOUT_OLD=1) a trailing arm,
+    /// rear one too, or a trailing arm,
     /// an old multilink or an axle with their points.
     #[allow(clippy::too_many_arguments)]
     /// `origin`: the game's chassis origin (the chassis' own centre of
@@ -419,16 +372,15 @@ impl Links {
     /// the fuel's mass and the chassis box's own inertia (for the two
     /// bodies' split).
     ///
-    /// `tank`: Some(GeneralCarData tankPosition) makes the fuel a body of
-    /// its own, as the game's builder does (20260907 0x14221e010: car+0x370,
-    /// a 0.5 m box, fixed to the main chassis body car+0x360 with a joint
-    /// at car+0x380; 20261209 car+0x358 on +0x348): `cg_local` is then the
-    /// chassis origin (the chassis bodies' own centre, no fuel in them),
-    /// the fuel body sits at origin + tank, `m_fuel` on it, and the chassis
-    /// bodies carry `mass` less the fuel on the box's inertia `i_box`. Its
-    /// mass follows the tank once a second (set_fuel). None: the fuel
-    /// folded into the main body, `inertia` its parallel-axis sum (the
-    /// load-time tank, EVOVIEW_FUEL_TANK_OLD=1).
+    /// `tank`: Some(GeneralCarData tankPosition) makes the fuel a body of its
+    /// own, as the game's builder does (20260907 0x14221e010: car+0x370, a 0.5
+    /// m box, fixed to the main chassis body car+0x360 with a joint at
+    /// car+0x380; 20261209 car+0x358 on +0x348): `cg_local` is then the
+    /// chassis origin (the chassis bodies' own centre, no fuel in them), the
+    /// fuel body sits at origin + tank, `m_fuel` on it, and the chassis bodies
+    /// carry `mass` less the fuel on the box's inertia `i_box`. Its mass
+    /// follows the tank once a second (set_fuel). None: the fuel folded into
+    /// the main body, `inertia` its parallel-axis sum (the load-time tank).
     pub fn new(mass: f32, inertia: Vec3, m_unsprung: [f32; 2], geo: [&Geometry; 2], anchor: &[Vec3; 4], cg_local: Vec3, x_static: [f32; 4], mr: [f32; 2], radius: [f32; 2], torsion: (f32, f32), origin: Vec3, m_fuel: f32, i_box: Vec3, tank: Option<Vec3>) -> Option<Links> {
         if !Self::layouts_ok(geo) {
             return None;
@@ -442,7 +394,7 @@ impl Links {
             // the game's (FUN_14223b220, Dec FUN_14247ebd0): suspension 0's
             // and 2's design points (susp vt+0x60, f32), which hang from
             // the chassis origin
-            let o = if torsion_split_old() { cg_local } else { cg_local + origin };
+            let o = cg_local + origin;
             let (zf, zr) = ((anchor[0] - o).z, (anchor[2] - o).z);
             let r = -zr / zf;
             let share = if r.is_finite() && r > 0.0 { r / (r + 1.0) } else { 0.5 };
@@ -453,7 +405,7 @@ impl Links {
                 // the chassis origin (no fuel in it), `origin` from ours
                 let j = w.joint_create_hinge(None);
                 w.joint_attach(j, Some(body), Some(rear));
-                let h = if torsion_split_old() { [0.0; 3] } else { d3(origin) };
+                let h = d3(origin);
                 w.joint_set_hinge_anchor(j, h[0], h[1], h[2]);
                 w.joint_set_hinge_axis(j, 0.0, 0.0, 1.0);
                 j
@@ -718,12 +670,11 @@ impl Links {
                 None => Spring::Wheel,
                 Some((top, bot)) => arm_spring(pt(top), 0.5 * (pt(l0) + pt(l1)), pt(lb), mir(lb), pt(bot)),
             };
-            // the anti-roll bar (FUN_142406040, Dec FUN_142697a20) pushes
-            // k x the wheel centres' height difference on each hub at its
-            // centre along the chassis' up, the chassis at the same point -
-            // the coilover corners too (EVOVIEW_ARB_COIL_OLD=1: k x the
-            // coilover travel difference on the spring's line)
-            let arb_wheel = matches!(spring, Spring::Arm { .. }) && !Links::arb_coil_old();
+            // the anti-roll bar (FUN_142406040, Dec FUN_142697a20) pushes k x
+            // the wheel centres' height difference on each hub at its centre
+            // along the chassis' up, the chassis at the same point - the
+            // coilover corners too
+            let arb_wheel = matches!(spring, Spring::Arm { .. });
             Link { hub, off: Vec3::ZERO, tie: Some(tie), href, tie_body: p6, rack_per_rad, ball_up: mir(ub), ball_low: mir(lb), spring, x_static: x_static[k], mr: mr[k / 2].max(1e-3), toe_x: 0.0, tie_side: if t1.z < 0.0 { -1.0 } else { 1.0 }, yaw: None, arb_wheel, kp_top: None, kp_balls: [None; 2] }
         });
         // the chassis weighs the car less the hubs (rigcar); the arms hang
@@ -732,7 +683,7 @@ impl Links {
         // without the arms, which are bodies of their own here); fixed
         // from now on - the burn goes on the main body with the fuel
         let mut torsion = torsion;
-        if let Some(t) = torsion.as_mut().filter(|_| !torsion_split_old()) {
+        if let Some(t) = torsion.as_mut() {
             let s = 1.0 - t.share;
             t.rear_mass = Some(((mass - arm_mass - m_fuel).max(1.0) * s, i_box * s));
         }
@@ -932,6 +883,7 @@ impl Links {
         out
     }
 
+    #[cfg(test)]
     pub fn bodies_test(&self) -> Vec<(String, f64, glam::DVec3, glam::DMat3)> {
         let one = |name: String, b: BodyId| {
             let bb = &self.w.bodies[b];
@@ -965,6 +917,7 @@ impl Links {
     }
 
     /// The two chassis bodies' (mass, principal inertia): [main, second].
+    #[cfg(test)]
     pub fn torsion_bodies(&self) -> Option<[(f32, Vec3); 2]> {
         let t = self.torsion.as_ref()?;
         let mi = |b: BodyId| {
@@ -1089,6 +1042,7 @@ impl Links {
     /// bodies' states and ODE's random seed put back after: the change it
     /// makes in the hub's velocity at `at` and its spin, each against the
     /// chassis (the same step without `f` subtracted)
+    #[cfg(test)]
     pub fn leak_test(&mut self, k: usize, at: Vec3, f: Vec3, dt: f32, iters: u32) -> (Vec3, Vec3) {
         let saved = self.w.bodies.clone();
         let seed = crate::ode::math::rand_get_seed();
@@ -1207,6 +1161,7 @@ impl Links {
     }
 
     /// (tests) the pose of the chassis body corner k hangs on
+    #[cfg(test)]
     pub fn corner_body_pose(&self, k: usize) -> (Vec3, Quat) {
         let (p, q, _, _) = self.get(self.chassis(k));
         (p, q)
@@ -1288,8 +1243,6 @@ impl Links {
                 top: href,
                 bottom: hp,
                 axis: up,
-                hub_share: 1.0,
-                pivot: href,
                 per_wheel: 1.0,
                 kp: (kb, kd),
                 wheel_x: l.x_static + (hp - href).dot(up),
@@ -1320,14 +1273,15 @@ impl Links {
                     kn.rate = (vbot - vt).dot(ax) / l.mr;
                     kn.top = tw;
                     kn.axis = ax;
-                    kn.pivot = aw;
-                    if Links::coil_share_old() {
-                        kn.bottom = bw;
-                        kn.hub_share = t;
-                    } else {
-                        // the whole force on the hub body at the arm point
-                        kn.bottom = bot;
-                    }
+                    // the whole force on the hub body at the virtual-arm
+                    // point itself, as the game puts it (SuspensionWishboneCoil
+                    // slot 0xe0, 20260907 FUN_142433150, 20261209
+                    // FUN_1426c3a70; the point FUN_142432410 puts at fraction
+                    // t along the arm and d off it). Splitting it as a lever
+                    // between the ball and the arm's pivot lost the d x F
+                    // couple (the 296 GT3 stood 50 / 50 on its wheels instead
+                    // of its data's 45 / 55)
+                    kn.bottom = bot;
                     kn.per_wheel = 1.0 / l.mr;
                 }
                 Spring::Hub { top, bot, rest } => {
@@ -1342,7 +1296,6 @@ impl Links {
                     kn.top = tw;
                     kn.bottom = bw;
                     kn.axis = ax;
-                    kn.pivot = tw;
                     kn.per_wheel = 1.0 / l.mr;
                 }
                 Spring::Axle { at, base } => {
@@ -1352,7 +1305,6 @@ impl Links {
                     kn.rate = (pv(aw, bp, bv, hw) - pv(bw, cg, v, w)).dot(up);
                     kn.top = bw;
                     kn.bottom = aw;
-                    kn.pivot = bw;
                 }
             }
             kn

@@ -63,10 +63,6 @@ impl Link {
         read(&r)
     }
 
-    pub fn state(&self) -> Result<Answer, String> {
-        self.ask("state", None, 5)
-    }
-
     /// (the answer may take as long as copying a track does)
     pub fn built(&self, id: &str, name: &str, project: &std::path::Path, dir: &std::path::Path) -> Result<Answer, String> {
         self.ask("built", Some(json!({"id": id, "name": name, "project": project.display().to_string(), "dir": dir.display().to_string()})), 120)
@@ -182,7 +178,7 @@ mod tests {
         let a = k.built("m1", "My map", std::path::Path::new("p"), std::path::Path::new("d")).unwrap();
         assert!(a.game && a.message == "In the game");
         assert_eq!(k.drive("m1").unwrap_err(), "Full");
-        assert!(k.state().unwrap_err().contains("older"));
+        assert!(k.ask("state", None, 5).unwrap_err().contains("older"));
         let s = j.join().unwrap();
         assert!(s[0].starts_with("POST /maps/t0k/built HTTP/1.1\r\n") && s[0].contains("\"id\":\"m1\"") && s[1].starts_with("POST /maps/t0k/drive") && s[2].starts_with("GET /maps/t0k/state"));
         for n in 0..60 {

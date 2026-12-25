@@ -17,7 +17,6 @@ use crate::fxstate::FxState;
 use crate::material::Materials;
 use crate::particles::{Instance, Sim};
 use crate::render::{GpuMesh, Pipelines};
-use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
 pub const GLOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -617,10 +616,6 @@ impl FxGpu {
             batches: Vec::new(), all: Vec::new(), order: Vec::new(), sim: Sim::default(), dash_gpu,
             dash, dash_t: 1e9, dash_next: 0,
         }
-    }
-
-    pub fn dash_pages(&self) -> usize {
-        self.dash.len()
     }
 
     // ------------------------------------------------------------ update --

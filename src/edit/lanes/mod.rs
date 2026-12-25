@@ -136,19 +136,16 @@ impl Ids {
 #[derive(Clone, Debug)]
 pub struct Entity {
     pub name: String,
-    pub kinds: Vec<String>,
     pub position: [f32; 3],
     pub rotation: [f32; 3],
     pub scale: [f32; 3],
     pub bounds: Option<([f32; 2], [f32; 2])>,
-    pub active_distance: f32,
-    pub distance_override: Option<f32>,
     pub actor: (u32, Msg),
 }
 
 impl Entity {
-    pub fn new(name: &str, kind: &str, field: u32, data: Msg) -> Entity {
-        Entity { name: name.into(), kinds: vec![kind.into()], position: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3], bounds: None, active_distance: 0.0, distance_override: None, actor: (field, data) }
+    pub fn new(name: &str, _kind: &str, field: u32, data: Msg) -> Entity {
+        Entity { name: name.into(), position: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3], bounds: None, actor: (field, data) }
     }
 
     fn encode(&self, id: u64) -> Msg {

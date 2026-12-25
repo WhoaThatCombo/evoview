@@ -14,7 +14,7 @@ use glam::{Mat4, Vec3};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
@@ -635,7 +635,7 @@ impl Editor {
             // a long road: on a thread, the view is a frame or two behind it
             if self.ahead.is_none() {
                 let (mut world, mut things, s) = (self.c.world.clone(), self.things.clone(), self.c.s.clone());
-                let lib = library::Library { assets: self.c.lib.assets.clone(), from: String::new() };
+                let lib = library::Library { assets: self.c.lib.assets.clone() };
                 self.ahead = Some((world.rev, std::thread::spawn(move || {
                     let was = world.ground.clone();
                     world.sync(&s);
@@ -1302,7 +1302,7 @@ impl Editor {
         let (rev, w, objs, base, defs) = (self.solid_rev, self.c.world.clone(), self.c.s.objects.clone(), self.base.clone(), self.defs.clone());
         let (things, ch) = (self.scenery.clone(), self.scenery_now.clone());
         // (the library is not cloned: its shapes are)
-        let lib = library::Library { assets: self.c.lib.assets.clone(), from: String::new() };
+        let lib = library::Library { assets: self.c.lib.assets.clone() };
         self.ground = std::thread::Builder::new().name("edit ground".into()).spawn(move || {
             let t = std::time::Instant::now();
             let base = base.map(|b| if ch.list.is_empty() && ch.areas.is_empty() { b } else { things.solid(&b, &ch) });

@@ -470,7 +470,6 @@ fn decode(t: &crate::load::Tex) -> Option<(u32, u32, Vec<u32>)> {
 /// (opaque, cutout, alpha) copied out before the glass draws, at the
 /// render size, top-left in a texture as large as the screen.
 pub struct SceneCopy {
-    pub tex: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub size: (u32, u32),
     pipe: wgpu::RenderPipeline,
@@ -528,7 +527,7 @@ impl SceneCopy {
             multiview: None,
             cache: None,
         });
-        SceneCopy { tex, view, size: (w.max(1), h.max(1)), pipe, bgl }
+        SceneCopy { view, size: (w.max(1), h.max(1)), pipe, bgl }
     }
 
     /// Copy `src` (the scene target, `w` x `h`) into the top-left.

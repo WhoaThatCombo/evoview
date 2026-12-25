@@ -425,8 +425,6 @@ pub struct Dlss {
         params: *mut ffi::Param,
         feature: Option<Feature>,
         raw_device: ash::vk::Device,
-    /// for vkDeviceWaitIdle in Drop (no wgpu::Device to poll there)
-    ash_dev: ash::Device,
     /// the feature-path list handed to Init: kept for NGX's life rather
     /// than freed when `new` returned (a deferred DLL load would read it)
     _paths: (Vec<Vec<u16>>, Vec<*const u16>, Vec<u16>),
@@ -472,10 +470,9 @@ impl Dlss {
             let handles = device.as_hal::<Vulkan, _, _>(|d| d.map(|d| {
                 let inst = d.shared_instance();
                 (inst.raw_instance().handle(), d.raw_physical_device(), d.raw_device().handle(),
-                 inst.entry().static_fn().get_instance_proc_addr, inst.raw_instance().fp_v1_0().get_device_proc_addr,
-                 d.raw_device().clone())
+                 inst.entry().static_fn().get_instance_proc_addr, inst.raw_instance().fp_v1_0().get_device_proc_addr)
             })).flatten().ok_or("not a Vulkan device")?;
-            let (inst, pd, dev, gipa, gdpa, ash_dev) = handles;
+            let (inst, pd, dev, gipa, gdpa) = handles;
             let r = ffi::NVSDK_NGX_VULKAN_Init_with_ProjectID(
                 c"8a9c0e2b-6f1d-4c3e-9b7a-0e7e01e7f00d".as_ptr(), 0, c"evoview".as_ptr(), data_w.as_ptr(),
                 inst, pd, dev, Some(gipa), Some(gdpa), &info, ffi::VERSION_API);
@@ -502,7 +499,7 @@ impl Dlss {
             let _ = color_format;
             let (out_tex, out) = Self::output(device, w, h);
             let (tr_pipe, tr_bgl) = Self::transition_pipe(device);
-            Ok(Dlss { params, feature: None, raw_device: dev, ash_dev, _paths: (dir_w, dir_p, data_w), out, out_tex, tr_pipe, tr_bgl, size: (w, h), quality: quality().0, reset: true })
+            Ok(Dlss { params, feature: None, raw_device: dev, _paths: (dir_w, dir_p, data_w), out, out_tex, tr_pipe, tr_bgl, size: (w, h), quality: quality().0, reset: true })
         }
     }
 
@@ -521,7 +518,6 @@ impl Dlss {
         (t, v)
     }
 
-    #[allow(dead_code)]
     fn transition_pipe(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
         let tex = |b: u32, st: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
             binding: b,

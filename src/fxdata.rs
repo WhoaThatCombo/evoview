@@ -163,12 +163,6 @@ pub const FN_RR_IND: usize = 10;
 pub const FN_LF_SPECIAL: usize = 11;
 pub const FN_RR_SPECIAL: usize = 14;
 
-pub const FN_NAMES: [&str; 15] = [
-    "daylight", "lowbeam", "highbeam", "rear", "brake", "rainfog", "reverse",
-    "lf_indicator", "rf_indicator", "lr_indicator", "rr_indicator",
-    "lf_special", "rf_special", "lr_special", "rr_special",
-];
-
 /// CarLightingCategory (LogicScene.proto).
 pub const CAT_MAIN: u32 = 2;
 pub const CAT_BRAKE: u32 = 4;
@@ -1354,7 +1348,7 @@ fn particle_material(vfs: &mut Vfs, mesh_ref: &str, blob: &mut Vec<u8>,
 }
 
 /// Read every effect the car's data defines. None when there is no actor
-/// (a bare .evocar export).
+/// (a car folder without them).
 pub fn load(vfs: &mut Vfs, wheel_pos: &HashMap<String, [f32; 3]>, blob: &mut Vec<u8>,
             textures: &mut Vec<TextureEntry>, tex_index: &mut HashMap<String, usize>)
             -> Option<Box<CarFx>> {
@@ -1379,12 +1373,7 @@ pub fn load(vfs: &mut Vfs, wheel_pos: &HashMap<String, [f32; 3]>, blob: &mut Vec
     }
     match read_file(vfs, "content/cars/common_assets/car_shading_settings.carshadingglobalsetting") {
         Some(d) => {
-            let mut sh = None;
-            {
-                let mut ld = |p: &str| curves_of(vfs, p);
-                sh = Some(read_shading(&d, &mut ld));
-            }
-            fx.shading = sh.unwrap_or_default();
+            fx.shading = read_shading(&d, &mut |p| curves_of(vfs, p));
         }
         None => fx.problems.push("car_shading_settings not found".into()),
     }

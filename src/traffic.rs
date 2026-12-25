@@ -2102,7 +2102,7 @@ impl Traffic {
             Some((x * 0.5 + 0.5, 0.5 - y * 0.5))
         };
         let (px, py) = (hud.px_x(1.5), hud.px_y(1.5));
-        let mut seg = |hud: &mut crate::hud::Hud, a: Vec3, b: Vec3, col: [f32; 4]| {
+        let seg = |hud: &mut crate::hud::Hud, a: Vec3, b: Vec3, col: [f32; 4]| {
             let (Some(sa), Some(sb)) = (proj(a + Vec3::Y * 0.15), proj(b + Vec3::Y * 0.15)) else { return };
             let d = Vec2::new((sb.0 - sa.0) / px, (sb.1 - sa.1) / py);
             let n = Vec2::new(-d.y, d.x).normalize_or_zero();

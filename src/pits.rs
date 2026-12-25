@@ -555,6 +555,7 @@ pub struct Range {
 
 pub struct PitCar {
     pub max_fuel: f32,
+    #[cfg_attr(not(test), allow(dead_code))] // the tests read it
     pub kg_per_l: f32,
     pub fuel: f32,
     pub compounds: Vec<Compound>,
@@ -913,7 +914,6 @@ const AMBER: [f32; 4] = [1.0, 0.72, 0.1, 0.95];
 const RED: [f32; 4] = [1.0, 0.22, 0.18, 0.95];
 const GREEN: [f32; 4] = [0.3, 0.95, 0.4, 0.95];
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 0.95];
-const DIM: [f32; 4] = [1.0, 1.0, 1.0, 0.55];
 
 impl Pits {
     pub fn new(lane: Option<PitLane>, rules: Rules, car: PitCar, rig_arb: [f32; 2]) -> Pits {

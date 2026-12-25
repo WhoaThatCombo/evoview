@@ -294,7 +294,7 @@ fn inertiaxc_bodies() {
         let fuel = rc.fuel_l;
         rc.set_fuel_now(fuel);
         let gb = game_bodies(&p, &g, fuel);
-        let (gm, gc, gi) = composite(gb.iter());
+        let (gm, _, gi) = composite(gb.iter());
         let rods = rc.links.is_some();
         let line;
         if rods {

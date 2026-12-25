@@ -273,9 +273,6 @@ pub struct Corner {
     pub travel: (f32, f32),
     /// index into Rig.slots of this corner's suspension clip
     pub clip: Option<usize>,
-    /// +X side of the car
-    #[allow(dead_code)]
-    pub left: bool,
     pub front: bool,
 }
 
@@ -880,7 +877,6 @@ impl Rig {
                 lut,
                 travel: (droop, bump),
                 clip: None,
-                left,
                 front,
             });
         }

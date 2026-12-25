@@ -398,19 +398,10 @@ impl Sctm {
         // defaults (compound init FUN_142369bd0 -> tyre -> SCTM +0x6c..+0x90
         // in FUN_142370760): an absent field is proto3's 0, and the _x set is
         // always the longitudinal one. (The SCTM ctor's 0.9 / 0.01 / 0.4 /
-        // 70 / 2 are overwritten.) EVOVIEW_SCTM_OLDSPEED=1: the old
-        // defaults and y fallback.
-        let old_speed = crate::envc::var_os("EVOVIEW_SCTM_OLDSPEED").is_some();
-        let sg = |f: u32, d: f32| {
-            let v = spd.and_then(|(c, e)| f32_at(td, c, e, f));
-            if old_speed { v.filter(|v| *v != 0.0).unwrap_or(d) } else { v.unwrap_or(0.0) }
-        };
-        let fy = Falloff { mu0t: sg(11, 0.9), sens: sg(9, 0.01), t_sens: sg(12, 0.4), t_ref: sg(13, 70.0), ref_speed: sg(8, 2.0) };
-        let fx = if !old_speed || sg(112, 0.0) > 0.0 {
-            Falloff { mu0t: sg(112, 0.9), sens: sg(114, 0.01), t_sens: sg(115, 0.4), t_ref: sg(116, 70.0), ref_speed: sg(113, 2.0) }
-        } else {
-            fy
-        };
+        // 70 / 2 are overwritten.)
+        let sg = |f: u32| spd.and_then(|(c, e)| f32_at(td, c, e, f)).unwrap_or(0.0);
+        let fy = Falloff { mu0t: sg(11), sens: sg(9), t_sens: sg(12), t_ref: sg(13), ref_speed: sg(8) };
+        let fx = Falloff { mu0t: sg(112), sens: sg(114), t_sens: sg(115), t_ref: sg(116), ref_speed: sg(113) };
         // the post-peak fall (f80..85) is read only when use_slip_falloff
         // (f79) is set (FUN_142369bd0: model pb byte +0x79 gates them)
         let post = g(79) != 0.0;
@@ -592,7 +583,7 @@ impl Sctm {
         let pk = (1.0 + self.pressure_gain * i.pressure).max(0.1);
         // the carcass temperature's stiffness term (p[15] core T,
         // exp((1 - T / TrefFrictionLimitAngle) x frictionLimitAngleTSensitivity))
-        let st = if self.fla_t_ref != 0.0 && !i.ai && !i.core_temp.is_nan() && !sctm_dbg().2 {
+        let st = if self.fla_t_ref != 0.0 && !i.ai && !i.core_temp.is_nan() && !sctm_dbg().1 {
             ((1.0 - i.core_temp / self.fla_t_ref) * self.fla_t_sens).exp()
         } else {
             1.0
@@ -610,7 +601,6 @@ impl Sctm {
         // went to zero at 72 deg: a sliding wheel made 4-8x its load in Fx
         // and the car "caught" its slides and launched forward.
         let sy = alpha.sin() / alpha.cos().abs().max(0.2);
-        let dbg = sctm_dbg();
         let sx = i.sr;
         let n = self.combined_exp;
         let comb = |a: f32, b: f32| if n <= 0.0 || n == 2.0 {
@@ -623,14 +613,6 @@ impl Sctm {
             (0.0, 0.0)
         } else if !self.new_combined {
             (self.brush(dy, ky, s, self.post_y) * (sy / s) * fz, self.brush(dx, kx, s, self.post_x) * (sx / s) * fz)
-        } else if dbg.1 {
-            // EVOVIEW_SCTM_OLDNC=1: the old new-combined reading (scales
-            // floored at 0.05 so the sideways singularity cannot fire)
-            let fx = self.brush(dx, kx / ((self.fx_shift_sa * sy * sy).max(-0.8) + 1.0), sx.abs(), self.post_x)
-                / (self.fx_scale_sa * sy * sy + 1.0).max(0.5) * fz * if sx < 0.0 { -1.0 } else { 1.0 };
-            let fy = self.brush(dy, ky / ((self.fy_shift_sr * sx * sx).max(-0.8) + 1.0), sy.abs(), self.post_y)
-                / (self.fy_scale_sr * sx * sx + 1.0).max(0.5) * fz * if sy < 0.0 { -1.0 } else { 1.0 };
-            (fy, fx)
         } else {
             // the game's new combined (fn 0x1425086e0, flag +0xb8): both
             // forces from the combined slip, each pointed by its own
@@ -677,12 +659,10 @@ impl Sctm {
 }
 
 /// Debug switches, read once: EVOVIEW_SCTM_NOPOST=1 (flat past the peak),
-/// EVOVIEW_SCTM_OLDNC=1 (the earlier new-combined reading),
 /// EVOVIEW_SCTM_NO_TSTIFF=1 (no carcass-temperature stiffness term).
-fn sctm_dbg() -> (bool, bool, bool) {
-    static D: std::sync::OnceLock<(bool, bool, bool)> = std::sync::OnceLock::new();
-    *D.get_or_init(|| (crate::envc::var_os("EVOVIEW_SCTM_NOPOST").is_some(), crate::envc::var_os("EVOVIEW_SCTM_OLDNC").is_some(),
-        crate::envc::var_os("EVOVIEW_SCTM_NO_TSTIFF").is_some()))
+fn sctm_dbg() -> (bool, bool) {
+    static D: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *D.get_or_init(|| (crate::envc::var_os("EVOVIEW_SCTM_NOPOST").is_some(), crate::envc::var_os("EVOVIEW_SCTM_NO_TSTIFF").is_some()))
 }
 
 #[cfg(test)]

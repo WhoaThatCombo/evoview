@@ -7,7 +7,7 @@
 use super::library::{place, Asset};
 use super::mesh::{mat, Mesh};
 use super::ops::flat;
-use super::project::{dir_of, right_of, yaw_of, Object, State};
+use super::project::{dir_of, yaw_of, Object, State};
 use super::Core;
 use glam::{Mat4, Vec2, Vec3};
 use serde_json::json;
@@ -230,6 +230,7 @@ pub fn matrix(p: Vec3, yaw: f32, n: Vec3) -> Mat4 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::project::right_of;
     use super::super::{project, script::run_all, templates};
     use super::*;
 

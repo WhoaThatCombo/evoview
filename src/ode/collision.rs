@@ -4631,7 +4631,7 @@ fn collide_cylinder_plane(o1: &Prim, o2: &Prim, flags: i32) -> Vec<ContactGeom> 
     } else {
         s -= 1.0;
     }
-    let mut try_push = |pos: V3, strict: bool, depth: Real, out: &mut Vec<ContactGeom>| -> bool {
+    let try_push = |pos: V3, strict: bool, depth: Real, out: &mut Vec<ContactGeom>| -> bool {
         let ok = if strict { depth > 0.0 } else { depth >= 0.0 };
         if ok {
             let mut c = cg(o1, o2);

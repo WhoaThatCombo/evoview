@@ -118,8 +118,6 @@ pub struct Switcher {
     vfs: Vfs,
     pub list: Vec<Livery>,
     pub cur: usize,
-    /// car id or folder name, for the title
-    pub name: String,
     loaded: bool,
 }
 
@@ -127,15 +125,14 @@ impl Switcher {
     pub fn from_package(pkg: &Path, car: &str, base: Option<&Path>) -> Result<Self, String> {
         let mut vfs = crate::load::package_vfs(pkg, car, base)?;
         mod_json_preset(pkg, &mut vfs);
-        Ok(Self::new(vfs, car.to_string()))
+        Ok(Self::new(vfs))
     }
 
     pub fn from_dir(dir: &Path, asset_roots: &[PathBuf]) -> Result<Self, String> {
-        let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("car").to_string();
-        Ok(Self::new(crate::load::car_dir_vfs(dir, asset_roots)?, name))
+        Ok(Self::new(crate::load::car_dir_vfs(dir, asset_roots)?))
     }
 
-    fn new(mut vfs: Vfs, name: String) -> Self {
+    fn new(mut vfs: Vfs) -> Self {
         let list = list(&mut vfs);
         // the livery load.rs would pick (EVOVIEW_VISUAL, else the default of
         // the chosen mech preset, else the first)
@@ -143,7 +140,7 @@ impl Switcher {
             .map(|k| stem_of(&k))
             .and_then(|s| list.iter().position(|l| l.stem == s))
             .unwrap_or_else(|| current_index(&list));
-        Switcher { vfs, list, cur, name, loaded: false }
+        Switcher { vfs, list, cur, loaded: false }
     }
 
     /// Keep decoded textures between loads (interactive viewer only: a

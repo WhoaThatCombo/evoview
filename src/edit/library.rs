@@ -112,7 +112,6 @@ impl Asset {
 
 pub struct Library {
     pub assets: Vec<Arc<Asset>>,
-    pub from: String,
 }
 
 pub const GROUPS: &[&str] = &["Barriers", "Track", "Signs", "Pits", "Buildings", "Plants", "Rocks", "Lights", "Bridges", "Small things"];
@@ -155,7 +154,7 @@ impl Library {
                 Ok(b) => match read(&b) {
                     Ok(a) => {
                         println!("edit: {} things from {}", a.len(), p.display());
-                        lib = Some(Library { assets: a.into_iter().map(Arc::new).collect(), from: p.display().to_string() });
+                        lib = Some(Library { assets: a.into_iter().map(Arc::new).collect() });
                         break;
                     }
                     Err(e) => eprintln!("edit: {}: {e}", p.display()),
@@ -163,7 +162,7 @@ impl Library {
                 Err(_) => {}
             }
         }
-        let mut lib = lib.unwrap_or_else(|| Library { assets: stand_ins().into_iter().map(Arc::new).collect(), from: String::new() });
+        let mut lib = lib.unwrap_or_else(|| Library { assets: stand_ins().into_iter().map(Arc::new).collect() });
         for a in own(project) {
             if lib.get(&a.id).is_none() {
                 lib.assets.push(Arc::new(a));

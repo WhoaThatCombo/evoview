@@ -697,11 +697,6 @@ impl Ac1Sound {
         self.pending.extend_from_slice(cs);
     }
 
-    /// Hits heard so far.
-    pub fn hits(&self) -> u32 {
-        self.road.hits
-    }
-
     /// The graphics script's events this frame, before `update` (see
     /// ScriptVoices::update; `vol` the player's volume).
     pub fn update_script(&mut self, sounds: &[Sound], params: &[String], car: glam::Mat4, vel: [f32; 3], inside: bool, vol: f32) {

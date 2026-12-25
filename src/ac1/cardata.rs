@@ -42,8 +42,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const G: f32 = 9.81;
-/// AC1's air density at 25 C (PhysicsEngine::getAirDensity: 1.2922 - 0.0041 T)
-const RHO: f32 = 1.2922 - 25.0 * 0.0041;
 
 /// An aid's levels, loosest first after "off", and the one the car starts
 /// at: its CURVE's slip ratios (a table by the knob's position), else its one
@@ -837,7 +835,7 @@ pub fn load(pkg: &Path, name: &str) -> Result<(Physics, crate::lapsim::AeroSet, 
     }
     let coast_rpm = eng.f32_or("COAST_REF", "RPM", limiter);
     let coast_t = eng.f32_or("COAST_REF", "TORQUE", 0.0).abs();
-    // ⚠ EVO's engine takes the coast curve SIGNED (rigcar: coast_signed):
+    // ⚠ EVO's engine takes the coast curve SIGNED (rigcar: engine_step):
     // positive below idle - that hump is what holds the idle, the zero
     // crossing is the idle - and a drag above it. The old positive ramp
     // (0, 0) -> (COAST_REF rpm, +torque) drove the engine: an AC1 car left

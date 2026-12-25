@@ -5,7 +5,7 @@
 
 use super::mesh::{mat, Mesh};
 use super::project::Road;
-use super::roads::{self, Curve, Sample};
+use super::roads::{Curve, Sample};
 use super::terrain::Terrain;
 use glam::{Vec2, Vec3};
 
@@ -439,11 +439,6 @@ impl super::Core {
         }
         done
     }
-}
-
-/// (a road's edge is not drawn in a tunnel: its walk lies there)
-pub fn edge_open(s: &Spans, q: &roads::Sample) -> bool {
-    s.bored(q.s)
 }
 
 #[cfg(test)]

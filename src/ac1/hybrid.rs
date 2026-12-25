@@ -207,7 +207,7 @@ mod tests {
         // 100 N m at 6000 rpm, ten seconds of it
         assert!((e.capacity - 628_318.0).abs() < 2000.0, "{note} {}", e.capacity);
         assert_eq!((e.index, e.rear.len(), e.max_deploy_lap), (1, 2, 0.0));
-        let mut go = |gas: f32, brake: f32, e: &mut Ers| {
+        let go = |gas: f32, brake: f32, e: &mut Ers| {
             let mut i = CtrlInputs([0.0; 33]);
             (i.0[1], i.0[2]) = (brake, gas);
             let mut r = (0.0, 0.0);

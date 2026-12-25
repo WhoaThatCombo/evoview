@@ -22,6 +22,23 @@ use crate::proto::{fields, Val};
 #[path = "tuningxc_expect.rs"]
 mod expect;
 
+/// A field walk over the assembled bytes.
+fn walk(d: &[u8], path: &[u32]) -> Vec<(usize, usize)> {
+    let mut ranges = vec![(0usize, d.len())];
+    for &want in path {
+        let mut next = Vec::new();
+        for (a, b) in ranges {
+            fields(d, a, b, |f, v| {
+                if let (true, Val::Bytes(x, y)) = (f == want, v) {
+                    next.push((x, y));
+                }
+            });
+        }
+        ranges = next;
+    }
+    ranges
+}
+
 fn leaf_vals(d: &[u8], path: &[u32]) -> Vec<Val> {
     let (pre, last) = path.split_at(path.len() - 1);
     let mut out = Vec::new();
@@ -83,7 +100,7 @@ fn check(d: &[u8], kind: char, path: &[u32], want: &str) -> Result<(), String> {
 #[test]
 #[ignore]
 fn tuningxc_fleet() {
-    for v in ["EVOVIEW_MECH", "EVOVIEW_VISUAL", "EVOVIEW_TUNING_PARTS", "EVOVIEW_TUNING_ASSEMBLE_ALL", "EVOVIEW_MECH_PICK_OLD"] {
+    for v in ["EVOVIEW_MECH", "EVOVIEW_VISUAL", "EVOVIEW_TUNING_PARTS", "EVOVIEW_TUNING_ASSEMBLE_ALL"] {
         assert!(crate::envc::var(v).map_or(true, |s| s.trim().is_empty()), "unset {v} for this test");
     }
     let pkg = crate::envc::var("EVOVIEW_PKG").map(std::path::PathBuf::from)
@@ -239,7 +256,7 @@ fn file(vfs: &mut Vfs, p: &str) -> Vec<u8> {
 /// split by WingData f1 vertical), and everything else is `pre` unchanged.
 fn assemble_check(vfs: &mut Vfs, pre: &[u8], out: &[u8], loaded: &mut usize) -> Vec<String> {
     let mut bad = Vec::new();
-    let mut eq = |what: &str, got: Vec<(u32, Vec<u8>)>, want: Vec<(u32, Vec<u8>)>, bad: &mut Vec<String>| {
+    let eq = |what: &str, got: Vec<(u32, Vec<u8>)>, want: Vec<(u32, Vec<u8>)>, bad: &mut Vec<String>| {
         if got != want {
             bad.push(format!("{what}: {} fields, want {}", got.len(), want.len()));
         }
@@ -309,7 +326,7 @@ fn assemble_check(vfs: &mut Vfs, pre: &[u8], out: &[u8], loaded: &mut usize) -> 
 #[test]
 #[ignore]
 fn assemblexc_fleet() {
-    for v in ["EVOVIEW_MECH", "EVOVIEW_VISUAL", "EVOVIEW_TUNING_PARTS", "EVOVIEW_TUNING_ASSEMBLE_ALL", "EVOVIEW_MECH_PICK_OLD"] {
+    for v in ["EVOVIEW_MECH", "EVOVIEW_VISUAL", "EVOVIEW_TUNING_PARTS", "EVOVIEW_TUNING_ASSEMBLE_ALL"] {
         assert!(crate::envc::var(v).map_or(true, |s| s.trim().is_empty()), "unset {v} for this test");
     }
     let pkg = crate::envc::var("EVOVIEW_PKG").map(std::path::PathBuf::from)

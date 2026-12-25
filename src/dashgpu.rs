@@ -337,7 +337,8 @@ impl DashGpu {
         s.live = Some(live);
     }
 
-    /// The running page behind a screen (tests, --check).
+    /// The running page behind a screen (tests).
+    #[cfg(test)]
     pub fn live(s: &mut Screen) -> Option<&mut Live> {
         s.live.as_mut()
     }
@@ -460,15 +461,16 @@ mod tests {
             bhp_max: 420.0, gears: 6, g: [0.45, 1.0, 0.2], boost: 0.6, boost_max: 1.1, steer: 0.1, steer_deg: 20.0, km: 3.4, ers_charge: 0.7, ers_power: 0.4,
             perf_mode: std::env::var("EVOVIEW_PERF_MODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0), ..Default::default()
         };
-        let lap = crate::fxstate::LapDash { current_ms: 47_312.0, last_ms: 108_420.0, best_ms: 107_655.0, delta_ms: -312.0, predicted_ms: 107_343.0, laps: 2, since_lap: 47.0, last_is_best: false };
+        let lap = crate::fxstate::LapDash { current_ms: 47_312.0, last_ms: 108_420.0, best_ms: 107_655.0, delta_ms: -312.0, predicted_ms: 107_343.0, laps: 2 };
         FxState { rpm: 5200.0, speed_mps: 120.4 / 3.6, gear: 3, throttle: 0.6, tell: Some(tell), lap: Some(lap), tyre_bar: Some([1.92, 1.94, 1.88, 1.9]), blink_phase: Some(true), ..Default::default() }
     }
 
     /// With EVOVIEW_DASH_SURVEY set: which dash lamps a healthy car shows at
     /// 90 km/h, per car, and by which of its LED groups (leds.txt).
     #[test]
+    #[ignore = "writes leds.txt: EVOVIEW_DASH_SURVEY=<folder> EVOVIEW_PACKAGE=<content.kspkg>"]
     fn dash_survey_lamps() {
-        let Ok(dir) = std::env::var("EVOVIEW_DASH_SURVEY") else { return };
+        let dir = std::env::var("EVOVIEW_DASH_SURVEY").expect("EVOVIEW_DASH_SURVEY=<folder>");
         let pkg = std::path::PathBuf::from(std::env::var("EVOVIEW_PACKAGE").unwrap());
         let c = cruise();
         let st = FxState { rpm: 2600.0, speed_mps: 25.0, throttle: 0.2, tell: Some(crate::fxstate::Tell { slip: [0.01; 4], ..c.tell.unwrap() }), ..c };
@@ -493,8 +495,9 @@ mod tests {
     /// car (EVOVIEW_DASH_CARS=a,b: only those) as a PNG, with what its script
     /// failed on in survey.txt. EVOVIEW_PACKAGE: the content.kspkg.
     #[test]
+    #[ignore = "writes a picture of every dash page: EVOVIEW_DASH_SURVEY=<folder> EVOVIEW_PACKAGE=<content.kspkg>"]
     fn dash_survey() {
-        let Ok(dir) = std::env::var("EVOVIEW_DASH_SURVEY") else { return };
+        let dir = std::env::var("EVOVIEW_DASH_SURVEY").expect("EVOVIEW_DASH_SURVEY=<folder>");
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
         let pkg = std::path::PathBuf::from(std::env::var("EVOVIEW_PACKAGE").unwrap());

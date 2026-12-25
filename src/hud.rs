@@ -9,7 +9,6 @@ pub enum Action {
     PlayPause,
     Slower,
     Faster,
-    Restart,
     Camera,
     PrevCar,
     NextCar,
@@ -108,13 +107,6 @@ pub mod theme {
     pub fn red(a: f32) -> [f32; 4] { hex(0xe5534b, a) }
     pub fn ok(a: f32) -> [f32; 4] { hex(0x57b37c, a) }
 }
-
-/// Which of the seven segments each digit lights, in the order
-/// top, top-left, top-right, middle, bottom-left, bottom-right, bottom.
-const DIGITS: [u8; 10] = [
-    0b1110111, 0b0010010, 0b1011101, 0b1011011, 0b0111010,
-    0b1101011, 0b1101111, 0b1010010, 0b1111111, 0b1111011,
-];
 
 /// The round-corner disc: coverage of a circle filling DISC x DISC, 4x4
 /// supersampled.
@@ -505,79 +497,6 @@ fn fs(i: VsOut) -> @location(0) vec4<f32> {
         let (y0, y1) = (1.0 - y * 2.0, 1.0 - (y + h) * 2.0);
         for (px, py) in [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)] {
             self.verts.extend_from_slice(&[px, py, c[0], c[1], c[2], c[3], -1.0, 0.0]);
-        }
-    }
-
-    /// A left-to-right filled bar with a dim background.
-    pub fn bar(&mut self, x: f32, y: f32, w: f32, h: f32, v: f32, c: [f32; 4]) {
-        self.rect(x, y, w, h, [1.0, 1.0, 1.0, 0.12]);
-        self.rect(x, y, w * v.clamp(0.0, 1.0), h, c);
-    }
-
-    /// One seven-segment digit. `w`/`h` are the digit box; `t` the stroke.
-    pub fn digit(&mut self, d: u8, x: f32, y: f32, w: f32, h: f32, t: f32, c: [f32; 4]) {
-        self.segments(DIGITS[(d % 10) as usize], x, y, w, h, (t, t), c);
-    }
-
-    /// Digits, '.', '-' and the few letters seven segments can spell
-    /// (A b c d E F L o P S t), left to right from `x`. Returns the right
-    /// edge. `t` = stroke (width, height): equal fractions of a wide screen
-    /// are not equal pixels.
-    pub fn text(&mut self, s: &str, mut x: f32, y: f32, w: f32, h: f32, t: (f32, f32), c: [f32; 4]) -> f32 {
-        let gap = w * 0.28;
-        for ch in s.chars() {
-            let seg = match ch {
-                '0'..='9' => DIGITS[ch as usize - '0' as usize],
-                'A' => 0b1111110,
-                'b' => 0b0101111,
-                'c' => 0b0001101,
-                'd' => 0b0011111,
-                'E' => 0b1101101,
-                'F' => 0b1101100,
-                'L' => 0b0100101,
-                'o' => 0b0001111,
-                'P' => 0b1111100,
-                'S' => 0b1101011,
-                't' => 0b0101101,
-                '-' => 0b0001000,
-                '.' => {
-                    self.rect(x - gap * 0.5, y + h - t.1, t.0, t.1, c);
-                    x += t.0 + gap * 0.5;
-                    continue;
-                }
-                _ => 0,
-            };
-            self.segments(seg, x, y, w, h, t, c);
-            x += w + gap;
-        }
-        x - gap
-    }
-
-    fn segments(&mut self, seg: u8, x: f32, y: f32, w: f32, h: f32, t: (f32, f32), c: [f32; 4]) {
-        let (tx, ty) = t;
-        let mid = y + h * 0.5 - ty * 0.5;
-        let on = |i: u8| seg & (1 << (6 - i)) != 0;
-        if on(0) { self.rect(x, y, w, ty, c); }
-        if on(1) { self.rect(x, y, tx, h * 0.5, c); }
-        if on(2) { self.rect(x + w - tx, y, tx, h * 0.5, c); }
-        if on(3) { self.rect(x, mid, w, ty, c); }
-        if on(4) { self.rect(x, mid, tx, h * 0.5, c); }
-        if on(5) { self.rect(x + w - tx, mid, tx, h * 0.5, c); }
-        if on(6) { self.rect(x, y + h - ty, w, ty, c); }
-    }
-
-    /// A whole number, right-aligned so it does not jitter as it changes width.
-    pub fn number(&mut self, mut n: u32, right: f32, y: f32, w: f32, h: f32,
-                  t: f32, c: [f32; 4]) {
-        let gap = w * 0.28;
-        let mut x = right - w;
-        loop {
-            self.digit((n % 10) as u8, x, y, w, h, t, c);
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-            x -= w + gap;
         }
     }
 

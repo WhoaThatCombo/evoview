@@ -83,6 +83,7 @@ pub const INFO_Q_BYTES: usize = 512;
 const LAP_MS: std::ops::RangeInclusive<u64> = 10_000..=7_200_000;
 
 /// The UDP discovery question.
+#[cfg(test)]
 pub fn info_query() -> Vec<u8> {
     let mut b = vec![0u8; INFO_Q_BYTES];
     b[0] = K_INFO_Q;
@@ -829,7 +830,7 @@ impl Srv {
         let sc = &cfg.sched;
         let mut s = Sess::new(kind, now, sc);
         let old = self.sess.take();
-        let mut say = String::new();
+        let say;
         match kind {
             Kind::Practice => {
                 say = format!("Practice: {}", mins(sc.practice_min));
@@ -1610,11 +1611,12 @@ mod tests {
 
     /// Sessions: practice -> qualifying (sets the grid) -> race (laps after
     /// lights out count, the winner, the rest finish their lap) -> results
-    /// -> practice again.
+    /// -> practice again. (The five reds take 4.4 s from grid_secs on: they
+    /// begin before the grid does here, so that nobody waits for them.)
     #[test]
     fn sessions_round() {
         let port = 39990 + (std::process::id() % 5) as u16;
-        let sched = Sched { practice_min: 0.01, qualify_min: 0.02, race_laps: 2, results_secs: 5.0, grid_secs: 0.3 };
+        let sched = Sched { practice_min: 0.01, qualify_min: 0.02, race_laps: 2, results_secs: 1.0, grid_secs: -3.5 };
         let cfg = HostCfg { port, track: "ac1:magione".into(), layout: None, name: "s".into(), password: String::new(), sched,
                             max: 4, rate: 30.0, tod: (600.0, 1.0), cars: vec![], motd: String::new(), admin_key: String::new() };
         std::thread::spawn(move || serve(cfg));
@@ -1819,7 +1821,7 @@ mod tests {
                 g.me_t = t;
             }
             if t0.elapsed() > Duration::from_secs(4) {
-                let mut g = b.lock().unwrap();
+                let g = b.lock().unwrap();
                 let now = g.epoch.map_or(0.0, |e| e.elapsed().as_secs_f64());
                 let (off, delay) = g.net.as_ref().map_or((0.0, 0.1), |n| (n.off, n.delay));
                 let t = now + off - delay;

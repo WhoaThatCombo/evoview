@@ -312,10 +312,6 @@ impl Sim {
         ET_BACKFIRE1
     }
 
-    fn spawn(&mut self, fx: &CarFx, slot: usize, di: usize, strength: f32, xf: glam::Mat4) {
-        self.spawn_at(fx, slot, di, strength, xf, None, glam::Vec3::ZERO);
-    }
-
     /// `at`: car-space emission point instead of the slot's; `inherit`: world
     /// velocity added to the particle's own.
     fn spawn_at(&mut self, fx: &CarFx, slot: usize, di: usize, strength: f32, xf: glam::Mat4,

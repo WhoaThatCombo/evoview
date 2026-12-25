@@ -744,7 +744,7 @@ pub fn analyse(car: &Car, skeleton: Option<&Skeleton>, name: &str) -> AnimCheck 
     // final). Then the scripted demo must reach the limiter too (the shift
     // lights and lift-off backfires depend on it).
     let mut gears_json = Vec::new();
-    let mut gearing_js = Value::Null;
+    let gearing_js;
     if let Some(p) = rig.phys.as_ref() {
         if p.limiter_raw > 0.0 && p.limiter_raw < 100.0 {
             rep.add("error", "rev_limiter_units",

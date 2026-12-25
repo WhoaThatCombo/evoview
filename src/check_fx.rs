@@ -126,7 +126,6 @@ pub async fn run(car: Car, car_id: &str, out: &Path, sheet: Option<&Path>,
     let mut lamps = 0;
     let mut discs = 0;
     let mut leds = 0;
-    let mut glow = 0;
     let mut displays = 0;
     let mut dirt = 0;
     for (i, src) in mats.light_srcs.iter().enumerate() {
@@ -134,7 +133,6 @@ pub async fn run(car: Car, car_id: &str, out: &Path, sheet: Option<&Path>,
             Some(Class::Reflector) | Some(Class::Lens) => lamps += 1,
             Some(Class::Disc) => discs += 1,
             Some(Class::Led) => leds += 1,
-            Some(Class::MechGlow) => glow += 1,
             Some(Class::Display(_)) => displays += 1,
             _ => {}
         }

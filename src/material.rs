@@ -133,7 +133,6 @@ pub struct Materials {
     /// shader falls back to its analytic studio.
     pub env_view: wgpu::TextureView,
     pub env_samp: wgpu::Sampler,
-    pub has_env: bool,
     pub brdf_view: wgpu::TextureView,
     /// The game's grading LUT (studio + outdoor stacked in z), see grade.rs.
     pub lut_view: wgpu::TextureView,
@@ -2535,7 +2534,7 @@ impl Materials {
             let lut_view = lut_tex.create_view(&Default::default());
             let env_samp = device.create_sampler(&Default::default());
             return Materials { layout, groups, by_name, by_path, fallback, ground, blend,
-                               env_view, env_samp, has_env: false, brdf_view: flat, lut_view, lut_tex, lut_grade: None,
+                               env_view, env_samp, brdf_view: flat, lut_view, lut_tex, lut_grade: None,
                                buffers, uniforms, light_srcs, light_state, dash_targets,
                                textures: TexCache::default() };
         }
@@ -2571,7 +2570,7 @@ impl Materials {
         let brdf_view = upload_brdf(device, queue, car.brdf.as_ref());
         let (lut_tex, lut_view) = crate::grade::upload(device, queue);
         Materials { layout, groups, by_name, by_path, fallback, ground, blend,
-                    env_view, env_samp, has_env, brdf_view, lut_view, lut_tex, lut_grade: None,
+                    env_view, env_samp, brdf_view, lut_view, lut_tex, lut_grade: None,
                     buffers, uniforms, light_srcs, light_state, dash_targets,
                     textures: TexCache::default() }
     }
@@ -2828,10 +2827,6 @@ fn pick_ground_tile(
         }
     }
     best.map(|(_, i)| i)
-}
-
-pub fn material_entry_name(m: &MaterialEntry) -> String {
-    key_of(&m.file)
 }
 
 /// Upload a decoded cubemap as a GPU cube texture.

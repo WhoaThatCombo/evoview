@@ -265,6 +265,7 @@ pub struct Push {
 
 pub struct CarScript {
     src: Arc<Source>,
+    #[cfg_attr(not(test), allow(dead_code))] // the tests run Lua in it
     lua: Lua,
     live: Function,
     reset: Function,

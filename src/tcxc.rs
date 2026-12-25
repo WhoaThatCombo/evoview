@@ -296,10 +296,9 @@ fn tcxc_fleet() {
         let Some(p) = crate::carphys::Physics::read(&mut vfs) else { continue };
         let Some(tc0) = p.tc.clone() else { continue };
         n_cars += 1;
-        // the data as stored, in degrees
-        // (evoview keeps the angles in radians, x 0.017453 as the game's
-        // init; EVOVIEW_TC_DEG_OLD=1: pi / 180)
-        let k = if crate::envc::var_os("EVOVIEW_TC_DEG_OLD").is_some() { 1f32.to_radians() } else { DEG };
+        // the data as stored, in degrees (evoview keeps the angles in radians,
+        // x 0.017453 as the game's init)
+        let k = DEG;
         let raw: Vec<[f32; 7]> = tc0.levels.iter().map(|l| [l[0], l[1], l[2] / k, l[3], l[4], l[5], l[6] / k]).collect();
         let n = raw.len();
         let mut w = Worst::default();
@@ -428,7 +427,7 @@ fn tcxc_autoclutch_grid() {
         rpms.extend([lo - 0.5, lo, lo + 0.5, hi - 0.5, hi, hi + 0.5]);
     }
     let vals = [0.0f32, 0.002, 0.003, 0.004, 0.3, 0.5, 0.996, 0.997, 1.0];
-    for &old in &[false, true] {
+    {
         let mut w = Worst::default();
         for (lo, hi) in windows {
             for gear in -1..=6 {
@@ -439,7 +438,7 @@ fn tcxc_autoclutch_grid() {
                             for &brake in &[0.0f32, 0.3] {
                                 for &v0 in &vals {
                                     let (_, g) = game_autoclutch(v0, gi, rpm, kmh, gas, brake, lo, hi, 1.0, dt);
-                                    let mut e = crate::rigcar::auto_clutch_rpm(v0, gear, rpm, kmh, gas, lo, hi, dt, old);
+                                    let mut e = crate::rigcar::auto_clutch_rpm(v0, gear, rpm, kmh, gas, lo, hi, dt);
                                     if brake > 0.2 && kmh < 5.0 {
                                         e = 0.0;
                                     }
@@ -452,9 +451,7 @@ fn tcxc_autoclutch_grid() {
                 }
             }
         }
-        println!("TCXC auto-clutch ({}): worst {:.4} ({}), {} of {} states off", if old { "EVOVIEW_AUTOCLUTCH_RATE_OLD" } else { "now" }, w.e, w.at, w.n_diff, w.n);
-        if !old {
-            assert!(w.e < 1e-6, "{}", w.at);
-        }
+        println!("TCXC auto-clutch: worst {:.4} ({}), {} of {} states off", w.e, w.at, w.n_diff, w.n);
+        assert!(w.e < 1e-6, "{}", w.at);
     }
 }

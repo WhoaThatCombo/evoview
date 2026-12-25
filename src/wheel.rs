@@ -189,7 +189,7 @@ pub struct WheelInput {
     /// gates (neutral); None without a shifter mapped
     pub h_gear: Option<i32>,
     pub handbrake: Option<f32>,
-    /// starter button: held (EVOVIEW_START_OLD=1: true on the frame it is pressed)
+    /// starter button: held
     pub starter: bool,
     /// cockpit aids pressed this frame, -1 down / +1 up: brake bias, TC,
     /// ABS (aids::Knob::ALL order)
@@ -625,8 +625,8 @@ impl Wheel {
         wi.handbrake = self.axis("handbrake").or_else(|| self.button("handbrake").map(|b| if b.0 { 1.0 } else { 0.0 }));
         wi.shift_up = self.button("shift_up").map_or(false, |b| b.1);
         wi.shift_down = self.button("shift_down").map_or(false, |b| b.1);
-        // held (rigcar.rs `starter`); EVOVIEW_START_OLD=1 the press only
-        wi.starter = self.button("starter").map_or(false, |b| if crate::rigcar::start_old() { b.1 } else { b.0 });
+        // held (rigcar.rs `starter`).
+        wi.starter = self.button("starter").map_or(false, |b| b.0);
         for (i, k) in ["bias", "tc", "abs"].iter().enumerate() {
             let hit = |r: String| self.button(&r).map_or(false, |b| b.1);
             wi.aids[i] = hit(format!("{k}_up")) as i32 - hit(format!("{k}_down")) as i32;

@@ -22,7 +22,7 @@ use super::fastlane;
 use super::ini::Ini;
 use crate::track::{Collision, SurfaceDef};
 use glam::Vec3;
-use rustyac_content::kn5::{Kn5, Matrix, NodeClass};
+use rustyac_content::kn5::{Matrix, NodeClass};
 use rustyac_content::track_files::TrackFiles;
 use std::collections::{BTreeMap, HashMap};
 

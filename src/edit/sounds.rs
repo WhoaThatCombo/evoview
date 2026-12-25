@@ -94,7 +94,7 @@ pub fn object(event: &str, at: Vec3, radius: f32) -> Object {
 /// and herds are spread out into, figures::for_builder).
 pub fn zones(s: &State) -> Vec<Zone> {
     s.objects.iter().filter(|o| o.kind == "sound" && o.s("event").starts_with("event:/"))
-        .map(|o| Zone::sphere(&o.id, o.s("event"), o.pos, o.f("radius", 40.0).clamp(1.0, 5000.0), o.b("fade", false), o.f("volume", 1.0).clamp(0.0, 4.0))).collect()
+        .map(|o| Zone::sphere(o.s("event"), o.pos, o.f("radius", 40.0).clamp(1.0, 5000.0), o.b("fade", false), o.f("volume", 1.0).clamp(0.0, 4.0))).collect()
 }
 
 #[cfg(test)]

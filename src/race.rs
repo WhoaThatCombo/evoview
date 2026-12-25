@@ -905,13 +905,6 @@ impl Race {
         }
     }
 
-    /// Cars within `r` m of the player, in its frame: (x right, y forward)
-    /// of the centre, heading (rad, 0 = same way, + = turned right), half
-    /// width and half length.
-    pub fn near(&self, player: &TrackDrive, r: f32) -> Vec<(Vec2, f32, f32, f32)> {
-        self.near_of(player, None, r)
-    }
-
     /// `near` around opponent `view` (online: the player the camera follows)
     /// when given: the other cars then include the player's own.
     pub fn near_of(&self, player: &TrackDrive, view: Option<usize>, r: f32) -> Vec<(Vec2, f32, f32, f32)> {

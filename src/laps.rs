@@ -682,11 +682,6 @@ impl Timer {
         self.trace.push(0.0);
     }
 
-    /// Metres into the running lap (below 0 after backing over the line).
-    pub fn lap_dist(&self) -> f32 {
-        self.dist
-    }
-
     /// The lap number on the board: the one being driven.
     pub fn lap_no(&self) -> u32 {
         self.count + 1
@@ -1090,24 +1085,6 @@ pub struct Entry {
     pub you: bool,
 }
 
-/// Rows for several timed cars, fastest best lap first.
-pub fn standings(cars: &[(&str, &Timer, bool)]) -> Vec<Entry> {
-    let mut v: Vec<Entry> = cars.iter().map(|(n, t, you)| Entry {
-        name: n.to_string(),
-        best: t.best.map(|b| b.time),
-        last: t.last().map(|l| l.time),
-        gap: None,
-        laps: t.count,
-        you: *you,
-    }).collect();
-    v.sort_by(|a, b| a.best.unwrap_or(f32::MAX).partial_cmp(&b.best.unwrap_or(f32::MAX)).unwrap());
-    let lead = v.first().and_then(|e| e.best);
-    for e in v.iter_mut().skip(1) {
-        e.gap = e.best.zip(lead).map(|(a, b)| a - b);
-    }
-    v
-}
-
 // --------------------------------------------------------------- session --
 
 /// The player's lap timing on one car + track + layout.
@@ -1257,8 +1234,6 @@ impl Session {
             delta_ms: delta.map_or(0.0, ms),
             predicted_ms: delta.zip(t.ref_best()).map_or(0.0, |(d, b)| ms(b + d)),
             laps: t.count,
-            since_lap: t.event.map_or(f32::INFINITY, |e| e.1),
-            last_is_best: t.last().zip(t.best).map_or(false, |(l, b)| l.time == b.time),
         }
     }
 

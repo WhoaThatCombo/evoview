@@ -51,7 +51,6 @@ pub struct Feed {
     /// -1 reverse, 0 neutral, 1.. gears
     pub gear: i32,
     pub speed_kmh: f32,
-    pub torque: f32,
     pub boost: f32,
     pub limiter: bool,
     /// tyre slip angle (rad, largest axle) and longitudinal use (0..2)
@@ -490,6 +489,7 @@ pub struct GearPulse {
 }
 
 impl GearPulse {
+    #[cfg(test)]
     pub fn step(&mut self, gear: i32, dt: f32) -> (bool, bool) {
         self.step_gated(gear, dt, true)
     }
@@ -1203,9 +1203,9 @@ impl CarSound {
     /// graphics script made.
     pub fn new(pkg: &Path, model: &str, events: &[(String, u32, String)], script: Option<&[String]>, wav: Option<&Path>) -> Result<CarSound, String> {
         let dir = pkg.parent().unwrap_or(Path::new("."));
-        let mut p = crate::pkg::Package::open_filtered(pkg, &[r"content\sfx\"])
+        let p = crate::pkg::Package::open_filtered(pkg, &[r"content\sfx\"])
             .map_err(|e| format!("audio: {e}"))?;
-        let mut grab = |n: &str| -> Vec<u8> {
+        let grab = |n: &str| -> Vec<u8> {
             p.by_path.get(&format!(r"content\sfx\{n}.bank")).copied().map(|e| p.read(e)).unwrap_or_default()
         };
         let master = grab("master_bank");
@@ -2246,7 +2246,6 @@ pub fn sound_test(pkg: &Path, model: &str, out: &Path) {
             brake,
             gear,
             speed_kmh: v * 3.6,
-            torque: if phase_throttle > 0.0 { 420.0 } else { -60.0 },
             load_pct: if phase_throttle > 0.0 { 100.0 } else { -25.0 },
             boost: if phase_throttle > 0.0 { (rpm / 4500.0).min(1.0) * 1.1 } else { 0.0 },
             limiter: rpm >= 6990.0,
@@ -2297,7 +2296,7 @@ pub fn level_test(pkg: &Path, model: &str, redline: f32, inside: bool, out: &Pat
         while t < t0 + 1.5 {
             let eng = EngSnd { gas, running: true, live: true, ign_on: true, limiter_rpm: redline, ..Default::default() };
             let f = Feed {
-                rpm, throttle: gas, gear: 1, load_pct: if gas > 0.0 { gas * 100.0 } else { -25.0 }, torque: 300.0 * gas - 40.0,
+                rpm, throttle: gas, gear: 1, load_pct: if gas > 0.0 { gas * 100.0 } else { -25.0 },
                 grip: 1.0, wheel_radius: 0.32, horn, eng: Some(eng), onboard: inside,
                 car_pos: [0.0, 0.5, 0.0], car_fwd: [0.0, 0.0, -1.0], car_up: [0.0, 1.0, 0.0],
                 cam_pos: if inside { [0.0, 1.0, 0.0] } else { [0.0, 1.8, 6.0] }, cam_fwd: [0.0, -0.1, -1.0], cam_up: [0.0, 1.0, 0.0],
@@ -2590,7 +2589,7 @@ mod soundxc {
         t.damping = 0.2;
         let (dt, i_eng, gear) = (0.003f64, 0.25f64, 3.1f32);
         for k in 0..20 {
-            let (d_eng, _) = t.step(dt, false, 400.0, 100.0 * k as f64, 2.0, i_eng, gear, 3.5, 0.0, false);
+            let (d_eng, _) = t.step(dt, false, 400.0, 100.0 * k as f64, 2.0, i_eng, gear, 3.5, 0.0);
             let want = d_eng / dt * i_eng * (gear * gear) as f64;
             assert!((t.torque - want).abs() <= 1e-9 * want.abs().max(1.0), "{k}: {} vs {want}", t.torque);
         }

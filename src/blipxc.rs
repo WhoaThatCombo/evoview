@@ -113,8 +113,6 @@ fn rolling(p: &crate::carphys::Physics, gear: i32, assist: bool) -> RigCar {
     rc.assists.blip = assist;
     rc.assists.gear = false;
     rc.bot_blip = false;
-    rc.blip_old = false;
-    rc.dsp_old = false;
     let mut acc = 0.0;
     let g = flat_pad();
     rc.place(glam::Vec3::new(0.0, 0.0, -1800.0), 0.0);
@@ -278,7 +276,6 @@ fn blipxc_dsp() {
         }
         let mut rc = super::restxc::new_rig(&p);
         rc.auto_box = false;
-        rc.dsp_old = false;
         let g = flat_pad();
         let mut acc = 0.0;
         rc.place(glam::Vec3::new(0.0, 0.0, -1800.0), 0.0);

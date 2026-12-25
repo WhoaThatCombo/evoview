@@ -27,7 +27,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::car::data_file;
-use super::ini::{lut_at, parse_inline_lut, parse_lut, Ini};
+use super::ini::{parse_inline_lut, parse_lut, Ini};
 
 // ------------------------------------------------------------------ needles --
 
@@ -67,8 +67,11 @@ fn gauge_of(sec: &str) -> Option<(Gauge, f32)> {
 
 pub fn needles(dir: &Path) -> Vec<NeedleDef> {
     let Some(t) = data_file(dir, "analog_instruments.ini") else { return Vec::new() };
-    let ini = Ini::parse(t.as_bytes());
-    let curve = |name: &str| data_file(dir, name).map(|t| parse_lut(t.as_bytes())).filter(|l| l.len() >= 2);
+    needles_of(&t, |name| data_file(dir, name).map(|t| parse_lut(t.as_bytes())).filter(|l| l.len() >= 2))
+}
+
+fn needles_of(text: &str, curve: impl Fn(&str) -> Option<Vec<(f32, f32)>>) -> Vec<NeedleDef> {
+    let ini = Ini::parse(text.as_bytes());
     let mut out = Vec::new();
     for sec in ini.sections() {
         let Some((gauge, top)) = gauge_of(sec) else { continue };
@@ -305,7 +308,6 @@ pub struct Item {
     pub wh: [f32; 2],
     pub rpm: [f32; 2],
     pub tex: [Option<String>; 2],
-    pub tyre: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -356,7 +358,6 @@ pub fn screens(dir: &Path) -> Vec<Screen> {
             wh: [ini.f32_or(sec, "WIDTH", 0.05).abs(), ini.f32_or(sec, "HEIGHT", 0.01).abs()],
             rpm: [ini.f32_or(sec, "RPM_MIN", 0.0), ini.f32_or(sec, "RPM_MAX", 8000.0)],
             tex: [ini.get(sec, "TEXTURE_BASE").map(|v| v.trim().to_string()), ini.get(sec, "TEXTURE_TOP").map(|v| v.trim().to_string())],
-            tyre: ini.f32_or(sec, "TYRE_NUMBER", 0.0).max(0.0) as usize,
         };
         match out.iter_mut().find(|s| s.parent.eq_ignore_ascii_case(&parent)) {
             Some(s) => s.items.push(item),
@@ -375,7 +376,6 @@ pub struct Readout {
     pub boost: f32,
     pub fuel: f32,
     pub water: f32,
-    pub time: f32,
 }
 
 fn fixed(v: f32, d: Option<usize>, dflt: usize) -> String {
@@ -551,7 +551,7 @@ pub fn layout(dir: &Path, s: &Screen, fonts_cache: &mut Vec<(String, Option<Font
     }
     let mut page = Ac1Page { items: s.items.clone(), item_font, fonts, font_img: Vec::new(), tex_of: vec![[None, None]; s.items.len()], ppm: 1.0, origin: [0.0; 2], norm: 1.0 };
     // the extent over every item at its widest plausible text
-    let wide = Readout { rpm: 18888.0, kmh: 288.0, gear: 8, boost: 1.88, fuel: 88.0, water: 188.0, time: 0.0 };
+    let wide = Readout { rpm: 18888.0, kmh: 288.0, gear: 8, boost: 1.88, fuel: 88.0, water: 188.0 };
     let (mut u0, mut v0, mut u1, mut v1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     let mut boxes = Vec::new();
     for (k, it) in s.items.iter().enumerate() {
@@ -585,25 +585,30 @@ pub fn layout(dir: &Path, s: &Screen, fonts_cache: &mut Vec<(String, Option<Font
     Some((w, h, quads, page))
 }
 
-pub fn lut_deg(l: &[(f32, f32)], x: f32) -> f32 {
-    lut_at(l, x)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::ini::lut_at;
     use super::*;
 
     #[test]
     fn needle_min_value() {
         // giulietta's water gauge: ZERO / STEP from MIN_VALUE
-        let ini = Ini::parse(b"[WATER_TEMP]\nOBJECT_NAME=A\nZERO=0\nSTEP=2.2375\nMIN_VALUE=50\n");
-        let sec = &ini.sections()[0];
-        let (g, top) = gauge_of(sec).unwrap();
-        assert_eq!(g, Gauge::WaterTemp);
-        let lo = 50.0f32;
-        let lut = vec![(lo, 0.0), (top, (top - lo) * 2.2375)];
-        assert!((lut_at(&lut, 90.0) - 89.5).abs() < 0.01);
-        assert!((lut_at(&lut, 30.0) - 0.0).abs() < 0.01);
+        let n = needles_of("[WATER_TEMP]\nOBJECT_NAME=A\nZERO=0\nSTEP=2.2375\nMIN_VALUE=50\n", |_| None);
+        assert_eq!((n.len(), n[0].gauge), (1, Gauge::WaterTemp));
+        assert!((lut_at(&n[0].lut, 90.0) - 89.5).abs() < 0.01);
+        assert!((lut_at(&n[0].lut, 30.0) - 0.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn needles_by_name_and_curve() {
+        let t = "[RPM_INDICATOR]\nZERO=4.9\nSTEP=-0.0273\nOBJECT_NAME=ARROW_RPM\nMIN_VALUE=0\n[SPEED_INDICATOR]\nZERO=0\nSTEP=-1.2\n[TURBO_INDICATOR]\nOBJECT_NAME=\n";
+        let n = needles_of(t, |_| None);
+        assert_eq!(n.iter().map(|n| n.node.as_str()).collect::<Vec<_>>(), ["ARROW_RPM", "ARROW_SPEED"]);
+        assert_eq!(n[0].lut[0], (0.0, 4.9));
+        assert!((lut_at(&n[1].lut, 100.0) - -120.0).abs() < 1e-3);
+        // the car's own curve file goes before ZERO / STEP
+        let n = needles_of(t, |f| (f == "analog_speed_curve.lut").then(|| vec![(0.0, 1.0), (100.0, 2.0)]));
+        assert_eq!(n[1].lut, [(0.0, 1.0), (100.0, 2.0)]);
     }
 
     #[test]
@@ -618,7 +623,7 @@ mod tests {
     #[test]
     fn texts() {
         let mut it = Item { kind: "SPEED".into(), pos: [0.0; 3], size: 0.01, color: [1.0; 4], font: String::new(), align: 0, text: String::new(),
-            prefix: String::new(), postfix: " km/h".into(), decimals: None, units: String::new(), wh: [0.0; 2], rpm: [0.0; 2], tex: [None, None], tyre: 0 };
+            prefix: String::new(), postfix: " km/h".into(), decimals: None, units: String::new(), wh: [0.0; 2], rpm: [0.0; 2], tex: [None, None] };
         let r = Readout { kmh: 123.4, gear: -1, rpm: 3000.0, ..Default::default() };
         assert_eq!(text_of(&it, &r), "123 km/h");
         it.kind = "GEAR".into();

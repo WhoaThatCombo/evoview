@@ -1,9 +1,8 @@
 //! Maps to begin with. Each is made with the same steps a person would take.
 
-use super::ops::flat;
 use super::project::{dir_of, right_of, yaw_of, Node, State};
-use super::terrain::{hills, Brush, Stroke, Terrain};
-use super::{Core, Sel};
+use super::terrain::{hills, Terrain};
+use super::Core;
 use glam::{Vec2, Vec3};
 use serde_json::json;
 use std::path::PathBuf;
@@ -547,17 +546,10 @@ pub fn first_view(c: &Core) -> (Vec3, Vec3) {
     (m + Vec3::new(0.0, 45.0, -90.0), m)
 }
 
-/// The ground under a stroke made level first (used by the tests).
-#[allow(dead_code)]
-pub fn level(t: &mut Terrain, at: Vec2, r: f32, y: f32) {
-    for _ in 0..60 {
-        t.stroke(&Stroke { brush: Brush::Flatten, at, radius: r, strength: 1.0, hard: 0.7, kind: 0, level: y, seed: 0 }, 0.05);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::ops::flat;
 
     #[test]
     fn every_template_is_a_map_that_can_be_driven() {

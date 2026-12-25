@@ -130,6 +130,7 @@ pub fn sat(a: &Obb, b: &Obb, y: f32) -> Option<(Vec3, f32, Vec3)> {
 #[derive(Clone, Copy, Debug)]
 pub struct Contact {
     /// a to b
+    #[cfg_attr(not(test), allow(dead_code))] // the tests read it
     pub n: Vec3,
     pub depth: f32,
     pub cp: Vec3,

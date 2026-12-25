@@ -107,8 +107,6 @@ fn corner_index(name: &str) -> Option<usize> {
 pub struct Scene {
     pub car: Car,
     pub slots: Vec<Slot>,
-    /// Number of merged meshes that belong to the track rather than a car.
-    pub track_meshes: usize,
     /// build_single only: the one car's skeleton (with its rig) and clips,
     /// so a driven car keeps its steering, needles, lights and doors
     pub skeleton: Option<crate::load::Skeleton>,
@@ -623,7 +621,6 @@ impl Scene {
         let mut track_blob = t.car.take_blob();
         let mut blob = std::mem::take(&mut track_blob.main);
         drop(t);
-        let track_meshes = meshes.len();
 
         // Group drivers by model so each model is loaded and uploaded once.
         let mut slots: Vec<Slot> = Vec::new();
@@ -863,7 +860,6 @@ impl Scene {
         Ok(Scene {
             car,
             slots: kept,
-            track_meshes,
             skeleton: None,
             animations: Vec::new(),
             ground: None,
@@ -922,16 +918,6 @@ impl Scene {
 }
 
 impl Scene {
-    /// A track and ONE car to drive on it (trackdrive.rs): the car's meshes
-    /// get a single instance each, rewritten every frame from the physics.
-    /// Wheel centres and rolling radius are measured from the wheel meshes;
-    /// `offset` lifts the mesh so its wheel centres sit one radius above the
-    /// ground point the physics places the car at.
-    pub fn build_single(pkg: &Path, base: Option<&Path>, track: &str, model: &str)
-            -> Result<(Scene, crate::load::Vfs), String> {
-        Self::build_race(pkg, base, track, model, &[], &[]).map(|(s, v, _, _)| (s, v))
-    }
-
     /// build_single plus the AI cars (race.rs), one model per entry of `ai`.
     /// Each distinct LOOK (model + livery + body colour, livery::ai_looks)
     /// is one more slot, its meshes with one instance per car wearing it.
@@ -1137,7 +1123,7 @@ impl Scene {
         car.rain_streaks = loaded.car.rain_streaks.clone();
         car.tyre_flex = loaded.car.tyre_flex.clone();
         let has_rig = loaded.skeleton.rig.is_some();
-        Ok((Scene { car, slots, track_meshes,
+        Ok((Scene { car, slots,
                     skeleton: has_rig.then_some(loaded.skeleton), animations: loaded.animations, ground }, vfs, ai_vfs, place))
     }
 }

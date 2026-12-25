@@ -67,7 +67,7 @@
 //! before. EVOVIEW_TUNING_PARTS=0: the base data alone (no assembly).
 
 use crate::load::Vfs;
-use crate::proto::{fields, text, Val};
+use crate::proto::text;
 use std::cell::Cell;
 
 /// EVOVIEW_TUNING_PARTS=0: no tuning part, the car's base data only.
@@ -618,29 +618,6 @@ pub(crate) fn summary(vfs: &mut Vfs, key: &str) -> Vec<String> {
     let out = assemble_key(vfs, key, &raw).map(|(_, log)| log).unwrap_or_default();
     BUSY.with(|b| b.set(false));
     out.into_iter().map(|l| format!("tuning: {l}")).collect()
-}
-
-/// For readers outside this module: a field walk over the assembled bytes.
-#[allow(dead_code)]
-pub(crate) fn walk(d: &[u8], path: &[u32]) -> Vec<(usize, usize)> {
-    let mut ranges = vec![(0usize, d.len())];
-    for &want in path {
-        let mut next = Vec::new();
-        for (a, b) in ranges {
-            fields(d, a, b, |f, v| {
-                if let (true, Val::Bytes(x, y)) = (f == want, v) {
-                    next.push((x, y));
-                }
-            });
-        }
-        ranges = next;
-    }
-    ranges
-}
-
-#[allow(dead_code)]
-pub(crate) fn walk_text(d: &[u8], path: &[u32]) -> Vec<String> {
-    walk(d, path).into_iter().map(|r| text(d, r)).collect()
 }
 
 #[cfg(test)]

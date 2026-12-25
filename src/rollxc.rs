@@ -57,13 +57,13 @@ fn hold(l: &mut Links, rc: &RigCar, share: Option<f32>, off: [f32; 4]) -> [Kin; 
 /// puts it on (rigcar: the arb_wheel corners along Links::arb_dir, the
 /// rest through the spring's line with susp), for the travel difference
 /// unheld
-fn bar_rig(kin: &[Kin; 4], k_bar: f32, ax: usize, old_axis: bool) -> [Vec3; 2] {
+fn bar_rig(kin: &[Kin; 4], k_bar: f32, ax: usize) -> [Vec3; 2] {
     let (rk, lk) = (ax * 2, ax * 2 + 1);
     let one = |kn: &Kin, f: f32| -> Vec3 {
         if kn.arb_wheel {
-            -(if old_axis { kn.axis } else { Links::arb_dir(kn) }) * f
+            -Links::arb_dir(kn) * f
         } else {
-            -kn.axis * f * kn.per_wheel * kn.hub_share
+            -kn.axis * f * kn.per_wheel
         }
     };
     let d = if kin[lk].arb_wheel { kin[lk].wheel_x - kin[rk].wheel_x } else { kin[lk].travel - kin[rk].travel };
@@ -82,13 +82,12 @@ fn bar_game(kin: &[Kin; 4], k_bar: f32, ax: usize) -> [Vec3; 2] {
 }
 
 /// `cargo test --release rollxc_arb -- --ignored --nocapture`: every car on
-/// the rods with its chassis held, the hubs held at roll +-20 / +-40 mm and
-/// a one-wheel bump (+40 / 0) about the rest: the bar's force on each hub
+/// the rods with its chassis held, the hubs held at roll +-20 / +-40 mm and a
+/// one-wheel bump (+40 / 0) about the rest: the bar's force on each hub
 /// against the game's step at the same hub positions; and its rate on the
-/// wheel's travel (the force along the wheel centre's path, from +-3 mm
-/// about the rest) against the game's, with the bar pushing along the
-/// spring's line (EVOVIEW_ARB_AXIS_OLD=1, before) and along the chassis'
-/// up (now).
+/// wheel's travel (the force along the wheel centre's path, from +-3 mm about
+/// the rest) against the game's, with the bar pushing along the spring's line
+/// and along the chassis' up (now).
 #[test]
 #[ignore]
 fn rollxc_arb() {
@@ -120,7 +119,7 @@ fn rollxc_arb() {
         let hi = hold(&mut l, &rc, share, [0.003; 4]);
         let tang: [Vec3; 4] = std::array::from_fn(|k| (hi[k].hub - lo[k].hub).normalize_or_zero());
         let mut err = 0.0f32;
-        let mut rate = [[0.0f32; 2]; 2];
+        let mut rate = [0.0f32; 2];
         let mut f40 = [0.0f32; 2];
         for (yl, yr) in [(0.02f32, -0.02f32), (0.04, -0.04), (0.04, 0.0)] {
             let kin = hold(&mut l, &rc, share, [yr, yl, yr, yl]);
@@ -130,16 +129,14 @@ fn rollxc_arb() {
                 }
                 let (rk, lk) = (ax * 2, ax * 2 + 1);
                 let g = bar_game(&kin, k_bar[ax], ax);
-                let now = bar_rig(&kin, k_bar[ax], ax, crate::rigwish::Links::arb_axis_old());
-                let old = bar_rig(&kin, k_bar[ax], ax, true);
+                let now = bar_rig(&kin, k_bar[ax], ax);
                 for (i, k) in [rk, lk].into_iter().enumerate() {
                     let e = (now[i] - g[i]).length() / g[i].length().max(1.0);
                     err = err.max(e);
                     if yl == 0.04 && yr == -0.04 {
                         let q = g[i].dot(tang[k]);
                         if q.abs() > 1.0 {
-                            rate[ax][0] += 0.5 * old[i].dot(tang[k]) / q;
-                            rate[ax][1] += 0.5 * now[i].dot(tang[k]) / q;
+                            rate[ax] += 0.5 * now[i].dot(tang[k]) / q;
                         }
                         f40[ax] = g[i].length();
                     }
@@ -157,7 +154,7 @@ fn rollxc_arb() {
             (false, _) => "travel (= wheel centre, chassis up)",
         };
         println!(
-            "ROLLXC-ARB {car}{} {} / {} | k F/R {:.0} / {:.0} N/m | roll 40 mm: game {:.0} / {:.0} N per hub; rate on the travel rig/game F {:.4} -> {:.4}, R {:.4} -> {:.4} (old axis -> now) | bar on F: {}, R: {} | max |rig - game| / game {:.2e}",
+            "ROLLXC-ARB {car}{} {} / {} | k F/R {:.0} / {:.0} N/m | roll 40 mm: game {:.0} / {:.0} N per hub; rate on the travel rig/game F {:.4}, R {:.4} | bar on F: {}, R: {} | max |rig - game| / game {:.2e}",
             if bad { " DIFF" } else { "" },
             kind_name(&p.geo[0]),
             kind_name(&p.geo[1]),
@@ -165,10 +162,8 @@ fn rollxc_arb() {
             k_bar[1],
             f40[0],
             f40[1],
-            rate[0][0],
-            rate[0][1],
-            rate[1][0],
-            rate[1][1],
+            rate[0],
+            rate[1],
             arbw(0),
             arbw(1),
             err

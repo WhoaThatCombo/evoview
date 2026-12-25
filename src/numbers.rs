@@ -149,7 +149,7 @@ pub fn selection(vfs: &mut Vfs) -> (u32, [usize; 7]) {
     let mut number = 0u32;
     let mut idx = [0usize; 7];
     let mut got = false;
-    let mut read = |d: &[u8], num_f: u32, idx_f: u32, number: &mut u32, idx: &mut [usize; 7]| {
+    let read = |d: &[u8], num_f: u32, idx_f: u32, number: &mut u32, idx: &mut [usize; 7]| {
         let mut any = false;
         fields(d, 0, d.len(), |f, v| {
             if f == num_f {

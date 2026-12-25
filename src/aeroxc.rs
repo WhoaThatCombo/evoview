@@ -43,7 +43,7 @@
 
 use super::{RigCar, DT};
 use crate::proto::{fields, Val};
-use glam::{DMat3, DQuat, DVec3, Quat, Vec3};
+use glam::{DMat3, DVec3, Quat, Vec3};
 
 fn pkg_path() -> std::path::PathBuf {
     crate::envc::var("EVOVIEW_PKG").map(Into::into).unwrap_or_else(|_| r"K:\SteamLibrary\steamapps\common\Assetto Corsa EVO\content.kspkg".into())
@@ -818,12 +818,8 @@ fn cool4(p: &crate::carphys::Physics) -> [f32; 4] {
 /// evoview's aero for the rig's state: (force, torque about the CG), body
 /// frame
 fn ev_wrench(rc: &mut RigCar) -> (DVec3, DVec3) {
-    let (f, t) = if crate::lapsim::aero_xc_old() {
-        rc.aero_wrench()
-    } else {
-        let [a, b] = rc.aero_game();
-        (a.0 + b.0, a.1 + b.1)
-    };
+    let [a, b] = rc.aero_game();
+    let (f, t) = (a.0 + b.0, a.1 + b.1);
     let rt = rc.rot().transpose();
     // the torque about the game's chassis origin, as the mirror's
     let (fb, tb) = (rt * f, rt * t);
@@ -1081,7 +1077,7 @@ fn set_inputs(rc: &mut RigCar, inp: &[f32; 9]) {
     rc.brk = inp[1];
     rc.thr = inp[2];
     rc.acc_prev = Vec3::new(inp[3], 0.0, inp[4]) * 9.81;
-    let ss = if super::ctrl_steer_old() { 1.0 } else { -1.0 };
+    let ss = -1.0;
     rc.steer = ss * inp[5] * rc.max_steer;
     let fw = rc.forward();
     rc.v = fw * (inp[6] / 3.6 / fw.z.max(0.5));

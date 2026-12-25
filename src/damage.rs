@@ -161,9 +161,6 @@ impl Damage {
         self.susp_dir[k] * self.susp_dmg[k] / rack_per_rad.abs().max(0.03)
     }
 
-    pub fn any(&self) -> bool {
-        self.zones[4] > 0.0 || self.engine_dead
-    }
 }
 
 /// SuspensionsData f4 from its bytes
@@ -260,10 +257,6 @@ impl Undertray {
         self.wear[i] += 0.01 * vt.abs() * (vn * mass * 0.1).abs() * dt;
     }
 
-    /// What the game shows for a zone (FUN_142407e90), %.
-    pub fn shown(&self, i: usize) -> f32 {
-        if self.health[i] > 0.0 { self.wear[i] } else { 100.0 }
-    }
 }
 
 #[cfg(test)]
@@ -284,11 +277,10 @@ mod tests {
         let n = 1.0e7 * (0.5f64 * 121.0 * 0.1 / 2.45).powf(-(7.0 / 5.0f64.log10()));
         assert!((100.0 - u.health[2] as f64 - 100.0 / n).abs() < 1e-3, "{:?} {n}", u.health);
         assert!(u.health[2] < 100.0 && u.health[2] > 99.0);
-        // 16 m/s is s 5.2: gone, and the zone reads 100
+        // 16 m/s is s 5.2: gone
         u.contact(-0.5, -1.0, 0.0, 16.0, 1400.0, 0.003);
         assert_eq!(u.health[2], 0.0);
-        assert_eq!(u.shown(2), 100.0);
-        assert!(u.shown(1) > 3.0 && u.shown(1) < 4.0);
+        assert!(u.health[1] > 0.0 && u.wear[1] > 3.0 && u.wear[1] < 4.0);
     }
 
     #[test]

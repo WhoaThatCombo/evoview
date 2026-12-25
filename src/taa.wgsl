@@ -281,9 +281,6 @@ fn sun_lit(wp: vec3<f32>, n: vec3<f32>) -> f32 {
             return 0.0;
         }
     }
-    if (SV_OLD) {
-        return sun_vis_old(wp + n * 0.08) * smoothstep(0.0, 0.15, ndl);
-    }
     return sun_vis(wp, n, ndl) * smoothstep(0.0, 0.15, ndl);
 }
 
@@ -332,19 +329,13 @@ fn contact_shadow(q: vec2<i32>, wp: vec3<f32>, n: vec3<f32>, noise: f32, w0: f32
         // kerbs, posts and tyres never got one. The receiver's own surface is
         // told apart by height instead: a sample of it lies on its plane,
         // while an occluder the ray is behind stands at least as high as the
-        // ray point does. EVOVIEW_CONTACT_OLD=1: the old window.
-        var hit_now = false;
-        if (CS_OLD) {
-            hit_now = gap > 0.008 * c.w && gap < CS_THICK + 0.003 * c.w;
-        } else {
-            let tol = 0.002 + 0.0005 * c.w;
-            // the thickness grows with distance by CS_THICKK x w (it was
-            // 0.003: ~0.2 m at 40 m, and a ray passing just behind a person
-            // or a pole through pit glass read as blocked)
-            hit_now = gap > tol && gap < tol + CS_THICK + CS_THICKK * c.w
-                && dot(n, sw - wp) > 0.5 * dot(n, sp - wp);
-        }
-        if (hit_now) {
+        // ray point does.
+        let tol = 0.002 + 0.0005 * c.w;
+        // the thickness grows with distance by CS_THICKK x w (it was
+        // 0.003: ~0.2 m at 40 m, and a ray passing just behind a person
+        // or a pole through pit glass read as blocked)
+        if (gap > tol && gap < tol + CS_THICK + CS_THICKK * c.w
+            && dot(n, sw - wp) > 0.5 * dot(n, sp - wp)) {
             hit = 1.0;
             break;
         }
@@ -362,9 +353,6 @@ fn contact_shadow(q: vec2<i32>, wp: vec3<f32>, n: vec3<f32>, noise: f32, w0: f32
 /// in the near map's depth and 6 m in the far one's, and past the near map
 /// it fell straight to the 1 m far texels.
 fn sun_vis(w: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
-    if (SV_OLD) {
-        return sun_vis_old(w);
-    }
     let slope = clamp(1.0 - ndl, 0.0, 1.0);
     for (var k = 0; k < 3; k = k + 1) {
         var vp = u.lvp_near;
@@ -402,30 +390,6 @@ fn sun_vis(w: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
             continue;
         }
         return textureSampleCompareLevel(t_shadow, s_shadow, uv, layer, ndc.z - b * (1.0 + slope));
-    }
-    return 1.0;
-}
-
-/// sun_vis as it was (EVOVIEW_SUNVIS_OLD=1): near, then far, one bias.
-fn sun_vis_old(w: vec3<f32>) -> f32 {
-    for (var layer = 0; layer < 2; layer = layer + 1) {
-        if (layer == 1 && u.amb.w < 0.5) {
-            break;
-        }
-        var vp = u.lvp_near;
-        if (layer == 1) {
-            vp = u.lvp_far;
-        }
-        let lc = vp * vec4<f32>(w, 1.0);
-        if (lc.w <= 0.0) {
-            continue;
-        }
-        let ndc = lc.xyz / lc.w;
-        let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
-        if (ndc.z <= 0.0 || ndc.z >= 1.0 || any(uv < vec2<f32>(0.02)) || any(uv > vec2<f32>(0.98))) {
-            continue;
-        }
-        return textureSampleCompareLevel(t_shadow, s_shadow, uv, layer, ndc.z - 0.0005);
     }
     return 1.0;
 }

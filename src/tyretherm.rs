@@ -110,14 +110,13 @@ pub struct Data {
     pub fz0: f32,
     /// Graining (FUN_142374350): TyresThermalPatchData f16 grainGain, f17
     /// grainGamma, f18 grainSlipAngleGain, f19 grainSlipAngleGamma, f20
-    /// grainSlipAngleThreshold (deg); TyresModelData f16 grainFactor (the
-    /// tyre model's cornering stiffness / (1 + factor grain%)).
+    /// grainSlipAngleThreshold (deg). (sctm.rs has TyresModelData f16
+    /// grainFactor: the cornering stiffness / (1 + factor grain%).)
     pub grain_gain: f32,
     pub grain_gamma: f32,
     pub grain_sa_gain: f32,
     pub grain_sa_gamma: f32,
     pub grain_sa_th: f32,
-    pub grain_factor: f32,
     /// thermalPerformanceCurve: practical temperature -> grip multiplier
     pub curve: Vec<(f32, f32)>,
     /// Rolling resistance (the tyre step, FUN_14236b1e0 -> tyre+0x400):
@@ -162,37 +161,11 @@ pub struct Data {
     /// rolling wear-off independent, both x the surface's grip); off with
     /// EVOVIEW_NO_BLISTER=1
     pub grain_terms: bool,
-    /// The friction heat as the 20261209 tyre step builds it
-    /// (FUN_142626af0): heat_partition x D_y(Fz) x Fz x slip speed x the
-    /// surface's grip (tyre+0xad0), x 0.05 on grass and sand (surface_type
-    /// 3 / 4) - not the tyre's whole grip chain (thermal x pressure x wear x
-    /// rubber); and none at all under 5 psi (DAT_1435372b0).
-    /// EVOVIEW_TYRE_HEAT_OLD=1: the old (D x the whole grip, no gate)
-    pub heat_game: bool,
-    /// The rolling resistance's load as the 20261209 force step FUN_14261ca80
-    /// has it: low-passed every step (tyre+0x410 += (Fz - it) x 0.05, the
-    /// factor tyre+0xf0 from the compound struct ctor FUN_1426188a0, never
-    /// loaded), no 10 kN cap (that was 20260907), the torque only worked
-    /// out above 1 rad/s (held below), and none without pressure.
-    /// EVOVIEW_RR_LOAD_OLD=1: min(Fz, 10 kN), every step
-    pub rr_dec: bool,
-    /// The tread wear's heat factor: the game's is max(k (T - 60), 0) + 1 with
-    /// k = tyre+0x314, which only the struct ctor sets (0) - no heat term.
-    /// EVOVIEW_WEAR_HEAT_OLD=1: evoview's old guess, 1 % per degree over 60 C
-    pub wear_heat_old: bool,
     /// Flat spots as FUN_142625e40 (20261209): only on a surface with grip
     /// >= 0.95, x that grip, x the compound's softness index (tyre+0x84 =
     /// max(D_y(3000 N) - 1, 0), compound init FUN_14261b140 via
-    /// FUN_1426212e0; logged as "SOFTNESS INDEX"). EVOVIEW_FLATSPOT_OLD=1:
-    /// without the three
-    pub flat_game: bool,
+    /// FUN_1426212e0; logged as "SOFTNESS INDEX").
     pub softness: f32,
-    /// The tyre model's temperature input p[14] (SCTM falloff): the game
-    /// passes the thermal model's practical temperature (thermal+0xf0 =
-    /// tyre+0x7e0, set at the end of FUN_14267fc00: lerp(core, contact
-    /// column surface, practicalTempSource)). evoview had lerp(mean surface,
-    /// core, practicalTempSource). EVOVIEW_TYRE_PTEMP_OLD=1: the old
-    pub ptemp_game: bool,
     /// Tyre blankets as the 20261209 car has them: setCompound
     /// (FUN_142622250) starts every temperature at TyresData
     /// blanketTemperature (65 C when the compound has none, the struct
@@ -201,17 +174,9 @@ pub struct Data {
     /// holds every temperature at min(the curve's top of the window
     /// tyre+0x78, default 80 C; the blanket's) - the flag clears above
     /// 10 km/h (only with the session's blankets on, PhysicsEngine+0x380,
-    /// on by the ctor FUN_1424f4eb0). EVOVIEW_BLANKET_OLD=1: no hold, air
-    /// temperature for a compound without a blanket temperature
-    pub blanket_hold: bool,
+    /// on by the ctor FUN_1424f4eb0). This is
     /// that hold temperature
     pub hold_t: f32,
-    /// pi and 2 pi as the thermal model has them: floats widened to
-    /// double (3.14159012 = 3.14159f, 6.28318548; FUN_14267f770 geometry, FUN_14267fc00
-    /// phase). The phase picks the contact column, so f64 pi drifts it a
-    /// column across at the boundaries after a few minutes.
-    /// EVOVIEW_TYRE_PI_F64=1: f64 pi
-    pub f32_pi: bool,
 }
 
 impl Data {
@@ -248,11 +213,11 @@ impl Data {
                           15 => boom = x, 16 => blanket = x, 17 => flat = x, _ => {} }
             });
         }
-        let (mut imo, mut gfac, mut fz0, mut wpath) = (0.0f32, 0.0f32, 4000.0f32, None);
+        let (mut imo, mut fz0, mut wpath) = (0.0f32, 4000.0f32, None);
         let (mut dy0, mut ls_y, mut fz0_raw) = (0.0f32, 0.0f32, 0.0f32);
         if let Some((s, e)) = sub(td, 4) {
             fields(td, s, e, |k, v| match v {
-                Val::F32(x) => match k { 1 => dy0 = x, 3 => ls_y = x, 5 => { fz0 = x; fz0_raw = x }, 16 => gfac = x, 17 => imo = x, _ => {} },
+                Val::F32(x) => match k { 1 => dy0 = x, 3 => ls_y = x, 5 => { fz0 = x; fz0_raw = x }, 17 => imo = x, _ => {} },
                 _ => if k == 14 {
                     if let Some((a, b)) = v.range() {
                         wpath = std::str::from_utf8(&td[a..b]).ok().map(|s| s.to_string());
@@ -326,7 +291,6 @@ impl Data {
             grain_sa_gain: g.get(&18).copied().unwrap_or(0.0),
             grain_sa_gamma: g.get(&19).copied().unwrap_or(1.0),
             grain_sa_th: g.get(&20).copied().unwrap_or(0.0),
-            grain_factor: gfac,
             curve: curve_pts,
             rr,
             rr_p_gain,
@@ -341,15 +305,8 @@ impl Data {
             t_lo,
             t_hi,
             grain_terms: window,
-            heat_game: crate::envc::var_os("EVOVIEW_TYRE_HEAT_OLD").is_none(),
-            rr_dec: crate::envc::var_os("EVOVIEW_RR_LOAD_OLD").is_none(),
-            wear_heat_old: crate::envc::var_os("EVOVIEW_WEAR_HEAT_OLD").is_some(),
-            flat_game: crate::envc::var_os("EVOVIEW_FLATSPOT_OLD").is_none(),
             softness,
-            ptemp_game: crate::envc::var_os("EVOVIEW_TYRE_PTEMP_OLD").is_none(),
-            blanket_hold: crate::envc::var_os("EVOVIEW_BLANKET_OLD").is_none(),
             hold_t,
-            f32_pi: crate::envc::var_os("EVOVIEW_TYRE_PI_F64").is_none(),
         })
     }
 }
@@ -380,12 +337,12 @@ pub struct Tyre {
     pub grain: f32,
     /// blistering, % (0..100): the tyre model's peaks / (1 + 0.2 x it / 100)
     pub blister: f32,
-    /// the blanket flag (tyre+0xab0), `Data::blanket_hold`
+    /// the blanket flag (tyre+0xab0), `Data::hold_t`
     pub blanket_on: bool,
     /// the air temperature of the last step (the pressure reads it)
     air: f32,
     /// the rolling resistance's low-passed load (tyre+0x410) and the torque
-    /// the last step worked out (tyre+0x450), `Data::rr_dec`
+    /// the last step worked out (tyre+0x450), see `rr_update`
     rr_f: f32,
     rr_t: f32,
     // geometry (FUN_1423ef5c0)
@@ -398,15 +355,12 @@ pub struct Tyre {
 }
 
 impl Data {
-    /// The temperature setCompound starts a fresh tyre at (`blanket_hold`
-    /// off: the blanket's, else the air).
-    pub fn start_t(&self, air: f32) -> f32 {
+    /// The temperature setCompound starts a fresh tyre at.
+    pub fn start_t(&self) -> f32 {
         if self.blanket > 0.0 {
             self.blanket
-        } else if self.blanket_hold {
-            65.0
         } else {
-            air
+            65.0
         }
     }
 }
@@ -414,8 +368,12 @@ impl Data {
 impl Tyre {
     pub fn new(d: &Data, t0: f32, air: f32) -> Tyre {
         let (w, r, rr) = (d.width as f64, d.radius as f64, d.rim_radius as f64);
-        // (the mass's pi is the float 3.14159, the area's 2 pi the float 2 pi)
-        let (pi, tau) = if d.f32_pi { (3.14159f32 as f64, std::f32::consts::TAU as f64) } else { (std::f64::consts::PI, std::f64::consts::TAU) };
+        // (the mass's pi is the float 3.14159, the area's 2 pi the float 2 pi:
+        // floats widened to double, as the thermal model has them,
+        // FUN_14267f770. The phase below likewise, FUN_14267fc00: it picks
+        // the contact column, and f64 pi drifts it a column across at the
+        // boundaries after a few minutes)
+        let (pi, tau) = (3.14159f32 as f64, std::f32::consts::TAU as f64);
         let mass = (pi * r * r * w - pi * rr * rr * w) * 0.27 * d.density as f64;
         let scmr = d.surface_core_mass_ratio as f64;
         Tyre {
@@ -457,22 +415,20 @@ impl Tyre {
     /// difference (m; the camber in rad without them), road temperature C,
     /// `rr_k` the surface's rolling resistance multiplier (10 in sand),
     /// `soft_ground` grass or sand (surface_type 3 / 4).
-    pub fn heat(&mut self, d: &Data, fz: f32, d_y: f32, surf: f32, grip: f32, v_slip: f32, omega: f32, camber: f32, road: f32, rr_k: f32, soft_ground: bool) {
+    pub fn heat(&mut self, d: &Data, fz: f32, d_y: f32, surf: f32, v_slip: f32, omega: f32, camber: f32, road: f32, rr_k: f32, soft_ground: bool) {
         if fz <= 0.0 {
             return;
         }
         // FUN_142626af0: no heat at all under 5 psi (a blown tyre)
-        if d.heat_game && (if self.blown { 0.0 } else { self.pressure_raw() }) < 5.0 {
+        if (if self.blown { 0.0 } else { self.pressure_raw() }) < 5.0 {
             return;
         }
         let scmr = d.surface_core_mass_ratio as f64;
         // rolling: |rolling resistance torque x omega| x rolling_factor
-        let rolling = (self.rr_torque(d, fz, omega) * rr_k * omega).abs() as f64 * d.rolling_factor as f64;
-        let fric = if d.heat_game {
-            d.heat_partition as f64 * d_y as f64 * fz as f64 * v_slip.abs() as f64 * surf as f64 * if soft_ground { 0.05 } else { 1.0 }
-        } else {
-            d.heat_partition as f64 * (d_y * grip * fz * v_slip.abs()) as f64
-        };
+        let rolling = (self.rr_torque() * rr_k * omega).abs() as f64 * d.rolling_factor as f64;
+        // (FUN_142626af0: the surface's grip tyre+0xad0, not the tyre's
+        // whole grip chain; x 0.05 on grass and sand)
+        let fric = d.heat_partition as f64 * d_y as f64 * fz as f64 * v_slip.abs() as f64 * surf as f64 * if soft_ground { 0.05 } else { 1.0 };
         let q = fric + scmr * rolling;
         let col = self.col();
         let c = (d.contact_imo * camber).clamp(-0.75, 0.75) as f64;
@@ -500,11 +456,8 @@ impl Tyre {
     /// Left out: the track's wet factor (PhysicsEngine+0x58 x tyre+0x490)
     /// and x10 on surface kind 4 (the caller's `rr_k`). rrWearMult: see
     /// `Data::rr_slip`. A compound without the data: 1.2 % of the load.
-    pub fn rr_torque(&self, d: &Data, fz: f32, omega: f32) -> f32 {
-        if d.rr_dec {
-            return self.rr_t;
-        }
-        self.rr_calc(d, fz.clamp(0.0, 10000.0), omega)
+    pub fn rr_torque(&self) -> f32 {
+        self.rr_t
     }
 
     /// Once per step, before the heat and the wheel spin read it: the
@@ -512,9 +465,6 @@ impl Tyre {
     /// low-passed (tyre+0x410 += (Fz - it) x 0.05), the torque worked out
     /// above 1 rad/s only (it keeps the last one below), none at 0 psi.
     pub fn rr_update(&mut self, d: &Data, fz: f32, omega: f32) {
-        if !d.rr_dec {
-            return;
-        }
         self.rr_f += (fz - self.rr_f) * 0.05;
         if omega.abs() > 1.0 {
             let p = if self.blown { 0.0 } else { self.pressure_raw() };
@@ -545,7 +495,7 @@ impl Tyre {
     /// car (`speed` m/s) is at or under 10 km/h, every temperature is held
     /// at `Data::hold_t`; above it the flag clears for good.
     pub fn blanket(&mut self, d: &Data, speed: f32) {
-        if !self.blanket_on || !d.blanket_hold {
+        if !self.blanket_on {
             return;
         }
         if speed * 3.6 > 10.0 {
@@ -565,7 +515,7 @@ impl Tyre {
     pub fn step(&mut self, d: &Data, dt: f32, omega: f32, air: f32, wet: f32) {
         let dt = dt as f64;
         let om = omega as f64;
-        let tau = if d.f32_pi { std::f32::consts::TAU as f64 } else { std::f64::consts::TAU };
+        let tau = std::f32::consts::TAU as f64;
         self.phase = (dt * om / tau + self.phase).rem_euclid(1.0);
         self.core += dt * self.core_q / (N as f64 * self.c_core);
         self.core_q = 0.0;
@@ -608,11 +558,7 @@ impl Tyre {
     }
 
     /// pressure, psi, before the blown / no-ideal checks
-    pub fn pressure_raw_pub(&self) -> f32 {
-        self.pressure_raw()
-    }
-
-    fn pressure_raw(&self) -> f32 {
+    pub fn pressure_raw(&self) -> f32 {
         self.p_offset + from_core(self.core as f32, self.air)
     }
 
@@ -656,9 +602,9 @@ impl Tyre {
 
     /// The wheel locked or near it above 3 m/s grinds a flat spot.
     /// `surf` the surface's grip (FUN_142625e40: only from 0.95, and x it,
-    /// x the softness index; `Data::flat_game`).
+    /// x the softness index).
     pub fn flat_spot(&mut self, d: &Data, omega: f32, sr: f32, speed: f32, fz: f32, surf: f32, dt: f32) {
-        let k = if d.flat_game { if surf >= 0.95 { surf * d.softness } else { 0.0 } } else { 1.0 };
+        let k = if surf >= 0.95 { surf * d.softness } else { 0.0 };
         if (omega.abs() <= 0.3 || sr < -0.98) && speed > 3.0 && fz > 0.0 && k > 0.0 {
             self.flat = (self.flat + d.flat_spot_k * speed * fz * 1e-5 * dt * k).min(1.0);
             if self.flat >= 1.0 && crate::envc::var_os("EVOVIEW_NO_BLOWOUT").is_none() {
@@ -678,29 +624,19 @@ impl Tyre {
         (((1.0 - c) * self.t[2 * COLS + col] + (1.0 + c) * self.t[col] + self.t[COLS + col]) / 3.0) as f32
     }
 
-    /// lerp(core, surface, practicalTempSource): what the grip curve reads.
+    /// lerp(core, contact column's surface, practicalTempSource): what the
+    /// grip curve reads, and the tyre model's temperature input p[14]
+    /// (thermal+0xf0 = tyre+0x7e0, set at the end of FUN_14267fc00).
     pub fn practical(&self, d: &Data, camber: f32) -> f32 {
         let core = self.core as f32;
         (self.surface(d, camber) - core) * d.practical_temp_source + core
     }
 
-    /// The tyre model's temperature input p[14]: the practical temperature
-    /// (the game's tyre+0x7e0), or (`Data::ptemp_game` off) the old
-    /// lerp(mean surface, core, practicalTempSource).
-    pub fn model_temp(&self, d: &Data, camber: f32) -> f32 {
-        if d.ptemp_game {
-            return self.practical(d, camber);
-        }
-        let m = self.mean();
-        (self.core as f32 - m) * d.practical_temp_source + m
-    }
-
     /// The thermal performance curve at the practical temperature.
     /// Tread wear and graining for one step (FUN_14236b020 / FUN_142374350):
     /// the tread goes by Fz / Fz0 x treadConsumptionK x slip speed x dt x
-    /// 1e-4, a third per row split by camber, faster when the contact
-    /// surface is over 60 C (the heat factor at tyre+0x2e4 is undecoded:
-    /// 1 % per degree here); a row worn through blows the tyre. Graining
+    /// 1e-4, a third per row split by camber; a row worn
+    /// through blows the tyre. Graining
     /// builds over grainSlipAngleThreshold of slip angle and, sliding with
     /// the carcass colder than the thermal curve's window, by grainGain x
     /// the degrees under it; it wears off with rolling slip. Blistering is
@@ -709,16 +645,14 @@ impl Tyre {
     /// grip (tyre+0xa78): off the tarmac (< 0.95) neither temperature term
     /// runs. (The game also scales all of it by the session's tyre wear
     /// rate, tyre+0x1244 - 1 here.)
-    ///
-    /// `imo`: what the surface read is weighted by - the contact probes'
-    /// depth difference (m) with the probes, the camber without.
-    pub fn wear(&mut self, d: &Data, fz: f32, v_slip: f32, speed: f32, alpha: f32, nd: f32, camber: f32, imo: f32, surf_grip: f32, dt: f32) {
+    pub fn wear(&mut self, d: &Data, fz: f32, v_slip: f32, speed: f32, alpha: f32, nd: f32, camber: f32, surf_grip: f32, dt: f32) {
         if fz <= 0.0 || d.tread_mm <= 0.0 {
             return;
         }
         let amount = fz / d.fz0 * d.tread_k * v_slip.abs() * dt * 1e-4;
-        let heat = if d.wear_heat_old { 1.0 + ((self.surface(d, imo) - 60.0) * 0.01).max(0.0) } else { 1.0 };
-        let per = amount / 3.0 * heat;
+        // (the game's heat factor is max(k (T - 60), 0) + 1 with k =
+        // tyre+0x314, which only the struct ctor sets, to 0: no heat term)
+        let per = amount / 3.0;
         let c = (d.wear_imo * camber).clamp(-1.0, 1.0);
         self.tread[0] -= (1.0 + c) * per;
         self.tread[1] -= per;
@@ -831,10 +765,10 @@ mod tests {
                road_conduction: 1000.0, conductivity: 0.35, rolling_factor: 1.6, width: 0.3, radius: 0.34,
                rim_radius: 0.23, blanket: 0.0, gain_d: 0.0025, ideal_p: 27.0, p_ref: 0.0, flat_spot_k: 0.1, explosion_t: 450.0, brake_transfer: 0.0007,
                tread_mm: 3.0, tread_k: 6.0, wear_imo: 4.0, wear_curve: vec![(0.0, 0.0), (0.1, 80.0), (1.0, 95.0), (2.9, 100.0), (3.0, 99.0)],
-               fz0: 4000.0, grain_gain: 0.47, grain_gamma: 0.47, grain_sa_gain: 0.565, grain_sa_gamma: 0.845, grain_sa_th: 10.6, grain_factor: 0.001,
+               fz0: 4000.0, grain_gain: 0.47, grain_gamma: 0.47, grain_sa_gain: 0.565, grain_sa_gamma: 0.845, grain_sa_th: 10.6,
                curve: vec![(0.0, 0.8), (70.0, 1.0), (105.0, 1.0), (140.0, 0.9)], rr: None, rr_p_gain: 0.0, rr_slip: 0.0, spring_gain: 0.0, spring_curve: Vec::new(), limit_gain: 0.0, v_spring_k: 0.0, v_damp_k: 0.0,
                blister_gain: 0.0, blister_gamma: 0.0, t_lo: 0.0, t_hi: 0.0, grain_terms: true,
-               heat_game: true, rr_dec: true, wear_heat_old: false, flat_game: false, softness: 0.5, ptemp_game: true, blanket_hold: false, hold_t: 80.0, f32_pi: true }
+               softness: 1.0, hold_t: 80.0 }
     }
 
     #[test]
@@ -845,7 +779,7 @@ mod tests {
         let om = 40.0 / d.radius;
         for _ in 0..(20.0 / 0.003) as usize {
             t.rr_update(&d, 4000.0, om);
-            t.heat(&d, 4000.0, 1.6, 1.0, 1.0, 1.0, om, 0.0, 30.0, 1.0, false);
+            t.heat(&d, 4000.0, 1.6, 1.0, 1.0, om, 0.0, 30.0, 1.0, false);
             t.step(&d, 0.003, om, 25.0, 0.0);
         }
         let hot = t.mean();
@@ -886,23 +820,23 @@ mod tests {
         // sliding at the peak, 30 m/s, for a second: 40 C under the window
         // grains by gain x 40 x 1e-4 x 30, less the rolling wear-off (5e-5 x 30)
         let mut t = Tyre::new(&d, 30.0, 25.0);
-        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 1.0, 0.0, 1.0, 1.0);
         assert!((t.grain - 0.47 * 30.0 * (40.0 * 1e-4 - 5e-5)).abs() < 1e-4, "{}", t.grain);
         assert_eq!(t.blister, 0.0);
         // not off the tarmac (grip < 0.95): only the wear-off, x the grip
         let mut t = Tyre::new(&d, 30.0, 25.0);
         t.grain = 1.0;
-        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.0, 0.9, 1.0);
+        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 1.0, 0.0, 0.9, 1.0);
         assert!((t.grain - (1.0 - 0.47 * 30.0 * 0.9 * 5e-5)).abs() < 1e-5, "{}", t.grain);
         // 15 C over the window: blisters, and grains no more
         let mut t = Tyre::new(&d, 120.0, 25.0);
-        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 2.0, 0.0, 0.0, 1.0, 1.0);
+        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 2.0, 0.0, 1.0, 1.0);
         assert!((t.blister - 2.0 * 15.0 * 1e-4 * 30.0 * 0.5).abs() < 1e-4, "{}", t.blister);
         assert_eq!(t.grain, 0.0);
         // a compound without a blisterGain (every stock one) never does
         d.blister_gain = 0.0;
         let mut t = Tyre::new(&d, 120.0, 25.0);
-        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 2.0, 0.0, 0.0, 1.0, 1.0);
+        t.wear(&d, 4000.0, 0.0, 30.0, 0.0, 2.0, 0.0, 1.0, 1.0);
         assert_eq!(t.blister, 0.0);
     }
 }

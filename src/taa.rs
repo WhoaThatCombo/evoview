@@ -263,14 +263,11 @@ impl Taa {
             .replace("CS_MAXLEN", &format!("{:.3}", env_f("EVOVIEW_CONTACT_LEN", 1.0)))
             .replace("CS_THICKK", &format!("{:.4}", env_f("EVOVIEW_CONTACT_THICK_K", 0.001)))
             .replace("CS_THICK", &format!("{:.3}", env_f("EVOVIEW_CONTACT_THICK", 0.05)))
-            .replace("SV_OLD", if crate::envc::var_os("EVOVIEW_SUNVIS_OLD").is_some() { "true" } else { "false" })
-            .replace("CS_OLD", if crate::envc::var_os("EVOVIEW_CONTACT_OLD").is_some() { "true" } else { "false" })
             .replace("THIN_KEEP", if crate::envc::var("EVOVIEW_TAA_THIN").map_or(true, |v| v != "0") { "true" } else { "false" })
             .replace("MV_DEBUG", if crate::envc::var_os("EVOVIEW_MOTION_DEBUG").is_some() { "true" } else { "false" })
             .replace("AO_CAR_W", &format!("{:.3}", crate::envc::var("EVOVIEW_AO_CAR_W").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.2)))
             .replace("SPIN_FAST_W", &format!("{:.3}", crate::envc::var("EVOVIEW_WHEEL_TAA_W").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0)))
-            .replace("MV_WHEELS_OFF", if crate::envc::var("EVOVIEW_MOTION_WHEELS").map_or(false, |v| v == "0") { "true" } else { "false" })
-            .replace("DEPTH_LOAD", if samples > 1 { "textureLoad(t_depth, p, 0)" } else { "textureLoad(t_depth, p, 0)" });
+            .replace("MV_WHEELS_OFF", if crate::envc::var("EVOVIEW_MOTION_WHEELS").map_or(false, |v| v == "0") { "true" } else { "false" });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("taa"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -458,11 +455,6 @@ impl Taa {
         (cur, cv,
          [Self::mk(device, "taa ao 0", AO_FORMAT, aw, ah), Self::mk(device, "taa ao 1", AO_FORMAT, aw, ah)],
          [Self::mk(device, "taa fog 0", HISTORY_FORMAT, aw, ah), Self::mk(device, "taa fog 1", HISTORY_FORMAT, aw, ah)])
-    }
-
-    /// What the scene is drawn at (the depth target must match).
-    pub fn render_size(&self) -> (u32, u32) {
-        self.rsize
     }
 
     fn upsampling(&self) -> bool {

@@ -366,7 +366,8 @@ impl Lay<'_> {
             _ => crate::dash::sprite(self.page, self.d, i).map(|(f, t, hh)| (f.glyphs(&t, hh).1.max(1e-3), hh)),
         };
         let kids: Vec<El> = self.d.n(i).children.iter().copied().filter(|k| self.shown(*k)).collect();
-        let (mut used_w, mut used_h) = (0.0f32, 0.0f32);
+        let mut used_w = 0.0f32;
+        let used_h;
         if let Some((w, h)) = own {
             let k = w / h.max(1e-3);
             used_w = match (c.w, ch) { (None, Some(h)) => h * k, _ => cw.filter(|_| c.w.is_some() || fw.is_some()).unwrap_or(w) };

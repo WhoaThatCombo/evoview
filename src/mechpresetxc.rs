@@ -176,8 +176,8 @@ fn mechpresetxc_fleet() {
     let mut cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
     cars.retain(|c| c.starts_with("ks_") && (only.is_empty() || only.contains(c)));
     cars.sort();
-    let (mut n, mut bad, mut changed) = (0, Vec::new(), Vec::new());
-    println!("MECHPRESETXC car | presets | game mech + visual | actor order | evoview | old pick | rim + compound game / old");
+    let (mut n, mut bad) = (0, Vec::new());
+    println!("MECHPRESETXC car | presets | game mech + visual | actor order | evoview | rim + compound");
     for car in &cars {
         let Ok(mut vfs) = crate::load::package_vfs(&pkg, car, None) else { continue };
         let mechs = vfs.list("presets", "mechanicalcarpreset");
@@ -186,25 +186,18 @@ fn mechpresetxc_fleet() {
             continue;
         };
         let a = actor_pair(&mut vfs);
-        let ev = (pick_mech_preset_with(&mut vfs, false).map(|k| stem(&k)).unwrap_or_default(),
-                  pick_visual_preset_with(&mut vfs, false).map(|k| stem(&k)).unwrap_or_default());
-        let old = (pick_mech_preset_with(&mut vfs, true).map(|k| stem(&k)).unwrap_or_default(),
-                   pick_visual_preset_with(&mut vfs, true).map(|k| stem(&k)).unwrap_or_default());
+        let ev = (pick_mech_preset(&mut vfs).map(|k| stem(&k)).unwrap_or_default(),
+                  pick_visual_preset(&mut vfs).map(|k| stem(&k)).unwrap_or_default());
         let (grim, gc) = fitted(&mut vfs, &g.0, &g.1);
-        let (orim, oc) = fitted(&mut vfs, &old.0, &old.1);
         let show = |p: &(String, String)| format!("{} + {}", p.0, p.1);
-        println!("MECHPRESETXC {car} | {} | {} | {} | {} | {} | {grim} {gc} / {orim} {oc}",
-                 mechs.len(), show(&g), a.as_ref().map_or("-".into(), show), show(&ev), show(&old));
+        println!("MECHPRESETXC {car} | {} | {} | {} | {} | {grim} {gc}",
+                 mechs.len(), show(&g), a.as_ref().map_or("-".into(), show), show(&ev));
         n += 1;
         if ev != g {
             bad.push(format!("{car}: evoview {} game {}", show(&ev), show(&g)));
         }
         if a.as_ref().is_some_and(|a| *a != g) {
             bad.push(format!("{car}: the actor's order {} != the first final state {}", show(a.as_ref().unwrap()), show(&g)));
-        }
-        if old != g {
-            changed.push(format!("{car}: {} -> {} (rim + compound {orim} {oc} -> {grim} {gc}{})", show(&old), show(&g),
-                                 if old.0 != g.0 { "; MECH PRESET CHANGES" } else { "" }));
         }
         if mechs.len() > 1 {
             for mk in &mechs {
@@ -219,10 +212,6 @@ fn mechpresetxc_fleet() {
                 }
             }
         }
-    }
-    println!("MECHPRESETXC {n} cars; the old pick (EVOVIEW_MECH_PICK_OLD=1) differs on {}:", changed.len());
-    for c in &changed {
-        println!("  {c}");
     }
     for b in &bad {
         println!("MECHPRESETXC DIFF {b}");

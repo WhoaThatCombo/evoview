@@ -239,31 +239,20 @@ struct Sys {
 
 #[cfg(windows)]
 fn sys_now() -> Sys {
-    #[repr(C)]
-    #[derive(Default)]
-    struct Pmc {
-        cb: u32,
-        faults: u32,
-        rest: [usize; 8],
-    }
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentThread() -> isize;
-        fn GetCurrentProcess() -> isize;
         fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
         fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
-        fn K32GetProcessMemoryInfo(process: isize, out: *mut Pmc, size: u32) -> i32;
     }
     let (mut c, mut idle, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
-    let mut m = Pmc { cb: std::mem::size_of::<Pmc>() as u32, ..Default::default() };
-    // SAFETY: each call fills the locals it is given; the handles are the
-    // pseudo handles of this thread and process
+    // SAFETY: each call fills the locals it is given; the handle is the
+    // pseudo handle of this thread
     unsafe {
         QueryThreadCycleTime(GetCurrentThread(), &mut c);
         GetSystemTimes(&mut idle, &mut kernel, &mut user);
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb);
     }
-    Sys { cycles: c, faults: m.faults, idle, total: kernel + user }
+    Sys { cycles: c, faults: crate::perf::page_faults(), idle, total: kernel + user }
 }
 
 #[cfg(not(windows))]

@@ -794,7 +794,7 @@ pub enum Clip {
 pub fn path_points(d: &str) -> Vec<Vec<(f32, f32)>> {
     let b = d.as_bytes();
     let mut i = 0;
-    let mut num = |i: &mut usize| -> Option<f32> {
+    let num = |i: &mut usize| -> Option<f32> {
         while *i < b.len() && (b[*i].is_ascii_whitespace() || b[*i] == b',') {
             *i += 1;
         }

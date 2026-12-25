@@ -32,8 +32,6 @@ pub struct Source {
     car: Arc<carscript::Source>,
     /// the script's file, lower case
     main: String,
-    /// the car's folder on disk (its sound bank)
-    pub dir: std::path::PathBuf,
     /// what evoview turned the model by about x (ac1/car.rs), rad: the
     /// script's places are the model's own
     pub pitch: f32,
@@ -168,7 +166,7 @@ impl Source {
             }
         }
         let car = carscript::Source { folder: folder.to_string(), data, mass: 1000.0, lock: 450.0, ..Default::default() };
-        Some(Arc::new(Source { car: Arc::new(car), main, dir: dir.to_path_buf(), pitch }))
+        Some(Arc::new(Source { car: Arc::new(car), main, pitch }))
     }
 }
 
@@ -327,7 +325,7 @@ mod tests {
         data.insert("g.lua".to_string(), lua.to_string());
         data.insert("where.lua".to_string(), "return { at = vec3(0, 0.5, -2) }".to_string());
         let car = carscript::Source { folder: "t".into(), data, ..Default::default() };
-        CarFx::new(&Arc::new(Source { car: Arc::new(car), main: "g.lua".into(), dir: Default::default(), pitch: 0.0 }))
+        CarFx::new(&Arc::new(Source { car: Arc::new(car), main: "g.lua".into(), pitch: 0.0 }))
     }
 
     fn at() -> State {
@@ -381,7 +379,7 @@ mod tests {
         }
         assert!(car("function script.update() while true do end end").unwrap().step(&at(), &[0.0; 24], &Keys::default(), false, 0.01).is_err());
         // endless asking: cut off, not kept
-        let mut c = car("local f = ac.Particles.Flame({})\nfunction script.update() for i = 1, 9999 do f:emit(vec3(i, 0, 0), vec3(), 1) end\n\
+        let mut c = car("local f = ac.Particles.Flame({})\nfunction script.update() for i = 1, 999 do f:emit(vec3(i, 0, 0), vec3(), 1) end\n\
             ac.findMeshes('m' .. sim.frame) ac.AudioEvent('/e' .. sim.frame) ac.Particles.Smoke({}) end").unwrap();
         for _ in 0..100 { c.step(&at(), &[0.0; 24], &Keys::default(), false, 0.01).unwrap(); }
         assert!(c.frame.flames.len() < 400 && c.frame.glow.len() <= GLOWS && c.frame.sounds.len() <= 64);

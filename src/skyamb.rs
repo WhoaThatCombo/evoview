@@ -32,7 +32,6 @@ const REFRACTION: Vec3 = Vec3::new(0.022, 0.027, 0.03);
 const EYE: f32 = 0.002;
 
 pub const SKY_INTENSITY: f32 = 1.75;
-pub const BOUNCE: f32 = 0.5;
 
 /// Air and haze at `h` km, relative to the ground's.
 fn dens(h: f32) -> (f32, f32) {

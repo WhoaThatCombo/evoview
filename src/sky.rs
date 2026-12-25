@@ -327,30 +327,8 @@ pub mod curves {
     /// add_shadow_gain_by_gloominess are in the package but natural1 names
     /// none of them (nor does any other preset): they darkened the rain
     pub const N1_WB_GLOOM: Curve = Curve(&[(0.0, 0.0), (0.5, 0.0), (0.7, -35.0), (1.0, -25.0)]);
-    /// natural6/white_balance, tint (editor units, as grade::Preset)
-    pub const WB_TEMP: Curve = Curve(&[
-        (0.0, 0.0), (70.0, 0.0), (86.5, -10.0), (90.0, -30.0), (260.0, -30.0), (270.0, -30.0),
-        (273.5, -10.0), (290.0, 0.0), (359.0, 0.0),
-    ]);
-    pub const WB_TINT: Curve = Curve(&[
-        (-0.1, 0.0), (74.2449, -0.203), (84.7462, -9.55), (93.1956, -8.14), (98.0, -4.48),
-        (104.806, 0.0), (180.0, 0.0), (262.0, 0.0), (266.0, 60.0), (269.0, 0.0), (359.0, 0.0),
-    ]);
-    /// natural6/master_gain_4 and master_gamma_4, channel w (UE4 scalar)
-    pub const MASTER_GAIN: Curve = Curve(&[
-        (0.0, 1.0), (60.0, 1.0), (90.0, 0.4), (115.0, 0.6), (180.0, 0.6), (245.0, 0.6),
-        (270.0, 0.4), (300.0, 1.0), (360.0, 1.0),
-    ]);
-    pub const MASTER_GAMMA: Curve = Curve(&[
-        (0.0, 1.0), (60.0, 1.0), (90.0, 1.3), (115.0, 1.2), (180.0, 1.2), (245.0, 1.2),
-        (270.0, 1.3), (300.0, 1.0), (358.558, 1.0),
-    ]);
     /// environment: night_irradiance (the night IV multiplier)
     pub const NIGHT_IRRADIANCE: Curve = Curve(&[(90.0, 10.0), (270.0, 10.0)]);
-    /// environment: stars_intensity_by_sun_elevation
-    pub const STARS: Curve = Curve(&[(83.0, 0.0), (84.0, 0.0), (88.0, 0.005), (95.0, 0.015), (180.0, 0.015)]);
-    /// environment: reflection_probe_intensity_by_sun_elevation (channel x)
-    pub const REFLECTION: Curve = Curve(&[(0.0, 1.0), (80.0, 1.0), (85.0, 0.37), (90.0, 0.23), (98.0, 0.0), (180.0, 0.0)]);
     /// environment: box_reflection_probe_intensity (channel x): never below 0.15
     /// (all four channels: r, g, b and their strength)
     pub const BOX_REFLECTION: [Curve; 4] = [
@@ -359,13 +337,6 @@ pub mod curves {
         Curve(&[(0.0, 1.0), (80.0, 1.0), (85.0, 0.3), (90.0, 0.15), (98.0, 0.055), (180.0, 0.05)]),
         Curve(&[(0.0, 1.0), (80.0, 1.0), (85.0, 0.3), (90.0, 0.15), (98.0, 0.075), (180.0, 0.07)]),
     ];
-    /// environment: sky_inscatter_scale_main_pass_by_sun_elevation
-    pub const SKY_INSCATTER: Curve = Curve(&[
-        (0.0, 1.0), (75.38, 1.0), (83.0, 1.0), (96.0, 1.0), (98.0, 0.1), (105.0, 0.25),
-        (120.0, 0.4), (180.0, 0.5),
-    ]);
-    /// environment: car_shadow_decal_intensity_by_sunelevation
-    pub const SHADOW_DECAL: Curve = Curve(&[(0.0, 1.0), (80.0, 1.0), (85.0, 0.9), (95.0, 0.65), (180.0, 0.5)]);
     /// night_gsaa_vehicle_itensity_sun_elevation: how far "night" the car
     /// shading is (0 day, 1 night)
     pub const NIGHT: Curve = Curve(&[(0.0, 0.0), (85.0, 0.0), (100.0, 1.0), (250.0, 1.0), (275.0, 0.0), (360.0, 0.0)]);
@@ -397,14 +368,7 @@ pub struct Sky {
     pub night: f32,
     /// exposure multiplier relative to the calibrated daylight exposure
     pub exposure: f32,
-    pub stars: f32,
-    pub reflection: f32,
     pub night_iv: f32,
-    pub shadow_decal: f32,
-    pub wb_temp: f32,
-    pub wb_tint: f32,
-    pub gain: f32,
-    pub gamma: f32,
     /// the auto exposure's modelled scene average (game units, DAY_LUM
     /// scale) and the preset's clamp on it at this sun angle
     pub ae_lum: f32,
@@ -519,17 +483,10 @@ impl Sky {
             moon_k,
             night: curves::NIGHT.at(ang),
             exposure,
-            stars: curves::STARS.at(zen as f32),
-            reflection: curves::REFLECTION.at(zen as f32),
             night_iv: curves::NIGHT_IRRADIANCE.at(zen as f32),
-            shadow_decal: curves::SHADOW_DECAL.at(zen as f32),
-            wb_temp: curves::WB_TEMP.at(ang),
-            wb_tint: curves::WB_TINT.at(ang),
             ae_lum: lum,
             ae_min: curves::MIN_BRIGHTNESS.at(ang).min(curves::MAX_BRIGHTNESS.at(ang)),
             ae_max: curves::MAX_BRIGHTNESS.at(ang).max(0.05),
-            gain: curves::MASTER_GAIN.at(ang),
-            gamma: curves::MASTER_GAMMA.at(ang),
         }
     }
 

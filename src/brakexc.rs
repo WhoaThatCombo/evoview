@@ -32,10 +32,8 @@
 //! BrakeDisc / Abs / Tc records, the stock setup's bias and power); the
 //! controllers (EBB, steer brake) are fed the same synthetic outputs.
 //!
-//! `cargo test --release brakexc -- --ignored --nocapture` (needs the
-//! game's content.kspkg; EVOVIEW_PKG overrides the path).
-//! EVOVIEW_XCHECK_OLD=1 drives evoview's side the way it was before this
-//! check (EVOVIEW_BRAKE_PATH_OLD / EVOVIEW_EBB_OLD / EVOVIEW_ABS_OLD).
+//! `cargo test --release brakexc -- --ignored --nocapture` (needs the game's
+//! content.kspkg; EVOVIEW_PKG overrides the path).
 
 use crate::evophys::{Abs, BrakeDisc, BrakeHeat, BrakeIn, Brakes, Tc};
 
@@ -563,7 +561,6 @@ struct EvSide {
     heat: [Option<(BrakeDisc, BrakeHeat)>; 4],
     abs: Option<Abs>,
     base: f32,
-    old: bool,
 }
 
 impl EvSide {
@@ -582,9 +579,9 @@ impl EvSide {
         let bin = BrakeIn {
             pedal: i.pedal, hb: i.hb, kmh, air: AIR, dt, wear: 1.0,
             omega: g.map(|k| om[k]), wet: [i.wet; 4], ebb_tm: tm,
-            abs: self.abs.as_ref().map(|a| a.mult), steer_brake: i.steer, esp: i.esp, edl: None, hb_sept: false,
+            abs: self.abs.as_ref().map(|a| a.mult), steer_brake: i.steer, esp: i.esp, edl: None,
         };
-        let t = self.b.wheel_torques(&mut self.heat, &bin, self.old);
+        let t = self.b.wheel_torques(&mut self.heat, &bin);
         if let Some(a) = self.abs.as_mut() {
             a.step(dt, i.v, i.pedal, i.sr, i.alpha);
         }
@@ -616,7 +613,6 @@ fn brakexc_game_transcription_sanity() {
 #[ignore]
 fn brakexc_fleet() {
     let pkg = pkg_path();
-    let old = crate::envc::var_os("EVOVIEW_XCHECK_OLD").is_some();
     let dt = crate::rigcar::DT;
     let cars = crate::load::list_package(&pkg).expect("content.kspkg (set EVOVIEW_PKG)");
     let only: Vec<String> = crate::envc::var("EVOVIEW_XCHECK_CARS").map(|v| v.split(',').map(|s| s.to_string()).collect()).unwrap_or_default();
@@ -648,7 +644,6 @@ fn brakexc_fleet() {
             let mut ga = p.abs.as_ref().map(|a| GAbs::new(&a.levels, a.frequency, a.channels, a.min_speed, a.level.min(a.levels.len().saturating_sub(1))));
             // evoview
             let mut b = pb.clone();
-            b.ebb_old = old;
             b.bias_lim = lim;
             let heat = [1usize, 0, 3, 2].map(|gi| {
                 let d = pb.discs[gi / 2].clone().unwrap_or_default();
@@ -657,11 +652,9 @@ fn brakexc_fleet() {
             });
             let mut ev = EvSide {
                 base: b.front_bias, b, heat,
-                abs: p.abs.clone().map(|mut a| {
-                    a.old = old;
+                abs: p.abs.clone().map(|a| {
                     a
                 }),
-                old,
             };
             if let Some(w) = s.worn {
                 for (gi, k) in [(0usize, 1usize), (1, 0), (2, 3), (3, 2)] {
@@ -745,7 +738,7 @@ fn brakexc_fleet() {
         println!("BRAKEXC worst {n}: {:.3} % ({at})", e * 100.0);
     }
     println!("BRAKEXC steps with the game's ABS cutting {n_abs}, a pad below 0.97 grip {n_fade}, the handbrake winning a wheel {n_hb}");
-    println!("BRAKEXC {n_cars} cars, {n_cmp} compared steps, {n_bad} with a difference > 0.5 % ({})", if old { "evoview as before" } else { "evoview now" });
+    println!("BRAKEXC {n_cars} cars, {n_cmp} compared steps, {n_bad} with a difference > 0.5 %");
 }
 
 /// TC: the game's step against evoview's Tc::step on the same inputs, every
@@ -771,7 +764,6 @@ fn brakexc_tc_fleet() {
             let mut tc = tc0.clone();
             tc.level = lv;
             let mut g = GTc::new(&tc);
-            let mut out = 1.0f32;
             let mut w = Worst::default();
             // from a standstill up through the data's minSpeedKmh (the
             // game's only floor) to ~180 km/h
@@ -786,7 +778,7 @@ fn brakexc_tc_fleet() {
                 let thr = wave(t, 0.4, 0.0);
                 // the engine step FUN_14262e920 resets the multiplier
                 // (engine+0x438 = car+0xfb8) to 1 after each use
-                out = 1.0;
+                let mut out = 1.0f32;
                 g.step(dt, v, sr, alpha, os, ya, thr, &mut out);
                 if out < 0.98 {
                     n_cut += 1;

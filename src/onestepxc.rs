@@ -100,7 +100,6 @@ struct Game {
     latch: bool,
     /// the spin the next step's latch compares with
     w_prev: f32,
-    t_fb: f32,
 }
 
 /// The game's step of one tyre and its wheel from the record's start and
@@ -123,8 +122,7 @@ fn game_step(r: &TyreRec, latch0: bool, w_prev0: f32, dt: f32) -> Game {
     let t_fb = -fx * r.re - (r.brake + r.rr) * sgn0(r.w0);
     // FUN_1426274f0 keeps the latch on an undriven wheel only (tyre+0x8d8
     // == 0); a driven wheel's is set again by a sign change alone
-    let keep = !r.driven || crate::envc::var("EVOVIEW_DRIVEN_LATCH_OLD").is_ok_and(|v| v != "0");
-    let mut latch = latch0 && keep && (fx * r.re).abs() <= r.brake && r.w0.abs() < 1.0;
+    let mut latch = latch0 && !r.driven && (fx * r.re).abs() <= r.brake && r.w0.abs() < 1.0;
     let mut w = r.w0 + dt / r.iw * (r.drive + t_fb);
     let w_prev;
     if r.driven {
@@ -141,7 +139,7 @@ fn game_step(r: &TyreRec, latch0: bool, w_prev0: f32, dt: f32) -> Game {
             w = 0.0;
         }
     }
-    Game { ta, sr, fx, fy, w, latch, w_prev, t_fb }
+    Game { ta, sr, fx, fy, w, latch, w_prev }
 }
 
 /// the largest and rms differences of one state over a run

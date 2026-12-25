@@ -141,13 +141,12 @@ fn run(p: &crate::carphys::Physics, g: &Ground, old: bool) -> Run {
     Run { peak, stat: rc.c.iter().map(|c| c.fz).fold(0.0, f32::max), air, t_rest }
 }
 
-/// The M4 GT3 and the MX-5 NA (EVOVIEW_XCHECK_CARS) set down on each
-/// ground and held on their brakes: no wheel loaded past twice the largest
-/// static wheel load, no wheel off the ground for more than 0.05 s (on the
-/// warp no plane meets all four: the placement leaves the light diagonal
-/// hanging ~25 mm rather than bury the other, and it drops for ~0.02 s),
-/// at rest by 4 s (restxc's limit for a ring-down). EVOVIEW_PLACE_OLD's level placement is run
-/// beside it for the record.
+/// The M4 GT3 and the MX-5 NA (EVOVIEW_XCHECK_CARS) set down on each ground
+/// and held on their brakes: no wheel loaded past twice the largest static
+/// wheel load, no wheel off the ground for more than 0.05 s (on the warp no
+/// plane meets all four: the placement leaves the light diagonal hanging ~25
+/// mm rather than bury the other, and it drops for ~0.02 s), at rest by 4 s
+/// (restxc's limit for a ring-down).
 #[test]
 #[ignore]
 fn placexc_slopes() {
@@ -248,9 +247,9 @@ fn placexc_reset_wrapper() {
         let s = format!("{car} flat: gear after the reset {gear0}, engine live {live0} -> live again at {t_live:.2} s, in gear at {t_gear:.2} s, moving at {t_move:.2} s, {:.1} km/h at 6 s; boxes {boxes0:?} -> {:?}; peak wheel load {:.2} x m g / 4",
             rc.speed() * 3.6, rc.box_gate.status(), peak / stat);
         println!("PLACEXC {s}");
-        let gear_ok = crate::carreset::gear_old() || gear0 == 0;
-        let eng_ok = crate::carreset::engine_old() || (!live0 && t_live > 0.0 && t_live < 1.8);
-        if !gear_ok || !eng_ok || t_move < 0.0 || rc.speed() < 2.0 || (!crate::carreset::box_gate_old() && boxes0 != Some(false)) {
+        let gear_ok = gear0 == 0;
+        let eng_ok = !live0 && t_live > 0.0 && t_live < 1.8;
+        if !gear_ok || !eng_ok || t_move < 0.0 || rc.speed() < 2.0 || boxes0 != Some(false) {
             bad.push(s);
         }
         // a reset 0.3 m into a wall on the car's left (+x)

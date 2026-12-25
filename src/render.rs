@@ -323,11 +323,6 @@ pub fn uniforms_car_shadowed(u: Uniforms, lo: Vec3, hi: Vec3) -> Uniforms {
     u
 }
 
-/// The shadow depth target and its comparison sampler.
-pub fn shadow_target(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Sampler, Vec<wgpu::TextureView>) {
-    shadow_target_dim(device, SHADOW_DIM)
-}
-
 /// Same, at a chosen edge size (the car hero map is HERO_DIM).
 ///
 /// Always an array: layer 0 is the near map (or the showroom's car map),
@@ -397,12 +392,6 @@ pub fn shadow_target_tex(device: &wgpu::Device, dim: u32)
         ..Default::default()
     });
     (view, samp, layers, tex)
-}
-
-/// Camera constants derived from the model bounds - the contact shadow has to
-/// match the car's real footprint or it reads as a sticker under the wheels.
-pub fn uniforms(view_proj: glam::Mat4, e: Vec3, lo: Vec3, hi: Vec3) -> Uniforms {
-    uniforms_mode(view_proj, e, lo, hi, false)
 }
 
 /// Highest mip index of the game's environment cube, or -1 when there is none.
@@ -513,19 +502,14 @@ pub fn uniforms_lit(
 
 /// A cascade's constant depth bias, in its own light-depth units: ~1.5 of its
 /// texels (EVOVIEW_SHADOW_BIAS_TX), over the depth range light_matrix_span
-/// gives that span. The normal offset does the rest.
-/// ⚠ The far cascade used a flat 0.0006 of its 12 km deep box - ~7 m, so
-/// nothing under ~8 m (cars, walls, small trees, a stand's roof edge) cast
-/// past the middle cascade, and the hills lay in flat light.
-/// EVOVIEW_SHADOW_OLDBIAS=1: the old fixed values, for A/B.
+/// gives that span. The normal offset does the rest. ⚠ The far cascade used a
+/// flat 0.0006 of its 12 km deep box - ~7 m, so nothing under ~8 m (cars,
+/// walls, small trees, a stand's roof edge) cast past the middle cascade, and
+/// the hills lay in flat light.
 pub fn cascade_bias(span: f32) -> f32 {
     let depth = span.max(SHADOW_SPAN * 2.0) * 2.0 * 1.5;
     let tx = crate::envc::var("EVOVIEW_SHADOW_BIAS_TX").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5f32);
     tx * (span / SHADOW_DIM as f32) / depth
-}
-
-fn old_bias() -> bool {
-    crate::envc::var_os("EVOVIEW_SHADOW_OLDBIAS").is_some()
 }
 
 /// The filter a coarse cascade's shadow vec4 asks for in its x (still > 0.5
@@ -568,7 +552,7 @@ pub fn uniforms_shadowed(
     // the ground; only buildings and trees did. 5e-5 is ~0.12 m (0.6 m at
     // grazing with the slope term). EVOVIEW_SHADOW_BIAS overrides.
     u.shadow[1] = crate::envc::var("EVOVIEW_SHADOW_BIAS").ok().and_then(|v| v.parse().ok())
-        .unwrap_or(if old_bias() { 0.00005 } else { cascade_bias(SHADOW_SPAN) });
+        .unwrap_or(cascade_bias(SHADOW_SPAN));
     // w: the normal offset the track shader samples at, metres - this
     // many texels along the normal at grazing sun (the game's resolve,
     // normalOffsetScale); EVOVIEW_SHADOW_NOFS
@@ -578,7 +562,7 @@ pub fn uniforms_shadowed(
         u.light_vp_far = light_matrix_far(focus).to_cols_array_2d();
         // ~1.5 of its ~1 m texels, in its 12 km deep box's units (cascade_bias)
         let t = SHADOW_FAR_SPAN / SHADOW_DIM as f32;
-        u.shadow_far = [cascade_kernel(true), if old_bias() { 0.0006 } else { cascade_bias(SHADOW_FAR_SPAN) }, t, nofs * t];
+        u.shadow_far = [cascade_kernel(true), cascade_bias(SHADOW_FAR_SPAN), t, nofs * t];
     }
     u
 }
@@ -590,7 +574,7 @@ pub fn uniforms_shadowed_mid(u: Uniforms, focus_mid: Vec3) -> Uniforms {
         u.light_vp_mid = light_matrix_mid(focus_mid).to_cols_array_2d();
         // ~1.5 of its 0.3 m texels in its 3.6 km deep box's units (cascade_bias)
         let t = SHADOW_MID_SPAN / SHADOW_DIM as f32;
-        u.shadow_mid = [cascade_kernel(false), if old_bias() { 0.00012 } else { cascade_bias(SHADOW_MID_SPAN) }, t, shadow_nofs() * t];
+        u.shadow_mid = [cascade_kernel(false), cascade_bias(SHADOW_MID_SPAN), t, shadow_nofs() * t];
     }
     u
 }
@@ -3059,7 +3043,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
 
     let mut dragging = false;
     let mut last_pos: Option<(f64, f64)> = None;
-    let mut frames = 0u32;
 
     // Free-look mode. The orbit camera stays the default because it frames a
     // car well on load; F swaps to a fly camera for getting inside and under
@@ -4424,7 +4407,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     PlayPause => playing = !playing,
                                     Slower => play_speed = (play_speed * 0.5).max(0.125),
                                     Faster => play_speed = (play_speed * 2.0).min(16.0),
-                                    Restart => play_t = 0.0,
                                     Back => play_t = (play_t - 5.0).clamp(0.0, end),
                                     Fwd => play_t = (play_t + 5.0).clamp(0.0, end),
                                     Camera => {
@@ -4958,7 +4940,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // repeats while the button is down and each keeps
                             // the starter in for 0.3 s (rigcar.rs `starter`) -
                             // a 15 N m starter needs ~0.8 s to catch
-                            c.starter = keys[2] && (!kb_prev[2] || !crate::rigcar::start_old());
+                            c.starter = keys[2];
                             kb_prev = keys;
                             // the track editor's test drive: the up arrow goes out of
                             // neutral by itself (its automatic does, see below)
@@ -5612,7 +5594,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     ffb_placed = td.placed;
                                     ffb.start_fade_in(&ffb_set);
                                 }
-                                let mut o = ffb.step(&ffb_set, &td.ffb_in(&ffb_set), dt);
+                                let mut o = ffb.step(&ffb_set, &td.ffb_in(), dt);
                                 // the rack's stop: the car's lock in wheel degrees
                                 if let (Some((rc, _)), Some(wd)) = (td.rig.as_ref(), c.wheel_deg) {
                                     let stop = rc.max_steer.to_degrees() * rc.steer_ratio;
@@ -6895,7 +6877,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // recorded on workers (submit.rs), and the place in the
                         // frame's order of this thread's next command buffer
                         let mut sub_tx: Option<crate::submit::FrameTx> = None;
-                        let mut sub_seq = 0u32;
+                        let mut sub_seq;
                         // records the motion vectors (set up with the passes below)
                         let rec_motion;
                         let encode_t = crate::bench::cpu("encode");

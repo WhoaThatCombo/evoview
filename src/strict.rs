@@ -62,11 +62,6 @@ pub fn all() -> Vec<Guess> {
     GUESSES.lock().unwrap().clone()
 }
 
-/// Reloads (livery switch, file watch) start from a clean slate.
-pub fn clear() {
-    GUESSES.lock().unwrap().clear();
-}
-
 /// Guesses that are recorded for the report but do not change the look
 /// (the game skips the same placeholder, for instance).
 pub fn info_only(id: &str) -> bool {
@@ -123,7 +118,6 @@ pub fn describe(id: &str) -> &'static str {
         "A2" => "file name says glass / transp but the shader is not glass",
         "A3" => "cutout with no a2cCutoff; 0.5 assumed",
         "A5" => "glass with no tint colour; a grey quarter-opaque default",
-        "TR20" => "track haze density unit unknown; evoview's scale follows the track's ratio to Spa",
         "SKY4" => "cloud noise channel roles and density scale are guessed, not decoded from the game's cloud shader",
         "TR50" => "camera-facing cards turned to the view direction; the game's facing rule is not decoded",
         "SKY5" => "how the weather map is laid over the world (200 x 30 km, wind scroll) is guessed",

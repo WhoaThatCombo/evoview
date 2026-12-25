@@ -3,7 +3,7 @@
 //! where on earth they are (map.json `origin`: the place of x = 0, z = 0).
 
 use super::gui::Gui;
-use super::land::{self, earth, local, Fit, Heights, LatLon, Need};
+use super::land::{self, local, Fit, Heights, LatLon, Need};
 use super::osm::{self, Osm, Take};
 use super::project::{num, Node, Road};
 use super::roads::Curve;

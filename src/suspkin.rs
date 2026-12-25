@@ -313,8 +313,6 @@ pub struct KinTab {
     roll: Vec<f32>,
     /// rack m per radian of yaw at the design point (sign: the yaw's)
     pub rpr: f32,
-    /// grid points that did not close (filled from a neighbour)
-    pub misses: usize,
 }
 
 impl KinTab {
@@ -338,7 +336,6 @@ impl KinTab {
         let mut yaw = vec![f32::NAN; ny * ns];
         let mut roll = vec![f32::NAN; ny * ns];
         let (cy, cs) = ((-i_lo) as usize, ns / 2);
-        let mut misses = 0;
         // out from the design point along the rack at y = 0, then along y
         // from each, each solve warm-started from its neighbour's
         let order = |c: usize, n: usize| -> Vec<usize> { (c..n).chain((0..c).rev()).collect() };
@@ -354,7 +351,6 @@ impl KinTab {
         for j in 0..ns {
             let s = -smax + ds * j as f32;
             let Some(base) = row0[j] else {
-                misses += ny;
                 continue;
             };
             for dir in [1i64, -1] {
@@ -371,7 +367,6 @@ impl KinTab {
                         None => {
                             // past where it closes: the rest of this column
                             // takes the last good point
-                            misses += 1;
                             break;
                         }
                     }
@@ -405,7 +400,7 @@ impl KinTab {
         if yaw.iter().any(|v| v.is_nan()) {
             return None;
         }
-        Some(KinTab { y0: ymin, dy, ny, s0: -smax, ds, ns, yaw, roll, rpr, misses })
+        Some(KinTab { y0: ymin, dy, ny, s0: -smax, ds, ns, yaw, roll, rpr })
     }
 
     /// (yaw, roll) at travel `y` and rack `s`, clamped to the grid

@@ -23,13 +23,10 @@
 //!   i = (int)((p.x - (centre.x - w/2)) / w * n), the same in z, each
 //!   clamped to 0..n-1, then the surface callback FUN_1419279a0 takes the
 //!   record of texel (border + i, border + k)'s material.
-//!
 //! evoview's ground (trackdrive.rs) now holds this heightfield beside the
 //! track's meshes, read a page (128 m square) at a time, the ones around a
-//! car's before it gets there (`Pages`), and a hit on it
-//! or on an untagged mesh takes the record of the splat material there.
-//! EVOVIEW_SPLAT_OLD=1: no heightfield, and untagged ground takes the
-//! terrain's most common record everywhere, as before.
+//! car's before it gets there (`Pages`), and a hit on it or on an untagged
+//! mesh takes the record of the splat material there.
 
 use crate::track::SurfaceDef;
 use std::collections::HashMap;

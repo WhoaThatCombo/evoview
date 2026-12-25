@@ -27,10 +27,8 @@
 //! 1.525e-5 / 0.571 / 0.318 / 4 / 0.02624, 3000 N DAT_1435496b8, 65 C the
 //! blanket default, 0.05 the rolling resistance load filter).
 //!
-//! `cargo test --release tyretherm_xcheck -- --ignored --nocapture` (needs
-//! the game's content.kspkg; EVOVIEW_PKG overrides the path).
-//! EVOVIEW_XCHECK_OLD=1 drives evoview's side the way it was before this
-//! check (all the tyretherm switches off).
+//! `cargo test --release tyretherm_xcheck -- --ignored --nocapture` (needs the
+//! game's content.kspkg; EVOVIEW_PKG overrides the path).
 
 use crate::proto::fields;
 use crate::tyretherm::{Data, Tyre};
@@ -547,7 +545,7 @@ struct EvTyre {
 
 impl EvTyre {
     fn new(d: Data, psi: Option<f32>, air: f32) -> EvTyre {
-        let mut t = Tyre::new(&d, d.start_t(air), air);
+        let mut t = Tyre::new(&d, d.start_t(), air);
         if let Some(p) = psi {
             t.set_pressure(p);
         }
@@ -556,11 +554,9 @@ impl EvTyre {
 
     fn step(&mut self, i: &Inp, dt: f32) {
         let (d, th) = (&self.d, &mut self.t);
-        // the grip the force step used (before this step's heat)
-        let grip = i.surf * th.grip(d, i.imo);
         th.rr_update(d, i.fz, i.omega);
-        th.heat(d, i.fz, i.d_y, i.surf, grip, i.v_slip, i.omega, i.imo, i.road, 1.0, false);
-        th.wear(d, i.fz * i.conc, i.v_slip, i.speed, i.alpha, i.nd, i.camber, i.imo, i.surf, dt);
+        th.heat(d, i.fz, i.d_y, i.surf, i.v_slip, i.omega, i.imo, i.road, 1.0, false);
+        th.wear(d, i.fz * i.conc, i.v_slip, i.speed, i.alpha, i.nd, i.camber, i.surf, dt);
         th.flat_spot(d, i.omega, i.sr, i.speed, i.fz, i.surf, dt);
         th.slip_sum = i.slip_sum;
         th.brake_heat(d, i.brake, dt);
@@ -649,7 +645,6 @@ fn game_thermal_transcription_sanity() {
 fn tyretherm_xcheck() {
     let pkg = crate::pkg::Package::open_filtered(&pkg_path(), &[r"content\cars\common_phsx", r"content\cars\ks_bmw_m4_gt3", r"content\cars\ks_mazda_mx5_na", r"content\cars\ks_ferrari_296_gt3"])
         .expect("content.kspkg (set EVOVIEW_PKG)");
-    let old = crate::envc::var_os("EVOVIEW_XCHECK_OLD").is_some();
     let (air, road) = (26.0f32, 30.0f32);
     let mut curve = |p: &str| -> Vec<(f32, f32)> {
         let want = p.to_lowercase().replace('/', "\\");
@@ -667,14 +662,11 @@ fn tyretherm_xcheck() {
         let td = pkg.read(pkg.by_path[k]);
         let short = k.rsplit('\\').next().unwrap().to_string();
         let Some(sctm) = crate::sctm::Sctm::from_compound(&td) else { continue };
-        let Some(mut d) = Data::read(&td, &mut curve) else {
+        let Some(d) = Data::read(&td, &mut curve) else {
             n_none += 1;
             println!("XCHECK {short}: evoview has no thermal model (no TyresThermalPatchData density); the game runs its defaults");
             continue;
         };
-        if old {
-            (d.heat_game, d.rr_dec, d.wear_heat_old, d.flat_game, d.ptemp_game, d.blanket_hold, d.f32_pi) = (false, false, true, false, false, false, false);
-        }
         let is_focus = focus.contains(&short.as_str());
         // the loader: evoview's slots against the game's
         let g0 = game_tyre(&td, &mut curve, None, air);
@@ -702,7 +694,7 @@ fn tyretherm_xcheck() {
         chk("tread tyre+0x94", d.tread_mm as f64, g0.tread0 as f64);
         chk("t_lo tyre+0x50", d.t_lo as f64, g0.t_lo as f64);
         chk("softness tyre+0x84", d.softness as f64, g0.soft as f64);
-        chk("start temperature (setCompound)", d.start_t(air) as f64, g0.blanket as f64);
+        chk("start temperature (setCompound)", d.start_t() as f64, g0.blanket as f64);
         chk("blanket hold tyre+0x78 / +0x80", d.hold_t as f64, g0.t_hold.min(g0.blanket) as f64);
         if d.t_hi != 0.0 || g0.t_hi != 9000.0 {
             chk("t_hi tyre+0x54", d.t_hi as f64, g0.t_hi as f64);
@@ -728,14 +720,14 @@ fn tyretherm_xcheck() {
                 let at = || format!("t {tm:.2}");
                 wc.add(e.t.core, g.th.core, 1.0, at);
                 ws.add(e.t.mean() as f64, g.th.mean(), 1.0, at);
-                wp.add(e.t.pressure_raw_pub() as f64, g.p, 1.0, at);
+                wp.add(e.t.pressure_raw() as f64, g.p, 1.0, at);
                 wpr.add(e.t.practical(&e.d, i.imo) as f64, g.th.practical, 1.0, at);
                 wg.add(e.t.grip(&e.d, i.imo) as f64, g.grip(i.imo as f64), 0.01, at);
                 wtr.add(e.t.tread.iter().sum::<f32>() as f64 / 3.0, g.tread.iter().sum::<f64>() / 3.0, 0.1, at);
                 wgr.add(e.t.grain as f64, g.grain, 1.0, at);
                 if st == n - 1 {
                     fin = format!("end: core {:.2}/{:.2} surf {:.2}/{:.2} prac {:.2}/{:.2} P {:.3}/{:.3} grip {:.4}/{:.4} grain {:.3}/{:.3}",
-                        e.t.core, g.th.core, e.t.mean(), g.th.mean(), e.t.practical(&e.d, i.imo), g.th.practical, e.t.pressure_raw_pub(), g.p, e.t.grip(&e.d, i.imo), g.grip(i.imo as f64), e.t.grain, g.grain);
+                        e.t.core, g.th.core, e.t.mean(), g.th.mean(), e.t.practical(&e.d, i.imo), g.th.practical, e.t.pressure_raw(), g.p, e.t.grip(&e.d, i.imo), g.grip(i.imo as f64), e.t.grain, g.grain);
                 }
                 n_cmp += 1;
             }
@@ -768,6 +760,6 @@ fn tyretherm_xcheck() {
     for (n, (e, at)) in ["core", "mean surface", "pressure", "practical T", "grip chain", "tread", "grain"].iter().zip(&all) {
         println!("XCHECK worst {n}: {:.3} % ({at})", e * 100.0);
     }
-    println!("XCHECK {} compounds, {n_cmp} compared steps, {n_bad} with a difference > 0.5 % or a loader mismatch, {n_none} without a thermal model in evoview ({})",
-        keys.len(), if old { "evoview as before" } else { "evoview now" });
+    println!("XCHECK {} compounds, {n_cmp} compared steps, {n_bad} with a difference > 0.5 % or a loader mismatch, {n_none} without a thermal model in evoview",
+        keys.len());
 }

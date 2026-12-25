@@ -139,39 +139,46 @@ pub fn phases() -> Vec<(&'static str, f64, u32)> {
     PHASES.lock().unwrap().clone()
 }
 
-/// Process memory: (peak working set, peak commit) in bytes.
-pub fn peak_ram() -> (u64, u64) {
-    let m = ram();
-    (m.0, m.1)
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct Pmc {
+    cb: u32,
+    faults: u32,
+    peak_ws: usize,
+    ws: usize,
+    qpp: usize,
+    qp: usize,
+    qpnp: usize,
+    qnp: usize,
+    pagefile: usize,
+    peak_pagefile: usize,
 }
 
-/// Process memory: (peak working set, peak commit, current working set).
 #[cfg(windows)]
-pub fn ram() -> (u64, u64, u64) {
-    #[repr(C)]
-    #[derive(Default)]
-    struct Pmc {
-        cb: u32,
-        faults: u32,
-        peak_ws: usize,
-        ws: usize,
-        qpp: usize,
-        qp: usize,
-        qpnp: usize,
-        qnp: usize,
-        pagefile: usize,
-        peak_pagefile: usize,
-    }
+fn pmc() -> Pmc {
     extern "system" {
         fn GetCurrentProcess() -> isize;
         fn K32GetProcessMemoryInfo(p: isize, c: *mut Pmc, cb: u32) -> i32;
     }
     let mut c = Pmc { cb: std::mem::size_of::<Pmc>() as u32, ..Default::default() };
     // SAFETY: plain Win32 call filling a correctly sized struct.
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    if ok == 0 {
-        return (0, 0, 0);
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } == 0 {
+        return Pmc::default();
     }
+    c
+}
+
+/// Page faults of this process so far.
+#[cfg(windows)]
+pub fn page_faults() -> u32 {
+    pmc().faults
+}
+
+/// Process memory: (peak working set, peak commit, current working set).
+#[cfg(windows)]
+pub fn ram() -> (u64, u64, u64) {
+    let c = pmc();
     CUR_COMMIT.store(c.pagefile as u64, std::sync::atomic::Ordering::Relaxed);
     (c.peak_ws as u64, c.peak_pagefile as u64, c.ws as u64)
 }
@@ -357,14 +364,6 @@ pub fn vram_bytes() -> Option<u64> {
         .map(|v| v.iter().filter(|(n, _)| n.starts_with(&prefix)).map(|(_, b)| b).sum())
 }
 
-/// Dedicated VRAM the busiest GPU has in use by EVERY process
-/// (`\GPU Adapter Memory(*)\Dedicated Usage`): with `vram_bytes`, what the
-/// rest of the desktop (browsers, overlays, wallpaper) holds.
-#[allow(dead_code)]
-pub fn vram_adapter_used() -> Option<u64> {
-    pdh_counter("\\GPU Adapter Memory(*)\\Dedicated Usage").and_then(|v| v.iter().map(|(_, b)| *b).max())
-}
-
 /// Dedicated VRAM other processes hold, and the largest GPU's size: how much
 /// is really free. ⚠ Not DXGI's QueryVideoMemoryInfo budget - that stays at
 /// ~94% of the card however much the desktop holds (11.2 of 12 GB with 2 GB
@@ -476,7 +475,6 @@ fn system32(cell: &'static std::sync::OnceLock<Option<libloading::Library>>, nam
 
 /// What Windows says of memory right now, in MB (cheap: no counters).
 #[derive(Clone, Copy, Default, Debug)]
-#[allow(dead_code)]
 pub struct MemNow {
     /// RAM nobody uses, and what this process has in RAM
     pub free: u64,
@@ -550,12 +548,6 @@ pub fn video_memory() -> Option<[u64; 3]> {
 #[cfg(not(windows))]
 pub fn video_memory() -> Option<[u64; 3]> {
     None
-}
-
-/// The largest GPU's dedicated memory (DXGI adapter descriptions).
-#[allow(dead_code)]
-pub fn vram_total() -> Option<u64> {
-    largest_adapter().map(|a| a.0)
 }
 
 /// The largest GPU: its dedicated memory, and its LUID as the GPU counters

@@ -384,12 +384,12 @@ struct EOut {
 /// tyre step applies (rigcar.rs, after tyre_probes), Probes::load and the
 /// hub-lean gate.
 #[allow(clippy::too_many_arguments)]
-fn ev_step(g: &Ground, t: &Sctm, gt: &GTyre, m: [DVec3; 4], prev: &mut [f32; 3], last_surf: &mut u16, dt: f32, old: bool) -> EOut {
+fn ev_step(g: &Ground, t: &Sctm, gt: &GTyre, m: [DVec3; 4], prev: &mut [f32; 3], last_surf: &mut u16, dt: f32) -> EOut {
     let v = |d: DVec3| d.as_vec3();
     let axes = [v(m[0]), v(m[1]), v(m[2])];
     let side = gt.r0 - gt.rim;
     let tilt = (gt.gain as f64 * gt.lat / side as f64) as f32;
-    let pb = tyre_probes(g, v(m[3]), axes, gt.r as f32, Some(gt.r0), gt.width, side, tilt, *last_surf, old);
+    let pb = tyre_probes(g, v(m[3]), axes, gt.r as f32, Some(gt.r0), gt.width, side, tilt, *last_surf);
     let (mut k_tot, mut c0) = (gt.rate as f32, gt.c0 as f32);
     if pb.soft {
         k_tot *= 0.75;
@@ -400,7 +400,7 @@ fn ev_step(g: &Ground, t: &Sctm, gt: &GTyre, m: [DVec3; 4], prev: &mut [f32; 3],
     if pb.hit {
         *last_surf = pb.surf;
     }
-    let up_ok = old || axes[1].y > 0.35;
+    let up_ok = axes[1].y > 0.35;
     // depth the way the caller has it: R - dist
     let depth = if p.defl > 0.0 { pb.r - p.dist } else { 0.0 };
     EOut { pen: pb.pen, contact: p.defl > 0.0 && up_ok, load: if up_ok { p.fz } else { 0.0 }, defl: p.defl, depth, n: p.n_raw, at: p.at, imo: p.imo, conc: p.conc, soft: pb.soft, probe_n: pb.n, probe_at: pb.at }
@@ -562,7 +562,7 @@ fn scenes() -> Vec<(&'static str, World)> {
 /// one tyre, two steps each (the second 1.5 mm deeper, so the damper
 /// sees a speed). `last` the surface the tyre held before (exercises the
 /// left probe's stale record).
-fn run_tyre(ty: &Tyre, scenes: &[(&'static str, World, Ground)], ta: &mut Tally, old: bool) {
+fn run_tyre(ty: &Tyre, scenes: &[(&'static str, World, Ground)], ta: &mut Tally) {
     let r0 = ty.sctm.radius;
     let side = r0 - ty.rim;
     // (yaw, roll, pitch) deg: straight, cambered +-4, rolled 10 + yawed
@@ -602,7 +602,7 @@ fn run_tyre(ty: &Tyre, scenes: &[(&'static str, World, Ground)], ta: &mut Tally,
                                 let pos = DVec3::new(x0, y + if *name == "ramp" { x0 * 10f64.to_radians().tan() + z0 * 6f64.to_radians().tan() } else { 0.0 }, z0);
                                 let m = hub(pos, yaw.to_radians(), roll.to_radians(), pitch.to_radians());
                                 let go = game_step(&mut gt, w, m, DT as f64, mode, &coef);
-                                let eo = ev_step(g, &sc, &gt, m, &mut prev, &mut ls, DT, old);
+                                let eo = ev_step(g, &sc, &gt, m, &mut prev, &mut ls, DT);
                                 let tag = format!("{} {name} pose{pi} d{:.3} lat{lat} mode{mode} last{last} step{step}", ty.name, dd);
                                 if crate::envc::var("CONTACTXC_DEBUG").is_ok_and(|d| tag.contains(&d)) {
                                     for i in 0..3 {
@@ -652,7 +652,7 @@ fn contactxc_synthetic() {
     let base = crate::sctm::tests::tyre();
     let tyres = [("road", 0.31f32, 0.205f32, 0.2f32, 200_000f32), ("gt3", 0.35, 0.305, 0.24, 300_000.0), ("open", 0.36, 0.4, 0.23, 350_000.0)];
     let sc = build_scenes();
-    let (mut ta, mut ta_old) = (Tally::default(), Tally::default());
+    let mut ta = Tally::default();
     for (name, r0, w, rim, rate) in tyres {
         let mut s = base;
         s.radius = r0;
@@ -660,14 +660,7 @@ fn contactxc_synthetic() {
         s.damping = 900.0;
         s.carcass.flex_depth_gain = 0.4;
         let ty = Tyre { name: name.into(), sctm: s, width: w, rim };
-        run_tyre(&ty, &sc, &mut ta, false);
-        run_tyre(&ty, &sc, &mut ta_old, true);
-    }
-    // what the first port (EVOVIEW_PROBES_OLD=1) got wrong, for the record
-    if crate::envc::var_os("CONTACTXC_OLD").is_some() {
-        report(&ta_old, "synthetic, EVOVIEW_PROBES_OLD");
-    } else {
-        println!("CONTACTXC synthetic, EVOVIEW_PROBES_OLD: {} of {} cases differ", ta_old.bad.len(), ta_old.cases);
+        run_tyre(&ty, &sc, &mut ta);
     }
     report(&ta, "synthetic");
     assert!(ta.bad.is_empty(), "{} cases differ", ta.bad.len());
@@ -694,7 +687,7 @@ fn contactxc_fleet() {
             let (Some(s), Some(d)) = (p.tyres[ax].and_then(|t| t.sctm), p.thermal[ax].as_ref()) else { continue };
             any = true;
             let before = ta.bad.len();
-            run_tyre(&Tyre { name: format!("{car}/{}", ["front", "rear"][ax]), sctm: s, width: d.width, rim: d.rim_radius }, &sc, &mut ta, false);
+            run_tyre(&Tyre { name: format!("{car}/{}", ["front", "rear"][ax]), sctm: s, width: d.width, rim: d.rim_radius }, &sc, &mut ta);
             println!("CONTACTXC {car} {}: R {:.3} width {:.3} rim {:.3} rate {:.0} mode {} gain {:.2} -> {} differing", ["front", "rear"][ax],
                      s.radius, d.width, d.rim_radius, s.rate, s.carcass.damping_mode, s.carcass.flex_depth_gain, ta.bad.len() - before);
         }

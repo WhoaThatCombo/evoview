@@ -343,6 +343,7 @@ pub fn run(c: &mut Core, line: &str) -> Option<Result<String, String>> {
 }
 
 /// Runs a whole script without a window; stops at the first problem.
+#[cfg(test)]
 pub fn run_all(c: &mut Core, text: &str) -> Result<(), String> {
     for (n, l) in text.lines().enumerate() {
         let l = l.split('#').next().unwrap_or("").trim();

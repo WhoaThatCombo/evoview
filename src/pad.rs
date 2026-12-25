@@ -174,8 +174,8 @@ fn map(g: &Gamepad, prev: u16, menu: bool, s: &Shape) -> PadInput {
         handbrake: down(A) && !menu,
         shift_up: hit(RB),
         shift_down: hit(LB),
-        // held (rigcar.rs `starter`); EVOVIEW_START_OLD=1 the press only
-        starter: if crate::rigcar::start_old() { hit(LS) } else { down(LS) },
+        // held (rigcar.rs `starter`).
+        starter: down(LS),
         camera: hit(Y),
         lights: hit(X),
         board: hit(BACK),

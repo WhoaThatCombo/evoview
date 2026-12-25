@@ -4,7 +4,7 @@
 //! dashlay.rs lays it out.
 
 use crate::dashcss::{self, Selector};
-use crate::js::{Host, Js, Kind, Obj, Val};
+use crate::js::{Host, Kind, Obj, Val};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -495,7 +495,3 @@ pub fn date(ms: f64) -> Date {
     }
 }
 
-/// The page's script engine over `root`, with nothing loaded yet.
-pub fn engine(root: &crate::dash::Node, watched: HashSet<String>) -> Js {
-    Js::new(Dom::new(root, watched))
-}

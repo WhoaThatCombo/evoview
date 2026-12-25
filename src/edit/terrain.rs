@@ -36,9 +36,6 @@ pub struct Terrain {
     x: Arc<Map<String, Value>>,
 }
 
-/// The most points a side: 4 km at 2 m is 2049.
-pub const MAX_SIDE: usize = 2049;
-
 impl Terrain {
     /// Level ground of `nx` x `nz` points round the origin.
     pub fn flat(nx: usize, nz: usize, cell: f32, y: f32, kind: u8) -> Terrain {
@@ -490,12 +487,6 @@ impl Bed {
         }
         out
     }
-}
-
-/// The ground with the roads laid into it.
-#[cfg(test)]
-pub fn shaped(t: &Terrain, roads: &[(Arc<Curve>, f32)]) -> Terrain {
-    bed(t, &roads.iter().map(|r| (r.0.clone(), r.1, Default::default())).collect::<Vec<_>>()).lay(t, None)
 }
 
 #[cfg(test)]

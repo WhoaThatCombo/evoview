@@ -194,7 +194,7 @@ pub struct Ground {
     /// per surface: what AC1 plays on it (ac1sound.rs SURFACES)
     snd: Vec<u8>,
     /// per surface: road_noise, road_features (f22/f23; the tiled noise
-    /// the tyre's probes add, `road_noise`); zero with EVOVIEW_SURFACE_OLD=1
+    /// the tyre's probes add, `road_noise`)
     noise: Vec<(f32, f32)>,
     /// per surface: damping (f12) and is_free_roam (f21) - the tyre step's
     /// drag and soft-ground terms (`damping`, `soft`)
@@ -221,7 +221,7 @@ const TERRAIN_TI: u32 = u32::MAX;
 fn splat_check(c: &Collision, t: &crate::terrainsplat::TerrainSplat) {
     let mut d: [Vec<f32>; 3] = Default::default();
     let mut n = 0;
-    for (ti, tri) in c.tris.iter().enumerate().step_by(997) {
+    for tri in c.tris.iter().step_by(997) {
         let p = tri.map(|i| Vec3::from(c.verts[i as usize]));
         let nn = (p[1] - p[0]).cross(p[2] - p[0]);
         if nn.length_squared() < 1e-9 || nn.y.abs() / nn.length() < 0.9 {
@@ -351,8 +351,7 @@ impl Ground {
         let mut dirt: Vec<f32> = c.surfaces.iter().map(|s| def(s).map_or(0.0, |d| d.dirt_k)).collect();
         let snd_of = |d: &crate::track::SurfaceDef| crate::ac1sound::surface_sound(d.wav.as_deref(), d.kind);
         let mut snd: Vec<u8> = c.surfaces.iter().map(|s| def(s).map_or(0, snd_of)).collect();
-        let surf_old = crate::envc::var_os("EVOVIEW_SURFACE_OLD").is_some();
-        let mut noise: Vec<(f32, f32)> = c.surfaces.iter().map(|s| def(s).filter(|_| !surf_old).map_or((0.0, 0.0), |d| (d.road_noise, d.road_features))).collect();
+        let mut noise: Vec<(f32, f32)> = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0), |d| (d.road_noise, d.road_features))).collect();
         let mut soft: Vec<(f32, bool)> = c.surfaces.iter().map(|s| def(s).map_or((0.0, false), |d| (d.damping, d.free_roam))).collect();
         let mut vib: Vec<(f32, f32)> = c.surfaces.iter().map(|s| def(s).map_or((0.0, 0.0), |d| (d.vibration_gain, d.vibration_length))).collect();
         if crate::envc::var_os("EVOVIEW_SURF_LIST").is_some() {
@@ -514,10 +513,10 @@ impl Ground {
             println!("ground: {} coarse cells, {} big-triangle entries", coarse.len(), coarse.values().map(|l| l.len()).sum::<usize>());
         }
         // the terrain's splat materials (terrainsplat.rs) follow the
-        // collision's surfaces in every table; EVOVIEW_SPLAT_OLD=1: none
+        // collision's surfaces in every table.
         let mut names = c.surfaces.clone();
         let splat = c.terrain.clone()
-            .filter(|t| !t.mats.is_empty() && crate::envc::var_os("EVOVIEW_SPLAT_OLD").is_none())
+            .filter(|t| !t.mats.is_empty())
             .map(|t| (t, c.surfaces.len()));
         if let Some((t, _)) = &splat {
             for (_, d) in &t.mats {
@@ -532,13 +531,13 @@ impl Ground {
                 kind.push(d.kind);
                 dirt.push(d.dirt_k);
                 snd.push(snd_of(d));
-                noise.push(if surf_old { (0.0, 0.0) } else { (d.road_noise, d.road_features) });
+                noise.push((d.road_noise, d.road_features));
                 soft.push((d.damping, d.free_roam));
                 vib.push((d.vibration_gain, d.vibration_length));
                 names.push(d.id.clone());
                 tagged.push(false);
             }
-            println!("ground: terrain splat lookup over {} quadrant(s), {} material(s) (EVOVIEW_SPLAT_OLD=1: off)", t.quadrants(), t.mats.len());
+            println!("ground: terrain splat lookup over {} quadrant(s), {} material(s)", t.quadrants(), t.mats.len());
             if crate::envc::var_os("EVOVIEW_SPLAT_CHECK").is_some() {
                 splat_check(c, t);
             }
@@ -1020,7 +1019,7 @@ pub struct Controls {
     pub shift_down: bool,
     /// H-pattern lever: Some(gear), 0 neutral, -1 reverse
     pub h_gear: Option<i32>,
-    /// starter / ignition: held (EVOVIEW_START_OLD=1: true on the frame it is pressed)
+    /// starter / ignition: held
     pub starter: bool,
     /// the autopilot drives: the box shifts itself (as for the game's AI),
     /// whatever the player's auto-gear assist says
@@ -1155,11 +1154,6 @@ pub struct TrackDrive {
 }
 
 impl TrackDrive {
-    pub fn new(ground: Ground, slot: Slot, phys: Option<crate::carphys::Physics>) -> TrackDrive {
-        let rig = crate::envc::var_os("EVOVIEW_RIGCAR").is_some();
-        Self::with_model(std::sync::Arc::new(ground), slot, phys, rig, true)
-    }
-
     /// `rig`: the per-wheel rigid-body car (else the simple model);
     /// `player`: the player's cockpit aids and the logs (an AI car: the
     /// car's own aid defaults, quiet).
@@ -1381,9 +1375,9 @@ impl TrackDrive {
         self.r = 0.0;
         self.gear = 1;
         self.settle(0.0);
-        // the rigid-body car square to the ground under its corners, as
-        // the game's Car::forcePosition (EVOVIEW_PLACE_OLD=1: level)
-        let tilt = if place_old() { None } else { ground_frame(&self.ground, self.pos, yaw, self.footprint(), self.slot.centres.map(|c| (c.x, c.z))) };
+        // the rigid-body car square to the ground under its corners, as the
+        // game's Car::forcePosition
+        let tilt = ground_frame(&self.ground, self.pos, yaw, self.footprint(), self.slot.centres.map(|c| (c.x, c.z)));
         let first = self.placed == 0;
         if let Some((rc, acc)) = self.rig.as_mut() {
             let live = rc.engine_live();
@@ -1521,7 +1515,6 @@ impl TrackDrive {
             brake: if self.gear < 0 { self.thr } else { self.brk },
             gear: self.gear,
             speed_kmh: self.vx * 3.6,
-            torque: s.torque,
             load_pct: {
                 let peak = self.phys.as_ref().and_then(|p| p.peak_torque()).map_or(400.0, |p| p.1.max(1.0));
                 s.torque / peak * 100.0
@@ -2152,12 +2145,11 @@ impl TrackDrive {
     }
 
     /// What the force feedback chain reads each step (ffb::In): the front
-    /// wheels' own spin and |velocity| from the rig where there is one
-    /// (EVOVIEW_FFB_SPEED_OLD=1: 2 v / r and the forward speed, as before).
-    pub fn ffb_in(&self, s: &crate::ffb::Settings) -> crate::ffb::In {
+    /// wheels' own spin and |velocity| from the rig where there is one.
+    pub fn ffb_in(&self) -> crate::ffb::In {
         let (rack, steer, om, kmh, ff_mult) = self.ffb_inputs();
         let (om, v_kmh) = match self.rig.as_ref() {
-            Some((rc, _)) if !s.speed_old => (rc.c[0].omega + rc.c[1].omega, rc.v.length() * 3.6),
+            Some((rc, _)) => (rc.c[0].omega + rc.c[1].omega, rc.v.length() * 3.6),
             _ => (om, kmh.abs()),
         };
         let lock = self.rig.as_ref().map_or(self.max_steer, |(rc, _)| rc.max_steer);
@@ -2419,14 +2411,6 @@ pub fn line_points(d: &[u8]) -> Vec<Vec3> {
         });
     });
     pts
-}
-
-/// EVOVIEW_PLACE_OLD=1: a placed car stands level at the probe height
-/// under its origin (evoview's old placement) instead of square to the
-/// ground under its corners (ground_frame).
-pub fn place_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_PLACE_OLD").is_ok_and(|v| v != "0"))
 }
 
 /// How the game sets a car down (Car::forcePosition, 20261209
@@ -3572,7 +3556,7 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
         println!("evophys: coilover R {:?}", p.coilover[1]);
         println!("evophys: diff {:?}  brakes {:?}", p.diff, p.brakes);
         println!("evophys: gearbox {:?}", p.gearbox);
-        println!("evophys: clutch {:?} (curve {} pts)", Clutch2 { inertia: p.clutch.inertia, max_torque: p.clutch.max_torque, auto: (p.clutch.auto_forced, p.clutch.auto_min_rpm, p.clutch.auto_max_rpm, p.clutch.auto_on_changes) }, p.clutch.curve.len());
+        println!("evophys: clutch inertia {:?} max torque {:?} auto {:?} (curve {} pts)", p.clutch.inertia, p.clutch.max_torque, (p.clutch.auto_forced, p.clutch.auto_min_rpm, p.clutch.auto_max_rpm, p.clutch.auto_on_changes), p.clutch.curve.len());
     }
     let mut headcam = crate::headcam::Headless::from_env();
     // laps on the racing line: the driver's point passing back through the
@@ -3853,7 +3837,7 @@ pub fn test_run(td: &mut TrackDrive, secs: f32, mut driver: Option<LineDriver>, 
         }
         let hub = td.ffb_inputs().0;
         ffb.fx = td.rig.as_ref().map_or(0.0, |(rc, _)| rc.ffb_fx.offset(&fset));
-        let fo = ffb.step(&fset, &td.ffb_in(&fset), dt);
+        let fo = ffb.step(&fset, &td.ffb_in(), dt);
         if fo.force.abs() > fpeak.abs() {
             fpeak = fo.force;
         }
@@ -4067,10 +4051,6 @@ impl AidsProbe {
             mean(|e| e.3), mean(|e| e.4) * 100.0, mean(|e| e.5 - e.1));
     }
 }
-
-#[derive(Debug)]
-#[allow(dead_code)]
-struct Clutch2 { inertia: f32, max_torque: f32, auto: (bool, f32, f32, bool) }
 
 /// The automatic box's downshift point: down a gear once the lower gear
 /// would turn under this share of the limiter (above ~30 km/h). It used to

@@ -369,10 +369,6 @@ impl TvDirector {
         Some((proj * Mat4::look_at_rh(c.pos, self.aim, Vec3::Y), c.pos))
     }
 
-    pub fn name(&self) -> &str {
-        self.cur.map_or("", |c| self.cams[c].name.as_str())
-    }
-
     /// The current camera's depth of field, if its override has one.
     pub fn dof(&self) -> Option<Dof> {
         self.cur.and_then(|c| self.cams[c].dof)

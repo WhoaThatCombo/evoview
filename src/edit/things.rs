@@ -3,7 +3,7 @@
 
 use super::kinds::{self, Shape};
 use super::library::{place, Asset, Library};
-use super::project::{dir_of, right_of, yaw_of, Object};
+use super::project::{dir_of, yaw_of, Object};
 use super::terrain::noise;
 use crate::track::TrackLight;
 use super::world::{On, World};
@@ -349,6 +349,7 @@ impl Things {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::project::right_of;
 
     #[test]
     fn a_wood_fills_its_outline() {

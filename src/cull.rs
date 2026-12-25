@@ -1037,11 +1037,6 @@ impl Culler {
         }
     }
 
-    /// The lodDistanceScale in use (EVOVIEW_LOD_LOG, HUD).
-    pub fn lod_scale(&self) -> f32 {
-        self.scale
-    }
-
     /// Instances to draw for GPU mesh `i`.
     pub fn count(&self, i: usize, default: u32) -> u32 {
         self.counts.get(i).copied().flatten().unwrap_or(default)

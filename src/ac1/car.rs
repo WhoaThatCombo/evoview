@@ -1096,39 +1096,6 @@ pub fn lamp_check(names: &[String]) {
     }
 }
 
-/// One needle of analog_instruments.ini: the node it turns about its own
-/// Z, by ZERO + STEP x value degrees (rpm, km/h, bar ...).
-#[derive(Clone, Debug)]
-pub struct Ac1Needle {
-    pub node: String,
-    pub gauge: crate::carrig::Gauge,
-    pub lut: Vec<(f32, f32)>,
-}
-
-pub fn needle_list(text: &str) -> Vec<Ac1Needle> {
-    use crate::carrig::Gauge;
-    let ini = super::ini::Ini::parse(text.as_bytes());
-    let mut out = Vec::new();
-    for sec in ini.sections() {
-        // (gauge, the value range the line spans)
-        let (gauge, top) = match sec.to_ascii_uppercase().as_str() {
-            "RPM_INDICATOR" => (Gauge::Rpm, 20000.0),
-            "SPEED_INDICATOR" => (Gauge::Speed, 500.0),
-            "TURBO_INDICATOR" => (Gauge::Turbo, 5.0),
-            "FUEL_INDICATOR" => (Gauge::Fuel, 200.0),
-            "WATER_TEMP_INDICATOR" | "TEMP_INDICATOR" => (Gauge::WaterTemp, 200.0),
-            "OIL_TEMP_INDICATOR" => (Gauge::OilTemp, 200.0),
-            _ => continue,
-        };
-        let Some(node) = ini.get(sec, "OBJECT_NAME").map(str::trim).filter(|n| !n.is_empty()) else { continue };
-        let zero = ini.f32_or(sec, "ZERO", 0.0);
-        let step = ini.f32_or(sec, "STEP", 0.0);
-        let lo = ini.f32_or(sec, "MIN_VALUE", 0.0).max(0.0);
-        out.push(Ac1Needle { node: node.to_string(), gauge, lut: vec![(lo, zero + step * lo), (top, zero + step * top)] });
-    }
-    out
-}
-
 /// The reference a car's batches use for one of its materials.
 fn mat_path(folder: &str, mat: &str) -> String {
     format!("ac1/{folder}/{mat}").to_lowercase()
@@ -1172,16 +1139,6 @@ mod tests {
         let mut all = vec![6, 7, 8, 0, 1, 2, 3, 4, 5];
         assert_eq!(mirror_sides(&mut all, &pos), [(0, 0, 3), (1, 3, 3), (2, 6, 3)]);
         assert_eq!(all, [3, 4, 5, 0, 1, 2, 6, 7, 8]);
-    }
-
-    #[test]
-    fn needles() {
-        let t = "[RPM_INDICATOR]\nZERO=4.9\nSTEP=-0.0273\nOBJECT_NAME=ARROW_RPM\nMIN_VALUE=0\n[SPEED_INDICATOR]\nZERO=0\nSTEP=-1.2\nOBJECT_NAME=ARROW_SPEED\n[TURBO_INDICATOR]\nOBJECT_NAME=\n";
-        let n = needle_list(t);
-        assert_eq!(n.len(), 2);
-        assert_eq!(n[0].node, "ARROW_RPM");
-        assert_eq!(n[0].lut[0], (0.0, 4.9));
-        assert!((n[1].lut[1].1 - -600.0).abs() < 1e-3);
     }
 
     #[test]

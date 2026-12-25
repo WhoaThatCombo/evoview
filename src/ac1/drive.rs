@@ -109,7 +109,6 @@ pub fn scene(pkg: &Path, base: Option<&Path>, track: &str, car: &str) -> Result<
         scene_car.track_env = Some(Box::new(env));
     }
     println!("ac1: physics-only scene (the AC1 look comes from the renderer's loader)");
-    let track_meshes = if is_ac1(car) && !is_ac1(track) { scene_car.meshes.len() } else { 0 };
-    let scene = Scene { car: scene_car, slots: vec![slot], track_meshes, skeleton: None, animations: Vec::new(), ground: None };
+    let scene = Scene { car: scene_car, slots: vec![slot], skeleton: None, animations: Vec::new(), ground: None };
     Ok((scene, vfs, Vec::new(), Vec::new()))
 }

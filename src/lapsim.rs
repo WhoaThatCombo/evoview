@@ -34,7 +34,6 @@ use crate::proto::{fields, text};
 use glam::Vec3;
 
 struct Wing {
-    name: String,
     /// lift (downforce) and drag per (m/s)^2, at the setup's angle and height
     k_l: f32,
     k_d: f32,
@@ -145,28 +144,6 @@ pub fn dmg_factor(zones: &[f32; 4], t: &[f32; 4]) -> f32 {
         m = m.max((zones[k] / 300.0) * (zones[k] / 300.0) * 300.0 * t[k]);
     }
     m.min(1.0).max(0.0)
-}
-
-/// EVOVIEW_AERO_XC_OLD=1: evoview's aero before the aero cross-check
-/// (src/aeroxc.rs): the static figures plus live changes, lift on the axle
-/// lines and clamped at 0, data/*.wing files before the CarData's wings, no
-/// fins, no lift ease, the wing controllers each substep
-pub fn aero_xc_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_AERO_XC_OLD").is_ok_and(|v| v != "0"))
-}
-
-/// EVOVIEW_AERO_WING_FILES=1 (or EVOVIEW_AERO_XC_OLD=1): the wings from the
-/// car's data/*.wing files when it has any, no fins (evoview's old source).
-/// The game builds its wings from the CarData's AeroData f3 wings and f4
-/// fins only (FUN_14253aec0); the .wing files are the editor's sources
-/// (AeroData f10 wings_path lists those it copied in) and some are stale
-/// (Renault 5 GT Turbo: FRONT / REAR files, only BODY in the car; Dallara
-/// EXP: five files, no wings in the car; SF-25: an older diffuser and a
-/// monkey seat)
-pub fn wing_files_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| aero_xc_old() || crate::envc::var("EVOVIEW_AERO_WING_FILES").is_ok_and(|v| v != "0"))
 }
 
 /// WingControllerData {1 combinator_mode, 2 input, 3 filter, 4 up_limit,
@@ -619,10 +596,10 @@ impl AeroMaps {
 }
 
 /// A DownForceData point's angle and cooling terms: f10 lift_per_front_angle,
-/// f11 lift_per_rear_angle, f12 drag_per_front_angle, f13
-/// drag_per_rear_angle, f5 drag_per_cool_transfer, and f14 / f15
-/// default_front_Angle / default_rear_Angle (point +0x6c..+0x80 and +0x30,
-/// copied by FUN_1423f8380 20260907). EVOVIEW_AERO_ANGLE_OLD=1: none.
+/// f11 lift_per_rear_angle, f12 drag_per_front_angle, f13 drag_per_rear_angle,
+/// f5 drag_per_cool_transfer, and f14 / f15 default_front_Angle /
+/// default_rear_Angle (point +0x6c..+0x80 and +0x30, copied by FUN_1423f8380
+/// 20260907).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PointTerms {
     pub lpf: f32,
@@ -634,10 +611,6 @@ pub struct PointTerms {
 }
 
 fn point_terms(b: &[u8], c: usize, e: usize) -> PointTerms {
-    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OLD.get_or_init(|| crate::envc::var("EVOVIEW_AERO_ANGLE_OLD").is_ok_and(|v| v != "0")) {
-        return PointTerms::default();
-    }
     let g = |f| f32_at(b, c, e, f).unwrap_or(0.0);
     PointTerms { lpf: g(10), lpr: g(11), dpf: g(12), dpr: g(13), dpct: g(5), def: [g(14), g(15)] }
 }
@@ -704,28 +677,17 @@ pub fn yaw_factor(yaw_gain: f32, yaw_deg: f32) -> f32 {
     (1.0 + (yaw_deg.abs() * 0.017453).sin() * yaw_gain).min(1.0).max(0.0)
 }
 
-/// EVOVIEW_AERO_GAIN_OLD=1: the body maps without the DownForceData
-/// cl_gain / cd_gain / yaw_gain (every point at 1, no yaw term), as before
-pub fn aero_gain_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_AERO_GAIN_OLD").is_ok_and(|v| v != "0"))
-}
-
 /// A DownForceData's (cl_gain f2, cd_gain f3, yaw_gain f4). The point
 /// keeps them at +0x24 / +0x28 / +0x2c; each step FUN_1423f8f40 copies
 /// cl_gain to the live +0xd0 and yaw_gain to +0xcc (which the downforce
 /// controllers' modes 3-6 then change, FUN_1423f91d0; not ported), and the
 /// lift / drag read +0xd0 / +0xcc / +0x28. An unset gain is 1 (yaw 0).
 fn point_gains(b: &[u8], c: usize, e: usize) -> [f32; 3] {
-    if aero_gain_old() {
-        return [1.0, 1.0, 0.0];
-    }
     // (an unset field is 0: CarData.proto is proto3 and the point init
     // FUN_14268a330 copies the message's floats as they are - the M2 CS
-    // Racing's four points set neither gain, so its body maps add nothing
-    // in the game. EVOVIEW_AERO_XC_OLD=1: unset gains 1, as before)
-    let d = if aero_xc_old() { 1.0 } else { 0.0 };
-    [f32_at(b, c, e, 2).unwrap_or(d), f32_at(b, c, e, 3).unwrap_or(d), f32_at(b, c, e, 4).unwrap_or(0.0)]
+    // Racing's four points set neither gain, so its body maps add nothing in
+    // the game)
+    [f32_at(b, c, e, 2).unwrap_or(0.0), f32_at(b, c, e, 3).unwrap_or(0.0), f32_at(b, c, e, 4).unwrap_or(0.0)]
 }
 
 pub fn aero_maps(vfs: &mut crate::load::Vfs, p: &Physics) -> Option<AeroMaps> {
@@ -806,7 +768,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
     const RHO: f32 = 1.22;
     let (fa, ra, fh, rh, setup_found) = setup(vfs, p);
     let mut out = Vec::new();
-    let mut curve = |vfs: &mut crate::load::Vfs, path: &str| -> Vec<(f32, f32)> {
+    let curve = |vfs: &mut crate::load::Vfs, path: &str| -> Vec<(f32, f32)> {
         if path.is_empty() {
             return Vec::new();
         }
@@ -814,13 +776,13 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
     };
     // CG -> rear axle distance: the front carries cg_front of the weight
     let to_rear = p.wheelbase * p.cg_front;
-    // the wings: data/*.wing (F2004), or CarData.aero's inline wings (f3,
-    // GT cars - their wings_path f10 lists the same ones again)
-    // (the game's: the CarData's f3 wings then f4 fins, FUN_14253aec0;
-    // wing_files_old: evoview's old data/*.wing files first, no fins)
-    let old_src = wing_files_old();
-    let mut blobs: Vec<Vec<u8>> = if old_src { vfs.list("data", "wing").iter().map(|k| vfs.read(k)).collect() } else { Vec::new() };
-    let had_files = !blobs.is_empty();
+    // the wings as the game builds them: the CarData's AeroData f3 wings,
+    // then its f4 fins (FUN_14253aec0). ⚠ Not the car's data/*.wing files:
+    // those are the editor's sources (f10 wings_path lists the ones it copied
+    // in) and some are stale (Renault 5 GT Turbo: FRONT / REAR files, only
+    // BODY in the car; Dallara EXP: five files, no wings in the car; SF-25:
+    // an older diffuser and a monkey seat)
+    let mut blobs: Vec<Vec<u8>> = Vec::new();
     let mut fins: Vec<Vec<u8>> = Vec::new();
     let cd_bytes = vfs.read(&p.source);
     let mut maps: [String; 3] = Default::default();
@@ -834,8 +796,8 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
     fields(&cd_bytes, 0, cd_bytes.len(), |f, v| {
         let (12, Some((a, b))) = (f, v.range()) else { return };
         fields(&cd_bytes, a, b, |g, x| match (g, x.range()) {
-            (3, Some((c, e))) if !had_files => blobs.push(cd_bytes[c..e].to_vec()),
-            (4, Some((c, e))) if !old_src => fins.push(cd_bytes[c..e].to_vec()),
+            (3, Some((c, e))) => blobs.push(cd_bytes[c..e].to_vec()),
+            (4, Some((c, e))) => fins.push(cd_bytes[c..e].to_vec()),
             (5, Some((c, e))) => {
                 let z = sub_range(&cd_bytes, c, e, 1).and_then(|(i, j)| f32_at(&cd_bytes, i, j, 3)).unwrap_or(f32::NAN);
                 let gain = point_gains(&cd_bytes, c, e);
@@ -942,8 +904,8 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
         for k in 0..3 {
             body[k] += add[k];
         }
-        out.push(Wing { name: "BODY_MAP_F".into(), k_l: q * body[0], k_d: q * body[2], front: sf, cl_dmg: fd.0, cd_dmg: fd.1, drs: None, gh: None });
-        out.push(Wing { name: "BODY_MAP_R".into(), k_l: q * body[1], k_d: 0.0, front: sr, cl_dmg: rd.0, cd_dmg: rd.1, drs: None, gh: None });
+        out.push(Wing { k_l: q * body[0], k_d: q * body[2], front: sf, cl_dmg: fd.0, cd_dmg: fd.1, drs: None, gh: None });
+        out.push(Wing { k_l: q * body[1], k_d: 0.0, front: sr, cl_dmg: rd.0, cd_dmg: rd.1, drs: None, gh: None });
     }
     // CarData f14 DRSData: f3 wing connections {1 mode (0 scale the
     // angle by f2 effect, 1 set it to f3 angle), 4 connected_wing (1-based)}
@@ -970,7 +932,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
     let n_wings = blobs.len();
     blobs.extend(fins);
     for (wing_ix, d) in blobs.into_iter().enumerate() {
-        let (mut vertical, mut name) = (false, String::new());
+        let mut name = String::new();
         let (mut dpct, fin) = (0.0f32, wing_ix >= n_wings);
         let (mut chord, mut span, mut cd_gain, mut cl_gain, mut angle) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
         let (mut pos, mut cl, mut cd, mut ghl, mut ghd) = (Vec3::ZERO, String::new(), String::new(), String::new(), String::new());
@@ -978,7 +940,6 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
         let (mut yaw_gain, mut ctrl_raw) = (0.0f32, Vec::new());
         let (mut has_fan, mut fan_speed) = (false, 0.0f32);
         fields(&d, 0, d.len(), |f, v| match f {
-            1 => vertical = v.f32() != 0.0 || matches!(v, crate::proto::Val::Varint(1)),
             2 => name = text(&d, v.range().unwrap_or((0, 0))),
             3 => chord = v.f32(),
             4 => span = v.f32(),
@@ -1016,9 +977,6 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
         });
         // (WingData f1 vertical: the game never reads it; a fin is one of
         // AeroData's f4 list)
-        if old_src && vertical {
-            continue;
-        }
         let vertical = fin;
         let up = name.to_uppercase();
         // the setup step (FUN_142231810 20260907; 20261209 at 0x1424759ce)
@@ -1098,7 +1056,7 @@ fn wings(vfs: &mut crate::load::Vfs, p: &Physics, quiet: bool) -> Vec<Wing> {
         println!("lapsim: wing {name:12} {chord:.2} x {span:.2} m at {a:5.1} deg, h {:.0} mm: downforce {:6.1} N, drag {:5.1} N at 100 km/h, {:.0}% front",
                  h * 1e3, lift * 771.6, drag * 771.6, front * 100.0);
         }
-        out.push(Wing { name, k_l: lift, k_d: drag, front, cl_dmg: crate::damage::zone4(&dcl), cd_dmg: crate::damage::zone4(&dcd), drs, gh });
+        out.push(Wing { k_l: lift, k_d: drag, front, cl_dmg: crate::damage::zone4(&dcl), cd_dmg: crate::damage::zone4(&dcd), drs, gh });
     }
     out
 }
@@ -1123,7 +1081,7 @@ pub fn run(pkg: &std::path::Path, base: Option<&std::path::Path>, track: &str, l
             Ok((p, (a, ..), _)) => {
                 let k_l = a[0] + a[1];
                 let front = if k_l.abs() > 1e-6 { a[0] / k_l } else { 0.5 };
-                (p, vec![Wing { name: "ac1 aero.ini".into(), k_l, k_d: a[2], front, cl_dmg: [0.0; 4], cd_dmg: [0.0; 4], drs: None, gh: None }])
+                (p, vec![Wing { k_l, k_d: a[2], front, cl_dmg: [0.0; 4], cd_dmg: [0.0; 4], drs: None, gh: None }])
             }
             Err(e) => {
                 eprintln!("lapsim: {e}");

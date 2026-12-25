@@ -383,7 +383,7 @@ impl Editor {
         let dirty = self.c.unsaved();
         g.line(if dirty { "Not saved yet" } else { "Saved" }, [14.0 * s, 29.0 * s, 200.0 * s, 18.0 * s], 11.5, Weight::Regular, if dirty { t::gold(1.0) } else { t::dim(1.0) });
         let mut x = 226.0 * s;
-        let mut tool = |g: &mut Gui, icon: char, name: &str, on: bool, tip: &str, x: &mut f32| -> bool {
+        let tool = |g: &mut Gui, icon: char, name: &str, on: bool, tip: &str, x: &mut f32| -> bool {
             let bw = (g.text_w(name, 11.0, Weight::Semibold) + 16.0 * s).max(56.0 * s);
             let r = [*x, 4.0 * s, bw, 47.0 * s];
             let over = g.over(r);

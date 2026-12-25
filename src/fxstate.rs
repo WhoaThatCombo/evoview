@@ -50,9 +50,6 @@ pub struct LapDash {
     pub predicted_ms: f64,
     /// laps finished
     pub laps: u32,
-    /// seconds since the last lap ended (the pages' show-laptime popup)
-    pub since_lap: f32,
-    pub last_is_best: bool,
 }
 
 /// The driven car's state behind its dash lamps (lights.rs led_values).

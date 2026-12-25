@@ -186,7 +186,6 @@ pub struct GeoCheck {
     pub before: f32,
     pub after: f32,
     pub spread: f32,
-    pub meshes: usize,
 }
 
 impl GeoCheck {
@@ -566,7 +565,7 @@ fn rebuild_kn5(
             }
         }
     }
-    let check = (!after.is_empty()).then(|| GeoCheck { before: median(&mut before), after: median(&mut after), spread: median(&mut spread), meshes: after.len() });
+    let check = (!after.is_empty()).then(|| GeoCheck { before: median(&mut before), after: median(&mut after), spread: median(&mut spread) });
 
     // sized once: a track's is up to 1.5 GB, and growing it held two of them
     let mut out = Vec::with_capacity(body.len() + textures.values().map(Vec::len).sum::<usize>());

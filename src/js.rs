@@ -1344,11 +1344,6 @@ impl Js {
         self.atoms.get(s)
     }
 
-    pub fn global(&mut self, s: &str) -> Val {
-        let a = self.atoms.get(s);
-        self.globals.get(&a).cloned().unwrap_or(Val::Undef)
-    }
-
     pub fn call_from_outside(&mut self, f: &Val, args: &[Val]) -> R {
         self.steps.set(0);
         self.call(f, Val::Undef, args)

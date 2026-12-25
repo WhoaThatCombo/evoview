@@ -198,7 +198,7 @@ fn guide(line: &[glam::Vec3], closed: bool) -> super::roads::Curve {
     for i in 0..n {
         let (a, b) = (line[if i > 0 { i - 1 } else if closed { n - 1 } else { 0 }], line[if i + 1 < n { i + 1 } else if closed { 0 } else { i }]);
         let f = glam::Vec3::new(b.x - a.x, 0.0, b.z - a.z).normalize_or(glam::Vec3::Z);
-        s.push(super::roads::Sample { pos: line[i], fwd: f, right: project::right_of(f), width: 11.0, bank: 0.0, curv: 0.0, s: at, node: 0, u: 0.0 });
+        s.push(super::roads::Sample { pos: line[i], fwd: f, right: project::right_of(f), width: 11.0, bank: 0.0, curv: 0.0, s: at, node: 0 });
         at += line[i].distance(line[(i + 1) % n]);
     }
     if closed {

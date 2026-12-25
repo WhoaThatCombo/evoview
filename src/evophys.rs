@@ -59,24 +59,14 @@ impl BumpStop {
     /// FUN_142689750): force x (depth / reference)^gamma, the depth held at
     /// the stop's length when that is > 0 (the stop is solid past it: its
     /// force stops growing), gamma as it is (0 = a constant force).
-    /// EVOVIEW_STOP_CAP_OLD=1: no length cap, gamma 0 read as 1 (as before)
     fn push(&self, depth: f32) -> f32 {
         if self.force > 0.0 && self.reference > 0.0 {
-            if stop_cap_old() {
-                return self.force * (depth / self.reference).powf(if self.gamma > 0.0 { self.gamma } else { 1.0 });
-            }
             let d = if self.length > 0.0 { self.length.min(depth) } else { depth };
             self.force * (d / self.reference).powf(self.gamma)
         } else {
             0.0
         }
     }
-}
-
-/// EVOVIEW_STOP_CAP_OLD=1: bump stops without the 20261209 length cap
-pub fn stop_cap_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_STOP_CAP_OLD").is_some())
 }
 
 /// DampersData: slow / fast bump and rebound, N per m/s, and the speeds
@@ -240,24 +230,11 @@ impl Coilover {
     }
 }
 
-/// ARBData.stiffness: the bar's force on each hub, N (left, right).
-pub fn arb_forces(k: f32, z_left: f32, z_right: f32) -> (f32, f32) {
-    let dz = z_right - z_left;
-    (k * dz, -k * dz)
-}
-
 /// EVOVIEW_DIFF_RAMP=0: ignore the setup's ramp-angle diff (the plain
 /// power / coast fractions, 0 on the F40 LM: an open diff + preload)
 fn ramp_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| crate::envc::var("EVOVIEW_DIFF_RAMP").map_or(true, |v| v != "0"))
-}
-
-/// EVOVIEW_DIFF_TYPES_OLD=1: DifferentialType 4 (EpicyclicLSD) locks as a
-/// Torsen and 5 (TorqueVectoring) as a plain LSD, as evoview first had it
-pub fn diff_types_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_DIFF_TYPES_OLD").is_some())
 }
 
 /// EVOVIEW_TORSEN_FX=1: the 2WD Torsen reads the tyres' Fx (N) and holds
@@ -473,12 +450,9 @@ impl Diff {
                 let b = t_left.abs().min(t_right.abs()) * if t_in > 0.0 { self.tbr_power } else { self.tbr_coast };
                 if torsen_fx() { b } else { b.min((t_left - t_right).abs()) }
             }
-            DiffKind::EpiLsd if diff_types_old() => {
-                t_left.abs().min(t_right.abs()) * if t_in > 0.0 { self.tbr_power } else { self.tbr_coast }
-            }
             // case 5: only the left / right lock controllers (DrivetrainData
             // f50 / f51) drive its clutches; no car has them, so it is open
-            DiffKind::Vector if !diff_types_old() => 0.0,
+            DiffKind::Vector => 0.0,
             // FUN_1422e6a10 case 0: with the ramp flag the plates' lock is
             // |input| x faces x mu x friction radius / (tan(ramp) x ramp
             // radius), the power ramp driving, the coast ramp otherwise
@@ -489,21 +463,12 @@ impl Diff {
                 t_in.abs() * k + self.preload
             }
             // case 4 (EpicyclicLSD) and case 0 without the ramps
-            DiffKind::Lsd | DiffKind::EpiLsd | DiffKind::Vector => {
+            DiffKind::Lsd | DiffKind::EpiLsd => {
                 (if t_in > 0.0 { self.power * t_in } else { (self.coast * t_in).abs() }) + self.preload
             }
         }
     }
 
-    /// The torque it applies against the side-to-side speed difference
-    /// (`dw` = left - right, rad/s): smoothed sign, as the game does.
-    pub fn torque(&self, t_in: f32, dw: f32, t_left: f32, t_right: f32) -> f32 {
-        let l = self.lock(t_in, t_left, t_right);
-        if l.is_infinite() {
-            return 0.0;
-        }
-        -(dw / (dw.abs() + 0.01)) * l
-    }
 }
 
 /// BrakesData {1 totalTorque, 2 frontBias (%), 3 handBrakeTorque, 6/7
@@ -540,10 +505,6 @@ pub struct Brakes {
     /// included; every setup bias write clamps to the same pair. Taken from
     /// the car's setup limits (front_bias min / max %), else 0..1.
     pub bias_lim: (f32, f32),
-    /// EVOVIEW_EBB_OLD=1: the EBB as evoview ran it before the brake
-    /// cross-check (mode 1's multiplier as the data has it, the bias only
-    /// clamped to 0..1)
-    pub ebb_old: bool,
     /// BrakesData f1 as read (the brake system's +0x410; the setup's
     /// power scales `total`, not this)
     pub data_total: f32,
@@ -554,7 +515,7 @@ impl Default for Brakes {
     fn default() -> Self {
         Brakes { total: 2000.0, front_bias: 0.7, handbrake: 0.0, discs: [None, None], disc_paths: [None, None], ducts: Vec::new(),
                  ebb_mode: 0, ebb_mult: 1.0, ebb_min_kmh: 0.0, ebb_ctrls: Vec::new(), ebb_ix: 0, ebb_torque: None, steer_brake: None,
-                 bias_lim: (0.0, 1.0), ebb_old: false, data_total: 2000.0 }
+                 bias_lim: (0.0, 1.0), data_total: 2000.0 }
     }
 }
 
@@ -582,9 +543,6 @@ pub struct BrakeIn {
     pub esp: Option<[f32; 4]>,
     /// EDL: the driven pair (ours) and the torque added to each
     pub edl: Option<([usize; 2], [f32; 2])>,
-    /// EVOVIEW_BRAKE_HEAT_SEPT=1: the handbrake summed into the pedal's
-    /// torque from the start (old path only)
-    pub hb_sept: bool,
 }
 
 /// The game's wheel order FL FR RL RR for each of ours FR FL RR RL.
@@ -718,18 +676,6 @@ impl BrakeHeat {
         (t * t - a * a) * 5.67e-8 * d.emissivity * d.surface
     }
 
-    /// The pedal's torque factor for a worn pad (fn 0x1422d2ed0): under
-    /// perfDecreaseMM the pedal curve bends, x^((perf - pad) gamma + 1).
-    pub fn pedal(&self, d: &BrakeDisc, x: f32) -> f32 {
-        let x = x.clamp(0.0, 1.0);
-        let pd = d.perf_decrease_mm as f64;
-        if self.pad < pd {
-            x.powf((pd - self.pad) as f32 * d.gamma_mm + 1.0)
-        } else {
-            x
-        }
-    }
-
     /// One step of fn 0x1422d3960 (heat) and 0x1422d3da0 (wear). `torque`
     /// is the brake's torque this step (scaled here by the pad's grip, as
     /// the game does), `omega` the wheel's spin rad/s, `kmh` the car's
@@ -843,7 +789,7 @@ impl Brakes {
     /// `base` the setup's bias, `fz_front`/`fz_total` the tyre loads.
     /// Mode 1's multiplier is at least 1.1 (the init FUN_1425347a0: max(
     /// ebbFrontMultiplier, 1.1); the NSX-R's 0.9 runs as 1.1), and the
-    /// result is clamped to `bias_lim` (FUN_142535110), unless `ebb_old`.
+    /// result is clamped to `bias_lim` (FUN_142535110).
     pub fn ebb(&mut self, base: f32, kmh: f32, fz_front: f32, fz_total: f32, inp: &CtrlInputs) -> (f32, f32) {
         let (mut cv, mut tv) = (None, None);
         if kmh > self.ebb_min_kmh && matches!(self.ebb_mode, 2 | 3) {
@@ -862,13 +808,12 @@ impl Brakes {
     /// controller's, `torque` torqueControllerEbb's). The torque controller
     /// replaces the total torque (mode 2) or adds to it (mode 3), for this
     /// step only (FUN_142535110 keeps it in a local): returned as the
-    /// multiplier of the data's total. EVOVIEW_EBB_OLD: its value itself
-    /// (mode 2) or 1 + it (mode 3). No car in the fleet runs one.
+    /// multiplier of the data's total. No car in the fleet runs one.
     pub fn ebb_with(&self, base: f32, kmh: f32, fz_front: f32, fz_total: f32, ctrl: Option<f32>, torque: Option<f32>) -> (f32, f32) {
         let mut bias = base;
         let mut tm = 1.0;
         if kmh > self.ebb_min_kmh {
-            let mult = if self.ebb_old { self.ebb_mult } else { self.ebb_mult.max(1.1) };
+            let mult = self.ebb_mult.max(1.1);
             match self.ebb_mode {
                 1 => {
                     bias = if fz_total > 0.0 && kmh > 10.0 { (fz_front / fz_total * mult).min(1.0).max(0.0) } else { base };
@@ -879,28 +824,19 @@ impl Brakes {
                     }
                     if let Some(v) = torque {
                         let d = self.data_total.max(1e-3);
-                        tm = match (self.ebb_old, self.ebb_mode) {
-                            (true, 2) => v,
-                            (true, _) => 1.0 + v,
-                            (false, 2) => v / d,
-                            (false, _) => (d + v) / d,
-                        };
+                        tm = if self.ebb_mode == 2 { v / d } else { (d + v) / d };
                     }
                 }
                 _ => {}
             }
         }
-        if self.ebb_old {
-            (bias.clamp(0.0, 1.0), tm)
-        } else {
-            (bias.max(self.bias_lim.0).min(self.bias_lim.1), tm)
-        }
+        (bias.max(self.bias_lim.0).min(self.bias_lim.1), tm)
     }
 
     /// The four wheels' brake torques this step, N m (ours FR FL RR RL),
     /// with the discs stepped (heat, fade, wear) on the way.
     ///
-    /// The game's path (20261209), `old` false:
+    /// The game's path (20261209):
     ///  1. the brake step FUN_142535110: front = p_f x total x bias, rear =
     ///     max(p_r x total x (1 - bias) - the ERS's rear correction, 0)
     ///     with p = pedal^(e + 1), e = (perfDecreaseMM - pad) x gamma under
@@ -917,14 +853,7 @@ impl Brakes {
     ///     handbrake's, ABS multiplier x it) - the ABS cut is applied last
     ///     and on everything, and never reaches the disc's heat or wear.
     ///
-    /// `old` (EVOVIEW_BRAKE_PATH_OLD=1): evoview's path before the brake
-    /// cross-check: the ABS cut on the pedal's share only, before the
-    /// discs (so it cooled them), ESP x the axle's share, each wheel's own
-    /// pad for its pedal curve, the handbrake summed.
-    pub fn wheel_torques(&self, heat: &mut [Option<(BrakeDisc, BrakeHeat)>; 4], i: &BrakeIn, old: bool) -> [f32; 4] {
-        if old {
-            return self.wheel_torques_old(heat, i);
-        }
+    pub fn wheel_torques(&self, heat: &mut [Option<(BrakeDisc, BrakeHeat)>; 4], i: &BrakeIn) -> [f32; 4] {
         let hb_t = self.torques(0.0, i.hb);
         let tm = i.ebb_tm.max(0.0);
         // the pedal curve's exponent of a wheel's pad (0 without a disc
@@ -974,57 +903,6 @@ impl Brakes {
         [0, 1, 2, 3].map(|k| hb_t[k].max(m[GAME_OF[k]] * t[k]))
     }
 
-    fn wheel_torques_old(&self, heat: &mut [Option<(BrakeDisc, BrakeHeat)>; 4], i: &BrakeIn) -> [f32; 4] {
-        let brake_in = i.pedal;
-        let hb_apart = !i.hb_sept;
-        let hb_t = if hb_apart { self.torques(0.0, i.hb) } else { [0.0; 4] };
-        let mut brakes = self.torques(brake_in, if hb_apart { 0.0 } else { i.hb });
-        if i.ebb_tm != 1.0 {
-            for t in brakes.iter_mut() {
-                *t *= i.ebb_tm.max(0.0);
-            }
-        }
-        if let Some(m) = i.abs {
-            let pedal = self.torques(brake_in, 0.0);
-            for (k, gi) in [(0usize, 1usize), (1, 0), (2, 3), (3, 2)] {
-                brakes[k] -= pedal[k] * (1.0 - m[gi]);
-            }
-        }
-        if let Some(v) = i.steer_brake {
-            if v >= 0.0 {
-                brakes[2] += v;
-            } else {
-                brakes[3] -= v;
-            }
-        }
-        if let Some(cmd) = i.esp {
-            let full = self.torques(1.0, 0.0);
-            for (k, gi) in [(0usize, 1usize), (1, 0), (2, 3), (3, 2)] {
-                let x = cmd[gi].clamp(0.0, 1.0);
-                if x > 0.0 {
-                    brakes[k] = brakes[k].max(full[k] * x);
-                }
-            }
-        }
-        if let Some((pair, add)) = i.edl {
-            brakes[pair[0]] += add[0];
-            brakes[pair[1]] += add[1];
-        }
-        for k in 0..4 {
-            if let Some((d, h)) = heat[k].as_mut() {
-                if brake_in > 0.0 && h.pad < d.perf_decrease_mm as f64 {
-                    let ped = self.torques(brake_in, 0.0)[k];
-                    brakes[k] -= ped * (1.0 - h.pedal(d, brake_in) / brake_in);
-                }
-                h.step(d, &mut brakes[k], hb_apart.then_some(hb_t[k]), i.omega[k], i.kmh, i.air, i.wet[k], i.wear, i.dt);
-            }
-        }
-        for k in 0..4 {
-            brakes[k] += hb_t[k];
-        }
-        brakes
-    }
-
     /// Brake torque on each wheel FL FR RL RR, N m. Each wheel gets the
     /// whole total x its axle's share (not half of it), as fn 0x1420d5f00.
     pub fn torques(&self, pedal: f32, handbrake: f32) -> [f32; 4] {
@@ -1052,10 +930,6 @@ pub struct Abs {
     /// per wheel brake multiplier, FL FR RL RR
     pub mult: [f32; 4],
     pub active: bool,
-    /// EVOVIEW_ABS_OLD=1: the update as evoview ran it before the brake
-    /// cross-check (all four reset, then the partner limit on this
-    /// update's values; active on any wheel)
-    pub old: bool,
 }
 
 impl Abs {
@@ -1086,7 +960,7 @@ impl Abs {
         self.timer = 0.0;
         let lv = self.levels.get(self.level.min(self.levels.len().saturating_sub(1))).copied();
         let on = matches!(lv, Some(l) if l[0] > 0.0) && speed > self.min_speed && pedal >= 0.01;
-        if !self.old && self.channels == 4 {
+        if self.channels == 4 {
             // FUN_142630790 (channels 4): each wheel in turn FL FR RL RR, 1
             // or the cut, then held to within maxTorqueVariation of its
             // axle partner as the partner stands NOW - for FL and RL that
@@ -1200,16 +1074,6 @@ pub struct Tc {
     stored: f32,
 }
 
-/// EVOVIEW_TC_FLOOR_OLD=1: evoview's TC as before - off under max(minSpeed,
-/// 1.5 m/s), and between its 1 / frequencyHz evaluations the last
-/// multiplier held whatever it was. The game (default): only minSpeedKmh,
-/// and between evaluations the multiplier is 1 unless the last one cut
-/// (<= 0.98), see `Tc::step`.
-pub fn tc_floor_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_TC_FLOOR_OLD").is_ok_and(|v| v != "0"))
-}
-
 impl Tc {
     pub fn read(d: &[u8], a: usize, b: usize) -> Tc {
         let mut out = Tc { frequency: 50.0, mult: 1.0, stored: 1.0, level: 1, ..Default::default() };
@@ -1220,8 +1084,8 @@ impl Tc {
                     // the init (FUN_142633100) turns the two angles to radians
                     // with its own 0.017453 (DAT_143481000), a hair under
                     // pi / 180: a slip angle right at the activation angle
-                    // is past it. EVOVIEW_TC_DEG_OLD=1: pi / 180
-                    let rad = |d: f32| if crate::envc::var_os("EVOVIEW_TC_DEG_OLD").is_some() { d.to_radians() } else { d * 0.017453 };
+                    // is past it
+                    let rad = |d: f32| d * 0.017453;
                     out.levels.push([g(1), g(2), rad(g(3)), g(4), g(5), g(6), rad(g(7))]);
                 }
             }
@@ -1261,45 +1125,31 @@ impl Tc {
             return 1.0;
         }
         let Some(l) = self.levels.get(self.level.min(self.levels.len().saturating_sub(1))).copied() else { return 1.0 };
-        if tc_floor_old() {
-            // a slip ratio means nothing at a standstill; with no minSpeedKmh in
-            // its data (the 296 GT3) the cut sat at 0 % and a stopped car could
-            // never pull away again
-            if l[0] <= 0.0 || speed < self.min_speed.max(1.5) {
-                self.mult = 1.0;
-                return 1.0;
-            }
-            self.timer += dt;
-            if self.frequency > 0.0 && self.timer < 1.0 / self.frequency {
-                return self.mult;
-            }
-        } else {
-            // The game's step (20261209 FUN_1426336a0, 20260907
-            // FUN_142381b30) writes the engine's gas multiplier
-            // (engine+0x438 = car+0xfb8), which the engine step
-            // FUN_14262e920 resets to 1 after every use. Under minSpeedKmh
-            // (no other floor) it resets its timer and goes inactive,
-            // writing nothing: 1. Between its 1 / frequencyHz evaluations it
-            // writes its stored multiplier only while active (the last one
-            // <= 0.98): else 1. An evaluation with level data minSlip <= 0
-            // writes nothing.
-            if speed < self.min_speed {
-                self.timer = 0.0;
-                self.active = false;
-                self.mult = 1.0;
-                return 1.0;
-            }
-            self.timer += dt;
-            if self.frequency > 0.0 && self.timer < 1.0 / self.frequency {
-                self.mult = if self.active { self.stored } else { 1.0 };
-                return self.mult;
-            }
+        // The game's step (20261209 FUN_1426336a0, 20260907
+        // FUN_142381b30) writes the engine's gas multiplier
+        // (engine+0x438 = car+0xfb8), which the engine step
+        // FUN_14262e920 resets to 1 after every use. Under minSpeedKmh
+        // (no other floor) it resets its timer and goes inactive,
+        // writing nothing: 1. Between its 1 / frequencyHz evaluations it
+        // writes its stored multiplier only while active (the last one
+        // <= 0.98): else 1. An evaluation with level data minSlip <= 0
+        // writes nothing.
+        if speed < self.min_speed {
             self.timer = 0.0;
-            if l[0] <= 0.0 {
-                self.active = false;
-                self.mult = 1.0;
-                return 1.0;
-            }
+            self.active = false;
+            self.mult = 1.0;
+            return 1.0;
+        }
+        self.timer += dt;
+        if self.frequency > 0.0 && self.timer < 1.0 / self.frequency {
+            self.mult = if self.active { self.stored } else { 1.0 };
+            return self.mult;
+        }
+        self.timer = 0.0;
+        if l[0] <= 0.0 {
+            self.active = false;
+            self.mult = 1.0;
+            return 1.0;
         }
         self.timer = 0.0;
         let t = if l[2] > 0.0 { (alpha.abs() / l[2]).clamp(0.0, 1.0) } else { 0.0 };
@@ -1389,7 +1239,7 @@ impl Esp {
             let err = target - yaw;
             let f = c1(err.abs() * l[0]);
             let (dz, max_slip) = (l[7], l[6]);
-            let mut set = |raw: &mut [f32; 4], i: usize, amount: f32| {
+            let set = |raw: &mut [f32; 4], i: usize, amount: f32| {
                 if arm[i] > 0.0 {
                     raw[i] = amount / arm[i];
                 }
@@ -1923,8 +1773,6 @@ pub struct Torsion {
     /// change of ratio, rad/s, and that ratio
     pub offset: f64,
     gear: f32,
-    /// the wheel side's inertia over the engine side's at the last step
-    ke: f64,
     /// the largest twist (rad) and box-input offset (rad/s) seen, for the pad test
     pub peak: (f64, f64),
     /// the twist's torque on the engine side (drivetrain +0x1250), N m:
@@ -2006,11 +1854,8 @@ impl Torsion {
     /// turning backwards with the clutch open, launches lost to the hop. So
     /// the ground's answer to the wheel-side delta is taken inside the step
     /// (backward Euler on that one term); 0 leaves the game's step as it is.
-    ///
-    /// `carry`: the first port's handling of a DCT's change of ratio under
-    /// twist (below); false is the game's.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(&mut self, dt: f64, aid: bool, t_in: f32, t_wheels: f64, i_wheels: f64, i_eng: f64, gear: f32, fin: f32, tyre_g: f64, carry: bool) -> (f64, f64) {
+    pub fn step(&mut self, dt: f64, aid: bool, t_in: f32, t_wheels: f64, i_wheels: f64, i_eng: f64, gear: f32, fin: f32, tyre_g: f64) -> (f64, f64) {
         if aid {
             self.timer = 0.15;
         }
@@ -2027,12 +1872,7 @@ impl Torsion {
         // twist (every other box passes through neutral, which zeroes the
         // state). The game (FUN_1422dff90 / FUN_142541b80) takes the angle
         // afresh from the new ratio, so its rate - and the box input - reads
-        // the step for one step, and gives it back on the next. With
-        // `carry` (EVOVIEW_TORSION_OLD) the angle is carried over instead.
-        if carry && self.ke != iw / ie {
-            self.ke = iw / ie;
-            self.th_e = self.ke * -x0;
-        }
+        // the step for one step, and gives it back on the next.
         let (x, v) = if !self.non_linear {
             // FUN_1422e4490: two implicit half steps of x'' = a - 2 z wn x' - wn^2 x
             let a = force / m;
@@ -2317,7 +2157,7 @@ mod tests {
         let (mut eng, mut wheel) = (0.0f64, 0.0f64);
         for i in 0..2000 {
             // 300 N m at the crank, the tyres pushing back with the same at the shaft
-            let (de, dw) = t.step(0.003, false, 300.0, -(300.0 * gear * fin) as f64, iw, ie, gear, fin, 0.0, false);
+            let (de, dw) = t.step(0.003, false, 300.0, -(300.0 * gear * fin) as f64, iw, ie, gear, fin, 0.0);
             // the two sides' angular momentum in the propshaft's frame cancels
             let (lw, le) = (iw / (fin * fin) as f64 * dw * fin as f64, ie * (gear * gear) as f64 * de / gear as f64);
             assert!((lw + le).abs() < 1e-9 * (1.0 + lw.abs()), "step {i}: {lw} {le}");
@@ -2332,7 +2172,7 @@ mod tests {
         assert!((t.x - want).abs() < 1e-6, "{} {want}", t.x);
         assert!(t.peak.0 > t.x.abs(), "it overshoots on the way (damping 0.3)");
         // a new ratio realigns the box input with the wheels; the twist stays
-        t.step(0.003, false, 0.0, 0.0, iw, ie, gear, fin, 0.0, false);
+        t.step(0.003, false, 0.0, 0.0, iw, ie, gear, fin, 0.0);
         assert!(t.offset != 0.0);
         let x = t.x;
         t.set_gear(1.4);
@@ -2345,22 +2185,15 @@ mod tests {
     fn torsion_dct_change_spikes_the_box_input_one_step() {
         // a DCT changing gear under twist: the game takes the engine side's
         // angle afresh from the new ratio, so the box input gets the step in
-        // it for one step and gives it back on the next; the first port
-        // (carry) carried the angle over instead
+        // it for one step and gives it back on the next
         let (iw, ie, fin) = (2.42f64, 0.2f64, 3.6f32);
-        for carry in [false, true] {
-            let mut t = twist(false);
-            for _ in 0..2000 {
-                t.step(0.003, false, 300.0, -(300.0 * 2.1 * fin) as f64, iw, ie, 2.1, fin, 0.0, carry);
-            }
-            let (a, _) = t.step(0.003, false, 300.0, -(300.0 * 2.1 * fin) as f64, iw, ie, 1.6, fin, 0.0, carry);
-            let (b, _) = t.step(0.003, false, 300.0, -(300.0 * 2.1 * fin) as f64, iw, ie, 1.6, fin, 0.0, carry);
-            if carry {
-                assert!(a.abs() < 5.0 && b.abs() < 5.0, "{a} {b}");
-            } else {
-                assert!(a.abs() > 10.0 && (a + b).abs() < 0.05 * a.abs(), "{a} {b}");
-            }
+        let mut t = twist(false);
+        for _ in 0..2000 {
+            t.step(0.003, false, 300.0, -(300.0 * 2.1 * fin) as f64, iw, ie, 2.1, fin, 0.0);
         }
+        let (a, _) = t.step(0.003, false, 300.0, -(300.0 * 2.1 * fin) as f64, iw, ie, 1.6, fin, 0.0);
+        let (b, _) = t.step(0.003, false, 300.0, -(300.0 * 2.1 * fin) as f64, iw, ie, 1.6, fin, 0.0);
+        assert!(a.abs() > 10.0 && (a + b).abs() < 0.05 * a.abs(), "{a} {b}");
     }
 
     #[test]
@@ -2369,7 +2202,7 @@ mod tests {
         let run = |tq: f32| {
             let mut t = twist(true);
             for _ in 0..4000 {
-                t.step(0.003, false, tq, -(tq * gear * fin) as f64, iw, ie, gear, fin, 0.0, false);
+                t.step(0.003, false, tq, -(tq * gear * fin) as f64, iw, ie, gear, fin, 0.0);
             }
             (t.x, t.v)
         };
@@ -2382,7 +2215,7 @@ mod tests {
         assert!(v.abs() < 1e-6 && (x + 2.0 * 2.1 * 60.0 / 1200.0).abs() < 1e-5, "{x} {v}");
         // the TC cutting: 0.15 s of 0.9 damping, then the car's own
         let mut t = twist(true);
-        t.step(0.003, true, 0.0, 0.0, iw, ie, gear, fin, 0.0, false);
+        t.step(0.003, true, 0.0, 0.0, iw, ie, gear, fin, 0.0);
         assert!((t.timer - 0.147).abs() < 1e-6);
     }
 

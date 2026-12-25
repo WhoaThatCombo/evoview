@@ -43,7 +43,6 @@ use glam::{Mat4, Vec2, Vec3};
 
 #[derive(Clone, Debug)]
 pub struct Zone {
-    pub name: String,
     /// 0 ambient, 1 reverb (a snapshot)
     pub kind: u32,
     pub event: String,
@@ -128,9 +127,9 @@ impl Zone {
     /// A round zone at a place (the track editor's `sound` objects): with
     /// `fading` loud within 0.7 of its radius and gone at it, as the game's
     /// own are.
-    pub fn sphere(name: &str, event: &str, at: Vec3, radius: f32, fading: bool, max_vol: f32) -> Zone {
+    pub fn sphere(event: &str, at: Vec3, radius: f32, fading: bool, max_vol: f32) -> Zone {
         Zone {
-            name: name.into(), kind: 0, event: event.into(), polygon: false, radius, scale: [0.7; 2], offset: [0.0; 2], max_vol, render_h: 0.0,
+            kind: 0, event: event.into(), polygon: false, radius, scale: [0.7; 2], offset: [0.0; 2], max_vol, render_h: 0.0,
             focused_only: false, speed_update: false, fading, trigger: false, m: Mat4::from_translation(at), guid: 0, outer: Vec::new(), inner: Vec::new(), ymin: 0.0, ymax: 0.0,
         }
     }
@@ -184,9 +183,9 @@ impl Zone {
 }
 
 /// One ZoneSoundData at `m` (the actor's world matrix).
-fn parse(d: &[u8], (a, b): (usize, usize), name: &str, m: Mat4) -> Zone {
+fn parse(d: &[u8], (a, b): (usize, usize), m: Mat4) -> Zone {
     let mut z = Zone {
-        name: name.to_string(), kind: 0, event: String::new(), polygon: false, radius: 0.0, scale: [0.0; 2], offset: [0.0; 2],
+        kind: 0, event: String::new(), polygon: false, radius: 0.0, scale: [0.0; 2], offset: [0.0; 2],
         max_vol: 0.0, render_h: 0.0, focused_only: false, speed_update: false, fading: false, trigger: false, m, guid: 0,
         outer: Vec::new(), inner: Vec::new(), ymin: 0.0, ymax: 0.0,
     };
@@ -346,13 +345,13 @@ pub fn load(pkg: &std::path::Path, track: &str) -> Vec<Zone> {
         };
         let Some(d) = d else { continue };
         let mut kids = Vec::new();
-        scene_actors(&d, |name, node, guid, r| {
+        scene_actors(&d, |_, node, guid, r| {
             let g = world_guid(cg, guid);
             if !seen.insert(g) {
                 return;
             }
             for z in crate::laps::sub(&d, r, 125) {
-                let mut z = parse(&d, z, name, cm * node);
+                let mut z = parse(&d, z, cm * node);
                 z.guid = g;
                 out.push(z);
             }
@@ -384,9 +383,9 @@ pub fn load_old(pkg: &std::path::Path, track: &str) -> Vec<Zone> {
     let mut conts: Vec<(String, Mat4)> = Vec::new();
     for k in src.keys().into_iter().filter(|k| !k.contains('\\') && k.ends_with(".scene")) {
         let Some(d) = src.read(&k) else { continue };
-        crate::laps::actors(&d, |name, node, r| {
+        crate::laps::actors(&d, |_, node, r| {
             for z in crate::laps::sub(&d, r, 125) {
-                out.push(parse(&d, z, name, node));
+                out.push(parse(&d, z, node));
             }
             for c in crate::laps::sub(&d, r, 121) {
                 if let Some(p) = crate::laps::sub(&d, c, 1).first() {
@@ -402,9 +401,9 @@ pub fn load_old(pkg: &std::path::Path, track: &str) -> Vec<Zone> {
     conts.dedup_by(|a, b| a.0 == b.0);
     for (k, cm) in conts {
         let Some(d) = src.read(&k) else { continue };
-        crate::laps::actors(&d, |name, node, r| {
+        crate::laps::actors(&d, |_, node, r| {
             for z in crate::laps::sub(&d, r, 125) {
-                out.push(parse(&d, z, name, cm * node));
+                out.push(parse(&d, z, cm * node));
             }
         });
     }
@@ -419,7 +418,7 @@ mod tests {
         let local = [Vec3::new(-10.0, 0.0, -10.0), Vec3::new(10.0, 0.0, -10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(-10.0, 0.0, 10.0)];
         let m = Mat4::from_translation(Vec3::new(100.0, 5.0, 0.0));
         let mut z = Zone {
-            name: String::new(), kind: 1, event: "snapshot:/snap_underpass".into(), polygon, radius: 10.0, scale: [0.5, 0.5],
+            kind: 1, event: "snapshot:/snap_underpass".into(), polygon, radius: 10.0, scale: [0.5, 0.5],
             offset: [0.0, 0.0], max_vol: 0.8, render_h: 4.0, focused_only: true, speed_update: false, fading, trigger: false, m, guid: 0,
             outer: Vec::new(), inner: Vec::new(), ymin: 0.0, ymax: 0.0,
         };

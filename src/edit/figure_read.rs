@@ -21,6 +21,7 @@ pub fn open(pkg: &Path) -> Option<Vfs> {
 
 /// How the game's own scenes place the meshes `want` picks: scene, mesh,
 /// place, turn, size.
+#[cfg(test)]
 pub fn placed(vfs: &mut Vfs, want: &dyn Fn(&str) -> bool) -> Vec<(String, String, [f32; 3], [f32; 3], [f32; 3])> {
     let mut out = Vec::new();
     let keys: Vec<String> = vfs.table.entries.keys().filter(|k| k.ends_with(".scene") && k.starts_with("content/tracks/")).cloned().collect();

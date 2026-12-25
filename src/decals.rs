@@ -11,7 +11,7 @@
 //! decals) and one texture array, every picture brought to its size.
 //! ⚠ The game's fade towards `lodOut` is not known: the last tenth here.
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec4};
 
 #[derive(Clone, Debug)]
 pub struct Decal {
@@ -303,6 +303,7 @@ pub fn upload(d: Option<&Decals>, device: &wgpu::Device, queue: &wgpu::Queue) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Vec3;
 
     /// Imola's tyre marks under the captured pit car: (u, v, depth) of a
     /// point as the game's shader had them.

@@ -574,7 +574,7 @@ impl Live {
             let r = crate::ac1::instruments::Readout {
                 rpm: st.rpm, kmh: st.speed_mps.abs() * 3.6, gear: st.gear,
                 boost: if on { (st.throttle * st.rpm / 7000.0 * 1.2 - 0.6).max(0.0) } else { 0.0 },
-                fuel: 42.0, water: if on { 88.0 } else { 20.0 }, time: st.time,
+                fuel: 42.0, water: if on { 88.0 } else { 20.0 },
             };
             return self.take(a.draws(&r));
         }
@@ -648,6 +648,7 @@ impl Live {
     }
 
     /// (page, mode) the script has open.
+    #[cfg(test)]
     pub fn open(&self) -> (String, String) {
         (self.js.dom.body_data("data-page").text(), self.js.dom.body_data("data-mode").text())
     }

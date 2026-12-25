@@ -235,13 +235,7 @@ impl GEngine {
             rref: getf(d, x, y, 4), grpm: getf(d, x, y, 5), ggas: getf(d, x, y, 6), wg: getf(d, x, y, 7), level: 1.0,
             adj: getf(d, x, y, 8) != 0.0, spool: 0.0, last: 0.0, ctrl: None, wgctrl: None,
         };
-        // (EVOVIEW_TURBO_INLINE=1 on evoview's side: compare with the f24
-        // records, as this cross-check did before)
-        let mut turbos: Vec<GTurbo> = if crate::carphys::turbo_inline_old() && !subs(d, a, b, 24).is_empty() {
-            subs(d, a, b, 24).into_iter().map(|(x, y)| rec(d, x, y)).collect()
-        } else {
-            files.iter().map(|f| rec(f, 0, f.len())).collect()
-        };
+        let mut turbos: Vec<GTurbo> = files.iter().map(|f| rec(f, 0, f.len())).collect();
         let _ = turbos.iter().any(|t| t.adj);
         let load_ctrl = |x: usize, y: usize, curve: &mut dyn FnMut(&str) -> Vec<(f32, f32)>| {
             let mut c = crate::evophys::DynCtrl::read(d, x, y);
@@ -635,10 +629,8 @@ fn drivexc_engine() {
                 n_cmp += 1;
             }
             // under EngineData minimum the game's engine makes -0.05 x rpm
-            // (FUN_14262f160); with EVOVIEW_IDLE_HOLD_OLD=1 evoview holds its
-            // idle with a throttle of its own there (then reported, not
-            // counted)
-            if (wt.e > 0.005 || ws.e > 0.005) && (name != "low revs" || !crate::rigcar::idle_hold_old()) {
+            // (FUN_14262f160).
+            if wt.e > 0.005 || ws.e > 0.005 {
                 bad = true;
             }
             worst_all.push((wt.e, format!("{car} {name}: {}", wt.at)));
@@ -1074,9 +1066,6 @@ fn drivexc_driveline() {
                     }
                 }
                 println!("DRIVEXC {car}   axle pair type {}: {n_pair} steps ({n_edge} on the snap threshold), {:.4} % at {} | evoview's old form {:.2} % at {}", g0.kind, wp.e * 100.0, wp.at, wo.e * 100.0, wo.at);
-                if crate::rigcar::axle_diff_old() {
-                    wp = Worst::default();
-                }
             }
             if wl.e > 0.005 || wh.e > 0.005 || wp.e > 0.005 {
                 notes.push(format!("{name} diff type {}: lock {:.3} % at {} | heat {:.3} % {} | pair {:.3} % {}", g0.kind, wl.e * 100.0, wl.at, wh.e * 100.0, wh.at, wp.e * 100.0, wp.at));
@@ -1101,8 +1090,8 @@ fn drivexc_driveline() {
                 let t_in = if tt < 0.5 { 0.0 } else if tt < 1.5 { 450.0 } else if tt < 2.2 { -120.0 } else { 300.0 * (tt * 9.0).sin() as f32 };
                 let gw = -(g.v * 40.0) - 0.8 * (gear * fin * t_in) as f64;
                 let a = g.step(0.003, t_in, gw, iw, ie, gear, fin);
-                let b = e1.step(0.003, false, t_in, gw, iw, ie, gear, fin, 0.0, false);
-                let (c1, c2) = (e2.step(0.0015, false, t_in, gw, iw, ie, gear, fin, 0.0, false), e2.step(0.0015, false, t_in, gw, iw, ie, gear, fin, 0.0, false));
+                let b = e1.step(0.003, false, t_in, gw, iw, ie, gear, fin, 0.0);
+                let (c1, c2) = (e2.step(0.0015, false, t_in, gw, iw, ie, gear, fin, 0.0), e2.step(0.0015, false, t_in, gw, iw, ie, gear, fin, 0.0));
                 let at = || format!("{car} t {tt:.3} T {t_in:.0}");
                 w_twist.add(e1.x, g.x, 1e-3, at);
                 w_twist.add(b.0, a.0, 0.5, at);

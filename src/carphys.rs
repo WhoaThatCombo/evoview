@@ -68,8 +68,7 @@ pub struct Geometry {
     /// and wishbone coilover by -rimOffset in x as it loads them ("APPLYING
     /// RIM OFFSET"); see `rim_applied`
     pub rim_offset: f32,
-    /// the points above already carry the -rim_offset shift (read_geometry,
-    /// unless EVOVIEW_RIDE_OLD=1 or a layout the game leaves unshifted)
+    /// the points above already carry the -rim_offset shift (read_geometry, unless the game leaves the layout unshifted)
     pub rim_applied: bool,
     /// spring compression against wheel travel (m, m) where the spring is
     /// not a vertical one at the hub - strut, strut multilink, new multilink
@@ -99,7 +98,7 @@ pub struct Geometry {
     pub ml_new_pts: Option<[(Vec3, Vec3); 4]>,
     /// the rest of the trailing arm's, the old multilink's and the axle's
     /// points (rigwish.rs builds them as the game does); None for the
-    /// other layouts, and with EVOVIEW_REAR_LAYOUT_OLD=1
+    /// other layouts
     pub layout: Option<Box<Layout>>,
     /// the hub's whole linkage as the game's joints hold it (suspkin::Def;
     /// the wheel's yaw and camber against travel and rack for the cars the
@@ -138,14 +137,6 @@ pub enum Layout {
     /// track (rear) / 2, where the ctor puts the wheels and the springs
     /// (param 0x88; 0 when the data has none)
     Axle { attach: f32, links: Vec<(Vec3, Vec3)>, mass: f32, lat_k: f32, torque_reaction: f32, half_track: f32 },
-}
-
-/// EVOVIEW_REAR_LAYOUT_OLD=1: the trailing arm, old multilink and axle as
-/// before (a hinge / the kind only, the hub masses by the old shares, no
-/// rods in the ODE rig)
-pub fn rear_layout_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_REAR_LAYOUT_OLD").is_ok_and(|v| v != "0"))
 }
 
 /// The midpoint of the closest approach of the lines a0-a1 and b0-b1
@@ -285,14 +276,12 @@ impl Geometry {
         -(vh0.dot(r)) / den * k.y.signum()
     }
 
-    /// The hub's turn per metre of bump (rad; z: the top outboard, y:
-    /// toe-in) on the trailing arm and the old multilink, first order at
-    /// the design point like camber_gain: the trailing arm's hub turns
-    /// with its arm about the body hinge (and, with the toe rod on the
-    /// body, about its own hinge tyreTop - tyreBottom to keep the rod's
-    /// length); the multilink's hub moves so that none of its rods
-    /// stretch. None for the other layouts (and with
-    /// EVOVIEW_REAR_LAYOUT_OLD=1, where these were 0).
+    /// The hub's turn per metre of bump (rad; z: the top outboard, y: toe-in)
+    /// on the trailing arm and the old multilink, first order at the design
+    /// point like camber_gain: the trailing arm's hub turns with its arm about
+    /// the body hinge (and, with the toe rod on the body, about its own hinge
+    /// tyreTop - tyreBottom to keep the rod's length); the multilink's hub
+    /// moves so that none of its rods stretch. None for the other layouts.
     fn layout_twist(&self) -> Option<Vec3> {
         match (self.kind, self.layout.as_deref()) {
             (SuspKind::TrailingArm, Some(&Layout::Trailing { top, bottom, car_steer, tyre_steer, steer_to_body })) => {
@@ -368,12 +357,7 @@ impl Geometry {
     /// None for the old multilink (its vt+0xb0, 0x1424203c0, is empty: the
     /// axis stays zero and that front adds nothing to the rack; no stock
     /// car has one in front) and the axle (evoview keeps the bare Mz there).
-    /// EVOVIEW_FFB_OLD=1: kingpin() as before (no rim offset, the strut
-    /// multilink's real lower ball).
     pub fn ffb_axis(&self) -> Option<(Vec3, Vec3)> {
-        if crate::envc::var("EVOVIEW_FFB_OLD").map_or(false, |v| v == "1") {
-            return self.kingpin();
-        }
         // the multilink-new's virtual balls (EVOVIEW_FFB_MLNEW=0: none, the
         // bare Mz as before)
         if let Some((lo, up)) = self.ml_new {
@@ -829,17 +813,9 @@ fn read_geometry_cast(d: &[u8], s: usize, e: usize, caster: Option<f32>) -> Geom
     });
     // BasicSuspensionData f6 rimOffset: the game moves every point of the
     // double wishbone, strut, strut multilink, trailing arm and wishbone
-    // coilover by -rimOffset in x before it builds the joints
-    // ("APPLYING RIM OFFSET", FUN_1424123d0 / FUN_14241c290 / FUN_142423e40
-    // / FUN_14242b210 / FUN_142435430); the multilinks and the axle keep
-    // theirs. EVOVIEW_RIDE_OLD=1: as before (no rim offset, every spring a
-    // vertical one at the hub).
-    if rear_layout_old() {
-        g.layout = None;
-    }
-    if ride_old() {
-        return g;
-    }
+    // coilover by -rimOffset in x before it builds the joints ("APPLYING RIM
+    // OFFSET", FUN_1424123d0 / FUN_14241c290 / FUN_142423e40 / FUN_14242b210 /
+    // FUN_142435430); the multilinks and the axle keep theirs.
     let rim = g.rim_offset;
     let mv = |p: Vec3| Vec3::new(p.x - rim, p.y, p.z);
     let shifted = rim != 0.0 && !matches!(body.map(|b| b.0), Some(7)) && matches!(g.kind, SuspKind::DoubleWishbone | SuspKind::Strut | SuspKind::TrailingArm);
@@ -1031,28 +1007,6 @@ fn spring_def(d: &[u8], f: u32, m: (usize, usize), sh: &impl Fn(Vec3) -> Vec3) -
     Some((l, top, bottom))
 }
 
-/// EVOVIEW_RIDE_OLD=1: the car at rest as before this port - no rim
-/// offset, every spring vertical at the hub (motion ratio 1 unless a
-/// wishbone coilover), the setup's bump stops unread, the .car file by name.
-/// EVOVIEW_SETUP_SUSP_OLD=1: the setup's missing helper fields and 0 bars
-/// keep the car data's (before the 20261209 setup-apply check)
-pub fn setup_susp_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_SETUP_SUSP_OLD").is_some())
-}
-
-/// EVOVIEW_STEER_LOCK_OLD=1: a setup steer ratio keeps the steering wheel's
-/// lock (moving the road wheels' lock), as before
-pub fn steer_lock_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var_os("EVOVIEW_STEER_LOCK_OLD").is_some())
-}
-
-pub fn ride_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_RIDE_OLD").is_ok_and(|v| v != "0"))
-}
-
 
 /// One turbo: AC1 semantics, which EVO kept (TurboData).
 #[derive(Clone, Debug)]
@@ -1099,21 +1053,6 @@ pub struct TurboState {
     pub last_rpm: f32,
 }
 
-/// EVOVIEW_LIMITER_CYCLES_OLD=1: a timed limiter cuts for limiterCycles
-/// steps, not the loader's (1000 / limiterCycles) / 3
-pub fn limiter_cycles_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_LIMITER_CYCLES_OLD").is_ok_and(|v| v != "0"))
-}
-
-/// EVOVIEW_MAP_TYPES_OLD=1: every throttle map makes (power - coast) x gas
-/// + coast; the game's power-based maps (types 1 / 2) go through
-/// FUN_14262c3f0 / FUN_14262c490
-pub fn map_types_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_MAP_TYPES_OLD").is_ok_and(|v| v != "0"))
-}
-
 /// The game's curve lookup (FUN_142a2b2f0) in f32: clamped at both ends,
 /// linear between
 pub fn lut_f32(c: &[(f32, f32)], x: f32) -> f32 {
@@ -1129,20 +1068,6 @@ pub fn lut_f32(c: &[(f32, f32)], x: f32) -> f32 {
         }
     }
     c[c.len() - 1].1
-}
-
-/// EVOVIEW_TURBO_INLINE=1: the engine file's inline TurboData (f24) win
-/// over its turbos_to_load files (f29), as before; the game uses only the
-/// files (the car assembler, see `read_engine`)
-pub fn turbo_inline_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_TURBO_INLINE").is_ok_and(|v| v != "0"))
-}
-
-/// EVOVIEW_TURBO_LAG_OLD=1: the old instantaneous boost, linear in throttle
-pub fn turbo_lag_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_TURBO_LAG_OLD").is_ok_and(|v| v != "0"))
 }
 
 impl Turbo {
@@ -1905,25 +1830,22 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             None
         }
     };
-    // the setup's bars as they are, 0 too (FUN_1424747c0 writes car+0x76f0
-    // / +0x7838, the bars' k, from the setup's arbs; the Caterham
-    // Academy's, Purosangue's and X-Bow GT2's rear and the X-Bow GT4's two
-    // are 0: no bar). EVOVIEW_SETUP_SUSP_OLD=1: a 0 keeps the car data's
-    let susp_old = setup_susp_old();
+    // the setup's bars as they are, 0 too (FUN_1424747c0 writes car+0x76f0 /
+    // +0x7838, the bars' k, from the setup's arbs; the Caterham Academy's,
+    // Purosangue's and X-Bow GT2's rear and the X-Bow GT4's two are 0: no
+    // bar).
     for ax in 0..2 {
-        if let Some(v) = ok(s.arbs.get(ax).copied().filter(|v| *v > 0.0 || (!susp_old && *v == 0.0)), 0.0, 2e6, "arb") {
+        if let Some(v) = ok(s.arbs.get(ax).copied().filter(|v| *v >= 0.0), 0.0, 2e6, "arb") {
             p.coil[ax].arb = v;
         }
     }
     // the sign is the rack side (CarData controls f3): keep the car's
     if let Some(v) = ok(s.steer_ratio.map(f32::abs).filter(|v| *v > 1.0), 4.0, 30.0, "steer ratio") {
-        // the setup apply writes car+0x40c = the setup's ratio and car+0x408
-        // = |it| x car+0x410 (the car data's lock / |ratio|): the steering
-        // wheel's lock follows the ratio and the road wheels' lock stays
-        // the car data's (car step: steer = car+0x408 x input / car+0x40c).
-        // EVOVIEW_STEER_LOCK_OLD=1: the wheel's lock stays (the road
-        // wheels' lock moved with the ratio)
-        if !steer_lock_old() && p.steer_ratio.abs() > 1.0 {
+        // the setup apply writes car+0x40c = the setup's ratio and car+0x408 =
+        // |it| x car+0x410 (the car data's lock / |ratio|): the steering
+        // wheel's lock follows the ratio and the road wheels' lock stays the
+        // car data's (car step: steer = car+0x408 x input / car+0x40c).
+        if p.steer_ratio.abs() > 1.0 {
             p.steer_lock_deg *= v / p.steer_ratio.abs();
         }
         p.steer_ratio = v * if p.steer_ratio < 0.0 { -1.0 } else { 1.0 };
@@ -1977,9 +1899,8 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             }
             // the helper as the file has it, a field it leaves out 0 (the
             // setup apply FUN_1424747c0 writes susp+0x248 / +0x250 from
-            // helper_rate / helper_range unconditionally; EVOVIEW_SETUP_SUSP_OLD=1:
-            // a missing one keeps the car data's)
-            let asis = |v: Option<f32>| if susp_old { v } else { Some(v.unwrap_or(0.0)) };
+            // helper_rate / helper_range unconditionally)
+            let asis = |v: Option<f32>| Some(v.unwrap_or(0.0));
             if let Some(h) = ok(asis(u[4]), 0.0, 1e6, "helper rate") {
                 c.helper_k = h;
             }
@@ -1990,10 +1911,10 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             // (susp+0x1d8 = up range, susp+0x208 = -down range) and its rate
             // as the stop's force (FUN_1423f7d40: stop+0x20), keeping the
             // car data's reference and gamma (FUN_142231810); a field the
-            // file leaves out is 0 (EVOVIEW_RIDE_OLD=1: the car data's stops)
+            // file leaves out is 0.
             // EVOVIEW_SETUP_BUMPSTOPS=0: the car data's stops alone (A/B switch)
             let setup_stops = crate::envc::var("EVOVIEW_SETUP_BUMPSTOPS").map_or(true, |v| v != "0");
-            if let (Some(st), false, true) = (s.stops.get(i), ride_old(), setup_stops) {
+            if let (Some(st), true) = (s.stops.get(i), setup_stops) {
                 for (j, stop) in [&mut c.stop_up, &mut c.stop_down].into_iter().enumerate() {
                     stop.range = st[j][1].unwrap_or(0.0);
                     stop.force = st[j][2].unwrap_or(0.0);
@@ -2001,13 +1922,12 @@ fn apply_setup(vfs: &mut Vfs, p: &mut Physics, s: &Setup) {
             }
         }
         if let Some(u) = s.damp.get(i) {
-            // the four values as the file has them, a missing one 0 (the
-            // setup apply FUN_1424747c0 writes damper [0] [2] [1] [3] from
-            // f1..f4, or hands f2 / f4 to the LUT builder FUN_142687850 as
-            // the slopes past the curve's ends: 0 = flat; the i30 N's and
-            // Caterham Academy's setups have none). EVOVIEW_SETUP_SUSP_OLD=1:
-            // a missing or 0 one keeps the car data's
-            let asis = |v: Option<f32>| if susp_old { v.filter(|v| *v > 0.0) } else { Some(v.unwrap_or(0.0)) };
+            // the four values as the file has them, a missing one 0 (the setup
+            // apply FUN_1424747c0 writes damper [0] [2] [1] [3] from f1..f4,
+            // or hands f2 / f4 to the LUT builder FUN_142687850 as the slopes
+            // past the curve's ends: 0 = flat; the i30 N's and Caterham
+            // Academy's setups have none).
+            let asis = |v: Option<f32>| Some(v.unwrap_or(0.0));
             let fb = ok(asis(u[2]), 0.0, 2e5, "fast bump");
             let fr = ok(asis(u[4]), 0.0, 2e5, "fast rebound");
             match p.damper_lut[ax].clone() {
@@ -2642,7 +2562,7 @@ impl EngineMap {
     /// (curve x (1 + boost) x powerMult), `coast` the coast curve's, both
     /// at `rpm`; the game uses these only with rpm > 0.
     pub fn torque(&self, rpm: f32, gas: f32, full: f32, coast: f32, pmax: f32) -> f32 {
-        if map_types_old() || rpm <= 0.0 || !(self.kind == 1 || self.kind == 2) {
+        if rpm <= 0.0 || !(self.kind == 1 || self.kind == 2) {
             return (full - coast) * gas + coast;
         }
         let w = (rpm * 3.14159) / 30.0;
@@ -2774,16 +2694,12 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
     // M2 Coupe, M8, SF-25, AMG GT2: lags, rpm_Ref, gammas; the RS 3's file
     // has no max_boost and no wastegate, its controller sets the boost);
     // the Junior's file has a turbo and no turbos_to_load (an EV either
-    // way). EVOVIEW_TURBO_INLINE=1: the inline copies win when present, as
-    // before.
-    let inline_old = turbo_inline_old();
-    let mut turbos = if inline_old { inline } else { Vec::new() };
-    if turbos.is_empty() {
-        for f in &files {
-            if let Some(k) = vfs.find(f, None) {
-                let td = vfs.read(&k);
-                turbos.push(read_turbo(&td, 0, td.len()));
-            }
+    // way).
+    let mut turbos = Vec::new();
+    for f in &files {
+        if let Some(k) = vfs.find(f, None) {
+            let td = vfs.read(&k);
+            turbos.push(read_turbo(&td, 0, td.len()));
         }
     }
     for (i, t) in turbos.iter_mut().enumerate() {
@@ -2815,7 +2731,7 @@ fn read_engine(vfs: &mut Vfs, d: &[u8], s: usize, e: usize, p: &mut Physics) {
     // (a turbo whose only boost comes from its dynamic controller - the
     // RS 3's file - is live too; the game keeps every record, those with
     // no boost add nothing)
-    p.turbos = turbos.into_iter().filter(|t| t.max_boost > 0.0 || !t.ctrl.is_empty() || (!inline_old && !t.dyn_ctrl.is_empty())).collect();
+    p.turbos = turbos.into_iter().filter(|t| t.max_boost > 0.0 || !t.ctrl.is_empty() || !t.dyn_ctrl.is_empty()).collect();
 }
 
 impl Physics {
@@ -2864,12 +2780,10 @@ impl Physics {
     /// How many 3 ms steps a timed limiter cuts for: the engine loader
     /// (20261209 FUN_14262cea0, 20260907 FUN_14237b590) turns
     /// limiterCycles c into (1000 / c) / 3 in integer division, 50 when c is
-    /// 0. EVOVIEW_LIMITER_CYCLES_OLD=1: c steps, as evoview first read it.
+    /// 0.
     pub fn limiter_steps(&self) -> u32 {
         let c = self.limiter_cycles;
-        if limiter_cycles_old() {
-            c
-        } else if c == 0 {
+        if c == 0 {
             50
         } else {
             (1000 / c) / 3
@@ -2960,26 +2874,23 @@ impl Physics {
         let mut cars: Vec<String> = vfs.list("data", "car");
         cars.sort_by_key(|k| (!k.ends_with("_car.car"), !k.ends_with("cardata.car"), k.clone()));
         // the .car the car's final states name (CarFinalState f1) - the one
-        // the game loads; the M2 CS Racing ships two (EVOVIEW_RIDE_OLD=1: by
-        // name as before)
-        if !ride_old() {
-            let named: Vec<String> = vfs.list("presets", "carfinalstate").iter().filter_map(|k| {
-                let d = vfs.read(k);
-                let mut n = None;
-                fields(&d, 0, d.len(), |f, v| {
-                    if let (1, Some(r)) = (f, v.range()) {
-                        if n.is_none() {
-                            n = Some(text(&d, r).replace('\\', "/").to_lowercase());
-                        }
+        // the game loads; the M2 CS Racing ships two
+        let named: Vec<String> = vfs.list("presets", "carfinalstate").iter().filter_map(|k| {
+            let d = vfs.read(k);
+            let mut n = None;
+            fields(&d, 0, d.len(), |f, v| {
+                if let (1, Some(r)) = (f, v.range()) {
+                    if n.is_none() {
+                        n = Some(text(&d, r).replace('\\', "/").to_lowercase());
                     }
-                });
-                n
-            }).collect();
-            let base = |k: &str| k.rsplit('/').next().unwrap_or(k).to_lowercase();
-            if let Some(i) = cars.iter().position(|c| named.iter().any(|n| base(n) == base(c))) {
-                let k = cars.remove(i);
-                cars.insert(0, k);
-            }
+                }
+            });
+            n
+        }).collect();
+        let base = |k: &str| k.rsplit('/').next().unwrap_or(k).to_lowercase();
+        if let Some(i) = cars.iter().position(|c| named.iter().any(|n| base(n) == base(c))) {
+            let k = cars.remove(i);
+            cars.insert(0, k);
         }
         cars.into_iter().next()
     }

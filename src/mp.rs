@@ -279,8 +279,6 @@ struct Shared {
     chat: std::collections::VecDeque<(Instant, String, String, u32)>,
     /// lines typed here, waiting for the network thread
     say: Vec<String>,
-    /// our driver name (shown on our own lines)
-    me_name: String,
     /// the spare slots' model (our car)
     spare: String,
     /// the session's scene containers (the layout the server runs)
@@ -538,20 +536,13 @@ pub fn car_final_state(pkg: &std::path::Path, car: &str) -> Option<(Vec<u8>, Str
     };
     let want = crate::envc::var("EVOVIEW_MP_PRESET").ok();
     let mut keys: Vec<&String> = p.by_path.keys().filter(|k| k.ends_with(".carfinalstate")).collect();
-    if crate::load::mech_pick_old() {
-        // EVOVIEW_MECH_PICK_OLD=1: as before (mech_1 / visual_1 first, then
-        // the shortest name - the Abarth's dummycar_ copy, and a hash-map
-        // order among the 992 GT3 Cup's visual_3..8)
-        keys.sort_by_key(|k| (!k.contains("mech_1"), !k.contains("visual_1"), k.len()));
-    } else {
-        // The game joins with the player's garage car of that model, and the
-        // garage car it makes by itself is the car's first final state by
-        // file name (load::default_final_pair); the dummycar_ copy skipped.
-        keys.sort_by_key(|k| {
-            let b = crate::load::base_name_lower(k);
-            (b.starts_with("dummycar"), b)
-        });
-    }
+    // The game joins with the player's garage car of that model, and the
+    // garage car it makes by itself is the car's first final state by
+    // file name (load::default_final_pair); the dummycar_ copy skipped.
+    keys.sort_by_key(|k| {
+        let b = crate::load::base_name_lower(k);
+        (b.starts_with("dummycar"), b)
+    });
     let key = match want.as_deref() {
         Some(w) => match keys.iter().find(|k| k.contains(w)) {
             Some(k) => *k,
@@ -622,7 +613,7 @@ impl Mp {
     }
 
     pub fn start(addr: String, user: String, name: String, fs: Vec<u8>, mech: String) -> Mp {
-        let sh = Arc::new(Mutex::new(Shared { status: format!("connecting to {addr}"), me_name: name.clone(), ..Default::default() }));
+        let sh = Arc::new(Mutex::new(Shared { status: format!("connecting to {addr}"), ..Default::default() }));
         let s2 = sh.clone();
         std::thread::Builder::new().name("mp".into()).spawn(move || {
             // a panic here (a bad packet) left the status "driving": no red
@@ -643,7 +634,7 @@ impl Mp {
     /// evoview drives (an EVO id or `ac1:<folder>`), `look` what the others
     /// draw it in (an EVO car's CarFinalStateData, an AC1 car's skin name).
     pub fn start_evonet(addr: String, name: String, car: String, look: Vec<u8>) -> Mp {
-        let sh = Arc::new(Mutex::new(Shared { status: format!("connecting to {addr}"), me_name: name.clone(), ..Default::default() }));
+        let sh = Arc::new(Mutex::new(Shared { status: format!("connecting to {addr}"), ..Default::default() }));
         let s2 = sh.clone();
         std::thread::Builder::new().name("evonet".into()).spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evonet::run(&addr, &name, &car, &look, &s2)))

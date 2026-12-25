@@ -463,6 +463,7 @@ pub fn strongest(ls: &LightSystem, f: usize) -> (f32, f32) {
 /// Which LED (0 = Led_01) a LedMask red of `m` picks, by the game's own
 /// steps (03605230): 0.04 apart from 0.03, but the 13th at 0.50.
 /// shader.wgsl mode 5 does the same.
+#[cfg(test)]
 pub fn led_of(m: f32) -> usize {
     let i = if m < 0.03 { 0 } else if m < 0.4999 { ((m - 0.03) / 0.04) as usize + 1 } else { ((m - 0.5) / 0.04 + 1e-3) as usize + 13 };
     i.min(25)

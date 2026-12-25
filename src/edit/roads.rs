@@ -21,9 +21,8 @@ pub struct Sample {
     pub curv: f32,
     /// metres from the start
     pub s: f32,
-    /// the node this lies after, and how far on to the next (0..1)
+    /// the node this lies after
     pub node: usize,
-    pub u: f32,
 }
 
 impl Sample {
@@ -77,12 +76,11 @@ impl Curve {
             curv: s.curv,
             s: s.s,
             node: (s.node as usize).min(nodes.len().saturating_sub(1)),
-            u: s.node.fract(),
         }).collect();
         let closed = closed && nodes.len() > 2;
         // a closed road ends where it began
         if let (true, Some(&a), Some(&b)) = (closed, s.first(), s.last()) {
-            s.push(Sample { s: b.s + b.pos.distance(a.pos), node: b.node, u: 1.0, ..a });
+            s.push(Sample { s: b.s + b.pos.distance(a.pos), node: b.node, ..a });
         }
         Curve { len: s.last().map_or(0.0, |s| s.s), s, closed }
     }

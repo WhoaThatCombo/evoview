@@ -30,47 +30,11 @@
 //! mode it had (car+0x9638) back at its end with car+0x9640 = 2.0: the
 //! ghost below (ResetGhost). 20260907 has no such hold.
 
-/// EVOVIEW_RESET_GEAR_OLD=1: a reset leaves the car in first gear (evoview's
-/// old reset), not neutral.
-pub fn gear_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_RESET_GEAR_OLD").is_ok_and(|v| v != "0"))
-}
-
-/// EVOVIEW_RESET_PARTS_OLD=1: a reset keeps the brakes' temperatures and
-/// wear and a blown tyre blown (evoview's old reset).
-pub fn parts_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_RESET_PARTS_OLD").is_ok_and(|v| v != "0"))
-}
-
-/// EVOVIEW_RESET_ENGINE_OLD=1: a reset leaves the engine turning at idle
-/// (evoview's old reset), not stopped and cranked back up.
-pub fn engine_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_RESET_ENGINE_OLD").is_ok_and(|v| v != "0"))
-}
-
-/// EVOVIEW_BOX_GATE_OLD=1: the chassis boxes always collide (evoview's old
-/// floor), no gate and no hold after a reset.
-pub fn box_gate_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_BOX_GATE_OLD").is_ok_and(|v| v != "0"))
-}
-
-/// EVOVIEW_RESET_GHOST_OLD=1: no car-to-car ghost after a reset.
-pub fn ghost_old() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::envc::var("EVOVIEW_RESET_GHOST_OLD").is_ok_and(|v| v != "0"))
-}
-
 /// How long the wrapper keeps the chassis boxes off (car+0x92a8 = 10.0).
 pub const BOX_HOLD: f32 = 10.0;
 /// How recent a chassis contact keeps the boxes on (DAT_143485008 = 1000 ms
 /// of the session clock).
 pub const BOX_CONTACT: f32 = 1.0;
-/// A tyre whose inflation is under this turns the boxes on (DAT_146035890).
-pub const BOX_INFLATION: f32 = 0.4;
 
 /// The chassis boxes' collide mask, as the car step keeps it (20261209
 /// FUN_142479bb0 -> FUN_14245f0a0; 20260907 FUN_142236550 calls RigidBodyODE
@@ -120,9 +84,6 @@ impl BoxGate {
     /// The car step at car time `t`: `unloaded` tyres with no load, `deflated`
     /// a tyre under BOX_INFLATION. Whether the boxes collide this step.
     pub fn step(&mut self, t: f32, dt: f32, unloaded: usize, deflated: bool) -> bool {
-        if box_gate_old() {
-            return true;
-        }
         if self.hold > 0.0 {
             self.flag = false;
             self.state = Some(false);
@@ -173,10 +134,8 @@ pub struct ResetGhost {
 
 impl ResetGhost {
     pub fn reset(&mut self) {
-        if !ghost_old() {
-            self.left = Some(GHOST_HOLD);
-            self.overlap = false;
-        }
+        self.left = Some(GHOST_HOLD);
+        self.overlap = false;
     }
 
     /// No contacts with other cars (or traffic) now.
@@ -208,9 +167,6 @@ mod tests {
     /// The boxes' gate: as built on, the reset hold, the conditions.
     #[test]
     fn reset_box_gate() {
-        if box_gate_old() {
-            return;
-        }
         let dt = 0.003;
         let mut g = BoxGate::default();
         // as built: on until the conditions first change it
@@ -245,9 +201,6 @@ mod tests {
     /// The reset ghost: 2 s, early over 15 km/h, held while overlapping.
     #[test]
     fn reset_ghost_hold() {
-        if ghost_old() {
-            return;
-        }
         let dt = 1.0 / 60.0;
         let mut g = ResetGhost::default();
         assert!(!g.on());

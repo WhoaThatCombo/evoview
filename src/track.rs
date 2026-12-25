@@ -1613,10 +1613,6 @@ pub fn grass_mesh_name(name: &str) -> bool {
         && !n.contains("terrain")
 }
 
-/// Beyond this a grass chunk is not drawn at all (the shader has faded it
-/// out by then).
-pub const GRASS_MAX_DIST: f32 = 150.0;
-
 /// The texture slots a track material binds, by role.
 #[cfg_attr(test, derive(Default))]
 struct Slots {
@@ -1632,9 +1628,6 @@ struct Slots {
     blue_n: Option<usize>,
     detail: Option<usize>,
     opacity: Option<usize>,
-    /// the material's AO map (Base_AmbientOcclusionMap for the Uber family,
-    /// the top-level AmbientOcclusionMap for Subsurface / Fence / Grass)
-    ao: Option<usize>,
     /// the base map is the loader's shared asphalt, not the material's own
     base_is_road_fallback: bool,
     /// the base map is the legacy txDiffuse (DynamicTrack roads)
@@ -1984,7 +1977,6 @@ impl TrackMatUniform {
         u.splat_const = [sc[0], sc[1], sc[2], vscale];
         // Detail = the base map re-tinting the splat result (see track.wgsl)
         let det_on = p("Detail_Enable", 0.0) > 0.5 && kind != 3.0;
-        let dm = v2(m, "detailMultiplier", [0.125, 0.125]);
         // detailMultiplier reads as tiles per metre on the tracks surveyed
         // (0.125 = an 8 m tile); keep it in a sane band.
         // z: how far the finished roughness goes back to the base's own
@@ -2497,8 +2489,6 @@ pub struct TrackRender {
     /// the dry line (rain::dry_map), and whether it has been written yet
     dry_tex: wgpu::Texture,
     dry_on: Shared<bool>,
-    /// the main view's texture LOD bias (taa.rs mip_bias)
-    mip_bias: f32,
 }
 
 pub const EXTRA_FLOATS: usize = 6;
@@ -3647,7 +3637,6 @@ impl TrackRender {
                 blue_n: sl(&["Blue_NormalMap"]),
                 detail: sl(&["txDetail", "Detail_BaseColorMap", "DetailMap"]),
                 opacity: sl(&["Base_OpacityMap", "OpacityMap", "txOpacity"]),
-                ao: None,
                 base_is_road_fallback: false,
                 base_is_tx: false,
                 red_rg: false,
@@ -4627,7 +4616,6 @@ impl TrackRender {
             phase_meshes: Default::default(),
             dry_tex,
             dry_on: Shared::new(false),
-            mip_bias: crate::taa::mip_bias(),
         })
     }
 

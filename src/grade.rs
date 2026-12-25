@@ -575,10 +575,6 @@ pub fn track_uses_game_grade() -> bool {
 pub const SHAPER_STOPS: f32 = 16.0;
 pub const SHAPER_FLOOR: f32 = 1.0 / 1024.0;
 
-pub fn shaper(x: f32) -> f32 {
-    ((x + SHAPER_FLOOR).log2() + 10.0) / SHAPER_STOPS
-}
-
 pub const EDGE: u32 = 32;
 
 /// The shaper's inverse at a texel centre: LUT coordinate -> linear.

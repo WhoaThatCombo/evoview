@@ -705,29 +705,6 @@ impl Fmod {
         unsafe { set(vca, v) == 0 }
     }
 
-    pub fn set(&self, name: &str, value: f32) {
-        let (Some(i), Ok(f)) = (self.inst, std::panic::catch_unwind(|| {
-            let s: Symbol<unsafe extern "C" fn(Inst, *const c_char, f32, c_int) -> c_int> =
-                unsafe { self.studio.get(b"FMOD_Studio_EventInstance_SetParameterByName") }
-                    .expect("SetParameterByName");
-            unsafe { *s }
-        })) else { return };
-        if let Ok(c) = CString::new(name) {
-            unsafe { f(i, c.as_ptr(), value, 0) };
-        }
-    }
-
-    pub fn set_volume(&self, v: f32) {
-        if let Some(i) = self.inst {
-            if let Ok(s) = unsafe {
-                self.studio.get::<unsafe extern "C" fn(Inst, f32) -> c_int>(
-                    b"FMOD_Studio_EventInstance_SetVolume")
-            } {
-                unsafe { s(i, v) };
-            }
-        }
-    }
-
     /// FMOD does its mixing on its own thread but needs this called regularly
     /// to process commands and parameter changes.
     pub fn update(&self) {

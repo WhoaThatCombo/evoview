@@ -18,8 +18,6 @@ use crate::hud::{theme as t, Weight};
 use glam::Vec3;
 use std::sync::Arc;
 
-type C = super::gui::C;
-const WHITE: C = [1.0, 1.0, 1.0, 0.9];
 
 /// The TV cameras played through: seconds into the lap, the camera now, its
 /// view so far.

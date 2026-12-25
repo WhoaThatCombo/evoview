@@ -1,10 +1,7 @@
 //! Load a car straight out of its game folder.
 //!
-//! This is the Rust port of tools/export_car.py. The Python remains the place
-//! the formats were worked out and is still the reference, but the viewer no
-//! longer needs a pre-built .evocar per car: point it at
-//! `content/cars/<car_id>/` and it reads meshes, textures, materials, skins and
-//! animations directly.
+//! Point it at `content/cars/<car_id>/`, or at the car in a package, and it
+//! reads meshes, textures, materials, skins and animations directly.
 //!
 //! FORMAT NOTES that cost real time to find, kept next to the code that relies
 //! on them:
@@ -183,7 +180,7 @@ pub struct Skeleton {
     pub bind: Vec<[f32; 16]>,
     pub inv_bind: Vec<[f32; 16]>,
     /// What drives the bones at runtime (carrig.rs): animation bindings from
-    /// the actor, suspension, steering, needles. None for tracks / .evocar.
+    /// the actor, suspension, steering, needles. None for tracks.
     pub rig: Option<Box<crate::carrig::Rig>>,
 }
 
@@ -3171,11 +3168,7 @@ const SHARED_PKG_PREFIXES: &[&str] = &[
     r"content\particles\",
 ];
 
-pub fn load_car_dir(dir: &Path, asset_roots: &[PathBuf]) -> Result<Loaded, String> {
-    load(&mut car_dir_vfs(dir, asset_roots)?)
-}
-
-/// The Vfs `load_car_dir` reads from (kept by livery.rs for switching).
+/// The files a car folder is loaded from (kept by livery.rs for switching).
 pub fn car_dir_vfs(dir: &Path, asset_roots: &[PathBuf]) -> Result<Vfs, String> {
     if !dir.is_dir() {
         return Err(format!("{} is not a directory", dir.display()));
@@ -3225,17 +3218,9 @@ pub fn list_tracks(pkg_path: &Path) -> Result<Vec<String>, String> {
     Ok(crate::pkg::Package::open(pkg_path)?.tracks())
 }
 
-/// Read one track out of an archive. Static meshes only — no vegetation kit.
+/// Read one track out of an archive. Static meshes only - no vegetation kit.
 /// `world` = Some(true) loads shipped Eifel/village containers; None infers
 /// from the folder name (on for nurburgring).
-pub fn load_track_from_package(
-    pkg_path: &Path,
-    folder: &str,
-    base: Option<&Path>,
-) -> Result<Loaded, String> {
-    load_track_from_package_opts(pkg_path, folder, base, None)
-}
-
 pub fn load_track_from_package_opts(
     pkg_path: &Path,
     folder: &str,
@@ -3315,10 +3300,6 @@ pub fn load_track_any(pkg: &Path, track: &str, base: Option<&Path>) -> Result<Lo
 
 /// A loose imported track folder (a mod manager / ACECM install).
 /// `base` is the game content.kspkg so vegetation in common_assets resolves.
-pub fn load_track_dir(dir: &Path, base: Option<&Path>) -> Result<Loaded, String> {
-    load_track_dir_opts(dir, base, None)
-}
-
 pub fn load_track_dir_opts(
     dir: &Path,
     base: Option<&Path>,
@@ -3361,16 +3342,6 @@ fn f3_at(buf: &[u8], i: usize) -> [f32; 3] {
     ]
 }
 
-fn write_f3(buf: &mut [u8], i: usize, v: [f32; 3]) {
-    let o = i * 12;
-    if o + 12 > buf.len() {
-        return;
-    }
-    buf[o..o + 4].copy_from_slice(&v[0].to_le_bytes());
-    buf[o + 4..o + 8].copy_from_slice(&v[1].to_le_bytes());
-    buf[o + 8..o + 12].copy_from_slice(&v[2].to_le_bytes());
-}
-
 pub(crate) fn euler_rot(e: [f32; 3]) -> [[f32; 3]; 3] {
     // Scene eulers, left-handed Y-up (sine signs flipped vs RH); positions
     // are already in the viewer's Y-up space. ⚠ The order is X, then Y, then
@@ -3410,14 +3381,6 @@ fn mat3_mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
         }
     }
     m
-}
-
-fn mat3_vec(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
 }
 
 /// Column-major world matrix for WGSL `mat4x4(c0,c1,c2,c3) * v`.
@@ -4428,50 +4391,6 @@ fn parse_world_uv_scale(d: &[u8]) -> f32 {
     scale
 }
 
-fn xform_lod(lod: &Lod, inst: &SceneInst) -> Lod {
-    let r = scene_rot(inst.euler);
-    let nvert = lod.positions.len() / 12;
-    let mut positions = lod.positions.clone();
-    let mut normals = lod.normals.clone();
-    for i in 0..nvert {
-        let p = f3_at(&lod.positions, i);
-        let s = [
-            p[0] * inst.scale[0],
-            p[1] * inst.scale[1],
-            p[2] * inst.scale[2],
-        ];
-        let w = mat3_vec(r, s);
-        write_f3(
-            &mut positions,
-            i,
-            [w[0] + inst.pos[0], w[1] + inst.pos[1], w[2] + inst.pos[2]],
-        );
-        if lod.normals.len() >= (i + 1) * 12 {
-            write_f3(&mut normals, i, mat3_vec(r, f3_at(&lod.normals, i)));
-        }
-    }
-    Lod {
-        positions,
-        normals,
-        uvs: lod.uvs.clone(),
-        tangents: lod.tangents.clone(),
-        bone_idx: Vec::new(),
-        bone_wgt: Vec::new(),
-        indices: lod.indices.clone(),
-        batches: lod.batches.clone(),
-        bones: Vec::new(),
-        facing: lod.facing,
-        colors: lod.colors.clone(),
-        uv1: lod.uv1.clone(),
-        far_uvs: lod.far_uvs.clone(),
-        density: lod.density,
-        dlt: lod.dlt,
-        anim: String::new(),    cast_shadows: lod.cast_shadows,
-        shadow_lod: lod.shadow_lod,
-        shadow_proxy: lod.shadow_proxy,
-    }
-}
-
 /// A per-vertex float stream of `n` components, or a constant fill when the
 /// mesh does not ship one (or ships the wrong length).
 fn track_vertex_stream(raw: &[u8], verts: usize, n: usize, fill: f32) -> Vec<u8> {
@@ -4491,11 +4410,6 @@ fn is_eifel_world_folder(s: &str) -> bool {
 }
 
 /// Static-mesh track. Same GPU-shaped `Car` as the car loader, no skeleton.
-pub fn load_track(vfs: &mut Vfs) -> Result<Loaded, String> {
-    let infer = is_eifel_world_folder(&vfs.root);
-    load_track_opts(vfs, infer)
-}
-
 pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, String> {
     // (hashes and tiles want every byte here)
     if crate::envc::var_os("EVOVIEW_LOAD_HASH").is_none() && crate::stress::opts().is_none() {
@@ -4596,9 +4510,6 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut layout_set: Vec<String> = Vec::new();
     // the track's layout names (layout_<x>.scene containers)
     let mut layout_names: Vec<String> = Vec::new();
-    // EVOVIEW_SURFDEF_OLD=1: surface definitions from the track's root
-    // scenes only, and none for untagged ground (as before)
-    let surfdef_old = crate::envc::var_os("EVOVIEW_SURFDEF_OLD").is_some();
     let mut scene_defs: Option<(String, Vec<crate::track::SurfaceDef>)> = None;
     let mut terrain_surfs: Vec<(String, crate::track::SurfaceDef)> = Vec::new();
     while let Some((s, place_xf)) = queue.pop() {
@@ -4627,7 +4538,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         // the first loaded scene with a surface-definition actor: where the
         // track's own root scenes carry none (the Nurburgring, Eifel), the
         // game's expanded physics scene still finds the container's
-        if scene_defs.is_none() && !surfdef_old {
+        if scene_defs.is_none() {
             if let Some(d) = crate::track::scene_surface_defs(&bytes) {
                 scene_defs = Some((key.clone(), d));
             }
@@ -4749,7 +4660,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             if s > 0.0 {
                 world_uv_scale = s;
             }
-            if terrain_surfs.is_empty() && !surfdef_old {
+            if terrain_surfs.is_empty() {
                 terrain_surfs = crate::track::terrain_surfaces(&d);
             }
             if terrain_splat.is_none() {
@@ -5533,7 +5444,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 .unwrap_or(&stem)
                 .to_string();
             let near = parent_of(path).to_string();
-            let mut adopt = |slot: &str, sfx: &[&str], resolved: &mut HashMap<String, usize>,
+            let adopt = |slot: &str, sfx: &[&str], resolved: &mut HashMap<String, usize>,
                              blob: &mut crate::asset::Blob, textures: &mut Vec<TextureEntry>,
                              tex_index: &mut HashMap<String, usize>, vfs: &mut Vfs| {
                 if resolved.contains_key(slot) {
@@ -7238,13 +7149,6 @@ fn read_varint(d: &[u8], mut i: usize) -> Option<(u64, usize)> {
     }
 }
 
-/// EVOVIEW_MECH_PICK_OLD=1: evoview's own default pick as before (the first
-/// visual preset by name, then the first mech preset that lists it) instead
-/// of the game's default car (`default_final_pair`).
-pub(crate) fn mech_pick_old() -> bool {
-    crate::envc::var("EVOVIEW_MECH_PICK_OLD").is_ok_and(|v| v.trim() != "0")
-}
-
 /// The car the game hands a player who has not chosen a preset: the car's
 /// first `.carfinalstate` by file name, i.e. its body (CarFinalStateData
 /// f10: CarFinalStates f1 the `.mechanicalcarpreset`, f2 the
@@ -7301,12 +7205,6 @@ pub(crate) fn default_final_pair(vfs: &mut Vfs) -> Option<(String, String)> {
 /// ACECM names the trim it wants in EVOVIEW_VISUAL (e.g. preset_ae86_visual_2);
 /// honour that, and fall back to the first only when nothing matches.
 pub(crate) fn pick_visual_preset(vfs: &mut Vfs) -> Option<String> {
-    pick_visual_preset_with(vfs, mech_pick_old())
-}
-
-/// `pick_visual_preset` with the default pick chosen by `old`
-/// (EVOVIEW_MECH_PICK_OLD).
-pub(crate) fn pick_visual_preset_with(vfs: &mut Vfs, old: bool) -> Option<String> {
     let all = vfs.list("presets", "visualcarpreset");
     let wanted = crate::envc::var("EVOVIEW_VISUAL")
         .unwrap_or_default()
@@ -7352,7 +7250,7 @@ pub(crate) fn pick_visual_preset_with(vfs: &mut Vfs, old: bool) -> Option<String
         }
     }
     // Nothing chosen: the game's default car's trim.
-    if mech.is_empty() && !old {
+    if mech.is_empty() {
         if let Some((_, v)) = default_final_pair(vfs) {
             return Some(v);
         }
@@ -7643,16 +7541,9 @@ fn preset_rim_design(vfs: &mut Vfs) -> Option<String> {
 /// A thumbnail is named `<mech preset>-<visual preset>`, and it is the mech
 /// preset that names the `.compatiblerim`. EVOVIEW_MECH picks one by file
 /// stem; with nothing chosen the game's default car (`default_final_pair`);
-/// with a chosen trim (EVOVIEW_VISUAL), or EVOVIEW_MECH_PICK_OLD=1, the first
-/// mech preset that offers the visual preset (its field 8 lists them), else
+/// with a chosen trim (EVOVIEW_VISUAL) the first mech preset that offers the visual preset (its field 8 lists them), else
 /// the first one.
 pub(crate) fn pick_mech_preset(vfs: &mut Vfs) -> Option<String> {
-    pick_mech_preset_with(vfs, mech_pick_old())
-}
-
-/// `pick_mech_preset` with the default pick chosen by `old`
-/// (EVOVIEW_MECH_PICK_OLD).
-pub(crate) fn pick_mech_preset_with(vfs: &mut Vfs, old: bool) -> Option<String> {
     let all = vfs.list("presets", "mechanicalcarpreset");
     let stem = |k: &str| base_name_lower(k).trim_end_matches(".mechanicalcarpreset").to_string();
     let wanted = crate::envc::var("EVOVIEW_MECH").unwrap_or_default().to_lowercase();
@@ -7667,12 +7558,12 @@ pub(crate) fn pick_mech_preset_with(vfs: &mut Vfs, old: bool) -> Option<String> 
     // Nothing chosen: the game's default car (its first final state). A
     // chosen trim (EVOVIEW_VISUAL) keeps the rule below.
     let visual_set = crate::envc::var("EVOVIEW_VISUAL").is_ok_and(|v| !v.trim().is_empty());
-    if !old && !visual_set {
+    if !visual_set {
         if let Some((m, _)) = default_final_pair(vfs) {
             return Some(m);
         }
     }
-    if let Some(vis) = pick_visual_preset_with(vfs, old).map(|v| base_name_lower(&v)) {
+    if let Some(vis) = pick_visual_preset(vfs).map(|v| base_name_lower(&v)) {
         for k in &all {
             let d = vfs.read(k);
             let mut hit = false;
@@ -8338,18 +8229,6 @@ fn read_tyretextures(vfs: &mut Vfs, p: &str) -> HashMap<String, String> {
     out
 }
 
-fn collect_ext(root: &Path, ext: &str, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(root) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            collect_ext(&p, ext, out);
-        } else if p.extension().map(|x| x == ext).unwrap_or(false) {
-            out.push(p);
-        }
-    }
-}
-
 /// Livery materials a design substitutes for the car's own.
 fn design_overrides(vfs: &mut Vfs) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -8406,7 +8285,7 @@ fn add_contact_decals(
     if decals.body.is_none() && decals.front.is_none() && decals.rear.is_none() {
         return;
     }
-    let mut add = |blob: &mut Vec<u8>, data: &[u8]| -> [u64; 2] {
+    let add = |blob: &mut Vec<u8>, data: &[u8]| -> [u64; 2] {
         let off = blob.len() as u64;
         blob.extend_from_slice(data);
         while blob.len() % 4 != 0 {
@@ -8943,7 +8822,7 @@ pub fn tex_audit(pkg_path: &Path) {
     keys.sort();
     let mut counts: std::collections::BTreeMap<&'static str, usize> = Default::default();
     let mut fmts: std::collections::BTreeMap<u64, usize> = Default::default();
-    let mut bump = |c: &mut std::collections::BTreeMap<&'static str, usize>, k: &'static str| *c.entry(k).or_default() += 1;
+    let bump = |c: &mut std::collections::BTreeMap<&'static str, usize>, k: &'static str| *c.entry(k).or_default() += 1;
     let mut problems = 0usize;
     for key in &keys {
         let rendered = !key.contains(r"content\editor\") && !key.contains(r"content\devui\");
