@@ -3,7 +3,6 @@ target/
 shots/
 verify_out*/
 cars/
-*.evocar
 assets/
 __pycache__/
 *.pyc

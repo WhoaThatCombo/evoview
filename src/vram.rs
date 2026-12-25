@@ -493,9 +493,7 @@ mod tests {
 
     #[test]
     fn shared_geometry_counts_once() {
-        let mesh = |pos: u64, idx: u64| -> crate::asset::MeshEntry {
-            serde_json::from_str(&format!(r#"{{"name":"m","vertices":10,"positions":[{pos},120],"indices":[{idx},60]}}"#)).unwrap()
-        };
+        let mesh = |pos: u64, idx: u64| crate::asset::MeshEntry { name: "m".into(), vertices: 10, positions: Some([pos, 120]), indices: Some([idx, 60]), ..Default::default() };
         // two looks of a model sharing one mesh's streams, and a mesh of its own
         let v = [mesh(0, 200), mesh(0, 200), mesh(400, 600)];
         assert_eq!(mesh_bytes(&v), 3 * (800 + 60));

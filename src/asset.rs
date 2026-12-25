@@ -1,29 +1,19 @@
-//! Loading the .evocar produced by tools/export_car.py.
-//!
-//! The file is deliberately dumb: a JSON manifest describing offsets into one
-//! blob of already-GPU-shaped arrays. Loading is a read plus slices - no
-//! parsing, no per-vertex work on the CPU.
+//! A loaded car or track: meshes, textures and materials that point into one
+//! blob of already GPU-shaped arrays (load.rs and track.rs fill it).
 
-use serde::Deserialize;
-use std::path::Path;
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct Batch {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub material: String,
-    #[serde(default)]
     pub start: u32,
-    #[serde(default)]
     pub count: u32,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MeshEntry {
     pub name: String,
     pub vertices: u32,
-    #[serde(default)]
     pub batches: Vec<Batch>,
     // [offset, length] into the blob
     pub positions: Option<[u64; 2]>,
@@ -31,50 +21,41 @@ pub struct MeshEntry {
     pub uvs: Option<[u64; 2]>,
     pub tangents: Option<[u64; 2]>,
     /// 4 bone indices per vertex (the engine stores them as f32)
-    #[serde(default)]
     pub bone_idx: Option<[u64; 2]>,
     /// 4 bone weights per vertex
-    #[serde(default)]
     pub bone_wgt: Option<[u64; 2]>,
     pub indices: Option<[u64; 2]>,
     /// World matrices for instanced props/vegetation. Empty = draw once at origin.
-    #[serde(default)]
     pub xforms: Vec<[f32; 16]>,
     /// MeshLodData.cameraFacingMode (0 none, 1 Y, 2 XAndY, 3/4 KeepParent).
-    #[serde(default)]
     pub facing: u32,
     /// [near, far) camera distance in metres this mesh draws at, when it is
     /// one LOD of an instanced prop (see cull.rs). None = always. Paths with
     /// no culler draw only the near=0 level.
-    #[serde(default)]
     pub lod: Option<[f32; 2]>,
     /// The crossfade around that band (load.rs, cull.rs): [metres the
     /// switch-in at `near` blends over, metres the switch-out at `far` blends
     /// over, the whole prop's fade-out start (0 = never), its width].
-    #[serde(default)]
     pub lod_fade: [f32; 4],
     /// What casts this LOD's shadow (MeshData forceShadowLod + MeshLodData
     /// shadowLod/castShadows): None = itself, Some(None) = nothing,
     /// Some(Some(i)) = the geometry of mesh i (an index into Car::meshes).
-    #[serde(default)]
     pub shadow_mesh: Option<Option<usize>>,
     /// Track meshes only: raw vertex colour, 4 floats/vertex as the engine
     /// stores it (colour / 255). Carries splat weights, AO and variation.
-    #[serde(default)]
     pub colors: Option<[u64; 2]>,
     /// Track meshes only: second UV set, 2 floats/vertex.
-    #[serde(default)]
     pub uv1: Option<[u64; 2]>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct Level {
     pub width: u32,
     pub height: u32,
     pub bytes: u64,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct TextureEntry {
     pub name: String,
     pub format: String,
@@ -83,12 +64,11 @@ pub struct TextureEntry {
     pub levels: Vec<Level>,
     /// the file's own format is sRGB / is not (load.rs srgb_of); None: the
     /// slot decides (AC1, generated textures)
-    #[serde(default)]
     pub srgb: Option<bool>,
     pub data: [u64; 2],
 }
 
-#[derive(Deserialize, Debug, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct MaterialEntry {
     pub file: String,
     /// Full archive path, lowercased with `/` separators.
@@ -98,17 +78,12 @@ pub struct MaterialEntry {
     /// let them overwrite each other - last one loaded won, so a mesh could get
     /// another folder's material. Fuji ships 3 and Spa 4; Nurburgring has 26
     /// names that collide with a materially different entry.
-    #[serde(default)]
     pub path: String,
-    #[serde(default)]
     pub shader: Option<String>,
     /// slot name -> index into `textures`
-    #[serde(default)]
     pub slots: std::collections::HashMap<String, usize>,
-    #[serde(default)]
     pub params: std::collections::HashMap<String, f32>,
     /// vector params (rgb / rgba), e.g. Base_Basecolor
-    #[serde(default)]
     pub colors: std::collections::HashMap<String, Vec<f32>>,
 }
 
@@ -142,13 +117,6 @@ impl MaterialEntry {
             .find_map(|n| self.params.get(*n).copied())
             .unwrap_or(default)
     }
-}
-
-#[derive(Deserialize, Debug)]
-struct Manifest {
-    meshes: Vec<MeshEntry>,
-    textures: Vec<TextureEntry>,
-    materials: Vec<MaterialEntry>,
 }
 
 /// A scene's bytes: one run (`main`, what a car loader fills and the scene
@@ -265,17 +233,6 @@ impl Blob {
         [((k as u64 + 1) << SEG_SHIFT) + off, data.len() as u64]
     }
 
-    /// `add` for a buffer the caller is done with: a large one becomes a
-    /// segment as it is (no copy).
-    pub fn add_owned(&mut self, data: Vec<u8>) -> [u64; 2] {
-        if data.len() < OWN_SEG / 16 {
-            return self.add(&data);
-        }
-        let n = data.len() as u64;
-        self.segs.push(data);
-        [(self.segs.len() as u64) << SEG_SHIFT, n]
-    }
-
     /// Take `data` as a piece of its own that can be freed again.
     pub fn add_loose(&mut self, data: Vec<u8>) -> [u64; 2] {
         let n = data.len() as u64;
@@ -330,12 +287,6 @@ impl Blob {
         }
     }
 
-    /// Bytes held, and allocated.
-    pub fn size(&self) -> (u64, u64) {
-        let loose: u64 = self.loose.iter().filter_map(|l| l.lock().ok().and_then(|l| l.as_ref().map(|b| b.len() as u64))).sum();
-        self.segs.iter().fold((self.main.len() as u64 + loose, self.main.capacity() as u64 + loose),
-            |a, s| (a.0 + s.len() as u64, a.1 + s.capacity() as u64))
-    }
 }
 
 pub struct Car {
@@ -359,7 +310,7 @@ pub struct Car {
     /// across reloads (material::TexCache, livery switching).
     pub tex_src: Vec<String>,
     /// Effect data (lights, LEDs, displays, particles), fxdata.rs. None for
-    /// tracks and bare .evocar exports.
+    /// tracks.
     pub fx: Option<Box<crate::fxdata::CarFx>>,
     /// common_assets/rain rain_drop_mask / _alpha / _nm (rain.rs)
     pub rain_tex: [Option<usize>; 3],
@@ -404,36 +355,6 @@ impl Car {
     /// More data for it: where it lies (a texture added later).
     pub fn add_data(&mut self, d: &[u8]) -> [u64; 2] {
         self.blob.add(d)
-    }
-
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if bytes.len() < 24 || &bytes[0..8] != b"EVOCAR01" {
-            return Err("not an .evocar file (bad magic)".into());
-        }
-        let json_len = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
-        let json_end = 24 + json_len;
-        if json_end > bytes.len() {
-            return Err("truncated manifest".into());
-        }
-        let m: Manifest = serde_json::from_slice(&bytes[24..json_end])
-            .map_err(|e| format!("bad manifest: {e}"))?;
-        Ok(Car {
-            meshes: m.meshes,
-            textures: m.textures,
-            materials: m.materials,
-            blob: bytes[json_end..].to_vec().into(),
-            world_uv_scale: 0.0,
-            env: None,
-            brdf: None,
-            track_env: None,
-            tex_src: Vec::new(),
-            fx: None,
-            rain_tex: [None; 3],
-            rain_streaks: None,
-            tyre_flex: None,
-            appended: false,
-        })
     }
 
     /// A CAR's whole data blob (its loader fills `Blob::main` only).

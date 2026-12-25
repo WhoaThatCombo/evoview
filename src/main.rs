@@ -1,7 +1,7 @@
 //! evoview - an Assetto Corsa EVO car viewer on Vulkan (via wgpu).
 //!
-//!     evoview <car.evocar>                       interactive
-//!     evoview <car.evocar> --shot out.png        render one frame, headless
+//!     evoview <car-folder>                       interactive
+//!     evoview <car-folder> --shot out.png        render one frame, headless
 //!         [--size WxH] [--yaw R] [--pitch R] [--zoom F] [--at X,Y,Z]
 //!         [--anim NAME] [--time SECONDS]
 //!     evoview <pkg.kspkg> --car <id> [--base content.kspkg]
@@ -58,9 +58,7 @@
 //!   Esc                   quit
 //!
 //! A car folder (content/cars/<id>) is read directly - meshes, textures,
-//! materials, liveries, tyres and animations - so no per-car export step is
-//! needed. tools/export_car.py still produces .evocar files, which load
-//! instantly and are handy for regression shots.
+//! materials, liveries, tyres and animations.
 
 mod ac1;
 mod asset;
@@ -492,7 +490,7 @@ fn main() {
         .get(1)
         .filter(|a| !a.starts_with("--"))
         .cloned()
-        .unwrap_or_else(|| "supra.evocar".to_string())
+        .unwrap_or_default()
         .into();
 
     // Probe the game's FMOD: load the banks for one car and report what events
@@ -530,8 +528,8 @@ fn main() {
     if let Some(model) = flag("--fmodprobe-all") {
         let pkg = PathBuf::from(flag("--pkg").expect("--fmodprobe-all needs --pkg content.kspkg"));
         let dir = pkg.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
-        let mut p = pkg::Package::open(&pkg).expect("package");
-        let mut grab = |name: &str| -> Vec<u8> {
+        let p = pkg::Package::open(&pkg).expect("package");
+        let grab = |name: &str| -> Vec<u8> {
             p.by_path.get(&format!("content\\sfx\\{name}")).copied().map(|e| p.read(e)).unwrap_or_default()
         };
         let master = grab("master_bank.bank");
@@ -673,9 +671,6 @@ fn main() {
         .map(|v| v.split(';').map(PathBuf::from).collect())
         .unwrap_or_else(|_| Vec::new());
 
-    // A car folder is loaded directly - no per-car export step. The .evocar
-    // path is kept because it loads instantly and is useful for regression
-    // shots.
     let t0 = std::time::Instant::now();
     // A .kspkg is read IN PLACE: `evoview content.kspkg --car ks_toyota_ae86...`
     // extracts nothing to disk. Without --car it just lists what is inside.
@@ -908,14 +903,9 @@ fn main() {
             }
         }
     } else {
-        match asset::Car::load(&path) {
-            Ok(c) => (c, None, Vec::new()),
-            Err(e) => {
-                eprintln!("could not load {}: {e}", path.display());
-                eprintln!("pass a car folder (content/cars/<id>) or an .evocar");
-                crate::outpipe::exit(1);
-            }
-        }
+        eprintln!("nothing to show{}", if path.as_os_str().is_empty() { String::new() } else { format!(": {} is not a folder", path.display()) });
+        eprintln!("pass a car folder (content/cars/<id>), or content.kspkg with --car or --track");
+        crate::outpipe::exit(1);
     };
     println!(
         "{}: {} mesh(es), {} texture(s), {} material(s) in {:.2}s",
@@ -1222,11 +1212,11 @@ fn args_has_fly() -> bool {
 /// Load one car's banks through the game's FMOD and print what they contain.
 fn fmod_probe(pkg: &PathBuf, model: &str) {
     let dir = pkg.parent().unwrap_or(std::path::Path::new("."));
-    let mut p = match pkg::Package::open(pkg) {
+    let p = match pkg::Package::open(pkg) {
         Ok(p) => p,
         Err(e) => { eprintln!("{e}"); crate::outpipe::exit(1); }
     };
-    let mut grab = |name: &str| -> Vec<u8> {
+    let grab = |name: &str| -> Vec<u8> {
         match p.by_path.get(&format!("content\\sfx\\{name}")).copied() {
             Some(e) => p.read(e),
             None => { eprintln!("missing content\\sfx\\{name}"); Vec::new() }
@@ -1296,7 +1286,7 @@ fn play_donut(pkg: &PathBuf, base: Option<PathBuf>, track: &str, flag: &dyn Fn(&
     };
     // first flat, to load the track and cars; then again on the ground
     let flat = replay::Replay::donut(track, &model, n, &d, &|_, _| None);
-    let mut scene = match replayscene::Scene::build(&flat, pkg, base.as_deref()) {
+    let scene = match replayscene::Scene::build(&flat, pkg, base.as_deref()) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("could not build the donut scene: {e}");
