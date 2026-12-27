@@ -2920,15 +2920,23 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // DynamicTrack reads its reflection sharper than its roughness says,
         // blurrier when wet (frameData trackRoughnessMultiplier 0.55 dry, 1.2
         // in the rain, 1.85 at DAMP; lift 036c4720)
-        let re = r * select(1.0, frame.wx[3].w, mat.splat.x > 8.5);
+        var re = r * select(1.0, frame.wx[3].w, mat.splat.x > 8.5);
+        if (wa.x > 0.0 && frame.wx[1].y > 0.5) {
+            // An AC1 road in the wet mirrors as blurred as the game's own (its
+            // DynamicTrack, 0.3 wet, is 0.5 rough and 1.2 times blurrier; its
+            // puddles 0.45): evoview's film is smoother, and the clouds stood
+            // on it like in a mirror
+            re = max(re * max(frame.wx[3].w, 1.0), 0.45 * wa.x);
+        }
         // The game's sky cube is black below the horizon, so a blurred
         // reflection near it is half dark: how much of the blur lies above,
         // and how far it has gone to the harmonics, fitted to GGX over a cube
         // out of the game (to 7 %; without it a wet road was 40 % too bright)
-        let rk = select(clamp(re * 1.2, 0.0, 1.0), clamp(re * 1.35 - 0.2, 0.0, 1.0), game_l);
+        let cube = game_l && frame.wx[1].y > 0.5;
+        let rk = select(clamp(re * 1.2, 0.0, 1.0), clamp(re * 1.35 - 0.2, 0.0, 1.0), cube);
         var env_c = sky_avg;
         if (rk < 0.98) {
-            let above = select(1.0, clamp(0.5 + rr.y / (4.0 * re * re + 1e-4), 0.0, 1.0), game_l);
+            let above = select(1.0, clamp(0.5 + rr.y / (4.0 * re * re + 1e-4), 0.0, 1.0), cube);
             var sky_d = sky_radiance(rd);
             if (frame.wx[1].y > 0.5) {
                 // (the lobe is some 2 r^2 wide, a texel 1/300 to 1/500)
