@@ -11,6 +11,22 @@
 - Gone: the `.evocar` format, the `EVOVIEW_*_OLD` switches (each brought back
   an older behaviour for a comparison) and code nothing used.
 
+### Roads, verges and cabins look as they do in the game
+
+`src/track.wgsl`, `src/track.rs`, `src/shader.wgsl`, `src/material.rs`, `src/cabin.rs`, `src/post.rs`. The
+rules come from the game's shaders and files, checked against pictures of the game.
+
+- Views out of the car were up to three times too bright: the picture's brightness is now set by what is
+  outside, not by the dark cabin.
+- Cabins are lit by the sky as in the game, and roof and doors keep the outside out of what is inside.
+  Roofs and pillars were too light.
+- Cloth, leather and carbon in the cabin show their weave.
+- Asphalt has the game's grain, with dark between the stones. Painted walls, kerbs and lines show the
+  bumps of each layer.
+- Grass is loose and lets the ground through. There is as much of it as "Scenery detail" asks for: Low
+  15 %, Medium 35 %, High 75 %, Ultra all. `EVOVIEW_GRASS_DENSITY=1` draws all of it as before.
+- Leaves, nets and grilles are as thick as the game draws them.
+
 ### Cars look as they do in the game
 
 `src/shader.wgsl`, `src/material.rs`, `src/probe.rs`, `src/contact.rs`, `src/mirrors.rs`, `src/lights.rs`,
