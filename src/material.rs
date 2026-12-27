@@ -80,7 +80,7 @@ pub struct MaterialUniform {
     /// [0] x Base_Reflectance, y base clear coat, z Base_ClearCoatRoughness,
     ///     w 1 = this path is on
     /// [1] x Base_Metalness, y Base_Roughness, z Base_AmbientOcclusion
-    ///     (AO-map strength), w Global_AmbientOcclusionLevel; on glass
+    ///     (the AO map's strength; without a map the AO), w Global_AmbientOcclusionLevel; on glass
     ///     (uber[0].w 2) x its second lobe's F0, y Iridescence_Mask,
     ///     z Iridescence_Thickness, and frosted lamp glass [2] x
     ///     Refraction_Roughness, y Refraction_Transmission, z
@@ -2410,8 +2410,10 @@ impl Materials {
                     p("Base_ClearCoat").clamp(0.0, 1.0)
                 };
                 uniform.uber[0] = [p("Base_Reflectance").clamp(0.0, 1.0), cc, p("Base_ClearCoatRoughness"), 1.0];
-                uniform.uber[1] = [uniform.factors[1], p("Base_Roughness"), p("Base_AmbientOcclusion").max(0.0),
-                                   p("Global_AmbientOcclusionLevel")];
+                // (without a map the ambient light by this number alone; a
+                // material that does not name it keeps all of it)
+                let ao = if uniform.flags[0] < 0.5 && !m.has(&["Base_AmbientOcclusion"]) { 1.0 } else { p("Base_AmbientOcclusion").max(0.0) };
+                uniform.uber[1] = [uniform.factors[1], p("Base_Roughness"), ao, p("Global_AmbientOcclusionLevel")];
                 // no Roughness default: the game reads an absent value as 0
                 uniform.factors[0] = p("Base_Roughness");
                 for (li, l) in ["Red", "Green", "Blue"].iter().enumerate() {

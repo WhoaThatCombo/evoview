@@ -2303,6 +2303,9 @@ fn shade(in: VsOut) -> vec4<f32> {
     if (uber) {
         if (mat.flags.x > 0.5 && mat.flags.x < 1.5) {
             ao = 1.0 + (ao - 1.0) * mat.uber[1].z;
+        } else if (mat.uber[8].w < 0.5) {
+            // no map: the number itself (03b37950)
+            ao = ao * mat.uber[1].z;
         }
         clearcoat = mat.uber[0].y;
         cc_rough = mat.uber[0].z;
