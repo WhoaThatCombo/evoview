@@ -1516,6 +1516,13 @@ pub struct TrackMatUniform {
     /// MicroShadows of the base and of the three splat layers: how much of
     /// the AO's shadow the sun's light takes at a grazing angle
     pub micro: [f32; 4],
+    /// The splat layers (lift 03ae7910; `layers`): xyz their NormalScale, w 1
+    /// = by these rows; xyz their occlusion (negative: x the map in the
+    /// layer's detail mask slot), w 1 = multiplied, not averaged; x
+    /// Detail_NormalStrenght, y Detail_AmbientOcclusionMultiplier (0 = off)
+    pub layer_ns: [f32; 4],
+    pub layer_ao: [f32; 4],
+    pub layer_dt: [f32; 4],
     /// Pigment_ColorVar0..7: each tree or prop of a kind takes one
     pub vars: [[f32; 4]; 8],
     /// Metalness of the base and of the three splat layers (a layer that
@@ -2150,6 +2157,19 @@ impl TrackMatUniform {
             if one { [l("MicroShadows"); 4] }
             else { [l("Base_MicroShadows"), l("Red_MicroShadows"), l("Green_MicroShadows"), l("Blue_MicroShadows")] }
         } else { [0.5; 4] };
+        if !ac1 && !vehicle && (uber_family(&shader) || shader == "dynamictrackmultilayer") && u.splat[0] > 0.5 {
+            let (on, l) = (|n: &str| p(n, 0.0) > 0.5, ["Red", "Green", "Blue"]);
+            for (k, l) in l.iter().enumerate() {
+                u.layer_ns[k] = p(&format!("{l}_NormalScale"), 0.0).clamp(-8.0, 8.0);
+                u.layer_ao[k] = p(&format!("{l}_AmbientOcclusion"), 1.0).clamp(0.0, 1.0);
+            }
+            u.layer_ns[3] = 1.0;
+            u.layer_ao[3] = if on("Splatmap_MultiplyAmbientOcclusion") { 1.0 } else { 0.0 };
+            if on("Detail_Enable") {
+                u.layer_dt[0] = if on("Detail_Normal") { p("Detail_NormalStrenght", 0.0).clamp(-4.0, 4.0) } else { 0.0 };
+                u.layer_dt[1] = if on("Detail_AmbientOcclusion") { p("Detail_AmbientOcclusionMultiplier", 0.0).max(0.0) } else { 0.0 };
+            }
+        }
         let sun_wrap = !ac1 && (one || shader == "uberbiplanarmaterial" || shader == "fence")
             && p("SunElevationParams_LightWrapEnable", 0.0) > 0.5;
         u.gi = [
@@ -3774,7 +3794,27 @@ impl TrackRender {
             let mut dmask = |l: &str| if use_masks && pv(&format!("{l}_HasDetailMaskMap"), 0.0) > 0.5 {
                 get(m.slot(&[&format!("{l}_DetailMaskMap")]), false)
             } else { None };
-            let (red_m, green_m, blue_m) = (dmask("Red"), dmask("Green"), dmask("Blue"));
+            let (mut red_m, mut green_m, mut blue_m) = (dmask("Red"), dmask("Green"), dmask("Blue"));
+            // A layer's occlusion map rides in its detail mask's slot; with
+            // masks there its mean stands in (there is no room for another
+            // texture: 32 is what a card must offer)
+            if u.layer_ns[3] > 0.5 {
+                for (k, (l, slot)) in ["Red", "Green", "Blue"].iter().zip([&mut red_m, &mut green_m, &mut blue_m]).enumerate() {
+                    if pv(&format!("{l}_HasAmbientOcclusionMap"), 0.0) < 0.5 || pv(&format!("{l}_Enable"), 0.0) < 0.5 {
+                        continue;
+                    }
+                    let Some(i) = m.slot(&[&format!("{l}_AmbientOcclusionMap")]) else { continue };
+                    let c = if pv(&format!("Modulation_{l}AmbientOcclusion"), 0.0) > 0.5 { pv(&format!("{l}_AmbientOcclusion"), 0.0).max(0.0) } else { 1.0 };
+                    if use_masks {
+                        if let Some(r) = *rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
+                            u.layer_ao[k] = (r * c).min(1.0);
+                        }
+                    } else if let Some(t) = get(Some(i), false) {
+                        *slot = Some(t);
+                        u.layer_ao[k] = -c;
+                    }
+                }
+            }
             u.dmask[0] = if use_masks && crate::envc::var("EVOVIEW_DETAIL_MASKS").map_or(true, |v| v != "0") { 1.0 } else { 0.0 };
             // Base_CustomPbrUV: the AO map on a UV set of its own, the second
             // (155 of the tracks' buildings and garages bake it there).

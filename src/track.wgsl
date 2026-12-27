@@ -182,6 +182,11 @@ struct TrackMat {
     scf: vec4<f32>,
     // MicroShadows of the base and the three layers
     micro: vec4<f32>,
+    // the splat layers' normal scales and occlusion, the Detail stage's
+    // (track.rs layer_ns, layer_ao, layer_dt)
+    layer_ns: vec4<f32>,
+    layer_ao: vec4<f32>,
+    layer_dt: vec4<f32>,
     vars: array<vec4<f32>, 8>,
     // metalness of the base and the layers; x metal map, y its UV channel,
     // z a prop's colour variant strength, w its mask map (track.rs)
@@ -1744,6 +1749,30 @@ fn map_normal(xy: vec2<f32>, k: f32) -> vec3<f32> {
     return normalize(vec3<f32>(p * k, sqrt(max(1.0 - dot(p, p), 0.0))));
 }
 
+/// A splat layer's normal at its own scale. Laid by the world it leans the
+/// surface along X and Z, whichever way the mesh's own axes run (03ae7910).
+fn layer_lean(m: vec3<f32>, k: i32, cfg: vec4<f32>, in: VsOut, ng: vec3<f32>) -> vec3<f32> {
+    if (mat.layer_ns.w < 0.5) {
+        return m;
+    }
+    let d = normalize(vec3<f32>(m.xy * mat.layer_ns[k - 1], max(m.z, 0.02)));
+    if (cfg.z <= 0.0) {
+        return d;
+    }
+    let tb = tangents(in, ng);
+    let w = vec3<f32>(d.x, 0.0, -d.y);
+    return normalize(vec3<f32>(dot(tb[0], w), dot(tb[1], w), 1.0 + dot(ng, w)));
+}
+
+/// A splat layer's occlusion.
+fn layer_occ(tex: texture_2d<f32>, k: i32, cfg: vec4<f32>, in: VsOut, ng: vec3<f32>) -> f32 {
+    let o = mat.layer_ao[k - 1];
+    if (o >= 0.0) {
+        return o;
+    }
+    return clamp(layer_sample(tex, cfg, in, ng, k).r * -o, 0.0, 1.0);
+}
+
 /// DynamicTrack, the game's road shader (lift road/lift_036c4720): the
 /// base map is packed (x y normal, z albedo, w roughness), the detail map
 /// (a r a o) is sampled in world XZ at Detail_BiplanarScale + 0.01, the
@@ -1896,6 +1925,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.base_col = s.albedo;
     // ---- splat layers ----
     let mode = mat.splat.x;
+    var layer_o = 0.0;
     var layer_w = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (mode > 0.5) {
         var wts = vec3<f32>(0.0);
@@ -1936,6 +1966,11 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         layer_w = vec4<f32>(wts, wbase) / wsum;
         let multiply = (flags & 1u) != 0u;
         let nmask = u32(mat.splat.z + 0.5);
+        if (mat.layer_ns.w > 0.5) {
+            s.n_ts = normalize(vec3<f32>(s.n_ts.xy * mat.surf.z, s.n_ts.z));
+        }
+        let base_n = s.n_ts;
+        var occ = vec3<f32>(1.0);
         var lr = vec3<f32>(1.0);
         var lg = vec3<f32>(1.0);
         var lb = vec3<f32>(1.0);
@@ -1944,17 +1979,20 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         if (wts.x > 0.003) {
             lr = layer_sample(t_red, mat.red_uv, in, ng, 1).rgb * mat.red.rgb;
             rgh += mat.layer_rough.x * wts.x;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_red_n, mat.red_uv, in, ng, 1), (nmask & 1u) != 0u) * wts.x;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_lean(layer_normal(t_red_n, mat.red_uv, in, ng, 1), 1, mat.red_uv, in, ng), (nmask & 1u) != 0u) * wts.x;
+            occ.x = layer_occ(t_red_m, 1, mat.red_uv, in, ng);
         }
         if (wts.y > 0.003) {
             lg = layer_sample(t_green, mat.green_uv, in, ng, 2).rgb * mat.green.rgb;
             rgh += mat.layer_rough.y * wts.y;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_green_n, mat.green_uv, in, ng, 2), (nmask & 2u) != 0u) * wts.y;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_lean(layer_normal(t_green_n, mat.green_uv, in, ng, 2), 2, mat.green_uv, in, ng), (nmask & 2u) != 0u) * wts.y;
+            occ.y = layer_occ(t_green_m, 2, mat.green_uv, in, ng);
         }
         if (wts.z > 0.003) {
             lb = layer_sample(t_blue, mat.blue_uv, in, ng, 3).rgb * mat.blue.rgb;
             rgh += mat.layer_rough.z * wts.z;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_blue_n, mat.blue_uv, in, ng, 3), (nmask & 4u) != 0u) * wts.z;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_lean(layer_normal(t_blue_n, mat.blue_uv, in, ng, 3), 3, mat.blue_uv, in, ng), (nmask & 4u) != 0u) * wts.z;
+            occ.z = layer_occ(t_blue_m, 3, mat.blue_uv, in, ng);
         }
         var alb: vec3<f32>;
         let road = mat.base.w > 0.5 && mat.base.w < 1.5;
@@ -2029,6 +2067,18 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             rgh = rgh + mat.detail.z * (s.rough - rgh);
         }
         nts = normalize(nts);
+        if (mat.layer_ns.w > 0.5) {
+            // Detail: the base's normal once more, on what the layers made
+            if (mat.layer_dt.x != 0.0) {
+                let q = nts - base_n * layer_w.w;
+                let c = max(1.0 + q.z, 0.01);
+                let v = cross(vec3<f32>(0.0, 0.0, 1.0), q) / sqrt(2.0 * c);
+                let r = 2.0 * dot(v, base_n) * v + (0.5 * c - dot(v, v)) * base_n + sqrt(2.0 * c) * cross(v, base_n);
+                nts = normalize(mix(nts, r, mat.layer_dt.x));
+            }
+            // (the base's own share follows with its map, below)
+            layer_o = select(dot(occ, layer_w.xyz), occ.x * occ.y * occ.z, mat.layer_ao.w > 0.5);
+        }
         s.albedo = clamp(alb, vec3<f32>(0.0), vec3<f32>(top));
         s.rough = clamp(rgh, 0.045, 1.0);
         s.n_ts = nts;
@@ -2062,6 +2112,13 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         let own_uv = mat.ao.y > 2.5;
         let a = clamp(textureSample(t_ao, s_wrap, select(buv, uv_for(1.0, in), own_uv)).r, 0.0, 1.0);
         s.ao = select(clamp(a * mat.ao.x, 0.0, 1.0), clamp(1.0 + (a - 1.0) * mat.ao.x, 0.0, 1.0), mat.ao.y < 1.5 || own_uv);
+    }
+    if (mode > 0.5 && mat.layer_ns.w > 0.5) {
+        let b = s.ao;
+        s.ao = select(b * layer_w.w + layer_o, b * layer_o, mat.layer_ao.w > 0.5);
+        if (mat.layer_dt.y > 0.0) {
+            s.ao = clamp(mix(mat.layer_dt.y * b, 1.0, layer_w.w) * s.ao, 0.0, 1.0);
+        }
     }
     // ---- vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset) ----
     if (mat.vao.x > 0.5) {
@@ -2825,7 +2882,8 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let t = normalize(tp);
         // the game's frame: B = cross(T, N) * w, green along +B
         let b = cross(t, ng) * select(-1.0, 1.0, in.tangent.w >= 0.0) * BT_GAME;
-        let nt = vec3<f32>(s.n_ts.xy * mat.surf.z, s.n_ts.z);
+        // (layers bring their own scales)
+        let nt = vec3<f32>(s.n_ts.xy * select(mat.surf.z, 1.0, mat.layer_ns.w > 0.5 && mat.splat.x > 0.5), s.n_ts.z);
         n = normalize(t * nt.x + b * nt.y + ng * nt.z);
     }
     if (dot(s.n_world, s.n_world) > 0.0) {
