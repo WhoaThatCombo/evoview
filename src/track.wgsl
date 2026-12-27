@@ -2868,6 +2868,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         } else if (cutout_drop(in.clip.xy, s.alpha)) {
             if (!NO_DISCARD) { discard; }
         }
+    } else if (s.alpha < 0.002 && (u32(mat.extra.w + 0.5) & 64u) != 0u) {
+        // the holes of a blended net: nothing to light
+        if (!NO_DISCARD) { discard; }
     }
     // tangent frame
     var n = ng;
