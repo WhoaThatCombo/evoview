@@ -5532,7 +5532,11 @@ impl TrackRender {
         // unexposed: the car shader reads it as light, and exposes it with
         // the car (HDR, tonemap() then only scales)
         u.grade[0] = 1.0;
+        // nor the sun's disc: the game's sky shader draws it in the main view
+        // only (04a02080, MainPass) - it stood on tyres and wet paint as a
+        // sharp second highlight
         u.lod[0] = 0.0;
+        u.lod[2] = 1.0;
         queue.write_buffer(&self.probe_buf, 0, bytemuck::bytes_of(&u));
     }
 }

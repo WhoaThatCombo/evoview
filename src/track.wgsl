@@ -79,7 +79,8 @@ struct Frame {
     light_vp_hero: mat4x4<f32>,
     shadow_hero: vec4<f32>,
     // x texture LOD bias: TAA's (taa.rs mip_bias) for the main view, 0 for
-    // the mirrors, the probe and the rear camera, which have no TAA
+    // the mirrors, the probe and the rear camera, which have no TAA;
+    // y 1 a headlight beam is lit, z 1 in the cars' reflection probe: no sun disc in its sky
     lod: vec4<f32>,
     // physical sky (track.rs FrameUniform.atm): xyz true sun direction, w on
     atm: vec4<f32>,
@@ -3324,7 +3325,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     // the sun disc, 0.53 degrees, with a little limb darkening
     let mu = dot(d, frame.sun.xyz);
     let disc = smoothstep(0.99995, 0.999975, mu);
-    c += frame.sun_color.rgb * frame.sun.w * disc * 8.0;
+    c += frame.sun_color.rgb * frame.sun.w * disc * 8.0 * (1.0 - frame.lod.z);
     // cirrus sits above the cumulus: composite it first
     let cuv = cirrus_uv(d);
     // a level softer than the footprint: wisps, not texel detail

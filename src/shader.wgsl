@@ -2621,7 +2621,9 @@ fn shade(in: VsOut) -> vec4<f32> {
             color = on * (diff_col * fd * own * multi_bounce(ms, diff_col) + f * (lobe * ks) * multi_bounce(ms, f0));
             // the coat: Fresnel from F0 0.1156 on its own normal and roughness
             let fcc = paint_coat_fresnel(n_cc, v, clearcoat);
-            if (clearcoat > 0.0) {
+            // (a tyre's coat only mirrors: its shader, 03b6b390, has no
+            // highlight in it)
+            if (clearcoat > 0.0 && !is_tyre()) {
                 let nl = max(dot(n_cc, sun), 1e-4);
                 let nv = max(dot(n_cc, v), 1e-4);
                 let lc = ggx(max(dot(n_cc, h), 0.0), cc_rough) * smith(nv, nl, cc_rough) / max(4.0 * nv * nl, 1e-4);
