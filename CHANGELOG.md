@@ -11,6 +11,26 @@
 - Gone: the `.evocar` format, the `EVOVIEW_*_OLD` switches (each brought back
   an older behaviour for a comparison) and code nothing used.
 
+### Cars look as they do in the game
+
+`src/shader.wgsl`, `src/material.rs`, `src/probe.rs`, `src/contact.rs`, `src/mirrors.rs`, `src/lights.rs`,
+`src/carphys.rs`. Held against pictures of the game with 13 cars, the car on the same spot to a few
+millimetres; the rules come from the game's shaders and files.
+
+- The body sits as high and as level as in the game. Most cars stood 1 to 6 cm too high.
+- Daytime running lights are on with the engine.
+- Reflections on the bodywork are the game's: softer, nothing slides over the doors while driving, no
+  second sun in them.
+- Tyres have the game's black, sheen and shade in the wheel arch, and darken towards the road. A car
+  wears the tyres it drives on: soft ones with red letters, wets in the rain.
+- Brake discs, headlight housings and bare carbon had the wrong colour or no weave. Ribbed lamp glass
+  shows the lamp behind it.
+- In the rain the paint keeps its own gloss and takes drops; it was all chrome.
+- The shadow under a car lies on the road and is as dark as the game's.
+- Mirrors seen from outside are dark glass, as in the game. That saves the time to draw them.
+- For comparisons: `EVOVIEW_HOLD=1` keeps the car where `EVOVIEW_START` puts it, `EVOVIEW_CAM_LIST=1`
+  prints where its cameras are, `EVOVIEW_MIRROR_SEEN=1` keeps the mirrors alive from outside.
+
 ### Track editor: the game's own things
 
 - 256 of the game's own models can be put on a map: tyre walls, start lights,
