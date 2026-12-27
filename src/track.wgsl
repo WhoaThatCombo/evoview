@@ -1773,6 +1773,22 @@ fn layer_occ(tex: texture_2d<f32>, k: i32, cfg: vec4<f32>, in: VsOut, ng: vec3<f
     return clamp(layer_sample(tex, cfg, in, ng, k).r * -o, 0.0, 1.0);
 }
 
+/// The game reads a cutout's alpha plainly (its prepass 03641410): between
+/// two mips, no anisotropy and no sharper for TAA, with the material's own
+/// bias (f11). A tuft of grass whose cards lie flat to the eye is a blur of
+/// its thin blades there, dithered: a small loose clump. Read as sharp as
+/// the colours the blades stood solid, twice the grass of the game.
+fn cut_plain() -> bool {
+    return !AC1_TRACK && mat.surf.w > 0.0 && mat.flip.x < 0.5 && (mat.flags.z > 0.5 || mat.base_uv.w > 0.5);
+}
+
+fn cut_map(buv: vec2<f32>) -> f32 {
+    if (mat.flags.z > 0.5) {
+        return textureSampleBias(t_opacity, s_cloud, buv, mat.ao.w).r;
+    }
+    return textureSampleBias(t_base, s_cloud, buv, mat.ao.w).a;
+}
+
 /// DynamicTrack, the game's road shader (lift road/lift_036c4720): the
 /// base map is packed (x y normal, z albedo, w roughness), the detail map
 /// (a r a o) is sampled in world XZ at Detail_BiplanarScale + 0.01, the
@@ -1912,14 +1928,8 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     if (mat.flags.z > 0.5) {
         s.alpha = flip_sample(t_opacity, buv).r * mat.dmask.y;
     }
-    // the cutout's alpha at the material's own mip bias (f11), as the
-    // game's prepass reads it
-    if (mat.surf.w > 0.0 && mat.ao.w != 0.0) {
-        if (mat.flags.z > 0.5) {
-            s.alpha = textureSampleBias(t_opacity, s_wrap, buv, lod_bias() + mat.ao.w).r;
-        } else if (mat.base_uv.w > 0.5) {
-            s.alpha = textureSampleBias(t_base, s_wrap, buv, lod_bias() + mat.ao.w).a;
-        }
+    if (cut_plain()) {
+        s.alpha = cut_map(buv);
     }
 
     s.base_col = s.albedo;
@@ -2450,12 +2460,8 @@ fn cut_alpha(in: VsOut) -> f32 {
     if (mat.flags.z > 0.5) {
         a = textureSample(t_opacity, s_wrap, buv).r * mat.dmask.y;
     }
-    if (mat.surf.w > 0.0 && mat.ao.w != 0.0) {
-        if (mat.flags.z > 0.5) {
-            a = textureSampleBias(t_opacity, s_wrap, buv, lod_bias() + mat.ao.w).r;
-        } else if (mat.base_uv.w > 0.5) {
-            a = textureSampleBias(t_base, s_wrap, buv, lod_bias() + mat.ao.w).a;
-        }
+    if (cut_plain()) {
+        a = cut_map(buv);
     }
     return a;
 }
@@ -2490,7 +2496,7 @@ fn fs_carpet_pre(in: CarpetPre, @builtin(front_facing) front: bool) -> @location
     var cov = 1.0;
     if (mat.surf.w > 0.0) {
         if (frame.debug.y > 0.5) {
-            cov = clamp((a - mat.surf.w) / max(fwidth(a), 1e-4) + 0.5, 0.0, 1.0);
+            cov = clamp((a - min(mat.surf.w, 0.6)) / max(fwidth(a), 1e-4) + 0.5, 0.0, 1.0);
             if (cov <= 0.0) {
                 discard;
             }
@@ -2862,7 +2868,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     var cov = 1.0;
     if (mat.surf.w > 0.0) {
         if (frame.debug.y > 0.5) {
-            cov = clamp((s.alpha - mat.surf.w) / max(fwidth(s.alpha), 1e-4) + 0.5, 0.0, 1.0);
+            cov = clamp((s.alpha - min(mat.surf.w, 0.6)) / max(fwidth(s.alpha), 1e-4) + 0.5, 0.0, 1.0);
             if (cov <= 0.0) {
                 if (!NO_DISCARD) { discard; }
             }

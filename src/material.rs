@@ -2070,7 +2070,9 @@ impl Materials {
             // saturate(scale * (alpha - cutoff)) from the material's top-level
             // fields (2.0 / 0.2 on every car checked). One hard threshold
             // stands in for that ramp at its 50% point.
-            let (sc, co) = (m.param(&["__a2c_scale"], 0.0), m.param(&["__a2c_cutoff"], -1.0));
+            // (a scale without a cutoff: the file left out a zero)
+            let sc = m.param(&["__a2c_scale"], 0.0);
+            let co = m.param(&["__a2c_cutoff"], if sc > 0.0 { 0.0 } else { -1.0 });
             let cutoff = if co >= 0.0 && sc > 0.0 {
                 (co + 0.5 / sc).clamp(0.02, 0.98)
             } else if a2c > 0.01 {
