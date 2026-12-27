@@ -2990,7 +2990,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         var amb = select(irr * frame.misc.x * 1.8, irr * -frame.misc.x, game_l);
         // in a garage or tunnel its probe takes over
         var bx = BoxLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
-        if (game_l && (u32(mat.dmask.w + 0.5) >> 21u) == 1u) {
+        if (game_l && ((u32(mat.dmask.w + 0.5) >> 21u) & 1u) == 1u) {
             bx = box_probe(in.world, n, reflect(-v, n), r);
             amb = mix(amb, bx.diffuse, bx.w);
         }
@@ -2999,7 +2999,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let ka = 2.0404 * s.albedo - 0.3324;
         let kb = -4.7951 * s.albedo + 0.6417;
         let kc = 2.7552 * s.albedo + 0.6903;
-        let mb = max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao);
+        // (the tracks' shaders have none: mat.dmask.w bit 22)
+        let mb = select(max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao), vec3<f32>(s.ao),
+                        game_l && u32(mat.dmask.w + 0.5) >= 4194304u);
         // shadowed ground loses a little of its sky too (IblDiffuseShadowFloor)
         // the game's frameData: envIblDiffuseShadowFloor 1, Specular 0.75
         let diff_shadow = select(mix(0.9, 1.0, shadow), 1.0, game_l);

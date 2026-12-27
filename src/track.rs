@@ -1901,6 +1901,12 @@ impl TrackMatUniform {
         if matches!(shader.as_str(), "uberinteriormaterial" | "terrainnew") {
             u.dmask[3] += 2097152.0;
         }
+        // an occluded spot is lit by its own colour (Jimenez' multi-bounce) in
+        // the game's cars, glass and plain materials, not in these
+        if !ac1 && (uber_family(&shader) && !shader.contains("vehicle") && !shader.ends_with("ccmaterial")
+            || ["dynamictrack", "staticroad", "subsurface", "grass", "fence", "terrain", "interiormapping", "crossimpostor"].iter().any(|k| shader.starts_with(k))) {
+            u.dmask[3] += 4194304.0;
+        }
         if !m.has(&["Base_Roughness", "Roughness"]) {
             w("TR14", "no roughness (0.8)".into());
         }
