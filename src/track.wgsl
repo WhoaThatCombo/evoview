@@ -927,6 +927,16 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(l, dot(tr, vec3<f32>(0.2126, 0.7152, 0.0722)));
 }
 
+/// What of the light beyond the air comes through along `d`, each colour its
+/// own (the end of `atmosphere`'s march, whose density goes by a flat height:
+/// a closed form): low stars are orange, as the game's sky draws them.
+fn air_through(d: vec3<f32>) -> vec3<f32> {
+    let dy = max(d.y, 1e-4);
+    let far = dy * atm_far(ATM_R0 + ATM_EYE, dy, ATM_R1);
+    let od = frame.wx[0].rgb * (8.4 * (1.0 - exp(-far / 8.4))) + ATM_MIE_E * frame.wx[0].w * (1.5 * (1.0 - exp(-far / 1.5)));
+    return exp(-od / dy);
+}
+
 /// The clear sky in evoview's units: the atmosphere for the light above it,
 /// the sun's or the moon's (sky.rs light_above). a: what the air lets through.
 fn sky_physical(d: vec3<f32>) -> vec4<f32> {
@@ -3424,7 +3434,7 @@ fn game_sky(d: vec3<f32>) -> vec3<f32> {
         let cl = textureSampleLevel(t_clouds, s_clamp, uv, 0.0) * k;
         if (frame.wx[4].y > 0.0) {
             // (t_weather holds the stars: clouds.rs)
-            c += textureSampleLevel(t_weather, s_clamp, uv, 0.0).rgb * (frame.wx[4].y * (1.0 - clamp(cl.a * 10.0, 0.0, 1.0)) * s.a);
+            c += textureSampleLevel(t_weather, s_clamp, uv, 0.0).rgb * air_through(d) * (frame.wx[4].y * (1.0 - clamp(cl.a * 10.0, 0.0, 1.0)));
         }
         c = mix(c, cl.rgb * frame.atm2.y + 0.15 * k * s.a * s.rgb, cl.a);
     }
