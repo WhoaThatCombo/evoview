@@ -5098,10 +5098,11 @@ impl TrackRender {
             },
             boxes: {
                 let (lo, hi) = crate::boxprobe::bounds(&self.boxes);
-                // ⚠ rgb x the fourth channel, as the game's steel_glow.curve4
-                // is meant; both captures are of midday, where all are 1
+                // ⚠ rgb as it is, not x the fourth channel (it was, a guess):
+                // at Spa at eight in the evening the boxes were 13 times too
+                // dark with it
                 let c = if timed { crate::sky::curves::BOX_REFLECTION.map(|c| c.at(crate::sky::now().zenith)) } else { [1.0; 4] };
-                [[lo[0], lo[1], lo[2], self.boxes.len() as f32], [hi[0], hi[1], hi[2], 0.0], [c[0] * c[3], c[1] * c[3], c[2] * c[3], 0.0]]
+                [[lo[0], lo[1], lo[2], self.boxes.len() as f32], [hi[0], hi[1], hi[2], 0.0], [c[0], c[1], c[2], 0.0]]
             },
             wx,
         };

@@ -19,6 +19,7 @@ New `src/signals.rs`; `src/load.rs`, `src/track.rs`, `src/track.wgsl`,
   blends, layers have their opacity and light maps, a splat map its scale.
 - Shade under roofs, in garages and in corners is as deep as in the game, a
   glass front mirrors the sky and not the inside of a garage.
+- The pit boxes are lit at night.
 - Low stars are orange.
 
 ### The game's weather, sky and clouds
