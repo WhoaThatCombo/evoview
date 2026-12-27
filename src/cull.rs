@@ -1064,6 +1064,13 @@ impl Culler {
         self.px.get(i).copied().unwrap_or(f32::MAX)
     }
 
+    /// How many times GPU mesh `i`'s placements would cover a picture of
+    /// `area` px, were they discs.
+    pub fn layers(&self, i: usize, area: f32) -> f32 {
+        let r = self.px.get(i).copied().unwrap_or(0.0);
+        self.counts.get(i).copied().flatten().unwrap_or(0) as f32 * r * r * std::f32::consts::PI / area.max(1.0)
+    }
+
     /// Cull for the shadow pass against an ORTHOGRAPHIC light matrix (all six
     /// planes, no size floor) into the per-mesh shadow buffers.
     /// LODs are chosen by distance from `focus`, the shadow box centre, so

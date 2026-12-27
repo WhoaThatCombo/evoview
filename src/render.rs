@@ -6202,7 +6202,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 // (not the trees that grow: their cards stand many deep)
                                 let mut trees = vec![false; meshes.len()];
                                 c.rings.iter().filter(|r| r.3).for_each(|r| trees[r.0 as usize] = true);
-                                t.set_once((0..meshes.len()).map(|gi| c.mean_px(gi) < px && !trees[gi]));
+                                // (nor a field of plants, thousands of them behind one
+                                // another: every leaf was shaded, 0.5 ms on a mod track)
+                                let area = config.width as f32 * rh as f32;
+                                t.set_once((0..meshes.len()).map(|gi| c.mean_px(gi) < px && c.layers(gi, area) < 0.25 && !trees[gi]));
                                 t.set_rings(&c.rings);
                                 t.set_order(&meshes, crate::envc::var("EVOVIEW_OPAQUE_WHOLE").map_or(true, |v| v != "0"), &|gi| c.near(gi), &|gi| c.fades(gi), &|gi| c.upright(gi));
                             }
