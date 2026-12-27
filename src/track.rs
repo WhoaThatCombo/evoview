@@ -1873,9 +1873,12 @@ impl TrackMatUniform {
         let a2_scale = if !dith { 0.0 } else if a2s > 0.0 && !ac1_cut { a2s } else {
             (if a2s > 0.0 { a2s } else { 2.0 }).max(0.5 / cutoff.max(0.01)).max(0.5 / (1.0 - cutoff).max(0.01))
         };
-        let nscale = p("Base_NormalScale", p("NormalScale", 1.0)).abs().clamp(0.0, 3.0);
-        u.surf = [rough, refl, nscale.max(0.01), cutoff];
-        // ao.z opacity scale (0 = hard threshold), ao.w the alpha read's own
+        // (signed, as the shaders take it: Spa's ivy has -1, bumps the other
+        // way round)
+        let nscale = p("Base_NormalScale", p("NormalScale", 1.0)).clamp(-3.0, 3.0);
+        u.surf = [rough, refl, nscale.abs().max(0.01).copysign(nscale), cutoff];
+        // ao.z opacity scale (0 = the old hard threshold, below: the game's
+        // alpha test), ao.w the alpha read's own
         // mip bias (top-level f11)
         u.ao[2] = a2_scale;
         u.ao[3] = if dith { p("__a2c_mip", 0.0).clamp(-4.0, 4.0) } else { 0.0 };
