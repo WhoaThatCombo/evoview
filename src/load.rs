@@ -1777,6 +1777,26 @@ fn companion_alpha_ref(m: &Mat) -> Option<String> {
         .shader
         .as_deref()
         .map(|s| s.eq_ignore_ascii_case("Fence"))
+/// The materials the meshes name that are not among `have` (norm_mat_path):
+/// the props' and the shared sets'. ⚠ By the whole path: Brands Hatch has a
+/// `box-fence` of its own, and the cages of the stone walls were its chain
+/// link. A name alone, or a path that is not there, is the track's own.
+fn foreign_materials<'a>(vfs: &Vfs, meshes: impl Iterator<Item = &'a MeshEntry>, have: &[String]) -> Vec<String> {
+    let paths: std::collections::HashSet<&str> = have.iter().map(|h| h.as_str()).collect();
+    let names: std::collections::HashSet<String> = have.iter().map(|h| base_of(h)).collect();
+    let refs: std::collections::BTreeSet<String> = meshes.flat_map(|m| m.batches.iter())
+        .map(|b| norm_mat_path(&b.material)).filter(|r| !r.is_empty() && !paths.contains(r.as_str())).collect();
+    let mut out: Vec<String> = Vec::new();
+    for r in refs {
+        let Some(key) = vfs.find(&r, None) else { continue };
+        let full = norm_mat_path(&key);
+        if (full == r || !names.contains(&base_of(&r))) && !paths.contains(full.as_str()) && !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
+}
+
         .unwrap_or(false)
         || m.params.get("blendMode").copied().unwrap_or(0.0) >= 1.0;
     if !fence {
@@ -5557,23 +5577,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     // shared common_assets sets: 2.3 GB of Eifel's 5 GB of textures) are
     // looked up below; their textures go into the plan too, or they all
     // came in at full size past the budget
-    let late: Vec<String> = {
-        let listed: std::collections::HashSet<String> = mat_paths.iter()
-            .map(|p| base_of(p).to_lowercase().replace(".material", ""))
-            .collect();
-        let mut refs: Vec<String> = meshes.iter()
-            .chain(carpet.iter().flatten())
-            .flat_map(|m| m.batches.iter())
-            .map(|b| b.material.clone())
-            .filter(|r| {
-                let b = r.rsplit(['\\', '/']).next().unwrap_or(r).to_lowercase().replace(".material", "");
-                !b.is_empty() && !listed.contains(&b)
-            })
-            .collect();
-        refs.sort();
-        refs.dedup();
-        refs.iter().filter_map(|r| vfs.find(r, None)).collect()
-    };
+    let late = foreign_materials(vfs, meshes.iter().chain(carpet.iter().flatten()), &mat_paths.iter().map(|p| norm_mat_path(p)).collect::<Vec<_>>());
     let keys = material_texture_keys(vfs, &mat_paths.iter().chain(late.iter()).cloned().collect::<Vec<_>>());
     lap("track: texture list");
     // what VRAM is left for the textures once the geometry is in

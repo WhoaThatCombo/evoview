@@ -3750,7 +3750,7 @@ impl TrackRender {
             // (grass.material, UberBiplanar) is also placed by an instanced
             // grass-named mesh, and as a card it was alpha-tested into holes
             // that showed the sky
-            let grass = grass_mats.contains(&mat_key(&m.file))
+            let grass = grass_mats.contains(&mat_key(if m.path.is_empty() { &m.file } else { &m.path }))
                 && !m.shader.as_deref().unwrap_or("").to_lowercase().starts_with("uber");
             // the Grass shader's subsurface colour map rides in the unused
             // blue layer slot (track.wgsl grass_sss)
