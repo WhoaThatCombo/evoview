@@ -8352,7 +8352,9 @@ fn add_contact_decals(
         slots.insert("Base_BaseColorMap".to_string(), ti);
         let mut params = HashMap::new();
         params.insert("blendMode".to_string(), 1.0);
-        params.insert("Opacity".to_string(), d.opacity.clamp(0.0, 1.0));
+        let k = (name != "body") as usize;
+        params.insert("SunExponent".to_string(), crate::contact::SUN[k] * d.sun);
+        params.insert("AoExponent".to_string(), crate::contact::AO[k] * d.ao);
         materials.push(MaterialEntry {
             file: file.clone(),
             path: format!("evoview/contact/{file}"),
@@ -8386,7 +8388,17 @@ fn add_contact_decals(
                  d.width, d.length, centres.len(), base_of(&found));
     };
     if let Some(d) = &decals.body {
+        let had = textures.len();
         push("body", d, &[(0.0, d.z_offset)], meshes, textures, materials, blob);
+        // the body's box is tall enough to stand on the tyres too: they
+        // darken toward the road (material.rs, the tyre's `under`)
+        if textures.len() > had {
+            for m in materials.iter_mut().filter(|m| m.shader.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("VehicleTyre"))) {
+                m.slots.insert("BodyShadowMap".to_string(), had);
+                m.colors.insert("BodyShadowBox".to_string(), vec![d.width, d.length, d.z_offset, d.height]);
+                m.colors.insert("BodyShadowPower".to_string(), vec![crate::contact::SUN[0] * d.sun, crate::contact::AO[0] * d.ao, d.y_offset]);
+            }
+        }
     }
     let axle = |front: bool| -> Vec<(f32, f32)> {
         let mut v: Vec<(f32, f32)> = wheel_pos

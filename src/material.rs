@@ -80,14 +80,20 @@ pub struct MaterialUniform {
     /// [0] x Base_Reflectance, y base clear coat, z Base_ClearCoatRoughness,
     ///     w 1 = this path is on
     /// [1] x Base_Metalness, y Base_Roughness, z Base_AmbientOcclusion
-    ///     (AO-map strength), w Global_AmbientOcclusionLevel
+    ///     (AO-map strength), w Global_AmbientOcclusionLevel; on glass
+    ///     (uber[0].w 2) x its second lobe's F0, y Iridescence_Mask,
+    ///     z Iridescence_Thickness
     /// [2..5] per layer R/G/B: override mode of x roughness (0 none,
     ///     1 replace, 2 multiply, 3 additive), y metalness, z clear coat,
     ///     w clear-coat roughness (0 none, 1 replace, 2 multiply)
     /// [5..8] per layer: x L_Metalness, y L_ClearCoat, z
     ///     L_ClearCoatRoughness, w L_Roughness
     /// [8..11] per layer: x reflectance mode, y L_Reflectance,
-    ///     z Modulation_<L>Roughness, w unused
+    ///     z Modulation_<L>Roughness, w: [8] the part (0 body, 1 rim,
+    ///     2 tyre), [9] a tyre's sheen (its share of the coat, t_coat)
+    ///   On a tyre [4] and [7] are the car's shadow box (contact.rs): 1 /
+    ///   width, 1 / length, z, 2 / height; the sun's and the ambient light's
+    ///   power, y, on.
     /// A layer changes an attribute ONLY when its override flag for that
     /// attribute is set; absent params are 0, as the game reads them.
     pub uber: [[f32; 4]; 11],
@@ -981,8 +987,20 @@ fn tyre_tinted(m: &MaterialEntry) -> bool {
         && m.param(&["Modulation_BaseBaseColor"], 0.0) > 0.5
 }
 
+/// The wheel shaders share the Uber layers' decode: VehicleRim (03b830b0)
+/// has Base / Red / Green / Blue, VehicleTyre (03b6b390) Base / Red and a
+/// Wetness layer (the Green_ and Blue_ values in its files are left over).
+fn wheel_part(shader_l: &str) -> f32 {
+    match shader_l {
+        "vehiclerim" => 1.0,
+        "vehicletyre" => 2.0,
+        _ => 0.0,
+    }
+}
+
 pub fn paint_detail_maps(m: &MaterialEntry) -> PaintDetail {
-    let on = |l: &str| m.param(&[&format!("{l}_Enable")], 0.0) > 0.5;
+    let tyre = m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("vehicletyre"));
+    let on = |l: &str| m.param(&[&format!("{l}_Enable")], 0.0) > 0.5 && (l == "Red" || !tyre);
     let slot = |l: &str, what: &str| -> Option<usize> {
         if on(l) { m.slot(&[&format!("{l}_{what}")]) } else { None }
     };
@@ -1046,7 +1064,7 @@ fn paint_splat_constant(m: &MaterialEntry, slot_taken: bool) -> Option<[u8; 4]> 
         return None;
     }
     let shader = m.shader.as_deref().unwrap_or("").to_lowercase();
-    if !shader.contains("ubervehicle") {
+    if !shader.contains("ubervehicle") && wheel_part(&shader) == 0.0 {
         return None;
     }
     let c = match m.colors.get("Splatmap_Constant") {
@@ -1055,6 +1073,10 @@ fn paint_splat_constant(m: &MaterialEntry, slot_taken: bool) -> Option<[u8; 4]> 
         None => [m.param(&["Splatmap_Constant"], 0.0), 0.0, 0.0],
     };
     let q = |x: f32| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    // (a tyre's second weight is its Wetness layer's, set by the weather)
+    if shader == "vehicletyre" {
+        return Some([q(c[0]), 0, 0, 255]);
+    }
     Some([q(c[0]), q(c[1]), q(c[2]), 255])
 }
 
@@ -1413,7 +1435,7 @@ impl Materials {
             // (An empty value is 0 and the parser drops it, so absent = off.)
             if albedo_i.is_some()
                 && albedo_i == m.slot(&["Base_BaseColorMap"])
-                && m.shader.as_deref().map_or(false, |s| s.to_lowercase().starts_with("ubervehicle"))
+                && m.shader.as_deref().map_or(false, |s| s.to_lowercase().starts_with("ubervehicle") || s.eq_ignore_ascii_case("vehiclerim"))
                 && m.param(&["Base_HasBaseColorMap"], 0.0) < 0.5
             {
                 albedo_i = None;
@@ -1449,7 +1471,11 @@ impl Materials {
             let rough_layer_i = [layer_rough_map(m, "Red"), layer_rough_map(m, "Green"),
                                  layer_rough_map(m, "Blue")];
             let gao_i = m.slot(&["GlobalAo_AmbientOcclusionMap"]);
-            let coat_map_i = m.slot(&["Base_ClearCoatMap"]);
+            // a tyre's coat is its sheen (Sheen_Texture: r how much, g how rough)
+            let sheen = if sh_l == "vehicletyre" && m.param(&["Sheen_UseTexture"], 0.0) > 0.5 && m.slot(&["Sheen_Texture"]).is_some() {
+                m.param(&["Sheen_Intensity"], 0.0).clamp(0.0, 1.0) * m.param(&["Sheen_Maximum"], 0.0)
+            } else { 0.0 };
+            let coat_map_i = if sheen > 0.0 { m.slot(&["Sheen_Texture"]) } else { m.slot(&["Base_ClearCoatMap"]) };
             let opacity_i = m.slot(&["Base_OpacityMap", "OpacityMap", "txOpacity"]);
             let detail_i = m.slot(&["txDetail", "Detail_BaseColorMap", "DetailMap"]);
             // Tracks prefer a roughness map over AO: asphalt without it is clay.
@@ -1952,7 +1978,7 @@ impl Materials {
                 // its gold in Base_BaseColorMap and a grey Green layer that
                 // only replaces METALNESS - replacing the colour too turned
                 // the game's gold rims grey.
-                let vehicle = shader_l.contains("ubervehicle") || shader_l == "vehiclerim";
+                let vehicle = shader_l.contains("ubervehicle") || wheel_part(&shader_l) > 0.0;
                 let rep = m.param(&[&format!("{name}OverrideReplace_BaseColor")], 0.0) > 0.5;
                 let mul = m.param(&[&format!("{name}OverrideMultiply_BaseColor")], 0.0) > 0.5;
                 let (c, k) = if !vehicle || rep {
@@ -2225,7 +2251,8 @@ impl Materials {
                         t.levels.iter().map(|l| (l.width, l.height, l.bytes)).collect::<Vec<_>>());
                 }
             }
-            let mask2_tex = crate::lights::mask2_slot(m, car_fx)
+            let under = m.slot(&["BodyShadowMap"]);
+            let mask2_tex = under.or(crate::lights::mask2_slot(m, car_fx))
                 .and_then(|i| upload_view(device, queue, car, i, false))
                 .unwrap_or_else(|| solid_view(device, queue, [0, 0, 0, 255]));
             // Rim motion blur (VehicleRim): z 1 = shows with speed (blur
@@ -2290,6 +2317,7 @@ impl Materials {
             // black with the texture as coverage, nothing else.
             if m.shader.as_deref() == Some(crate::contact::SHADER) {
                 uniform.misc[3] = 4.0;
+                uniform.uber[1] = [m.param(&["SunExponent"], 1.0), m.param(&["AoExponent"], 1.0), 0.0, 0.0];
                 crate::render::CONTACT_DECALS
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -2306,7 +2334,17 @@ impl Materials {
             // ---- glass shaders (SPEC_small §2): F0 from Reflectance, a txDiffuse
             // without Modulation_BaseColor replaces the colour, absent = 0 ----
             if matches!(shader_l.as_str(), "vehicleglass" | "vehicleglassinterior" | "vehiclewindow") {
-                uniform.uber[0] = [m.param(&["Reflectance"], 0.0).clamp(0.0, 1.0), 0.0, 0.0, 2.0];
+                // the second specular lobe is a coat over the glass, with its
+                // own F0; Iridescence_* a thin film's colours in the first
+                let (coat, film) = if shader_l == "vehicleglass" {
+                    ([m.param(&["SecondSpecularLobe_Intensity"], 0.0).clamp(0.0, 1.0), m.param(&["SecondSpecularLobe_Roughness"], 0.0)],
+                     [m.param(&["Iridescence_Mask"], 0.0).clamp(0.0, 1.0), m.param(&["Iridescence_Thickness"], 0.0)])
+                } else {
+                    ([0.0; 2], [0.0; 2])
+                };
+                let r2 = m.param(&["SecondSpecularLobe_Reflectance"], 0.0);
+                uniform.uber[0] = [m.param(&["Reflectance"], 0.0).clamp(0.0, 1.0), coat[0], coat[1], 2.0];
+                uniform.uber[1] = [0.16 * r2 * r2, film[0], film[1], 0.0];
                 uniform.factors[0] = m.param(&["Roughness"], 0.0);
                 uniform.factors[1] = m.param(&["Metalness"], 0.0).clamp(0.0, 1.0);
                 if has_albedo_tex && m.param(&["Modulation_BaseColor"], 0.0) < 0.5 {
@@ -2314,7 +2352,8 @@ impl Materials {
                 }
             }
             // ---- the Uber vehicle shaders' own decode (SPEC_uber §4-§7) ----
-            if shader_l.starts_with("ubervehicle") {
+            let wheel = wheel_part(&shader_l);
+            if shader_l.starts_with("ubervehicle") || wheel > 0.0 {
                 let p = |n: &str| m.param(&[n], 0.0);
                 let f = |n: &str| m.param(&[n], 0.0) > 0.5;
                 // a paint file's clear coat (load.rs) wins over the material's
@@ -2329,7 +2368,7 @@ impl Materials {
                 // no Roughness default: the game reads an absent value as 0
                 uniform.factors[0] = p("Base_Roughness");
                 for (li, l) in ["Red", "Green", "Blue"].iter().enumerate() {
-                    let on = f(&format!("{l}_Enable"));
+                    let on = f(&format!("{l}_Enable")) && (li == 0 || wheel < 1.5);
                     let mode = |x: &str| -> f32 {
                         if !on { 0.0 }
                         else if f(&format!("{l}OverrideReplace_{x}")) { 1.0 }
@@ -2345,6 +2384,13 @@ impl Materials {
                     uniform.uber[8 + li] = [mode("Reflectance"), p(&format!("{l}_Reflectance")),
                                             if f(&format!("Modulation_{l}Roughness")) { 1.0 } else { 0.0 }, 0.0];
                 }
+                uniform.uber[8][3] = wheel;
+                // (a tyre has no Green or Blue layer)
+                if let (true, Some(b), Some(k)) = (under.is_some(), m.colors.get("BodyShadowBox"), m.colors.get("BodyShadowPower")) {
+                    uniform.uber[4] = [1.0 / b[0], 1.0 / b[1], b[2], 2.0 / b[3].max(0.01)];
+                    uniform.uber[7] = [k[0], k[1], k[2], 1.0];
+                }
+                uniform.uber[9][3] = sheen;
             }
             if crate::strict::on() && crate::strict::touches(&m.file) {
                 uniform.strict[0] = 1.0;

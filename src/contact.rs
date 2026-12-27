@@ -5,8 +5,10 @@
 //! names a pre-drawn shadow texture and the size of the quad it is stamped on:
 //!
 //! ```text
-//! actor ... f28 body shadow   { f1 width(x) f2 length(z) f3 y? f4 texture
-//!                               f5 z offset f6 ? f7 opacity }
+//! actor ... f28 body shadow   { f1 width(x) f2 length(z) f3 y f4 texture
+//!                               f5 z offset f6 height f7 edge factor
+//!                               (how it fades to the box's top and foot)
+//!                               f9 intensity x f10 AO intensity x }
 //!           f29 front tyres   { same shape, texture Tyre_Shadow }
 //!           f30 rear tyres
 //! ```
@@ -14,6 +16,10 @@
 //! M2 coupe: body 2.12 x 4.957 m `textures/body_shadow.texture` (512^2 BC1),
 //! tyres 0.38 x 0.73 m `common_assets/parts/tyres/textures/common/
 //! Tyre_Shadow.texture`. The M4 GT3 has a body shadow and empty tyre entries.
+//!
+//! They are not black paint: where the mask is `t`, the sun falls to
+//! (1 - t)^intensity and the ambient light to (1 - t)^AO intensity (tyre
+//! shader 03b6b390, the car shading settings' shadow_decal_*: SUN and AO).
 //!
 //! The decals are drawn as ordinary alpha-blended meshes with a material the
 //! shader recognises (`misc.w == 4`): it writes black with the texture as
@@ -31,8 +37,18 @@ pub struct Decal {
     pub width: f32,
     pub length: f32,
     pub z_offset: f32,
-    pub opacity: f32,
+    /// the box's middle over the car's origin, and its height
+    pub y_offset: f32,
+    pub height: f32,
+    /// the actor's own multipliers of the exponents below
+    pub sun: f32,
+    pub ao: f32,
 }
+
+/// car_shading_settings.carshadingglobalsetting: shadow_decal_body / tyres
+/// _intensity and _ao_intensity
+pub const SUN: [f32; 2] = [3.5, 2.0];
+pub const AO: [f32; 2] = [2.0, 1.2];
 
 /// Body, front-tyre and rear-tyre decals, as authored in the actor.
 #[derive(Debug, Default, Clone)]
@@ -44,21 +60,24 @@ pub struct Decals {
 
 fn parse_decal(d: &[u8], s: usize, e: usize) -> Option<Decal> {
     let mut out = Decal { texture: String::new(), width: 0.0, length: 0.0,
-                          z_offset: 0.0, opacity: 1.0 };
+                          z_offset: 0.0, y_offset: 0.0, height: 1.2, sun: 1.0, ao: 1.0 };
     let mut ok = true;
     // ⚠ Some actors (the 964) follow the real fields with zero-length
     // copies of 1/2/3/5/6/7; read as numbers they zeroed the width and the
     // body shadow was rejected. Numbers only come from number wire types.
     fields(d, s, e, |f, v| match f {
-        1 | 2 | 5 | 7 if matches!(v, Val::Bytes(..)) => {}
+        1 | 2 | 3 | 5 | 6 | 9 | 10 if matches!(v, Val::Bytes(..)) => {}
         1 => out.width = v.f32(),
         2 => out.length = v.f32(),
         4 => match v.range() {
             Some(r) => out.texture = text(d, r),
             None => ok = false,
         },
+        3 => out.y_offset = v.f32(),
         5 => out.z_offset = v.f32(),
-        7 => out.opacity = v.f32(),
+        6 => out.height = v.f32(),
+        9 => out.sun = v.f32(),
+        10 => out.ao = v.f32(),
         _ => {}
     });
     let tex = out.texture.to_lowercase();
