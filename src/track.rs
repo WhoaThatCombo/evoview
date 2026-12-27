@@ -2650,14 +2650,26 @@ struct CarpetSet {
 /// Medium 0.35, High 0.75, Ultra 1.0 (getter FUN_141c911e0, build 20260907;
 /// it scales the terrain's grass there). That it thins the scenes' carpets
 /// too is measured: Imola's and Spa's verges on Medium show the ground
-/// through about a third of the tufts. Read as a track loads.
+/// through about a third of the tufts. Read at every re-sort: the menu
+/// changes the setting (a change of it makes one due, by the LOD scale). A
+/// scale given as a number takes the preset at or above it.
 fn grass_density() -> f32 {
-    crate::envc::f32_or("EVOVIEW_GRASS_DENSITY", match crate::envc::var("EVOVIEW_LOD_QUALITY").unwrap_or_default().trim().to_lowercase().as_str() {
+    let q = crate::envc::var("EVOVIEW_LOD_QUALITY").unwrap_or_default().trim().to_lowercase();
+    crate::envc::f32_or("EVOVIEW_GRASS_DENSITY", preset_density(&q)).max(0.0)
+}
+
+fn preset_density(quality: &str) -> f32 {
+    match quality {
         "low" => 0.15,
         "high" => 0.75,
         "ultra" | "static" => 1.0,
-        _ => 0.35,
-    }).max(0.0)
+        v => match v.parse::<f32>().unwrap_or(1.0) {
+            s if s <= 0.5 => 0.15,
+            s if s <= 1.0 => 0.35,
+            s if s <= 1.25 => 0.75,
+            _ => 1.0,
+        },
+    }
 }
 
 /// Draw the grass carpet as far as the game does: each tuft set to its
@@ -2754,7 +2766,7 @@ impl CarpetLevel {
             draws,
             near,
             dlt,
-            density: (density * grass_density()).clamp(0.0, 1.0),
+            density,
         })
     }
 }
@@ -2936,11 +2948,13 @@ impl CarpetSet {
         let r2 = radius * radius;
         for (dc, v) in near {
             // the densest level any tuft of this cell can draw at: the levels
+        let kept = grass_density();
+        let density: Vec<f32> = self.levels.iter().map(|l| (l.density * kept).clamp(0.0, 1.0)).collect();
             // from the cell's nearest corner out, and the one before for its
             // crossfade (cells are in hash order: stop past it)
             let lo = (dc - CARPET_CELL).max(0.0);
             let first = sw.iter().rposition(|&w| w <= lo).unwrap_or(0).saturating_sub(1);
-            let keep = self.levels[first..].iter().map(|l| l.density).fold(0.0f32, f32::max);
+            let keep = density[first..].iter().copied().fold(0.0f32, f32::max);
             // (a near cell square by square: half of it is often behind)
             square.clear();
             let (cell, quarter) = (dc < CARPET_NEAR, CARPET_CELL / 4.0);
@@ -2979,7 +2993,7 @@ impl CarpetSet {
                 let mut put = |li: usize, cov: f32| {
                     let cov = cov * out_cov;
                     let l = &self.levels[li];
-                    if h >= l.density || n[li] >= l.cap || cov <= 0.0 {
+                    if h >= density[li] || n[li] >= l.cap || cov <= 0.0 {
                         return;
                     }
                     let at = data[li].len();
