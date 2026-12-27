@@ -92,7 +92,7 @@ pub struct MaterialUniform {
     ///     L_ClearCoatRoughness, w L_Roughness
     /// [8..11] per layer: x reflectance mode, y L_Reflectance,
     ///     z Modulation_<L>Roughness, w: [8] the part (0 body, 1 rim,
-    ///     2 tyre), [9] a tyre's sheen (its share of the coat, t_coat),
+    ///     2 tyre), [9] a tyre's sheen (its share of the coat, t_splat),
     ///     [10] the base's metalness map is bound in Dirt_Map's place
     ///   On a tyre [4] and [7] are the car's shadow box (contact.rs): 1 /
     ///   width, 1 / length, z, 2 / height; the sun's and the ambient light's
@@ -1484,14 +1484,16 @@ impl Materials {
             let rough_layer_i = [layer_rough_map(m, "Red"), layer_rough_map(m, "Green"),
                                  layer_rough_map(m, "Blue")];
             let gao_i = m.slot(&["GlobalAo_AmbientOcclusionMap"]);
-            // a tyre's coat is its sheen (Sheen_Texture: r how much, g how rough)
+            // a tyre's coat goes over to its sheen (Sheen_Texture: r how
+            // much, g how rough) by the car's share, contact.rs TyreLook;
+            // the map stands in the splat's place (a tyre's is a constant)
             let sheen = if sh_l == "vehicletyre" && m.param(&["Sheen_UseTexture"], 0.0) > 0.5 && m.slot(&["Sheen_Texture"]).is_some() {
                 m.param(&["Sheen_Intensity"], 0.0).clamp(0.0, 1.0) * m.param(&["Sheen_Maximum"], 0.0)
             } else { 0.0 };
             // frosted lamp glass (Refraction_Roughness): what is behind it, blurred
             let frosted = sh_l == "vehicleglass" && m.param(&["Refraction_Roughness"], 0.0) > 0.0;
             let frost_map = frosted && m.param(&["Refraction_HasOpacityMap"], 0.0) > 0.5 && m.slot(&["Refraction_OpacityMap"]).is_some();
-            let coat_map_i = if frost_map { m.slot(&["Refraction_OpacityMap"]) } else if sheen > 0.0 { m.slot(&["Sheen_Texture"]) } else { m.slot(&["Base_ClearCoatMap"]) };
+            let coat_map_i = if frost_map { m.slot(&["Refraction_OpacityMap"]) } else { m.slot(&["Base_ClearCoatMap"]) };
             let opacity_i = m.slot(&["Base_OpacityMap", "OpacityMap", "txOpacity"]);
             let detail_i = m.slot(&["txDetail", "Detail_BaseColorMap", "DetailMap"]);
             // Tracks prefer a roughness map over AO: asphalt without it is clay.
@@ -1948,7 +1950,10 @@ impl Materials {
             // fallback only. A 1x1 texture of the weights keeps the shader's
             // splat path unchanged.
             let splat_const = paint_splat_constant(m, splat_i.is_some() || extra_i.is_some());
+            let sheen_map = if sheen > 0.0 { m.slot(&["Sheen_Texture"]).and_then(|i| upload_view(device, queue, car, i, false)) } else { None };
+            let sheen = if sheen_map.is_some() { sheen } else { 0.0 };
             let splat = match splat_const {
+                Some(_) if sheen_map.is_some() => sheen_map.unwrap(),
                 Some(w) => solid_view(device, queue, w),
                 None => extra_i
                     .and_then(|i| upload_view(device, queue, car, i, extra_srgb))

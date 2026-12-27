@@ -136,6 +136,38 @@ pub fn read_actor(d: &[u8]) -> Decals {
     out
 }
 
+/// How the actor has its car's tyres look (f103 car -> f21): the shared tyre
+/// material's values the game sets when it dresses the car.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TyreLook {
+    /// 1 GlobalAo_AmbientOcclusion: the wheel arch's shade (an F1 car's 0.2)
+    pub shade: f32,
+    /// 11 .. 14 Base_Roughness, Base_Reflectance, Base_ClearCoat,
+    /// Base_ClearCoatRoughness; 0: as the material has them
+    pub base: [f32; 4],
+    /// 15 Sheen_Maximum: 0 on road cars, 0.2 .. 0.6 on slicks
+    pub sheen: f32,
+}
+
+pub fn read_tyres(d: &[u8]) -> Option<TyreLook> {
+    let mut out = None;
+    fields(d, 0, d.len(), |f, v| {
+        let (103, Some((a, b))) = (f, v.range()) else { return };
+        fields(d, a, b, |f, v| {
+            let (21, Some((a, b))) = (f, v.range()) else { return };
+            let mut t = TyreLook::default();
+            fields(d, a, b, |f, v| match f {
+                1 => t.shade = v.f32(),
+                11..=14 => t.base[f as usize - 11] = v.f32(),
+                15 => t.sheen = v.f32(),
+                _ => {}
+            });
+            out = Some(t);
+        });
+    });
+    out
+}
+
 /// One flat quad, `FLOATS` layout identical to the loader's separate arrays:
 /// positions, normals, uvs, tangents, indices.
 pub struct Quad {

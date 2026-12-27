@@ -2307,14 +2307,15 @@ fn shade(in: VsOut) -> vec4<f32> {
         clearcoat = mat.uber[0].y;
         cc_rough = mat.uber[0].z;
         n_cc = normalize(in.normal);
-        if (mat.uber[9].w > 0.0) {
+        if (mat.maps.w > 0.5) {
+            clearcoat = textureSample(t_coat, samp, in.uv).r;
+        }
+        if (is_tyre() && mat.uber[9].w > 0.0) {
             // a tyre's sheen (03b6b390): the coat and its roughness go over
-            // to the sheen map's; the coat lies on the tread and the lettering
-            let s = textureSample(t_coat, samp, in.uv).rg;
+            // to the sheen map's
+            let s = textureSample(t_splat, samp, in.uv).rg;
             clearcoat = mix(clearcoat, s.r, mat.uber[9].w);
             cc_rough = mix(cc_rough, s.g, mat.uber[9].w);
-        } else if (mat.maps.w > 0.5) {
-            clearcoat = textureSample(t_coat, samp, in.uv).r;
         }
     }
 
@@ -2339,6 +2340,11 @@ fn shade(in: VsOut) -> vec4<f32> {
     // A disabled layer is flagged with w < 0 and folded back into the base.
     if (mat.layer_metal.w > 0.5) {
         var sm = textureSample(t_splat, samp, in.uv).rgb;
+        if (is_tyre()) {
+            // (its layer lies everywhere: Splatmap_Constant 1; the slot has
+            // the sheen)
+            sm = vec3<f32>(1.0, 0.0, 0.0);
+        }
         // Splatmap_Tighten: weights under the threshold drop to 0 (SPEC 2.6)
         let tight = mat.layer_pbr[3].x;
         if (tight >= 0.0) {

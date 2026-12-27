@@ -8302,11 +8302,23 @@ fn add_contact_decals(
     materials: &mut Vec<MaterialEntry>,
     blob: &mut Vec<u8>,
 ) {
+    let Some(a) = vfs.list("", "actor").into_iter().next() else { return };
+    let actor = vfs.read(&a);
+    if let Some(t) = crate::contact::read_tyres(&actor) {
+        for m in materials.iter_mut().filter(|m| m.shader.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("VehicleTyre"))) {
+            m.params.insert("GlobalAo_AmbientOcclusion".into(), t.shade);
+            m.params.insert("Sheen_Maximum".into(), t.sheen);
+            for (n, v) in ["Base_Roughness", "Base_Reflectance", "Base_ClearCoat", "Base_ClearCoatRoughness"].iter().zip(t.base) {
+                if v != 0.0 {
+                    m.params.insert(n.to_string(), v);
+                }
+            }
+        }
+    }
     if crate::envc::var("EVOVIEW_NO_CONTACT").is_ok() {
         return;
     }
-    let Some(a) = vfs.list("", "actor").into_iter().next() else { return };
-    let decals = crate::contact::read_actor(&vfs.read(&a));
+    let decals = crate::contact::read_actor(&actor);
     if decals.body.is_none() && decals.front.is_none() && decals.rear.is_none() {
         return;
     }
