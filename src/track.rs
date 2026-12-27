@@ -3794,27 +3794,7 @@ impl TrackRender {
             let mut dmask = |l: &str| if use_masks && pv(&format!("{l}_HasDetailMaskMap"), 0.0) > 0.5 {
                 get(m.slot(&[&format!("{l}_DetailMaskMap")]), false)
             } else { None };
-            let (mut red_m, mut green_m, mut blue_m) = (dmask("Red"), dmask("Green"), dmask("Blue"));
-            // A layer's occlusion map rides in its detail mask's slot; with
-            // masks there its mean stands in (there is no room for another
-            // texture: 32 is what a card must offer)
-            if u.layer_ns[3] > 0.5 {
-                for (k, (l, slot)) in ["Red", "Green", "Blue"].iter().zip([&mut red_m, &mut green_m, &mut blue_m]).enumerate() {
-                    if pv(&format!("{l}_HasAmbientOcclusionMap"), 0.0) < 0.5 || pv(&format!("{l}_Enable"), 0.0) < 0.5 {
-                        continue;
-                    }
-                    let Some(i) = m.slot(&[&format!("{l}_AmbientOcclusionMap")]) else { continue };
-                    let c = if pv(&format!("Modulation_{l}AmbientOcclusion"), 0.0) > 0.5 { pv(&format!("{l}_AmbientOcclusion"), 0.0).max(0.0) } else { 1.0 };
-                    if use_masks {
-                        if let Some(r) = *rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
-                            u.layer_ao[k] = (r * c).min(1.0);
-                        }
-                    } else if let Some(t) = get(Some(i), false) {
-                        *slot = Some(t);
-                        u.layer_ao[k] = -c;
-                    }
-                }
-            }
+            let (red_m, green_m, blue_m) = (dmask("Red"), dmask("Green"), dmask("Blue"));
             u.dmask[0] = if use_masks && crate::envc::var("EVOVIEW_DETAIL_MASKS").map_or(true, |v| v != "0") { 1.0 } else { 0.0 };
             // Base_CustomPbrUV: the AO map on a UV set of its own, the second
             // (155 of the tracks' buildings and garages bake it there).
@@ -3822,6 +3802,25 @@ impl TrackRender {
             // ⚠ Only at scale 1, as all but a handful are.
             let ao_mode = if ao_mode == 1.0 && m.param(&["Base_CustomPbrUV"], 0.0) > 0.5
                 && (m.param(&["Base_UVchannelPbr"], 0.0) - 1.0).abs() < 0.5 { 3.0 } else { ao_mode };
+            // A layer's occlusion map rides in the slot of its detail mask;
+            // where something is there its mean stands in (there is no room
+            // for another texture: 32 is what a card must offer)
+            let mut layer_m = [red_m, green_m, blue_m];
+            for (k, (l, slot)) in ["Red", "Green", "Blue"].iter().zip(&mut layer_m).enumerate().filter(|_| u.layer_ns[3] > 0.5) {
+                if pv(&format!("{l}_HasAmbientOcclusionMap"), 0.0) < 0.5 || pv(&format!("{l}_Enable"), 0.0) < 0.5 {
+                    continue;
+                }
+                let Some(i) = m.slot(&[&format!("{l}_AmbientOcclusionMap")]) else { continue };
+                let c = if pv(&format!("Modulation_{l}AmbientOcclusion"), 0.0) > 0.5 { pv(&format!("{l}_AmbientOcclusion"), 0.0).max(0.0) } else { 1.0 };
+                let map = if use_masks || slot.is_some() { None } else { get(Some(i), false) };
+                if map.is_some() {
+                    *slot = map;
+                    u.layer_ao[k] = -c;
+                } else if let Some(r) = *rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
+                    u.layer_ao[k] = (r * c).min(1.0);
+                }
+            }
+            let [red_m, green_m, blue_m] = layer_m;
             u.ao = [ao_k, if ao_view.is_some() { ao_mode } else { 0.0 }, u.ao[2], u.ao[3]];
             // textures; a missing map clears its flag so the shader never
             // samples a placeholder as if it were data
@@ -5067,12 +5066,6 @@ impl TrackRender {
         }
     }
 
-    /// The open sky's harmonics x 1.75, as the frame last had them
-    /// (skyamb::rows).
-    pub fn sky_rows(&self) -> Option<[[f32; 4]; 4]> {
-        self.last_frame.get().map(|u| u.amb)
-    }
-
     /// The sun's light (lux / 20000) and the open sky's radiance straight up:
     /// what the game's smoke is lit by (fx.wgsl game_smoke).
     pub fn smoke_light(&self) -> [glam::Vec3; 2] {
@@ -5098,6 +5091,12 @@ impl TrackRender {
         let amb = glam::Vec3::new(r[0], r[1], r[2]) * (0.886_227 / PI);
         let ground = (sun * d.y.max(0.0) / PI + amb) * 0.1 * 0.5;
         sun * (0.5 / PI) + amb + ground
+    }
+
+    /// The open sky's harmonics x 1.75, as the frame last had them
+    /// (skyamb::rows).
+    pub fn sky_rows(&self) -> Option<[[f32; 4]; 4]> {
+        self.last_frame.get().map(|u| u.amb)
     }
 
     /// The grass materials' distance fade (track.wgsl shade, frame.misc.zw):

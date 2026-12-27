@@ -3017,10 +3017,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let ka = 2.0404 * s.albedo - 0.3324;
         let kb = -4.7951 * s.albedo + 0.6417;
         let kc = 2.7552 * s.albedo + 0.6903;
-        // (the Uber family and the roads take the occlusion as it is: what
-        // lies between the stones of a road is dark; bit 10)
-        let mb = select(max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao), vec3<f32>(s.ao),
-                        !AC1_TRACK && (u32(mat.extra.w + 0.5) & 1024u) != 0u);
+        let mb = max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao);
         // shadowed ground loses a little of its sky too (IblDiffuseShadowFloor)
         // the game's frameData: envIblDiffuseShadowFloor 1, Specular 0.75
         let diff_shadow = select(mix(0.9, 1.0, shadow), 1.0, game_l);
