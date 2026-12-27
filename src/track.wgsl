@@ -7,7 +7,7 @@
 //     and divided by pi. That is the term that makes the ground under trees
 //     and grandstands go dark and the open grass glow.
 //   * terrain is a splat of Base + Red/Green/Blue layers, each with its own
-//     tile scale (4 orders of magnitude apart), world-aligned triplanar for
+//     tile scale (4 orders of magnitude apart), laid by the world for
 //     some layers, weights from a splat texture, the vertex colour, or a
 //     constant.
 //   * the vertex colour also carries AO (channel 3, intensity x (a - offset)).
@@ -143,7 +143,9 @@ struct TrackMat {
     red: vec4<f32>,
     green: vec4<f32>,
     blue: vec4<f32>,
-    // per layer: xy uv scale, z triplanar world scale (0 = mesh uv), w uv channel
+    // per layer: xy uv scale, z 0, w uv channel; laid by the world: x z y the
+    // scales along the world's axes in xyw, z 100 from above, 200 from three
+    // sides (AC1's own: z the scale)
     red_uv: vec4<f32>,
     green_uv: vec4<f32>,
     blue_uv: vec4<f32>,
@@ -1547,6 +1549,72 @@ fn uv_for(channel: f32, in: VsOut) -> vec2<f32> {
     return select(in.uv, in.uv1, channel > 0.5);
 }
 
+/// How much each side counts in a map laid from three sides (UberMaterial
+/// 03935340; its Triplanar_TightenAmount is 1 in every material).
+fn side_weights(n: vec3<f32>) -> vec3<f32> {
+    let a = abs(n) - 0.437;
+    let w = select(a, vec3<f32>(0.0), a < vec3<f32>(0.05));
+    return w / (w.x + w.y + w.z);
+}
+
+/// A map laid by the world as the game does it: UberMaterial and
+/// UberInteriorMaterial from three sides, every other shader from above
+/// (UberBiplanar 0396e720). Read without the frame's mip bias.
+fn world_sample(tex: texture_2d<f32>, cfg: vec4<f32>, p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+    if (cfg.z < 150.0) {
+        return textureSampleBias(tex, s_wrap, p.xz * cfg.xy, 0.0);
+    }
+    let w = side_weights(n);
+    let q = p * cfg.xwy;
+    let s = select(vec3<f32>(1.0), vec3<f32>(-1.0), n < vec3<f32>(0.0));
+    var r = vec4<f32>(0.0);
+    if (w.x > 0.0) { r += textureSampleBias(tex, s_wrap, vec2<f32>(q.z * s.x, q.y), 0.0) * w.x; }
+    if (w.y > 0.0) { r += textureSampleBias(tex, s_wrap, vec2<f32>(q.x * s.y, q.z), 0.0) * w.y; }
+    if (w.z > 0.0) { r += textureSampleBias(tex, s_wrap, vec2<f32>(q.x * -s.z, q.y), 0.0) * w.z; }
+    return r;
+}
+
+/// A layer's normal map value: x y at the layer's scale, z as the map has it
+/// (a map of two channels has none).
+fn lay_n(q: vec4<f32>, k: f32) -> vec3<f32> {
+    let m = q.xyz * 2.0 - 1.0;
+    return normalize(vec3<f32>(m.x * k, -m.y * k, select(m.z, 1.0, q.z < 0.004)));
+}
+
+/// The normal such a layer makes of the surface's `n`, in the world: from
+/// above added to it, from the sides turned onto it, each by its own axes.
+fn world_normal(tex: texture_2d<f32>, k: f32, cfg: vec4<f32>, p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    if (cfg.z < 150.0) {
+        let d = lay_n(textureSampleBias(tex, s_wrap, p.xz * cfg.xy, 0.0), k);
+        return normalize(vec3<f32>(n.x + d.x, n.y, n.z + d.y));
+    }
+    let w = side_weights(n);
+    let q = p * cfg.xwy;
+    let s = select(vec3<f32>(1.0), vec3<f32>(-1.0), n < vec3<f32>(0.0));
+    let c = abs(n) + 1.0;
+    var r = vec3<f32>(0.0);
+    if (w.x > 0.0) {
+        let d = lay_n(textureSampleBias(tex, s_wrap, vec2<f32>(q.z * s.x, q.y), 0.0), k);
+        let a = d.x * s.x;
+        let e = d.z - (d.y * n.y + a * n.z) / c.x;
+        r += w.x * vec3<f32>(s.x * (e * c.x - d.z), d.y + e * n.y, a + e * n.z);
+    }
+    if (w.y > 0.0) {
+        let d = lay_n(textureSampleBias(tex, s_wrap, vec2<f32>(q.x * s.y, q.z), 0.0), k);
+        let a = d.x * s.y;
+        let e = d.z - (d.y * n.z + a * n.x) / c.y;
+        r += w.y * vec3<f32>(a + e * n.x, s.y * (e * c.y - d.z), d.y + e * n.z);
+    }
+    if (w.z > 0.0) {
+        let d = lay_n(textureSampleBias(tex, s_wrap, vec2<f32>(q.x * -s.z, q.y), 0.0), k);
+        let a = d.x * s.z;
+        let e = d.z - (d.y * n.y - a * n.x) / c.z;
+        r += w.z * vec3<f32>(e * n.x - a, d.y + e * n.y, s.z * (e * c.z - d.z));
+    }
+    return normalize(r);
+}
+
+/// (AC1 content's own layers)
 fn triplanar(tex: texture_2d<f32>, p: vec3<f32>, n: vec3<f32>, scale: f32) -> vec4<f32> {
     let an = abs(n);
     var w = pow(max(an, vec3<f32>(0.0001)), vec3<f32>(5.0));
@@ -1571,7 +1639,10 @@ fn placed(uv: vec2<f32>, k: i32) -> vec2<f32> {
 
 fn layer_sample(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k: i32) -> vec4<f32> {
     if (cfg.z > 0.0) {
-        return triplanar(tex, in.world, n, cfg.z);
+        if (cfg.z < 50.0) {
+            return triplanar(tex, in.world, n, cfg.z);
+        }
+        return world_sample(tex, cfg, in.world, n);
     }
     let s = select(vec2<f32>(1.0), cfg.xy, abs(cfg.x) > 1e-5);
     return textureSample(tex, s_wrap, placed(uv_for(cfg.w, in) * s, k));
@@ -1580,10 +1651,32 @@ fn layer_sample(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k
 /// A layer's normal map: like its colour, or by its own scale and channel.
 fn layer_normal(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k: i32) -> vec3<f32> {
     let c = mat.normal_uv[k];
+    var q: vec4<f32>;
     if (c.w > 0.5 && cfg.z <= 0.0) {
-        return unpack_normal(textureSample(tex, s_wrap, uv_for(c.z, in) * c.xy));
+        q = textureSample(tex, s_wrap, uv_for(c.z, in) * c.xy);
+    } else if (mat.layer_ns.w > 0.5 && cfg.z > 0.0) {
+        // (in the frame `lit` lays a normal out in)
+        let tp = in.tangent.xyz - n * dot(n, in.tangent.xyz);
+        if (dot(tp, tp) <= 1e-10) {
+            return vec3<f32>(0.0, 0.0, 1.0);
+        }
+        let t = normalize(tp);
+        let b = cross(t, n) * select(-1.0, 1.0, in.tangent.w >= 0.0) * BT_GAME;
+        return world_normal(tex, mat.layer_ns[k - 1], cfg, in.world, n) * mat3x3<f32>(t, b, n);
+    } else {
+        q = layer_sample(tex, cfg, in, n, k);
     }
-    return unpack_normal(layer_sample(tex, cfg, in, n, k));
+    if (mat.layer_ns.w < 0.5) {
+        return unpack_normal(q);
+    }
+    // the layer's own strength; z as the map has it, or rebuilt after the
+    // strength where the material says it is packed (<Layer>_PackedNormal)
+    let m = q.xyz * 2.0 - 1.0;
+    let xy = m.xy * mat.layer_ns[k - 1];
+    if ((u32(mat.layer_ns.w + 0.5) & (1u << u32(k))) != 0u) {
+        return normalize(vec3<f32>(xy, sqrt(max(1.0 - dot(xy, xy), 1e-4))));
+    }
+    return normalize(vec3<f32>(xy, select(m.z, sqrt(max(1.0 - dot(m.xy, m.xy), 1e-4)), q.z < 0.004)));
 }
 
 fn unpack_normal(s: vec4<f32>) -> vec3<f32> {
@@ -1748,21 +1841,6 @@ fn tangents(in: VsOut, n: vec3<f32>) -> mat3x3<f32> {
 fn map_normal(xy: vec2<f32>, k: f32) -> vec3<f32> {
     let p = xy * 2.0 - 1.0;
     return normalize(vec3<f32>(p * k, sqrt(max(1.0 - dot(p, p), 0.0))));
-}
-
-/// A splat layer's normal at its own scale. Laid by the world it leans the
-/// surface along X and Z, whichever way the mesh's own axes run (03ae7910).
-fn layer_lean(m: vec3<f32>, k: i32, cfg: vec4<f32>, in: VsOut, ng: vec3<f32>) -> vec3<f32> {
-    if (mat.layer_ns.w < 0.5) {
-        return m;
-    }
-    let d = normalize(vec3<f32>(m.xy * mat.layer_ns[k - 1], max(m.z, 0.02)));
-    if (cfg.z <= 0.0) {
-        return d;
-    }
-    let tb = tangents(in, ng);
-    let w = vec3<f32>(d.x, 0.0, -d.y);
-    return normalize(vec3<f32>(dot(tb[0], w), dot(tb[1], w), 1.0 + dot(ng, w)));
 }
 
 /// A splat layer's occlusion.
@@ -1991,19 +2069,19 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         if (wts.x > 0.003) {
             lr = layer_sample(t_red, mat.red_uv, in, ng, 1).rgb * mat.red.rgb;
             rgh += mat.layer_rough.x * wts.x;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_lean(layer_normal(t_red_n, mat.red_uv, in, ng, 1), 1, mat.red_uv, in, ng), (nmask & 1u) != 0u) * wts.x;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_red_n, mat.red_uv, in, ng, 1), (nmask & 1u) != 0u) * wts.x;
             occ.x = layer_occ(t_red_m, 1, mat.red_uv, in, ng);
         }
         if (wts.y > 0.003) {
             lg = layer_sample(t_green, mat.green_uv, in, ng, 2).rgb * mat.green.rgb;
             rgh += mat.layer_rough.y * wts.y;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_lean(layer_normal(t_green_n, mat.green_uv, in, ng, 2), 2, mat.green_uv, in, ng), (nmask & 2u) != 0u) * wts.y;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_green_n, mat.green_uv, in, ng, 2), (nmask & 2u) != 0u) * wts.y;
             occ.y = layer_occ(t_green_m, 2, mat.green_uv, in, ng);
         }
         if (wts.z > 0.003) {
             lb = layer_sample(t_blue, mat.blue_uv, in, ng, 3).rgb * mat.blue.rgb;
             rgh += mat.layer_rough.z * wts.z;
-            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_lean(layer_normal(t_blue_n, mat.blue_uv, in, ng, 3), 3, mat.blue_uv, in, ng), (nmask & 4u) != 0u) * wts.z;
+            nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_blue_n, mat.blue_uv, in, ng, 3), (nmask & 4u) != 0u) * wts.z;
             occ.z = layer_occ(t_blue_m, 3, mat.blue_uv, in, ng);
         }
         var alb: vec3<f32>;

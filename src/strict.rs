@@ -135,7 +135,6 @@ pub fn describe(id: &str) -> &'static str {
         "TR12" => "track surface with no albedo and no base colour; grey",
         "TR14" => "track surface with no roughness; 0.8",
         "TR15" => "splat layer with no roughness; 0.9",
-        "TR17" => "WorldAlign layer drawn triplanar",
         "TR19" => "Splatmap_UseHeightBlend approximated by a contrast curve",
         "TR20" => "splat material with no weight source; Red layer everywhere",
         "TR22" => "glows only because its file name says emissive",

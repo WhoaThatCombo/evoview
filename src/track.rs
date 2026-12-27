@@ -1919,11 +1919,9 @@ impl TrackMatUniform {
                 [1.0, 1.0, 1.0, 1.0]
             };
             let uv = v2(m, &format!("{name}_UVscale"), [1.0, 1.0]);
-            let trip = p(&format!("{name}_Triplanar"), 0.0) > 0.5
-                || p(&format!("{name}_WorldAlign"), 0.0) > 0.5;
-            if on && p(&format!("{name}_WorldAlign"), 0.0) > 0.5 && p(&format!("{name}_Triplanar"), 0.0) < 0.5 {
-                crate::strict::note("TR17", &m.file, format!("{name}_WorldAlign drawn triplanar"));
-            }
+            // (<Layer>_WorldAlign is the editor's older name of it: the
+            // game's shaders have no such member)
+            let trip = p(&format!("{name}_Triplanar"), 0.0) > 0.5;
             if on && !m.has(&[&format!("{name}_Roughness")]) {
                 crate::strict::note("TR15", &m.file, format!("{name}_Roughness absent (0.9)"));
             }
@@ -1937,7 +1935,15 @@ impl TrackMatUniform {
                 // (as authored, up to 28: the shader clamps the finished
                 // colour. ⚠ Cut at 2.5, Imola's garage floors were black)
                 [c[0], c[1], c[2], if on { 1.0 } else { 0.0 }],
-                [uv[0], uv[1], ts, ch],
+                if trip && !ac1 {
+                    // (track.wgsl world_sample; the game adds the 0.01)
+                    let s = m.colors.get(&format!("{name}_TriplanarScale"));
+                    let s = |i: usize| s.and_then(|s| s.get(i)).copied().unwrap_or(0.0) + 0.01;
+                    let sides = shader == "ubermaterial" || shader == "uberinteriormaterial";
+                    [s(0), s(2), if sides { 200.0 } else { 100.0 }, s(1)]
+                } else {
+                    [uv[0], uv[1], ts, ch]
+                },
                 // (vehicle: -1 = the layer leaves the roughness)
                 if vehicle && !ovr("Roughness") { -1.0 } else { p(&format!("{name}_Roughness"), 0.9).clamp(0.05, 1.0) },
             )
@@ -1989,7 +1995,9 @@ impl TrackMatUniform {
         if s.red_n.is_some() { nmask |= 1; }
         if s.green_n.is_some() { nmask |= 2; }
         if s.blue_n.is_some() { nmask |= 4; }
-        let contrast = if p("Splatmap_UseHeightBlend", 0.0) > 0.5 { 1.6 } else { 1.0 };
+        // (these four read no height map at all, whatever their materials say)
+        let flat = matches!(shader.as_str(), "ubermaterial" | "uberbiplanarmaterial" | "uberbiplanarccmaterial" | "staticroad");
+        let contrast = if p("Splatmap_UseHeightBlend", 0.0) > 0.5 && !flat { 1.6 } else { 1.0 };
         if contrast > 1.0 {
             w("TR19", "height blend approximated".into());
         }
@@ -2177,7 +2185,8 @@ impl TrackMatUniform {
                 u.layer_ns[k] = p(&format!("{l}_NormalScale"), 0.0).clamp(-8.0, 8.0);
                 u.layer_ao[k] = p(&format!("{l}_AmbientOcclusion"), 1.0).clamp(0.0, 1.0);
             }
-            u.layer_ns[3] = 1.0;
+            // 1, and a bit for each layer whose map has its z rebuilt
+            u.layer_ns[3] = l.iter().enumerate().fold(1.0, |b, (k, l)| b + if on(&format!("{l}_PackedNormal")) { (2 << k) as f32 } else { 0.0 });
             u.layer_ao[3] = if on("Splatmap_MultiplyAmbientOcclusion") { 1.0 } else { 0.0 };
             if on("Detail_Enable") {
                 u.layer_dt[0] = if on("Detail_Normal") { p("Detail_NormalStrenght", 0.0).clamp(-4.0, 4.0) } else { 0.0 };
@@ -5691,6 +5700,26 @@ mod tests {
         assert_eq!(u("Subsurface", &[("MicroShadows", 0.9), ("Base_MicroShadows", 0.225)]), [0.9; 4]);
         assert_eq!(u("UberMaterial", &[("MicroShadows", 0.5), ("Base_MicroShadows", 0.225), ("Green_MicroShadows", 1.0)]),
                    [0.225, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn layers_laid_by_the_world() {
+        let s = Slots { red: Some(0), ..Default::default() };
+        let u = |sh: &str, ps: &[(&str, f32)]| {
+            let mut p = vec![("Red_Enable", 1.0), ("Red_UVchannel", 2.0), ("Splatmap_UseHeightBlend", 1.0)];
+            p.extend_from_slice(ps);
+            TrackMatUniform::from_entry(&mat(sh, &p, &[("Red_TriplanarScale", &[0.3, 0.0, 0.2]), ("Red_UVscale", &[4.0, 5.0])]), &s, false).0
+        };
+        let near = |a: [f32; 4], b: [f32; 4]| assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5), "{a:?} {b:?}");
+        // from above by x and z, from three sides on walls; 0.01 on every scale
+        near(u("UberBiplanarMaterial", &[("Red_Triplanar", 1.0)]).red_uv, [0.31, 0.21, 100.0, 0.01]);
+        near(u("UberMaterial", &[("Red_Triplanar", 1.0)]).red_uv, [0.31, 0.21, 200.0, 0.01]);
+        // the editor's older switch does nothing; AC1's own layers as before
+        near(u("UberMaterial", &[("Red_WorldAlign", 1.0)]).red_uv, [4.0, 5.0, 0.0, 2.0]);
+        near(u("UberMaterial", &[("Red_Triplanar", 1.0), ("ac1", 1.0)]).red_uv, [4.0, 5.0, 0.3, 2.0]);
+        // which maps have their z rebuilt; no blend by height in this shader
+        let u = u("UberMaterial", &[("Red_PackedNormal", 1.0), ("Blue_PackedNormal", 1.0)]);
+        assert_eq!((u.layer_ns[3], u.splat[3]), (1.0 + 2.0 + 8.0, 1.0));
     }
 
     #[test]
