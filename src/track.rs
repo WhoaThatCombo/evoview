@@ -1429,12 +1429,13 @@ pub const CMAP_SPAN: f32 = 8192.0;
 pub const LAMP_CELL: f32 = 24.0;
 /// cells across at most
 const LAMP_CELLS: u32 = 1024;
-/// lamps the shader walks in a cell (track.wgsl lamp_light)
+/// lamps the shader walks in a cell (track.wgsl local_light)
 const LAMP_CELL_MAX: usize = 64;
 
 pub struct LampGrid {
     pub lamps: Vec<[f32; 16]>,
-    /// per cell: [start, count] into `index`
+    /// per cell: [start, count] into `index`, the count's upper half how many
+    /// of them, the first, are lit by day
     pub cells: Vec<[u32; 2]>,
     pub index: Vec<u32>,
     pub rect: [f32; 4],
@@ -1488,7 +1489,11 @@ pub fn lamp_grid(lights: &[TrackLight]) -> Option<LampGrid> {
             l.sort_by(|a, b| w(*b).total_cmp(&w(*a)));
             l.truncate(LAMP_CELL_MAX);
         }
-        cells.push([index.len() as u32, l.len() as u32]);
+        // those that shine by day too come first: by day the shader walks no
+        // others (all of them, each found dark, cost Imola's start 1 ms)
+        l.sort_by_key(|i| !lights[*i as usize].always_on);
+        let day = l.iter().filter(|i| lights[**i as usize].always_on).count() as u32;
+        cells.push([index.len() as u32, l.len() as u32 | day << 16]);
         index.extend_from_slice(l);
     }
     if index.is_empty() {
@@ -4053,7 +4058,9 @@ impl TrackRender {
                     match blend { Blend::Opaque => "opaque", Blend::Cutout => "cutout", Blend::Alpha => "alpha", _ => "glass" },
                     m.shader.as_deref().unwrap_or("?"));
             }
-            let whole = blend == Blend::Opaque && u.surf[3] <= 0.0 && u.flags[3] <= 0.5;
+            // (nor anything the pipelines without discards leave out: LEAN)
+            let whole = blend == Blend::Opaque && u.surf[3] <= 0.0 && u.flags[3] <= 0.5
+                && u.room[3] <= 0.5 && u.base_tri[0] <= 0.0 && u.layer_glow.iter().all(|g| g[3] <= 0.5);
             let face = match (u.extra[3] + 0.5) as u32 & 48 {
                 0 => 0,
                 16 => 1,
@@ -4133,8 +4140,9 @@ impl TrackRender {
         // where the material writes them; None for the other views' passes
         // NO_DISCARD (track.wgsl): shade() without its discards, for a pass
         // whose depth was laid down by its own depth pass
-        let no_discard: HashMap<String, f64> = [("NO_DISCARD".to_string(), 1.0)].into_iter().collect();
-        let no_consts: HashMap<String, f64> = HashMap::new();
+        // LEAN: without what no cutout and few opaque materials have
+        let consts = |k: &[&str]| -> HashMap<String, f64> { k.iter().map(|k| (k.to_string(), 1.0)).collect() };
+        let (no_discard, lean, no_consts) = (consts(&["NO_DISCARD", "LEAN"]), consts(&["LEAN"]), consts(&[]));
         let make_ep = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>, cmp: wgpu::CompareFunction, nd: bool, vs: &str, cull: Option<wgpu::Face>| {
             let mut targets = vec![Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })];
             // blended: covers the reflection change behind by its alpha
@@ -4163,7 +4171,8 @@ impl TrackRender {
                     module: &shader,
                     entry_point: entry,
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: if nd { &no_discard } else { &no_consts },
+                        // (the cutouts': the main ones, at depth Equal, the plants')
+                        constants: if nd { &no_discard } else if a2c || cmp == wgpu::CompareFunction::Equal || cull.is_some() { &lean } else { &no_consts },
                         ..Default::default()
                     },
                     targets: &targets,

@@ -1431,84 +1431,64 @@ fn lamp_falloff(d2: f32, rad: f32, e: f32) -> f32 {
     return win * win / max(d2, 1e-4);
 }
 
-/// The cars' lamps (track.rs Beam): head, tail and rain lights of
-/// CarShadingGlobalSetting's strength and cone. Diffuse only, no shadows.
-fn beam_light(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
-    // (none lit: by day)
-    if (frame.lod.y < 0.5) {
-        return vec3<f32>(0.0);
-    }
-    var out = vec3<f32>(0.0);
-    for (var i = 0u; i < 14u; i = i + 1u) {
-        let at = frame.beams[i * 4u];
-        let c = frame.beams[i * 4u + 2u];
-        let d = at.xyz - p;
-        let d2 = dot(d, d);
-        if (c.x + c.y + c.z <= 0.0 || d2 > at.w * at.w) {
-            continue;
-        }
-        let l = d * inverseSqrt(max(d2, 1e-4));
-        let nol = max(dot(n, l), 0.0);
-        let e = frame.beams[i * 4u + 3u];
-        // a car's jet (particles.rs jets_light): a flame's colour all round
-        if (e.y > 0.5) {
-            out += c.rgb * nol / (d2 + 0.3);
-            continue;
-        }
-        let dir = frame.beams[i * 4u + 1u];
-        let cone = clamp((dot(-l, dir.xyz) - dir.w) / max(e.x - dir.w, 1e-3), 0.0, 1.0);
-        if (nol * cone > 0.0) {
-            out += c.rgb * cone * cone * nol * lamp_falloff(d2, at.w, c.w);
-        }
-    }
-    return albedo / PI * out;
-}
-
-/// The track's own lamps near `p` (LightData point / spot). Radiance is
+/// The lamps near `p`: the track's own (LightData point / spot, by the cells of
+/// their grid) and the cars' (track.rs Beam: head, tail and rain lights of
+/// CarShadingGlobalSetting's strength and cone, no shadows). Radiance is
 /// colour x intensity / 4 pi: the game's light buffer holds 3.1836 for the
 /// pit garage's intensity-40 lamps and 0.6367 for its intensity-8 ones.
 ///
-/// On a surface as the sun's is (038cea10, 039143a0): its light wrap `wrap`,
-/// its micro shadows (`ao`, `micro`), Burley's diffuse but for the Uber
-/// family and the roads (`lambert`).
-fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: vec3<f32>, r: f32,
-              wrap: f32, ao: f32, micro: f32, lambert: bool) -> vec3<f32> {
-    if (frame.lamps.z <= 0.0 || frame.lamps.y < 0.5) {
-        return vec3<f32>(0.0);
+/// On a surface as the sun's is (038cea10, 039143a0): `k` its light wrap,
+/// 1 / sqrt(1 - occlusion) and strength of its micro shadows, the roughness of
+/// Burley's diffuse (0: the Uber family and the roads, Lambert).
+/// ⚠ One loop for both: the shader is as wide as its widest place, and two of
+/// them cost every pixel of the day 0.2 ms.
+fn local_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: vec3<f32>, r: f32, k: vec4<f32>) -> vec3<f32> {
+    var first = 0u;
+    var own = 0u;
+    if (frame.lamps.z > 0.0 && frame.lamps.y > 0.5) {
+        let cx = i32(floor((p.x - frame.lamp_grid.x) * frame.lamp_grid.z));
+        let cz = i32(floor((p.z - frame.lamp_grid.y) * frame.lamp_grid.z));
+        let nx = i32(frame.lamp_grid.w);
+        if (cx >= 0 && cz >= 0 && cx < nx && cz < i32(frame.lamps.x)) {
+            let cell = lamp_cells[cz * nx + cx];
+            first = cell.x;
+            own = select(cell.y >> 16u, cell.y & 0xffffu, frame.sky[2].w > 0.0);
+        }
     }
-    let cx = i32(floor((p.x - frame.lamp_grid.x) * frame.lamp_grid.z));
-    let cz = i32(floor((p.z - frame.lamp_grid.y) * frame.lamp_grid.z));
-    let nx = i32(frame.lamp_grid.w);
-    if (cx < 0 || cz < 0 || cx >= nx || cz >= i32(frame.lamps.x)) {
-        return vec3<f32>(0.0);
-    }
-    let cell = lamp_cells[cz * nx + cx];
-    let night = frame.sky[2].w;
-    let nov = clamp(dot(n, v), 1e-4, 1.0);
+    // (the cars': none lit by day)
+    let all_of = own + select(0u, 14u, frame.lod.y > 0.5);
     var out = vec3<f32>(0.0);
-    for (var i = 0u; i < min(cell.y, 64u); i = i + 1u) {
-        let L = lamps[lamp_index[cell.x + i]];
-        let on = max(night, L.ext.z);
-        if (on <= 0.0) {
-            continue;
+    for (var i = 0u; i < all_of; i = i + 1u) {
+        var L: Lamp;
+        var on = 1.0;
+        if (i < own) {
+            L = lamps[lamp_index[first + i]];
+            on = max(frame.sky[2].w, L.ext.z) * frame.lamps.z;
+        } else {
+            let b = (i - own) * 4u;
+            // (ext.z: a car's jet, particles.rs jets_light: a flame's colour all round)
+            L = Lamp(frame.beams[b], frame.beams[b + 2u], frame.beams[b + 1u], vec4<f32>(frame.beams[b + 3u].x, 1.0, frame.beams[b + 3u].y, 0.0));
         }
         let d = L.pos.xyz - p;
         let d2 = dot(d, d);
-        let rad = L.pos.w;
-        if (d2 > rad * rad) {
+        if (on * (L.col.x + L.col.y + L.col.z) <= 0.0 || d2 > L.pos.w * L.pos.w) {
             continue;
         }
         let l = d * inverseSqrt(max(d2, 1e-6));
         let raw = dot(n, l);
-        if (raw <= 0.0 && wrap <= 0.0) {
+        if (raw <= 0.0 && k.x <= 0.0) {
             continue;
         }
-        let nol = clamp((max(raw, 1e-4) + wrap) / sqrt(1.0 + wrap), 0.0, 1.0);
-        var att = lamp_falloff(d2, rad, L.col.w);
-        if (L.ext.y > 0.5) {
-            let cd = dot(-l, normalize(L.dir.xyz));
-            let cone = clamp((cd - L.dir.w) / max(L.ext.x - L.dir.w, 1e-4), 0.0, 1.0);
-            att *= cone * cone;
+        let nol = clamp((max(raw, 1e-4) + k.x) / sqrt(1.0 + k.x), 0.0, 1.0);
+        var att: f32;
+        if (i >= own && L.ext.z > 0.5) {
+            att = 1.0 / (d2 + 0.3);
+        } else {
+            att = lamp_falloff(d2, L.pos.w, L.col.w);
+            if (L.ext.y > 0.5) {
+                let cone = clamp((dot(-l, normalize(L.dir.xyz)) - L.dir.w) / max(L.ext.x - L.dir.w, 1e-4), 0.0, 1.0);
+                att *= cone * cone;
+            }
         }
         if (att <= 0.0) {
             continue;
@@ -1518,16 +1498,10 @@ fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: v
         let a2 = max(r * r * r * r, 1e-4);
         let dd = noh * noh * (a2 - 1.0) + 1.0;
         let spec = f0 * a2 / max(PI * dd * dd, 1e-6) * 0.25;
-        var fd = 1.0 / PI;
-        if (!lambert) {
-            let loh = max(dot(l, h), 0.0);
-            let k = (0.5 + 2.0 * loh * loh) * r - 1.0;
-            fd = (fd - 0.1075086 * r) * (1.0 + k * pow(1.0 - nol, 5.0)) * (1.0 + k * pow(1.0 - nov, 5.0));
-        }
-        let ms = mix(1.0, pow(min(nol / max(sqrt(1.0 - ao), 0.001), 1.0), 2.0), micro);
-        out += (albedo * fd + spec) * L.col.rgb * (att * nol * on * ms);
+        let ms = mix(1.0, pow(min(nol * k.y, 1.0), 2.0), k.z);
+        out += (albedo * (1.0 / PI - 0.1075086 * k.w) + spec) * L.col.rgb * (att * nol * on * ms);
     }
-    return out * frame.lamps.z;
+    return out;
 }
 
 // ---------------------------------------------------------- materials ----
@@ -1960,8 +1934,8 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             let t = layer_sample(t_red, mat.red_uv, in, ng, 1);
             lr = t.rgb * mat.red.rgb;
             la.x = t.a * (mat.red.w - 1.0);
-            if (glows.x) { s.room += layer_light(mat.layer_glow[0], lr, layer_sample(t_red_m, mat.red_uv, in, ng, 1).rgb) * wts.x; }
-            if ((op & 1u) != 0u) { la.x *= layer_sample(t_red_m, mat.red_uv, in, ng, 1).r; }
+            if (!LEAN && glows.x) { s.room += layer_light(mat.layer_glow[0], lr, layer_sample(t_red_m, mat.red_uv, in, ng, 1).rgb) * wts.x; }
+            if (!LEAN && (op & 1u) != 0u) { la.x *= layer_sample(t_red_m, mat.red_uv, in, ng, 1).r; }
             rgh += mat.layer_rough.x * wts.x;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_red_n, mat.red_uv, in, ng, 1), (nmask & 1u) != 0u) * wts.x;
         }
@@ -1969,8 +1943,8 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             let t = layer_sample(t_green, mat.green_uv, in, ng, 2);
             lg = t.rgb * mat.green.rgb;
             la.y = t.a * (mat.green.w - 1.0);
-            if (glows.y) { s.room += layer_light(mat.layer_glow[1], lg, layer_sample(t_green_m, mat.green_uv, in, ng, 2).rgb) * wts.y; }
-            if ((op & 2u) != 0u) { la.y *= layer_sample(t_green_m, mat.green_uv, in, ng, 2).r; }
+            if (!LEAN && glows.y) { s.room += layer_light(mat.layer_glow[1], lg, layer_sample(t_green_m, mat.green_uv, in, ng, 2).rgb) * wts.y; }
+            if (!LEAN && (op & 2u) != 0u) { la.y *= layer_sample(t_green_m, mat.green_uv, in, ng, 2).r; }
             rgh += mat.layer_rough.y * wts.y;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_green_n, mat.green_uv, in, ng, 2), (nmask & 2u) != 0u) * wts.y;
         }
@@ -1978,8 +1952,8 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             let t = layer_sample(t_blue, mat.blue_uv, in, ng, 3);
             lb = t.rgb * mat.blue.rgb;
             la.z = t.a * (mat.blue.w - 1.0);
-            if (glows.z) { s.room += layer_light(mat.layer_glow[2], lb, layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).rgb) * wts.z; }
-            if ((op & 4u) != 0u) { la.z *= layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).r; }
+            if (!LEAN && glows.z) { s.room += layer_light(mat.layer_glow[2], lb, layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).rgb) * wts.z; }
+            if (!LEAN && (op & 4u) != 0u) { la.z *= layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).r; }
             rgh += mat.layer_rough.z * wts.z;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_blue_n, mat.blue_uv, in, ng, 3), (nmask & 4u) != 0u) * wts.z;
         }
@@ -2019,7 +1993,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         } else {
             alb = (s.albedo * wbase + lr * wts.x + lg * wts.y + lb * wts.z) / wsum;
         }
-        if (mat.room.w > 0.5) {
+        if (!LEAN && mat.room.w > 0.5) {
             let c = room(in, ng);
             let w = wbase / wsum;
             alb += (c * mat.room_mix.y * w - alb) * mat.room_mix.x;
@@ -2050,7 +2024,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         // a blended material's alpha goes with the colours (lift 034e5ce0:
         // Spa's pit wall panes are dirt, times a layer that is nothing but an
         // alpha of 0.43). ⚠ The layers' own opacity maps are not read
-        if (mat.surf.w <= 0.0 && !vehicle && (mat.base.w < 0.5 || mat.base.w > 2.5)) {
+        if (!LEAN && mat.surf.w <= 0.0 && !vehicle && (mat.base.w < 0.5 || mat.base.w > 2.5)) {
             let f = mix(vec3<f32>(1.0), la, wts);
             s.alpha = select((s.alpha * wbase + dot(la, wts)) / wsum, s.alpha * f.x * f.y * f.z, multiply);
         }
@@ -2075,7 +2049,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         s.n_ts = nts;
     }
 
-    if (mode < 0.5 && mat.room.w > 0.5) {
+    if (!LEAN && mode < 0.5 && mat.room.w > 0.5) {
         let c = room(in, ng);
         s.albedo += (c * mat.room_mix.y - s.albedo) * mat.room_mix.x;
         s.room = c * mat.room_mix.z;
@@ -2119,7 +2093,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
 
 /// One of the base's maps: by its UVs, or laid on by the world.
 fn base_sample(tex: texture_2d<f32>, in: VsOut, ng: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
-    if (mat.base_tri.x > 0.0) {
+    if (!LEAN && mat.base_tri.x > 0.0) {
         return triplanar3(tex, in.world, ng, mat.base_tri.xyz);
     }
     return flip_sample(tex, uv);
@@ -2714,6 +2688,12 @@ fn traffic_lamp(in: VsOut) -> vec3<f32> {
 /// shaded once instead of once per blade layer.
 override NO_DISCARD: bool = false;
 
+/// Without what few materials have, for a shader costs by its widest place,
+/// used or not: rooms behind windows, bases laid by the world, the layers' own
+/// light and opacity. True for the cutouts (four of the game's have any of it)
+/// and the opaque pipelines without discards (track.rs `whole`).
+override LEAN: bool = false;
+
 fn shade(in: VsOut, front: bool) -> vec4<f32> {
     if (in.inst.y > 0.0 && lod_dither(in.clip.xy, in.inst.y)) {
         if (!NO_DISCARD) { discard; }
@@ -3108,8 +3088,8 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
                 color += s.albedo * ni * frame.lamps.w * mb;
             }
         }
-        color += lamp_light(in.world, n, v, s.albedo, f0, r, wrap, s.ao, s.micro, lambert);
-        color += beam_light(in.world, n, s.albedo);
+        color += local_light(in.world, n, v, s.albedo, f0, r,
+                             vec4<f32>(wrap, 1.0 / max(sqrt(1.0 - s.ao), 0.001), s.micro, select(r, 0.0, lambert)));
         // (w: an AC1 texture that glows, 1 at night only, 2 always, + 2 masked; x 4 puts
         // its unit at what the sun makes of the texel by day, at night less:
         // lit windows, not white walls)
