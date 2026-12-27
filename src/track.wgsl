@@ -3024,14 +3024,12 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         if (game_l) {
             // the game samples its sky cube, blurred by the roughness: the
             // sky's own harmonics toward the reflection are its blurriest
-            // level, right at any hour and weather. How much of the sky the
-            // point sees (the game's local probes): its irradiance against
-            // the open sky's; then GlobalIllumination_SpecularOcclusion,
-            // which fades the reflection where the diffuse is near black.
+            // level, right at any hour and weather. The volumes do not dim it
+            // (038cea10), only GlobalIllumination_SpecularOcclusion, where the
+            // diffuse is near black.
             sky_avg = amb_fallback(rd);
-            sky_occ = clamp(2.0 * dot(amb_out, LUM709) / max(dot(amb_fallback(n), LUM709) * -frame.misc.x, 1e-5), 0.1, 1.0);
             let lit = clamp(dot(full * amb, LUM709) * s.ao * 64.0, 0.0, 1.0);
-            sky_occ = sky_occ * (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
+            sky_occ = (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
         }
         // DynamicTrack reads its reflection sharper than its roughness says,
         // blurrier when wet (frameData trackRoughnessMultiplier 0.55 dry, 1.2
