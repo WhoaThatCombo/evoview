@@ -1253,7 +1253,8 @@ fn sun_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
 /// Irradiance from the volumes at `p` for normal `n`, already divided by pi.
 /// Returns -1 in x when there is no atlas or `p` lies outside it.
 /// The local reflection probes at a point (the game's 0392e150): what a box
-/// it lies in puts in place of the ambient light. w 0: in none.
+/// it lies in puts in place of the ambient light, on an interior's materials
+/// (mat.dmask.w bit 21). w 0: in none.
 struct BoxLight {
     diffuse: vec3<f32>,
     spec: vec3<f32>,
@@ -2979,8 +2980,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         var amb = select(irr * frame.misc.x * 1.8, irr * -frame.misc.x, game_l);
         // in a garage or tunnel its probe takes over
         var bx = BoxLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
-        let amb_out = amb;
-        if (game_l) {
+        if (game_l && (u32(mat.dmask.w + 0.5) >> 21u) == 1u) {
             bx = box_probe(in.world, n, reflect(-v, n), r);
             amb = mix(amb, bx.diffuse, bx.w);
         }

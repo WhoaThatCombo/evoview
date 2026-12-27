@@ -1896,6 +1896,11 @@ impl TrackMatUniform {
         }
         // bits 17..20 of w: GlobalIllumination_SpecularOcclusion in 1/15ths
         u.dmask[3] += 131072.0 * (p("GlobalIllumination_SpecularOcclusion", 0.0).clamp(0.0, 1.0) * 15.0).round();
+        // the local reflection probes light the interiors' shaders alone (43
+        // of the game's 305 read them: UberInterior, TerrainNew, a car's)
+        if matches!(shader.as_str(), "uberinteriormaterial" | "terrainnew") {
+            u.dmask[3] += 2097152.0;
+        }
         if !m.has(&["Base_Roughness", "Roughness"]) {
             w("TR14", "no roughness (0.8)".into());
         }
