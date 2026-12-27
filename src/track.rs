@@ -1771,7 +1771,7 @@ impl TrackMatUniform {
         // (often 1). Without one it IS the colour.
         let base_mod = p("Modulation_BaseBaseColor", 0.0) > 0.5
             || p("Base_ModulateBaseColor", 0.0) > 0.5
-            || p("Modulation_BaseColor", 0.0) > 0.5;
+            || !layered && p("Modulation_BaseColor", 0.0) > 0.5;
         if s.base.is_none() && !m.has(&["Base_Basecolor", "Basecolor", "ksBaseColor"]) {
             w("TR12", "no albedo, no base colour".into());
         }
@@ -1800,6 +1800,10 @@ impl TrackMatUniform {
             // (Fence and foliage of other shaders: see above)
             if p("Modulation_BaseColor", 0.0) > 0.5 { m.color(&["Basecolor"], [1.0; 4]) } else { [1.0; 4] }
         } else if kind == 3.0 && s.base.is_some() && p("ac1", 0.0) < 0.5 {
+        // (⚠ the layered shaders read the Base_ names alone: under the plain
+        // Modulation_BaseColor beside them the soil along Brands Hatch's road
+        // was multiplied by a black nobody uses)
+        let layered = (uber_family(&shader) || shader == "fence") && m.slot(&["Base_BaseColorMap"]).is_some();
             [1.0, 1.0, 1.0, 1.0]
         } else {
             // (AC1's trees and tufts keep theirs, how strongly AC1 lights
@@ -2117,7 +2121,7 @@ impl TrackMatUniform {
         // A roughness map is the roughness; the constant scales it only under
         // its Modulation flag (SPEC_uber 4). ⚠ AC1's keep evoview's 1.25.
         u.emit_uv[3] = if ac1 { u.surf[0] * 1.25 }
-            else if p("Modulation_BaseRoughness", 0.0) > 0.5 || p("Modulation_Roughness", 0.0) > 0.5 { u.surf[0] }
+            else if p("Modulation_BaseRoughness", 0.0) > 0.5 || !layered && p("Modulation_Roughness", 0.0) > 0.5 { u.surf[0] }
             else { 1.0 };
         if let Some(g) = m.colors.get("ac1Glow") {
             u.emissive = [g[0], g[1], g[2], g[3]];
@@ -3761,6 +3765,13 @@ impl TrackRender {
                 .map_or(false, |t| t.name.to_lowercase().starts_with("track_base_albedo"));
             // grass-card treatment (cutout, pigment tint, distance fade) is for
             // the Grass / Subsurface card shaders only: Spa's ground
+                // (nor an older shader's in its place: the layered ones read
+                // the Base_ names alone - Imola's tower had a photograph of
+                // the paddock in its windows)
+                let sh = m.shader.as_deref().unwrap_or("").to_lowercase();
+                if (uber_family(&sh) || sh == "fence") && off("Base_HasBaseColorMap") && !m.params.contains_key("ac1") {
+                    slots.base = None;
+                }
             // (grass.material, UberBiplanar) is also placed by an instanced
             // grass-named mesh, and as a card it was alpha-tested into holes
             // that showed the sky
