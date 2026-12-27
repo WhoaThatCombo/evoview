@@ -946,12 +946,12 @@ fn cloud_uv(d: vec3<f32>) -> vec2<f32> {
 }
 
 /// The game's clouds over the sky `c` along `d` (its sky shader 042c87b0): `out` is
-/// what the air lets through.
-fn clouded(c: vec3<f32>, d: vec3<f32>, out: f32) -> vec3<f32> {
+/// what the air lets through, `lod` which of the map's sizes.
+fn clouded(c: vec3<f32>, d: vec3<f32>, out: f32, lod: f32) -> vec3<f32> {
     if (d.y <= 0.0) {
         return c;
     }
-    let cl = textureSampleLevel(t_clouds, s_clamp, cloud_uv(d), 0.0);
+    let cl = textureSampleLevel(t_clouds, s_clamp, cloud_uv(d), lod);
     return mix(c, cl.rgb * frame.atm2.y + 0.15 * out * c, cl.a);
 }
 
@@ -2761,7 +2761,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     }
     // GSAA on the final normal, wetness included (Gsaa_Variance 0.5 and
     // Threshold 1 by default): wet and glossy tarmac stops sparkling
-    s.rough = gsaa_rough(s.rough, sq_deriv(n) * 0.5, 1.0);
+    // (the roads: by the bare surface, DynamicTrack 036c4720; their grain
+    // glitters toward a low sun)
+    s.rough = gsaa_rough(s.rough, select(sq_deriv(n) * 0.5, sq_deriv(ng), mat.splat.x > 8.5), 1.0);
     let ks = spec_aa(sq_deriv(ng));
     let ks_ibl = clamp(ks + 0.75, 0.0, 1.0);
 
@@ -2821,7 +2823,11 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let ms = mix(1.0, pow(clamp(nol / max(sqrt(1.0 - s.ao), 0.001), 0.0, 1.0), 2.0), s.micro);
         // ac1: ksDiffuse is the sun's share and ksAmbient the sky's
         let share = select(vec2<f32>(1.0), mat.sss.zw, ac1_toned());
-        color = (s.albedo * share.x * fd + d_ggx * vis * f * s.spec * ks) * nol * sun_e * shadow * ms;
+        // a mirror direction that dips into the surface sends no sun back
+        // (1.3, squared, as on the sky's reflection; the game's own light only)
+        let dip = clamp(dot(reflect(-v, n), ng) * 1.3 + 1.0, 0.0, 1.0);
+        let sun_hor = select(1.0, dip * dip, frame.misc.x < 0.0 && mat.gi.w < 0.5);
+        color = (s.albedo * share.x * fd + d_ggx * vis * f * s.spec * ks * sun_hor) * nol * sun_e * shadow * ms;
         // Grass subsurface (lift 0350dcb0): the sun through the blades, a
         // lobe exp(power (v.-l - 1)) round the sun seen through them, half
         // of it, over pi, in the sun's shadow
@@ -2912,19 +2918,20 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // blurrier when wet (frameData trackRoughnessMultiplier 0.55 dry, 1.2
         // in the rain, 1.85 at DAMP; lift 036c4720)
         let re = r * select(1.0, frame.wx[3].w, mat.splat.x > 8.5);
-        let rk = clamp(re * 1.2, 0.0, 1.0);
+        // The game's sky cube is black below the horizon, so a blurred
+        // reflection near it is half dark: how much of the blur lies above,
+        // and how far it has gone to the harmonics, fitted to GGX over a cube
+        // out of the game (to 7 %; without it a wet road was 40 % too bright)
+        let rk = select(clamp(re * 1.2, 0.0, 1.0), clamp(re * 1.35 - 0.2, 0.0, 1.0), game_l);
         var env_c = sky_avg;
         if (rk < 0.98) {
+            let above = select(1.0, clamp(0.5 + rr.y / (4.0 * re * re + 1e-4), 0.0, 1.0), game_l);
             var sky_d = sky_radiance(rd);
-            let no_cl = smoothstep(0.1, 0.35, re) * (1.0 - frame.atm2.w);
-            if (frame.wx[1].y > 0.5 && no_cl < 1.0) {
-                // glass, wet and polished surfaces mirror the clouds too
-                // (sharp here: a cloud is a few degrees wide, gone in the
-                // reflection of anything rougher than polished - a closed deck
-                // is not)
-                sky_d = mix(clouded(sky_d, rd, 0.8), sky_d, no_cl);
+            if (frame.wx[1].y > 0.5) {
+                // (the lobe is some 2 r^2 wide, a texel 1/300 to 1/500)
+                sky_d = clouded(sky_d, rd, 0.8, max(log2(700.0 * re * re), 0.0));
             }
-            env_c = mix(sky_d, sky_avg, rk);
+            env_c = mix(sky_d * above, sky_avg, rk);
         }
         // ⚠ Metal seen from above mirrors the ground, which is not in the sky:
         // about what the sun and sky there make of a grey one (0.18). The

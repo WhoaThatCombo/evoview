@@ -3305,6 +3305,7 @@ impl TrackRender {
             label: Some("track clamp"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let pig_view = env

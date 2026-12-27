@@ -359,6 +359,18 @@ fn cs_fade(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(out_sky, t, mix(textureLoad(t_a, t, 0), textureLoad(t_b, t, 0), c.tile.z));
 }
 
+/// The map in use at half its size, for what mirrors it blurred: a cloud's
+/// light counts by how much sky it hides.
+@compute @workgroup_size(8, 8, 1)
+fn cs_half(@builtin(global_invocation_id) id: vec3<u32>) {
+    var s = vec4<f32>(0.0);
+    for (var i = 0; i < 4; i = i + 1) {
+        let v = textureLoad(t_a, vec2<i32>(id.xy) * 2 + vec2<i32>(i & 1, i >> 1u), 0);
+        s += vec4<f32>(v.rgb * (v.a + 1e-4), v.a);
+    }
+    textureStore(out_sky, vec2<i32>(id.xy), vec4<f32>(s.rgb / (s.a + 4e-4), s.a * 0.25));
+}
+
 /// The clouds' shadow on the ground (051af410): straight up from the map's
 /// texel, which stands for the point 10 km up where the ray to the sun goes.
 @compute @workgroup_size(8, 8, 1)

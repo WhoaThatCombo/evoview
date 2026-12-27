@@ -35,6 +35,8 @@ use std::sync::{Arc, Mutex};
 
 /// Texels across the round map, and in how many parts it is drawn.
 const MAP: u32 = 1024;
+/// The map's sizes: 1024 down to 8.
+const HALVES: u32 = 8;
 const PARTS: u32 = 16;
 /// The ground shadow's map: texels, metres.
 const SHADOW: u32 = 512;
@@ -190,7 +192,8 @@ struct Pass {
 }
 
 pub struct SkyClouds {
-    /// the map in use: rgb light, a how much sky is hidden
+    /// the map in use: rgb light, a how much sky is hidden (`HALVES` smaller
+    /// ones under it, for blurred reflections)
     pub shown: wgpu::TextureView,
     /// the clouds' shadow (x: 1 none), and where it lies: `shadow_row`
     pub shadow: wgpu::TextureView,
@@ -201,6 +204,7 @@ pub struct SkyClouds {
     march: Pass,
     smooth: Pass,
     fade: Pass,
+    half: (wgpu::ComputePipeline, Vec<wgpu::BindGroup>),
     cast: Pass,
     light: wgpu::ComputePipeline,
     march_buf: wgpu::Buffer,
@@ -219,10 +223,14 @@ pub struct SkyClouds {
 pub struct ClearSky(wgpu::BindGroup);
 
 fn tex(device: &wgpu::Device, label: &str, size: [u32; 3], dim: wgpu::TextureDimension, more: wgpu::TextureUsages) -> wgpu::Texture {
+    tex_mips(device, label, size, 1, dim, more)
+}
+
+fn tex_mips(device: &wgpu::Device, label: &str, size: [u32; 3], mips: u32, dim: wgpu::TextureDimension, more: wgpu::TextureUsages) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: size[2] },
-        mip_level_count: 1,
+        mip_level_count: mips,
         sample_count: 1,
         dimension: dim,
         format: wgpu::TextureFormat::Rgba16Float,
@@ -258,7 +266,7 @@ impl SkyClouds {
             compilation_options: Default::default(),
             cache: None,
         });
-        let entries = ["cs_shape", "cs_fine", "cs_map", "cs_clouds", "cs_smooth", "cs_fade", "cs_shadow", "cs_light"];
+        let entries = ["cs_shape", "cs_fine", "cs_map", "cs_clouds", "cs_smooth", "cs_fade", "cs_shadow", "cs_light", "cs_half"];
         let mut pipes: Vec<wgpu::ComputePipeline> = std::thread::scope(|s| {
             let h: Vec<_> = entries.iter().map(|e| s.spawn(|| pipe(e))).collect();
             h.into_iter().map(|h| h.join().expect("cloud pipeline")).collect()
@@ -284,7 +292,8 @@ impl SkyClouds {
         });
         let sky = |label: &str, more| tex(device, label, [MAP, MAP, 1], D2, more);
         let (work, cur) = (sky("clouds being drawn", store), sky("clouds now", store | wgpu::TextureUsages::COPY_SRC));
-        let (prev, shown) = (sky("clouds before", wgpu::TextureUsages::COPY_DST), sky("clouds shown", store));
+        let (prev, shown) = (sky("clouds before", wgpu::TextureUsages::COPY_DST), tex_mips(device, "clouds shown", [MAP, MAP, 1], HALVES, D2, store));
+        let sizes: Vec<_> = (0..HALVES).map(|m| shown.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() })).collect();
         let shadow = view(&tex(device, "cloud shadow", [SHADOW, SHADOW, 1], D2, store));
         let [work, cur_view, prev_view, shown] = [&work, &cur, &prev, &shown].map(view);
         let buf = |label: &str| device.create_buffer(&wgpu::BufferDescriptor {
@@ -306,13 +315,15 @@ impl SkyClouds {
         let march = pass(&[(3, march_buf.as_entire_binding()), (4, TextureView(&views[0])), (5, TextureView(&views[1])),
                            (6, TextureView(&views[2])), (7, TextureView(cirrus.unwrap_or(&none))), (8, Sampler(&samp)), (9, TextureView(&work))]);
         let smooth = pass(&[(10, TextureView(&work)), (9, TextureView(&cur_view))]);
-        let fade = pass(&[(3, fade_buf.as_entire_binding()), (10, TextureView(&prev_view)), (11, TextureView(&cur_view)), (9, TextureView(&shown))]);
+        let fade = pass(&[(3, fade_buf.as_entire_binding()), (10, TextureView(&prev_view)), (11, TextureView(&cur_view)), (9, TextureView(&sizes[0]))]);
         let cast = pass(&[(3, cast_buf.as_entire_binding()), (4, TextureView(&views[0])), (6, TextureView(&views[2])), (8, Sampler(&samp)),
                           (9, TextureView(&shadow))]);
         let light = p.next().expect("cloud pipeline");
+        let half = p.next().expect("cloud pipeline");
+        let half_groups = sizes.windows(2).map(|w| group(device, &half, &[(10, TextureView(&w[0])), (9, TextureView(&w[1]))])).collect();
         println!("clouds: the game's, made in {:.0} ms", t0.elapsed().as_secs_f32() * 1e3);
         SkyClouds {
-            shown, shadow, cur, cur_view, prev, samp, march, smooth, fade, cast, light,
+            shown, shadow, cur, cur_view, prev, samp, march, smooth, fade, half: (half, half_groups), cast, light,
             march_buf, fade_buf, cast_buf, sh_buf, sh_read,
             ready: Default::default(),
             lift,
@@ -403,6 +414,9 @@ impl SkyClouds {
         u.tile[2] = if fresh { 1.0 } else { s.faded as f32 / PARTS as f32 };
         queue.write_buffer(&self.fade_buf, 0, bytemuck::bytes_of(&u));
         self.fade.run(enc, [whole, whole, 1], "clouds fade");
+        if fresh || s.part == PARTS {
+            self.halve(enc);
+        }
         if s.part == PARTS {
             // (what is shown is now wholly the newest: it becomes the last)
             self.keep(enc);
@@ -422,6 +436,17 @@ impl SkyClouds {
         }
         queue.write_buffer(&self.cast_buf, 0, bytemuck::bytes_of(u));
         self.cast.run(enc, [SHADOW / 8, SHADOW / 8, 1], "clouds shadow");
+    }
+
+    /// The smaller sizes of the map in use.
+    fn halve(&self, enc: &mut wgpu::CommandEncoder) {
+        let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("clouds halved"), timestamp_writes: None });
+        p.set_pipeline(&self.half.0);
+        for (k, g) in self.half.1.iter().enumerate() {
+            p.set_bind_group(0, g, &[]);
+            let n = (MAP >> (k + 1)).div_ceil(8);
+            p.dispatch_workgroups(n, n, 1);
+        }
     }
 
     fn keep(&self, enc: &mut wgpu::CommandEncoder) {
