@@ -4978,10 +4978,6 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     // (80 bytes an instance). EVOVIEW_INST_BUDGET overrides.
     let max_inst_total: usize = crate::envc::var("EVOVIEW_INST_BUDGET").ok()
         .and_then(|v| v.parse().ok()).unwrap_or(1_500_000);
-    let already: std::collections::HashSet<String> = meshes
-        .iter()
-        .map(|m| m.name.to_lowercase())
-        .collect();
     // ⚠ Do NOT stop at the budget - spend it fairly.
     //
     // This used to `break` the moment the total was reached, which spends the
@@ -5003,7 +4999,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut carpet: Vec<Vec<MeshEntry>> = Vec::new();
     // the terrain's species: from which mesh on each set's are
     let mut set_at: Vec<usize> = Vec::with_capacity(sets.len());
-    let set_keys: Vec<Option<String>> = sets.iter().map(|(p, _)| vfs.find(p, None).filter(|_| !skip_track_mesh(&base_of(p), p) && !already.contains(&base_of(p)))).collect();
+    let set_keys: Vec<Option<String>> = sets.iter().map(|(p, _)| vfs.find(p, None).filter(|_| !skip_track_mesh(&base_of(p), p))).collect();
     let mut ready: std::collections::VecDeque<(usize, SetFile)> = Default::default();
     for (si, (path, set)) in sets.iter().enumerate() {
         set_at.push(meshes.len());
@@ -5018,10 +5014,6 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 inst_bad += 1;
                 continue;
             }
-        }
-        if already.contains(&base_of(path)) {
-            inst_bad += 1;
-            continue;
         }
         let Some(key) = vfs.find(path, None) else {
             inst_miss += 1;
@@ -5108,19 +5100,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         // A "grass" mesh tens of metres across is a terrain tile, not a tuft.
         // Instancing those even a few dozen times paints the striped white
         // slabs on Spa's hillsides.
-        // Vertices already in world metres: applying the scene transform
-        // again parks bleachers a lap away or on their side.
-        let world_baked = span > 12.0 && {
-            let p = f3_at(&src.positions, 0);
-            (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() > 40.0
-        };
-        let cap = if world_baked {
-            1
-        } else if terrain_tile {
+        let cap = if terrain_tile {
             0
-        } else if span > 20.0 && verts > 400 {
-            // big repeated structures (grandstand blocks, bridges)
-            200
         } else {
             // everything else, including the large low-poly forest cards
             // and the trees: the culler and the LOD chain thin them by
@@ -5136,7 +5117,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         // 1-in-150 sample (all the budget allowed) spread them so far apart
         // they read as specks. Keep EVERY instance aside for the track
         // renderer, which draws the ones within its fade distance.
-        if grass && !world_baked && span < 6.0 && verts <= 4000 && set.len() > 2000
+        if grass && span < 6.0 && verts <= 4000 && set.len() > 2000
             && crate::envc::var("EVOVIEW_NO_CARPET").is_err()
         {
             let xforms: Vec<[f32; 16]> = set.iter().map(inst_matrix).collect();
@@ -5189,16 +5170,13 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             eprintln!(
                 "INST {:<62} verts={:<7} span={:<8.1} want={:<7} cap={:<6} take={} facing={} {}{}",
                 path, verts, span, set.len(), cap, take, src.facing,
-                if world_baked { "world_baked " } else { "" },
                 if terrain_tile { "terrain_tile" } else { "" });
         }
         if take == 0 {
             inst_bad += 1;
             continue;
         }
-        let xforms: Vec<[f32; 16]> = if world_baked {
-            Vec::new()
-        } else {
+        let xforms: Vec<[f32; 16]> = {
             let step = (set.len() / take).max(1);
             set.iter().step_by(step).take(take).map(inst_matrix).collect()
         };
