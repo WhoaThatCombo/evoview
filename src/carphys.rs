@@ -1501,14 +1501,7 @@ fn chosen_setup_dry(cd: &[u8]) -> Option<String> {
 /// EVOVIEW_TYRE_LIST_OWN=1: the old pick - the first list in the car's own
 /// presets folder that has an entry at the index, else the .car's f10 / f11.
 fn setup_tyres(vfs: &mut Vfs, setup: &[u8]) -> Option<[String; 2]> {
-    let mut idx = 0usize;
-    fields(setup, 0, setup.len(), |f, v| {
-        if let (4, Some((a, b))) = (f, v.range()) {
-            if let Some(c) = f32_of(setup, a, b, 7) {
-                idx = idx.max(c.max(0.0) as usize);
-            }
-        }
-    });
+    let idx = setup_compound(setup);
     if idx == 0 && crate::envc::var("EVOVIEW_COMPOUND0").is_ok_and(|v| v == "cardata") {
         return None;
     }
@@ -1524,6 +1517,49 @@ fn setup_tyres(vfs: &mut Vfs, setup: &[u8]) -> Option<[String; 2]> {
         }
     }
     None
+}
+
+/// What a driven car's tyres are to look like: the id of the compound its
+/// setup fits (setup_tyres), and the texture set the rim's tyre list gives
+/// that compound itself (f3 {1 compound, 2 .tyretextures}: the MX-5 Cup's
+/// Michelins), if it does.
+pub fn fitted_compound(vfs: &mut Vfs) -> Option<(u32, Option<String>)> {
+    let cd = Physics::car_data_key(vfs)?;
+    let cd = vfs.read(&cd);
+    let setup = chosen_setup(vfs, &cd)?;
+    let setup = vfs.read(&setup);
+    let idx = setup_compound(&setup);
+    let d = rim_tyre_list_key(vfs)?;
+    let d = vfs.read(&d);
+    let list = compound_list(&d);
+    let id = list.get(idx).or(list.first())?.0;
+    let mut look = None;
+    fields(&d, 0, d.len(), |f, v| {
+        let (3, Some((a, b))) = (f, v.range()) else { return };
+        let (mut kind, mut t) = (0u32, None);
+        fields(&d, a, b, |g, w| match (g, w) {
+            (1, Val::Varint(x)) => kind = x as u32,
+            (2, Val::Bytes(x, y)) => t = Some(text(&d, (x, y))).filter(|s| !s.is_empty()),
+            _ => {}
+        });
+        if kind == id && t.is_some() {
+            look = t;
+        }
+    });
+    Some((id, look))
+}
+
+/// The compound a setup's alignments name (f7), an index.
+fn setup_compound(setup: &[u8]) -> usize {
+    let mut idx = 0usize;
+    fields(setup, 0, setup.len(), |f, v| {
+        if let (4, Some((a, b))) = (f, v.range()) {
+            if let Some(c) = f32_of(setup, a, b, 7) {
+                idx = idx.max(c.max(0.0) as usize);
+            }
+        }
+    });
+    idx
 }
 
 /// CompatibleTyresData f2 physic_compounds: {1 compound, 2 front .tyre, 3

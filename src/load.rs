@@ -7727,6 +7727,7 @@ fn fitted_tyre_textures(vfs: &mut Vfs) -> Option<Option<String>> {
     // A livery can dress its own tyres: field 17 lists them (slick first,
     // then wet) - the 992 Cup's Fanatec car runs yellow Dunlops. Field 7 is
     // only taken when there is no list.
+    let wet = std::env::args().any(|a| a == "--drive-car") && crate::carphys::wants_wet();
     let (mut listed, mut single) = (None, None);
     if let Some(p) = pick_visual_preset(vfs) {
         let d = vfs.read(&p);
@@ -7737,6 +7738,7 @@ fn fitted_tyre_textures(vfs: &mut Vfs) -> Option<Option<String>> {
                 return;
             }
             match f {
+                17 if wet => listed = Some(t),
                 17 => { listed.get_or_insert(t); }
                 7 => { single.get_or_insert(t); }
                 _ => {}
@@ -7756,6 +7758,13 @@ fn fitted_tyre_textures(vfs: &mut Vfs) -> Option<Option<String>> {
     // 55 = Bridgestone F1, 301 = Pirelli P Zero... The actor's tyre textures
     // are only the editor default - every GT3 and GT2 car's actor says
     // "Pirelli P Zero" road tyres, and the F2004's says Michelin.
+    // A car that is driven wears what it drives on: the compound of its
+    // setup (the SF-25's red softs, not the preset's yellow mediums; wets in
+    // the rain), in the set the car's own tyre list gives it, if any.
+    let driven = if std::env::args().any(|a| a == "--drive-car") { crate::carphys::fitted_compound(vfs) } else { None };
+    if let Some(p) = driven.as_ref().and_then(|d| d.1.as_ref()).and_then(|p| vfs.find(p, None)) {
+        return Some(Some(p));
+    }
     if let Some(mech) = pick_mech_preset(vfs) {
         let md = vfs.read(&mech);
         let mut compound = 0u64;
@@ -7764,6 +7773,9 @@ fn fitted_tyre_textures(vfs: &mut Vfs) -> Option<Option<String>> {
                 compound = x;
             }
         });
+        if let Some((id, _)) = driven {
+            compound = id.into();
+        }
         let mut all: Vec<String> = vfs.table.entries.keys()
             .filter(|k| k.ends_with(".tyretextures")).cloned().collect();
         all.sort();
