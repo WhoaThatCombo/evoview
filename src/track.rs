@@ -2637,15 +2637,20 @@ struct CarpetSet {
     dlo: f32,
 }
 
-/// EVOVIEW_GRASS_DENSITY=k: every carpet level keeps k x its tufts (default
-/// 1, the authored MeshLodData densities). For reference, the game's Grass
-/// Density video setting scales its terrain-scattered grass (vegetation
-/// layer type 2) by Low 0.15, Medium 0.35, High 0.75, Ultra 1.0 (getter
-/// FUN_141c911e0, build 20260907); whether it thins the scene carpets too
-/// is not known.
+/// EVOVIEW_GRASS_DENSITY=k: every carpet level keeps k x its tufts (1: the
+/// authored MeshLodData densities, as before). By itself it follows the
+/// scenery setting with the numbers of the game's Grass Density: Low 0.15,
+/// Medium 0.35, High 0.75, Ultra 1.0 (getter FUN_141c911e0, build 20260907;
+/// it scales the terrain's grass there). That it thins the scenes' carpets
+/// too is measured: Imola's and Spa's verges on Medium show the ground
+/// through about a third of the tufts. Read as a track loads.
 fn grass_density() -> f32 {
-    static K: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *K.get_or_init(|| crate::envc::f32_or("EVOVIEW_GRASS_DENSITY", 1.0).max(0.0))
+    crate::envc::f32_or("EVOVIEW_GRASS_DENSITY", match crate::envc::var("EVOVIEW_LOD_QUALITY").unwrap_or_default().trim().to_lowercase().as_str() {
+        "low" => 0.15,
+        "high" => 0.75,
+        "ultra" | "static" => 1.0,
+        _ => 0.35,
+    }).max(0.0)
 }
 
 /// Draw the grass carpet as far as the game does: each tuft set to its
