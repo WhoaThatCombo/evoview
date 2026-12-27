@@ -5262,7 +5262,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 {
                                     let k = crate::envc::var("EVOVIEW_TRAFFIC_BEAM").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0f32);
                                     let mut b = crate::track::BEAMS.lock().unwrap();
-                                    tr.beams(td.pos, k, &mut b[2 * crate::track::PLAYER_BEAMS..]);
+                                    tr.beams(td.pos, k, &mut b[crate::track::PLAYER_BEAMS..]);
                                 }
                                 traffic_prev.clear();
                                 traffic_prev.extend(tr.cars.iter().map(|c| (c.id, [c.body, c.wheels[0], c.wheels[1], c.wheels[2], c.wheels[3]])));
@@ -6366,7 +6366,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let put = crate::edit::on().then(|| crate::edit::gpu::scene(|s| s.lamp_list.clone())).flatten();
                             crate::lights::track_spots(&mut cam_u.fx, put.as_ref().unwrap_or(&t.lamp_list), m.transform_point3(Vec3::Y * 0.6), night, crate::track::lamp_k());
                             let mut b = crate::track::BEAMS.lock().unwrap();
-                            crate::lights::head_beams(car_fx.as_deref(), &fxst, m, &mut b[..2 * crate::track::PLAYER_BEAMS]);
+                            crate::lights::head_beams(car_fx.as_deref(), &fxst, m, &mut b[..crate::track::PLAYER_BEAMS]);
                             // the jet lights the road behind it (the last beam:
                             // free roam's farthest traffic car goes without)
                             if car_gfx.is_some() || car_flames.is_some() {
@@ -6390,6 +6390,18 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             };
                             cam_u.ai_fx = crate::lights::ai_fx_block(car_fx.as_deref(), &st);
                         }
+                            // the two nearest opponents' lamps on the road (by
+                            // the player's car's, as their strength is)
+                            if let (Some(r), Some(td), true) = (opts.race.as_ref(), opts.track_drive.as_ref(), st.lights > 0) {
+                                let mut near: Vec<(f32, usize)> = r.ai.iter().enumerate().map(|(i, a)| (a.td.pos.distance_squared(td.pos), i)).collect();
+                                near.sort_by(|a, b| a.0.total_cmp(&b.0));
+                                let mut b = crate::track::BEAMS.lock().unwrap();
+                                for (o, &(_, i)) in b[crate::track::PLAYER_BEAMS..crate::track::BEAM_N - 1].chunks_mut(4).zip(&near) {
+                                    let a = &r.ai[i];
+                                    let st = crate::fxstate::FxState { brake: a.brake(), ..st };
+                                    crate::lights::head_beams(car_fx.as_deref(), &st, a.td.matrices().0, o);
+                                }
+                            }
                         if opts.start_fly {
                             // smoke outdoors: lit by sun + sky, in the scene's units
                             let b = crate::sky::fair_block();

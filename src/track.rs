@@ -1270,9 +1270,8 @@ pub struct FrameUniform {
     /// y the share of TAA's mip bias see-through materials take, zw the
     /// light wrap the sun's height leaves on grass / foliage and on ground
     pub atm4: [f32; 4],
-    /// free-roam traffic headlight beams (BEAMS): per beam xyz position +
-    /// strength (0 = off), xyz direction + 0
-    pub beams: [[f32; 4]; 2 * BEAM_N],
+    /// the cars' lamps on the road (BEAMS)
+    pub beams: [Beam; BEAM_N],
     /// the game's ambient (skyamb.rs): per L1 coefficient rgb the sky's
     /// harmonics x 1.75, w the sun-bounce weight
     pub amb: [[f32; 4]; 4],
@@ -1300,14 +1299,19 @@ pub fn lamp_k() -> f32 {
     crate::envc::f32_or("EVOVIEW_LAMP_K", 0.25 / std::f32::consts::PI)
 }
 
-/// How many headlight beams light the track: the player's PLAYER_BEAMS, then
-/// the nearest lit traffic cars.
-pub const BEAM_N: usize = 10;
-pub const PLAYER_BEAMS: usize = 2;
+/// How many car lamps light the track: the player's PLAYER_BEAMS (head, tail
+/// and rain lights), then the nearest lit opponents' or traffic cars'.
+pub const BEAM_N: usize = 14;
+pub const PLAYER_BEAMS: usize = 5;
 
-/// This frame's headlight beams (render.rs fills it from lights.rs
-/// `head_beams` and traffic.rs `beams`; Track::update copies it into the frame uniform).
-pub static BEAMS: std::sync::Mutex<[[f32; 4]; 2 * BEAM_N]> = std::sync::Mutex::new([[0.0; 4]; 2 * BEAM_N]);
+/// A car's lamp on the road: xyz position + radius; xyz direction + the cosine
+/// of the outer angle; rgb x intensity / 4 pi (0 = off) + the falloff's
+/// exponent; the cosine of the inner angle, 1 = a flame's light all round.
+pub type Beam = [[f32; 4]; 4];
+
+/// This frame's (render.rs fills it from lights.rs `head_beams` and traffic.rs
+/// `beams`; Track::update copies it into the frame uniform).
+pub static BEAMS: std::sync::Mutex<[Beam; BEAM_N]> = std::sync::Mutex::new([[[0.0; 4]; 4]; BEAM_N]);
 
 /// The cloud shadow map: texels across, and the ground it spans (m). The
 /// noise itself is ~16 m a texel (8 km over 512), so 16 m texels lose nothing.
@@ -4921,7 +4925,7 @@ impl TrackRender {
             light_vp_hero: cam.light_vp_hero,
             shadow_hero: cam.shadow_hero,
             // y: a headlight beam (or a jet) is lit somewhere
-            lod: [crate::taa::mip_bias(), beams.iter().step_by(2).any(|b| b[3] > 0.0) as u32 as f32, 0.0, 0.0],
+            lod: [crate::taa::mip_bias(), beams.iter().any(|b| b[2][..3].iter().any(|c| *c > 0.0)) as u32 as f32, 0.0, 0.0],
             atm: {
                 let d = above.0;
                 [d.x, d.y, d.z, if self.pano.on { 1.0 } else { 0.0 }]

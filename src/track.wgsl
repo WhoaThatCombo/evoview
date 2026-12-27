@@ -91,9 +91,8 @@ struct Frame {
     // x the deck's extinction as seen over its shadow's, zw the light wrap
     // the sun's height leaves on grass / foliage and on surfaces
     atm4: vec4<f32>,
-    // free-roam traffic headlights (track.rs BEAMS): per beam xyz position
-    // + strength (0 = off), xyz direction
-    beams: array<vec4<f32>, 20>,
+    // the cars' lamps (track.rs Beam), 4 rows each
+    beams: array<vec4<f32>, 56>,
     // the game's ambient (skyamb.rs): per L1 coefficient rgb the live sky's
     // harmonics x 1.75, w the weight of the sun's bounce
     amb: array<vec4<f32>, 4>,
@@ -1403,40 +1402,37 @@ fn lamp_falloff(d2: f32, rad: f32, e: f32) -> f32 {
     return win * win / max(d2, 1e-4);
 }
 
-/// Headlight beams: the player's pair, then the nearest lit traffic cars.
-/// CarShadingGlobalSetting's front lamp: intensity 26 / 4 pi, d^-1.2 out to
-/// 600 m, cone 20..50 degrees. Diffuse only, no shadows.
+/// The cars' lamps (track.rs Beam): head, tail and rain lights of
+/// CarShadingGlobalSetting's strength and cone. Diffuse only, no shadows.
 fn beam_light(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
     // (none lit: by day)
     if (frame.lod.y < 0.5) {
         return vec3<f32>(0.0);
     }
-    var out = 0.0;
-    var jet = vec3<f32>(0.0);
-    for (var i = 0u; i < 10u; i = i + 1u) {
-        let b = frame.beams[i * 2u];
-        if (b.w <= 0.0) {
-            continue;
-        }
-        let d = b.xyz - p;
+    var out = vec3<f32>(0.0);
+    for (var i = 0u; i < 14u; i = i + 1u) {
+        let at = frame.beams[i * 4u];
+        let c = frame.beams[i * 4u + 2u];
+        let d = at.xyz - p;
         let d2 = dot(d, d);
-        if (d2 > 90000.0) {
+        if (c.x + c.y + c.z <= 0.0 || d2 > at.w * at.w) {
             continue;
         }
         let l = d * inverseSqrt(max(d2, 1e-4));
-        let nol = dot(n, l);
+        let nol = max(dot(n, l), 0.0);
+        let e = frame.beams[i * 4u + 3u];
         // a car's jet (particles.rs jets_light): a flame's colour all round
-        if (frame.beams[i * 2u + 1u].w > 0.5) {
-            jet = frame.beams[i * 2u + 1u].xyz * max(nol, 0.0) / (d2 + 0.3);
+        if (e.y > 0.5) {
+            out += c.rgb * nol / (d2 + 0.3);
             continue;
         }
-        let cone = clamp((dot(-l, frame.beams[i * 2u + 1u].xyz) - 0.642788) * 3.3681, 0.0, 1.0);
-        if (nol <= 0.0 || cone <= 0.0) {
-            continue;
+        let dir = frame.beams[i * 4u + 1u];
+        let cone = clamp((dot(-l, dir.xyz) - dir.w) / max(e.x - dir.w, 1e-3), 0.0, 1.0);
+        if (nol * cone > 0.0) {
+            out += c.rgb * cone * cone * nol * lamp_falloff(d2, at.w, c.w);
         }
-        out += b.w * cone * cone * nol * lamp_falloff(d2, 300.0, 1.2);
     }
-    return albedo / PI * (vec3<f32>(1.8841, 2.0690, 1.6372) * out + jet);
+    return albedo / PI * out;
 }
 
 /// The track's own lamps near `p` (LightData point / spot). Radiance is
