@@ -19,6 +19,11 @@ New `src/weather.rs`, `src/skyclouds.rs`, `src/skyfog.rs`; `src/skyamb.rs`,
   broken), so 13:00 is an hour later by the sun than it was.
 - The last ten degrees of the setting sun light the ground less and less.
 - The wind and its gusts go with the weather.
+- The air is laid over the scene before pixels are mixed, so nothing far off
+  has a dark outline in fog or rain.
+- Falling rain is fainter and falls as fast as the game's (its particle file).
+- A wet AC1 road mirrors the clouds blurred, like the game's roads.
+- The chosen weather decides the tyres and the setup too.
 
 ### Quicker to open, and a clean-up
 

@@ -314,7 +314,8 @@ EFFECTS (F1 lists every key; env vars for --shot, see fxstate.rs)
 
   --weather NAME    clear (as it is without one), scattered_clouds, broken_clouds,
                     overcast, damp, drizzle, rain, heavy_rain, custom; the
-                    game's own (EVOVIEW_WEATHER=NAME does the same)
+                    game's own (EVOVIEW_WEATHER=NAME does the same; EVOVIEW_RAIN=0..1
+                    rain alone; EVOVIEW_SKY_MODEL=old evoview's first sky)
   --tod HH:MM       time of day at the track; --date YYYY-MM-DD the day
   --version         print the version
 ";

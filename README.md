@@ -87,10 +87,17 @@ where they are, its light on them (`src/weather.rs`, `src/skyclouds.rs`,
 game has them.
 
 `EVOVIEW_RAIN=0..1` (without a `--weather`; 0.65 is the game's rain) and F5 set
-the rain alone; the sky goes with it. `--tod HH:MM` and `--date YYYY-MM-DD` set the clock. Like the
+the rain alone; the sky goes with it. A chosen weather wins over `EVOVIEW_RAIN`,
+for the tyres and the setup too. `--tod HH:MM` and `--date YYYY-MM-DD` set the clock. Like the
 game it knows no daylight saving. `EVOVIEW_CLOUDS=0..1` changes how much cloud
 there is, `EVOVIEW_CIRRUS` and `EVOVIEW_FOG_K` scale the high clouds and the
-haze, `EVOVIEW_SKY_MODEL=old` brings back the sky evoview had before.
+haze.
+
+`EVOVIEW_SKY_MODEL=old` is evoview's first sky, from before it knew any of the
+game's: a plain gradient with puffy clouds and a closed grey deck in the rain,
+and the light that goes with it. The weathers without rain all look the same
+under it. It is not the sky of the versions just before this one, which mixed
+the two, and it keeps today's clock.
 
 ## Lights and effects
 
