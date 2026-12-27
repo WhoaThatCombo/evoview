@@ -10,9 +10,8 @@ use glam::{Vec2, Vec3};
 
 /// Texels across the table's octahedral map (up is the middle).
 pub const DIM: usize = 8;
-/// vec4 rows in the uniform: the table for reflections, then the one for
-/// diffuse light.
-pub const ROWS: usize = 2 * DIM * DIM / 4;
+/// Its vec4 rows in the uniform.
+pub const ROWS: usize = DIM * DIM / 4;
 pub type Table = [[f32; 4]; ROWS];
 
 /// Directions across a cube face.
@@ -156,7 +155,7 @@ pub fn table<'a>(car: &crate::asset::Car, meshes: impl Iterator<Item = &'a usize
             }
         }
     }
-    let v: Vec<f32> = s.table(24).into_iter().chain(s.table(1)).collect();
+    let v = s.table(24);
     std::array::from_fn(|r| std::array::from_fn(|k| v[r * 4 + k]))
 }
 

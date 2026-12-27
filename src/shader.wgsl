@@ -78,9 +78,9 @@ struct Camera {
     probe_box: array<vec4<f32>, 4>,
     // the open sky's harmonics x 1.75 (track.rs sky_rows), all 0 = unknown
     sky_sh: array<vec4<f32>, 4>,
-    // how much of the outside the driver sees (cabin.rs): 8 x 8 octahedral,
-    // for reflections, then for diffuse light; probe_box[1].w 1 = there
-    cabin: array<vec4<f32>, 32>,
+    // how much of the outside the driver sees (cabin.rs): 8 x 8 octahedral;
+    // probe_box[1].w 1 = there
+    cabin: array<vec4<f32>, 16>,
 };
 
 /// Toward the sun (or the moon at night).
@@ -480,9 +480,8 @@ fn sky_diffuse(n: vec3<f32>) -> vec3<f32> {
                + camera.sky_sh[3].rgb * -n.x) * 1.0233, vec3<f32>(0.0)) * k;
 }
 
-/// The open share of what lies along `d` for a point in the car (cabin.rs):
-/// `t` 0 for reflections, 64 for diffuse light.
-fn cabin_open(d: vec3<f32>, t: i32) -> f32 {
+/// The open share of what lies along `d` for a point in the car (cabin.rs).
+fn cabin_open(d: vec3<f32>) -> f32 {
     let b = camera.probe_box;
     if (b[1].w < 0.5) {
         return 1.0;
@@ -499,7 +498,7 @@ fn cabin_open(d: vec3<f32>, t: i32) -> f32 {
     let f = g - vec2<f32>(i);
     var v = vec4<f32>(0.0);
     for (var k = 0; k < 4; k = k + 1) {
-        let c = t + (i.y + (k >> 1u)) * 8 + i.x + (k & 1);
+        let c = (i.y + (k >> 1u)) * 8 + i.x + (k & 1);
         v[k] = camera.cabin[c >> 2u][c & 3];
     }
     return mix(mix(v.x, v.y, f.x), mix(v.z, v.w, f.x), f.y);
@@ -510,7 +509,7 @@ fn cabin_open(d: vec3<f32>, t: i32) -> f32 {
 /// sky's (0.4), black below the horizon.
 fn cabin_env(d: vec3<f32>, rough: f32) -> vec3<f32> {
     let e = env_rough(d, rough);
-    return e * (0.6 * cabin_open(d, 0) + 0.4 * smoothstep(-rough, rough + 1e-3, d.y));
+    return e * (0.6 * cabin_open(d) + 0.4 * smoothstep(-rough, rough + 1e-3, d.y));
 }
 
 /// The environment: what a mirror pointing along `d` would see.
@@ -2759,8 +2758,12 @@ fn shade(in: VsOut) -> vec4<f32> {
             let in_cabin = cabin && mat.layer_coat.w < 1.5 && probe_on() && camera.sky_sh[0].y > 0.0;
             if (in_cabin) {
                 // the game's interior shader (03b52e10): a quarter the cube
-                // round the driver, three quarters the open sky's
-                amb = mix(probe_diffuse(n) / 1.5 * cabin_open(n, 64), sky_diffuse(n), 0.75);
+                // round the driver, three quarters the open sky's.
+                // ⚠ What the game draws into that cube is not known. The
+                // one round the car stands in for it whole: with only what
+                // comes in at the windows five of the game's cabins were
+                // 0.2 stops too dark (as dark parts go), now 0.1 too light.
+                amb = mix(probe_diffuse(n), sky_diffuse(n), 0.75);
             } else if (probe_on()) {
                 amb = probe_diffuse(n);
             } else {
