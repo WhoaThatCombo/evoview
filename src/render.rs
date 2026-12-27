@@ -3304,6 +3304,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         }
         h
     });
+    let mut cam_list = crate::envc::var_os("EVOVIEW_CAM_LIST").map(|_| 0u32);
     let mut vlog = opts.track_drive.as_ref().and_then(|_| crate::headcam::ViewLog::from_env());
     let mut tv = opts.tv.take();
     // A replay's camera: the track's TV cameras (where it has them: replays
@@ -5113,6 +5114,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 c = d.controls(td, dt);
                                 c.script = crate::carscript::env_keys();
                             }
+                            // EVOVIEW_HOLD=1: parked where it was put, on the
+                            // handbrake (=2: on the foot brake, its lamps on), in
+                            // neutral - a picture of a car standing at a known place
+                            if let Ok(h) = crate::envc::var("EVOVIEW_HOLD") {
+                                c = crate::trackdrive::Controls { handbrake: h != "2", brake: if h == "2" { 1.0 } else { 0.0 }, ..Default::default() };
+                            }
                             // held on the grid until the lights go out
                             if let Some(r) = opts.race.as_ref() {
                                 r.filter_player(&mut c, td.speed_kmh());
@@ -5972,6 +5979,19 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 view_proj = vp;
                                 eye = e;
                             }
+                            // EVOVIEW_CAM_LIST=1: where each of the car's own
+                            // cameras is just now, and its fields in the car
+                            // (to put a car where a picture's camera says it was)
+                            if cam_list.is_some_and(|n| n % 60 == 59) {
+                                println!("CARPOSE {:?} forward {:?}", td.pos.to_array(), td.forward().to_array());
+                                for c in &car_cams {
+                                    let (vp, e) = crate::cams::car_view(c, drawn, aspect);
+                                    let f = vp.row(3).truncate();
+                                    println!("CARCAM {} mode {} drivable {} fov {} pos {:?} rot {:?} eye {:?} dir {:?}",
+                                             c.name, c.mode, c.drivable, c.fov, c.pos, c.rot, e.to_array(), f.to_array());
+                                }
+                            }
+                            cam_list = cam_list.map(|n| n + 1);
                             if let Some(l) = vlog.as_mut() {
                                 l.log(dt, &cam_name(cam_sel), td.speed_kmh(), drawn, view_proj, eye);
                             }
