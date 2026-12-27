@@ -129,7 +129,7 @@ fn with_water<R>(f: impl FnOnce(&mut water::Water) -> R) -> R {
 /// How dull the weather is, 0..1: what the game reads its "by gloominess"
 /// curves at (weather.rs Preset::dull).
 pub fn gloominess() -> f32 {
-    crate::weather::now().dull()
+    if crate::clouds::old_sky() { 0.7 * cover() } else { crate::weather::now().dull() }
 }
 
 /// How closed the old sky's cloud deck is, 0..1 (EVOVIEW_SKY_MODEL=old).

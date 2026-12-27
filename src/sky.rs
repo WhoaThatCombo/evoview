@@ -578,6 +578,10 @@ pub fn light_above() -> (Vec3, Vec3) {
     }
     let s = now();
     let zenith = s.sun.y.clamp(-1.0, 1.0).acos().to_degrees();
+    // (the old sky's night is a gradient of its own)
+    if crate::clouds::old_sky() {
+        return (s.sun, SUN);
+    }
     if zenith > 96.0 {
         return (s.moon, MOON);
     }
@@ -596,10 +600,14 @@ fn low_sun_at(y: f32) -> f32 {
 pub fn block() -> [[f32; 4]; 4] {
     let mut b = fair_block();
     // a dull day: no sun, and (the old gradient sky) a flat grey
-    let w = crate::weather::now();
-    let r = w.dull();
+    let (r, sun) = if crate::clouds::old_sky() {
+        (crate::rain::cover(), 1.0 - 0.92 * crate::rain::cover())
+    } else {
+        let w = crate::weather::now();
+        (w.dull(), w.sun())
+    };
     if r > 0.0 {
-        b[0][3] *= w.sun();
+        b[0][3] *= sun;
         for row in [2usize, 3] {
             let l = b[row][0] * 0.3 + b[row][1] * 0.59 + b[row][2] * 0.11;
             for c in 0..3 {

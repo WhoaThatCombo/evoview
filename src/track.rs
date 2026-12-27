@@ -1366,7 +1366,7 @@ impl FrameUniform {
 impl SkyPano {
     fn new(device: &wgpu::Device) -> SkyPano {
         // EVOVIEW_SKY_MODEL=old: the gradient sky, clouds marched per pixel
-        let on = crate::envc::var("EVOVIEW_SKY_MODEL").map_or(true, |v| v != "old");
+        let on = !crate::clouds::old_sky();
         let (w, h) = if on {
             (crate::envc::f32_or("EVOVIEW_ATM_W", 512.0) as u32, crate::envc::f32_or("EVOVIEW_ATM_H", 256.0) as u32)
         } else {
@@ -4847,7 +4847,7 @@ impl TrackRender {
             // x what the weather leaves of it; no disc for the moon
             w[1] = [air.sun_share, game as u32 as f32, if night { 0.0 } else { 146.8 * (1.0 - weather.dull()) }, if resolve { 0.0 } else { haze }];
             w[2] = [lux.x, lux.y, lux.z, weather.gust];
-            w[3] = [above.1.x, above.1.y, above.1.z, crate::sky::curves::ROAD_BLUR.at(crate::rain::surface_wetness())];
+            w[3] = [above.1.x, above.1.y, above.1.z, if game { crate::sky::curves::ROAD_BLUR.at(crate::rain::surface_wetness()) } else { 0.55 }];
             use crate::sky::curves::{SKY_GLOW, SKY_SCALE, STARS};
             w[4] = [SKY_GLOW.at(zenith), STARS.at(zenith) * (1.0 - weather.dull()), SKY_SCALE.at(zenith), weather.wind];
             w[5..].copy_from_slice(&fog(1.0));

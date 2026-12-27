@@ -33,9 +33,11 @@ pub struct CloudGpu {
     pub cars_only: bool,
 }
 
-/// EVOVIEW_SKY_MODEL=old: the sky evoview had before it knew the game's.
+/// EVOVIEW_SKY_MODEL=old: the sky evoview had before it knew any of the
+/// game's: a gradient, clouds marched per pixel, a closed deck in the rain.
 pub fn old_sky() -> bool {
-    crate::envc::var("EVOVIEW_SKY_MODEL").is_ok_and(|v| v == "old")
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| crate::envc::var("EVOVIEW_SKY_MODEL").is_ok_and(|v| v == "old"))
 }
 
 static SIM_T: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

@@ -55,6 +55,8 @@ impl Air {
     pub const CLEAR: Air = Air { ray: Vec3::new(0.003801866, 0.01355799, 0.0331), haze: 9.0, sun_share: 1.0, sun: SUN };
 
     pub fn of(dull: f32, sun: Vec3) -> Air {
+        // (the old sky's rain is a deck under a clear day's air)
+        let dull = if crate::clouds::old_sky() { 0.0 } else { dull };
         let turbidity = 3.0 + 12.0 * dull;
         Air {
             ray: Air::CLEAR.ray.lerp(Vec3::new(0.158, 0.196, 0.27) * 0.0331, dull),
@@ -141,6 +143,78 @@ fn deck_ambient_at(sun: Vec3, a: &Air) -> Vec3 {
         l += s * a.ray * (air * dh / 12.0 * phase) * exp3(-tau);
     }
     l
+}
+
+/// The underside of the old sky's closed deck along `d`: the game's cloud pass (04749190)
+/// with the constants of a captured frame: a shell 12500..19500 in its units
+/// over an earth of 637100 in 64 steps, density 0.002; toward the sun six
+/// steps of 1.2 of those, absorption 0.006, powder 0.35, eccentricity 0.085,
+/// silver 0.15 at 0.99 - 0.1, bottom colour 0.018, both scattering
+/// intensities 1, haze 3e-5. (radiance, how much of it the haze leaves).
+/// ⚠ The cloud solid between a twentieth and a quarter of the shell, where
+/// the game's stratus and stratocumulus are at its rain's coverage of 0.9 (1.1
+/// x the weather map's mean); `den` its thickness. ⚠ And without its colour:
+/// the capture is of a clear day, by which the deck comes out as blue as the
+/// sky below 30 degrees; what turns a rainy day blue is the grade's white
+/// balance. track.wgsl closed_deck is the same.
+fn deck(d: Vec3, sun: Vec3, light: Vec3, amb: Vec3, den: f32) -> (Vec3, f32) {
+    const R: f32 = 637_100.0;
+    let y = d.y.max(0.02);
+    let out = |h: f32| ((R * y).powi(2) + 2.0 * R * h).sqrt() - R * y;
+    let (t0, t1) = (out(12500.0), out(19500.0));
+    let ds = (t1 - t0) / 64.0;
+    let through = |x: f32| (-x).exp().max(0.7 * (-0.25 * x).exp());
+    let (m, tv) = (through(0.006 * 1.2 * ds * den), through(0.002 * ds * den));
+    let (mut tr, mut lit) = (1.0f32, 0.0f32);
+    for i in 0..64 {
+        let t = t0 + (i as f32 + 0.5) * ds;
+        let h = t * y + t * t / (2.0 * R) - 12500.0;
+        if (350.0..1750.0).contains(&h) {
+            lit += tr * (1.0 - tv) * m.powf((((1750.0 - h) / (1.2 * ds * sun.y).max(1.0)).floor() + 1.0).min(6.0));
+            tr *= tv;
+        }
+    }
+    lit *= (1.0 - 0.35 * (-2.0 * den).exp()) / (1.0 - tr).max(0.01);
+    let hg = |g: f32, m: f32| (1.0 - g * g) / (1.0 + g * g - 2.0 * g * m).powf(1.5);
+    let mu = d.dot(sun).max(0.0);
+    let ph = hg(0.085, mu).max(0.15 * hg(0.89, mu));
+    let c = (amb * 0.018).lerp(light * ph, lit) + amb;
+    (Vec3::splat(c.dot(Vec3::new(0.2126, 0.7152, 0.0722))), (-3e-5 * t1 * t1 / (0.3 * R)).exp())
+}
+
+/// A closed deck's harmonics, as `sky_sh`'s (EVOVIEW_SKY_MODEL=old, whose
+/// clouds nothing measures): the deck, and in the haze under
+/// it the air's own light with the weather's gloominess (0.7) taken off the
+/// sun's part of it.
+fn deck_sh(sun: Vec3) -> [Vec3; 4] {
+    use std::f32::consts::PI;
+    let s = high_sun(sun, 1600.0);
+    let (light, amb) = (Vec3::new(s[0], s[1], s[2]), deck_ambient(sun, &Air::CLEAR));
+    let (ne, na) = (12, 24);
+    let w = 2.0 * PI / (ne * na) as f32;
+    let mut c = [Vec3::ZERO; 4];
+    let mut mean = amb;
+    // (twice: the haze is lit by the deck)
+    for _ in 0..2 {
+        c = [Vec3::ZERO; 4];
+        for i in 0..ne {
+            let y = (i as f32 + 0.5) / ne as f32;
+            let r = (1.0 - y * y).sqrt();
+            for j in 0..na {
+                let a = (j as f32 + 0.5) / na as f32 * 2.0 * PI;
+                let d = Vec3::new(r * a.cos(), y, r * a.sin());
+                let (l, k) = atmosphere(d, sun, &Air::CLEAR);
+                let (v, seen) = deck(d, sun, light, amb, 0.8);
+                let haze = l * 0.3 + k * mean * 0.85;
+                let v = v * seen + Vec3::splat(haze.dot(Vec3::new(0.2126, 0.7152, 0.0722))) * (1.0 - seen);
+                for (q, b) in [0.282095, 0.488603 * d.y, 0.488603 * d.z, 0.488603 * d.x].into_iter().enumerate() {
+                    c[q] += v * (b * w);
+                }
+            }
+        }
+        mean = c[0] * 0.282095 * 2.0;
+    }
+    [c[0], -c[1], c[2], -c[3]]
 }
 
 /// The haze's phase x 4 pi (track.wgsl atm_phase_mie).
@@ -236,8 +310,12 @@ const CIRRUS: [Vec3; 3] = [Vec3::new(1.087, 1.049, 1.002), Vec3::new(1.052, 1.00
 fn with_clouds(c: [Vec3; 4]) -> [Vec3; 4] {
     match *CLOUDS.lock().unwrap() {
         Some(d) => std::array::from_fn(|k| c[k] + d[k]),
-        None => [c[0] * CIRRUS[0], (c[1] * CIRRUS[1]).min(Vec3::ZERO), c[2] * CIRRUS[2], c[3] * CIRRUS[2]],
+        None => with_cirrus(c),
     }
+}
+
+fn with_cirrus(c: [Vec3; 4]) -> [Vec3; 4] {
+    [c[0] * CIRRUS[0], (c[1] * CIRRUS[1]).min(Vec3::ZERO), c[2] * CIRRUS[2], c[3] * CIRRUS[2]]
 }
 
 /// Sun-bounce weight per coefficient: l x y_k (see the module header).
@@ -266,6 +344,9 @@ pub fn night_texel(c: [f32; 3], [gamma, clamp]: [f32; 2]) -> [f32; 3] {
 /// air's part is kept until the light has moved a quarter degree.
 pub fn rows(sun: Vec3, air: &Air) -> [[f32; 4]; 4] {
     static LAST: std::sync::Mutex<Option<(Vec3, Air, [Vec3; 4])>> = std::sync::Mutex::new(None);
+    if crate::clouds::old_sky() {
+        return old_rows(sun, crate::rain::cover());
+    }
     let mut last = LAST.lock().unwrap();
     let sh = match *last {
         Some((s, a, sh)) if s.dot(sun) > 0.99999 && a == *air => sh,
@@ -278,9 +359,43 @@ pub fn rows(sun: Vec3, air: &Air) -> [[f32; 4]; 4] {
     })
 }
 
+/// `rows` under the old sky: the clear air's harmonics, and as far as the rain
+/// closes its deck (`cover`, rain::cover) the deck's.
+fn old_rows(sun: Vec3, cover: f32) -> [[f32; 4]; 4] {
+    static LAST: std::sync::Mutex<Option<(Vec3, [Vec3; 4], [Vec3; 4])>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    let (sh, shut) = match *last {
+        Some((s, sh, shut)) if s.dot(sun) > 0.99999 => (sh, shut),
+        _ => {
+            let (_, sh, shut) = *last.insert((sun, with_cirrus(sky_sh(sun, &Air::CLEAR)), deck_sh(sun)));
+            (sh, shut)
+        }
+    };
+    let w = bounce_sun(sun);
+    std::array::from_fn(|k| {
+        let c = sh[k].lerp(shut[k], cover) * SKY_INTENSITY;
+        [c.x, c.y, c.z, w[k] * (1.0 - cover)]
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The old sky's closed deck: brighter toward the sun, darker toward the
+    /// horizon, and about as much light under it as under its clear sky.
+    #[test]
+    fn the_old_closed_deck_lights_the_ground() {
+        let sun = Vec3::new(-0.3204539, 0.8138532, 0.4847188);
+        let lum = |v: Vec3| v.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        let (l, a) = (Vec3::new(5.5, 5.6, 5.5), deck_ambient(sun, &Air::CLEAR));
+        let up = lum(deck(Vec3::Y, sun, l, a, 0.75).0);
+        let low = deck(Vec3::new(0.98, 0.2, 0.0), sun, l, a, 0.75);
+        assert!((0.25..0.6).contains(&up) && lum(low.0) < 0.5 * up && low.1 < 0.45, "{up} {low:?}");
+        let e = |r: [[f32; 4]; 4]| 0.886_227 * r[0][1] - 1.0233 * r[1][1];
+        let (clear, shut) = (e(old_rows(sun, 0.0)), e(old_rows(sun, 1.0)));
+        assert!((0.8..2.2).contains(&(shut / clear)), "{shut} for {clear}");
+    }
 
     #[test]
     fn night_texels_are_limited_before_they_are_mixed() {
