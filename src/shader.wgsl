@@ -146,6 +146,8 @@ struct Material {
     uber: array<vec4<f32>, 11>,
     // x 1 = strict mode and this material relied on a guess (strict.rs)
     strict: vec4<f32>,
+    // UberVehicle's layers' normals and occlusion (material.rs `lay`)
+    lay: array<vec4<f32>, 3>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -205,6 +207,8 @@ struct Material {
 // FunctionMask2 (indicators / reverse / specials) and Dirt_Map
 @group(1) @binding(16) var t_mask2: texture_2d<f32>;
 @group(1) @binding(17) var t_dirt: texture_2d<f32>;
+// the third splat layer's normal map (material.rs `lay`)
+@group(1) @binding(18) var t_layer_n_b: texture_2d<f32>;
 
 // Skinning matrices, one per bone: anim_world * inverse(bind_world).
 //
@@ -1910,6 +1914,39 @@ fn paint_detail(uv: vec2<f32>, tbn: mat3x3<f32>, tn_base: vec3<f32>,
     return out;
 }
 
+/// UberVehicle's layers over the base (SPEC_uber 5): each one's normal lies
+/// on what the ones under it made of it, `sw` of the way, and its occlusion
+/// multiplies theirs or takes its place. xyz the normal (tangent space),
+/// w the occlusion.
+fn uber_layers(uv: vec2<f32>, tn_base: vec3<f32>, ao_base: f32, sw: vec3<f32>) -> vec4<f32> {
+    var tn = tn_base;
+    var ao = ao_base;
+    for (var i = 0; i < 3; i++) {
+        let l = mat.lay[i];
+        if (sw[i] <= 0.0) { continue; }
+        if (l.x > 0.5) {
+            // (a normal map with a UV scale of its own has it in layer_uv)
+            var q = layer_uv(i, uv);
+            if (abs(mat.layer_uv[i] - mat.layer_xf[i].x) > 1e-3) { q = uv * mat.layer_uv[i]; }
+            var s: vec3<f32>;
+            if (l.x < 1.5) { s = textureSample(t_layer_n_r, samp, q).xyz; }
+            else if (l.x < 2.5) { s = textureSample(t_layer_n_gb, samp, q).xyz; }
+            else { s = textureSample(t_layer_n_b, samp, q).xyz; }
+            tn = normalize(mix(tn, paint_rnm(tn, paint_unpack_normal(s, l.y)), sw[i]));
+        }
+        if (l.z != 0.0) {
+            var a = abs(l.z);
+            if (l.z < 0.0) {
+                var q = layer_uv(i, uv);
+                if (mat.layer_xo[i].w > 0.5) { q = uv * mat.layer_pbr[i].xy; }
+                a = 1.0 + (textureSample(t_rough_r, samp, q, i32(abs(l.w)) - 1).r - 1.0) * a;
+            }
+            ao = mix(ao, select(a * ao, a, l.w < 0.0), sw[i]);
+        }
+    }
+    return vec4<f32>(tn, ao);
+}
+
 /// Clear-coat roughness from the per-layer constants (Base has none on any
 /// shipped car, so it reads 0). Clamped like every other roughness in EVO.
 fn paint_cc_rough(ew: vec4<f32>) -> f32 {
@@ -2374,7 +2411,16 @@ fn shade(in: VsOut) -> vec4<f32> {
         let wbase = ew.w;
         // Detail normals need the tangent frame; detail AO does not.
         let want_n = tbn_ok && dot(mat.layer_nscale, mat.layer_nscale) > 0.0;
-        if (want_n || mat.layer_ccr.w != 0.0) {
+        if (uber && any(vec3<f32>(mat.lay[0].x, mat.lay[1].x, mat.lay[2].x) + abs(vec3<f32>(mat.lay[0].z, mat.lay[1].z, mat.lay[2].z)) > vec3<f32>(0.0))) {
+            let l = uber_layers(in.uv, tn_base, ao, clamp(vec3<f32>(
+                select(0.0, sm.r, mat.layer_r.w >= 0.0),
+                select(0.0, sm.g, mat.layer_g.w >= 0.0),
+                select(0.0, sm.b, mat.layer_b.w >= 0.0)), vec3<f32>(0.0), vec3<f32>(1.0)));
+            if (tbn_ok) {
+                n = normalize(tbn * l.xyz);
+            }
+            ao = clamp(l.w, 0.0, 1.0);
+        } else if (want_n || mat.layer_ccr.w != 0.0) {
             let pd = paint_detail(in.uv, tbn, tn_base, ew);
             if (want_n) {
                 n = pd.n;

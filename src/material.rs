@@ -105,6 +105,12 @@ pub struct MaterialUniform {
     /// anisotropy (0 none), z which layer (0 Red .. 2 Blue); its map is
     /// bound in the global AO's place
     pub strict: [f32; 4],
+    /// UberVehicle / UberVehicleInterior, per layer Red / Green / Blue
+    /// (SPEC_uber 5): x which slot its normal map is in (0 none, 1 the Red
+    /// layer's, 2 Green / Blue's, 3 binding 18), y NormalScale, z its
+    /// occlusion (0 none; negative: x the map), w that map's place in
+    /// binding 7 + 1, negative where the layer replaces what is under it
+    pub lay: [[f32; 4]; 3],
 }
 
 /// How a material is composited. The engine stores this as `blendMode`:
@@ -1316,6 +1322,8 @@ impl Materials {
                 // 17: Dirt_Map (dust / grime / rubber) - effects, lights.rs
                 paint_tex_entry(16),
                 paint_tex_entry(17),
+                // 18: the third layer's normal map (`lay`)
+                paint_tex_entry(18),
             ];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material bgl"),
@@ -2263,6 +2271,45 @@ impl Materials {
             } else {
                 -1.0
             };
+            // (UberVehicle's layers one over the other: their normals each on
+            // the last, their occlusion into it)
+            let mut lay_n = None;
+            if shader_l.starts_with("ubervehicle") && pd.n_r.map_or(true, |i| detail_cache.contains_key(&i)) && pd.n_gb.map_or(true, |i| detail_cache.contains_key(&i)) {
+                for (li, l) in ["Red", "Green", "Blue"].iter().enumerate() {
+                    let f = |n: String| m.param(&[n.as_str()], 0.0) > 0.5;
+                    if !f(format!("{l}_Enable")) {
+                        continue;
+                    }
+                    let own = m.slot(&[&format!("{l}_NormalMap")]).filter(|_| f(format!("{l}OverrideCombine_Normal")) && f(format!("{l}_HasNormalMap")));
+                    if let Some(i) = own {
+                        let slot = if Some(i) == pd.n_r { 1.0 } else if Some(i) == pd.n_gb { 2.0 }
+                            else if lay_n.map_or(true, |n| n == i) {
+                                if !detail_cache.contains_key(&i) {
+                                    if let Some(v) = upload_view(device, queue, car, i, false) {
+                                        detail_cache.insert(i, v);
+                                    }
+                                }
+                                lay_n = Some(i);
+                                if detail_cache.contains_key(&i) { 3.0 } else { 0.0 }
+                            } else { 0.0 };
+                        uniform.lay[li][0] = slot;
+                        uniform.lay[li][1] = m.param(&[&format!("{l}_NormalScale")], 0.0).clamp(-8.0, 8.0);
+                    }
+                    let replace = f(format!("{l}OverrideReplace_AmbientOcclusion"));
+                    if replace || f(format!("{l}OverrideMultiply_AmbientOcclusion")) {
+                        let k = m.param(&[&format!("{l}_AmbientOcclusion")], 0.0).clamp(0.0, 1.0);
+                        let map = m.slot(&[&format!("{l}_AmbientOcclusionMap")]).filter(|_| f(format!("{l}_HasAmbientOcclusionMap")))
+                            .and_then(|i| upload_rc(device, queue, car, i, false));
+                        let sign = if replace { -1.0 } else { 1.0 };
+                        uniform.lay[li][2] = if map.is_some() { -k } else { k.max(1e-4) };
+                        uniform.lay[li][3] = sign;
+                        if let Some(t) = map {
+                            uniform.lay[li][3] = sign * (rough_maps.len() + 1) as f32;
+                            rough_maps.push(t);
+                        }
+                    }
+                }
+            }
             let layer_c_view = arrays.build(device, queue, &col_maps, true);
             let layer_r_view = arrays.build(device, queue, &rough_maps, false);
             apply_lights(&mut uniform, &light_src, light_state);
@@ -2478,6 +2525,8 @@ impl Materials {
                     wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&layer_c_view) },
                     wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&mask2_tex) },
                     wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&dirt_tex) },
+                    wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(
+                        lay_n.and_then(|i| detail_cache.get(&i)).unwrap_or(&flat_normal)) },
                 ],
             }));
             buffers.push(buf);
@@ -2518,6 +2567,7 @@ impl Materials {
             uv_scale: [0.0; 4],
             maps: [0.0; 4],
             strict: [if crate::strict::on() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            lay: [[0.0; 4]; 3],
             ..bytemuck::Zeroable::zeroed()
         };
         blend.push(Blend::Opaque);
@@ -2548,6 +2598,7 @@ impl Materials {
                 wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&white_arr) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&black) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&black) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&flat_normal) },
             ],
         }));
         buffers.push(buf);
@@ -2600,6 +2651,7 @@ impl Materials {
                 wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&white_arr) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&black) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&black) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&flat_normal) },
             ],
         }));
         buffers.push(gbuf);
