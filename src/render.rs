@@ -8149,7 +8149,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     rain_eye = Some(eye);
                                     if let (Some(rf), true) = (rainfall.as_mut(), samples == 1 && fxst.rain > 0.0) {
                                         rf.draw(&device, &queue, &mut enc, &p.input, (config.width, config.height),
-                                                &targets.depth, (rw, rh), view_proj, eye, cam_vel, fxst.rain, cam_u.grade[0], dt);
+                                                &targets.depth, (rw, rh), view_proj, eye, cam_vel, fxst.rain, cam_u.grade[0], dt,
+                                                track.as_ref().filter(|_| crate::grade::track_uses_game_grade()).map(|t| t.smoke_light()));
                                         if let Some(b) = bench.as_mut() { b.mark(&mut enc, "rain"); }
                                     }
                                     p.run(&device, &queue, &mut enc, &targets.depth, &view, view_proj, &materials.lut_view, mv);
