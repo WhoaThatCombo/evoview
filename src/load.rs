@@ -3511,6 +3511,15 @@ fn collision_meshes(vfs: &Vfs, colliders: &[(SceneInst, String, bool)], wall_ins
         last = path;
         let low = path.to_lowercase();
         if !geo.contains_key(&low) && seen.insert(low.clone()) {
+    /// MeshData type 3, MeshType_Crowd
+    crowd: bool,
+}
+
+/// Whether a mesh file is one of the crowd (its field 14).
+fn is_crowd(d: &[u8]) -> bool {
+    let mut t = 0;
+    fields(d, 0, d.len(), |f, v| if let (14, crate::proto::Val::Varint(n)) = (f, v) { t = n });
+    t == 3
             if let Some(k) = vfs.find(path, None) {
                 paths.push(low);
                 keys.push(k);
@@ -5007,14 +5016,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             let some: Vec<usize> = (si..sets.len()).filter(|&i| set_keys[i].is_some())
                 .take_while(|&i| { let go = sum == 0 || sum < 256 << 20; sum += vfs.size_of(set_keys[i].as_deref().unwrap_or("")); go }).collect();
             let keys: Vec<String> = some.iter().filter_map(|&i| set_keys[i].clone()).collect();
-            ready = some.into_iter().zip(vfs.read_par(&keys, |b| SetFile { lods: read_mesh_lods(b), out: read_mesh_out(b), force_shadow: read_force_shadow_lod(b) })).collect();
+            ready = some.into_iter().zip(vfs.read_par(&keys, |b| SetFile { lods: read_mesh_lods(b), out: read_mesh_out(b), force_shadow: read_force_shadow_lod(b), crowd: is_crowd(b) })).collect();
         }
-        let SetFile { mut lods, out: mesh_out, force_shadow } = match ready.pop_front() {
+        let SetFile { mut lods, out: mesh_out, force_shadow, crowd } = match ready.pop_front() {
             Some((i, f)) if i == si => f,
             other => {
                 ready.extend(other);
                 let b = vfs.read(&key);
-                SetFile { lods: read_mesh_lods(&b), out: read_mesh_out(&b), force_shadow: read_force_shadow_lod(&b) }
+                SetFile { lods: read_mesh_lods(&b), out: read_mesh_out(&b), force_shadow: read_force_shadow_lod(&b), crowd: is_crowd(&b) }
             }
         };
         for l in lods.iter_mut() {
@@ -5022,6 +5031,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 l.1.far_uvs = Vec::new();
             }
         }
+    let mut pit_meshes: Vec<usize> = Vec::new();
+    let mut crowds: std::collections::HashSet<String> = Default::default();
         if lods.is_empty() {
             inst_bad += 1;
             continue;
@@ -5260,6 +5271,12 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 if force_shadow && crate::envc::var("EVOVIEW_SHADOW_LOD").map_or(true, |v| v != "0") {
                     let mut raw_mesh: Vec<(usize, usize)> = vec![(0, lod0)];
                     raw_mesh.extend(raw_of.iter().enumerate().map(|(k, &r)| (r, lod0 + 1 + k)));
+        if pit_exit.contains(path) {
+            pit_meshes.push(meshes.len());
+        }
+        if crowd {
+            crowds.extend(src.batches.iter().chain(lods.iter().flat_map(|l| l.1.batches.iter())).map(|b| norm_mat_path(&b.material)));
+        }
                     let casts: Vec<(bool, i32)> = std::iter::once((src.cast_shadows, src.shadow_lod))
                         .chain(levels.iter().map(|(_, l)| (l.cast_shadows, l.shadow_lod))).collect();
                     for (k, &(cast, sl)) in casts.iter().enumerate() {
@@ -5630,30 +5647,35 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         for s in seen.iter().take(25) { eprintln!("REF {s}"); }
         eprintln!("REF total distinct {}", seen.len());
     }
-    let have: std::collections::HashSet<String> = materials
-        .iter()
-        .map(|m| m.file.to_lowercase().replace(".material", ""))
-        .collect();
-    let mut missing: Vec<String> = meshes
-        .iter()
-        .chain(carpet.iter().flatten())
-        .flat_map(|m| m.batches.iter())
-        .map(|b| b.material.clone())
-        .filter(|r| {
-            let base = r
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or(r)
-                .to_lowercase()
-                .replace(".material", "");
-            !base.is_empty() && !have.contains(&base)
-        })
-        .collect();
-    missing.sort();
-    missing.dedup();
-    for r in missing {
-        if let Some(key) = vfs.find(&r, None) {
-            push_material(vfs, &key, &mut blob, &mut textures, &mut tex_index, &mut materials);
+    let have: Vec<String> = materials.iter().map(|m| m.path.clone()).collect();
+    for key in foreign_materials(vfs, meshes.iter().chain(carpet.iter().flatten()), &have) {
+        let n = materials.len();
+        push_material(vfs, &key, &mut blob, &mut textures, &mut tex_index, &mut materials);
+        // (a second material of one name: a reference by the bare name still
+        // means the track's own)
+        let base = base_of(&key).to_lowercase();
+        if let Some(m) = materials.get_mut(n).filter(|_| have.iter().any(|h| base_of(h) == base)) {
+            m.file = format!("{}#{n}.material", m.file.trim_end_matches(".material"));
+        }
+    }
+    // (the game lights them by their meshes' kind, evoview by the material)
+    for m in &mut materials {
+        if crowds.contains(&m.path) {
+            m.params.insert("__crowd".into(), 1.0);
+        }
+    }
+    // the light at the pit exit is on, and shares its material with the start
+    // lights: one of its own
+    for i in pit_meshes {
+        for b in &mut meshes[i].batches {
+            let path = norm_mat_path(&b.material);
+            let Some(m) = materials.iter().find(|m| m.path == path && m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("Semaphore"))) else { continue };
+            let mut m = m.clone();
+            m.path = format!("{path}#pit");
+            m.file = format!("{}#pit.material", m.file.trim_end_matches(".material"));
+            crate::signals::plain(&mut m, true);
+            b.material = m.path.clone();
+            materials.push(m);
         }
     }
 
