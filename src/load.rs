@@ -1590,13 +1590,20 @@ fn read_material(d: &[u8], file: &str) -> Option<Mat> {
         file: file.to_string(),
         shader: None,
         slots: HashMap::new(),
-        params: HashMap::new(),
+        params: [("__blend".to_string(), 0.0)].into(),
         colors: HashMap::new(),
         base: None,
         ov_vars: None,
         ov_res: None,
     };
     fields(&d, 0, d.len(), |f, v| {
+        // f2 MaterialBlendMode, how the engine draws it: 0 opaque, 1 alpha to
+        // coverage, 2 alpha blend, 3 rgb blend, 4 alpha test, 5 OIT. (The
+        // variable `blendMode` is the shader's: 1 blended, 2 cut out, ..)
+        if let (2, crate::proto::Val::Varint(n)) = (f, &v) {
+            m.params.insert("__blend".into(), *n as f32);
+            return;
+        }
         // top-level f9 / f10: alphaToCoverageOpacityScale / Cutoff - the
         // engine's cutout, copied into Code_opacityScale / Code_cutoff
         // (SPEC_small §1). No car material has an `a2cCutoff` variable.
@@ -5103,9 +5110,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         let cap = if terrain_tile {
             0
         } else {
-            // everything else, including the large low-poly forest cards
-            // and the trees: the culler and the LOD chain thin them by
-            // distance, the way the game does
+            // the large low-poly forest cards and the trees too: the culler
+            // and the LOD chain thin them by distance, the way the game does.
+            // (⚠ over 20 m and 400 vertices it was 200 of a kind: Spa's 718
+            // tall spruces, Fuji's 1240 parked cars)
             400_000
         };
         if cap == 0 {
@@ -5263,18 +5271,18 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 // Shadows (MeshData f10 forceShadowLod): each level casts with
                 // the geometry of raw level min(shadowLod, last) - every
                 // beech level with its shadow proxy, the crowd with its
-                // coarsest body - or not at all without castShadows. So a
-                // prop's shadow does not change shape as its LOD switches.
-                // EVOVIEW_SHADOW_LOD=0: each level casts itself.
-                if force_shadow && crate::envc::var("EVOVIEW_SHADOW_LOD").map_or(true, |v| v != "0") {
-                    let mut raw_mesh: Vec<(usize, usize)> = vec![(0, lod0)];
-                    raw_mesh.extend(raw_of.iter().enumerate().map(|(k, &r)| (r, lod0 + 1 + k)));
         if pit_exit.contains(path) {
             pit_meshes.push(meshes.len());
         }
         if crowd {
             crowds.extend(src.batches.iter().chain(lods.iter().flat_map(|l| l.1.batches.iter())).map(|b| norm_mat_path(&b.material)));
         }
+                // coarsest body - or not at all without castShadows. So a
+                // prop's shadow does not change shape as its LOD switches.
+                // EVOVIEW_SHADOW_LOD=0: each level casts itself.
+                if force_shadow && crate::envc::var("EVOVIEW_SHADOW_LOD").map_or(true, |v| v != "0") {
+                    let mut raw_mesh: Vec<(usize, usize)> = vec![(0, lod0)];
+                    raw_mesh.extend(raw_of.iter().enumerate().map(|(k, &r)| (r, lod0 + 1 + k)));
                     let casts: Vec<(bool, i32)> = std::iter::once((src.cast_shadows, src.shadow_lod))
                         .chain(levels.iter().map(|(_, l)| (l.cast_shadows, l.shadow_lod))).collect();
                     for (k, &(cast, sl)) in casts.iter().enumerate() {

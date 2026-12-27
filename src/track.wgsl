@@ -1904,7 +1904,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         // (before the layers we do not draw are dropped: what they cover is
         // not the Base layer's either)
         s.base_w = clamp(1.0 - dot(clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0)), 0.0, 1.0);
-        wts = clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>(mat.red.w, mat.green.w, mat.blue.w);
+        wts = clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0)) * min(vec3<f32>(mat.red.w, mat.green.w, mat.blue.w), vec3<f32>(1.0));
         // contrast: push towards the dominant layer (cheap height-blend stand-in)
         let c = max(mat.splat.w, 1.0);
         if (c > 1.0 && !vehicle) {

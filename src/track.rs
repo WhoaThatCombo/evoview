@@ -1715,7 +1715,7 @@ pub const ROOMS: &str = "uberinteriormapping";
 fn const_layer(m: &MaterialEntry, name: &str) -> bool {
     let p = |n: &str| m.params.get(&format!("{name}{n}")).copied().unwrap_or(0.0);
     let s = m.shader.as_deref().unwrap_or("").to_lowercase();
-    (uber_family(&s) || s == "dynamictrackmultilayer")
+    (uber_family(&s) || s == "dynamictrackmultilayer" || s == "fence")
         && m.params.get("ac1").map_or(true, |v| *v < 0.5)
         && p("_Enable") > 0.5 && p("_HasBaseColorMap") < 0.5 && p("Ignore_BaseColor") < 0.5
         && m.colors.contains_key(&format!("{name}_Basecolor"))
@@ -1760,7 +1760,19 @@ impl TrackMatUniform {
         if blend_mode == 3 {
             w("TR45", "blendMode 3 (tinted transmission) drawn as an alpha blend".into());
         }
-        let blend = if kind == 4.0 || blend_mode == 1 || blend_mode == 3 {
+        // The material's own pipeline (load.rs) decides. ⚠ It was the shader's
+        // variable and the material's name: Brands Hatch's plank fence, a
+        // blended material whose shader knows no such mode and leaves its
+        // alpha at 1, was cut down to its wires.
+        let own = m.params.get("__blend").copied();
+        let blend = if let Some(b) = own {
+            match b as i32 {
+                0 => Blend::Opaque,
+                1 | 4 => Blend::Cutout,
+                _ if matches!(blend_mode, 1 | 3) => Blend::Alpha,
+                _ => Blend::Opaque,
+            }
+        } else if kind == 4.0 || blend_mode == 1 || blend_mode == 3 {
             Blend::Alpha
         } else if kind == 3.0 || blend_mode >= 2 || s.opacity.is_some() {
             Blend::Cutout
@@ -1784,10 +1796,16 @@ impl TrackMatUniform {
         } else {
             m.color(&["Base_Basecolor", "Basecolor", "ksBaseColor"], [0.6, 0.6, 0.6, 1.0])
         };
-        // ⚠ Fence/foliage Base_Basecolor is a near-black subsurface tint.
+        // ⚠ Foliage's Base_Basecolor is a near-black subsurface tint. (The
+        // Fence shader, 03bdf000, is the Uber ones' layers: a colour, where
+        // the material says so - Spa's nets are green by it)
         // ⚠ Only the Grass shader: props (crowd, seats, trucks) also carry
         // Pigment_Enable, but there it means a per-object colour mask.
         let pigment = p("Pigment_Enable", 0.0) > 0.5 && shader == "grass";
+        // (⚠ the layered shaders read the Base_ names alone: under the plain
+        // Modulation_BaseColor beside them the soil along Brands Hatch's road
+        // was multiplied by a black nobody uses)
+        let layered = (uber_family(&shader) || shader == "fence") && m.slot(&["Base_BaseColorMap"]).is_some();
         // the game's tree shaders (AC1's trees come under a shader of ours)
         let foliage = matches!(shader.as_str(), "subsurface" | "crossimpostor" | "impostor") && p("ac1", 0.0) < 0.5;
         let tint = if pigment {
@@ -1799,11 +1817,7 @@ impl TrackMatUniform {
         } else if foliage && s.base.is_some() {
             // (Fence and foliage of other shaders: see above)
             if p("Modulation_BaseColor", 0.0) > 0.5 { m.color(&["Basecolor"], [1.0; 4]) } else { [1.0; 4] }
-        } else if kind == 3.0 && s.base.is_some() && p("ac1", 0.0) < 0.5 {
-        // (⚠ the layered shaders read the Base_ names alone: under the plain
-        // Modulation_BaseColor beside them the soil along Brands Hatch's road
-        // was multiplied by a black nobody uses)
-        let layered = (uber_family(&shader) || shader == "fence") && m.slot(&["Base_BaseColorMap"]).is_some();
+        } else if kind == 3.0 && shader != "fence" && s.base.is_some() && p("ac1", 0.0) < 0.5 {
             [1.0, 1.0, 1.0, 1.0]
         } else {
             // (AC1's trees and tufts keep theirs, how strongly AC1 lights
@@ -1951,7 +1965,8 @@ impl TrackMatUniform {
             (
                 // (as authored, up to 28: the shader clamps the finished
                 // colour. ⚠ Cut at 2.5, Imola's garage floors were black)
-                [c[0], c[1], c[2], if on { 1.0 } else { 0.0 }],
+                // (w: 0 off, else 1 + the colour's own alpha)
+                [c[0], c[1], c[2], if on { 1.0 + c[3].clamp(0.0, 1.0) } else { 0.0 }],
                 [uv[0], uv[1], ts, ch],
                 // (vehicle: -1 = the layer leaves the roughness)
                 if vehicle && !ovr("Roughness") { -1.0 } else { p(&format!("{name}_Roughness"), 0.9).clamp(0.05, 1.0) },
@@ -1985,6 +2000,16 @@ impl TrackMatUniform {
             3.0
         } else if use_vertex {
             2.0
+        // (⚠ the splat map's were not read: 18 fences had their cables in the
+        // wrong places, 26 verges and kerbs their edge)
+        u.splat_uv = [1.0, 1.0, 0.0, p("__crowd", 0.0)];
+        if !ac1 && !vehicle && (uber_family(&shader) || shader == "fence" || shader == "dynamictrackmultilayer") {
+            let sc = v2(m, "Splatmap_UVscale", [0.0; 2]);
+            (u.splat_place, u.splat_uv[2]) = uv_place(m, "Splatmap");
+            if sc != [0.0; 2] {
+                (u.splat_uv[0], u.splat_uv[1]) = (sc[0], sc[1]);
+            }
+        }
         } else if s.splat.is_some() {
             1.0
         } else {
@@ -2008,21 +2033,11 @@ impl TrackMatUniform {
         if contrast > 1.0 {
             w("TR19", "height blend approximated".into());
         }
-        // (⚠ the splat map's were not read: 18 fences had their cables in the
-        // wrong places, 26 verges and kerbs their edge)
-        u.splat_uv = [1.0, 1.0, 0.0, p("__crowd", 0.0)];
-        if !ac1 && !vehicle && (uber_family(&shader) || shader == "fence" || shader == "dynamictrackmultilayer") {
-            let sc = v2(m, "Splatmap_UVscale", [0.0; 2]);
-            (u.splat_place, u.splat_uv[2]) = uv_place(m, "Splatmap");
-            if sc != [0.0; 2] {
-                (u.splat_uv[0], u.splat_uv[1]) = (sc[0], sc[1]);
-            }
-        }
         u.splat = [mode, p("Splatmap_UVchannel", 0.0), nmask as f32, contrast];
         let vscale = m.color(&["Splatmap_VertexColorScale"], [1.0, 1.0, 1.0, 1.0])[0].max(0.01);
         u.splat_const = [sc[0], sc[1], sc[2], vscale];
         // Detail = the base map re-tinting the splat result (see track.wgsl)
-        let det_on = p("Detail_Enable", 0.0) > 0.5 && kind != 3.0;
+        let det_on = p("Detail_Enable", 0.0) > 0.5 && (kind != 3.0 || shader == "fence");
         // detailMultiplier reads as tiles per metre on the tracks surveyed
         // (0.125 = an 8 m tile); keep it in a sane band.
         // z: how far the finished roughness goes back to the base's own
@@ -2067,7 +2082,8 @@ impl TrackMatUniform {
             }
             u.emissive[3] = -1.0;
         }
-        let culls = track_cull() && (blend == Blend::Opaque
+        // (blended ones: a pane is a box, and its far side showed through)
+        let culls = track_cull() && (blend == Blend::Opaque || own.is_some() && blend == Blend::Alpha
             || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface" | "crossimpostor" | "impostor"));
         // (ac1) the texture itself glows: w 1 at night, 2 by day as well;
         // + 2: where the roughness map's alpha says
@@ -2271,6 +2287,16 @@ impl TrackMatUniform {
                 else { m.color(&["Subsurface_Color"], [1.0, 1.0, 1.0, 1.0]) };
             // w: 1 + the amount; layer_rough.x: the amount is x the map's alpha
             u.blue = [sc[0], sc[1], sc[2], 1.0 + p("Subsurface_Amount", 1.0).max(0.0)];
+        if shader == ROOMS && p("InteriorMapping_Enable", 0.0) > 0.5 {
+            let s = v2(m, "InteriorMapping_UVScale", [0.0, 0.0]);
+            u.room = [s[0], s[1], p("InteriorMapping_Depth", 0.0).clamp(0.0, 0.99), 1.0];
+            u.room_mix = [p("InteriorMapping_BaseColorIntensity", 0.0), p("InteriorMapping_BaseColorStrength", 0.0), p("InteriorMapping_Strength", 0.0).max(0.0),
+                p("InteriorMapping_UVChannel", 0.0) + if p("InteriorMapping_Tiling", 0.0) > 0.5 { 8.0 } else { 0.0 }];
+        }
+        if (env_uber || !ac1 && matches!(shader.as_str(), "fence" | "staticroad")) && p("Base_Triplanar", 0.0) > 0.5 {
+            let s = m.color(&["Base_TriplanarScale"], [0.0; 4]);
+            u.base_tri = [s[0].abs() + 0.01, s[1].abs() + 0.01, s[2].abs() + 0.01, 0.0];
+        }
             u.layer_rough[0] = if p("Subsurface_AmountInTextureAlpha", 0.0) > 0.5 { 1.0 } else { 0.0 };
             u.layer_rough[3] = p("Subsurface_Power", 3.0).max(0.1);
             let ao = foliage && p("Subsurface_UseAmbientOcclusion", 0.0) > 0.5;
@@ -2291,16 +2317,6 @@ impl TrackMatUniform {
             // it in track.wgsl surface()):
             //   colour = Base_Basecolor x BaseMap.z x Detail.r (world XZ)
             //            -> toward x Variation.r x Variation_Basecolor
-        if shader == ROOMS && p("InteriorMapping_Enable", 0.0) > 0.5 {
-            let s = v2(m, "InteriorMapping_UVScale", [0.0, 0.0]);
-            u.room = [s[0], s[1], p("InteriorMapping_Depth", 0.0).clamp(0.0, 0.99), 1.0];
-            u.room_mix = [p("InteriorMapping_BaseColorIntensity", 0.0), p("InteriorMapping_BaseColorStrength", 0.0), p("InteriorMapping_Strength", 0.0).max(0.0),
-                p("InteriorMapping_UVChannel", 0.0) + if p("InteriorMapping_Tiling", 0.0) > 0.5 { 8.0 } else { 0.0 }];
-        }
-        if (env_uber || !ac1 && matches!(shader.as_str(), "fence" | "staticroad")) && p("Base_Triplanar", 0.0) > 0.5 {
-            let s = m.color(&["Base_TriplanarScale"], [0.0; 4]);
-            u.base_tri = [s[0].abs() + 0.01, s[1].abs() + 0.01, s[2].abs() + 0.01, 0.0];
-        }
             //   normal = BaseMap.xy, plus the detail normal in world XZ
             let v2 = |n: &str, d: [f32; 2]| m.colors.get(n).filter(|v| v.len() >= 2).map_or(d, |v| [v[0], v[1]]);
             let v3 = |n: &str, d: [f32; 3]| m.colors.get(n).filter(|v| v.len() >= 3).map_or(d, |v| [v[0], v[1], v[2]]);
@@ -3749,6 +3765,13 @@ impl TrackRender {
             }
             if is_flipbook(m) {
                 let has = |f: &str, t: &[&str]| if m.params.get(f).map_or(false, |v| *v > 0.5) { m.slot(t) } else { None };
+                // (nor an older shader's in its place: the layered ones read
+                // the Base_ names alone - Imola's tower had a photograph of
+                // the paddock in its windows)
+                let sh = m.shader.as_deref().unwrap_or("").to_lowercase();
+                if (uber_family(&sh) || sh == "fence") && off("Base_HasBaseColorMap") && !m.params.contains_key("ac1") {
+                    slots.base = None;
+                }
                 slots = Slots {
                     base: has("HasBaseColorMap", &["txDiffuse"]),
                     base_n: has("HasNormalMap", &["NormalMap"]),
@@ -3765,13 +3788,6 @@ impl TrackRender {
                 .map_or(false, |t| t.name.to_lowercase().starts_with("track_base_albedo"));
             // grass-card treatment (cutout, pigment tint, distance fade) is for
             // the Grass / Subsurface card shaders only: Spa's ground
-                // (nor an older shader's in its place: the layered ones read
-                // the Base_ names alone - Imola's tower had a photograph of
-                // the paddock in its windows)
-                let sh = m.shader.as_deref().unwrap_or("").to_lowercase();
-                if (uber_family(&sh) || sh == "fence") && off("Base_HasBaseColorMap") && !m.params.contains_key("ac1") {
-                    slots.base = None;
-                }
             // (grass.material, UberBiplanar) is also placed by an instanced
             // grass-named mesh, and as a card it was alpha-tested into holes
             // that showed the sky
@@ -3822,7 +3838,7 @@ impl TrackRender {
             // under its Modulation flag (SPEC_uber 5). ⚠ The map's mean, not
             // the map. (1,497 stock layers have a constant of 0 beside a map:
             // read alone it made their plaster and concrete all but mirrors)
-            if shader_lc.starts_with("uber") && !slots.dt && (u.extra[3] as u32 & 128) == 0 && pv("ac1", 0.0) < 0.5 {
+            if (shader_lc.starts_with("uber") || shader_lc == "fence") && !slots.dt && (u.extra[3] as u32 & 128) == 0 && pv("ac1", 0.0) < 0.5 {
                 for (k, l) in ["Red", "Green", "Blue"].iter().enumerate() {
                     if pv(&format!("{l}_HasRoughnessMap"), 0.0) < 0.5 || pv(&format!("{l}_Enable"), 0.0) < 0.5 {
                         continue;
