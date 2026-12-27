@@ -67,6 +67,10 @@ pub struct TrackEnv {
     /// f41 haze_density (0.01 Spa .. 0.02 Red Bull Ring); evoview's own
     /// density is scaled by it relative to 0.01
     pub haze_k: Option<f32>,
+    /// the same settings as the game takes them (skyfog.rs), and f5
+    /// clouds_raymarch_sphere_offset, metres
+    pub air: crate::skyfog::Place,
+    pub cloud_lift: f32,
     /// f50 night_irradiance_gamma, f51 night_irradiance_clamp (skyamb.rs)
     pub night_gamma: Option<f32>,
     pub night_clamp: Option<f32>,
@@ -101,6 +105,8 @@ pub struct TrackEnv {
     /// content/weather/weather_map6.texture (clouds_settings/setting_1's
     /// weatherMapPath): 2048 x 64, R cloud cover, B rain
     pub weather_tex: Option<usize>,
+    /// the night's stars, a round map of the sky
+    pub stars_tex: Option<usize>,
     /// what a car drives on: every static mesh with a surface_id, baked to
     /// world space (load.rs build_collision)
     pub collision: Option<Collision>,
@@ -347,8 +353,12 @@ pub const CLOUD_SLICES: u32 = 64;
 pub const CLOUD_DIM: u32 = 512;
 
 /// Read the cloud noise volume's first mip out of its DDS (DX10 header,
-/// BC6H_UF16, 512x512x64).
+/// BC6H_UF16, 512x512x64). The old sky's alone: the game makes the noises
+/// its clouds use itself (skyclouds.rs).
 pub fn load_cloud_noise(vfs: &mut Vfs) -> Option<Vec<u8>> {
+    if !crate::clouds::old_sky() {
+        return None;
+    }
     let key = vfs.find("content/weather/cloud_noise.dds", None)?;
     let d = vfs.read(&key);
     if d.len() < 148 || &d[0..4] != b"DDS " || &d[84..88] != b"DX10" {
@@ -623,6 +633,27 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
             let Some((s, e)) = v.range() else { return };
             if f == 3 {
                 // SceneGraphicsSettings
+                let mut own = [0.0f32; 62];
+                fields(&d, s, e, |gf, gv| match (gf, gv) {
+                    (1 | 5 | 8 | 10 | 11 | 13 | 31 | 33 | 41, v) => own[gf as usize] = v.f32(),
+                    (6 | 7 | 9 | 12 | 32 | 40 | 60, v) => own[gf as usize] = matches!(v, Val::Varint(n) if n != 0) as u32 as f32,
+                    (61, Val::Bytes(a, b)) => env.air.near = Some(crate::skyfog::near_curve(&text(&d, (a, b)))),
+                    _ => {}
+                });
+                // (a track's own number counts where its switch is on)
+                let on = |k: usize| own[k] > 0.5;
+                let std = crate::skyfog::Place::default();
+                env.cloud_lift = own[5];
+                env.air = crate::skyfog::Place {
+                    haze: if on(40) { own[41] } else { std.haze },
+                    start: if on(7) { own[8] } else { std.start },
+                    haze_y: if on(6) { own[11] } else { own[1] },
+                    haze_follows: on(6),
+                    fog_y: if on(32) { own[33] } else { own[31] },
+                    fog_follows: on(32),
+                    far: if on(12) { own[13] } else { std.far },
+                    near: if on(9) { Some(crate::skyfog::Near::Fixed(own[10])) } else { env.air.near.filter(|_| on(60)) },
+                };
                 fields(&d, s, e, |gf, gv| match (gf, gv) {
                     (1, v) => env.haze_min_alt = Some(v.f32()),
                     (8, v) => env.haze_start = Some(v.f32()),
@@ -1252,6 +1283,14 @@ pub struct FrameUniform {
     /// the local reflection probes: bounds of all their boxes, lo.w how many;
     /// then box_reflection_probe_intensity_by_sun_elevation (rgb)
     pub boxes: [[f32; 4]; 3],
+    /// the weather: rgb what the air scatters, w its haze; x the share of the
+    /// sun it scatters, y 1 = the game's clouds and air, z the sun's disc,
+    /// w 1 = this view lays the air near the ground over things itself; the
+    /// sun's light here; the light above the air, w how blurred the road
+    /// mirrors (sky::curves::ROAD_BLUR); x the twilight's own glow, y the
+    /// stars, z how strong the air's light is drawn,
+    /// w the wind (the light here's w: its gusts); skyfog::rows
+    pub wx: [[f32; 4]; 5 + crate::skyfog::ROWS],
 }
 
 /// Track lamp radiance per unit of LightData intensity: 1 / 4 pi (the game's
@@ -1273,32 +1312,24 @@ pub static BEAMS: std::sync::Mutex<[[f32; 4]; 2 * BEAM_N]> = std::sync::Mutex::n
 /// noise itself is ~16 m a texel (8 km over 512), so 16 m texels lose nothing.
 pub const CMAP_DIM: u32 = 512;
 
-/// The sky panorama (track.wgsl pano_uv): azimuth across, elevation down
-/// from the zenith to 0.1 rad below the horizon, rows spaced by the square
-/// root so the horizon band gets the most of them.
+/// The clear sky's panorama (track.wgsl pano_uv): azimuth across, elevation
+/// down from the zenith to 0.1 rad below the horizon, rows spaced by the
+/// square root so the horizon band gets the most of them. a: how much of what
+/// is behind the air comes through. (The clouds have a map of their own,
+/// skyclouds.rs.)
 pub struct SkyPano {
     pub on: bool,
-    /// the cloud panorama's size; the clear sky's is `sky_w` x `sky_h`
-    /// (smooth, so small)
     w: u32,
     h: u32,
-    sky_w: u32,
-    sky_h: u32,
     sky: wgpu::Texture,
-    cloud: wgpu::Texture,
     sky_hist_tex: wgpu::Texture,
-    cloud_hist_tex: wgpu::Texture,
     sky_view: wgpu::TextureView,
-    cloud_view: wgpu::TextureView,
     pub sky_hist: wgpu::TextureView,
-    pub cloud_hist: wgpu::TextureView,
-    sun: Shared<glam::Vec3>,
-    frames: Shared<u32>,
-    /// `pano_turn` of this frame
-    turn: Shared<(bool, u32)>,
-    /// what the clear sky now held was drawn from (`sky_inputs`)
-    sky_from: Shared<Option<([[f32; 4]; 8], [[f32; 4]; 4])>>,
+    /// what the sky now held was drawn from (`sky_inputs`)
+    sky_from: Shared<Option<SkyFrom>>,
 }
+
+type SkyFrom = ([[f32; 4]; 12], [[f32; 4]; 4]);
 
 /// A `Cell` the threads recording the frame's passes can share (render.rs
 /// records the shadow, mirror, probe, car and motion passes on workers while
@@ -1323,23 +1354,11 @@ impl<T: Copy> Shared<T> {
 
 pub const PANO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// The cloud panorama on frame `n`: (does it rest?, its own count). It rests
-/// every other frame: its clouds drift a texel or so a second. The count goes
-/// on only when it draws (cloud_frame in track.wgsl): by the frame's number a
-/// texel saw half the steps of the noise it averages, and the clouds' edges
-/// came out dotted. EVOVIEW_PANO_REST=0: drawn every frame, as before.
-fn pano_turn(n: u32) -> (bool, u32) {
-    if crate::envc::var("EVOVIEW_PANO_REST").map_or(false, |v| v == "0") {
-        return (false, n % 4096);
-    }
-    (n % 2 == 1, n / 2 % 4096)
-}
-
 impl FrameUniform {
     /// Everything fs_sky_atm (track.wgsl sky_physical) reads of the frame.
-    fn sky_inputs(&self) -> ([[f32; 4]; 8], [[f32; 4]; 4]) {
-        let s = &self.sky;
-        ([self.sun, self.sun_color, s[0], s[1], s[2], s[3], self.atm, [self.haze[3], self.atm2[1], self.atm2[3], 0.0]], self.amb)
+    fn sky_inputs(&self) -> SkyFrom {
+        let (s, w) = (&self.sky, &self.wx);
+        ([self.sun, self.sun_color, s[0], s[1], s[2], s[3], self.atm, [self.haze[3], self.atm2[1], 0.0, 0.0], w[0], [w[1][0], 0.0, 0.0, 0.0], w[3], [0.0; 4]], self.amb)
     }
 }
 
@@ -1347,13 +1366,12 @@ impl SkyPano {
     fn new(device: &wgpu::Device) -> SkyPano {
         // EVOVIEW_SKY_MODEL=old: the gradient sky, clouds marched per pixel
         let on = crate::envc::var("EVOVIEW_SKY_MODEL").map_or(true, |v| v != "old");
-        let (w, h, sky_w, sky_h) = if on {
-            (crate::envc::f32_or("EVOVIEW_PANO_W", 4096.0) as u32, crate::envc::f32_or("EVOVIEW_PANO_H", 1024.0) as u32,
-             crate::envc::f32_or("EVOVIEW_ATM_W", 512.0) as u32, crate::envc::f32_or("EVOVIEW_ATM_H", 256.0) as u32)
+        let (w, h) = if on {
+            (crate::envc::f32_or("EVOVIEW_ATM_W", 512.0) as u32, crate::envc::f32_or("EVOVIEW_ATM_H", 256.0) as u32)
         } else {
-            (1, 1, 1, 1)
+            (1, 1)
         };
-        let mk = |label: &str, w: u32, h: u32, usage: wgpu::TextureUsages| device.create_texture(&wgpu::TextureDescriptor {
+        let mk = |label: &str, usage: wgpu::TextureUsages| device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -1363,29 +1381,16 @@ impl SkyPano {
             usage,
             view_formats: &[],
         });
-        let out = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-        let hist = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        let sky = mk("sky pano", sky_w, sky_h, out);
-        let cloud = mk("cloud pano", w, h, out);
-        let sky_hist_tex = mk("sky pano (read)", sky_w, sky_h, hist);
-        let cloud_hist_tex = mk("cloud pano (read)", w, h, hist);
+        let sky = mk("sky pano", wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let sky_hist_tex = mk("sky pano (read)", wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         SkyPano {
             on,
             w,
             h,
-            sky_w,
-            sky_h,
             sky_view: sky.create_view(&Default::default()),
-            cloud_view: cloud.create_view(&Default::default()),
             sky_hist: sky_hist_tex.create_view(&Default::default()),
-            cloud_hist: cloud_hist_tex.create_view(&Default::default()),
             sky,
-            cloud,
             sky_hist_tex,
-            cloud_hist_tex,
-            sun: Shared::new(glam::Vec3::ZERO),
-            frames: Shared::new(0),
-            turn: Shared::new((false, 0)),
             sky_from: Shared::new(None),
         }
     }
@@ -2419,7 +2424,9 @@ pub struct TrackRender {
     /// never reaches the screen
     pano: SkyPano,
     pano_bg: wgpu::BindGroup,
-    pano_pipe: wgpu::RenderPipeline,
+    clouds: Option<std::sync::Arc<crate::skyclouds::SkyClouds>>,
+    clear_sky: Option<crate::skyclouds::ClearSky>,
+    air: crate::skyfog::Place,
     atm_pipe: wgpu::RenderPipeline,
     /// indexed by the scene's material index (the same index Materials uses)
     mats: Vec<Option<TrackMat>>,
@@ -3353,6 +3360,10 @@ impl TrackRender {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         }).create_view(&Default::default());
+        // the game's clouds and their shadow, or stand-ins for the old sky
+        let none = crate::material::solid(device, queue, [0, 0, 0, 0]);
+        let (cloud_map, shade_map) = clouds.game.as_ref().map_or((&none, &cmap_view), |g| (&g.shown, &g.shadow));
+        let clear_sky = clouds.game.as_ref().map(|g| g.clear_sky(device, &pano.sky_hist));
         let dry_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("track dry line"),
             size: wgpu::Extent3d { width: crate::rain::DRY_DIM as u32, height: crate::rain::DRY_DIM as u32, depth_or_array_layers: 1 },
@@ -3383,10 +3394,10 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(cirrus_view) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(weather_view) },
                 wgpu::BindGroupEntry { binding: 14, resource: bone_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&cmap_view) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(shade_map) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(cloud_map) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
@@ -3421,10 +3432,10 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(cirrus_view) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(weather_view) },
                 wgpu::BindGroupEntry { binding: 14, resource: bone_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&cmap_view) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(shade_map) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(cloud_map) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
@@ -3460,10 +3471,10 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(cirrus_view) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(weather_view) },
                 wgpu::BindGroupEntry { binding: 14, resource: bone_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&cmap_view) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(shade_map) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(cloud_map) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
@@ -3499,10 +3510,10 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(cirrus_view) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(weather_view) },
                 wgpu::BindGroupEntry { binding: 14, resource: bone_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&cmap_view) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(shade_map) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(cloud_map) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
@@ -3552,10 +3563,10 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(cirrus_view) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(weather_view) },
                 wgpu::BindGroupEntry { binding: 14, resource: bone_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&cmap_view) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(shade_map) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(cloud_map) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&hero_standin) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
@@ -3943,9 +3954,6 @@ impl TrackRender {
                     crate::render::prepass_invariant(&crate::taa::with_mip_bias_expr(&src, "lod_bias()"))
                         .replace("const AC1_TRACK: bool = false;", if ac1_track { "const AC1_TRACK: bool = true;" } else { "const AC1_TRACK: bool = false;" })
                         .replace("MV_DEPTH", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
-                        // EVOVIEW_PANO_VIEW=0: every direction of the cloud
-                        // panorama refreshed at the in-view rate
-                        .replace("PANO_VIEW_ALL", if crate::envc::var("EVOVIEW_PANO_VIEW").map_or(false, |v| v == "0") { "true" } else { "false" })
                         .into()
                 }),
         });
@@ -4402,44 +4410,24 @@ impl TrackRender {
             cache: None,
         });
 
-        // the sky panorama: the frame, the cloud textures and last frame's
-        // panorama (its history), into two targets
+        // the clear sky's panorama: the frame alone
         let pano_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky pano bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
                 },
-                tex_entry(10, wgpu::TextureViewDimension::D2Array),
-                tex_entry(13, wgpu::TextureViewDimension::D2),
-                tex_entry(17, wgpu::TextureViewDimension::D2),
-                tex_entry(18, wgpu::TextureViewDimension::D2),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 11,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+                count: None,
+            }],
         });
         let pano_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sky pano bg"),
             layout: &pano_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(cloud_view) },
-                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(cloud_samp) },
-                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(weather_view) },
-                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
-            ],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() }],
         });
         let pano_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky pano layout"),
@@ -4447,27 +4435,6 @@ impl TrackRender {
             push_constant_ranges: &[],
         });
         let pano_target = Some(wgpu::ColorTargetState { format: PANO_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL });
-        let pano_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sky pano"),
-            layout: Some(&pano_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_sky",
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_sky_pano",
-                compilation_options: Default::default(),
-                targets: &[pano_target.clone()],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
         let atm_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sky atmosphere"),
             layout: Some(&pano_layout),
@@ -4554,7 +4521,8 @@ impl TrackRender {
             cmap_pipe,
             pano,
             pano_bg,
-            pano_pipe,
+            clouds: clouds.game.clone(),
+            clear_sky,
             atm_pipe,
             frame_buf,
             mats,
@@ -4579,6 +4547,7 @@ impl TrackRender {
             haze_start: crate::envc::f32_or("EVOVIEW_HAZE_START",
                                 env.and_then(|e| e.haze_start).unwrap_or(500.0)),
             haze_base: env.map(|e| e.ground_y).unwrap_or(0.0),
+            air: env.map(|e| e.air).unwrap_or_default(),
             iv_origin,
             iv_elev,
             pigment,
@@ -4852,6 +4821,35 @@ impl TrackRender {
             self.dry_on.set(true);
         }
         let beams = *BEAMS.lock().unwrap();
+        // the light above the weather, the weather's air, and what of it lies
+        // between the eye and things (skyfog.rs)
+        let above = if timed { crate::sky::light_above() } else { (self.sun_dir, crate::skyamb::Air::CLEAR.sun) };
+        let weather = crate::weather::now();
+        let air = crate::skyamb::Air::of(weather.dull(), above.1);
+        let amb = crate::skyamb::rows(above.0, &air);
+        let wx = {
+            let lux = crate::skyamb::light_at(above.0, 290.0, &air);
+            let game = self.clouds.is_some();
+            let shade = self.clouds.as_ref().map_or(1.0, |c| c.shade());
+            let fog = |gain: f32| crate::skyfog::rows(&self.air, eye, &amb, above.0, &air, shade, weather.ground_fog(), gain);
+            // the resolve lays it over the whole picture where it runs
+            let resolve = game && crate::skyfog::in_resolve();
+            crate::skyfog::set_resolve(resolve.then(|| fog(self.exposure * cam.grade[0])));
+            // (the sun's, even when the light is the moon's)
+            let zenith = if timed { crate::sky::now().zenith } else { above.0.y.acos().to_degrees() };
+            let night = timed && crate::sky::now().sun.y < -0.1;
+            let mut w = [[0.0f32; 4]; 5 + crate::skyfog::ROWS];
+            w[0] = [air.ray.x, air.ray.y, air.ray.z, air.haze];
+            // the disc: 14680 x sun_in_sky_main_pass_luminance_multiplier 0.01
+            // x what the weather leaves of it; no disc for the moon
+            w[1] = [air.sun_share, game as u32 as f32, if night { 0.0 } else { 146.8 * (1.0 - weather.dull()) }, if resolve { 0.0 } else { 1.0 }];
+            w[2] = [lux.x, lux.y, lux.z, weather.gust];
+            w[3] = [above.1.x, above.1.y, above.1.z, crate::sky::curves::ROAD_BLUR.at(crate::rain::surface_wetness())];
+            use crate::sky::curves::{SKY_GLOW, SKY_SCALE, STARS};
+            w[4] = [SKY_GLOW.at(zenith), STARS.at(zenith) * (1.0 - weather.dull()), SKY_SCALE.at(zenith), weather.wind];
+            w[5..].copy_from_slice(&fog(1.0));
+            w
+        };
         let u = FrameUniform {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
@@ -4921,23 +4919,10 @@ impl TrackRender {
             // y: a headlight beam (or a jet) is lit somewhere
             lod: [crate::taa::mip_bias(), beams.iter().step_by(2).any(|b| b[3] > 0.0) as u32 as f32, 0.0, 0.0],
             atm: {
-                let d = if timed { crate::sky::now().sun } else { self.sun_dir };
+                let d = above.0;
                 [d.x, d.y, d.z, if self.pano.on { 1.0 } else { 0.0 }]
             },
-            atm2: {
-                // full replacement on the first frame and after a time-of-day
-                // jump; otherwise a running average that integrates the
-                // march's per-frame jitter into smooth clouds
-                // (the clock runs, so the sky's generation moves every frame:
-                // only a jump of the sun of over half a degree counts)
-                let d = if timed { crate::sky::now().sun } else { self.sun_dir };
-                let last = self.pano.sun.replace(d);
-                let fresh = last.dot(d) < 0.99996 || self.pano.frames.get() == 0;
-                self.pano.frames.set(self.pano.frames.get() + 1);
-                [if fresh { 1.0 } else { crate::envc::f32_or("EVOVIEW_PANO_BLEND", 0.3) },
-                 crate::envc::f32_or("EVOVIEW_ATM_K", 1.0) * crate::envc::f32_or("EVOVIEW_SKY", 1.0),
-                 crate::envc::f32_or("EVOVIEW_PANO_STEPS", 24.0), crate::rain::cover()]
-            },
+            atm2: [0.0, crate::envc::f32_or("EVOVIEW_ATM_K", 1.0) * crate::envc::f32_or("EVOVIEW_SKY", 1.0), 0.0, crate::weather::now().dull()],
             atm3: [crate::envc::f32_or("EVOVIEW_CLOUD_SUN", 2.5), crate::envc::f32_or("EVOVIEW_CLOUD_AMB", if self.pano.on { 0.6 } else { 1.0 }),
                    crate::envc::f32_or("EVOVIEW_CLOUD_SUN_EXT", 1.0), crate::envc::f32_or("EVOVIEW_CLOUD_POWDER", 0.5)],
             // ⚠ The 0.16 extinction scale is a guess (strict SKY4); seen
@@ -4950,22 +4935,13 @@ impl TrackRender {
                    if timed { crate::sky::curves::GRASS_WRAP.at(crate::sky::now().zenith) } else { 0.1 },
                    if timed { crate::sky::curves::SURFACE_WRAP.at(crate::sky::now().zenith) } else { 0.0 }],
             beams,
-            amb: {
-                let d = if timed { crate::sky::now().sun } else { self.sun_dir };
-                crate::skyamb::rows(d, crate::rain::cover())
-            },
-            // (x: its curve holds one value all night: in the atlas already;
-            // w: the cloud panorama's own count, cloud_frame)
-            amb_night: [if timed { sky[3][3] / crate::skyamb::NIGHT_MULT } else { 0.0 }, 0.0, 0.0, {
-                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let t = pano_turn(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-                self.pano.turn.set(t);
-                t.1 as f32
-            }],
+            amb,
+            // (x: its curve holds one value all night: in the atlas already)
+            amb_night: [if timed { sky[3][3] / crate::skyamb::NIGHT_MULT } else { 0.0 }, 0.0, 0.0, 0.0],
             high_sun: if timed {
                 let s = crate::sky::now().sun;
                 let [a, b] = [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(s, m));
-                [a, b, crate::skyamb::deck_ambient(s).extend(0.0).into()]
+                [a, b, crate::skyamb::deck_ambient(s, &air).extend(0.0).into()]
             } else {
                 [[0.0; 4]; 3]
             },
@@ -4976,6 +4952,7 @@ impl TrackRender {
                 let c = if timed { crate::sky::curves::BOX_REFLECTION.map(|c| c.at(crate::sky::now().zenith)) } else { [1.0; 4] };
                 [[lo[0], lo[1], lo[2], self.boxes.len() as f32], [hi[0], hi[1], hi[2], 0.0], [c[0] * c[3], c[1] * c[3], c[2] * c[3], 0.0]]
             },
+            wx,
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
         self.last_frame.set(Some(u));
@@ -5026,12 +5003,17 @@ impl TrackRender {
         }
     }
 
+    /// The sky's harmonics now (skyamb::rows).
+    fn amb_rows(&self) -> [[f32; 4]; 4] {
+        let (d, sun) = if crate::sky::active() { crate::sky::light_above() } else { (self.sun_dir, crate::skyamb::Air::CLEAR.sun) };
+        crate::skyamb::rows(d, &crate::skyamb::Air::of(crate::weather::now().dull(), sun))
+    }
+
     /// The sun's light (lux / 20000) and the open sky's radiance straight up:
     /// what the game's smoke is lit by (fx.wgsl game_smoke).
     pub fn smoke_light(&self) -> [glam::Vec3; 2] {
         let sky = crate::sky::block();
-        let d = if crate::sky::active() { crate::sky::now().sun } else { self.sun_dir };
-        let r = crate::skyamb::rows(d, crate::rain::cover());
+        let r = self.amb_rows();
         let v = |k: usize| glam::Vec3::new(r[k][0], r[k][1], r[k][2]);
         // the cube's 4th mip, looking up: the upward irradiance over pi
         let up = (v(0) * 0.886_227 - v(1) * 1.0233) / std::f32::consts::PI;
@@ -5045,9 +5027,9 @@ impl TrackRender {
         use std::f32::consts::PI;
         let timed = crate::sky::active();
         let sky = crate::sky::block();
-        let d = if timed { crate::sky::now().sun } else { self.sun_dir };
+        let d = if timed { crate::sky::key_dir() } else { self.sun_dir };
         let sun = glam::Vec3::new(sky[1][0], 0.94 * sky[1][1], 0.84 * sky[1][2]) * (self.sun_e * sky[0][3]);
-        let r = crate::skyamb::rows(d, crate::rain::cover())[0];
+        let r = self.amb_rows()[0];
         let amb = glam::Vec3::new(r[0], r[1], r[2]) * (0.886_227 / PI);
         let ground = (sun * d.y.max(0.0) / PI + amb) * 0.1 * 0.5;
         sun * (0.5 / PI) + amb + ground
@@ -5417,6 +5399,10 @@ impl TrackRender {
     /// Draws the cloud shadow map for this frame's constants (after
     /// `update`, before anything samples the track's frame).
     pub fn cloud_map_pass(&self, enc: &mut wgpu::CommandEncoder) {
+        // (the game's clouds draw their own: skyclouds.rs)
+        if self.clouds.is_some() {
+            return;
+        }
         let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("cloud shadow map"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -5431,51 +5417,40 @@ impl TrackRender {
         p.draw(0..3, 0..1);
     }
 
-    /// The sky panorama for this frame's constants (after `update`, before
-    /// anything samples the track's frame): drawn into the output pair, then
-    /// copied to the pair every other pass reads, which is also the next
-    /// frame's history.
-    pub fn sky_pano_pass(&self, enc: &mut wgpu::CommandEncoder) {
+    /// The sky for this frame's constants (after `update`, before anything
+    /// samples the track's frame): the clear sky, then the game's clouds,
+    /// which take their light from it.
+    pub fn sky_pano_pass(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder) {
         let pn = &self.pano;
-        if !pn.on {
-            return;
-        }
-        // the clear sky first: the clouds take their ambient light from it.
-        // The cloud target keeps its texels (a quarter is redrawn a frame).
-        let passes = [
-            (&self.atm_pipe, &pn.sky_view, &pn.sky, &pn.sky_hist_tex, pn.sky_w, pn.sky_h, wgpu::LoadOp::Clear(wgpu::Color::BLACK)),
-            (&self.pano_pipe, &pn.cloud_view, &pn.cloud, &pn.cloud_hist_tex, pn.w, pn.h, wgpu::LoadOp::Load),
-        ];
+        let Some(u) = self.last_frame.get().filter(|_| pn.on) else { return };
         // The clear sky again only when something it is made of has changed (the
-        // sun, the rain's cover): 0.25 ms a frame for the same picture.
+        // sun, the weather): 0.25 ms a frame for the same picture.
         // EVOVIEW_SKY_KEEP=0: every frame.
-        let from = self.last_frame.get().map(|u| u.sky_inputs());
-        let kept = pn.sky_from.replace(from) == from && from.is_some()
-            && crate::envc::var("EVOVIEW_SKY_KEEP").map_or(true, |v| v != "0");
-        let rests = self.last_frame.get().map_or(false, |u| u.atm2[0] < 1.0 && pn.turn.get().0);
-        for (k, (pipe, view, a, b, w, h, load)) in passes.into_iter().enumerate() {
-            if k == 0 && kept || k == 1 && rests {
-                continue;
-            }
+        let from = Some(u.sky_inputs());
+        let kept = pn.sky_from.replace(from) == from && crate::envc::var("EVOVIEW_SKY_KEEP").map_or(true, |v| v != "0");
+        if !kept {
             {
                 let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("sky pano"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
+                        view: &pn.sky_view,
                         resolve_target: None,
-                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                     })],
                     ..Default::default()
                 });
-                p.set_pipeline(pipe);
+                p.set_pipeline(&self.atm_pipe);
                 p.set_bind_group(0, &self.pano_bg, &[]);
                 p.draw(0..3, 0..1);
             }
-            crate::bench::mark(enc, ["sky atm", "sky clouds"][k]);
-            let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-            enc.copy_texture_to_texture(a.as_image_copy(), b.as_image_copy(), size);
-            crate::bench::mark(enc, ["sky atm copy", "sky clouds copy"][k]);
+            let size = wgpu::Extent3d { width: pn.w, height: pn.h, depth_or_array_layers: 1 };
+            enc.copy_texture_to_texture(pn.sky.as_image_copy(), pn.sky_hist_tex.as_image_copy(), size);
         }
+        crate::bench::mark(enc, "sky atm");
+        if let (Some(c), Some(clear)) = (&self.clouds, &self.clear_sky) {
+            c.frame(queue, enc, glam::Vec3::new(u.eye[0], u.eye[1], u.eye[2]), clear);
+        }
+        crate::bench::mark(enc, "sky clouds");
     }
 
     pub fn draw_sky<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
@@ -5504,8 +5479,10 @@ impl TrackRender {
         u.view_proj = view_proj.to_cols_array_2d();
         u.inv_view_proj = view_proj.inverse().to_cols_array_2d();
         u.eye = [eye.x, eye.y, eye.z, 1.0];
-        // no TAA there: TAA's sharpening bias only aliased
+        // no TAA there: TAA's sharpening bias only aliased, and no resolve
+        // to lay the air over it
         u.lod[0] = 0.0;
+        u.wx[1][3] = 1.0;
         queue.write_buffer(if rear { &self.rear_buf } else { &self.mirror_buf }, 0, bytemuck::bytes_of(&u));
     }
 
@@ -5533,6 +5510,7 @@ impl TrackRender {
         // the car (HDR, tonemap() then only scales)
         u.grade[0] = 1.0;
         u.lod[0] = 0.0;
+        u.wx[1][3] = 1.0;
         queue.write_buffer(&self.probe_buf, 0, bytemuck::bytes_of(&u));
     }
 }

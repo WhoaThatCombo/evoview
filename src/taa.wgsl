@@ -46,6 +46,9 @@ struct U {
     lvp_mid: mat4x4<f32>,
     sbias: vec4<f32>,
     snofs: vec4<f32>,
+    // the game's air (skyfog.rs rows; air_on.x 1 = there is some)
+    air: array<vec4<f32>, 8>,
+    air_on: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -407,6 +410,12 @@ fn hg(cos_t: f32, g: f32) -> f32 {
 /// frame; the history below averages it. Returns (in-scatter, transmittance)
 /// in display units.
 fn vol_fog(q: vec2<i32>, wp: vec3<f32>, sky: bool) -> vec4<f32> {
+    // the game's (skyfog.wgsl)
+    if (u.air_on.x > 0.5) {
+        let v = wp - u.eye.xyz;
+        let l = length(v);
+        return game_fog(u.eye.xyz, v / max(l, 1e-4), select(l, 15000.0, sky), sky);
+    }
     if (u.sun_col.w < 0.5 || u.fog.x <= 0.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }

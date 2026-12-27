@@ -1419,15 +1419,15 @@ impl Assists {
 }
 
 /// Wet weather at load: drive on the car's wet setup and wet tyres.
-/// EVOVIEW_TYRES=wet / dry decides; otherwise rain (EVOVIEW_RAIN) of 0.3 or
-/// more. (The rain key F5 changes the sky, not the car already loaded.)
+/// EVOVIEW_TYRES=wet / dry decides; otherwise rain (EVOVIEW_RAIN, or the
+/// chosen weather's) of 0.3 or more. (The rain key F5 changes the sky, not the car already loaded.)
 pub fn wants_wet() -> bool {
     match crate::envc::var("EVOVIEW_TYRES").as_deref() {
         Ok("wet") => return true,
         Ok("dry") => return false,
         _ => {}
     }
-    crate::envc::var("EVOVIEW_RAIN").ok().and_then(|v| v.parse::<f32>().ok()).is_some_and(|r| r >= 0.3)
+    crate::envc::var("EVOVIEW_RAIN").ok().and_then(|v| v.parse::<f32>().ok()).or(crate::weather::chosen().map(|w| w.preset().rain)).is_some_and(|r| r >= 0.3)
 }
 
 /// The setup the car loads with: in the wet CarData f191 wet_setup (else a

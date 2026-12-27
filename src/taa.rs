@@ -69,6 +69,9 @@ struct U {
     lvp_mid: [[f32; 4]; 4],
     sbias: [f32; 4],
     snofs: [f32; 4],
+    // the game's air (skyfog::rows), and whether there is any
+    air: [[f32; 4]; crate::skyfog::ROWS],
+    air_on: [f32; 4],
 }
 
 /// Per-frame inputs of the volumetric fog (set_volumetrics).
@@ -235,7 +238,7 @@ fn halton(i: u32, b: u32) -> f32 {
 
 impl Taa {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32, rw: u32, rh: u32, samples: u32) -> Taa {
-        let src = include_str!("taa.wgsl")
+        let src = (include_str!("taa.wgsl").to_string() + "\n" + &crate::skyfog::wgsl("u.air", 0))
             .replace("DEPTH_TEXTURE", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
             // EVOVIEW_TAA_MOVE_W: this frame's share on any moving pixel
             .replace("TAA_MOVE_W", &format!("{:.3}", crate::envc::var("EVOVIEW_TAA_MOVE_W").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.2).clamp(0.1, 0.35)))
@@ -610,6 +613,8 @@ impl Taa {
             }, 450.0],
             amb: self.vol.map_or([0.0; 4], |v| [v.amb[0], v.amb[1], v.amb[2], if v.far { 1.0 } else { 0.0 }]),
             wheels: self.wheels,
+            air: crate::skyfog::resolve().unwrap_or_default(),
+            air_on: [crate::skyfog::resolve().is_some() as u32 as f32, 0.0, 0.0, 0.0],
             ao: [crate::envc::var("EVOVIEW_AO_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5f32), self.ao_strength, (self.frame % 64) as f32, if self.ao_strength > 0.0 { 1.0 } else { 0.0 }],
         };
         queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));

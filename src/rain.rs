@@ -126,37 +126,37 @@ fn with_water<R>(f: impl FnOnce(&mut water::Water) -> R) -> R {
     f(w)
 }
 
-/// The weather's gloominess: the game's presets run from scattered (0) to
-/// rain (0.7).
+/// How dull the weather is, 0..1: what the game reads its "by gloominess"
+/// curves at (weather.rs Preset::dull).
 pub fn gloominess() -> f32 {
-    0.7 * cover()
+    crate::weather::now().dull()
 }
 
-/// How closed the cloud deck is, 0..1: whole from the rain the game's rain
-/// preset has (0.65). The light under it is neutral: the grade's own white
-/// balance is what turns a rainy day blue (over a half blue sky the spray
-/// glowed blue).
+/// How closed the old sky's cloud deck is, 0..1 (EVOVIEW_SKY_MODEL=old).
 pub fn cover() -> f32 {
     (rain() / 0.65).clamp(0.0, 1.0)
 }
 
 /// Advance the track's water by `dt` seconds of the weather set this frame
-/// (set_weather). The first call starts it at the game's preset: a session
-/// that opens in rain has initial_global_wetness 0.45 (gamemodeselection-
-/// weathertype_rain), a dry one 0. EVOVIEW_GRIP_WET=0..1 starts it there
+/// (set_weather). The first call starts it as wet as the chosen weather
+/// opens a session (weather.rs: RAIN 0.3, DAMP and HEAVY_RAIN 0.7); rain
+/// alone (EVOVIEW_RAIN, F5) at 0.45. EVOVIEW_GRIP_WET=0..1 starts it there
 /// instead; EVOVIEW_WEATHER_SPEED=k runs the weather k times real time.
 pub fn step_water(dt: f32) {
     let r = rain();
     let sun = crate::sky::key_dir().y.max(0.0);
-    // the game's presets: scattered (0.25 cover, 0 gloom) -> rain (1.1, 0.7)
-    let k = (r / 0.65).min(1.0);
-    let cloud = (0.25 + 0.85 * k) * (0.75 + 0.25 * 0.7 * k);
+    let now = crate::weather::now();
+    let cloud = (0.75 + 0.25 * now.gloominess) * now.cloud_coverage;
     with_water(|w| {
         settle(w);
         w.map_age += dt;
         if !w.started {
             w.started = true;
-            w.wet = w.fixed.unwrap_or(if r > 0.0 { PRESET_WET } else { 0.0 });
+            w.wet = w.fixed.unwrap_or(match crate::weather::chosen() {
+                Some(c) if (c.preset().rain - r).abs() < 0.01 => c.preset().wetness,
+                _ if r > 0.0 => PRESET_WET,
+                _ => 0.0,
+            });
         }
         let dt = dt * w.speed;
         if dt <= 0.0 {

@@ -1638,7 +1638,7 @@ pub fn build_pipeline(
             },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&clouds.noise) },
             wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&clouds.samp) },
-            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&clouds.weather) },
+            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(clouds.shade_map()) },
             wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(probe_view) },
             wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(rain_views[0]) },
             wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(rain_views[1]) },
@@ -1697,7 +1697,7 @@ pub fn build_pipeline(
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(lut_view) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&clouds.noise) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&clouds.samp) },
-                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&clouds.weather) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(clouds.shade_map()) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(probe_view) },
                 wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(rain_views[0]) },
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(rain_views[1]) },
@@ -1724,7 +1724,7 @@ pub fn build_pipeline(
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(lut_view) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&clouds.noise) },
             wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&clouds.samp) },
-            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&clouds.weather) },
+            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(clouds.shade_map()) },
             wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(probe_view) },
             wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(rain_views[0]) },
             wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(rain_views[1]) },
@@ -6392,12 +6392,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         }
                         if opts.start_fly {
                             // smoke outdoors: lit by sun + sky, in the scene's units
-                            let b = crate::sky::block();
+                            let b = crate::sky::fair_block();
                             let k = crate::envc::var("EVOVIEW_SMOKE_LIGHT").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0);
-                            // under rain the sun is behind the deck (sky::block
-                            // dims it) but a translucent cloud of spray or smoke
-                            // is lit by the bright overcast all round: undo the dimming
-                            let sun = b[0][3].max(0.0) / (1.0 - 0.92 * crate::rain::cover()).max(0.08);
+                            // (under a dull sky a translucent cloud of spray or smoke
+                            // is lit by the bright overcast all round)
+                            let sun = b[0][3].max(0.0);
                             cam_u.fx[63][2] = (sun.min(1.0) * 0.6 + 0.4) * 9.0 * k / crate::sky::exposure().max(1e-3);
                             if let Some(t) = track.as_ref().filter(|_| crate::grade::track_uses_game_grade()) {
                                 let c = t.puff_light();
@@ -6441,6 +6440,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             cam_u.rain = r.block(fxst.rain, kmh, fwd, copy);
                         }
                         if opts.start_fly {
+                            if let Some(g) = &clouds.game {
+                                g.set(eye);
+                            }
+                            crate::skyfog::set_in_resolve(taa_on);
                             cam_u.clouds = clouds.block();
                             // the probe's last mip, once all six faces exist
                             if let Some(p) = probe.as_ref().filter(|p| p.ready()) {
@@ -6899,7 +6902,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         if let Some(t) = track.as_ref() {
                             t.cloud_map_pass(&mut enc);
                             crate::bench::mark(&mut enc, "cloudmap");
-                            t.sky_pano_pass(&mut enc);
+                            t.sky_pano_pass(&queue, &mut enc);
                             crate::bench::mark(&mut enc, "skypano");
                         }
                         {

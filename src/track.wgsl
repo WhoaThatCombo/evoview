@@ -83,8 +83,7 @@ struct Frame {
     lod: vec4<f32>,
     // physical sky (track.rs FrameUniform.atm): xyz true sun direction, w on
     atm: vec4<f32>,
-    // x cloud panorama history blend, y radiance scale, z panorama march
-    // steps, w falling rain
+    // y radiance scale, w how dull the weather is (weather.rs)
     atm2: vec4<f32>,
     // cloud light: x sun gain, y ambient gain, z extinction scale toward
     // the sun, w powder strength
@@ -106,6 +105,14 @@ struct Frame {
     // local reflection probes: bounds of all boxes, lo.w how many; then their
     // colour at this height of the sun
     boxes: array<vec4<f32>, 3>,
+    // the weather's air (track.rs FrameUniform.wx): 0 rgb what it scatters,
+    // w its haze; 1 x the share of the sun it scatters, y 1 = the game's
+    // clouds and air, z the sun's disc, w 1 = this view lays the near air
+    // over things itself; 2 rgb the light here; 3 rgb the light above the
+    // air, w how much blurrier than its roughness the road mirrors; 4 x the
+    // twilight's own glow, y the stars, z how strong the air's light is
+    // drawn, w the wind (2 w its gusts); 5.. skyfog.rs rows
+    wx: array<vec4<f32>, 13>,
 };
 
 // a local reflection probe (boxprobe.rs Gpu)
@@ -219,12 +226,14 @@ struct TrackMat {
 @group(0) @binding(13) var t_weather: texture_2d<f32>;
 // animated props' bone sets (track.rs TrackAnim); instance facing.y = slot + 1
 @group(0) @binding(14) var<storage, read> track_bones: array<mat4x4<f32>>;
-// the clouds' shadow on the ground around the eye (fs_cloud_map)
+// the clouds' shadow on the ground around the eye (skyclouds.rs; the old
+// sky's: fs_cloud_map)
 @group(0) @binding(15) var t_cmap: texture_2d<f32>;
-// the sky panorama (fs_sky_pano, read copy): clear sky radiance, and the
-// cloud deck as (in-scattered rgb, transmittance)
+// the clear sky's panorama (fs_sky_atm): radiance, and what the air lets
+// through; the round map of the game's clouds (skyclouds.rs): light, and how
+// much sky they hide
 @group(0) @binding(17) var t_pano_sky: texture_2d<f32>;
-@group(0) @binding(18) var t_pano_cloud: texture_2d<f32>;
+@group(0) @binding(18) var t_clouds: texture_2d<f32>;
 // the dry line cars leave in the wet (rain.rs dry_map): per 1 m cell, how
 // much drier than the rest of the track, wrapped at 256 cells
 @group(0) @binding(16) var t_dry: texture_2d<f32>;
@@ -339,20 +348,19 @@ fn wind_offset(in: VsIn, pos: vec3<f32>, t: f32) -> vec3<f32> {
     let w_main = hk * weight;
     let w_flut = hk * flut;
     let base = in.inst3.xyz;
-    // global wind (the weather's): direction from the cloud wind, strength
-    // scaled so the materials' intensities (80-300 for trees) give tens of cm
-    var wv = frame.clouds3.yz;
-    if (length(wv) < 0.5) {
-        wv = vec2<f32>(2.5, 1.0);
-    }
-    let wdir = normalize(vec3<f32>(wv.x, 0.0, wv.y));
-    // ⚠ windStrength is not decoded (a weather input). 0.0025 swung a tree
-    // crown ~1.5 m: with the formula's per-vertex phase (stiffness) its two
-    // sides moved apart and the canopy read as stretching, not swaying.
-    let wind_strength = 0.0008 * clamp(length(wv) / 4.0, 0.5, 2.0);
-    let gust_strength = 0.5;
-    let gust_freq = 0.35;
-    let dir_var = 0.35;
+    // the weather's wind (the game's frames: along +x in every one, strength
+    // 0.2 on a clear day to 1, gusts 0.1 to 1, 0.75 and 0.25 always)
+    // (var: naga cannot take the parts of a constant here)
+    var wdir = vec3<f32>(1.0, 0.0, 0.0);
+    // ⚠ What the game multiplies its strength by is not decoded: by eye, so
+    // that the materials' intensities (80-300 for trees) give tens of cm on a
+    // clear day. 0.0025 swung a tree crown ~1.5 m: with the formula's
+    // per-vertex phase (stiffness) its two sides moved apart and the canopy
+    // read as stretching, not swaying. (So it grows with the root of it.)
+    let wind_strength = 0.00126 * sqrt(frame.wx[4].w * 5.0);
+    let gust_strength = frame.wx[2].w;
+    let gust_freq = 0.75;
+    let dir_var = 0.25;
     let pi2 = 6.283185;
     let ph0 = phase * pi2;
     var sp = dot(base.xz, vec2<f32>(0.379, 0.523));
@@ -786,16 +794,14 @@ fn sky_radiance_old(d: vec3<f32>) -> vec3<f32> {
 // table (phaseFunctionLUT) that falls off with the angle, not the usual
 // Henyey-Greenstein; and every point is also lit by the sky around it.
 // Within 3 % of the captured sky cubemap in green and blue; its red is 5-10 %
-// higher (thin cirrus, which is drawn apart here).
+// higher (thin cirrus, which is drawn apart here). The weather's haze, its
+// greyer air and the light above it are in frame.wx (skyamb.rs Air).
 
 const ATM_R0: f32 = 6371.0;
 const ATM_R1: f32 = 6471.0;
-const ATM_RAY: vec3<f32> = vec3<f32>(0.003801866, 0.01355799, 0.0331);
 const ATM_OZ: vec3<f32> = vec3<f32>(0.0004550002, 0.0013167, 0.00005950036);
 const ATM_MIE_S: f32 = 0.003996;
 const ATM_MIE_E: f32 = 0.0037;
-// sunLuminancePeak x globalExposure
-const ATM_SUN: vec3<f32> = vec3<f32>(5.65, 6.05, 6.0);
 // the air lifts the sun by this (the game: 0.022, 0.027, 0.030 for r, g, b)
 const ATM_REFR: vec3<f32> = vec3<f32>(0.022, 0.027, 0.030);
 // eye altitude: the camera's height in the track's own coordinates
@@ -803,7 +809,7 @@ const ATM_EYE: f32 = 0.002;
 
 /// Air and haze at `h` km, relative to the ground's.
 fn atm_dens(h: f32) -> vec2<f32> {
-    return exp(-max(h, 0.0) / vec2<f32>(8.4, 1.5)) * vec2<f32>(1.0, 9.0);
+    return exp(-max(h, 0.0) / vec2<f32>(8.4, 1.5)) * vec2<f32>(1.0, frame.wx[0].w);
 }
 
 /// Distance from radius `r`, cosine of the zenith angle `mu`, out to the
@@ -829,14 +835,14 @@ fn atm_sun_tr(r: f32, mus: vec3<f32>) -> vec3<f32> {
     for (var i = 0; i < 24; i = i + 1) {
         let h = max(sqrt(max(r * r + t * t + 2.0 * r * t * mus, vec3<f32>(0.0))) - ATM_R0, vec3<f32>(0.0));
         let q = clamp(abs(h - 24.0) * 0.04, vec3<f32>(0.0), vec3<f32>(1.0));
-        od += (ATM_RAY * exp(-h / 8.4) + 9.0 * ATM_MIE_E * exp(-h / 1.5) + ATM_OZ * (1.0 - q * q * (3.0 - 2.0 * q))) * ds;
+        od += (frame.wx[0].rgb * exp(-h / 8.4) + frame.wx[0].w * ATM_MIE_E * exp(-h / 1.5) + ATM_OZ * (1.0 - q * q * (3.0 - 2.0 * q))) * ds;
         t += ds;
         ds *= 1.3;
         if (h.x > 60.0 && mus.x > 0.0) {
             break;
         }
     }
-    return ATM_SUN * exp(-od) * sees;
+    return frame.wx[3].rgb * exp(-od) * sees;
 }
 
 /// The haze's phase x 4 pi: a fit to the game's table (log within 0.15, the
@@ -862,7 +868,8 @@ fn atm_ambient(d: vec3<f32>) -> vec3<f32> {
 /// haze stays at its ground density to the end, and the light round a low sun
 /// comes through more of it. ⚠ It was by the true height: green and blue
 /// near the setting sun came out up to 1.5x the game's, a pale sunset.
-fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
+/// a: how much of what is behind comes through.
+fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec4<f32> {
     let r0 = ATM_R0 + ATM_EYE;
     // (below the horizon: the horizon's)
     let dy = max(d.y, 0.0);
@@ -871,9 +878,9 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let ph_r = ((nu * 0.8 + 0.5) * nu + 1.2) * 0.785398;
     let ph_m = atm_phase_mie(nu);
     let amb = atm_ambient(d);
-    // a gloomy day's air scatters that much less sun (skyGloominess, 0.7 in
-    // the game's rain; 04739490)
-    let gloom = max(1.0 - 0.7 * frame.atm2.w, 0.05);
+    // a dull day's air scatters that much less sun (skyGloominess)
+    let gloom = frame.wx[1].x;
+    let ray = frame.wx[0].rgb;
     let up_r = normalize(sun + vec3<f32>(0.0, ATM_REFR.x, 0.0));
     let up_g = normalize(sun + vec3<f32>(0.0, ATM_REFR.y, 0.0));
     let up_b = normalize(sun + vec3<f32>(0.0, ATM_REFR.z, 0.0));
@@ -891,27 +898,19 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         let den = atm_dens(ATM_EYE + dir.y * t);
         let pn = p / rr;
         let su = atm_sun_tr(rr, vec3<f32>(dot(pn, up_r), dot(pn, up_g), dot(pn, up_b))) * gloom / (4.0 * PI);
-        let src = ATM_MIE_S * den.y * (ph_m * su + amb) + ATM_RAY * (den.x * ph_r) * (su + amb);
-        let e = ATM_RAY * den.x + vec3<f32>(ATM_MIE_E * den.y);
+        let src = ATM_MIE_S * den.y * (ph_m * su + amb) + ray * (den.x * ph_r) * (su + amb);
+        let e = ray * den.x + vec3<f32>(ATM_MIE_E * den.y);
         let st = exp(-e * dt);
         l += tr * src * (vec3<f32>(1.0) - st) / max(e, vec3<f32>(1e-9));
         tr *= st;
     }
-    return l;
+    return vec4<f32>(l, dot(tr, vec3<f32>(0.2126, 0.7152, 0.0722)));
 }
 
-/// The physical clear sky in evoview's units: the atmosphere for the true
-/// sun, the old night sky (stars glow, moonlight) faded in below the
-/// horizon. (Rain's closed deck is in front of it: `clouds`.)
-fn sky_physical(d: vec3<f32>) -> vec3<f32> {
-    let sun = frame.atm.xyz;
-    var c = atmosphere(d, sun) * frame.atm2.y;
-    // the gradient sky still carries the night (moon key, night floor)
-    let night = 1.0 - smoothstep(-0.14, -0.02, sun.y);
-    c += sky_radiance_old(d) * night;
-    // (under a closed deck neutral, as the deck is: skyamb.rs deck)
-    c = mix(c, vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722))), frame.atm2.w);
-    return c;
+/// The clear sky in evoview's units: the atmosphere for the light above it,
+/// the sun's or the moon's (sky.rs light_above). a: what the air lets through.
+fn sky_physical(d: vec3<f32>) -> vec4<f32> {
+    return atmosphere(d, frame.atm.xyz) * vec4<f32>(vec3<f32>(frame.atm2.y), 1.0);
 }
 
 const PANO_LO: f32 = -0.1;
@@ -941,81 +940,31 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     return sky_radiance_old(d);
 }
 
-/// The cloud panorama at `uv`, Catmull-Rom filtered (five bilinear taps,
-/// the corners dropped): the panorama is coarser than the screen, and
-/// bilinear magnification softens every cloud edge.
-fn pano_cloud_cr(uv: vec2<f32>) -> vec4<f32> {
-    let size = vec2<f32>(textureDimensions(t_pano_cloud));
-    let sp = uv * size;
-    let tc = floor(sp - 0.5) + 0.5;
-    let f = sp - tc;
-    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    let w3 = f * f * (-0.5 + 0.5 * f);
-    let w12 = w1 + w2;
-    let lo = 0.5 / size.y;
-    let t0 = vec2<f32>((tc.x - 1.0) / size.x, clamp((tc.y - 1.0) / size.y, lo, 1.0 - lo));
-    let t3 = vec2<f32>((tc.x + 2.0) / size.x, clamp((tc.y + 2.0) / size.y, lo, 1.0 - lo));
-    let t12 = vec2<f32>((tc.x + w2.x / w12.x) / size.x, clamp((tc.y + w2.y / w12.y) / size.y, lo, 1.0 - lo));
-    let r = textureSampleLevel(t_pano_cloud, s_cloud, vec2<f32>(t12.x, t0.y), 0.0) * (w12.x * w0.y)
-          + textureSampleLevel(t_pano_cloud, s_cloud, vec2<f32>(t0.x, t12.y), 0.0) * (w0.x * w12.y)
-          + textureSampleLevel(t_pano_cloud, s_cloud, t12, 0.0) * (w12.x * w12.y)
-          + textureSampleLevel(t_pano_cloud, s_cloud, vec2<f32>(t3.x, t12.y), 0.0) * (w3.x * w12.y)
-          + textureSampleLevel(t_pano_cloud, s_cloud, vec2<f32>(t12.x, t3.y), 0.0) * (w12.x * w3.y);
-    let wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    let c = r / wsum;
-    return vec4<f32>(max(c.rgb, vec3<f32>(0.0)), clamp(c.a, 0.0, 1.0));
+/// Where direction `d` is on the round cloud map (skyclouds.rs).
+fn cloud_uv(d: vec3<f32>) -> vec2<f32> {
+    return d.xz / (1.0 + max(d.y, 0.0)) * 0.5 + 0.5;
 }
 
-/// The cloud deck along `d`: the panorama, or marched here without one.
-fn clouds_at(d: vec3<f32>, px: vec2<f32>) -> vec4<f32> {
-    if (frame.atm.w > 0.5) {
-        return pano_cloud_cr(pano_uv(d, f32(textureDimensions(t_pano_cloud).y)));
+/// The game's clouds over the sky `c` along `d` (its sky shader 042c87b0): `out` is
+/// what the air lets through.
+fn clouded(c: vec3<f32>, d: vec3<f32>, out: f32) -> vec3<f32> {
+    if (d.y <= 0.0) {
+        return c;
     }
-    return clouds(d, px, 0);
+    let cl = textureSampleLevel(t_clouds, s_clamp, cloud_uv(d), 0.0);
+    return mix(c, cl.rgb * frame.atm2.y + 0.15 * out * c, cl.a);
 }
 
 /// One texel of the clear-sky panorama.
 @fragment
 fn fs_sky_atm(in: SkyOut) -> @location(0) vec4<f32> {
     let uv = vec2<f32>(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
-    return vec4<f32>(sky_physical(pano_dir(uv)), 1.0);
+    return sky_physical(pano_dir(uv));
 }
 
-/// The number of the clouds' noise and of the texels due: with the panorama
-/// the times it has been drawn (it rests every other frame, track.rs), so a
-/// texel sees every step of the noise; else the frame's.
+/// The number of the clouds' noise: the frame's.
 fn cloud_frame() -> u32 {
-    return u32(select(frame.haze2.w, frame.amb_night.w, frame.atm.w > 0.5));
-}
-
-/// One texel of the cloud panorama: the deck marched with this frame's
-/// jitter and averaged into what the texel held. A quarter of the texels a
-/// frame (one of each 2x2), all of them on a fresh start.
-@fragment
-fn fs_sky_pano(in: SkyOut) -> @location(0) vec4<f32> {
-    let q = vec2<u32>(in.clip.xy) & vec2<u32>(1u);
-    let fresh = frame.atm2.x >= 1.0;
-    let prev = textureLoad(t_pano_cloud, vec2<i32>(in.clip.xy), 0);
-    let uv = vec2<f32>(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
-    let dir = pano_dir(uv);
-    // A direction the camera does not see (with a wide margin: the turn
-    // between refreshes, the filter's reach) is refreshed a quarter as
-    // often: one texel of each 4x4 a frame. Mirrors and the probe look
-    // there; the deck drifts a texel or so a second.
-    let cv = frame.view_proj * vec4<f32>(frame.eye.xyz + dir * 1000.0, 1.0);
-    let seen = PANO_VIEW_ALL || (cv.w > 0.0 && all(abs(cv.xy) < vec2<f32>(1.6 * cv.w)));
-    let f = cloud_frame();
-    let q4 = vec2<u32>(in.clip.xy) & vec2<u32>(3u);
-    let due = select(q4.x + 4u * q4.y == (f & 15u), q.x + 2u * q.y == (f & 3u), seen);
-    // ⚠ not discard: naga's discard demotes to a helper that still runs
-    // the whole march (2.75 ms instead of ~0.4)
-    if (!fresh && !due) {
-        return prev;
-    }
-    let c = clouds(dir, in.clip.xy * 0.5, i32(frame.atm2.z));
-    return mix(prev, c, frame.atm2.x);
+    return u32(frame.haze2.w);
 }
 
 /// Haze between the eye and `p`: (transmittance, inscattered radiance).
@@ -1025,6 +974,14 @@ fn haze(p: vec3<f32>) -> vec4<f32> {
     let dv = p - e;
     let dist = length(dv);
     let dir = dv / max(dist, 1e-3);
+    if (frame.wx[1].y > 0.5) {
+        // the game's air: here, or over the finished picture (taa.wgsl)
+        if (frame.wx[1].w < 0.5) {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+        let f = game_fog(e, dir, dist, false);
+        return vec4<f32>(f.rgb / max(1.0 - f.a, 1e-4), f.a);
+    }
     let k = 1.0 / max(frame.haze.y, 1.0);
     let h0 = e.y - frame.haze.z;
     let dh = dv.y;
@@ -2951,21 +2908,21 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             let lit = clamp(dot(full * amb, LUM709) * s.ao * 64.0, 0.0, 1.0);
             sky_occ = sky_occ * (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
         }
-        // DynamicTrack reads its reflection sharper than its roughness says
-        // (frameData trackRoughnessMultiplier 0.55, lift 036c4720)
-        let re = r * select(1.0, 0.55, mat.splat.x > 8.5);
+        // DynamicTrack reads its reflection sharper than its roughness says,
+        // blurrier when wet (frameData trackRoughnessMultiplier 0.55 dry, 1.2
+        // in the rain, 1.85 at DAMP; lift 036c4720)
+        let re = r * select(1.0, frame.wx[3].w, mat.splat.x > 8.5);
         let rk = clamp(re * 1.2, 0.0, 1.0);
         var env_c = sky_avg;
         if (rk < 0.98) {
             var sky_d = sky_radiance(rd);
             let no_cl = smoothstep(0.1, 0.35, re) * (1.0 - frame.atm2.w);
-            if (frame.atm.w > 0.5 && no_cl < 1.0) {
-                // glass, wet and polished surfaces mirror the cloud deck too
-                let cl = textureSampleLevel(t_pano_cloud, s_cloud, pano_uv(rd, f32(textureDimensions(t_pano_cloud).y)), 0.0);
+            if (frame.wx[1].y > 0.5 && no_cl < 1.0) {
+                // glass, wet and polished surfaces mirror the clouds too
                 // (sharp here: a cloud is a few degrees wide, gone in the
                 // reflection of anything rougher than polished - a closed deck
                 // is not)
-                sky_d = mix(sky_d * cl.a + cl.rgb, sky_d, no_cl);
+                sky_d = mix(clouded(sky_d, rd, 0.8), sky_d, no_cl);
             }
             env_c = mix(sky_d, sky_avg, rk);
         }
@@ -3109,6 +3066,18 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
 
 /// cloud_shadow from the map where it covers `w`, else marched here.
 fn cloud_shadow_at(w: vec3<f32>) -> f32 {
+    // the game's: by where the ray to the sun is 10 km up (clouds_common.wgsl)
+    if (frame.clouds5.x > 1.5) {
+        if (frame.clouds5.w <= 0.0) {
+            return 1.0;
+        }
+        let q = w.xz + frame.atm.xz * ((10000.0 - w.y) / max(frame.atm.y, 0.001));
+        let uv = (q - frame.clouds5.yz) * frame.clouds5.w + 0.5;
+        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+            return 1.0;
+        }
+        return mix(1.0, textureSampleLevel(t_cmap, s_clamp, uv, 0.0).r, min(frame.clouds4.w / 0.85, 1.0));
+    }
     if (frame.cmap.w > 0.5) {
         let uv = (w.xz - frame.cmap.xy) / frame.cmap.z;
         if (all(uv > vec2<f32>(0.002)) && all(uv < vec2<f32>(0.998))) {
@@ -3317,9 +3286,36 @@ fn cirrus(d: vec3<f32>, g: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(col, alpha);
 }
 
+/// The sky as the game draws it (042c87b0): the air, the sun's disc, the
+/// clouds in front, the air near the ground before them all, dark below.
+fn game_sky(d: vec3<f32>) -> vec3<f32> {
+    let s = textureSampleLevel(t_pano_sky, s_cloud, pano_uv(d, f32(textureDimensions(t_pano_sky).y)), 0.0);
+    // half its strength a quarter of a degree out
+    let disc = pow(clamp((dot(d, frame.atm.xyz) - 0.999) * 1000.0, 0.0, 1.0), 60.0);
+    let k = frame.wx[4].z;
+    var c = s.rgb * k + vec3<f32>(0.3, 0.65, 1.0) * frame.wx[4].x + frame.wx[2].rgb * (disc * frame.wx[1].z);
+    if (d.y > 0.0) {
+        let uv = cloud_uv(d);
+        let cl = textureSampleLevel(t_clouds, s_clamp, uv, 0.0) * k;
+        if (frame.wx[4].y > 0.0) {
+            // (t_weather holds the stars: clouds.rs)
+            c += textureSampleLevel(t_weather, s_clamp, uv, 0.0).rgb * (frame.wx[4].y * (1.0 - clamp(cl.a * 10.0, 0.0, 1.0)) * s.a);
+        }
+        c = mix(c, cl.rgb * frame.atm2.y + 0.15 * k * s.a * s.rgb, cl.a);
+    }
+    if (frame.wx[1].w > 0.5) {
+        let f = game_fog(frame.eye.xyz, d, 15000.0, true);
+        c = c * f.a + f.rgb;
+    }
+    return c * (1.0 - clamp(-d.y * 5.0, 0.0, 1.0));
+}
+
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let d = view_ray(in.ndc);
+    if (frame.wx[1].y > 0.5) {
+        return vec4<f32>(tonemap(game_sky(d) * frame.sun_color.w), 1.0);
+    }
     var c = sky_radiance(d);
     // the sun disc, 0.53 degrees, with a little limb darkening
     let mu = dot(d, frame.sun.xyz);
@@ -3330,7 +3326,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     // a level softer than the footprint: wisps, not texel detail
     let ci = cirrus(d, vec4<f32>(dpdx(cuv), dpdy(cuv)) * 2.0);
     c = mix(c, ci.rgb, ci.a);
-    let cl = clouds_at(d, in.clip.xy);
+    let cl = clouds(d, in.clip.xy, 0);
     c = c * cl.a + cl.rgb;
     return vec4<f32>(tonemap(c * frame.sun_color.w), 1.0);
 }
