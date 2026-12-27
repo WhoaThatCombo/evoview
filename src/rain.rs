@@ -706,12 +706,13 @@ impl Rain {
     pub fn block(&self, intensity: f32, speed_kmh: f32, fwd: Vec3, copy: [f32; 2]) -> [[f32; 4]; ROWS] {
         let _ = self.speed;
         let mut b = [[0.0f32; 4]; ROWS];
+        //   17  1 / scene-copy size, refraction on, time (dry too: frosted
+        //       lamp glass blurs the copy)
+        //   18  car forward (world), speed km/h
+        b[17] = [copy[0], copy[1], if copy[0] > 0.0 { 1.0 } else { 0.0 }, self.time];
         if intensity <= 0.0 {
             return b;
         }
-        //   17  1 / scene-copy size, refraction on, time
-        //   18  car forward (world), speed km/h
-        b[17] = [copy[0], copy[1], if copy[0] > 0.0 { 1.0 } else { 0.0 }, self.time];
         b[18] = [fwd.x, fwd.y, fwd.z, speed_kmh];
         //   19  side-window streaks: vertical, diagonal, horizontal weight
         //       (rainstreaksatspeed by km/h), the streak front

@@ -7785,7 +7785,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                     // or the interior behind it.
                     // rain: the glass refracts what is behind it, so the scene so
                     // far is copied out first (rain.rs SceneCopy)
-                    let refract = fxst.rain > 0.0 && samples == 1 && scene_copy.as_ref().map_or(false, |c| copy_fits(c, rw, rh)) && !no_refract
+                    // (and frosted lamp glass blurs it, rain or not)
+                    let refract = (fxst.rain > 0.0 || crate::material::FROSTED.load(std::sync::atomic::Ordering::Relaxed)) && samples == 1 && scene_copy.as_ref().map_or(false, |c| copy_fits(c, rw, rh)) && !no_refract
                         && taa.as_ref().map_or(false, |t| t.on && taa_on);
                     macro_rules! resume_main {
                         ($label:expr) => {{

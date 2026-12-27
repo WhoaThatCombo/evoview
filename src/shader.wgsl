@@ -743,6 +743,11 @@ fn contact_shadow(p: vec3<f32>) -> f32 {
     return 1.0 - camera.extent.z * (1.0 - smoothstep(0.35, 1.05, r));
 }
 
+/// The wheel shaders' own turns (material.rs wheel_part, uber[8].w).
+fn is_tyre() -> bool {
+    return mat.uber[8].w > 1.5 && mat.uber[8].w < 2.5;
+}
+
 /// What the car's shadow box (contact.rs) leaves of the sun and of the
 /// ambient light on one of its tyres: dark at the road, clear at the box's
 /// top. The box rides with the car whose probe this is.
@@ -1704,6 +1709,9 @@ fn glass_tint(in: VsOut) -> vec4<f32> {
     }
     let v = normalize(camera.eye.xyz - in.world);
     let n_dot_v = abs(dot(normalize(in.normal), v));
+    if (mat.uber[2].x > 0.0 && camera.rain[17].z > 0.5) {
+        return vec4<f32>(vec3<f32>(1.0 - frost_opacity(in.uv)), 1.0);
+    }
     let a = glass_coverage_side(n_dot_v, map_a, glass_inside(in));
     // ⚠ Car glass is blendMode 1: dst = rgb + dst * (1 - a). The background
     // is darkened, NOT tinted - the tinted transmission is mode 3, which no
@@ -1714,6 +1722,28 @@ fn glass_tint(in: VsOut) -> vec4<f32> {
     // puts back what it bends in); without the copy it only scatters
     let hide = select(0.5, 1.0, camera.rain[17].z > 0.5);
     return vec4<f32>(vec3<f32>((1.0 - a) * (1.0 - hide * drops.x)), 1.0);
+}
+
+/// Frosted lamp glass (Refraction_*, material.rs uber[2]): how much of what
+/// is straight behind it it hides ...
+fn frost_opacity(uv: vec2<f32>) -> f32 {
+    if (mat.uber[2].z < 0.0) {
+        return textureSample(t_coat, samp, uv).r;
+    }
+    return mat.uber[2].z;
+}
+
+/// ... and what it shows of it instead: the scene so far, blurred over the
+/// width of the game's mip 4 x Refraction_Roughness (exposed already).
+fn frost_behind(frag: vec2<f32>) -> vec3<f32> {
+    let r = exp2(4.0 * mat.uber[2].x) * 0.5;
+    var c = textureSampleLevel(t_scene, env_samp, frag * camera.rain[17].xy, 0.0).rgb;
+    for (var k = 0; k < 8; k = k + 1) {
+        let a = f32(k) * 0.7853982;
+        let o = vec2<f32>(cos(a), sin(a)) * r * select(1.0, 0.55, (k & 1) == 1);
+        c += textureSampleLevel(t_scene, env_samp, (frag + o) * camera.rain[17].xy, 0.0).rgb;
+    }
+    return c / 9.0;
 }
 
 // ===========================================================================
@@ -1826,7 +1856,21 @@ fn paint_detail(uv: vec2<f32>, tbn: mat3x3<f32>, tn_base: vec3<f32>,
     } else {
         d += flat_n * ew.x;
     }
-    if (ns.y > 0.0 || ns.z > 0.0) {
+    if (ns.y < 0.0) {
+        // Green has Red's map: the shared slot is Blue's alone
+        d += paint_unpack_normal(textureSample(t_layer_n_r, samp, uv * mat.layer_uv.y).xyz, -ns.y) * ew.y;
+        if (ns.z > 0.0) {
+            // (a turned layer - the carbon's twill lies at 90 degrees - by
+            // its own uv; its bumps turn with it)
+            var q = uv * mat.layer_uv.z;
+            if (mat.layer_xf[2].z != 0.0) {
+                q = layer_uv(2, uv);
+            }
+            d += paint_unpack_normal(textureSample(t_layer_n_gb, samp, q).xyz, ns.z) * ew.z;
+        } else {
+            d += flat_n * ew.z;
+        }
+    } else if (ns.y > 0.0 || ns.z > 0.0) {
         // Green and Blue share the slot (same texture); the dominant layer's
         // tile is used for the one sample.
         let tile = select(mat.layer_uv.z, mat.layer_uv.y, ew.y * ns.y >= ew.z * ns.z);
@@ -2142,7 +2186,10 @@ fn shade(in: VsOut) -> vec4<f32> {
 
     // Normal mapping from screen-space derivatives - works without a tangent
     // attribute, so every mesh benefits regardless of what the exporter had.
-    if (mat.factors.w > 0.5) {
+    // (also without a base normal map where a layer has its own bumps or a
+    // weave: the M4 GT3's skin, whose carbon and flakes lay flat)
+    if (mat.factors.w > 0.5 || (mat.uber[0].w > 0.5 && mat.uber[0].w < 1.5
+        && (dot(mat.layer_nscale, mat.layer_nscale) > 0.0 || mat.strict.y != 0.0))) {
         // Prefer the mesh's own tangent (xyz + handedness in w). Screen-space
         // derivatives are only a fallback: where the UV derivative is nearly
         // degenerate - tyre tread blocks, headlight slats, grille mesh - the
@@ -2176,7 +2223,10 @@ fn shade(in: VsOut) -> vec4<f32> {
             t = normalize(tp);
             // the game's frame (SPEC_uber 2.1): B = cross(T, N) * w
             let b = normalize(cross(t, n)) * sign_w * BT_GAME;
-            let tn = sample2(t_normal, samp, in.uv, in.world, n).xyz * 2.0 - 1.0;
+            var tn = vec3<f32>(0.0, 0.0, 1.0);
+            if (mat.factors.w > 0.5) {
+                tn = sample2(t_normal, samp, in.uv, in.world, n).xyz * 2.0 - 1.0;
+            }
             tbn = mat3x3<f32>(t, b, n);
             tbn_ok = true;
             tn_base = normalize(tn);
@@ -2275,6 +2325,11 @@ fn shade(in: VsOut) -> vec4<f32> {
         g_coat_f0 = mat.uber[1].x;
     }
 
+    var aniso = 0.0;
+    if (uber && mat.uber[10].w > 0.5) {
+        metallic = textureSample(t_dirt, samp, in.uv).r;
+    }
+
     // ---- splat layers ----------------------------------------------------
     // A body material is not one surface. The splat map assigns every panel to
     // a layer - red is the paint, green a secondary colour, blue the exposed
@@ -2354,6 +2409,14 @@ fn shade(in: VsOut) -> vec4<f32> {
             rough = clamp(rough, 0.045, 1.0);
             metallic = clamp(metallic, 0.0, 1.0);
             clearcoat = clamp(clearcoat, 0.0, 1.0);
+            if (mat.strict.y != 0.0) {
+                let i = i32(mat.strict.z);
+                let a = textureSample(t_gao, samp, layer_uv(i, in.uv)).rg;
+                aniso = clamp((a.g - a.r) * mat.strict.y * sw[i], -1.0, 1.0);
+                // (a layer over it takes it away again)
+                if (i < 2) { aniso = aniso * (1.0 - sw.z); }
+                if (i < 1) { aniso = aniso * (1.0 - sw.y); }
+            }
             // the coat normal: orange peel only (a clear-coat normal map)
             if (tbn_ok && mat.layer_nscale.w > 0.0) {
                 let peel = paint_unpack_normal(textureSample(t_cc_n, samp, in.uv * mat.layer_uv.w).xyz, mat.layer_nscale.w);
@@ -2361,7 +2424,7 @@ fn shade(in: VsOut) -> vec4<f32> {
             } else {
                 n_cc = normalize(in.normal);
             }
-            if (mat.uber[8].w > 1.5) {
+            if (is_tyre()) {
                 n_cc = n;
             }
         } else {
@@ -2433,7 +2496,7 @@ fn shade(in: VsOut) -> vec4<f32> {
         if (uber) {
             // The game's cars take no water film, only the drops above; its
             // tyres have a Wetness layer (03b6b390)
-            if (mat.uber[8].w > 1.5) {
+            if (is_tyre()) {
                 rough = mix(rough, 0.35, wet);
                 clearcoat = mix(clearcoat, 0.6, wet);
                 cc_rough = mix(cc_rough, 0.2, wet);
@@ -2511,7 +2574,7 @@ fn shade(in: VsOut) -> vec4<f32> {
             let shade = car_sun_shadow(in.world, n, max(ndl_g, 0.0)) * cloud_shadow(in.world);
             let cabin = mat.layer_coat.w > 0.5;
             var under = vec2<f32>(1.0);
-            if (mat.uber[8].w > 1.5) {
+            if (is_tyre()) {
                 under = tyre_under(in.world);
                 ao = ao * under.y;
             }
@@ -2528,8 +2591,28 @@ fn shade(in: VsOut) -> vec4<f32> {
             let on = sun_e * (shade * under.x) * ndl * select(0.0, 1.0, ndl_g > 0.0);
             let f = fresnel(ldh, f0);
             let r2 = clamp(rough, 0.045, 1.0);
-            let lobe = ggx(max(dot(n, h), 0.0), r2) * smith(n_dot_v, ndl, r2) / max(4.0 * n_dot_v * ndl, 1e-4);
-            color = on * (diff_col * fd * multi_bounce(ms, diff_col) + f * (lobe * ks) * multi_bounce(ms, f0));
+            var lobe = ggx(max(dot(n, h), 0.0), r2) * smith(n_dot_v, ndl, r2) / max(4.0 * n_dot_v * ndl, 1e-4);
+            var rr = r;
+            if (abs(aniso) > 0.0 && tbn_ok) {
+                // a weave's stretched highlight, and its reflections bent
+                // along the threads (03b37950)
+                let bt = normalize(cross(n, normalize(tbn[0])));
+                let tt = normalize(cross(normalize(tbn[1]), n));
+                let ax = select(tt, bt, aniso >= 0.0);
+                let bent = normalize(mix(n, cross(cross(ax, v), ax), clamp(rough * 5.0, 0.0, 1.0) * abs(aniso)));
+                rr = reflect(-v, bent);
+                let a2 = r2 * r2;
+                let at = max(a2 * (1.0 + aniso), 0.001);
+                let ab = max(a2 * (1.0 - aniso), 0.001);
+                let q = vec3<f32>(dot(tt, h) * ab, dot(bt, h) * at, dot(n, h) * at * ab);
+                let w2 = at * ab / max(dot(q, q), 1e-12);
+                let lv = ndl * length(vec3<f32>(dot(tt, v) * at, dot(bt, v) * ab, n_dot_v));
+                let ll = n_dot_v * length(vec3<f32>(dot(tt, sun) * at, dot(bt, sun) * ab, ndl));
+                lobe = max(at * ab * w2 * w2 / PI, 1e-4) * max(0.5 / max(lv + ll, 1e-6), 1e-4);
+            }
+            // (frosted glass: the light through it stands in for its own)
+            let own = 1.0 - select(0.0, mat.uber[2].y, mat.misc.x > 0.5 && mat.uber[2].x > 0.0 && camera.rain[17].z > 0.5);
+            color = on * (diff_col * fd * own * multi_bounce(ms, diff_col) + f * (lobe * ks) * multi_bounce(ms, f0));
             // the coat: Fresnel from F0 0.1156 on its own normal and roughness
             let fcc = paint_coat_fresnel(n_cc, v, clearcoat);
             if (clearcoat > 0.0) {
@@ -2552,9 +2635,11 @@ fn shade(in: VsOut) -> vec4<f32> {
             // vehicleWheelEnvironmentShadowScale 1.5. Glass gives nothing
             // (vehicleGlassIbl*ShadowFloor 1). (⚠ a cabin's own probe is
             // not here: it keeps the fill it had)
+            // on a brake disc by nothing.
             let wheel = mat.uber[8].w > 0.5;
-            let up_d = select(select(1.0, 1.5, clearcoat > 0.0), 1.5, wheel);
-            let up_s = select(select(1.0, 1.7, clearcoat > 0.0), 1.5, wheel);
+            let disc = mat.uber[8].w > 2.5;
+            let up_d = select(select(select(1.0, 1.5, clearcoat > 0.0), 1.5, wheel), 1.0, disc);
+            let up_s = select(select(select(1.0, 1.7, clearcoat > 0.0), 1.5, wheel), 1.0, disc);
             var amb = env_rough(n, 0.95) * 1.5;
             if (probe_on()) {
                 amb = probe_diffuse(n);
@@ -2568,7 +2653,7 @@ fn shade(in: VsOut) -> vec4<f32> {
             let oc = multi_bounce(so, f0) * ks_ibl;
             let sw = fss * oc * (ss * select(mix(up_s, 1.0, shade), 1.0, cabin || glass) * sqrt(1.0 - fcc));
             let cw = vec3<f32>(fcc * ss) * oc;
-            let eb = env_rough(r, rough) * sw;
+            let eb = env_rough(rr, rough) * sw;
             let ec = env_rough(reflect(-v, n_cc), cc_rough) * cw;
             color += eb + ec;
             // (no screen-space reflections: g_env stays 0, and too rough to
@@ -2787,7 +2872,11 @@ fn shade(in: VsOut) -> vec4<f32> {
             let f = rain_wiped(in.obj);
             return vec4<f32>(tonemap(vec3<f32>(f * 0.5, 1.0 - f * 0.5, 0.0) * 0.3), 0.0);
         }
-        return vec4<f32>(tonemap(color * a * mat.gl_em.w * refl + emis + wet) + refr, 0.0);
+        var behind = vec3<f32>(0.0);
+        if (mat.uber[2].x > 0.0 && camera.rain[17].z > 0.5) {
+            behind = frost_behind(in.clip.xy) * albedo * (mat.uber[2].y * a);
+        }
+        return vec4<f32>(tonemap(color * a * mat.gl_em.w * refl + emis + wet) + refr + behind, 0.0);
     }
     color += emis;
 

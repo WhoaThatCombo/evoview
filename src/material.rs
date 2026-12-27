@@ -82,7 +82,9 @@ pub struct MaterialUniform {
     /// [1] x Base_Metalness, y Base_Roughness, z Base_AmbientOcclusion
     ///     (AO-map strength), w Global_AmbientOcclusionLevel; on glass
     ///     (uber[0].w 2) x its second lobe's F0, y Iridescence_Mask,
-    ///     z Iridescence_Thickness
+    ///     z Iridescence_Thickness, and frosted lamp glass [2] x
+    ///     Refraction_Roughness, y Refraction_Transmission, z
+    ///     Refraction_Opacity (-1: the coat map's r)
     /// [2..5] per layer R/G/B: override mode of x roughness (0 none,
     ///     1 replace, 2 multiply, 3 additive), y metalness, z clear coat,
     ///     w clear-coat roughness (0 none, 1 replace, 2 multiply)
@@ -90,7 +92,8 @@ pub struct MaterialUniform {
     ///     L_ClearCoatRoughness, w L_Roughness
     /// [8..11] per layer: x reflectance mode, y L_Reflectance,
     ///     z Modulation_<L>Roughness, w: [8] the part (0 body, 1 rim,
-    ///     2 tyre), [9] a tyre's sheen (its share of the coat, t_coat)
+    ///     2 tyre), [9] a tyre's sheen (its share of the coat, t_coat),
+    ///     [10] the base's metalness map is bound in Dirt_Map's place
     ///   On a tyre [4] and [7] are the car's shadow box (contact.rs): 1 /
     ///   width, 1 / length, z, 2 / height; the sun's and the ambient light's
     ///   power, y, on.
@@ -98,7 +101,9 @@ pub struct MaterialUniform {
     /// attribute is set; absent params are 0, as the game reads them.
     pub uber: [[f32; 4]; 11],
     /// x 1 = something about this material had to be guessed and strict
-    /// mode is on (strict.rs): drawn with warning stripes
+    /// mode is on (strict.rs): drawn with warning stripes. y a layer's
+    /// anisotropy (0 none), z which layer (0 Red .. 2 Blue); its map is
+    /// bound in the global AO's place
     pub strict: [f32; 4],
 }
 
@@ -987,13 +992,18 @@ fn tyre_tinted(m: &MaterialEntry) -> bool {
         && m.param(&["Modulation_BaseBaseColor"], 0.0) > 0.5
 }
 
+/// Some material blurs what is behind it: the frame's copy is wanted.
+pub static FROSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The wheel shaders share the Uber layers' decode: VehicleRim (03b830b0)
 /// has Base / Red / Green / Blue, VehicleTyre (03b6b390) Base / Red and a
-/// Wetness layer (the Green_ and Blue_ values in its files are left over).
+/// Wetness layer (the Green_ and Blue_ values in its files are left over),
+/// VehicleDisc (03ab8310) and VehicleLight (03edb9b0) all four.
 fn wheel_part(shader_l: &str) -> f32 {
     match shader_l {
         "vehiclerim" => 1.0,
         "vehicletyre" => 2.0,
+        "vehicledisc" | "vehiclelight" => 3.0,
         _ => 0.0,
     }
 }
@@ -1007,7 +1017,10 @@ pub fn paint_detail_maps(m: &MaterialEntry) -> PaintDetail {
     let n_r = slot("Red", "NormalMap");
     let g_n = slot("Green", "NormalMap");
     let b_n = slot("Blue", "NormalMap");
-    let n_gb = g_n.or(b_n);
+    // (Green with Red's own map reads it from Red's slot, layer_nscale.y < 0:
+    // the M4 GT3 has flakes on both and the carbon's twill on Blue)
+    let g_shares = g_n.is_some() && g_n == n_r;
+    let n_gb = if g_shares { b_n } else { g_n.or(b_n) };
     let scale = |l: &str, idx: Option<usize>| -> f32 {
         match idx {
             Some(_) => m.param(&[&format!("{l}_NormalScale")], 0.0).clamp(0.0, 4.0),
@@ -1015,7 +1028,7 @@ pub fn paint_detail_maps(m: &MaterialEntry) -> PaintDetail {
         }
     };
     // The shared slot only serves the layers whose map IS that texture.
-    let g_use = if g_n.is_some() && g_n == n_gb { g_n } else { None };
+    let g_use = if g_n.is_some() && (g_n == n_gb || g_shares) { g_n } else { None };
     let b_use = if b_n.is_some() && b_n == n_gb { b_n } else { None };
     // Clear-coat normal: the paint layer's orange peel first, then the base's.
     // `Base_ClearCoatNormalMap` is often the part's own normal map (calipers,
@@ -1044,12 +1057,12 @@ pub fn paint_detail_maps(m: &MaterialEntry) -> PaintDetail {
     let ccr = |l: &str| m.param(&[&format!("{l}_ClearCoatRoughness")], 0.0).clamp(0.0, 1.0);
     PaintDetail {
         n_r: if scale("Red", n_r) > 0.0 { n_r } else { None },
-        n_gb: if scale("Green", g_use) + scale("Blue", b_use) > 0.0 { n_gb } else { None },
+        n_gb: if (if g_shares { 0.0 } else { scale("Green", g_use) }) + scale("Blue", b_use) > 0.0 { n_gb } else { None },
         cc_n,
         ao,
         layer_uv: [layer_normal_tile(m, "Red"), layer_normal_tile(m, "Green"),
                    layer_normal_tile(m, "Blue"), cc_tile],
-        layer_nscale: [scale("Red", n_r), scale("Green", g_use), scale("Blue", b_use),
+        layer_nscale: [scale("Red", n_r), scale("Green", g_use) * if g_shares { -1.0 } else { 1.0 }, scale("Blue", b_use),
                        if cc_n.is_some() { cc_scale } else { 0.0 }],
         layer_ccr: [ccr("Red"), ccr("Green"), ccr("Blue"), if ao.is_some() { ao_s } else { 0.0 }],
     }
@@ -1435,7 +1448,7 @@ impl Materials {
             // (An empty value is 0 and the parser drops it, so absent = off.)
             if albedo_i.is_some()
                 && albedo_i == m.slot(&["Base_BaseColorMap"])
-                && m.shader.as_deref().map_or(false, |s| s.to_lowercase().starts_with("ubervehicle") || s.eq_ignore_ascii_case("vehiclerim"))
+                && m.shader.as_deref().map_or(false, |s| s.to_lowercase().starts_with("ubervehicle") || wheel_part(&s.to_lowercase()) > 0.0 && !s.eq_ignore_ascii_case("vehicletyre"))
                 && m.param(&["Base_HasBaseColorMap"], 0.0) < 0.5
             {
                 albedo_i = None;
@@ -1475,7 +1488,10 @@ impl Materials {
             let sheen = if sh_l == "vehicletyre" && m.param(&["Sheen_UseTexture"], 0.0) > 0.5 && m.slot(&["Sheen_Texture"]).is_some() {
                 m.param(&["Sheen_Intensity"], 0.0).clamp(0.0, 1.0) * m.param(&["Sheen_Maximum"], 0.0)
             } else { 0.0 };
-            let coat_map_i = if sheen > 0.0 { m.slot(&["Sheen_Texture"]) } else { m.slot(&["Base_ClearCoatMap"]) };
+            // frosted lamp glass (Refraction_Roughness): what is behind it, blurred
+            let frosted = sh_l == "vehicleglass" && m.param(&["Refraction_Roughness"], 0.0) > 0.0;
+            let frost_map = frosted && m.param(&["Refraction_HasOpacityMap"], 0.0) > 0.5 && m.slot(&["Refraction_OpacityMap"]).is_some();
+            let coat_map_i = if frost_map { m.slot(&["Refraction_OpacityMap"]) } else if sheen > 0.0 { m.slot(&["Sheen_Texture"]) } else { m.slot(&["Base_ClearCoatMap"]) };
             let opacity_i = m.slot(&["Base_OpacityMap", "OpacityMap", "txOpacity"]);
             let detail_i = m.slot(&["txDetail", "Detail_BaseColorMap", "DetailMap"]);
             // Tracks prefer a roughness map over AO: asphalt without it is clay.
@@ -1550,6 +1566,18 @@ impl Materials {
             if maps[3] > 0.0 { n_coat += 1; }
             let t_rough = rough_tex.unwrap_or_else(|| solid_view(device, queue, [255, 255, 255, 255]));
             let t_gao = gao_tex.unwrap_or_else(|| solid_view(device, queue, [255, 255, 255, 255]));
+            // a layer's anisotropy map (carbon twill: g - r, along the weave
+            // one way, across it the other), in the global AO's place where
+            // the material has none: a body never does
+            let aniso = ["Red", "Green", "Blue"].iter().position(|l| {
+                let f = |n: &str| m.param(&[&format!("{l}{n}")], 0.0) > 0.5;
+                sh_l.starts_with("ubervehicle") && f("_Enable") && (f("OverrideReplace_Anisotropy") || f("OverrideMultiply_Anisotropy")) && f("_HasAnisotropyMap")
+                    && m.param(&[&format!("{l}_Anisotropy")], 0.0) != 0.0
+            }).filter(|_| maps[2] == 0.0)
+                .and_then(|i| Some((i, m.slot(&[&format!("{}_AnisotropyMap", ["Red", "Green", "Blue"][i])])?)))
+                .and_then(|(i, s)| Some((i, upload_view(device, queue, car, s, false)?)));
+            let aniso_k = aniso.as_ref().map_or([0.0; 2], |(i, _)| [m.param(&[&format!("{}_Anisotropy", ["Red", "Green", "Blue"][*i])], 0.0), *i as f32]);
+            let t_gao = aniso.map_or(t_gao, |(_, v)| v);
             let t_coat = coat_tex.unwrap_or_else(|| solid_view(device, queue, [255, 255, 255, 255]));
             let pd = paint_detail_maps(m);
             for i in [pd.n_r, pd.n_gb, pd.cc_n, pd.ao].into_iter().flatten() {
@@ -2175,7 +2203,8 @@ impl Materials {
                 layer_uv: pd.layer_uv,
                 layer_nscale: [
                     if pd.n_r.map_or(false, |i| detail_cache.contains_key(&i)) { pd.layer_nscale[0] } else { 0.0 },
-                    if pd.n_gb.map_or(false, |i| detail_cache.contains_key(&i)) { pd.layer_nscale[1] } else { 0.0 },
+                    if pd.layer_nscale[1] < 0.0 && pd.n_r.map_or(false, |i| detail_cache.contains_key(&i))
+                        || pd.n_gb.map_or(false, |i| detail_cache.contains_key(&i)) { pd.layer_nscale[1] } else { 0.0 },
                     if pd.n_gb.map_or(false, |i| detail_cache.contains_key(&i)) { pd.layer_nscale[2] } else { 0.0 },
                     if pd.cc_n.map_or(false, |i| detail_cache.contains_key(&i)) { pd.layer_nscale[3] } else { 0.0 },
                 ],
@@ -2277,10 +2306,18 @@ impl Materials {
                 uniform.fx_m[2] = rb;
                 uniform.fx_m[3] = 1.0;
             }
-            let dirt_tex = match m.slot(&["Dirt_Map"]).and_then(|i| upload_view(device, queue, car, i, false)) {
+            // (or the base's metalness map, which replaces the number, on
+            // what takes no dirt: brake discs, rims)
+            let metal_i = if wheel_part(&shader_l) > 0.0 || shader_l.starts_with("ubervehicle") { m.slot(&["Base_MetalnessMap"]) } else { None }
+                .filter(|_| m.param(&["Base_HasMetalnessMap"], 0.0) > 0.5 && m.slot(&["Dirt_Map"]).is_none());
+            let mut has_metal = false;
+            let dirt_tex = if let Some(v) = metal_i.and_then(|i| upload_view(device, queue, car, i, false)) {
+                has_metal = true;
+                v
+            } else { match m.slot(&["Dirt_Map"]).and_then(|i| upload_view(device, queue, car, i, false)) {
                 Some(v) => { uniform.fx_m[1] = 1.0; v }
                 None => solid_view(device, queue, [0, 0, 0, 255]),
-            };
+            } };
             // the cabin stays dry in the rain (shader wetness)
             if is_cabin(&m.file.to_lowercase()) {
                 uniform.layer_pbr[3][1] = 1.0;
@@ -2345,6 +2382,11 @@ impl Materials {
                 let r2 = m.param(&["SecondSpecularLobe_Reflectance"], 0.0);
                 uniform.uber[0] = [m.param(&["Reflectance"], 0.0).clamp(0.0, 1.0), coat[0], coat[1], 2.0];
                 uniform.uber[1] = [0.16 * r2 * r2, film[0], film[1], 0.0];
+                if frosted {
+                    uniform.uber[2] = [m.param(&["Refraction_Roughness"], 0.0).clamp(0.0, 1.0), m.param(&["Refraction_Transmission"], 0.0).clamp(0.0, 1.0),
+                                       if frost_map { -1.0 } else { m.param(&["Refraction_Opacity"], 0.0).clamp(0.0, 1.0) }, 0.0];
+                    FROSTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 uniform.factors[0] = m.param(&["Roughness"], 0.0);
                 uniform.factors[1] = m.param(&["Metalness"], 0.0).clamp(0.0, 1.0);
                 if has_albedo_tex && m.param(&["Modulation_BaseColor"], 0.0) < 0.5 {
@@ -2368,7 +2410,7 @@ impl Materials {
                 // no Roughness default: the game reads an absent value as 0
                 uniform.factors[0] = p("Base_Roughness");
                 for (li, l) in ["Red", "Green", "Blue"].iter().enumerate() {
-                    let on = f(&format!("{l}_Enable")) && (li == 0 || wheel < 1.5);
+                    let on = f(&format!("{l}_Enable")) && (li == 0 || wheel != 2.0);
                     let mode = |x: &str| -> f32 {
                         if !on { 0.0 }
                         else if f(&format!("{l}OverrideReplace_{x}")) { 1.0 }
@@ -2391,6 +2433,9 @@ impl Materials {
                     uniform.uber[7] = [k[0], k[1], k[2], 1.0];
                 }
                 uniform.uber[9][3] = sheen;
+                uniform.uber[10][3] = if has_metal { 1.0 } else { 0.0 };
+                uniform.strict[1] = aniso_k[0];
+                uniform.strict[2] = aniso_k[1];
             }
             if crate::strict::on() && crate::strict::touches(&m.file) {
                 uniform.strict[0] = 1.0;
