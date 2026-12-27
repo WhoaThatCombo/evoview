@@ -5751,7 +5751,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         let night = crate::sky::now().night > 0.5;
                                         if night != was_night {
                                             was_night = night;
-                                            fxst.lights = if night { 2 } else { 0 };
+                                            if crate::envc::var_os("EVOVIEW_LIGHTS").is_none() {
+                                                fxst.lights = if night { 2 } else { 0 };
+                                            }
                                             materials.light_state = fxst.lights;
                                         }
                                         fxst.night = night;
