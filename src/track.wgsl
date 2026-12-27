@@ -2071,6 +2071,11 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
 
     // ---- metalness: the map replaces the constant, the layers by weight ----
     if (mat.maps.x > 0.5) {
+    if (mode < 0.5 && !ac1_toned()) {
+        s.albedo = min(s.albedo, vec3<f32>(1.0));
+        s.base_col = min(s.base_col, vec3<f32>(1.0));
+    }
+
         s.metal = clamp(textureSample(t_metal, s_wrap, select(buv, uv_for(1.0, in), mat.maps.y > 0.5)).r, 0.0, 1.0);
     }
     if (mode > 0.5 && mode < 8.5) {

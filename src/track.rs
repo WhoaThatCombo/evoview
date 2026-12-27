@@ -1867,8 +1867,10 @@ impl TrackMatUniform {
             tint
         };
         // (an AC1 material lit well past its neighbours: its tone curve
-        // brings it back under 1)
-        let top = if p("ac1", 0.0) > 0.5 { 8.0 } else { 2.0 };
+        // brings it back under 1. The game's as authored, the shader clamps
+        // the finished colour. ⚠ Cut at 2, the grooves across Spa's grid,
+        // 16 x a nearly black picture, were black)
+        let top = if p("ac1", 0.0) > 0.5 { 8.0 } else { 64.0 };
         u.base = [tint[0].min(top), tint[1].min(top), tint[2].min(top), kind];
         // the colour's alpha (lift 034e5ce0: the base alpha is Base_Basecolor.w
         // x map.a under Modulation_BaseBaseColor, .w alone without a map):
