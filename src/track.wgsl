@@ -1803,8 +1803,9 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.wrap = mat.wrap.x;
     s.micro = mat.micro.x;
     s.alpha = 1.0;
-    let nxy = (bm.xy * 2.0 - 1.0) * mat.blue.z;
-    s.n_ts = vec3<f32>(nxy, sqrt(max(1.0 - dot(nxy, nxy), 0.0)));
+    s.n_ts = vec3<f32>(0.0, 0.0, 1.0);
+    let tb = tangents(in, ng);
+    var nw = normalize(tb * map_normal(bm.xy, mat.blue.z));
     // the lift's v1537..v1640: Base_Roughness x map, the reflectance from it
     // (rough patches reflect more), then x detail x variation
     let r0 = clamp(select(bm.w, mat.blue.x * bm.w, mat.vars[2].z > 0.5), 0.045, 1.0);
