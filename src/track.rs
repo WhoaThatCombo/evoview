@@ -1599,6 +1599,9 @@ pub struct TrackMatUniform {
     /// xyz Red_, Green_ and Blue_AmbientOcclusion (times their map's mean),
     /// w 0 = no Uber shader, 1 = laid by weight, 2 = Splatmap_MultiplyAmbientOcclusion
     pub layer_ao: [f32; 4],
+    /// The base over the finished layers: x Detail_NormalStrenght (0 = off),
+    /// y Detail_AmbientOcclusionMultiplier (-1 = off), z 1 = not its colour
+    pub detail2: [f32; 4],
 }
 
 /// Where a layer's picture lies (Uber shaders, lift 039143a0): UVscale, then
@@ -1685,11 +1688,11 @@ struct Slots {
     opacity: Option<usize>,
     /// the base map is the loader's shared asphalt, not the material's own
     base_is_road_fallback: bool,
+    /// the base's map says where a cutout has holes, and nothing of its colour
+    base_alpha: bool,
     /// the base map is the legacy txDiffuse (DynamicTrack roads)
     base_is_tx: bool,
     /// a DynamicTrack road with the road shader's own maps (after material
-    /// the base's map says where a cutout has holes, and nothing of its colour
-    base_alpha: bool,
     /// inheritance): base = Base_BaseMap (packed n n a r), detail =
     /// Detail_Map (a r a o), red = Variation_Map, red_n = Detail_NormalMap
     dt: bool,
@@ -2092,6 +2095,10 @@ impl TrackMatUniform {
         u.detail = [if det_on { 1.0 } else { 0.0 }, p("Detail_BaseColorMultiplier", 1.0),
                     with("Detail_Roughness", "Detail_RoughnessStrenght", 1.0),
                     with("Detail_Metalness", "Detail_MetalnessStrenght", 0.0)];
+        let game = det_on && !ac1;
+        u.detail2 = [with("Detail_Normal", "Detail_NormalStrenght", 0.0),
+                     if game && p("Detail_AmbientOcclusion", 0.0) > 0.5 { p("Detail_AmbientOcclusionMultiplier", 1.0).max(0.0) } else { -1.0 },
+                     if game && p("Detail_BaseColor", 1.0) < 0.5 { 1.0 } else { 0.0 }, 0.0];
         let vao_on = p("Vertex_UseVertexAmbientOcclusion", 0.0) > 0.5;
         u.vao = [
             if vao_on { 1.0 } else { 0.0 },
@@ -3755,6 +3762,7 @@ impl TrackRender {
                 detail: sl(&["txDetail", "Detail_BaseColorMap", "DetailMap"]),
                 opacity: sl(&["Base_OpacityMap", "OpacityMap", "txOpacity"]),
                 base_is_road_fallback: false,
+                base_alpha: false,
                 base_is_tx: false,
                 red_rg: false,
                 dt: false,
@@ -3762,7 +3770,6 @@ impl TrackRender {
             let mut slots = slots;
             // the road shader's own maps (lift of DynamicTrack, road/lift_036c4720)
             let is_dt = m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("DynamicTrack"));
-                base_alpha: false,
             if is_dt {
                 if let (Some(bm), Some(dm)) = (m.slot(&["Base_BaseMap"]), m.slot(&["Detail_Map"])) {
                     slots.base = Some(bm);

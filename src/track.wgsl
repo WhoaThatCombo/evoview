@@ -214,6 +214,8 @@ struct TrackMat {
     room_mix: vec4<f32>,
     // the layers' occlusion (track.rs layer_ao)
     layer_ao: vec4<f32>,
+    // the base over the finished layers (track.rs detail2)
+    detail2: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -1845,11 +1847,11 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     var base = vec4<f32>(1.0);
     if (mat.base_uv.w > 0.5) {
         base = base_sample(t_base, in, ng, buv);
-    }
-    s.albedo = base.rgb * mat.base.rgb;
         if (mat.base_uv.w > 1.5) {
             base = vec4<f32>(1.0, 1.0, 1.0, base.a);
         }
+    }
+    s.albedo = base.rgb * mat.base.rgb;
     s.alpha = base.a * mat.dmask.y;
     if (mat.extra.x > 0.5) {
         // grass cards take the colour of the ground they stand on
@@ -2026,7 +2028,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         //   out = saturate(layers * lerp(M * base, 1, base_weight))
         // This is what turns a brown grass tile green and a concrete grain
         // into blue/yellow kerbs.
-        if (mat.detail.x > 0.5 && !road && !vehicle) {
+        if (mat.detail.x > 0.5 && mat.detail2.z < 0.5 && !road && !vehicle) {
             let k = mat.detail.y * s.albedo;
             var mk = wbase / wsum;
             // Detail_UseDetailMasks: faded by the layers' masks instead
@@ -2063,6 +2065,17 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             rgh = rgh + mat.detail.z * (s.rough - rgh);
         }
         nts = normalize(nts);
+        // Detail_Normal (lift 03935340): the base's normal, turned as the
+        // layers turned the surface. The stones in Brands Hatch's cages are
+        // nothing else but this.
+        if (mat.detail2.x != 0.0 && mat.flags.x > 0.5 && !road && !vehicle) {
+            let t = nts - s.n_ts * (wbase / wsum);
+            let k = sqrt(max(2.0 * (1.0 + t.z), 1e-4));
+            let q = vec3<f32>(-t.y, t.x, 0.0) / k;
+            let w = (1.0 + t.z) / k;
+            let r = q * (2.0 * dot(q, s.n_ts)) + s.n_ts * (w * w - dot(q, q)) + cross(q, s.n_ts) * (2.0 * w);
+            nts = normalize(mix(nts, r, mat.detail2.x) + vec3<f32>(0.0, 0.0, 1e-4));
+        }
         s.albedo = clamp(alb, vec3<f32>(0.0), vec3<f32>(top));
         s.rough = clamp(rgh, 0.045, 1.0);
         s.n_ts = nts;
@@ -2116,11 +2129,16 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     // (the Uber family's, lift 03935340: map x strength, or that alone; each
     // layer's by its weight, or all of them one after the other)
     if (mat.layer_ao.w > 0.5) {
+        let own = s.ao;
         if (mode > 0.5 && mat.layer_ao.w > 1.5) {
             let k = vec3<f32>(1.0) + (mat.layer_ao.xyz - vec3<f32>(1.0)) * layer_w.xyz;
             s.ao = s.ao * k.x * k.y * k.z;
         } else if (mode > 0.5) {
-            s.ao = s.ao * layer_w.w + dot(mat.layer_ao.xyz, layer_w.xyz);
+            s.ao = own * layer_w.w + dot(mat.layer_ao.xyz, layer_w.xyz);
+        }
+        if (mode > 0.5 && mat.detail2.y >= 0.0) {
+            let d = mat.detail2.y * own;
+            s.ao = s.ao * (d + (1.0 - d) * layer_w.w);
         }
         if (mat.vao.x < 0.5) {
             s.ao = clamp(s.ao, 0.0, 1.0);
