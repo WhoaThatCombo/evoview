@@ -1604,6 +1604,11 @@ fn read_material(d: &[u8], file: &str) -> Option<Mat> {
             m.params.insert("__blend".into(), *n as f32);
             return;
         }
+        // f30 disableIrradianceVolumes: under the open sky wherever it stands
+        if let (30, crate::proto::Val::Varint(n)) = (f, &v) {
+            m.params.insert("__open_sky".into(), (*n != 0) as u8 as f32);
+            return;
+        }
         // top-level f9 / f10: alphaToCoverageOpacityScale / Cutoff - the
         // engine's cutout, copied into Code_opacityScale / Code_cutoff
         // (SPEC_small §1). No car material has an `a2cCutoff` variable.

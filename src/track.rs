@@ -1575,7 +1575,7 @@ pub struct TrackMatUniform {
     /// (CustomNormalUV): xy UVscaleNormal, z UVchannelNormal, w 1
     pub normal_uv: [[f32; 4]; 4],
     /// The splat map's own: xy Splatmap_UVscale, z UVcropU + 2 x UVcropV,
-    /// w 1 = the crowd's; then uv_place's row
+    /// w 1 = the crowd's, 2 = under the open sky, volumes or not; then uv_place's row
     pub splat_uv: [f32; 4],
     pub splat_place: [f32; 4],
     /// Base_Triplanar: xyz the base's scale in the world (0 = by its UVs);
@@ -2013,7 +2013,7 @@ impl TrackMatUniform {
         }
         // (⚠ the splat map's were not read: 18 fences had their cables in the
         // wrong places, 26 verges and kerbs their edge)
-        u.splat_uv = [1.0, 1.0, 0.0, p("__crowd", 0.0)];
+        u.splat_uv = [1.0, 1.0, 0.0, if p("__open_sky", 0.0) > 0.5 { 2.0 } else { p("__crowd", 0.0) }];
         if !ac1 && !vehicle && (uber_family(&shader) || shader == "fence" || shader == "dynamictrackmultilayer") {
             let sc = v2(m, "Splatmap_UVscale", [0.0; 2]);
             (u.splat_place, u.splat_uv[2]) = uv_place(m, "Splatmap");

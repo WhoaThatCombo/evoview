@@ -2982,7 +2982,12 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         var irr: vec3<f32>;
         if (game_l) {
             // (irradianceDetailBoost, irradianceDetailBoostCrowd)
-            irr = iv_irradiance_game(in.world, ng, n, select(2.2, 1.2, mat.splat_uv.w > 0.5));
+            // (far trees and nets do not ask the volumes)
+            if (mat.splat_uv.w > 1.5) {
+                irr = amb_fallback(n);
+            } else {
+                irr = iv_irradiance_game(in.world, ng, n, select(2.2, 1.2, mat.splat_uv.w > 0.5));
+            }
         } else {
             irr = iv_irradiance(in.world, n);
         }
@@ -3015,7 +3020,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let kc = 2.7552 * s.albedo + 0.6903;
         // (the tracks' shaders have none: mat.dmask.w bit 22)
         let mb = select(max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao), vec3<f32>(s.ao),
-                        game_l && u32(mat.dmask.w + 0.5) >= 4194304u);
+                        game_l && ((u32(mat.dmask.w + 0.5) >> 22u) & 1u) == 1u);
         // shadowed ground loses a little of its sky too (IblDiffuseShadowFloor)
         // the game's frameData: envIblDiffuseShadowFloor 1, Specular 0.75
         let diff_shadow = select(mix(0.9, 1.0, shadow), 1.0, game_l);
