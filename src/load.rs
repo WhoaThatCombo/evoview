@@ -3969,10 +3969,6 @@ fn is_world_container(path: &str) -> bool {
         || n.contains("tourist")
 }
 
-fn skip_freeroam_container(path: &str) -> bool {
-    is_world_container(path)
-}
-
 fn layout_key(path: &str) -> Option<String> {
     scene_basename(path)
         .strip_prefix("layout_")
@@ -4526,8 +4522,6 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut physics_skip = 0usize;
     let mut chosen_layout: Option<String> = None;
     let mut layout_set: Vec<String> = Vec::new();
-    // the track's layout names (layout_<x>.scene containers)
-    let mut layout_names: Vec<String> = Vec::new();
     let mut scene_defs: Option<(String, Vec<crate::track::SurfaceDef>)> = None;
     let mut terrain_surfs: Vec<(String, crate::track::SurfaceDef)> = Vec::new();
     while let Some((s, place_xf)) = queue.pop() {
@@ -4559,13 +4553,6 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         if scene_defs.is_none() {
             if let Some(d) = crate::track::scene_surface_defs(&bytes) {
                 scene_defs = Some((key.clone(), d));
-            }
-        }
-        for (c, _) in &g.containers {
-            if let Some(k) = layout_key(c) {
-                if !layout_names.contains(&k) {
-                    layout_names.push(k);
-                }
             }
         }
         if chosen_layout.is_none() {
@@ -4616,7 +4603,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 continue;
             }
             let world_bit = include_world && is_world_container(&c);
-            if !include_world && skip_freeroam_container(&c) && !in_set {
+            // (the on-demand ones only: the game loads every other container
+            // with the track, and Spa's and Brands Hatch's crowds are
+            // people_*.scene - the stands stood empty)
+            if !include_world && on_demand && is_world_container(&c) && !in_set {
                 continue;
             }
             // Open parks vs closed race gates: pick open when loading world.
@@ -4627,23 +4617,11 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             if !layout_set.is_empty() && variant_switched_off(&c, &layout_set) {
                 continue;
             }
-            // another layout's own scenery: the Nordschleife race layout's
-            // table leaves out nords_exit_touristenfahrten, whose wall closes
-            // the race line at the Touristenfahrten exit (the M4 hit it at
-            // 255 km/h); always-on containers named for another layout of
-            // this track stay out unless the layout's table lists them
-            if !layout_set.is_empty() && !in_set {
-                let n = scene_basename(&c);
-                let ours = chosen_layout.as_deref().unwrap_or("");
-                // by the other layout's own words (5+ letters, not in ours):
-                // nordschleife_touristenfahrten -> touristenfahrten
-                let theirs = layout_names.iter().filter(|l| l.as_str() != ours).flat_map(|l| l.split('_')).find(|w| w.len() >= 5 && !ours.split('_').any(|o| o == *w) && n.contains(*w));
-                if let Some(w) = theirs {
-                    println!("layout {ours}: {c} left out (another layout's: {w}; not in the table)");
-                    continue;
-                }
-            }
-            if on_demand && !in_set && !world_bit && !container_for_layout(&c, chosen_layout.as_deref()) {
+            // On demand: the table's own and no other, where there is a table.
+            // (By name the Nordschleife got nords_exit_touristenfahrten, whose
+            // wall closes the race line - the M4 hit it at 255 km/h - and the
+            // race's scenery on top of the hotlap's.)
+            if on_demand && !in_set && !world_bit && (!layout_set.is_empty() || !container_for_layout(&c, chosen_layout.as_deref())) {
                 continue;
             }
             queue.push((c, cxf));
