@@ -855,11 +855,14 @@ fn atm_phase_mie(nu: f32) -> f32 {
 
 /// The sky's own light round `d`, blurred: the game mixes three levels of
 /// its sky cube (0.7 toward d, 0.3 from behind); here the sky's harmonics
-/// (frame.amb, skyamb.rs: x 1.75, signs turned).
+/// (frame.amb, skyamb.rs: x 1.75, signs turned). Those cannot hold the pale
+/// band round the horizon: on a sky cube out of the game the blurred levels
+/// are 1.15 times them there and 0.75 times overhead. (A dull sky has no band.)
 fn atm_ambient(d: vec3<f32>) -> vec3<f32> {
     let c = frame.amb[0].rgb * 0.282095;
     let l = (frame.amb[1].rgb * -d.y + frame.amb[2].rgb * d.z + frame.amb[3].rgb * -d.x) * 0.488603;
-    return (max(c + l, vec3<f32>(0.0)) * 0.7 + max(c - l, vec3<f32>(0.0)) * 0.3) / 1.75;
+    return (max(c + l, vec3<f32>(0.0)) * 0.7 + max(c - l, vec3<f32>(0.0)) * 0.3) / 1.75
+         * mix(1.15 - 0.4 * smoothstep(0.1, 0.9, d.y), 1.0, frame.atm2.w);
 }
 
 /// Clear sky radiance along `d` for the sun toward `sun`: the game's view
@@ -3311,7 +3314,8 @@ fn game_sky(d: vec3<f32>) -> vec3<f32> {
         c = mix(c, cl.rgb * frame.atm2.y + 0.15 * k * s.a * s.rgb, cl.a);
     }
     if (frame.wx[1].w > 0.5) {
-        let f = game_fog(frame.eye.xyz, d, 15000.0, true);
+        // (an AC1 track ends in a flat horizon, no hills: a clear one)
+        let f = game_fog(frame.eye.xyz, d, select(15000.0, 3000.0, AC1_TRACK), true);
         c = c * f.a + f.rgb;
     }
     return c * (1.0 - clamp(-d.y * 5.0, 0.0, 1.0));

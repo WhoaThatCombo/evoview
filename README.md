@@ -86,8 +86,8 @@ where they are, its light on them (`src/weather.rs`, `src/skyclouds.rs`,
 `src/skyfog.rs`). In the same place, at the same hour, they stand where the
 game has them.
 
-`EVOVIEW_RAIN=0..1` (0.65 is the game's rain) and F5 set the rain alone; the
-sky goes with it. `--tod HH:MM` and `--date YYYY-MM-DD` set the clock. Like the
+`EVOVIEW_RAIN=0..1` (without a `--weather`; 0.65 is the game's rain) and F5 set
+the rain alone; the sky goes with it. `--tod HH:MM` and `--date YYYY-MM-DD` set the clock. Like the
 game it knows no daylight saving. `EVOVIEW_CLOUDS=0..1` changes how much cloud
 there is, `EVOVIEW_CIRRUS` and `EVOVIEW_FOG_K` scale the high clouds and the
 haze, `EVOVIEW_SKY_MODEL=old` brings back the sky evoview had before.

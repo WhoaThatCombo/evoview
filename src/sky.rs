@@ -587,10 +587,6 @@ pub fn light_above() -> (Vec3, Vec3) {
 /// How much of the direct sun the game leaves at this height of it
 /// (sunShadowingFactor in its frames: 0.945 at 80.55 degrees off the zenith,
 /// 0.223 at 87.77): a straight line from 80 to 90.
-pub fn low_sun() -> f32 {
-    if active() { low_sun_at(now().sun.y) } else { 1.0 }
-}
-
 fn low_sun_at(y: f32) -> f32 {
     (9.0 - 0.1 * y.clamp(-1.0, 1.0).acos().to_degrees()).clamp(0.0, 1.0)
 }
