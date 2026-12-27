@@ -7056,7 +7056,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 let outside = (watching || if follow == crate::camera::Follow::Free { !mr.in_cabin(body, eye) }
                                         else { car_cams.get(cam_sel).map_or(true, |c| c.drivable && c.mode == 2) })
                                     && crate::envc::var_os("EVOVIEW_MIRROR_SEEN").is_none();
-                                mr.set_outside(outside);
+                                let outside = mr.set_outside(outside);
                                 let seen = |mr: &crate::mirrors::Mirrors, i: usize| all || mr.seen(i, body, vp_draw, eye);
                                 // ⚠ the centre mirror's outside cadence counts its
                                 // OWN turns: on the global frame tick, with 2 or 4

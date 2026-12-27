@@ -400,9 +400,11 @@ impl Mirrors {
     /// Seen from outside the car the game's mirrors show no picture: their
     /// glass is then any other part of the car, in its own material
     /// (mirror.material, a rough dark metal), lit as the rest is. A rear-view
-    /// camera's screen keeps its picture.
-    pub fn set_outside(&mut self, off: bool) {
-        self.off = off;
+    /// camera's screen keeps its picture, and so do an AC1 car's mirrors,
+    /// whose material is only a stand-in. Whether the glass went dark.
+    pub fn set_outside(&mut self, outside: bool) -> bool {
+        self.off = outside && !self.list.iter().any(|m| m.def.batch.starts_with("AC1_"));
+        self.off
     }
 
     /// Whether a camera is where the driver sits (within a metre of his

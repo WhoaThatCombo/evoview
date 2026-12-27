@@ -29,6 +29,7 @@ millimetres; the rules come from the game's shaders and files.
 - The shadow under a car lies on the road and is as dark as the game's.
 - Mirrors seen from outside show no picture, as in the game: their glass is a dark metal, lit like the
   rest of the car. That saves the time to draw them. A free camera in the driver's seat sees them work.
+  An AC1 car's mirrors work from everywhere, as before.
 - Grilles, displays and mirror glass without a shade map take the shade their material names.
 - For comparisons: `EVOVIEW_HOLD` keeps the car where `EVOVIEW_START` puts it (1: handbrake, 2: foot
   brake with its lamps on, 0: no brake), `EVOVIEW_CAM_LIST=1` prints where its cameras are,
