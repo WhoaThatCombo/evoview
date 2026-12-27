@@ -68,6 +68,9 @@ pub struct Uniforms {
     /// and forward over the box's half sides, and where the cube is drawn
     /// from (w 1 = the box is on).
     pub probe_box: [[f32; 4]; 4],
+    /// The open sky's harmonics x 1.75 (track.rs sky_rows), for the cabin;
+    /// all 0 = not known.
+    pub sky_sh: [[f32; 4]; 4],
 }
 
 /// The sun direction the outdoor branch shades with. Kept here so the shadow
@@ -502,6 +505,7 @@ pub fn uniforms_lit(
         shadow_hero: [0.0; 4],
         ai_fx: [[0.0; 4]; crate::lights::AI_FX_VEC4],
         probe_box: [[0.0; 4]; 4],
+        sky_sh: [[0.0; 4]; 4],
     }
 }
 
@@ -6493,6 +6497,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 cam_u.clouds[5][2] = (p.mips - 1) as f32;
                                 if let Some(td) = opts.track_drive.as_ref() {
                                     cam_u.probe_box = crate::probe::look_up_box(td.matrices().0);
+                                }
+                                if let Some(r) = track.as_ref().and_then(|t| t.sky_rows()) {
+                                    cam_u.sky_sh = r;
                                 }
                             }
                             // the hills between the car and the sun (hills.rs)

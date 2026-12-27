@@ -76,6 +76,8 @@ struct Camera {
     // axes over its half sides, then where the cube is drawn from, w on;
     // [0].w its height over the car's origin
     probe_box: array<vec4<f32>, 4>,
+    // the open sky's harmonics x 1.75 (track.rs sky_rows), all 0 = unknown
+    sky_sh: array<vec4<f32>, 4>,
 };
 
 /// Toward the sun (or the moon at night).
@@ -460,6 +462,15 @@ fn probe_env(d: vec3<f32>, rough: f32) -> vec3<f32> {
 /// vehicleProbeDiffuseMipLevel 4).
 fn probe_diffuse(n: vec3<f32>) -> vec3<f32> {
     return textureSampleLevel(t_probe, env_samp, cube_dir(n), camera.clouds[5].z).rgb * 1.5;
+}
+
+/// The sky alone round `n`, black below the horizon: the blurriest level of
+/// the game's sky cube. (Its harmonics' cosine light over pi is that level
+/// to a tenth, on a cube out of the game.)
+fn sky_diffuse(n: vec3<f32>) -> vec3<f32> {
+    let k = 1.0 / (1.75 * PI);
+    return max(camera.sky_sh[0].rgb * 0.886227 + (camera.sky_sh[1].rgb * -n.y + camera.sky_sh[2].rgb * n.z
+               + camera.sky_sh[3].rgb * -n.x) * 1.0233, vec3<f32>(0.0)) * k;
 }
 
 /// The environment: what a mirror pointing along `d` would see.
@@ -2652,21 +2663,33 @@ fn shade(in: VsOut) -> vec4<f32> {
             let up_d = select(select(select(1.0, 1.5, clearcoat > 0.0), 1.5, wheel), 1.0, disc);
             let up_s = select(select(select(1.0, 1.7, clearcoat > 0.0), 1.5, wheel), 1.0, disc);
             var amb: vec3<f32>;
-            if (probe_on()) {
+            let in_cabin = cabin && probe_on() && camera.sky_sh[0].y > 0.0;
+            if (in_cabin) {
+                // the game's interior shader (03b52e10): a quarter the cube
+                // round the driver, three quarters the open sky's
+                amb = mix(probe_diffuse(n) / 1.5, sky_diffuse(n), 0.75);
+            } else if (probe_on()) {
                 amb = probe_diffuse(n);
             } else {
                 amb = env_rough(n, 0.95) * 1.5;
             }
             let glass = mat.misc.x > 0.5;
-            let sd = select(select(mix(up_d, 1.0, shade) * mix(0.9, 1.0, shade), 1.0, glass), 1.1 / 1.5, cabin);
-            let ss = select(mix(0.6, 1.0, shade), 1.0, glass);
+            // (vehicleInteriorIblDiffuse / SpecularShadowFloor 0.9, 0.8)
+            let sd = select(select(mix(up_d, 1.0, shade) * mix(0.9, 1.0, shade), 1.0, glass),
+                            select(1.1 / 1.5, mix(0.9, 1.0, shade), in_cabin), cabin);
+            let ss = select(mix(select(0.6, 0.8, in_cabin), 1.0, shade), 1.0, glass);
             color += amb * diff_col * max(vec3<f32>(1.0) - fss - fms, vec3<f32>(0.0))
                    * (sd * (1.0 - fcc)) * multi_bounce(ao, diff_col);
             let so = clamp(pow(n_dot_v + ao, exp2(-16.0 * rough * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
             let oc = multi_bounce(so, f0) * ks_ibl;
             let sw = fss * oc * (ss * select(mix(up_s, 1.0, shade), 1.0, cabin || glass) * sqrt(1.0 - fcc));
             let cw = vec3<f32>(fcc * ss) * oc;
-            let eb = env_rough(rr, rough) * sw;
+            var er = env_rough(rr, rough);
+            if (in_cabin) {
+                // (likewise 0.6 and 0.4)
+                er = mix(er, er * smoothstep(-rough, rough, rr.y), 0.4);
+            }
+            let eb = er * sw;
             color += eb;
             if (clearcoat > 0.0) {
                 color += env_rough(reflect(-v, n_cc), cc_rough) * cw;

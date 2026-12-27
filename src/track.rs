@@ -5026,6 +5026,12 @@ impl TrackRender {
         }
     }
 
+    /// The open sky's harmonics x 1.75, as the frame last had them
+    /// (skyamb::rows).
+    pub fn sky_rows(&self) -> Option<[[f32; 4]; 4]> {
+        self.last_frame.get().map(|u| u.amb)
+    }
+
     /// The sun's light (lux / 20000) and the open sky's radiance straight up:
     /// what the game's smoke is lit by (fx.wgsl game_smoke).
     pub fn smoke_light(&self) -> [glam::Vec3; 2] {
