@@ -1330,18 +1330,18 @@ impl Materials {
             entries: &layout_entries,
         });
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        // (car paint is seen at grazing angles constantly: most of the
+        // perceived sharpness comes from this)
+        let [sampler, sampler_ac1] = [false, true].map(|ac1| device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("aniso"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Linear,
-            // 16x anisotropy: car paint is seen at grazing angles constantly,
-            // and this is where most of the perceived sharpness comes from.
-            anisotropy_clamp: 16,
+            anisotropy_clamp: crate::taa::anisotropy(ac1),
             ..Default::default()
-        });
+        }));
 
         let white = solid_view(device, queue, [255, 255, 255, 255]);
         let flat_normal = solid_view(device, queue, [128, 128, 255, 255]);
@@ -2513,7 +2513,8 @@ impl Materials {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&albedo) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&normal) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&ao) },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(
+                        if m.param(&["ac1"], 0.0) > 0.5 || m.param(&["ac1F0"], 0.0) > 0.5 { &sampler_ac1 } else { &sampler }) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&splat) },
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&t_rough) },
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&layer_r_view) },

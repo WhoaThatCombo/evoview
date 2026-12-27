@@ -3623,16 +3623,16 @@ impl TrackRender {
         // them on a thread: neither needs the other.
         let make_mats = || {
         // ---- materials ----
-        let wrap = device.create_sampler(&wgpu::SamplerDescriptor {
+        let [wrap, wrap_ac1] = [false, true].map(|ac1| device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("track wrap"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Linear,
-            anisotropy_clamp: 16,
+            anisotropy_clamp: crate::taa::anisotropy(ac1),
             ..Default::default()
-        });
+        }));
         let white = crate::material::solid(device, queue, [255, 255, 255, 255]);
         let flat = crate::material::solid(device, queue, [128, 128, 255, 255]);
         let black = crate::material::solid(device, queue, [0, 0, 0, 255]);
@@ -3954,7 +3954,8 @@ impl TrackRender {
             ];
             let mut entries = vec![
                 wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&wrap) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(
+                    if m.param(&["ac1"], 0.0) > 0.5 { &wrap_ac1 } else { &wrap }) },
             ];
             for (k, v) in views.iter().enumerate() {
                 // SAFETY: see above.

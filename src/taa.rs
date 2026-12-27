@@ -157,6 +157,17 @@ pub fn mip_bias() -> f32 {
     render_scale().log2() - 1.0
 }
 
+/// How many times along the view the game's textures are read at a flat
+/// angle. Its Anisotropic Filtering setting reads colour, bumps and opacity
+/// 1, 2, 4, 8 or 16 times (Very low .. Ultra; getter FUN_141c91470, build
+/// 20260907) and is Medium, 4, in the reference pictures: the road ahead is
+/// streaked across, not grainy. (Its other maps go by half as many,
+/// FUN_141c918e0; ours by the same.) AC1 content keeps 16, as in AC1.
+/// EVOVIEW_ANISOTROPY=16: as sharp as before.
+pub fn anisotropy(ac1: bool) -> u16 {
+    if ac1 { 16 } else { crate::envc::f32_or("EVOVIEW_ANISOTROPY", 4.0).clamp(1.0, 16.0) as u16 }
+}
+
 /// `src` with every plain textureSample(...) turned into a textureSampleBias
 /// by `bias` (wgpu 22 samplers have no LOD bias of their own). Only colour
 /// textures go through textureSample in these shaders; depth maps use the
