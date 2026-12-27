@@ -38,11 +38,12 @@ fn far() -> f32 {
 /// Half the look-up box, in the car's axes: across, up, along.
 pub const BOX: Vec3 = Vec3::new(4.0, 4.0, 6.0);
 
-/// Where the cube is drawn from, the car's body at `body`: above the roof.
-/// From 0.7 m a kerb under the car filled the whole lower face and the
-/// windows flashed red and white over every kerb.
+/// Where the cube is drawn from, the car's body at `body`: a metre over its
+/// origin, as the game's (a frame capture's M4 GT3 in its pit box). It was
+/// put above the roof while the look-up had no box: from 0.7 m a kerb under
+/// the car filled the whole lower face and the windows flashed over it.
 pub fn centre(body: Mat4) -> Vec3 {
-    body.w_axis.truncate() + Vec3::Y * crate::envc::f32_or("EVOVIEW_PROBE_Y", 1.6)
+    body.w_axis.truncate() + Vec3::Y * crate::envc::f32_or("EVOVIEW_PROBE_Y", 1.0)
 }
 
 /// Uniforms::probe_box for a car at `body` (EVOVIEW_PROBE_BOX=0: no box);

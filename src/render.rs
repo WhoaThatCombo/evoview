@@ -7050,12 +7050,19 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 let inside = follow != crate::camera::Follow::Free && !watching
                                     && car_cams.get(cam_sel).map_or(false, |c| c.mode == 1 || c.mode == 4);
                                 let all = crate::envc::var("EVOVIEW_MIRROR_SEEN").map_or(false, |v| v == "0");
+                                // the chase, TV and free cameras: dark mirrors
+                                // (EVOVIEW_MIRROR_SEEN=1: as from inside)
+                                let outside = (follow == crate::camera::Follow::Free || watching || car_cams.get(cam_sel).map_or(true, |c| c.drivable && c.mode == 2))
+                                    && crate::envc::var_os("EVOVIEW_MIRROR_SEEN").is_none();
+                                if outside {
+                                    mr.darken(&queue);
+                                }
                                 let seen = |mr: &crate::mirrors::Mirrors, i: usize| all || mr.seen(i, body, vp_draw, eye);
                                 // ⚠ the centre mirror's outside cadence counts its
                                 // OWN turns: on the global frame tick, with 2 or 4
                                 // glass mirrors the two counters never lined up
                                 // and it was never refreshed from outside
-                                let glass = mr.due().filter(|&i| seen(mr, i)
+                                let glass = mr.due().filter(|&i| !outside && seen(mr, i)
                                     && (all || inside || mr.list[i].def.kind != 0 || {
                                         centre_tick = centre_tick.wrapping_add(1);
                                         centre_tick % 4 == 1

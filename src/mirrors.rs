@@ -30,7 +30,7 @@ use crate::render::GpuMesh;
 struct Params {
     /// uv min (xy), 1 / uv range (zw)
     uv: [f32; 4],
-    /// flip u, flip v, brightness, -
+    /// flip u, flip v, brightness, the light of a dark glass
     flags: [f32; 4],
 }
 
@@ -535,6 +535,15 @@ impl Mirrors {
     }
 
     /// Every mirror's glass with what it sees; the main camera's view_proj.
+    /// Seen from outside the car the game's mirrors show nothing, a dark
+    /// glass (and are not drawn; a rear-view camera's screen stays). `view`
+    /// brings each back when it draws it again.
+    pub fn darken(&self, queue: &wgpu::Queue) {
+        for (_, m) in self.list.iter().enumerate().filter(|(i, _)| self.camera() != Some(*i)) {
+            queue.write_buffer(&m.params, 0, bytemuck::bytes_of(&Params { uv: m.uv, flags: [0.0, 0.0, 0.0, 0.02] }));
+        }
+    }
+
     pub fn draw_glass<'a>(&'a self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'a>, meshes: &'a [GpuMesh], vp: Mat4) {
         queue.write_buffer(&self.cam, 0, bytemuck::bytes_of(&vp.to_cols_array_2d()));
         pass.set_pipeline(&self.pipe);
