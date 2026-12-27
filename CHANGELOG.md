@@ -2,6 +2,25 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The game's tracks by night, and what was missing on them
+
+New `src/signals.rs`; `src/load.rs`, `src/track.rs`, `src/track.wgsl`,
+`src/lights.rs`.
+
+- The crowds of Spa and Brands Hatch, marshals, light panels, pit exit lights,
+  and what a track had more than 200 of (firs, parked cars) are there. The
+  Nordschleife has its practice scenery.
+- Every copy of a prop, a tree or a spectator has the colour it has in the game.
+- Lit windows show the rooms behind them; signals are dark but for the pit
+  exit's, which lights the wall and the road.
+- A car's lamps light the road each in its own colour: day lights, low and high
+  beam, tail, brake and rain lights, the nearest opponents' too.
+- Materials: a prop has the one its mesh names, the pipeline decides how it
+  blends, layers have their opacity and light maps, a splat map its scale.
+- Shade under roofs, in garages and in corners is as deep as in the game, a
+  glass front mirrors the sky and not the inside of a garage.
+- Low stars are orange.
+
 ### The game's weather, sky and clouds
 
 New `src/weather.rs`, `src/skyclouds.rs`, `src/skyfog.rs`; `src/skyamb.rs`,
