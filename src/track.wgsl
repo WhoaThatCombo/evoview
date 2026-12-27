@@ -174,7 +174,7 @@ struct TrackMat {
     dmask: vec4<f32>,
     // LightWrap of the base and the three layers
     wrap: vec4<f32>,
-    // x diffuse GI occlusion, yzw the sun's height on the wrap (track.rs)
+    // yzw the sun's height on the wrap (track.rs)
     gi: vec4<f32>,
     // subsurface light in the shade, camera-facing shadow fill and the
     // trees' colour variants (track.rs)
@@ -3021,26 +3021,27 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             amb = mix(amb, bx.diffuse, bx.w);
         }
         let fss = env_brdf(f0, r, nov);
-        // Jimenez multi-bounce AO on the diffuse
+        // Jimenez multi-bounce AO on the diffuse (AC1 content; the game has
+        // it on its cars, its ground and scenery take the plain occlusion:
+        // Uber 0396e720, Grass 03bbdf70, Subsurface 03ce09c0, roads 03af24d0)
         let ka = 2.0404 * s.albedo - 0.3324;
         let kb = -4.7951 * s.albedo + 0.6417;
         let kc = 2.7552 * s.albedo + 0.6903;
-        let mb = max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao);
+        let mb = select(max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao), vec3<f32>(s.ao), game_l && !AC1_TRACK);
         // shadowed ground loses a little of its sky too (IblDiffuseShadowFloor)
         // the game's frameData: envIblDiffuseShadowFloor 1, Specular 0.75
         let diff_shadow = select(mix(0.9, 1.0, shadow), 1.0, game_l);
         let rr = reflect(-v, n);
-        // a normal turned so far that the reflection goes into the surface
-        // sees less: GlobalIllumination_DiffuseOcclusion on the diffuse
-        // (default 0; grass 0.25, sand and trees up to 1) ...
-        let into = dot(rr, ng);
-        let gi_occ = clamp(into * mat.gi.x + 1.0, 0.0, 1.0);
-        color += s.albedo * share.y * amb * (vec3<f32>(1.0) - fss) * mb * diff_shadow * gi_occ * gi_occ;
+        color += s.albedo * share.y * amb * (vec3<f32>(1.0) - fss) * mb * diff_shadow;
         // ambient specular: the sky, occluded by how much sky the volume sees
         let rd = normalize(vec3<f32>(rr.x, max(rr.y, 0.02), rr.z));
         var sky_occ = clamp(dot(amb, vec3<f32>(0.333)) / max(frame.haze.w * 0.45, 1e-3), 0.1, 1.0);
-        // ... and always 1.3 on the reflection, but for Grass / Subsurface
-        let spec_hor = select(clamp(into * 1.3 + 1.0, 0.0, 1.0), 1.0, mat.gi.w > 0.5);
+        // a normal turned so far that the reflection goes into the surface
+        // mirrors less, but for Grass / Subsurface. (The materials'
+        // GlobalIllumination_DiffuseOcclusion does the like to the diffuse
+        // light only with the game's old lighting: useLegacyGI, 0 in every
+        // frame read from it)
+        let spec_hor = select(clamp(dot(rr, ng) * 1.3 + 1.0, 0.0, 1.0), 1.0, mat.gi.w > 0.5);
         let so = clamp(pow(nov + s.ao, exp2(-16.0 * r * r - 1.0)) - 1.0 + s.ao, 0.0, 1.0) * spec_hor * spec_hor;
         // A rough surface sees a blurred sky, not the sharp blue overhead:
         // fade toward the hemisphere average (mostly the pale horizon band)

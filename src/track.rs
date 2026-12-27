@@ -1503,9 +1503,9 @@ pub struct TrackMatUniform {
     pub dmask: [f32; 4],
     /// LightWrap of the base and of the three splat layers
     pub wrap: [f32; 4],
-    /// x GlobalIllumination_DiffuseOcclusion; the sun's height on the light
-    /// wrap (SunElevationParams_*): wrap x (y x curve + z), w which curve
-    /// (1 = grass and foliage, 0 = surfaces)
+    /// x unused; the sun's height on the light wrap (SunElevationParams_*):
+    /// wrap x (y x curve + z), w which curve (1 = grass and foliage, 0 =
+    /// surfaces)
     pub gi: [f32; 4],
     /// Subsurface light in the shade: x ShadowFactor, y HeightShadowFactor,
     /// zw AmbientOcclusionIntensity / Offset
@@ -2187,7 +2187,7 @@ impl TrackMatUniform {
         let sun_wrap = !ac1 && (one || shader == "uberbiplanarmaterial" || shader == "fence")
             && p("SunElevationParams_LightWrapEnable", 0.0) > 0.5;
         u.gi = [
-            p("GlobalIllumination_DiffuseOcclusion", 0.0).clamp(0.0, 1.0),
+            0.0,
             if sun_wrap { p("SunElevationParams_LightWrapMultiply", 0.0) } else { 0.0 },
             if sun_wrap { p("SunElevationParams_LightWrapAdd", 0.0) } else { 1.0 },
             if one && !ac1 { 1.0 } else { 0.0 },
