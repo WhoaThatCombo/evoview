@@ -1467,8 +1467,12 @@ fn beam_light(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
 /// The track's own lamps near `p` (LightData point / spot). Radiance is
 /// colour x intensity / 4 pi: the game's light buffer holds 3.1836 for the
 /// pit garage's intensity-40 lamps and 0.6367 for its intensity-8 ones.
-fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: vec3<f32>, r: f32)
-        -> vec3<f32> {
+///
+/// On a surface as the sun's is (038cea10, 039143a0): its light wrap `wrap`,
+/// its micro shadows (`ao`, `micro`), Burley's diffuse but for the Uber
+/// family and the roads (`lambert`).
+fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: vec3<f32>, r: f32,
+              wrap: f32, ao: f32, micro: f32, lambert: bool) -> vec3<f32> {
     if (frame.lamps.z <= 0.0 || frame.lamps.y < 0.5) {
         return vec3<f32>(0.0);
     }
@@ -1480,6 +1484,7 @@ fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: v
     }
     let cell = lamp_cells[cz * nx + cx];
     let night = frame.sky[2].w;
+    let nov = clamp(dot(n, v), 1e-4, 1.0);
     var out = vec3<f32>(0.0);
     for (var i = 0u; i < min(cell.y, 64u); i = i + 1u) {
         let L = lamps[lamp_index[cell.x + i]];
@@ -1494,10 +1499,11 @@ fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: v
             continue;
         }
         let l = d * inverseSqrt(max(d2, 1e-6));
-        let nol = dot(n, l);
-        if (nol <= 0.0) {
+        let raw = dot(n, l);
+        if (raw <= 0.0 && wrap <= 0.0) {
             continue;
         }
+        let nol = clamp((max(raw, 1e-4) + wrap) / sqrt(1.0 + wrap), 0.0, 1.0);
         var att = lamp_falloff(d2, rad, L.col.w);
         if (L.ext.y > 0.5) {
             let cd = dot(-l, normalize(L.dir.xyz));
@@ -1512,7 +1518,14 @@ fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: v
         let a2 = max(r * r * r * r, 1e-4);
         let dd = noh * noh * (a2 - 1.0) + 1.0;
         let spec = f0 * a2 / max(PI * dd * dd, 1e-6) * 0.25;
-        out += (albedo / PI + spec) * L.col.rgb * (att * nol * on);
+        var fd = 1.0 / PI;
+        if (!lambert) {
+            let loh = max(dot(l, h), 0.0);
+            let k = (0.5 + 2.0 * loh * loh) * r - 1.0;
+            fd = (fd - 0.1075086 * r) * (1.0 + k * pow(1.0 - nol, 5.0)) * (1.0 + k * pow(1.0 - nov, 5.0));
+        }
+        let ms = mix(1.0, pow(min(nol / max(sqrt(1.0 - ao), 0.001), 1.0), 2.0), micro);
+        out += (albedo * fd + spec) * L.col.rgb * (att * nol * on * ms);
     }
     return out * frame.lamps.z;
 }
@@ -2914,10 +2927,11 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let voh = loh;
         let fd90 = 0.5 * r + 2.0 * r * loh * loh;
         // (the Uber family and the roads: Lambert, track.rs bit 10)
+        let lambert = (u32(mat.extra.w + 0.5) & 1024u) != 0u;
         let fd = select((1.0 / PI - 0.1075086 * r)
                             * (1.0 + (fd90 - 1.0) * pow(1.0 - nol, 5.0))
                             * (1.0 + (fd90 - 1.0) * pow(1.0 - nov, 5.0)),
-                        1.0 / PI, (u32(mat.extra.w + 0.5) & 1024u) != 0u);
+                        1.0 / PI, lambert);
         let a2 = r * r * r * r;
         let dd = noh * noh * (a2 - 1.0) + 1.0;
         let d_ggx = a2 / max(PI * dd * dd, 1e-7);
@@ -3086,7 +3100,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
                 color += s.albedo * ni * frame.lamps.w * mb;
             }
         }
-        color += lamp_light(in.world, n, v, s.albedo, f0, r);
+        color += lamp_light(in.world, n, v, s.albedo, f0, r, wrap, s.ao, s.micro, lambert);
         color += beam_light(in.world, n, s.albedo);
         // (w: an AC1 texture that glows, 1 at night only, 2 always, + 2 masked; x 4 puts
         // its unit at what the sun makes of the texel by day, at night less:
