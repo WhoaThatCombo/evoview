@@ -838,7 +838,7 @@ mod tests {
     fn the_track_shader_is_valid() {
         use wgpu::naga;
         let src = crate::taa::with_mip_bias_expr(&crate::clouds::track_source(include_str!("track.wgsl")), "lod_bias()")
-            .replace("MV_DEPTH", "texture_depth_multisampled_2d").replace("PANO_VIEW_ALL", "false");
+            .replace("MV_DEPTH", "texture_depth_multisampled_2d");
         let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&module).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));

@@ -938,7 +938,7 @@ mod tests {
     #[test]
     fn the_shaders_are_valid() {
         check(include_str!("overlay.wgsl"));
-        let t = format!("{}\n{WGSL}", include_str!("../track.wgsl")).replace("MV_DEPTH", "texture_depth_2d").replace("PANO_VIEW_ALL", "false");
+        let t = format!("{}\n{WGSL}", include_str!("../track.wgsl")).replace("MV_DEPTH", "texture_depth_2d");
         check(&crate::taa::with_mip_bias_expr(&crate::clouds::track_source(&t), "lod_bias()"));
     }
 
