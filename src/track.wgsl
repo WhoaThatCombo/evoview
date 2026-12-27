@@ -2117,7 +2117,8 @@ fn emission(in: VsOut, s: Surface, albedo: vec3<f32>) -> vec3<f32> {
     var e = mat.emissive.rgb;
     let t = s.glow_t.rgb;
     if ((bits & 2u) != 0u) {
-        e = s.base_col * select(1.0, t.r, (bits & 1u) != 0u);
+        // (its red masks the base colour; coloured under the Modulation flag)
+        e = s.base_col * select(1.0, t.r, (bits & 1u) != 0u) * select(vec3<f32>(1.0), mat.emissive.rgb, (bits & 5u) == 5u);
     } else if ((bits & 1u) != 0u) {
         e = t * select(vec3<f32>(1.0), mat.emissive.rgb, (bits & 4u) != 0u);
     }
