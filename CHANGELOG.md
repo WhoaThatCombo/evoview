@@ -21,6 +21,12 @@ New `src/signals.rs`; `src/load.rs`, `src/track.rs`, `src/track.wgsl`,
   glass front mirrors the sky and not the inside of a garage.
 - The pit boxes are lit at night.
 - Low stars are orange.
+- Tyre marks in Spa's pit lane; tan grooves across its grid; coloured fuel rigs
+  in every pit lane; stones in the wire cages at Brands Hatch.
+- A material's shade and relief are put together as in the game: map times
+  strength, each layer's own, the base's over the finished layers.
+- Roads, walls and stands are drawn without wasted work again: 5 to 15 % less
+  time a frame than before this work, by day and by night.
 
 ### The game's weather, sky and clouds
 
@@ -34,6 +40,7 @@ New `src/weather.rs`, `src/skyclouds.rs`, `src/skyfog.rs`; `src/skyamb.rs`,
 - An overcast or rainy sky dims the sun and greys the air as the game does it;
   haze and ground fog are the game's, with each track's own settings.
 - The light of the sky on the ground takes the clouds into account.
+- Haze has the light of the sky behind it: pale blue at the horizon, never dark.
 - At night the sky is lit by the moon and has the game's stars.
 - The clock knows no daylight saving time, as in the game (its table of it is
   broken), so 13:00 is an hour later by the sun than it was.
