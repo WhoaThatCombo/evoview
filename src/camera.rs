@@ -162,6 +162,8 @@ pub struct Fly {
     pub speed: f32,
     /// the picture's up (EVOVIEW_FLY_UP: a frame capture's rolled camera)
     pub up: Vec3,
+    /// the near plane of the camera the picture is taken for
+    pub near: Option<f32>,
 }
 
 impl Fly {
@@ -180,6 +182,7 @@ impl Fly {
             // felt like being stuck in empty space.
             speed: (o.distance * 0.06).clamp(2.5, 400.0),
             up: Vec3::Y,
+            near: None,
         }
     }
 
@@ -209,7 +212,7 @@ impl Fly {
         // speed: with an infinite far plane, a tiny near plane spends the
         // whole depth buffer on the first few metres and distant geometry
         // starts z-fighting. 0.25 m is still close enough to inspect a kerb.
-        let near = (self.speed * 0.004).clamp(0.25, 2.0);
+        let near = self.near.unwrap_or((self.speed * 0.004).clamp(0.25, 2.0));
         let proj = Mat4::perspective_infinite_rh(self.fov_y, aspect.max(0.01), near);
         proj * Mat4::look_at_rh(self.pos, self.pos + self.forward(), self.up)
     }

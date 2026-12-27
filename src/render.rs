@@ -3154,9 +3154,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
             f.pitch = d.y.clamp(-1.0, 1.0).asin();
         }
         // EVOVIEW_FLY_FOV: vertical field of view in degrees (matching a
-        // game frame capture's camera)
+        // game frame capture's camera; its near plane too, or the glass of a
+        // car's window is cut off in front of a camera inside)
         if let Some(fov) = crate::envc::var("EVOVIEW_FLY_FOV").ok().and_then(|v| v.parse::<f32>().ok()) {
             f.fov_y = fov.to_radians();
+            f.near = Some(0.1);
         }
         // EVOVIEW_FLY_UP=x,y,z: that camera's up, when it is rolled
         if let Ok(s) = crate::envc::var("EVOVIEW_FLY_UP") {
