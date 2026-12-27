@@ -25,8 +25,8 @@ New `src/signals.rs`; `src/load.rs`, `src/track.rs`, `src/track.wgsl`,
   in every pit lane; stones in the wire cages at Brands Hatch.
 - A material's shade and relief are put together as in the game: map times
   strength, each layer's own, the base's over the finished layers.
-- Roads, walls and stands are drawn without wasted work again: 5 to 15 % less
-  time a frame than before this work, by day and by night.
+- With all of this a frame takes no longer than in the last release, by day,
+  by night and in rain; mostly it is a little quicker.
 
 ### The game's weather, sky and clouds
 
