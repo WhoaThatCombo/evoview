@@ -804,7 +804,7 @@ impl Culler {
                 }
                 (xfs.len(), h)
             };
-            let upright = xfs.iter().all(|m| Mat4::from_cols_array(m).determinant() > 0.0);
+            let upright = upright(&xfs);
             Some(Made { src, c, r, spheres, tail, key, upright, fill: fill(car, m.src, r), xfs })
         };
         let mut made: Vec<(usize, Option<Made>)> = (0..meshes.len()).filter(|gi| !skip.contains(gi)).map(|gi| (gi, None)).collect();
@@ -1639,9 +1639,26 @@ impl DrawOrder {
     }
 }
 
+/// Is none of the placements mirrored? By the axes alone: a placement carries
+/// its copy's number in [1].w (signals.rs), and with that the sign of the whole
+/// matrix says nothing. ⚠ It did ask that one: the walls, roads and stands of
+/// Spa all counted as mirrored and missed the pipeline without discards.
+fn upright(xfs: &[[f32; 16]]) -> bool {
+    xfs.iter().all(|m| glam::Mat3::from_mat4(Mat4::from_cols_array(m)).determinant() > 0.0)
+}
+
 #[cfg(test)]
 mod grid_tests {
     use super::*;
+
+    #[test]
+    fn a_numbered_placement_is_not_mirrored() {
+        let mut m = Mat4::from_translation(Vec3::new(-900.0, 400.0, 1200.0)).to_cols_array();
+        m[7] = 5.0;
+        assert!(upright(&[m]));
+        m[0] = -1.0;
+        assert!(!upright(&[m]));
+    }
 
     #[test]
     fn a_stray_far_instance_does_not_blow_up_the_grid() {
