@@ -1689,7 +1689,7 @@ fn track_cull() -> bool {
 
 /// Track shader templates evoview models (others: a generic surface; strict TR25).
 pub const KNOWN_SHADERS: &[&str] = &["uberbiplanarmaterial", "ubermaterial", "uberinteriormaterial", "dynamictrackmultilayer",
-    "dynamictrack", "defaultmaterial", "fence", "subsurface", "grass", "interiormapping", "semaphore", "particle",
+    "dynamictrack", "defaultmaterial", "fence", "subsurface", "grass", ROOMS, "semaphore", "particle",
     "trafficvehiclematerial"];
 
 /// Drawn as the game's Particle shader. ⚠ Not its cutouts (a daffodil),
@@ -1705,6 +1705,10 @@ fn is_flipbook(m: &MaterialEntry) -> bool {
 fn uber_family(s: &str) -> bool {
     s.starts_with("uber") && !s.contains("vehicle") || s == "staticroad"
 }
+
+/// The game's InteriorMapping shader (03894990: the Uber ones' layers, and a
+/// room behind the base's) under the name that says so (load.rs).
+pub const ROOMS: &str = "uberinteriormapping";
 
 /// A splat layer that is its constant colour: enabled, no colour map asked
 /// for, not told to leave the colour alone (`<Layer>Ignore_BaseColor`).
@@ -2283,10 +2287,6 @@ impl TrackMatUniform {
             // it in track.wgsl surface()):
             //   colour = Base_Basecolor x BaseMap.z x Detail.r (world XZ)
             //            -> toward x Variation.r x Variation_Basecolor
-            //   normal = BaseMap.xy, plus the detail normal in world XZ
-            let v2 = |n: &str, d: [f32; 2]| m.colors.get(n).filter(|v| v.len() >= 2).map_or(d, |v| [v[0], v[1]]);
-            let v3 = |n: &str, d: [f32; 3]| m.colors.get(n).filter(|v| v.len() >= 3).map_or(d, |v| [v[0], v[1], v[2]]);
-            let bc = m.color(&["Base_Basecolor"], [0.2, 0.2, 0.2, 1.0]);
         if shader == ROOMS && p("InteriorMapping_Enable", 0.0) > 0.5 {
             let s = v2(m, "InteriorMapping_UVScale", [0.0, 0.0]);
             u.room = [s[0], s[1], p("InteriorMapping_Depth", 0.0).clamp(0.0, 0.99), 1.0];
@@ -2297,6 +2297,10 @@ impl TrackMatUniform {
             let s = m.color(&["Base_TriplanarScale"], [0.0; 4]);
             u.base_tri = [s[0].abs() + 0.01, s[1].abs() + 0.01, s[2].abs() + 0.01, 0.0];
         }
+            //   normal = BaseMap.xy, plus the detail normal in world XZ
+            let v2 = |n: &str, d: [f32; 2]| m.colors.get(n).filter(|v| v.len() >= 2).map_or(d, |v| [v[0], v[1]]);
+            let v3 = |n: &str, d: [f32; 3]| m.colors.get(n).filter(|v| v.len() >= 3).map_or(d, |v| [v[0], v[1], v[2]]);
+            let bc = m.color(&["Base_Basecolor"], [0.2, 0.2, 0.2, 1.0]);
             let buv = v2("Base_UVscale", [1.0, 1.0]);
             let vc = m.color(&["Variation_Basecolor"], [1.0, 1.0, 1.0, 1.0]);
             let vuv = v2("Variation_UVscale", [1.0, 1.0]);
@@ -3972,6 +3976,13 @@ impl TrackRender {
                 });
             }
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            // (a window's room: 03894990)
+            if u.room[3] > 0.5 {
+                opacity = get(m.slot(&["InteriorMapping_Texture"]), true);
+                if opacity.is_none() || u.flags[2] > 0.5 || u.maps[3] > 0.5 {
+                    u.room[3] = 0.0;
+                }
+            }
                 label: Some(&m.file),
                 layout: &mat_bgl,
                 entries: &entries,

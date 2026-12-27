@@ -5601,7 +5601,13 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             let want = WANT_GROUND.load(std::sync::atomic::Ordering::Relaxed);
             let g = c.as_ref().filter(|_| want).map(|c| crate::perf::time("ground (thread)", || std::sync::Arc::new(crate::trackdrive::Ground::new(c, defs))));
             (c, g)
-        });
+        };
+        if e.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("Semaphore")) {
+            crate::signals::plain(&mut e, false);
+        } else if e.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("InteriorMapping")) {
+            e.shader = Some(crate::track::ROOMS.to_string());
+        }
+        materials.push(e);
         vfs.prefetch_textures(&keys, AUTO_MIP);
         vfs.tex_budget = None;
         lap("track: textures");

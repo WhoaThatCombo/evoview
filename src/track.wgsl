@@ -1692,8 +1692,36 @@ struct Surface {
 /// 034e5ce0, 035578c0, 0377ca30, 038cea10). ⚠ The offset is ADDED: it
 /// is what a fully occluded vertex keeps (0.36 on Imola's poplars).
 /// Subtracted it left 0, and with it neither sky nor sun through the
+    // the light of the room behind a window
+    room: vec3<f32>,
 /// leaves: the inside and shaded side of trees was black.
 fn vertex_ao(in: VsOut, ao: f32) -> f32 {
+/// The room behind a window (InteriorMapping, 03894990): one picture of a room
+/// seen from its open side, looked into along the ray. ⚠ Its mip goes by the
+/// window's own scale: the game's by the picture's, a seam at each corner.
+fn room(in: VsOut, ng: vec3<f32>) -> vec3<f32> {
+    let at = uv_for(mat.room_mix.w - select(0.0, 8.0, mat.room_mix.w > 7.5), in)
+        * select(vec2<f32>(1.0), mat.room.xy, any(mat.room.xy != vec2<f32>(0.0)));
+    let tiled = select(1.0, 2.0, mat.room_mix.w > 7.5);
+    var q = vec2<f32>(at.x, 1.0 - at.y);
+    let gx = dpdx(at) * tiled;
+    let gy = dpdy(at) * tiled;
+    q = select(q, fract(q * 2.0), tiled > 1.5);
+    let p = q * 2.0 - 1.0;
+    let tp = in.tangent.xyz - ng * dot(ng, in.tangent.xyz);
+    let t = tp / sqrt(max(dot(tp, tp), 1e-10));
+    let b = cross(t, ng) * select(-1.0, 1.0, in.tangent.w >= 0.0) * BT_GAME;
+    let d = normalize(in.world - frame.eye.xyz);
+    let k = 1.0 / (1.0 - mat.room.z) - 1.0;
+    var r = vec3<f32>(dot(d, t), dot(d, b), -dot(d, ng) * k);
+    r = select(r, vec3<f32>(1e-6), abs(r) < vec3<f32>(1e-6));
+    let i = 1.0 / r;
+    let s = min(min(abs(i.x) - p.x * i.x, abs(i.y) - p.y * i.y), abs(i.z) + i.z);
+    let deep = 0.5 / (clamp((s * r.z - 1.0) * 0.5 + 0.5, 0.0, 1.0) / max(k, 1e-3) + 1.0);
+    let uv = deep * (s * r.xy + p);
+    return textureSampleGrad(t_opacity, s_clamp, vec2<f32>(0.5 + uv.x, 0.5 - uv.y), gx, gy).rgb;
+}
+
     let ch = i32(mat.vao.w + 0.5);
     let raw = select(select(select(in.color.a, in.color.b, ch == 2), in.color.g, ch == 1), in.color.r, ch == 0);
     return clamp(ao * (raw + mat.vao.z) * mat.vao.y, 0.0, 1.0);
@@ -1898,6 +1926,10 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             la.x = t.a * (mat.red.w - 1.0);
             if (glows.x) { s.room += layer_light(mat.layer_glow[0], lr, layer_sample(t_red_m, mat.red_uv, in, ng, 1).rgb) * wts.x; }
             if ((op & 1u) != 0u) { la.x *= layer_sample(t_red_m, mat.red_uv, in, ng, 1).r; }
+        var la = vec3<f32>(1.0);
+        let op = u32(mat.base_tri.w + 0.5);
+        let glows = vec3<bool>(mat.layer_glow[0].w > 0.5, mat.layer_glow[1].w > 0.5, mat.layer_glow[2].w > 0.5);
+        s.room = vec3<f32>(0.0);
             rgh += mat.layer_rough.x * wts.x;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_red_n, mat.red_uv, in, ng, 1), (nmask & 1u) != 0u) * wts.x;
         }
@@ -1938,10 +1970,6 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             r = mix(r, select(mat.layer_rough.z, r, mat.layer_rough.z < 0.0), wts.z);
             rgh = r * wsum;
             nts = s.n_ts * wsum;
-        var la = vec3<f32>(1.0);
-        let op = u32(mat.base_tri.w + 0.5);
-        let glows = vec3<bool>(mat.layer_glow[0].w > 0.5, mat.layer_glow[1].w > 0.5, mat.layer_glow[2].w > 0.5);
-        s.room = vec3<f32>(0.0);
         } else if (road) {
             // DynamicTrack is its own shader, not the lifted UberBiplanar: its
             // weights are the runtime rubber/dirt map. Treat every layer as a
@@ -1967,6 +1995,12 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         //   out = saturate(layers * lerp(M * base, 1, base_weight))
         // This is what turns a brown grass tile green and a concrete grain
         // into blue/yellow kerbs.
+        if (mat.room.w > 0.5) {
+            let c = room(in, ng);
+            let w = wbase / wsum;
+            alb += (c * mat.room_mix.y * w - alb) * mat.room_mix.x;
+            s.room += c * mat.room_mix.z * w * wsum;
+        }
         if (mat.detail.x > 0.5 && !road && !vehicle) {
             let k = mat.detail.y * s.albedo;
             var mk = wbase / wsum;
@@ -1989,6 +2023,14 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             rgh = s.rough * select(1.0, mat.layer_rough.x, wts.x > 0.003)
                           * select(1.0, mat.layer_rough.y, wts.y > 0.003)
                           * select(1.0, mat.layer_rough.z, wts.z > 0.003);
+        // a blended material's alpha goes with the colours (lift 034e5ce0:
+        // Spa's pit wall panes are dirt, times a layer that is nothing but an
+        // alpha of 0.43). ⚠ The layers' own opacity maps are not read
+        if (mat.surf.w <= 0.0 && !vehicle && (mat.base.w < 0.5 || mat.base.w > 2.5)) {
+            let f = mix(vec3<f32>(1.0), la, wts);
+            s.alpha = select((s.alpha * wbase + dot(la, wts)) / wsum, s.alpha * f.x * f.y * f.z, multiply);
+        }
+        s.room = s.room / wsum;
         }
         // Detail_Roughness: part of the way back to the base's own (the
         // white run-off at Paul Ricard has layers of roughness 0)
@@ -2009,6 +2051,12 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         let lm = select(mat.metal.yzw, vec3<f32>(s.metal), mat.metal.yzw < vec3<f32>(0.0));
         let bm = s.metal;
         s.metal = s.metal * layer_w.w + dot(lm, layer_w.xyz);
+    if (mode < 0.5 && mat.room.w > 0.5) {
+        let c = room(in, ng);
+        s.albedo += (c * mat.room_mix.y - s.albedo) * mat.room_mix.x;
+        s.room = c * mat.room_mix.z;
+    }
+
         if (mat.detail.w > 0.0) {
             // (as the game writes it, all metal where the base shows alone)
             s.metal = clamp(max(s.metal, mix(mat.detail.w * bm, 1.0, layer_w.w)), 0.0, 1.0);
@@ -3039,6 +3087,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             }
         }
         color += glow;
+        glow += s.room;
         if (in.lamps.w > 0.5) {
             color += traffic_lamp(in) * frame.debug.w;
         }
