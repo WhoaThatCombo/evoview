@@ -6371,8 +6371,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // free roam's farthest traffic car goes without)
                             if car_gfx.is_some() || car_flames.is_some() {
                                 let n = b.len();
-                                if jet_light.is_some() || b[n - 1][3] > 0.5 {
-                                    b[n - 2..].copy_from_slice(&jet_light.unwrap_or_default());
+                                if jet_light.is_some() || b[n - 1][3][1] > 0.5 {
+                                    let [p, c] = jet_light.unwrap_or_default();
+                                    b[n - 1] = [[p[0], p[1], p[2], 300.0], [0.0; 4], [c[0], c[1], c[2], 0.0], [0.0, c[3], 0.0, 0.0]];
                                 }
                             }
                         }
@@ -6389,7 +6390,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 ..fxst
                             };
                             cam_u.ai_fx = crate::lights::ai_fx_block(car_fx.as_deref(), &st);
-                        }
                             // the two nearest opponents' lamps on the road (by
                             // the player's car's, as their strength is)
                             if let (Some(r), Some(td), true) = (opts.race.as_ref(), opts.track_drive.as_ref(), st.lights > 0) {
@@ -6402,6 +6402,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     crate::lights::head_beams(car_fx.as_deref(), &st, a.td.matrices().0, o);
                                 }
                             }
+                        }
                         if opts.start_fly {
                             // smoke outdoors: lit by sun + sky, in the scene's units
                             let b = crate::sky::fair_block();

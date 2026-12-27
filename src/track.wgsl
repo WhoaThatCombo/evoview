@@ -435,6 +435,21 @@ fn facing_vertex(in: VsIn, face: f32) -> array<vec3<f32>, 2> {
     return array<vec3<f32>, 2>(lp + origin, ln);
 }
 
+/// The game's MATERIALID modulo 24: the number of this copy of a prop
+/// (signals.rs numbers, 1 up in the matrix's [1].w). A mesh placed once is
+/// number 2; a tree the terrain grows (cull.rs) goes by where it stands.
+fn copy_number(in: VsIn) -> u32 {
+    if (in.inst1.w > 0.5) {
+        return u32(in.inst1.w + 0.5) - 1u;
+    }
+    if (all(in.inst3.xyz == vec3<f32>(0.0))) {
+        return 2u;
+    }
+    let q = vec2<i32>(floor(in.inst3.xz * 4.0));
+    let h = (bitcast<u32>(q.x) * 73856093u) ^ (bitcast<u32>(q.y) * 19349663u);
+    return (h ^ (h >> 15u)) & 0xffffffu;
+}
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     return vs_common(in);
@@ -517,19 +532,12 @@ fn vs_common(in: VsIn) -> VsOut {
     out.inst = vec4<f32>(length(in.inst3.xyz - frame.eye.xyz), in.inst0.w, hand, 0.0);
     if (mat.gi.w > 0.5) {
         out.inst.w = mesh_height(in);
-        // the game picks by the instance's number (% 8); ours are culled and
-        // sorted, so by where the tree stands: the same in every LOD
-        let q = vec2<i32>(floor(in.inst3.xz * 4.0));
-        let h = (bitcast<u32>(q.x) * 73856093u) ^ (bitcast<u32>(q.y) * 19349663u);
-        out.tint = vec4<f32>(mat.vars[(h ^ (h >> 15u)) & 7u].rgb, 0.0);
+        // by the tree's number: the same in every LOD
+        out.tint = vec4<f32>(mat.vars[copy_number(in) & 7u].rgb, 0.0);
     }
-    // a prop's colour: which of the eight, and which of its mask's channels.
-    // ⚠ The game goes by the object's MATERIALID, whose source is unknown (a
-    // captured cart's is not its place in the instance list): by the place
+    // a prop's colour: which of the eight, and which of its mask's channels
     if (mat.maps.z > 0.0) {
-        let q = vec2<i32>(floor(in.inst3.xz * 4.0));
-        let h = (bitcast<u32>(q.x) * 73856093u) ^ (bitcast<u32>(q.y) * 19349663u);
-        let id = h ^ (h >> 15u);
+        let id = copy_number(in);
         out.tint = vec4<f32>(mat.vars[id & 7u].rgb, f32(id % 3u) * 0.125);
     }
     // free-roam traffic (render.rs): the body colour in instance row 18/19,
@@ -1507,24 +1515,24 @@ fn uv_for(channel: f32, in: VsOut) -> vec2<f32> {
     return select(in.uv, in.uv1, channel > 0.5);
 }
 
-fn triplanar(tex: texture_2d<f32>, p: vec3<f32>, n: vec3<f32>, scale: f32) -> vec4<f32> {
-    let an = abs(n);
-    var w = pow(max(an, vec3<f32>(0.0001)), vec3<f32>(5.0));
-    w = w / (w.x + w.y + w.z);
-    var r = vec4<f32>(0.0);
-    // skip the weak planes: most terrain is nearly flat and only needs one tap
-    if (w.y > 0.02) { r += textureSample(tex, s_wrap, p.xz * scale) * w.y; }
-    if (w.x > 0.02) { r += textureSample(tex, s_wrap, p.zy * scale) * w.x; }
 /// One layer's own light (track.rs layer_glow) of its colour `c`, its map `t`.
 fn layer_light(g: vec4<f32>, c: vec3<f32>, t: vec3<f32>) -> vec3<f32> {
     return g.rgb * select(select(vec3<f32>(1.0), t, g.w > 1.5), c * t.r, g.w > 2.5);
 }
 
-    if (w.z > 0.02) { r += textureSample(tex, s_wrap, p.xy * scale) * w.z; }
+fn triplanar(tex: texture_2d<f32>, p: vec3<f32>, n: vec3<f32>, scale: f32) -> vec4<f32> {
     return triplanar3(tex, p, n, vec3<f32>(scale));
 }
 
 fn triplanar3(tex: texture_2d<f32>, p: vec3<f32>, n: vec3<f32>, scale: vec3<f32>) -> vec4<f32> {
+    let an = abs(n);
+    var w = pow(max(an, vec3<f32>(0.0001)), vec3<f32>(5.0));
+    w = w / (w.x + w.y + w.z);
+    var r = vec4<f32>(0.0);
+    // skip the weak planes: most terrain is nearly flat and only needs one tap
+    if (w.y > 0.02) { r += textureSample(tex, s_wrap, p.xz * scale.xz) * w.y; }
+    if (w.x > 0.02) { r += textureSample(tex, s_wrap, p.zy * scale.zy) * w.x; }
+    if (w.z > 0.02) { r += textureSample(tex, s_wrap, p.xy * scale.xy) * w.z; }
     return r / max(select(0.0, w.y, w.y > 0.02) + select(0.0, w.x, w.x > 0.02)
                    + select(0.0, w.z, w.z > 0.02), 1e-4);
 }
@@ -1533,6 +1541,15 @@ fn triplanar3(tex: texture_2d<f32>, p: vec3<f32>, n: vec3<f32>, scale: vec3<f32>
 fn placed(uv: vec2<f32>, k: i32) -> vec2<f32> {
     let t = mat.place[k];
     let c = u32(mat.crop[k] + 0.5);
+    var q = uv + t.zw;
+    q = select(q, clamp(q, vec2<f32>(0.0), vec2<f32>(1.0)), vec2<bool>((c & 1u) != 0u, (c & 2u) != 0u));
+    return q * (1.0 + t.x) + vec2<f32>(q.y, -q.x) * t.y;
+}
+
+/// `placed` for the splat map (scaled already).
+fn splat_at(uv: vec2<f32>) -> vec2<f32> {
+    let t = mat.splat_place;
+    let c = u32(mat.splat_uv.z + 0.5);
     var q = uv + t.zw;
     q = select(q, clamp(q, vec2<f32>(0.0), vec2<f32>(1.0)), vec2<bool>((c & 1u) != 0u, (c & 2u) != 0u));
     return q * (1.0 + t.x) + vec2<f32>(q.y, -q.x) * t.y;
@@ -1553,15 +1570,6 @@ fn layer_normal(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k
         return unpack_normal(textureSample(tex, s_wrap, uv_for(c.z, in) * c.xy));
     }
     return unpack_normal(layer_sample(tex, cfg, in, n, k));
-}
-
-/// `placed` for the splat map (scaled already).
-fn splat_at(uv: vec2<f32>) -> vec2<f32> {
-    let t = mat.splat_place;
-    let c = u32(mat.splat_uv.z + 0.5);
-    var q = uv + t.zw;
-    q = select(q, clamp(q, vec2<f32>(0.0), vec2<f32>(1.0)), vec2<bool>((c & 1u) != 0u, (c & 2u) != 0u));
-    return q * (1.0 + t.x) + vec2<f32>(q.y, -q.x) * t.y;
 }
 
 fn unpack_normal(s: vec4<f32>) -> vec3<f32> {
@@ -1684,18 +1692,10 @@ struct Surface {
     spec: f32,
     // the emissive map's colour, and an AC1 glow mask in a (shade)
     glow_t: vec4<f32>,
-};
-
-/// Vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset)
-/// on top of the map's AO, one saturate round it all: sat(intensity x
-/// ao x (offset + colour)) in every material shader of the game (lifts
-/// 034e5ce0, 035578c0, 0377ca30, 038cea10). ⚠ The offset is ADDED: it
-/// is what a fully occluded vertex keeps (0.36 on Imola's poplars).
-/// Subtracted it left 0, and with it neither sky nor sun through the
     // the light of the room behind a window
     room: vec3<f32>,
-/// leaves: the inside and shaded side of trees was black.
-fn vertex_ao(in: VsOut, ao: f32) -> f32 {
+};
+
 /// The room behind a window (InteriorMapping, 03894990): one picture of a room
 /// seen from its open side, looked into along the ray. ⚠ Its mip goes by the
 /// window's own scale: the game's by the picture's, a seam at each corner.
@@ -1722,6 +1722,14 @@ fn room(in: VsOut, ng: vec3<f32>) -> vec3<f32> {
     return textureSampleGrad(t_opacity, s_clamp, vec2<f32>(0.5 + uv.x, 0.5 - uv.y), gx, gy).rgb;
 }
 
+/// Vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset)
+/// on top of the map's AO, one saturate round it all: sat(intensity x
+/// ao x (offset + colour)) in every material shader of the game (lifts
+/// 034e5ce0, 035578c0, 0377ca30, 038cea10). ⚠ The offset is ADDED: it
+/// is what a fully occluded vertex keeps (0.36 on Imola's poplars).
+/// Subtracted it left 0, and with it neither sky nor sun through the
+/// leaves: the inside and shaded side of trees was black.
+fn vertex_ao(in: VsOut, ao: f32) -> f32 {
     let ch = i32(mat.vao.w + 0.5);
     let raw = select(select(select(in.color.a, in.color.b, ch == 2), in.color.g, ch == 1), in.color.r, ch == 0);
     return clamp(ao * (raw + mat.vao.z) * mat.vao.y, 0.0, 1.0);
@@ -1918,6 +1926,10 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         var lr = vec3<f32>(1.0);
         var lg = vec3<f32>(1.0);
         var lb = vec3<f32>(1.0);
+        var la = vec3<f32>(1.0);
+        let op = u32(mat.base_tri.w + 0.5);
+        let glows = vec3<bool>(mat.layer_glow[0].w > 0.5, mat.layer_glow[1].w > 0.5, mat.layer_glow[2].w > 0.5);
+        s.room = vec3<f32>(0.0);
         var rgh = s.rough * wbase;
         var nts = s.n_ts * wbase;
         if (wts.x > 0.003) {
@@ -1926,10 +1938,6 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             la.x = t.a * (mat.red.w - 1.0);
             if (glows.x) { s.room += layer_light(mat.layer_glow[0], lr, layer_sample(t_red_m, mat.red_uv, in, ng, 1).rgb) * wts.x; }
             if ((op & 1u) != 0u) { la.x *= layer_sample(t_red_m, mat.red_uv, in, ng, 1).r; }
-        var la = vec3<f32>(1.0);
-        let op = u32(mat.base_tri.w + 0.5);
-        let glows = vec3<bool>(mat.layer_glow[0].w > 0.5, mat.layer_glow[1].w > 0.5, mat.layer_glow[2].w > 0.5);
-        s.room = vec3<f32>(0.0);
             rgh += mat.layer_rough.x * wts.x;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_red_n, mat.red_uv, in, ng, 1), (nmask & 1u) != 0u) * wts.x;
         }
@@ -1987,6 +1995,12 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         } else {
             alb = (s.albedo * wbase + lr * wts.x + lg * wts.y + lb * wts.z) / wsum;
         }
+        if (mat.room.w > 0.5) {
+            let c = room(in, ng);
+            let w = wbase / wsum;
+            alb += (c * mat.room_mix.y * w - alb) * mat.room_mix.x;
+            s.room += c * mat.room_mix.z * w * wsum;
+        }
         // ---- Detail (lift of 0x034e5ce0, end of the material block) ----
         // NOT a detail texture: the BASE map (the big baked colour, or the
         // kerb paint) re-tints whatever the layers made, scaled by
@@ -1995,12 +2009,6 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         //   out = saturate(layers * lerp(M * base, 1, base_weight))
         // This is what turns a brown grass tile green and a concrete grain
         // into blue/yellow kerbs.
-        if (mat.room.w > 0.5) {
-            let c = room(in, ng);
-            let w = wbase / wsum;
-            alb += (c * mat.room_mix.y * w - alb) * mat.room_mix.x;
-            s.room += c * mat.room_mix.z * w * wsum;
-        }
         if (mat.detail.x > 0.5 && !road && !vehicle) {
             let k = mat.detail.y * s.albedo;
             var mk = wbase / wsum;
@@ -2015,14 +2023,6 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             }
             alb = clamp(alb * (k + (vec3<f32>(1.0) - k) * mk), vec3<f32>(0.0), vec3<f32>(top));
         }
-        rgh = rgh / wsum;
-        s.wrap = (mat.wrap.x * wbase + dot(mat.wrap.yzw, wts)) / wsum;
-        s.micro = (mat.micro.x * wbase + dot(mat.micro.yzw, wts)) / wsum;
-        // Splatmap_MultiplyRoughness: the product of every layer present
-        if ((flags & 512u) != 0u && !vehicle) {
-            rgh = s.rough * select(1.0, mat.layer_rough.x, wts.x > 0.003)
-                          * select(1.0, mat.layer_rough.y, wts.y > 0.003)
-                          * select(1.0, mat.layer_rough.z, wts.z > 0.003);
         // a blended material's alpha goes with the colours (lift 034e5ce0:
         // Spa's pit wall panes are dirt, times a layer that is nothing but an
         // alpha of 0.43). ⚠ The layers' own opacity maps are not read
@@ -2031,6 +2031,14 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             s.alpha = select((s.alpha * wbase + dot(la, wts)) / wsum, s.alpha * f.x * f.y * f.z, multiply);
         }
         s.room = s.room / wsum;
+        rgh = rgh / wsum;
+        s.wrap = (mat.wrap.x * wbase + dot(mat.wrap.yzw, wts)) / wsum;
+        s.micro = (mat.micro.x * wbase + dot(mat.micro.yzw, wts)) / wsum;
+        // Splatmap_MultiplyRoughness: the product of every layer present
+        if ((flags & 512u) != 0u && !vehicle) {
+            rgh = s.rough * select(1.0, mat.layer_rough.x, wts.x > 0.003)
+                          * select(1.0, mat.layer_rough.y, wts.y > 0.003)
+                          * select(1.0, mat.layer_rough.z, wts.z > 0.003);
         }
         // Detail_Roughness: part of the way back to the base's own (the
         // white run-off at Paul Ricard has layers of roughness 0)
@@ -2043,6 +2051,12 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         s.n_ts = nts;
     }
 
+    if (mode < 0.5 && mat.room.w > 0.5) {
+        let c = room(in, ng);
+        s.albedo += (c * mat.room_mix.y - s.albedo) * mat.room_mix.x;
+        s.room = c * mat.room_mix.z;
+    }
+
     // ---- metalness: the map replaces the constant, the layers by weight ----
     if (mat.maps.x > 0.5) {
         s.metal = clamp(textureSample(t_metal, s_wrap, select(buv, uv_for(1.0, in), mat.maps.y > 0.5)).r, 0.0, 1.0);
@@ -2051,12 +2065,6 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         let lm = select(mat.metal.yzw, vec3<f32>(s.metal), mat.metal.yzw < vec3<f32>(0.0));
         let bm = s.metal;
         s.metal = s.metal * layer_w.w + dot(lm, layer_w.xyz);
-    if (mode < 0.5 && mat.room.w > 0.5) {
-        let c = room(in, ng);
-        s.albedo += (c * mat.room_mix.y - s.albedo) * mat.room_mix.x;
-        s.room = c * mat.room_mix.z;
-    }
-
         if (mat.detail.w > 0.0) {
             // (as the game writes it, all metal where the base shows alone)
             s.metal = clamp(max(s.metal, mix(mat.detail.w * bm, 1.0, layer_w.w)), 0.0, 1.0);
@@ -2083,6 +2091,14 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         s.ao = vertex_ao(in, s.ao);
     }
     return s;
+}
+
+/// One of the base's maps: by its UVs, or laid on by the world.
+fn base_sample(tex: texture_2d<f32>, in: VsOut, ng: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
+    if (mat.base_tri.x > 0.0) {
+        return triplanar3(tex, in.world, ng, mat.base_tri.xyz);
+    }
+    return flip_sample(tex, uv);
 }
 
 /// A flipbook's map at this moment (lift 038eb360): two frames of the sheet,
@@ -2142,14 +2158,6 @@ fn emission(in: VsOut, s: Surface, albedo: vec3<f32>) -> vec3<f32> {
 struct TerFrame {
     // xz the camera, y the finest level's reach, w a NaN
     eye: vec4<f32>,
-/// One of the base's maps: by its UVs, or laid on by the world.
-fn base_sample(tex: texture_2d<f32>, in: VsOut, ng: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
-    if (mat.base_tri.x > 0.0) {
-        return triplanar3(tex, in.world, ng, mat.base_tri.xyz);
-    }
-    return flip_sample(tex, uv);
-}
-
     // x holes count below this level
     k: vec4<f32>,
     // per photo level: xy the window's centre, z its half side, metres
@@ -3079,6 +3087,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         } else if (mat.emissive.w < -0.5) {
             glow *= s.base_w;
         }
+        glow += s.room;
         if (mat.emissive.w > 0.5) {
             let day = abs(mat.emissive.w - 2.0) < 0.5 || mat.emissive.w > 3.5;
             glow *= s.base_col * select(1.2 * frame.sky[2].w, mix(4.0, 1.2, frame.sky[2].w), day);
@@ -3088,7 +3097,6 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             }
         }
         color += glow;
-        glow += s.room;
         if (in.lamps.w > 0.5) {
             color += traffic_lamp(in) * frame.debug.w;
         }

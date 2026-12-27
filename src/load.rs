@@ -1777,13 +1777,6 @@ fn resolve_material(vfs: &mut Vfs, m: Mat, depth: u32) -> Mat {
     out
 }
 
-/// Fence cards keep coverage in a sibling `foo_alpha.texture` the material
-/// never names. Without it every grass card is an opaque black quad.
-fn companion_alpha_ref(m: &Mat) -> Option<String> {
-    let fence = m
-        .shader
-        .as_deref()
-        .map(|s| s.eq_ignore_ascii_case("Fence"))
 /// The materials the meshes name that are not among `have` (norm_mat_path):
 /// the props' and the shared sets'. ⚠ By the whole path: Brands Hatch has a
 /// `box-fence` of its own, and the cages of the stone walls were its chain
@@ -1804,6 +1797,13 @@ fn foreign_materials<'a>(vfs: &Vfs, meshes: impl Iterator<Item = &'a MeshEntry>,
     out
 }
 
+/// Fence cards keep coverage in a sibling `foo_alpha.texture` the material
+/// never names. Without it every grass card is an opaque black quad.
+fn companion_alpha_ref(m: &Mat) -> Option<String> {
+    let fence = m
+        .shader
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("Fence"))
         .unwrap_or(false)
         || m.params.get("blendMode").copied().unwrap_or(0.0) >= 1.0;
     if !fence {
@@ -3114,6 +3114,10 @@ fn passed_over(slot: &str, track: bool, shader: Option<&str>, beside: impl Fn(&s
     if shader.is_some_and(|s| s.eq_ignore_ascii_case("particle")) {
         return false;
     }
+    // (signals.rs plain)
+    if shader.is_some_and(|s| s.eq_ignore_ascii_case("semaphore")) {
+        return slot.contains('_');
+    }
     match slot {
         "txDiffuse" => beside("Base_BaseColorMap") || beside("BaseColorMap"),
         "txNormal" => beside("Base_NormalMap") || beside("NormalMap"),
@@ -3373,6 +3377,14 @@ struct SceneInst {
     pos: [f32; 3],
     euler: [f32; 3],
     scale: [f32; 3],
+    /// the instance set it is one of (signals.rs numbers them), 0 = none
+    set: u32,
+}
+
+/// A number for an instance set of its own.
+fn next_set() -> u32 {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn f3_at(buf: &[u8], i: usize) -> [f32; 3] {
@@ -3499,6 +3511,15 @@ struct SetFile {
     /// MeshData lodOut, ditheredLodOut
     out: (f32, f32),
     force_shadow: bool,
+    /// MeshData type 3, MeshType_Crowd
+    crowd: bool,
+}
+
+/// Whether a mesh file is one of the crowd (its field 14).
+fn is_crowd(d: &[u8]) -> bool {
+    let mut t = 0;
+    fields(d, 0, d.len(), |f, v| if let (14, crate::proto::Val::Varint(n)) = (f, v) { t = n });
+    t == 3
 }
 
 /// A mesh file's first LOD, for the collision: where the drawn mesh's
@@ -3538,15 +3559,6 @@ fn collision_meshes(vfs: &Vfs, colliders: &[(SceneInst, String, bool)], wall_ins
         last = path;
         let low = path.to_lowercase();
         if !geo.contains_key(&low) && seen.insert(low.clone()) {
-    /// MeshData type 3, MeshType_Crowd
-    crowd: bool,
-}
-
-/// Whether a mesh file is one of the crowd (its field 14).
-fn is_crowd(d: &[u8]) -> bool {
-    let mut t = 0;
-    fields(d, 0, d.len(), |f, v| if let (14, crate::proto::Val::Varint(n)) = (f, v) { t = n });
-    t == 3
             if let Some(k) = vfs.find(path, None) {
                 paths.push(low);
                 keys.push(k);
@@ -3799,7 +3811,7 @@ fn build_collision(blob: &crate::asset::Blob, geo: &HashMap<String, Geo>, collid
 
 /// A scene node's transform as a matrix (inst_matrix's convention).
 pub fn trs(pos: [f32; 3], euler: [f32; 3], scale: [f32; 3]) -> glam::Mat4 {
-    glam::Mat4::from_cols_array(&inst_matrix(&SceneInst { path: "".into(), pos, euler, scale }))
+    glam::Mat4::from_cols_array(&inst_matrix(&SceneInst { path: "".into(), pos, euler, scale, set: 0 }))
 }
 
 /// `m` back as (pos, euler, scale) for inst_matrix: column lengths are the
@@ -3853,6 +3865,14 @@ fn inst_matrix(inst: &SceneInst) -> [f32; 16] {
         r[0][2] * s[2], r[1][2] * s[2], r[2][2] * s[2], 0.0,
         inst.pos[0], inst.pos[1], inst.pos[2], 1.0,
     ]
+}
+
+/// The middle of a mesh file's box.
+pub(crate) fn mesh_centre(d: &[u8]) -> Option<glam::Vec3> {
+    let l = read_mesh(d)?;
+    let ps: &[f32] = bytemuck::cast_slice(&l.positions);
+    let (lo, hi) = ps.chunks_exact(3).map(glam::Vec3::from_slice).fold((glam::Vec3::MAX, glam::Vec3::MIN), |(a, b), v| (a.min(v), b.max(v)));
+    (lo.x <= hi.x).then(|| (lo + hi) * 0.5)
 }
 
 fn mesh_span(pos: &[u8]) -> f32 {
@@ -3966,7 +3986,6 @@ fn skip_logic_scene(path: &str) -> bool {
         || l.contains("tv_camera")
         || l.contains("/fmod_")
         || l.contains("\\fmod_")
-        || l.contains("/dlp_")
         || l.contains("physics_20")
         || l.contains("drs_zone")
         // Driving Academy events (academy_event_NN, common atob_ / ta_ start
@@ -4084,6 +4103,9 @@ fn layout_table_containers(vfs: &mut Vfs, layout: &str) -> Vec<String> {
         }
     }
     let mut out: Vec<String> = Vec::new();
+    // the Hotlap mode's set, and the Hotstint mode's
+    let mut laps: [Vec<String>; 2] = Default::default();
+    let ours = |name: &str, paths: &[String]| squash(name) == want && paths.iter().any(|p| p.starts_with(&root));
     fields(&d, 0, d.len(), |f, v| {
         let (2, Val::Bytes(a, b)) = (f, v) else { return };
         fields(&d, a, b, |f, v| {
@@ -4116,6 +4138,8 @@ fn layout_table_containers(vfs: &mut Vfs, layout: &str) -> Vec<String> {
             });
         });
     });
+    let [lap, stint] = laps;
+    out.extend(if lap.is_empty() { stint } else { lap });
     out.sort();
     out.dedup();
     out
@@ -4144,9 +4168,6 @@ fn container_for_layout(path: &str, layout: Option<&str>) -> bool {
         return false;
     };
     // a layout's own container (layout_<id>) only for that id: a converted
-    // the Hotlap mode's set, and the Hotstint mode's
-    let mut laps: [Vec<String>; 2] = Default::default();
-    let ours = |name: &str, paths: &[String]| squash(name) == want && paths.iter().any(|p| p.starts_with(&root));
     // ks_nordschleife's "endurance" loaded layout_endurance_cup too, whose
     // VLN wall (21.kn5 02WALL017) closes the 24h chicane
     if let Some(k) = layout_key(path) {
@@ -4174,8 +4195,6 @@ struct SceneGraph {
     /// drives on (trackdrive.rs)
     /// (.., surface_id, physics_only: not drawn)
     colliders: Vec<(SceneInst, String, bool)>,
-    let [lap, stint] = laps;
-    out.extend(if lap.is_empty() { stint } else { lap });
     /// instanced meshes with a surface_id or a collider (barriers, tyre
     /// walls, poles): become wall outlines (trackdrive.rs)
     wall_insts: Vec<(SceneInst, bool)>,
@@ -4185,6 +4204,9 @@ struct SceneGraph {
     containers: Vec<(String, bool)>,
     terrains: Vec<String>,
     physics_skip: usize,
+    /// (mesh, clip) of the flag marshals; the meshes of the pit exit lights
+    idle: Vec<(String, String)>,
+    pit_exit: Vec<String>,
 }
 
 /// SceneData.scene_actors (field 2) → SceneActorData.actor (50) →
@@ -4204,6 +4226,8 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
         containers: Vec::new(),
         terrains: Vec::new(),
         physics_skip: 0,
+        idle: Vec::new(),
+        pit_exit: Vec::new(),
     };
     fields(d, 0, d.len(), |f, v| {
         if f != 2 {
@@ -4281,6 +4305,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             pos: xf.0,
                             euler: xf.1,
                             scale: xf.2,
+                            set: 0,
                         }, surface, physics_only));
                     }
                     if physics_only {
@@ -4293,6 +4318,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             pos: xf.0,
                             euler: xf.1,
                             scale: xf.2,
+                            set: 0,
                         });
                     }
                 }
@@ -4352,6 +4378,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                                     pos: f3_at(&d[ps..pe], i),
                                     euler: rot_b.filter(|r| r.1 > r.0).map(|r| f3_at(&d[r.0..r.1], i)).unwrap_or([0.0; 3]),
                                     scale: if sc == [0.0; 3] { [1.0; 3] } else { sc },
+                                    set: 0,
                                 }, node), physics_only));
                             }
                         }
@@ -4374,6 +4401,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                                  tr.x, tr.y, tr.z, s.x, s.y, s.z, r, parent.w_axis.x, parent.w_axis.y, parent.w_axis.z, first[0], first[1], first[2]);
                     }
                     let path: std::sync::Arc<str> = path.replace('\\', "/").into();
+                    let set = next_set();
                     for i in 0..n {
                         let mut inst = SceneInst {
                             path: path.clone(),
@@ -4388,6 +4416,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             } else {
                                 [1.0; 3]
                             },
+                            set,
                         };
                         if inst.scale[0] == 0.0 && inst.scale[1] == 0.0 && inst.scale[2] == 0.0 {
                             inst.scale = [1.0; 3];
@@ -4400,6 +4429,30 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             }
                         }
                         g.instances.push(place(inst, node));
+                    }
+                }
+                // MarshalData: a post of the race control (signals.rs) - its
+                // mesh, and the clip a marshal with a flag stands idle in
+                137 => {
+                    let (mut path, mut idle, mut pit) = (String::new(), String::new(), false);
+                    fields(d, hs, he, |mf, mv| match (mf, mv) {
+                        (5, Val::Bytes(a, b)) => path = text(d, (a, b)).replace('\\', "/"),
+                        (10, Val::Bytes(a, b)) => fields(d, a, b, |f, v| if let (3, Val::Bytes(a, b)) = (f, v) {
+                            fields(d, a, b, |f, v| if let (1, Val::Bytes(a, b)) = (f, v) {
+                                fields(d, a, b, |f, v| if let (1, Val::Bytes(a, b)) = (f, v) { idle = text(d, (a, b)); });
+                            });
+                        }),
+                        (12, _) => pit = true,
+                        _ => {}
+                    });
+                    if path.to_lowercase().ends_with(".mesh") {
+                        if !idle.is_empty() {
+                            g.idle.push((path.to_lowercase(), idle));
+                        }
+                        if pit {
+                            g.pit_exit.push(path.to_lowercase());
+                        }
+                        g.instances.push(SceneInst { path: path.into(), pos: xf.0, euler: xf.1, scale: xf.2, set: next_set() });
                     }
                 }
                 121 => {
@@ -4566,6 +4619,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut insts: Vec<SceneInst> = Vec::new();
     let mut terrain_paths: Vec<String> = Vec::new();
     let mut physics_skip = 0usize;
+    let mut idle: HashMap<String, String> = HashMap::new();
+    let mut pit_exit: std::collections::HashSet<String> = Default::default();
     let mut chosen_layout: Option<String> = None;
     let mut layout_set: Vec<String> = Vec::new();
     let mut scene_defs: Option<(String, Vec<crate::track::SurfaceDef>)> = None;
@@ -4637,6 +4692,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         colliders.extend(g.colliders);
         wall_insts.extend(g.wall_insts);
         insts.extend(g.instances);
+        idle.extend(g.idle);
+        pit_exit.extend(g.pit_exit);
         terrain_paths.extend(g.terrains);
         for ((c, on_demand), cxf) in g.containers.into_iter().zip(g.container_xf) {
             if crate::envc::var_os("EVOVIEW_CONTAINER_LOG").is_some() {
@@ -4690,7 +4747,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             }
         }
         for n in names {
-            insts.extend((0..SPARE).map(|k| SceneInst { path: n.clone(), pos: [0.0, PARKED - k as f32, 0.0], euler: [0.0; 3], scale: [1.0; 3] }));
+            insts.extend((0..SPARE).map(|k| SceneInst { path: n.clone(), pos: [0.0, PARKED - k as f32, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: 0 }));
         }
     }
     let mut world_uv_scale = 0.0f32;
@@ -4732,7 +4789,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         }
                         for s in &p.species {
                             let path = placed.get(&s.path).unwrap_or(&s.path).clone();
-                            insts.push(SceneInst { path: path.into(), pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3] });
+                            insts.push(SceneInst { path: path.into(), pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: 0 });
                         }
                         t.plan = (t.drawn.is_some() && !p.species.is_empty()).then(|| std::sync::Arc::new(p));
                     }
@@ -4860,7 +4917,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     .iter()
                     .all(|i| xform_is_identity(i.pos, i.euler, i.scale)) =>
             {
-                set.iter().map(inst_matrix).collect()
+                // (each a mesh placed once: number 2, signals.rs)
+                set.iter().map(|i| { let mut m = inst_matrix(i); m[7] = 3.0; m }).collect()
             }
             _ => Vec::new(),
         };
@@ -4973,6 +5031,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         rank(&a.0).cmp(&rank(&b.0)).then_with(|| a.0.cmp(&b.0))
     });
     let mut inst_meshes = 0usize;
+    let mut pit_meshes: Vec<usize> = Vec::new();
+    let mut crowds: std::collections::HashSet<String> = Default::default();
     let mut inst_copies = 0usize;
     let mut inst_miss = 0usize;
     let mut inst_bad = 0usize;
@@ -5050,15 +5110,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 l.1.far_uvs = Vec::new();
             }
         }
-    let mut pit_meshes: Vec<usize> = Vec::new();
-    let mut crowds: std::collections::HashSet<String> = Default::default();
         if lods.is_empty() {
             inst_bad += 1;
             continue;
         }
         // the clip is named on some LODs only (the flagger: LOD3); every
-        // level with its own bones plays it
-        if let Some(a) = lods.iter().map(|l| l.1.anim.clone()).find(|a| !a.is_empty()) {
+        // level with its own bones plays it. A flag marshal: the one he
+        // stands idle in, no flag is out
+        if let Some(a) = idle.get(path).cloned().or_else(|| lods.iter().map(|l| l.1.anim.clone()).find(|a| !a.is_empty())) {
             for l in lods.iter_mut() {
                 if !l.1.bones.is_empty() {
                     l.1.anim = a.clone();
@@ -5176,7 +5235,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         let take = cap.min(remain.max(floor_each.min(cap))).min(set.len());
         if crate::envc::var("EVOVIEW_INST").is_ok() {
             eprintln!(
-                "INST {:<62} verts={:<7} span={:<8.1} want={:<7} cap={:<6} take={} facing={} {}{}",
+                "INST {:<62} verts={:<7} span={:<8.1} want={:<7} cap={:<6} take={} facing={} {}",
                 path, verts, span, set.len(), cap, take, src.facing,
                 if terrain_tile { "terrain_tile" } else { "" });
         }
@@ -5186,10 +5245,38 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         }
         let xforms: Vec<[f32; 16]> = {
             let step = (set.len() / take).max(1);
-            set.iter().step_by(step).take(take).map(inst_matrix).collect()
+            let mut m: Vec<[f32; 16]> = set.iter().step_by(step).take(take).map(inst_matrix).collect();
+            // the game's number of each copy (signals.rs), 1 up, in the
+            // matrix's idle [1].w: track.wgsl picks the colour variant by it
+            let ps: &[f32] = bytemuck::cast_slice(&src.positions);
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for v in ps.chunks_exact(3) {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v[k]);
+                    hi[k] = hi[k].max(v[k]);
+                }
+            }
+            let of: Vec<u32> = set.iter().step_by(step).take(take).map(|i| i.set).collect();
+            let mut groups: Vec<u32> = of.clone();
+            groups.sort_unstable();
+            groups.dedup();
+            for g in groups {
+                let at: Vec<usize> = (0..m.len()).filter(|&i| of[i] == g).collect();
+                let copies: Vec<[f32; 16]> = at.iter().map(|&i| m[i]).collect();
+                for (i, n) in at.into_iter().zip(crate::signals::numbers(&copies, lo, hi)) {
+                    m[i][7] = n as f32 + 1.0;
+                }
+            }
+            m
         };
         inst_meshes += 1;
         inst_copies += xforms.len();
+        if pit_exit.contains(path) {
+            pit_meshes.push(meshes.len());
+        }
+        if crowd {
+            crowds.extend(src.batches.iter().chain(lods.iter().flat_map(|l| l.1.batches.iter())).map(|b| norm_mat_path(&b.material)));
+        }
         place_dump(path, &src.positions, &xforms);
         meshes.push(instanced_entry(&mut blob, base_of(path), &src, xforms.clone(), None));
         if let Some(MeshEntry { positions: Some(p), indices: Some(i), .. }) = meshes.last() {
@@ -5271,12 +5358,6 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 // Shadows (MeshData f10 forceShadowLod): each level casts with
                 // the geometry of raw level min(shadowLod, last) - every
                 // beech level with its shadow proxy, the crowd with its
-        if pit_exit.contains(path) {
-            pit_meshes.push(meshes.len());
-        }
-        if crowd {
-            crowds.extend(src.batches.iter().chain(lods.iter().flat_map(|l| l.1.batches.iter())).map(|b| norm_mat_path(&b.material)));
-        }
                 // coarsest body - or not at all without castShadows. So a
                 // prop's shadow does not change shape as its LOD switches.
                 // EVOVIEW_SHADOW_LOD=0: each level casts itself.
@@ -5549,14 +5630,20 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 }
             }
         }
-        materials.push(MaterialEntry {
+        let mut e = MaterialEntry {
             file: m.file,
             path: norm_mat_path(path),
             shader: m.shader,
             slots: resolved,
             params: m.params,
             colors: m.colors.into_iter().collect(),
-        });
+        };
+        if e.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("Semaphore")) {
+            crate::signals::plain(&mut e, false);
+        } else if e.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("InteriorMapping")) {
+            e.shader = Some(crate::track::ROOMS.to_string());
+        }
+        materials.push(e);
     };
 
     // the materials meshes name that the track's list does not (props, the
@@ -5609,13 +5696,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             let want = WANT_GROUND.load(std::sync::atomic::Ordering::Relaxed);
             let g = c.as_ref().filter(|_| want).map(|c| crate::perf::time("ground (thread)", || std::sync::Arc::new(crate::trackdrive::Ground::new(c, defs))));
             (c, g)
-        };
-        if e.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("Semaphore")) {
-            crate::signals::plain(&mut e, false);
-        } else if e.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("InteriorMapping")) {
-            e.shader = Some(crate::track::ROOMS.to_string());
-        }
-        materials.push(e);
+        });
         vfs.prefetch_textures(&keys, AUTO_MIP);
         vfs.tex_budget = None;
         lap("track: textures");

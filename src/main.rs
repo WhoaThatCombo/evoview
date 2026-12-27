@@ -141,6 +141,7 @@ mod check_anim;
 mod check_fx;
 mod strict;
 mod sky;
+mod signals;
 mod skyamb;
 mod taa;
 mod ssr;
