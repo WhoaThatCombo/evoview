@@ -2648,9 +2648,11 @@ fn shade(in: VsOut) -> vec4<f32> {
             let disc = mat.uber[8].w > 2.5;
             let up_d = select(select(select(1.0, 1.5, clearcoat > 0.0), 1.5, wheel), 1.0, disc);
             let up_s = select(select(select(1.0, 1.7, clearcoat > 0.0), 1.5, wheel), 1.0, disc);
-            var amb = env_rough(n, 0.95) * 1.5;
+            var amb: vec3<f32>;
             if (probe_on()) {
                 amb = probe_diffuse(n);
+            } else {
+                amb = env_rough(n, 0.95) * 1.5;
             }
             let glass = mat.misc.x > 0.5;
             let sd = select(select(mix(up_d, 1.0, shade) * mix(0.9, 1.0, shade), 1.0, glass), 1.1 / 1.5, cabin);
@@ -2662,8 +2664,10 @@ fn shade(in: VsOut) -> vec4<f32> {
             let sw = fss * oc * (ss * select(mix(up_s, 1.0, shade), 1.0, cabin || glass) * sqrt(1.0 - fcc));
             let cw = vec3<f32>(fcc * ss) * oc;
             let eb = env_rough(rr, rough) * sw;
-            let ec = env_rough(reflect(-v, n_cc), cc_rough) * cw;
-            color += eb + ec;
+            color += eb;
+            if (clearcoat > 0.0) {
+                color += env_rough(reflect(-v, n_cc), cc_rough) * cw;
+            }
             // (no screen-space reflections: g_env stays 0, and too rough to
             // trace. The game's car shaders have none, only its track's do)
             g_geo.z = 1.0;
