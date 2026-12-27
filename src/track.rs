@@ -2287,6 +2287,16 @@ impl TrackMatUniform {
             let v2 = |n: &str, d: [f32; 2]| m.colors.get(n).filter(|v| v.len() >= 2).map_or(d, |v| [v[0], v[1]]);
             let v3 = |n: &str, d: [f32; 3]| m.colors.get(n).filter(|v| v.len() >= 3).map_or(d, |v| [v[0], v[1], v[2]]);
             let bc = m.color(&["Base_Basecolor"], [0.2, 0.2, 0.2, 1.0]);
+        if shader == ROOMS && p("InteriorMapping_Enable", 0.0) > 0.5 {
+            let s = v2(m, "InteriorMapping_UVScale", [0.0, 0.0]);
+            u.room = [s[0], s[1], p("InteriorMapping_Depth", 0.0).clamp(0.0, 0.99), 1.0];
+            u.room_mix = [p("InteriorMapping_BaseColorIntensity", 0.0), p("InteriorMapping_BaseColorStrength", 0.0), p("InteriorMapping_Strength", 0.0).max(0.0),
+                p("InteriorMapping_UVChannel", 0.0) + if p("InteriorMapping_Tiling", 0.0) > 0.5 { 8.0 } else { 0.0 }];
+        }
+        if (env_uber || !ac1 && matches!(shader.as_str(), "fence" | "staticroad")) && p("Base_Triplanar", 0.0) > 0.5 {
+            let s = m.color(&["Base_TriplanarScale"], [0.0; 4]);
+            u.base_tri = [s[0].abs() + 0.01, s[1].abs() + 0.01, s[2].abs() + 0.01, 0.0];
+        }
             let buv = v2("Base_UVscale", [1.0, 1.0]);
             let vc = m.color(&["Variation_Basecolor"], [1.0, 1.0, 1.0, 1.0]);
             let vuv = v2("Variation_UVscale", [1.0, 1.0]);
@@ -3818,7 +3828,32 @@ impl TrackRender {
             let mut dmask = |l: &str| if use_masks && pv(&format!("{l}_HasDetailMaskMap"), 0.0) > 0.5 {
                 get(m.slot(&[&format!("{l}_DetailMaskMap")]), false)
             } else { None };
-            let (red_m, green_m, blue_m) = (dmask("Red"), dmask("Green"), dmask("Blue"));
+            // (or, where there are none, the layer's opacity or emissive map:
+            // 17 nets and road edges have the one, 26 lit windows the other)
+            let mut lmask = [dmask("Red"), dmask("Green"), dmask("Blue")];
+            if !use_masks && !slots.dt && (uber_family(&shader_lc) || shader_lc == "fence") && pv("ac1", 0.0) < 0.5 {
+                for (k, l) in ["Red", "Green", "Blue"].iter().enumerate() {
+                    if pv(&format!("{l}_Enable"), 0.0) < 0.5 {
+                        continue;
+                    }
+                    if pv(&format!("{l}_HasOpacityMap"), 0.0) > 0.5 && blend == Blend::Alpha {
+                        lmask[k] = get(m.slot(&[&format!("{l}_OpacityMap")]), false);
+                        u.base_tri[3] += if lmask[k].is_some() { (1 << k) as f32 } else { 0.0 };
+                        continue;
+                    }
+                    let i = pv(&format!("{l}_EmissiveIntensity"), 0.0);
+                    if i <= 0.0 {
+                        continue;
+                    }
+                    let map = if pv(&format!("{l}_HasEmissiveMap"), 0.0) > 0.5 { get(m.slot(&[&format!("{l}_EmissiveMap")]), true) } else { None };
+                    let own = pv(&format!("{l}_EmissiveIsBaseColorAndEmissiveMapMasks"), 0.0) > 0.5;
+                    // (a map stands alone but under its Modulation flag, 034e5ce0)
+                    let c = if map.is_some() && pv(&format!("Modulation_{l}Emissive"), 0.0) > 0.5 || map.is_none() && !own { m.color(&[&format!("{l}_EmissiveColor")], [0.0; 4]) } else { [1.0; 4] };
+                    u.layer_glow[k] = [c[0] * i, c[1] * i, c[2] * i, if own { 3.0 } else if map.is_some() { 2.0 } else { 1.0 }];
+                    lmask[k] = map;
+                }
+            }
+            let [red_m, green_m, blue_m] = lmask;
             u.dmask[0] = if use_masks && crate::envc::var("EVOVIEW_DETAIL_MASKS").map_or(true, |v| v != "0") { 1.0 } else { 0.0 };
             // Base_CustomPbrUV: the AO map on a UV set of its own, the second
             // (155 of the tracks' buildings and garages bake it there).

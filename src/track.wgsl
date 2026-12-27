@@ -1515,7 +1515,16 @@ fn triplanar(tex: texture_2d<f32>, p: vec3<f32>, n: vec3<f32>, scale: f32) -> ve
     // skip the weak planes: most terrain is nearly flat and only needs one tap
     if (w.y > 0.02) { r += textureSample(tex, s_wrap, p.xz * scale) * w.y; }
     if (w.x > 0.02) { r += textureSample(tex, s_wrap, p.zy * scale) * w.x; }
+/// One layer's own light (track.rs layer_glow) of its colour `c`, its map `t`.
+fn layer_light(g: vec4<f32>, c: vec3<f32>, t: vec3<f32>) -> vec3<f32> {
+    return g.rgb * select(select(vec3<f32>(1.0), t, g.w > 1.5), c * t.r, g.w > 2.5);
+}
+
     if (w.z > 0.02) { r += textureSample(tex, s_wrap, p.xy * scale) * w.z; }
+    return triplanar3(tex, p, n, vec3<f32>(scale));
+}
+
+fn triplanar3(tex: texture_2d<f32>, p: vec3<f32>, n: vec3<f32>, scale: vec3<f32>) -> vec4<f32> {
     return r / max(select(0.0, w.y, w.y > 0.02) + select(0.0, w.x, w.x > 0.02)
                    + select(0.0, w.z, w.z > 0.02), 1e-4);
 }
@@ -1785,7 +1794,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     let buv = placed(uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5), 0);
     var base = vec4<f32>(1.0);
     if (mat.base_uv.w > 0.5) {
-        base = flip_sample(t_base, buv);
+        base = base_sample(t_base, in, ng, buv);
     }
     s.albedo = base.rgb * mat.base.rgb;
     s.alpha = base.a * mat.dmask.y;
@@ -1817,10 +1826,10 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         }
     }
     if (mat.flags.x > 0.5) {
-        s.n_ts = unpack_normal(flip_sample(t_base_n, select(buv, uv_for(mat.normal_uv[0].z, in) * mat.normal_uv[0].xy, mat.normal_uv[0].w > 0.5)));
+        s.n_ts = unpack_normal(base_sample(t_base_n, in, ng, select(buv, uv_for(mat.normal_uv[0].z, in) * mat.normal_uv[0].xy, mat.normal_uv[0].w > 0.5)));
     }
     if (mat.flags.y > 0.5) {
-        s.rough = clamp(flip_sample(t_base_r, buv).r * mat.emit_uv.w, 0.045, 1.0);
+        s.rough = clamp(base_sample(t_base_r, in, ng, buv).r * mat.emit_uv.w, 0.045, 1.0);
     }
     if (mat.flags.z > 0.5) {
         s.alpha = flip_sample(t_opacity, buv).r * mat.dmask.y;
@@ -1884,17 +1893,29 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         var rgh = s.rough * wbase;
         var nts = s.n_ts * wbase;
         if (wts.x > 0.003) {
-            lr = layer_sample(t_red, mat.red_uv, in, ng, 1).rgb * mat.red.rgb;
+            let t = layer_sample(t_red, mat.red_uv, in, ng, 1);
+            lr = t.rgb * mat.red.rgb;
+            la.x = t.a * (mat.red.w - 1.0);
+            if (glows.x) { s.room += layer_light(mat.layer_glow[0], lr, layer_sample(t_red_m, mat.red_uv, in, ng, 1).rgb) * wts.x; }
+            if ((op & 1u) != 0u) { la.x *= layer_sample(t_red_m, mat.red_uv, in, ng, 1).r; }
             rgh += mat.layer_rough.x * wts.x;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_red_n, mat.red_uv, in, ng, 1), (nmask & 1u) != 0u) * wts.x;
         }
         if (wts.y > 0.003) {
-            lg = layer_sample(t_green, mat.green_uv, in, ng, 2).rgb * mat.green.rgb;
+            let t = layer_sample(t_green, mat.green_uv, in, ng, 2);
+            lg = t.rgb * mat.green.rgb;
+            la.y = t.a * (mat.green.w - 1.0);
+            if (glows.y) { s.room += layer_light(mat.layer_glow[1], lg, layer_sample(t_green_m, mat.green_uv, in, ng, 2).rgb) * wts.y; }
+            if ((op & 2u) != 0u) { la.y *= layer_sample(t_green_m, mat.green_uv, in, ng, 2).r; }
             rgh += mat.layer_rough.y * wts.y;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_green_n, mat.green_uv, in, ng, 2), (nmask & 2u) != 0u) * wts.y;
         }
         if (wts.z > 0.003) {
-            lb = layer_sample(t_blue, mat.blue_uv, in, ng, 3).rgb * mat.blue.rgb;
+            let t = layer_sample(t_blue, mat.blue_uv, in, ng, 3);
+            lb = t.rgb * mat.blue.rgb;
+            la.z = t.a * (mat.blue.w - 1.0);
+            if (glows.z) { s.room += layer_light(mat.layer_glow[2], lb, layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).rgb) * wts.z; }
+            if ((op & 4u) != 0u) { la.z *= layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).r; }
             rgh += mat.layer_rough.z * wts.z;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_blue_n, mat.blue_uv, in, ng, 3), (nmask & 4u) != 0u) * wts.z;
         }
@@ -1917,6 +1938,10 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             r = mix(r, select(mat.layer_rough.z, r, mat.layer_rough.z < 0.0), wts.z);
             rgh = r * wsum;
             nts = s.n_ts * wsum;
+        var la = vec3<f32>(1.0);
+        let op = u32(mat.base_tri.w + 0.5);
+        let glows = vec3<bool>(mat.layer_glow[0].w > 0.5, mat.layer_glow[1].w > 0.5, mat.layer_glow[2].w > 0.5);
+        s.room = vec3<f32>(0.0);
         } else if (road) {
             // DynamicTrack is its own shader, not the lifted UberBiplanar: its
             // weights are the runtime rubber/dirt map. Treat every layer as a
@@ -2068,6 +2093,14 @@ fn emission(in: VsOut, s: Surface, albedo: vec3<f32>) -> vec3<f32> {
 struct TerFrame {
     // xz the camera, y the finest level's reach, w a NaN
     eye: vec4<f32>,
+/// One of the base's maps: by its UVs, or laid on by the world.
+fn base_sample(tex: texture_2d<f32>, in: VsOut, ng: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
+    if (mat.base_tri.x > 0.0) {
+        return triplanar3(tex, in.world, ng, mat.base_tri.xyz);
+    }
+    return flip_sample(tex, uv);
+}
+
     // x holes count below this level
     k: vec4<f32>,
     // per photo level: xy the window's centre, z its half side, metres

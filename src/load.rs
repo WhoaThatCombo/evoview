@@ -3125,13 +3125,13 @@ const DRAWN_SLOTS: &[&str] = &[
     "AlbedoMap", "AmbientOcclusionMap", "BaseColorMap", "Base_AmbientOcclusionMap", "Base_BaseColorMap",
     "Base_BaseMap", "Base_ClearCoatMap", "Base_ClearCoatNormalMap", "Base_EmissiveMap", "Base_MetalnessMap",
     "Base_NormalMap", "Base_OpacityMap", "Base_RoughnessMap", "Blue_BaseColorMap", "Blue_ClearCoatNormalMap",
-    "Blue_DetailMaskMap", "Blue_NormalMap", "Blue_RoughnessMap", "DetailMap", "Detail_Map",
+    "Blue_DetailMaskMap", "Blue_EmissiveMap", "Blue_NormalMap", "Blue_OpacityMap", "Blue_RoughnessMap", "DetailMap", "Detail_Map",
     "Detail_NormalMap", "DiffuseMap", "Dirt_Map", "EmissiveMap", "FunctionMask1", "FunctionMask2",
     "GlobalAo_AmbientOcclusionMap", "Green_AmbientOcclusionMap", "Green_BaseColorMap",
-    "Green_ClearCoatNormalMap", "Green_DetailMaskMap", "Green_NormalMap", "Green_RoughnessMap",
-    "Imperfections_Map", "LedMask", "MetalnessMap", "NormalMap", "OpacityMap", "PigmentMaskMap",
+    "Green_ClearCoatNormalMap", "Green_DetailMaskMap", "Green_EmissiveMap", "Green_NormalMap", "Green_OpacityMap", "Green_RoughnessMap",
+    "Imperfections_Map", "InteriorMapping_Texture", "LedMask", "MetalnessMap", "NormalMap", "OpacityMap", "PigmentMaskMap",
     "Red_AmbientOcclusionMap", "Red_BaseColorMap", "Red_ClearCoatNormalMap", "Red_DetailMaskMap",
-    "Red_NormalMap", "Red_RoughnessMap", "RoughnessMap", "SpatMap", "SplatMap", "SubsurfaceColorMap",
+    "Red_EmissiveMap", "Red_NormalMap", "Red_OpacityMap", "Red_RoughnessMap", "RoughnessMap", "SpatMap", "SplatMap", "SubsurfaceColorMap",
     "Variation_Map", "ksDiffuse", "txAO", "txDetail", "txDiffuse", "txNormal", "txOpacity", "txRoughness",
 ];
 
