@@ -1574,6 +1574,23 @@ fn uv_place(m: &MaterialEntry, layer: &str) -> ([f32; 4], f32) {
 fn road_wet_rows(p: &dyn Fn(&str, f32) -> f32) -> [[f32; 4]; 3] {
     let u = |n: &str| p(n, 0.0).clamp(0.0, 1.0);
     let range = u("Water_WetnessRange");
+    /// The splat map's own: xy Splatmap_UVscale, z UVcropU + 2 x UVcropV,
+    /// w 1 = the crowd's; then uv_place's row
+    pub splat_uv: [f32; 4],
+    pub splat_place: [f32; 4],
+    /// Base_Triplanar: xyz the base's scale in the world (0 = by its UVs);
+    /// w which layers have an opacity map (1 red, 2 green, 4 blue)
+    pub base_tri: [f32; 4],
+    /// Red, Green, Blue: rgb the layer's light, colour x intensity; w 0 none,
+    /// 1 as it is, 2 times its emissive map, 3 the layer's own colour (times
+    /// the map's red). The opacity or emissive map is in the mask's slot.
+    pub layer_glow: [[f32; 4]; 3],
+    /// The rooms behind a window (the InteriorMapping shader, its picture in
+    /// the opacity slot): xy UVScale, z Depth, w 1 = there is one
+    pub room: [f32; 4],
+    /// x BaseColorIntensity, y BaseColorStrength, z Strength (its light),
+    /// w the UV channel, + 8 where it is tiled
+    pub room_mix: [f32; 4],
     // a ramp shape of 0 divides by zero; 0.5 is a straight line
     let shape = |n: &str| { let v = u(n); if v > 0.0 { v } else { 0.5 } };
     [
@@ -1982,6 +1999,16 @@ impl TrackMatUniform {
         let contrast = if p("Splatmap_UseHeightBlend", 0.0) > 0.5 { 1.6 } else { 1.0 };
         if contrast > 1.0 {
             w("TR19", "height blend approximated".into());
+        }
+        // (⚠ the splat map's were not read: 18 fences had their cables in the
+        // wrong places, 26 verges and kerbs their edge)
+        u.splat_uv = [1.0, 1.0, 0.0, p("__crowd", 0.0)];
+        if !ac1 && !vehicle && (uber_family(&shader) || shader == "fence" || shader == "dynamictrackmultilayer") {
+            let sc = v2(m, "Splatmap_UVscale", [0.0; 2]);
+            (u.splat_place, u.splat_uv[2]) = uv_place(m, "Splatmap");
+            if sc != [0.0; 2] {
+                (u.splat_uv[0], u.splat_uv[1]) = (sc[0], sc[1]);
+            }
         }
         u.splat = [mode, p("Splatmap_UVchannel", 0.0), nmask as f32, contrast];
         let vscale = m.color(&["Splatmap_VertexColorScale"], [1.0, 1.0, 1.0, 1.0])[0].max(0.01);

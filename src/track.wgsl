@@ -202,6 +202,16 @@ struct TrackMat {
     crop: vec4<f32>,
     // their normal maps' own UV (track.rs normal_uv)
     normal_uv: array<vec4<f32>, 4>,
+    // the splat map's (track.rs splat_uv, splat_place)
+    splat_uv: vec4<f32>,
+    splat_place: vec4<f32>,
+    // the base laid by the world, the layers' opacity maps and light
+    // (track.rs base_tri, layer_glow)
+    base_tri: vec4<f32>,
+    layer_glow: array<vec4<f32>, 3>,
+    // the room behind a window (track.rs room, room_mix)
+    room: vec4<f32>,
+    room_mix: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -1536,6 +1546,15 @@ fn layer_normal(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k
     return unpack_normal(layer_sample(tex, cfg, in, n, k));
 }
 
+/// `placed` for the splat map (scaled already).
+fn splat_at(uv: vec2<f32>) -> vec2<f32> {
+    let t = mat.splat_place;
+    let c = u32(mat.splat_uv.z + 0.5);
+    var q = uv + t.zw;
+    q = select(q, clamp(q, vec2<f32>(0.0), vec2<f32>(1.0)), vec2<bool>((c & 1u) != 0u, (c & 2u) != 0u));
+    return q * (1.0 + t.x) + vec2<f32>(q.y, -q.x) * t.y;
+}
+
 fn unpack_normal(s: vec4<f32>) -> vec3<f32> {
     // BC5 / BC7 tangent-space maps: xy carries the vector, z is rebuilt
     let xy = s.xy * 2.0 - 1.0;
@@ -1823,7 +1842,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     if (mode > 0.5) {
         var wts = vec3<f32>(0.0);
         if (mode < 1.5) {
-            wts = textureSample(t_splat, s_wrap, uv_for(mat.splat.y, in)).rgb;
+            wts = textureSample(t_splat, s_wrap, splat_at(uv_for(mat.splat.y, in) * mat.splat_uv.xy)).rgb;
         } else if (mode < 2.5) {
             // the vertex colour is stored / 255
             wts = clamp(in.color.rgb * 255.0 * mat.splat_const.w, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -2847,7 +2866,8 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let game_l = frame.misc.x < 0.0;
         var irr: vec3<f32>;
         if (game_l) {
-            irr = iv_irradiance_game(in.world, ng, n, 2.2);
+            // (irradianceDetailBoost, irradianceDetailBoostCrowd)
+            irr = iv_irradiance_game(in.world, ng, n, select(2.2, 1.2, mat.splat_uv.w > 0.5));
         } else {
             irr = iv_irradiance(in.world, n);
         }
