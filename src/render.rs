@@ -64,6 +64,10 @@ pub struct Uniforms {
     /// The AI cars' lamps (lights::ai_fx_block): their per-function
     /// intensities brake off / brake on, scaled per instance.
     pub ai_fx: [[f32; 4]; crate::lights::AI_FX_VEC4],
+    /// The reflection probe's look-up box (probe.rs BOX): the car's left, up
+    /// and forward over the box's half sides, and where the cube is drawn
+    /// from (w 1 = the box is on).
+    pub probe_box: [[f32; 4]; 4],
 }
 
 /// The sun direction the outdoor branch shades with. Kept here so the shadow
@@ -497,6 +501,7 @@ pub fn uniforms_lit(
         light_vp_hero: light_matrix_far(centre).to_cols_array_2d(),
         shadow_hero: [0.0; 4],
         ai_fx: [[0.0; 4]; crate::lights::AI_FX_VEC4],
+        probe_box: [[0.0; 4]; 4],
     }
 }
 
@@ -1434,12 +1439,11 @@ fn report_scene(car: &Car, meshes: &[GpuMesh], tris: u32, m: &Materials) {
 pub fn shading_wgsl() -> String {
     let off = |k: &str| crate::envc::var(k).map_or(false, |v| v == "0" || v == "old");
     // EVOVIEW_GSAA_CAR=var,thr,max: the frameData vehicleGsaaVariance /
-    // Threshold / RoughnessMax multipliers (runtime values, not decoded; the
-    // material defaults Gsaa_Variance 0.5 / Threshold 1 and a 2x cap)
+    // Threshold / RoughnessMax multipliers (read from a frame capture)
     let car: Vec<f32> = crate::envc::var("EVOVIEW_GSAA_CAR").ok()
         .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
         .filter(|v: &Vec<f32>| v.len() == 3)
-        .unwrap_or_else(|| vec![0.5, 1.0, 2.0]);
+        .unwrap_or_else(|| vec![5.0, 0.5, 1.5]);
     format!("const BT_GAME: f32 = {:.1};\nconst NRM_COF: bool = {};\nconst GSAA: bool = {};\n\
              const GSAA_CAR: vec3<f32> = vec3<f32>({:?}, {:?}, {:?});\n{}",
             if off("EVOVIEW_BITANGENT") { -1.0 } else { 1.0 },
@@ -5478,6 +5482,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         o.copy_from_slice(&m.to_cols_array());
                                     }
                                 };
+                                // (their contact shadows on the road under them)
+                                let mut road: Vec<Vec<f32>> = rows.iter().map(|(b, _)| vec![0.0; b.len()]).collect();
                                 for a in &r.ai {
                                     let Some((b, w)) = rows.get_mut(a.slot - 1) else { continue };
                                     let (bm, wm) = a.td.matrices();
@@ -6485,6 +6491,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // the probe's last mip, once all six faces exist
                             if let Some(p) = probe.as_ref().filter(|p| p.ready()) {
                                 cam_u.clouds[5][2] = (p.mips - 1) as f32;
+                                if let Some(td) = opts.track_drive.as_ref() {
+                                    cam_u.probe_box = crate::probe::look_up_box(td.matrices().0);
+                                }
                             }
                             // the hills between the car and the sun (hills.rs)
                             if let Some(h) = track.as_ref().and_then(|t| t.hills.as_ref()).filter(|_| cam_u.clouds[5][1] > 0.5) {
@@ -7078,10 +7087,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if let (Some(pr), Some(t), Some(td), Some(face)) = (probe.as_ref(), track.as_ref(), opts.track_drive.as_ref(), probe_face) {
                                 let _t = crate::bench::cpu("enc probe");
                                 let body = if drive_mode == 4 { td.body_flat() } else { td.matrices().0 };
-                                // above the roof: from 0.7 m a kerb under the car
-                                // filled the whole lower face and the windows
-                                // flashed red and white over every kerb
-                                let pos = body.w_axis.truncate() + Vec3::Y * 1.6;
+                                let pos = crate::probe::centre(body);
                                 let (pvp, peye) = crate::probe::Probe::view(face, pos);
                                 if let Some(c) = culler.as_mut() {
                                     // whatever covers under ~2 face pixels is only draw calls

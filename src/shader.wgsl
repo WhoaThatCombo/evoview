@@ -72,6 +72,10 @@ struct Camera {
     // the AI cars' lamps (lights::ai_fx_block): 0..4 reflector and 5..9
     // glass intensity per function with the brake off, 10..19 brake on
     ai_fx: array<vec4<f32>, 20>,
+    // the reflection probe's look-up box (probe.rs look_up_box): the car's
+    // axes over its half sides, then where the cube is drawn from, w on;
+    // [0].w its height over the car's origin
+    probe_box: array<vec4<f32>, 4>,
 };
 
 /// Toward the sun (or the moon at night).
@@ -422,11 +426,40 @@ fn probe_on() -> bool {
     return camera.clouds[5].y > 0.5 && camera.clouds[5].z > 0.5;
 }
 
+/// The direction from the probe to what `p` sees along `d`, on the walls of
+/// the box round the car (the body shader 03b37950's parallaxCorrect): the
+/// road right by a sill is not the road under the middle of the car. A point
+/// outside the box - another car - looks along `d` itself.
+fn probe_parallax(p: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    let b = camera.probe_box;
+    if (b[3].w < 0.5) {
+        return d;
+    }
+    let o = p - b[3].xyz;
+    let q = vec3<f32>(dot(o, b[0].xyz), dot(o, b[1].xyz), dot(o, b[2].xyz));
+    if (any(abs(q) > vec3<f32>(1.0))) {
+        return d;
+    }
+    let r = vec3<f32>(dot(d, b[0].xyz), dot(d, b[1].xyz), dot(d, b[2].xyz));
+    let t = max((vec3<f32>(1.0) - q) / r, (vec3<f32>(-1.0) - q) / r);
+    return o + d * min(t.x, min(t.y, t.z));
+}
+
+/// The shaded point, for the reflections' look-up (set by shade()).
+var<private> g_at: vec3<f32>;
+
 /// What the probe sees along `d` for a surface of `rough`ness: the blurred
-/// levels are wider cones (probe.rs), picked like the game's cube_lod.
+/// levels are wider cones (probe.rs). The level is the game's: 6 r (2 - r) x
+/// vehicleProbeRoughnessToLodScale 0.7.
 fn probe_env(d: vec3<f32>, rough: f32) -> vec3<f32> {
     let r = clamp(rough, 0.0, 1.0);
-    return textureSampleLevel(t_probe, env_samp, cube_dir(d), r * (2.0 - r) * camera.clouds[5].z).rgb;
+    return textureSampleLevel(t_probe, env_samp, cube_dir(probe_parallax(g_at, d)), r * (2.0 - r) * 4.2).rgb;
+}
+
+/// The light on a surface facing `n`: the last level, times 1.5 (the game's
+/// vehicleProbeDiffuseMipLevel 4).
+fn probe_diffuse(n: vec3<f32>) -> vec3<f32> {
+    return textureSampleLevel(t_probe, env_samp, cube_dir(n), camera.clouds[5].z).rgb * 1.5;
 }
 
 /// The environment: what a mirror pointing along `d` would see.
@@ -710,13 +743,45 @@ fn contact_shadow(p: vec3<f32>) -> f32 {
     return 1.0 - camera.extent.z * (1.0 - smoothstep(0.35, 1.05, r));
 }
 
+/// What the car's shadow box (contact.rs) leaves of the sun and of the
+/// ambient light on one of its tyres: dark at the road, clear at the box's
+/// top. The box rides with the car whose probe this is.
+fn tyre_under(p: vec3<f32>) -> vec2<f32> {
+    let b = camera.probe_box;
+    if (mat.uber[7].w < 0.5 || !probe_on()) {
+        return vec2<f32>(1.0);
+    }
+    let o = p - b[3].xyz;
+    // the car's own metres, y over its origin (probe.rs centre)
+    let q = vec3<f32>(dot(o, b[0].xyz) * 4.0, dot(o, b[1].xyz) * 4.0 + b[0].w, dot(o, b[2].xyz) * 6.0);
+    let uv = vec2<f32>(q.x * mat.uber[4].x, (q.z - mat.uber[4].z) * mat.uber[4].y) + 0.5;
+    let h = abs((q.y - mat.uber[7].z) * mat.uber[4].w);
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || h >= 1.0) {
+        return vec2<f32>(1.0);
+    }
+    let t = clamp(1.0 - textureSampleLevel(t_mask2, samp, uv, 0.0).r, 1e-4, 1.0);
+    return vec2<f32>(1.0) + (pow(vec2<f32>(t), mat.uber[7].xy) - 1.0) * (1.0 - h);
+}
+
 /// The game's own contact shadow, stamped flat on the ground: black, with
 /// the authored texture as coverage. Blended over whatever is below it, so it
 /// works on the studio floor and on a track alike.
-fn contact_decal(uv: vec2<f32>) -> vec4<f32> {
+fn contact_decal(uv: vec2<f32>, world: vec3<f32>) -> vec4<f32> {
     let s = textureSample(t_albedo, samp, uv);
-    // The masks are BC4: white = full shadow, black = none. flags.y carries
-    // the actor's opacity (f7).
+    // The masks are BC4: white = full shadow, black = none.
+    if (probe_on()) {
+        // contact.rs: the sun and the ambient light each by their own power
+        // of it, weighed by what each gives a level road here
+        let t = clamp(1.0 - s.r * mat.flags.y, 0.0, 1.0);
+        let up = vec3<f32>(0.0, 1.0, 0.0);
+        let ndl = max(key_dir().y, 0.0);
+        let lum = vec3<f32>(0.2126, 0.7152, 0.0722);
+        let sun = dot(vec3<f32>(6.0, 5.64, 5.04) * key_rgb(), lum) * ndl / PI
+                * car_sun_shadow(world, up, ndl) * cloud_shadow(world);
+        let sky = dot(textureSampleLevel(t_probe, env_samp, cube_dir(up), camera.clouds[5].z).rgb, lum);
+        let k = (sun * pow(t, mat.uber[1].x) + sky * pow(t, mat.uber[1].y)) / max(sun + sky, 1e-6);
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0 - clamp(k, 0.0, 1.0));
+    }
     return vec4<f32>(0.0, 0.0, 0.0, clamp(s.r * mat.flags.y, 0.0, 1.0));
 }
 
@@ -1797,11 +1862,47 @@ fn paint_cc_rough(ew: vec4<f32>) -> f32 {
     return clamp(r, 0.045, 1.0);
 }
 
-/// Clear-coat Fresnel (SPEC 2.4): F0 = 0.16 * 0.85^2 = 0.1156, not 0.04.
+/// The coat's F0: 0.16 * 0.85^2 = 0.1156 on paint (SPEC 2.4), not 0.04;
+/// glass has its own (its second lobe's).
+var<private> g_coat_f0: f32 = 0.1156006;
+
 fn paint_coat_fresnel(n_cc: vec3<f32>, v: vec3<f32>, coat: f32) -> f32 {
-    let cc_f0 = 0.1156006;
+    let cc_f0 = g_coat_f0;
     let nv = max(dot(n_cc, v), 1e-4);
     return (cc_f0 + (1.0 - cc_f0) * pow(1.0 - nv, 5.0)) * coat;
+}
+
+/// The F0 of a thin film (Iridescence_Thickness `t`) on `f0`: the game's
+/// glass shader (03a1df80), two orders of the interference.
+fn thin_film(f0: vec3<f32>, t: f32, nv: f32) -> vec3<f32> {
+    let eta = 1.0 / (2.0 - t);
+    let c2 = 1.0 - eta * eta * (1.0 - nv * nv);
+    if (c2 < 0.0) {
+        return vec3<f32>(1.0);
+    }
+    let ct = sqrt(c2);
+    let r0 = (1.0 - t) / (3.0 - t);
+    let r12 = r0 * r0 + (1.0 - r0 * r0) * pow(1.0 - nv, 5.0);
+    let t121 = 1.0 - r12;
+    let g = pow(1.0 - ct, 5.0);
+    let r23 = f0 * (1.0 - g) + g;
+    let r123 = clamp(r23 * r12, vec3<f32>(1e-5), vec3<f32>(0.9999));
+    let rs = t121 * t121 * r23 / (vec3<f32>(1.0) - r123);
+    var i = rs + r12;
+    var cm = rs - t121;
+    for (var k = 1; k < 3; k = k + 1) {
+        cm = cm * sqrt(r123);
+        let p = t * 3.0 * ct * f32(k);
+        let q = f32(k) * 3.14159265;
+        let a = cos(p * 14.07371 + q) * 1.644083e-8 * exp(p * p * -0.2579051)
+              + cos(p * 10.56203 + q) * 9.045814e-8 * exp(p * p * -0.2464912);
+        let b = cos(p * 11.2802 + q) * 1.000222 * exp(p * p * -0.5299464);
+        let c = cos(p * 13.87579 + q) * 1.001122 * exp(p * p * -0.3765943);
+        i += 2.0 * cm * vec3<f32>(a * 3.033196e7 - 1.537383 * b - 0.4986108 * c,
+                                  a * -9071068.0 + 1.875968 * b + 0.04155506 * c,
+                                  a * 520637.1 - 0.203977 * b + 1.056972 * c);
+    }
+    return max(i, vec3<f32>(0.0));
 }
 
 /// The clear coat as the game applies it, on car_ibl's (diffuse, specular)
@@ -1934,6 +2035,7 @@ fn shade(in: VsOut) -> vec4<f32> {
         if (!NO_DISCARD) { discard; }
     }
     let v = normalize(camera.eye.xyz - in.world);
+    g_at = in.world;
 
     // ---- ground plane ----------------------------------------------------
     // (flags.w 1, not a cutout: a cutout's flags.w is its threshold, and an
@@ -1973,7 +2075,7 @@ fn shade(in: VsOut) -> vec4<f32> {
 
     // ---- contact-shadow decal (contact.rs) --------------------------------
     if (mat.misc.w > 3.5) {
-        return contact_decal(in.uv);
+        return contact_decal(in.uv, in.world);
     }
 
     // ---- car -------------------------------------------------------------
@@ -2153,11 +2255,24 @@ fn shade(in: VsOut) -> vec4<f32> {
             ao = 1.0 + (ao - 1.0) * mat.uber[1].z;
         }
         clearcoat = mat.uber[0].y;
-        if (mat.maps.w > 0.5) {
-            clearcoat = textureSample(t_coat, samp, in.uv).r;
-        }
         cc_rough = mat.uber[0].z;
         n_cc = normalize(in.normal);
+        if (mat.uber[9].w > 0.0) {
+            // a tyre's sheen (03b6b390): the coat and its roughness go over
+            // to the sheen map's; the coat lies on the tread and the lettering
+            let s = textureSample(t_coat, samp, in.uv).rg;
+            clearcoat = mix(clearcoat, s.r, mat.uber[9].w);
+            cc_rough = mix(cc_rough, s.g, mat.uber[9].w);
+        } else if (mat.maps.w > 0.5) {
+            clearcoat = textureSample(t_coat, samp, in.uv).r;
+        }
+    }
+
+    if (game_f0 && mat.uber[0].w < 2.5 && !uber) {
+        clearcoat = mat.uber[0].y;
+        cc_rough = mat.uber[0].z;
+        n_cc = normalize(in.normal);
+        g_coat_f0 = mat.uber[1].x;
     }
 
     // ---- splat layers ----------------------------------------------------
@@ -2246,6 +2361,9 @@ fn shade(in: VsOut) -> vec4<f32> {
             } else {
                 n_cc = normalize(in.normal);
             }
+            if (mat.uber[8].w > 1.5) {
+                n_cc = n;
+            }
         } else {
         cc_rough = paint_cc_rough(ew);
         if (wr + wg + wb > 0.001) {
@@ -2312,7 +2430,15 @@ fn shade(in: VsOut) -> vec4<f32> {
                 clearcoat = max(clearcoat, 0.8 * k);
             }
         }
-        if (wet > 0.0 && mat.layer_coat.w < 0.5 && mat.misc.x < 0.5 && mat.layer_pbr[3].y < 0.5) {
+        if (uber) {
+            // The game's cars take no water film, only the drops above; its
+            // tyres have a Wetness layer (03b6b390)
+            if (mat.uber[8].w > 1.5) {
+                rough = mix(rough, 0.35, wet);
+                clearcoat = mix(clearcoat, 0.6, wet);
+                cc_rough = mix(cc_rough, 0.2, wet);
+            }
+        } else if (wet > 0.0 && mat.layer_coat.w < 0.5 && mat.misc.x < 0.5 && mat.layer_pbr[3].y < 0.5) {
             // a water film: rough, porous surfaces darken; everything
             // gets a smooth top layer
             albedo = albedo * mix(1.0, 0.72, wet * rough);
@@ -2353,6 +2479,10 @@ fn shade(in: VsOut) -> vec4<f32> {
         f0 = mix(f0, albedo * metallic, clamp(clearcoat * 2.0, 0.0, 1.0));
     }
 
+    if (game_f0 && !uber && mat.uber[1].y > 0.0 && mat.uber[0].w < 2.5) {
+        f0 = mix(f0, thin_film(f0, mat.uber[1].z, min(n_dot_v, 1.0)), mat.uber[1].y);
+    }
+
     let r = reflect(-v, n);
     var color: vec3<f32>;
     if (camera.mode.x > 0.5) {
@@ -2380,6 +2510,11 @@ fn shade(in: VsOut) -> vec4<f32> {
             let ndl = max(ndl_g, 1e-4);
             let shade = car_sun_shadow(in.world, n, max(ndl_g, 0.0)) * cloud_shadow(in.world);
             let cabin = mat.layer_coat.w > 0.5;
+            var under = vec2<f32>(1.0);
+            if (mat.uber[8].w > 1.5) {
+                under = tyre_under(in.world);
+                ao = ao * under.y;
+            }
             let h = normalize(v + sun);
             let ldh = max(dot(sun, h), 0.0);
             let fd90 = 0.5 * rough + 2.0 * rough * ldh * ldh;
@@ -2390,7 +2525,7 @@ fn shade(in: VsOut) -> vec4<f32> {
             // AO as micro-shadow on the sun (MicroShadows 0.225)
             let ms0 = clamp(ndl / max(sqrt(1.0 - ao), 0.001), 0.0, 1.0);
             let ms = mix(1.0, ms0 * ms0, 0.225);
-            let on = sun_e * shade * ndl * select(0.0, 1.0, ndl_g > 0.0);
+            let on = sun_e * (shade * under.x) * ndl * select(0.0, 1.0, ndl_g > 0.0);
             let f = fresnel(ldh, f0);
             let r2 = clamp(rough, 0.045, 1.0);
             let lobe = ggx(max(dot(n, h), 0.0), r2) * smith(n_dot_v, ndl, r2) / max(4.0 * n_dot_v * ndl, 1e-4);
@@ -2401,8 +2536,8 @@ fn shade(in: VsOut) -> vec4<f32> {
                 let nl = max(dot(n_cc, sun), 1e-4);
                 let nv = max(dot(n_cc, v), 1e-4);
                 let lc = ggx(max(dot(n_cc, h), 0.0), cc_rough) * smith(nv, nl, cc_rough) / max(4.0 * nv * nl, 1e-4);
-                let fl = 0.1156006 + (1.0 - 0.1156006) * pow(1.0 - ldh, 5.0);
-                color += sun_e * (shade * nl * lc * ks * fl * clearcoat * ms) * select(0.0, 1.0, dot(n_cc, sun) > 0.0);
+                let fl = g_coat_f0 + (1.0 - g_coat_f0) * pow(1.0 - ldh, 5.0);
+                color += sun_e * (shade * under.x * nl * lc * ks * fl * clearcoat * ms) * select(0.0, 1.0, dot(n_cc, sun) > 0.0);
             }
             // the sky, by the game's split sum (car_ibl)
             let lut = env_brdf_ab(rough, n_dot_v);
@@ -2410,27 +2545,35 @@ fn shade(in: VsOut) -> vec4<f32> {
             let ems = 1.0 - (lut.x + lut.y);
             let favg = f0 + (vec3<f32>(1.0) - f0) / 21.0;
             let fms = ems * fss * favg / (vec3<f32>(1.0) - ems * favg);
-            // vehicleBaseEnvironmentDiffuse / SpecularShadowScale 1.5 / 1.7
-            // and the floors 0.9 / 0.6 (⚠ a cabin's own probe is not here:
-            // it keeps the fill it had)
-            let sd = select(mix(1.5, 1.0, shade) * mix(0.9, 1.0, shade) * 1.5, 1.1, cabin);
-            let ss = mix(0.6, 1.0, shade);
-            color += env_rough(n, 0.95) * diff_col * max(vec3<f32>(1.0) - fss - fms, vec3<f32>(0.0))
+            // The floors 0.9 / 0.6 in the shade. What gives in the shade is
+            // made good again - by vehicleBaseEnvironmentDiffuse /
+            // SpecularShadowScale 1.5 / 1.7 under a clear coat only, on a
+            // wheel (rims and tyres, coated or not) by
+            // vehicleWheelEnvironmentShadowScale 1.5. Glass gives nothing
+            // (vehicleGlassIbl*ShadowFloor 1). (⚠ a cabin's own probe is
+            // not here: it keeps the fill it had)
+            let wheel = mat.uber[8].w > 0.5;
+            let up_d = select(select(1.0, 1.5, clearcoat > 0.0), 1.5, wheel);
+            let up_s = select(select(1.0, 1.7, clearcoat > 0.0), 1.5, wheel);
+            var amb = env_rough(n, 0.95) * 1.5;
+            if (probe_on()) {
+                amb = probe_diffuse(n);
+            }
+            let glass = mat.misc.x > 0.5;
+            let sd = select(select(mix(up_d, 1.0, shade) * mix(0.9, 1.0, shade), 1.0, glass), 1.1 / 1.5, cabin);
+            let ss = select(mix(0.6, 1.0, shade), 1.0, glass);
+            color += amb * diff_col * max(vec3<f32>(1.0) - fss - fms, vec3<f32>(0.0))
                    * (sd * (1.0 - fcc)) * multi_bounce(ao, diff_col);
             let so = clamp(pow(n_dot_v + ao, exp2(-16.0 * rough * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
             let oc = multi_bounce(so, f0) * ks_ibl;
-            let sw = fss * oc * (ss * select(mix(1.7, 1.0, shade), 1.0, cabin) * sqrt(1.0 - fcc));
+            let sw = fss * oc * (ss * select(mix(up_s, 1.0, shade), 1.0, cabin || glass) * sqrt(1.0 - fcc));
             let cw = vec3<f32>(fcc * ss) * oc;
             let eb = env_rough(r, rough) * sw;
             let ec = env_rough(reflect(-v, n_cc), cc_rough) * cw;
             color += eb + ec;
-            // SSR takes the coat's reflection when it outweighs the base's
-            let lw = vec3<f32>(0.2126, 0.7152, 0.0722);
-            g_env = vec4<f32>(eb, dot(sw, lw));
-            if (dot(cw, lw) > g_env.a) {
-                g_env = vec4<f32>(ec, dot(cw, lw));
-                g_geo = vec4<f32>(ssr_oct(n_cc), cc_rough, g_geo.w);
-            }
+            // (no screen-space reflections: g_env stays 0, and too rough to
+            // trace. The game's car shaders have none, only its track's do)
+            g_geo.z = 1.0;
             coat_done = true;
         } else {
             // Outdoor sun. The previous path had a 0.48 hemisphere that

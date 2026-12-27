@@ -14,18 +14,55 @@
 //! Faces are stored the way the game samples its cubes, with z negated
 //! (shader.wgsl cube_dir): seen that way every face is an ordinary
 //! right-handed camera, no mirrored image and no flipped winding.
+//!
+//! The game's own cube (a frame capture's passes): 128 px faces, 5 levels
+//! (128 .. 8), nothing past 60 m but the sky, each level blurred from the one
+//! above over 0 / 2 / 3 / 5 rings of ten taps a destination texel apart, the
+//! blurred samples held under 1 (a white wall in the sun, not the sun). The
+//! surface looks it up through a box of 8 x 8 x 12 m turned with the car
+//! (shader.wgsl probe_parallax), so what is near stays where it is.
 
 use glam::{Mat4, Vec3};
 
 /// face size in pixels (EVOVIEW_PROBE_RES)
 fn size() -> u32 {
-    crate::envc::var("EVOVIEW_PROBE_RES").ok().and_then(|v| v.parse().ok()).unwrap_or(256u32).clamp(16, 1024)
+    crate::envc::var("EVOVIEW_PROBE_RES").ok().and_then(|v| v.parse().ok()).unwrap_or(128u32).clamp(16, 1024)
+}
+
+/// The levels of the game's cube.
+pub const MIPS: u32 = 5;
+/// How far it sees (vehicleCubemapFarPlane; EVOVIEW_PROBE_FAR).
+fn far() -> f32 {
+    crate::envc::f32_or("EVOVIEW_PROBE_FAR", 60.0).max(1.0)
+}
+/// Half the look-up box, in the car's axes: across, up, along.
+pub const BOX: Vec3 = Vec3::new(4.0, 4.0, 6.0);
+
+/// Where the cube is drawn from, the car's body at `body`: above the roof.
+/// From 0.7 m a kerb under the car filled the whole lower face and the
+/// windows flashed red and white over every kerb.
+pub fn centre(body: Mat4) -> Vec3 {
+    body.w_axis.truncate() + Vec3::Y * crate::envc::f32_or("EVOVIEW_PROBE_Y", 1.6)
+}
+
+/// Uniforms::probe_box for a car at `body` (EVOVIEW_PROBE_BOX=0: no box);
+/// the first w is the probe's height over the car's origin.
+pub fn look_up_box(body: Mat4) -> [[f32; 4]; 4] {
+    let on = crate::envc::var("EVOVIEW_PROBE_BOX").map_or(true, |v| v != "0");
+    let p = centre(body);
+    let up = body.transform_vector3(Vec3::Y).normalize_or_zero().dot(p - body.w_axis.truncate());
+    let ax = |v: Vec3, h: f32, w: f32| {
+        let d = body.transform_vector3(v).normalize_or_zero() / h;
+        [d.x, d.y, d.z, w]
+    };
+    [ax(Vec3::X, BOX.x, up), ax(Vec3::Y, BOX.y, 0.0), ax(Vec3::Z, BOX.z, 0.0), [p.x, p.y, p.z, if on { 1.0 } else { 0.0 }]]
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
-    /// x face, y blur radius (tan of the half-angle), z destination size
+    /// x face, y a destination texel across the face (-1..1), z destination
+    /// size, w rings of taps
     p: [f32; 4],
 }
 
@@ -77,15 +114,18 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let d = normalize(face_dir(i32(u.p.x), pos.xy / u.p.z));
     let t = normalize(cross(select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(d.y) > 0.9), d));
     let b = cross(d, t);
-    // a 5x5 gaussian over the cone, from the sharper level above
-    var c = vec3<f32>(0.0);
-    var w = 0.0;
-    for (var i = -2; i <= 2; i = i + 1) {
-        for (var j = -2; j <= 2; j = j + 1) {
-            let o = vec2<f32>(f32(i), f32(j)) * 0.5;
-            let k = exp(-dot(o, o));
-            c += textureSampleLevel(src, samp, normalize(d + (t * o.x + b * o.y) * u.p.y), 0.0).rgb * k;
-            w += k;
+    // the game's convolution (compute 05151230): the middle, and rings of
+    // ten taps going round by 0.55 a tap, all of one weight
+    var c = textureSampleLevel(src, samp, d, 0.0).rgb;
+    var w = 1.0;
+    var a = 0.0;
+    for (var ring = 1; ring <= i32(u.p.w); ring = ring + 1) {
+        let r = f32(ring) * u.p.y;
+        for (var k = 0; k < 10; k = k + 1) {
+            let s = textureSampleLevel(src, samp, normalize(d + (t * cos(a) + b * sin(a)) * r), 0.0).rgb;
+            c += min(s, vec3<f32>(1.0));
+            w += 1.0;
+            a += 0.55;
         }
     }
     return vec4<f32>(c / w, 1.0);
@@ -95,7 +135,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 impl Probe {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, samples: u32) -> Probe {
         let size = size();
-        let mips = size.ilog2() - 1; // down to 4 px faces
+        let mips = MIPS.min(size.ilog2());
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("reflection probe"),
             size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 },
@@ -214,9 +254,8 @@ impl Probe {
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                // the cone grows with the destination texel (2 / size across
-                // a face), so each level is about twice as blurred as the last
-                queue.write_buffer(&buf, 0, bytemuck::bytes_of(&Params { p: [face as f32, 2.0 / dst, dst, 0.0] }));
+                let rings = [0.0, 0.0, 2.0, 3.0, 5.0][(mip as usize).min(4)];
+                queue.write_buffer(&buf, 0, bytemuck::bytes_of(&Params { p: [face as f32, 2.0 / dst, dst, rings] }));
                 blur.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("probe blur"),
                     layout: &bgl,
@@ -263,7 +302,7 @@ impl Probe {
             4 => (Vec3::NEG_Z, Vec3::Y),
             _ => (Vec3::Z, Vec3::Y),
         };
-        let proj = Mat4::perspective_infinite_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.15);
+        let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.15, far());
         (proj * Mat4::look_at_rh(pos, pos + f, up), pos)
     }
 
