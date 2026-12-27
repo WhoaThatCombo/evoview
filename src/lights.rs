@@ -933,14 +933,17 @@ mod tests {
         sys.groups.insert(LED_HANDBRAKE, vec![vec![l(4, 1.0)]]);
         sys.groups.insert(LED_FUEL, vec![vec![l(5, 5.0)]]);
         sys.groups.insert(LED_GEARBOX, vec![vec![l(6, 0.0)], vec![l(7, 0.0)], vec![l(8, 0.0)]]);
+        sys.groups.insert(LED_MAIN_STAGE, vec![vec![l(9, 0.0)], vec![l(10, 0.0)]]);
         let fx = CarFx { led_sys: Some(sys), ..Default::default() };
         let on = |st: &FxState| led_values(Some(&fx), st).iter().enumerate().filter(|v| v.1.0 > 0.0).map(|v| v.0).collect::<Vec<_>>();
         let tell = crate::fxstate::Tell { engine_live: false, handbrake: true, fuel_l: 40.0, ..Default::default() };
         // key on, engine off, neutral, handbrake up
-        assert_eq!(on(&FxState { lights: 1, gear: 0, tell: Some(tell), ..Default::default() }), [1, 2, 3, 4, 7]);
+        assert_eq!(on(&FxState { lights: 1, gear: 0, tell: Some(tell), ..Default::default() }), [1, 2, 3, 4, 7, 9]);
         // driving off in first with 4 litres left
         let tell = crate::fxstate::Tell { engine_live: true, fuel_l: 4.0, ..Default::default() };
-        assert_eq!(on(&FxState { rpm: 3000.0, gear: 1, tell: Some(tell), ..Default::default() }), [2, 5, 8]);
+        assert_eq!(on(&FxState { rpm: 3000.0, gear: 1, tell: Some(tell), ..Default::default() }), [2, 5, 8, 9]);
+        // the light switch: its first stage is on with the ignition
+        assert_eq!(on(&FxState { rpm: 3000.0, gear: 1, lights: 2, tell: Some(tell), ..Default::default() }), [2, 5, 8, 10]);
     }
 }
 

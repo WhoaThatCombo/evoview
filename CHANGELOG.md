@@ -27,6 +27,11 @@ rules come from the game's shaders and files, checked against pictures of the ga
   for: Low 15 %, Medium 35 %, High 75 %, Ultra all (a change shows at once). `EVOVIEW_GRASS_DENSITY=1`
   draws all of it as before.
 - Leaves, nets and grilles are as thick as the game draws them.
+- Textures seen at a flat angle are read 4 times along the view, as on the game's Medium filtering (was 16):
+  the road ahead is streaked across instead of grainy. AC1 tracks and cars keep 16.
+  `EVOVIEW_ANISOTROPY=16` is the old look.
+- What is seen through a car's windows was too dark: the glass was drawn from both sides.
+- A race car's buttons and dials are lit by day too, with less light at night, as in the game.
 
 ### Cars look as they do in the game
 
