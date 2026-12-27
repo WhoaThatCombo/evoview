@@ -3832,7 +3832,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     }
                                     (false, KeyCode::KeyL) => {
                                         let n = crate::lights::STATE_NAMES.len() as u32;
-                                        fxst.lights = (fxst.lights + 1) % n;
+                                        fxst.next_lights(n);
                                         materials.light_state = fxst.lights;
                                         let name = crate::lights::STATE_NAMES[fxst.lights as usize];
                                         println!("car lights: {name}");
@@ -4231,7 +4231,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         // the light switch: off / stage 1..3
                                         // of the car's .carlightingsystem
                                         let n = crate::lights::STATE_NAMES.len() as u32;
-                                        fxst.lights = (fxst.lights + 1) % n;
+                                        fxst.next_lights(n);
                                         materials.light_state = fxst.lights;
                                         let name = crate::lights::STATE_NAMES[fxst.lights as usize];
                                         println!("car lights: {name}");
@@ -5062,7 +5062,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 // X: the light switch (the H key)
                                 if p.lights {
                                     let n = crate::lights::STATE_NAMES.len() as u32;
-                                    fxst.lights = (fxst.lights + 1) % n;
+                                    fxst.next_lights(n);
                                     materials.light_state = fxst.lights;
                                     println!("car lights: {}", crate::lights::STATE_NAMES[fxst.lights as usize]);
                                 }

@@ -311,6 +311,15 @@ impl FxState {
         }
     }
 
+    /// The light switch's next of `n` positions. With the ignition on, off
+    /// and the first stage are the same (lights.rs): one press past both.
+    pub fn next_lights(&mut self, n: u32) {
+        self.lights = (self.lights + 1) % n;
+        if self.lights == 1 && self.ignition() && n > 2 {
+            self.lights = 2;
+        }
+    }
+
     pub fn next_indicator(&mut self) {
         self.indicator = match self.indicator {
             Indicator::Off => Indicator::Left,

@@ -423,8 +423,11 @@ pub fn function_intensities(fx: Option<&CarFx>, st: &FxState) -> ([f32; FN_COUNT
             glass[f] = b;
         }
     };
-    if st.lights > 0 && !ls.stages.is_empty() {
-        let stage = ((st.lights - 1) as usize).min(ls.stages.len() - 1);
+    // The game's light switch has the stages and no "off": the first one is
+    // on with the ignition (the daytime running lights, dark on cars that
+    // have none, the tail lamps off).
+    if (st.lights > 0 || st.ignition()) && !ls.stages.is_empty() {
+        let stage = (st.lights.max(1) as usize - 1).min(ls.stages.len() - 1);
         // Main lights first, then the modifiers (indicators turn a DRL off)
         let mut sets: Vec<&LightSet> = ls.stages[stage].iter().collect();
         sets.sort_by_key(|s| (s.category != CAT_MAIN) as u8);
@@ -749,7 +752,8 @@ pub const AI_FX_VEC4: usize = 20;
 pub fn ai_fx_block(fx: Option<&CarFx>, st: &FxState) -> [[f32; 4]; AI_FX_VEC4] {
     let mut b = [[0.0f32; 4]; AI_FX_VEC4];
     for (half, brake) in [(0usize, 0.0f32), (10, 1.0)] {
-        let s = FxState { brake, indicator: Indicator::Off, blink_phase: None, force_fn: None, ..*st };
+        // (their engines run)
+        let s = FxState { lights: st.lights.max(1), brake, indicator: Indicator::Off, blink_phase: None, force_fn: None, ..*st };
         let (refl, glass) = function_intensities(fx, &s);
         for i in 0..FN_COUNT {
             b[half + i / 4][i % 4] = refl[i];
