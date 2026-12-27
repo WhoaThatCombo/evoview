@@ -1356,10 +1356,11 @@ impl<T: Copy> Shared<T> {
 pub const PANO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 impl FrameUniform {
-    /// Everything fs_sky_atm (track.wgsl sky_physical) reads of the frame.
+    /// Everything fs_sky_atm (track.wgsl sky_physical) reads of the frame
+    /// (not wx[3].w, the road's blur, which moves with the water all the time).
     fn sky_inputs(&self) -> SkyFrom {
         let (s, w) = (&self.sky, &self.wx);
-        ([self.sun, self.sun_color, s[0], s[1], s[2], s[3], self.atm, [self.haze[3], self.atm2[1], 0.0, 0.0], w[0], [w[1][0], 0.0, 0.0, 0.0], w[3], [0.0; 4]], self.amb)
+        ([self.sun, self.sun_color, s[0], s[1], s[2], s[3], self.atm, [self.haze[3], self.atm2[1], 0.0, 0.0], w[0], [w[1][0], 0.0, 0.0, 0.0], [w[3][0], w[3][1], w[3][2], 0.0], [0.0; 4]], self.amb)
     }
 }
 
