@@ -4064,12 +4064,17 @@ fn layout_table_containers(vfs: &mut Vfs, layout: &str) -> Vec<String> {
                     _ => {}
                 });
                 // plus the hotlap mode's set (what a lone car drives): its
-                // gates and parks closed, the hotlap spawn
-                let base = base || mode.contains("hotstint");
+                // gates and parks closed, the hotlap spawn. (⚠ Not the hot
+                // stint's but where there is no other: the game's practice on
+                // the Nordschleife has the race's scenery, as Hotlap does)
+                if ours(&name, &paths) && !base && (mode.contains("hotlap") || mode.contains("hotstint")) {
+                    laps[mode.contains("hotstint") as usize].extend(paths);
+                    return;
+                }
                 if crate::envc::var_os("EVOVIEW_CONTAINER_LOG").is_some() && paths.iter().any(|p| p.starts_with(&root)) {
                     println!("track_containers.table: layout {name:?} mode {mode:?} base {base}: {} path(s)", paths.len());
                 }
-                if base && squash(&name) == want && paths.iter().any(|p| p.starts_with(&root)) {
+                if base && ours(&name, &paths) {
                     out.extend(paths);
                 }
             });
@@ -4103,6 +4108,9 @@ fn container_for_layout(path: &str, layout: Option<&str>) -> bool {
         return false;
     };
     // a layout's own container (layout_<id>) only for that id: a converted
+    // the Hotlap mode's set, and the Hotstint mode's
+    let mut laps: [Vec<String>; 2] = Default::default();
+    let ours = |name: &str, paths: &[String]| squash(name) == want && paths.iter().any(|p| p.starts_with(&root));
     // ks_nordschleife's "endurance" loaded layout_endurance_cup too, whose
     // VLN wall (21.kn5 02WALL017) closes the 24h chicane
     if let Some(k) = layout_key(path) {
@@ -4130,6 +4138,8 @@ struct SceneGraph {
     /// drives on (trackdrive.rs)
     /// (.., surface_id, physics_only: not drawn)
     colliders: Vec<(SceneInst, String, bool)>,
+    let [lap, stint] = laps;
+    out.extend(if lap.is_empty() { stint } else { lap });
     /// instanced meshes with a surface_id or a collider (barriers, tyre
     /// walls, poles): become wall outlines (trackdrive.rs)
     wall_insts: Vec<(SceneInst, bool)>,
