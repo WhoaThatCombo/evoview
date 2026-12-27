@@ -262,6 +262,16 @@ fn atmosphere(d: Vec3, sun: Vec3, am: &Air) -> (Vec3, Vec3) {
 /// The sky lights itself (the game samples last frame's sky cube for it), so
 /// it is solved here: five rounds settle it.
 pub fn sky_sh(sun: Vec3, air: &Air) -> [Vec3; 4] {
+    first(sky_sh9(sun, air))
+}
+
+fn first(c: [Vec3; 9]) -> [Vec3; 4] {
+    [c[0], c[1], c[2], c[3]]
+}
+
+/// `sky_sh` and the second order after it: xy, yz, 3z2-1, zx, x2-y2, in
+/// their own signs. Only the haze is lit by those (skyfog.rs).
+fn sky_sh9(sun: Vec3, air: &Air) -> [Vec3; 9] {
     use std::f32::consts::PI;
     let (ne, na) = (16, 32);
     let mut dirs = Vec::with_capacity(ne * na);
@@ -275,30 +285,38 @@ pub fn sky_sh(sun: Vec3, air: &Air) -> [Vec3; 4] {
         }
     }
     let basis = |d: Vec3| [0.282095, 0.488603 * d.y, 0.488603 * d.z, 0.488603 * d.x];
-    let at = |c: &[Vec3; 4], d: Vec3| {
+    let at = |c: &[Vec3; 9], d: Vec3| {
         let b = basis(d);
         (0..4).map(|k| c[k] * b[k]).sum::<Vec3>().max(Vec3::ZERO)
     };
     let w = 2.0 * PI / (ne * na) as f32;
-    let mut c = [Vec3::ZERO; 4];
-    for _ in 0..5 {
-        let mut n = [Vec3::ZERO; 4];
+    let mut c = [Vec3::ZERO; 9];
+    for round in 0..5 {
+        let mut n = [Vec3::ZERO; 9];
         for &(d, (l, k)) in &dirs {
             let v = l + k * (at(&c, d) * 0.7 + at(&c, -d) * 0.3);
             for (q, b) in basis(d).into_iter().enumerate() {
                 n[q] += v * (b * w);
             }
+            if round == 4 {
+                let q = [1.092548 * d.x * d.y, 1.092548 * d.y * d.z, 0.315392 * (3.0 * d.z * d.z - 1.0), 1.092548 * d.z * d.x, 0.546274 * (d.x * d.x - d.y * d.y)];
+                for k in 0..5 {
+                    n[4 + k] += v * (q[k] * w);
+                }
+            }
         }
         c = n;
     }
-    [c[0], -c[1], c[2], -c[3]]
+    c[1] = -c[1];
+    c[3] = -c[3];
+    c
 }
 
 /// What the clouds of this moment do to the sky's harmonics (skyclouds.rs
 /// measures it on the graphics card), in `sky_sh`'s signs. None until then.
-static CLOUDS: std::sync::Mutex<Option<[Vec3; 4]>> = std::sync::Mutex::new(None);
+static CLOUDS: std::sync::Mutex<Option<[Vec3; 9]>> = std::sync::Mutex::new(None);
 
-pub fn set_clouds(c: Option<[Vec3; 4]>) {
+pub fn set_clouds(c: Option<[Vec3; 9]>) {
     *CLOUDS.lock().unwrap() = c;
 }
 
@@ -307,10 +325,14 @@ pub fn set_clouds(c: Option<[Vec3; 4]>) {
 /// factors.
 const CIRRUS: [Vec3; 3] = [Vec3::new(1.087, 1.049, 1.002), Vec3::new(1.052, 1.003, 0.949), Vec3::new(0.965, 1.01, 1.055)];
 
-fn with_clouds(c: [Vec3; 4]) -> [Vec3; 4] {
+fn with_clouds(c: [Vec3; 9]) -> [Vec3; 9] {
     match *CLOUDS.lock().unwrap() {
         Some(d) => std::array::from_fn(|k| c[k] + d[k]),
-        None => with_cirrus(c),
+        None => {
+            let mut out = c;
+            out[..4].copy_from_slice(&with_cirrus(first(c)));
+            out
+        }
     }
 }
 
@@ -343,20 +365,33 @@ pub fn night_texel(c: [f32; 3], [gamma, clamp]: [f32; 2]) -> [f32; 3] {
 /// The uniform's rows: rgb 1.75 x sky_k, w the sun-bounce weight. The clear
 /// air's part is kept until the light has moved a quarter degree.
 pub fn rows(sun: Vec3, air: &Air) -> [[f32; 4]; 4] {
-    static LAST: std::sync::Mutex<Option<(Vec3, Air, [Vec3; 4])>> = std::sync::Mutex::new(None);
     if crate::clouds::old_sky() {
         return old_rows(sun, crate::rain::cover());
     }
-    let mut last = LAST.lock().unwrap();
-    let sh = match *last {
-        Some((s, a, sh)) if s.dot(sun) > 0.99999 && a == *air => sh,
-        _ => last.insert((sun, *air, sky_sh(sun, air))).2,
-    };
-    let (sh, w) = (with_clouds(sh), bounce_sun(sun));
+    let (sh, w) = (now(sun, air), bounce_sun(sun));
     std::array::from_fn(|k| {
         let c = sh[k] * SKY_INTENSITY;
         [c.x, c.y, c.z, w[k]]
     })
+}
+
+/// The sky's harmonics of this moment, `sky_sh9`'s, clouds and all.
+fn now(sun: Vec3, air: &Air) -> [Vec3; 9] {
+    static LAST: std::sync::Mutex<Option<(Vec3, Air, [Vec3; 9])>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    with_clouds(match *last {
+        Some((s, a, sh)) if s.dot(sun) > 0.99999 && a == *air => sh,
+        _ => last.insert((sun, *air, sky_sh9(sun, air))).2,
+    })
+}
+
+/// Their second order alone. The old sky has none.
+pub fn quad(sun: Vec3, air: &Air) -> [Vec3; 5] {
+    if crate::clouds::old_sky() {
+        return [Vec3::ZERO; 5];
+    }
+    let c = now(sun, air);
+    std::array::from_fn(|k| c[4 + k])
 }
 
 /// `rows` under the old sky: the clear air's harmonics, and as far as the rain
@@ -496,6 +531,25 @@ mod tests {
                     let d = got[k][ch] - want[k][ch];
                     assert!(d.abs() < 0.03, "sun {sun} k {k} ch {ch}: {} for {}", got[k][ch], want[k][ch]);
                 }
+            }
+        }
+    }
+
+    /// The light in the captured frame's fog (Imola, its cells 7.5 km off,
+    /// voxelGridHistory): what a pixel is given, against the cells.
+    #[test]
+    fn the_haze_is_lit_as_the_captured_one() {
+        let sun = Vec3::new(-0.3204539, 0.8138532, 0.4847188);
+        let c = with_clouds(sky_sh9(sun, &Air::CLEAR));
+        for (d, want) in [([0.12f32, -0.19, -0.97], [0.134f32, 0.262, 0.436]), ([0.75, -0.28, -0.61], [0.143, 0.278, 0.466]), ([0.97, -0.22, 0.07], [0.157, 0.289, 0.479]), ([1.0, 0.04, 0.03], [0.121, 0.228, 0.372])] {
+            let [x, y, z] = d;
+            let s = (c[0] * 0.886227 + (c[1] * y + c[2] * z - c[3] * x) * 1.0233 - c[4] * (1.092548 * x * y) - c[5] * (1.092548 * y * z)
+                + c[6] * (0.315392 * (3.0 * z * z - 1.0)) + c[7] * (1.092548 * z * x) + c[8] * (0.546274 * (x * x - y * y))) / std::f32::consts::PI;
+            let nu = Vec3::from_array(d).dot(sun);
+            let ph = 0.99 * 0.0795775 * (0.48 * (1.01 + 0.13333 * nu).powf(-1.5) + 0.2 * (1.01 + 0.2 * nu).powf(-1.5));
+            let l = Vec3::splat(s.dot(Vec3::new(0.2126, 0.7152, 0.0722))).lerp(s, 0.9) * (ph * 40.0);
+            for k in 0..3 {
+                assert!((l[k] / want[k] - 1.0).abs() < 0.12, "{d:?} {k}: {} for {}", l[k], want[k]);
             }
         }
     }

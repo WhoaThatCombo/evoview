@@ -4976,12 +4976,12 @@ impl TrackRender {
         let above = if timed { crate::sky::light_above() } else { (self.sun_dir, crate::skyamb::Air::CLEAR.sun) };
         let weather = crate::weather::now();
         let air = crate::skyamb::Air::of(weather.dull(), above.1);
-        let amb = crate::skyamb::rows(above.0, &air);
+        let (amb, quad) = (crate::skyamb::rows(above.0, &air), crate::skyamb::quad(above.0, &air));
         let wx = {
             let lux = crate::skyamb::light_at(above.0, 290.0, &air);
             let game = self.clouds.is_some();
             let shade = self.clouds.as_ref().map_or(1.0, |c| c.shade());
-            let fog = |gain: f32| crate::skyfog::rows(&self.air, eye, &amb, above.0, &air, shade, weather.ground_fog(), gain);
+            let fog = |gain: f32| crate::skyfog::rows(&self.air, eye, &amb, &quad, above.0, &air, shade, weather.ground_fog(), gain);
             let haze = crate::skyfog::sky_haze(&self.air, weather.dull());
             // a pass of its own lays it over the whole scene where that runs
             let resolve = game && crate::skyfog::in_resolve();

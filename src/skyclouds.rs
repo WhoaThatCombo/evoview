@@ -182,7 +182,7 @@ struct State {
     back: u32,
     /// maps finished since the last sudden change (the light follows softly)
     maps: u32,
-    sh: Option<[Vec3; 4]>,
+    sh: Option<[Vec3; 9]>,
     shade: f32,
 }
 
@@ -303,7 +303,7 @@ impl SkyClouds {
             mapped_at_creation: false,
         });
         let (march_buf, fade_buf, cast_buf) = (buf("clouds"), buf("clouds fade"), buf("clouds shadow"));
-        let sh = |usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some("clouds light"), size: 64, usage, mapped_at_creation: false });
+        let sh = |usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some("clouds light"), size: 144, usage, mapped_at_creation: false });
         let sh_buf = sh(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
         let sh_read = Arc::new(sh(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST));
         let none = crate::material::solid(device, queue, [0, 0, 0, 255]);
@@ -465,7 +465,7 @@ impl SkyClouds {
             p.set_bind_group(0, &clear.0, &[]);
             p.dispatch_workgroups(1, 1, 1);
         }
-        enc.copy_buffer_to_buffer(&self.sh_buf, 0, &self.sh_read, 0, 64);
+        enc.copy_buffer_to_buffer(&self.sh_buf, 0, &self.sh_read, 0, 144);
         s.back = 1;
     }
 
@@ -480,8 +480,8 @@ impl SkyClouds {
             let v: Vec<[f32; 4]> = bytemuck::cast_slice(&self.sh_read.slice(..).get_mapped_range()).to_vec();
             self.sh_read.unmap();
             s.back = 0;
-            // the volumes' signs: 1, -y, z, -x (skyamb.rs)
-            let c: [Vec3; 4] = std::array::from_fn(|k| Vec3::new(v[k][0], v[k][1], v[k][2]) * [1.0, -1.0, 1.0, -1.0][k]);
+            // the volumes' signs: 1, -y, z, -x (skyamb.rs); the second order's as they are
+            let c: [Vec3; 9] = std::array::from_fn(|k| Vec3::new(v[k][0], v[k][1], v[k][2]) * if k == 1 || k == 3 { -1.0 } else { 1.0 });
             if c.iter().all(|c| c.is_finite()) {
                 let c = match s.sh {
                     Some(l) if s.maps > 1 => std::array::from_fn(|k| l[k].lerp(c[k], 0.5)),

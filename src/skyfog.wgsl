@@ -1,5 +1,5 @@
 // The game's air near the ground (skyfog.rs), for track.wgsl and taa.wgsl.
-// The tokens are replaced per shader: SKF0..SKF7 the rows of skyfog::rows.
+// The tokens are replaced per shader: SKF0..SKF12 the rows of skyfog::rows.
 
 /// The height a ray has in a layer that is whole up to `top - deep` and gone
 /// at `top`: its integral from far below up to `y`.
@@ -32,8 +32,12 @@ fn game_fog(e: vec3<f32>, d: vec3<f32>, dist: f32, hazy: f32, sky: bool) -> vec4
         od += SKF0.x * (hazy - far) * fog_layer(e.y + d.y * far, e.y + d.y * hazy, SKF0.z, max(SKF0.w, 1.0));
     }
     let t = exp(-od);
-    // the open sky's light on something facing the eye, once scattered
-    let s = max((SKF2.rgb * 0.886227 + (SKF3.rgb * d.y - SKF4.rgb * d.z + SKF5.rgb * d.x) * 1.0233) / 3.14159265, vec3<f32>(0.0));
+    // the open sky's light, once scattered: what falls on a surface facing
+    // along the ray, up and down exchanged (the game asks its harmonics, which
+    // have x and z the other way round, for the way back to the eye)
+    let s = max(SKF2.rgb * 0.886227 + (SKF3.rgb * d.y + SKF4.rgb * d.z - SKF5.rgb * d.x) * 1.0233
+              - SKF8.rgb * (d.x * d.y) - SKF9.rgb * (d.y * d.z) + SKF10.rgb * (3.0 * d.z * d.z - 1.0)
+              + SKF11.rgb * (d.z * d.x) + SKF12.rgb * (d.x * d.x - d.y * d.y), vec3<f32>(0.0)) / 3.14159265;
     let c = dot(d, vec3<f32>(SKF3.w, SKF4.w, SKF5.w));
     let ph = 0.99 * 0.0795775 * (0.48 * pow(1.01 + 0.13333 * c, -1.5) + 0.2 * pow(1.01 + 0.2 * c, -1.5));
     let l = mix(vec3<f32>(dot(s, vec3<f32>(0.2126, 0.7152, 0.0722))), s, 0.9) * (ph * SKF2.w);

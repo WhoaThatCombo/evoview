@@ -48,7 +48,7 @@ struct U {
     snofs: vec4<f32>,
     // the game's air (skyfog.rs rows; air_on.x 1 = there is some: it lies in
     // the scene already, skyfog.rs AirPass)
-    air: array<vec4<f32>, 8>,
+    air: array<vec4<f32>, 13>,
     air_on: vec4<f32>,
 };
 

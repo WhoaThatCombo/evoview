@@ -70,7 +70,7 @@ pub fn near_curve(path: &str) -> Near {
     Near::Curve(if p.contains("eifel") { 2 } else if p.contains("elevation_1.") { 1 } else { 0 })
 }
 
-pub const ROWS: usize = 8;
+pub const ROWS: usize = 13;
 
 /// How deep the two layers are, in metres.
 const HAZE_DEEP: f32 = 300.0;
@@ -115,15 +115,17 @@ pub fn set_in_resolve(on: bool) {
 /// The shader's rows: haze (per metre, start, top, depth), fog (per metre,
 /// top, where the open air begins, the trace per metre), then the sky's harmonics as they light
 /// it, the sun's light the open air scatters + its haze, that air's own
-/// scattering + `gain`: what the picture is exposed by, in all light here.
-/// `sh` as skyamb::rows has them, `sun` toward the light, `shade` 0..1 how
+/// scattering + `gain`: what the picture is exposed by, in all light here;
+/// last the harmonics' second order as light on a surface.
+/// `sh` as skyamb::rows has them, `quad` as skyamb::quad, `sun` toward the light, `shade` 0..1 how
 /// much of the sun the clouds let through here, `fog` the weather's.
-pub fn rows(place: &Place, eye: Vec3, sh: &[[f32; 4]; 4], sun: Vec3, air: &crate::skyamb::Air, shade: f32, fog: f32, gain: f32) -> [[f32; 4]; ROWS] {
+pub fn rows(place: &Place, eye: Vec3, sh: &[[f32; 4]; 4], quad: &[Vec3; 5], sun: Vec3, air: &crate::skyamb::Air, shade: f32, fog: f32, gain: f32) -> [[f32; 4]; ROWS] {
     let k = crate::envc::f32_or("EVOVIEW_FOG_K", 1.0) * 0.01;
     let zenith = sun.y.clamp(-1.0, 1.0).acos().to_degrees();
     let y = |h: f32, follows: bool| if follows { eye.y + h } else { h };
     let l = gain / crate::skyamb::SKY_INTENSITY;
     let c = |i: usize, w: f32| [sh[i][0] * l, sh[i][1] * l, sh[i][2] * l, w];
+    let q = |i: usize| (quad[i] * (gain * [1.092548, 1.092548, 0.315392, 1.092548, 0.546274][i])).extend(0.0).to_array();
     let near = place.near.map_or(0.005, |c| c.at(zenith));
     let s = crate::skyamb::light_at(sun, 290.0, air) * (air.sun_share * gain / (4.0 * std::f32::consts::PI));
     [
@@ -135,13 +137,18 @@ pub fn rows(place: &Place, eye: Vec3, sh: &[[f32; 4]; 4], sun: Vec3, air: &crate
         c(3, sun.z),
         [s.x, s.y, s.z, air.haze],
         [air.ray.x, air.ray.y, air.ray.z, gain],
+        q(0),
+        q(1),
+        q(2),
+        q(3),
+        q(4),
     ]
 }
 
 /// skyfog.wgsl with a shader's array for the rows, which begin at `first`.
 pub fn wgsl(rows: &str, first: usize) -> String {
     let mut s = include_str!("skyfog.wgsl").to_string();
-    for i in 0..ROWS {
+    for i in (0..ROWS).rev() {
         s = s.replace(&format!("SKF{i}"), &format!("{rows}[{}]", first + i));
     }
     s
@@ -154,7 +161,7 @@ struct U {
     eye: vec4<f32>,
     // 1 / the scene's size
     px: vec4<f32>,
-    air: array<vec4<f32>, 8>,
+    air: array<vec4<f32>, 13>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var t_depth: DEPTH_TEXTURE;
@@ -341,7 +348,7 @@ mod tests {
     fn rows_follow_the_place() {
         let sh = [[1.75, 1.75, 1.75, 0.0]; 4];
         let place = Place { fog_follows: true, haze_y: -100.0, ..Default::default() };
-        let r = rows(&place, Vec3::new(0.0, 120.0, 0.0), &sh, Vec3::Y, &crate::skyamb::Air::CLEAR, 1.0, 0.1, 1.0);
+        let r = rows(&place, Vec3::new(0.0, 120.0, 0.0), &sh, &[Vec3::ZERO; 5], Vec3::Y, &crate::skyamb::Air::CLEAR, 1.0, 0.1, 1.0);
         assert!((r[0][0] - 0.001).abs() < 1e-7 && r[0][2] == 200.0 && r[1][1] == 170.0 && r[2][3] == 40.0);
         assert!((r[1][0] - 0.001).abs() < 1e-7 && (r[1][3] - 0.00005).abs() < 1e-8);
         assert_eq!(near_curve("x\\omni_haze_density_by_sun_elevation_1.curve").at(120.0), 0.025);

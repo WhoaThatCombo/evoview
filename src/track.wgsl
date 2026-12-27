@@ -111,7 +111,7 @@ struct Frame {
     // air, w how much blurrier than its roughness the road mirrors; 4 x the
     // twilight's own glow, y the stars, z how strong the air's light is
     // drawn, w the wind (2 w its gusts); 5.. skyfog.rs rows
-    wx: array<vec4<f32>, 13>,
+    wx: array<vec4<f32>, 18>,
 };
 
 // a local reflection probe (boxprobe.rs Gpu)

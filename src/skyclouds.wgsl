@@ -192,7 +192,7 @@ fn cs_map(@builtin(global_invocation_id) id: vec3<u32>) {
 @group(0) @binding(10) var t_a: texture_2d<f32>;
 @group(0) @binding(11) var t_b: texture_2d<f32>;
 @group(0) @binding(12) var t_clear: texture_2d<f32>;
-@group(0) @binding(13) var<storage, read_write> out_sh: array<vec4<f32>, 4>;
+@group(0) @binding(13) var<storage, read_write> out_sh: array<vec4<f32>, 9>;
 
 fn sat(x: f32) -> f32 {
     return clamp(x, 0.0, 1.0);
@@ -404,13 +404,13 @@ fn round_uv(d: vec3<f32>) -> vec2<f32> {
 
 /// What the clouds add to the harmonics of the clear sky (t_clear, the sky
 /// panorama: rgb light, a what the air lets through): hidden sky away, cloud
-/// instead. Coefficients 1, y, z, x.
+/// instead. Coefficients 1, y, z, x, xy, yz, 3z2-1, zx, x2-y2.
 @compute @workgroup_size(1, 1, 1)
 fn cs_light() {
     let size = vec2<f32>(textureDimensions(t_clear));
     let ny = 24;
     let na = 64;
-    var s: array<vec3<f32>, 4>;
+    var s: array<vec3<f32>, 9>;
     for (var i = 0; i < ny; i = i + 1) {
         let y = (f32(i) + 0.5) / f32(ny);
         let r = sqrt(1.0 - y * y);
@@ -425,9 +425,14 @@ fn cs_light() {
             s[1] += e * (0.488603 * d.y);
             s[2] += e * (0.488603 * d.z);
             s[3] += e * (0.488603 * d.x);
+            s[4] += e * (1.092548 * d.x * d.y);
+            s[5] += e * (1.092548 * d.y * d.z);
+            s[6] += e * (0.315392 * (3.0 * d.z * d.z - 1.0));
+            s[7] += e * (1.092548 * d.z * d.x);
+            s[8] += e * (0.546274 * (d.x * d.x - d.y * d.y));
         }
     }
-    for (var k = 0; k < 4; k = k + 1) {
+    for (var k = 0; k < 9; k = k + 1) {
         out_sh[k] = vec4<f32>(s[k], 1.0);
     }
     // and how much sun gets through to the 2 km round the camera (t_b)
