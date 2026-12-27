@@ -172,6 +172,13 @@ pub fn chosen() -> Option<Weather> {
     w
 }
 
+/// The rain a session opens with: the chosen weather's; without one
+/// EVOVIEW_RAIN's. (One place, for the drops, the tyres and the setup.)
+pub fn rain_at_start() -> f32 {
+    let env = || crate::envc::var("EVOVIEW_RAIN").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
+    chosen().map(|w| w.preset().rain).or_else(env).unwrap_or(0.0).clamp(0.0, 1.0)
+}
+
 /// Choose a weather (None: it goes by the rain alone).
 pub fn set(w: Option<Weather>) {
     *CHOSEN.write().unwrap() = Some(w);
