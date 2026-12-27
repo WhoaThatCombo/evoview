@@ -1596,6 +1596,9 @@ pub struct TrackMatUniform {
     /// x BaseColorIntensity, y BaseColorStrength, z Strength (its light),
     /// w the UV channel, + 8 where it is tiled
     pub room_mix: [f32; 4],
+    /// xyz Red_, Green_ and Blue_AmbientOcclusion (times their map's mean),
+    /// w 0 = no Uber shader, 1 = laid by weight, 2 = Splatmap_MultiplyAmbientOcclusion
+    pub layer_ao: [f32; 4],
 }
 
 /// Where a layer's picture lies (Uber shaders, lift 039143a0): UVscale, then
@@ -3848,13 +3851,14 @@ impl TrackRender {
             // AO map. Uber / UberBiplanar (lift 034e5ce0): Base_AmbientOcclusion
             // x Base_AmbientOcclusionMap.r under Base_HasAmbientOcclusionMap -
             // their top-level AmbientOcclusionMap is not read (the scene's
-            // ambientOcclusionMapIndex is the SSAO buffer). Subsurface (lift
+            // ambientOcclusionMapIndex is the SSAO buffer). StaticRoad and
+            // Fence are the same family. Subsurface (lift
             // 0414eeb0): AmbientOcclusion x sat(AmbientOcclusionMap.r) under
-            // HasAmbientOcclusionMap. Fence / Grass taken to be the same
+            // HasAmbientOcclusionMap. Grass taken to be the same
             // (strict TR63). Applied like the car Uber's AO: ambient only.
             let shader_lc = m.shader.as_deref().unwrap_or("").to_lowercase();
             let pv = |k: &str, d: f32| m.params.get(k).copied().unwrap_or(d);
-            let (ao_slot, ao_mode, ao_k) = if shader_lc.starts_with("uber") {
+            let (ao_slot, ao_mode, ao_k) = if shader_lc.starts_with("uber") || (shader_lc == "staticroad" || shader_lc == "fence") && pv("ac1", 0.0) < 0.5 {
                 (if pv("Base_HasAmbientOcclusionMap", 0.0) > 0.5 { m.slot(&["Base_AmbientOcclusionMap"]) } else { None },
                  1.0, pv("Base_AmbientOcclusion", 1.0).max(0.0))
             } else if matches!(shader_lc.as_str(), "subsurface" | "fence" | "grass") {
@@ -3930,6 +3934,19 @@ impl TrackRender {
             let ao_mode = if ao_mode == 1.0 && m.param(&["Base_CustomPbrUV"], 0.0) > 0.5
                 && (m.param(&["Base_UVchannelPbr"], 0.0) - 1.0).abs() < 0.5 { 3.0 } else { ao_mode };
             u.ao = [ao_k, if ao_view.is_some() { ao_mode } else { 0.0 }, u.ao[2], u.ao[3]];
+            if (uber_family(&shader_lc) || shader_lc == "fence") && !slots.dt && (u.extra[3] as u32 & 128) == 0 && pv("ac1", 0.0) < 0.5 {
+                u.ao[0] = pv("Base_AmbientOcclusion", 1.0).max(0.0);
+                u.layer_ao = [1.0, 1.0, 1.0, 1.0 + pv("Splatmap_MultiplyAmbientOcclusion", 0.0).round()];
+                for (k, l) in ["Red", "Green", "Blue"].iter().enumerate() {
+                    if pv(&format!("{l}_Enable"), 0.0) < 0.5 {
+                        continue;
+                    }
+                    let map = m.slot(&[&format!("{l}_AmbientOcclusionMap")]).filter(|_| pv(&format!("{l}_HasAmbientOcclusionMap"), 0.0) > 0.5);
+                    // ⚠ The map's mean, as with the layer's roughness
+                    let mean = map.and_then(|i| *rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i)));
+                    u.layer_ao[k] = pv(&format!("{l}_AmbientOcclusion"), 1.0).max(0.0) * mean.unwrap_or(1.0);
+                }
+            }
             // textures; a missing map clears its flag so the shader never
             // samples a placeholder as if it were data
             #[allow(clippy::type_complexity)]

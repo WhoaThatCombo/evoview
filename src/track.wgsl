@@ -212,6 +212,8 @@ struct TrackMat {
     // the room behind a window (track.rs room, room_mix)
     room: vec4<f32>,
     room_mix: vec4<f32>,
+    // the layers' occlusion (track.rs layer_ao)
+    layer_ao: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -2069,13 +2071,13 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         s.room = c * mat.room_mix.z;
     }
 
-    // ---- metalness: the map replaces the constant, the layers by weight ----
-    if (mat.maps.x > 0.5) {
     if (mode < 0.5 && !ac1_toned()) {
         s.albedo = min(s.albedo, vec3<f32>(1.0));
         s.base_col = min(s.base_col, vec3<f32>(1.0));
     }
 
+    // ---- metalness: the map replaces the constant, the layers by weight ----
+    if (mat.maps.x > 0.5) {
         s.metal = clamp(textureSample(t_metal, s_wrap, select(buv, uv_for(1.0, in), mat.maps.y > 0.5)).r, 0.0, 1.0);
     }
     if (mode > 0.5 && mode < 8.5) {
@@ -2102,6 +2104,24 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         let own_uv = mat.ao.y > 2.5;
         let a = clamp(textureSample(t_ao, s_wrap, select(buv, uv_for(1.0, in), own_uv)).r, 0.0, 1.0);
         s.ao = select(clamp(a * mat.ao.x, 0.0, 1.0), clamp(1.0 + (a - 1.0) * mat.ao.x, 0.0, 1.0), mat.ao.y < 1.5 || own_uv);
+        if (mat.layer_ao.w > 0.5) {
+            s.ao = a * mat.ao.x;
+        }
+    } else if (mat.layer_ao.w > 0.5) {
+        s.ao = mat.ao.x;
+    }
+    // (the Uber family's, lift 03935340: map x strength, or that alone; each
+    // layer's by its weight, or all of them one after the other)
+    if (mat.layer_ao.w > 0.5) {
+        if (mode > 0.5 && mat.layer_ao.w > 1.5) {
+            let k = vec3<f32>(1.0) + (mat.layer_ao.xyz - vec3<f32>(1.0)) * layer_w.xyz;
+            s.ao = s.ao * k.x * k.y * k.z;
+        } else if (mode > 0.5) {
+            s.ao = s.ao * layer_w.w + dot(mat.layer_ao.xyz, layer_w.xyz);
+        }
+        if (mat.vao.x < 0.5) {
+            s.ao = clamp(s.ao, 0.0, 1.0);
+        }
     }
     // ---- vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset) ----
     if (mat.vao.x > 0.5) {

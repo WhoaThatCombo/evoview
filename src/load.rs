@@ -3077,7 +3077,7 @@ fn material_texture_keys(vfs: &mut Vfs, paths: &[String]) -> Vec<String> {
                     let beside = |s: &str| m.slots.get(s).is_some_and(|r| !nothing(r));
                     if drawn_slot(slot, track) && !switched_off(&m.params, slot) && !passed_over(slot, track, m.shader.as_deref(), beside) {
                         vfs.drawn.insert(found.clone());
-                    } else if track && slot.ends_with("_RoughnessMap") {
+                    } else if track && (slot.ends_with("_RoughnessMap") || slot.ends_with("_AmbientOcclusionMap") && !switched_off(&m.params, slot)) {
                         vfs.meant.insert(found.clone());
                     }
                 }
