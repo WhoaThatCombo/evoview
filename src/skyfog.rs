@@ -28,13 +28,15 @@ pub struct Place {
     /// how far the track is drawn: the open air between begins at 1/86 of it
     /// (its first of 32 slices, each 1.149 times as far as the last)
     pub far: f32,
+    /// how much of it stands before the open sky, in metres
+    pub sky: f32,
     /// the trace near the camera, by the sun's angle; None = the game's 0.005
     pub near: Option<Near>,
 }
 
 impl Default for Place {
     fn default() -> Self {
-        Place { haze: 0.1, start: 400.0, haze_y: 0.0, haze_follows: false, fog_y: 0.0, fog_follows: false, far: 15000.0, near: None }
+        Place { haze: 0.1, start: 400.0, haze_y: 0.0, haze_follows: false, fog_y: 0.0, fog_follows: false, far: 15000.0, sky: 15000.0, near: None }
     }
 }
 
@@ -79,15 +81,15 @@ fn sky_scale(zenith: f32) -> f32 {
     crate::sky::Curve(&[(0.0, 100.0), (50.0, 35.0), (97.0, 10.0), (160.0, 10.0)]).at(zenith).min(40.0)
 }
 
-static LAST: std::sync::Mutex<Option<[[f32; 4]; ROWS]>> = std::sync::Mutex::new(None);
+static LAST: std::sync::Mutex<Option<([[f32; 4]; ROWS], f32)>> = std::sync::Mutex::new(None);
 
 /// The resolve pass (taa.rs) lays this frame's air over the picture, cars
-/// and all: its rows, None when each shader has to see to it itself.
-pub fn resolve() -> Option<[[f32; 4]; ROWS]> {
+/// and all: its rows and `Place::sky`, None when each shader has to see to it itself.
+pub fn resolve() -> Option<([[f32; 4]; ROWS], f32)> {
     *LAST.lock().unwrap()
 }
 
-pub fn set_resolve(r: Option<[[f32; 4]; ROWS]>) {
+pub fn set_resolve(r: Option<([[f32; 4]; ROWS], f32)>) {
     *LAST.lock().unwrap() = r;
 }
 

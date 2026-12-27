@@ -46,7 +46,8 @@ struct U {
     lvp_mid: mat4x4<f32>,
     sbias: vec4<f32>,
     snofs: vec4<f32>,
-    // the game's air (skyfog.rs rows; air_on.x 1 = there is some)
+    // the game's air (skyfog.rs rows; air_on.x 1 = there is some, y how
+    // much of it before the open sky)
     air: array<vec4<f32>, 8>,
     air_on: vec4<f32>,
 };
@@ -414,7 +415,7 @@ fn vol_fog(q: vec2<i32>, wp: vec3<f32>, sky: bool) -> vec4<f32> {
     if (u.air_on.x > 0.5) {
         let v = wp - u.eye.xyz;
         let l = length(v);
-        return game_fog(u.eye.xyz, v / max(l, 1e-4), select(l, 15000.0, sky), sky);
+        return game_fog(u.eye.xyz, v / max(l, 1e-4), select(l, u.air_on.y, sky), sky);
     }
     if (u.sun_col.w < 0.5 || u.fog.x <= 0.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);

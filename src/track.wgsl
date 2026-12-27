@@ -107,8 +107,8 @@ struct Frame {
     boxes: array<vec4<f32>, 3>,
     // the weather's air (track.rs FrameUniform.wx): 0 rgb what it scatters,
     // w its haze; 1 x the share of the sun it scatters, y 1 = the game's
-    // clouds and air, z the sun's disc, w 1 = this view lays the near air
-    // over things itself; 2 rgb the light here; 3 rgb the light above the
+    // clouds and air, z the sun's disc, w > 0 = this view lays the near air
+    // over things itself, and that many metres of it over the sky; 2 rgb the light here; 3 rgb the light above the
     // air, w how much blurrier than its roughness the road mirrors; 4 x the
     // twilight's own glow, y the stars, z how strong the air's light is
     // drawn, w the wind (2 w its gusts); 5.. skyfog.rs rows
@@ -3314,8 +3314,7 @@ fn game_sky(d: vec3<f32>) -> vec3<f32> {
         c = mix(c, cl.rgb * frame.atm2.y + 0.15 * k * s.a * s.rgb, cl.a);
     }
     if (frame.wx[1].w > 0.5) {
-        // (an AC1 track ends in a flat horizon, no hills: a clear one)
-        let f = game_fog(frame.eye.xyz, d, select(15000.0, 3000.0, AC1_TRACK), true);
+        let f = game_fog(frame.eye.xyz, d, frame.wx[1].w, true);
         c = c * f.a + f.rgb;
     }
     return c * (1.0 - clamp(-d.y * 5.0, 0.0, 1.0));

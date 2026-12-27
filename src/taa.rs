@@ -613,8 +613,8 @@ impl Taa {
             }, 450.0],
             amb: self.vol.map_or([0.0; 4], |v| [v.amb[0], v.amb[1], v.amb[2], if v.far { 1.0 } else { 0.0 }]),
             wheels: self.wheels,
-            air: crate::skyfog::resolve().unwrap_or_default(),
-            air_on: [crate::skyfog::resolve().is_some() as u32 as f32, 0.0, 0.0, 0.0],
+            air: crate::skyfog::resolve().unwrap_or_default().0,
+            air_on: crate::skyfog::resolve().map_or([0.0; 4], |r| [1.0, r.1, 0.0, 0.0]),
             ao: [crate::envc::var("EVOVIEW_AO_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5f32), self.ao_strength, (self.frame % 64) as f32, if self.ao_strength > 0.0 { 1.0 } else { 0.0 }],
         };
         queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));
