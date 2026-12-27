@@ -38,7 +38,8 @@ pub fn load(vfs: &mut crate::load::Vfs) -> Option<Decals> {
     let norm = |p: &str| p.to_lowercase().replace('\\', "/");
     let keys = vfs.own_keys("scene");
     // (path, decal) in the scenes' order; containers only where one is placed
-    let mut placed: std::collections::HashMap<String, Mat4> = Default::default();
+    // with its place and the scene that places it
+    let mut placed: std::collections::HashMap<String, (Mat4, String)> = Default::default();
     let mut found: Vec<(String, Mat4, Decal, String)> = Vec::new();
     for key in &keys {
         let d = vfs.read(key);
@@ -66,7 +67,7 @@ pub fn load(vfs: &mut crate::load::Vfs) -> Option<Decals> {
             });
             let Some((p, r, sc)) = xf else { return };
             if let Some(c) = cont {
-                placed.insert(norm(&c), crate::load::trs(p, r, sc));
+                placed.insert(norm(&c), (crate::load::trs(p, r, sc), norm(key)));
             }
             if let Some((tex, edge, lod_out, order)) = decal {
                 // (an edge factor of 0 fades all of it out, in the game too)
@@ -79,14 +80,10 @@ pub fn load(vfs: &mut crate::load::Vfs) -> Option<Decals> {
     let mut out = Decals::default();
     let mut paths: Vec<String> = Vec::new();
     for (key, m, mut d, tex) in found {
-        let at = if key.contains("/containers/") {
-            match placed.get(&key) {
-                Some(c) => *c,
-                None => continue,
-            }
-        } else {
-            Mat4::IDENTITY
-        };
+        if key.contains("/containers/") && !placed.contains_key(&key) {
+            continue;
+        }
+        let at = standing(&placed, &key);
         d.inv = (at * m).inverse();
         d.layer = paths.iter().position(|p| *p == tex).unwrap_or_else(|| {
             paths.push(tex);
@@ -120,6 +117,19 @@ pub fn load(vfs: &mut crate::load::Vfs) -> Option<Decals> {
     out.layers = done.into_inner().unwrap();
     println!("track env: {} decal(s), {} picture(s) at {size} px", out.list.len(), out.layers.len());
     Some(out)
+}
+
+/// Where a scene stands: in the one that places it, wherever that stands.
+/// ⚠ A scene outside containers/ can be placed too: spa.scene, 100 m up, so
+/// none of the tyre marks in Spa's pit lane was on the ground.
+fn standing(placed: &std::collections::HashMap<String, (Mat4, String)>, key: &str) -> Mat4 {
+    let (mut at, mut key) = (Mat4::IDENTITY, key);
+    for _ in 0..8 {
+        let Some((m, by)) = placed.get(key) else { break };
+        at = *m * at;
+        key = by;
+    }
+    at
 }
 
 /// A texture at size x size as BC3 with mips.
@@ -304,6 +314,17 @@ pub fn upload(d: Option<&Decals>, device: &wgpu::Device, queue: &wgpu::Queue) ->
 mod tests {
     use super::*;
     use glam::Vec3;
+
+    /// A container in a scene that is itself placed 100 m up.
+    #[test]
+    fn a_scene_stands_where_its_own_scene_stands() {
+        let up = Mat4::from_translation(Vec3::Y * 100.0);
+        let placed = [("t/spa.scene", (up, "t/root.scene")), ("t/containers/a.scene", (Mat4::from_translation(Vec3::X), "t/spa.scene"))]
+            .map(|(k, (m, by))| (k.to_string(), (m, by.to_string()))).into();
+        assert_eq!(standing(&placed, "t/containers/a.scene").w_axis.truncate(), Vec3::new(1.0, 100.0, 0.0));
+        assert_eq!(standing(&placed, "t/spa.scene").w_axis.truncate(), Vec3::Y * 100.0);
+        assert_eq!(standing(&placed, "t/root.scene"), Mat4::IDENTITY);
+    }
 
     /// Imola's tyre marks under the captured pit car: (u, v, depth) of a
     /// point as the game's shader had them.
