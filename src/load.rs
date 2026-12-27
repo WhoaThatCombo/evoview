@@ -1604,6 +1604,12 @@ fn read_material(d: &[u8], file: &str) -> Option<Mat> {
             m.params.insert(if f == 9 { "__a2c_scale" } else { "__a2c_cutoff" }.into(), *x);
             return;
         }
+        // f2 blendMode: 1 AlphaToCoverage, 4 AlphaTest - two prepasses, one
+        // dithers the cutout's edge, the other cuts it (track.rs)
+        if let (2, crate::proto::Val::Varint(n)) = (f, &v) {
+            m.params.insert("__blend".into(), *n as f32);
+            return;
+        }
         // f11: the cutout prepass's mip bias on the alpha read (Code_mipClamp;
         // the a2c prepass 0x03350b70 passes it as SampleBias's bias)
         if let (11, crate::proto::Val::F32(x)) = (f, &v) {
@@ -1761,10 +1767,13 @@ fn resolve_material(vfs: &mut Vfs, m: Mat, depth: u32) -> Mat {
             out.slots.insert(k.clone(), v.clone());
         }
     }
-    // a top-level field, not a variable: the child's own (absent = 0)
-    match m.params.get("__cull") {
-        Some(c) => { out.params.insert("__cull".into(), *c); }
-        None => { out.params.remove("__cull"); }
+    // top-level fields, not variables: the child's own (absent = 0; a
+    // child without an opacity scale has left its cutout to the parent)
+    let cut = m.params.contains_key("__a2c_scale");
+    for k in ["__cull", "__a2c_cutoff", "__a2c_mip"] {
+        if !m.params.contains_key(k) && (cut || k == "__cull") {
+            out.params.remove(k);
+        }
     }
     out.base = None;
     out

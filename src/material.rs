@@ -2072,7 +2072,8 @@ impl Materials {
             // stands in for that ramp at its 50% point.
             // (a scale without a cutoff: the file left out a zero)
             let sc = m.param(&["__a2c_scale"], 0.0);
-            let co = m.param(&["__a2c_cutoff"], if sc > 0.0 { 0.0 } else { -1.0 });
+            let hard = crate::envc::var("EVOVIEW_CUTOUT_DITHER").map_or(false, |v| v == "0");
+            let co = m.param(&["__a2c_cutoff"], if sc > 0.0 && !hard { 0.0 } else { -1.0 });
             let cutoff = if co >= 0.0 && sc > 0.0 {
                 (co + 0.5 / sc).clamp(0.02, 0.98)
             } else if a2c > 0.01 {
@@ -2205,7 +2206,7 @@ impl Materials {
                     // dithered coverage at that opacity scale (shader.wgsl
                     // cutout_drop; EVOVIEW_CUTOUT_DITHER=0 the old threshold)
                     if mode != Blend::Cutout { 0.0 }
-                    else if crate::envc::var("EVOVIEW_CUTOUT_DITHER").map_or(false, |v| v == "0") { 1.0 }
+                    else if hard { 1.0 }
                     else {
                         let s = if co >= 0.0 && sc > 0.0 { sc } else { 2.0 };
                         s.max(1.5).max(0.5 / cutoff.max(0.01)).max(0.5 / (1.0 - cutoff).max(0.01))

@@ -1621,7 +1621,8 @@ fn lod_dither(p: vec2<f32>, out: f32) -> bool {
 /// shifted Bayer, so a thin cable whose mips fade its alpha below the
 /// threshold stays as a sparse dither TAA turns into a faint line, not
 /// dashes. surf.w is the 50 % point, cutoff + 0.5 / scale (track.rs); ao.z
-/// the scale, 0 = the old hard threshold. True = drop the pixel.
+/// the scale, 0 = the old hard threshold, below 0 = the game's alpha test
+/// (prepass 03633c50: kept from half coverage up). True = drop the pixel.
 fn cutout_drop(p: vec2<f32>, alpha: f32) -> bool {
     if (mat.ao.z <= 0.0) {
         return alpha < mat.surf.w;
@@ -1773,20 +1774,21 @@ fn layer_occ(tex: texture_2d<f32>, k: i32, cfg: vec4<f32>, in: VsOut, ng: vec3<f
     return clamp(layer_sample(tex, cfg, in, ng, k).r * -o, 0.0, 1.0);
 }
 
-/// The game reads a cutout's alpha plainly (its prepass 03641410): between
-/// two mips, no anisotropy and no sharper for TAA, with the material's own
-/// bias (f11). A tuft of grass whose cards lie flat to the eye is a blur of
-/// its thin blades there, dithered: a small loose clump. Read as sharp as
-/// the colours the blades stood solid, twice the grass of the game.
+/// The game reads a cutout's alpha plainly (prepasses 03641410, 03633c50): between
+/// two mips, no anisotropy, at the material's own bias (f11) plus the
+/// frame's (globalMaterialMipBias: -1 under a temporal upscaler, -0.5
+/// without one; ours is taa.rs mip_bias). The dithering prepass has one more
+/// term, singleSampleAlphaContrast: 1 in the game (its default, and read
+/// back from two captured frames), which leaves the coverage as it is.
 fn cut_plain() -> bool {
-    return !AC1_TRACK && mat.surf.w > 0.0 && mat.flip.x < 0.5 && (mat.flags.z > 0.5 || mat.base_uv.w > 0.5);
+    return !AC1_TRACK && mat.ao.z != 0.0 && mat.surf.w > 0.0 && mat.flip.x < 0.5 && (mat.flags.z > 0.5 || mat.base_uv.w > 0.5);
 }
 
 fn cut_map(buv: vec2<f32>) -> f32 {
     if (mat.flags.z > 0.5) {
-        return textureSampleBias(t_opacity, s_cloud, buv, mat.ao.w).r;
+        return textureSampleBias(t_opacity, s_cloud, buv, frame.lod.x + mat.ao.w).r;
     }
-    return textureSampleBias(t_base, s_cloud, buv, mat.ao.w).a;
+    return textureSampleBias(t_base, s_cloud, buv, frame.lod.x + mat.ao.w).a;
 }
 
 /// DynamicTrack, the game's road shader (lift road/lift_036c4720): the

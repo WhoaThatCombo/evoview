@@ -1857,8 +1857,17 @@ impl TrackMatUniform {
         // blades of grass stood solid where the game's are a loose dither.
         let (a2s, a2c) = (p("__a2c_scale", 0.0), p("__a2c_cutoff", 0.0).max(0.0));
         let ac1_cut = p("ac1", 0.0) > 0.5;
+        // ⚠ Two kinds of cutout, by the file's blendMode (f2). 1,
+        // AlphaToCoverage: the dither below (trees, nets). 4, AlphaTest: a
+        // prepass of its own (03633c50, 036370a0) that keeps a pixel where
+        // the coverage is a half or more, no dither. That is the grass; as
+        // a dither it was a see-through smear.
+        let test = !ac1_cut && p("__blend", 0.0) == 4.0;
+        // EVOVIEW_CUTOUT_DITHER=0: the old hard threshold, at its old place
+        let dith = blend == Blend::Cutout && crate::envc::f32_or("EVOVIEW_CUTOUT_DITHER", 1.0) > 0.5;
         let cutoff = if blend != Blend::Cutout { 0.0 }
-            else if a2s > 0.0 { (a2c + 0.5 / a2s).clamp(0.05, if ac1_cut { 0.95 } else { 2.0 }) }
+            else if !dith && a2s > 0.0 && m.has(&["__a2c_cutoff"]) { (a2c + 0.5 / a2s).clamp(0.05, 0.95) }
+            else if dith && a2s > 0.0 { (a2c + 0.5 / a2s).clamp(0.05, if ac1_cut { 0.95 } else { 2.0 }) }
             else { p("a2cCutoff", 0.5).clamp(0.05, 0.95) };
         // The game does not threshold: its cutout prepass (0x03350b70) keeps a
         // pixel where sat(scale x (alpha - cutoff)) beats a temporally shifted
@@ -1867,10 +1876,8 @@ impl TrackMatUniform {
         // point above. Materials without the fields get the cars' 2.0, made
         // steep enough that alpha 0 stays at no coverage and 1 at full (a
         // leaf card thresholded at 0.05 would otherwise dither its whole
-        // empty rectangle at 40 %). EVOVIEW_CUTOUT_DITHER=0: the old hard
-        // threshold.
-        let dith = blend == Blend::Cutout && crate::envc::f32_or("EVOVIEW_CUTOUT_DITHER", 1.0) > 0.5;
-        let a2_scale = if !dith { 0.0 } else if a2s > 0.0 && !ac1_cut { a2s } else {
+        // empty rectangle at 40 %).
+        let a2_scale = if !dith { 0.0 } else if test { -1.0 } else if a2s > 0.0 && !ac1_cut { a2s } else {
             (if a2s > 0.0 { a2s } else { 2.0 }).max(0.5 / cutoff.max(0.01)).max(0.5 / (1.0 - cutoff).max(0.01))
         };
         // (signed, as the shaders take it: Spa's ivy has -1, bumps the other
@@ -2941,6 +2948,8 @@ impl CarpetSet {
         }
         let mut segs: Vec<Vec<CarpetSeg>> = vec![Vec::with_capacity(near.len()); nl];
         let mut square: Vec<(u32, &Tuft)> = Vec::new();
+        let kept = grass_density();
+        let density: Vec<f32> = self.levels.iter().map(|l| (l.density * kept).clamp(0.0, 1.0)).collect();
         let mut data = self.out_rows.lock().unwrap_or_else(|e| e.into_inner());
         data.resize_with(nl, Vec::new);
         data.iter_mut().for_each(Vec::clear);
@@ -2948,8 +2957,6 @@ impl CarpetSet {
         let r2 = radius * radius;
         for (dc, v) in near {
             // the densest level any tuft of this cell can draw at: the levels
-        let kept = grass_density();
-        let density: Vec<f32> = self.levels.iter().map(|l| (l.density * kept).clamp(0.0, 1.0)).collect();
             // from the cell's nearest corner out, and the one before for its
             // crossfade (cells are in hash order: stop past it)
             let lo = (dc - CARPET_CELL).max(0.0);
@@ -5719,6 +5726,21 @@ mod tests {
         // no colour variants: white, so the shader's pick changes nothing
         let (u, _) = TrackMatUniform::from_entry(&mat("Subsurface", &p[1..], &c), &s, false);
         assert_eq!(u.vars, [[1.0; 4]; 8]);
+    }
+
+    #[test]
+    fn cutouts_as_the_game_reads_them() {
+        let s = Slots { base: Some(0), ..Default::default() };
+        let u = |ps: &[(&str, f32)]| {
+            let (u, _) = TrackMatUniform::from_entry(&mat("Grass", ps, &[]), &s, false);
+            (u.ao[2], u.surf[3], u.surf[2])
+        };
+        // alpha test: cut where the coverage is a half; dithered otherwise
+        assert_eq!(u(&[("blendMode", 4.0), ("__blend", 4.0), ("__a2c_scale", 2.0)]), (-1.0, 0.25, 1.0));
+        assert_eq!(u(&[("blendMode", 2.0), ("__blend", 1.0), ("__a2c_scale", 2.0), ("__a2c_cutoff", 0.25)]), (2.0, 0.5, 1.0));
+        // a normal map read the other way round
+        assert_eq!(u(&[("NormalScale", -1.0)]).2, -1.0);
+        assert_eq!(["low", "", "high", "ultra", "1.25", "3"].map(preset_density), [0.15, 0.35, 0.75, 1.0, 0.75, 1.0]);
     }
 
     #[test]
