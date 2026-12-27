@@ -52,6 +52,7 @@ const LIGHT_GAIN: f32 = 1.2;
 const STUDIO_NIGHT_LAMPS: f32 = 5.0;
 const STUDIO_NIGHT_LEDS: f32 = 3.3;
 /// Interior backlights are seen from a metre away against near-black plastic.
+/// The studio's; a track takes the game's own strength.
 const INTERIOR_GAIN: f32 = 0.6;
 /// Brake disc glow: steel_glow intensity * brake_disc_emissive_mult (100)
 /// is in the game's absolute units; scaled to ours by eye (a 900 C disc
@@ -223,7 +224,12 @@ pub fn source(m: &MaterialEntry, fx: Option<&CarFx>) -> LightSrc {
             colors[i] = [1.0, 1.0, 1.0];
         }
     }
-    let e = m.color(&["Base_EmissiveColor", "EmissiveColor"], [1.0, 1.0, 1.0, 1.0]);
+    let mut e = m.color(&["Base_EmissiveColor", "EmissiveColor"], [1.0, 1.0, 1.0, 1.0]);
+    // the interior shader and the LEDs' (03b73db0): the map alone, unless the
+    // colour is asked to tint it - some dials name black beside their map
+    if matches!(class, Class::Interior | Class::Led) && m.slots.contains_key("Base_EmissiveMap") && m.param(&["Modulation_BaseEmissive"], 0.0) < 0.5 {
+        e = [1.0; 4];
+    }
     let k = m.param(&["Base_EmissiveIntensity", "EmissiveIntensity"], 1.0).max(0.0);
     let emissive = match class {
         // the glow mask is the whole story; intensity is the temperature's
@@ -520,9 +526,12 @@ pub fn led_values(fx: Option<&CarFx>, st: &FxState) -> [(f32, [f32; 3]); 26] {
             for l in sys.group(LED_ENGINE_OFF, 0) { set(l, true); }
         }
     }
-    if st.lights > 0 {
-        for l in sys.group(LED_MAIN_STAGE, (st.lights - 1) as usize) { set(l, true); }
-        for l in sys.group(LED_COCKPIT_STAGE, (st.lights - 1) as usize) { set(l, true); }
+    // (the switch's first stage is on with the ignition, as the lamps':
+    // the lit buttons of a race car's wheel)
+    if st.lights > 0 || ignition {
+        let stage = st.lights.max(1) as usize - 1;
+        for l in sys.group(LED_MAIN_STAGE, stage) { set(l, true); }
+        for l in sys.group(LED_COCKPIT_STAGE, stage) { set(l, true); }
     }
     // shift lights: on above their threshold
     for l in sys.group(LED_RPM, 0) {
@@ -608,6 +617,9 @@ pub fn outdoor_lamps(b: &mut [[f32; 4]; FX_VEC4], fx: Option<&CarFx>, zenith: f3
     };
     b[2][3] = of(fx.map(|f| &f.shading.light_mult), 0.2) / k.max(1e-4);
     b[3][3] = of(fx.map(|f| &f.shading.led_mult), 0.3) / k.max(1e-4);
+    // the dash and its buttons: vehicleInteriorEmissiveMultiplier, 1 by day
+    // (the sun 2 degrees up too), 0.3 with it 18 and 24 degrees down
+    b[1][2] *= of(None, 0.3) / (INTERIOR_GAIN * k.max(1e-4));
 }
 
 /// The glows a car's graphics script asks for (carfx.rs), into the LED colour
