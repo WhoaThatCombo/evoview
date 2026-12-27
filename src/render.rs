@@ -7050,13 +7050,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 let inside = follow != crate::camera::Follow::Free && !watching
                                     && car_cams.get(cam_sel).map_or(false, |c| c.mode == 1 || c.mode == 4);
                                 let all = crate::envc::var("EVOVIEW_MIRROR_SEEN").map_or(false, |v| v == "0");
-                                // the chase, TV and free cameras: dark mirrors
+                                // the chase and TV cameras, and a free one that is
+                                // not in the driver's seat: no picture in the mirrors
                                 // (EVOVIEW_MIRROR_SEEN=1: as from inside)
-                                let outside = (follow == crate::camera::Follow::Free || watching || car_cams.get(cam_sel).map_or(true, |c| c.drivable && c.mode == 2))
+                                let outside = (watching || if follow == crate::camera::Follow::Free { !mr.in_cabin(body, eye) }
+                                        else { car_cams.get(cam_sel).map_or(true, |c| c.drivable && c.mode == 2) })
                                     && crate::envc::var_os("EVOVIEW_MIRROR_SEEN").is_none();
-                                if outside {
-                                    mr.darken(&queue);
-                                }
+                                mr.set_outside(outside);
                                 let seen = |mr: &crate::mirrors::Mirrors, i: usize| all || mr.seen(i, body, vp_draw, eye);
                                 // ⚠ the centre mirror's outside cadence counts its
                                 // OWN turns: on the global frame tick, with 2 or 4

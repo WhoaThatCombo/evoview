@@ -17,7 +17,8 @@
 //! EVOVIEW_MIRROR_SS (1.5; 2 is cleaner for +0.6 ms at 3440x1440), drawn at mip bias 0 (track.rs
 //! update_mirror), and mipped after every redraw so the glass reads it
 //! trilinearly: the extra samples average down instead of aliasing. A
-//! mirror whose glass is off screen (chase cameras) is not drawn at all.
+//! mirror whose glass is off screen is not drawn at all, nor is any while the
+//! car is seen from outside (`set_outside`).
 //! EVOVIEW_MIRROR_RES=<px> pins the old fixed height (no fitting).
 
 use glam::{Mat4, Vec2, Vec3};
@@ -30,7 +31,7 @@ use crate::render::GpuMesh;
 struct Params {
     /// uv min (xy), 1 / uv range (zw)
     uv: [f32; 4],
-    /// flip u, flip v, brightness, the light of a dark glass
+    /// flip u, flip v, brightness
     flags: [f32; 4],
 }
 
@@ -79,6 +80,10 @@ pub struct Mirrors {
     bone_bg: wgpu::BindGroup,
     /// this frame's skinning matrices (what the car shader gets)
     pose: Vec<Mat4>,
+    /// mesh space: the driver's eye
+    eye: Vec3,
+    /// seen from outside: no picture (`set_outside`)
+    off: bool,
     next: usize,
     samples: u32,
 }
@@ -381,7 +386,7 @@ impl Mirrors {
             list, pipe, tex_bgl, samp, mip_pipe, mip_bgl, format,
             fixed: crate::envc::var("EVOVIEW_MIRROR_RES").ok().and_then(|v| v.parse().ok()),
             ss: crate::envc::var("EVOVIEW_MIRROR_SS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5f32).clamp(0.5, 4.0),
-            cam, cam_bg, bone_bg, pose: Vec::new(), next: 0, samples,
+            cam, cam_bg, bone_bg, pose: Vec::new(), eye, off: false, next: 0, samples,
         })
     }
 
@@ -392,9 +397,23 @@ impl Mirrors {
         self.pose.extend(pose.iter().map(Mat4::from_cols_array));
     }
 
+    /// Seen from outside the car the game's mirrors show no picture: their
+    /// glass is then any other part of the car, in its own material
+    /// (mirror.material, a rough dark metal), lit as the rest is. A rear-view
+    /// camera's screen keeps its picture.
+    pub fn set_outside(&mut self, off: bool) {
+        self.off = off;
+    }
+
+    /// Whether a camera is where the driver sits (within a metre of his
+    /// eyes): a free camera put there sees the mirrors work.
+    pub fn in_cabin(&self, body: Mat4, eye: Vec3) -> bool {
+        body.transform_point3(self.eye).distance(eye) < 1.0
+    }
+
     /// Whether this car batch is mirror glass (drawn by `draw_glass` instead).
     pub fn is_glass(&self, mesh: usize, start: u32) -> bool {
-        self.list.iter().any(|m| m.glass.iter().any(|g| g.0 == mesh && g.1 == start))
+        self.list.iter().any(|m| (!self.off || m.def.camera) && m.glass.iter().any(|g| g.0 == mesh && g.1 == start))
     }
 
     /// The mirror to redraw this frame, one in turn: they share one camera
@@ -535,21 +554,12 @@ impl Mirrors {
     }
 
     /// Every mirror's glass with what it sees; the main camera's view_proj.
-    /// Seen from outside the car the game's mirrors show nothing, a dark
-    /// glass (and are not drawn; a rear-view camera's screen stays). `view`
-    /// brings each back when it draws it again.
-    pub fn darken(&self, queue: &wgpu::Queue) {
-        for (_, m) in self.list.iter().enumerate().filter(|(i, _)| self.camera() != Some(*i)) {
-            queue.write_buffer(&m.params, 0, bytemuck::bytes_of(&Params { uv: m.uv, flags: [0.0, 0.0, 0.0, 0.02] }));
-        }
-    }
-
     pub fn draw_glass<'a>(&'a self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'a>, meshes: &'a [GpuMesh], vp: Mat4) {
         queue.write_buffer(&self.cam, 0, bytemuck::bytes_of(&vp.to_cols_array_2d()));
         pass.set_pipeline(&self.pipe);
         pass.set_bind_group(0, &self.cam_bg, &[]);
         pass.set_bind_group(2, &self.bone_bg, &[]);
-        for m in &self.list {
+        for m in self.list.iter().filter(|m| !self.off || m.def.camera) {
             pass.set_bind_group(1, &m.bg, &[]);
             for &(gi, start, count) in &m.glass {
                 let g = &meshes[gi];

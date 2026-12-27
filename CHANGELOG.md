@@ -27,9 +27,14 @@ millimetres; the rules come from the game's shaders and files.
   shows the lamp behind it.
 - In the rain the paint keeps its own gloss and takes drops; it was all chrome.
 - The shadow under a car lies on the road and is as dark as the game's.
-- Mirrors seen from outside are dark glass, as in the game. That saves the time to draw them.
-- For comparisons: `EVOVIEW_HOLD=1` keeps the car where `EVOVIEW_START` puts it, `EVOVIEW_CAM_LIST=1`
-  prints where its cameras are, `EVOVIEW_MIRROR_SEEN=1` keeps the mirrors alive from outside.
+- Mirrors seen from outside show no picture, as in the game: their glass is a dark metal, lit like the
+  rest of the car. That saves the time to draw them. A free camera in the driver's seat sees them work.
+- Grilles, displays and mirror glass without a shade map take the shade their material names.
+- For comparisons: `EVOVIEW_HOLD` keeps the car where `EVOVIEW_START` puts it (1: handbrake, 2: foot
+  brake with its lamps on, 0: no brake), `EVOVIEW_CAM_LIST=1` prints where its cameras are,
+  `EVOVIEW_MIRROR_SEEN=1` keeps the mirrors alive from outside. The reflection cube:
+  `EVOVIEW_PROBE_BOX=0` looks into it without the box round the car, `EVOVIEW_PROBE_Y` is its height over
+  the car's origin (1.0 m), `EVOVIEW_PROBE_FAR` how far it sees (60 m).
 
 ### Track editor: the game's own things
 

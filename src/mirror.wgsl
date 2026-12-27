@@ -68,6 +68,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (mp.flags.y > 0.5) {
         uv.y = 1.0 - uv.y;
     }
-    let c = textureSample(t_mirror, s_mirror, uv).rgb * mp.flags.z + mp.flags.w;
+    let c = textureSample(t_mirror, s_mirror, uv).rgb * mp.flags.z;
     return vec4<f32>(c, 1.0);
 }
