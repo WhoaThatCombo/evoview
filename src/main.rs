@@ -176,6 +176,7 @@ mod sctm_xcheck;
 mod tyretherm_xcheck;
 #[cfg(test)]
 mod brakexc;
+mod cabin;
 #[cfg(test)]
 mod tcxc;
 mod tyretherm;

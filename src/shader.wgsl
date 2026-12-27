@@ -78,6 +78,9 @@ struct Camera {
     probe_box: array<vec4<f32>, 4>,
     // the open sky's harmonics x 1.75 (track.rs sky_rows), all 0 = unknown
     sky_sh: array<vec4<f32>, 4>,
+    // how much of the outside the driver sees (cabin.rs): 8 x 8 octahedral,
+    // for reflections, then for diffuse light; probe_box[1].w 1 = there
+    cabin: array<vec4<f32>, 32>,
 };
 
 /// Toward the sun (or the moon at night).
@@ -475,6 +478,39 @@ fn sky_diffuse(n: vec3<f32>) -> vec3<f32> {
     let k = 1.0 / (1.75 * PI);
     return max(camera.sky_sh[0].rgb * 0.886227 + (camera.sky_sh[1].rgb * -n.y + camera.sky_sh[2].rgb * n.z
                + camera.sky_sh[3].rgb * -n.x) * 1.0233, vec3<f32>(0.0)) * k;
+}
+
+/// The open share of what lies along `d` for a point in the car (cabin.rs):
+/// `t` 0 for reflections, 64 for diffuse light.
+fn cabin_open(d: vec3<f32>, t: i32) -> f32 {
+    let b = camera.probe_box;
+    if (b[1].w < 0.5) {
+        return 1.0;
+    }
+    // in the car's axes, up in the middle
+    let q = vec3<f32>(dot(d, normalize(b[0].xyz)), dot(d, normalize(b[1].xyz)), dot(d, normalize(b[2].xyz)));
+    let o = q.xz / (abs(q.x) + abs(q.y) + abs(q.z));
+    var p = o;
+    if (q.y < 0.0) {
+        p = (1.0 - abs(o.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), o >= vec2<f32>(0.0));
+    }
+    let g = clamp((p * 0.5 + 0.5) * 8.0 - 0.5, vec2<f32>(0.0), vec2<f32>(6.999));
+    let i = vec2<i32>(g);
+    let f = g - vec2<f32>(i);
+    var v = vec4<f32>(0.0);
+    for (var k = 0; k < 4; k = k + 1) {
+        let c = t + (i.y + (k >> 1u)) * 8 + i.x + (k & 1);
+        v[k] = camera.cabin[c >> 2u][c & 3];
+    }
+    return mix(mix(v.x, v.y, f.x), mix(v.z, v.w, f.x), f.y);
+}
+
+/// What a point in the cabin sees along `d`: the cube round the driver, with
+/// the car's own dark roof and doors in it (03b52e10: 0.6), and the open
+/// sky's (0.4), black below the horizon.
+fn cabin_env(d: vec3<f32>, rough: f32) -> vec3<f32> {
+    let e = env_rough(d, rough);
+    return e * (0.6 * cabin_open(d, 0) + 0.4 * smoothstep(-rough, rough + 1e-3, d.y));
 }
 
 /// The environment: what a mirror pointing along `d` would see.
@@ -2713,7 +2749,7 @@ fn shade(in: VsOut) -> vec4<f32> {
             if (in_cabin) {
                 // the game's interior shader (03b52e10): a quarter the cube
                 // round the driver, three quarters the open sky's
-                amb = mix(probe_diffuse(n) / 1.5, sky_diffuse(n), 0.75);
+                amb = mix(probe_diffuse(n) / 1.5 * cabin_open(n, 64), sky_diffuse(n), 0.75);
             } else if (probe_on()) {
                 amb = probe_diffuse(n);
             } else {
@@ -2730,15 +2766,13 @@ fn shade(in: VsOut) -> vec4<f32> {
             let oc = multi_bounce(so, f0) * ks_ibl;
             let sw = fss * oc * (ss * select(mix(up_s, 1.0, shade), 1.0, cabin || glass) * sqrt(1.0 - fcc));
             let cw = vec3<f32>(fcc * ss) * oc;
-            var er = env_rough(rr, rough);
-            if (in_cabin) {
-                // (likewise 0.6 and 0.4)
-                er = mix(er, er * smoothstep(-rough, rough, rr.y), 0.4);
-            }
+            var er: vec3<f32>;
+            if (in_cabin) { er = cabin_env(rr, rough); } else { er = env_rough(rr, rough); }
             let eb = er * sw;
             color += eb;
             if (clearcoat > 0.0) {
-                color += env_rough(reflect(-v, n_cc), cc_rough) * cw;
+                let rc = reflect(-v, n_cc);
+                if (in_cabin) { color += cabin_env(rc, cc_rough) * cw; } else { color += env_rough(rc, cc_rough) * cw; }
             }
             // (no screen-space reflections: g_env stays 0, and too rough to
             // trace. The game's car shaders have none, only its track's do)

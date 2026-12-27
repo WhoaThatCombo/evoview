@@ -71,6 +71,9 @@ pub struct Uniforms {
     /// The open sky's harmonics x 1.75 (track.rs sky_rows), for the cabin;
     /// all 0 = not known.
     pub sky_sh: [[f32; 4]; 4],
+    /// How much of the outside the driver sees (cabin.rs); probe_box[1].w 1
+    /// = there
+    pub cabin: crate::cabin::Table,
 }
 
 /// The sun direction the outdoor branch shades with. Kept here so the shadow
@@ -506,6 +509,7 @@ pub fn uniforms_lit(
         ai_fx: [[0.0; 4]; crate::lights::AI_FX_VEC4],
         probe_box: [[0.0; 4]; 4],
         sky_sh: [[0.0; 4]; 4],
+        cabin: [[0.0; 4]; crate::cabin::ROWS],
     }
 }
 
@@ -3464,6 +3468,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         }
         _ => None,
     };
+    // what the driver sees of the outside, for the light in the cabin
+    let cabin = opts.track_drive.as_ref().and(slot_gpu.first())
+        .zip(car_cams.iter().find(|c| c.mode == 1).or_else(|| car_cams.iter().find(|c| c.mode == 4)))
+        .map(|((body, _), c)| crate::perf::time("car: cabin", || {
+            crate::cabin::table(&car, body.iter().map(|&g| &meshes[g].src), Vec3::from(c.pos))
+        }));
     if let Some(pb) = opts.playback.as_ref() {
         let mut src_to_gpu = vec![usize::MAX; car.meshes.len()];
         for (gi, m) in meshes.iter().enumerate() {
@@ -6497,6 +6507,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 cam_u.clouds[5][2] = (p.mips - 1) as f32;
                                 if let Some(td) = opts.track_drive.as_ref() {
                                     cam_u.probe_box = crate::probe::look_up_box(td.matrices().0);
+                                    if let Some(t) = cabin.as_ref() {
+                                        cam_u.cabin = *t;
+                                        cam_u.probe_box[1][3] = 1.0;
+                                    }
                                 }
                                 if let Some(r) = track.as_ref().and_then(|t| t.sky_rows()) {
                                     cam_u.sky_sh = r;
