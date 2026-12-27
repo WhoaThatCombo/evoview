@@ -4710,7 +4710,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             if skip_logic_scene(&c) && !(in_set && c.to_lowercase().contains("physics_20")) {
                 continue;
             }
-            let world_bit = include_world && is_world_container(&c);
+            // (not the tourist drives' own where the layout has a table: its
+            // trucks stood in the Nordschleife's race scenery, and the wall of
+            // nords_exit_touristenfahrten across the race line)
+            let world_bit = include_world && is_world_container(&c) && (layout_set.is_empty() || !scene_basename(&c).contains("tourist"));
             // (the on-demand ones only: the game loads every other container
             // with the track, and Spa's and Brands Hatch's crowds are
             // people_*.scene - the stands stood empty)
