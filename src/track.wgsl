@@ -1683,6 +1683,8 @@ struct Surface {
     // added to the shading normal in world space (DynamicTrack detail
     // normal, sampled in world XZ); zero elsewhere
     n_world: vec3<f32>,
+    // DynamicTrack: the finished normal, in place of n_ts; zero elsewhere
+    n_abs: vec3<f32>,
     // Grass subsurface colour (SubsurfaceColorMap x Subsurface_Color x the
     // ground pigment); zero elsewhere
     sss: vec3<f32>,
@@ -1714,6 +1716,32 @@ fn vertex_ao(in: VsOut, ao: f32) -> f32 {
     let ch = i32(mat.vao.w + 0.5);
     let raw = select(select(select(in.color.a, in.color.b, ch == 2), in.color.g, ch == 1), in.color.r, ch == 0);
     return clamp(ao * (raw + mat.vao.z) * mat.vao.y, 0.0, 1.0);
+}
+
+/// A detail normal `d` turned from the surface's frame `n` into that of the
+/// normal `b` on it, `k` of the way (03ad1530: reoriented normal mapping in
+/// the world's axes). All unit, but for the result.
+fn on_normal(n: vec3<f32>, b: vec3<f32>, d: vec3<f32>, k: f32) -> vec3<f32> {
+    let c = 1.0 + dot(n, b);
+    if (c < 1e-3) {
+        return b;
+    }
+    let v = cross(n, b) / sqrt(2.0 * c);
+    let w = sqrt(0.5 * c);
+    let r = 2.0 * dot(v, d) * v + (w * w - dot(v, v)) * d + 2.0 * w * cross(v, d);
+    return mix(b, r, k);
+}
+
+/// The mesh's tangent frame, as the game builds it; [2] is `n`.
+fn tangents(in: VsOut, n: vec3<f32>) -> mat3x3<f32> {
+    let t = in.tangent.xyz;
+    let b = cross(t, n) * select(-1.0, 1.0, in.tangent.w >= 0.0) * BT_GAME;
+    return mat3x3<f32>(t, b, n);
+}
+
+fn map_normal(xy: vec2<f32>, k: f32) -> vec3<f32> {
+    let p = xy * 2.0 - 1.0;
+    return normalize(vec3<f32>(p * k, sqrt(max(1.0 - dot(p, p), 0.0))));
 }
 
 /// DynamicTrack, the game's road shader (lift road/lift_036c4720): the
@@ -1784,14 +1812,17 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.rough = clamp(r0 * select(dm.g, max(max(mat.blue.y, 0.045) * dm.g, 0.045), mat.vars[2].w > 0.5) * vg, 0.045, 1.0);
     if (mat.green_uv.w > 0.5) {
         let dn = textureSample(t_red_n, s_wrap, wxz).xyz * 2.0 - 1.0;
-        // the lift adds (x, -y) of the detail normal to the geometric X / Z
-        s.n_world = vec3<f32>(dn.x, 0.0, -dn.y) * mat.green_uv.z * 0.5;
+        // (x, -y) of the detail normal leans the bare surface's X / Z, and
+        // that goes onto the base map's. (⚠ It was added at half: the grain
+        // lay flat, a road had no dark between its stones)
+        let d = normalize(dn);
+        nw = on_normal(ng, nw, normalize(vec3<f32>(ng.x + d.x, ng.y, ng.z - d.y)), mat.green_uv.z);
     }
     if (mat.vars[0].w > 0.5) {
-        // (its normal the same way; the game turns it onto the surface's)
-        let q = imp.xy * 2.0 - 1.0;
-        s.n_world = s.n_world + vec3<f32>(q.x, 0.0, -q.y) * mat.vars[0].z;
+        nw = normalize(nw);
+        nw = on_normal(ng, nw, normalize(tb * map_normal(imp.xy, 1.0)), mat.vars[0].z);
     }
+    s.n_abs = normalize(nw);
     return s;
 }
 
@@ -2497,7 +2528,7 @@ fn road_wet(s: ptr<function, Surface>, world: vec3<f32>) -> f32 {
     let damp = r + k * (wet_r - r + (mat.wind0.z - wet_r) * puddle);
     (*s).rough = mix(damp, mat.wind0.w, puddle);
     (*s).n_ts = mix((*s).n_ts, vec3<f32>(0.0, 0.0, 1.0), puddle);
-    (*s).n_world = (*s).n_world * (1.0 - puddle);
+    (*s).n_abs = normalize(mix((*s).n_abs, vec3<f32>(0.0, 1.0, 0.0), puddle));
     return puddle;
 }
 
@@ -2783,6 +2814,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     }
     // tangent frame
     var n = ng;
+    if (dot(s.n_abs, s.n_abs) > 0.0) {
+        n = s.n_abs;
+    }
     // (a tangent along the normal leaves nothing after Gram-Schmidt:
     // normalize(0) is NaN, a black pixel that TAA spreads)
     let tp = in.tangent.xyz - ng * dot(ng, in.tangent.xyz);
@@ -2805,7 +2839,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     }
     // GSAA on the final normal, wetness included (Gsaa_Variance 0.5 and
     // Threshold 1 by default): wet and glossy tarmac stops sparkling
-    s.rough = gsaa_rough(s.rough, sq_deriv(n) * 0.5, 1.0);
+    // (the roads: by the bare surface, DynamicTrack 036c4720; their grain
+    // glitters toward a low sun)
+    s.rough = gsaa_rough(s.rough, select(sq_deriv(n) * 0.5, sq_deriv(ng), mat.splat.x > 8.5), 1.0);
     let ks = spec_aa(sq_deriv(ng));
     let ks_ibl = clamp(ks + 0.75, 0.0, 1.0);
 
@@ -2865,7 +2901,11 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let ms = mix(1.0, pow(clamp(nol / max(sqrt(1.0 - s.ao), 0.001), 0.0, 1.0), 2.0), s.micro);
         // ac1: ksDiffuse is the sun's share and ksAmbient the sky's
         let share = select(vec2<f32>(1.0), mat.sss.zw, ac1_toned());
-        color = (s.albedo * share.x * fd + d_ggx * vis * f * s.spec * ks) * nol * sun_e * shadow * ms;
+        // a mirror direction that dips into the surface sends no sun back
+        // (1.3, squared, as on the sky's reflection; the game's own light only)
+        let dip = clamp(dot(reflect(-v, n), ng) * 1.3 + 1.0, 0.0, 1.0);
+        let sun_hor = select(1.0, dip * dip, frame.misc.x < 0.0 && mat.gi.w < 0.5);
+        color = (s.albedo * share.x * fd + d_ggx * vis * f * s.spec * ks * sun_hor) * nol * sun_e * shadow * ms;
         // Grass subsurface (lift 0350dcb0): the sun through the blades, a
         // lobe exp(power (v.-l - 1)) round the sun seen through them, half
         // of it, over pi, in the sun's shadow
@@ -2918,7 +2958,10 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let ka = 2.0404 * s.albedo - 0.3324;
         let kb = -4.7951 * s.albedo + 0.6417;
         let kc = 2.7552 * s.albedo + 0.6903;
-        let mb = max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao);
+        // (the Uber family and the roads take the occlusion as it is: what
+        // lies between the stones of a road is dark; bit 10)
+        let mb = select(max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao), vec3<f32>(s.ao),
+                        !AC1_TRACK && (u32(mat.extra.w + 0.5) & 1024u) != 0u);
         // shadowed ground loses a little of its sky too (IblDiffuseShadowFloor)
         // the game's frameData: envIblDiffuseShadowFloor 1, Specular 0.75
         let diff_shadow = select(mix(0.9, 1.0, shadow), 1.0, game_l);

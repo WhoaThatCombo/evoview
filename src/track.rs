@@ -2259,6 +2259,7 @@ impl TrackMatUniform {
                 u.wind = road_wet_rows(&p);
             }
             u.wrap[0] = p("Detail_LightWrap", 0.0).clamp(0.0, 1.0);
+            u.micro[0] = p("Detail_MicroShadows", 0.0).clamp(0.0, 1.0);
             u.base = [bc[0], bc[1], bc[2], kind];
             u.base_uv = [if buv[0] != 0.0 { buv[0] } else { 1.0 }, if buv[1] != 0.0 { buv[1] } else { 1.0 }, p("Base_ModulateBaseColor", 0.0), 1.0];
             u.red = [vc[0], vc[1], vc[2], if s.red.is_some() { p("Variation_Enable", 1.0) } else { 0.0 }];
