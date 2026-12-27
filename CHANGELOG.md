@@ -2,6 +2,24 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The game's weather, sky and clouds
+
+New `src/weather.rs`, `src/skyclouds.rs`, `src/skyfog.rs`; `src/skyamb.rs`,
+`src/sky.rs`, `src/track.wgsl`, `src/taa.wgsl`.
+
+- The game's nine weathers, `--weather NAME` or `EVOVIEW_WEATHER`. Without one
+  it is CLEAR, as in the game: thin high cloud, no field of cumulus any more.
+- The clouds are the game's own cloud pass with its noises and its map. In the
+  pictures of the game they were checked against they stand in the same place.
+- An overcast or rainy sky dims the sun and greys the air as the game does it;
+  haze and ground fog are the game's, with each track's own settings.
+- The light of the sky on the ground takes the clouds into account.
+- At night the sky is lit by the moon and has the game's stars.
+- The clock knows no daylight saving time, as in the game (its table of it is
+  broken), so 13:00 is an hour later by the sun than it was.
+- The last ten degrees of the setting sun light the ground less and less.
+- The wind and its gusts go with the weather.
+
 ### Quicker to open, and a clean-up
 
 - The track editor opens in about two thirds of the time it took, an AC1 car

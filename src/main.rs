@@ -312,6 +312,10 @@ EFFECTS (F1 lists every key; env vars for --shot, see fxstate.rs)
   EVOVIEW_DIRT EVOVIEW_WET EVOVIEW_NIGHT EVOVIEW_BACKFIRE EVOVIEW_BACKFIRE_TYPE
   EVOVIEW_SMOKE EVOVIEW_DUST EVOVIEW_BLOOM EVOVIEW_BLINK EVOVIEW_DASH_DUMP=<dir>
 
+  --weather NAME    clear (as it is without one), scattered_clouds, broken_clouds,
+                    overcast, damp, drizzle, rain, heavy_rain, custom; the
+                    game's own (EVOVIEW_WEATHER=NAME does the same)
+  --tod HH:MM       time of day at the track; --date YYYY-MM-DD the day
   --version         print the version
 ";
 

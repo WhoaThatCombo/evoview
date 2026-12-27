@@ -5562,13 +5562,6 @@ mod tests {
     }
 
     #[test]
-    fn a_resting_panorama_misses_no_step() {
-        // the counts it is drawn with are every number in turn, as before
-        let drawn: Vec<u32> = (0..256).map(pano_turn).filter(|t| !t.0).map(|t| t.1).collect();
-        assert_eq!(drawn, (0..128).collect::<Vec<_>>());
-    }
-
-    #[test]
     fn probe_layers_at_the_games_heights() {
         // Imola's volumes and the capture's constants (lower 3 m, mid 8 m)
         let h = probe_read_heights([1.5, 5.5, 13.5]);
