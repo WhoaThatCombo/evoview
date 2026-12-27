@@ -6443,7 +6443,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if let Some(g) = &clouds.game {
                                 g.set(eye);
                             }
-                            crate::skyfog::set_in_resolve(taa_on);
+                            // (light only adds up in the HDR scene: without one the
+                            // track's shader lays the air before it tonemaps)
+                            crate::skyfog::set_in_resolve(taa_on && hdr);
                             cam_u.clouds = clouds.block();
                             // the probe's last mip, once all six faces exist
                             if let Some(p) = probe.as_ref().filter(|p| p.ready()) {
