@@ -2201,7 +2201,13 @@ impl Materials {
                     else if m.param(&["ac1"], 0.0) > 0.5 || m.param(&["ac1F0"], 0.0) > 0.5 { 2.0 } else { 1.0 },
                 ],
                 misc: [
-                    if glass_blend { 1.0 } else { 0.0 },
+                    // 2: seen from its front only, as the game draws it (cullMode
+                    // 0, the default). A window is two sheets, ext_windows
+                    // facing out and int_windows facing in: with both drawn
+                    // it was tinted twice from either side.
+                    if !glass_blend { 0.0 }
+                    else if m.param(&["__cull"], 0.0) < 0.5 && m.param(&["ac1"], 0.0) < 0.5 && m.param(&["ac1F0"], 0.0) < 0.5 { 2.0 }
+                    else { 1.0 },
                     // y: 1 = hard cutout at flags.w; >= 2 = the game's
                     // dithered coverage at that opacity scale (shader.wgsl
                     // cutout_drop; EVOVIEW_CUTOUT_DITHER=0 the old threshold)

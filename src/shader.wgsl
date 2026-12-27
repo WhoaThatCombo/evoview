@@ -1734,6 +1734,11 @@ fn glass_inside(in: VsOut) -> bool {
     return dot(normalize(in.normal), camera.eye.xyz - in.world) < 0.0;
 }
 
+/// The back of a one-sided sheet of glass (material.rs misc.x 2): not drawn.
+fn glass_culled(in: VsOut) -> bool {
+    return mat.misc.x > 1.5 && glass_inside(in);
+}
+
 /// Glass pass 1 of 2: multiply what is behind by the transmittance,
 /// lerp(baseColour, 1, 1 - a). Blend state is dst * src. Pass 2 (fs_main) then
 /// ADDS the reflection. This is the game's dual-source blend split in two
@@ -1751,6 +1756,9 @@ fn fs_glass_tint(in: VsOut) -> @location(0) vec4<f32> {
 }
 
 fn glass_tint(in: VsOut) -> vec4<f32> {
+    if (glass_culled(in)) {
+        discard;
+    }
     var tint = mat.base_color.rgb;
     var map_a = 1.0;
     if (mat.factors.z > 0.5) {
@@ -2160,6 +2168,9 @@ const NO_DISCARD: bool = false;
 
 fn shade(in: VsOut) -> vec4<f32> {
     if (!rim_visible(in.clip.xy)) {
+        if (!NO_DISCARD) { discard; }
+    }
+    if (glass_culled(in)) {
         if (!NO_DISCARD) { discard; }
     }
     let v = normalize(camera.eye.xyz - in.world);

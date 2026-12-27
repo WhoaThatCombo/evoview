@@ -5730,7 +5730,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 let watching = view_ai.and_then(|k| opts.race.as_ref().and_then(|r| r.ai.get(k)))
                                     .map_or(false, |a| a.td.pos.y > -1000.0);
                                 let inside = car_cams.get(cam_sel).map_or(false, |c| c.mode == 1 || c.mode == 4)
-                                    && follow != crate::camera::Follow::Free && !watching;
+                                    && follow != crate::camera::Follow::Free && !watching
+                                    // (a free camera in the driver's seat too)
+                                    || follow == crate::camera::Follow::Free && fly.as_ref().zip(mirrors.as_ref())
+                                        .is_some_and(|(f, mr)| mr.in_cabin(td.matrices().0, f.pos));
                                 let zero = vec![0.0f32; 20];
                                 for &gi in body {
                                     let hide = (!driver_on && driver_meshes.contains(&gi)) || (inside && head_meshes.contains(&gi));
