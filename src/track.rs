@@ -4966,7 +4966,11 @@ impl TrackRender {
             );
             self.dry_on.set(true);
         }
-        let beams = *BEAMS.lock().unwrap();
+        // (the lit ones first: the shader walks no others)
+        let mut beams = *BEAMS.lock().unwrap();
+        let lit_beam = |b: &Beam| b[2][..3].iter().any(|c| *c > 0.0);
+        beams.sort_by_key(|b| !lit_beam(b));
+        let n_beams = beams.iter().filter(|b| lit_beam(b)).count();
         // the light above the weather, the weather's air, and what of it lies
         // between the eye and things (skyfog.rs)
         let above = if timed { crate::sky::light_above() } else { (self.sun_dir, crate::skyamb::Air::CLEAR.sun) };
@@ -5064,7 +5068,7 @@ impl TrackRender {
             light_vp_hero: cam.light_vp_hero,
             shadow_hero: cam.shadow_hero,
             // y: a headlight beam (or a jet) is lit somewhere
-            lod: [crate::taa::mip_bias(), beams.iter().any(|b| b[2][..3].iter().any(|c| *c > 0.0)) as u32 as f32, 0.0, 0.0],
+            lod: [crate::taa::mip_bias(), n_beams as f32, 0.0, 0.0],
             atm: {
                 let d = above.0;
                 [d.x, d.y, d.z, if self.pano.on { 1.0 } else { 0.0 }]

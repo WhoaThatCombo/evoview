@@ -1455,23 +1455,23 @@ fn local_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: 
             own = select(cell.y >> 16u, cell.y & 0xffffu, frame.sky[2].w > 0.0);
         }
     }
-    // (the cars': none lit by day)
-    let all_of = own + select(0u, 14u, frame.lod.y > 0.5);
+    // (the cars': the lit ones)
+    let all_of = own + u32(frame.lod.y + 0.5);
     var out = vec3<f32>(0.0);
     for (var i = 0u; i < all_of; i = i + 1u) {
-        var L: Lamp;
-        var on = 1.0;
+        // its place alone first: most of a cell's lamps do not reach
+        var at: vec4<f32>;
+        var j = 0u;
         if (i < own) {
-            L = lamps[lamp_index[first + i]];
-            on = max(frame.sky[2].w, L.ext.z) * frame.lamps.z;
+            j = lamp_index[first + i];
+            at = lamps[j].pos;
         } else {
-            let b = (i - own) * 4u;
-            // (ext.z: a car's jet, particles.rs jets_light: a flame's colour all round)
-            L = Lamp(frame.beams[b], frame.beams[b + 2u], frame.beams[b + 1u], vec4<f32>(frame.beams[b + 3u].x, 1.0, frame.beams[b + 3u].y, 0.0));
+            j = (i - own) * 4u;
+            at = frame.beams[j];
         }
-        let d = L.pos.xyz - p;
+        let d = at.xyz - p;
         let d2 = dot(d, d);
-        if (on * (L.col.x + L.col.y + L.col.z) <= 0.0 || d2 > L.pos.w * L.pos.w) {
+        if (d2 > at.w * at.w) {
             continue;
         }
         let l = d * inverseSqrt(max(d2, 1e-6));
@@ -1479,27 +1479,41 @@ fn local_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: 
         if (raw <= 0.0 && k.x <= 0.0) {
             continue;
         }
-        let nol = clamp((max(raw, 1e-4) + k.x) / sqrt(1.0 + k.x), 0.0, 1.0);
-        var att: f32;
-        if (i >= own && L.ext.z > 0.5) {
-            att = 1.0 / (d2 + 0.3);
+        // its cone (x cos(inner), y 1 = spot, z 1 = a car's jet, particles.rs
+        // jets_light: a flame's colour all round), then its colour
+        var dir: vec4<f32>;
+        var ext: vec3<f32>;
+        if (i < own) {
+            dir = lamps[j].dir;
+            ext = vec3<f32>(lamps[j].ext.xy, 0.0);
         } else {
-            att = lamp_falloff(d2, L.pos.w, L.col.w);
-            if (L.ext.y > 0.5) {
-                let cone = clamp((dot(-l, normalize(L.dir.xyz)) - L.dir.w) / max(L.ext.x - L.dir.w, 1e-4), 0.0, 1.0);
-                att *= cone * cone;
+            dir = frame.beams[j + 1u];
+            ext = vec3<f32>(frame.beams[j + 3u].x, 1.0 - frame.beams[j + 3u].y, frame.beams[j + 3u].y);
+        }
+        var att = 1.0;
+        if (ext.y > 0.5) {
+            let cone = clamp((dot(-l, normalize(dir.xyz)) - dir.w) / max(ext.x - dir.w, 1e-4), 0.0, 1.0);
+            if (cone <= 0.0) {
+                continue;
             }
+            att = cone * cone;
         }
-        if (att <= 0.0) {
-            continue;
+        var col: vec4<f32>;
+        if (i < own) {
+            col = lamps[j].col;
+            att *= max(frame.sky[2].w, lamps[j].ext.z) * frame.lamps.z;
+        } else {
+            col = frame.beams[j + 2u];
         }
+        let nol = clamp((max(raw, 1e-4) + k.x) / sqrt(1.0 + k.x), 0.0, 1.0);
+        att *= select(lamp_falloff(d2, at.w, col.w), 1.0 / (d2 + 0.3), ext.z > 0.5);
         let h = normalize(v + l);
         let noh = max(dot(n, h), 0.0);
         let a2 = max(r * r * r * r, 1e-4);
         let dd = noh * noh * (a2 - 1.0) + 1.0;
         let spec = f0 * a2 / max(PI * dd * dd, 1e-6) * 0.25;
         let ms = mix(1.0, pow(min(nol * k.y, 1.0), 2.0), k.z);
-        out += (albedo * (1.0 / PI - 0.1075086 * k.w) + spec) * L.col.rgb * (att * nol * on * ms);
+        out += (albedo * (1.0 / PI - 0.1075086 * k.w) + spec) * col.rgb * (att * nol * ms);
     }
     return out;
 }
