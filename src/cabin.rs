@@ -138,11 +138,12 @@ fn see_through(m: &crate::asset::MaterialEntry) -> bool {
 /// driver's in their space.
 pub fn table<'a>(car: &crate::asset::Car, meshes: impl Iterator<Item = &'a usize>, eye: Vec3) -> Table {
     let mut s = Sight::new();
-    let mats: std::collections::HashMap<&str, bool> = car.materials.iter().map(|m| (m.file.as_str(), see_through(m))).collect();
+    // (⚠ a mesh spells its materials in capitals, their files do not)
+    let mats: std::collections::HashMap<String, bool> = car.materials.iter().map(|m| (m.file.to_lowercase(), see_through(m))).collect();
     for m in meshes.filter_map(|&i| car.meshes.get(i)).filter(|m| !m.name.starts_with("driver")) {
         let (pos, idx) = (car.floats(m.positions), car.u32s(m.indices));
         let at = |i: u32| pos.get(i as usize * 3..i as usize * 3 + 3).map(|p| Vec3::new(p[0], p[1], p[2]) - eye);
-        for b in m.batches.iter().filter(|b| !mats.get(b.material.as_str()).copied().unwrap_or(false)) {
+        for b in m.batches.iter().filter(|b| !mats.get(&b.material.to_lowercase()).copied().unwrap_or(false)) {
             let st = (b.start as usize).min(idx.len());
             let end = st.saturating_add(b.count as usize).min(idx.len());
             for t in idx[st..end].chunks_exact(3) {
