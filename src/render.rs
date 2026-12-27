@@ -3387,6 +3387,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     #[allow(clippy::type_complexity)]
     let mut slot_gpu: Vec<(Vec<usize>, [Vec<usize>; 4])> = Vec::new();
     let mut slot_parts: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    // each slot's contact-shadow quads and the height they are modelled at
+    let mut slot_contact: Vec<Vec<(usize, f32)>> = Vec::new();
     // where each opponent's wing clips are (carrig Rig::step_wings)
     let mut ai_wings: Vec<Vec<f32>> = Vec::new();
     // (AI car cabins are drawn only near the camera: EVOVIEW_AI_DETAIL_M)
@@ -3409,8 +3411,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
             slot_parts.extend(s.parts.iter().enumerate().map(|(k, p)| (i, k, map(&p.1))));
         }
         slot_gpu = vec![(map(&s.meshes), [map(&s.wheels[0]), map(&s.wheels[1]), map(&s.wheels[2]), map(&s.wheels[3])])];
+        let map_contact = |s: &crate::replayscene::Slot| -> Vec<(usize, f32)> {
+            s.contact.iter().filter_map(|&(si, y)| src_to_gpu.get(si).filter(|&&g| g != usize::MAX).map(|&g| (g, y))).collect()
+        };
+        slot_contact = vec![map_contact(s)];
         // the opponents' slots after it (race.rs: an AI's `slot` indexes here)
         for s in &opts.ai_slots {
+            slot_contact.push(map_contact(s));
             slot_gpu.push((map(&s.meshes), [map(&s.wheels[0]), map(&s.wheels[1]), map(&s.wheels[2]), map(&s.wheels[3])]));
             for &(b, d, l) in &s.lods {
                 if let (Some(&gb), Some(&gl)) = (src_to_gpu.get(b), src_to_gpu.get(l)) {
@@ -5115,10 +5122,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 c.script = crate::carscript::env_keys();
                             }
                             // EVOVIEW_HOLD=1: parked where it was put, on the
-                            // handbrake (=2: on the foot brake, its lamps on), in
+                            // handbrake (=2: on the foot brake, its lamps on;
+                            // =0: on nothing), in
                             // neutral - a picture of a car standing at a known place
                             if let Ok(h) = crate::envc::var("EVOVIEW_HOLD") {
-                                c = crate::trackdrive::Controls { handbrake: h != "2", brake: if h == "2" { 1.0 } else { 0.0 }, ..Default::default() };
+                                c = crate::trackdrive::Controls { handbrake: h == "1", brake: if h == "2" { 1.0 } else { 0.0 }, ..Default::default() };
                             }
                             // held on the grid until the lights go out
                             if let Some(r) = opts.race.as_ref() {
@@ -5348,6 +5356,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                             v.iter().filter_map(|&si| to_gpu.get(si).copied()).filter(|&gi| gi != usize::MAX).collect()
                                         };
                                         let body = map(&slot.meshes);
+                                        slot_contact.push(slot.contact.iter()
+                                            .filter_map(|&(si, y)| to_gpu.get(si).filter(|&&g| g != usize::MAX).map(|&g| (g, y))).collect());
                                         for &si in &slot.meshes {
                                             let name = mini.meshes.get(si).map_or(String::new(), |m| m.name.to_lowercase());
                                             if let Some(&gi) = to_gpu.get(si).filter(|&&g| g != usize::MAX) {
@@ -5472,6 +5482,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     let Some((b, w)) = rows.get_mut(a.slot - 1) else { continue };
                                     let (bm, wm) = a.td.matrices();
                                     put(b, a.inst, bm);
+                                    put(&mut road[a.slot - 1], a.inst, a.td.on_road());
                                     // facing.z: an AI car and its brake pedal (its brake lamps)
                                     if let Some(f) = b.get_mut(a.inst * 20 + 18) {
                                         *f = 1.0 + a.brake().clamp(0.0, 1.0);
@@ -5561,6 +5572,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     // (the cabin meshes only near the camera: carcull.rs)
                                     for &gi in gb {
                                         carcull.put(gi, b);
+                                    }
+                                    for &(gi, y) in slot_contact.get(si + 1).into_iter().flatten() {
+                                        carcull.put(gi, &on_road_rows(&road[si], y));
                                     }
                                     for k in 0..4 {
                                         for &gi in &gw[k] {
@@ -5700,6 +5714,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     let hide = (!driver_on && driver_meshes.contains(&gi)) || (inside && head_meshes.contains(&gi));
                                     queue.write_buffer(&meshes[gi].instances, 0,
                                         bytemuck::cast_slice(if hide { &zero } else { &br }));
+                                }
+                                let road = row(td.on_road());
+                                for &(gi, y) in slot_contact.first().into_iter().flatten() {
+                                    queue.write_buffer(&meshes[gi].instances, 0, bytemuck::cast_slice(&on_road_rows(&road, y)));
                                 }
                                 for k in 0..4 {
                                     let wr = row(wm[k]);
@@ -5983,7 +6001,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // cameras is just now, and its fields in the car
                             // (to put a car where a picture's camera says it was)
                             if cam_list.is_some_and(|n| n % 60 == 59) {
-                                println!("CARPOSE {:?} forward {:?}", td.pos.to_array(), td.forward().to_array());
+                                println!("CARPOSE {:?} forward {:?} model offset {:?} ground {:?} wheels {:?}", td.pos.to_array(), td.forward().to_array(),
+                                         td.slot.offset.to_array(), td.ground.probe(td.pos.x, td.pos.z, td.pos.y + 1.0).map(|h| h.y),
+                                         td.pose().wheels.map(|w| drawn.inverse().transform_point3(w).to_array()));
                                 for c in &car_cams {
                                     let (vp, e) = crate::cams::car_view(c, drawn, aspect);
                                     let f = vp.row(3).truncate();
@@ -8383,6 +8403,18 @@ fn par_enc_workers() -> usize {
         let want = want.min(cores / 2);
         if cores >= 4 { want.min(cores - 1) } else { 0 }
     })
+}
+
+/// Instance rows (20 floats a car, its matrix first) of a contact-shadow
+/// quad modelled at height `y`, to lie just over the road the rows stand on.
+fn on_road_rows(rows: &[f32], y: f32) -> Vec<f32> {
+    let mut v = rows.to_vec();
+    for r in v.chunks_exact_mut(20) {
+        for i in 0..3 {
+            r[12 + i] += r[4 + i] * (0.012 - y);
+        }
+    }
+    v
 }
 
 /// Whether pass `slot` (0 effects and dash, 1 shadows, 2 mirrors, 3 probe,

@@ -258,6 +258,9 @@ pub struct RigCar {
     rest_pitch: f32,
     /// the body mesh's pitch on the chassis body (bodyMeshOffset), rad
     mesh_pitch: f32,
+    /// the body mesh is where bodyMeshOffset puts it (not fitted to its
+    /// wheels' mesh centres)
+    pub mesh_hung: bool,
     /// per corner, the wheel mesh's x less the hub's design x (body frame,
     /// m): where the wheel is drawn from the physics hub (wheel_draw_offset)
     draw_dx: [f32; 4],
@@ -1307,6 +1310,7 @@ impl RigCar {
         let design = crate::carphys::design_ride() && p.ac1.is_none() && p.base_y.iter().any(|b| *b != 0.0);
         let (mut centres, mut cg_local, mut x_ref) = (centres, cg_local, x_static);
         let (mut rest_h, mut rest_pitch, mut mesh_pitch) = (cg_h, 0.0, 0.0);
+        let mut mesh_hung = false;
         if design {
             // the centre of mass over each axle's ground: the loaded radius,
             // the hub's design height, the spring's travel
@@ -1320,6 +1324,7 @@ impl RigCar {
             if let Some((pos, pitch)) = p.mesh_offset.filter(|m| m.0.y < -0.05) {
                 cg_local.y = -pos.y;
                 mesh_pitch = pitch;
+                mesh_hung = true;
             } else {
                 cg_local.y = rest_h;
             }
@@ -1566,6 +1571,7 @@ impl RigCar {
             rest_h,
             rest_pitch,
             mesh_pitch,
+            mesh_hung,
             draw_dx: if wheel_draw_physics() { [0.0; 4] } else { [0, 1, 2, 3].map(|k| mesh_centres[k].x - centres[k].x) },
             coil,
             // (their travel counts from the design points: an AC1 car's always does)

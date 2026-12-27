@@ -1249,6 +1249,12 @@ impl TrackDrive {
                     // the last cockpit values for this car, then test overrides
                     crate::aids::startup(&mut rc, p.user_setup.is_empty());
                 }
+                // where the data hangs the body on the chassis there is
+                // nothing to fit: the wheels' mean over the road is the
+                // model's own rest, which is not the game's (SF-25: 62 mm)
+                if rc.mesh_hung {
+                    td.slot.offset = Vec3::ZERO;
+                }
                 td.rig = Some((rc, 0.0));
             } else if player {
                 println!("rigcar: needs .tyre data for both axles; staying on the simple model");
@@ -2289,6 +2295,31 @@ impl TrackDrive {
             }
         }
         (crate::replayscene::car_matrix(&p, self.slot.offset), wm)
+    }
+}
+
+/// The driven car's contact shadows, on the road.
+impl TrackDrive {
+    /// The body's frame laid on the road: the plane through where the four
+    /// tyres touch, the body's own origin above it, its nose forward. The
+    /// contact-shadow quads lie in it (the game projects them): the body
+    /// itself dives, rolls and hangs cm under or over its tyres' line.
+    pub fn on_road(&self) -> Mat4 {
+        let b = self.body_flat();
+        let p = [0, 1, 2, 3].map(|k| self.wheels[k] - self.wheel_n[k] * self.slot.tyre_radius(k, self.radius));
+        let fwd = ((p[0] - p[2]) + (p[1] - p[3])).normalize_or_zero();
+        let mut side = ((p[0] - p[1]) + (p[2] - p[3])).normalize_or_zero();
+        if side.dot(b.x_axis.truncate()) < 0.0 {
+            side = -side;
+        }
+        let up = fwd.cross(side).normalize_or_zero();
+        if up.y < 0.3 {
+            return b;
+        }
+        let c = (p[0] + p[1] + p[2] + p[3]) * 0.25;
+        let o = b.w_axis.truncate();
+        let o = o - up * (o - c).dot(up);
+        Mat4::from_cols(up.cross(fwd).extend(0.0), up.extend(0.0), fwd.extend(0.0), o.extend(1.0))
     }
 }
 

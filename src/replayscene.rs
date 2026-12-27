@@ -73,6 +73,10 @@ pub struct Slot {
     /// drawn with rows of their own (render.rs), and the rig that says where
     pub parts: Vec<(usize, Vec<usize>)>,
     pub part_rig: Option<std::sync::Arc<crate::load::Skeleton>>,
+    /// its contact-shadow quads (`contact_*`, also in `meshes`) and the
+    /// height each is modelled at: a driven car's lie on the road under its
+    /// tyres (TrackDrive::on_road), not on the body
+    pub contact: Vec<(usize, f32)>,
     /// AeroData f1 slip_gain_mult / f2 speed_factor_mult, for a car drawn
     /// without its physics (online cars, load_net_car): its wake
     pub slip: Option<(f32, f32)>,
@@ -656,6 +660,7 @@ impl Scene {
                     flex: None,
         parts: Vec::new(),
         part_rig: None,
+        contact: Vec::new(),
                 }),
             }
         }
@@ -1458,6 +1463,7 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
         flex: None,
         parts: Vec::new(),
         part_rig: None,
+        contact: Vec::new(),
     };
     let ident = Mat4::IDENTITY.to_cols_array();
     collect_lods(meshes, range.clone(), &mut s.lods);
@@ -1483,7 +1489,12 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
                 }
                 s.wheels[k].push(i);
             }
-            None => s.meshes.push(i),
+            None => {
+                if meshes[i].name.starts_with("contact_") {
+                    s.contact.push((i, mesh_bounds(src, &src.meshes[i - range.start]).0.y));
+                }
+                s.meshes.push(i);
+            }
         }
     }
     if s.radius <= 0.05 {

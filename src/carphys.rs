@@ -519,7 +519,7 @@ pub struct Physics {
     /// car has these points, and from the pickup points only when it has
     /// none - so a setup's target heights are these points' heights
     pub aero_pts: Vec<Vec3>,
-    /// GeneralCarData f18 bodyMeshOffset: the body mesh on the chassis body
+    /// bodyMeshOffset (GeneralCarData f18, or CarData's own f18): the body mesh on the chassis body
     /// (position from the centre of mass, pitch rad, nose down +)
     pub mesh_offset: Option<(Vec3, f32)>,
     pub gearbox: Gearbox,
@@ -3022,6 +3022,14 @@ impl Physics {
             t
         };
         p.aero_pts.clear();
+        // a TransformData bodyMeshOffset (one that says nothing is none)
+        let mesh_offset = |p: &mut Physics, r: (usize, usize)| {
+            let pos = sub(&d, r.0, r.1, 1).map_or(Vec3::ZERO, |q| vec3(&d, q.0, q.1));
+            let rot = sub(&d, r.0, r.1, 2).map_or(Vec3::ZERO, |q| vec3(&d, q.0, q.1));
+            if pos != Vec3::ZERO {
+                p.mesh_offset = Some((pos, rot.x.to_radians()));
+            }
+        };
         fields(&d, 0, n, |f, v| {
             let Some((s, e)) = v.range() else { return };
             if f == 12 {
@@ -3050,11 +3058,12 @@ impl Physics {
                     let tk: f32 = crate::envc::var("EVOVIEW_RIG_TORSION_K").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
                     p.chassis_torsion = (f32_of(&d, s, e, 14).unwrap_or(0.0) * tk, f32_of(&d, s, e, 15).unwrap_or(0.0) * tk);
                     if let Some(r) = sub(&d, s, e, 18) {
-                        let pos = sub(&d, r.0, r.1, 1).map_or(Vec3::ZERO, |q| vec3(&d, q.0, q.1));
-                        let rot = sub(&d, r.0, r.1, 2).map_or(Vec3::ZERO, |q| vec3(&d, q.0, q.1));
-                        p.mesh_offset = Some((pos, rot.x.to_radians()));
+                        mesh_offset(&mut p, r);
                     }
                 }
+                // CarData's own bodyMeshOffset: most cars have it here and
+                // an empty one in GeneralCarData
+                18 => mesh_offset(&mut p, (s, e)),
                 2 => fields(&d, s, e, |g, w| match (g, w) {
                     (2, Val::F32(x)) => p.wheelbase = x,
                     (3, Val::F32(x)) => p.cg_front = x,
