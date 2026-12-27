@@ -19,7 +19,8 @@ struct U {
     fx: vec4<f32>,
     // destination w, h, 1/w, 1/h
     dst: vec4<f32>,
-    // source texel size (1/w, 1/h), xy; zw unused
+    // source texel size (1/w, 1/h), xy; w (luminance) 1 = leave out the
+    // driven car
     src: vec4<f32>,
     // camera position
     eye: vec4<f32>,
@@ -177,6 +178,8 @@ fn veil_bspline(uv: vec2<f32>) -> vec3<f32> {
     return (a * g0.x + b * g1.x) * g0.y + (c * g0.x + d * g1.x) * g1.y;
 }
 
+const LUM_SKIP: f32 = -1000.0;
+
 fn world_at(px: vec2<i32>, uv: vec2<f32>) -> vec3<f32> {
     // the depth may be smaller than the screen (TAA upsampling): by uv
     let dm = vec2<i32>(textureDimensions(t_depth)) - vec2<i32>(1);
@@ -247,7 +250,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(shafts(uv, in.pos.xy), 1.0);
     }
     if (mode == 4) {
-        // auto exposure: log luminance of a box of the frame
+        // auto exposure: log luminance of a box of the frame. From inside the
+        // car it does not count (51d36f0's skipped pixels, post.rs drops them)
+        if (u.src.w > 0.5 && u.obj_half.w > 0.5) {
+            let l = u.obj_inv * vec4<f32>(world_at(vec2<i32>(0), uv), 1.0);
+            if (all(abs(l.xyz) < u.obj_half.xyz + 0.05)) {
+                return vec4<f32>(LUM_SKIP, 0.0, 0.0, 1.0);
+            }
+        }
         let c = textureSampleLevel(t_a, s_lin, uv, 0.0).rgb;
         return vec4<f32>(log2(max(lum(c), 1e-4)), 0.0, 0.0, 1.0);
     }

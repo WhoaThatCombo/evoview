@@ -252,6 +252,11 @@ pub struct Post {
     /// luminance image in flight was exposed with
     game_adapted: f32,
     game_mult_copied: f32,
+    /// this camera looks out of the driven car: its pixels do not count for
+    /// the exposure (the preset's autoExposureSkipTheFocusedCar:
+    /// DrivableInternal and Onboard). A cabin is most of the picture and
+    /// near black: with it the view outside came out three times too bright.
+    pub skip_car: bool,
     /// the game's [min, max] brightness clamp on the adapted average
     ae_clamp: bool,
     /// time since the last luminance readback arrived (auto exposure steps
@@ -433,6 +438,7 @@ impl Post {
             ae_log2: 0.0,
             game_adapted: 0.0,
             game_mult_copied: 0.0,
+            skip_car: false,
             ae_clamp: crate::envc::var("EVOVIEW_AE_CLAMP").map_or(true, |v| v != "0"),
             ae_dt: 0.0,
             last: std::time::Instant::now(),
@@ -558,6 +564,9 @@ impl Post {
                 for x in 0..LUM_W as usize {
                     let o = y * 256 + x * 2;
                     let v = f16_to_f32(u16::from_le_bytes([data[o], data[o + 1]]));
+                    if v < -500.0 {
+                        continue; // the driven car (post.wgsl LUM_SKIP)
+                    }
                     // the centre counts double (what the eye looks at)
                     let dx = x as f32 / LUM_W as f32 - 0.5;
                     let dy = y as f32 / LUM_H as f32 - 0.5;
@@ -851,6 +860,9 @@ impl Post {
         if self.ae && !self.pending.load(Ordering::Acquire) {
             let mut u = base;
             u.veil[3] = 4.0;
+            // (a free camera counts as inside where it is in the car)
+            let inside = || self.obj.map_or(false, |(m, h)| m.inverse().transform_point3(self.eye).abs().cmplt(h + 0.3).all());
+            u.src[3] = if self.skip_car || inside() { 1.0 } else { 0.0 };
             self.pass(device, queue, enc, slot, u, &self.pipe_lum, &self.input, &self.black, depth, &self.lum_view, false, LUM_W, LUM_H, lut);
             enc.copy_texture_to_buffer(
                 self.lum.as_image_copy(),

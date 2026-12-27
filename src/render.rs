@@ -8019,6 +8019,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 t.set_wheels(td.rig.as_ref().map(|(rc, _)| ([0, 1, 2, 3].map(|k| rc.hub(k)), r + 0.05)));
                                 if let Some(p) = post.as_mut() {
                                     p.set_object(Some(m), (hi - lo) * 0.5);
+                                    // (every camera of the car but the chase ones)
+                                    p.skip_car = view_ai.is_none() && follow != crate::camera::Follow::Free
+                                        && car_cams.get(cam_sel).map_or(false, |c| c.mode != 2 || !c.drivable);
                                 }
                             } else {
                                 t.set_object(None, Vec3::ZERO);
