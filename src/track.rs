@@ -4834,9 +4834,10 @@ impl TrackRender {
             let game = self.clouds.is_some();
             let shade = self.clouds.as_ref().map_or(1.0, |c| c.shade());
             let fog = |gain: f32| crate::skyfog::rows(&self.air, eye, &amb, above.0, &air, shade, weather.ground_fog(), gain);
-            // the resolve lays it over the whole picture where it runs
+            let haze = crate::skyfog::sky_haze(&self.air, weather.dull());
+            // a pass of its own lays it over the whole scene where that runs
             let resolve = game && crate::skyfog::in_resolve();
-            crate::skyfog::set_resolve(resolve.then(|| (fog(self.exposure * cam.grade[0]), self.air.sky)));
+            crate::skyfog::set_resolve(resolve.then(|| (fog(self.exposure * cam.grade[0]), haze)));
             // (the sun's, even when the light is the moon's)
             let zenith = if timed { crate::sky::now().zenith } else { above.0.y.acos().to_degrees() };
             let night = timed && crate::sky::now().sun.y < -0.1;
@@ -4844,7 +4845,7 @@ impl TrackRender {
             w[0] = [air.ray.x, air.ray.y, air.ray.z, air.haze];
             // the disc: 14680 x sun_in_sky_main_pass_luminance_multiplier 0.01
             // x what the weather leaves of it; no disc for the moon
-            w[1] = [air.sun_share, game as u32 as f32, if night { 0.0 } else { 146.8 * (1.0 - weather.dull()) }, if resolve { 0.0 } else { self.air.sky }];
+            w[1] = [air.sun_share, game as u32 as f32, if night { 0.0 } else { 146.8 * (1.0 - weather.dull()) }, if resolve { 0.0 } else { haze }];
             w[2] = [lux.x, lux.y, lux.z, weather.gust];
             w[3] = [above.1.x, above.1.y, above.1.z, crate::sky::curves::ROAD_BLUR.at(crate::rain::surface_wetness())];
             use crate::sky::curves::{SKY_GLOW, SKY_SCALE, STARS};
@@ -5484,7 +5485,7 @@ impl TrackRender {
         // no TAA there: TAA's sharpening bias only aliased, and no resolve
         // to lay the air over it
         u.lod[0] = 0.0;
-        u.wx[1][3] = self.air.sky;
+        u.wx[1][3] = crate::skyfog::sky_haze(&self.air, crate::weather::now().dull());
         queue.write_buffer(if rear { &self.rear_buf } else { &self.mirror_buf }, 0, bytemuck::bytes_of(&u));
     }
 
@@ -5512,7 +5513,7 @@ impl TrackRender {
         // the car (HDR, tonemap() then only scales)
         u.grade[0] = 1.0;
         u.lod[0] = 0.0;
-        u.wx[1][3] = self.air.sky;
+        u.wx[1][3] = crate::skyfog::sky_haze(&self.air, crate::weather::now().dull());
         queue.write_buffer(&self.probe_buf, 0, bytemuck::bytes_of(&u));
     }
 }

@@ -7988,6 +7988,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 s.run(&device, &queue, &mut enc, &targets.depth, &t.cur, vp_draw, eye);
                                 if let Some(b) = bench.as_mut() { b.mark(&mut enc, "ssr"); }
                             }
+                            t.air(&device, &queue, &mut enc, &targets.depth, vp_draw);
+                            if let Some(b) = bench.as_mut() { b.mark(&mut enc, "air"); }
                             let _enc_post = crate::bench::cpu("enc post");
                             // the motion vectors (rec_motion): a worker's command
                             // buffer goes between what this thread recorded before

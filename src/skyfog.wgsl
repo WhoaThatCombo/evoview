@@ -16,17 +16,20 @@ fn fog_layer(a: f32, b: f32, top: f32, deep: f32) -> f32 {
     return (fog_under(b, top, deep) - fog_under(a, top, deep)) / (b - a);
 }
 
+/// How far the air reaches where nothing is behind it.
+const SKY_FAR: f32 = 15000.0;
+
 /// (light, how much of what is behind comes through) of the air along `d`
-/// from `e`, `dist` metres of it. `sky`: what is behind is the sky, which has
-/// the open air's own light in it already.
-fn game_fog(e: vec3<f32>, d: vec3<f32>, dist: f32, sky: bool) -> vec4<f32> {
+/// from `e`, `dist` metres of it, the haze only as far as `hazy`. `sky`: what
+/// is behind is the sky, which has the open air's own light in it already.
+fn game_fog(e: vec3<f32>, d: vec3<f32>, dist: f32, hazy: f32, sky: bool) -> vec4<f32> {
     // the haze begins some way off; nearer there is only a trace of it
     let far = SKF0.y / max(length(d.xz), 1e-3);
     let near = min(dist, far);
     let y1 = e.y + d.y * dist;
     var od = SKF1.w * near + SKF1.x * dist * fog_layer(e.y, y1, SKF1.y, 50.0);
-    if (dist > far) {
-        od += SKF0.x * (dist - far) * fog_layer(e.y + d.y * far, y1, SKF0.z, max(SKF0.w, 1.0));
+    if (hazy > far) {
+        od += SKF0.x * (hazy - far) * fog_layer(e.y + d.y * far, e.y + d.y * hazy, SKF0.z, max(SKF0.w, 1.0));
     }
     let t = exp(-od);
     // the open sky's light on something facing the eye, once scattered

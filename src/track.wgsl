@@ -982,7 +982,7 @@ fn haze(p: vec3<f32>) -> vec4<f32> {
         if (frame.wx[1].w < 0.5) {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
-        let f = game_fog(e, dir, dist, false);
+        let f = game_fog(e, dir, dist, dist, false);
         return vec4<f32>(f.rgb / max(1.0 - f.a, 1e-4), f.a);
     }
     let k = 1.0 / max(frame.haze.y, 1.0);
@@ -3314,7 +3314,7 @@ fn game_sky(d: vec3<f32>) -> vec3<f32> {
         c = mix(c, cl.rgb * frame.atm2.y + 0.15 * k * s.a * s.rgb, cl.a);
     }
     if (frame.wx[1].w > 0.5) {
-        let f = game_fog(frame.eye.xyz, d, frame.wx[1].w, true);
+        let f = game_fog(frame.eye.xyz, d, SKY_FAR, frame.wx[1].w, true);
         c = c * f.a + f.rgb;
     }
     return c * (1.0 - clamp(-d.y * 5.0, 0.0, 1.0));

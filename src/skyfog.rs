@@ -28,7 +28,8 @@ pub struct Place {
     /// how far the track is drawn: the open air between begins at 1/86 of it
     /// (its first of 32 slices, each 1.149 times as far as the last)
     pub far: f32,
-    /// how much of it stands before the open sky, in metres
+    /// how much of the haze stands before a clear sky, in metres (a dull
+    /// sky has all of it: `sky_haze`)
     pub sky: f32,
     /// the trace near the camera, by the sun's angle; None = the game's 0.005
     pub near: Option<Near>,
@@ -81,10 +82,17 @@ fn sky_scale(zenith: f32) -> f32 {
     crate::sky::Curve(&[(0.0, 100.0), (50.0, 35.0), (97.0, 10.0), (160.0, 10.0)]).at(zenith).min(40.0)
 }
 
+/// How many metres of haze lie over the sky under weather this `dull`. An AC1
+/// track's is spared on a clear day alone: in the rain its hills stood out
+/// paler than the sky behind them.
+pub fn sky_haze(place: &Place, dull: f32) -> f32 {
+    place.sky + (Place::default().sky - place.sky).max(0.0) * dull
+}
+
 static LAST: std::sync::Mutex<Option<([[f32; 4]; ROWS], f32)>> = std::sync::Mutex::new(None);
 
-/// The resolve pass (taa.rs) lays this frame's air over the picture, cars
-/// and all: its rows and `Place::sky`, None when each shader has to see to it itself.
+/// This frame's air for `AirPass`, which lays it over the scene, cars and all:
+/// its rows and `sky_haze`. None when each shader has to see to it itself.
 pub fn resolve() -> Option<([[f32; 4]; ROWS], f32)> {
     *LAST.lock().unwrap()
 }
@@ -95,7 +103,7 @@ pub fn set_resolve(r: Option<([[f32; 4]; ROWS], f32)>) {
 
 static IN_RESOLVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether this frame has a resolve pass to do it (render.rs says).
+/// Whether this frame has that pass (render.rs says).
 pub fn in_resolve() -> bool {
     IN_RESOLVE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -139,9 +147,178 @@ pub fn wgsl(rows: &str, first: usize) -> String {
     s
 }
 
+const AIR: &str = r#"
+struct U {
+    inv_vp: mat4x4<f32>,
+    // w metres of haze over the sky
+    eye: vec4<f32>,
+    // 1 / the scene's size
+    px: vec4<f32>,
+    air: array<vec4<f32>, 8>,
+};
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var t_depth: DEPTH_TEXTURE;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, 1.0 - f32(i & 2u) * 2.0, 0.0, 1.0);
+}
+
+fn air_at(uv: vec2<f32>, z: f32) -> vec4<f32> {
+    let w = u.inv_vp * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, min(z, 0.9999999), 1.0);
+    let v = w.xyz / w.w - u.eye.xyz;
+    let l = max(length(v), 1e-4);
+    let sky = z >= 0.9999999;
+    return game_fog(u.eye.xyz, v / l, select(l, SKY_FAR, sky), select(l, u.eye.w, sky), sky);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let q = vec2<i32>(pos.xy);
+    let uv = pos.xy * u.px.xy;
+    var f = air_at(uv, textureLoad(t_depth, q, 0));
+    // (the colour is the samples' mean: an outline takes the thickest air of
+    // them, or what stands in the fog keeps a dark edge)
+    for (var i = 1; i < SAMPLES; i = i + 1) {
+        let g = air_at(uv, textureLoad(t_depth, q, i));
+        f = select(f, g, g.a < f.a);
+    }
+    return f;
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AirU {
+    inv_vp: [[f32; 4]; 4],
+    eye: [f32; 4],
+    px: [f32; 4],
+    air: [[f32; 4]; ROWS],
+}
+
+/// Lays the air over the finished scene, each pixel by its own depth and before
+/// anything mixes pixels (TAA, an upscaler). It used to go on after them, at half
+/// the size: the outline of a hill in the fog against a clear sky, half hill
+/// and half sky, took half of each one's air and stood there as a dark line.
+pub struct AirPass {
+    pipe: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    buf: wgpu::Buffer,
+}
+
+fn air_wgsl(samples: u32) -> String {
+    (AIR.to_string() + &wgsl("u.air", 0))
+        .replace("DEPTH_TEXTURE", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
+        .replace("SAMPLES", &samples.to_string())
+}
+
+impl AirPass {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> AirPass {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("air"),
+            source: wgpu::ShaderSource::Wgsl(air_wgsl(samples).into()),
+        });
+        let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("air"),
+            entries: &[
+                entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
+                entry(1, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: samples > 1 }),
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("air"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("air"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs", compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add },
+                        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("air"),
+            size: std::mem::size_of::<AirU>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        AirPass { pipe, bgl, buf }
+    }
+
+    /// Over `scene` (`size` pixels, drawn with `vp` from `eye`), if this frame's
+    /// air is this pass's to lay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView,
+                depth: &wgpu::TextureView, size: (u32, u32), vp: glam::Mat4, eye: Vec3) {
+        let Some((air, haze)) = resolve() else { return };
+        let u = AirU {
+            inv_vp: vp.inverse().to_cols_array_2d(),
+            eye: [eye.x, eye.y, eye.z, haze],
+            px: [1.0 / size.0.max(1) as f32, 1.0 / size.1.max(1) as f32, 0.0, 0.0],
+            air,
+        };
+        queue.write_buffer(&self.buf, 0, bytemuck::bytes_of(&u));
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("air"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+            ],
+        });
+        let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("air"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: scene,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        p.set_pipeline(&self.pipe);
+        p.set_bind_group(0, &bg, &[]);
+        p.draw(0..3, 0..1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pass's shader, with one depth a pixel and with four.
+    #[test]
+    fn the_air_shader_is_valid() {
+        use wgpu::naga;
+        for n in [1, 4] {
+            let src = air_wgsl(n);
+            let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&m).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        }
+    }
+
+    /// In the rain nothing far off is paler than the sky beside it: the same
+    /// haze lies over both.
+    #[test]
+    fn a_dull_sky_has_all_the_haze() {
+        let ac1 = Place { sky: 500.0, ..Default::default() };
+        assert_eq!((sky_haze(&ac1, 0.0), sky_haze(&ac1, 1.0)), (500.0, 15000.0));
+        assert_eq!(sky_haze(&Place::default(), 0.3), 15000.0);
+    }
 
     /// skyfog.wgsl's closed form against the game's own way: the density at
     /// each point, summed along the ray.

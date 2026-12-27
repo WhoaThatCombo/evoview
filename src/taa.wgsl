@@ -46,8 +46,8 @@ struct U {
     lvp_mid: mat4x4<f32>,
     sbias: vec4<f32>,
     snofs: vec4<f32>,
-    // the game's air (skyfog.rs rows; air_on.x 1 = there is some, y how
-    // much of it before the open sky)
+    // the game's air (skyfog.rs rows; air_on.x 1 = there is some: it lies in
+    // the scene already, skyfog.rs AirPass)
     air: array<vec4<f32>, 8>,
     air_on: vec4<f32>,
 };
@@ -411,11 +411,15 @@ fn hg(cos_t: f32, g: f32) -> f32 {
 /// frame; the history below averages it. Returns (in-scatter, transmittance)
 /// in display units.
 fn vol_fog(q: vec2<i32>, wp: vec3<f32>, sky: bool) -> vec4<f32> {
-    // the game's (skyfog.wgsl)
+    // the game's air is in the scene: its light alone, which the occlusion
+    // must not darken (finish; there is no occlusion past 300 m)
     if (u.air_on.x > 0.5) {
         let v = wp - u.eye.xyz;
         let l = length(v);
-        return game_fog(u.eye.xyz, v / max(l, 1e-4), select(l, u.air_on.y, sky), sky);
+        if (sky || l > 300.0) {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+        return vec4<f32>(game_fog(u.eye.xyz, v / max(l, 1e-4), l, l, false).rgb, 1.0);
     }
     if (u.sun_col.w < 0.5 || u.fog.x <= 0.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -470,6 +474,15 @@ fn ao_apply(rgb: vec3<f32>, ao: f32) -> vec3<f32> {
         return vec3<f32>(ao);
     }
     return rgb * mix(1.0, ao, u.ao.y);
+}
+
+/// The resolved colour with its occlusion and fog.
+fn finish(c: vec3<f32>, ao: f32, f: vec4<f32>) -> vec3<f32> {
+    if (u.air_on.x > 0.5) {
+        let air = min(f.rgb, c);
+        return ao_apply(c - air, ao) + select(air, vec3<f32>(0.0), u.ao.y > 6.5);
+    }
+    return fog_apply(ao_apply(c, ao), f);
 }
 
 struct AoFogOut {
@@ -567,7 +580,8 @@ fn fs_aofog(in: VsOut) -> AoFogOut {
             return o;
         }
         o.ao = vec4<f32>(mix(ah / ws, aoc, select(0.12, car_w, fast)), z, 0.0, 1.0);
-        o.fog = mix(fh / ws, fogc, 0.1);
+        // (the game's air has no noise to average)
+        o.fog = select(mix(fh / ws, fogc, 0.1), fogc, u.air_on.x > 0.5);
         return o;
     }
     let dim = vec2<i32>(textureDimensions(t_aoh));
@@ -722,7 +736,7 @@ fn fs_main(in: VsOut) -> FsOut {
     let aoc = af.ao;
     let fogc = af.fog;
     if (u.ctl.x > 0.5) {
-        o.screen = vec4<f32>(fog_apply(ao_apply(cb, aoc), fogc), 1.0);
+        o.screen = vec4<f32>(finish(cb, aoc, fogc), 1.0);
         o.history = vec4<f32>(cb, zc);
         return o;
     }
@@ -807,7 +821,7 @@ fn fs_main(in: VsOut) -> FsOut {
         }
     }
     if (pc.w <= 0.0 || any(puv < vec2<f32>(0.0)) || any(puv > vec2<f32>(1.0))) {
-        o.screen = vec4<f32>(fog_apply(ao_apply(cb, aoc), fogc), 1.0);
+        o.screen = vec4<f32>(finish(cb, aoc, fogc), 1.0);
         o.history = vec4<f32>(cb, zc);
         return o;
     }
@@ -991,7 +1005,7 @@ fn fs_main(in: VsOut) -> FsOut {
     let kh = (1.0 - wc) / (1.0 + h.x);
     let r = from_ycocg((cy2 * kc + h * kh) / (kc + kh));
     let rc = max(r, vec3<f32>(0.0));
-    o.screen = vec4<f32>(fog_apply(ao_apply(rc, ao), fog), 1.0);
+    o.screen = vec4<f32>(finish(rc, ao, fog), 1.0);
     o.history = vec4<f32>(rc, zc);
     return o;
 }
@@ -1004,5 +1018,5 @@ fn fs_ext(in: VsOut) -> @location(0) vec4<f32> {
     let uv0 = in.pos.xy * u.size.zw;
     let c = max(textureLoad(t_hist, p, 0).rgb, vec3<f32>(0.0));
     let af = aofog_up(uv0, aofog_z(to_render(p)));
-    return vec4<f32>(fog_apply(ao_apply(c, af.ao), af.fog), 1.0);
+    return vec4<f32>(finish(c, af.ao, af.fog), 1.0);
 }
