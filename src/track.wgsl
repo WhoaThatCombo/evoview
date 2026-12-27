@@ -1847,6 +1847,9 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         base = base_sample(t_base, in, ng, buv);
     }
     s.albedo = base.rgb * mat.base.rgb;
+        if (mat.base_uv.w > 1.5) {
+            base = vec4<f32>(1.0, 1.0, 1.0, base.a);
+        }
     s.alpha = base.a * mat.dmask.y;
     if (mat.extra.x > 0.5) {
         // grass cards take the colour of the ground they stand on

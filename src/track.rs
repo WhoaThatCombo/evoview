@@ -1688,6 +1688,8 @@ struct Slots {
     /// the base map is the legacy txDiffuse (DynamicTrack roads)
     base_is_tx: bool,
     /// a DynamicTrack road with the road shader's own maps (after material
+    /// the base's map says where a cutout has holes, and nothing of its colour
+    base_alpha: bool,
     /// inheritance): base = Base_BaseMap (packed n n a r), detail =
     /// Detail_Map (a r a o), red = Variation_Map, red_n = Detail_NormalMap
     dt: bool,
@@ -1818,7 +1820,7 @@ impl TrackMatUniform {
         if s.base.is_none() && !m.has(&["Base_Basecolor", "Basecolor", "ksBaseColor"]) {
             w("TR12", "no albedo, no base colour".into());
         }
-        let tint = if s.base.is_some() {
+        let tint = if s.base.is_some() && !s.base_alpha {
             if base_mod {
                 m.color(&["Base_Basecolor", "Basecolor"], [1.0, 1.0, 1.0, 1.0])
             } else {
@@ -1963,7 +1965,7 @@ impl TrackMatUniform {
         } else {
             v2(m, "Base_UVscale", v2(m, "UVscale", [1.0, 1.0]))
         };
-        u.base_uv = [buv[0], buv[1], p("Base_UVchannel", 0.0), if s.base.is_some() { 1.0 } else { 0.0 }];
+        u.base_uv = [buv[0], buv[1], p("Base_UVchannel", 0.0), match s.base { Some(_) if s.base_alpha => 2.0, Some(_) => 1.0, None => 0.0 }];
 
         // ⚠ Modulation_<Layer>BaseColor is NOT "layer over base". Per the
         // spec (SPEC_evo_shading 2.1) it chooses whether the map MULTIPLIES the
@@ -3760,6 +3762,7 @@ impl TrackRender {
             let mut slots = slots;
             // the road shader's own maps (lift of DynamicTrack, road/lift_036c4720)
             let is_dt = m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("DynamicTrack"));
+                base_alpha: false,
             if is_dt {
                 if let (Some(bm), Some(dm)) = (m.slot(&["Base_BaseMap"]), m.slot(&["Detail_Map"])) {
                     slots.base = Some(bm);
@@ -3791,7 +3794,11 @@ impl TrackRender {
                 // the paddock in its windows)
                 let sh = m.shader.as_deref().unwrap_or("").to_lowercase();
                 if (uber_family(&sh) || sh == "fence") && off("Base_HasBaseColorMap") && !m.params.contains_key("ac1") {
-                    slots.base = None;
+                    // (the wire round the stones at Brands Hatch: a colour of
+                    // its own, its holes in the map's alpha all the same)
+                    let cut = m.params.get("__blend").map_or(false, |b| matches!(*b as i32, 1 | 4));
+                    slots.base = m.slot(&["Base_BaseColorMap"]).filter(|_| cut && m.params.get("Base_HasOpacityMap").map_or(true, |v| *v == 0.0));
+                    slots.base_alpha = slots.base.is_some();
                 }
                 if off("Base_HasNormalMap") && slots.base_n == m.slot(&["Base_NormalMap"]) {
                     slots.base_n = None;
