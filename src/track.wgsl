@@ -2452,6 +2452,9 @@ fn fs_pre(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
 /// A cutout's alpha exactly as surface() computes it (not for roads).
 fn cut_alpha(in: VsOut) -> f32 {
     let buv = placed(uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5), 0);
+    if (cut_plain()) {
+        return cut_map(buv);
+    }
     var base_a = 1.0;
     if (mat.base_uv.w > 0.5) {
         base_a = textureSample(t_base, s_wrap, buv).a;
@@ -2459,9 +2462,6 @@ fn cut_alpha(in: VsOut) -> f32 {
     var a = base_a * mat.dmask.y;
     if (mat.flags.z > 0.5) {
         a = textureSample(t_opacity, s_wrap, buv).r * mat.dmask.y;
-    }
-    if (cut_plain()) {
-        a = cut_map(buv);
     }
     return a;
 }

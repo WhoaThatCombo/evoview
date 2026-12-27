@@ -1856,8 +1856,9 @@ impl TrackMatUniform {
         // it read alpha 0.3 as nearly nothing and 0.7 as all: leaves and
         // blades of grass stood solid where the game's are a loose dither.
         let (a2s, a2c) = (p("__a2c_scale", 0.0), p("__a2c_cutoff", 0.0).max(0.0));
+        let ac1_cut = p("ac1", 0.0) > 0.5;
         let cutoff = if blend != Blend::Cutout { 0.0 }
-            else if a2s > 0.0 { (a2c + 0.5 / a2s).clamp(0.05, 2.0) }
+            else if a2s > 0.0 { (a2c + 0.5 / a2s).clamp(0.05, if ac1_cut { 0.95 } else { 2.0 }) }
             else { p("a2cCutoff", 0.5).clamp(0.05, 0.95) };
         // The game does not threshold: its cutout prepass (0x03350b70) keeps a
         // pixel where sat(scale x (alpha - cutoff)) beats a temporally shifted
@@ -1869,8 +1870,8 @@ impl TrackMatUniform {
         // empty rectangle at 40 %). EVOVIEW_CUTOUT_DITHER=0: the old hard
         // threshold.
         let dith = blend == Blend::Cutout && crate::envc::f32_or("EVOVIEW_CUTOUT_DITHER", 1.0) > 0.5;
-        let a2_scale = if !dith { 0.0 } else if a2s > 0.0 { a2s } else {
-            2f32.max(0.5 / cutoff.max(0.01)).max(0.5 / (1.0 - cutoff).max(0.01))
+        let a2_scale = if !dith { 0.0 } else if a2s > 0.0 && !ac1_cut { a2s } else {
+            (if a2s > 0.0 { a2s } else { 2.0 }).max(0.5 / cutoff.max(0.01)).max(0.5 / (1.0 - cutoff).max(0.01))
         };
         let nscale = p("Base_NormalScale", p("NormalScale", 1.0)).abs().clamp(0.0, 3.0);
         u.surf = [rough, refl, nscale.max(0.01), cutoff];
