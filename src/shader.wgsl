@@ -2745,7 +2745,7 @@ fn shade(in: VsOut) -> vec4<f32> {
             let up_d = select(select(select(1.0, 1.5, clearcoat > 0.0), 1.5, wheel), 1.0, disc);
             let up_s = select(select(select(1.0, 1.7, clearcoat > 0.0), 1.5, wheel), 1.0, disc);
             var amb: vec3<f32>;
-            let in_cabin = cabin && probe_on() && camera.sky_sh[0].y > 0.0;
+            let in_cabin = cabin && mat.layer_coat.w < 1.5 && probe_on() && camera.sky_sh[0].y > 0.0;
             if (in_cabin) {
                 // the game's interior shader (03b52e10): a quarter the cube
                 // round the driver, three quarters the open sky's

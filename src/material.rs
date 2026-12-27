@@ -2194,7 +2194,10 @@ impl Materials {
                     // you cannot see into the car at all.
                     // The seated driver sits in that box too: lit like the
                     // seat under it, not by the outside rig through the roof.
-                    if is_cabin(&fname) || is_driver(&m.path) || m.param(&["ac1Cabin"], 0.0) > 0.5 { 1.0 } else { 0.0 },
+                    // (2: an AC1 car's own material. It keeps its own light, not the
+                    // game's interior shader, shader.wgsl in_cabin)
+                    if !(is_cabin(&fname) || is_driver(&m.path) || m.param(&["ac1Cabin"], 0.0) > 0.5) { 0.0 }
+                    else if m.param(&["ac1"], 0.0) > 0.5 || m.param(&["ac1F0"], 0.0) > 0.5 { 2.0 } else { 1.0 },
                 ],
                 misc: [
                     if glass_blend { 1.0 } else { 0.0 },
