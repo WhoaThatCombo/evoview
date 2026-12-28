@@ -961,6 +961,8 @@ impl Culler {
         c.list.iter().for_each(|x| by.entry(x.name.as_str()).or_default().push(x));
         for (i, e) in self.entries.iter_mut().enumerate() {
             let Some(l) = by.get(names[i].as_str()) else { continue };
+            // (as they were: a copy has the colour of what it was made from)
+            let was = e.place.clone();
             for k in 0..e.spheres.len() {
                 let p = Vec3::new(e.place[k][12], e.place[k][13], e.place[k][14]);
                 let Some(x) = l.iter().find(|x| x.was.distance_squared(p) < 0.16 * 0.16) else { continue };
@@ -972,9 +974,8 @@ impl Culler {
                 let from = Mat4::from_cols_array(&e.place[k]);
                 let s = |m: &Mat4| m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length()).max(1e-6);
                 let old = self.changed.last().map(|c| c.2).filter(|s| *s != GONE).unwrap_or(e.balls.map_or(GONE, |b| from.transform_point3(b.truncate()).extend(b.w * s(&from))));
-                let c = to.transform_point3(from.inverse().transform_point3(old.truncate()));
-                e.spheres[k] = c.extend(old.w / s(&from) * s(&to));
-                Arc::make_mut(&mut e.place)[k] = to.to_cols_array();
+                e.spheres[k] = carried(&from, &to, old.truncate()).extend(old.w / s(&from) * s(&to));
+                Arc::make_mut(&mut e.place)[k] = numbered(&to, was.iter().find(|m| x.first.w_axis.truncate().distance_squared(Vec3::new(m[12], m[13], m[14])) < 0.16 * 0.16).unwrap_or(&was[k]));
                 e.moved = true;
                 // (its cell of the grid is the old one: tested one by one now)
                 (e.runs, e.run_r, e.order) = Default::default();
@@ -984,7 +985,7 @@ impl Culler {
             for r in e.extra.iter_mut() {
                 let p = Vec3::new(r[12], r[13], r[14]);
                 if let Some(x) = l.iter().find(|x| x.was.distance_squared(p) < 0.16 * 0.16) {
-                    *r = x.to.unwrap_or(Mat4::from_scale(Vec3::splat(1e-6))).to_cols_array();
+                    *r = numbered(&x.to.unwrap_or(Mat4::from_scale(Vec3::splat(1e-6))), r);
                     any = true;
                 }
             }
@@ -1647,9 +1648,36 @@ fn upright(xfs: &[[f32; 16]]) -> bool {
     xfs.iter().all(|m| glam::Mat3::from_mat4(Mat4::from_cols_array(m)).determinant() > 0.0)
 }
 
+/// Where a point of a thing placed `from` is when it stands `to`. ⚠ Without the
+/// number in [1].w: the inverse of a matrix with it is another one altogether,
+/// and what the track editor moved was culled metres away from where it stood.
+fn carried(from: &Mat4, to: &Mat4, p: Vec3) -> Vec3 {
+    let mut m = *from;
+    m.y_axis.w = 0.0;
+    to.transform_point3(m.inverse().transform_point3(p))
+}
+
+/// The placement `m` with the copy's number that `of` has.
+fn numbered(m: &Mat4, of: &[f32; 16]) -> [f32; 16] {
+    let mut m = m.to_cols_array();
+    m[7] = of[7];
+    m
+}
+
 #[cfg(test)]
 mod grid_tests {
     use super::*;
+
+    #[test]
+    fn what_the_editor_moves_keeps_its_number_and_its_ball() {
+        let old = Mat4::from_rotation_translation(glam::Quat::from_rotation_y(0.7), Vec3::new(800.0, 3.0, 1200.0));
+        let to = Mat4::from_rotation_translation(glam::Quat::from_rotation_y(-1.1), Vec3::new(806.0, 3.0, 1206.0));
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        let from = numbered(&old, &[7.0; 16]);
+        assert_eq!(from[7], 7.0);
+        let at = Mat4::from_cols_array(&from);
+        assert!(carried(&at, &to, at.transform_point3(up)).distance(Vec3::new(806.0, 4.0, 1206.0)) < 1e-2);
+    }
 
     #[test]
     fn a_numbered_placement_is_not_mirrored() {
