@@ -1966,7 +1966,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             lr = t.rgb * mat.red.rgb;
             la.x = t.a * (mat.red.w - 1.0);
             if (!LEAN && glows.x) { s.room += layer_light(mat.layer_glow[0], lr, layer_sample(t_red_m, mat.red_uv, in, ng, 1).rgb) * wts.x; }
-            if (!LEAN && (op & 1u) != 0u) { la.x *= layer_sample(t_red_m, mat.red_uv, in, ng, 1).r; }
+            if (!LEAN && (op & 1u) != 0u) { la.x = layer_sample(t_red_m, mat.red_uv, in, ng, 1).r * select(1.0, la.x, (op & 8u) != 0u); }
             rgh += mat.layer_rough.x * wts.x;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_red_n, mat.red_uv, in, ng, 1), (nmask & 1u) != 0u) * wts.x;
         }
@@ -1975,7 +1975,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             lg = t.rgb * mat.green.rgb;
             la.y = t.a * (mat.green.w - 1.0);
             if (!LEAN && glows.y) { s.room += layer_light(mat.layer_glow[1], lg, layer_sample(t_green_m, mat.green_uv, in, ng, 2).rgb) * wts.y; }
-            if (!LEAN && (op & 2u) != 0u) { la.y *= layer_sample(t_green_m, mat.green_uv, in, ng, 2).r; }
+            if (!LEAN && (op & 2u) != 0u) { la.y = layer_sample(t_green_m, mat.green_uv, in, ng, 2).r * select(1.0, la.y, (op & 16u) != 0u); }
             rgh += mat.layer_rough.y * wts.y;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_green_n, mat.green_uv, in, ng, 2), (nmask & 2u) != 0u) * wts.y;
         }
@@ -1984,7 +1984,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             lb = t.rgb * mat.blue.rgb;
             la.z = t.a * (mat.blue.w - 1.0);
             if (!LEAN && glows.z) { s.room += layer_light(mat.layer_glow[2], lb, layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).rgb) * wts.z; }
-            if (!LEAN && (op & 4u) != 0u) { la.z *= layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).r; }
+            if (!LEAN && (op & 4u) != 0u) { la.z = layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).r * select(1.0, la.z, (op & 32u) != 0u); }
             rgh += mat.layer_rough.z * wts.z;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_blue_n, mat.blue_uv, in, ng, 3), (nmask & 4u) != 0u) * wts.z;
         }

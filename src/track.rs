@@ -3956,8 +3956,10 @@ impl TrackRender {
                         continue;
                     }
                     if pv(&format!("{l}_HasOpacityMap"), 0.0) > 0.5 && blend == Blend::Alpha {
+                        // (the map stands alone but under its Modulation flag)
                         lmask[k] = get(m.slot(&[&format!("{l}_OpacityMap")]), false);
-                        u.base_tri[3] += if lmask[k].is_some() { (1 << k) as f32 } else { 0.0 };
+                        let own = if pv(&format!("Modulation_{l}BaseColor"), 0.0) > 0.5 { 9 << k } else { 1 << k };
+                        u.base_tri[3] += if lmask[k].is_some() { own as f32 } else { 0.0 };
                         continue;
                     }
                     let i = pv(&format!("{l}_EmissiveIntensity"), 0.0);
