@@ -1602,6 +1602,8 @@ pub struct TrackMatUniform {
     /// The base over the finished layers: x Detail_NormalStrenght (0 = off),
     /// y Detail_AmbientOcclusionMultiplier (-1 = off), z 1 = not its colour
     pub detail2: [f32; 4],
+    /// How strong the normal map of the base is, and which way the layers' go
+    pub nscale: [f32; 4],
 }
 
 /// Where a layer's picture lies (Uber shaders, lift 039143a0): UVscale, then
@@ -1959,6 +1961,23 @@ impl TrackMatUniform {
         };
         let nscale = p("Base_NormalScale", p("NormalScale", 1.0)).abs().clamp(0.0, 3.0);
         u.surf = [rough, refl, nscale.max(0.01), cutoff];
+        // (the layered shaders: every map by its own, lift 03935340, and
+        // below 0 it is turned over: the ivy of Spa was lit from below. A
+        // scale that is declared and left empty is 0. ⚠ The base's went over
+        // the finished surface, layers and all, or was NormalScale's where it
+        // is empty: the cladding of Brands Hatch's tower had cracks. ⚠ Of a
+        // layer's own only the sign is taken: at their full 2 to 5 the soil at
+        // Brands Hatch is black and white and Monza's grass 12 % too dark,
+        // what softens it in the game is not found)
+        u.nscale = [1.0; 4];
+        if p("ac1", 0.0) < 0.5 && (uber_family(&shader) || shader == "fence") {
+            u.surf[2] = 1.0;
+            for (i, l) in ["Base", "Red", "Green", "Blue"].iter().enumerate() {
+                let has = p(&format!("{l}_HasNormalMap"), 0.0) > 0.5;
+                let k = p(&format!("{l}_NormalScale"), if has { 0.0 } else if i == 0 { p("NormalScale", 1.0) } else { 1.0 });
+                u.nscale[i] = if i == 0 || k == 0.0 { k } else { k.signum() };
+            }
+        }
         // ao.z opacity scale (0 = hard threshold), ao.w the alpha read's own
         // mip bias (top-level f11)
         u.ao[2] = a2_scale;

@@ -216,6 +216,8 @@ struct TrackMat {
     layer_ao: vec4<f32>,
     // the base over the finished layers (track.rs detail2)
     detail2: vec4<f32>,
+    // the normal maps' scales: base, red, green, blue (track.rs nscale)
+    nscale: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -1584,9 +1586,16 @@ fn layer_sample(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k
 fn layer_normal(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k: i32) -> vec3<f32> {
     let c = mat.normal_uv[k];
     if (c.w > 0.5 && cfg.z <= 0.0) {
-        return unpack_normal(textureSample(tex, s_wrap, uv_for(c.z, in) * c.xy));
+        return unpack_scaled(mat.nscale[k], textureSample(tex, s_wrap, uv_for(c.z, in) * c.xy));
     }
-    return unpack_normal(layer_sample(tex, cfg, in, n, k));
+    return unpack_scaled(mat.nscale[k], layer_sample(tex, cfg, in, n, k));
+}
+
+/// The same, `k` times as strong (negative: the other way), as the game reads
+/// each layer's: z is what is left, and never 0.
+fn unpack_scaled(k: f32, s: vec4<f32>) -> vec3<f32> {
+    let xy = (s.xy * 2.0 - 1.0) * k;
+    return vec3<f32>(xy, sqrt(max(1.0 - dot(xy, xy), 1e-4)));
 }
 
 fn unpack_normal(s: vec4<f32>) -> vec3<f32> {
@@ -1882,7 +1891,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         }
     }
     if (mat.flags.x > 0.5) {
-        s.n_ts = unpack_normal(base_sample(t_base_n, in, ng, select(buv, uv_for(mat.normal_uv[0].z, in) * mat.normal_uv[0].xy, mat.normal_uv[0].w > 0.5)));
+        s.n_ts = unpack_scaled(mat.nscale.x, base_sample(t_base_n, in, ng, select(buv, uv_for(mat.normal_uv[0].z, in) * mat.normal_uv[0].xy, mat.normal_uv[0].w > 0.5)));
     }
     if (mat.flags.y > 0.5) {
         s.rough = clamp(base_sample(t_base_r, in, ng, buv).r * mat.emit_uv.w, 0.045, 1.0);
