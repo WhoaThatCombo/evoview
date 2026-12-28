@@ -318,6 +318,7 @@ EFFECTS (F1 lists every key; env vars for --shot, see fxstate.rs)
                     game's own (EVOVIEW_WEATHER=NAME does the same; EVOVIEW_RAIN=0..1
                     rain alone; EVOVIEW_SKY_MODEL=old evoview's first sky)
   --tod HH:MM       time of day at the track; --date YYYY-MM-DD the day
+  EVOVIEW_PIT_LIGHT=red  the pit exit closed, as on a race's grid (else green)
   --version         print the version
 ";
 

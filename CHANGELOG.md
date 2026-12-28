@@ -10,9 +10,12 @@ New `src/signals.rs`; `src/load.rs`, `src/track.rs`, `src/track.wgsl`,
 - The crowds of Spa and Brands Hatch, marshals, light panels, pit exit lights,
   and what a track had more than 200 of (firs, parked cars) are there. The
   Nordschleife has its practice scenery.
-- Every copy of a prop, a tree or a spectator has the colour it has in the game.
+- Most copies of a prop, a tree or a spectator have the colour they have in the
+  game. (Which of its masks a set of copies takes hangs on the order the game
+  read its files in, so a few awnings and carts still have another one's.)
 - Lit windows show the rooms behind them; signals are dark but for the pit
-  exit's, which lights the wall and the road.
+  exit's, which lights the wall and the road (green; `EVOVIEW_PIT_LIGHT=red`
+  for a race's grid; how strongly is measured from two pictures).
 - A car's lamps light the road each in its own colour: day lights, low and high
   beam, tail, brake and rain lights, the nearest opponents' too.
 - Materials: a prop has the one its mesh names, the pipeline decides how it
@@ -24,7 +27,11 @@ New `src/signals.rs`; `src/load.rs`, `src/track.rs`, `src/track.wgsl`,
 - Tyre marks in Spa's pit lane; tan grooves across its grid; coloured fuel rigs
   in every pit lane; stones in the wire cages at Brands Hatch.
 - A material's shade and relief are put together as in the game: map times
-  strength, each layer's own, the base's over the finished layers.
+  strength, each layer's own, the base's over the finished layers. A normal map
+  whose scale is below 0 is turned over (Spa's ivy is lit from above now).
+- Windows and nets have the air between them and the eye, not that of the sky
+  behind them: the windows of Brands Hatch's tower are dark, not white.
+- Track editor: a prop that is moved stays in sight and keeps its colour.
 - With all of this a frame takes no longer than in the last release, by day,
   by night and in rain; mostly it is a little quicker.
 

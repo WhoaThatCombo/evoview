@@ -99,6 +99,9 @@ and the light that goes with it. The weathers without rain all look the same
 under it. It is not the sky of the versions just before this one, which mixed
 the two, and it keeps today's clock.
 
+The light at the pit exit is green, as in practice. `EVOVIEW_PIT_LIGHT=red`
+closes the pit exit, as on the grid of a race.
+
 ## Lights and effects
 
 Lamps, LEDs, the dash and the rest come from the car's own data
@@ -164,6 +167,13 @@ real content uses, and prints a legend whose row and column match the picture.
 `EVOVIEW_MAT_HL=<substr>` paints matching materials magenta when you need to
 confirm which one owns a pixel, and `EVOVIEW_MAT_LOG=1` dumps what the loader
 decided about every one of them.
+
+For looking at the sky and the lights: `EVOVIEW_BEAM_LOG=1` prints the car lamps
+that light the road, `EVOVIEW_SKY_KEEP=0` makes the sky anew every frame,
+`EVOVIEW_ATM_W` / `_H` set the size it is made at (512 x 256) and `EVOVIEW_ATM_K`
+its strength. `EVOVIEW_CLOUD_MS` (0.3) and `EVOVIEW_WEATHER_MAP=0` belong to the old
+sky's clouds. `EVOVIEW_MAT_PARAMS=<substr>` prints a track material's values,
+its textures and their means.
 
 ## It ships no game content
 

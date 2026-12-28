@@ -3882,6 +3882,11 @@ impl TrackRender {
                           m.file, nm(slots.base), nm(slots.base_n), nm(slots.base_r), nm(slots.splat), nm(slots.red), nm(slots.red_n),
                           nm(slots.green), nm(slots.green_n), nm(slots.blue), nm(slots.blue_n), nm(slots.detail), nm(slots.opacity));
             }
+            if crate::envc::var("EVOVIEW_MAT_PARAMS").map_or(false, |f| m.file.contains(f.as_str())) {
+                let mut l: Vec<String> = m.slots.iter().map(|(k, i)| format!("{k}={} {:?}", car.textures.get(*i).map_or("-", |t| t.name.as_str()), crate::material::mean_r(car, *i))).collect();
+                l.sort();
+                eprintln!("MATMEANS {} :: {}", m.file, l.join(" | "));
+            }
             let (mut u, blend) = TrackMatUniform::from_entry(m, &slots, grass);
             // AO map. Uber / UberBiplanar (lift 034e5ce0): Base_AmbientOcclusion
             // x Base_AmbientOcclusionMap.r under Base_HasAmbientOcclusionMap -
