@@ -2346,8 +2346,8 @@ impl TrackMatUniform {
             let s = m.color(&["Base_TriplanarScale"], [0.0; 4]);
             u.base_tri = [s[0].abs() + 0.01, s[1].abs() + 0.01, s[2].abs() + 0.01, 0.0];
         }
-        // Metalness: constants, the base's under its map if it has one.
-        // ⚠ Layers' own metalness maps are read as their constant.
+        // Metalness: constants, the base's under its map if it has one (the
+        // layers' own maps: TrackRender::new).
         if env_uber || !ac1 && shader == "fence" {
             let l = |n: &str| p(n, 0.0).clamp(0.0, 1.0);
             u.metal[0] = p("Base_Metalness", p("Metalness", 0.0)).clamp(0.0, 1.0);
@@ -3923,6 +3923,18 @@ impl TrackRender {
                     if let Some(r) = *rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
                         let c = if pv(&format!("Modulation_{l}Roughness"), 0.0) > 0.5 { pv(&format!("{l}_Roughness"), 0.0) } else { 1.0 };
                         u.layer_rough[k] = (r * c).clamp(0.045, 1.0);
+                    }
+                }
+                // Their metalness the same way. ⚠ By the constant beside its
+                // map the black glass of Brands Hatch's tower was chrome
+                for (k, l) in ["Red", "Green", "Blue"].iter().enumerate() {
+                    if u.metal[k + 1] < 0.0 || pv(&format!("{l}_HasMetalnessMap"), 0.0) < 0.5 || pv(&format!("{l}Ignore_Metalness"), 0.0) > 0.5 || pv(&format!("{l}_Enable"), 0.0) < 0.5 {
+                        continue;
+                    }
+                    let Some(i) = m.slot(&[&format!("{l}_MetalnessMap")]) else { continue };
+                    if let Some(r) = *rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
+                        let c = if pv(&format!("Modulation_{l}Metalness"), 0.0) > 0.5 { pv(&format!("{l}_Metalness"), 0.0) } else { 1.0 };
+                        u.metal[k + 1] = (r * c).clamp(0.0, 1.0);
                     }
                 }
             }
