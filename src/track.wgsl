@@ -176,7 +176,8 @@ struct TrackMat {
     dmask: vec4<f32>,
     // LightWrap of the base and the three layers
     wrap: vec4<f32>,
-    // yzw the sun's height on the wrap (track.rs)
+    // x 1 = roughened by the bare surface's curvature; yzw the sun's height
+    // on the wrap (track.rs)
     gi: vec4<f32>,
     // subsurface light in the shade, camera-facing shadow fill and the
     // trees' colour variants (track.rs)
@@ -185,7 +186,8 @@ struct TrackMat {
     // MicroShadows of the base and the three layers
     micro: vec4<f32>,
     // the splat layers' normal scales and occlusion, the Detail stage's
-    // (track.rs layer_ns, layer_ao, layer_dt)
+    // and the base roughness map's own UVs (track.rs layer_ns, layer_ao,
+    // layer_dt)
     layer_ns: vec4<f32>,
     layer_ao: vec4<f32>,
     layer_dt: vec4<f32>,
@@ -1843,6 +1845,11 @@ fn map_normal(xy: vec2<f32>, k: f32) -> vec3<f32> {
     return normalize(vec3<f32>(p * k, sqrt(max(1.0 - dot(p, p), 0.0))));
 }
 
+/// A splat layer's roughness: its map times `c`.
+fn layer_rgh(tex: texture_2d<f32>, c: f32, k: i32, cfg: vec4<f32>, in: VsOut, ng: vec3<f32>) -> f32 {
+    return clamp(layer_sample(tex, cfg, in, ng, k).r * c, 0.045, 1.0);
+}
+
 /// A splat layer's occlusion.
 fn layer_occ(tex: texture_2d<f32>, k: i32, cfg: vec4<f32>, in: VsOut, ng: vec3<f32>) -> f32 {
     let o = mat.layer_ao[k - 1];
@@ -2003,7 +2010,8 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         s.n_ts = unpack_normal(flip_sample(t_base_n, select(buv, uv_for(mat.normal_uv[0].z, in) * mat.normal_uv[0].xy, mat.normal_uv[0].w > 0.5)));
     }
     if (mat.flags.y > 0.5) {
-        s.rough = clamp(flip_sample(t_base_r, buv).r * mat.emit_uv.w, 0.045, 1.0);
+        let own = mat.layer_dt.zw;
+        s.rough = clamp(flip_sample(t_base_r, select(buv, uv_for(select(0.0, 1.0, own.x < 0.0), in) * abs(own), own.x != 0.0)).r * mat.emit_uv.w, 0.045, 1.0);
     }
     if (mat.flags.z > 0.5) {
         s.alpha = flip_sample(t_opacity, buv).r * mat.dmask.y;
@@ -2065,22 +2073,34 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         var lg = vec3<f32>(1.0);
         var lb = vec3<f32>(1.0);
         var rgh = s.rough * wbase;
+        // (a layer's roughness below 0: the times of its map, which rides in
+        // whichever slot the material leaves free)
+        var own_r = mat.layer_rough.xyz;
         var nts = s.n_ts * wbase;
         if (wts.x > 0.003) {
             lr = layer_sample(t_red, mat.red_uv, in, ng, 1).rgb * mat.red.rgb;
-            rgh += mat.layer_rough.x * wts.x;
+            if (own_r.x < 0.0 && !vehicle) {
+                own_r.x = layer_rgh(t_detail, -own_r.x, 1, mat.red_uv, in, ng);
+            }
+            rgh += own_r.x * wts.x;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_red_n, mat.red_uv, in, ng, 1), (nmask & 1u) != 0u) * wts.x;
             occ.x = layer_occ(t_red_m, 1, mat.red_uv, in, ng);
         }
         if (wts.y > 0.003) {
             lg = layer_sample(t_green, mat.green_uv, in, ng, 2).rgb * mat.green.rgb;
-            rgh += mat.layer_rough.y * wts.y;
+            if (own_r.y < 0.0 && !vehicle) {
+                own_r.y = layer_rgh(t_metal, -own_r.y, 2, mat.green_uv, in, ng);
+            }
+            rgh += own_r.y * wts.y;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_green_n, mat.green_uv, in, ng, 2), (nmask & 2u) != 0u) * wts.y;
             occ.y = layer_occ(t_green_m, 2, mat.green_uv, in, ng);
         }
         if (wts.z > 0.003) {
             lb = layer_sample(t_blue, mat.blue_uv, in, ng, 3).rgb * mat.blue.rgb;
-            rgh += mat.layer_rough.z * wts.z;
+            if (own_r.z < 0.0 && !vehicle) {
+                own_r.z = layer_rgh(t_splat, -own_r.z, 3, mat.blue_uv, in, ng);
+            }
+            rgh += own_r.z * wts.z;
             nts += select(vec3<f32>(0.0, 0.0, 1.0), layer_normal(t_blue_n, mat.blue_uv, in, ng, 3), (nmask & 4u) != 0u) * wts.z;
             occ.z = layer_occ(t_blue_m, 3, mat.blue_uv, in, ng);
         }
@@ -2145,11 +2165,16 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         rgh = rgh / wsum;
         s.wrap = (mat.wrap.x * wbase + dot(mat.wrap.yzw, wts)) / wsum;
         s.micro = (mat.micro.x * wbase + dot(mat.micro.yzw, wts)) / wsum;
+        // each layer's reflectance: a pit wall's concrete has a fifth of the
+        // mirror its paint has
+        if (mat.layer_ns.w > 0.5) {
+            s.refl = (s.refl * wbase + dot(unpack4x8unorm(u32(mat.layer_rough.w)).xyz, wts)) / wsum;
+        }
         // Splatmap_MultiplyRoughness: the product of every layer present
         if ((flags & 512u) != 0u && !vehicle) {
-            rgh = s.rough * select(1.0, mat.layer_rough.x, wts.x > 0.003)
-                          * select(1.0, mat.layer_rough.y, wts.y > 0.003)
-                          * select(1.0, mat.layer_rough.z, wts.z > 0.003);
+            rgh = s.rough * select(1.0, own_r.x, wts.x > 0.003)
+                          * select(1.0, own_r.y, wts.y > 0.003)
+                          * select(1.0, own_r.z, wts.z > 0.003);
         }
         // Detail_Roughness: part of the way back to the base's own (the
         // white run-off at Paul Ricard has layers of roughness 0)
@@ -2984,9 +3009,10 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     }
     // GSAA on the final normal, wetness included (Gsaa_Variance 0.5 and
     // Threshold 1 by default): wet and glossy tarmac stops sparkling
-    // (the roads: by the bare surface, DynamicTrack 036c4720; their grain
-    // glitters toward a low sun)
-    s.rough = gsaa_rough(s.rough, select(sq_deriv(n) * 0.5, sq_deriv(ng), mat.splat.x > 8.5), 1.0);
+    // (the roads, UberMaterial and UberInteriorMaterial: by the bare surface,
+    // DynamicTrack 036c4720, 03935340, 0394f0f0; their grain glitters toward
+    // a low sun, a painted wall has its shine in one place)
+    s.rough = gsaa_rough(s.rough, select(sq_deriv(n) * 0.5, sq_deriv(ng), mat.splat.x > 8.5 || mat.gi.x > 0.5), 1.0);
     let ks = spec_aa(sq_deriv(ng));
     let ks_ibl = clamp(ks + 0.75, 0.0, 1.0);
 

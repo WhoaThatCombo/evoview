@@ -1503,7 +1503,8 @@ pub struct TrackMatUniform {
     pub dmask: [f32; 4],
     /// LightWrap of the base and of the three splat layers
     pub wrap: [f32; 4],
-    /// x unused; the sun's height on the light wrap (SunElevationParams_*):
+    /// x 1 = the shader roughens by the bare surface's curvature, not by the
+    /// bumps'; the sun's height on the light wrap (SunElevationParams_*):
     /// wrap x (y x curve + z), w which curve (1 = grass and foliage, 0 =
     /// surfaces)
     pub gi: [f32; 4],
@@ -1519,7 +1520,9 @@ pub struct TrackMatUniform {
     /// The splat layers (lift 03ae7910; `layers`): xyz their NormalScale, w 1
     /// = by these rows; xyz their occlusion (negative: x the map in the
     /// layer's detail mask slot), w 1 = multiplied, not averaged; x
-    /// Detail_NormalStrenght, y Detail_AmbientOcclusionMultiplier (0 = off)
+    /// Detail_NormalStrenght, y Detail_AmbientOcclusionMultiplier (0 = off),
+    /// zw the scale of the base roughness map's own UVs (Base_CustomPbrUV;
+    /// 0 = the base's, below 0 = on the second set)
     pub layer_ns: [f32; 4],
     pub layer_ao: [f32; 4],
     pub layer_dt: [f32; 4],
@@ -2179,6 +2182,11 @@ impl TrackMatUniform {
             if one { [l("MicroShadows"); 4] }
             else { [l("Base_MicroShadows"), l("Red_MicroShadows"), l("Green_MicroShadows"), l("Blue_MicroShadows")] }
         } else { [0.5; 4] };
+        if !ac1 && !vehicle && uber_family(&shader) && p("Base_CustomPbrUV", 0.0) > 0.5 {
+            let s = v2(m, "Base_UVscalePbr", [0.0, 0.0]).map(|s| if s == 0.0 { 1.0 } else { s.abs() });
+            u.layer_dt[2] = if p("Base_UVchannelPbr", 0.0) > 0.5 { -s[0] } else { s[0] };
+            u.layer_dt[3] = s[1];
+        }
         if !ac1 && !vehicle && (uber_family(&shader) || shader == "dynamictrackmultilayer") && u.splat[0] > 0.5 {
             let (on, l) = (|n: &str| p(n, 0.0) > 0.5, ["Red", "Green", "Blue"]);
             for (k, l) in l.iter().enumerate() {
@@ -2188,6 +2196,10 @@ impl TrackMatUniform {
             // 1, and a bit for each layer whose map has its z rebuilt
             u.layer_ns[3] = l.iter().enumerate().fold(1.0, |b, (k, l)| b + if on(&format!("{l}_PackedNormal")) { (2 << k) as f32 } else { 0.0 });
             u.layer_ao[3] = if on("Splatmap_MultiplyAmbientOcclusion") { 1.0 } else { 0.0 };
+            // their Reflectance, eight bits each (24 are exact in a float)
+            u.layer_rough[3] = l.iter().rev().fold(0.0, |a, l| {
+                a * 256.0 + (p(&format!("{l}_Reflectance"), 0.0).clamp(0.0, 1.0) * 255.0).round()
+            });
             if on("Detail_Enable") {
                 u.layer_dt[0] = if on("Detail_Normal") { p("Detail_NormalStrenght", 0.0).clamp(-4.0, 4.0) } else { 0.0 };
                 u.layer_dt[1] = if on("Detail_AmbientOcclusion") { p("Detail_AmbientOcclusionMultiplier", 0.0).max(0.0) } else { 0.0 };
@@ -2196,7 +2208,7 @@ impl TrackMatUniform {
         let sun_wrap = !ac1 && (one || shader == "uberbiplanarmaterial" || shader == "fence")
             && p("SunElevationParams_LightWrapEnable", 0.0) > 0.5;
         u.gi = [
-            0.0,
+            (!ac1 && matches!(shader.as_str(), "ubermaterial" | "uberinteriormaterial")) as u32 as f32,
             if sun_wrap { p("SunElevationParams_LightWrapMultiply", 0.0) } else { 0.0 },
             if sun_wrap { p("SunElevationParams_LightWrapAdd", 0.0) } else { 1.0 },
             if one && !ac1 { 1.0 } else { 0.0 },
@@ -3811,19 +3823,37 @@ impl TrackRender {
             if slots.dt && ao_view.is_none() {
                 u.vars[0][3] = 0.0;
             }
+            let metal_view = if !slots.dt && pv("Base_HasMetalnessMap", pv("HasMetalnessMap", 0.0)) > 0.5 && u.maps[1] >= 0.0
+                && (shader_lc.starts_with("uber") || shader_lc == "fence") {
+                get(m.slot(&["Base_MetalnessMap", "MetalnessMap"]), false)
+            } else { None };
+            u.maps[0] = metal_view.is_some() as u32 as f32;
             // A layer's roughness is its map's, the constant scales it only
-            // under its Modulation flag (SPEC_uber 5). ⚠ The map's mean, not
-            // the map. (1,497 stock layers have a constant of 0 beside a map:
-            // read alone it made their plaster and concrete all but mirrors)
+            // under its Modulation flag (SPEC_uber 5). The map rides in a slot
+            // this material has free: Red's in the road's detail map, Green's
+            // in the metalness map, Blue's in the splat map; else its mean.
+            // (1,497 stock layers have a constant of 0 beside a map: read
+            // alone it made their plaster and concrete all but mirrors)
+            let mut layer_r = [None, None, None];
             if shader_lc.starts_with("uber") && !slots.dt && (u.extra[3] as u32 & 128) == 0 && pv("ac1", 0.0) < 0.5 {
                 for (k, l) in ["Red", "Green", "Blue"].iter().enumerate() {
                     if pv(&format!("{l}_HasRoughnessMap"), 0.0) < 0.5 || pv(&format!("{l}_Enable"), 0.0) < 0.5 {
                         continue;
                     }
                     let Some(i) = m.slot(&[&format!("{l}_RoughnessMap")]) else { continue };
-                    if let Some(r) = *rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
+                    // (let go of the table before `get` asks for it)
+                    let mean = *rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i));
+                    if let Some(r) = mean {
                         let c = if pv(&format!("Modulation_{l}Roughness"), 0.0) > 0.5 { pv(&format!("{l}_Roughness"), 0.0) } else { 1.0 };
                         u.layer_rough[k] = (r * c).clamp(0.045, 1.0);
+                        let own_uv = pv(&format!("{l}_CustomPbrUV"), 0.0) > 0.5 && pv(&format!("{l}_Triplanar"), 0.0) < 0.5;
+                        if own_uv || u.layer_ns[3] < 0.5 || k == 1 && metal_view.is_some() || k == 2 && u.splat[0] == 1.0 {
+                            continue;
+                        }
+                        layer_r[k] = get(Some(i), false);
+                        if layer_r[k].is_some() {
+                            u.layer_rough[k] = -c.max(1e-3);
+                        }
                     }
                 }
             }
@@ -3928,11 +3958,8 @@ impl TrackRender {
                     u.maps[3] = 0.0;
                 }
             }
-            let metal_view = if !slots.dt && pv("Base_HasMetalnessMap", pv("HasMetalnessMap", 0.0)) > 0.5 && u.maps[1] >= 0.0
-                && (shader_lc.starts_with("uber") || shader_lc == "fence") {
-                get(m.slot(&["Base_MetalnessMap", "MetalnessMap"]), false)
-            } else { None };
-            u.maps[0] = metal_view.is_some() as u32 as f32;
+            let [red_r, green_r, blue_r] = layer_r;
+            let (detail, metal_view, splat) = (detail.or(red_r), metal_view.or(green_r), splat.or(blue_r));
             let emis_view = if u.emissive[3] < -1.5 && (u.emit[0] as u32 & 1) != 0 {
                 get(m.slot(&["Base_EmissiveMap", "EmissiveMap"]), true)
             } else { None };
@@ -5718,8 +5745,14 @@ mod tests {
         near(u("UberMaterial", &[("Red_WorldAlign", 1.0)]).red_uv, [4.0, 5.0, 0.0, 2.0]);
         near(u("UberMaterial", &[("Red_Triplanar", 1.0), ("ac1", 1.0)]).red_uv, [4.0, 5.0, 0.3, 2.0]);
         // which maps have their z rebuilt; no blend by height in this shader
-        let u = u("UberMaterial", &[("Red_PackedNormal", 1.0), ("Blue_PackedNormal", 1.0)]);
+        let u = u("UberMaterial", &[("Red_PackedNormal", 1.0), ("Blue_PackedNormal", 1.0), ("Red_Reflectance", 0.2), ("Blue_Reflectance", 1.5)]);
         assert_eq!((u.layer_ns[3], u.splat[3]), (1.0 + 2.0 + 8.0, 1.0));
+        assert_eq!(u.layer_rough[3], 51.0 + 255.0 * 65536.0);
+        // Bathurst's walls: the roughness map repeats more often than the
+        // picture; on the second set of UVs it is below 0
+        let m = |ch: f32| mat("UberMaterial", &[("Base_CustomPbrUV", 1.0), ("Base_UVchannelPbr", ch)], &[("Base_UVscalePbr", &[1.69, 4.98])]);
+        let dt = |ch: f32| TrackMatUniform::from_entry(&m(ch), &s, false).0.layer_dt;
+        assert_eq!((dt(0.0), dt(1.0)), ([0.0, 0.0, 1.69, 4.98], [0.0, 0.0, -1.69, 4.98]));
     }
 
     #[test]

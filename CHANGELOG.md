@@ -22,7 +22,9 @@ rules come from the game's shaders and files, checked against pictures of the ga
   Roofs and pillars were too light.
 - Cloth, leather and carbon in the cabin show their weave.
 - Asphalt has the game's grain, with dark between the stones. Painted walls, kerbs and lines show the
-  bumps of each layer.
+  bumps, the shine and the wear of each layer, in the same places as in the game: cracks and holes in a
+  pit wall are where the game has them.
+- Verges, sand and trees have no black specks and are lighter where their bumps lean away.
 - Grass stands in clumps with bare ground between them. There is as much of it as "Scenery detail" asks
   for: Low 15 %, Medium 35 %, High 75 %, Ultra all (a change shows at once). `EVOVIEW_GRASS_DENSITY=1`
   draws all of it as before.
