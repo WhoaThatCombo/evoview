@@ -121,13 +121,16 @@ pub fn high_sun(sun: Vec3, alt_m: f32) -> [f32; 4] {
 /// The light from above the game's clouds get besides the sun: the first
 /// column of its sunlight table (047378c0), the air's blue straight up.
 /// Kept until the sun has moved a hundredth of a degree: 0.45 ms a frame else.
+/// ⚠ The last two of them: by night one asks for the moon's and one for the
+/// sun's, and with one place each put the other's out, 1 ms every frame.
 pub fn deck_ambient(sun: Vec3, air: &Air) -> Vec3 {
-    static LAST: std::sync::Mutex<Option<(Vec3, Air, Vec3)>> = std::sync::Mutex::new(None);
+    static LAST: std::sync::Mutex<[Option<(Vec3, Air, Vec3)>; 2]> = std::sync::Mutex::new([None; 2]);
     let mut last = LAST.lock().unwrap();
-    match *last {
-        Some((s, a, l)) if s.distance_squared(sun) < 3e-8 && a == *air => l,
-        _ => last.insert((sun, *air, deck_ambient_at(sun, air))).2,
+    if let Some((_, _, l)) = last.iter().flatten().find(|(s, a, _)| s.distance_squared(sun) < 3e-8 && a == air) {
+        return *l;
     }
+    last.swap(0, 1);
+    last[0].insert((sun, *air, deck_ambient_at(sun, air))).2
 }
 
 fn deck_ambient_at(sun: Vec3, a: &Air) -> Vec3 {
