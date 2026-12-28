@@ -3835,7 +3835,7 @@ impl TrackRender {
             // (1,497 stock layers have a constant of 0 beside a map: read
             // alone it made their plaster and concrete all but mirrors)
             let mut layer_r = [None, None, None];
-            if shader_lc.starts_with("uber") && !slots.dt && (u.extra[3] as u32 & 128) == 0 && pv("ac1", 0.0) < 0.5 {
+            if uber_family(&shader_lc) && !slots.dt && (u.extra[3] as u32 & 128) == 0 && pv("ac1", 0.0) < 0.5 {
                 for (k, l) in ["Red", "Green", "Blue"].iter().enumerate() {
                     if pv(&format!("{l}_HasRoughnessMap"), 0.0) < 0.5 || pv(&format!("{l}_Enable"), 0.0) < 0.5 {
                         continue;

@@ -2054,14 +2054,22 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         // (before the layers we do not draw are dropped: what they cover is
         // not the Base layer's either)
         s.base_w = clamp(1.0 - dot(clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0)), 0.0, 1.0);
-        wts = clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>(mat.red.w, mat.green.w, mat.blue.w);
+        let all = clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0));
+        wts = all * vec3<f32>(mat.red.w, mat.green.w, mat.blue.w);
         // contrast: push towards the dominant layer (cheap height-blend stand-in)
         let c = max(mat.splat.w, 1.0);
         if (c > 1.0 && !vehicle) {
             wts = pow(wts, vec3<f32>(c));
         }
-        let wbase = clamp(1.0 - wts.x - wts.y - wts.z, 0.0, 1.0);
-        let wsum = max(wbase + wts.x + wts.y + wts.z, 1e-4);
+        // (a layer that is off keeps its share, and gives nothing for it:
+        // 0396e720. Eifel's tarmac without lines has the lines' layer off, and
+        // twice the reflectance of its neighbours to make up for it)
+        var wbase = clamp(1.0 - wts.x - wts.y - wts.z, 0.0, 1.0);
+        var wsum = max(wbase + wts.x + wts.y + wts.z, 1e-4);
+        if (mat.layer_ns.w > 0.5) {
+            wbase = s.base_w;
+            wsum = max(wbase + dot(select(all, wts, c > 1.0), vec3<f32>(1.0)), 1e-3);
+        }
         layer_w = vec4<f32>(wts, wbase) / wsum;
         let multiply = (flags & 1u) != 0u;
         let nmask = u32(mat.splat.z + 0.5);

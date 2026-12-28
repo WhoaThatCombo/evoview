@@ -24,6 +24,7 @@ rules come from the game's shaders and files, checked against pictures of the ga
 - Asphalt has the game's grain, with dark between the stones. Painted walls, kerbs and lines show the
   bumps, the shine and the wear of each layer, in the same places as in the game: cracks and holes in a
   pit wall are where the game has them.
+- The Eifel's tarmac without lines is as dark as the rest of the road; it shone almost white in the sun.
 - Verges, sand and trees have no black specks and are lighter where their bumps lean away.
 - Grass stands in clumps with bare ground between them. There is as much of it as "Scenery detail" asks
   for: Low 15 %, Medium 35 %, High 75 %, Ultra all (a change shows at once). `EVOVIEW_GRASS_DENSITY=1`
