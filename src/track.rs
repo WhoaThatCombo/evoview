@@ -2516,6 +2516,8 @@ pub struct TrackRender {
     carpet_pipes: Option<CarpetPipes>,
     blended: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
+    /// after the sky: the picture's alpha to 1 (AirPass reads it)
+    clear: wgpu::RenderPipeline,
     /// opaque, cutout, blended, sky for the other views (mirror, probe,
     /// rear camera), whose passes have no SSR targets; None without SSR
     view_pipes: Option<[wgpu::RenderPipeline; 4]>,
@@ -4275,7 +4277,9 @@ impl TrackRender {
         // Alpha-to-coverage on cutouts under MSAA: leaf and grass edges get
         // sub-pixel coverage instead of a hard, shimmering discard.
         let cutout = || make("track cutout", None, true, true, Some(true));
-        let blended = || make("track blended", Some(wgpu::BlendState::ALPHA_BLENDING), false, false, Some(false));
+        let blended = || make("track blended", Some(wgpu::BlendState { alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add,
+        }, ..wgpu::BlendState::ALPHA_BLENDING }), false, false, Some(false));
         // The main view's cutouts in two steps (cut_prepass): their depth
         // first, through a fragment stage that only makes shade()'s discards,
         // then shaded at depth Equal without depth writes. A shader that
@@ -4466,6 +4470,31 @@ impl TrackRender {
             cache: None,
         });
         let sky = || make_sky(true);
+        // (from here on the picture's alpha is how much of a pixel comes
+        // through the panes and nets in front of it: skyfog.rs AirPass)
+        let clear = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("track: nothing in front"),
+            layout: Some(&sky_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_sky", compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_clear",
+                compilation_options: Default::default(),
+                targets: &std::iter::once(Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALPHA }))
+                    .chain(crate::ssr::extra_targets(false)).collect::<Vec<_>>(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            multiview: None,
+            cache: None,
+        });
         // side by side (see render.rs side_by_side)
         let (v_opaque, v_cutout, v_blended, v_sky) = (
             || make("track opaque (views)", None, true, false, None),
@@ -4474,16 +4503,16 @@ impl TrackRender {
             || make_sky(false),
         );
         let views = crate::ssr::active();
-        let (carpet_pipes, cut_pre, cut_front, mv_pipes, [opaque, cutout, blended, sky], (opaque_whole, views_whole), view_pipes) = std::thread::scope(|s| {
+        let (carpet_pipes, cut_pre, cut_front, mv_pipes, [opaque, cutout, blended, sky, clear], (opaque_whole, views_whole), view_pipes) = std::thread::scope(|s| {
             let (a, b, c, f) = (s.spawn(&carpet_pipes), s.spawn(&cut_pre), s.spawn(&mv_pipes), s.spawn(&cut_front));
             let v = s.spawn(|| views.then(|| crate::render::side_by_side([&v_opaque, &v_cutout, &v_blended, &v_sky])));
             let (w, vw) = (s.spawn(&opaque_whole), s.spawn(&views_whole));
-            let main = crate::render::side_by_side([&opaque, &cutout, &blended, &sky]);
+            let main = crate::render::side_by_side([&opaque, &cutout, &blended, &sky, &clear]);
             (a.join().unwrap(), b.join().unwrap(), f.join().unwrap(), c.join().unwrap(), main, (w.join().unwrap(), vw.join().unwrap()), v.join().unwrap())
         });
-            (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, cutout, blended, sky], (opaque_whole, views_whole), view_pipes)
+            (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, cutout, blended, sky, clear], (opaque_whole, views_whole), view_pipes)
         };
-        let ((mats, n_splat, uploaded, wrap), (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, cutout, blended, sky], (opaque_whole, views_whole), view_pipes)) = std::thread::scope(|s| {
+        let ((mats, n_splat, uploaded, wrap), (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, cutout, blended, sky, clear], (opaque_whole, views_whole), view_pipes)) = std::thread::scope(|s| {
             let p = s.spawn(|| crate::perf::time("track pipelines (thread)", make_pipes));
             let m = crate::perf::time("track materials", make_mats);
             (m, p.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
@@ -4691,6 +4720,7 @@ impl TrackRender {
             carpet_pipes,
             blended,
             sky,
+            clear,
             view_pipes,
             ground,
             frame_bg,
@@ -5640,6 +5670,8 @@ impl TrackRender {
 
     pub fn draw_sky<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         self.draw_sky_view(pass, 0);
+        pass.set_pipeline(&self.clear);
+        pass.draw(0..3, 0..1);
     }
 
     fn view_bg(&self, view: usize) -> &wgpu::BindGroup {

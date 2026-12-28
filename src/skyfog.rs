@@ -179,8 +179,7 @@ fn air_at(uv: vec2<f32>, z: f32) -> vec4<f32> {
     return game_fog(u.eye.xyz, v / l, select(l, SKY_FAR, sky), select(l, u.eye.w, sky), sky);
 }
 
-@fragment
-fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+fn over(pos: vec4<f32>) -> vec4<f32> {
     let q = vec2<i32>(pos.xy);
     let uv = pos.xy * u.px.xy;
     var f = air_at(uv, textureLoad(t_depth, q, 0));
@@ -191,6 +190,23 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         f = select(f, g, g.a < f.a);
     }
     return f;
+}
+
+// The scene's alpha is how much of the pixel comes through the panes and nets
+// in front of what the depth says (1: there are none). They have the air
+// before them in their own colour; without this the sky's 15 km of it lay
+// over every window with the sky behind, and it was white. Two draws, as one
+// cannot weigh both parts by it: first alpha x (how much the air takes), then
+// that much of the picture for the air's light.
+@fragment
+fn fs_share(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0 - over(pos).a);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let f = over(pos);
+    return vec4<f32>(f.rgb / max(1.0 - f.a, 1e-5), 1.0);
 }
 "#;
 
@@ -208,7 +224,7 @@ struct AirU {
 /// the size: the outline of a hill in the fog against a clear sky, half hill
 /// and half sky, took half of each one's air and stood there as a dark line.
 pub struct AirPass {
-    pipe: wgpu::RenderPipeline,
+    pipes: [wgpu::RenderPipeline; 2],
     bgl: wgpu::BindGroupLayout,
     buf: wgpu::Buffer,
 }
@@ -234,22 +250,17 @@ impl AirPass {
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("air"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
-        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        use wgpu::BlendFactor::{DstAlpha, One, OneMinusDstAlpha, SrcAlpha, Zero};
+        let by = |src_factor, dst_factor| wgpu::BlendComponent { src_factor, dst_factor, operation: wgpu::BlendOperation::Add };
+        let pipe = |entry_point: &str, color, alpha, write_mask| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("air"),
             layout: Some(&layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: "vs", compilation_options: Default::default(), buffers: &[] },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs",
+                entry_point,
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add },
-                        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color, alpha }), write_mask })],
             }),
             primitive: Default::default(),
             depth_stencil: None,
@@ -257,13 +268,15 @@ impl AirPass {
             multiview: None,
             cache: None,
         });
+        let pipes = [pipe("fs_share", by(Zero, One), by(Zero, SrcAlpha), wgpu::ColorWrites::ALPHA),
+                     pipe("fs", by(DstAlpha, OneMinusDstAlpha), by(One, Zero), wgpu::ColorWrites::ALL)];
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("air"),
             size: std::mem::size_of::<AirU>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        AirPass { pipe, bgl, buf }
+        AirPass { pipes, bgl, buf }
     }
 
     /// Over `scene` (`size` pixels, drawn with `vp` from `eye`), if this frame's
@@ -296,9 +309,11 @@ impl AirPass {
             })],
             ..Default::default()
         });
-        p.set_pipeline(&self.pipe);
         p.set_bind_group(0, &bg, &[]);
-        p.draw(0..3, 0..1);
+        for pipe in &self.pipes {
+            p.set_pipeline(pipe);
+            p.draw(0..3, 0..1);
+        }
     }
 }
 

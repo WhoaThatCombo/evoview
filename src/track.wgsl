@@ -1009,8 +1009,9 @@ fn haze(p: vec3<f32>) -> vec4<f32> {
     let dist = length(dv);
     let dir = dv / max(dist, 1e-3);
     if (frame.wx[1].y > 0.5) {
-        // the game's air: here, or over the finished picture (taa.wgsl)
-        if (frame.wx[1].w < 0.5) {
+        // the game's air: here, or over the finished picture (skyfog.rs),
+        // which knows the depth behind a pane and not the pane's own
+        if (frame.wx[1].w < 0.5 && (u32(mat.extra.w + 0.5) & 64u) == 0u) {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
         let f = game_fog(e, dir, dist, dist, false);
@@ -3248,6 +3249,12 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
     o.clip = vec4<f32>(p, 1.0, 1.0);
     o.ndc = p;
     return o;
+}
+
+/// Nothing see-through in front yet (TrackRender::clear).
+@fragment
+fn fs_clear() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0);
 }
 
 // ------------------------------------------------------------- clouds ----
