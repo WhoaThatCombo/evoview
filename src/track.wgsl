@@ -1732,7 +1732,7 @@ fn cutout_drop(p: vec2<f32>, alpha: f32) -> bool {
 
 /// This material's texture LOD bias (track.rs turns every plain
 /// textureSample into a textureSampleBias by it): TAA's sharpening bias
-/// (taa.rs mip_bias, -1), except on alpha-blended materials (extra.w bit
+/// (taa.rs track_mip_bias, -0.5), except on alpha-blended materials (extra.w bit
 /// 6: fences, nets, screens; not the cutout foliage), which take frame.atm4.y of
 /// it (EVOVIEW_SEETHROUGH_MIP_K, 0). ⚠ A chain-link mesh sampled sharper
 /// than the pixel grid beats against it: the fences crawled and shimmered
@@ -1740,10 +1740,11 @@ fn cutout_drop(p: vec2<f32>, alpha: f32) -> bool {
 /// 2.69 at -1, 1.33 at 0), and the blended pass gives TAA nothing to
 /// clamp them with.
 fn lod_bias() -> f32 {
+    let b = frame.lod.x * select(1.0, frame.lod.w, AC1_TRACK);
     if ((u32(mat.extra.w + 0.5) & 64u) != 0u) {
-        return frame.lod.x * frame.atm4.y;
+        return b * frame.atm4.y;
     }
-    return frame.lod.x;
+    return b;
 }
 
 /// Dither for alpha-tested cards and the grass fade, stable per pixel.
@@ -1862,7 +1863,7 @@ fn layer_occ(tex: texture_2d<f32>, k: i32, cfg: vec4<f32>, in: VsOut, ng: vec3<f
 /// The game reads a cutout's alpha plainly (prepasses 03641410, 03633c50): between
 /// two mips, no anisotropy, at the material's own bias (f11) plus the
 /// frame's (globalMaterialMipBias: -1 under a temporal upscaler, -0.5
-/// without one; ours is taa.rs mip_bias). The dithering prepass has one more
+/// without one; ours is taa.rs track_mip_bias). The dithering prepass has one more
 /// term, singleSampleAlphaContrast: 1 in the game (its default, and read
 /// back from two captured frames), which leaves the coverage as it is.
 fn cut_plain() -> bool {

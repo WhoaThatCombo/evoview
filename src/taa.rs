@@ -157,15 +157,26 @@ pub fn mip_bias() -> f32 {
     render_scale().log2() - 1.0
 }
 
+/// ... and for the game's tracks its own (globalMaterialMipBias): -0.5 at
+/// the screen's own size, -1 with an upscaler. (The track editor looks from
+/// high up, as no game camera does: it keeps -1 and 16 times, or ribbed roofs
+/// draw rings.)
+pub fn track_mip_bias() -> f32 {
+    let b = mip_bias();
+    let native = !crate::edit::on() && render_scale() > 0.999 && !crate::dlss::wanted() && !crate::fsr::wanted();
+    if b == -1.0 && native && crate::envc::var_os("EVOVIEW_MIP_BIAS").is_none() { -0.5 } else { b }
+}
+
 /// How many times along the view the game's textures are read at a flat
 /// angle. Its Anisotropic Filtering setting reads colour, bumps and opacity
 /// 1, 2, 4, 8 or 16 times (Very low .. Ultra; getter FUN_141c91470, build
 /// 20260907) and is Medium, 4, in the reference pictures: the road ahead is
 /// streaked across, not grainy. (Its other maps go by half as many,
-/// FUN_141c918e0; ours by the same.) AC1 content keeps 16, as in AC1.
+/// FUN_141c918e0; ours by the same.) AC1 content keeps 16, as in AC1, and so
+/// does the track editor (track_mip_bias).
 /// EVOVIEW_ANISOTROPY=16: as sharp as before.
 pub fn anisotropy(ac1: bool) -> u16 {
-    if ac1 { 16 } else { crate::envc::f32_or("EVOVIEW_ANISOTROPY", 4.0).clamp(1.0, 16.0) as u16 }
+    if ac1 || crate::edit::on() { 16 } else { crate::envc::f32_or("EVOVIEW_ANISOTROPY", 4.0).clamp(1.0, 16.0) as u16 }
 }
 
 /// `src` with every plain textureSample(...) turned into a textureSampleBias

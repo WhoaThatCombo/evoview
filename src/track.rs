@@ -5029,7 +5029,9 @@ impl TrackRender {
             light_vp_hero: cam.light_vp_hero,
             shadow_hero: cam.shadow_hero,
             // y: a headlight beam (or a jet) is lit somewhere
-            lod: [crate::taa::mip_bias(), beams.iter().step_by(2).any(|b| b[3] > 0.0) as u32 as f32, 0.0, 0.0],
+            // (w: an AC1 track's bias over the game's)
+            lod: [crate::taa::track_mip_bias(), beams.iter().step_by(2).any(|b| b[3] > 0.0) as u32 as f32, 0.0,
+                  if crate::taa::track_mip_bias() == 0.0 { 1.0 } else { crate::taa::mip_bias() / crate::taa::track_mip_bias() }],
             atm: {
                 let d = if timed { crate::sky::now().sun } else { self.sun_dir };
                 [d.x, d.y, d.z, if self.pano.on { 1.0 } else { 0.0 }]
