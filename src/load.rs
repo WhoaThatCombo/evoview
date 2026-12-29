@@ -1790,8 +1790,10 @@ fn read_material_vfs(vfs: &mut Vfs, d: &[u8], file: &str) -> Option<Mat> {
 /// - The parent is its file as it is: one with a parent of its own gives its
 ///   own copies, its parent is not asked.
 /// Without a list nothing is the child's. The child's other values are what
-/// the parent had when the editor last wrote the file; 859 of the game's 2730
-/// children draw something else than they say.
+/// the parent had when the editor last wrote the file. The game's own
+/// pictures of its cars show it: the three files of the M2's third rim hold
+/// each other's copies (the rim itself was see-through), the Morgan's
+/// `special` ones another livery's number and green mudguards.
 fn inherit(p: &Mat, m: Mat) -> Mat {
     let mut out = Mat { file: m.file, ..p.clone() };
     let (mut params, mut colors, mut slots) = (m.params, m.colors, m.slots);
