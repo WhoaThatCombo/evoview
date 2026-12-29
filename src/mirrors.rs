@@ -117,6 +117,9 @@ pub struct Mirrors {
     /// seen from outside: no picture (`set_outside`)
     off: bool,
     next: usize,
+    /// Which turn of the shared picture it is, and at which it is redrawn.
+    turn: usize,
+    every: usize,
     samples: u32,
 }
 
@@ -467,7 +470,8 @@ impl Mirrors {
             list, shared, pipe, flat, tex_bgl, samp, mip_pipe, mip_bgl, format,
             fixed: crate::envc::var("EVOVIEW_MIRROR_RES").ok().and_then(|v| v.parse().ok()),
             ss: crate::envc::var("EVOVIEW_MIRROR_SS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5f32).clamp(0.5, 4.0),
-            cam, cam_bg, bone_bg, pose: Vec::new(), eye, off: false, next: 0, samples,
+            cam, cam_bg, bone_bg, pose: Vec::new(), eye, off: false, next: 0, samples, turn: 0,
+            every: crate::envc::var("EVOVIEW_MIRROR_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(2).max(1),
         })
     }
 
@@ -503,10 +507,12 @@ impl Mirrors {
     /// uniform and one cull slot, both written before the frame is submitted.
     /// The glass mirror to redraw this frame (one a frame, in turn), or None
     /// when the car only has a rear-view camera.
-    /// The shared picture is one, redrawn every frame.
+    /// The shared picture is redrawn every other frame: a cabin with one glass
+    /// paid 0.4 ms more for each. EVOVIEW_MIRROR_EVERY=1: every frame.
     pub fn due(&mut self) -> Option<usize> {
         if self.shared.is_some() {
-            return self.shared;
+            self.turn = self.turn.wrapping_add(1);
+            return self.shared.filter(|_| self.turn % self.every == 1 % self.every);
         }
         // (no Vec a call: counted, then the nth)
         let n = self.list.iter().filter(|m| !m.def.camera).count();

@@ -7129,6 +7129,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 let glass = mr.due().filter(|&i| (!outside || mr.is_shared(i)) && seen(mr, i)
                                     && (all || inside || !matches!(mr.list[i].def.kind, 0 | 5) || {
                                         centre_tick = centre_tick.wrapping_add(1);
+                                        // (of the shared one's turns: every 8th frame)
                                         centre_tick % 4 == 1
                                     }));
                                 let cam = mr.camera().filter(|&i| seen(mr, i) && (all || inside || mirror_tick % 4 == 0));
@@ -7399,6 +7400,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     let m = &meshes_r[gi];
                                     let mut bound = false;
                                     for &(start, count, mi) in &m.draws {
+                                        // (⚠ as in the main pass: the shadow on the
+                                        // ground under a car has the track's vertices;
+                                        // drawn as a car's it filled the mirror)
+                                        if m.extra.is_some() && track_r.map_or(false, |t| t.owns(mi)) {
+                                            continue;
+                                        }
                                         match mat_blend.get(mi).copied().unwrap_or(Blend::Opaque) {
                                             Blend::Glass if glass => {}
                                             Blend::Opaque | Blend::Cutout if !glass => {}

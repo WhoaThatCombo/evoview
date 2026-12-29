@@ -9,7 +9,8 @@
 
 - All mirrors of a car show one picture, as in the game unless told otherwise
   there: that of the camera at the car's back, each glass the part its uvs cut
-  out. It is drawn anew every frame; each glass was, one in three.
+  out. It is drawn anew every other frame (`EVOVIEW_MIRROR_EVERY=1`: every
+  frame); each glass was, one in three.
   `EVOVIEW_MIRROR_OWN=1` gives every mirror a view of its own again.
 - The other cars are in the mirrors, out to 200 m; only the track was.
 - Every spectator, prop and tree has the game's colour: the numbers that pick
