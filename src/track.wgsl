@@ -417,36 +417,41 @@ fn wind_offset(in: VsIn, pos: vec3<f32>, t: f32) -> vec3<f32> {
     return vec3<f32>(ox, oy, oz);
 }
 
-/// A camera-facing card's (MeshLodData f20) vertex turned to the camera:
-/// world position and normal.
-fn facing_vertex(in: VsIn, face: f32) -> array<vec3<f32>, 2> {
-    // CameraFacingMode: keep the instance translation and scale, turn the
-    // card toward the camera (yaw only for 1/3, yaw + pitch for 2/4).
+/// A camera-facing card's (MeshLodData f20) vertex as the game's vertex
+/// shaders turn it (0382bf10): world position, normal, tangent. It looks at
+/// the eye's place, 1 and 3 by yaw only, 2 and 4 by pitch as well; 1 and 2 in
+/// place of the copy's own rotation, 3 and 4 on top of it. A shadow pass turns
+/// it along the sunlight.
+fn facing_vertex(in: VsIn, face: f32) -> array<vec3<f32>, 3> {
     let origin = in.inst3.xyz;
-    let sc = vec3<f32>(length(in.inst0.xyz), length(in.inst1.xyz), length(in.inst2.xyz));
-    var lp = in.position * max(sc, vec3<f32>(0.0001));
+    var lp = in.position;
     var ln = in.normal;
+    var lt = in.tangent.xyz;
+    if (face > 2.5) {
+        let m3 = mat3x3<f32>(in.inst0.xyz, in.inst1.xyz, in.inst2.xyz);
+        lp = m3 * lp;
+        ln = normal_to_world(m3, ln);
+        lt = m3 * lt;
+    } else {
+        lp = lp * max(vec3<f32>(length(in.inst0.xyz), length(in.inst1.xyz), length(in.inst2.xyz)), vec3<f32>(0.0001));
+    }
     var to = frame.eye.xyz - origin;
-    if (frame.debug.z < 1.5) {
-        // the view direction (backwards: toward the camera)
+    let m = frame.view_proj;
+    if (all(vec3<f32>(m[0].w, m[1].w, m[2].w) == vec3<f32>(0.0))) {
+        to = view_ray(vec2<f32>(0.0));
+    } else if (frame.debug.z < 1.5) {
         to = -view_ray(vec2<f32>(0.0));
     }
-    if (face < 1.5 || (face > 2.5 && face < 3.5)) {
-        let hz = vec2<f32>(to.x, to.z);
-        if (dot(hz, hz) > 1e-8) {
-            let f = normalize(hz);
-            lp = vec3<f32>(f.y * lp.x + f.x * lp.z, lp.y, -f.x * lp.x + f.y * lp.z);
-            ln = vec3<f32>(f.y * ln.x + f.x * ln.z, ln.y, -f.x * ln.x + f.y * ln.z);
-        }
-    } else {
-        let f = normalize(to);
-        var right = cross(vec3<f32>(0.0, 1.0, 0.0), f);
-        right = select(normalize(right), vec3<f32>(1.0, 0.0, 0.0), dot(right, right) < 1e-8);
-        let up = cross(f, right);
-        lp = right * lp.x + up * lp.y + f * lp.z;
-        ln = right * ln.x + up * ln.y + f * ln.z;
+    // (above or below it: a quarter turn, atan2's own)
+    let hz = length(to.xz);
+    var y = vec2<f32>(1.0, 0.0);
+    if (hz > 1e-6) {
+        y = to.xz / hz;
     }
-    return array<vec3<f32>, 2>(lp + origin, ln);
+    let f = select(normalize(vec3<f32>(y.x * hz, to.y, y.y * hz) + vec3<f32>(0.0, 0.0, 1e-9)), vec3<f32>(y.x, 0.0, y.y), face < 1.5 || abs(face - 3.0) < 0.5);
+    let r = vec3<f32>(y.y, 0.0, -y.x);
+    let turn = mat3x3<f32>(r, cross(f, r), f);
+    return array<vec3<f32>, 3>(turn * lp + origin, turn * ln, turn * lt);
 }
 
 /// The game's MATERIALID modulo 24: the number of this copy of a prop
@@ -478,18 +483,14 @@ fn vs_common(in: VsIn) -> VsOut {
     var tw = in.tangent.w;
     // Camera-facing cards (MeshLodData f20 = 1 on every card tree: cf1,
     // cf2, bb_3 ...). Left in their authored orientation they read as two
-    // crossed flat photos - "split images". Turned toward the eye POSITION
-    // they visibly spin as a free camera passes them, so by default they
-    // are aligned to the view DIRECTION instead: sideways moves leave them
-    // still, only turning the camera turns them (strict TR50: the game's
-    // own facing rule is not decoded). EVOVIEW_TRACK_FACING = 0 off,
-    // 2 toward the eye.
+    // crossed flat photos - "split images". EVOVIEW_TRACK_FACING = 0 off, 1
+    // along the view's direction, 2 toward the eye, as in the game.
     let face = select(0.0, in.facing.x, frame.debug.z > 0.5);
     if (face > 0.5) {
         let fv = facing_vertex(in, face);
         pos = fv[0];
         nrm = fv[1];
-        tan = in.tangent.xyz;
+        tan = fv[2];
     } else {
         var lp = in.position;
         var ln = in.normal;
@@ -643,8 +644,9 @@ fn vs_carpet(in: VsIn) -> VsOutI {
     let pos = carpet_world(in);
     let face = select(0.0, in.facing.x, frame.debug.z > 0.5);
     if (face > 0.5) {
-        out.normal = facing_vertex(in, face)[1];
-        out.tangent = in.tangent;
+        let fv = facing_vertex(in, face);
+        out.normal = fv[1];
+        out.tangent = vec4<f32>(fv[2], in.tangent.w);
     } else {
         let m3 = mat3x3<f32>(in.inst0.xyz, in.inst1.xyz, in.inst2.xyz);
         out.normal = normal_to_world(m3, in.normal);
@@ -3146,9 +3148,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         n = normalize(n + s.n_world);
     }
     let v = normalize(frame.eye.xyz - in.world);
-    if (dot(n, v) < 0.0 && kind > 2.5 && kind < 3.5 && !keep_n && mat.gi.w < 0.5) {
+    if (dot(n, v) < 0.0 && kind > 2.5 && kind < 3.5 && !keep_n && mat.gi.w < 0.5 && (u32(mat.extra.w + 0.5) & 1024u) == 0u) {
         // foliage cards: light the side we are looking at (not the game's own
-        // Grass / Subsurface: a blade's normal points up, mirrored it pointed
+        // Fence, whose wires are round, nor its Grass / Subsurface: a blade's normal points up, mirrored it pointed
         // into the ground and the blade went black)
         n = reflect(n, ng);
     }
@@ -3158,6 +3160,14 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     // DynamicTrack 036c4720, 03935340, 0394f0f0; their grain glitters toward
     // a low sun, a painted wall has its shine in one place)
     s.rough = gsaa_rough(s.rough, select(sq_deriv(n) * 0.5, sq_deriv(ng), mat.splat.x > 8.5 || mat.gi.x > 0.5), 1.0);
+    // Nets and grids (the Fence shader alone, 03bfffa0) lose their shine the
+    // smaller their map is drawn, all of it from 3.5 levels down: without that
+    // far wires shone against the light, dark hair lines in the game
+    if ((u32(mat.extra.w + 0.5) & 8192u) != 0u) {
+        let q = uv_for(mat.base_uv.z, in) * mat.base_uv.xy * vec2<f32>(textureDimensions(t_base));
+        let lod = 0.5 * log2(max(max(dot(dpdx(q), dpdx(q)), dot(dpdy(q), dpdy(q))), 1e-6));
+        s.rough = mix(s.rough, 1.0, clamp((lod - 0.5) / 3.0, 0.0, 1.0));
+    }
     let ks = spec_aa(sq_deriv(ng));
     let ks_ibl = clamp(ks + 0.75, 0.0, 1.0);
 
@@ -3342,10 +3352,13 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             }
             env_c = mix(sky_d * above, sky_avg, rk);
         }
-        // ⚠ Metal seen from above mirrors the ground, which is not in the sky:
-        // about what the sun and sky there make of a grey one (0.18). The
-        // game's cube has the track in it
-        if (s.metal > 0.01) {
+        if (cube) {
+            // below the horizon the game mirrors a grey floor in the sunlight
+            // (skyFloorDiffuseReflectance 0.235, skyFloorAngleOffset 5)
+            env_c = mix(env_c, vec3<f32>(dot(sun_e, LUM709) * 0.01872), clamp(-5.0 * rr.y, 0.0, 1.0));
+        } else if (s.metal > 0.01) {
+            // ⚠ Metal seen from above mirrors the ground, which is not in the
+            // sky: about what the sun and sky there make of a grey one (0.18)
             let ground = (sun_e * max(l.y, 0.0) * cloud / PI + amb_fallback(vec3<f32>(0.0, 1.0, 0.0))) * 0.18;
             env_c = mix(env_c, ground, s.metal * smoothstep(0.1, -0.35, rr.y));
         }
