@@ -37,6 +37,8 @@
 //! it (`own`: the bloom's glow pass draws the emissive batches).
 //! EVOVIEW_CAR_ROWS_SHARED=0: each mesh's own buffer, as before.
 //!
+//! A mirror asks for its own cars (`side`), by the LOD scale of its view.
+//!
 //! Within a mesh's rows, the cars inside the near shadow cascade's box come
 //! first (`upload`), and the near shadow map draws only those
 //! (`near_count`): a mesh used to cast with ALL its drawn cars as soon as
@@ -119,7 +121,21 @@ struct Level {
     r: f32,
 }
 
+/// How far the game's mirrors have cars, metres (mirrorDistance on Medium).
+/// ⚠ Its setting carFixedLodInMirrorRendering is read by nothing in the client
+/// of 20261209: cars change their LODs there as all things do.
+pub const MIRROR_FAR: f32 = 200.0;
+
+/// The cars of one other view (`CarCull::side`).
+#[derive(Default)]
+struct Side {
+    buf: Option<wgpu::Buffer>,
+    /// (gpu mesh, first row, rows)
+    draws: Vec<(usize, u32, u32)>,
+}
+
 pub struct CarCull {
+    sides: [Side; 2],
     near_cars: Vec<(Vec3, f32)>,
     /// the kept rows of every mesh in one buffer (see the module notes)
     shared_on: bool,
@@ -160,6 +176,7 @@ pub struct CarCull {
 impl Default for CarCull {
     fn default() -> Self {
         CarCull {
+            sides: Default::default(),
             near_cars: Vec::new(),
             shared_on: crate::envc::var("EVOVIEW_CAR_ROWS_SHARED").map_or(true, |v| v != "0"),
             rows: Vec::new(),
@@ -196,6 +213,12 @@ fn frustum(vp: Mat4) -> [Vec4; 6] {
         }
     }
     p
+}
+
+/// How many of a mesh's coarser LODs (switch distance, mesh) `d` metres are
+/// past: 0 the finest.
+fn lod_at(lods: &[(f32, usize)], d: f32, scale: f32) -> usize {
+    lods.partition_point(|l| l.0 * scale <= d)
 }
 
 fn sphere_in(planes: &[Vec4], c: Vec3, r: f32) -> bool {
@@ -237,6 +260,61 @@ impl CarCull {
         let m = self.mesh(gi);
         m.lods.push((dist, lod));
         m.lods.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+
+    /// Gather and upload the cars view `k` shows (a mirror; after `flush`,
+    /// whose rows these are): those within `far` metres of `eye` and in
+    /// front of it, their LODs' switch distances times `scale`. No cabins and
+    /// no drivers: `Detail::No` alone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn side(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, meshes: &[crate::render::GpuMesh], k: usize,
+                vp: Mat4, eye: Vec3, scale: f32, far: f32) {
+        let _t = crate::bench::cpu("car cull");
+        let planes = frustum(vp);
+        let side = &mut self.sides[k];
+        side.draws.clear();
+        let mut rows: Vec<f32> = Vec::new();
+        for (gi, m) in self.meshes.iter().enumerate().take(meshes.len()) {
+            if m.prev_frame != self.frame || m.detail != Detail::No {
+                continue;
+            }
+            let r = (meshes[gi].radius + SKIN_MARGIN).max(MIN_RADIUS);
+            for li in 0..=m.lods.len() {
+                let first = rows.len() / ROW;
+                for row in m.prev.chunks_exact(ROW) {
+                    let c = Vec3::new(row[12], row[13], row[14]);
+                    let d = c.distance(eye);
+                    if row[15] != 0.0 && d < far && lod_at(&m.lods, d, scale) == li && sphere_in(&planes, c, r) {
+                        rows.extend_from_slice(row);
+                    }
+                }
+                let n = rows.len() / ROW - first;
+                if n > 0 {
+                    side.draws.push((li.checked_sub(1).map_or(gi, |i| m.lods[i].1), first as u32, n as u32));
+                }
+            }
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let need = (rows.len() * 4) as u64;
+        if side.buf.as_ref().map_or(true, |b| b.size() < need) {
+            side.buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("car rows (a mirror's)"),
+                size: need.next_power_of_two().max(16 * 1024),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let Some(b) = side.buf.as_ref() {
+            queue.write_buffer(b, 0, bytemuck::cast_slice(&rows));
+        }
+    }
+
+    /// What `side` gathered for view `k`: the rows, and (mesh, first, count).
+    pub fn side_draws(&self, k: usize) -> Option<(&wgpu::Buffer, &[(usize, u32, u32)])> {
+        let s = &self.sides[k];
+        s.buf.as_ref().filter(|_| !s.draws.is_empty()).map(|b| (b, &s.draws[..]))
     }
 
     /// Every coarse LOD mesh (they move with their cars: motion.rs draws them).
@@ -572,6 +650,14 @@ mod tests {
         // just behind the eye but its sphere reaches in front
         assert!(sphere_in(&p, Vec3::new(0.0, 0.0, 3.0), 4.0));
         assert!(!sphere_in(&p, Vec3::new(500.0, 0.0, -50.0), 4.0));
+    }
+
+    #[test]
+    fn a_mirrors_cars_change_lod_sooner() {
+        let lods = [(10.0, 7), (40.0, 8)];
+        assert_eq!([5.0, 10.0, 39.0, 40.0].map(|d| lod_at(&lods, d, 1.0)), [0, 1, 1, 2]);
+        assert_eq!([5.0, 10.0, 39.0, 40.0].map(|d| lod_at(&lods, d, 0.5)), [1, 1, 2, 2]);
+        assert_eq!(lod_at(&[], 100.0, 0.5), 0);
     }
 
     #[test]

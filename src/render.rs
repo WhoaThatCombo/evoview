@@ -1616,7 +1616,7 @@ pub fn build_pipeline(
             wgpu::BindGroupLayoutEntry { binding: 16, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
         ],
     });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let camera_bg = |uniform_buf: &wgpu::Buffer| device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("camera bg"),
         layout: &bgl,
         entries: &[
@@ -1659,6 +1659,18 @@ pub fn build_pipeline(
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(streaks) },
             wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(hero_shadow) },
         ],
+    });
+    let bind_group = camera_bg(uniform_buf);
+    // the mirrors' cameras, for the cars seen in them
+    let side = std::array::from_fn(|_| {
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mirror camera (cars)"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bg = camera_bg(&buf);
+        (buf, bg)
     });
     // ⚠ The shadow pass reuses `vs_main` unchanged by binding a DIFFERENT
     // uniform buffer whose `view_proj` is the light matrix. That keeps skinning
@@ -1997,7 +2009,7 @@ pub fn build_pipeline(
     // was left, ~15 cm off the road - inside the bias - so cars cast nothing.
     let shadow_car = shadow_with("shadow (cars)", None, false);
     Pipelines { pipeline, blended, glass_tint, glass_add, shadow: shadow_pipeline, shadow_car, shadow_split, bind_group,
-                light_bind_group, light_buf_far, light_bind_group_far, light_x, bone_bg, glow, opaque_eq, opaque_whole, depth_pre }
+                light_bind_group, light_buf_far, light_bind_group_far, light_x, side, bone_bg, glow, opaque_eq, opaque_whole, depth_pre }
 }
 
 /// How the frame is drawn - samples a pixel, the format the scene is drawn in -
@@ -2118,6 +2130,9 @@ pub struct Pipelines {
     pub light_bind_group_far: wgpu::BindGroup,
     /// the middle cascade's and the driven car's hero map's light cameras
     pub light_x: [(wgpu::Buffer, wgpu::BindGroup); 2],
+    /// the cameras of a mirror and of the rear-view screen, with all the
+    /// main one binds
+    pub side: [(wgpu::Buffer, wgpu::BindGroup); 2],
     pub bone_bg: wgpu::BindGroup,
     /// emissive-only pass into the bloom buffer (fxgpu.rs)
     pub glow: wgpu::RenderPipeline,
@@ -7111,8 +7126,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 // OWN turns: on the global frame tick, with 2 or 4
                                 // glass mirrors the two counters never lined up
                                 // and it was never refreshed from outside
-                                let glass = mr.due().filter(|&i| !outside && seen(mr, i)
-                                    && (all || inside || mr.list[i].def.kind != 0 || {
+                                let glass = mr.due().filter(|&i| (!outside || mr.is_shared(i)) && seen(mr, i)
+                                    && (all || inside || !matches!(mr.list[i].def.kind, 0 | 5) || {
                                         centre_tick = centre_tick.wrapping_add(1);
                                         centre_tick % 4 == 1
                                     }));
@@ -7135,6 +7150,19 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                             game_lods().then(|| crate::cull::Side::mirror(fov)));
                                     }
                                     t.update_mirror(&queue, mvp, meye, view == 3);
+                                    // the other cars in it (with screen-space
+                                    // reflections on their pipelines have targets
+                                    // a mirror has not)
+                                    if !crate::ssr::active() {
+                                        let k = (view == 3) as usize;
+                                        let fov = 2.0 * (1.0 / mvp.row(1).truncate().length()).atan();
+                                        carcull.side(&device, &queue, &meshes, k, mvp, meye, crate::cull::Side::mirror(fov).lod(), crate::carcull::MIRROR_FAR);
+                                        if carcull.side_draws(k).is_some() {
+                                            // (eye.w 2: shader.wgsl's plain variant)
+                                            let u = Uniforms { view_proj: mvp.to_cols_array_2d(), eye: [meye.x, meye.y, meye.z, 2.0], ..cam_u };
+                                            queue.write_buffer(&pipes_all.side[k].0, 0, bytemuck::bytes_of(&u));
+                                        }
+                                    }
                                     mirror_jobs.push((i, slot, view));
                                 }
                             }
@@ -7359,6 +7387,38 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                             crate::bench::mark(enc, "shadow");
                             };
+                            // the cars in a mirror: their solid parts, then
+                            // their windows over what is behind them
+                            let side_cars = |mp: &mut wgpu::RenderPass<'_>, k: usize, glass: bool| {
+                                let Some((rows, draws)) = carcull_r.side_draws(k).filter(|_| !crate::ssr::active()) else { return };
+                                mp.set_pipeline(pipeline);
+                                mp.set_bind_group(0, &pipes_all.side[k].1, &[]);
+                                mp.set_bind_group(2, bone_bg, &[]);
+                                mp.set_vertex_buffer(1, rows.slice(..));
+                                for &(gi, first, n) in draws {
+                                    let m = &meshes_r[gi];
+                                    let mut bound = false;
+                                    for &(start, count, mi) in &m.draws {
+                                        match mat_blend.get(mi).copied().unwrap_or(Blend::Opaque) {
+                                            Blend::Glass if glass => {}
+                                            Blend::Opaque | Blend::Cutout if !glass => {}
+                                            _ => continue,
+                                        }
+                                        if !bound {
+                                            mp.set_vertex_buffer(0, m.vertices.slice(..));
+                                            mp.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                                            bound = true;
+                                        }
+                                        mp.set_bind_group(1, &mat_groups[mi], &[]);
+                                        if glass {
+                                            mp.set_pipeline(&pipes_all.glass_tint);
+                                            mp.draw_indexed(start..start + count, 0, first..first + n);
+                                            mp.set_pipeline(&pipes_all.glass_add);
+                                        }
+                                        mp.draw_indexed(start..start + count, 0, first..first + n);
+                                    }
+                                }
+                            };
                             let rec_mirror = |enc: &mut wgpu::CommandEncoder| {
                                 let _t = crate::bench::cpu("enc mirror");
                                 if let (Some(mr), Some(t)) = (mirrors_r, track_r) {
@@ -7387,6 +7447,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                                 &|gi, n| cul.and_then(|c| c.shadow(slot, gi)).map_or(n, |s| s.1),
                                                 &|gi| cul.and_then(|c| c.shadow(slot, gi)).and_then(|s| s.0),
                                                 view);
+                                            if phase != Blend::Cutout {
+                                                side_cars(&mut mp, (view == 3) as usize, phase == Blend::Alpha);
+                                            }
                                         }
                                         drop(mp);
                                         mr.mips(enc, i);

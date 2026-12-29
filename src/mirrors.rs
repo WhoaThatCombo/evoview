@@ -1,5 +1,14 @@
 //! The driven car's mirrors (actor f23): centre, left and right.
 //!
+//! The game's setting `mirror_mode` is Mirror_Single unless changed: one
+//! picture, 4:1, of the camera at the car's back (actor f24: its place, yaw,
+//! pitch and field of view; the client's 0x141de3780 of 20260907), and every
+//! glass shows the part of it its uvs cut out, as they are: the left mirror
+//! the half on the left, the right one the other, the centre most of it. A
+//! glass's own size does not count. Mirror_Multi, EVOVIEW_MIRROR_OWN=1 here,
+//! is what the rest of this text is about; so are cars without that camera
+//! and those of AC1.
+//!
 //! Each mirror is a camera at its glass, rendering the track into a small
 //! texture which the glass batch (MIRROR_n) then shows. The aim is the
 //! game's: straight back, turned by the actor's yaw / pitch (0 / 0 on the
@@ -31,6 +40,18 @@ use crate::render::GpuMesh;
 /// what a mirror shows: its pictures have it whatever the view.
 pub fn virtual_on() -> bool {
     crate::envc::var("EVOVIEW_VIRTUAL_MIRROR").is_ok_and(|v| v != "0")
+}
+
+/// EVOVIEW_MIRROR_OWN=1: a view of its own for every mirror, the game's
+/// setting Multi, in place of the one picture they all share.
+pub fn own() -> bool {
+    crate::envc::var("EVOVIEW_MIRROR_OWN").is_ok_and(|v| v != "0")
+}
+
+/// How tall the shared picture has to be for a glass `px` pixels tall that
+/// shows `v` of its height: a glass that is cut small out of it needs more.
+fn shared_height(px: f32, v: f32) -> f32 {
+    px / v.clamp(0.25, 1.0)
 }
 
 #[repr(C)]
@@ -72,6 +93,8 @@ pub struct Mirror {
 
 pub struct Mirrors {
     pub list: Vec<Mirror>,
+    /// the one of `list` whose picture every glass shows (kind 5)
+    shared: Option<usize>,
     pipe: wgpu::RenderPipeline,
     /// the virtual mirror's: a rectangle on the picture
     flat: Option<wgpu::RenderPipeline>,
@@ -198,9 +221,15 @@ impl Mirrors {
             cache: None,
         });
         let mut list = Vec::new();
+        // (a car without glass needs no picture, an AC1 car has no such camera)
+        let shared_def = defs.iter().any(|d| d.kind == 5) && defs.iter().any(|d| !d.batch.is_empty());
         for d in defs {
-            if d.kind == 4 {
-                let (w, h) = (1616u32, 404u32);
+            if d.kind == 5 && !shared_def {
+                continue;
+            }
+            if d.kind >= 4 {
+                // (the virtual mirror's own size; the shared one is fitted)
+                let (w, h) = if d.kind == 4 { (1616u32, 404u32) } else { (512, 128) };
                 let params = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("mirror params"),
                     size: std::mem::size_of::<Params>() as u64,
@@ -306,6 +335,10 @@ impl Mirrors {
         }
         if list.is_empty() {
             return None;
+        }
+        let shared = list.iter().position(|m| m.def.kind == 5);
+        if let Some(m) = shared.map(|i| &list[i]) {
+            println!("mirrors: one picture, fov {:.0}", m.def.fov);
         }
         let cam = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mirror glass camera"),
@@ -431,7 +464,7 @@ impl Mirrors {
             cache: None,
         });
         Some(Mirrors {
-            list, pipe, flat, tex_bgl, samp, mip_pipe, mip_bgl, format,
+            list, shared, pipe, flat, tex_bgl, samp, mip_pipe, mip_bgl, format,
             fixed: crate::envc::var("EVOVIEW_MIRROR_RES").ok().and_then(|v| v.parse().ok()),
             ss: crate::envc::var("EVOVIEW_MIRROR_SS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5f32).clamp(0.5, 4.0),
             cam, cam_bg, bone_bg, pose: Vec::new(), eye, off: false, next: 0, samples,
@@ -470,7 +503,11 @@ impl Mirrors {
     /// uniform and one cull slot, both written before the frame is submitted.
     /// The glass mirror to redraw this frame (one a frame, in turn), or None
     /// when the car only has a rear-view camera.
+    /// The shared picture is one, redrawn every frame.
     pub fn due(&mut self) -> Option<usize> {
+        if self.shared.is_some() {
+            return self.shared;
+        }
         // (no Vec a call: counted, then the nth)
         let n = self.list.iter().filter(|m| !m.def.camera).count();
         if n == 0 {
@@ -481,12 +518,17 @@ impl Mirrors {
         Some(i)
     }
 
+    /// Whether `i` is the picture all the mirrors show.
+    pub fn is_shared(&self, i: usize) -> bool {
+        Some(i) == self.shared
+    }
+
     /// The rear-view camera screen, redrawn EVERY frame: a digital mirror is
     /// a live video feed, and at one mirror a frame in turn it ran at a
     /// quarter of the frame rate. (In turn with the virtual mirror.)
     pub fn camera(&self) -> Option<usize> {
         let of = |k: u32| (0..self.list.len()).find(|&i| self.list[i].def.camera && self.list[i].def.kind == k);
-        match (of(3), of(4)) {
+        match (of(3).filter(|_| self.shared.is_none()), of(4)) {
             // (by fours: from outside this is asked every fourth frame)
             (Some(a), Some(b)) => Some(if self.next / 4 % 2 == 0 { a } else { b }),
             (a, b) => a.or(b),
@@ -527,11 +569,14 @@ impl Mirrors {
         // over the finished frame with an exposure of its own: the key of the
         // automatic one, without the adaptation, and 1.5 (the client's
         // 0x141de5980 of 20260907, 0x141f90847 of 20261209; shader 036b4df0)
+        let shared = Some(i) == self.shared;
         let gain = match (m.def.kind, crate::post::game_exposure()) {
             (4, Some(e)) => (crate::post::game_ae_now().key + 1.5) * crate::post::game_units() / e.max(1e-6),
             _ => crate::envc::f32_or("EVOVIEW_MIRROR_GAIN", 1.0),
         };
-        let p = Params { uv: m.uv, flags: [flip_u, flip_v, gain, 0.0] };
+        // (the uvs were laid out for the shared picture: as they are)
+        let flip = if shared { [0.0; 2] } else { [flip_u, flip_v] };
+        let p = Params { uv: m.uv, flags: [flip[0], flip[1], gain, 0.0] };
         queue.write_buffer(&m.params, 0, bytemuck::bytes_of(&p));
         (vp, pos)
     }
@@ -540,6 +585,9 @@ impl Mirrors {
     /// centre in front of the camera and inside the frame (with a margin
     /// for the glass's own size), its face turned towards the eye.
     pub fn seen(&self, i: usize, body: Mat4, vp: Mat4, eye: Vec3) -> bool {
+        if Some(i) == self.shared {
+            return self.shown().any(|k| self.seen(k, body, vp, eye));
+        }
         let m = &self.list[i];
         if m.def.kind == 4 {
             return true;
@@ -562,29 +610,18 @@ impl Mirrors {
     /// Recreated only when the size is off by more than a fifth, in 16 px
     /// steps. False: the glass is off screen (nothing to draw).
     pub fn fit(&mut self, device: &wgpu::Device, i: usize, body: Mat4, vp: Mat4, screen_h: u32) -> bool {
-        let m = &self.list[i];
-        if m.def.kind == 4 {
+        if self.list[i].def.kind == 4 {
             return true;
         }
-        let body = match m.bone.and_then(|b| self.pose.get(b)) {
-            Some(bm) => body * *bm,
-            None => body,
+        let px = if Some(i) == self.shared {
+            self.shown().filter_map(|k| Some(shared_height(self.tall(k, body, vp, screen_h)?, 1.0 / self.list[k].uv[3]))).reduce(f32::max)
+        } else {
+            self.tall(i, body, vp, screen_h)
         };
-        let c = body.transform_point3(m.centre);
-        let hv = body.transform_vector3(m.half_v);
-        let ndc = |p: Vec3| {
-            let q = vp * p.extend(1.0);
-            (q.w > 0.05).then(|| Vec3::new(q.x / q.w, q.y / q.w, q.w))
-        };
-        let (Some(a), Some(b), Some(o)) = (ndc(c - hv), ndc(c + hv), ndc(c)) else { return false };
-        // its centre well off screen: not drawn (a door mirror out of view)
-        if o.x.abs() > 1.6 || o.y.abs() > 1.6 {
-            return false;
-        }
+        let Some(px) = px else { return false };
         if self.fixed.is_some() {
             return true;
         }
-        let px = (b.truncate() - a.truncate()).length() * 0.5 * screen_h as f32;
         let want = ((px * self.ss / 16.0).ceil() as u32 * 16).clamp(64, 768);
         let h = self.list[i].height;
         if (want as f32 - h as f32).abs() > 0.2 * h as f32 {
@@ -598,6 +635,29 @@ impl Mirrors {
             }
         }
         true
+    }
+
+    /// The mirrors whose glass shows the shared picture now.
+    fn shown(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.list.len()).filter(|&k| !self.list[k].glass.is_empty() && (!self.off || self.list[k].def.camera))
+    }
+
+    /// How many pixels tall glass `i` is on the screen; None: off it.
+    fn tall(&self, i: usize, body: Mat4, vp: Mat4, screen_h: u32) -> Option<f32> {
+        let m = &self.list[i];
+        let body = match m.bone.and_then(|b| self.pose.get(b)) {
+            Some(bm) => body * *bm,
+            None => body,
+        };
+        let c = body.transform_point3(m.centre);
+        let hv = body.transform_vector3(m.half_v);
+        let ndc = |p: Vec3| {
+            let q = vp * p.extend(1.0);
+            (q.w > 0.05).then(|| Vec3::new(q.x / q.w, q.y / q.w, q.w))
+        };
+        let (a, b, o) = (ndc(c - hv)?, ndc(c + hv)?, ndc(c)?);
+        // its centre well off screen: not drawn (a door mirror out of view)
+        (o.x.abs() <= 1.6 && o.y.abs() <= 1.6).then(|| (b.truncate() - a.truncate()).length() * 0.5 * screen_h as f32)
     }
 
     /// Mirror `i`'s mip chain, after its pass.
@@ -629,7 +689,7 @@ impl Mirrors {
         pass.set_bind_group(0, &self.cam_bg, &[]);
         pass.set_bind_group(2, &self.bone_bg, &[]);
         for m in self.list.iter().filter(|m| !self.off || m.def.camera) {
-            pass.set_bind_group(1, &m.bg, &[]);
+            pass.set_bind_group(1, self.shared.filter(|_| m.def.kind < 4).map_or(&m.bg, |s| &self.list[s].bg), &[]);
             for &(gi, start, count) in &m.glass {
                 let g = &meshes[gi];
                 pass.set_vertex_buffer(0, g.vertices.slice(..));
@@ -731,6 +791,16 @@ mod tests {
     /// the occlusion pass (taa.wgsl), and still is behind a window: its
     /// highlights blend over (one, one minus theirs), its tint keeps the
     /// alpha, and the air goes over the colour alone.
+    #[test]
+    fn a_small_cut_needs_a_taller_picture() {
+        // the M4 GT3's centre mirror shows 0.8 of the height, its doors all of it
+        assert_eq!(super::shared_height(80.0, 0.8), 100.0);
+        assert_eq!(super::shared_height(80.0, 1.0), 80.0);
+        // (uvs of a tile, or of a speck: no picture without end)
+        assert_eq!(super::shared_height(80.0, 3.0), 80.0);
+        assert_eq!(super::shared_height(80.0, 0.01), 320.0);
+    }
+
     #[test]
     fn a_mirrors_picture_stays_marked_behind_a_window() {
         let sh = include_str!("mirror.wgsl");
