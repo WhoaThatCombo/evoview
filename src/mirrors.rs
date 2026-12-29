@@ -23,7 +23,8 @@
 //! Image quality: the mirrors were a fixed 200-240 px tall, single-sampled,
 //! read without mips and drawn with TAA's -1 texture bias (no TAA here), so
 //! they shimmered. Now each is sized to its glass's height on screen times
-//! EVOVIEW_MIRROR_SS (1.5; 2 is cleaner for +0.6 ms at 3440x1440), drawn at mip bias 0 (track.rs
+//! EVOVIEW_MIRROR_SS (1.5, the shared picture 1: the game's is 512x128 on
+//! Medium, ours still two or three times that; 2 is cleaner for +0.6 ms at 3440x1440), drawn at mip bias 0 (track.rs
 //! update_mirror), and mipped after every redraw so the glass reads it
 //! trilinearly: the extra samples average down instead of aliasing. A
 //! mirror whose glass is off screen is not drawn at all, nor is any while the
@@ -469,7 +470,7 @@ impl Mirrors {
         Some(Mirrors {
             list, shared, pipe, flat, tex_bgl, samp, mip_pipe, mip_bgl, format,
             fixed: crate::envc::var("EVOVIEW_MIRROR_RES").ok().and_then(|v| v.parse().ok()),
-            ss: crate::envc::var("EVOVIEW_MIRROR_SS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5f32).clamp(0.5, 4.0),
+            ss: crate::envc::var("EVOVIEW_MIRROR_SS").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(if shared.is_some() { 1.0 } else { 1.5 }).clamp(0.5, 4.0),
             cam, cam_bg, bone_bg, pose: Vec::new(), eye, off: false, next: 0, samples, turn: 0,
             every: crate::envc::var("EVOVIEW_MIRROR_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(2).max(1),
         })
