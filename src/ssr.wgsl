@@ -10,6 +10,7 @@
 
 struct U {
     vp: mat4x4<f32>,
+    // to the world as seen from `eye` (camera.rs inv_from)
     inv_vp: mat4x4<f32>,
     prev_vp: mat4x4<f32>,
     // the driven car: world -> its box now, its box -> world last frame
@@ -58,7 +59,7 @@ fn oct_decode(e: vec2<f32>) -> vec3<f32> {
 
 fn world(uv: vec2<f32>, z: f32) -> vec3<f32> {
     let w = u.inv_vp * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0);
-    return w.xyz / w.w;
+    return w.xyz / w.w + u.eye.xyz;
 }
 
 // (uv, z) of a world point under m; w <= 0 behind the camera

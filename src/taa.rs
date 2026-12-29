@@ -611,7 +611,7 @@ impl Taa {
             // x: the current frame's weight on sky pixels (EVOVIEW_TAA_SKY)
             sky: [crate::envc::var("EVOVIEW_TAA_SKY").ok().and_then(|v| v.parse().ok()).unwrap_or(0.05f32), 0.0, 0.0, 0.0],
             obj_rect: self.obj_rect(vp),
-            inv_vp: vp.inverse().to_cols_array_2d(),
+            inv_vp: crate::camera::inv_from(vp, self.eye).to_cols_array_2d(),
             prev_vp: self.prev_vp.unwrap_or(vp).to_cols_array_2d(),
             // z: depth-based history rejection (EVOVIEW_TAA_REJECT=0 off)
             ctl: [if self.prev_vp.is_none() { 1.0 } else { 0.0 }, 0.1,

@@ -5,6 +5,7 @@
 
 struct U {
     // current unjittered clip -> world
+    // to the world as seen from `eye` (camera.rs inv_from)
     inv_vp: mat4x4<f32>,
     // previous unjittered world -> clip
     prev_vp: mat4x4<f32>,
@@ -173,14 +174,14 @@ fn in_obj(wp: vec3<f32>) -> bool {
 fn world_r(q: vec2<i32>) -> vec3<f32> {
     let uv = (vec2<f32>(q) + 0.5) * u.rsize.zw;
     let w = u.inv_vp * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, min(depth_r(q), 0.9999999), 1.0);
-    return w.xyz / w.w;
+    return w.xyz / w.w + u.eye.xyz;
 }
 
 // q in screen pixels
 fn world_at(q: vec2<i32>) -> vec3<f32> {
     let uv = (vec2<f32>(q) + 0.5) * u.size.zw;
     let w = u.inv_vp * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, min(depth_r(to_render(q)), 0.9999999), 1.0);
-    return w.xyz / w.w;
+    return w.xyz / w.w + u.eye.xyz;
 }
 
 /// The darkening this pixel gets from ambient occlusion and contact shadows,
@@ -726,7 +727,7 @@ fn fs_main(in: VsOut) -> FsOut {
         }
     }
     let w0 = u.inv_vp * vec4<f32>(uv0.x * 2.0 - 1.0, 1.0 - uv0.y * 2.0, min(d0, 0.9999999), 1.0);
-    let world0 = w0.xyz / w0.w;
+    let world0 = w0.xyz / w0.w + u.eye.xyz;
     // clamped into f16 range: the sky's depth overflowed history.a to inf,
     // so every sky pixel failed the depth test each frame (flickering clouds)
     let zc = min((u.vp * vec4<f32>(world0, 1.0)).w, 60000.0);
@@ -772,7 +773,7 @@ fn fs_main(in: VsOut) -> FsOut {
     let d = d0;
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, min(d, 0.9999999), 1.0);
     let w = u.inv_vp * ndc;
-    var world = w.xyz / w.w;
+    var world = w.xyz / w.w + u.eye.xyz;
     // a pixel on the driven car moved with it: take it to where the car was
     var on_obj = false;
     let near_car = u.obj_half.w > 0.5 && all(uv0 >= u.obj_rect.xy) && all(uv0 <= u.obj_rect.zw);

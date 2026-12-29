@@ -2440,7 +2440,8 @@ impl TrackMatUniform {
             let vuv = v2("Variation_UVscale", [1.0, 1.0]);
             let dc = m.color(&["Detail_Basecolor"], [1.0, 1.0, 1.0, 1.0]);
             let ds = v3("Detail_BiplanarScale", [0.55, 0.55, 0.55]);
-            u.splat = [9.0, 0.0, 0.0, 0.0];
+            // (y: its colour in a mirror, track.wgsl road_surface)
+            u.splat = [9.0, p("Mirror_ColorMultiplier", 0.0).max(0.0), 0.0, 0.0];
             if u.dmask[2] < -1.5 {
                 u.wind = road_wet_rows(&p);
             }
@@ -4092,7 +4093,10 @@ impl TrackRender {
                     let c = pv(&format!("{l}_AmbientOcclusion"), 1.0).max(0.0);
                     u.layer_ao[k] = c;
                     let Some(i) = m.slot(&[&format!("{l}_AmbientOcclusionMap")]).filter(|_| pv(&format!("{l}_HasAmbientOcclusionMap"), 0.0) > 0.5) else { continue };
-                    let map = if c <= 0.0 || use_masks || slot.is_some() { None } else { get(Some(i), false) };
+                    // (on UVs of its own, like its roughness map: the mean.
+                    // Suzuka's pit roof had black dashes along its edge)
+                    let own_uv = pv(&format!("{l}_CustomPbrUV"), 0.0) > 0.5 && pv(&format!("{l}_Triplanar"), 0.0) < 0.5;
+                    let map = if c <= 0.0 || use_masks || own_uv || slot.is_some() { None } else { get(Some(i), false) };
                     if map.is_some() {
                         *slot = map;
                         u.layer_ao[k] = -c;
@@ -5844,6 +5848,8 @@ impl TrackRender {
         // no TAA there: TAA's sharpening bias only aliased, and no resolve
         // to lay the air over it
         u.lod[0] = 0.0;
+        // (its roads by the game's shader for such views, and no sun's disc)
+        u.lod[2] = 1.0;
         u.wx[1][3] = crate::skyfog::sky_haze(&self.air, crate::weather::now().dull());
         queue.write_buffer(if rear { &self.rear_buf } else { &self.mirror_buf }, 0, bytemuck::bytes_of(&u));
     }

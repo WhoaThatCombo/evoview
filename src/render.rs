@@ -7130,7 +7130,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         // ~1.5 of its pixels is only draw calls
                                         let focal = mvp.row(1).truncate().length() * mr.list[i].height as f32 * 0.5;
                                         let tiny = (focal > 0.0).then(|| (meye, 1.5 / focal));
-                                        c.update_view(&device, &queue, slot, mvp, meye, 0.0, tiny, view_lod_scale(main_focal, focal));
+                                        let fov = 2.0 * (1.0 / mvp.row(1).truncate().length()).atan();
+                                        c.update_view(&device, &queue, slot, mvp, meye, 0.0, tiny, view_lod_scale(main_focal, focal),
+                                            game_lods().then(|| crate::cull::mirror_scales(fov)));
                                     }
                                     t.update_mirror(&queue, mvp, meye, view == 3);
                                     mirror_jobs.push((i, slot, view));
@@ -7148,7 +7150,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 if let Some(c) = culler.as_mut() {
                                     // whatever covers under ~2 face pixels is only draw calls
                                     let focal = pr.size as f32 * 0.5;
-                                    c.update_view(&device, &queue, 3, pvp, peye, 0.0, Some((peye, 2.0 / focal)), view_lod_scale(main_focal, focal));
+                                    c.update_view(&device, &queue, 3, pvp, peye, 0.0, Some((peye, 2.0 / focal)), view_lod_scale(main_focal, focal),
+                                        game_lods().then_some(crate::cull::CUBE_SCALES));
                                 }
                                 t.update_probe(&queue, pvp, peye);
                                 probe_job = Some(face);
@@ -8532,7 +8535,13 @@ pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     }
 }
 
-/// Driving's frame pacing: every frame on screen for k whole refreshes.
+/// Mirrors and the reflection probe show what the game's show (cull.rs
+/// CUBE_SCALES, mirror_scales); EVOVIEW_VIEW_LOD=own: by size on screen.
+fn game_lods() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envc::var("EVOVIEW_VIEW_LOD").map_or(true, |v| v != "0" && v != "own"))
+}
+
 /// LOD distance scale for a small view of focal length `focal` px next to
 /// the main camera's `main` (cull.rs update_view); EVOVIEW_VIEW_LOD=0: off.
 fn view_lod_scale(main: f32, focal: f32) -> f32 {
@@ -8543,6 +8552,7 @@ fn view_lod_scale(main: f32, focal: f32) -> f32 {
     (main / focal).max(1.0)
 }
 
+/// Driving's frame pacing: every frame on screen for k whole refreshes.
 struct Pace {
     hz: f32,
     k: f32,

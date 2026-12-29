@@ -2584,26 +2584,20 @@ fn shade(in: VsOut) -> vec4<f32> {
         let wet = camera.fx[0].z;
         // drops beading on the bodywork (the game's Rain_RaindropsEnabled
         // paint): the windshield's drop maps at Rain_ScaleUv, alpha x 2 x
-        // life, on faces turned up (saturate(normal.y)), bending the coat
+        // life, on faces turned up (saturate(normal.y)). Of the mask only what
+        // is Rain_MaxRange past the clock shows (nearly every material leaves
+        // that open: 0.25 looks like the game's pictures), and it does not
+        // bump the coat: it turns it toward one direction in the world
+        // (04418500), so under a grey sky the drops hardly show. (Bumps from
+        // the drops' normal map, all of them at once, were hammered metal.)
         if (camera.rain[0].x > 0.0 && mat.layer_pbr[2].z > 0.0) {
             let q = in.uv * mat.layer_pbr[2].zw;
             let t = camera.rain[0].y;
             let m = textureSample(t_rain_mask, samp, q).r;
-            let life = clamp(m + select(0.0, 1.0, m < t) - t, 0.0, 1.0);
-            let k = clamp(textureSample(t_rain_alpha, samp, q).r * 2.0 * life, 0.0, 1.0) * 0.7
-                * clamp(in.normal.y, 0.0, 1.0) * min(camera.rain[0].x * 2.0, 1.0);
-            let nm = textureSample(t_rain_nm, samp, q).xyz * 2.0 - 1.0;
-            if (k > 0.001 && dot(in.tangent.xyz, in.tangent.xyz) > 1e-8) {
-                let nn = normalize(in.normal);
-                let tt = normalize(in.tangent.xyz - nn * dot(nn, in.tangent.xyz));
-                let bb = cross(tt, nn) * select(-1.0, 1.0, in.tangent.w >= 0.0) * BT_GAME;
-                // a bead is a shallow lens on the coat: tilt it, never turn
-                // it away from the sky (a full swap to the drop normal
-                // reflected the ground and punched black holes in liveries)
-                let dn = normalize(n_cc + (tt * nm.x + bb * nm.y) * 0.45 * k);
-                n_cc = select(dn, n_cc, dn.y < 0.0 && n_cc.y >= 0.0);
-                clearcoat = max(clearcoat, 0.8 * k);
-            }
+            let past = m + select(0.0, 1.0, m < t) - t;
+            let life = select(past, 0.0, past > 0.25 * camera.rain[0].x);
+            let k = clamp(textureSample(t_rain_alpha, samp, q).r * 2.0 * life, 0.0, 1.0) * clamp(in.normal.y, 0.0, 1.0);
+            n_cc = normalize(mix(n_cc, vec3<f32>(1.0), k));
         }
         if (uber) {
             // The game's cars take no water film, only the drops above; its

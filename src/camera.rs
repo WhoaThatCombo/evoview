@@ -5,6 +5,14 @@
 
 use glam::{Mat4, Vec3};
 
+/// From clip space to the world as seen from `eye`: what it gives is to have
+/// `eye` added. ⚠ A plain inverse carries the eye's place times 1 / near
+/// (10^5 a few kilometres from the origin) in 32 bits: a wall 25 m away came
+/// back 3 cm rough, and lay in blotches of its own contact shadow.
+pub fn inv_from(vp: Mat4, eye: Vec3) -> Mat4 {
+    (vp * Mat4::from_translation(eye)).inverse()
+}
+
 pub struct Orbit {
     pub target: Vec3,
     pub distance: f32,
@@ -215,5 +223,27 @@ impl Fly {
         let near = self.near.unwrap_or((self.speed * 0.004).clamp(0.25, 2.0));
         let proj = Mat4::perspective_infinite_rh(self.fov_y, aspect.max(0.01), near);
         proj * Mat4::look_at_rh(self.pos, self.pos + self.forward(), self.up)
+    }
+}
+
+#[cfg(test)]
+mod inv_tests {
+    use super::*;
+
+    /// Two neighbouring points of a wall 25 m off, 4 km from the origin, by a
+    /// cockpit's camera: back within a millimetre of where they are.
+    #[test]
+    fn a_far_eye_does_not_roughen_what_it_sees() {
+        let eye = Vec3::new(-3120.4, 88.7, 2590.2);
+        let vp = Mat4::perspective_infinite_rh(0.9, 2.4, 0.03) * Mat4::look_to_rh(eye, Vec3::new(0.7, 0.0, 0.714).normalize(), Vec3::Y);
+        let inv = inv_from(vp, eye);
+        let back = |rel: Vec3| {
+            let c = vp * Mat4::from_translation(eye) * rel.extend(1.0);
+            let q = inv * (c.truncate() / c.w).extend(1.0);
+            q.truncate() / q.w
+        };
+        let (a, b) = (Vec3::new(17.5, 0.3, 17.85), Vec3::new(17.52, 0.3, 17.83));
+        // (the depth's own steps are along the ray, 1 mm there)
+        assert!(((back(b) - back(a)) - (b - a)).length() < 4e-3, "{:?} {:?}", back(a), back(b));
     }
 }

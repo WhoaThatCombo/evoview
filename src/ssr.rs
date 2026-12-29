@@ -318,7 +318,7 @@ impl Ssr {
         let (rw, rh) = self.rsize;
         let (hw, hh) = (rw.div_ceil(2), rh.div_ceil(2));
         // metres per render pixel at 1 m: 2 / (proj y scale * height)
-        let inv = vp.inverse();
+        let inv = crate::camera::inv_from(vp, eye);
         let fy = {
             // the projection's y scale, from the clip-space row lengths
             let r1 = vp.row(1).truncate().length();

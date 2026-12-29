@@ -37,8 +37,13 @@ const FALL: f32 = 35.0;
 const SPAN: f32 = 0.008;
 
 /// How much of what is behind it a streak hides at most, over the weather's
-/// precipitation (the game's drops are transparent things: 0.2 in its RAIN).
+/// precipitation (the game's drops are transparent things: 0.2 in its RAIN,
+/// times the streak's own picture, `PICTURE`).
 const ALPHA: crate::sky::Curve = crate::sky::Curve(&[(0.0, 0.2), (0.388, 0.2), (0.936, 0.347), (1.007, 0.5)]);
+
+/// ... of which its streaks are this share at their brightest: on the dark
+/// road of the reference pictures one adds some 20 of 255.
+const PICTURE: f32 = 0.22;
 
 const SHADER: &str = r#"
 struct U {
@@ -87,7 +92,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> O {
     let end = (vi & 1u) == 1u;
     let side = select(-1.0, 1.0, (vi & 2u) == 2u);
     let c = select(ca, cb, end);
-    // screen-space width: ~1.3 px, wider for drops very close
+    // screen-space width: ~1 px, wider for drops very close
     let sa = ca.xy / max(ca.w, 0.05);
     let sb = cb.xy / max(cb.w, 0.05);
     var dir = (sb - sa) * u.size.xy;
@@ -95,7 +100,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> O {
         dir = vec2<f32>(0.0, 1.0);
     }
     let nrm = normalize(vec2<f32>(-dir.y, dir.x)) / u.size.xy;
-    let px = 1.3 + 3.0 / max(c.w, 0.3);
+    let px = 1.0 + 3.0 / max(c.w, 0.3);
     o.clip = c + vec4<f32>(nrm * side * px * c.w, 0.0, 0.0);
     o.t = vec2<f32>(side, select(0.0, 1.0, end));
     // fade out near the eye (no drops in your face) and at the field's edge
@@ -225,7 +230,7 @@ impl Rainfall {
             Some([sun, sky]) => (sun / std::f32::consts::PI, sky / 0.9),
             None => (glam::Vec3::new(b[1][0], b[1][1], b[1][2]) * b[0][3].min(1.0), glam::Vec3::new(b[2][0], b[2][1], b[2][2]) * b[1][3]),
         };
-        let alpha = ALPHA.at(crate::weather::now().precipitation);
+        let alpha = ALPHA.at(crate::weather::now().precipitation) * PICTURE;
         let u = U {
             view_proj: view_proj.to_cols_array_2d(),
             eye: [eye.x, eye.y, eye.z, 1.0],

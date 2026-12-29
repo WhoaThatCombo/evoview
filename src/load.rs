@@ -4907,7 +4907,12 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let keys: Vec<String> = todo.iter().map(|t| t.1.clone()).collect();
     let solid: std::collections::HashSet<&str> = colliders.iter().map(|c| &*c.0.path).collect();
     let files = vfs.first_lods(&keys);
-    vfs.read_batch(&files, |i, b| (i, read_mesh(b)), |(at, lod)| {
+    // Past its lodOut the game does not draw a piece of scenery either (400 m
+    // for most of Imola, 100 m for Oulton Park's barrier posts), and in the
+    // reflection cubes not at all (cull.rs CUBE_SCALES); it stands before the
+    // LODs in the file. (The track editor looks from high up: all of it.)
+    let outs = lod_fade_enabled() && !crate::edit::on();
+    vfs.read_batch(&files, |i, b| (i, read_mesh(b), if outs { read_mesh_out(b).0 } else { 0.0 }), |(at, lod, out)| {
         let (path, key) = (todo[at].0, &todo[at].1);
         let Some(mut lod) = lod else { return };
         let dbg = crate::envc::var("EVOVIEW_MESH_LOG").is_ok();
@@ -4971,8 +4976,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             indices: Some(add(&mut blob, bytemuck::cast_slice(&lod.indices))),
             xforms,
             facing: lod.facing,
-            lod: None,
-            lod_fade: [0.0; 4],
+            lod: (out > 0.0).then_some([0.0, f32::INFINITY]),
+            lod_fade: [0.0, 0.0, out, 0.0],
             shadow_mesh: None,
             colors: Some(colors),
             uv1: Some(uv1),

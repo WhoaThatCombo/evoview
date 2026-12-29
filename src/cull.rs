@@ -1084,17 +1084,20 @@ impl Culler {
     /// screen (grass tufts across the field were half the cascade's cost).
     pub fn update_shadow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, c: usize,
                          light_vp: Mat4, focus: Vec3, min_radius: f32, tiny: Option<(Vec3, f32)>) {
-        self.update_view(device, queue, c, light_vp, focus, min_radius, tiny, 1.0);
+        self.update_view(device, queue, c, light_vp, focus, min_radius, tiny, 1.0, None);
     }
 
-    /// `update_shadow` for a small perspective view (a mirror, a probe face)
-    /// with its LODs picked as if `lod_scale` times further away: the main
-    /// camera's focal length over this view's, so a prop gets the LOD the
-    /// main view would give it at the same size in pixels. A 240 px mirror
-    /// drew the full-detail track behind the car (EVOVIEW_VIEW_LOD=0: 1).
+    /// `update_shadow` for a small perspective view (a mirror, a probe face).
+    /// `game`: the scenery's LODs and its lodOut by the game's scales for such
+    /// a view (`mirror_scales`, `CUBE_SCALES`). The plants, and everything
+    /// without `game`, as if `lod_scale` times further away: the main camera's
+    /// focal length over this view's, so a prop gets the LOD the main view
+    /// would give it at the same size in pixels.
     pub fn update_view(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, c: usize,
-                       light_vp: Mat4, focus: Vec3, min_radius: f32, tiny: Option<(Vec3, f32)>, lod_scale: f32) {
-        let s2 = lod_scale * lod_scale;
+                       light_vp: Mat4, focus: Vec3, min_radius: f32, tiny: Option<(Vec3, f32)>, lod_scale: f32, game: Option<[f32; 2]>) {
+        // (`lod` is scaled for the main view)
+        let s2 = game.map_or(lod_scale, |g| self.scale / g[0]).powi(2);
+        let p2 = lod_scale * lod_scale;
         let _t = crate::bench::cpu(["cull shadow", "cull far", "cull mirror", "cull probe", "cull rear cam", "cull mid"][c.min(5)]);
         let rows = [light_vp.row(0), light_vp.row(1), light_vp.row(2), light_vp.row(3)];
         let mut planes = [
@@ -1158,6 +1161,11 @@ impl Culler {
                 (&[][..], 0..0)
             };
             let (near, far) = e.plant_lod.map_or((0.0, f32::INFINITY), |[a, b]| (a.sqrt() / lod_scale, b.sqrt() / lod_scale));
+            // past this the scenery's placements are gone (lodOut)
+            let gone = match game {
+                Some(g) if e.raw_fade[2] > 0.0 => (e.raw_fade[2] * g[1] + e.raw_fade[3]).powi(2),
+                _ => f32::INFINITY,
+            };
             // (a mirror, the probe: the woods round the car, not the hills)
             // (and undergrowth casts no shadow)
             let far = if !e.tree || hidden { 0.0 } else if view_far.is_finite() { far.min(PLANT_VIEWS) } else { far };
@@ -1178,11 +1186,10 @@ impl Culler {
                 if planes.iter().any(|p| p.dot(centre) < -s.w) {
                     continue;
                 }
-                if let Some([a, b]) = if k & PLANT == 0 { e.lod } else { e.plant_lod } {
-                    let d2 = s.truncate().distance_squared(focus) * s2;
-                    if d2 < a || d2 >= b {
-                        continue;
-                    }
+                let d2 = s.truncate().distance_squared(focus);
+                let (win, s2, gone) = if k & PLANT == 0 { (e.lod, s2, gone) } else { (e.plant_lod, p2, f32::INFINITY) };
+                if d2 >= gone || win.is_some_and(|[a, b]| d2 * s2 < a || d2 * s2 >= b) {
+                    continue;
                 }
                 vis.push(k);
             }
@@ -1510,6 +1517,19 @@ pub fn lod_scale(fov_y: Option<f32>) -> f32 {
     // FUN_141dbce80: fVar33 = 1 / min(1, max(0, fov / 80))
     let k = fov_y.map_or(1.0, |f| (f.to_degrees() / 80.0).clamp(1e-3, 1.0));
     p / k
+}
+
+/// The game's lodDistanceScale and its lodOut's in a reflection cube
+/// (FUN_141dbce80's view kinds 4 and 5): on the Low, Medium and High presets
+/// everything is at its last level, and what has a lodOut is not there. The
+/// far trees and the pit building stood in the bonnets as dark patches.
+pub const CUBE_SCALES: [f32; 2] = [1.0e-5, 1.0e-5];
+
+/// The same for a mirror (view kinds 2 and 3) of that vertical field of view:
+/// Medium mirrors, the Medium LOD preset.
+pub fn mirror_scales(fov_y: f32) -> [f32; 2] {
+    let k = (fov_y.to_degrees() / 80.0).clamp(1e-3, 1.0);
+    [0.035 / k, 0.05 / k]
 }
 
 /// The game's View Distance video settings, metres (VideoSettings f2

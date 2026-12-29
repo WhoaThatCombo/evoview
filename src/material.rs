@@ -2400,12 +2400,11 @@ impl Materials {
                 uniform.layer_pbr[1][2] = m.param(&["Rain_ScaleRefraction"], 0.2);
             }
             // bodywork drops (Rain_RaindropsEnabled): the shared drop maps
-            // on the upward faces, tiled at Rain_ScaleUv. Unset (most skins),
-            // a fine 24 x 24: the 6 x 1.5 some skins author drew palm-sized
-            // smears across a livery's uv sheet that read as holes
+            // on the upward faces, tiled at Rain_ScaleUv. Unset (most skins):
+            // the 6 x 1.5 of nearly all that say
             if !glass && m.param(&["Rain_RaindropsEnabled"], 0.0) > 0.5 && crate::envc::var_os("EVOVIEW_NO_BODY_RAIN").is_none() {
                 let s = m.colors.get("Rain_ScaleUv").filter(|v| v.len() >= 2 && v[0] > 0.0)
-                    .map_or([24.0, 24.0], |v| [v[0], v[1]]);
+                    .map_or([6.0, 1.5], |v| [v[0], v[1]]);
                 uniform.layer_pbr[2][2] = s[0];
                 uniform.layer_pbr[2][3] = s[1];
             }

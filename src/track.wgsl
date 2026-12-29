@@ -1929,6 +1929,22 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
     var s: Surface;
     let buv = uv_for(0.0, in) * mat.base_uv.xy;
     let bm = textureSample(t_base, s_wrap, buv);
+    if (frame.lod.z > 0.5) {
+        // Mirrors and the reflection cubes have a road shader of their own
+        // (0406a4c0): the base alone, no detail, no variation, its colour
+        // times Mirror_ColorMultiplier (0.25 at Imola, 2 at Kyalami)
+        s.albedo = select(vec3<f32>(bm.z), bm.z * mat.base.rgb, mat.base_uv.z > 0.5) * select(1.0, mat.splat.y, mat.splat.y > 0.0);
+        s.base_col = s.albedo;
+        s.wrap = mat.wrap.x;
+        s.micro = mat.micro.x;
+        s.alpha = 1.0;
+        s.ao = 1.0;
+        s.rough = clamp(select(bm.w, mat.blue.x * bm.w, mat.vars[2].z > 0.5), 0.15, 1.0);
+        s.refl = select(clamp(mat.vars[3].z, 0.0, 1.0), mix(mat.vars[3].x, mat.vars[3].y, s.rough) * mat.vars[3].z, mat.vars[3].w > 0.5);
+        s.n_ts = vec3<f32>(0.0, 0.0, 1.0);
+        s.n_abs = normalize(tangents(in, ng) * map_normal(bm.xy, mat.blue.z));
+        return s;
+    }
     let wxz = in.world.xz * mat.green_uv.xy;
     let dm = textureSample(t_detail, s_wrap, wxz);
     // lift: the map alone unless Base_ModulateBaseColor (base_uv.z)
