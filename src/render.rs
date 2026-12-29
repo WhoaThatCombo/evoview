@@ -7907,6 +7907,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         if split && idx > 0 {
                             resume_main!(["main opaque", "main cutout", "main alpha"][idx - 1]);
                         }
+                        // the mirrors' pictures before the windows: a door
+                        // mirror is behind the tinted side window
+                        if let Some(mr) = mirrors.as_ref().filter(|_| *phase == Blend::Glass) {
+                            mr.draw_glass(&queue, &mut pass, &meshes, vp_draw);
+                            pass.set_bind_group(0, bind_group, &[]);
+                            pass.set_bind_group(2, bone_bg, &[]);
+                        }
                         if *phase == Blend::Glass && refract {
                             drop(pass);
                             if let Some(c) = scene_copy.as_ref() {
@@ -7989,9 +7996,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             generic_draws!(pass, *phase);
                         }
                     }
-                            if let Some(mr) = mirrors.as_ref() {
-                                mr.draw_glass(&queue, &mut pass, &meshes, vp_draw);
-                            }
                             drop(pass);
                             drop(_enc_main);
                             {

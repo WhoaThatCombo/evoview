@@ -501,7 +501,13 @@ fn fs_aofog(in: VsOut) -> AoFogOut {
     let d = depth_r(q);
     let wp = world_r(q);
     let sky = d >= 0.9999999;
-    let aoc = select(ssao(q, wp), 1.0, sky);
+    // (a mirror's picture is light from elsewhere: a door mirror lost three
+    // quarters of it to its own housing. mirror.wgsl marks it)
+    let picture = textureLoad(t_cur, q, 0).a < 0.0;
+    var aoc = 1.0;
+    if (!sky && !picture) {
+        aoc = ssao(q, wp);
+    }
     let fogc = vol_fog(q, wp, sky);
     // the sky at exactly the f16-safe ceiling, so it matches itself in the
     // rejection and upsampling tests below whatever the far plane

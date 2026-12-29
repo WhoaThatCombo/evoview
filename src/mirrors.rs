@@ -487,7 +487,8 @@ impl Mirrors {
     pub fn camera(&self) -> Option<usize> {
         let of = |k: u32| (0..self.list.len()).find(|&i| self.list[i].def.camera && self.list[i].def.kind == k);
         match (of(3), of(4)) {
-            (Some(a), Some(b)) => Some(if self.next % 2 == 0 { a } else { b }),
+            // (by fours: from outside this is asked every fourth frame)
+            (Some(a), Some(b)) => Some(if self.next / 4 % 2 == 0 { a } else { b }),
             (a, b) => a.or(b),
         }
     }
@@ -522,6 +523,9 @@ impl Mirrors {
         let dv = body.transform_vector3(m.dv);
         let flip_u = if du.dot(right) < 0.0 { 1.0 } else { 0.0 };
         let flip_v = if dv.dot(up) > 0.0 { 1.0 } else { 0.0 };
+        // (0.85 is measured: what the game's glass shows over what the same
+        // picture holds, ten sunlit places in five scenes, 0.79 to 1.0. Its
+        // material says nothing of it)
         let p = Params { uv: m.uv, flags: [flip_u, flip_v, crate::envc::f32_or("EVOVIEW_MIRROR_GAIN", 0.85), 0.0] };
         queue.write_buffer(&m.params, 0, bytemuck::bytes_of(&p));
         (vp, pos)

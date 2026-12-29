@@ -80,5 +80,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         uv.y = 1.0 - uv.y;
     }
     let c = textureSample(t_mirror, s_mirror, uv).rgb * mp.flags.z;
-    return vec4<f32>(c, 1.0);
+    // (an alpha below 0: what stands round the glass takes no light from the
+    // picture in it, taa.wgsl fs_aofog)
+    return vec4<f32>(c, -4.0);
 }

@@ -347,6 +347,7 @@ impl Taa {
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
+                tex(1, wgpu::TextureSampleType::Float { filterable: true }, false),
                 tex(3, wgpu::TextureSampleType::Depth, samples > 1),
                 tex(5, wgpu::TextureSampleType::Float { filterable: true }, false),
                 tex(8, wgpu::TextureSampleType::Float { filterable: true }, false),
@@ -676,6 +677,7 @@ impl Taa {
                 layout: &self.aofog_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.cur) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(depth) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.ao_hist[read]) },
                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&self.fog_hist[read]) },
