@@ -4,14 +4,24 @@
 
 ### Light in dull weather and with a low sun, as in the game
 
-`src/track.wgsl`, `src/probe.rs`, `src/skyamb.rs`, `src/render.rs`, `src/post.rs`.
+`src/track.wgsl`, `src/probe.rs`, `src/skycube.rs`, `src/skyamb.rs`, `src/render.rs`,
+`src/post.rs`, `src/load.rs`.
 
+- How much a surface mirrors comes from the game's own table, for tracks and for
+  cars outdoors. The formula in its place gave rough surfaces seen at a low angle
+  half of that or less: a dry road towards a sunset had no glow.
+- The table's file is read in its right order. Cars in the showroom had parts of
+  it mixed up, and mirrored too much or too little.
+- The track mirrors a cube of the sky with the game's own blurred levels, in place
+  of a formula for them that was too bright and too red near a low sun.
 - Roads, walls and windows near the car mirror what stands round it, as in the
   game's shaders: a wet road beside the pits is dark, not as bright as the sky
   over them. From the car's own cameras only (cockpit to chase, onboard); in the
-  TV and free cameras the game has it off, and so has evoview. Each material says
-  how far off a thing may be; a window with a room behind it mirrors the sky above
-  it. `EVOVIEW_TRACK_CUBE=0`: as before.
+  TV and free cameras the game has it off, and so has evoview, however near the car
+  such a camera flies. Each material says how far off a thing may be; a window with
+  a room behind it mirrors the sky above it. `EVOVIEW_TRACK_CUBE=0`: as before.
+- A large thing comes into the car's reflections over a few metres, not in one
+  frame: in the rain a wet road could go dark at once.
 - With that the grey floor in the reflections is right on a wet track too. The rule
   that kept it to dry ones is gone.
 - From the bonnet and the bumper the car counts for the exposure, as in the game;

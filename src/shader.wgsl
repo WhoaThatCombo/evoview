@@ -724,7 +724,8 @@ fn env_rough(d: vec3<f32>, rough: f32) -> vec3<f32> {
 /// Analytic split-sum: the environment BRDF, so Fresnel stays energy-correct
 /// at grazing angles instead of blowing out.
 fn env_brdf_ab(rough: f32, n_dot_v: f32) -> vec2<f32> {
-    if (camera.mode.z > 0.5) {
+    // (the game's table: load.rs brdf_lut; one texel stands in for none)
+    if (textureDimensions(t_brdf).x > 1u) {
         return textureSampleLevel(
             t_brdf, env_samp,
             vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(rough, 0.0, 1.0)), 0.0).rg;
@@ -737,19 +738,7 @@ fn env_brdf_ab(rough: f32, n_dot_v: f32) -> vec2<f32> {
 }
 
 fn env_brdf(f0: vec3<f32>, rough: f32, n_dot_v: f32) -> vec3<f32> {
-    if (camera.mode.z > 0.5) {
-        // The game ships this curve as a texture; use it rather than fitting
-        // it. Same inputs, no polynomial in the middle.
-        let ab = textureSampleLevel(
-            t_brdf, env_samp,
-            vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(rough, 0.0, 1.0)), 0.0).rg;
-        return f0 * ab.x + vec3<f32>(ab.y);
-    }
-    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let r = vec4<f32>(rough, rough, rough, rough) * c0 + c1;
-    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
-    let ab = vec2<f32>(-1.04, 1.04) * a004 + vec2<f32>(r.z, r.w);
+    let ab = env_brdf_ab(rough, n_dot_v);
     return f0 * ab.x + vec3<f32>(ab.y);
 }
 

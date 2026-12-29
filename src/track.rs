@@ -98,6 +98,8 @@ pub struct TrackEnv {
     /// content/weather/cloud_noise.dds mip 0: 64 BC6H slices of 512x512
     /// (the game's volumetric cloud noise), uploaded as a 2D array
     pub cloud_noise: Option<Vec<u8>>,
+    /// how much of the light round it a surface mirrors (load.rs brdf_lut)
+    pub brdf: Option<(u32, Vec<u8>)>,
     /// content/weather/clouds/cirrus_layer.texture, index into Car::textures:
     /// three high-cloud patterns, one per channel (R streaky cirrus, G
     /// cirrocumulus speckle, B soft veil)
@@ -2637,6 +2639,8 @@ pub struct TrackRender {
     /// dithered: nothing to see in a mirror)
     views_whole: Option<[wgpu::RenderPipeline; 3]>,
     upright: std::sync::RwLock<Vec<bool>>,
+    /// what the car's reflection cube has in part (cull.rs half_lost)
+    half_lost: std::sync::RwLock<Vec<usize>>,
     /// draws of the main view's opaque, cutout and alpha scenery, last frame
     main_draws: [std::sync::atomic::AtomicU64; 3],
     cutout: wgpu::RenderPipeline,
@@ -2681,6 +2685,8 @@ pub struct TrackRender {
     /// never reaches the screen
     pano: SkyPano,
     pano_bg: wgpu::BindGroup,
+    /// that sky as the track mirrors it
+    sky_cube: crate::skycube::SkyCube,
     clouds: Option<std::sync::Arc<crate::skyclouds::SkyClouds>>,
     clear_sky: Option<crate::skyclouds::ClearSky>,
     air: crate::skyfog::Place,
@@ -3491,6 +3497,10 @@ impl TrackRender {
                 storage_entry(24),
                 // the cube round the driven car (probe.rs)
                 tex_entry(25, wgpu::TextureViewDimension::Cube),
+                // the game's table of what a surface mirrors
+                tex_entry(26, wgpu::TextureViewDimension::D2),
+                // the sky as surfaces mirror it (skycube.rs)
+                tex_entry(27, wgpu::TextureViewDimension::Cube),
             ],
         });
         let anim = car.track_env.as_ref().and_then(|e| e.anim.clone());
@@ -3660,6 +3670,7 @@ impl TrackRender {
         let none = crate::material::solid(device, queue, [0, 0, 0, 0]);
         let (cloud_map, shade_map) = clouds.game.as_ref().map_or((&none, &cmap_view), |g| (&g.shown, &g.shadow));
         let clear_sky = clouds.game.as_ref().map(|g| g.clear_sky(device, &pano.sky_hist));
+        let sky_cube = crate::skycube::texture(device);
         let dry_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("track dry line"),
             size: wgpu::Extent3d { width: crate::rain::DRY_DIM as u32, height: crate::rain::DRY_DIM as u32, depth_or_array_layers: 1 },
@@ -3701,6 +3712,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(car_cube.unwrap_or(&materials.env_view)) },
+                wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
+                wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
             ],
         });
         // the car's mirrors (render.rs): the same frame, another camera
@@ -3740,6 +3753,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&materials.env_view) },
+                wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
+                wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
             ],
         });
 
@@ -3780,6 +3795,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&materials.env_view) },
+                wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
+                wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
             ],
         });
 
@@ -3820,6 +3837,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&materials.env_view) },
+                wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
+                wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
             ],
         });
 
@@ -3874,6 +3893,8 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&materials.env_view) },
+                wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
+                wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
             ],
         }));
 
@@ -4907,6 +4928,8 @@ impl TrackRender {
             cache: None,
         });
 
+        let sky_cube = crate::skycube::SkyCube::new(device, queue, &sky_cube.0, &shader, &frame_buf, [&clamp, cloud_samp], &pano.sky_hist, cloud_map);
+
         // ---- sun ----
         // ⚠ The base renders its shadow map from render::SUN; the lighting
         // has to use the very same direction or every surface self-shadows.
@@ -4950,6 +4973,7 @@ impl TrackRender {
             opaque_whole,
             views_whole,
             upright: Default::default(),
+            half_lost: Default::default(),
             main_draws: Default::default(),
             order: Default::default(),
             cutout,
@@ -4972,6 +4996,7 @@ impl TrackRender {
             cmap_pipe,
             pano,
             pano_bg,
+            sky_cube,
             clouds: clouds.game.clone(),
             clear_sky,
             atm_pipe,
@@ -5606,6 +5631,11 @@ impl TrackRender {
         self.draw_phase_part(pass, meshes, phase, count, inst, view, None, (0, u64::MAX));
     }
 
+    /// The meshes the car's reflection cube draws with holes (cull.rs half_lost).
+    pub fn set_half_lost(&self, v: Vec<usize>) {
+        *self.half_lost.write().unwrap_or_else(|e| e.into_inner()) = v;
+    }
+
     /// Where to cut the main view's opaque scenery into `n` runs of draws for
     /// as many threads, by last frame's draws: a run is (first, end) for
     /// `draw_run`, one after the other all of them in the order of
@@ -5711,11 +5741,13 @@ impl TrackRender {
         let order = self.order.read().unwrap_or_else(|e| e.into_inner());
         let sorted = view == 0 && phase == Blend::Opaque && !order.is_empty();
         let up = self.upright.read().unwrap_or_else(|e| e.into_inner());
+        let part_lost = self.half_lost.read().unwrap_or_else(|e| e.into_inner());
         let whole = if sorted {
             Some(&self.opaque_whole)
         } else {
             self.views_whole.as_ref().filter(|_| view != 0 && phase == Blend::Opaque && !up.is_empty())
         };
+        let holes = |gi: usize| whole.is_none() || view == 2 && part_lost.contains(&gi);
         let steps = if let Some(w) = whole { [Some(&w[0]), Some(pipe)] } else { steps };
         // which cutouts go in one pass after all (`set_once`)
         let once = self.once.read().unwrap_or_else(|e| e.into_inner());
@@ -5734,7 +5766,7 @@ impl TrackRender {
         // plants: their first ring with the others, then all of them ring by ring
         let further = (1..rings.first().map_or(0, |r| r.1.len())).flat_map(|k| rings.iter().map(move |r| (r.0 as usize, (true, true), k)))
             .filter(|_| !list.is_empty());
-        for (gi, (fades, mirrored), ring) in list.iter().map(|&gi| (gi as usize, (whole.is_none(), !up.get(gi as usize).copied().unwrap_or(false)))).chain(order.iter().filter(|_| sorted).map(|o| (o.0 as usize, (o.1, !o.2))))
+        for (gi, (fades, mirrored), ring) in list.iter().map(|&gi| (gi as usize, (holes(gi as usize), !up.get(gi as usize).copied().unwrap_or(false)))).chain(order.iter().filter(|_| sorted).map(|o| (o.0 as usize, (o.1, !o.2))))
             .map(|(gi, f)| (gi, f, 0)).chain(further) {
             let m = &meshes[gi];
             let Some(extra) = m.extra.as_ref() else { continue };
@@ -5930,6 +5962,7 @@ impl TrackRender {
         crate::bench::mark(enc, "sky atm");
         if let (Some(c), Some(clear)) = (&self.clouds, &self.clear_sky) {
             c.frame(queue, enc, glam::Vec3::new(u.eye[0], u.eye[1], u.eye[2]), clear);
+            self.sky_cube.draw(enc);
         }
         crate::bench::mark(enc, "sky clouds");
     }

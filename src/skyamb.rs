@@ -31,17 +31,20 @@ const REFRACTION: Vec3 = Vec3::new(0.022, 0.027, 0.03);
 
 /// How high the eye is over the world's height 0, km: the game's sky goes by
 /// the camera's own height (05199eb0: eyePosition.y), and the haze is a third
-/// thinner at the Red Bull Ring's 667 m. In steps of 10 m, so that the sky is
-/// not drawn again every frame.
+/// thinner at the Red Bull Ring's 667 m. In steps of 10 m, a step kept until
+/// the eye is 8 m off it, so that the sky is not drawn again every frame.
 static EYE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn set_eye(y: f32) {
-    EYE.store(eye_step(y).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    EYE.store(eye_step(y, eye()).to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// ⚠ Nothing under height 0, where the game's sky is black, nor over 4 km.
-fn eye_step(y: f32) -> f32 {
-    if y.is_finite() { (y * 0.1).round().clamp(0.0, 400.0) / 100.0 } else { 0.0 }
+fn eye_step(y: f32, was: f32) -> f32 {
+    if !y.is_finite() || (y - was * 1000.0).abs() < 8.0 {
+        return was;
+    }
+    (y * 0.1).round().clamp(0.0, 400.0) / 100.0
 }
 
 pub fn eye() -> f32 {
@@ -543,7 +546,9 @@ mod tests {
     /// green 0.9 times what it is at the sea, as in the game's picture).
     #[test]
     fn the_air_thins_with_height() {
-        assert_eq!([-300.0, 0.0, 14.0, 667.2, 1.0e6, f32::NAN].map(eye_step), [0.0, 0.0, 0.01, 0.67, 4.0, 0.0]);
+        assert_eq!([-300.0, 0.0, 14.0, 667.2, 1.0e6, f32::NAN].map(|y| eye_step(y, 0.0)), [0.0, 0.0, 0.01, 0.67, 4.0, 0.0]);
+        // (a step is kept until the eye is well past the middle to the next)
+        assert_eq!([(16.0, 0.01), (14.0, 0.02), (19.0, 0.01)].map(|(y, was)| eye_step(y, was)), [0.01, 0.02, 0.02]);
         let sun = Vec3::new(0.9426, 0.3339, 0.0034);
         let look = Vec3::new(-0.9, 0.3, 0.3).normalize();
         let [low, high] = [0.0, 0.667].map(|e| atmosphere(look, sun, &Air::CLEAR, e).0);

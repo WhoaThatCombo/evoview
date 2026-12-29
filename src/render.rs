@@ -169,21 +169,23 @@ pub fn light_matrix(at: Vec3, reach: f32) -> glam::Mat4 {
 /// straight stand before the sun, and the road still shines. (Csm[0] of two
 /// captures and of the frames beside the reference pictures: a half side of 77
 /// to 100 m by the view's width, 26 m ahead. In steps, or every turn of the head
-/// drew the map again.) From 51 m on the next map counts too: track.wgsl
+/// drew the map again; `was`, the last one, is kept until it is well past the
+/// middle between two.) From 51 m on the next map counts too: track.wgsl
 /// sun_shadow. With the sun over 20 degrees up nothing is that tall.
-pub fn near_reach(ahead: Vec3) -> f32 {
+pub fn near_reach(ahead: Vec3, was: f32) -> f32 {
     if crate::envc::var("EVOVIEW_SHADOW_REACH").map_or(false, |v| v == "far") {
         return SHADOW_SPAN * 2.0;
     }
-    near_reach_to(ahead, crate::sky::key_dir())
+    near_reach_to(ahead, crate::sky::key_dir(), was)
 }
 
-fn near_reach_to(ahead: Vec3, dir: Vec3) -> f32 {
+fn near_reach_to(ahead: Vec3, dir: Vec3, was: f32) -> f32 {
     if dir.y > LOW_SUN {
         return SHADOW_SPAN * 2.0;
     }
     let out = ahead.normalize_or_zero().dot(dir) * 26.0 + 90.0;
-    ((out - ahead.dot(dir)) / 16.0).round() * 16.0
+    let r = out - ahead.dot(dir);
+    if (r - was).abs() < 12.0 { was } else { (r / 16.0).round() * 16.0 }
 }
 
 /// (track.wgsl sun_shadow has it too)
@@ -589,7 +591,7 @@ pub fn uniforms_shadowed(
     focus: Vec3,
 ) -> Uniforms {
     let mut u = uniforms_lit(view_proj, e, lo, hi, outdoor, lit);
-    u.light_vp = light_matrix(focus, if outdoor { near_reach(focus - e) } else { SHADOW_SPAN * 2.0 }).to_cols_array_2d();
+    u.light_vp = light_matrix(focus, if outdoor { near_reach(focus - e, 0.0) } else { SHADOW_SPAN * 2.0 }).to_cols_array_2d();
     u.shadow[0] = 1.0;
     // Slope-scaled bias is applied in the shader; this is the constant floor.
     // ⚠ In light-depth units of a ~2400 m deep box: 0.0015 was 3.6 m, so
@@ -2682,6 +2684,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // grid cell of its centre and copied in each frame; only the car is
     // redrawn on top (the whole cascade every frame cost ~8 ms at 3440x1440).
     // EVOVIEW_SHADOW_CACHE=0 draws it all every frame again.
+    // how far the near cascade reaches towards the sun (near_reach)
+    let mut reach = SHADOW_SPAN * 2.0;
     let cached = opts.track_drive.is_some() && shadows_on && !hero_on
         && crate::envc::var("EVOVIEW_SHADOW_CACHE").map_or(true, |v| v != "0");
     // With the car in its own hero map the near cascade holds the
@@ -6363,7 +6367,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             focus = eye + (focus - eye) * 0.5;
                         }
                         let focus_mid = if opts.start_fly { view_focus_mid(view_proj, eye) } else { cam.target };
-                        let reach = if opts.start_fly { near_reach(focus - eye) } else { SHADOW_SPAN * 2.0 };
+                        reach = if opts.start_fly { near_reach(focus - eye, reach) } else { SHADOW_SPAN * 2.0 };
                         let mut cam_u = if hero_on {
                             uniforms_car_shadowed(
                                 uniforms_lit(vp_draw, eye, lo, hi, opts.start_fly, lit), lo, hi)
@@ -6375,8 +6379,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         };
                         // ⚠ the cached cascade is DRAWN on the cell's matrix: sampled
                         // through the unsnapped one every shadow sat up to 4 m off
-                        if shadows_on && !hero_on && cached {
-                            cam_u.light_vp = light_matrix_cell(focus, reach).to_cols_array_2d();
+                        if shadows_on && !hero_on {
+                            cam_u.light_vp = if cached { light_matrix_cell(focus, reach) } else { light_matrix(focus, reach) }.to_cols_array_2d();
                         }
                         if shadows_on && !hero_on {
                             cam_u = uniforms_shadowed_mid(cam_u, focus_mid);
@@ -6570,7 +6574,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     let body = td.matrices().0;
                                     cam_u.probe_box = crate::probe::look_up_box(body);
                                     crate::probe::set_car_view(view_ai.is_none() && if follow == crate::camera::Follow::Free {
-                                        crate::probe::camera_at(&car_cams, body, eye).is_some()
+                                        crate::probe::flies_as(&car_cams, body, eye).is_some()
                                     } else {
                                         // (the viewer's own chase camera comes after the TV ones)
                                         cam_sel < car_cams.len() || cam_sel == car_cams.len() + 1
@@ -7192,6 +7196,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     let focal = pr.size as f32 * 0.5;
                                     c.update_view(&device, &queue, 3, pvp, peye, 0.0, Some((peye, 2.0 / focal)), view_lod_scale(main_focal, focal),
                                         game_lods().then_some(crate::cull::Side::Cube));
+                                    t.set_half_lost(c.half_lost());
                                 }
                                 t.update_probe(&queue, pvp, peye);
                                 probe_job = Some(face);
@@ -8115,12 +8120,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 t.set_wheels(td.rig.as_ref().map(|(rc, _)| ([0, 1, 2, 3].map(|k| rc.hub(k)), r + 0.05)));
                                 if let Some(p) = post.as_mut() {
                                     p.set_object(Some(m), (hi - lo) * 0.5);
-                                    // (a free camera in the car: as the car's camera it
-                                    // stands at)
+                                    // (a free camera counts as inside where it is in the car)
                                     let free = follow == crate::camera::Follow::Free;
-                                    let at = if free { crate::probe::camera_at(&car_cams, b, eye) } else { car_cams.get(cam_sel) };
+                                    let at = if free { crate::probe::flies_as(&car_cams, b, eye) } else { car_cams.get(cam_sel) };
                                     p.skip_car = view_ai.is_none() && at.map_or(free, crate::post::exposure_skips_car);
-                                    p.skip_in_car = free;
+                                    p.skip_in_car = free && at.is_none();
                                 }
                             } else {
                                 t.set_object(None, Vec3::ZERO);
@@ -8780,10 +8784,16 @@ mod shadow_tests {
     fn a_low_sun_shines_past_far_trees() {
         let low = Vec3::new(0.95, 0.04, 0.3).normalize();
         for (ahead, want) in [(low, 116.0), (-low, 64.0), (low.cross(Vec3::Y).normalize(), 90.0)] {
-            let from_eye = near_reach_to(ahead * 60.0, low) + ahead.dot(low) * 60.0;
+            let from_eye = near_reach_to(ahead * 60.0, low, 0.0) + ahead.dot(low) * 60.0;
             assert!((from_eye - want).abs() <= 8.0, "{from_eye} for {want}");
         }
-        assert_eq!(near_reach_to(low * 60.0, Vec3::new(0.0, 0.8, 0.6)), 800.0);
+        assert_eq!(near_reach_to(low * 60.0, Vec3::new(0.0, 0.8, 0.6), 0.0), 800.0);
+        // at the border of two steps it stays what it was (every other one draws
+        // the map again)
+        let side = low.cross(Vec3::Y).normalize();
+        let at = |x: f32, was| near_reach_to(side * 60.0 - low * (x - 90.0), low, was);
+        let (a, b) = (at(86.0, 0.0), at(87.0, 0.0));
+        assert!((a, b) == (80.0, 96.0) && at(87.0, a) == a && at(86.0, b) == b && at(100.0, a) == b);
         // and a caster beyond it is not in the map
         let m = light_matrix_reach(Vec3::ZERO, SHADOW_SPAN, 100.0);
         let sun = crate::sky::key_dir();

@@ -81,11 +81,17 @@ pub fn car_view() -> bool {
     CAR_VIEW.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The car's camera a free one stands at, within a metre (the comparisons
-/// with the game's pictures fly there).
-pub fn camera_at(cams: &[crate::fxdata::CarCam], body: Mat4, eye: Vec3) -> Option<&crate::fxdata::CarCam> {
+/// The car's camera a free one stands for: the comparisons with the game's
+/// pictures fly to where that was and say so with EVOVIEW_FLY_AS=car. A free
+/// camera of the user's is never one, however near it comes.
+pub fn flies_as(cams: &[crate::fxdata::CarCam], body: Mat4, eye: Vec3) -> Option<&crate::fxdata::CarCam> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ON.get_or_init(|| crate::envc::var("EVOVIEW_FLY_AS").map_or(false, |v| v == "car")).then(|| nearest(cams, body, eye)).flatten()
+}
+
+fn nearest(cams: &[crate::fxdata::CarCam], body: Mat4, eye: Vec3) -> Option<&crate::fxdata::CarCam> {
     let far = |c: &crate::fxdata::CarCam| body.transform_point3(c.pos.into()).distance_squared(eye);
-    cams.iter().min_by(|a, b| far(a).total_cmp(&far(b))).filter(|c| far(c) < 1.0)
+    cams.iter().min_by(|a, b| far(a).total_cmp(&far(b)))
 }
 
 /// Half the box around the car in which the track mirrors its cube, in the
@@ -125,11 +131,9 @@ pub struct Probe {
     faces: Vec<wgpu::TextureView>,
     msaa: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
-    pipe: wgpu::RenderPipeline,
     /// the depth into the alpha of level 0
     far: (wgpu::RenderPipeline, wgpu::BindGroup),
-    /// blur of (mip >= 1, face) from the level above: (mip - 1) * 6 + face
-    blur: Vec<wgpu::BindGroup>,
+    blur: Blur,
     pub mips: u32,
     pub size: u32,
     next: usize,
@@ -208,97 +212,32 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
-impl Probe {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, samples: u32) -> Probe {
-        let size = size();
-        let mips = MIPS.min(size.ilog2());
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("reflection probe"),
-            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 },
-            mip_level_count: mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let cube = tex.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::Cube),
+/// The views of a cube's (mip, face): mip * 6 + face.
+pub fn faces(tex: &wgpu::Texture) -> Vec<wgpu::TextureView> {
+    (0..tex.mip_level_count()).flat_map(|mip| (0..6).map(move |face| (mip, face))).map(|(mip, face)| {
+        tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_mip_level: mip,
+            mip_level_count: Some(1),
+            base_array_layer: face,
+            array_layer_count: Some(1),
             ..Default::default()
-        });
-        let mut faces = Vec::new();
-        for mip in 0..mips {
-            for face in 0..6 {
-                faces.push(tex.create_view(&wgpu::TextureViewDescriptor {
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_mip_level: mip,
-                    mip_level_count: Some(1),
-                    base_array_layer: face,
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                }));
-            }
-        }
-        let att = |fmt, s| device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("reflection probe target"),
-            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: s,
-            dimension: wgpu::TextureDimension::D2,
-            format: fmt,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }).create_view(&Default::default());
-        let msaa = (samples > 1).then(|| att(format, samples));
-        let depth = att(wgpu::TextureFormat::Depth32Float, samples);
+        })
+    }).collect()
+}
 
-        let far = {
-            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("probe depth"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: samples > 1,
-                    },
-                    count: None,
-                }],
-            });
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("probe depth"),
-                source: wgpu::ShaderSource::Wgsl(far_wgsl(samples).into()),
-            });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("probe depth"),
-                bind_group_layouts: &[&bgl],
-                push_constant_ranges: &[],
-            });
-            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("probe depth"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &module, entry_point: "vs", buffers: &[], compilation_options: Default::default() },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: "fs",
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALPHA })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview: None,
-                cache: None,
-            });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("probe depth"),
-                layout: &bgl,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth) }],
-            });
-            (pipe, group)
-        };
+/// The game's way from a cube's level 0 to its blurred ones, each from the one
+/// above (compute 05151230), by the rings a frame capture has: 0, 2, 3, 5 of
+/// them round the car's, a fifth level of 4 in the sky's.
+pub struct Blur {
+    pipe: wgpu::RenderPipeline,
+    /// of (mip >= 1, face): (mip - 1) * 6 + face
+    groups: Vec<wgpu::BindGroup>,
+    faces: Vec<wgpu::TextureView>,
+}
 
+impl Blur {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, format: wgpu::TextureFormat) -> Blur {
         let samp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("probe blur"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -361,7 +300,9 @@ impl Probe {
             multiview: None,
             cache: None,
         });
-        let mut blur = Vec::new();
+        let (size, mips) = (tex.width(), tex.mip_level_count());
+        let faces = faces(tex);
+        let mut groups = Vec::new();
         for mip in 1..mips {
             let src = tex.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::Cube),
@@ -377,9 +318,9 @@ impl Probe {
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                let rings = [0.0, 0.0, 2.0, 3.0, 5.0][(mip as usize).min(4)];
+                let rings = [0.0, 0.0, 2.0, 3.0, 5.0, 4.0][(mip as usize).min(5)];
                 queue.write_buffer(&buf, 0, bytemuck::bytes_of(&Params { p: [face as f32, 2.0 / dst, dst, rings] }));
-                blur.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("probe blur"),
                     layout: &bgl,
                     entries: &[
@@ -390,7 +331,109 @@ impl Probe {
                 }));
             }
         }
-        Probe { cube, faces, msaa, depth, pipe, far, blur, mips, size, next: 0, tick: 0 }
+        Blur { pipe, groups, faces }
+    }
+
+    /// `face`'s levels from its level 0.
+    pub fn run(&self, enc: &mut wgpu::CommandEncoder, face: usize) {
+        for mip in 1..self.faces.len() / 6 {
+            let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("probe blur"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.faces[mip * 6 + face],
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            p.set_pipeline(&self.pipe);
+            p.set_bind_group(0, &self.groups[(mip - 1) * 6 + face], &[]);
+            p.draw(0..3, 0..1);
+        }
+    }
+}
+
+impl Probe {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, samples: u32) -> Probe {
+        let size = size();
+        let mips = MIPS.min(size.ilog2());
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("reflection probe"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 },
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let cube = tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        });
+        let faces = faces(&tex);
+        let att = |fmt, s| device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("reflection probe target"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: s,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }).create_view(&Default::default());
+        let msaa = (samples > 1).then(|| att(format, samples));
+        let depth = att(wgpu::TextureFormat::Depth32Float, samples);
+
+        let far = {
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("probe depth"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: samples > 1,
+                    },
+                    count: None,
+                }],
+            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("probe depth"),
+                source: wgpu::ShaderSource::Wgsl(far_wgsl(samples).into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("probe depth"),
+                bind_group_layouts: &[&bgl],
+                push_constant_ranges: &[],
+            });
+            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("probe depth"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &module, entry_point: "vs", buffers: &[], compilation_options: Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: "fs",
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALPHA })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("probe depth"),
+                layout: &bgl,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth) }],
+            });
+            (pipe, group)
+        };
+
+        let blur = Blur::new(device, queue, &tex, format);
+        Probe { cube, faces, msaa, depth, far, blur, mips, size, next: 0, tick: 0 }
     }
 
     /// The face to draw this frame.
@@ -459,20 +502,7 @@ impl Probe {
             p.set_bind_group(0, &self.far.1, &[]);
             p.draw(0..3, 0..1);
         }
-        for mip in 1..self.mips as usize {
-            let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("probe blur"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.faces[mip * 6 + face],
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                ..Default::default()
-            });
-            p.set_pipeline(&self.pipe);
-            p.set_bind_group(0, &self.blur[(mip - 1) * 6 + face], &[]);
-            p.draw(0..3, 0..1);
-        }
+        self.blur.run(enc, face);
     }
 }
 
@@ -497,11 +527,12 @@ mod tests {
         // by night the roads alone; without a car nothing
         let w = |near: &[[f32; 4]; 4], sun, view| scenery_box(near, sun, view)[3][3];
         assert_eq!((w(&near, -0.3, true), w(&[[0.0; 4]; 4], 0.8, true), w(&near, 0.8, false)), (1.0, 0.0, 0.0));
-        // a free camera at the bonnet's is that; one beside the car is none
+        // a comparison's camera at the bonnet's is that; the user's own is none
         let cam = |mode, pos| crate::fxdata::CarCam { mode, pos, drivable: true, ..Default::default() };
         let cams = [cam(1, [0.4, 1.0, 0.0]), cam(5, [0.0, 1.2, 1.0])];
-        let at = |p: [f32; 3]| camera_at(&cams, body, body.transform_point3(p.into())).map(|c| c.mode);
-        assert_eq!((at([0.0, 1.2, 0.9]), at([0.3, 1.0, 0.1]), at([4.0, 1.0, 1.0])), (Some(5), Some(1), None));
+        let at = |p: [f32; 3]| nearest(&cams, body, body.transform_point3(p.into())).map(|c| c.mode);
+        assert_eq!((at([0.0, 1.2, 0.9]), at([0.3, 1.0, 0.1])), (Some(5), Some(1)));
+        assert!(flies_as(&cams, body, body.transform_point3(cams[1].pos.into())).is_none());
     }
 
     #[test]

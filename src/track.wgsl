@@ -287,6 +287,11 @@ struct HillGrid {
 @group(0) @binding(24) var<storage, read> hills: HillGrid;
 // what stands round the driven car, and in alpha how far off (probe.rs)
 @group(0) @binding(25) var t_car: texture_cube<f32>;
+// how much of the light round it a surface mirrors, by N.V and roughness: the
+// game's own table (load.rs brdf_lut), one texel where there is none
+@group(0) @binding(26) var t_brdf: texture_2d<f32>;
+// the sky as surfaces mirror it, blurred level by level (skycube.rs)
+@group(0) @binding(27) var t_skyc: texture_cube<f32>;
 
 @group(1) @binding(0) var<uniform> mat: TrackMat;
 @group(1) @binding(1) var s_wrap: sampler;
@@ -1021,6 +1026,44 @@ fn clouded(c: vec3<f32>, d: vec3<f32>, out: f32, lod: f32) -> vec3<f32> {
 fn fs_sky_atm(in: SkyOut) -> @location(0) vec4<f32> {
     let uv = vec2<f32>(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
     return sky_physical(pano_dir(uv));
+}
+
+struct CubeOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) face: u32,
+};
+
+@vertex
+fn vs_sky_cube(@builtin(vertex_index) i: u32, @builtin(instance_index) face: u32) -> CubeOut {
+    return CubeOut(vec4<f32>(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0.0, 1.0), face);
+}
+
+/// One texel of the sky's cube (skycube.rs): the air and the clouds, no disc,
+/// black below the horizon. As the game's cubes its z is turned over.
+@fragment
+fn fs_sky_cube(in: CubeOut) -> @location(0) vec4<f32> {
+    let p = in.clip.xy / 128.0 - 1.0;
+    var d: vec3<f32>;
+    switch in.face {
+        case 0u: { d = vec3<f32>(1.0, -p.y, p.x); }
+        case 1u: { d = vec3<f32>(-1.0, -p.y, -p.x); }
+        case 2u: { d = vec3<f32>(p.x, 1.0, -p.y); }
+        case 3u: { d = vec3<f32>(p.x, -1.0, p.y); }
+        case 4u: { d = vec3<f32>(p.x, -p.y, -1.0); }
+        default: { d = vec3<f32>(-p.x, -p.y, 1.0); }
+    }
+    if (d.y <= 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    d = normalize(d);
+    let s = textureSampleLevel(t_pano_sky, s_cloud, pano_uv(d, f32(textureDimensions(t_pano_sky).y)), 0.0);
+    return vec4<f32>(clouded(s.rgb, d, s.a, 0.0), 1.0);
+}
+
+/// The sky a surface of roughness `r` mirrors along `d`
+/// (globalProbeRoughnessToLodScale 1).
+fn sky_mirror(d: vec3<f32>, r: f32) -> vec3<f32> {
+    return textureSampleLevel(t_skyc, s_clamp, vec3<f32>(d.x, d.y, -d.z), 6.0 * r * (2.0 - r)).rgb;
 }
 
 /// The number of the clouds' noise: the frame's.
@@ -2695,6 +2738,10 @@ fn ggx(n_dot_h: f32, a: f32) -> f32 {
 }
 
 fn env_brdf(f0: vec3<f32>, rough: f32, n_dot_v: f32) -> vec3<f32> {
+    if (textureDimensions(t_brdf).x > 1u) {
+        let ab = textureSampleLevel(t_brdf, s_clamp, vec2<f32>(n_dot_v, rough), 0.0).rg;
+        return f0 * ab.x + vec3<f32>(ab.y * clamp(50.0 * f0.g, 0.0, 1.0));
+    }
     let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
     let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
     let r = vec4<f32>(rough) * c0 + c1;
@@ -3462,14 +3509,12 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // (constant hemisphere average: one sky evaluation per pixel, not three)
         var sky_avg = vec3<f32>(0.52, 0.55, 0.58) * frame.haze.w;
         if (game_l) {
-            // the game samples its sky cube, blurred by the roughness: the
-            // sky's own harmonics toward the reflection are its blurriest
-            // level, right at any hour and weather. The volumes do not dim it
+            // the game samples its sky cube, blurred by the roughness
+            // (sky_mirror). The volumes do not dim it
             // (038cea10), only GlobalIllumination_SpecularOcclusion, where the
             // diffuse is near black: each colour by its own (03bbdf70: dark
             // grass mirrors less red and blue of the sky than green. ⚠ By the
             // brightness of all three it had a pink film)
-            sky_avg = amb_fallback(rd);
             let lit = clamp(s.albedo * amb * (vec3<f32>(1.0) - fss) * (ao * 64.0), vec3<f32>(0.0), vec3<f32>(1.0));
             sky_occ = vec3<f32>(1.0) + (lit - vec3<f32>(1.0)) * (f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
         }
@@ -3486,21 +3531,20 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             // on it like in a mirror
             re = max(re * max(frame.wx[3].w, 1.0), 0.45 * wa.x);
         }
-        // The game's sky cube is black below the horizon, so a blurred
-        // reflection near it is half dark: how much of the blur lies above,
-        // and how far it has gone to the harmonics, fitted to GGX over a cube
-        // out of the game (to 7 %; without it a wet road was 40 % too bright)
+        // (the old sky has no cube)
         let cube = game_l && frame.wx[1].y > 0.5;
-        let rk = select(clamp(re * 1.2, 0.0, 1.0), clamp(re * 1.35 - 0.2, 0.0, 1.0), cube);
         var env_c = sky_avg;
-        if (rk < 0.98) {
-            let above = select(1.0, clamp(0.5 + ry / (4.0 * re * re + 1e-4), 0.0, 1.0), cube);
-            var sky_d = sky_radiance(rd);
-            if (frame.wx[1].y > 0.5) {
-                // (the lobe is some 2 r^2 wide, a texel 1/300 to 1/500)
-                sky_d = clouded(sky_d, rd, 0.8, max(log2(700.0 * re * re), 0.0));
+        if (cube) {
+            env_c = sky_mirror(normalize(vec3<f32>(rr.x, ry, rr.z)), re);
+        } else {
+            if (game_l) {
+                sky_avg = amb_fallback(rd);
+                env_c = sky_avg;
             }
-            env_c = mix(sky_d * above, sky_avg, rk);
+            let rk = clamp(re * 1.2, 0.0, 1.0);
+            if (rk < 0.98) {
+                env_c = mix(sky_radiance(rd), sky_avg, rk);
+            }
         }
         // below the horizon the game mirrors a grey floor in the sunlight
         // (sky.rs floor, skyFloorAngleOffset 5)
