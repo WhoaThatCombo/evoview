@@ -3,7 +3,8 @@
 //! 256 px faces and five levels under them, each blurred from the one above by
 //! the game's own way (probe.rs Blur); a surface of roughness r asks level
 //! 6 r (2 - r) (track.wgsl sky_mirror). Black below the horizon, and without the
-//! sun's disc, as in a frame of the game. One face a frame, as the game draws it.
+//! sun's disc, as in a frame of the game. One face every third frame (⚠ the game:
+//! every frame, for 0.03 ms more; the clouds drift slowly).
 //!
 //! ⚠ Before, each pixel mixed the sharp sky with its harmonics, by a fit made at
 //! noon, and those were 1.75 times too bright (SKY_INTENSITY is for the diffuse
@@ -21,6 +22,8 @@ pub struct SkyCube {
     group: wgpu::BindGroup,
     /// faces drawn so far
     n: std::sync::atomic::AtomicU32,
+    /// frames seen
+    tick: std::sync::atomic::AtomicU32,
 }
 
 /// The cube itself, which the track's groups name before there is a shader.
@@ -99,13 +102,18 @@ impl SkyCube {
             pipe,
             group,
             n: Default::default(),
+            tick: Default::default(),
         }
     }
 
-    /// The next face, all of them the first time; after the sky and its clouds.
+    /// The next face when it is due, all of them the first time; every frame, after
+    /// the sky and its clouds.
     pub fn draw(&self, enc: &mut wgpu::CommandEncoder) {
         use std::sync::atomic::Ordering::Relaxed;
         let n = self.n.load(Relaxed);
+        if self.tick.fetch_add(1, Relaxed) % 3 != 0 && n >= 6 {
+            return;
+        }
         let count = if n < 6 { 6 } else { 1 };
         for face in (n..n + count).map(|k| k % 6) {
             {
