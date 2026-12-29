@@ -1311,6 +1311,8 @@ pub struct FrameUniform {
     /// stars, z how strong the air's light is drawn,
     /// w the wind (the light here's w: its gusts); skyfog::rows
     pub wx: [[f32; 4]; 5 + crate::skyfog::ROWS],
+    /// where the track mirrors the cube round the driven car (probe::scenery_box)
+    pub cube: [[f32; 4]; 4],
 }
 
 /// Track lamp radiance per unit of LightData intensity: 1 / 4 pi (the game's
@@ -3355,6 +3357,7 @@ impl TrackRender {
         lut_view: &wgpu::TextureView,
         materials: &crate::material::Materials,
         clouds: &crate::clouds::CloudGpu,
+        car_cube: Option<&wgpu::TextureView>,
     ) -> Option<Self> {
         if crate::envc::var("EVOVIEW_OLD_TRACK").is_ok() {
             return None;
@@ -3480,6 +3483,8 @@ impl TrackRender {
                 storage_entry(23),
                 // the hills in the sun's way (hills.rs)
                 storage_entry(24),
+                // the cube round the driven car (probe.rs)
+                tex_entry(25, wgpu::TextureViewDimension::Cube),
             ],
         });
         let anim = car.track_env.as_ref().and_then(|e| e.anim.clone());
@@ -3689,6 +3694,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(car_cube.unwrap_or(&materials.env_view)) },
             ],
         });
         // the car's mirrors (render.rs): the same frame, another camera
@@ -3727,6 +3733,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&materials.env_view) },
             ],
         });
 
@@ -3766,6 +3773,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&materials.env_view) },
             ],
         });
 
@@ -3805,6 +3813,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&materials.env_view) },
             ],
         });
 
@@ -3858,6 +3867,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(&decal_view) },
                 wgpu::BindGroupEntry { binding: 23, resource: decal_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 24, resource: hills_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&materials.env_view) },
             ],
         }));
 
@@ -5405,6 +5415,12 @@ impl TrackRender {
                 [[lo[0], lo[1], lo[2], self.boxes.len() as f32], [hi[0], hi[1], hi[2], 0.0], [c[0], c[1], c[2], 0.0]]
             },
             wx,
+            // (once the cube is whole: render.rs)
+            cube: if cam.clouds[5][2] > 0.0 {
+                crate::probe::scenery_box(&cam.probe_box, if timed { crate::sky::now().sun.y } else { 1.0 })
+            } else {
+                [[0.0; 4]; 4]
+            },
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
         self.last_frame.set(Some(u));
@@ -5944,6 +5960,7 @@ impl TrackRender {
         // no TAA there: TAA's sharpening bias only aliased, and no resolve
         // to lay the air over it
         u.lod[0] = 0.0;
+        u.cube[3][3] = 0.0;
         // (its roads by the game's shader for such views, and no sun's disc)
         u.lod[2] = 1.0;
         // nor the driven car's own shadow (the virtual mirror at Bathurst,
@@ -5986,6 +6003,7 @@ impl TrackRender {
         // only (04a02080, MainPass) - it stood on tyres and wet paint as a
         // sharp second highlight
         u.lod[0] = 0.0;
+        u.cube[3][3] = 0.0;
         u.lod[2] = 2.0;
         u.wx[1][3] = crate::skyfog::sky_haze(&self.air, crate::weather::now().dull());
         queue.write_buffer(&self.probe_buf, 0, bytemuck::bytes_of(&u));

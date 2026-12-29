@@ -21,6 +21,12 @@
 //! blurred samples held under 1 (a white wall in the sun, not the sun). The
 //! surface looks it up through a box of 8 x 8 x 12 m turned with the car
 //! (shader.wgsl probe_parallax), so what is near stays where it is.
+//!
+//! The track mirrors this cube too, 100 m to either side of the car and 400
+//! before and behind it (track.wgsl car_cube, `scenery_box`): a wet road shows
+//! the dark pit building beside it, not the sky behind that. For this the
+//! cube's alpha is how far off its picture is (the game has a second cube with
+//! the place and the depth, compute 05177b80).
 
 use glam::{Mat4, Vec3};
 
@@ -35,6 +41,7 @@ pub const MIPS: u32 = 5;
 fn far() -> f32 {
     crate::envc::f32_or("EVOVIEW_PROBE_FAR", 60.0).max(1.0)
 }
+const NEAR: f32 = 0.15;
 /// Half the look-up box, in the car's axes: across, up, along.
 pub const BOX: Vec3 = Vec3::new(4.0, 4.0, 6.0);
 
@@ -59,6 +66,28 @@ pub fn look_up_box(body: Mat4) -> [[f32; 4]; 4] {
     [ax(Vec3::X, BOX.x, up), ax(Vec3::Y, BOX.y, 0.0), ax(Vec3::Z, BOX.z, 0.0), [p.x, p.y, p.z, if on { 1.0 } else { 0.0 }]]
 }
 
+/// Half the box around the car in which the track mirrors its cube, in the
+/// car's axes: across, up, along (a frame capture's trackProbeInverseWorld).
+const SCENERY: Vec3 = Vec3::new(100.0, 100.0, 400.0);
+
+/// track.rs FrameUniform::cube for `look_up_box`'s rows: the world to that
+/// box's -1..1, then the cube's middle and in w what mirrors it: 0 nothing, 1
+/// the roads alone, 2 all the track. By night the scenery does not
+/// (disableEnviromentDynamicSpecularGI: 0 in the game's frames with the sun 2
+/// degrees up and more, 1 with it 18 and 24 degrees down. ⚠ The change is put
+/// at the horizon). EVOVIEW_TRACK_CUBE=0: never.
+pub fn scenery_box(near: &[[f32; 4]; 4], sun_y: f32) -> [[f32; 4]; 4] {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| crate::envc::var("EVOVIEW_TRACK_CUBE").map_or(true, |v| v != "0"));
+    let c = Vec3::from_slice(&near[3][..3]);
+    let row = |i: usize| {
+        let d = Vec3::from_slice(&near[i][..3]).normalize_or_zero() / SCENERY[i];
+        d.extend(-d.dot(c)).to_array()
+    };
+    let what = if !on || near[0][..3] == [0.0; 3] { 0.0 } else if sun_y < 0.0 { 1.0 } else { 2.0 };
+    [row(0), row(1), row(2), [c.x, c.y, c.z, what]]
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
@@ -74,6 +103,8 @@ pub struct Probe {
     msaa: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
     pipe: wgpu::RenderPipeline,
+    /// the depth into the alpha of level 0
+    far: (wgpu::RenderPipeline, wgpu::BindGroup),
     /// blur of (mip >= 1, face) from the level above: (mip - 1) * 6 + face
     blur: Vec<wgpu::BindGroup>,
     pub mips: u32,
@@ -81,6 +112,27 @@ pub struct Probe {
     next: usize,
     /// frames seen by `due_paced`
     tick: usize,
+}
+
+const FAR: &str = r#"
+@group(0) @binding(0) var depth: DEPTH_TEXTURE;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0.0, 1.0);
+}
+
+// how far off, along the face's axis; the sky as far as the cube sees
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let d = textureLoad(depth, vec2<i32>(pos.xy), 0);
+    return vec4<f32>(0.0, 0.0, 0.0, NEAR * FAR / (FAR - d * (FAR - NEAR)));
+}
+"#;
+
+fn far_wgsl(samples: u32) -> String {
+    let ty = if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
+    format!("const NEAR: f32 = {NEAR:?};\nconst FAR: f32 = {:?};\n{}", far(), FAR.replace("DEPTH_TEXTURE", ty))
 }
 
 const BLUR: &str = r#"
@@ -117,19 +169,19 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let b = cross(d, t);
     // the game's convolution (compute 05151230): the middle, and rings of
     // ten taps going round by 0.55 a tap, all of one weight
-    var c = textureSampleLevel(src, samp, d, 0.0).rgb;
+    var c = textureSampleLevel(src, samp, d, 0.0);
     var w = 1.0;
     var a = 0.0;
     for (var ring = 1; ring <= i32(u.p.w); ring = ring + 1) {
         let r = f32(ring) * u.p.y;
         for (var k = 0; k < 10; k = k + 1) {
-            let s = textureSampleLevel(src, samp, normalize(d + (t * cos(a) + b * sin(a)) * r), 0.0).rgb;
-            c += min(s, vec3<f32>(1.0));
+            let s = textureSampleLevel(src, samp, normalize(d + (t * cos(a) + b * sin(a)) * r), 0.0);
+            c += vec4<f32>(min(s.rgb, vec3<f32>(1.0)), s.a);
             w += 1.0;
             a += 0.55;
         }
     }
-    return vec4<f32>(c / w, 1.0);
+    return c / w;
 }
 "#;
 
@@ -171,11 +223,58 @@ impl Probe {
             sample_count: s,
             dimension: wgpu::TextureDimension::D2,
             format: fmt,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         }).create_view(&Default::default());
         let msaa = (samples > 1).then(|| att(format, samples));
         let depth = att(wgpu::TextureFormat::Depth32Float, samples);
+
+        let far = {
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("probe depth"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: samples > 1,
+                    },
+                    count: None,
+                }],
+            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("probe depth"),
+                source: wgpu::ShaderSource::Wgsl(far_wgsl(samples).into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("probe depth"),
+                bind_group_layouts: &[&bgl],
+                push_constant_ranges: &[],
+            });
+            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("probe depth"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &module, entry_point: "vs", buffers: &[], compilation_options: Default::default() },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: "fs",
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALPHA })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("probe depth"),
+                layout: &bgl,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth) }],
+            });
+            (pipe, group)
+        };
 
         let samp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("probe blur"),
@@ -268,7 +367,7 @@ impl Probe {
                 }));
             }
         }
-        Probe { cube, faces, msaa, depth, pipe, blur, mips, size, next: 0, tick: 0 }
+        Probe { cube, faces, msaa, depth, pipe, far, blur, mips, size, next: 0, tick: 0 }
     }
 
     /// The face to draw this frame.
@@ -303,7 +402,7 @@ impl Probe {
             4 => (Vec3::NEG_Z, Vec3::Y),
             _ => (Vec3::Z, Vec3::Y),
         };
-        let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.15, far());
+        let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, NEAR, far());
         (proj * Mat4::look_at_rh(pos, pos + f, up), pos)
     }
 
@@ -320,8 +419,23 @@ impl Probe {
         &self.depth
     }
 
-    /// Blur `face`'s mip chain down from the freshly drawn level 0.
+    /// Blur `face`'s mip chain down from the freshly drawn level 0, how far
+    /// off things are with it.
     pub fn filter(&self, enc: &mut wgpu::CommandEncoder, face: usize) {
+        {
+            let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("probe depth"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.faces[face],
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            p.set_pipeline(&self.far.0);
+            p.set_bind_group(0, &self.far.1, &[]);
+            p.draw(0..3, 0..1);
+        }
         for mip in 1..self.mips as usize {
             let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("probe blur"),

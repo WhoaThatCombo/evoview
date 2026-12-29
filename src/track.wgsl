@@ -116,6 +116,10 @@ struct Frame {
     // twilight's own glow, y the stars, z how strong the air's light is
     // drawn, w the wind (2 w its gusts); 5.. skyfog.rs rows
     wx: array<vec4<f32>, 18>,
+    // the world to the box round the driven car in which the track mirrors its
+    // cube; then the cube's middle, w 1 the roads do, 2 all the track (probe.rs
+    // scenery_box)
+    cube: array<vec4<f32>, 4>,
 };
 
 // a local reflection probe (boxprobe.rs Gpu)
@@ -278,6 +282,8 @@ struct HillGrid {
     clear: array<f32>,
 };
 @group(0) @binding(24) var<storage, read> hills: HillGrid;
+// what stands round the driven car, and in alpha how far off (probe.rs)
+@group(0) @binding(25) var t_car: texture_cube<f32>;
 
 @group(1) @binding(0) var<uniform> mat: TrackMat;
 @group(1) @binding(1) var s_wrap: sampler;
@@ -3124,6 +3130,42 @@ fn decal_paint(albedo: vec3<f32>, w: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
+/// What the cube round the driven car has of the reflection along `d` at `p`
+/// (rgb) and how much of the sky's it replaces (w), for a surface or a road of
+/// roughness `r`. The game's shaders: 03af24d0 (roads: they look the cube up as
+/// they lie, never below its horizon + 0.07, and lose it 80 m behind what it
+/// shows) and 0396e720, 03935340, 03bbdf70, 03bfffa0 (everything else: through
+/// the box's walls, and less the farther off the thing seen is, none from 800 m).
+/// ⚠ These ask how far it is with the height turned up. With 60 m at most in
+/// the cube it makes no difference here.
+fn car_cube(p: vec3<f32>, d: vec3<f32>, r: f32, road: bool) -> vec4<f32> {
+    let w = frame.cube[3].w;
+    if (w < select(1.5, 0.5, road)) {
+        return vec4<f32>(0.0);
+    }
+    let q = vec3<f32>(dot(frame.cube[0], vec4<f32>(p, 1.0)), dot(frame.cube[1], vec4<f32>(p, 1.0)), dot(frame.cube[2], vec4<f32>(p, 1.0)));
+    let a = max(max(abs(q.x), abs(q.y)), abs(q.z));
+    if (a >= 1.0) {
+        return vec4<f32>(0.0);
+    }
+    // (globalProbeRoughnessToLodScale 1, envVehicleProbeLodOffset -1)
+    let lod = 6.0 * r * (2.0 - r) - 1.0;
+    if (road) {
+        let s = textureSampleLevel(t_car, s_clamp, vec3<f32>(d.x, max(abs(d.y), 0.07), -d.z), max(lod, 0.0));
+        let m = frame.view_proj;
+        let z = dot(vec4<f32>(m[0].w, m[1].w, m[2].w, m[3].w), vec4<f32>(p, 1.0));
+        return vec4<f32>(s.rgb, select(1.0 - a * a * a, clamp(1.0 - (z - s.a) / 80.0, 0.0, 1.0), z > s.a));
+    }
+    let e = vec3<f32>(dot(frame.cube[0].xyz, d), dot(frame.cube[1].xyz, d), dot(frame.cube[2].xyz, d));
+    let o = select(vec3<f32>(1.0), vec3<f32>(-1.0), e < vec3<f32>(0.0));
+    let t = (vec3<f32>(1.0) - o * q) / max(abs(e), vec3<f32>(1e-9));
+    let h = normalize(p + d * min(min(t.x, t.y), t.z) - frame.cube[3].xyz);
+    let s = textureSampleLevel(t_car, s_clamp, vec3<f32>(h.x, h.y, -h.z), max(lod + 2.0, 0.0));
+    let at = frame.cube[3].xyz + h * (s.a / max(max(abs(h.x), abs(h.y)), abs(h.z)));
+    let far = distance(p, at) / 800.0;
+    return vec4<f32>(s.rgb, clamp(1.0 - far * far, 0.0, 1.0));
+}
+
 /// Light on a surface: wetness, alpha test, sun, sky, lamps, haze. Reads of
 /// a material only its uniform, no map (the terrain has none of them).
 fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
@@ -3437,6 +3479,10 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             // one (0.18)
             let ground = (sun_e * max(l.y, 0.0) * cloud / PI + amb_fallback(vec3<f32>(0.0, 1.0, 0.0))) * 0.18;
             env_c = mix(env_c, ground, (1.0 - game_floor) * s.metal * smoothstep(0.1, -0.35, rr.y));
+        }
+        if (game_l && !side) {
+            let near = car_cube(in.world, rr, re, mat.splat.x > 8.5 || (wa.x > 0.0 && ng.y > 0.7));
+            env_c = mix(env_c, near.rgb, near.w);
         }
         // the probe's reflection in place of the sky's (which sky_occ dims)
         env_c = mix(env_c * sky_occ, bx.spec, bx.w);

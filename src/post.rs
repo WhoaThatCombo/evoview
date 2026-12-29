@@ -193,6 +193,16 @@ pub fn game_ae_on() -> bool {
         && crate::envc::var("EVOVIEW_GAME_AE").map_or(true, |v| v != "0"))
 }
 
+/// Whether the exposure of this camera's picture leaves the driven car out of
+/// account: from the driver's seat, the dash and the car's other cameras
+/// (autoExposureSkipTheFocusedCar: DrivableInternal and Onboard). From the
+/// bonnet, the T-cam and the bumper it does not: in the game's own pictures
+/// there the brightest third is at the key with the car in it (Suzuka in
+/// dull weather, a white bonnet: 1.02 of it, without the bonnet 0.64).
+pub fn exposure_skips_car(c: &crate::fxdata::CarCam) -> bool {
+    !c.drivable || c.mode == 1 || c.mode == 4
+}
+
 struct Target {
     view: wgpu::TextureView,
     w: u32,
@@ -253,10 +263,11 @@ pub struct Post {
     game_adapted: f32,
     game_mult_copied: f32,
     /// this camera looks out of the driven car: its pixels do not count for
-    /// the exposure (the preset's autoExposureSkipTheFocusedCar:
-    /// DrivableInternal and Onboard). A cabin is most of the picture and
+    /// the exposure (`exposure_skips_car`). A cabin is most of the picture and
     /// near black: with it the view outside came out three times too bright.
     pub skip_car: bool,
+    /// ... only where the camera is in the car (a free one)
+    pub skip_in_car: bool,
     /// the game's [min, max] brightness clamp on the adapted average
     ae_clamp: bool,
     /// time since the last luminance readback arrived (auto exposure steps
@@ -439,6 +450,7 @@ impl Post {
             game_adapted: 0.0,
             game_mult_copied: 0.0,
             skip_car: false,
+            skip_in_car: false,
             ae_clamp: crate::envc::var("EVOVIEW_AE_CLAMP").map_or(true, |v| v != "0"),
             ae_dt: 0.0,
             last: std::time::Instant::now(),
@@ -860,9 +872,8 @@ impl Post {
         if self.ae && !self.pending.load(Ordering::Acquire) {
             let mut u = base;
             u.veil[3] = 4.0;
-            // (a free camera counts as inside where it is in the car)
             let inside = || self.obj.map_or(false, |(m, h)| m.inverse().transform_point3(self.eye).abs().cmplt(h + 0.3).all());
-            u.src[3] = if self.skip_car || inside() { 1.0 } else { 0.0 };
+            u.src[3] = if self.skip_car && (!self.skip_in_car || inside()) { 1.0 } else { 0.0 };
             self.pass(device, queue, enc, slot, u, &self.pipe_lum, &self.input, &self.black, depth, &self.lum_view, false, LUM_W, LUM_H, lut);
             enc.copy_texture_to_buffer(
                 self.lum.as_image_copy(),
@@ -955,6 +966,14 @@ fn f16_to_f32(h: u16) -> f32 {
 #[cfg(test)]
 mod game_ae_tests {
     use super::*;
+
+    #[test]
+    fn the_bonnet_counts_and_the_cabin_does_not() {
+        let cam = |mode, drivable| crate::fxdata::CarCam { mode, drivable, ..Default::default() };
+        // cockpit, chase, bumper, dash, bonnet and T-cam, then an onboard one
+        let got = [cam(1, true), cam(2, true), cam(3, true), cam(4, true), cam(5, true), cam(0, false)].map(|c| exposure_skips_car(&c));
+        assert_eq!(got, [true, false, false, true, false, true]);
+    }
 
     /// A flat frame averages to its own luminance (to the bin width), and
     /// the percentile window drops the darkest 70 % and the top 3 %.

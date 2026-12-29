@@ -2083,7 +2083,7 @@ pub fn rehearse(device: &wgpu::Device, queue: &wgpu::Queue, fly: bool, driving: 
         s.spawn(|| crate::fxgpu::FxGpu::new(device, queue, &car, &mats, scene_format, samples, &camera));
         s.spawn(|| crate::hud::Hud::new(device, out));
         if fly {
-            s.spawn(|| crate::track::TrackRender::new(device, queue, &car, scene_format, samples, &shadow, &hero, &samp, &mats.lut_view, &mats, &clouds));
+            s.spawn(|| crate::track::TrackRender::new(device, queue, &car, scene_format, samples, &shadow, &hero, &samp, &mats.lut_view, &mats, &clouds, None));
             s.spawn(|| crate::rainfall::Rainfall::new(device, scene_format));
             s.spawn(|| crate::taa::Taa::new(device, scene_format, 64, 64, 64, 64, samples));
             s.spawn(|| crate::ssr::active().then(|| crate::ssr::Ssr::new(device, scene_format, 64, 64)));
@@ -2769,7 +2769,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     crate::perf::vram_note("car fx");
     let track = crate::track::TrackRender::new(
         &device, &queue, &car, scene_format, samples, &shadow_view, &hero_shadow, &shadow_samp, &materials.lut_view, &materials,
-        &clouds);
+        &clouds, probe.as_ref().map(|p| &p.cube));
 
     // Manual animation control. Each take has its own open/closed target and
     // its own playhead, so a door, the other door and the hood can all be open
@@ -7404,7 +7404,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                             color_attachments: &[Some(pr.attachment(face, clear))],
                                             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                                                 view: pr.depth(),
-                                                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                                                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
                                                 stencil_ops: None,
                                             }),
                                             ..Default::default()
@@ -8075,9 +8075,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 t.set_wheels(td.rig.as_ref().map(|(rc, _)| ([0, 1, 2, 3].map(|k| rc.hub(k)), r + 0.05)));
                                 if let Some(p) = post.as_mut() {
                                     p.set_object(Some(m), (hi - lo) * 0.5);
-                                    // (every camera of the car but the chase ones)
-                                    p.skip_car = view_ai.is_none() && follow != crate::camera::Follow::Free
-                                        && car_cams.get(cam_sel).map_or(false, |c| c.mode != 2 || !c.drivable);
+                                    // (a free camera in the car: as the car's camera
+                                    // nearest to it)
+                                    let free = follow == crate::camera::Follow::Free;
+                                    let far = |c: &crate::fxdata::CarCam| b.transform_point3(c.pos.into()).distance_squared(eye);
+                                    let at = if free { car_cams.iter().min_by(|a, b| far(a).total_cmp(&far(b))) } else { car_cams.get(cam_sel) };
+                                    p.skip_car = view_ai.is_none() && at.map_or(free, crate::post::exposure_skips_car);
+                                    p.skip_in_car = free;
                                 }
                             } else {
                                 t.set_object(None, Vec3::ZERO);

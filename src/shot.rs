@@ -218,7 +218,7 @@ impl Still {
         }
         let track = crate::track::TrackRender::new(
             &device, &queue, &car, format, 4, &shadow_view, &hero_shadow, &shadow_samp, &materials.lut_view, &materials,
-            &clouds);
+            &clouds, None);
         if let Some(t) = track.as_ref() {
             t.update(&queue, vp, eye, true, &cam_u);
         }
