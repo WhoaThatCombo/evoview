@@ -19,6 +19,9 @@
   stop too bright, with a dark one too dark.
 - The sky and the light go by how high a track lies. At the Red Bull Ring (667 m)
   both were 10 % too red.
+- A car under a grey sky gets the light it has in the game: a white bonnet was a
+  quarter too dark. The clouds' shadow takes no sky light from cars and roads.
+- Dark grass has no pink film in dull weather.
 - Under a low sun only what stands within about 90 m shades the ground near the
   car, as in the game: a sunset shines down the straight past the trees at its
   end. `EVOVIEW_SHADOW_REACH=far`: as before.
