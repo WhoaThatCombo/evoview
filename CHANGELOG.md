@@ -2,6 +2,21 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Materials with a parent as in the game
+
+`src/load.rs`.
+
+- A material file can name a parent. The game then takes everything from the
+  parent - shader, how it blends and is cut out, values, textures - but for what
+  the file flags as its own; the rest of the file is what the parent once was.
+  evoview let the file's own copies through where it had no list of flags or the
+  parent had no value, took its shader and blend fields, and asked the parent's
+  parent as well. 859 of the game's 2730 such materials change: suede seats have
+  no clear coat, shop windows in the Eifel their rooms, grasses and spectators
+  their cutout.
+- A converted or edited car whose file forgets a flag looks wrong here too now,
+  as it does in the game.
+
 ### Trees, nets, flags and wires as in the game
 
 `src/track.rs`, `src/track.wgsl`, `src/load.rs`, `src/taa.wgsl`.
