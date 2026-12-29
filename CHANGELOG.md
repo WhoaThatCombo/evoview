@@ -2,6 +2,27 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Light in dull weather and with a low sun, as in the game
+
+`src/track.wgsl`, `src/probe.rs`, `src/skyamb.rs`, `src/render.rs`, `src/post.rs`.
+
+- Roads, walls and windows near the car mirror what stands round it, as in the
+  game's shaders: a wet road beside the pits is dark, not as bright as the sky
+  over them. From the car's own cameras only (cockpit to chase, onboard); in the
+  TV and free cameras the game has it off, and so has evoview. Each material says
+  how far off a thing may be; a window with a room behind it mirrors the sky above
+  it. `EVOVIEW_TRACK_CUBE=0`: as before.
+- With that the grey floor in the reflections is right on a wet track too. The rule
+  that kept it to dry ones is gone.
+- From the bonnet and the bumper the car counts for the exposure, as in the game;
+  from the driver's seat it does not. With a white bonnet the picture was half a
+  stop too bright, with a dark one too dark.
+- The sky and the light go by how high a track lies. At the Red Bull Ring (667 m)
+  both were 10 % too red.
+- Under a low sun only what stands within about 90 m shades the ground near the
+  car, as in the game: a sunset shines down the straight past the trees at its
+  end. `EVOVIEW_SHADOW_REACH=far`: as before.
+
 ### Trees, nets, flags and wires as in the game
 
 `src/track.rs`, `src/track.wgsl`, `src/load.rs`, `src/taa.wgsl`.
@@ -24,9 +45,8 @@
 - Nets and fence bars lose their shine with distance, as in the game: they were
   bright lines against the light. Their pictures are read as sharp as the
   game's (`EVOVIEW_SEETHROUGH_MIP_K=0`: softer).
-- In the dry, whatever mirrors the ground mirrors the game's grey one. On a wet
-  track that made the grooves of ribbed walls too dark and roofs from below too
-  bright; there it stays as it was (`EVOVIEW_SKY_FLOOR=1`: always, 0: never).
+- Whatever mirrors the ground mirrors the game's grey one (`EVOVIEW_SKY_FLOOR=0`:
+  not).
 - Power lines thinner than a pixel stay in the picture (`EVOVIEW_TAA_THIN=0`:
   not).
 
@@ -46,8 +66,8 @@
   shows the game's virtual mirror at the top of the picture, to compare with.
 - The air in a mirror is the game's thin one for such views, and the driven
   car's own shadow is not in it.
-- Damp and wet roads mirror the sky alone, as in the game on Medium: it has no
-  reflections of what is on the screen there. `EVOVIEW_SSR=1` has them back.
+- Damp and wet roads do not mirror what is on the screen: the game on Medium has
+  no such reflections. `EVOVIEW_SSR=1` has them back.
 - Tinted glass is as dark as in the game where a material names an opacity map
   it does not use: the sky shone through the tower's windows at Brands Hatch.
 - The picture in a mirror or a rear-view screen takes no shade from the housing
