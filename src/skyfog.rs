@@ -127,7 +127,9 @@ pub fn rows(place: &Place, eye: Vec3, sh: &[[f32; 4]; 4], quad: &[Vec3; 5], sun:
     let c = |i: usize, w: f32| [sh[i][0] * l, sh[i][1] * l, sh[i][2] * l, w];
     let q = |i: usize| (quad[i] * (gain * [1.092548, 1.092548, 0.315392, 1.092548, 0.546274][i])).extend(0.0).to_array();
     let near = place.near.map_or(0.005, |c| c.at(zenith));
-    let s = crate::skyamb::light_at(sun, 290.0, air) * (air.sun_share * gain / (4.0 * std::f32::consts::PI));
+    // (the open air as thin as it is where the eye is)
+    let (thin, clear) = crate::skyamb::thin();
+    let s = crate::skyamb::light_here(sun, air) * (air.sun_share * gain / (4.0 * std::f32::consts::PI));
     [
         [place.haze * k, place.start, y(place.haze_y, place.haze_follows) + HAZE_DEEP, HAZE_DEEP],
         [fog * k, y(place.fog_y, place.fog_follows) + FOG_DEEP, place.far / 86.2, near * k],
@@ -135,8 +137,8 @@ pub fn rows(place: &Place, eye: Vec3, sh: &[[f32; 4]; 4], quad: &[Vec3; 5], sun:
         c(1, sun.x),
         c(2, sun.y),
         c(3, sun.z),
-        [s.x, s.y, s.z, air.haze],
-        [air.ray.x, air.ray.y, air.ray.z, gain],
+        [s.x, s.y, s.z, air.haze * clear],
+        [air.ray.x * thin, air.ray.y * thin, air.ray.z * thin, gain],
         q(0),
         q(1),
         q(2),

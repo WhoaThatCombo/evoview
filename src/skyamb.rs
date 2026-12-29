@@ -28,7 +28,25 @@ const MIE_S: f32 = 0.003996;
 const MIE_E: f32 = 0.0037;
 const SUN: Vec3 = Vec3::new(5.65, 6.05, 6.0);
 const REFRACTION: Vec3 = Vec3::new(0.022, 0.027, 0.03);
-const EYE: f32 = 0.002;
+
+/// How high the eye is over the world's height 0, km: the game's sky goes by
+/// the camera's own height (05199eb0: eyePosition.y), and the haze is a third
+/// thinner at the Red Bull Ring's 667 m. In steps of 10 m, so that the sky is
+/// not drawn again every frame.
+static EYE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_eye(y: f32) {
+    EYE.store(eye_step(y).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// ⚠ Nothing under height 0, where the game's sky is black, nor over 4 km.
+fn eye_step(y: f32) -> f32 {
+    if y.is_finite() { (y * 0.1).round().clamp(0.0, 400.0) / 100.0 } else { 0.0 }
+}
+
+pub fn eye() -> f32 {
+    f32::from_bits(EYE.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 pub const SKY_INTENSITY: f32 = 1.75;
 
@@ -104,10 +122,27 @@ pub fn light_at(sun: Vec3, alt_m: f32, air: &Air) -> Vec3 {
     Vec3::new(one(0), one(1), one(2))
 }
 
-/// The sun's light on the ground on a clear day: the table's lowest row,
-/// 0.29 km up.
+/// The light where the eye is; the table's lowest row is 0.29 km up.
+pub fn light_here(sun: Vec3, air: &Air) -> Vec3 {
+    light_at(sun, (eye() * 1000.0).max(290.0), air)
+}
+
+/// The sun's light near the sea on a clear day.
 pub fn sun_lux(sun: Vec3) -> Vec3 {
     light_at(sun, 290.0, &Air::CLEAR)
+}
+
+/// ... and how much more of it there is where the eye is.
+pub fn sun_lift(sun: Vec3) -> Vec3 {
+    if eye() <= 0.29 {
+        return Vec3::ONE;
+    }
+    light_here(sun, &Air::CLEAR) / sun_lux(sun).max(Vec3::splat(1e-6))
+}
+
+/// What the air and the haze scatter where the eye is, over the sea's.
+pub fn thin() -> (f32, f32) {
+    dens(eye(), &Air { haze: 1.0, ..Air::CLEAR })
 }
 
 /// The sun as a cloud `alt_m` up sees it. Up there it sets later, and red
@@ -206,7 +241,7 @@ fn deck_sh(sun: Vec3) -> [Vec3; 4] {
             for j in 0..na {
                 let a = (j as f32 + 0.5) / na as f32 * 2.0 * PI;
                 let d = Vec3::new(r * a.cos(), y, r * a.sin());
-                let (l, k) = atmosphere(d, sun, &Air::CLEAR);
+                let (l, k) = atmosphere(d, sun, &Air::CLEAR, 0.0);
                 let (v, seen) = deck(d, sun, light, amb, 0.8);
                 let haze = l * 0.3 + k * mean * 0.85;
                 let v = v * seen + Vec3::splat(haze.dot(Vec3::new(0.2126, 0.7152, 0.0722))) * (1.0 - seen);
@@ -229,9 +264,9 @@ fn phase_mie(nu: f32) -> f32 {
 
 /// Clear-sky radiance along `d` (above the horizon): track.wgsl `atmosphere`,
 /// as (the sun's part, the part per unit of ambient light).
-fn atmosphere(d: Vec3, sun: Vec3, am: &Air) -> (Vec3, Vec3) {
+fn atmosphere(d: Vec3, sun: Vec3, am: &Air, eye: f32) -> (Vec3, Vec3) {
     use std::f32::consts::PI;
-    let r0 = R0 + EYE;
+    let r0 = R0 + eye;
     let b = r0 * d.y;
     let tmax = -b + (b * b - (r0 - R0 - 100.0) * (r0 + R0 + 100.0)).max(0.0).sqrt();
     let nu = d.dot(sun).clamp(-1.0, 1.0);
@@ -246,7 +281,7 @@ fn atmosphere(d: Vec3, sun: Vec3, am: &Air) -> (Vec3, Vec3) {
         let p = Vec3::new(0.0, r0, 0.0) + d * t;
         let rr = p.length();
         // the game's density goes by the height over a flat earth
-        let (air, haze) = dens(EYE + d.y * t, am);
+        let (air, haze) = dens(eye + d.y * t, am);
         let su = Vec3::from_array(std::array::from_fn(|c| sun_at(rr, p.dot(up[c]) / rr, am)[c])) * (am.sun_share / (4.0 * PI));
         let (a, m) = (am.ray * (air * ph_r), MIE_S * haze);
         let e = am.ray * air + Vec3::splat(MIE_E * haze);
@@ -265,7 +300,7 @@ fn atmosphere(d: Vec3, sun: Vec3, am: &Air) -> (Vec3, Vec3) {
 /// The sky lights itself (the game samples last frame's sky cube for it), so
 /// it is solved here: five rounds settle it.
 pub fn sky_sh(sun: Vec3, air: &Air) -> [Vec3; 4] {
-    first(sky_sh9(sun, air))
+    first(sky_sh9(sun, air, 0.0))
 }
 
 fn first(c: [Vec3; 9]) -> [Vec3; 4] {
@@ -274,7 +309,7 @@ fn first(c: [Vec3; 9]) -> [Vec3; 4] {
 
 /// `sky_sh` and the second order after it: xy, yz, 3z2-1, zx, x2-y2, in
 /// their own signs. Only the haze is lit by those (skyfog.rs).
-fn sky_sh9(sun: Vec3, air: &Air) -> [Vec3; 9] {
+fn sky_sh9(sun: Vec3, air: &Air, eye: f32) -> [Vec3; 9] {
     use std::f32::consts::PI;
     let (ne, na) = (16, 32);
     let mut dirs = Vec::with_capacity(ne * na);
@@ -284,7 +319,7 @@ fn sky_sh9(sun: Vec3, air: &Air) -> [Vec3; 9] {
         for j in 0..na {
             let a = (j as f32 + 0.5) / na as f32 * 2.0 * PI;
             let d = Vec3::new(s * a.cos(), y, s * a.sin());
-            dirs.push((d, atmosphere(d, sun, air)));
+            dirs.push((d, atmosphere(d, sun, air, eye)));
         }
     }
     let basis = |d: Vec3| [0.282095, 0.488603 * d.y, 0.488603 * d.z, 0.488603 * d.x];
@@ -380,12 +415,25 @@ pub fn rows(sun: Vec3, air: &Air) -> [[f32; 4]; 4] {
 
 /// The sky's harmonics of this moment, `sky_sh9`'s, clouds and all.
 fn now(sun: Vec3, air: &Air) -> [Vec3; 9] {
-    static LAST: std::sync::Mutex<Option<(Vec3, Air, [Vec3; 9])>> = std::sync::Mutex::new(None);
+    static LAST: std::sync::Mutex<[Option<(Vec3, Air, u32, [Vec3; 9])>; 2]> = std::sync::Mutex::new([None; 2]);
     let mut last = LAST.lock().unwrap();
-    with_clouds(match *last {
-        Some((s, a, sh)) if s.dot(sun) > 0.99999 && a == *air => sh,
-        _ => last.insert((sun, *air, sky_sh9(sun, air))).2,
-    })
+    // by the eye's height: mixed from the whole kilometres it lies between, by
+    // the haze (each costs 30 ms: no more of them than that)
+    let n = eye() as u32;
+    let t = (1.0 - (-eye().fract() / 1.5).exp()) / (1.0 - (-1.0f32 / 1.5).exp());
+    let at = |n: u32| last[n as usize % 2].filter(|(s, a, m, _)| s.dot(sun) > 0.99999 && a == air && *m == n).map(|l| l.3);
+    let (low, high) = (at(n), if t < 0.03 { Some([Vec3::ZERO; 9]) } else { at(n + 1) });
+    let (low, high) = std::thread::scope(|s| {
+        let h = high.is_none().then(|| s.spawn(|| sky_sh9(sun, air, (n + 1) as f32)));
+        let low = low.unwrap_or_else(|| sky_sh9(sun, air, n as f32));
+        (low, high.or_else(|| h.and_then(|h| h.join().ok())).unwrap_or(low))
+    });
+    last[n as usize % 2] = Some((sun, *air, n, low));
+    if t < 0.03 {
+        return with_clouds(low);
+    }
+    last[(n as usize + 1) % 2] = Some((sun, *air, n + 1, high));
+    with_clouds(std::array::from_fn(|k| low[k].lerp(high[k], t)))
 }
 
 /// Their second order alone. The old sky has none.
@@ -482,12 +530,32 @@ mod tests {
             Vec3::new(e.cos() * a.cos(), e.sin(), e.cos() * a.sin())
         };
         for (sun, el, az, want) in LOW_SUN {
-            let (l, _) = atmosphere(dir(el, az), dir(sun, 0.0), &Air::CLEAR);
+            let (l, _) = atmosphere(dir(el, az), dir(sun, 0.0), &Air::CLEAR, 0.002);
             for c in 0..3 {
                 let r = l[c] / want[c];
                 assert!((0.84..1.16).contains(&r), "sun {sun} el {el} az {az} ch {c}: {} for {}", l[c], want[c]);
             }
         }
+    }
+
+    /// Higher up there is less haze: a bluer sky, and more of a low sun (the Red
+    /// Bull Ring at seven, 667 m, its sun 19.5 degrees up: the sky's red over
+    /// green 0.9 times what it is at the sea, as in the game's picture).
+    #[test]
+    fn the_air_thins_with_height() {
+        assert_eq!([-300.0, 0.0, 14.0, 667.2, 1.0e6, f32::NAN].map(eye_step), [0.0, 0.0, 0.01, 0.67, 4.0, 0.0]);
+        let sun = Vec3::new(0.9426, 0.3339, 0.0034);
+        let look = Vec3::new(-0.9, 0.3, 0.3).normalize();
+        let [low, high] = [0.0, 0.667].map(|e| atmosphere(look, sun, &Air::CLEAR, e).0);
+        let r = (high.x / high.y) / (low.x / low.y);
+        assert!((0.86..0.97).contains(&r), "{r}: {high} for {low}");
+        let l = light_at(sun, 667.0, &Air::CLEAR) / sun_lux(sun);
+        assert!(l.min_element() > 1.02 && l.z > l.x, "{l}");
+        let [a, m, b] = [0.0, 0.5, 1.0].map(|e| sky_sh9(sun, &Air::CLEAR, e)[0]);
+        assert!(b.x < a.x && b.z / b.x > a.z / a.x, "{a} {b}");
+        // (what `now` mixes half way up, against the sky there)
+        let mix = a.lerp(b, (1.0 - (-0.5f32 / 1.5).exp()) / (1.0 - (-1.0f32 / 1.5).exp()));
+        assert!((mix / m - 1.0).abs().max_element() < 0.02, "{mix} for {m}");
     }
 
     /// The captured table's first texel; and a dull day's air is greyer,
@@ -543,7 +611,7 @@ mod tests {
     #[test]
     fn the_haze_is_lit_as_the_captured_one() {
         let sun = Vec3::new(-0.3204539, 0.8138532, 0.4847188);
-        let c = with_clouds(sky_sh9(sun, &Air::CLEAR));
+        let c = with_clouds(sky_sh9(sun, &Air::CLEAR, 0.0));
         for (d, want) in [([0.12f32, -0.19, -0.97], [0.134f32, 0.262, 0.436]), ([0.75, -0.28, -0.61], [0.143, 0.278, 0.466]), ([0.97, -0.22, 0.07], [0.157, 0.289, 0.479]), ([1.0, 0.04, 0.03], [0.121, 0.228, 0.372])] {
             let [x, y, z] = d;
             let s = (c[0] * 0.886227 + (c[1] * y + c[2] * z - c[3] * x) * 1.0233 - c[4] * (1.092548 * x * y) - c[5] * (1.092548 * y * z)

@@ -103,7 +103,8 @@ struct Frame {
     // sun is left; z 1 over the maps' anisotropy
     amb_night: vec4<f32>,
     // the sun as the cloud deck and the cirrus see it (skyamb.rs high_sun),
-    // and a closed deck's light from above (deck_ambient)
+    // and a closed deck's light from above (deck_ambient), its w the eye's
+    // height in the world, km
     high_sun: array<vec4<f32>, 3>,
     // local reflection probes: bounds of all boxes, lo.w how many; then their
     // colour at this height of the sun
@@ -847,8 +848,6 @@ const ATM_MIE_S: f32 = 0.003996;
 const ATM_MIE_E: f32 = 0.0037;
 // the air lifts the sun by this (the game: 0.022, 0.027, 0.030 for r, g, b)
 const ATM_REFR: vec3<f32> = vec3<f32>(0.022, 0.027, 0.030);
-// eye altitude: the camera's height in the track's own coordinates
-const ATM_EYE: f32 = 0.002;
 
 /// Air and haze at `h` km, relative to the ground's.
 fn atm_dens(h: f32) -> vec2<f32> {
@@ -916,7 +915,9 @@ fn atm_ambient(d: vec3<f32>) -> vec3<f32> {
 /// near the setting sun came out up to 1.5x the game's, a pale sunset.
 /// a: how much of what is behind comes through.
 fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec4<f32> {
-    let r0 = ATM_R0 + ATM_EYE;
+    // (the eye's height in the world: skyamb.rs set_eye)
+    let eye = frame.high_sun[2].w;
+    let r0 = ATM_R0 + eye;
     // (below the horizon: the horizon's)
     let dy = max(d.y, 0.0);
     let tmax = atm_far(r0, dy, ATM_R1);
@@ -941,7 +942,7 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec4<f32> {
         let dt = tmax * (f1 * f1 - f0 * f0);
         let p = vec3<f32>(0.0, r0, 0.0) + dir * t;
         let rr = length(p);
-        let den = atm_dens(ATM_EYE + dir.y * t);
+        let den = atm_dens(eye + dir.y * t);
         let pn = p / rr;
         let su = atm_sun_tr(rr, vec3<f32>(dot(pn, up_r), dot(pn, up_g), dot(pn, up_b))) * gloom / (4.0 * PI);
         let src = ATM_MIE_S * den.y * (ph_m * su + amb) + ray * (den.x * ph_r) * (su + amb);
@@ -958,8 +959,10 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec4<f32> {
 /// a closed form): low stars are orange, as the game's sky draws them.
 fn air_through(d: vec3<f32>) -> vec3<f32> {
     let dy = max(d.y, 1e-4);
-    let far = dy * atm_far(ATM_R0 + ATM_EYE, dy, ATM_R1);
-    let od = frame.wx[0].rgb * (8.4 * (1.0 - exp(-far / 8.4))) + ATM_MIE_E * frame.wx[0].w * (1.5 * (1.0 - exp(-far / 1.5)));
+    let eye = frame.high_sun[2].w;
+    let far = dy * atm_far(ATM_R0 + eye, dy, ATM_R1);
+    let here = atm_dens(eye);
+    let od = frame.wx[0].rgb * (8.4 * here.x * (1.0 - exp(-far / 8.4))) + ATM_MIE_E * here.y * (1.5 * (1.0 - exp(-far / 1.5)));
     return exp(-od / dy);
 }
 

@@ -1298,7 +1298,8 @@ pub struct FrameUniform {
     /// the weather leave of the sun; z 1 over the maps' anisotropy
     pub amb_night: [f32; 4],
     /// the sun's light at the cloud deck and at the cirrus (skyamb::high_sun)
-    /// and the light from above under a closed deck (skyamb::deck_ambient)
+    /// and the light from above under a closed deck (skyamb::deck_ambient), its
+    /// w the eye's height, km (skyamb::eye)
     pub high_sun: [[f32; 4]; 3],
     /// the local reflection probes: bounds of all their boxes, lo.w how many;
     /// then box_reflection_probe_intensity_by_sun_elevation (rgb)
@@ -1386,7 +1387,7 @@ impl FrameUniform {
     /// (not wx[3].w, the road's blur, which moves with the water all the time).
     fn sky_inputs(&self) -> SkyFrom {
         let (s, w) = (&self.sky, &self.wx);
-        ([self.sun, self.sun_color, s[0], s[1], s[2], s[3], self.atm, [self.haze[3], self.atm2[1], 0.0, 0.0], w[0], [w[1][0], 0.0, 0.0, 0.0], [w[3][0], w[3][1], w[3][2], 0.0], [0.0; 4]], self.amb)
+        ([self.sun, self.sun_color, s[0], s[1], s[2], s[3], self.atm, [self.haze[3], self.atm2[1], 0.0, 0.0], w[0], [w[1][0], 0.0, 0.0, 0.0], [w[3][0], w[3][1], w[3][2], 0.0], [self.high_sun[2][3], 0.0, 0.0, 0.0]], self.amb)
     }
 }
 
@@ -5235,6 +5236,7 @@ impl TrackRender {
     /// and parameters are reused so track and car shadows agree.
     pub fn update(&self, queue: &wgpu::Queue, view_proj: glam::Mat4, eye: glam::Vec3, lit: bool,
                   cam: &crate::render::Uniforms) {
+        crate::skyamb::set_eye(eye.y);
         if crate::edit::on() {
             crate::edit::gpu::scene(|s| s.view(view_proj, eye));
         }
@@ -5278,11 +5280,11 @@ impl TrackRender {
         let (amb, quad) = (crate::skyamb::rows(above.0, &air), crate::skyamb::quad(above.0, &air));
         // the floor in the reflections, by the sun through this weather's air
         let floor = {
-            let lum = |a: &crate::skyamb::Air| crate::skyamb::light_at(above.0, 290.0, a).dot(glam::Vec3::new(0.2126, 0.7152, 0.0722));
+            let lum = |a: &crate::skyamb::Air| crate::skyamb::light_here(above.0, a).dot(glam::Vec3::new(0.2126, 0.7152, 0.0722));
             self.sun_e * crate::sky::floor() * lum(&air) / lum(&crate::skyamb::Air { sun: above.1, ..crate::skyamb::Air::CLEAR }).max(1e-6)
         };
         let wx = {
-            let lux = crate::skyamb::light_at(above.0, 290.0, &air);
+            let lux = crate::skyamb::light_here(above.0, &air);
             let game = self.clouds.is_some();
             let shade = self.clouds.as_ref().map_or(1.0, |c| c.shade());
             let fog = |gain: f32| crate::skyfog::rows(&self.air, eye, &amb, &quad, above.0, &air, shade, weather.ground_fog(), gain);
@@ -5402,9 +5404,9 @@ impl TrackRender {
             high_sun: if timed {
                 let s = crate::sky::now().sun;
                 let [a, b] = [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(s, m));
-                [a, b, crate::skyamb::deck_ambient(s, &air).extend(0.0).into()]
+                [a, b, crate::skyamb::deck_ambient(s, &air).extend(crate::skyamb::eye()).into()]
             } else {
-                [[0.0; 4]; 3]
+                [[0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, crate::skyamb::eye()]]
             },
             boxes: {
                 let (lo, hi) = crate::boxprobe::bounds(&self.boxes);

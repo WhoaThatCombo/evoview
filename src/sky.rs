@@ -622,7 +622,12 @@ pub fn block() -> [[f32; 4]; 4] {
 /// `block` under a clear sky.
 pub fn fair_block() -> [[f32; 4]; 4] {
     if active() {
-        now().pack()
+        let mut b = now().pack();
+        if now().sun.y > -0.02 {
+            let l = crate::skyamb::sun_lift(now().sun);
+            (0..3).for_each(|c| b[1][c] *= l[c]);
+        }
+        b
     } else {
         let d = crate::render::SUN.normalize();
         [
