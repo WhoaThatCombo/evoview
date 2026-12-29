@@ -18,8 +18,19 @@
   the M2 and the Morgan agree.
 - Car parts whose layers have fixed weights use them when there is a layer map
   as well, as the game's shader does: the carbon bonnets, roofs and mirrors of
-  the GT3 RS Weissach, GT4 RS, M2, Purosangue and others were painted (about
-  60 materials, `src/material.rs`).
+  the GT3 RS Weissach, GT4 RS, M2, Purosangue and others were painted (54
+  materials, `src/material.rs`). With an opacity map too: about 140 grids,
+  nets and stickers had their base alone. And the Red layer is no longer laid
+  on twice where it has a colour map that is switched off (alcantara and
+  leather of 56 materials were too dark).
+- Dials, switch legends and stitches (VehicleLed, 161 materials) have the three
+  layers of the shader they are made of: black rings round the GT3 RS's dials
+  and numbers on its clock, yellow signs on its paddles, blue badge and yellow
+  stitches on the Alpine and the Dallara. Their sheets lost the layers to the
+  opacity map before; the game's picture of the GT3 RS shows them.
+- A bump that leans away from the eye keeps its light; it was turned over, black
+  patches on alcantara seen at a low angle. The game turns whole faces only.
+- Windscreens (VehicleWindshield) are read as the other car glass.
 - A converted or edited car whose file forgets a flag looks wrong here too now,
   as it does in the game.
 

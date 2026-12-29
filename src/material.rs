@@ -241,6 +241,13 @@ fn glass_reflection_strength() -> f32 {
     crate::envc::var("EVOVIEW_GLASS_REFL").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0)
 }
 
+/// The car glass shaders: one light model, their own slots behind Has flags,
+/// absent = 0. (⚠ VehicleWindshield was not in here: a windscreen that takes
+/// it from its parent got a guessed roughness and lost its reflection)
+fn is_car_glass(shader_l: &str) -> bool {
+    matches!(shader_l, "vehicleglass" | "vehicleglassinterior" | "vehiclewindow" | "vehiclewindshield" | "vehiclewindshieldnorain")
+}
+
 /// Glass coverage head-on, EVO's way: `OpacityOverride` when the material
 /// asks for it, else the alpha of its `Basecolor` (0.235 on most windows).
 /// NOT `ksTransparancy`: that is a legacy AC1 field, 0.8 on every window.
@@ -249,7 +256,7 @@ fn glass_opacity(m: &MaterialEntry, has_map: bool) -> f32 {
     // a txDiffuse without Modulation_BaseColor REPLACES Basecolor, alpha too:
     // the coverage is the map's
     let replaced = has_map && m.param(&["Modulation_BaseColor"], 0.0) < 0.5
-        && matches!(sh.as_str(), "vehicleglass" | "vehicleglassinterior" | "vehiclewindow");
+        && is_car_glass(&sh);
     // VehicleWindow has no opacity override: the file's UseOpacityOverride is dead
     if sh != "vehiclewindow" && m.param(&["UseOpacityOverride"], 0.0) > 0.5 {
         return m.param(&["OpacityOverride"], 1.0).clamp(0.0, 1.0);
@@ -1508,7 +1515,7 @@ impl Materials {
             // only behind its Has flag; stock glass also carries Base_* slots
             // the shader never reads (SPEC_small §2).
             let sh_l = m.shader.as_deref().unwrap_or("").to_lowercase();
-            let glass_tpl = matches!(sh_l.as_str(), "vehicleglass" | "vehicleglassinterior" | "vehiclewindow");
+            let glass_tpl = is_car_glass(&sh_l);
             let gate = |flag: &str, slot: &str| if m.param(&[flag], 0.0) > 0.5 { m.slot(&[slot]) } else { None };
             let (mut albedo_i, normal_i, rough_i) = if glass_tpl {
                 (gate("HasBaseColorMap", "txDiffuse"), gate("HasNormalMap", "NormalMap"), gate("HasRoughnessMap", "RoughnessMap"))
@@ -1802,7 +1809,10 @@ impl Materials {
                 })
                 .collect();
             let red_layer_tex = col_tex[0].clone();
+            // (not with fixed weights: the shader has the layer then. The M4
+            // CSL's alcantara was multiplied by its Red_Basecolor twice)
             if splat_i.is_none()
+                && splat_const.is_none()
                 && red_layer_tex.is_none()
                 && red_on
                 && red_i.is_some()
@@ -1834,36 +1844,8 @@ impl Materials {
                 base = if terrain {
                     [1.0, 1.0, 1.0, 1.0]
                 } else {
-                    let mut b = m.color(&["Base_Basecolor", "Red_Basecolor", "Red_BaseColor"],
-                                        [1.0, 1.0, 1.0, 1.0]);
-                    // With `Splatmap_UseConstant` the whole part sits on the
-                    // Red layer, and the Red colour then applies through its
-                    // override mode. The M4 CSL's seats are the case:
-                    // Base_Basecolor is 1.34 (a multiplier, not a colour) and
-                    // Red_Basecolor is 0.061 with RedOverrideMultiply_BaseColor
-                    // = 1, i.e. black alcantara. Taking the base alone
-                    // rendered them white. Red-stitched variants use the same
-                    // pattern with a red Red_Basecolor.
-                    let w = if m.param(&["Splatmap_UseConstant"], 0.0) > 0.5 {
-                        m.color(&["Splatmap_Constant"], [0.0; 4])[0]
-                            .max(m.param(&["Splatmap_Constant"], 0.0))
-                            .clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    if w > 0.0 && m.color(&["Red_Basecolor"], [-1.0; 4])[0] >= 0.0 {
-                        let r = m.color(&["Red_Basecolor"], [1.0; 4]);
-                        let mul = m.param(&["RedOverrideMultiply_BaseColor"], 0.0) > 0.5;
-                        let rep = m.param(&["RedOverrideReplace_BaseColor"], 0.0) > 0.5;
-                        for c in 0..3 {
-                            if mul {
-                                b[c] *= 1.0 + (r[c] - 1.0) * w;
-                            } else if rep {
-                                b[c] += (r[c] - b[c]) * w;
-                            }
-                        }
-                    }
-                    b
+                    m.color(&["Base_Basecolor", "Red_Basecolor", "Red_BaseColor"],
+                            [1.0, 1.0, 1.0, 1.0])
                 };
                 if red_trip && uv_s == 0.0 {
                     uv_s = m.color(&["Red_TriplanarScale"], [0.1, 0.1, 0.1, 0.0])[0]
@@ -2272,8 +2254,9 @@ impl Materials {
                     if pd.ao.map_or(false, |i| detail_cache.contains_key(&i)) { pd.layer_ccr[3] } else { 0.0 },
                 ],
                 gl_em: [glass_opacity(m, has_albedo_tex),
-                        // VehicleGlassInterior declares EdgeThickness but never reads it
-                        if shader_l == "vehicleglassinterior" { 0.0 } else { m.param(&["EdgeThickness"], 0.0).max(0.0) },
+                        // VehicleGlassInterior and VehicleWindshield declare
+                        // EdgeThickness but never read it (03f77c90)
+                        if shader_l == "vehicleglassinterior" || shader_l.starts_with("vehiclewindshield") { 0.0 } else { m.param(&["EdgeThickness"], 0.0).max(0.0) },
                         0.0, glass_reflection_strength()],
                 ..bytemuck::Zeroable::zeroed()
             };
@@ -2421,7 +2404,7 @@ impl Materials {
                 uniform.layer_pbr[3][1] = 1.0;
             }
             // the windshield (IsWindshield): rain drops at Rain_ScaleUv (rain.rs)
-            let glass = matches!(shader_l.as_str(), "vehicleglass" | "vehicleglassinterior" | "vehiclewindow");
+            let glass = is_car_glass(&shader_l);
             if m.param(&["IsWindshield"], 0.0) > 0.5 {
                 uniform.layer_pbr[3][2] = m.param(&["Rain_ScaleUv"], 15.0).max(1.0);
             } else if glass && m.slot(&["Rain_RSVertMask"]).is_some() {
@@ -2467,7 +2450,7 @@ impl Materials {
             }
             // ---- glass shaders (SPEC_small §2): F0 from Reflectance, a txDiffuse
             // without Modulation_BaseColor replaces the colour, absent = 0 ----
-            if matches!(shader_l.as_str(), "vehicleglass" | "vehicleglassinterior" | "vehiclewindow") {
+            if is_car_glass(&shader_l) {
                 // the second specular lobe is a coat over the glass, with its
                 // own F0; Iridescence_* a thin film's colours in the first
                 let (coat, film) = if shader_l == "vehicleglass" {
@@ -2844,7 +2827,7 @@ pub fn key_of(name: &str) -> String {
 /// cars use). Anything else on a car is drawn as generic PBR - a guess.
 pub const CAR_SHADERS: &[&str] = &[
     "ubervehiclematerial", "ubervehicleinteriormaterial", "vehicleglass", "vehicleglassinterior",
-    "vehiclerim", "vehicleled", "vehiclelight", "vehicledisc", "vehicletyre", "vehiclewindshield", "vehiclewindow",
+    "vehiclerim", "vehicleled", "vehiclelight", "vehicledisc", "vehicletyre", "vehiclewindshield", "vehiclewindshieldnorain", "vehiclewindow",
     "evoviewcontactshadow",
 ];
 
@@ -3210,6 +3193,25 @@ mod tests {
         // the ground has its own path
         m.shader = Some("UberBiplanarMaterial".into());
         assert_eq!(super::paint_splat_constant(&m, false), None);
+    }
+
+    /// The game's windscreens take VehicleWindshield from their parent, dials
+    /// and stitches VehicleLed: both read as the shaders they are made of.
+    #[test]
+    fn the_windscreen_is_glass_and_a_led_sheet_has_layers() {
+        assert!(super::is_car_glass("vehiclewindshield") && !super::is_car_glass("vehiclelight"));
+        let mut m = crate::asset::MaterialEntry { file: "int_windshield.material".into(), shader: Some("VehicleWindshield".into()), ..Default::default() };
+        m.params.insert("UseOpacityOverride".into(), 1.0);
+        m.params.insert("OpacityOverride".into(), 0.2);
+        assert_eq!(super::glass_opacity(&m, false), 0.2);
+        m.shader = Some("VehicleWindow".into());
+        m.colors.insert("Basecolor".into(), vec![0.12, 0.21, 0.22, 0.235]);
+        assert_eq!(super::glass_opacity(&m, false), 0.235);
+        // int_steer_decals of the R8 GT3
+        let mut m = crate::asset::MaterialEntry { file: "int_steer_decals.material".into(), shader: Some("VehicleLed".into()), ..Default::default() };
+        m.params.insert("Splatmap_UseConstant".into(), 1.0);
+        m.colors.insert("Splatmap_Constant".into(), vec![1.0, 0.0, 0.0]);
+        assert_eq!(super::paint_splat_constant(&m, false), Some([255, 0, 0, 255]));
     }
 
     /// EXT_DECALS of the R8 GT3: layers and an opacity map, blended. The
