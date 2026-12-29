@@ -955,11 +955,8 @@ fn fs_main(in: VsOut) -> FsOut {
     // something near, look at where that was a frame ago by its own depth (⚠ by
     // the sky's, a net passing overhead left its stripes behind); a thin line
     // there, this frame's sky on both its sides, stays, and so does its depth.
-    // Before trees or a hill the same (there the depths on both its sides tell
-    // a thin line, their colours do not), as long as the box would take it out.
     var line = false;
-    let behind_it = THIN_ANY && nearest * 1.25 * (u.inv_vp * vec4<f32>(uv0.x * 2.0 - 1.0, 1.0 - uv0.y * 2.0, min(dmin, 0.9999999), 1.0)).w < 1.0;
-    if ((is_sky || behind_it) && nearest < 50000.0 && !moved && !on_obj && !near_obj && THIN_KEEP) {
+    if (is_sky && nearest < 50000.0 && !moved && !on_obj && !near_obj && THIN_KEEP) {
         let far = world0 - u.eye.xyz;
         let pw = u.prev_vp * vec4<f32>(u.eye.xyz + far * (nearest / (u.vp * vec4<f32>(world0, 1.0)).w), 1.0);
         let q = (pw.xy / pw.w) * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
@@ -971,22 +968,14 @@ fn fs_main(in: VsOut) -> FsOut {
         if (pw.w > 0.0 && off_z < 0.05 * pw.w && all(q > vec2<f32>(0.0)) && all(q < vec2<f32>(1.0))) {
             let hl = to_ycocg(hist_cr(q));
             let least = 0.25 * abs(hl.x - mean.x);
-            let qi = vec2<i32>(q * u.size.xy);
             for (var j = 0; j < 4; j = j + 1) {
                 let o = vec2<f32>(vec2<i32>(select(1, 0, j == 1), select(select(1, -1, j == 3), 0, j == 0))) * 2.0 * u.size.zw;
-                if (is_sky) {
-                    let s0 = to_ycocg(textureSampleLevel(t_hist, s_lin, q + o, 0.0).rgb).x;
-                    let s1 = to_ycocg(textureSampleLevel(t_hist, s_lin, q - o, 0.0).rgb).x;
-                    line = line || max(abs(s0 - mean.x), abs(s1 - mean.x)) < least;
-                } else {
-                    let oi = vec2<i32>(round(o * u.size.xy));
-                    let z0 = textureLoad(t_hist, clamp(qi + oi, vec2<i32>(0), hm), 0).a;
-                    let z1 = textureLoad(t_hist, clamp(qi - oi, vec2<i32>(0), hm), 0).a;
-                    line = line || min(z0, z1) > 1.25 * pw.w;
-                }
+                let s0 = to_ycocg(textureSampleLevel(t_hist, s_lin, q + o, 0.0).rgb).x;
+                let s1 = to_ycocg(textureSampleLevel(t_hist, s_lin, q - o, 0.0).rgb).x;
+                line = line || max(abs(s0 - mean.x), abs(s1 - mean.x)) < least;
             }
             // (until nothing is left of it)
-            line = line && select(any(abs(hl - cen) > ext), abs(hl.x - mean.x) > 0.02 * mean.x, is_sky);
+            line = line && abs(hl.x - mean.x) > 0.02 * mean.x;
             if (line) {
                 h = hl;
             }
