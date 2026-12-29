@@ -840,8 +840,17 @@ mod tests {
         let src = crate::taa::with_mip_bias_expr(&crate::clouds::track_source(include_str!("track.wgsl")), "lod_bias()")
             .replace("MV_DEPTH", "texture_depth_multisampled_2d");
         let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&module).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        // and the terrain's own stages read none of a material's maps: its
+        // bind group has none (`layout`)
+        for (i, e) in module.entry_points.iter().enumerate().filter(|(_, e)| e.name.contains("terrain")) {
+            for (h, g) in module.global_variables.iter() {
+                if let (Some(b), false) = (&g.binding, info.get_entry_point(i)[h].is_empty()) {
+                    assert!(b.group != 1 || matches!(b.binding, 0 | 1 | 30..=35), "{} reads {:?}", e.name, g.name);
+                }
+            }
+        }
     }
 
     #[test]

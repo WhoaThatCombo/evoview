@@ -15,6 +15,9 @@
   the names without a layer: some trees shone like wet paint, garden flowers
   were all one kind and some road signs showed another sign.
 - Flags, tents and tarpaulins let the sun through; they were black against it.
+  More of it comes through leaves: its spread was taken to the wrong base.
+- Grasses take the ground's colour only where their maps say so: tall yellow
+  stalks were black.
 - Most trees and all paddock flags have no glint of the sun, as their files say:
   a flag seen from its edge was a white line.
 - Nets and fence bars lose their shine with distance, as in the game: they were

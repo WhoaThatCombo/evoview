@@ -634,6 +634,18 @@ pub fn fair_block() -> [[f32; 4]; 4] {
     }
 }
 
+/// How bright the grey floor is that stands in the game's reflections below
+/// the horizon, in the sun's units: its light over 4 pi times 0.2353 (frameData
+/// skyFloorDiffuseReflectance), under a clear sky's air (track.rs has the
+/// weather's). Clouds and a sun half gone do not shade it: they are in the
+/// game's shadow term, sunShadowingFactor, not in its light.
+pub fn floor() -> f32 {
+    let b = fair_block();
+    let day = !active() || now().sun.y > -0.02;
+    let l = 0.2126 * b[1][0] + 0.7152 * 0.94 * b[1][1] + 0.0722 * 0.84 * b[1][2];
+    0.2353 / (4.0 * std::f32::consts::PI) * l * if day { 1.0 } else { b[0][3] }
+}
+
 /// Exposure multiplier on top of the calibrated outdoor exposure.
 pub fn exposure() -> f32 {
     if active() { now().exposure } else { 1.0 }

@@ -2275,7 +2275,8 @@ impl TrackMatUniform {
         }
         u.extra = [
             if pigment { 1.0 } else { 0.0 },
-            if pigment || foliage { p("Pigment_SubsurfaceIntensity", 0.0).clamp(0.0, 1.0) } else { 0.0 },
+            // (the grass': past 1 as well, times a mask: track.wgsl surface)
+            if pigment || foliage { p("Pigment_SubsurfaceIntensity", 0.0).clamp(0.0, if pigment { 8.0 } else { 1.0 }) } else { 0.0 },
             // (the plants' shaders alone have it, and an empty one is 0: no
             // glint of the sun on most trees and flags. Below 0: by distance)
             if ac1 || shader == "terrainnew" { p("SpecularScale", 1.0).clamp(0.0, 2.0) }
@@ -2403,7 +2404,7 @@ impl TrackMatUniform {
             u.wind = [[cf[0], cf[1], cf[2], 0.0], [cb[0], cb[1], cb[2], 0.0], [g[0], g[1], g[2], 0.0]];
         }
         // The Grass shader's subsurface (lift 0350dcb0): sunlight through the
-        // blades, a lobe exp(Subsurface_Power (v.-l - 1)) round the sun seen
+        // blades, a lobe 2^(Subsurface_Power (v.-l - 1)) round the sun seen
         // through them, in SubsurfaceColorMap x Subsurface_Color x Amount.
         // Carried in the blue layer (grass has no splat layers): rgb colour,
         // w 1 + amount; layer_rough.w the power.
@@ -2416,7 +2417,7 @@ impl TrackMatUniform {
                 *v = m.color(&[&format!("Pigment_ColorVar{i}")], [0.0; 4]);
             }
         }
-        u.scf[3] = if foliage || pigment { p("Pigment_BaseColorIntensity", if pigment { 1.0 } else { 0.0 }).clamp(0.0, 1.0) } else { 0.0 };
+        u.scf[3] = if foliage || pigment { p("Pigment_BaseColorIntensity", if pigment { 1.0 } else { 0.0 }).clamp(0.0, if pigment { 8.0 } else { 1.0 }) } else { 0.0 };
         // Props in several colours (lift 0392e150): the same eight, through a
         // mask map's channel (instance % 3)
         let env_uber = !ac1 && shader.starts_with("uber") && !shader.contains("vehicle");
@@ -5230,6 +5231,11 @@ impl TrackRender {
         let weather = crate::weather::now();
         let air = crate::skyamb::Air::of(weather.dull(), above.1);
         let (amb, quad) = (crate::skyamb::rows(above.0, &air), crate::skyamb::quad(above.0, &air));
+        // the floor in the reflections, by the sun through this weather's air
+        let floor = {
+            let lum = |a: &crate::skyamb::Air| crate::skyamb::light_at(above.0, 290.0, a).dot(glam::Vec3::new(0.2126, 0.7152, 0.0722));
+            self.sun_e * crate::sky::floor() * lum(&air) / lum(&crate::skyamb::Air { sun: above.1, ..crate::skyamb::Air::CLEAR }).max(1e-6)
+        };
         let wx = {
             let lux = crate::skyamb::light_at(above.0, 290.0, &air);
             let game = self.clouds.is_some();
@@ -5328,7 +5334,8 @@ impl TrackRender {
                 let d = above.0;
                 [d.x, d.y, d.z, if self.pano.on { 1.0 } else { 0.0 }]
             },
-            atm2: [0.0, crate::envc::f32_or("EVOVIEW_ATM_K", 1.0) * crate::envc::f32_or("EVOVIEW_SKY", 1.0), 0.0, crate::weather::now().dull()],
+            // (x: track.wgsl's floor below the horizon)
+            atm2: [floor, crate::envc::f32_or("EVOVIEW_ATM_K", 1.0) * crate::envc::f32_or("EVOVIEW_SKY", 1.0), 0.0, crate::weather::now().dull()],
             atm3: [crate::envc::f32_or("EVOVIEW_CLOUD_SUN", 2.5), crate::envc::f32_or("EVOVIEW_CLOUD_AMB", if self.pano.on { 0.6 } else { 1.0 }),
                    crate::envc::f32_or("EVOVIEW_CLOUD_SUN_EXT", 1.0), crate::envc::f32_or("EVOVIEW_CLOUD_POWDER", 0.5)],
             // ⚠ The 0.16 extinction scale is a guess (strict SKY4); seen

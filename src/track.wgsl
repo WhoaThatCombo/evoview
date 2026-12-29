@@ -1823,6 +1823,8 @@ struct Surface {
     glow_t: vec4<f32>,
     // the light of the room behind a window
     room: vec3<f32>,
+    // how far a net is to be fully rough (lit)
+    dull: f32,
 };
 
 /// The room behind a window (InteriorMapping, 03894990): one picture of a room
@@ -2043,31 +2045,34 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     }
     s.albedo = base.rgb * mat.base.rgb;
     s.alpha = base.a * mat.dmask.y;
+    // grass cards take the colour of the ground they stand on, as much as the
+    // material wants (Pigment_BaseColorIntensity) and where the alpha of their
+    // subsurface map says so (03bbdf70): ⚠ without that yellow stalks were black
+    let has_sss = mat.splat.x < 0.5 && mat.blue.w > 0.5 && mat.base.w > 2.5 && mat.base.w < 3.5;
+    var sm = vec4<f32>(1.0);
+    if (has_sss) {
+        sm = textureSample(t_blue, s_wrap, buv);
+    }
+    var pig = vec3<f32>(0.0);
     if (mat.extra.x > 0.5) {
-        // grass cards take the colour of the ground they stand on
-        // (as much as the material wants: Pigment_BaseColorIntensity)
-        let pig = ground_pigment(in.world.xz);
-        s.albedo = min(s.albedo * mix(vec3<f32>(1.0), pig, mat.scf.w), vec3<f32>(1.0));
+        pig = ground_pigment(in.world.xz) - 1.0;
+        s.albedo = clamp(s.albedo * (1.0 + clamp(mat.scf.w * sm.a, 0.0, 1.0) * pig), vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (mat.gi.w > 0.5) {
         // a tree's own colour variant
         s.albedo = min(s.albedo * mix(vec3<f32>(1.0), in.tint.rgb, mat.scf.w), vec3<f32>(1.0));
     }
     // the subsurface map rides in the blue layer slot (track.rs): grass
     // tinted by the ground pigment, foliage as it is
-    if (mat.splat.x < 0.5 && mat.blue.w > 0.5 && mat.base.w > 2.5 && mat.base.w < 3.5) {
-        var tint = vec3<f32>(1.0);
-        if (mat.extra.x > 0.5) {
-            tint = mix(vec3<f32>(1.0), ground_pigment(in.world.xz), mat.extra.y);
-        }
+    if (has_sss) {
+        var tint = 1.0 + mat.extra.y * sm.a * pig;
         if (mat.extra.x < 0.5 && mat.gi.w > 0.5) {
             tint = mix(vec3<f32>(1.0), in.tint.rgb, mat.extra.y);
         }
-        let sm = textureSample(t_blue, s_wrap, buv);
         s.sss = sm.rgb * mat.blue.rgb * tint;
         s.sss_amt = clamp((mat.blue.w - 1.0) * select(1.0, sm.a, mat.layer_rough.x > 0.5), 0.0, 1.0);
         // the pigmented colour is clamped: Subsurface_Color goes past 10
         if (mat.gi.w > 0.5) {
-            s.sss = min(s.sss, vec3<f32>(1.0));
+            s.sss = clamp(s.sss, vec3<f32>(0.0), vec3<f32>(1.0));
         }
     }
     if (mat.flags.x > 0.5) {
@@ -3006,6 +3011,11 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         let y = max(dot(s.albedo, LUM709), 1e-4);
         s.albedo = min(s.albedo * pow(y / mat.sss.x, mat.sss.y - 1.0), vec3<f32>(1.0));
     }
+    if ((u32(mat.extra.w + 0.5) & 8192u) != 0u) {
+        let q = uv_for(mat.base_uv.z, in) * mat.base_uv.xy * vec2<f32>(textureDimensions(t_base));
+        let lod = 0.5 * log2(max(max(dot(dpdx(q), dpdx(q)), dot(dpdy(q), dpdy(q))), 1e-6));
+        s.dull = clamp((lod - 0.5) / 3.0, 0.0, 1.0);
+    }
     s.spec = mat.extra.z;
     if (mat.extra.z < 0.0) {
         s.spec = mix(mat.green_uv.x, mat.green_uv.y, clamp((length(in.world - frame.eye.xyz) - mat.green_uv.z) * mat.green_uv.w, 0.0, 1.0));
@@ -3164,11 +3174,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     // Nets and grids (the Fence shader alone, 03bfffa0) lose their shine the
     // smaller their map is drawn, all of it from 3.5 levels down: without that
     // far wires shone against the light, dark hair lines in the game
-    if ((u32(mat.extra.w + 0.5) & 8192u) != 0u) {
-        let q = uv_for(mat.base_uv.z, in) * mat.base_uv.xy * vec2<f32>(textureDimensions(t_base));
-        let lod = 0.5 * log2(max(max(dot(dpdx(q), dpdx(q)), dot(dpdy(q), dpdy(q))), 1e-6));
-        s.rough = mix(s.rough, 1.0, clamp((lod - 0.5) / 3.0, 0.0, 1.0));
-    }
+    s.rough = mix(s.rough, 1.0, s.dull);
     let ks = spec_aa(sq_deriv(ng));
     let ks_ibl = clamp(ks + 0.75, 0.0, 1.0);
 
@@ -3235,10 +3241,12 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let sun_hor = select(1.0, dip * dip, frame.misc.x < 0.0 && mat.gi.w < 0.5);
         color = (s.albedo * share.x * fd + d_ggx * vis * f * s.spec * ks * sun_hor) * nol * sun_e * shadow * ms;
         // Grass subsurface (lift 0350dcb0): the sun through the blades, a
-        // lobe exp(power (v.-l - 1)) round the sun seen through them, half
+        // lobe 2^(power (v.-l - 1)) round the sun seen through them, half
         // of it, over pi, in the sun's shadow
         if (dot(s.sss, s.sss) > 0.0) {
-            let back = exp(mat.layer_rough.w * (clamp(dot(v, -l), 0.0, 1.0) - 1.0));
+            // (⚠ its Exp is to the base of 2, as every one in the listings: a
+            // third to a half of the light through leaves was missing)
+            let back = exp2(mat.layer_rough.w * (clamp(dot(v, -l), 0.0, 1.0) - 1.0));
             // Subsurface_ShadowFactor: light still crosses a shaded canopy,
             // the more the higher in it and the less occluded - from behind,
             // and as a fill of half the colour wherever the sun is blocked
@@ -3355,8 +3363,8 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         }
         if (cube) {
             // below the horizon the game mirrors a grey floor in the sunlight
-            // (skyFloorDiffuseReflectance 0.235, skyFloorAngleOffset 5)
-            env_c = mix(env_c, vec3<f32>(dot(sun_e, LUM709) * 0.01872), clamp(-5.0 * rr.y, 0.0, 1.0));
+            // (sky.rs floor, skyFloorAngleOffset 5)
+            env_c = mix(env_c, vec3<f32>(frame.atm2.x), clamp(-5.0 * rr.y, 0.0, 1.0));
         } else if (s.metal > 0.01) {
             // ⚠ Metal seen from above mirrors the ground, which is not in the
             // sky: about what the sun and sky there make of a grey one (0.18)
