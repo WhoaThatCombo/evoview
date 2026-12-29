@@ -3441,8 +3441,9 @@ struct SceneInst {
     pos: [f32; 3],
     euler: [f32; 3],
     scale: [f32; 3],
-    /// the instance set it is one of (signals.rs numbers them), 0 = none
-    set: u32,
+    /// the instance set it is one of (signals.rs numbers them; 0 = none), and
+    /// which of it
+    set: [u32; 2],
 }
 
 /// A number for an instance set of its own.
@@ -3867,7 +3868,7 @@ fn build_collision(blob: &crate::asset::Blob, geo: &HashMap<String, Geo>, collid
 
 /// A scene node's transform as a matrix (inst_matrix's convention).
 pub fn trs(pos: [f32; 3], euler: [f32; 3], scale: [f32; 3]) -> glam::Mat4 {
-    glam::Mat4::from_cols_array(&inst_matrix(&SceneInst { path: "".into(), pos, euler, scale, set: 0 }))
+    glam::Mat4::from_cols_array(&inst_matrix(&SceneInst { path: "".into(), pos, euler, scale, set: [0; 2] }))
 }
 
 /// `m` back as (pos, euler, scale) for inst_matrix: column lengths are the
@@ -4373,7 +4374,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             pos: xf.0,
                             euler: xf.1,
                             scale: xf.2,
-                            set: 0,
+                            set: [0; 2],
                         }, surface, physics_only));
                     }
                     if physics_only {
@@ -4386,7 +4387,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             pos: xf.0,
                             euler: xf.1,
                             scale: xf.2,
-                            set: 0,
+                            set: [0; 2],
                         });
                     }
                 }
@@ -4446,7 +4447,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                                     pos: f3_at(&d[ps..pe], i),
                                     euler: rot_b.filter(|r| r.1 > r.0).map(|r| f3_at(&d[r.0..r.1], i)).unwrap_or([0.0; 3]),
                                     scale: if sc == [0.0; 3] { [1.0; 3] } else { sc },
-                                    set: 0,
+                                    set: [0; 2],
                                 }, node), physics_only));
                             }
                         }
@@ -4484,7 +4485,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             } else {
                                 [1.0; 3]
                             },
-                            set,
+                            set: [set, i as u32],
                         };
                         if inst.scale[0] == 0.0 && inst.scale[1] == 0.0 && inst.scale[2] == 0.0 {
                             inst.scale = [1.0; 3];
@@ -4520,7 +4521,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                         if pit {
                             g.pit_exit.push(path.to_lowercase());
                         }
-                        g.instances.push(SceneInst { path: path.into(), pos: xf.0, euler: xf.1, scale: xf.2, set: next_set() });
+                        g.instances.push(SceneInst { path: path.into(), pos: xf.0, euler: xf.1, scale: xf.2, set: [next_set(), 0] });
                     }
                 }
                 121 => {
@@ -4818,7 +4819,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             }
         }
         for n in names {
-            insts.extend((0..SPARE).map(|k| SceneInst { path: n.clone(), pos: [0.0, PARKED - k as f32, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: 0 }));
+            insts.extend((0..SPARE).map(|k| SceneInst { path: n.clone(), pos: [0.0, PARKED - k as f32, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: [0; 2] }));
         }
     }
     let mut world_uv_scale = 0.0f32;
@@ -4860,7 +4861,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         }
                         for s in &p.species {
                             let path = placed.get(&s.path).unwrap_or(&s.path).clone();
-                            insts.push(SceneInst { path: path.into(), pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: 0 });
+                            insts.push(SceneInst { path: path.into(), pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: [0; 2] });
                         }
                         t.plan = (t.drawn.is_some() && !p.species.is_empty()).then(|| std::sync::Arc::new(p));
                     }
@@ -5070,9 +5071,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     // grandstands_a + grandstands_b (and similar pairs) list the same
     // bleachers twice. Two copies at one pivot look like a twisted stand.
     // (each set by itself: side by side)
-    let mut sets: Vec<(String, Vec<SceneInst>)> = by_path.into_iter().collect();
+    // (what is left out is kept beside: the game has it, and counts it)
+    let mut sets: Vec<(String, Vec<SceneInst>, Vec<SceneInst>)> = by_path.into_iter().map(|(p, s)| (p, s, Vec::new())).collect();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 4);
-    crate::simpool::Pool::new(threads).for_each_mut(&mut sets, |_, (_, set)| {
+    crate::simpool::Pool::new(threads).for_each_mut(&mut sets, |_, (_, set, twice)| {
         if set.len() < 2 {
             return;
         }
@@ -5088,7 +5090,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     && (p.pos[1] - inst.pos[1]).abs() < 0.15
                     && (p.pos[2] - inst.pos[2]).abs() < 0.15
             });
-            if !dup {
+            if dup {
+                twice.push(inst);
+            } else {
                 kept.push(inst);
             }
         }
@@ -5142,9 +5146,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut carpet: Vec<Vec<MeshEntry>> = Vec::new();
     // the terrain's species: from which mesh on each set's are
     let mut set_at: Vec<usize> = Vec::with_capacity(sets.len());
-    let set_keys: Vec<Option<String>> = sets.iter().map(|(p, _)| vfs.find(p, None).filter(|_| !skip_track_mesh(&base_of(p), p))).collect();
+    let set_keys: Vec<Option<String>> = sets.iter().map(|(p, ..)| vfs.find(p, None).filter(|_| !skip_track_mesh(&base_of(p), p))).collect();
     let mut ready: std::collections::VecDeque<(usize, SetFile)> = Default::default();
-    for (si, (path, set)) in sets.iter().enumerate() {
+    for (si, (path, set, twice)) in sets.iter().enumerate() {
         set_at.push(meshes.len());
         if skip_track_mesh(&base_of(path), path) {
             inst_bad += 1;
@@ -5260,7 +5264,11 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         // 1-in-150 sample (all the budget allowed) spread them so far apart
         // they read as specks. Keep EVERY instance aside for the track
         // renderer, which draws the ones within its fade distance.
-        if grass && span < 6.0 && verts <= 4000 && set.len() > 2000
+        // (⚠ up to 4000 vertices it was: Brands Hatch's 163 000 dallis grasses
+        // have 6400 in their first LOD, stood unthinned and turned its banks
+        // into a hedge of brown stalks)
+        let grass = grass || others.kind == 2;
+        if grass && span < 6.0 && verts <= 10_000 && set.len() > 2000
             && crate::envc::var("EVOVIEW_NO_CARPET").is_err()
         {
             let xforms: Vec<[f32; 16]> = set.iter().map(inst_matrix).collect();
@@ -5301,6 +5309,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             }
             continue;
         }
+        // the few of a kind are drawn as any prop, but the setting that thins
+        // the grass thins them as well (as it is while the track loads)
+        let kept = if others.kind == 2 { crate::track::grass_density() } else { 1.0 };
+        let set: Vec<&SceneInst> = set.iter().enumerate().filter(|(k, _)| crate::track::tuft_hash(*k as u32) < kept).map(|s| s.1).collect();
         // Past the budget a set still gets its floor, never nothing.
         let remain = if inst_copies < max_inst_total {
             max_inst_total - inst_copies
@@ -5321,7 +5333,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         }
         let xforms: Vec<[f32; 16]> = {
             let step = (set.len() / take).max(1);
-            let mut m: Vec<[f32; 16]> = set.iter().step_by(step).take(take).map(inst_matrix).collect();
+            let mut m: Vec<[f32; 16]> = set.iter().step_by(step).take(take).map(|i| inst_matrix(i)).collect();
             // the game's number of each copy (signals.rs), 1 up, in the
             // matrix's idle [1].w: track.wgsl picks the colour variant by it
             let ps: &[f32] = bytemuck::cast_slice(&src.positions);
@@ -5332,15 +5344,17 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     hi[k] = hi[k].max(v[k]);
                 }
             }
-            let of: Vec<u32> = set.iter().step_by(step).take(take).map(|i| i.set).collect();
-            let mut groups: Vec<u32> = of.clone();
-            groups.sort_unstable();
-            groups.dedup();
-            for g in groups {
-                let at: Vec<usize> = (0..m.len()).filter(|&i| of[i] == g).collect();
-                let copies: Vec<[f32; 16]> = at.iter().map(|&i| m[i]).collect();
-                for (i, n) in at.into_iter().zip(crate::signals::numbers(&copies, lo, hi)) {
-                    m[i][7] = n as f32 + 1.0;
+            // (⚠ with the copies left out above as doubles: without Bathurst's
+            // few people who stand in one another the rest had other clothes)
+            let mut of: Vec<([u32; 2], [f32; 16], usize)> = set.iter().step_by(step).take(take).zip(&m).enumerate().map(|(i, (s, m))| (s.set, *m, i))
+                .chain(twice.iter().map(|s| (s.set, inst_matrix(s), usize::MAX))).collect();
+            of.sort_unstable_by_key(|o| o.0);
+            for g in of.chunk_by(|a, b| a.0[0] == b.0[0]) {
+                let copies: Vec<[f32; 16]> = g.iter().map(|o| o.1).collect();
+                for (o, n) in g.iter().zip(crate::signals::numbers(&copies, lo, hi)) {
+                    if let Some(m) = m.get_mut(o.2) {
+                        m[7] = n as f32 + 1.0;
+                    }
                 }
             }
             m
@@ -5489,7 +5503,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut planted: Vec<(usize, usize)> = Vec::new();
     if let Some(p) = terrain_splat.as_ref().and_then(|t| t.plan.as_ref()) {
         set_at.push(meshes.len());
-        for (i, (path, _)) in sets.iter().enumerate() {
+        for (i, (path, ..)) in sets.iter().enumerate() {
             let path = path.replace('\\', "/");
             if let Some(k) = p.species.iter().position(|s| s.path == path) {
                 planted.extend((set_at[i]..set_at[i + 1]).map(|m| (m, k)));

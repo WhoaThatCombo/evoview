@@ -2871,18 +2871,25 @@ struct CarpetSet {
     dlo: f32,
 }
 
-/// EVOVIEW_GRASS_DENSITY=k: every carpet level keeps k x its tufts (1: the
-/// authored MeshLodData densities, as before). By itself it follows the
+/// EVOVIEW_GRASS_DENSITY=k: no carpet level keeps more than the share k of
+/// the tufts (1: the authored MeshLodData densities). By itself it follows the
 /// scenery setting with the numbers of the game's Grass Density: Low 0.15,
-/// Medium 0.35, High 0.75, Ultra 1.0 (getter FUN_141c911e0, build 20260907;
-/// it scales the terrain's grass there). That it thins the scenes' carpets
-/// too is measured: Imola's and Spa's verges on Medium show the ground
-/// through about a third of the tufts. Read at every re-sort: the menu
-/// changes the setting (a change of it makes one due, by the LOD scale). A
-/// scale given as a number takes the preset at or above it.
-fn grass_density() -> f32 {
+/// Medium 0.35, High 0.75, Ultra 1.0 (getter FUN_141c911e0, build 20260907).
+/// Read at every re-sort: the menu changes the setting (a change of it makes
+/// one due, by the LOD scale). A scale given as a number takes the preset at
+/// or above it.
+pub(crate) fn grass_density() -> f32 {
     let q = crate::envc::var("EVOVIEW_LOD_QUALITY").unwrap_or_default().trim().to_lowercase();
     crate::envc::f32_or("EVOVIEW_GRASS_DENSITY", preset_density(&q)).max(0.0)
+}
+
+/// The share of its tufts a level draws. The game gives each tuft one random
+/// number, leaves out those above the setting's share as it loads the set
+/// (0x141e9f910, the setting read for MeshType 2 alone) and, frame by frame,
+/// those above the level's own (0373af10, packedDensityTreshold): the lower of
+/// the two counts. ⚠ Not their product: far grass was a third of the game's.
+fn level_density(level: f32, kept: f32) -> f32 {
+    level.min(kept).clamp(0.0, 1.0)
 }
 
 fn preset_density(quality: &str) -> f32 {
@@ -2923,7 +2930,7 @@ fn tuft_hash_bits(k: u32) -> u32 {
     k.wrapping_mul(2654435761) >> 8
 }
 
-fn tuft_hash(k: u32) -> f32 {
+pub(crate) fn tuft_hash(k: u32) -> f32 {
     tuft_hash_bits(k) as f32 / 16777216.0
 }
 /// instances per level uploaded at once (nearest first past this)
@@ -3169,7 +3176,7 @@ impl CarpetSet {
         let mut segs: Vec<Vec<CarpetSeg>> = vec![Vec::with_capacity(near.len()); nl];
         let mut square: Vec<(u32, &Tuft)> = Vec::new();
         let kept = grass_density();
-        let density: Vec<f32> = self.levels.iter().map(|l| (l.density * kept).clamp(0.0, 1.0)).collect();
+        let density: Vec<f32> = self.levels.iter().map(|l| level_density(l.density, kept)).collect();
         let mut data = self.out_rows.lock().unwrap_or_else(|e| e.into_inner());
         data.resize_with(nl, Vec::new);
         data.iter_mut().for_each(Vec::clear);
@@ -6174,6 +6181,8 @@ mod tests {
         // a normal map read the other way round
         assert_eq!(u(&[("NormalScale", -1.0)]).2, -1.0);
         assert_eq!(["low", "", "high", "ultra", "1.25", "3"].map(preset_density), [0.15, 0.35, 0.75, 1.0, 0.75, 1.0]);
+        // (Brands Hatch's verges on Medium: the setting's share to 60 m)
+        assert_eq!([1.0, 0.8, 0.4, 0.3].map(|l| level_density(l, 0.35)), [0.35, 0.35, 0.35, 0.3]);
     }
 
     #[test]
