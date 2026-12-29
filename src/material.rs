@@ -3214,6 +3214,14 @@ mod tests {
         assert_eq!(super::paint_splat_constant(&m, false), Some([255, 0, 0, 255]));
     }
 
+    /// Which side of a face is lit goes by the mesh's normal, not the bumped
+    /// one (black patches on the GT3 RS Weissach's dash).
+    #[test]
+    fn a_bump_does_not_turn_a_face_over() {
+        let sh = include_str!("shader.wgsl");
+        assert!(sh.contains("dot(in.normal, v) < 0.0") && !sh.contains("dot(n, v) < 0.0"));
+    }
+
     /// EXT_DECALS of the R8 GT3: layers and an opacity map, blended. The
     /// place is taken where a shadow map or a lamp's mask is.
     #[test]
