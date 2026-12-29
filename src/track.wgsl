@@ -84,7 +84,8 @@ struct Frame {
     lod: vec4<f32>,
     // physical sky (track.rs FrameUniform.atm): xyz true sun direction, w on
     atm: vec4<f32>,
-    // y radiance scale, w how dull the weather is (weather.rs)
+    // y radiance scale, w how dull the weather is (weather.rs); x the grey
+    // floor below the horizon (sky.rs floor), z how much of it is mirrored
     atm2: vec4<f32>,
     // cloud light: x sun gain, y ambient gain, z extinction scale toward
     // the sun, w powder strength
@@ -97,7 +98,8 @@ struct Frame {
     // the game's ambient (skyamb.rs): per L1 coefficient rgb the live sky's
     // harmonics x 1.75, w the weight of the sun's bounce
     amb: array<vec4<f32>, 4>,
-    // night volumes: x multiplier (limited per texel in the atlas)
+    // night volumes: x multiplier (limited per texel in the atlas); y how much
+    // sun is left; z 1 over the maps' anisotropy
     amb_night: vec4<f32>,
     // the sun as the cloud deck and the cirrus see it (skyamb.rs high_sun),
     // and a closed deck's light from above (deck_ambient)
@@ -3013,8 +3015,14 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         s.albedo = min(s.albedo * pow(y / mat.sss.x, mat.sss.y - 1.0), vec3<f32>(1.0));
     }
     if ((u32(mat.extra.w + 0.5) & 8192u) != 0u) {
+        // (CalculateLevelOfDetail, whose sampler is anisotropic: by the short
+        // side of the pixel's footprint. ⚠ By the long one the panes along
+        // Spa's pit wall lost their shine as well)
         let q = uv_for(mat.base_uv.z, in) * mat.base_uv.xy * vec2<f32>(textureDimensions(t_base));
-        let lod = 0.5 * log2(max(max(dot(dpdx(q), dpdx(q)), dot(dpdy(q), dpdy(q))), 1e-6));
+        let qx = dpdx(q);
+        let qy = dpdy(q);
+        let long = sqrt(max(max(dot(qx, qx), dot(qy, qy)), 1e-6));
+        let lod = log2(max(max(abs(qx.x * qy.y - qx.y * qy.x) / long, long * frame.amb_night.z), 1e-3));
         s.dull = clamp((lod - 0.5) / 3.0, 0.0, 1.0);
     }
     s.spec = mat.extra.z;
