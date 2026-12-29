@@ -84,8 +84,7 @@ struct Frame {
     lod: vec4<f32>,
     // physical sky (track.rs FrameUniform.atm): xyz true sun direction, w on
     atm: vec4<f32>,
-    // x cloud panorama history blend, y radiance scale, z panorama march
-    // steps, w falling rain
+    // y radiance scale, w how dull the weather is (weather.rs)
     atm2: vec4<f32>,
     // cloud light: x sun gain, y ambient gain, z extinction scale toward
     // the sun, w powder strength
@@ -93,9 +92,8 @@ struct Frame {
     // x the deck's extinction as seen over its shadow's, zw the light wrap
     // the sun's height leaves on grass / foliage and on surfaces
     atm4: vec4<f32>,
-    // free-roam traffic headlights (track.rs BEAMS): per beam xyz position
-    // + strength (0 = off), xyz direction
-    beams: array<vec4<f32>, 20>,
+    // the cars' lamps (track.rs Beam), 4 rows each
+    beams: array<vec4<f32>, 56>,
     // the game's ambient (skyamb.rs): per L1 coefficient rgb the live sky's
     // harmonics x 1.75, w the weight of the sun's bounce
     amb: array<vec4<f32>, 4>,
@@ -107,6 +105,14 @@ struct Frame {
     // local reflection probes: bounds of all boxes, lo.w how many; then their
     // colour at this height of the sun
     boxes: array<vec4<f32>, 3>,
+    // the weather's air (track.rs FrameUniform.wx): 0 rgb what it scatters,
+    // w its haze; 1 x the share of the sun it scatters, y 1 = the game's
+    // clouds and air, z the sun's disc, w > 0 = this view lays the near air
+    // over things itself, and that many metres of it over the sky; 2 rgb the light here; 3 rgb the light above the
+    // air, w how much blurrier than its roughness the road mirrors; 4 x the
+    // twilight's own glow, y the stars, z how strong the air's light is
+    // drawn, w the wind (2 w its gusts); 5.. skyfog.rs rows
+    wx: array<vec4<f32>, 18>,
 };
 
 // a local reflection probe (boxprobe.rs Gpu)
@@ -185,12 +191,10 @@ struct TrackMat {
     scf: vec4<f32>,
     // MicroShadows of the base and the three layers
     micro: vec4<f32>,
-    // the splat layers' normal scales and occlusion, the Detail stage's
-    // and the base roughness map's own UVs (track.rs layer_ns, layer_ao,
-    // layer_dt)
+    // the splat layers' normal scales, and the base roughness map's own UVs
+    // (track.rs layer_ns, rough_uv)
     layer_ns: vec4<f32>,
-    layer_ao: vec4<f32>,
-    layer_dt: vec4<f32>,
+    rough_uv: vec4<f32>,
     vars: array<vec4<f32>, 8>,
     // metalness of the base and the layers; x metal map, y its UV channel,
     // z a prop's colour variant strength, w its mask map (track.rs)
@@ -206,6 +210,22 @@ struct TrackMat {
     crop: vec4<f32>,
     // their normal maps' own UV (track.rs normal_uv)
     normal_uv: array<vec4<f32>, 4>,
+    // the splat map's (track.rs splat_uv, splat_place)
+    splat_uv: vec4<f32>,
+    splat_place: vec4<f32>,
+    // the base laid by the world, the layers' opacity maps and light
+    // (track.rs base_tri, layer_glow)
+    base_tri: vec4<f32>,
+    layer_glow: array<vec4<f32>, 3>,
+    // the room behind a window (track.rs room, room_mix)
+    room: vec4<f32>,
+    room_mix: vec4<f32>,
+    // the layers' occlusion (track.rs layer_ao)
+    layer_ao: vec4<f32>,
+    // the base over the finished layers (track.rs detail2)
+    detail2: vec4<f32>,
+    // the normal maps' scales: base, red, green, blue (track.rs nscale)
+    nscale: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -229,12 +249,14 @@ struct TrackMat {
 @group(0) @binding(13) var t_weather: texture_2d<f32>;
 // animated props' bone sets (track.rs TrackAnim); instance facing.y = slot + 1
 @group(0) @binding(14) var<storage, read> track_bones: array<mat4x4<f32>>;
-// the clouds' shadow on the ground around the eye (fs_cloud_map)
+// the clouds' shadow on the ground around the eye (skyclouds.rs; the old
+// sky's: fs_cloud_map)
 @group(0) @binding(15) var t_cmap: texture_2d<f32>;
-// the sky panorama (fs_sky_pano, read copy): clear sky radiance, and the
-// cloud deck as (in-scattered rgb, transmittance)
+// the clear sky's panorama (fs_sky_atm): radiance, and what the air lets
+// through; the round map of the game's clouds (skyclouds.rs): light, and how
+// much sky they hide
 @group(0) @binding(17) var t_pano_sky: texture_2d<f32>;
-@group(0) @binding(18) var t_pano_cloud: texture_2d<f32>;
+@group(0) @binding(18) var t_clouds: texture_2d<f32>;
 // the dry line cars leave in the wet (rain.rs dry_map): per 1 m cell, how
 // much drier than the rest of the track, wrapped at 256 cells
 @group(0) @binding(16) var t_dry: texture_2d<f32>;
@@ -349,20 +371,19 @@ fn wind_offset(in: VsIn, pos: vec3<f32>, t: f32) -> vec3<f32> {
     let w_main = hk * weight;
     let w_flut = hk * flut;
     let base = in.inst3.xyz;
-    // global wind (the weather's): direction from the cloud wind, strength
-    // scaled so the materials' intensities (80-300 for trees) give tens of cm
-    var wv = frame.clouds3.yz;
-    if (length(wv) < 0.5) {
-        wv = vec2<f32>(2.5, 1.0);
-    }
-    let wdir = normalize(vec3<f32>(wv.x, 0.0, wv.y));
-    // ⚠ windStrength is not decoded (a weather input). 0.0025 swung a tree
-    // crown ~1.5 m: with the formula's per-vertex phase (stiffness) its two
-    // sides moved apart and the canopy read as stretching, not swaying.
-    let wind_strength = 0.0008 * clamp(length(wv) / 4.0, 0.5, 2.0);
-    let gust_strength = 0.5;
-    let gust_freq = 0.35;
-    let dir_var = 0.35;
+    // the weather's wind (the game's frames: along +x in every one, strength
+    // 0.2 on a clear day to 1, gusts 0.1 to 1, 0.75 and 0.25 always)
+    // (var: naga cannot take the parts of a constant here)
+    var wdir = vec3<f32>(1.0, 0.0, 0.0);
+    // ⚠ What the game multiplies its strength by is not decoded: by eye, so
+    // that the materials' intensities (80-300 for trees) give tens of cm on a
+    // clear day. 0.0025 swung a tree crown ~1.5 m: with the formula's
+    // per-vertex phase (stiffness) its two sides moved apart and the canopy
+    // read as stretching, not swaying. (So it grows with the root of it.)
+    let wind_strength = 0.00126 * sqrt(frame.wx[4].w * 5.0);
+    let gust_strength = frame.wx[2].w;
+    let gust_freq = 0.75;
+    let dir_var = 0.25;
     let pi2 = 6.283185;
     let ph0 = phase * pi2;
     var sp = dot(base.xz, vec2<f32>(0.379, 0.523));
@@ -426,6 +447,21 @@ fn facing_vertex(in: VsIn, face: f32) -> array<vec3<f32>, 2> {
         ln = right * ln.x + up * ln.y + f * ln.z;
     }
     return array<vec3<f32>, 2>(lp + origin, ln);
+}
+
+/// The game's MATERIALID modulo 24: the number of this copy of a prop
+/// (signals.rs numbers, 1 up in the matrix's [1].w). A mesh placed once is
+/// number 2; a tree the terrain grows (cull.rs) goes by where it stands.
+fn copy_number(in: VsIn) -> u32 {
+    if (in.inst1.w > 0.5) {
+        return u32(in.inst1.w + 0.5) - 1u;
+    }
+    if (all(in.inst3.xyz == vec3<f32>(0.0))) {
+        return 2u;
+    }
+    let q = vec2<i32>(floor(in.inst3.xz * 4.0));
+    let h = (bitcast<u32>(q.x) * 73856093u) ^ (bitcast<u32>(q.y) * 19349663u);
+    return (h ^ (h >> 15u)) & 0xffffffu;
 }
 
 @vertex
@@ -510,19 +546,12 @@ fn vs_common(in: VsIn) -> VsOut {
     out.inst = vec4<f32>(length(in.inst3.xyz - frame.eye.xyz), in.inst0.w, hand, 0.0);
     if (mat.gi.w > 0.5) {
         out.inst.w = mesh_height(in);
-        // the game picks by the instance's number (% 8); ours are culled and
-        // sorted, so by where the tree stands: the same in every LOD
-        let q = vec2<i32>(floor(in.inst3.xz * 4.0));
-        let h = (bitcast<u32>(q.x) * 73856093u) ^ (bitcast<u32>(q.y) * 19349663u);
-        out.tint = vec4<f32>(mat.vars[(h ^ (h >> 15u)) & 7u].rgb, 0.0);
+        // by the tree's number: the same in every LOD
+        out.tint = vec4<f32>(mat.vars[copy_number(in) & 7u].rgb, 0.0);
     }
-    // a prop's colour: which of the eight, and which of its mask's channels.
-    // ⚠ The game goes by the object's MATERIALID, whose source is unknown (a
-    // captured cart's is not its place in the instance list): by the place
+    // a prop's colour: which of the eight, and which of its mask's channels
     if (mat.maps.z > 0.0) {
-        let q = vec2<i32>(floor(in.inst3.xz * 4.0));
-        let h = (bitcast<u32>(q.x) * 73856093u) ^ (bitcast<u32>(q.y) * 19349663u);
-        let id = h ^ (h >> 15u);
+        let id = copy_number(in);
         out.tint = vec4<f32>(mat.vars[id & 7u].rgb, f32(id % 3u) * 0.125);
     }
     // free-roam traffic (render.rs): the body colour in instance row 18/19,
@@ -796,16 +825,14 @@ fn sky_radiance_old(d: vec3<f32>) -> vec3<f32> {
 // table (phaseFunctionLUT) that falls off with the angle, not the usual
 // Henyey-Greenstein; and every point is also lit by the sky around it.
 // Within 3 % of the captured sky cubemap in green and blue; its red is 5-10 %
-// higher (thin cirrus, which is drawn apart here).
+// higher (thin cirrus, which is drawn apart here). The weather's haze, its
+// greyer air and the light above it are in frame.wx (skyamb.rs Air).
 
 const ATM_R0: f32 = 6371.0;
 const ATM_R1: f32 = 6471.0;
-const ATM_RAY: vec3<f32> = vec3<f32>(0.003801866, 0.01355799, 0.0331);
 const ATM_OZ: vec3<f32> = vec3<f32>(0.0004550002, 0.0013167, 0.00005950036);
 const ATM_MIE_S: f32 = 0.003996;
 const ATM_MIE_E: f32 = 0.0037;
-// sunLuminancePeak x globalExposure
-const ATM_SUN: vec3<f32> = vec3<f32>(5.65, 6.05, 6.0);
 // the air lifts the sun by this (the game: 0.022, 0.027, 0.030 for r, g, b)
 const ATM_REFR: vec3<f32> = vec3<f32>(0.022, 0.027, 0.030);
 // eye altitude: the camera's height in the track's own coordinates
@@ -813,7 +840,7 @@ const ATM_EYE: f32 = 0.002;
 
 /// Air and haze at `h` km, relative to the ground's.
 fn atm_dens(h: f32) -> vec2<f32> {
-    return exp(-max(h, 0.0) / vec2<f32>(8.4, 1.5)) * vec2<f32>(1.0, 9.0);
+    return exp(-max(h, 0.0) / vec2<f32>(8.4, 1.5)) * vec2<f32>(1.0, frame.wx[0].w);
 }
 
 /// Distance from radius `r`, cosine of the zenith angle `mu`, out to the
@@ -839,14 +866,14 @@ fn atm_sun_tr(r: f32, mus: vec3<f32>) -> vec3<f32> {
     for (var i = 0; i < 24; i = i + 1) {
         let h = max(sqrt(max(r * r + t * t + 2.0 * r * t * mus, vec3<f32>(0.0))) - ATM_R0, vec3<f32>(0.0));
         let q = clamp(abs(h - 24.0) * 0.04, vec3<f32>(0.0), vec3<f32>(1.0));
-        od += (ATM_RAY * exp(-h / 8.4) + 9.0 * ATM_MIE_E * exp(-h / 1.5) + ATM_OZ * (1.0 - q * q * (3.0 - 2.0 * q))) * ds;
+        od += (frame.wx[0].rgb * exp(-h / 8.4) + frame.wx[0].w * ATM_MIE_E * exp(-h / 1.5) + ATM_OZ * (1.0 - q * q * (3.0 - 2.0 * q))) * ds;
         t += ds;
         ds *= 1.3;
         if (h.x > 60.0 && mus.x > 0.0) {
             break;
         }
     }
-    return ATM_SUN * exp(-od) * sees;
+    return frame.wx[3].rgb * exp(-od) * sees;
 }
 
 /// The haze's phase x 4 pi: a fit to the game's table (log within 0.15, the
@@ -859,11 +886,14 @@ fn atm_phase_mie(nu: f32) -> f32 {
 
 /// The sky's own light round `d`, blurred: the game mixes three levels of
 /// its sky cube (0.7 toward d, 0.3 from behind); here the sky's harmonics
-/// (frame.amb, skyamb.rs: x 1.75, signs turned).
+/// (frame.amb, skyamb.rs: x 1.75, signs turned). Those cannot hold the pale
+/// band round the horizon: on a sky cube out of the game the blurred levels
+/// are 1.15 times them there and 0.75 times overhead. (A dull sky has no band.)
 fn atm_ambient(d: vec3<f32>) -> vec3<f32> {
     let c = frame.amb[0].rgb * 0.282095;
     let l = (frame.amb[1].rgb * -d.y + frame.amb[2].rgb * d.z + frame.amb[3].rgb * -d.x) * 0.488603;
-    return (max(c + l, vec3<f32>(0.0)) * 0.7 + max(c - l, vec3<f32>(0.0)) * 0.3) / 1.75;
+    return (max(c + l, vec3<f32>(0.0)) * 0.7 + max(c - l, vec3<f32>(0.0)) * 0.3) / 1.75
+         * mix(1.15 - 0.4 * smoothstep(0.1, 0.9, d.y), 1.0, frame.atm2.w);
 }
 
 /// Clear sky radiance along `d` for the sun toward `sun`: the game's view
@@ -872,7 +902,8 @@ fn atm_ambient(d: vec3<f32>) -> vec3<f32> {
 /// haze stays at its ground density to the end, and the light round a low sun
 /// comes through more of it. ⚠ It was by the true height: green and blue
 /// near the setting sun came out up to 1.5x the game's, a pale sunset.
-fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
+/// a: how much of what is behind comes through.
+fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec4<f32> {
     let r0 = ATM_R0 + ATM_EYE;
     // (below the horizon: the horizon's)
     let dy = max(d.y, 0.0);
@@ -881,9 +912,9 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
     let ph_r = ((nu * 0.8 + 0.5) * nu + 1.2) * 0.785398;
     let ph_m = atm_phase_mie(nu);
     let amb = atm_ambient(d);
-    // a gloomy day's air scatters that much less sun (skyGloominess, 0.7 in
-    // the game's rain; 04739490)
-    let gloom = max(1.0 - 0.7 * frame.atm2.w, 0.05);
+    // a dull day's air scatters that much less sun (skyGloominess)
+    let gloom = frame.wx[1].x;
+    let ray = frame.wx[0].rgb;
     let up_r = normalize(sun + vec3<f32>(0.0, ATM_REFR.x, 0.0));
     let up_g = normalize(sun + vec3<f32>(0.0, ATM_REFR.y, 0.0));
     let up_b = normalize(sun + vec3<f32>(0.0, ATM_REFR.z, 0.0));
@@ -901,27 +932,29 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec3<f32> {
         let den = atm_dens(ATM_EYE + dir.y * t);
         let pn = p / rr;
         let su = atm_sun_tr(rr, vec3<f32>(dot(pn, up_r), dot(pn, up_g), dot(pn, up_b))) * gloom / (4.0 * PI);
-        let src = ATM_MIE_S * den.y * (ph_m * su + amb) + ATM_RAY * (den.x * ph_r) * (su + amb);
-        let e = ATM_RAY * den.x + vec3<f32>(ATM_MIE_E * den.y);
+        let src = ATM_MIE_S * den.y * (ph_m * su + amb) + ray * (den.x * ph_r) * (su + amb);
+        let e = ray * den.x + vec3<f32>(ATM_MIE_E * den.y);
         let st = exp(-e * dt);
         l += tr * src * (vec3<f32>(1.0) - st) / max(e, vec3<f32>(1e-9));
         tr *= st;
     }
-    return l;
+    return vec4<f32>(l, dot(tr, vec3<f32>(0.2126, 0.7152, 0.0722)));
 }
 
-/// The physical clear sky in evoview's units: the atmosphere for the true
-/// sun, the old night sky (stars glow, moonlight) faded in below the
-/// horizon. (Rain's closed deck is in front of it: `clouds`.)
-fn sky_physical(d: vec3<f32>) -> vec3<f32> {
-    let sun = frame.atm.xyz;
-    var c = atmosphere(d, sun) * frame.atm2.y;
-    // the gradient sky still carries the night (moon key, night floor)
-    let night = 1.0 - smoothstep(-0.14, -0.02, sun.y);
-    c += sky_radiance_old(d) * night;
-    // (under a closed deck neutral, as the deck is: skyamb.rs deck)
-    c = mix(c, vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722))), frame.atm2.w);
-    return c;
+/// What of the light beyond the air comes through along `d`, each colour its
+/// own (the end of `atmosphere`'s march, whose density goes by a flat height:
+/// a closed form): low stars are orange, as the game's sky draws them.
+fn air_through(d: vec3<f32>) -> vec3<f32> {
+    let dy = max(d.y, 1e-4);
+    let far = dy * atm_far(ATM_R0 + ATM_EYE, dy, ATM_R1);
+    let od = frame.wx[0].rgb * (8.4 * (1.0 - exp(-far / 8.4))) + ATM_MIE_E * frame.wx[0].w * (1.5 * (1.0 - exp(-far / 1.5)));
+    return exp(-od / dy);
+}
+
+/// The clear sky in evoview's units: the atmosphere for the light above it,
+/// the sun's or the moon's (sky.rs light_above). a: what the air lets through.
+fn sky_physical(d: vec3<f32>) -> vec4<f32> {
+    return atmosphere(d, frame.atm.xyz) * vec4<f32>(vec3<f32>(frame.atm2.y), 1.0);
 }
 
 const PANO_LO: f32 = -0.1;
@@ -951,81 +984,31 @@ fn sky_radiance(d: vec3<f32>) -> vec3<f32> {
     return sky_radiance_old(d);
 }
 
-/// The cloud panorama at `uv`, Catmull-Rom filtered (five bilinear taps,
-/// the corners dropped): the panorama is coarser than the screen, and
-/// bilinear magnification softens every cloud edge.
-fn pano_cloud_cr(uv: vec2<f32>) -> vec4<f32> {
-    let size = vec2<f32>(textureDimensions(t_pano_cloud));
-    let sp = uv * size;
-    let tc = floor(sp - 0.5) + 0.5;
-    let f = sp - tc;
-    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    let w3 = f * f * (-0.5 + 0.5 * f);
-    let w12 = w1 + w2;
-    let lo = 0.5 / size.y;
-    let t0 = vec2<f32>((tc.x - 1.0) / size.x, clamp((tc.y - 1.0) / size.y, lo, 1.0 - lo));
-    let t3 = vec2<f32>((tc.x + 2.0) / size.x, clamp((tc.y + 2.0) / size.y, lo, 1.0 - lo));
-    let t12 = vec2<f32>((tc.x + w2.x / w12.x) / size.x, clamp((tc.y + w2.y / w12.y) / size.y, lo, 1.0 - lo));
-    let r = textureSampleLevel(t_pano_cloud, s_cloud, vec2<f32>(t12.x, t0.y), 0.0) * (w12.x * w0.y)
-          + textureSampleLevel(t_pano_cloud, s_cloud, vec2<f32>(t0.x, t12.y), 0.0) * (w0.x * w12.y)
-          + textureSampleLevel(t_pano_cloud, s_cloud, t12, 0.0) * (w12.x * w12.y)
-          + textureSampleLevel(t_pano_cloud, s_cloud, vec2<f32>(t3.x, t12.y), 0.0) * (w3.x * w12.y)
-          + textureSampleLevel(t_pano_cloud, s_cloud, vec2<f32>(t12.x, t3.y), 0.0) * (w12.x * w3.y);
-    let wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    let c = r / wsum;
-    return vec4<f32>(max(c.rgb, vec3<f32>(0.0)), clamp(c.a, 0.0, 1.0));
+/// Where direction `d` is on the round cloud map (skyclouds.rs).
+fn cloud_uv(d: vec3<f32>) -> vec2<f32> {
+    return d.xz / (1.0 + max(d.y, 0.0)) * 0.5 + 0.5;
 }
 
-/// The cloud deck along `d`: the panorama, or marched here without one.
-fn clouds_at(d: vec3<f32>, px: vec2<f32>) -> vec4<f32> {
-    if (frame.atm.w > 0.5) {
-        return pano_cloud_cr(pano_uv(d, f32(textureDimensions(t_pano_cloud).y)));
+/// The game's clouds over the sky `c` along `d` (its sky shader 042c87b0): `out` is
+/// what the air lets through, `lod` which of the map's sizes.
+fn clouded(c: vec3<f32>, d: vec3<f32>, out: f32, lod: f32) -> vec3<f32> {
+    if (d.y <= 0.0) {
+        return c;
     }
-    return clouds(d, px, 0);
+    let cl = textureSampleLevel(t_clouds, s_clamp, cloud_uv(d), lod);
+    return mix(c, cl.rgb * frame.atm2.y + 0.15 * out * c, cl.a);
 }
 
 /// One texel of the clear-sky panorama.
 @fragment
 fn fs_sky_atm(in: SkyOut) -> @location(0) vec4<f32> {
     let uv = vec2<f32>(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
-    return vec4<f32>(sky_physical(pano_dir(uv)), 1.0);
+    return sky_physical(pano_dir(uv));
 }
 
-/// The number of the clouds' noise and of the texels due: with the panorama
-/// the times it has been drawn (it rests every other frame, track.rs), so a
-/// texel sees every step of the noise; else the frame's.
+/// The number of the clouds' noise: the frame's.
 fn cloud_frame() -> u32 {
-    return u32(select(frame.haze2.w, frame.amb_night.w, frame.atm.w > 0.5));
-}
-
-/// One texel of the cloud panorama: the deck marched with this frame's
-/// jitter and averaged into what the texel held. A quarter of the texels a
-/// frame (one of each 2x2), all of them on a fresh start.
-@fragment
-fn fs_sky_pano(in: SkyOut) -> @location(0) vec4<f32> {
-    let q = vec2<u32>(in.clip.xy) & vec2<u32>(1u);
-    let fresh = frame.atm2.x >= 1.0;
-    let prev = textureLoad(t_pano_cloud, vec2<i32>(in.clip.xy), 0);
-    let uv = vec2<f32>(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
-    let dir = pano_dir(uv);
-    // A direction the camera does not see (with a wide margin: the turn
-    // between refreshes, the filter's reach) is refreshed a quarter as
-    // often: one texel of each 4x4 a frame. Mirrors and the probe look
-    // there; the deck drifts a texel or so a second.
-    let cv = frame.view_proj * vec4<f32>(frame.eye.xyz + dir * 1000.0, 1.0);
-    let seen = PANO_VIEW_ALL || (cv.w > 0.0 && all(abs(cv.xy) < vec2<f32>(1.6 * cv.w)));
-    let f = cloud_frame();
-    let q4 = vec2<u32>(in.clip.xy) & vec2<u32>(3u);
-    let due = select(q4.x + 4u * q4.y == (f & 15u), q.x + 2u * q.y == (f & 3u), seen);
-    // ⚠ not discard: naga's discard demotes to a helper that still runs
-    // the whole march (2.75 ms instead of ~0.4)
-    if (!fresh && !due) {
-        return prev;
-    }
-    let c = clouds(dir, in.clip.xy * 0.5, i32(frame.atm2.z));
-    return mix(prev, c, frame.atm2.x);
+    return u32(frame.haze2.w);
 }
 
 /// Haze between the eye and `p`: (transmittance, inscattered radiance).
@@ -1035,6 +1018,15 @@ fn haze(p: vec3<f32>) -> vec4<f32> {
     let dv = p - e;
     let dist = length(dv);
     let dir = dv / max(dist, 1e-3);
+    if (frame.wx[1].y > 0.5) {
+        // the game's air: here, or over the finished picture (skyfog.rs),
+        // which knows the depth behind a pane and not the pane's own
+        if (frame.wx[1].w < 0.5 && (u32(mat.extra.w + 0.5) & 64u) == 0u) {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+        let f = game_fog(e, dir, dist, dist, false);
+        return vec4<f32>(f.rgb / max(1.0 - f.a, 1e-4), f.a);
+    }
     let k = 1.0 / max(frame.haze.y, 1.0);
     let h0 = e.y - frame.haze.z;
     let dh = dv.y;
@@ -1286,7 +1278,8 @@ fn sun_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
 /// Irradiance from the volumes at `p` for normal `n`, already divided by pi.
 /// Returns -1 in x when there is no atlas or `p` lies outside it.
 /// The local reflection probes at a point (the game's 0392e150): what a box
-/// it lies in puts in place of the ambient light. w 0: in none.
+/// it lies in puts in place of the ambient light, on an interior's materials
+/// (mat.dmask.w bit 21). w 0: in none.
 struct BoxLight {
     diffuse: vec3<f32>,
     spec: vec3<f32>,
@@ -1453,93 +1446,91 @@ fn lamp_falloff(d2: f32, rad: f32, e: f32) -> f32 {
     return win * win / max(d2, 1e-4);
 }
 
-/// Headlight beams: the player's pair, then the nearest lit traffic cars.
-/// CarShadingGlobalSetting's front lamp: intensity 26 / 4 pi, d^-1.2 out to
-/// 600 m, cone 20..50 degrees. Diffuse only, no shadows.
-fn beam_light(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
-    // (none lit: by day)
-    if (frame.lod.y < 0.5) {
-        return vec3<f32>(0.0);
-    }
-    var out = 0.0;
-    var jet = vec3<f32>(0.0);
-    for (var i = 0u; i < 10u; i = i + 1u) {
-        let b = frame.beams[i * 2u];
-        if (b.w <= 0.0) {
-            continue;
-        }
-        let d = b.xyz - p;
-        let d2 = dot(d, d);
-        if (d2 > 90000.0) {
-            continue;
-        }
-        let l = d * inverseSqrt(max(d2, 1e-4));
-        let nol = dot(n, l);
-        // a car's jet (particles.rs jets_light): a flame's colour all round
-        if (frame.beams[i * 2u + 1u].w > 0.5) {
-            jet = frame.beams[i * 2u + 1u].xyz * max(nol, 0.0) / (d2 + 0.3);
-            continue;
-        }
-        let cone = clamp((dot(-l, frame.beams[i * 2u + 1u].xyz) - 0.642788) * 3.3681, 0.0, 1.0);
-        if (nol <= 0.0 || cone <= 0.0) {
-            continue;
-        }
-        out += b.w * cone * cone * nol * lamp_falloff(d2, 300.0, 1.2);
-    }
-    return albedo / PI * (vec3<f32>(1.8841, 2.0690, 1.6372) * out + jet);
-}
-
-/// The track's own lamps near `p` (LightData point / spot). Radiance is
+/// The lamps near `p`: the track's own (LightData point / spot, by the cells of
+/// their grid) and the cars' (track.rs Beam: head, tail and rain lights of
+/// CarShadingGlobalSetting's strength and cone, no shadows). Radiance is
 /// colour x intensity / 4 pi: the game's light buffer holds 3.1836 for the
 /// pit garage's intensity-40 lamps and 0.6367 for its intensity-8 ones.
-fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: vec3<f32>, r: f32)
-        -> vec3<f32> {
-    if (frame.lamps.z <= 0.0 || frame.lamps.y < 0.5) {
-        return vec3<f32>(0.0);
-    }
-    let cx = i32(floor((p.x - frame.lamp_grid.x) * frame.lamp_grid.z));
-    let cz = i32(floor((p.z - frame.lamp_grid.y) * frame.lamp_grid.z));
-    let nx = i32(frame.lamp_grid.w);
-    if (cx < 0 || cz < 0 || cx >= nx || cz >= i32(frame.lamps.x)) {
-        return vec3<f32>(0.0);
-    }
-    let cell = lamp_cells[cz * nx + cx];
-    let night = frame.sky[2].w;
-    var out = vec3<f32>(0.0);
-    for (var i = 0u; i < min(cell.y, 64u); i = i + 1u) {
-        let L = lamps[lamp_index[cell.x + i]];
-        let on = max(night, L.ext.z);
-        if (on <= 0.0) {
-            continue;
+///
+/// On a surface as the sun's is (038cea10, 039143a0): `k` its light wrap,
+/// 1 / sqrt(1 - occlusion) and strength of its micro shadows, the roughness of
+/// Burley's diffuse (0: the Uber family and the roads, Lambert).
+/// ⚠ One loop for both: the shader is as wide as its widest place, and two of
+/// them cost every pixel of the day 0.2 ms.
+fn local_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: vec3<f32>, r: f32, k: vec4<f32>) -> vec3<f32> {
+    var first = 0u;
+    var own = 0u;
+    if (frame.lamps.z > 0.0 && frame.lamps.y > 0.5) {
+        let cx = i32(floor((p.x - frame.lamp_grid.x) * frame.lamp_grid.z));
+        let cz = i32(floor((p.z - frame.lamp_grid.y) * frame.lamp_grid.z));
+        let nx = i32(frame.lamp_grid.w);
+        if (cx >= 0 && cz >= 0 && cx < nx && cz < i32(frame.lamps.x)) {
+            let cell = lamp_cells[cz * nx + cx];
+            first = cell.x;
+            own = select(cell.y >> 16u, cell.y & 0xffffu, frame.sky[2].w > 0.0);
         }
-        let d = L.pos.xyz - p;
+    }
+    // (the cars': the lit ones)
+    let all_of = own + u32(frame.lod.y + 0.5);
+    var out = vec3<f32>(0.0);
+    for (var i = 0u; i < all_of; i = i + 1u) {
+        // its place alone first: most of a cell's lamps do not reach
+        var at: vec4<f32>;
+        var j = 0u;
+        if (i < own) {
+            j = lamp_index[first + i];
+            at = lamps[j].pos;
+        } else {
+            j = (i - own) * 4u;
+            at = frame.beams[j];
+        }
+        let d = at.xyz - p;
         let d2 = dot(d, d);
-        let rad = L.pos.w;
-        if (d2 > rad * rad) {
+        if (d2 > at.w * at.w) {
             continue;
         }
         let l = d * inverseSqrt(max(d2, 1e-6));
-        let nol = dot(n, l);
-        if (nol <= 0.0) {
+        let raw = dot(n, l);
+        if (raw <= 0.0 && k.x <= 0.0) {
             continue;
         }
-        var att = lamp_falloff(d2, rad, L.col.w);
-        if (L.ext.y > 0.5) {
-            let cd = dot(-l, normalize(L.dir.xyz));
-            let cone = clamp((cd - L.dir.w) / max(L.ext.x - L.dir.w, 1e-4), 0.0, 1.0);
-            att *= cone * cone;
+        // its cone (x cos(inner), y 1 = spot, z 1 = a car's jet, particles.rs
+        // jets_light: a flame's colour all round), then its colour
+        var dir: vec4<f32>;
+        var ext: vec3<f32>;
+        if (i < own) {
+            dir = lamps[j].dir;
+            ext = vec3<f32>(lamps[j].ext.xy, 0.0);
+        } else {
+            dir = frame.beams[j + 1u];
+            ext = vec3<f32>(frame.beams[j + 3u].x, 1.0 - frame.beams[j + 3u].y, frame.beams[j + 3u].y);
         }
-        if (att <= 0.0) {
-            continue;
+        var att = 1.0;
+        if (ext.y > 0.5) {
+            let cone = clamp((dot(-l, normalize(dir.xyz)) - dir.w) / max(ext.x - dir.w, 1e-4), 0.0, 1.0);
+            if (cone <= 0.0) {
+                continue;
+            }
+            att = cone * cone;
         }
+        var col: vec4<f32>;
+        if (i < own) {
+            col = lamps[j].col;
+            att *= max(frame.sky[2].w, lamps[j].ext.z) * frame.lamps.z;
+        } else {
+            col = frame.beams[j + 2u];
+        }
+        let nol = clamp((max(raw, 1e-4) + k.x) / sqrt(1.0 + k.x), 0.0, 1.0);
+        att *= select(lamp_falloff(d2, at.w, col.w), 1.0 / (d2 + 0.3), ext.z > 0.5);
         let h = normalize(v + l);
         let noh = max(dot(n, h), 0.0);
         let a2 = max(r * r * r * r, 1e-4);
         let dd = noh * noh * (a2 - 1.0) + 1.0;
         let spec = f0 * a2 / max(PI * dd * dd, 1e-6) * 0.25;
-        out += (albedo / PI + spec) * L.col.rgb * (att * nol * on);
+        let ms = mix(1.0, pow(min(nol * k.y, 1.0), 2.0), k.z);
+        out += (albedo * (1.0 / PI - 0.1075086 * k.w) + spec) * col.rgb * (att * nol * ms);
     }
-    return out * frame.lamps.z;
+    return out;
 }
 
 // ---------------------------------------------------------- materials ----
@@ -1549,6 +1540,11 @@ fn uv_for(channel: f32, in: VsOut) -> vec2<f32> {
         return select(in.far.xy, in.far.zw, channel > 2.5);
     }
     return select(in.uv, in.uv1, channel > 0.5);
+}
+
+/// One layer's own light (track.rs layer_glow) of its colour `c`, its map `t`.
+fn layer_light(g: vec4<f32>, c: vec3<f32>, t: vec3<f32>) -> vec3<f32> {
+    return g.rgb * select(select(vec3<f32>(1.0), t, g.w > 1.5), c * t.r, g.w > 2.5);
 }
 
 /// How much each side counts in a map laid from three sides (UberMaterial
@@ -1618,14 +1614,18 @@ fn world_normal(tex: texture_2d<f32>, k: f32, cfg: vec4<f32>, p: vec3<f32>, n: v
 
 /// (AC1 content's own layers)
 fn triplanar(tex: texture_2d<f32>, p: vec3<f32>, n: vec3<f32>, scale: f32) -> vec4<f32> {
+    return triplanar3(tex, p, n, vec3<f32>(scale));
+}
+
+fn triplanar3(tex: texture_2d<f32>, p: vec3<f32>, n: vec3<f32>, scale: vec3<f32>) -> vec4<f32> {
     let an = abs(n);
     var w = pow(max(an, vec3<f32>(0.0001)), vec3<f32>(5.0));
     w = w / (w.x + w.y + w.z);
     var r = vec4<f32>(0.0);
     // skip the weak planes: most terrain is nearly flat and only needs one tap
-    if (w.y > 0.02) { r += textureSample(tex, s_wrap, p.xz * scale) * w.y; }
-    if (w.x > 0.02) { r += textureSample(tex, s_wrap, p.zy * scale) * w.x; }
-    if (w.z > 0.02) { r += textureSample(tex, s_wrap, p.xy * scale) * w.z; }
+    if (w.y > 0.02) { r += textureSample(tex, s_wrap, p.xz * scale.xz) * w.y; }
+    if (w.x > 0.02) { r += textureSample(tex, s_wrap, p.zy * scale.zy) * w.x; }
+    if (w.z > 0.02) { r += textureSample(tex, s_wrap, p.xy * scale.xy) * w.z; }
     return r / max(select(0.0, w.y, w.y > 0.02) + select(0.0, w.x, w.x > 0.02)
                    + select(0.0, w.z, w.z > 0.02), 1e-4);
 }
@@ -1634,6 +1634,15 @@ fn triplanar(tex: texture_2d<f32>, p: vec3<f32>, n: vec3<f32>, scale: f32) -> ve
 fn placed(uv: vec2<f32>, k: i32) -> vec2<f32> {
     let t = mat.place[k];
     let c = u32(mat.crop[k] + 0.5);
+    var q = uv + t.zw;
+    q = select(q, clamp(q, vec2<f32>(0.0), vec2<f32>(1.0)), vec2<bool>((c & 1u) != 0u, (c & 2u) != 0u));
+    return q * (1.0 + t.x) + vec2<f32>(q.y, -q.x) * t.y;
+}
+
+/// `placed` for the splat map (scaled already).
+fn splat_at(uv: vec2<f32>) -> vec2<f32> {
+    let t = mat.splat_place;
+    let c = u32(mat.splat_uv.z + 0.5);
     var q = uv + t.zw;
     q = select(q, clamp(q, vec2<f32>(0.0), vec2<f32>(1.0)), vec2<bool>((c & 1u) != 0u, (c & 2u) != 0u));
     return q * (1.0 + t.x) + vec2<f32>(q.y, -q.x) * t.y;
@@ -1669,7 +1678,7 @@ fn layer_normal(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k
         q = layer_sample(tex, cfg, in, n, k);
     }
     if (mat.layer_ns.w < 0.5) {
-        return unpack_normal(q);
+        return unpack_scaled(mat.nscale[k], q);
     }
     // the layer's own strength; z as the map has it, or rebuilt after the
     // strength where the material says it is packed (<Layer>_PackedNormal)
@@ -1679,6 +1688,13 @@ fn layer_normal(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k
         return normalize(vec3<f32>(xy, sqrt(max(1.0 - dot(xy, xy), 1e-4))));
     }
     return normalize(vec3<f32>(xy, select(m.z, sqrt(max(1.0 - dot(m.xy, m.xy), 1e-4)), q.z < 0.004)));
+}
+
+/// A normal map's value, `k` times as strong (negative: the other way): z is
+/// what is left, and never 0.
+fn unpack_scaled(k: f32, s: vec4<f32>) -> vec3<f32> {
+    let xy = (s.xy * 2.0 - 1.0) * k;
+    return vec3<f32>(xy, sqrt(max(1.0 - dot(xy, xy), 1e-4)));
 }
 
 fn unpack_normal(s: vec4<f32>) -> vec3<f32> {
@@ -1805,7 +1821,35 @@ struct Surface {
     spec: f32,
     // the emissive map's colour, and an AC1 glow mask in a (shade)
     glow_t: vec4<f32>,
+    // the light of the room behind a window
+    room: vec3<f32>,
 };
+
+/// The room behind a window (InteriorMapping, 03894990): one picture of a room
+/// seen from its open side, looked into along the ray. ⚠ Its mip goes by the
+/// window's own scale: the game's by the picture's, a seam at each corner.
+fn room(in: VsOut, ng: vec3<f32>) -> vec3<f32> {
+    let at = uv_for(mat.room_mix.w - select(0.0, 8.0, mat.room_mix.w > 7.5), in)
+        * select(vec2<f32>(1.0), mat.room.xy, any(mat.room.xy != vec2<f32>(0.0)));
+    let tiled = select(1.0, 2.0, mat.room_mix.w > 7.5);
+    var q = vec2<f32>(at.x, 1.0 - at.y);
+    let gx = dpdx(at) * tiled;
+    let gy = dpdy(at) * tiled;
+    q = select(q, fract(q * 2.0), tiled > 1.5);
+    let p = q * 2.0 - 1.0;
+    let tp = in.tangent.xyz - ng * dot(ng, in.tangent.xyz);
+    let t = tp / sqrt(max(dot(tp, tp), 1e-10));
+    let b = cross(t, ng) * select(-1.0, 1.0, in.tangent.w >= 0.0) * BT_GAME;
+    let d = normalize(in.world - frame.eye.xyz);
+    let k = 1.0 / (1.0 - mat.room.z) - 1.0;
+    var r = vec3<f32>(dot(d, t), dot(d, b), -dot(d, ng) * k);
+    r = select(r, vec3<f32>(1e-6), abs(r) < vec3<f32>(1e-6));
+    let i = 1.0 / r;
+    let s = min(min(abs(i.x) - p.x * i.x, abs(i.y) - p.y * i.y), abs(i.z) + i.z);
+    let deep = 0.5 / (clamp((s * r.z - 1.0) * 0.5 + 0.5, 0.0, 1.0) / max(k, 1e-3) + 1.0);
+    let uv = deep * (s * r.xy + p);
+    return textureSampleGrad(t_opacity, s_clamp, vec2<f32>(0.5 + uv.x, 0.5 - uv.y), gx, gy).rgb;
+}
 
 /// Vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset)
 /// on top of the map's AO, one saturate round it all: sat(intensity x
@@ -1976,7 +2020,10 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     let buv = placed(uv_for(mat.base_uv.z, in) * select(vec2<f32>(1.0), mat.base_uv.xy, abs(mat.base_uv.x) > 1e-5), 0);
     var base = vec4<f32>(1.0);
     if (mat.base_uv.w > 0.5) {
-        base = flip_sample(t_base, buv);
+        base = base_sample(t_base, in, ng, buv);
+        if (mat.base_uv.w > 1.5) {
+            base = vec4<f32>(1.0, 1.0, 1.0, base.a);
+        }
     }
     s.albedo = base.rgb * mat.base.rgb;
     s.alpha = base.a * mat.dmask.y;
@@ -2008,11 +2055,11 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         }
     }
     if (mat.flags.x > 0.5) {
-        s.n_ts = unpack_normal(flip_sample(t_base_n, select(buv, uv_for(mat.normal_uv[0].z, in) * mat.normal_uv[0].xy, mat.normal_uv[0].w > 0.5)));
+        s.n_ts = unpack_scaled(mat.nscale.x, base_sample(t_base_n, in, ng, select(buv, uv_for(mat.normal_uv[0].z, in) * mat.normal_uv[0].xy, mat.normal_uv[0].w > 0.5)));
     }
     if (mat.flags.y > 0.5) {
-        let own = mat.layer_dt.zw;
-        s.rough = clamp(flip_sample(t_base_r, select(buv, uv_for(select(0.0, 1.0, own.x < 0.0), in) * abs(own), own.x != 0.0)).r * mat.emit_uv.w, 0.045, 1.0);
+        let own = mat.rough_uv.xy;
+        s.rough = clamp(base_sample(t_base_r, in, ng, select(buv, uv_for(select(0.0, 1.0, own.x < 0.0), in) * abs(own), own.x != 0.0)).r * mat.emit_uv.w, 0.045, 1.0);
     }
     if (mat.flags.z > 0.5) {
         s.alpha = flip_sample(t_opacity, buv).r * mat.dmask.y;
@@ -2024,12 +2071,12 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.base_col = s.albedo;
     // ---- splat layers ----
     let mode = mat.splat.x;
-    var layer_o = 0.0;
+    var occ = vec3<f32>(1.0);
     var layer_w = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (mode > 0.5) {
         var wts = vec3<f32>(0.0);
         if (mode < 1.5) {
-            wts = textureSample(t_splat, s_wrap, uv_for(mat.splat.y, in)).rgb;
+            wts = textureSample(t_splat, s_wrap, splat_at(uv_for(mat.splat.y, in) * mat.splat_uv.xy)).rgb;
         } else if (mode < 2.5) {
             // the vertex colour is stored / 255
             wts = clamp(in.color.rgb * 255.0 * mat.splat_const.w, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -2055,7 +2102,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         // not the Base layer's either)
         s.base_w = clamp(1.0 - dot(clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0)), 0.0, 1.0);
         let all = clamp(wts, vec3<f32>(0.0), vec3<f32>(1.0));
-        wts = all * vec3<f32>(mat.red.w, mat.green.w, mat.blue.w);
+        wts = all * min(vec3<f32>(mat.red.w, mat.green.w, mat.blue.w), vec3<f32>(1.0));
         // contrast: push towards the dominant layer (cheap height-blend stand-in)
         let c = max(mat.splat.w, 1.0);
         if (c > 1.0 && !vehicle) {
@@ -2077,17 +2124,24 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             s.n_ts = normalize(vec3<f32>(s.n_ts.xy * mat.surf.z, s.n_ts.z));
         }
         let base_n = s.n_ts;
-        var occ = vec3<f32>(1.0);
         var lr = vec3<f32>(1.0);
         var lg = vec3<f32>(1.0);
         var lb = vec3<f32>(1.0);
+        var la = vec3<f32>(1.0);
+        let op = u32(mat.base_tri.w + 0.5);
+        let glows = vec3<bool>(mat.layer_glow[0].w > 0.5, mat.layer_glow[1].w > 0.5, mat.layer_glow[2].w > 0.5);
+        s.room = vec3<f32>(0.0);
         var rgh = s.rough * wbase;
         // (a layer's roughness below 0: the times of its map, which rides in
         // whichever slot the material leaves free)
         var own_r = mat.layer_rough.xyz;
         var nts = s.n_ts * wbase;
         if (wts.x > 0.003) {
-            lr = layer_sample(t_red, mat.red_uv, in, ng, 1).rgb * mat.red.rgb;
+            let t = layer_sample(t_red, mat.red_uv, in, ng, 1);
+            lr = t.rgb * mat.red.rgb;
+            la.x = t.a * (mat.red.w - 1.0);
+            if (!LEAN && glows.x) { s.room += layer_light(mat.layer_glow[0], lr, layer_sample(t_red_m, mat.red_uv, in, ng, 1).rgb) * wts.x; }
+            if (!LEAN && (op & 1u) != 0u) { la.x = layer_sample(t_red_m, mat.red_uv, in, ng, 1).r * select(1.0, la.x, (op & 8u) != 0u); }
             if (own_r.x < 0.0 && !vehicle) {
                 own_r.x = layer_rgh(t_detail, -own_r.x, 1, mat.red_uv, in, ng);
             }
@@ -2096,7 +2150,11 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             occ.x = layer_occ(t_red_m, 1, mat.red_uv, in, ng);
         }
         if (wts.y > 0.003) {
-            lg = layer_sample(t_green, mat.green_uv, in, ng, 2).rgb * mat.green.rgb;
+            let t = layer_sample(t_green, mat.green_uv, in, ng, 2);
+            lg = t.rgb * mat.green.rgb;
+            la.y = t.a * (mat.green.w - 1.0);
+            if (!LEAN && glows.y) { s.room += layer_light(mat.layer_glow[1], lg, layer_sample(t_green_m, mat.green_uv, in, ng, 2).rgb) * wts.y; }
+            if (!LEAN && (op & 2u) != 0u) { la.y = layer_sample(t_green_m, mat.green_uv, in, ng, 2).r * select(1.0, la.y, (op & 16u) != 0u); }
             if (own_r.y < 0.0 && !vehicle) {
                 own_r.y = layer_rgh(t_metal, -own_r.y, 2, mat.green_uv, in, ng);
             }
@@ -2105,7 +2163,11 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             occ.y = layer_occ(t_green_m, 2, mat.green_uv, in, ng);
         }
         if (wts.z > 0.003) {
-            lb = layer_sample(t_blue, mat.blue_uv, in, ng, 3).rgb * mat.blue.rgb;
+            let t = layer_sample(t_blue, mat.blue_uv, in, ng, 3);
+            lb = t.rgb * mat.blue.rgb;
+            la.z = t.a * (mat.blue.w - 1.0);
+            if (!LEAN && glows.z) { s.room += layer_light(mat.layer_glow[2], lb, layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).rgb) * wts.z; }
+            if (!LEAN && (op & 4u) != 0u) { la.z = layer_sample(t_blue_m, mat.blue_uv, in, ng, 3).r * select(1.0, la.z, (op & 32u) != 0u); }
             if (own_r.z < 0.0 && !vehicle) {
                 own_r.z = layer_rgh(t_splat, -own_r.z, 3, mat.blue_uv, in, ng);
             }
@@ -2149,6 +2211,12 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         } else {
             alb = (s.albedo * wbase + lr * wts.x + lg * wts.y + lb * wts.z) / wsum;
         }
+        if (!LEAN && mat.room.w > 0.5) {
+            let c = room(in, ng);
+            let w = wbase / wsum;
+            alb += (c * mat.room_mix.y * w - alb) * mat.room_mix.x;
+            s.room += c * mat.room_mix.z * w * wsum;
+        }
         // ---- Detail (lift of 0x034e5ce0, end of the material block) ----
         // NOT a detail texture: the BASE map (the big baked colour, or the
         // kerb paint) re-tints whatever the layers made, scaled by
@@ -2157,7 +2225,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         //   out = saturate(layers * lerp(M * base, 1, base_weight))
         // This is what turns a brown grass tile green and a concrete grain
         // into blue/yellow kerbs.
-        if (mat.detail.x > 0.5 && !road && !vehicle) {
+        if (mat.detail.x > 0.5 && mat.detail2.z < 0.5 && !road && !vehicle) {
             let k = mat.detail.y * s.albedo;
             var mk = wbase / wsum;
             // Detail_UseDetailMasks: faded by the layers' masks instead
@@ -2171,6 +2239,14 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             }
             alb = clamp(alb * (k + (vec3<f32>(1.0) - k) * mk), vec3<f32>(0.0), vec3<f32>(top));
         }
+        // a blended material's alpha goes with the colours (lift 034e5ce0:
+        // Spa's pit wall panes are dirt, times a layer that is nothing but an
+        // alpha of 0.43). ⚠ The layers' own opacity maps are not read
+        if (!LEAN && mat.surf.w <= 0.0 && !vehicle && (mat.base.w < 0.5 || mat.base.w > 2.5)) {
+            let f = mix(vec3<f32>(1.0), la, wts);
+            s.alpha = select((s.alpha * wbase + dot(la, wts)) / wsum, s.alpha * f.x * f.y * f.z, multiply);
+        }
+        s.room = s.room / wsum;
         rgh = rgh / wsum;
         s.wrap = (mat.wrap.x * wbase + dot(mat.wrap.yzw, wts)) / wsum;
         s.micro = (mat.micro.x * wbase + dot(mat.micro.yzw, wts)) / wsum;
@@ -2191,21 +2267,31 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             rgh = rgh + mat.detail.z * (s.rough - rgh);
         }
         nts = normalize(nts);
-        if (mat.layer_ns.w > 0.5) {
-            // Detail: the base's normal once more, on what the layers made
-            if (mat.layer_dt.x != 0.0) {
-                let q = nts - base_n * layer_w.w;
-                let c = max(1.0 + q.z, 0.01);
-                let v = cross(vec3<f32>(0.0, 0.0, 1.0), q) / sqrt(2.0 * c);
-                let r = 2.0 * dot(v, base_n) * v + (0.5 * c - dot(v, v)) * base_n + sqrt(2.0 * c) * cross(v, base_n);
-                nts = normalize(mix(nts, r, mat.layer_dt.x));
-            }
-            // (the base's own share follows with its map, below)
-            layer_o = select(dot(occ, layer_w.xyz), occ.x * occ.y * occ.z, mat.layer_ao.w > 0.5);
+        // Detail_Normal (lift 03935340): the base's normal, turned as the
+        // layers turned the surface. The stones in Brands Hatch's cages are
+        // nothing else but this.
+        if (mat.detail2.x != 0.0 && mat.flags.x > 0.5 && !road && !vehicle) {
+            let t = nts - base_n * layer_w.w;
+            let k = sqrt(max(2.0 * (1.0 + t.z), 1e-4));
+            let q = vec3<f32>(-t.y, t.x, 0.0) / k;
+            let w = (1.0 + t.z) / k;
+            let r = q * (2.0 * dot(q, base_n)) + base_n * (w * w - dot(q, q)) + cross(q, base_n) * (2.0 * w);
+            nts = normalize(mix(nts, r, mat.detail2.x) + vec3<f32>(0.0, 0.0, 1e-4));
         }
         s.albedo = clamp(alb, vec3<f32>(0.0), vec3<f32>(top));
         s.rough = clamp(rgh, 0.045, 1.0);
         s.n_ts = nts;
+    }
+
+    if (!LEAN && mode < 0.5 && mat.room.w > 0.5) {
+        let c = room(in, ng);
+        s.albedo += (c * mat.room_mix.y - s.albedo) * mat.room_mix.x;
+        s.room = c * mat.room_mix.z;
+    }
+
+    if (mode < 0.5 && !ac1_toned()) {
+        s.albedo = min(s.albedo, vec3<f32>(1.0));
+        s.base_col = min(s.base_col, vec3<f32>(1.0));
     }
 
     // ---- metalness: the map replaces the constant, the layers by weight ----
@@ -2236,12 +2322,28 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         let own_uv = mat.ao.y > 2.5;
         let a = clamp(textureSample(t_ao, s_wrap, select(buv, uv_for(1.0, in), own_uv)).r, 0.0, 1.0);
         s.ao = select(clamp(a * mat.ao.x, 0.0, 1.0), clamp(1.0 + (a - 1.0) * mat.ao.x, 0.0, 1.0), mat.ao.y < 1.5 || own_uv);
+        if (mat.layer_ao.w > 0.5) {
+            s.ao = a * mat.ao.x;
+        }
+    } else if (mat.layer_ao.w > 0.5) {
+        s.ao = mat.ao.x;
     }
-    if (mode > 0.5 && mat.layer_ns.w > 0.5) {
-        let b = s.ao;
-        s.ao = select(b * layer_w.w + layer_o, b * layer_o, mat.layer_ao.w > 0.5);
-        if (mat.layer_dt.y > 0.0) {
-            s.ao = clamp(mix(mat.layer_dt.y * b, 1.0, layer_w.w) * s.ao, 0.0, 1.0);
+    // (the Uber family's, lift 03935340: map x strength, or that alone; each
+    // layer's by its weight, or all of them one after the other)
+    if (mat.layer_ao.w != 0.0) {
+        let own = s.ao;
+        if (mode > 0.5 && (mat.layer_ao.w > 1.5 || mat.layer_ao.w < -1.5)) {
+            let k = vec3<f32>(1.0) + (occ - vec3<f32>(1.0)) * layer_w.xyz;
+            s.ao = s.ao * k.x * k.y * k.z;
+        } else if (mode > 0.5) {
+            s.ao = own * layer_w.w + dot(occ, layer_w.xyz);
+        }
+        if (mode > 0.5 && mat.detail2.y >= 0.0) {
+            let d = mat.detail2.y * own;
+            s.ao = s.ao * (d + (1.0 - d) * layer_w.w);
+        }
+        if (mat.vao.x < 0.5) {
+            s.ao = clamp(s.ao, 0.0, 1.0);
         }
     }
     // ---- vertex AO (Vertex_AmbientOcclusionChannel / Intensity / Offset) ----
@@ -2249,6 +2351,14 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         s.ao = vertex_ao(in, s.ao);
     }
     return s;
+}
+
+/// One of the base's maps: by its UVs, or laid on by the world.
+fn base_sample(tex: texture_2d<f32>, in: VsOut, ng: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
+    if (!LEAN && mat.base_tri.x > 0.0) {
+        return triplanar3(tex, in.world, ng, mat.base_tri.xyz);
+    }
+    return flip_sample(tex, uv);
 }
 
 /// A flipbook's map at this moment (lift 038eb360): two frames of the sheet,
@@ -2283,7 +2393,8 @@ fn emission(in: VsOut, s: Surface, albedo: vec3<f32>) -> vec3<f32> {
     var e = mat.emissive.rgb;
     let t = s.glow_t.rgb;
     if ((bits & 2u) != 0u) {
-        e = s.base_col * select(1.0, t.r, (bits & 1u) != 0u);
+        // (its red masks the base colour; coloured under the Modulation flag)
+        e = s.base_col * select(1.0, t.r, (bits & 1u) != 0u) * select(vec3<f32>(1.0), mat.emissive.rgb, (bits & 5u) == 5u);
     } else if ((bits & 1u) != 0u) {
         e = t * select(vec3<f32>(1.0), mat.emissive.rgb, (bits & 4u) != 0u);
     }
@@ -2835,6 +2946,12 @@ fn traffic_lamp(in: VsOut) -> vec3<f32> {
 /// shaded once instead of once per blade layer.
 override NO_DISCARD: bool = false;
 
+/// Without what few materials have, for a shader costs by its widest place,
+/// used or not: rooms behind windows, bases laid by the world, the layers' own
+/// light and opacity. True for the cutouts (four of the game's have any of it)
+/// and the opaque pipelines without discards (track.rs `whole`).
+override LEAN: bool = false;
+
 fn shade(in: VsOut, front: bool) -> vec4<f32> {
     if (in.inst.y > 0.0 && lod_dither(in.clip.xy, in.inst.y)) {
         if (!NO_DISCARD) { discard; }
@@ -2989,6 +3106,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         } else if (cutout_drop(in.clip.xy, s.alpha)) {
             if (!NO_DISCARD) { discard; }
         }
+    } else if (s.alpha < 0.002 && (u32(mat.extra.w + 0.5) & 64u) != 0u) {
+        // the holes of a blended net: nothing to light
+        if (!NO_DISCARD) { discard; }
     }
     // tangent frame
     var n = ng;
@@ -3053,10 +3173,11 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let voh = loh;
         let fd90 = 0.5 * r + 2.0 * r * loh * loh;
         // (the Uber family and the roads: Lambert, track.rs bit 10)
+        let lambert = (u32(mat.extra.w + 0.5) & 1024u) != 0u;
         let fd = select((1.0 / PI - 0.1075086 * r)
                             * (1.0 + (fd90 - 1.0) * pow(1.0 - nol, 5.0))
                             * (1.0 + (fd90 - 1.0) * pow(1.0 - nov, 5.0)),
-                        1.0 / PI, (u32(mat.extra.w + 0.5) & 1024u) != 0u);
+                        1.0 / PI, lambert);
         let a2 = r * r * r * r;
         let dd = noh * noh * (a2 - 1.0) + 1.0;
         let d_ggx = a2 / max(PI * dd * dd, 1e-7);
@@ -3106,7 +3227,13 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let game_l = frame.misc.x < 0.0;
         var irr: vec3<f32>;
         if (game_l) {
-            irr = iv_irradiance_game(in.world, ng, n, 2.2);
+            // (irradianceDetailBoost, irradianceDetailBoostCrowd)
+            // (far trees and nets do not ask the volumes)
+            if (mat.splat_uv.w > 1.5) {
+                irr = amb_fallback(n);
+            } else {
+                irr = iv_irradiance_game(in.world, ng, n, select(2.2, 1.2, mat.splat_uv.w > 0.5));
+            }
         } else {
             irr = iv_irradiance(in.world, n);
         }
@@ -3128,8 +3255,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         var amb = select(irr * frame.misc.x * 1.8, irr * -frame.misc.x, game_l);
         // in a garage or tunnel its probe takes over
         var bx = BoxLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
-        let amb_out = amb;
-        if (game_l) {
+        if (game_l && ((u32(mat.dmask.w + 0.5) >> 21u) & 1u) == 1u) {
             bx = box_probe(in.world, n, reflect(-v, n), r);
             amb = mix(amb, bx.diffuse, bx.w);
         }
@@ -3140,7 +3266,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let ka = 2.0404 * s.albedo - 0.3324;
         let kb = -4.7951 * s.albedo + 0.6417;
         let kc = 2.7552 * s.albedo + 0.6903;
-        let mb = select(max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao), vec3<f32>(s.ao), game_l && !AC1_TRACK);
+        // (the tracks' shaders have none: mat.dmask.w bit 22)
+        let mb = select(max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao), vec3<f32>(s.ao),
+                        game_l && ((u32(mat.dmask.w + 0.5) >> 22u) & 1u) == 1u);
         // shadowed ground loses a little of its sky too (IblDiffuseShadowFloor)
         // the game's frameData: envIblDiffuseShadowFloor 1, Specular 0.75
         let diff_shadow = select(mix(0.9, 1.0, shadow), 1.0, game_l);
@@ -3164,32 +3292,39 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         if (game_l) {
             // the game samples its sky cube, blurred by the roughness: the
             // sky's own harmonics toward the reflection are its blurriest
-            // level, right at any hour and weather. How much of the sky the
-            // point sees (the game's local probes): its irradiance against
-            // the open sky's; then GlobalIllumination_SpecularOcclusion,
-            // which fades the reflection where the diffuse is near black.
+            // level, right at any hour and weather. The volumes do not dim it
+            // (038cea10), only GlobalIllumination_SpecularOcclusion, where the
+            // diffuse is near black.
             sky_avg = amb_fallback(rd);
-            sky_occ = clamp(2.0 * dot(amb_out, LUM709) / max(dot(amb_fallback(n), LUM709) * -frame.misc.x, 1e-5), 0.1, 1.0);
             let lit = clamp(dot(full * amb, LUM709) * s.ao * 64.0, 0.0, 1.0);
-            sky_occ = sky_occ * (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
+            sky_occ = (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
         }
-        // DynamicTrack reads its reflection sharper than its roughness says
-        // (frameData trackRoughnessMultiplier 0.55, lift 036c4720)
-        let re = r * select(1.0, 0.55, mat.splat.x > 8.5);
-        let rk = clamp(re * 1.2, 0.0, 1.0);
+        // DynamicTrack reads its reflection sharper than its roughness says,
+        // blurrier when wet (frameData trackRoughnessMultiplier 0.55 dry, 1.2
+        // in the rain, 1.85 at DAMP; lift 036c4720)
+        var re = r * select(1.0, frame.wx[3].w, mat.splat.x > 8.5);
+        if (wa.x > 0.0 && frame.wx[1].y > 0.5) {
+            // An AC1 road in the wet mirrors as blurred as the game's own (its
+            // DynamicTrack, 0.3 wet, is 0.5 rough and 1.2 times blurrier; its
+            // puddles 0.45): evoview's film is smoother, and the clouds stood
+            // on it like in a mirror
+            re = max(re * max(frame.wx[3].w, 1.0), 0.45 * wa.x);
+        }
+        // The game's sky cube is black below the horizon, so a blurred
+        // reflection near it is half dark: how much of the blur lies above,
+        // and how far it has gone to the harmonics, fitted to GGX over a cube
+        // out of the game (to 7 %; without it a wet road was 40 % too bright)
+        let cube = game_l && frame.wx[1].y > 0.5;
+        let rk = select(clamp(re * 1.2, 0.0, 1.0), clamp(re * 1.35 - 0.2, 0.0, 1.0), cube);
         var env_c = sky_avg;
         if (rk < 0.98) {
+            let above = select(1.0, clamp(0.5 + rr.y / (4.0 * re * re + 1e-4), 0.0, 1.0), cube);
             var sky_d = sky_radiance(rd);
-            let no_cl = smoothstep(0.1, 0.35, re) * (1.0 - frame.atm2.w);
-            if (frame.atm.w > 0.5 && no_cl < 1.0) {
-                // glass, wet and polished surfaces mirror the cloud deck too
-                let cl = textureSampleLevel(t_pano_cloud, s_cloud, pano_uv(rd, f32(textureDimensions(t_pano_cloud).y)), 0.0);
-                // (sharp here: a cloud is a few degrees wide, gone in the
-                // reflection of anything rougher than polished - a closed deck
-                // is not)
-                sky_d = mix(sky_d * cl.a + cl.rgb, sky_d, no_cl);
+            if (frame.wx[1].y > 0.5) {
+                // (the lobe is some 2 r^2 wide, a texel 1/300 to 1/500)
+                sky_d = clouded(sky_d, rd, 0.8, max(log2(700.0 * re * re), 0.0));
             }
-            env_c = mix(sky_d, sky_avg, rk);
+            env_c = mix(sky_d * above, sky_avg, rk);
         }
         // ⚠ Metal seen from above mirrors the ground, which is not in the sky:
         // about what the sun and sky there make of a grey one (0.18). The
@@ -3217,8 +3352,8 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
                 color += s.albedo * ni * frame.lamps.w * mb;
             }
         }
-        color += lamp_light(in.world, n, v, s.albedo, f0, r);
-        color += beam_light(in.world, n, s.albedo);
+        color += local_light(in.world, n, v, s.albedo, f0, r,
+                             vec4<f32>(wrap, 1.0 / max(sqrt(1.0 - s.ao), 0.001), s.micro, select(r, 0.0, lambert)));
         // (w: an AC1 texture that glows, 1 at night only, 2 always, + 2 masked; x 4 puts
         // its unit at what the sun makes of the texel by day, at night less:
         // lit windows, not white walls)
@@ -3228,6 +3363,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         } else if (mat.emissive.w < -0.5) {
             glow *= s.base_w;
         }
+        glow += s.room;
         if (mat.emissive.w > 0.5) {
             let day = abs(mat.emissive.w - 2.0) < 0.5 || mat.emissive.w > 3.5;
             glow *= s.base_col * select(1.2 * frame.sky[2].w, mix(4.0, 1.2, frame.sky[2].w), day);
@@ -3318,6 +3454,12 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
     return o;
 }
 
+/// Nothing see-through in front yet (TrackRender::clear).
+@fragment
+fn fs_clear() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0);
+}
+
 // ------------------------------------------------------------- clouds ----
 //
 // A raymarched cloud deck in the game's own noise (content/weather/
@@ -3331,6 +3473,18 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
 
 /// cloud_shadow from the map where it covers `w`, else marched here.
 fn cloud_shadow_at(w: vec3<f32>) -> f32 {
+    // the game's: by where the ray to the sun is 10 km up (clouds_common.wgsl)
+    if (frame.clouds5.x > 1.5) {
+        if (frame.clouds5.w <= 0.0) {
+            return 1.0;
+        }
+        let q = w.xz + frame.atm.xz * ((10000.0 - w.y) / max(frame.atm.y, 0.001));
+        let uv = (q - frame.clouds5.yz) * frame.clouds5.w + 0.5;
+        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+            return 1.0;
+        }
+        return mix(1.0, textureSampleLevel(t_cmap, s_clamp, uv, 0.0).r, min(frame.clouds4.w / 0.85, 1.0));
+    }
     if (frame.cmap.w > 0.5) {
         let uv = (w.xz - frame.cmap.xy) / frame.cmap.z;
         if (all(uv > vec2<f32>(0.002)) && all(uv < vec2<f32>(0.998))) {
@@ -3539,9 +3693,36 @@ fn cirrus(d: vec3<f32>, g: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(col, alpha);
 }
 
+/// The sky as the game draws it (042c87b0): the air, the sun's disc, the
+/// clouds in front, the air near the ground before them all, dark below.
+fn game_sky(d: vec3<f32>) -> vec3<f32> {
+    let s = textureSampleLevel(t_pano_sky, s_cloud, pano_uv(d, f32(textureDimensions(t_pano_sky).y)), 0.0);
+    // half its strength a quarter of a degree out
+    let disc = pow(clamp((dot(d, frame.atm.xyz) - 0.999) * 1000.0, 0.0, 1.0), 60.0);
+    let k = frame.wx[4].z;
+    var c = s.rgb * k + vec3<f32>(0.3, 0.65, 1.0) * frame.wx[4].x + frame.wx[2].rgb * (disc * frame.wx[1].z);
+    if (d.y > 0.0) {
+        let uv = cloud_uv(d);
+        let cl = textureSampleLevel(t_clouds, s_clamp, uv, 0.0) * k;
+        if (frame.wx[4].y > 0.0) {
+            // (t_weather holds the stars: clouds.rs)
+            c += textureSampleLevel(t_weather, s_clamp, uv, 0.0).rgb * air_through(d) * (frame.wx[4].y * (1.0 - clamp(cl.a * 10.0, 0.0, 1.0)));
+        }
+        c = mix(c, cl.rgb * frame.atm2.y + 0.15 * k * s.a * s.rgb, cl.a);
+    }
+    if (frame.wx[1].w > 0.5) {
+        let f = game_fog(frame.eye.xyz, d, SKY_FAR, frame.wx[1].w, true);
+        c = c * f.a + f.rgb;
+    }
+    return c * (1.0 - clamp(-d.y * 5.0, 0.0, 1.0));
+}
+
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let d = view_ray(in.ndc);
+    if (frame.wx[1].y > 0.5) {
+        return vec4<f32>(tonemap(game_sky(d) * frame.sun_color.w), 1.0);
+    }
     var c = sky_radiance(d);
     // the sun disc, 0.53 degrees, with a little limb darkening
     let mu = dot(d, frame.sun.xyz);
@@ -3552,7 +3733,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     // a level softer than the footprint: wisps, not texel detail
     let ci = cirrus(d, vec4<f32>(dpdx(cuv), dpdy(cuv)) * 2.0);
     c = mix(c, ci.rgb, ci.a);
-    let cl = clouds_at(d, in.clip.xy);
+    let cl = clouds(d, in.clip.xy, 0);
     c = c * cl.a + cl.rgb;
     return vec4<f32>(tonemap(c * frame.sun_color.w), 1.0);
 }

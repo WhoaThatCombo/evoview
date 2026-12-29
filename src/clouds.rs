@@ -18,15 +18,26 @@ use crate::asset::Car;
 pub struct CloudGpu {
     pub noise: wgpu::TextureView,
     pub cirrus: wgpu::TextureView,
+    /// the old sky's weather map; the game's sky keeps its stars here
     pub weather: wgpu::TextureView,
     pub samp: wgpu::Sampler,
     pub has_noise: bool,
     pub has_cirrus: bool,
     pub has_weather: bool,
     pub ground: f32,
+    /// the game's own cloud pass (skyclouds.rs); None: the studio, and
+    /// EVOVIEW_SKY_MODEL=old, whose deck is marched per pixel
+    pub game: Option<std::sync::Arc<crate::skyclouds::SkyClouds>>,
     /// the track pipeline draws the scenery, so everything the car shader
     /// draws outdoors is a car (shader.wgsl car_outdoor)
     pub cars_only: bool,
+}
+
+/// EVOVIEW_SKY_MODEL=old: the sky evoview had before it knew any of the
+/// game's: a gradient, clouds marched per pixel, a closed deck in the rain.
+pub fn old_sky() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| crate::envc::var("EVOVIEW_SKY_MODEL").is_ok_and(|v| v == "old"))
 }
 
 static SIM_T: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -80,6 +91,7 @@ impl CloudGpu {
         let up = |i: Option<usize>| i.and_then(|i| crate::material::upload(device, queue, car, i, false));
         let cirrus = up(env.and_then(|e| e.cirrus_tex));
         let weather = up(env.and_then(|e| e.weather_tex));
+        let stars = env.and_then(|e| e.stars_tex).and_then(|i| crate::material::upload(device, queue, car, i, true));
         let (has_cirrus, has_weather) = (cirrus.is_some(), weather.is_some());
         let samp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("cloud noise"),
@@ -93,10 +105,14 @@ impl CloudGpu {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let game = (env.is_some() && !old_sky())
+            .then(|| std::sync::Arc::new(crate::skyclouds::SkyClouds::new(device, queue, cirrus.as_ref(), env.map_or(0.0, |e| e.cloud_lift))));
+        let (game, gpu) = (game.is_some(), game);
         CloudGpu {
+            game: gpu,
             noise,
             cirrus: cirrus.unwrap_or_else(|| crate::material::solid(device, queue, [0, 0, 0, 255])),
-            weather: weather.unwrap_or_else(|| crate::material::solid(device, queue, [209, 0, 0, 255])),
+            weather: weather.or(stars).unwrap_or_else(|| crate::material::solid(device, queue, [if game { 0 } else { 209 }, 0, 0, 255])),
             samp,
             has_noise,
             has_cirrus,
@@ -106,12 +122,18 @@ impl CloudGpu {
         }
     }
 
+    /// What the car shader reads the clouds' shadow from (clouds_common.wgsl).
+    pub fn shade_map(&self) -> &wgpu::TextureView {
+        self.game.as_ref().map_or(&self.weather, |g| &g.shadow)
+    }
+
     /// The shader block (track Frame.clouds.., render::Uniforms.clouds):
     /// 0 base above ground, thickness, coverage, density
     /// 1 noise scale, erosion detail scale, erosion width, hardness
     /// 2 time, wind x, wind z, noise present
     /// 3 cirrus amount, cirrus height, cirrus present, ground-shadow strength
-    /// 4 weather map present, map length (m), map width (m), map angle (rad)
+    /// 4 weather map present, map length (m), map width (m), map angle (rad);
+    ///   with the game's clouds SkyClouds::shadow_row instead
     /// 5 ground height (world y the deck is measured from), 1 = car materials
     ///   take the outdoor car path, -, -
     pub fn block(&self) -> [[f32; 4]; 6] {
@@ -125,9 +147,9 @@ impl CloudGpu {
             [time(), 6.0, 2.0, if self.has_noise { 1.0 } else { 0.0 }],
             [crate::envc::f32_or("EVOVIEW_CIRRUS", 0.55), 8000.0, if self.has_cirrus { 1.0 } else { 0.0 },
              crate::envc::f32_or("EVOVIEW_CLOUD_SHADOW", 0.85)],
-            [if self.has_weather && crate::envc::f32_or("EVOVIEW_WEATHER_MAP", 1.0) > 0.5 { 1.0 } else { 0.0 },
+            if let Some(g) = &self.game { g.shadow_row() } else { [if self.has_weather && crate::envc::f32_or("EVOVIEW_WEATHER_MAP", 1.0) > 0.5 { 1.0 } else { 0.0 },
              // w: the multi-scatter octaves' extinction step (EVOVIEW_CLOUD_MS)
-             200_000.0, 30_000.0, crate::envc::f32_or("EVOVIEW_CLOUD_MS", 0.3)],
+             200_000.0, 30_000.0, crate::envc::f32_or("EVOVIEW_CLOUD_MS", 0.3)] },
             [self.ground, if self.cars_only && crate::envc::var_os("EVOVIEW_OLD_CAR_OUTDOOR").is_none() { 1.0 } else { 0.0 },
              0.0, 0.0],
         ]
@@ -146,7 +168,7 @@ pub fn common_wgsl(rows: [&str; 5], ground: &str, sun: &str) -> String {
 
 /// track.wgsl + the shared cloud functions.
 pub fn track_source(track: &str) -> String {
-    format!("{track}\n{}\n{}", crate::render::shading_wgsl(), common_wgsl(
+    format!("{track}\n{}\n{}\n{}", crate::skyfog::wgsl("frame.wx", 5), crate::render::shading_wgsl(), common_wgsl(
         ["frame.clouds", "frame.clouds2", "frame.clouds3", "frame.clouds4", "frame.clouds5"],
         "frame.haze.z", "frame.sun.xyz"))
 }

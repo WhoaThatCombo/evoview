@@ -1590,13 +1590,25 @@ fn read_material(d: &[u8], file: &str) -> Option<Mat> {
         file: file.to_string(),
         shader: None,
         slots: HashMap::new(),
-        params: HashMap::new(),
+        params: [("__blend".to_string(), 0.0)].into(),
         colors: HashMap::new(),
         base: None,
         ov_vars: None,
         ov_res: None,
     };
     fields(&d, 0, d.len(), |f, v| {
+        // f2 MaterialBlendMode, how the engine draws it: 0 opaque, 1 alpha to
+        // coverage, 2 alpha blend, 3 rgb blend, 4 alpha test, 5 OIT. (The
+        // variable `blendMode` is the shader's: 1 blended, 2 cut out, ..)
+        if let (2, crate::proto::Val::Varint(n)) = (f, &v) {
+            m.params.insert("__blend".into(), *n as f32);
+            return;
+        }
+        // f30 disableIrradianceVolumes: under the open sky wherever it stands
+        if let (30, crate::proto::Val::Varint(n)) = (f, &v) {
+            m.params.insert("__open_sky".into(), (*n != 0) as u8 as f32);
+            return;
+        }
         // top-level f9 / f10: alphaToCoverageOpacityScale / Cutoff - the
         // engine's cutout, copied into Code_opacityScale / Code_cutoff
         // (SPEC_small §1). No car material has an `a2cCutoff` variable.
@@ -1776,6 +1788,26 @@ fn resolve_material(vfs: &mut Vfs, m: Mat, depth: u32) -> Mat {
         }
     }
     out.base = None;
+    out
+}
+
+/// The materials the meshes name that are not among `have` (norm_mat_path):
+/// the props' and the shared sets'. ⚠ By the whole path: Brands Hatch has a
+/// `box-fence` of its own, and the cages of the stone walls were its chain
+/// link. A name alone, or a path that is not there, is the track's own.
+fn foreign_materials<'a>(vfs: &Vfs, meshes: impl Iterator<Item = &'a MeshEntry>, have: &[String]) -> Vec<String> {
+    let paths: std::collections::HashSet<&str> = have.iter().map(|h| h.as_str()).collect();
+    let names: std::collections::HashSet<String> = have.iter().map(|h| base_of(h)).collect();
+    let refs: std::collections::BTreeSet<String> = meshes.flat_map(|m| m.batches.iter())
+        .map(|b| norm_mat_path(&b.material)).filter(|r| !r.is_empty() && !paths.contains(r.as_str())).collect();
+    let mut out: Vec<String> = Vec::new();
+    for r in refs {
+        let Some(key) = vfs.find(&r, None) else { continue };
+        let full = norm_mat_path(&key);
+        if (full == r || !names.contains(&base_of(&r))) && !paths.contains(full.as_str()) && !out.contains(&key) {
+            out.push(key);
+        }
+    }
     out
 }
 
@@ -3054,7 +3086,7 @@ fn material_texture_keys(vfs: &mut Vfs, paths: &[String]) -> Vec<String> {
                     let beside = |s: &str| m.slots.get(s).is_some_and(|r| !nothing(r));
                     if drawn_slot(slot, track) && !switched_off(&m.params, slot) && !passed_over(slot, track, m.shader.as_deref(), beside) {
                         vfs.drawn.insert(found.clone());
-                    } else if track && slot.ends_with("_RoughnessMap") {
+                    } else if track && (slot.ends_with("_RoughnessMap") || slot.ends_with("_AmbientOcclusionMap") && !switched_off(&m.params, slot)) {
                         vfs.meant.insert(found.clone());
                     }
                 }
@@ -3096,6 +3128,10 @@ fn passed_over(slot: &str, track: bool, shader: Option<&str>, beside: impl Fn(&s
     if shader.is_some_and(|s| s.eq_ignore_ascii_case("particle")) {
         return false;
     }
+    // (signals.rs plain)
+    if shader.is_some_and(|s| s.eq_ignore_ascii_case("semaphore")) {
+        return slot.contains('_');
+    }
     match slot {
         "txDiffuse" => beside("Base_BaseColorMap") || beside("BaseColorMap"),
         "txNormal" => beside("Base_NormalMap") || beside("NormalMap"),
@@ -3114,13 +3150,13 @@ const DRAWN_SLOTS: &[&str] = &[
     "AlbedoMap", "AmbientOcclusionMap", "BaseColorMap", "Base_AmbientOcclusionMap", "Base_BaseColorMap",
     "Base_BaseMap", "Base_ClearCoatMap", "Base_ClearCoatNormalMap", "Base_EmissiveMap", "Base_MetalnessMap",
     "Base_NormalMap", "Base_OpacityMap", "Base_RoughnessMap", "Blue_BaseColorMap", "Blue_ClearCoatNormalMap",
-    "Blue_DetailMaskMap", "Blue_NormalMap", "Blue_RoughnessMap", "DetailMap", "Detail_Map",
+    "Blue_DetailMaskMap", "Blue_EmissiveMap", "Blue_NormalMap", "Blue_OpacityMap", "Blue_RoughnessMap", "DetailMap", "Detail_Map",
     "Detail_NormalMap", "DiffuseMap", "Dirt_Map", "EmissiveMap", "FunctionMask1", "FunctionMask2",
     "GlobalAo_AmbientOcclusionMap", "Green_AmbientOcclusionMap", "Green_BaseColorMap",
-    "Green_ClearCoatNormalMap", "Green_DetailMaskMap", "Green_NormalMap", "Green_RoughnessMap",
-    "Imperfections_Map", "LedMask", "MetalnessMap", "NormalMap", "OpacityMap", "PigmentMaskMap",
+    "Green_ClearCoatNormalMap", "Green_DetailMaskMap", "Green_EmissiveMap", "Green_NormalMap", "Green_OpacityMap", "Green_RoughnessMap",
+    "Imperfections_Map", "InteriorMapping_Texture", "LedMask", "MetalnessMap", "NormalMap", "OpacityMap", "PigmentMaskMap",
     "Red_AmbientOcclusionMap", "Red_BaseColorMap", "Red_ClearCoatNormalMap", "Red_DetailMaskMap",
-    "Red_NormalMap", "Red_RoughnessMap", "RoughnessMap", "SpatMap", "SplatMap", "SubsurfaceColorMap",
+    "Red_EmissiveMap", "Red_NormalMap", "Red_OpacityMap", "Red_RoughnessMap", "RoughnessMap", "SpatMap", "SplatMap", "SubsurfaceColorMap",
     "Variation_Map", "ksDiffuse", "txAO", "txDetail", "txDiffuse", "txNormal", "txOpacity", "txRoughness",
 ];
 
@@ -3251,22 +3287,27 @@ pub fn load_track_from_package_opts(
     load_track_opts(&mut vfs, world.unwrap_or(is_eifel_world_folder(folder)))
 }
 
-/// The weather's two maps, into a track's textures: the weather map
-/// (clouds_settings/setting_1 weatherMapPath: cloud cover and rain, laid over
-/// the world by clouds.rs) and the cirrus layer, drawn by the track sky as a
-/// high deck over the volumetric clouds.
-fn sky_textures(read: [Option<Tex>; 2], env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
-    for (t, name) in read.into_iter().zip(["weather_map6", "cirrus_layer"]) {
+/// The sky's maps, into a track's textures: the cirrus layer, the stars, and
+/// for the old sky alone (EVOVIEW_SKY_MODEL=old) the weather map its clouds
+/// are laid out by.
+fn sky_textures(read: [Option<Tex>; 3], env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
+    for (t, name) in read.into_iter().zip(["weather_map6", "cirrus_layer", "stars_skydome"]) {
         let Some(t) = t else { continue };
         let data = add(t.data);
         textures.push(TextureEntry { name: name.into(), format: t.format, width: t.width, height: t.height, levels: t.levels, srgb: t.srgb, data });
-        let slot = if name == "cirrus_layer" { &mut env.cirrus_tex } else { &mut env.weather_tex };
+        let slot = match name {
+            "cirrus_layer" => &mut env.cirrus_tex,
+            "stars_skydome" => &mut env.stars_tex,
+            _ => &mut env.weather_tex,
+        };
         *slot = Some(textures.len() - 1);
     }
 }
 
-fn read_sky(vfs: &Vfs) -> [Option<Tex>; 2] {
-    ["content/weather/weather_map6.texture", "content/weather/clouds/cirrus_layer.texture"].map(|p| vfs.full_texture(p).map(|t| t.1))
+fn read_sky(vfs: &Vfs) -> [Option<Tex>; 3] {
+    let old = crate::clouds::old_sky();
+    [(old, "content/weather/weather_map6.texture"), (true, "content/weather/clouds/cirrus_layer.texture"),
+     (!old, "content/tracks/common_assets/textures/sky/stars_skydome.texture")].map(|(on, p)| vfs.full_texture(p).filter(|_| on).map(|t| t.1))
 }
 
 /// The game's clouds for a track that is not the game's (AC1, a map from
@@ -3274,7 +3315,7 @@ fn read_sky(vfs: &Vfs) -> [Option<Tex>; 2] {
 /// They need nothing of the track, so a thread reads them beside it.
 pub struct BorrowedSky {
     noise: Option<Vec<u8>>,
-    maps: [Option<Tex>; 2],
+    maps: [Option<Tex>; 3],
 }
 
 impl BorrowedSky {
@@ -3350,6 +3391,14 @@ struct SceneInst {
     pos: [f32; 3],
     euler: [f32; 3],
     scale: [f32; 3],
+    /// the instance set it is one of (signals.rs numbers them), 0 = none
+    set: u32,
+}
+
+/// A number for an instance set of its own.
+fn next_set() -> u32 {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn f3_at(buf: &[u8], i: usize) -> [f32; 3] {
@@ -3476,6 +3525,15 @@ struct SetFile {
     /// MeshData lodOut, ditheredLodOut
     out: (f32, f32),
     force_shadow: bool,
+    /// MeshData type 3, MeshType_Crowd
+    crowd: bool,
+}
+
+/// Whether a mesh file is one of the crowd (its field 14).
+fn is_crowd(d: &[u8]) -> bool {
+    let mut t = 0;
+    fields(d, 0, d.len(), |f, v| if let (14, crate::proto::Val::Varint(n)) = (f, v) { t = n });
+    t == 3
 }
 
 /// A mesh file's first LOD, for the collision: where the drawn mesh's
@@ -3767,7 +3825,7 @@ fn build_collision(blob: &crate::asset::Blob, geo: &HashMap<String, Geo>, collid
 
 /// A scene node's transform as a matrix (inst_matrix's convention).
 pub fn trs(pos: [f32; 3], euler: [f32; 3], scale: [f32; 3]) -> glam::Mat4 {
-    glam::Mat4::from_cols_array(&inst_matrix(&SceneInst { path: "".into(), pos, euler, scale }))
+    glam::Mat4::from_cols_array(&inst_matrix(&SceneInst { path: "".into(), pos, euler, scale, set: 0 }))
 }
 
 /// `m` back as (pos, euler, scale) for inst_matrix: column lengths are the
@@ -3821,6 +3879,14 @@ fn inst_matrix(inst: &SceneInst) -> [f32; 16] {
         r[0][2] * s[2], r[1][2] * s[2], r[2][2] * s[2], 0.0,
         inst.pos[0], inst.pos[1], inst.pos[2], 1.0,
     ]
+}
+
+/// The middle of a mesh file's box.
+pub(crate) fn mesh_centre(d: &[u8]) -> Option<glam::Vec3> {
+    let l = read_mesh(d)?;
+    let ps: &[f32] = bytemuck::cast_slice(&l.positions);
+    let (lo, hi) = ps.chunks_exact(3).map(glam::Vec3::from_slice).fold((glam::Vec3::MAX, glam::Vec3::MIN), |(a, b), v| (a.min(v), b.max(v)));
+    (lo.x <= hi.x).then(|| (lo + hi) * 0.5)
 }
 
 fn mesh_span(pos: &[u8]) -> f32 {
@@ -3934,7 +4000,6 @@ fn skip_logic_scene(path: &str) -> bool {
         || l.contains("tv_camera")
         || l.contains("/fmod_")
         || l.contains("\\fmod_")
-        || l.contains("/dlp_")
         || l.contains("physics_20")
         || l.contains("drs_zone")
         // Driving Academy events (academy_event_NN, common atob_ / ta_ start
@@ -3971,10 +4036,6 @@ fn is_world_container(path: &str) -> bool {
         || n.contains("park_new_exit_open")
         || n.contains("cruise")
         || n.contains("tourist")
-}
-
-fn skip_freeroam_container(path: &str) -> bool {
-    is_world_container(path)
 }
 
 fn layout_key(path: &str) -> Option<String> {
@@ -4056,6 +4117,9 @@ fn layout_table_containers(vfs: &mut Vfs, layout: &str) -> Vec<String> {
         }
     }
     let mut out: Vec<String> = Vec::new();
+    // the Hotlap mode's set, and the Hotstint mode's
+    let mut laps: [Vec<String>; 2] = Default::default();
+    let ours = |name: &str, paths: &[String]| squash(name) == want && paths.iter().any(|p| p.starts_with(&root));
     fields(&d, 0, d.len(), |f, v| {
         let (2, Val::Bytes(a, b)) = (f, v) else { return };
         fields(&d, a, b, |f, v| {
@@ -4072,17 +4136,24 @@ fn layout_table_containers(vfs: &mut Vfs, layout: &str) -> Vec<String> {
                     _ => {}
                 });
                 // plus the hotlap mode's set (what a lone car drives): its
-                // gates and parks closed, the hotlap spawn
-                let base = base || mode.contains("hotstint");
+                // gates and parks closed, the hotlap spawn. (⚠ Not the hot
+                // stint's but where there is no other: the game's practice on
+                // the Nordschleife has the race's scenery, as Hotlap does)
+                if ours(&name, &paths) && !base && (mode.contains("hotlap") || mode.contains("hotstint")) {
+                    laps[mode.contains("hotstint") as usize].extend(paths);
+                    return;
+                }
                 if crate::envc::var_os("EVOVIEW_CONTAINER_LOG").is_some() && paths.iter().any(|p| p.starts_with(&root)) {
                     println!("track_containers.table: layout {name:?} mode {mode:?} base {base}: {} path(s)", paths.len());
                 }
-                if base && squash(&name) == want && paths.iter().any(|p| p.starts_with(&root)) {
+                if base && ours(&name, &paths) {
                     out.extend(paths);
                 }
             });
         });
     });
+    let [lap, stint] = laps;
+    out.extend(if lap.is_empty() { stint } else { lap });
     out.sort();
     out.dedup();
     out
@@ -4147,6 +4218,9 @@ struct SceneGraph {
     containers: Vec<(String, bool)>,
     terrains: Vec<String>,
     physics_skip: usize,
+    /// (mesh, clip) of the flag marshals; the meshes of the pit exit lights
+    idle: Vec<(String, String)>,
+    pit_exit: Vec<String>,
 }
 
 /// SceneData.scene_actors (field 2) → SceneActorData.actor (50) →
@@ -4166,6 +4240,8 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
         containers: Vec::new(),
         terrains: Vec::new(),
         physics_skip: 0,
+        idle: Vec::new(),
+        pit_exit: Vec::new(),
     };
     fields(d, 0, d.len(), |f, v| {
         if f != 2 {
@@ -4243,6 +4319,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             pos: xf.0,
                             euler: xf.1,
                             scale: xf.2,
+                            set: 0,
                         }, surface, physics_only));
                     }
                     if physics_only {
@@ -4255,6 +4332,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             pos: xf.0,
                             euler: xf.1,
                             scale: xf.2,
+                            set: 0,
                         });
                     }
                 }
@@ -4314,6 +4392,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                                     pos: f3_at(&d[ps..pe], i),
                                     euler: rot_b.filter(|r| r.1 > r.0).map(|r| f3_at(&d[r.0..r.1], i)).unwrap_or([0.0; 3]),
                                     scale: if sc == [0.0; 3] { [1.0; 3] } else { sc },
+                                    set: 0,
                                 }, node), physics_only));
                             }
                         }
@@ -4336,6 +4415,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                                  tr.x, tr.y, tr.z, s.x, s.y, s.z, r, parent.w_axis.x, parent.w_axis.y, parent.w_axis.z, first[0], first[1], first[2]);
                     }
                     let path: std::sync::Arc<str> = path.replace('\\', "/").into();
+                    let set = next_set();
                     for i in 0..n {
                         let mut inst = SceneInst {
                             path: path.clone(),
@@ -4350,6 +4430,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             } else {
                                 [1.0; 3]
                             },
+                            set,
                         };
                         if inst.scale[0] == 0.0 && inst.scale[1] == 0.0 && inst.scale[2] == 0.0 {
                             inst.scale = [1.0; 3];
@@ -4362,6 +4443,30 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             }
                         }
                         g.instances.push(place(inst, node));
+                    }
+                }
+                // MarshalData: a post of the race control (signals.rs) - its
+                // mesh, and the clip a marshal with a flag stands idle in
+                137 => {
+                    let (mut path, mut idle, mut pit) = (String::new(), String::new(), false);
+                    fields(d, hs, he, |mf, mv| match (mf, mv) {
+                        (5, Val::Bytes(a, b)) => path = text(d, (a, b)).replace('\\', "/"),
+                        (10, Val::Bytes(a, b)) => fields(d, a, b, |f, v| if let (3, Val::Bytes(a, b)) = (f, v) {
+                            fields(d, a, b, |f, v| if let (1, Val::Bytes(a, b)) = (f, v) {
+                                fields(d, a, b, |f, v| if let (1, Val::Bytes(a, b)) = (f, v) { idle = text(d, (a, b)); });
+                            });
+                        }),
+                        (12, _) => pit = true,
+                        _ => {}
+                    });
+                    if path.to_lowercase().ends_with(".mesh") {
+                        if !idle.is_empty() {
+                            g.idle.push((path.to_lowercase(), idle));
+                        }
+                        if pit {
+                            g.pit_exit.push(path.to_lowercase());
+                        }
+                        g.instances.push(SceneInst { path: path.into(), pos: xf.0, euler: xf.1, scale: xf.2, set: next_set() });
                     }
                 }
                 121 => {
@@ -4528,10 +4633,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut insts: Vec<SceneInst> = Vec::new();
     let mut terrain_paths: Vec<String> = Vec::new();
     let mut physics_skip = 0usize;
+    let mut idle: HashMap<String, String> = HashMap::new();
+    let mut pit_exit: std::collections::HashSet<String> = Default::default();
     let mut chosen_layout: Option<String> = None;
     let mut layout_set: Vec<String> = Vec::new();
-    // the track's layout names (layout_<x>.scene containers)
-    let mut layout_names: Vec<String> = Vec::new();
     let mut scene_defs: Option<(String, Vec<crate::track::SurfaceDef>)> = None;
     let mut terrain_surfs: Vec<(String, crate::track::SurfaceDef)> = Vec::new();
     while let Some((s, place_xf)) = queue.pop() {
@@ -4563,13 +4668,6 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         if scene_defs.is_none() {
             if let Some(d) = crate::track::scene_surface_defs(&bytes) {
                 scene_defs = Some((key.clone(), d));
-            }
-        }
-        for (c, _) in &g.containers {
-            if let Some(k) = layout_key(c) {
-                if !layout_names.contains(&k) {
-                    layout_names.push(k);
-                }
             }
         }
         if chosen_layout.is_none() {
@@ -4608,6 +4706,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         colliders.extend(g.colliders);
         wall_insts.extend(g.wall_insts);
         insts.extend(g.instances);
+        idle.extend(g.idle);
+        pit_exit.extend(g.pit_exit);
         terrain_paths.extend(g.terrains);
         for ((c, on_demand), cxf) in g.containers.into_iter().zip(g.container_xf) {
             if crate::envc::var_os("EVOVIEW_CONTAINER_LOG").is_some() {
@@ -4619,8 +4719,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             if skip_logic_scene(&c) && !(in_set && c.to_lowercase().contains("physics_20")) {
                 continue;
             }
-            let world_bit = include_world && is_world_container(&c);
-            if !include_world && skip_freeroam_container(&c) && !in_set {
+            // (not the tourist drives' own where the layout has a table: its
+            // trucks stood in the Nordschleife's race scenery, and the wall of
+            // nords_exit_touristenfahrten across the race line)
+            let world_bit = include_world && is_world_container(&c) && (layout_set.is_empty() || !scene_basename(&c).contains("tourist"));
+            // (the on-demand ones only: the game loads every other container
+            // with the track, and Spa's and Brands Hatch's crowds are
+            // people_*.scene - the stands stood empty)
+            if !include_world && on_demand && is_world_container(&c) && !in_set {
                 continue;
             }
             // Open parks vs closed race gates: pick open when loading world.
@@ -4631,23 +4737,11 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             if !layout_set.is_empty() && variant_switched_off(&c, &layout_set) {
                 continue;
             }
-            // another layout's own scenery: the Nordschleife race layout's
-            // table leaves out nords_exit_touristenfahrten, whose wall closes
-            // the race line at the Touristenfahrten exit (the M4 hit it at
-            // 255 km/h); always-on containers named for another layout of
-            // this track stay out unless the layout's table lists them
-            if !layout_set.is_empty() && !in_set {
-                let n = scene_basename(&c);
-                let ours = chosen_layout.as_deref().unwrap_or("");
-                // by the other layout's own words (5+ letters, not in ours):
-                // nordschleife_touristenfahrten -> touristenfahrten
-                let theirs = layout_names.iter().filter(|l| l.as_str() != ours).flat_map(|l| l.split('_')).find(|w| w.len() >= 5 && !ours.split('_').any(|o| o == *w) && n.contains(*w));
-                if let Some(w) = theirs {
-                    println!("layout {ours}: {c} left out (another layout's: {w}; not in the table)");
-                    continue;
-                }
-            }
-            if on_demand && !in_set && !world_bit && !container_for_layout(&c, chosen_layout.as_deref()) {
+            // On demand: the table's own and no other, where there is a table.
+            // (By name the Nordschleife got nords_exit_touristenfahrten, whose
+            // wall closes the race line - the M4 hit it at 255 km/h - and the
+            // race's scenery on top of the hotlap's.)
+            if on_demand && !in_set && !world_bit && (!layout_set.is_empty() || !container_for_layout(&c, chosen_layout.as_deref())) {
                 continue;
             }
             queue.push((c, cxf));
@@ -4670,7 +4764,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             }
         }
         for n in names {
-            insts.extend((0..SPARE).map(|k| SceneInst { path: n.clone(), pos: [0.0, PARKED - k as f32, 0.0], euler: [0.0; 3], scale: [1.0; 3] }));
+            insts.extend((0..SPARE).map(|k| SceneInst { path: n.clone(), pos: [0.0, PARKED - k as f32, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: 0 }));
         }
     }
     let mut world_uv_scale = 0.0f32;
@@ -4712,7 +4806,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         }
                         for s in &p.species {
                             let path = placed.get(&s.path).unwrap_or(&s.path).clone();
-                            insts.push(SceneInst { path: path.into(), pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3] });
+                            insts.push(SceneInst { path: path.into(), pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: 0 });
                         }
                         t.plan = (t.drawn.is_some() && !p.species.is_empty()).then(|| std::sync::Arc::new(p));
                     }
@@ -4840,7 +4934,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     .iter()
                     .all(|i| xform_is_identity(i.pos, i.euler, i.scale)) =>
             {
-                set.iter().map(inst_matrix).collect()
+                // (each a mesh placed once: number 2, signals.rs)
+                set.iter().map(|i| { let mut m = inst_matrix(i); m[7] = 3.0; m }).collect()
             }
             _ => Vec::new(),
         };
@@ -4953,6 +5048,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         rank(&a.0).cmp(&rank(&b.0)).then_with(|| a.0.cmp(&b.0))
     });
     let mut inst_meshes = 0usize;
+    let mut pit_meshes: Vec<usize> = Vec::new();
+    let mut crowds: std::collections::HashSet<String> = Default::default();
     let mut inst_copies = 0usize;
     let mut inst_miss = 0usize;
     let mut inst_bad = 0usize;
@@ -4965,10 +5062,6 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     // (80 bytes an instance). EVOVIEW_INST_BUDGET overrides.
     let max_inst_total: usize = crate::envc::var("EVOVIEW_INST_BUDGET").ok()
         .and_then(|v| v.parse().ok()).unwrap_or(1_500_000);
-    let already: std::collections::HashSet<String> = meshes
-        .iter()
-        .map(|m| m.name.to_lowercase())
-        .collect();
     // ⚠ Do NOT stop at the budget - spend it fairly.
     //
     // This used to `break` the moment the total was reached, which spends the
@@ -4990,7 +5083,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut carpet: Vec<Vec<MeshEntry>> = Vec::new();
     // the terrain's species: from which mesh on each set's are
     let mut set_at: Vec<usize> = Vec::with_capacity(sets.len());
-    let set_keys: Vec<Option<String>> = sets.iter().map(|(p, _)| vfs.find(p, None).filter(|_| !skip_track_mesh(&base_of(p), p) && !already.contains(&base_of(p)))).collect();
+    let set_keys: Vec<Option<String>> = sets.iter().map(|(p, _)| vfs.find(p, None).filter(|_| !skip_track_mesh(&base_of(p), p))).collect();
     let mut ready: std::collections::VecDeque<(usize, SetFile)> = Default::default();
     for (si, (path, set)) in sets.iter().enumerate() {
         set_at.push(meshes.len());
@@ -5006,10 +5099,6 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 continue;
             }
         }
-        if already.contains(&base_of(path)) {
-            inst_bad += 1;
-            continue;
-        }
         let Some(key) = vfs.find(path, None) else {
             inst_miss += 1;
             continue;
@@ -5023,14 +5112,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             let some: Vec<usize> = (si..sets.len()).filter(|&i| set_keys[i].is_some())
                 .take_while(|&i| { let go = sum == 0 || sum < 256 << 20; sum += vfs.size_of(set_keys[i].as_deref().unwrap_or("")); go }).collect();
             let keys: Vec<String> = some.iter().filter_map(|&i| set_keys[i].clone()).collect();
-            ready = some.into_iter().zip(vfs.read_par(&keys, |b| SetFile { lods: read_mesh_lods(b), out: read_mesh_out(b), force_shadow: read_force_shadow_lod(b) })).collect();
+            ready = some.into_iter().zip(vfs.read_par(&keys, |b| SetFile { lods: read_mesh_lods(b), out: read_mesh_out(b), force_shadow: read_force_shadow_lod(b), crowd: is_crowd(b) })).collect();
         }
-        let SetFile { mut lods, out: mesh_out, force_shadow } = match ready.pop_front() {
+        let SetFile { mut lods, out: mesh_out, force_shadow, crowd } = match ready.pop_front() {
             Some((i, f)) if i == si => f,
             other => {
                 ready.extend(other);
                 let b = vfs.read(&key);
-                SetFile { lods: read_mesh_lods(&b), out: read_mesh_out(&b), force_shadow: read_force_shadow_lod(&b) }
+                SetFile { lods: read_mesh_lods(&b), out: read_mesh_out(&b), force_shadow: read_force_shadow_lod(&b), crowd: is_crowd(&b) }
             }
         };
         for l in lods.iter_mut() {
@@ -5043,8 +5132,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             continue;
         }
         // the clip is named on some LODs only (the flagger: LOD3); every
-        // level with its own bones plays it
-        if let Some(a) = lods.iter().map(|l| l.1.anim.clone()).find(|a| !a.is_empty()) {
+        // level with its own bones plays it. A flag marshal: the one he
+        // stands idle in, no flag is out
+        if let Some(a) = idle.get(path).cloned().or_else(|| lods.iter().map(|l| l.1.anim.clone()).find(|a| !a.is_empty())) {
             for l in lods.iter_mut() {
                 if !l.1.bones.is_empty() {
                     l.1.anim = a.clone();
@@ -5093,23 +5183,13 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         // A "grass" mesh tens of metres across is a terrain tile, not a tuft.
         // Instancing those even a few dozen times paints the striped white
         // slabs on Spa's hillsides.
-        // Vertices already in world metres: applying the scene transform
-        // again parks bleachers a lap away or on their side.
-        let world_baked = span > 12.0 && {
-            let p = f3_at(&src.positions, 0);
-            (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() > 40.0
-        };
-        let cap = if world_baked {
-            1
-        } else if terrain_tile {
+        let cap = if terrain_tile {
             0
-        } else if span > 20.0 && verts > 400 {
-            // big repeated structures (grandstand blocks, bridges)
-            200
         } else {
-            // everything else, including the large low-poly forest cards
-            // and the trees: the culler and the LOD chain thin them by
-            // distance, the way the game does
+            // the large low-poly forest cards and the trees too: the culler
+            // and the LOD chain thin them by distance, the way the game does.
+            // (⚠ over 20 m and 400 vertices it was 200 of a kind: Spa's 718
+            // tall spruces, Fuji's 1240 parked cars)
             400_000
         };
         if cap == 0 {
@@ -5121,7 +5201,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         // 1-in-150 sample (all the budget allowed) spread them so far apart
         // they read as specks. Keep EVERY instance aside for the track
         // renderer, which draws the ones within its fade distance.
-        if grass && !world_baked && span < 6.0 && verts <= 4000 && set.len() > 2000
+        if grass && span < 6.0 && verts <= 4000 && set.len() > 2000
             && crate::envc::var("EVOVIEW_NO_CARPET").is_err()
         {
             let xforms: Vec<[f32; 16]> = set.iter().map(inst_matrix).collect();
@@ -5172,23 +5252,48 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         let take = cap.min(remain.max(floor_each.min(cap))).min(set.len());
         if crate::envc::var("EVOVIEW_INST").is_ok() {
             eprintln!(
-                "INST {:<62} verts={:<7} span={:<8.1} want={:<7} cap={:<6} take={} facing={} {}{}",
+                "INST {:<62} verts={:<7} span={:<8.1} want={:<7} cap={:<6} take={} facing={} {}",
                 path, verts, span, set.len(), cap, take, src.facing,
-                if world_baked { "world_baked " } else { "" },
                 if terrain_tile { "terrain_tile" } else { "" });
         }
         if take == 0 {
             inst_bad += 1;
             continue;
         }
-        let xforms: Vec<[f32; 16]> = if world_baked {
-            Vec::new()
-        } else {
+        let xforms: Vec<[f32; 16]> = {
             let step = (set.len() / take).max(1);
-            set.iter().step_by(step).take(take).map(inst_matrix).collect()
+            let mut m: Vec<[f32; 16]> = set.iter().step_by(step).take(take).map(inst_matrix).collect();
+            // the game's number of each copy (signals.rs), 1 up, in the
+            // matrix's idle [1].w: track.wgsl picks the colour variant by it
+            let ps: &[f32] = bytemuck::cast_slice(&src.positions);
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for v in ps.chunks_exact(3) {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v[k]);
+                    hi[k] = hi[k].max(v[k]);
+                }
+            }
+            let of: Vec<u32> = set.iter().step_by(step).take(take).map(|i| i.set).collect();
+            let mut groups: Vec<u32> = of.clone();
+            groups.sort_unstable();
+            groups.dedup();
+            for g in groups {
+                let at: Vec<usize> = (0..m.len()).filter(|&i| of[i] == g).collect();
+                let copies: Vec<[f32; 16]> = at.iter().map(|&i| m[i]).collect();
+                for (i, n) in at.into_iter().zip(crate::signals::numbers(&copies, lo, hi)) {
+                    m[i][7] = n as f32 + 1.0;
+                }
+            }
+            m
         };
         inst_meshes += 1;
         inst_copies += xforms.len();
+        if pit_exit.contains(path) {
+            pit_meshes.push(meshes.len());
+        }
+        if crowd {
+            crowds.extend(src.batches.iter().chain(lods.iter().flat_map(|l| l.1.batches.iter())).map(|b| norm_mat_path(&b.material)));
+        }
         place_dump(path, &src.positions, &xforms);
         meshes.push(instanced_entry(&mut blob, base_of(path), &src, xforms.clone(), None));
         if let Some(MeshEntry { positions: Some(p), indices: Some(i), .. }) = meshes.last() {
@@ -5542,37 +5647,27 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 }
             }
         }
-        materials.push(MaterialEntry {
+        let mut e = MaterialEntry {
             file: m.file,
             path: norm_mat_path(path),
             shader: m.shader,
             slots: resolved,
             params: m.params,
             colors: m.colors.into_iter().collect(),
-        });
+        };
+        if e.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("Semaphore")) {
+            crate::signals::plain(&mut e, false);
+        } else if e.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("InteriorMapping")) {
+            e.shader = Some(crate::track::ROOMS.to_string());
+        }
+        materials.push(e);
     };
 
     // the materials meshes name that the track's list does not (props, the
     // shared common_assets sets: 2.3 GB of Eifel's 5 GB of textures) are
     // looked up below; their textures go into the plan too, or they all
     // came in at full size past the budget
-    let late: Vec<String> = {
-        let listed: std::collections::HashSet<String> = mat_paths.iter()
-            .map(|p| base_of(p).to_lowercase().replace(".material", ""))
-            .collect();
-        let mut refs: Vec<String> = meshes.iter()
-            .chain(carpet.iter().flatten())
-            .flat_map(|m| m.batches.iter())
-            .map(|b| b.material.clone())
-            .filter(|r| {
-                let b = r.rsplit(['\\', '/']).next().unwrap_or(r).to_lowercase().replace(".material", "");
-                !b.is_empty() && !listed.contains(&b)
-            })
-            .collect();
-        refs.sort();
-        refs.dedup();
-        refs.iter().filter_map(|r| vfs.find(r, None)).collect()
-    };
+    let late = foreign_materials(vfs, meshes.iter().chain(carpet.iter().flatten()), &mat_paths.iter().map(|p| norm_mat_path(p)).collect::<Vec<_>>());
     let keys = material_texture_keys(vfs, &mat_paths.iter().chain(late.iter()).cloned().collect::<Vec<_>>());
     lap("track: texture list");
     // what VRAM is left for the textures once the geometry is in
@@ -5646,30 +5741,35 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         for s in seen.iter().take(25) { eprintln!("REF {s}"); }
         eprintln!("REF total distinct {}", seen.len());
     }
-    let have: std::collections::HashSet<String> = materials
-        .iter()
-        .map(|m| m.file.to_lowercase().replace(".material", ""))
-        .collect();
-    let mut missing: Vec<String> = meshes
-        .iter()
-        .chain(carpet.iter().flatten())
-        .flat_map(|m| m.batches.iter())
-        .map(|b| b.material.clone())
-        .filter(|r| {
-            let base = r
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or(r)
-                .to_lowercase()
-                .replace(".material", "");
-            !base.is_empty() && !have.contains(&base)
-        })
-        .collect();
-    missing.sort();
-    missing.dedup();
-    for r in missing {
-        if let Some(key) = vfs.find(&r, None) {
-            push_material(vfs, &key, &mut blob, &mut textures, &mut tex_index, &mut materials);
+    let have: Vec<String> = materials.iter().map(|m| m.path.clone()).collect();
+    for key in foreign_materials(vfs, meshes.iter().chain(carpet.iter().flatten()), &have) {
+        let n = materials.len();
+        push_material(vfs, &key, &mut blob, &mut textures, &mut tex_index, &mut materials);
+        // (a second material of one name: a reference by the bare name still
+        // means the track's own)
+        let base = base_of(&key).to_lowercase();
+        if let Some(m) = materials.get_mut(n).filter(|_| have.iter().any(|h| base_of(h) == base)) {
+            m.file = format!("{}#{n}.material", m.file.trim_end_matches(".material"));
+        }
+    }
+    // (the game lights them by their meshes' kind, evoview by the material)
+    for m in &mut materials {
+        if crowds.contains(&m.path) {
+            m.params.insert("__crowd".into(), 1.0);
+        }
+    }
+    // the light at the pit exit is on, and shares its material with the start
+    // lights: one of its own
+    for i in pit_meshes {
+        for b in &mut meshes[i].batches {
+            let path = norm_mat_path(&b.material);
+            let Some(m) = materials.iter().find(|m| m.path == path && m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("Semaphore"))) else { continue };
+            let mut m = m.clone();
+            m.path = format!("{path}#pit");
+            m.file = format!("{}#pit.material", m.file.trim_end_matches(".material"));
+            crate::signals::plain(&mut m, true);
+            b.material = m.path.clone();
+            materials.push(m);
         }
     }
 

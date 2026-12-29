@@ -67,6 +67,10 @@ pub struct TrackEnv {
     /// f41 haze_density (0.01 Spa .. 0.02 Red Bull Ring); evoview's own
     /// density is scaled by it relative to 0.01
     pub haze_k: Option<f32>,
+    /// the same settings as the game takes them (skyfog.rs), and f5
+    /// clouds_raymarch_sphere_offset, metres
+    pub air: crate::skyfog::Place,
+    pub cloud_lift: f32,
     /// f50 night_irradiance_gamma, f51 night_irradiance_clamp (skyamb.rs)
     pub night_gamma: Option<f32>,
     pub night_clamp: Option<f32>,
@@ -101,6 +105,8 @@ pub struct TrackEnv {
     /// content/weather/weather_map6.texture (clouds_settings/setting_1's
     /// weatherMapPath): 2048 x 64, R cloud cover, B rain
     pub weather_tex: Option<usize>,
+    /// the night's stars, a round map of the sky
+    pub stars_tex: Option<usize>,
     /// what a car drives on: every static mesh with a surface_id, baked to
     /// world space (load.rs build_collision)
     pub collision: Option<Collision>,
@@ -347,8 +353,12 @@ pub const CLOUD_SLICES: u32 = 64;
 pub const CLOUD_DIM: u32 = 512;
 
 /// Read the cloud noise volume's first mip out of its DDS (DX10 header,
-/// BC6H_UF16, 512x512x64).
+/// BC6H_UF16, 512x512x64). The old sky's alone: the game makes the noises
+/// its clouds use itself (skyclouds.rs).
 pub fn load_cloud_noise(vfs: &mut Vfs) -> Option<Vec<u8>> {
+    if !crate::clouds::old_sky() {
+        return None;
+    }
     let key = vfs.find("content/weather/cloud_noise.dds", None)?;
     let d = vfs.read(&key);
     if d.len() < 148 || &d[0..4] != b"DDS " || &d[84..88] != b"DX10" {
@@ -623,6 +633,28 @@ pub fn load_env(vfs: &mut Vfs) -> TrackEnv {
             let Some((s, e)) = v.range() else { return };
             if f == 3 {
                 // SceneGraphicsSettings
+                let mut own = [0.0f32; 62];
+                fields(&d, s, e, |gf, gv| match (gf, gv) {
+                    (1 | 5 | 8 | 10 | 11 | 13 | 31 | 33 | 41, v) => own[gf as usize] = v.f32(),
+                    (6 | 7 | 9 | 12 | 32 | 40 | 60, v) => own[gf as usize] = matches!(v, Val::Varint(n) if n != 0) as u32 as f32,
+                    (61, Val::Bytes(a, b)) => env.air.near = Some(crate::skyfog::near_curve(&text(&d, (a, b)))),
+                    _ => {}
+                });
+                // (a track's own number counts where its switch is on)
+                let on = |k: usize| own[k] > 0.5;
+                let std = crate::skyfog::Place::default();
+                env.cloud_lift = own[5];
+                env.air = crate::skyfog::Place {
+                    haze: if on(40) { own[41] } else { std.haze },
+                    start: if on(7) { own[8] } else { std.start },
+                    haze_y: if on(6) { own[11] } else { own[1] },
+                    haze_follows: on(6),
+                    fog_y: if on(32) { own[33] } else { own[31] },
+                    fog_follows: on(32),
+                    far: if on(12) { own[13] } else { std.far },
+                    sky: std.sky,
+                    near: if on(9) { Some(crate::skyfog::Near::Fixed(own[10])) } else { env.air.near.filter(|_| on(60)) },
+                };
                 fields(&d, s, e, |gf, gv| match (gf, gv) {
                     (1, v) => env.haze_min_alt = Some(v.f32()),
                     (8, v) => env.haze_start = Some(v.f32()),
@@ -897,8 +929,11 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
     // node): the lamps inside are local to it. One level, like cams.rs.
     let norm = |p: &str| p.to_lowercase().replace('\\', "/");
     let mut placed: std::collections::HashMap<String, glam::Mat4> = Default::default();
+    // (and which lamps are the race control's)
+    let mut control = crate::signals::Lamps::default();
     for key in &keys {
         let d = vfs.read(key);
+        control.scan(&d);
         fields(&d, 0, d.len(), |f, v| {
             let (2, Some((s, e))) = (f, v.range()) else { return };
             let mut xf = None;
@@ -917,6 +952,10 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
             }
         });
     }
+    control.place(|m| {
+        let key = vfs.find(m, None)?;
+        crate::load::mesh_centre(&vfs.read(&key))
+    });
     for key in keys {
         let d = vfs.read(&key);
         let cont = placed.get(&norm(&key)).copied().unwrap_or(glam::Mat4::IDENTITY);
@@ -930,10 +969,16 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
             let mut scl = [1.0f32; 3];
             let mut body = None;
             let mut name = String::new();
+            let (mut guid, mut tagged) = ([0u64; 2], false);
             fields(&d, s, e, |ef, ev| {
+                // (its guid, and the one it has within its own scene file)
+                if let (12 | 17, Val::F64(g)) = (ef, ev) {
+                    guid[(ef == 17) as usize] = g.to_bits();
+                }
                 let Some((a, b)) = ev.range() else { return };
                 match ef {
                     1 => name = text(&d, (a, b)),
+                    3 => tagged |= crate::signals::is_signal_tag(&d[a..b]),
                     4 => fields(&d, a, b, |tf, tv| {
                         if let Some((x, y)) = tv.range() {
                             match tf {
@@ -963,9 +1008,15 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
                 let Some((x, y)) = av.range() else { return };
                 if af == 101 {
                     let mut l = parse_light(&d, x, y);
-                    if signal_lamp(&name, l.color) {
+                    // the race control's: dark but for the pit exit's
+                    let Some(c) = control.colour(guid, pos.into(), tagged, l.color) else { return };
+                    if c == l.color && signal_lamp(&name, l.color) {
                         return;
                     }
+                    if c != l.color {
+                        l.intensity = crate::signals::LIT;
+                    }
+                    l.color = c;
                     l.pos = node.w_axis.truncate().into();
                     l.dir = down_m(node);
                     out.push(l);
@@ -1238,9 +1289,8 @@ pub struct FrameUniform {
     /// y the share of TAA's mip bias see-through materials take, zw the
     /// light wrap the sun's height leaves on grass / foliage and on ground
     pub atm4: [f32; 4],
-    /// free-roam traffic headlight beams (BEAMS): per beam xyz position +
-    /// strength (0 = off), xyz direction + 0
-    pub beams: [[f32; 4]; 2 * BEAM_N],
+    /// the cars' lamps on the road (BEAMS)
+    pub beams: [Beam; BEAM_N],
     /// the game's ambient (skyamb.rs): per L1 coefficient rgb the sky's
     /// harmonics x 1.75, w the sun-bounce weight
     pub amb: [[f32; 4]; 4],
@@ -1252,6 +1302,14 @@ pub struct FrameUniform {
     /// the local reflection probes: bounds of all their boxes, lo.w how many;
     /// then box_reflection_probe_intensity_by_sun_elevation (rgb)
     pub boxes: [[f32; 4]; 3],
+    /// the weather: rgb what the air scatters, w its haze; x the share of the
+    /// sun it scatters, y 1 = the game's clouds and air, z the sun's disc,
+    /// w 1 = this view lays the air near the ground over things itself; the
+    /// sun's light here; the light above the air, w how blurred the road
+    /// mirrors (sky::curves::ROAD_BLUR); x the twilight's own glow, y the
+    /// stars, z how strong the air's light is drawn,
+    /// w the wind (the light here's w: its gusts); skyfog::rows
+    pub wx: [[f32; 4]; 5 + crate::skyfog::ROWS],
 }
 
 /// Track lamp radiance per unit of LightData intensity: 1 / 4 pi (the game's
@@ -1260,45 +1318,42 @@ pub fn lamp_k() -> f32 {
     crate::envc::f32_or("EVOVIEW_LAMP_K", 0.25 / std::f32::consts::PI)
 }
 
-/// How many headlight beams light the track: the player's PLAYER_BEAMS, then
-/// the nearest lit traffic cars.
-pub const BEAM_N: usize = 10;
-pub const PLAYER_BEAMS: usize = 2;
+/// How many car lamps light the track: the player's PLAYER_BEAMS (head, tail
+/// and rain lights), then the nearest lit opponents' or traffic cars'.
+pub const BEAM_N: usize = 14;
+pub const PLAYER_BEAMS: usize = 5;
 
-/// This frame's headlight beams (render.rs fills it from lights.rs
-/// `head_beams` and traffic.rs `beams`; Track::update copies it into the frame uniform).
-pub static BEAMS: std::sync::Mutex<[[f32; 4]; 2 * BEAM_N]> = std::sync::Mutex::new([[0.0; 4]; 2 * BEAM_N]);
+/// A car's lamp on the road: xyz position + radius; xyz direction + the cosine
+/// of the outer angle; rgb x intensity / 4 pi (0 = off) + the falloff's
+/// exponent; the cosine of the inner angle, 1 = a flame's light all round.
+pub type Beam = [[f32; 4]; 4];
+
+/// This frame's (render.rs fills it from lights.rs `head_beams` and traffic.rs
+/// `beams`; Track::update copies it into the frame uniform).
+pub static BEAMS: std::sync::Mutex<[Beam; BEAM_N]> = std::sync::Mutex::new([[[0.0; 4]; 4]; BEAM_N]);
 
 /// The cloud shadow map: texels across, and the ground it spans (m). The
 /// noise itself is ~16 m a texel (8 km over 512), so 16 m texels lose nothing.
 pub const CMAP_DIM: u32 = 512;
 
-/// The sky panorama (track.wgsl pano_uv): azimuth across, elevation down
-/// from the zenith to 0.1 rad below the horizon, rows spaced by the square
-/// root so the horizon band gets the most of them.
+/// The clear sky's panorama (track.wgsl pano_uv): azimuth across, elevation
+/// down from the zenith to 0.1 rad below the horizon, rows spaced by the
+/// square root so the horizon band gets the most of them. a: how much of what
+/// is behind the air comes through. (The clouds have a map of their own,
+/// skyclouds.rs.)
 pub struct SkyPano {
     pub on: bool,
-    /// the cloud panorama's size; the clear sky's is `sky_w` x `sky_h`
-    /// (smooth, so small)
     w: u32,
     h: u32,
-    sky_w: u32,
-    sky_h: u32,
     sky: wgpu::Texture,
-    cloud: wgpu::Texture,
     sky_hist_tex: wgpu::Texture,
-    cloud_hist_tex: wgpu::Texture,
     sky_view: wgpu::TextureView,
-    cloud_view: wgpu::TextureView,
     pub sky_hist: wgpu::TextureView,
-    pub cloud_hist: wgpu::TextureView,
-    sun: Shared<glam::Vec3>,
-    frames: Shared<u32>,
-    /// `pano_turn` of this frame
-    turn: Shared<(bool, u32)>,
-    /// what the clear sky now held was drawn from (`sky_inputs`)
-    sky_from: Shared<Option<([[f32; 4]; 8], [[f32; 4]; 4])>>,
+    /// what the sky now held was drawn from (`sky_inputs`)
+    sky_from: Shared<Option<SkyFrom>>,
 }
+
+type SkyFrom = ([[f32; 4]; 12], [[f32; 4]; 4]);
 
 /// A `Cell` the threads recording the frame's passes can share (render.rs
 /// records the shadow, mirror, probe, car and motion passes on workers while
@@ -1323,37 +1378,25 @@ impl<T: Copy> Shared<T> {
 
 pub const PANO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// The cloud panorama on frame `n`: (does it rest?, its own count). It rests
-/// every other frame: its clouds drift a texel or so a second. The count goes
-/// on only when it draws (cloud_frame in track.wgsl): by the frame's number a
-/// texel saw half the steps of the noise it averages, and the clouds' edges
-/// came out dotted. EVOVIEW_PANO_REST=0: drawn every frame, as before.
-fn pano_turn(n: u32) -> (bool, u32) {
-    if crate::envc::var("EVOVIEW_PANO_REST").map_or(false, |v| v == "0") {
-        return (false, n % 4096);
-    }
-    (n % 2 == 1, n / 2 % 4096)
-}
-
 impl FrameUniform {
-    /// Everything fs_sky_atm (track.wgsl sky_physical) reads of the frame.
-    fn sky_inputs(&self) -> ([[f32; 4]; 8], [[f32; 4]; 4]) {
-        let s = &self.sky;
-        ([self.sun, self.sun_color, s[0], s[1], s[2], s[3], self.atm, [self.haze[3], self.atm2[1], self.atm2[3], 0.0]], self.amb)
+    /// Everything fs_sky_atm (track.wgsl sky_physical) reads of the frame
+    /// (not wx[3].w, the road's blur, which moves with the water all the time).
+    fn sky_inputs(&self) -> SkyFrom {
+        let (s, w) = (&self.sky, &self.wx);
+        ([self.sun, self.sun_color, s[0], s[1], s[2], s[3], self.atm, [self.haze[3], self.atm2[1], 0.0, 0.0], w[0], [w[1][0], 0.0, 0.0, 0.0], [w[3][0], w[3][1], w[3][2], 0.0], [0.0; 4]], self.amb)
     }
 }
 
 impl SkyPano {
     fn new(device: &wgpu::Device) -> SkyPano {
         // EVOVIEW_SKY_MODEL=old: the gradient sky, clouds marched per pixel
-        let on = crate::envc::var("EVOVIEW_SKY_MODEL").map_or(true, |v| v != "old");
-        let (w, h, sky_w, sky_h) = if on {
-            (crate::envc::f32_or("EVOVIEW_PANO_W", 4096.0) as u32, crate::envc::f32_or("EVOVIEW_PANO_H", 1024.0) as u32,
-             crate::envc::f32_or("EVOVIEW_ATM_W", 512.0) as u32, crate::envc::f32_or("EVOVIEW_ATM_H", 256.0) as u32)
+        let on = !crate::clouds::old_sky();
+        let (w, h) = if on {
+            (crate::envc::f32_or("EVOVIEW_ATM_W", 512.0) as u32, crate::envc::f32_or("EVOVIEW_ATM_H", 256.0) as u32)
         } else {
-            (1, 1, 1, 1)
+            (1, 1)
         };
-        let mk = |label: &str, w: u32, h: u32, usage: wgpu::TextureUsages| device.create_texture(&wgpu::TextureDescriptor {
+        let mk = |label: &str, usage: wgpu::TextureUsages| device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -1363,29 +1406,16 @@ impl SkyPano {
             usage,
             view_formats: &[],
         });
-        let out = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-        let hist = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        let sky = mk("sky pano", sky_w, sky_h, out);
-        let cloud = mk("cloud pano", w, h, out);
-        let sky_hist_tex = mk("sky pano (read)", sky_w, sky_h, hist);
-        let cloud_hist_tex = mk("cloud pano (read)", w, h, hist);
+        let sky = mk("sky pano", wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let sky_hist_tex = mk("sky pano (read)", wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         SkyPano {
             on,
             w,
             h,
-            sky_w,
-            sky_h,
             sky_view: sky.create_view(&Default::default()),
-            cloud_view: cloud.create_view(&Default::default()),
             sky_hist: sky_hist_tex.create_view(&Default::default()),
-            cloud_hist: cloud_hist_tex.create_view(&Default::default()),
             sky,
-            cloud,
             sky_hist_tex,
-            cloud_hist_tex,
-            sun: Shared::new(glam::Vec3::ZERO),
-            frames: Shared::new(0),
-            turn: Shared::new((false, 0)),
             sky_from: Shared::new(None),
         }
     }
@@ -1399,12 +1429,13 @@ pub const CMAP_SPAN: f32 = 8192.0;
 pub const LAMP_CELL: f32 = 24.0;
 /// cells across at most
 const LAMP_CELLS: u32 = 1024;
-/// lamps the shader walks in a cell (track.wgsl lamp_light)
+/// lamps the shader walks in a cell (track.wgsl local_light)
 const LAMP_CELL_MAX: usize = 64;
 
 pub struct LampGrid {
     pub lamps: Vec<[f32; 16]>,
-    /// per cell: [start, count] into `index`
+    /// per cell: [start, count] into `index`, the count's upper half how many
+    /// of them, the first, are lit by day
     pub cells: Vec<[u32; 2]>,
     pub index: Vec<u32>,
     pub rect: [f32; 4],
@@ -1458,7 +1489,11 @@ pub fn lamp_grid(lights: &[TrackLight]) -> Option<LampGrid> {
             l.sort_by(|a, b| w(*b).total_cmp(&w(*a)));
             l.truncate(LAMP_CELL_MAX);
         }
-        cells.push([index.len() as u32, l.len() as u32]);
+        // those that shine by day too come first: by day the shader walks no
+        // others (all of them, each found dark, cost Imola's start 1 ms)
+        l.sort_by_key(|i| !lights[*i as usize].always_on);
+        let day = l.iter().filter(|i| lights[**i as usize].always_on).count() as u32;
+        cells.push([index.len() as u32, l.len() as u32 | day << 16]);
         index.extend_from_slice(l);
     }
     if index.is_empty() {
@@ -1517,15 +1552,12 @@ pub struct TrackMatUniform {
     /// MicroShadows of the base and of the three splat layers: how much of
     /// the AO's shadow the sun's light takes at a grazing angle
     pub micro: [f32; 4],
-    /// The splat layers (lift 03ae7910; `layers`): xyz their NormalScale, w 1
-    /// = by these rows; xyz their occlusion (negative: x the map in the
-    /// layer's detail mask slot), w 1 = multiplied, not averaged; x
-    /// Detail_NormalStrenght, y Detail_AmbientOcclusionMultiplier (0 = off),
-    /// zw the scale of the base roughness map's own UVs (Base_CustomPbrUV;
-    /// 0 = the base's, below 0 = on the second set)
+    /// The splat layers (lift 03ae7910): xyz their NormalScale, w 1 = by these
+    /// (+ 2, 4, 8: that layer's map has its z rebuilt); xy the scale of the
+    /// base roughness map's own UVs (Base_CustomPbrUV; 0 = the base's, below 0
+    /// = on the second set)
     pub layer_ns: [f32; 4],
-    pub layer_ao: [f32; 4],
-    pub layer_dt: [f32; 4],
+    pub rough_uv: [f32; 4],
     /// Pigment_ColorVar0..7: each tree or prop of a kind takes one
     pub vars: [[f32; 4]; 8],
     /// Metalness of the base and of the three splat layers (a layer that
@@ -1554,6 +1586,33 @@ pub struct TrackMatUniform {
     /// the same four's normal maps where they have their own UV
     /// (CustomNormalUV): xy UVscaleNormal, z UVchannelNormal, w 1
     pub normal_uv: [[f32; 4]; 4],
+    /// The splat map's own: xy Splatmap_UVscale, z UVcropU + 2 x UVcropV,
+    /// w 1 = the crowd's, 2 = under the open sky, volumes or not; then uv_place's row
+    pub splat_uv: [f32; 4],
+    pub splat_place: [f32; 4],
+    /// Base_Triplanar: xyz the base's scale in the world (0 = by its UVs);
+    /// w which layers have an opacity map (1 red, 2 green, 4 blue)
+    pub base_tri: [f32; 4],
+    /// Red, Green, Blue: rgb the layer's light, colour x intensity; w 0 none,
+    /// 1 as it is, 2 times its emissive map, 3 the layer's own colour (times
+    /// the map's red). The opacity or emissive map is in the mask's slot.
+    pub layer_glow: [[f32; 4]; 3],
+    /// The rooms behind a window (the InteriorMapping shader, its picture in
+    /// the opacity slot): xy UVScale, z Depth, w 1 = there is one
+    pub room: [f32; 4],
+    /// x BaseColorIntensity, y BaseColorStrength, z Strength (its light),
+    /// w the UV channel, + 8 where it is tiled
+    pub room_mix: [f32; 4],
+    /// xyz Red_, Green_ and Blue_AmbientOcclusion, times their map (negative:
+    /// the map is in the slot of the layer's mask) or its mean; w 0 = none, 1 =
+    /// laid by weight, 2 = Splatmap_MultiplyAmbientOcclusion, below 0 = the
+    /// same on a road, whose base has the older rule
+    pub layer_ao: [f32; 4],
+    /// The base over the finished layers: x Detail_NormalStrenght (0 = off),
+    /// y Detail_AmbientOcclusionMultiplier (-1 = off), z 1 = not its colour
+    pub detail2: [f32; 4],
+    /// How strong the normal map of the base is, and which way the layers' go
+    pub nscale: [f32; 4],
 }
 
 /// Where a layer's picture lies (Uber shaders, lift 039143a0): UVscale, then
@@ -1640,6 +1699,8 @@ struct Slots {
     opacity: Option<usize>,
     /// the base map is the loader's shared asphalt, not the material's own
     base_is_road_fallback: bool,
+    /// the base's map says where a cutout has holes, and nothing of its colour
+    base_alpha: bool,
     /// the base map is the legacy txDiffuse (DynamicTrack roads)
     base_is_tx: bool,
     /// a DynamicTrack road with the road shader's own maps (after material
@@ -1669,9 +1730,13 @@ fn track_cull() -> bool {
     crate::envc::var("EVOVIEW_TRACK_CULL").map_or(true, |v| v != "0")
 }
 
+/// The game's InteriorMapping shader (03894990: the Uber ones' layers, and a
+/// room behind the base's) under the name that says so (load.rs).
+pub const ROOMS: &str = "uberinteriormapping";
+
 /// Track shader templates evoview models (others: a generic surface; strict TR25).
 pub const KNOWN_SHADERS: &[&str] = &["uberbiplanarmaterial", "ubermaterial", "uberinteriormaterial", "dynamictrackmultilayer",
-    "dynamictrack", "defaultmaterial", "fence", "subsurface", "grass", "interiormapping", "semaphore", "particle",
+    "dynamictrack", "defaultmaterial", "fence", "subsurface", "grass", ROOMS, "semaphore", "particle",
     "trafficvehiclematerial"];
 
 /// Drawn as the game's Particle shader. ⚠ Not its cutouts (a daffodil),
@@ -1693,7 +1758,7 @@ fn uber_family(s: &str) -> bool {
 fn const_layer(m: &MaterialEntry, name: &str) -> bool {
     let p = |n: &str| m.params.get(&format!("{name}{n}")).copied().unwrap_or(0.0);
     let s = m.shader.as_deref().unwrap_or("").to_lowercase();
-    (uber_family(&s) || s == "dynamictrackmultilayer")
+    (uber_family(&s) || s == "dynamictrackmultilayer" || s == "fence")
         && m.params.get("ac1").map_or(true, |v| *v < 0.5)
         && p("_Enable") > 0.5 && p("_HasBaseColorMap") < 0.5 && p("Ignore_BaseColor") < 0.5
         && m.colors.contains_key(&format!("{name}_Basecolor"))
@@ -1738,7 +1803,19 @@ impl TrackMatUniform {
         if blend_mode == 3 {
             w("TR45", "blendMode 3 (tinted transmission) drawn as an alpha blend".into());
         }
-        let blend = if kind == 4.0 || blend_mode == 1 || blend_mode == 3 {
+        // The material's own pipeline (load.rs) decides. ⚠ It was the shader's
+        // variable and the material's name: Brands Hatch's plank fence, a
+        // blended material whose shader knows no such mode and leaves its
+        // alpha at 1, was cut down to its wires.
+        let own = m.params.get("__blend").copied();
+        let blend = if let Some(b) = own {
+            match b as i32 {
+                0 => Blend::Opaque,
+                1 | 4 => Blend::Cutout,
+                _ if matches!(blend_mode, 1 | 3) => Blend::Alpha,
+                _ => Blend::Opaque,
+            }
+        } else if kind == 4.0 || blend_mode == 1 || blend_mode == 3 {
             Blend::Alpha
         } else if kind == 3.0 || blend_mode >= 2 || s.opacity.is_some() {
             Blend::Cutout
@@ -1747,13 +1824,17 @@ impl TrackMatUniform {
         };
         // A bound albedo carries the colour; Base_Basecolor then is a tint
         // (often 1). Without one it IS the colour.
+        // (⚠ the layered shaders read the Base_ names alone: under the plain
+        // Modulation_BaseColor beside them the soil along Brands Hatch's road
+        // was multiplied by a black nobody uses)
+        let layered = (uber_family(&shader) || shader == "fence") && m.slot(&["Base_BaseColorMap"]).is_some();
         let base_mod = p("Modulation_BaseBaseColor", 0.0) > 0.5
             || p("Base_ModulateBaseColor", 0.0) > 0.5
-            || p("Modulation_BaseColor", 0.0) > 0.5;
+            || !layered && p("Modulation_BaseColor", 0.0) > 0.5;
         if s.base.is_none() && !m.has(&["Base_Basecolor", "Basecolor", "ksBaseColor"]) {
             w("TR12", "no albedo, no base colour".into());
         }
-        let tint = if s.base.is_some() {
+        let tint = if s.base.is_some() && !s.base_alpha {
             if base_mod {
                 m.color(&["Base_Basecolor", "Basecolor"], [1.0, 1.0, 1.0, 1.0])
             } else {
@@ -1762,7 +1843,9 @@ impl TrackMatUniform {
         } else {
             m.color(&["Base_Basecolor", "Basecolor", "ksBaseColor"], [0.6, 0.6, 0.6, 1.0])
         };
-        // ⚠ Fence/foliage Base_Basecolor is a near-black subsurface tint.
+        // ⚠ Foliage's Base_Basecolor is a near-black subsurface tint. (The
+        // Fence shader, 03bdf000, is the Uber ones' layers: a colour, where
+        // the material says so - Spa's nets are green by it)
         // ⚠ Only the Grass shader: props (crowd, seats, trucks) also carry
         // Pigment_Enable, but there it means a per-object colour mask.
         let pigment = p("Pigment_Enable", 0.0) > 0.5 && shader == "grass";
@@ -1777,7 +1860,7 @@ impl TrackMatUniform {
         } else if foliage && s.base.is_some() {
             // (Fence and foliage of other shaders: see above)
             if p("Modulation_BaseColor", 0.0) > 0.5 { m.color(&["Basecolor"], [1.0; 4]) } else { [1.0; 4] }
-        } else if kind == 3.0 && s.base.is_some() && p("ac1", 0.0) < 0.5 {
+        } else if kind == 3.0 && shader != "fence" && s.base.is_some() && p("ac1", 0.0) < 0.5 {
             [1.0, 1.0, 1.0, 1.0]
         } else {
             // (AC1's trees and tufts keep theirs, how strongly AC1 lights
@@ -1803,8 +1886,10 @@ impl TrackMatUniform {
             tint
         };
         // (an AC1 material lit well past its neighbours: its tone curve
-        // brings it back under 1)
-        let top = if p("ac1", 0.0) > 0.5 { 8.0 } else { 2.0 };
+        // brings it back under 1. The game's as authored, the shader clamps
+        // the finished colour. ⚠ Cut at 2, the grooves across Spa's grid,
+        // 16 x a nearly black picture, were black)
+        let top = if p("ac1", 0.0) > 0.5 { 8.0 } else { 64.0 };
         u.base = [tint[0].min(top), tint[1].min(top), tint[2].min(top), kind];
         // the colour's alpha (lift 034e5ce0: the base alpha is Base_Basecolor.w
         // x map.a under Modulation_BaseBaseColor, .w alone without a map):
@@ -1837,6 +1922,17 @@ impl TrackMatUniform {
         }
         // bits 17..20 of w: GlobalIllumination_SpecularOcclusion in 1/15ths
         u.dmask[3] += 131072.0 * (p("GlobalIllumination_SpecularOcclusion", 0.0).clamp(0.0, 1.0) * 15.0).round();
+        // the local reflection probes light the interiors' shaders alone (43
+        // of the game's 305 read them: UberInterior, TerrainNew, a car's)
+        if matches!(shader.as_str(), "uberinteriormaterial" | "terrainnew") {
+            u.dmask[3] += 2097152.0;
+        }
+        // an occluded spot is lit by its own colour (Jimenez' multi-bounce) in
+        // the game's cars, glass and plain materials, not in these
+        if !ac1 && (uber_family(&shader) && !shader.contains("vehicle") && !shader.ends_with("ccmaterial")
+            || ["dynamictrack", "staticroad", "subsurface", "grass", "fence", "terrain", "interiormapping", "crossimpostor"].iter().any(|k| shader.starts_with(k))) {
+            u.dmask[3] += 4194304.0;
+        }
         if !m.has(&["Base_Roughness", "Roughness"]) {
             w("TR14", "no roughness (0.8)".into());
         }
@@ -1887,6 +1983,21 @@ impl TrackMatUniform {
         // way round)
         let nscale = p("Base_NormalScale", p("NormalScale", 1.0)).clamp(-3.0, 3.0);
         u.surf = [rough, refl, nscale.abs().max(0.01).copysign(nscale), cutoff];
+        // (the layered shaders: every map by its own, lift 03935340, and
+        // below 0 it is turned over: the ivy of Spa was lit from below. A
+        // scale that is declared and left empty is 0. ⚠ The base's went over
+        // the finished surface, layers and all, or was NormalScale's where it
+        // is empty: the cladding of Brands Hatch's tower had cracks. The
+        // layers' own are layer_ns; the sign is for the shaders without it)
+        u.nscale = [1.0; 4];
+        if p("ac1", 0.0) < 0.5 && (uber_family(&shader) || shader == "fence") {
+            u.surf[2] = 1.0;
+            for (i, l) in ["Base", "Red", "Green", "Blue"].iter().enumerate() {
+                let has = p(&format!("{l}_HasNormalMap"), 0.0) > 0.5;
+                let k = p(&format!("{l}_NormalScale"), if has { 0.0 } else if i == 0 { p("NormalScale", 1.0) } else { 1.0 });
+                u.nscale[i] = if i == 0 || k == 0.0 { k } else { k.signum() };
+            }
+        }
         // ao.z opacity scale (0 = the old hard threshold, below: the game's
         // alpha test), ao.w the alpha read's own
         // mip bias (top-level f11)
@@ -1897,7 +2008,7 @@ impl TrackMatUniform {
         } else {
             v2(m, "Base_UVscale", v2(m, "UVscale", [1.0, 1.0]))
         };
-        u.base_uv = [buv[0], buv[1], p("Base_UVchannel", 0.0), if s.base.is_some() { 1.0 } else { 0.0 }];
+        u.base_uv = [buv[0], buv[1], p("Base_UVchannel", 0.0), match s.base { Some(_) if s.base_alpha => 2.0, Some(_) => 1.0, None => 0.0 }];
 
         // ⚠ Modulation_<Layer>BaseColor is NOT "layer over base". Per the
         // spec (SPEC_evo_shading 2.1) it chooses whether the map MULTIPLIES the
@@ -1937,7 +2048,8 @@ impl TrackMatUniform {
             (
                 // (as authored, up to 28: the shader clamps the finished
                 // colour. ⚠ Cut at 2.5, Imola's garage floors were black)
-                [c[0], c[1], c[2], if on { 1.0 } else { 0.0 }],
+                // (w: 0 off, else 1 + the colour's own alpha)
+                [c[0], c[1], c[2], if on { 1.0 + c[3].clamp(0.0, 1.0) } else { 0.0 }],
                 if trip && !ac1 {
                     // (track.wgsl world_sample; the game adds the 0.01)
                     let s = m.colors.get(&format!("{name}_TriplanarScale"));
@@ -1958,6 +2070,16 @@ impl TrackMatUniform {
                     let s = v2(m, &format!("{l}_UVscaleNormal"), [1.0, 1.0]);
                     u.normal_uv[i] = [s[0], s[1], p(&format!("{l}_UVchannelNormal"), 0.0), 1.0];
                 }
+            }
+        }
+        // (⚠ the splat map's were not read: 18 fences had their cables in the
+        // wrong places, 26 verges and kerbs their edge)
+        u.splat_uv = [1.0, 1.0, 0.0, if p("__open_sky", 0.0) > 0.5 { 2.0 } else { p("__crowd", 0.0) }];
+        if !ac1 && !vehicle && (uber_family(&shader) || shader == "fence" || shader == "dynamictrackmultilayer") {
+            let sc = v2(m, "Splatmap_UVscale", [0.0; 2]);
+            (u.splat_place, u.splat_uv[2]) = uv_place(m, "Splatmap");
+            if sc != [0.0; 2] {
+                (u.splat_uv[0], u.splat_uv[1]) = (sc[0], sc[1]);
             }
         }
         let (r, ruv, rr) = layer("Red", s.red);
@@ -2008,7 +2130,7 @@ impl TrackMatUniform {
         let vscale = m.color(&["Splatmap_VertexColorScale"], [1.0, 1.0, 1.0, 1.0])[0].max(0.01);
         u.splat_const = [sc[0], sc[1], sc[2], vscale];
         // Detail = the base map re-tinting the splat result (see track.wgsl)
-        let det_on = p("Detail_Enable", 0.0) > 0.5 && kind != 3.0;
+        let det_on = p("Detail_Enable", 0.0) > 0.5 && (kind != 3.0 || shader == "fence");
         // detailMultiplier reads as tiles per metre on the tracks surveyed
         // (0.125 = an 8 m tile); keep it in a sane band.
         // z: how far the finished roughness goes back to the base's own
@@ -2021,6 +2143,10 @@ impl TrackMatUniform {
         u.detail = [if det_on { 1.0 } else { 0.0 }, p("Detail_BaseColorMultiplier", 1.0),
                     with("Detail_Roughness", "Detail_RoughnessStrenght", 1.0),
                     with("Detail_Metalness", "Detail_MetalnessStrenght", 0.0)];
+        let game = det_on && !ac1;
+        u.detail2 = [with("Detail_Normal", "Detail_NormalStrenght", 0.0),
+                     if game && p("Detail_AmbientOcclusion", 0.0) > 0.5 { p("Detail_AmbientOcclusionMultiplier", 1.0).max(0.0) } else { -1.0 },
+                     if game && p("Detail_BaseColor", 1.0) < 0.5 { 1.0 } else { 0.0 }, 0.0];
         let vao_on = p("Vertex_UseVertexAmbientOcclusion", 0.0) > 0.5;
         u.vao = [
             if vao_on { 1.0 } else { 0.0 },
@@ -2029,7 +2155,7 @@ impl TrackMatUniform {
             p("Vertex_AmbientOcclusionChannel", 3.0),
         ];
         let own_glow = p("ac1", 0.0) < 0.5 && (shader.starts_with("uber") && !shader.contains("vehicle")
-            || shader.starts_with("default") || shader == "retroreflective");
+            || shader.starts_with("default") || shader == "retroreflective" || shader == "semaphore");
         let ec = m.color(&["Base_EmissiveColor", "EmissiveColor"], [0.0, 0.0, 0.0, 0.0]);
         let ei = p("Base_EmissiveIntensity", p("EmissiveIntensity", 0.0));
         if file.contains("emissive") && ei <= 0.0 {
@@ -2053,7 +2179,8 @@ impl TrackMatUniform {
             }
             u.emissive[3] = -1.0;
         }
-        let culls = track_cull() && (blend == Blend::Opaque
+        // (blended ones: a pane is a box, and its far side showed through)
+        let culls = track_cull() && (blend == Blend::Opaque || own.is_some() && blend == Blend::Alpha
             || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface" | "crossimpostor" | "impostor"));
         // (ac1) the texture itself glows: w 1 at night, 2 by day as well;
         // + 2: where the roughness map's alpha says
@@ -2107,7 +2234,7 @@ impl TrackMatUniform {
         // A roughness map is the roughness; the constant scales it only under
         // its Modulation flag (SPEC_uber 4). ⚠ AC1's keep evoview's 1.25.
         u.emit_uv[3] = if ac1 { u.surf[0] * 1.25 }
-            else if p("Modulation_BaseRoughness", 0.0) > 0.5 || p("Modulation_Roughness", 0.0) > 0.5 { u.surf[0] }
+            else if p("Modulation_BaseRoughness", 0.0) > 0.5 || !layered && p("Modulation_Roughness", 0.0) > 0.5 { u.surf[0] }
             else { 1.0 };
         if let Some(g) = m.colors.get("ac1Glow") {
             u.emissive = [g[0], g[1], g[2], g[3]];
@@ -2184,26 +2311,20 @@ impl TrackMatUniform {
         } else { [0.5; 4] };
         if !ac1 && !vehicle && uber_family(&shader) && p("Base_CustomPbrUV", 0.0) > 0.5 {
             let s = v2(m, "Base_UVscalePbr", [0.0, 0.0]).map(|s| if s == 0.0 { 1.0 } else { s.abs() });
-            u.layer_dt[2] = if p("Base_UVchannelPbr", 0.0) > 0.5 { -s[0] } else { s[0] };
-            u.layer_dt[3] = s[1];
+            u.rough_uv[0] = if p("Base_UVchannelPbr", 0.0) > 0.5 { -s[0] } else { s[0] };
+            u.rough_uv[1] = s[1];
         }
         if !ac1 && !vehicle && (uber_family(&shader) || shader == "dynamictrackmultilayer") && u.splat[0] > 0.5 {
             let (on, l) = (|n: &str| p(n, 0.0) > 0.5, ["Red", "Green", "Blue"]);
             for (k, l) in l.iter().enumerate() {
                 u.layer_ns[k] = p(&format!("{l}_NormalScale"), 0.0).clamp(-8.0, 8.0);
-                u.layer_ao[k] = p(&format!("{l}_AmbientOcclusion"), 1.0).clamp(0.0, 1.0);
             }
             // 1, and a bit for each layer whose map has its z rebuilt
             u.layer_ns[3] = l.iter().enumerate().fold(1.0, |b, (k, l)| b + if on(&format!("{l}_PackedNormal")) { (2 << k) as f32 } else { 0.0 });
-            u.layer_ao[3] = if on("Splatmap_MultiplyAmbientOcclusion") { 1.0 } else { 0.0 };
             // their Reflectance, eight bits each (24 are exact in a float)
             u.layer_rough[3] = l.iter().rev().fold(0.0, |a, l| {
                 a * 256.0 + (p(&format!("{l}_Reflectance"), 0.0).clamp(0.0, 1.0) * 255.0).round()
             });
-            if on("Detail_Enable") {
-                u.layer_dt[0] = if on("Detail_Normal") { p("Detail_NormalStrenght", 0.0).clamp(-4.0, 4.0) } else { 0.0 };
-                u.layer_dt[1] = if on("Detail_AmbientOcclusion") { p("Detail_AmbientOcclusionMultiplier", 0.0).max(0.0) } else { 0.0 };
-            }
         }
         let sun_wrap = !ac1 && (one || shader == "uberbiplanarmaterial" || shader == "fence")
             && p("SunElevationParams_LightWrapEnable", 0.0) > 0.5;
@@ -2261,8 +2382,18 @@ impl TrackMatUniform {
             u.maps[2] = p("Pigment_BaseColorIntensity", 0.0).max(0.0);
             u.maps[3] = if p("Pigment_MaskMap", 0.0) > 0.5 { 1.0 } else { 0.0 };
         }
-        // Metalness: constants, the base's under its map if it has one.
-        // ⚠ Layers' own metalness maps are read as their constant.
+        if shader == ROOMS && p("InteriorMapping_Enable", 0.0) > 0.5 {
+            let s = v2(m, "InteriorMapping_UVScale", [0.0, 0.0]);
+            u.room = [s[0], s[1], p("InteriorMapping_Depth", 0.0).clamp(0.0, 0.99), 1.0];
+            u.room_mix = [p("InteriorMapping_BaseColorIntensity", 0.0), p("InteriorMapping_BaseColorStrength", 0.0), p("InteriorMapping_Strength", 0.0).max(0.0),
+                p("InteriorMapping_UVChannel", 0.0) + if p("InteriorMapping_Tiling", 0.0) > 0.5 { 8.0 } else { 0.0 }];
+        }
+        if (env_uber || !ac1 && matches!(shader.as_str(), "fence" | "staticroad")) && p("Base_Triplanar", 0.0) > 0.5 {
+            let s = m.color(&["Base_TriplanarScale"], [0.0; 4]);
+            u.base_tri = [s[0].abs() + 0.01, s[1].abs() + 0.01, s[2].abs() + 0.01, 0.0];
+        }
+        // Metalness: constants, the base's under its map if it has one (the
+        // layers' own maps: TrackRender::new).
         if env_uber || !ac1 && shader == "fence" {
             let l = |n: &str| p(n, 0.0).clamp(0.0, 1.0);
             u.metal[0] = p("Base_Metalness", p("Metalness", 0.0)).clamp(0.0, 1.0);
@@ -2451,6 +2582,8 @@ pub struct TrackRender {
     carpet_pipes: Option<CarpetPipes>,
     blended: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
+    /// after the sky: the picture's alpha to 1 (AirPass reads it)
+    clear: wgpu::RenderPipeline,
     /// opaque, cutout, blended, sky for the other views (mirror, probe,
     /// rear camera), whose passes have no SSR targets; None without SSR
     view_pipes: Option<[wgpu::RenderPipeline; 4]>,
@@ -2475,7 +2608,9 @@ pub struct TrackRender {
     /// never reaches the screen
     pano: SkyPano,
     pano_bg: wgpu::BindGroup,
-    pano_pipe: wgpu::RenderPipeline,
+    clouds: Option<std::sync::Arc<crate::skyclouds::SkyClouds>>,
+    clear_sky: Option<crate::skyclouds::ClearSky>,
+    air: crate::skyfog::Place,
     atm_pipe: wgpu::RenderPipeline,
     /// indexed by the scene's material index (the same index Materials uses)
     mats: Vec<Option<TrackMat>>,
@@ -3373,6 +3508,7 @@ impl TrackRender {
             label: Some("track clamp"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let pig_view = env
@@ -3428,6 +3564,10 @@ impl TrackRender {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         }).create_view(&Default::default());
+        // the game's clouds and their shadow, or stand-ins for the old sky
+        let none = crate::material::solid(device, queue, [0, 0, 0, 0]);
+        let (cloud_map, shade_map) = clouds.game.as_ref().map_or((&none, &cmap_view), |g| (&g.shown, &g.shadow));
+        let clear_sky = clouds.game.as_ref().map(|g| g.clear_sky(device, &pano.sky_hist));
         let dry_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("track dry line"),
             size: wgpu::Extent3d { width: crate::rain::DRY_DIM as u32, height: crate::rain::DRY_DIM as u32, depth_or_array_layers: 1 },
@@ -3458,10 +3598,10 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(cirrus_view) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(weather_view) },
                 wgpu::BindGroupEntry { binding: 14, resource: bone_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&cmap_view) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(shade_map) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(cloud_map) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
@@ -3496,10 +3636,10 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(cirrus_view) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(weather_view) },
                 wgpu::BindGroupEntry { binding: 14, resource: bone_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&cmap_view) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(shade_map) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(cloud_map) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
@@ -3535,10 +3675,10 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(cirrus_view) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(weather_view) },
                 wgpu::BindGroupEntry { binding: 14, resource: bone_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&cmap_view) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(shade_map) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(cloud_map) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
@@ -3574,10 +3714,10 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(cirrus_view) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(weather_view) },
                 wgpu::BindGroupEntry { binding: 14, resource: bone_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&cmap_view) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(shade_map) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(cloud_map) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(hero_shadow) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
@@ -3627,10 +3767,10 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(cirrus_view) },
                 wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(weather_view) },
                 wgpu::BindGroupEntry { binding: 14, resource: bone_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&cmap_view) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(shade_map) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dry_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(cloud_map) },
                 wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(&hero_standin) },
                 wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(&box_view) },
                 wgpu::BindGroupEntry { binding: 21, resource: box_buf.as_entire_binding() },
@@ -3709,6 +3849,7 @@ impl TrackRender {
                 detail: sl(&["txDetail", "Detail_BaseColorMap", "DetailMap"]),
                 opacity: sl(&["Base_OpacityMap", "OpacityMap", "txOpacity"]),
                 base_is_road_fallback: false,
+                base_alpha: false,
                 base_is_tx: false,
                 red_rg: false,
                 dt: false,
@@ -3741,6 +3882,17 @@ impl TrackRender {
                 let off = |n: &str| m.params.get(n).map_or(false, |v| *v == 0.0);
                 if off("Base_HasBaseColorMap") && m.slot(&["Base_BaseColorMap"]).is_some() && slots.base == m.slot(&["Base_BaseColorMap"]) {
                     slots.base = None;
+                }
+                // (nor an older shader's in its place: the layered ones read
+                // the Base_ names alone - Imola's tower had a photograph of
+                // the paddock in its windows)
+                let sh = m.shader.as_deref().unwrap_or("").to_lowercase();
+                if (uber_family(&sh) || sh == "fence") && off("Base_HasBaseColorMap") && !m.params.contains_key("ac1") {
+                    // (the wire round the stones at Brands Hatch: a colour of
+                    // its own, its holes in the map's alpha all the same)
+                    let cut = m.params.get("__blend").map_or(false, |b| matches!(*b as i32, 1 | 4));
+                    slots.base = m.slot(&["Base_BaseColorMap"]).filter(|_| cut && m.params.get("Base_HasOpacityMap").map_or(true, |v| *v == 0.0));
+                    slots.base_alpha = slots.base.is_some();
                 }
                 if off("Base_HasNormalMap") && slots.base_n == m.slot(&["Base_NormalMap"]) {
                     slots.base_n = None;
@@ -3780,7 +3932,7 @@ impl TrackRender {
             // (grass.material, UberBiplanar) is also placed by an instanced
             // grass-named mesh, and as a card it was alpha-tested into holes
             // that showed the sky
-            let grass = grass_mats.contains(&mat_key(&m.file))
+            let grass = grass_mats.contains(&mat_key(if m.path.is_empty() { &m.file } else { &m.path }))
                 && !m.shader.as_deref().unwrap_or("").to_lowercase().starts_with("uber");
             // the Grass shader's subsurface colour map rides in the unused
             // blue layer slot (track.wgsl grass_sss)
@@ -3796,17 +3948,23 @@ impl TrackRender {
                           m.file, nm(slots.base), nm(slots.base_n), nm(slots.base_r), nm(slots.splat), nm(slots.red), nm(slots.red_n),
                           nm(slots.green), nm(slots.green_n), nm(slots.blue), nm(slots.blue_n), nm(slots.detail), nm(slots.opacity));
             }
+            if crate::envc::var("EVOVIEW_MAT_PARAMS").map_or(false, |f| m.file.contains(f.as_str())) {
+                let mut l: Vec<String> = m.slots.iter().map(|(k, i)| format!("{k}={} {:?}", car.textures.get(*i).map_or("-", |t| t.name.as_str()), crate::material::mean_r(car, *i))).collect();
+                l.sort();
+                eprintln!("MATMEANS {} :: {}", m.file, l.join(" | "));
+            }
             let (mut u, blend) = TrackMatUniform::from_entry(m, &slots, grass);
             // AO map. Uber / UberBiplanar (lift 034e5ce0): Base_AmbientOcclusion
             // x Base_AmbientOcclusionMap.r under Base_HasAmbientOcclusionMap -
             // their top-level AmbientOcclusionMap is not read (the scene's
-            // ambientOcclusionMapIndex is the SSAO buffer). Subsurface (lift
+            // ambientOcclusionMapIndex is the SSAO buffer). StaticRoad and
+            // Fence are the same family. Subsurface (lift
             // 0414eeb0): AmbientOcclusion x sat(AmbientOcclusionMap.r) under
-            // HasAmbientOcclusionMap. Fence / Grass taken to be the same
+            // HasAmbientOcclusionMap. Grass taken to be the same
             // (strict TR63). Applied like the car Uber's AO: ambient only.
             let shader_lc = m.shader.as_deref().unwrap_or("").to_lowercase();
             let pv = |k: &str, d: f32| m.params.get(k).copied().unwrap_or(d);
-            let (ao_slot, ao_mode, ao_k) = if shader_lc.starts_with("uber") {
+            let (ao_slot, ao_mode, ao_k) = if shader_lc.starts_with("uber") || (shader_lc == "staticroad" || shader_lc == "fence") && pv("ac1", 0.0) < 0.5 {
                 (if pv("Base_HasAmbientOcclusionMap", 0.0) > 0.5 { m.slot(&["Base_AmbientOcclusionMap"]) } else { None },
                  1.0, pv("Base_AmbientOcclusion", 1.0).max(0.0))
             } else if matches!(shader_lc.as_str(), "subsurface" | "fence" | "grass") {
@@ -3835,7 +3993,7 @@ impl TrackRender {
             // (1,497 stock layers have a constant of 0 beside a map: read
             // alone it made their plaster and concrete all but mirrors)
             let mut layer_r = [None, None, None];
-            if uber_family(&shader_lc) && !slots.dt && (u.extra[3] as u32 & 128) == 0 && pv("ac1", 0.0) < 0.5 {
+            if (uber_family(&shader_lc) || shader_lc == "fence") && !slots.dt && (u.extra[3] as u32 & 128) == 0 && pv("ac1", 0.0) < 0.5 {
                 for (k, l) in ["Red", "Green", "Blue"].iter().enumerate() {
                     if pv(&format!("{l}_HasRoughnessMap"), 0.0) < 0.5 || pv(&format!("{l}_Enable"), 0.0) < 0.5 {
                         continue;
@@ -3856,6 +4014,18 @@ impl TrackRender {
                         }
                     }
                 }
+                // Their metalness the same way. ⚠ By the constant beside its
+                // map the black glass of Brands Hatch's tower was chrome
+                for (k, l) in ["Red", "Green", "Blue"].iter().enumerate() {
+                    if u.metal[k + 1] < 0.0 || pv(&format!("{l}_HasMetalnessMap"), 0.0) < 0.5 || pv(&format!("{l}Ignore_Metalness"), 0.0) > 0.5 || pv(&format!("{l}_Enable"), 0.0) < 0.5 {
+                        continue;
+                    }
+                    let Some(i) = m.slot(&[&format!("{l}_MetalnessMap")]) else { continue };
+                    if let Some(r) = *rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
+                        let c = if pv(&format!("Modulation_{l}Metalness"), 0.0) > 0.5 { pv(&format!("{l}_Metalness"), 0.0) } else { 1.0 };
+                        u.metal[k + 1] = (r * c).clamp(0.0, 1.0);
+                    }
+                }
             }
             // Detail_UseDetailMasks (lift 034e5ce0): the Detail tint fades
             // by 1 - sat(sum of layer weight x that layer's DetailMask.r),
@@ -3866,7 +4036,34 @@ impl TrackRender {
             let mut dmask = |l: &str| if use_masks && pv(&format!("{l}_HasDetailMaskMap"), 0.0) > 0.5 {
                 get(m.slot(&[&format!("{l}_DetailMaskMap")]), false)
             } else { None };
-            let (red_m, green_m, blue_m) = (dmask("Red"), dmask("Green"), dmask("Blue"));
+            // (or, where there are none, the layer's opacity or emissive map:
+            // 17 nets and road edges have the one, 26 lit windows the other)
+            let mut lmask = [dmask("Red"), dmask("Green"), dmask("Blue")];
+            if !use_masks && !slots.dt && (uber_family(&shader_lc) || shader_lc == "fence") && pv("ac1", 0.0) < 0.5 {
+                for (k, l) in ["Red", "Green", "Blue"].iter().enumerate() {
+                    if pv(&format!("{l}_Enable"), 0.0) < 0.5 {
+                        continue;
+                    }
+                    if pv(&format!("{l}_HasOpacityMap"), 0.0) > 0.5 && blend == Blend::Alpha {
+                        // (the map stands alone but under its Modulation flag)
+                        lmask[k] = get(m.slot(&[&format!("{l}_OpacityMap")]), false);
+                        let own = if pv(&format!("Modulation_{l}BaseColor"), 0.0) > 0.5 { 9 << k } else { 1 << k };
+                        u.base_tri[3] += if lmask[k].is_some() { own as f32 } else { 0.0 };
+                        continue;
+                    }
+                    let i = pv(&format!("{l}_EmissiveIntensity"), 0.0);
+                    if i <= 0.0 {
+                        continue;
+                    }
+                    let map = if pv(&format!("{l}_HasEmissiveMap"), 0.0) > 0.5 { get(m.slot(&[&format!("{l}_EmissiveMap")]), true) } else { None };
+                    let own = pv(&format!("{l}_EmissiveIsBaseColorAndEmissiveMapMasks"), 0.0) > 0.5;
+                    // (a map stands alone but under its Modulation flag, 034e5ce0)
+                    let c = if map.is_some() && pv(&format!("Modulation_{l}Emissive"), 0.0) > 0.5 || map.is_none() && !own { m.color(&[&format!("{l}_EmissiveColor")], [0.0; 4]) } else { [1.0; 4] };
+                    u.layer_glow[k] = [c[0] * i, c[1] * i, c[2] * i, if own { 3.0 } else if map.is_some() { 2.0 } else { 1.0 }];
+                    lmask[k] = map;
+                }
+            }
+            let [red_m, green_m, blue_m] = lmask;
             u.dmask[0] = if use_masks && crate::envc::var("EVOVIEW_DETAIL_MASKS").map_or(true, |v| v != "0") { 1.0 } else { 0.0 };
             // Base_CustomPbrUV: the AO map on a UV set of its own, the second
             // (155 of the tracks' buildings and garages bake it there).
@@ -3874,26 +4071,37 @@ impl TrackRender {
             // ⚠ Only at scale 1, as all but a handful are.
             let ao_mode = if ao_mode == 1.0 && m.param(&["Base_CustomPbrUV"], 0.0) > 0.5
                 && (m.param(&["Base_UVchannelPbr"], 0.0) - 1.0).abs() < 0.5 { 3.0 } else { ao_mode };
-            // A layer's occlusion map rides in the slot of its detail mask;
-            // where something is there its mean stands in (there is no room
-            // for another texture: 32 is what a card must offer)
+            u.ao = [ao_k, if ao_view.is_some() { ao_mode } else { 0.0 }, u.ao[2], u.ao[3]];
+            // The occlusion of the splat layers: its strength times its map,
+            // always (there is no Modulation flag for it, lift 03935340). The
+            // map rides in the slot of the layer's mask; where something is
+            // there its mean stands in (there is no room for another texture:
+            // 32 is what a card must offer)
             let mut layer_m = [red_m, green_m, blue_m];
-            for (k, (l, slot)) in ["Red", "Green", "Blue"].iter().zip(&mut layer_m).enumerate().filter(|_| u.layer_ns[3] > 0.5) {
-                if pv(&format!("{l}_HasAmbientOcclusionMap"), 0.0) < 0.5 || pv(&format!("{l}_Enable"), 0.0) < 0.5 {
-                    continue;
+            let uber = (uber_family(&shader_lc) || shader_lc == "fence") && !slots.dt && (u.extra[3] as u32 & 128) == 0 && pv("ac1", 0.0) < 0.5;
+            if uber || u.layer_ns[3] > 0.5 {
+                let w = 1.0 + pv("Splatmap_MultiplyAmbientOcclusion", 0.0).round();
+                u.layer_ao = [1.0, 1.0, 1.0, if uber { w } else { -w }];
+                if uber {
+                    u.ao[0] = pv("Base_AmbientOcclusion", 1.0).max(0.0);
                 }
-                let Some(i) = m.slot(&[&format!("{l}_AmbientOcclusionMap")]) else { continue };
-                let c = if pv(&format!("Modulation_{l}AmbientOcclusion"), 0.0) > 0.5 { pv(&format!("{l}_AmbientOcclusion"), 0.0).max(0.0) } else { 1.0 };
-                let map = if use_masks || slot.is_some() { None } else { get(Some(i), false) };
-                if map.is_some() {
-                    *slot = map;
-                    u.layer_ao[k] = -c;
-                } else if let Some(r) = *rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
-                    u.layer_ao[k] = (r * c).min(1.0);
+                for (k, (l, slot)) in ["Red", "Green", "Blue"].iter().zip(&mut layer_m).enumerate() {
+                    if pv(&format!("{l}_Enable"), 0.0) < 0.5 {
+                        continue;
+                    }
+                    let c = pv(&format!("{l}_AmbientOcclusion"), 1.0).max(0.0);
+                    u.layer_ao[k] = c;
+                    let Some(i) = m.slot(&[&format!("{l}_AmbientOcclusionMap")]).filter(|_| pv(&format!("{l}_HasAmbientOcclusionMap"), 0.0) > 0.5) else { continue };
+                    let map = if c <= 0.0 || use_masks || slot.is_some() { None } else { get(Some(i), false) };
+                    if map.is_some() {
+                        *slot = map;
+                        u.layer_ao[k] = -c;
+                    } else if let Some(r) = *rough_means.borrow_mut().entry(i).or_insert_with(|| crate::material::mean_r(car, i)) {
+                        u.layer_ao[k] = r * c;
+                    }
                 }
             }
             let [red_m, green_m, blue_m] = layer_m;
-            u.ao = [ao_k, if ao_view.is_some() { ao_mode } else { 0.0 }, u.ao[2], u.ao[3]];
             // textures; a missing map clears its flag so the shader never
             // samples a placeholder as if it were data
             #[allow(clippy::type_complexity)]
@@ -3958,6 +4166,13 @@ impl TrackRender {
                     u.maps[3] = 0.0;
                 }
             }
+            // (a window's room: 03894990)
+            if u.room[3] > 0.5 {
+                opacity = get(m.slot(&["InteriorMapping_Texture"]), true);
+                if opacity.is_none() || u.flags[2] > 0.5 || u.maps[3] > 0.5 {
+                    u.room[3] = 0.0;
+                }
+            }
             let [red_r, green_r, blue_r] = layer_r;
             let (detail, metal_view, splat) = (detail.or(red_r), metal_view.or(green_r), splat.or(blue_r));
             let emis_view = if u.emissive[3] < -1.5 && (u.emit[0] as u32 & 1) != 0 {
@@ -4015,7 +4230,9 @@ impl TrackRender {
                     match blend { Blend::Opaque => "opaque", Blend::Cutout => "cutout", Blend::Alpha => "alpha", _ => "glass" },
                     m.shader.as_deref().unwrap_or("?"));
             }
-            let whole = blend == Blend::Opaque && u.surf[3] <= 0.0 && u.flags[3] <= 0.5;
+            // (nor anything the pipelines without discards leave out: LEAN)
+            let whole = blend == Blend::Opaque && u.surf[3] <= 0.0 && u.flags[3] <= 0.5
+                && u.room[3] <= 0.5 && u.base_tri[0] <= 0.0 && u.layer_glow.iter().all(|g| g[3] <= 0.5);
             let face = match (u.extra[3] + 0.5) as u32 & 48 {
                 0 => 0,
                 16 => 1,
@@ -4053,9 +4270,6 @@ impl TrackRender {
                     crate::render::prepass_invariant(&crate::taa::with_mip_bias_expr(&src, "lod_bias()"))
                         .replace("const AC1_TRACK: bool = false;", if ac1_track { "const AC1_TRACK: bool = true;" } else { "const AC1_TRACK: bool = false;" })
                         .replace("MV_DEPTH", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
-                        // EVOVIEW_PANO_VIEW=0: every direction of the cloud
-                        // panorama refreshed at the in-view rate
-                        .replace("PANO_VIEW_ALL", if crate::envc::var("EVOVIEW_PANO_VIEW").map_or(false, |v| v == "0") { "true" } else { "false" })
                         .into()
                 }),
         });
@@ -4098,8 +4312,9 @@ impl TrackRender {
         // where the material writes them; None for the other views' passes
         // NO_DISCARD (track.wgsl): shade() without its discards, for a pass
         // whose depth was laid down by its own depth pass
-        let no_discard: HashMap<String, f64> = [("NO_DISCARD".to_string(), 1.0)].into_iter().collect();
-        let no_consts: HashMap<String, f64> = HashMap::new();
+        // LEAN: without what no cutout and few opaque materials have
+        let consts = |k: &[&str]| -> HashMap<String, f64> { k.iter().map(|k| (k.to_string(), 1.0)).collect() };
+        let (no_discard, lean, no_consts) = (consts(&["NO_DISCARD", "LEAN"]), consts(&["LEAN"]), consts(&[]));
         let make_ep = |label: &str, blend: Option<wgpu::BlendState>, depth_write: bool, a2c: bool, ssr: Option<bool>, cmp: wgpu::CompareFunction, nd: bool, vs: &str, cull: Option<wgpu::Face>| {
             let mut targets = vec![Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })];
             // blended: covers the reflection change behind by its alpha
@@ -4128,7 +4343,8 @@ impl TrackRender {
                     module: &shader,
                     entry_point: entry,
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: if nd { &no_discard } else { &no_consts },
+                        // (the cutouts': the main ones, at depth Equal, the plants')
+                        constants: if nd { &no_discard } else if a2c || cmp == wgpu::CompareFunction::Equal || cull.is_some() { &lean } else { &no_consts },
                         ..Default::default()
                     },
                     targets: &targets,
@@ -4198,7 +4414,9 @@ impl TrackRender {
         // Alpha-to-coverage on cutouts under MSAA: leaf and grass edges get
         // sub-pixel coverage instead of a hard, shimmering discard.
         let cutout = || make("track cutout", None, true, true, Some(true));
-        let blended = || make("track blended", Some(wgpu::BlendState::ALPHA_BLENDING), false, false, Some(false));
+        let blended = || make("track blended", Some(wgpu::BlendState { alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add,
+        }, ..wgpu::BlendState::ALPHA_BLENDING }), false, false, Some(false));
         // The main view's cutouts in two steps (cut_prepass): their depth
         // first, through a fragment stage that only makes shade()'s discards,
         // then shaded at depth Equal without depth writes. A shader that
@@ -4389,6 +4607,31 @@ impl TrackRender {
             cache: None,
         });
         let sky = || make_sky(true);
+        // (from here on the picture's alpha is how much of a pixel comes
+        // through the panes and nets in front of it: skyfog.rs AirPass)
+        let clear = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("track: nothing in front"),
+            layout: Some(&sky_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_sky", compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_clear",
+                compilation_options: Default::default(),
+                targets: &std::iter::once(Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALPHA }))
+                    .chain(crate::ssr::extra_targets(false)).collect::<Vec<_>>(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            multiview: None,
+            cache: None,
+        });
         // side by side (see render.rs side_by_side)
         let (v_opaque, v_cutout, v_blended, v_sky) = (
             || make("track opaque (views)", None, true, false, None),
@@ -4397,16 +4640,16 @@ impl TrackRender {
             || make_sky(false),
         );
         let views = crate::ssr::active();
-        let (carpet_pipes, cut_pre, cut_front, mv_pipes, [opaque, cutout, blended, sky], (opaque_whole, views_whole), view_pipes) = std::thread::scope(|s| {
+        let (carpet_pipes, cut_pre, cut_front, mv_pipes, [opaque, cutout, blended, sky, clear], (opaque_whole, views_whole), view_pipes) = std::thread::scope(|s| {
             let (a, b, c, f) = (s.spawn(&carpet_pipes), s.spawn(&cut_pre), s.spawn(&mv_pipes), s.spawn(&cut_front));
             let v = s.spawn(|| views.then(|| crate::render::side_by_side([&v_opaque, &v_cutout, &v_blended, &v_sky])));
             let (w, vw) = (s.spawn(&opaque_whole), s.spawn(&views_whole));
-            let main = crate::render::side_by_side([&opaque, &cutout, &blended, &sky]);
+            let main = crate::render::side_by_side([&opaque, &cutout, &blended, &sky, &clear]);
             (a.join().unwrap(), b.join().unwrap(), f.join().unwrap(), c.join().unwrap(), main, (w.join().unwrap(), vw.join().unwrap()), v.join().unwrap())
         });
-            (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, cutout, blended, sky], (opaque_whole, views_whole), view_pipes)
+            (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, cutout, blended, sky, clear], (opaque_whole, views_whole), view_pipes)
         };
-        let ((mats, n_splat, uploaded, wrap), (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, cutout, blended, sky], (opaque_whole, views_whole), view_pipes)) = std::thread::scope(|s| {
+        let ((mats, n_splat, uploaded, wrap), (shader, shadow_cut, mv_bgl, mv_buf, anim_src, mv_pipes, carpet_pipes, cut_pre, cut_front, [opaque, cutout, blended, sky, clear], (opaque_whole, views_whole), view_pipes)) = std::thread::scope(|s| {
             let p = s.spawn(|| crate::perf::time("track pipelines (thread)", make_pipes));
             let m = crate::perf::time("track materials", make_mats);
             (m, p.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
@@ -4512,44 +4755,24 @@ impl TrackRender {
             cache: None,
         });
 
-        // the sky panorama: the frame, the cloud textures and last frame's
-        // panorama (its history), into two targets
+        // the clear sky's panorama: the frame alone
         let pano_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky pano bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
                 },
-                tex_entry(10, wgpu::TextureViewDimension::D2Array),
-                tex_entry(13, wgpu::TextureViewDimension::D2),
-                tex_entry(17, wgpu::TextureViewDimension::D2),
-                tex_entry(18, wgpu::TextureViewDimension::D2),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 11,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+                count: None,
+            }],
         });
         let pano_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sky pano bg"),
             layout: &pano_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(cloud_view) },
-                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::Sampler(cloud_samp) },
-                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(weather_view) },
-                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&pano.sky_hist) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(&pano.cloud_hist) },
-            ],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() }],
         });
         let pano_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky pano layout"),
@@ -4557,27 +4780,6 @@ impl TrackRender {
             push_constant_ranges: &[],
         });
         let pano_target = Some(wgpu::ColorTargetState { format: PANO_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL });
-        let pano_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sky pano"),
-            layout: Some(&pano_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_sky",
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_sky_pano",
-                compilation_options: Default::default(),
-                targets: &[pano_target.clone()],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
         let atm_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sky atmosphere"),
             layout: Some(&pano_layout),
@@ -4655,6 +4857,7 @@ impl TrackRender {
             carpet_pipes,
             blended,
             sky,
+            clear,
             view_pipes,
             ground,
             frame_bg,
@@ -4664,7 +4867,8 @@ impl TrackRender {
             cmap_pipe,
             pano,
             pano_bg,
-            pano_pipe,
+            clouds: clouds.game.clone(),
+            clear_sky,
             atm_pipe,
             frame_buf,
             mats,
@@ -4689,6 +4893,7 @@ impl TrackRender {
             haze_start: crate::envc::f32_or("EVOVIEW_HAZE_START",
                                 env.and_then(|e| e.haze_start).unwrap_or(500.0)),
             haze_base: env.map(|e| e.ground_y).unwrap_or(0.0),
+            air: env.map(|e| e.air).unwrap_or_default(),
             iv_origin,
             iv_elev,
             pigment,
@@ -4961,7 +5166,41 @@ impl TrackRender {
             );
             self.dry_on.set(true);
         }
-        let beams = *BEAMS.lock().unwrap();
+        // (the lit ones first: the shader walks no others)
+        let mut beams = *BEAMS.lock().unwrap();
+        let lit_beam = |b: &Beam| b[2][..3].iter().any(|c| *c > 0.0);
+        beams.sort_by_key(|b| !lit_beam(b));
+        let n_beams = beams.iter().filter(|b| lit_beam(b)).count();
+        // the light above the weather, the weather's air, and what of it lies
+        // between the eye and things (skyfog.rs)
+        let above = if timed { crate::sky::light_above() } else { (self.sun_dir, crate::skyamb::Air::CLEAR.sun) };
+        let weather = crate::weather::now();
+        let air = crate::skyamb::Air::of(weather.dull(), above.1);
+        let (amb, quad) = (crate::skyamb::rows(above.0, &air), crate::skyamb::quad(above.0, &air));
+        let wx = {
+            let lux = crate::skyamb::light_at(above.0, 290.0, &air);
+            let game = self.clouds.is_some();
+            let shade = self.clouds.as_ref().map_or(1.0, |c| c.shade());
+            let fog = |gain: f32| crate::skyfog::rows(&self.air, eye, &amb, &quad, above.0, &air, shade, weather.ground_fog(), gain);
+            let haze = crate::skyfog::sky_haze(&self.air, weather.dull());
+            // a pass of its own lays it over the whole scene where that runs
+            let resolve = game && crate::skyfog::in_resolve();
+            crate::skyfog::set_resolve(resolve.then(|| (fog(self.exposure * cam.grade[0]), haze)));
+            // (the sun's, even when the light is the moon's)
+            let zenith = if timed { crate::sky::now().zenith } else { above.0.y.acos().to_degrees() };
+            let night = timed && crate::sky::now().sun.y < -0.1;
+            let mut w = [[0.0f32; 4]; 5 + crate::skyfog::ROWS];
+            w[0] = [air.ray.x, air.ray.y, air.ray.z, air.haze];
+            // the disc: 14680 x sun_in_sky_main_pass_luminance_multiplier 0.01
+            // x what the weather leaves of it; no disc for the moon
+            w[1] = [air.sun_share, game as u32 as f32, if night { 0.0 } else { 146.8 * (1.0 - weather.dull()) }, if resolve { 0.0 } else { haze }];
+            w[2] = [lux.x, lux.y, lux.z, weather.gust];
+            w[3] = [above.1.x, above.1.y, above.1.z, if game { crate::sky::curves::ROAD_BLUR.at(crate::rain::surface_wetness()) } else { 0.55 }];
+            use crate::sky::curves::{SKY_GLOW, SKY_SCALE, STARS};
+            w[4] = [SKY_GLOW.at(zenith), STARS.at(zenith) * (1.0 - weather.dull()), SKY_SCALE.at(zenith), weather.wind];
+            w[5..].copy_from_slice(&fog(1.0));
+            w
+        };
         let u = FrameUniform {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
@@ -5030,26 +5269,13 @@ impl TrackRender {
             shadow_hero: cam.shadow_hero,
             // y: a headlight beam (or a jet) is lit somewhere
             // (w: an AC1 track's bias over the game's)
-            lod: [crate::taa::track_mip_bias(), beams.iter().step_by(2).any(|b| b[3] > 0.0) as u32 as f32, 0.0,
+            lod: [crate::taa::track_mip_bias(), n_beams as f32, 0.0,
                   if crate::taa::track_mip_bias() == 0.0 { 1.0 } else { crate::taa::mip_bias() / crate::taa::track_mip_bias() }],
             atm: {
-                let d = if timed { crate::sky::now().sun } else { self.sun_dir };
+                let d = above.0;
                 [d.x, d.y, d.z, if self.pano.on { 1.0 } else { 0.0 }]
             },
-            atm2: {
-                // full replacement on the first frame and after a time-of-day
-                // jump; otherwise a running average that integrates the
-                // march's per-frame jitter into smooth clouds
-                // (the clock runs, so the sky's generation moves every frame:
-                // only a jump of the sun of over half a degree counts)
-                let d = if timed { crate::sky::now().sun } else { self.sun_dir };
-                let last = self.pano.sun.replace(d);
-                let fresh = last.dot(d) < 0.99996 || self.pano.frames.get() == 0;
-                self.pano.frames.set(self.pano.frames.get() + 1);
-                [if fresh { 1.0 } else { crate::envc::f32_or("EVOVIEW_PANO_BLEND", 0.3) },
-                 crate::envc::f32_or("EVOVIEW_ATM_K", 1.0) * crate::envc::f32_or("EVOVIEW_SKY", 1.0),
-                 crate::envc::f32_or("EVOVIEW_PANO_STEPS", 24.0), crate::rain::cover()]
-            },
+            atm2: [0.0, crate::envc::f32_or("EVOVIEW_ATM_K", 1.0) * crate::envc::f32_or("EVOVIEW_SKY", 1.0), 0.0, crate::weather::now().dull()],
             atm3: [crate::envc::f32_or("EVOVIEW_CLOUD_SUN", 2.5), crate::envc::f32_or("EVOVIEW_CLOUD_AMB", if self.pano.on { 0.6 } else { 1.0 }),
                    crate::envc::f32_or("EVOVIEW_CLOUD_SUN_EXT", 1.0), crate::envc::f32_or("EVOVIEW_CLOUD_POWDER", 0.5)],
             // ⚠ The 0.16 extinction scale is a guess (strict SKY4); seen
@@ -5062,32 +5288,25 @@ impl TrackRender {
                    if timed { crate::sky::curves::GRASS_WRAP.at(crate::sky::now().zenith) } else { 0.1 },
                    if timed { crate::sky::curves::SURFACE_WRAP.at(crate::sky::now().zenith) } else { 0.0 }],
             beams,
-            amb: {
-                let d = if timed { crate::sky::now().sun } else { self.sun_dir };
-                crate::skyamb::rows(d, crate::rain::cover())
-            },
-            // (x: its curve holds one value all night: in the atlas already;
-            // w: the cloud panorama's own count, cloud_frame)
-            amb_night: [if timed { sky[3][3] / crate::skyamb::NIGHT_MULT } else { 0.0 }, 0.0, 0.0, {
-                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let t = pano_turn(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-                self.pano.turn.set(t);
-                t.1 as f32
-            }],
+            amb,
+            // (x: its curve holds one value all night: in the atlas already)
+            amb_night: [if timed { sky[3][3] / crate::skyamb::NIGHT_MULT } else { 0.0 }, 0.0, 0.0, 0.0],
             high_sun: if timed {
                 let s = crate::sky::now().sun;
                 let [a, b] = [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(s, m));
-                [a, b, crate::skyamb::deck_ambient(s).extend(0.0).into()]
+                [a, b, crate::skyamb::deck_ambient(s, &air).extend(0.0).into()]
             } else {
                 [[0.0; 4]; 3]
             },
             boxes: {
                 let (lo, hi) = crate::boxprobe::bounds(&self.boxes);
-                // ⚠ rgb x the fourth channel, as the game's steel_glow.curve4
-                // is meant; both captures are of midday, where all are 1
+                // ⚠ rgb as it is, not x the fourth channel (it was, a guess):
+                // at Spa at eight in the evening the boxes were 13 times too
+                // dark with it
                 let c = if timed { crate::sky::curves::BOX_REFLECTION.map(|c| c.at(crate::sky::now().zenith)) } else { [1.0; 4] };
-                [[lo[0], lo[1], lo[2], self.boxes.len() as f32], [hi[0], hi[1], hi[2], 0.0], [c[0] * c[3], c[1] * c[3], c[2] * c[3], 0.0]]
+                [[lo[0], lo[1], lo[2], self.boxes.len() as f32], [hi[0], hi[1], hi[2], 0.0], [c[0], c[1], c[2], 0.0]]
             },
+            wx,
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
         self.last_frame.set(Some(u));
@@ -5138,12 +5357,17 @@ impl TrackRender {
         }
     }
 
+    /// The sky's harmonics now (skyamb::rows).
+    fn amb_rows(&self) -> [[f32; 4]; 4] {
+        let (d, sun) = if crate::sky::active() { crate::sky::light_above() } else { (self.sun_dir, crate::skyamb::Air::CLEAR.sun) };
+        crate::skyamb::rows(d, &crate::skyamb::Air::of(crate::weather::now().dull(), sun))
+    }
+
     /// The sun's light (lux / 20000) and the open sky's radiance straight up:
     /// what the game's smoke is lit by (fx.wgsl game_smoke).
     pub fn smoke_light(&self) -> [glam::Vec3; 2] {
         let sky = crate::sky::block();
-        let d = if crate::sky::active() { crate::sky::now().sun } else { self.sun_dir };
-        let r = crate::skyamb::rows(d, crate::rain::cover());
+        let r = self.amb_rows();
         let v = |k: usize| glam::Vec3::new(r[k][0], r[k][1], r[k][2]);
         // the cube's 4th mip, looking up: the upward irradiance over pi
         let up = (v(0) * 0.886_227 - v(1) * 1.0233) / std::f32::consts::PI;
@@ -5157,9 +5381,9 @@ impl TrackRender {
         use std::f32::consts::PI;
         let timed = crate::sky::active();
         let sky = crate::sky::block();
-        let d = if timed { crate::sky::now().sun } else { self.sun_dir };
+        let d = if timed { crate::sky::key_dir() } else { self.sun_dir };
         let sun = glam::Vec3::new(sky[1][0], 0.94 * sky[1][1], 0.84 * sky[1][2]) * (self.sun_e * sky[0][3]);
-        let r = crate::skyamb::rows(d, crate::rain::cover())[0];
+        let r = self.amb_rows()[0];
         let amb = glam::Vec3::new(r[0], r[1], r[2]) * (0.886_227 / PI);
         let ground = (sun * d.y.max(0.0) / PI + amb) * 0.1 * 0.5;
         sun * (0.5 / PI) + amb + ground
@@ -5535,6 +5759,10 @@ impl TrackRender {
     /// Draws the cloud shadow map for this frame's constants (after
     /// `update`, before anything samples the track's frame).
     pub fn cloud_map_pass(&self, enc: &mut wgpu::CommandEncoder) {
+        // (the game's clouds draw their own: skyclouds.rs)
+        if self.clouds.is_some() {
+            return;
+        }
         let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("cloud shadow map"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -5549,55 +5777,46 @@ impl TrackRender {
         p.draw(0..3, 0..1);
     }
 
-    /// The sky panorama for this frame's constants (after `update`, before
-    /// anything samples the track's frame): drawn into the output pair, then
-    /// copied to the pair every other pass reads, which is also the next
-    /// frame's history.
-    pub fn sky_pano_pass(&self, enc: &mut wgpu::CommandEncoder) {
+    /// The sky for this frame's constants (after `update`, before anything
+    /// samples the track's frame): the clear sky, then the game's clouds,
+    /// which take their light from it.
+    pub fn sky_pano_pass(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder) {
         let pn = &self.pano;
-        if !pn.on {
-            return;
-        }
-        // the clear sky first: the clouds take their ambient light from it.
-        // The cloud target keeps its texels (a quarter is redrawn a frame).
-        let passes = [
-            (&self.atm_pipe, &pn.sky_view, &pn.sky, &pn.sky_hist_tex, pn.sky_w, pn.sky_h, wgpu::LoadOp::Clear(wgpu::Color::BLACK)),
-            (&self.pano_pipe, &pn.cloud_view, &pn.cloud, &pn.cloud_hist_tex, pn.w, pn.h, wgpu::LoadOp::Load),
-        ];
+        let Some(u) = self.last_frame.get().filter(|_| pn.on) else { return };
         // The clear sky again only when something it is made of has changed (the
-        // sun, the rain's cover): 0.25 ms a frame for the same picture.
+        // sun, the weather): 0.25 ms a frame for the same picture.
         // EVOVIEW_SKY_KEEP=0: every frame.
-        let from = self.last_frame.get().map(|u| u.sky_inputs());
-        let kept = pn.sky_from.replace(from) == from && from.is_some()
-            && crate::envc::var("EVOVIEW_SKY_KEEP").map_or(true, |v| v != "0");
-        let rests = self.last_frame.get().map_or(false, |u| u.atm2[0] < 1.0 && pn.turn.get().0);
-        for (k, (pipe, view, a, b, w, h, load)) in passes.into_iter().enumerate() {
-            if k == 0 && kept || k == 1 && rests {
-                continue;
-            }
+        let from = Some(u.sky_inputs());
+        let kept = pn.sky_from.replace(from) == from && crate::envc::var("EVOVIEW_SKY_KEEP").map_or(true, |v| v != "0");
+        if !kept {
             {
                 let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("sky pano"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
+                        view: &pn.sky_view,
                         resolve_target: None,
-                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                     })],
                     ..Default::default()
                 });
-                p.set_pipeline(pipe);
+                p.set_pipeline(&self.atm_pipe);
                 p.set_bind_group(0, &self.pano_bg, &[]);
                 p.draw(0..3, 0..1);
             }
-            crate::bench::mark(enc, ["sky atm", "sky clouds"][k]);
-            let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-            enc.copy_texture_to_texture(a.as_image_copy(), b.as_image_copy(), size);
-            crate::bench::mark(enc, ["sky atm copy", "sky clouds copy"][k]);
+            let size = wgpu::Extent3d { width: pn.w, height: pn.h, depth_or_array_layers: 1 };
+            enc.copy_texture_to_texture(pn.sky.as_image_copy(), pn.sky_hist_tex.as_image_copy(), size);
         }
+        crate::bench::mark(enc, "sky atm");
+        if let (Some(c), Some(clear)) = (&self.clouds, &self.clear_sky) {
+            c.frame(queue, enc, glam::Vec3::new(u.eye[0], u.eye[1], u.eye[2]), clear);
+        }
+        crate::bench::mark(enc, "sky clouds");
     }
 
     pub fn draw_sky<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         self.draw_sky_view(pass, 0);
+        pass.set_pipeline(&self.clear);
+        pass.draw(0..3, 0..1);
     }
 
     fn view_bg(&self, view: usize) -> &wgpu::BindGroup {
@@ -5622,8 +5841,10 @@ impl TrackRender {
         u.view_proj = view_proj.to_cols_array_2d();
         u.inv_view_proj = view_proj.inverse().to_cols_array_2d();
         u.eye = [eye.x, eye.y, eye.z, 1.0];
-        // no TAA there: TAA's sharpening bias only aliased
+        // no TAA there: TAA's sharpening bias only aliased, and no resolve
+        // to lay the air over it
         u.lod[0] = 0.0;
+        u.wx[1][3] = crate::skyfog::sky_haze(&self.air, crate::weather::now().dull());
         queue.write_buffer(if rear { &self.rear_buf } else { &self.mirror_buf }, 0, bytemuck::bytes_of(&u));
     }
 
@@ -5655,6 +5876,7 @@ impl TrackRender {
         // sharp second highlight
         u.lod[0] = 0.0;
         u.lod[2] = 1.0;
+        u.wx[1][3] = crate::skyfog::sky_haze(&self.air, crate::weather::now().dull());
         queue.write_buffer(&self.probe_buf, 0, bytemuck::bytes_of(&u));
     }
 }
@@ -5706,13 +5928,6 @@ mod tests {
     }
 
     #[test]
-    fn a_resting_panorama_misses_no_step() {
-        // the counts it is drawn with are every number in turn, as before
-        let drawn: Vec<u32> = (0..256).map(pano_turn).filter(|t| !t.0).map(|t| t.1).collect();
-        assert_eq!(drawn, (0..128).collect::<Vec<_>>());
-    }
-
-    #[test]
     fn probe_layers_at_the_games_heights() {
         // Imola's volumes and the capture's constants (lower 3 m, mid 8 m)
         let h = probe_read_heights([1.5, 5.5, 13.5]);
@@ -5753,8 +5968,8 @@ mod tests {
         // Bathurst's walls: the roughness map repeats more often than the
         // picture; on the second set of UVs it is below 0
         let m = |ch: f32| mat("UberMaterial", &[("Base_CustomPbrUV", 1.0), ("Base_UVchannelPbr", ch)], &[("Base_UVscalePbr", &[1.69, 4.98])]);
-        let dt = |ch: f32| TrackMatUniform::from_entry(&m(ch), &s, false).0.layer_dt;
-        assert_eq!((dt(0.0), dt(1.0)), ([0.0, 0.0, 1.69, 4.98], [0.0, 0.0, -1.69, 4.98]));
+        let dt = |ch: f32| TrackMatUniform::from_entry(&m(ch), &s, false).0.rough_uv;
+        assert_eq!((dt(0.0), dt(1.0)), ([1.69, 4.98, 0.0, 0.0], [-1.69, 4.98, 0.0, 0.0]));
     }
 
     #[test]

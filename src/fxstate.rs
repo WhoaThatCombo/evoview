@@ -219,11 +219,13 @@ impl FxState {
         s.fog = env_f("EVOVIEW_FOG").map_or(false, |v| v > 0.5);
         if let Some(v) = env_f("EVOVIEW_DIRT") { s.dirt = v.clamp(0.0, 1.0); }
         if let Some(v) = env_f("EVOVIEW_WET") { s.wet = v.clamp(0.0, 1.0); }
-        if let Some(v) = env_f("EVOVIEW_RAIN") {
-            s.rain = v.clamp(0.0, 1.0);
-            if s.rain > 0.0 {
-                s.wet = s.wet.max(1.0);
-            }
+        if let Some(w) = crate::weather::chosen() {
+            // (0.45 is as wet as the effects show: rain.rs shown_wetness)
+            s.wet = s.wet.max((w.preset().wetness / 0.45).min(1.0));
+        }
+        s.rain = crate::weather::rain_at_start();
+        if s.rain > 0.0 && crate::weather::chosen().is_none() {
+            s.wet = s.wet.max(1.0);
         }
         s.night = env_f("EVOVIEW_NIGHT").map_or(false, |v| v > 0.5);
         if let Some(v) = env_f("EVOVIEW_DISC_TEMP") { s.disc_temp_c = v; }

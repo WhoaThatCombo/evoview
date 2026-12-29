@@ -2,6 +2,63 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The game's tracks by night, and what was missing on them
+
+New `src/signals.rs`; `src/load.rs`, `src/track.rs`, `src/track.wgsl`,
+`src/lights.rs`.
+
+- The crowds of Spa and Brands Hatch, marshals, light panels, pit exit lights,
+  and what a track had more than 200 of (firs, parked cars) are there. The
+  Nordschleife has its practice scenery.
+- Most copies of a prop, a tree or a spectator have the colour they have in the
+  game. (Which of its masks a set of copies takes hangs on the order the game
+  read its files in, so a few awnings and carts still have another one's.)
+- Lit windows show the rooms behind them; signals are dark but for the pit
+  exit's, which lights the wall and the road (green; `EVOVIEW_PIT_LIGHT=red`
+  for a race's grid; how strongly is measured from two pictures).
+- A car's lamps light the road each in its own colour: day lights, low and high
+  beam, tail, brake and rain lights, the nearest opponents' too.
+- Materials: a prop has the one its mesh names, the pipeline decides how it
+  blends, layers have their opacity and light maps, a splat map its scale.
+- Shade under roofs, in garages and in corners is as deep as in the game, a
+  glass front mirrors the sky and not the inside of a garage.
+- The pit boxes are lit at night.
+- Low stars are orange.
+- Tyre marks in Spa's pit lane; tan grooves across its grid; coloured fuel rigs
+  in every pit lane; stones in the wire cages at Brands Hatch.
+- A material's shade and relief are put together as in the game: map times
+  strength, each layer's own, the base's over the finished layers. A normal map
+  whose scale is below 0 is turned over (Spa's ivy is lit from above now).
+- Windows and nets have the air between them and the eye, not that of the sky
+  behind them: the windows of Brands Hatch's tower are dark, not white.
+- Track editor: a prop that is moved stays in sight and keeps its colour.
+- With all of this a frame takes no longer than in the last release, by day,
+  by night and in rain; mostly it is a little quicker.
+
+### The game's weather, sky and clouds
+
+New `src/weather.rs`, `src/skyclouds.rs`, `src/skyfog.rs`; `src/skyamb.rs`,
+`src/sky.rs`, `src/track.wgsl`, `src/taa.wgsl`.
+
+- The game's nine weathers, `--weather NAME` or `EVOVIEW_WEATHER`. Without one
+  it is CLEAR, as in the game: thin high cloud, no field of cumulus any more.
+- The clouds are the game's own cloud pass with its noises and its map. In the
+  pictures of the game they were checked against they stand in the same place.
+- An overcast or rainy sky dims the sun and greys the air as the game does it;
+  haze and ground fog are the game's, with each track's own settings.
+- The light of the sky on the ground takes the clouds into account.
+- Haze has the light of the sky behind it: pale blue at the horizon, never dark.
+- At night the sky is lit by the moon and has the game's stars.
+- The clock knows no daylight saving time, as in the game (its table of it is
+  broken), so 13:00 is an hour later by the sun than it was.
+- The last ten degrees of the setting sun light the ground less and less.
+- The wind and its gusts go with the weather.
+- The air is laid over the scene before pixels are mixed, so nothing far off
+  has a dark outline in fog or rain.
+- Falling rain is fainter and falls as fast as the game's (its particle file).
+- A wet AC1 road mirrors the clouds blurred, like the game's roads.
+- The chosen weather decides the tyres and the setup too.
+
 ### Quicker to open, and a clean-up
 
 - The track editor opens in about two thirds of the time it took, an AC1 car

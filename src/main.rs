@@ -141,6 +141,7 @@ mod check_anim;
 mod check_fx;
 mod strict;
 mod sky;
+mod signals;
 mod skyamb;
 mod taa;
 mod ssr;
@@ -148,6 +149,9 @@ mod post;
 mod cams;
 mod headcam;
 mod clouds;
+mod skyclouds;
+mod skyfog;
+mod weather;
 mod trackdrive;
 mod aidrv;
 mod aigear;
@@ -310,6 +314,12 @@ EFFECTS (F1 lists every key; env vars for --shot, see fxstate.rs)
   EVOVIEW_DIRT EVOVIEW_WET EVOVIEW_NIGHT EVOVIEW_BACKFIRE EVOVIEW_BACKFIRE_TYPE
   EVOVIEW_SMOKE EVOVIEW_DUST EVOVIEW_BLOOM EVOVIEW_BLINK EVOVIEW_DASH_DUMP=<dir>
 
+  --weather NAME    clear (as it is without one), scattered_clouds, broken_clouds,
+                    overcast, damp, drizzle, rain, heavy_rain, custom; the
+                    game's own (EVOVIEW_WEATHER=NAME does the same; EVOVIEW_RAIN=0..1
+                    rain alone; EVOVIEW_SKY_MODEL=old evoview's first sky)
+  --tod HH:MM       time of day at the track; --date YYYY-MM-DD the day
+  EVOVIEW_PIT_LIGHT=red  the pit exit closed, as on a race's grid (else green)
   --version         print the version
 ";
 

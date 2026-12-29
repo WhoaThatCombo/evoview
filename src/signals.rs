@@ -1,0 +1,239 @@
+//! What the game does with a track's props and lamps once a session runs,
+//! and the track's files do not say: the flags and signals of the race
+//! control, and which colour each copy of a prop takes.
+//!
+//! A `MarshalData` actor (f137 of an ActorData) is a post of the race
+//! control: a marshal with a flag, a light panel, the light at the pit exit.
+//! It has a mesh, and the panels name the lamps that shine with them. All of
+//! them are dark until a flag is out; the pit exit is green.
+
+use crate::asset::MaterialEntry;
+use crate::proto::{fields, Val};
+use std::collections::HashSet;
+
+/// The colours of the `Semaphore` shader's LEDs (ColorLed*, 041c8c30), as the
+/// stock signals have them: what the lamps beside them take too.
+const GREEN: [f32; 3] = [0.0, 1.0, 0.8714];
+const RED: [f32; 3] = [1.0, 0.0, 0.0];
+/// How strong a signal's lamp shines when it is on. ⚠ Not the file's 2.5 or 5:
+/// the game sets it, to about 125 at Spa and 250 at Imola by two pictures.
+pub const LIT: f32 = 160.0;
+
+/// EVOVIEW_PIT_LIGHT=red: the pit exit closed, as on a race's grid.
+fn pit_red() -> bool {
+    crate::envc::var("EVOVIEW_PIT_LIGHT").map_or(false, |v| v == "red")
+}
+
+/// A `Semaphore` material as its shader reads it: the names without a layer
+/// (the Base_* ones beside them are the editor's), and lit by the race
+/// control alone - `lit`: the pit exit's, else dark. ⚠ Drawn as authored the
+/// start lights of Spa were 24 white discs, those of Brands Hatch red.
+pub fn plain(e: &mut MaterialEntry, lit: bool) {
+    let own = |k: &str| !["Base_", "Red_", "Green_", "Blue_", "Detail_", "Splatmap_", "Vertex_", "Pigment_", "Modulation_Base",
+        "Modulation_Red", "Modulation_Green", "Modulation_Blue"].iter().any(|p| k.starts_with(p));
+    e.params.retain(|k, _| own(k));
+    e.colors.retain(|k, _| own(k));
+    let has = |n: &str| e.params.get(n).map_or(false, |v| *v > 0.5);
+    let keep: Vec<&str> = [("HasBaseColorMap", "txDiffuse"), ("HasNormalMap", "NormalMap"), ("HasRoughnessMap", "RoughnessMap"),
+        ("HasEmissiveMap", "EmissiveMap"), ("HasMetalnessMap", "MetalnessMap")].iter().filter(|(f, _)| has(f)).map(|(_, s)| *s).collect();
+    e.slots.retain(|k, _| keep.contains(&k.as_str()));
+    // (none given is black)
+    e.colors.entry("Basecolor".into()).or_insert_with(|| vec![0.0, 0.0, 0.0, 1.0]);
+    if lit {
+        let (name, c) = if pit_red() { ("ColorLedRed", RED) } else { ("ColorLedGreen", GREEN) };
+        let c = e.colors.get(name).cloned().unwrap_or_else(|| c.to_vec());
+        e.colors.insert("EmissiveColor".into(), c);
+    }
+}
+
+/// The lamps of the race control, over all the scenes of a track.
+#[derive(Default)]
+pub struct Lamps {
+    /// lamps a panel or a semaphore names, by their actors' guids
+    panel: HashSet<u64>,
+    /// those of the pit exit
+    pit: HashSet<u64>,
+    /// where the pit exit's posts stand
+    pit_at: Vec<glam::Vec3>,
+    /// the meshes of those at the origin (their vertices have the place)
+    pit_mesh: Vec<String>,
+}
+
+impl Lamps {
+    /// Notes the lamps the marshals' posts of one scene file name.
+    pub fn scan(&mut self, d: &[u8]) {
+        each_post(d, |post, at| {
+            fields(d, post.0, post.1, |f, v| {
+                // f11 Digital, f12 Pitlane: { repeated fixed64 volumetric_light_guids = 2 }
+                let (11 | 12, Some((s, e))) = (f, v.range()) else { return };
+                if f == 12 && at != glam::Vec3::ZERO {
+                    self.pit_at.push(at);
+                } else if f == 12 {
+                    fields(d, post.0, post.1, |g, w| if let (5, Val::Bytes(a, b)) = (g, w) {
+                        self.pit_mesh.push(String::from_utf8_lossy(&d[a..b]).replace('\\', "/"));
+                    });
+                }
+                let set = if f == 12 { &mut self.pit } else { &mut self.panel };
+                fields(d, s, e, |g, w| match (g, w) {
+                    (2, Val::F64(x)) => { set.insert(x.to_bits()); }
+                    (2, Val::Bytes(a, b)) => set.extend(d[a..b].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()))),
+                    _ => {}
+                });
+            });
+        });
+    }
+
+    /// Looks up where the posts at the origin stand, once all is scanned.
+    pub fn place(&mut self, mut mesh: impl FnMut(&str) -> Option<glam::Vec3>) {
+        for m in std::mem::take(&mut self.pit_mesh) {
+            self.pit_at.extend(mesh(&m));
+        }
+    }
+
+    /// The colour the lamp of this actor has: its own (None for a lamp that is
+    /// off). `at` its place in its scene file, `tagged`: starting_lights or
+    /// gameplay_light. ⚠ A post in a container names its lamp by a number made
+    /// of the container's and the lamp's, how is unknown (Spa, Suzuka's west
+    /// circuit): there it is the coloured one within 3 m.
+    pub fn colour(&self, guid: [u64; 2], at: glam::Vec3, tagged: bool, own: [f32; 3]) -> Option<[f32; 3]> {
+        let near = || own[1] < 0.1 && self.pit_at.iter().any(|p| p.distance(at) < 3.0);
+        if guid.iter().any(|g| self.pit.contains(g)) || near() {
+            Some(if pit_red() { RED } else { GREEN })
+        } else if tagged || guid.iter().any(|g| self.panel.contains(g)) {
+            None
+        } else {
+            Some(own)
+        }
+    }
+}
+
+/// The MarshalData of every actor of a scene file, and where it stands.
+fn each_post(d: &[u8], mut f: impl FnMut((usize, usize), glam::Vec3)) {
+    fields(d, 0, d.len(), |a, v| {
+        let (2, Some((s, e))) = (a, v.range()) else { return };
+        let (mut post, mut at) = (None, [0.0; 3]);
+        fields(d, s, e, |b, w| match (b, w.range()) {
+            (4, Some((s, e))) => at = crate::load::parse_transform(d, s, e).0,
+            (50, Some((s, e))) => fields(d, s, e, |c, x| if let (137, Some(r)) = (c, x.range()) { post = Some(r) }),
+            _ => {}
+        });
+        if let Some(r) = post {
+            f(r, at.into());
+        }
+    });
+}
+
+/// Whether an actor's tag says its lamp is a signal's.
+pub fn is_signal_tag(tag: &[u8]) -> bool {
+    tag == b"starting_lights" || tag == b"gameplay_light"
+}
+
+/// The number the game gives each copy of a prop, modulo 24: its colour
+/// variant is that modulo 8 (Pigment_ColorVar0..7), the channel of its colour
+/// mask modulo 3. Read out of a frame's instance buffer (Imola, 60 sets,
+/// 98 % of 29 000 copies): every set starts at a multiple of 128 with a
+/// header and one entry per 64 copies, then the copies along a Hilbert curve
+/// over the box round them all. ⚠ Which multiple goes by the order the meshes
+/// came off the disk: taken as 0, so the mask's channel may be another.
+/// `at` the copies' matrices, `lo` / `hi` the mesh's own box.
+pub fn numbers(at: &[[f32; 16]], lo: [f32; 3], hi: [f32; 3]) -> Vec<u8> {
+    let (mut a, mut b) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for m in at {
+        for (k, ax) in [0usize, 2].into_iter().enumerate() {
+            let (mut mn, mut mx) = (m[12 + ax], m[12 + ax]);
+            for i in 0..3 {
+                let (p, q) = (m[i * 4 + ax] * lo[i], m[i * 4 + ax] * hi[i]);
+                mn += p.min(q);
+                mx += p.max(q);
+            }
+            a[k] = a[k].min(mn);
+            b[k] = b[k].max(mx);
+        }
+    }
+    let q = |v: f32, k: usize| ((v - a[k]) / (b[k] - a[k]).max(1e-6) * 65535.0).clamp(0.0, 65535.0) as u32;
+    let mut order: Vec<(u32, u32)> = at.iter().enumerate().map(|(i, m)| (hilbert(q(m[12], 0), q(m[14], 1)), i as u32)).collect();
+    order.sort_unstable();
+    let head = 1 + at.len().div_ceil(64);
+    let mut out = vec![0u8; at.len()];
+    for (r, (_, i)) in order.into_iter().enumerate() {
+        out[i as usize] = ((head + r) % 24) as u8;
+    }
+    out
+}
+
+/// The place of (x, y), 16 bits each, along the Hilbert curve.
+fn hilbert(mut x: u32, mut y: u32) -> u32 {
+    let mut d = 0;
+    let mut s = 1u32 << 15;
+    while s > 0 {
+        let (rx, ry) = ((x & s != 0) as u32, (y & s != 0) as u32);
+        d += s * s * ((3 * rx) ^ ry);
+        if ry == 0 {
+            if rx == 1 {
+                x = 65535 - x;
+                y = 65535 - y;
+            }
+            std::mem::swap(&mut x, &mut y);
+        }
+        s >>= 1;
+    }
+    d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 50 columns at Imola (x, z, yaw) and their numbers in a frame's buffer.
+    #[test]
+    fn copies_are_numbered_along_the_curve() {
+        let cols: [(f32, f32, f32); 50] = [
+            (-312.57, -28.35, -31.3), (-310.71, -27.22, 55.0), (-309.53, -28.91, 58.7), (-308.39, -30.77, 58.7), (-307.25, -32.64, 58.7),
+            (-306.11, -34.51, 58.7), (-304.98, -36.38, 58.6), (-303.84, -38.25, 58.9), (-302.71, -40.12, 58.9), (-301.58, -41.99, 58.9),
+            (-300.45, -43.87, 58.9), (-299.32, -45.74, 58.9), (-298.20, -47.61, 59.1), (-297.07, -49.49, 59.2), (-295.95, -51.37, 59.2),
+            (-294.84, -53.25, 59.2), (-293.72, -55.13, 59.7), (-292.61, -57.02, 59.7), (-291.51, -58.90, 59.7), (-290.41, -60.79, 59.7),
+            (-289.31, -62.68, 59.7), (-288.20, -64.57, 59.7), (-287.10, -66.46, 59.7), (-286.00, -68.35, 59.7), (-284.89, -70.24, 59.7),
+            (-283.79, -72.12, 59.7), (-282.69, -74.01, 60.0), (-281.60, -75.91, 60.0), (-280.50, -77.80, 60.0), (-279.41, -79.69, 60.0),
+            (-278.32, -81.59, 59.9), (-277.22, -83.48, 60.2), (-276.13, -85.38, 62.6), (-275.13, -87.32, 62.1), (-274.10, -89.25, 66.9),
+            (-273.25, -91.26, 74.7), (-272.67, -93.37, 74.3), (-272.08, -95.48, 74.3), (-271.49, -97.59, 74.3), (-270.89, -99.69, 75.3),
+            (-270.34, -101.81, 75.2), (-269.78, -103.92, 75.2), (-269.23, -106.04, 75.2), (-268.67, -108.15, 75.2), (-268.11, -110.27, 75.2),
+            (-267.55, -112.38, 75.2), (-266.99, -114.50, 75.2), (-266.43, -116.61, 75.2), (-265.87, -118.72, 75.2), (-265.31, -120.84, 75.2),
+        ];
+        let want = [2, 3, 5, 4, 6, 9, 8, 7, 11, 10, 15, 12, 13, 14, 21, 22, 19, 20, 18, 17, 16, 23, 24, 25, 26, 27, 28, 40, 39, 36, 38, 37, 35, 34, 33, 29, 32, 30, 31, 41, 46, 45, 44, 43, 42, 49, 48, 47, 50, 51];
+        let at: Vec<[f32; 16]> = cols.iter().map(|&(x, z, a)| crate::load::trs([x, 0.0, z], [0.0, a, 0.0], [1.0; 3]).to_cols_array()).collect();
+        let got = numbers(&at, [0.0, -3.07, -0.336], [2.179, 0.0, 0.0]);
+        // (the places are rounded to a centimetre here)
+        let wrong = got.iter().zip(want).filter(|(g, w)| **g as usize != w % 24).count();
+        assert!(wrong <= 4, "{wrong} of 50: {got:?}");
+    }
+
+    #[test]
+    fn a_signal_is_dark_until_the_race_control_says_so() {
+        let mut e = MaterialEntry { shader: Some("Semaphore".into()), ..Default::default() };
+        for (k, v) in [("Base_EmissiveIntensity", 75.0), ("EmissiveIntensity", 2.0), ("HasBaseColorMap", 1.0)] {
+            e.params.insert(k.into(), v);
+        }
+        e.colors.insert("Base_EmissiveColor".into(), vec![1.0; 4]);
+        e.colors.insert("ColorLedGreen".into(), vec![0.0, 1.0, 0.5, 0.0]);
+        e.slots.insert("txDiffuse".into(), 1);
+        e.slots.insert("Base_BaseColorMap".into(), 2);
+        let mut lit = e.clone();
+        plain(&mut e, false);
+        assert_eq!(e.color(&["Base_EmissiveColor", "EmissiveColor"], [0.0; 4]), [0.0; 4]);
+        assert_eq!(e.slot(&["Base_BaseColorMap", "txDiffuse"]), Some(1));
+        assert_eq!(e.color(&["Base_Basecolor", "Basecolor"], [1.0; 4])[..3], [0.0; 3]);
+        plain(&mut lit, true);
+        assert_eq!(lit.color(&["EmissiveColor"], [0.0; 4])[..3], [0.0, 1.0, 0.5]);
+        let mut l = Lamps::default();
+        l.panel.insert(7);
+        l.pit.insert(8);
+        l.pit_at.push(glam::Vec3::X);
+        let far = glam::Vec3::Y * 9.0;
+        assert_eq!(l.colour([7, 0], far, false, [1.0; 3]), None);
+        assert_eq!(l.colour([3, 8], far, true, [1.0; 3]), Some(GREEN));
+        assert_eq!(l.colour([9, 0], far, true, [1.0; 3]), None);
+        assert_eq!(l.colour([9, 0], far, false, [1.0, 0.5, 0.2]), Some([1.0, 0.5, 0.2]));
+        assert_eq!(l.colour([9, 0], glam::Vec3::ZERO, false, [0.7, 0.0, 1.0]), Some(GREEN));
+        assert_eq!(l.colour([9, 0], glam::Vec3::ZERO, false, [1.0, 0.5, 0.2]), Some([1.0, 0.5, 0.2]));
+    }
+}

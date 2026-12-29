@@ -1650,7 +1650,7 @@ pub fn build_pipeline(
             },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&clouds.noise) },
             wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&clouds.samp) },
-            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&clouds.weather) },
+            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(clouds.shade_map()) },
             wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(probe_view) },
             wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(rain_views[0]) },
             wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(rain_views[1]) },
@@ -1709,7 +1709,7 @@ pub fn build_pipeline(
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(lut_view) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&clouds.noise) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&clouds.samp) },
-                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&clouds.weather) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(clouds.shade_map()) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(probe_view) },
                 wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(rain_views[0]) },
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(rain_views[1]) },
@@ -1736,7 +1736,7 @@ pub fn build_pipeline(
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(lut_view) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&clouds.noise) },
             wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&clouds.samp) },
-            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&clouds.weather) },
+            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(clouds.shade_map()) },
             wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(probe_view) },
             wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(rain_views[0]) },
             wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(rain_views[1]) },
@@ -5297,7 +5297,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 {
                                     let k = crate::envc::var("EVOVIEW_TRAFFIC_BEAM").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0f32);
                                     let mut b = crate::track::BEAMS.lock().unwrap();
-                                    tr.beams(td.pos, k, &mut b[2 * crate::track::PLAYER_BEAMS..]);
+                                    tr.beams(td.pos, k, &mut b[crate::track::PLAYER_BEAMS..]);
                                 }
                                 traffic_prev.clear();
                                 traffic_prev.extend(tr.cars.iter().map(|c| (c.id, [c.body, c.wheels[0], c.wheels[1], c.wheels[2], c.wheels[3]])));
@@ -5801,7 +5801,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         let night = crate::sky::now().night > 0.5;
                                         if night != was_night {
                                             was_night = night;
-                                            fxst.lights = if night { 2 } else { 0 };
+                                            if crate::envc::var_os("EVOVIEW_LIGHTS").is_none() {
+                                                fxst.lights = if night { 2 } else { 0 };
+                                            }
                                             materials.light_state = fxst.lights;
                                         }
                                         fxst.night = night;
@@ -6434,13 +6436,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let put = crate::edit::on().then(|| crate::edit::gpu::scene(|s| s.lamp_list.clone())).flatten();
                             crate::lights::track_spots(&mut cam_u.fx, put.as_ref().unwrap_or(&t.lamp_list), m.transform_point3(Vec3::Y * 0.6), night, crate::track::lamp_k());
                             let mut b = crate::track::BEAMS.lock().unwrap();
-                            crate::lights::head_beams(car_fx.as_deref(), &fxst, m, &mut b[..2 * crate::track::PLAYER_BEAMS]);
+                            crate::lights::head_beams(car_fx.as_deref(), &fxst, m, &mut b[..crate::track::PLAYER_BEAMS]);
                             // the jet lights the road behind it (the last beam:
                             // free roam's farthest traffic car goes without)
                             if car_gfx.is_some() || car_flames.is_some() {
                                 let n = b.len();
-                                if jet_light.is_some() || b[n - 1][3] > 0.5 {
-                                    b[n - 2..].copy_from_slice(&jet_light.unwrap_or_default());
+                                if jet_light.is_some() || b[n - 1][3][1] > 0.5 {
+                                    let [p, c] = jet_light.unwrap_or_default();
+                                    b[n - 1] = [[p[0], p[1], p[2], 300.0], [0.0; 4], [c[0], c[1], c[2], 0.0], [0.0, c[3], 0.0, 0.0]];
                                 }
                             }
                         }
@@ -6457,15 +6460,26 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 ..fxst
                             };
                             cam_u.ai_fx = crate::lights::ai_fx_block(car_fx.as_deref(), &st);
+                            // the two nearest opponents' lamps on the road (by
+                            // the player's car's, as their strength is)
+                            if let (Some(r), Some(td), true) = (opts.race.as_ref(), opts.track_drive.as_ref(), st.lights > 0) {
+                                let mut near: Vec<(f32, usize)> = r.ai.iter().enumerate().map(|(i, a)| (a.td.pos.distance_squared(td.pos), i)).collect();
+                                near.sort_by(|a, b| a.0.total_cmp(&b.0));
+                                let mut b = crate::track::BEAMS.lock().unwrap();
+                                for (o, &(_, i)) in b[crate::track::PLAYER_BEAMS..crate::track::BEAM_N - 1].chunks_mut(4).zip(&near) {
+                                    let a = &r.ai[i];
+                                    let st = crate::fxstate::FxState { brake: a.brake(), ..st };
+                                    crate::lights::head_beams(car_fx.as_deref(), &st, a.td.matrices().0, o);
+                                }
+                            }
                         }
                         if opts.start_fly {
                             // smoke outdoors: lit by sun + sky, in the scene's units
-                            let b = crate::sky::block();
+                            let b = crate::sky::fair_block();
                             let k = crate::envc::var("EVOVIEW_SMOKE_LIGHT").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0);
-                            // under rain the sun is behind the deck (sky::block
-                            // dims it) but a translucent cloud of spray or smoke
-                            // is lit by the bright overcast all round: undo the dimming
-                            let sun = b[0][3].max(0.0) / (1.0 - 0.92 * crate::rain::cover()).max(0.08);
+                            // (under a dull sky a translucent cloud of spray or smoke
+                            // is lit by the bright overcast all round)
+                            let sun = b[0][3].max(0.0);
                             cam_u.fx[63][2] = (sun.min(1.0) * 0.6 + 0.4) * 9.0 * k / crate::sky::exposure().max(1e-3);
                             if let Some(t) = track.as_ref().filter(|_| crate::grade::track_uses_game_grade()) {
                                 let c = t.puff_light();
@@ -6509,6 +6523,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             cam_u.rain = r.block(fxst.rain, kmh, fwd, copy);
                         }
                         if opts.start_fly {
+                            if let Some(g) = &clouds.game {
+                                g.set(eye);
+                            }
+                            // (light only adds up in the HDR scene: without one the
+                            // track's shader lays the air before it tonemaps)
+                            crate::skyfog::set_in_resolve(taa_on && hdr);
                             cam_u.clouds = clouds.block();
                             // the probe's last mip, once all six faces exist
                             if let Some(p) = probe.as_ref().filter(|p| p.ready()) {
@@ -6977,7 +6997,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         if let Some(t) = track.as_ref() {
                             t.cloud_map_pass(&mut enc);
                             crate::bench::mark(&mut enc, "cloudmap");
-                            t.sky_pano_pass(&mut enc);
+                            t.sky_pano_pass(&queue, &mut enc);
                             crate::bench::mark(&mut enc, "skypano");
                         }
                         {
@@ -8071,6 +8091,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 s.run(&device, &queue, &mut enc, &targets.depth, &t.cur, vp_draw, eye);
                                 if let Some(b) = bench.as_mut() { b.mark(&mut enc, "ssr"); }
                             }
+                            t.air(&device, &queue, &mut enc, &targets.depth, vp_draw);
+                            if let Some(b) = bench.as_mut() { b.mark(&mut enc, "air"); }
                             let _enc_post = crate::bench::cpu("enc post");
                             // the motion vectors (rec_motion): a worker's command
                             // buffer goes between what this thread recorded before
@@ -8230,7 +8252,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     rain_eye = Some(eye);
                                     if let (Some(rf), true) = (rainfall.as_mut(), samples == 1 && fxst.rain > 0.0) {
                                         rf.draw(&device, &queue, &mut enc, &p.input, (config.width, config.height),
-                                                &targets.depth, (rw, rh), view_proj, eye, cam_vel, fxst.rain, cam_u.grade[0], dt);
+                                                &targets.depth, (rw, rh), view_proj, eye, cam_vel, fxst.rain, cam_u.grade[0], dt,
+                                                track.as_ref().filter(|_| crate::grade::track_uses_game_grade()).map(|t| t.smoke_light()));
                                         if let Some(b) = bench.as_mut() { b.mark(&mut enc, "rain"); }
                                     }
                                     p.run(&device, &queue, &mut enc, &targets.depth, &view, view_proj, &materials.lut_view, mv);

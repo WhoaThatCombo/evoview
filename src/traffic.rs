@@ -2062,17 +2062,17 @@ impl Traffic {
     }
 
     /// The headlight beams of the `n` lit cars nearest `eye`: per car
-    /// [position (its nose, lamp height) + `k`, direction (its heading,
-    /// dipped 4 degrees)], for track.rs BEAMS.
-    pub fn beams(&self, eye: Vec3, k: f32, out: &mut [[f32; 4]]) {
+    /// one lamp at its nose along its heading, dipped 4 degrees, `k` times a
+    /// head light's strength, for track.rs BEAMS.
+    pub fn beams(&self, eye: Vec3, k: f32, out: &mut [crate::track::Beam]) {
         let mut lit: Vec<(f32, usize)> = self.cars.iter().enumerate()
             .filter(|(_, c)| c.lights & LAMP_FRONT != 0)
             .map(|(i, c)| ((c.body.w_axis.truncate() - eye).length_squared(), i)).collect();
         lit.sort_by(|a, b| a.0.total_cmp(&b.0));
         for o in out.iter_mut() {
-            *o = [0.0; 4];
+            *o = [[0.0; 4]; 4];
         }
-        for (slot, &(_, ci)) in lit.iter().take(out.len() / 2).enumerate() {
+        for (slot, &(_, ci)) in lit.iter().take(out.len()).enumerate() {
             let c = &self.cars[ci];
             let g = &self.geom[c.vt];
             let up = g.fwd.cross(g.left).normalize_or(Vec3::Y);
@@ -2080,8 +2080,7 @@ impl Traffic {
             let nose = Vec3::new(g.box_c.x, 0.0, g.box_c.z) + up * 0.7 + g.fwd * (g.half_l * 0.95);
             let p = c.body.transform_point3(nose);
             let d = c.body.transform_vector3(g.fwd - up * 0.07).normalize_or(Vec3::Z);
-            out[slot * 2] = [p.x, p.y, p.z, k];
-            out[slot * 2 + 1] = [d.x, d.y, d.z, 0.0];
+            out[slot] = [[p.x, p.y, p.z, 300.0], [d.x, d.y, d.z, 0.642788], [1.8841 * k, 2.0690 * k, 1.6372 * k, 1.2], [0.939693, 0.0, 0.0, 0.0]];
         }
     }
 

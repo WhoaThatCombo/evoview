@@ -69,6 +69,9 @@ struct U {
     lvp_mid: [[f32; 4]; 4],
     sbias: [f32; 4],
     snofs: [f32; 4],
+    // the game's air (skyfog::rows), and whether there is any
+    air: [[f32; 4]; crate::skyfog::ROWS],
+    air_on: [f32; 4],
 }
 
 /// Per-frame inputs of the volumetric fog (set_volumetrics).
@@ -95,6 +98,8 @@ pub struct Taa {
     /// fs_aofog: this frame's occlusion + fog at the render size
     aofog_pipe: wgpu::RenderPipeline,
     aofog_bgl: wgpu::BindGroupLayout,
+    /// the game's air over the scene, before any of this
+    air_pass: crate::skyfog::AirPass,
     samp: wgpu::Sampler,
     ubuf: wgpu::Buffer,
     pub cur: wgpu::TextureView,
@@ -257,7 +262,7 @@ fn halton(i: u32, b: u32) -> f32 {
 
 impl Taa {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32, rw: u32, rh: u32, samples: u32) -> Taa {
-        let src = include_str!("taa.wgsl")
+        let src = (include_str!("taa.wgsl").to_string() + "\n" + &crate::skyfog::wgsl("u.air", 0))
             .replace("DEPTH_TEXTURE", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
             // EVOVIEW_TAA_MOVE_W: this frame's share on any moving pixel
             .replace("TAA_MOVE_W", &format!("{:.3}", crate::envc::var("EVOVIEW_TAA_MOVE_W").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.2).clamp(0.1, 0.35)))
@@ -440,7 +445,8 @@ impl Taa {
         let (cur_tex, cur, ao_hist, fog_hist) = Self::render_textures(device, format, rw, rh);
         let fog_density = crate::envc::var("EVOVIEW_FOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0012f32);
         let ao_strength = crate::envc::var("EVOVIEW_AO").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0f32);
-        Taa { pipe, bgl, aofog_pipe, aofog_bgl, samp, ubuf, cur, cur_tex, ext_pipe, hist, ao_hist, eye: glam::Vec3::ZERO, ao_strength, fog_hist, vol: None, fog_density,
+        let air_pass = crate::skyfog::AirPass::new(device, format, samples);
+        Taa { air_pass, pipe, bgl, aofog_pipe, aofog_bgl, samp, ubuf, cur, cur_tex, ext_pipe, hist, ao_hist, eye: glam::Vec3::ZERO, ao_strength, fog_hist, vol: None, fog_density,
               idx: 0, frame: 0, prev_vp: None, size: (w, h), rsize: (rw, rh), format, on: wanted(), obj: None, obj_prev: None, wheels: [[0.0; 4]; 4],
               no_mv: Self::mk(device, "taa no motion", crate::motion::FORMAT, 1, 1) }
     }
@@ -583,6 +589,12 @@ impl Taa {
         self.eye = eye;
     }
 
+    /// Lay the game's air over the scene (skyfog.rs), before anything resolves
+    /// or upscales it; `vp` as the scene was drawn with.
+    pub fn air(&self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, depth: &wgpu::TextureView, vp: Mat4) {
+        self.air_pass.draw(device, queue, enc, &self.cur, depth, self.rsize, vp, self.eye);
+    }
+
     /// Resolve: `vp` is this frame's UNjittered view-projection.
     pub fn run(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder,
                depth: &wgpu::TextureView, out: &wgpu::TextureView, vp: Mat4,
@@ -632,6 +644,8 @@ impl Taa {
             }, 450.0],
             amb: self.vol.map_or([0.0; 4], |v| [v.amb[0], v.amb[1], v.amb[2], if v.far { 1.0 } else { 0.0 }]),
             wheels: self.wheels,
+            air: crate::skyfog::resolve().unwrap_or_default().0,
+            air_on: [crate::skyfog::resolve().is_some() as u32 as f32, 0.0, 0.0, 0.0],
             ao: [crate::envc::var("EVOVIEW_AO_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5f32), self.ao_strength, (self.frame % 64) as f32, if self.ao_strength > 0.0 { 1.0 } else { 0.0 }],
         };
         queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));

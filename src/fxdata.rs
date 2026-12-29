@@ -186,6 +186,8 @@ pub struct PhysLight {
     /// degrees, x = pitch (front lamps -80 = pointing along +z, slightly down)
     pub rot: [f32; 3],
     pub functions: Vec<u32>,
+    /// its light's own colour (override_color), else the lamp's kind's
+    pub color: Option<[f32; 3]>,
 }
 
 /// CarLightingSystemData.Lights: one function's numbers inside a set.
@@ -904,14 +906,18 @@ fn read_car_actor(d: &[u8], a: usize, b: usize, out: &mut ActorFx) {
             2 => {
                 let Some((la, lb)) = r else { return };
                 let mut l = PhysLight { name: String::new(), location: 0, pos: [0.0; 3],
-                                        rot: [0.0; 3], functions: Vec::new() };
+                                        rot: [0.0; 3], functions: Vec::new(), color: None };
+                let (mut own, mut col) = (false, [0.0; 3]);
                 fields(d, la, lb, |g, x| match g {
+                    7 => if let Some(rr) = x.range() { let q = vec_of(d, rr, 4); col = [q[0], q[1], q[2]] },
+                    8 => own = x.f32() != 0.0,
                     1 => l.name = s(d, x),
                     6 => l.location = x.f32() as u32,
                     3 => if let Some(rr) = x.range() { let (p, q) = transform(d, rr); l.pos = p; l.rot = q },
                     2 => enums(d, x, &mut l.functions),
                     _ => {}
                 });
+                l.color = own.then_some(col);
                 out.lights.push(l);
             }
             10 => {

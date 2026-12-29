@@ -781,43 +781,51 @@ const NIGHT_AMBIENT: f32 = 0.1;
 /// Lamp spot strength on the floor, by eye.
 const SPOT_GAIN: f32 = 0.35;
 
-/// The player's headlight beams for track.rs BEAMS: per lit front lamp its
-/// world position + strength, then its direction. `m` places the car. A car
-/// without lamp data (an AC1 conversion) gets a pair at a usual nose.
-pub fn head_beams(fx: Option<&CarFx>, st: &FxState, m: glam::Mat4, out: &mut [[f32; 4]]) {
-    out.fill([0.0; 4]);
+/// A car's lamps on the road for track.rs BEAMS: its head lights, tail lights
+/// and rain light, each with the strength of its lit functions and its own
+/// colour. `m` places the car. A car without lamp data (an AC1 conversion) gets
+/// a pair of head lights at a usual nose. Two lamps in one place (the BMW M4
+/// GT3's yellow day light and its low beam) are one, the sum of their colours.
+pub fn head_beams(fx: Option<&CarFx>, st: &FxState, m: glam::Mat4, out: &mut [crate::track::Beam]) {
+    out.fill([[0.0; 4]; 4]);
+    // (car_shading_settings light_front, where the file is not at hand)
+    const FRONT: LampProps = LampProps { color: [0.9106, 1.0, 0.7913], intensity: 26.0, radius: 600.0, falloff: 1.2, inner: 20.0, outer: 50.0 };
     if st.lights == 0 {
         return;
     }
-    let mut set = |i: usize, p: [f32; 3], d: [f32; 3], k: f32| {
-        let p = m.transform_point3(p.into());
-        let d = m.transform_vector3(d.into()).normalize_or_zero();
-        out[i * 2] = [p.x, p.y, p.z, k];
-        out[i * 2 + 1] = [d.x, d.y, d.z, 0.0];
+    let mut n = 0;
+    let mut put = |p: [f32; 3], d: [f32; 3], q: LampProps, c: [f32; 3]| {
+        let c = c.map(|c| c * q.intensity * 0.25 / std::f32::consts::PI);
+        let (p, d) = (m.transform_point3(p.into()), m.transform_vector3(d.into()).normalize_or_zero());
+        if let Some(b) = out[..n].iter_mut().find(|b| p.distance(glam::Vec3::from_slice(&b[0])) < 0.2 && d.dot(glam::Vec3::from_slice(&b[1])) > 0.98) {
+            for k in 0..3 { b[2][k] += c[k]; }
+        } else if let Some(b) = out.get_mut(n) {
+            // (past 300 m nothing of it is left)
+            *b = [[p.x, p.y, p.z, q.radius.min(300.0)], [d.x, d.y, d.z, q.outer.to_radians().cos()], [c[0], c[1], c[2], q.falloff],
+                [q.inner.to_radians().cos(), 0.0, 0.0, 0.0]];
+            n += 1;
+        }
     };
-    let front: Vec<_> = fx.map_or(Vec::new(), |f| f.actor.lights.iter().filter(|l| l.location <= 1).collect());
-    if front.is_empty() {
-        for (i, x) in [-0.6, 0.6].into_iter().enumerate() {
-            set(i, [x, 0.65, 1.9], [0.0, -0.17, 0.985], 1.0);
+    let Some(f) = fx.filter(|f| f.actor.lights.iter().any(|l| l.location <= 1)) else {
+        for x in [-0.6, 0.6] {
+            put([x, 0.65, 1.9], [0.0, -0.17, 0.985], FRONT, FRONT.color);
         }
         return;
-    }
-    // one beam a side: its strongest lit lamp
+    };
     let (refl, _) = function_intensities(fx, st);
-    if crate::envc::var_os("EVOVIEW_BEAM_LOG").is_some() {
-        for l in &front {
-            eprintln!("BEAM {} loc {} pos {:?} rot {:?} fn {:?} refl {:?} share {:?}", l.name, l.location, l.pos, l.rot, l.functions, &refl[..4],
-                      l.functions.iter().map(|&f| emitter_share(fx.unwrap(), st, f as usize)).collect::<Vec<_>>());
+    for l in f.actor.lights.iter().filter(|l| l.location <= 4) {
+        let k = l.functions.iter().map(|&i| i as usize).filter(|&i| i < FN_COUNT && refl[i] > 0.0)
+            .map(|i| emitter_share(f, st, i)).fold(0.0f32, f32::max);
+        if crate::envc::var_os("EVOVIEW_BEAM_LOG").is_some() {
+            eprintln!("BEAM {} loc {} pos {:?} rot {:?} fn {:?} share {k} {:?}", l.name, l.location, l.pos, l.rot, l.functions, l.color);
         }
-    }
-    for side in 0..2 {
-        let best = front.iter().filter(|l| l.location == side as u32).map(|l| {
-            let k = l.functions.iter().map(|&f| f as usize).filter(|&f| f < FN_COUNT && refl[f] > 0.0)
-                .map(|f| emitter_share(fx.unwrap(), st, f)).fold(0.0f32, f32::max);
-            (k, l)
-        }).max_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((k, l)) = best.filter(|b| b.0 > 0.0) {
-            set(side, l.pos, lamp_dir(l.rot), k);
+        let q = match (l.location, &f.shading) {
+            (0 | 1, s) => if s.light_front.intensity > 0.0 { s.light_front } else { FRONT },
+            (4, s) => s.light_rain,
+            (_, s) => s.light_rear,
+        };
+        if k > 0.0 && q.intensity > 0.0 {
+            put(l.pos, lamp_dir(l.rot), q, l.color.unwrap_or(q.color).map(|c| c * k));
         }
     }
 }

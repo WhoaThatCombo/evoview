@@ -62,6 +62,46 @@ player's slot, 1 = pole), `EVOVIEW_RADAR_POS=x,y`, `EVOVIEW_AI_LOG=1`.
 With `--drive-test S` the player's car drives the racing line too and the
 run logs order, laps, contacts and stuck cars.
 
+## Weather and time of day
+
+    evoview content.kspkg --track spa --tod 10:00 --weather scattered_clouds
+
+`--weather` (or `EVOVIEW_WEATHER`) takes the game's names, in any case and with
+`-` or a space for `_`; without it the day is CLEAR, as in the game.
+
+| weather | clouds | fog | dullness | rain | track wet at the start | wind |
+|---|---|---|---|---|---|---|
+| CLEAR | thin high ones | - | - | - | - | 0.2 |
+| SCATTERED_CLOUDS | 25 % | - | - | - | - | 0.2 |
+| BROKEN_CLOUDS | 50 % | - | - | - | - | 0.25 |
+| OVERCAST | 80 % | 0.01 | 0.3 | - | - | 0.4 |
+| DAMP | 51 % | - | - | - | 70 % | 0.3 |
+| DRIZZLE | 86 % | 0.2 | 0.75 | 10 % | 10 % | 0.8 |
+| RAIN | 100 % | 0.1 | 0.9 | 35 % | 30 % | 0.8 |
+| HEAVY_RAIN | 100 % | 0.34 | 1 | 70 % | 70 % | 1 |
+| CUSTOM | - | 0.05 | - | - | - | - |
+
+The numbers are the game's own, and so are the clouds: its noise, its map of
+where they are, its light on them (`src/weather.rs`, `src/skyclouds.rs`,
+`src/skyfog.rs`). In the same place, at the same hour, they stand where the
+game has them.
+
+`EVOVIEW_RAIN=0..1` (without a `--weather`; 0.65 is the game's rain) and F5 set
+the rain alone; the sky goes with it. A chosen weather wins over `EVOVIEW_RAIN`,
+for the tyres and the setup too. `--tod HH:MM` and `--date YYYY-MM-DD` set the clock. Like the
+game it knows no daylight saving. `EVOVIEW_CLOUDS=0..1` changes how much cloud
+there is, `EVOVIEW_CIRRUS` and `EVOVIEW_FOG_K` scale the high clouds and the
+haze.
+
+`EVOVIEW_SKY_MODEL=old` is evoview's first sky, from before it knew any of the
+game's: a plain gradient with puffy clouds and a closed grey deck in the rain,
+and the light that goes with it. The weathers without rain all look the same
+under it. It is not the sky of the versions just before this one, which mixed
+the two, and it keeps today's clock.
+
+The light at the pit exit is green, as in practice. `EVOVIEW_PIT_LIGHT=red`
+closes the pit exit, as on the grid of a race.
+
 ## Lights and effects
 
 Lamps, LEDs, the dash and the rest come from the car's own data
@@ -80,7 +120,7 @@ like the game's showroom.
 | F2 | night | F9 | dust |
 | F3 | bloom | F10 | indicators: off / left / right / hazard |
 | F4 | dirt 0 / 0.5 / 1 | F11 | rain / fog light |
-| F5 | wet | F12 | hot exhaust |
+| F5 | rain: none / light / heavy | F12 | hot exhaust |
 | F6 | brake-disc temperature | | |
 
 Not driving, the car state is set by hand: PageUp / PageDown rpm
@@ -127,6 +167,13 @@ real content uses, and prints a legend whose row and column match the picture.
 `EVOVIEW_MAT_HL=<substr>` paints matching materials magenta when you need to
 confirm which one owns a pixel, and `EVOVIEW_MAT_LOG=1` dumps what the loader
 decided about every one of them.
+
+For looking at the sky and the lights: `EVOVIEW_BEAM_LOG=1` prints the car lamps
+that light the road, `EVOVIEW_SKY_KEEP=0` makes the sky anew every frame,
+`EVOVIEW_ATM_W` / `_H` set the size it is made at (512 x 256) and `EVOVIEW_ATM_K`
+its strength. `EVOVIEW_CLOUD_MS` (0.3) and `EVOVIEW_WEATHER_MAP=0` belong to the old
+sky's clouds. `EVOVIEW_MAT_PARAMS=<substr>` prints a track material's values,
+its textures and their means.
 
 ## It ships no game content
 

@@ -68,6 +68,19 @@ fn cloud_density(w: vec3<f32>, h: f32, cheap: bool) -> f32 {
 /// only (no erosion). Cloud shadows are large and soft, so four samples do.
 fn cloud_shadow(p: vec3<f32>) -> f32 {
     let sun = CLD_SUN;
+    // the game's clouds: their shadow map, by where the ray to the sun is at
+    // 10 km (skyclouds.rs; the shader's t_weather is that map)
+    if (CLD4.x > 1.5) {
+        if (CLD4.w <= 0.0 || CLD3.w <= 0.0) {
+            return 1.0;
+        }
+        let q = p.xz + sun.xz * ((10000.0 - p.y) / max(sun.y, 0.001));
+        let uv = (q - CLD4.yz) * CLD4.w + 0.5;
+        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+            return 1.0;
+        }
+        return textureSampleLevel(t_weather, s_cloud, uv, 0.0).x;
+    }
     if (CLD2.w < 0.5 || CLD0.z <= 0.0 || CLD3.w <= 0.0 || sun.y < 0.03) {
         return 1.0;
     }

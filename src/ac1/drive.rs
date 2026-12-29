@@ -45,6 +45,9 @@ pub fn ensure_track_env(scene: &mut Scene, track: &str) {
             let step = (v.len() / 4096).max(1);
             let ys: Vec<f32> = v.iter().step_by(step).map(|p| p[1]).collect();
             env.ground_y = ys.iter().sum::<f32>() / ys.len().max(1) as f32;
+            // (its haze stays as light as it was before the game's 0.1, and
+            // is not laid over the sky: it ends in a flat horizon, no hills)
+            env.air = crate::skyfog::Place { haze: 0.04, start: 500.0, sky: 500.0, haze_y: env.ground_y, fog_y: env.ground_y, ..Default::default() };
             env.collision = Some(t.collision());
             env.surface_defs = t.defs.clone();
             scene.ground = None;
