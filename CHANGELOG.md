@@ -22,6 +22,9 @@
 - What sways in the wind or moves by a clip has no old shadow of itself on it,
   and no shadow jumps as the maps are drawn anew: the maps hold it at rest, and
   it asks them where it stands at rest.
+- Bases laid on by the world lie from three sides or from above as their shader
+  has it, their bumps too: the stones in the wire cages at Brands Hatch looked
+  crumpled. In mirrors nothing reads its shade maps, as in the game.
 - Wires thinner than a pixel stay in the picture before trees and hills as they
   do before the sky (`EVOVIEW_TAA_THIN=sky`: there alone).
 

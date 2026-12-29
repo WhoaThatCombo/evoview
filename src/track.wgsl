@@ -1733,14 +1733,7 @@ fn layer_normal(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k
     if (c.w > 0.5 && cfg.z <= 0.0) {
         q = textureSample(tex, s_wrap, uv_for(c.z, in) * c.xy);
     } else if (mat.layer_ns.w > 0.5 && cfg.z > 0.0) {
-        // (in the frame `lit` lays a normal out in)
-        let tp = in.tangent.xyz - n * dot(n, in.tangent.xyz);
-        if (dot(tp, tp) <= 1e-10) {
-            return vec3<f32>(0.0, 0.0, 1.0);
-        }
-        let t = normalize(tp);
-        let b = cross(t, n) * select(-1.0, 1.0, in.tangent.w >= 0.0) * BT_GAME;
-        return world_normal(tex, mat.layer_ns[k - 1], cfg, in.world, n) * mat3x3<f32>(t, b, n);
+        return world_n_ts(tex, mat.layer_ns[k - 1], cfg, in, n);
     } else {
         q = layer_sample(tex, cfg, in, n, k);
     }
@@ -2146,7 +2139,11 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             s.sss = clamp(s.sss, vec3<f32>(0.0), vec3<f32>(1.0));
         }
     }
-    if (mat.flags.x > 0.5) {
+    if (mat.flags.x > 0.5 && !LEAN && mat.base_tri.x > 0.0) {
+        // (⚠ by the mesh's own tangents the stones in the wire cages at Brands
+        // Hatch were lit from everywhere)
+        s.n_ts = world_n_ts(t_base_n, abs(mat.nscale.x), base_cfg(), in, ng);
+    } else if (mat.flags.x > 0.5) {
         s.n_ts = unpack_scaled(mat.nscale.x, base_sample(t_base_n, in, ng, select(buv, uv_for(mat.normal_uv[0].z, in) * mat.normal_uv[0].xy, mat.normal_uv[0].w > 0.5)));
     }
     if (mat.flags.y > 0.5) {
@@ -2448,9 +2445,26 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
 /// One of the base's maps: by its UVs, or laid on by the world.
 fn base_sample(tex: texture_2d<f32>, in: VsOut, ng: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
     if (!LEAN && mat.base_tri.x > 0.0) {
-        return triplanar3(tex, in.world, ng, mat.base_tri.xyz);
+        return world_sample(tex, base_cfg(), in.world, ng);
     }
     return flip_sample(tex, uv);
+}
+
+/// How `world_sample` lays the base: as the layers, by its shader. In a mirror
+/// from above alone, whichever it is (03dd6690): stripes down a wall there.
+fn base_cfg() -> vec4<f32> {
+    return vec4<f32>(mat.base_tri.x, mat.base_tri.z, select(200.0, 100.0, mat.base_tri.y <= 0.0 || side_view()), mat.base_tri.y);
+}
+
+/// The normal `world_normal` makes, in the frame `lit` lays a normal out in.
+fn world_n_ts(tex: texture_2d<f32>, k: f32, cfg: vec4<f32>, in: VsOut, n: vec3<f32>) -> vec3<f32> {
+    let tp = in.tangent.xyz - n * dot(n, in.tangent.xyz);
+    if (dot(tp, tp) <= 1e-10) {
+        return vec3<f32>(0.0, 0.0, 1.0);
+    }
+    let t = normalize(tp);
+    let b = cross(t, n) * select(-1.0, 1.0, in.tangent.w >= 0.0) * BT_GAME;
+    return world_normal(tex, k, cfg, in.world, n) * mat3x3<f32>(t, b, n);
 }
 
 /// A flipbook's map at this moment (lift 038eb360): two frames of the sheet,
@@ -3074,6 +3088,11 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         ng = -ng;
     }
     var s = surface(in, ng);
+    // (the shaders for mirrors and reflections read no shade maps: 03dd6690
+    // beside 03de93f0, 03d755c0 beside 03d87f90; the ambient's own is below)
+    if (side_view()) {
+        s.ao = 1.0;
+    }
     if (ac1_toned()) {
         // ac1: AC1's tones out of our tone curve (ac1/material.rs TONE; the
         // sss row carries it); base_col keeps the colour before it, for

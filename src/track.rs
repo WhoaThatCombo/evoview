@@ -2451,7 +2451,9 @@ impl TrackMatUniform {
         }
         if (env_uber || !ac1 && matches!(shader.as_str(), "fence" | "staticroad")) && p("Base_Triplanar", 0.0) > 0.5 {
             let s = m.color(&["Base_TriplanarScale"], [0.0; 4]);
-            u.base_tri = [s[0].abs() + 0.01, s[1].abs() + 0.01, s[2].abs() + 0.01, 0.0];
+            // (y 0: from above alone, as the layers of such a shader)
+            let sides = shader == "ubermaterial" || shader == "uberinteriormaterial";
+            u.base_tri = [s[0].abs() + 0.01, if sides { s[1].abs() + 0.01 } else { 0.0 }, s[2].abs() + 0.01, 0.0];
         }
         // Metalness: constants, the base's under its map if it has one (the
         // layers' own maps: TrackRender::new).
