@@ -46,6 +46,9 @@ pub struct MeshEntry {
     pub colors: Option<[u64; 2]>,
     /// Track meshes only: second UV set, 2 floats/vertex.
     pub uv1: Option<[u64; 2]>,
+    /// Track meshes of the game: what mirrors and reflections show of it
+    /// (None: as the main view).
+    pub others: Option<crate::cull::Others>,
 }
 
 #[derive(Debug, Clone)]

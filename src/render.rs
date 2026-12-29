@@ -7132,7 +7132,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         let tiny = (focal > 0.0).then(|| (meye, 1.5 / focal));
                                         let fov = 2.0 * (1.0 / mvp.row(1).truncate().length()).atan();
                                         c.update_view(&device, &queue, slot, mvp, meye, 0.0, tiny, view_lod_scale(main_focal, focal),
-                                            game_lods().then(|| crate::cull::mirror_scales(fov)));
+                                            game_lods().then(|| crate::cull::Side::mirror(fov)));
                                     }
                                     t.update_mirror(&queue, mvp, meye, view == 3);
                                     mirror_jobs.push((i, slot, view));
@@ -7151,7 +7151,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     // whatever covers under ~2 face pixels is only draw calls
                                     let focal = pr.size as f32 * 0.5;
                                     c.update_view(&device, &queue, 3, pvp, peye, 0.0, Some((peye, 2.0 / focal)), view_lod_scale(main_focal, focal),
-                                        game_lods().then_some(crate::cull::CUBE_SCALES));
+                                        game_lods().then_some(crate::cull::Side::Cube));
                                 }
                                 t.update_probe(&queue, pvp, peye);
                                 probe_job = Some(face);
@@ -7907,6 +7907,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         if split && idx > 0 {
                             resume_main!(["main opaque", "main cutout", "main alpha"][idx - 1]);
                         }
+                        // the mirrors' pictures before the windows: a door
+                        // mirror is behind the tinted side window
+                        if let Some(mr) = mirrors.as_ref().filter(|_| *phase == Blend::Glass) {
+                            mr.draw_glass(&queue, &mut pass, &meshes, vp_draw);
+                            pass.set_bind_group(0, bind_group, &[]);
+                            pass.set_bind_group(2, bone_bg, &[]);
+                        }
                         if *phase == Blend::Glass && refract {
                             drop(pass);
                             if let Some(c) = scene_copy.as_ref() {
@@ -7989,9 +7996,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             generic_draws!(pass, *phase);
                         }
                     }
-                            if let Some(mr) = mirrors.as_ref() {
-                                mr.draw_glass(&queue, &mut pass, &meshes, vp_draw);
-                            }
                             drop(pass);
                             drop(_enc_main);
                             {
@@ -8536,7 +8540,7 @@ pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
 }
 
 /// Mirrors and the reflection probe show what the game's show (cull.rs
-/// CUBE_SCALES, mirror_scales); EVOVIEW_VIEW_LOD=own: by size on screen.
+/// Side); EVOVIEW_VIEW_LOD=own: by size on screen.
 fn game_lods() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envc::var("EVOVIEW_VIEW_LOD").map_or(true, |v| v != "0" && v != "own"))

@@ -18,7 +18,9 @@
 //! Only rough < cutoff surfaces (FFX's roughness threshold, on GGX alpha)
 //! trace; the composite fades out toward the cutoff.
 //!
-//! EVOVIEW_SSR=0 off. EVOVIEW_SSR_CUTOFF (alpha, 0.2), EVOVIEW_SSR_STEPS
+//! Off unless EVOVIEW_SSR=1: the game has none on its Medium settings (a
+//! frame capture: no such pass, ssrForwardFlags 0), and its damp and wet roads
+//! mirror the sky alone, not the wall beside them. EVOVIEW_SSR_CUTOFF (alpha, 0.2), EVOVIEW_SSR_STEPS
 //! (march iterations, 64), EVOVIEW_SSR_THICK (depth thickness per metre of
 //! distance, 0.02), EVOVIEW_SSR_STRENGTH (1), EVOVIEW_SSR_HIST (new-frame
 //! weight, 0.15), EVOVIEW_SSR_BLUR (prefilter radius cap, half-size texels, 4).
@@ -35,9 +37,9 @@ const LEVELS: u32 = 8;
 
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// EVOVIEW_SSR=0 turns it off.
+/// EVOVIEW_SSR=1 turns it on.
 pub fn wanted() -> bool {
-    crate::envc::var("EVOVIEW_SSR").map_or(true, |v| v != "0")
+    crate::envc::var("EVOVIEW_SSR").is_ok_and(|v| v != "0")
 }
 
 /// Whether the main pass carries the two SSR targets (set once at startup,

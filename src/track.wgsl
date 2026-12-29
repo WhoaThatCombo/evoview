@@ -80,7 +80,8 @@ struct Frame {
     shadow_hero: vec4<f32>,
     // x texture LOD bias: TAA's (taa.rs mip_bias) for the main view, 0 for
     // the mirrors, the probe and the rear camera, which have no TAA;
-    // y 1 a headlight beam is lit, z 1 in the cars' reflection probe: no sun disc in its sky
+    // y 1 a headlight beam is lit, z 1 in a mirror, 2 in the cars'
+    // reflection probe: no sun disc in its sky
     lod: vec4<f32>,
     // physical sky (track.rs FrameUniform.atm): xyz true sun direction, w on
     atm: vec4<f32>,
@@ -1016,6 +1017,29 @@ fn cloud_frame() -> u32 {
     return u32(frame.haze2.w);
 }
 
+/// The air in a mirror: the game's materials and its sky work it out there
+/// themselves (0406a4c0, 038af910: cheapFogParams), a much thinner one with
+/// one grey light, whatever the direction, but for the sun's side. (light,
+/// what comes through) wx[1].w: 1 + the light of the sky straight up, the
+/// first texel of the game's sunlight table, where its shaders look it up.
+/// 0.05 / 80 of the track's own densities, the scatter's 0.4 and 0.5: the
+/// exe's defaults for mirrors, beside the 0.85 / 60 a frame capture has.
+fn mirror_fog(e: vec3<f32>, d: vec3<f32>, dist: f32) -> vec4<f32> {
+    let y1 = e.y + d.y * dist;
+    // (skyfog.rs has the densities a hundredth)
+    let od = 100.0 * (2.0 * frame.wx[6].x * dist * fog_layer(e.y, y1, frame.wx[6].y, 50.0)
+           + frame.wx[5].x * max(dist - frame.wx[5].y, 0.0) * fog_layer(e.y, y1, frame.wx[5].z, max(frame.wx[5].w, 1.0)));
+    let t = exp(-od * 0.05 / 80.0);
+    let sun = vec3<f32>(frame.wx[8].w, frame.wx[9].w, frame.wx[10].w);
+    let hg = 0.84 * pow(max(1.16 - 0.8 * dot(d, sun), 1e-2), -1.5);
+    let l = (frame.wx[1].w - 1.0) * frame.wx[12].w * 8.0 * mix(1.0, hg, 0.5) * (1.0 - t);
+    // redder by a low sun (red_booster_cheap_fog_by_sunelevation.curve)
+    let z = degrees(acos(clamp(sun.y, -1.0, 1.0)));
+    let red = select(select(select(1.0, 2.5 - (z - 95.0) / 7.0 * 1.5, z > 95.0), 2.0 + (z - 90.0) * 0.1, z > 90.0 && z <= 95.0),
+                     1.0 + (z - 83.0) / 7.0, z > 83.0 && z <= 90.0);
+    return vec4<f32>(l * select(red, 1.0, z >= 102.0), l, l, t);
+}
+
 /// Haze between the eye and `p`: (transmittance, inscattered radiance).
 /// Height-falloff exponential fog, integrated analytically along the ray.
 fn haze(p: vec3<f32>) -> vec4<f32> {
@@ -1029,7 +1053,12 @@ fn haze(p: vec3<f32>) -> vec4<f32> {
         if (frame.wx[1].w < 0.5 && (u32(mat.extra.w + 0.5) & 64u) == 0u) {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
-        let f = game_fog(e, dir, dist, dist, false);
+        var f: vec4<f32>;
+        if (abs(frame.lod.z - 1.0) < 0.5) {
+            f = mirror_fog(e, dir, dist);
+        } else {
+            f = game_fog(e, dir, dist, dist, false);
+        }
         return vec4<f32>(f.rgb / max(1.0 - f.a, 1e-4), f.a);
     }
     let k = 1.0 / max(frame.haze.y, 1.0);
@@ -1250,10 +1279,21 @@ fn sun_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
     if (frame.shadow.x < 0.5) {
         return 1.0;
     }
+    // A mirror and the cars' reflection have the main view's first cascade
+    // and nothing else (0406a4c0): all outside that box is in the sun, so no
+    // shadow lies there of a tree such a view does not draw. (track.rs
+    // near_shadow_box, in the place of the car's own map)
+    let side = side_view();
+    if (side && any(abs((frame.light_vp_hero * vec4<f32>(world, 1.0)).xyz) > vec3<f32>(1.0))) {
+        return 1.0;
+    }
     // the side of the surface the sun is on (cards are lit from both)
     let nl = n * select(-1.0, 1.0, dot(n, frame.sun.xyz) >= 0.0);
     let ndl = dot(nl, frame.sun.xyz);
-    let hill = hill_light(world);
+    var hill = 1.0;
+    if (!side) {
+        hill = hill_light(world);
+    }
     if (hill <= 0.0) {
         return 0.0;
     }
@@ -1774,6 +1814,12 @@ fn dither(p: vec2<f32>) -> f32 {
 /// An AC1 track (track.rs writes true for one): the game's own pay nothing
 /// for its branches.
 const AC1_TRACK: bool = false;
+
+/// A mirror or the cars' reflection of a track of the game's: its materials
+/// have a plainer shader for those (0406a4c0, 03e2db20, 0408da00).
+fn side_view() -> bool {
+    return !AC1_TRACK && frame.lod.z > 0.5;
+}
 
 /// ac1: the sss row is AC1's tone curve (ac1/material.rs `tone`; extra.w bit 12).
 fn ac1_toned() -> bool {
@@ -3273,11 +3319,15 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // frame.misc.x < 0: the game's lighting (EVOVIEW_GRADE_TRACK=game):
         // its irradiance as is, x1, and its shadow floors
         let game_l = frame.misc.x < 0.0;
+        // (a mirror's shader has no volumes, no local probes and half the
+        // open sky, whatever the material's occlusion)
+        let side = game_l && side_view();
+        let ao = select(s.ao, 0.5, side);
         var irr: vec3<f32>;
         if (game_l) {
             // (irradianceDetailBoost, irradianceDetailBoostCrowd)
             // (far trees and nets do not ask the volumes)
-            if (mat.splat_uv.w > 1.5) {
+            if (mat.splat_uv.w > 1.5 || side) {
                 irr = amb_fallback(n);
             } else {
                 irr = iv_irradiance_game(in.world, ng, n, select(2.2, 1.2, mat.splat_uv.w > 0.5));
@@ -3303,7 +3353,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         var amb = select(irr * frame.misc.x * 1.8, irr * -frame.misc.x, game_l);
         // in a garage or tunnel its probe takes over
         var bx = BoxLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
-        if (game_l && ((u32(mat.dmask.w + 0.5) >> 21u) & 1u) == 1u) {
+        if (game_l && !side && ((u32(mat.dmask.w + 0.5) >> 21u) & 1u) == 1u) {
             bx = box_probe(in.world, n, reflect(-v, n), r);
             amb = mix(amb, bx.diffuse, bx.w);
         }
@@ -3315,8 +3365,8 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let kb = -4.7951 * s.albedo + 0.6417;
         let kc = 2.7552 * s.albedo + 0.6903;
         // (the tracks' shaders have none: mat.dmask.w bit 22)
-        let mb = select(max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao), vec3<f32>(s.ao),
-                        game_l && ((u32(mat.dmask.w + 0.5) >> 22u) & 1u) == 1u);
+        let mb = select(max(vec3<f32>(ao), ((ao * ka + kb) * ao + kc) * ao), vec3<f32>(ao),
+                        side || (game_l && ((u32(mat.dmask.w + 0.5) >> 22u) & 1u) == 1u));
         // shadowed ground loses a little of its sky too (IblDiffuseShadowFloor)
         // the game's frameData: envIblDiffuseShadowFloor 1, Specular 0.75
         let diff_shadow = select(mix(0.9, 1.0, shadow), 1.0, game_l);
@@ -3334,7 +3384,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // light only with the game's old lighting: useLegacyGI, 0 in every
         // frame read from it)
         let spec_hor = select(clamp(dot(rr, ng) * 1.3 + 1.0, 0.0, 1.0), 1.0, mat.gi.w > 0.5);
-        let so = clamp(pow(nov + s.ao, exp2(-16.0 * r * r - 1.0)) - 1.0 + s.ao, 0.0, 1.0) * spec_hor * spec_hor;
+        let so = clamp(pow(nov + ao, exp2(-16.0 * r * r - 1.0)) - 1.0 + ao, 0.0, 1.0) * spec_hor * spec_hor;
         // A rough surface sees a blurred sky, not the sharp blue overhead:
         // fade toward the hemisphere average (mostly the pale horizon band)
         // or every matte road and roof picks up a blue cast.
@@ -3347,7 +3397,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             // (038cea10), only GlobalIllumination_SpecularOcclusion, where the
             // diffuse is near black.
             sky_avg = amb_fallback(rd);
-            let lit = clamp(dot(full * amb, LUM709) * s.ao * 64.0, 0.0, 1.0);
+            let lit = clamp(dot(full * amb, LUM709) * ao * 64.0, 0.0, 1.0);
             sky_occ = (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
         }
         // DynamicTrack reads its reflection sharper than its roughness says,
@@ -3770,7 +3820,13 @@ fn game_sky(d: vec3<f32>) -> vec3<f32> {
         c = mix(c, cl.rgb * frame.atm2.y + 0.15 * k * s.a * s.rgb, cl.a);
     }
     if (frame.wx[1].w > 0.5) {
-        let f = game_fog(frame.eye.xyz, d, SKY_FAR, frame.wx[1].w, true);
+        var f: vec4<f32>;
+        if (abs(frame.lod.z - 1.0) < 0.5) {
+            // (a mirror's far plane, on Medium)
+            f = mirror_fog(frame.eye.xyz, d, 3000.0);
+        } else {
+            f = game_fog(frame.eye.xyz, d, SKY_FAR, frame.wx[1].w, true);
+        }
         c = c * f.a + f.rgb;
     }
     return c * (1.0 - clamp(-d.y * 5.0, 0.0, 1.0));
@@ -3786,7 +3842,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     // the sun disc, 0.53 degrees, with a little limb darkening
     let mu = dot(d, frame.sun.xyz);
     let disc = smoothstep(0.99995, 0.999975, mu);
-    c += frame.sun_color.rgb * frame.sun.w * disc * 8.0 * (1.0 - frame.lod.z);
+    c += frame.sun_color.rgb * frame.sun.w * disc * 8.0 * (1.0 - min(frame.lod.z, 1.0));
     // cirrus sits above the cumulus: composite it first
     let cuv = cirrus_uv(d);
     // a level softer than the footprint: wisps, not texel detail

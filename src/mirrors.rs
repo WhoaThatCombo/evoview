@@ -26,6 +26,13 @@ use glam::{Mat4, Vec2, Vec3};
 use crate::fxdata::MirrorDef;
 use crate::render::GpuMesh;
 
+/// EVOVIEW_VIRTUAL_MIRROR=1: the game's virtual mirror, what the camera at the
+/// car's back sees (4:1), at the top of the picture. To compare with the game
+/// what a mirror shows: its pictures have it whatever the view.
+pub fn virtual_on() -> bool {
+    crate::envc::var("EVOVIEW_VIRTUAL_MIRROR").is_ok_and(|v| v != "0")
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
@@ -66,6 +73,8 @@ pub struct Mirror {
 pub struct Mirrors {
     pub list: Vec<Mirror>,
     pipe: wgpu::RenderPipeline,
+    /// the virtual mirror's: a rectangle on the picture
+    flat: Option<wgpu::RenderPipeline>,
     tex_bgl: wgpu::BindGroupLayout,
     samp: wgpu::Sampler,
     mip_pipe: wgpu::RenderPipeline,
@@ -190,6 +199,19 @@ impl Mirrors {
         });
         let mut list = Vec::new();
         for d in defs {
+            if d.kind == 4 {
+                let (w, h) = (1616u32, 404u32);
+                let params = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mirror params"),
+                    size: std::mem::size_of::<Params>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let t = Targets::new(device, &tex_bgl, &samp, &mip_bgl, &params, format, samples, w, h);
+                list.push(Mirror { def: d.clone(), glass: Vec::new(), centre: Vec3::ZERO, normal: -Vec3::Z, du: Vec3::NEG_X, dv: Vec3::NEG_Y, aspect: 4.0, bone: None,
+                                   msaa: t.msaa, depth: t.depth, resolve: t.resolve, mips: t.mips, params, bg: t.bg, uv: [0.0, 0.0, 1.0, 1.0], height: h, half_v: Vec3::ZERO });
+                continue;
+            }
             if d.batch.is_empty() {
                 continue;
             }
@@ -336,6 +358,32 @@ impl Mirrors {
             bind_group_layouts: &[&cam_bgl, &tex_bgl, &bone_bgl],
             push_constant_ranges: &[],
         });
+        let flat = list.iter().any(|m| m.def.kind == 4).then(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("virtual mirror"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: "vs_flat", compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_main",
+                compilation_options: Default::default(),
+                targets: &{
+                    let mut t = vec![Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })];
+                    t.extend(crate::ssr::extra_targets(false));
+                    t
+                },
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            multiview: None,
+            cache: None,
+        }));
         let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("mirror glass"),
             layout: Some(&layout),
@@ -383,7 +431,7 @@ impl Mirrors {
             cache: None,
         });
         Some(Mirrors {
-            list, pipe, tex_bgl, samp, mip_pipe, mip_bgl, format,
+            list, pipe, flat, tex_bgl, samp, mip_pipe, mip_bgl, format,
             fixed: crate::envc::var("EVOVIEW_MIRROR_RES").ok().and_then(|v| v.parse().ok()),
             ss: crate::envc::var("EVOVIEW_MIRROR_SS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5f32).clamp(0.5, 4.0),
             cam, cam_bg, bone_bg, pose: Vec::new(), eye, off: false, next: 0, samples,
@@ -435,9 +483,14 @@ impl Mirrors {
 
     /// The rear-view camera screen, redrawn EVERY frame: a digital mirror is
     /// a live video feed, and at one mirror a frame in turn it ran at a
-    /// quarter of the frame rate.
+    /// quarter of the frame rate. (In turn with the virtual mirror.)
     pub fn camera(&self) -> Option<usize> {
-        (0..self.list.len()).find(|&i| self.list[i].def.camera)
+        let of = |k: u32| (0..self.list.len()).find(|&i| self.list[i].def.camera && self.list[i].def.kind == k);
+        match (of(3), of(4)) {
+            // (by fours: from outside this is asked every fourth frame)
+            (Some(a), Some(b)) => Some(if self.next / 4 % 2 == 0 { a } else { b }),
+            (a, b) => a.or(b),
+        }
     }
 
     /// (view_proj, eye) of mirror `i` with the car body at `body`; writes
@@ -470,7 +523,15 @@ impl Mirrors {
         let dv = body.transform_vector3(m.dv);
         let flip_u = if du.dot(right) < 0.0 { 1.0 } else { 0.0 };
         let flip_v = if dv.dot(up) > 0.0 { 1.0 } else { 0.0 };
-        let p = Params { uv: m.uv, flags: [flip_u, flip_v, 0.85, 0.0] };
+        // The glass shows its picture as it is. The virtual mirror is drawn
+        // over the finished frame with an exposure of its own: the key of the
+        // automatic one, without the adaptation, and 1.5 (the client's
+        // 0x141de5980 of 20260907, 0x141f90847 of 20261209; shader 036b4df0)
+        let gain = match (m.def.kind, crate::post::game_exposure()) {
+            (4, Some(e)) => (crate::post::game_ae_now().key + 1.5) * crate::post::game_units() / e.max(1e-6),
+            _ => crate::envc::f32_or("EVOVIEW_MIRROR_GAIN", 1.0),
+        };
+        let p = Params { uv: m.uv, flags: [flip_u, flip_v, gain, 0.0] };
         queue.write_buffer(&m.params, 0, bytemuck::bytes_of(&p));
         (vp, pos)
     }
@@ -480,6 +541,9 @@ impl Mirrors {
     /// for the glass's own size), its face turned towards the eye.
     pub fn seen(&self, i: usize, body: Mat4, vp: Mat4, eye: Vec3) -> bool {
         let m = &self.list[i];
+        if m.def.kind == 4 {
+            return true;
+        }
         let body = match m.bone.and_then(|b| self.pose.get(b)) {
             Some(bm) => body * *bm,
             None => body,
@@ -499,6 +563,9 @@ impl Mirrors {
     /// steps. False: the glass is off screen (nothing to draw).
     pub fn fit(&mut self, device: &wgpu::Device, i: usize, body: Mat4, vp: Mat4, screen_h: u32) -> bool {
         let m = &self.list[i];
+        if m.def.kind == 4 {
+            return true;
+        }
         let body = match m.bone.and_then(|b| self.pose.get(b)) {
             Some(bm) => body * *bm,
             None => body,
@@ -569,6 +636,11 @@ impl Mirrors {
                 pass.set_vertex_buffer(1, g.instances.slice(..));
                 pass.set_index_buffer(g.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(start..start + count, 0, 0..g.instance_count.max(1));
+            }
+            if let Some(flat) = self.flat.as_ref().filter(|_| m.def.kind == 4) {
+                pass.set_pipeline(flat);
+                pass.draw(0..6, 0..1);
+                pass.set_pipeline(&self.pipe);
             }
         }
     }
@@ -650,5 +722,22 @@ impl Targets {
             ],
         });
         Targets { msaa, depth, resolve: level(0), mips, bg }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The picture in a glass is marked by an alpha below 0 (mirror.wgsl) for
+    /// the occlusion pass (taa.wgsl), and still is behind a window: its
+    /// highlights blend over (one, one minus theirs), its tint keeps the
+    /// alpha, and the air goes over the colour alone.
+    #[test]
+    fn a_mirrors_picture_stays_marked_behind_a_window() {
+        let sh = include_str!("mirror.wgsl");
+        let mark: f32 = sh.split("vec4<f32>(c, ").nth(1).and_then(|s| s.split(')').next()).and_then(|s| s.parse().ok()).expect("the mark");
+        for window in [0.0, 0.3, 0.75] {
+            assert!(window + mark * (1.0 - window) < 0.0, "{mark} behind {window}");
+        }
+        assert!(include_str!("taa.wgsl").contains("textureLoad(t_cur, q, 0).a < 0.0"));
     }
 }

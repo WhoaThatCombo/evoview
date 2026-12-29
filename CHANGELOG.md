@@ -35,9 +35,27 @@
 `src/cull.rs`, `src/load.rs`, `src/track.wgsl`, `src/taa.wgsl`, `src/shader.wgsl`,
 `src/rainfall.rs`.
 
-- What a car mirrors, and what its mirrors show, is what the game puts there:
-  its own detail distances for such views, and in the reflection no prop that
-  has a distance to disappear at. `EVOVIEW_VIEW_LOD=own` is the old rule.
+- What a car mirrors, and what its mirrors show, is what the game puts there.
+  Each mesh file says what it is, whether mirrors or reflections leave it out
+  and whether mirrors have it from twice as far; mirrors have things to 200 m,
+  crowds to 50, trees to 100, the ground to 1000 and no grass, a car's paint
+  only what stands round the car. `EVOVIEW_VIEW_LOD=own` is the old rule.
+- Both are lit as the game lights them: shadows near the car alone (the main
+  view's first cascade), and half the open sky in place of the baked light. A
+  mirror's road was twice as bright in dull weather. `EVOVIEW_VIRTUAL_MIRROR=1`
+  shows the game's virtual mirror at the top of the picture, to compare with.
+- The air in a mirror is the game's thin one for such views, and the driven
+  car's own shadow is not in it.
+- Damp and wet roads mirror the sky alone, as in the game on Medium: it has no
+  reflections of what is on the screen there. `EVOVIEW_SSR=1` has them back.
+- Tinted glass is as dark as in the game where a material names an opacity map
+  it does not use: the sky shone through the tower's windows at Brands Hatch.
+- The picture in a mirror or a rear-view screen takes no shade from the housing
+  round it (a door mirror had a quarter of its light in some cars), a tinted
+  side window darkens the mirror behind it, and the glass shows the whole of
+  its picture's light (`EVOVIEW_MIRROR_GAIN`, 1).
+- A sheet of decals with paint layers keeps its cutout: no white patch behind
+  the Audi R8 GT3's grille, no second arrow beside its lamp.
 - Roads have their plain colour in both, times the material's
   `Mirror_ColorMultiplier`.
 - Walls a few kilometres from a map's origin (the Nordschleife) had blotches of

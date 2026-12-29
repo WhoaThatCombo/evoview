@@ -200,7 +200,8 @@ fn over(pos: vec4<f32>) -> vec4<f32> {
 // that much of the picture for the air's light.
 @fragment
 fn fs_share(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 0.0, 0.0, 1.0 - over(pos).a);
+    // (never 0: the sign says something, mirror.wgsl)
+    return vec4<f32>(0.0, 0.0, 0.0, max(1.0 - over(pos).a, 1e-6));
 }
 
 @fragment
@@ -269,7 +270,7 @@ impl AirPass {
             cache: None,
         });
         let pipes = [pipe("fs_share", by(Zero, One), by(Zero, SrcAlpha), wgpu::ColorWrites::ALPHA),
-                     pipe("fs", by(DstAlpha, OneMinusDstAlpha), by(One, Zero), wgpu::ColorWrites::ALL)];
+                     pipe("fs", by(DstAlpha, OneMinusDstAlpha), by(Zero, One), wgpu::ColorWrites::ALL)];
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("air"),
             size: std::mem::size_of::<AirU>() as u64,

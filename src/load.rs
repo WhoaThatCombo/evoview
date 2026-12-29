@@ -420,6 +420,7 @@ fn instanced_entry(
         // the track pipeline's second vertex stream, for every LOD level
         colors: Some(colors),
         uv1: Some(uv1),
+        others: None,
     }
 }
 
@@ -604,6 +605,21 @@ pub fn read_mesh_out(d: &[u8]) -> (f32, f32) {
         _ => {}
     });
     (out, dlo)
+}
+
+/// What the mesh says of the views beside the main one (cull.rs `Others`).
+fn read_others(d: &[u8]) -> crate::cull::Others {
+    let mut o = crate::cull::Others::default();
+    fields(d, 0, d.len(), |fnum, v| match (fnum, v) {
+        (4, Val::F32(x)) => o.out = x.max(0.0),
+        (14, Val::Varint(n)) => o.kind = n as u8,
+        (15, Val::Varint(n)) => o.ground = n != 0,
+        (22, Val::Varint(n)) => o.always = n != 0,
+        (134, Val::Varint(n)) => o.far = n as u8 & 3,
+        (135, Val::Varint(n)) => o.hide = n as u8 & 3,
+        _ => {}
+    });
+    o
 }
 
 /// Where the first LOD (MeshData f5) ends in a mesh file that begins with
@@ -2560,7 +2576,35 @@ impl Vfs {
         let big: Vec<usize> = (0..keys.len()).filter(|&i| matches!(self.table.entries.get(&keys[i]), Some(Src::Pkg(e, _)) if e.size > 256 << 10)).collect();
         let heads: Vec<(&str, usize, usize)> = big.iter().map(|&i| (keys[i].as_str(), 0, 4096)).collect();
         self.read_batch(&heads, |i, b| (i, first_lod_end(b)), |(i, end)| if let Some(end) = end { out[big[i]].2 = end });
+        // (what comes after the LODs is a few bytes, `read_others`: read too
+        // where there is but one LOD)
+        for (f, &i) in out.iter_mut().zip(&(0..keys.len()).collect::<Vec<_>>()) {
+            if f.2 != usize::MAX && self.size_of(&keys[i]) as usize <= f.2 + (64 << 10) {
+                f.2 = usize::MAX;
+            }
+        }
         out
+    }
+
+    /// `read_others` of the files `first_lods` reads in part only: what
+    /// comes after their last LOD, found by going from one to the next.
+    fn after_lods(&self, files: &[(&str, usize, usize)]) -> HashMap<usize, crate::cull::Others> {
+        let mut at: Vec<(usize, usize)> = files.iter().enumerate().filter(|(_, f)| f.2 != usize::MAX).map(|(i, f)| (i, f.2)).collect();
+        let mut found = HashMap::new();
+        // (no mesh has more than eight)
+        for _ in 0..16 {
+            if at.is_empty() {
+                break;
+            }
+            let ask: Vec<(&str, usize, usize)> = at.iter().map(|&(i, p)| (files[i].0, p, p + 4096)).collect();
+            let mut next = Vec::new();
+            self.read_batch(&ask, |k, b| (k, first_lod_end(b).filter(|_| b.first() == Some(&0x2a)), read_others(b)), |(k, end, o)| match end {
+                Some(e) => next.push((at[k].0, at[k].1 + e)),
+                None => { found.insert(at[k].0, o); }
+            });
+            at = next;
+        }
+        found
     }
 
     /// A file's bytes: the copy kept, or read (`read_raw` that keeps nothing).
@@ -3531,15 +3575,7 @@ struct SetFile {
     /// MeshData lodOut, ditheredLodOut
     out: (f32, f32),
     force_shadow: bool,
-    /// MeshData type 3, MeshType_Crowd
-    crowd: bool,
-}
-
-/// Whether a mesh file is one of the crowd (its field 14).
-fn is_crowd(d: &[u8]) -> bool {
-    let mut t = 0;
-    fields(d, 0, d.len(), |f, v| if let (14, crate::proto::Val::Varint(n)) = (f, v) { t = n });
-    t == 3
+    others: crate::cull::Others,
 }
 
 /// A mesh file's first LOD, for the collision: where the drawn mesh's
@@ -4925,10 +4961,11 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let keys: Vec<String> = todo.iter().map(|t| t.1.clone()).collect();
     let solid: std::collections::HashSet<&str> = colliders.iter().map(|c| &*c.0.path).collect();
     let files = vfs.first_lods(&keys);
-    // (⚠ Their lodOut, 400 m for most of Imola, is not one: with it the road
-    // and the stands were missing in the cars' reflections and the mirrors,
-    // where the game shows them)
-    vfs.read_batch(&files, |i, b| (i, read_mesh(b)), |(at, lod)| {
+    let after = vfs.after_lods(&files);
+    vfs.read_batch(&files, |i, b| (i, read_mesh(b), read_others(b)), |(at, lod, mut others)| {
+        if let Some(o) = after.get(&at) {
+            others = crate::cull::Others { out: others.out, ..*o };
+        }
         let (path, key) = (todo[at].0, &todo[at].1);
         let Some(mut lod) = lod else { return };
         let dbg = crate::envc::var("EVOVIEW_MESH_LOG").is_ok();
@@ -4997,6 +5034,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             shadow_mesh: None,
             colors: Some(colors),
             uv1: Some(uv1),
+            others: Some(others),
         };
         if let (Some(p), Some(i)) = (entry.positions, entry.indices) {
             geo.insert(path.to_lowercase(), Geo::Blob(p, i));
@@ -5133,14 +5171,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             let some: Vec<usize> = (si..sets.len()).filter(|&i| set_keys[i].is_some())
                 .take_while(|&i| { let go = sum == 0 || sum < 256 << 20; sum += vfs.size_of(set_keys[i].as_deref().unwrap_or("")); go }).collect();
             let keys: Vec<String> = some.iter().filter_map(|&i| set_keys[i].clone()).collect();
-            ready = some.into_iter().zip(vfs.read_par(&keys, |b| SetFile { lods: read_mesh_lods(b), out: read_mesh_out(b), force_shadow: read_force_shadow_lod(b), crowd: is_crowd(b) })).collect();
+            ready = some.into_iter().zip(vfs.read_par(&keys, |b| SetFile { lods: read_mesh_lods(b), out: read_mesh_out(b), force_shadow: read_force_shadow_lod(b), others: read_others(b) })).collect();
         }
-        let SetFile { mut lods, out: mesh_out, force_shadow, crowd } = match ready.pop_front() {
+        let SetFile { mut lods, out: mesh_out, force_shadow, others } = match ready.pop_front() {
             Some((i, f)) if i == si => f,
             other => {
                 ready.extend(other);
                 let b = vfs.read(&key);
-                SetFile { lods: read_mesh_lods(&b), out: read_mesh_out(&b), force_shadow: read_force_shadow_lod(&b), crowd: is_crowd(&b) }
+                SetFile { lods: read_mesh_lods(&b), out: read_mesh_out(&b), force_shadow: read_force_shadow_lod(&b), others: read_others(&b) }
             }
         };
         for l in lods.iter_mut() {
@@ -5312,7 +5350,8 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         if pit_exit.contains(path) {
             pit_meshes.push(meshes.len());
         }
-        if crowd {
+        // (MeshType_Crowd)
+        if others.kind == 3 {
             crowds.extend(src.batches.iter().chain(lods.iter().flat_map(|l| l.1.batches.iter())).map(|b| norm_mat_path(&b.material)));
         }
         place_dump(path, &src.positions, &xforms);
@@ -5442,6 +5481,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     }
                 }
             }
+        }
+        for m in &mut meshes[set_at[si]..] {
+            m.others = Some(others);
         }
     }
     let mut planted: Vec<(usize, usize)> = Vec::new();
@@ -6259,6 +6301,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
             shadow_mesh: None,
             colors: None,
             uv1: None,
+            others: None,
         });
     }
     if !fitted.is_empty() {
@@ -6307,6 +6350,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
             shadow_mesh: None,
             colors: None,
             uv1: None,
+            others: None,
         });
     }
 
@@ -6375,6 +6419,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
             shadow_mesh: None,
             colors: None,
             uv1: None,
+            others: None,
         });
     }
     if crate::envc::var_os("EVOVIEW_PARTS_AUDIT").is_some() {
@@ -6449,6 +6494,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
             shadow_mesh: None,
             colors: None,
             uv1: None,
+            others: None,
         });
         // The motion-blur rim (effects): <car>_rim_blur_<corner>, placed like
         // the rim. Its materials (VehicleRim, InverseVelocity 0) stay
@@ -6483,6 +6529,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
                         shadow_mesh: None,
                         colors: None,
                         uv1: None,
+                        others: None,
                     });
                 }
             }
@@ -6616,6 +6663,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
                 shadow_mesh: None,
                 colors: None,
                 uv1: None,
+                others: None,
             });
         }
     }
@@ -6674,6 +6722,7 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
             shadow_mesh: None,
             colors: None,
             uv1: None,
+            others: None,
         });
     }
 
@@ -8537,6 +8586,7 @@ fn add_contact_decals(
                 shadow_mesh: None,
                 colors: None,
                 uv1: None,
+                others: None,
             });
         }
         println!("contact shadow {name}: {:.2} x {:.2} m, {} decal(s), {}",
@@ -9396,6 +9446,17 @@ mod format_tests {
         let get = |race| super::layout_containers(&d, "content/tracks/ring/", "nord", race).iter().map(|p| p.rsplit('/').next().unwrap_or("").to_string()).collect::<Vec<_>>();
         assert_eq!(get(false), ["lap.scene", "t13_on.scene"]);
         assert_eq!(get(true), ["race.scene", "t13_on.scene"]);
+    }
+
+    /// MeshData lodOut 400, type road, ground, twice as far in mirrors, not in
+    /// a reflection, with a LOD between them.
+    #[test]
+    fn a_mesh_says_what_mirrors_make_of_it() {
+        let mut d = vec![0x25];
+        d.extend(400.0f32.to_le_bytes());
+        d.extend([0x2a, 2, 0x10, 1, 0x70, 6, 0x78, 1, 0xb0, 0x08, 1, 0xb8, 0x08, 2]);
+        let o = super::read_others(&d);
+        assert_eq!(o, crate::cull::Others { kind: 6, hide: 2, far: 1, always: false, ground: true, out: 400.0 });
     }
 
     #[test]

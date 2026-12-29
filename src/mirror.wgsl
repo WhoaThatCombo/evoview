@@ -59,6 +59,17 @@ fn vs_main(in: VsIn) -> VsOut {
     return o;
 }
 
+/// The virtual mirror: 405 x 101 of the 1712 x 676 the game's pictures have,
+/// at the top in the middle; left is what is on the car's left.
+@vertex
+fn vs_flat(@builtin(vertex_index) i: u32) -> VsOut {
+    let q = vec2<f32>(f32(i == 1u || i == 2u || i == 4u), f32(i == 2u || i == 4u || i == 5u));
+    var o: VsOut;
+    o.clip = vec4<f32>((q.x * 2.0 - 1.0) * 0.2366, 1.0 - q.y * 0.2988, 0.0, 1.0);
+    o.uv = vec2<f32>(q.x, q.y);
+    return o;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var uv = clamp((in.uv - mp.uv.xy) * mp.uv.zw, vec2<f32>(0.0), vec2<f32>(1.0));
@@ -69,5 +80,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         uv.y = 1.0 - uv.y;
     }
     let c = textureSample(t_mirror, s_mirror, uv).rgb * mp.flags.z;
-    return vec4<f32>(c, 1.0);
+    // (an alpha below 0: what stands round the glass takes no light from the
+    // picture in it, taa.wgsl fs_aofog)
+    return vec4<f32>(c, -4.0);
 }

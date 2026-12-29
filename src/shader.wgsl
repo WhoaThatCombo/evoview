@@ -2253,6 +2253,10 @@ fn shade(in: VsOut) -> vec4<f32> {
     if (mat.layer_pbr[3].w > 0.5) {
         alpha = alpha * abs(in.tangent.w);
     }
+    if (mat.misc.w > 0.1 && mat.misc.w < 0.4) {
+        // the same, beside a splat map (material.rs own_cut)
+        alpha = alpha * sample2(t_mask2, samp, in.uv, in.world, n).r;
+    }
     if (mat.misc.w > 0.5 && mat.misc.w < 1.5) {
         // the opacity map shares the base colour's UV (Base_UVscale)
         alpha = alpha * sample2(t_splat, samp, in.uv, in.world, n).r;

@@ -536,6 +536,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
             shadow_mesh: None,
             colors: None,
             uv1: None,
+            others: None,
         });
     }
 
@@ -617,6 +618,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
                 shadow_mesh: None,
                 colors: None,
                 uv1: None,
+                others: None,
             });
             let mut params = HashMap::new();
             params.insert("blendMode".to_string(), 1.0);
@@ -723,6 +725,7 @@ pub fn load(vfs: &mut Vfs, dir: &Path) -> Result<Loaded, String> {
                         shadow_mesh: None,
                         colors: None,
                         uv1: None,
+                        others: None,
                     });
                 }
                 println!("ac1 car {folder}: driver {} ({tris} triangles)", d.path.file_name().unwrap_or_default().to_string_lossy());

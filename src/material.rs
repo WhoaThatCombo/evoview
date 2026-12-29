@@ -1152,6 +1152,15 @@ fn solid_texture(device: &wgpu::Device, queue: &wgpu::Queue, rgba: [u8; 4]) -> w
     )
 }
 
+/// A sheet of decals with layers of paint (its SpatMap is bound as the splat)
+/// and an opacity map: that goes into the second light mask's place, which
+/// only lamps and LEDs use. Without it the whole sheet was drawn: a white
+/// patch behind the R8 GT3's grille.
+fn own_cut(m: &crate::asset::MaterialEntry, fx: Option<&crate::fxdata::CarFx>, splat: Option<usize>, opacity: Option<usize>) -> bool {
+    splat.is_some() && opacity.is_some() && m.param(&["blendMode"], 0.0) > 0.5
+        && m.slot(&["BodyShadowMap"]).is_none() && crate::lights::mask2_slot(m, fx).is_none()
+}
+
 impl Materials {
     pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, car: &Car) -> Self {
         Self::build_reusing(device, queue, car, TexCache::default())
@@ -1968,7 +1977,9 @@ impl Materials {
                     .unwrap_or_else(|| solid_view(device, queue, [0, 0, 0, 255])),
             };
             let _has_opacity_map = splat_i.is_none() && opacity_i.is_some();
-            // misc.w: 0 none, 1 opacity-in-splat, 2 world-space terrain tile,
+            let own_cut = grass_tile.is_none() && !track_splat_ground && own_cut(m, car_fx, splat_i, opacity_i);
+            // misc.w: 0 none, 0.25 opacity in the second light mask's place,
+            // 1 opacity-in-splat, 2 world-space terrain tile,
             // 3 mesh-UV detail multiply (roads).
             let extra_mode = if m.param(&["ac1TyreBlur"], 0.0) > 0.5 && detail_i.is_some() {
                 // ac1: a tyre's blurred tread in the detail slot (shader.wgsl)
@@ -1977,6 +1988,8 @@ impl Materials {
                 2.0
             } else if splat_i.is_none() && opacity_i.is_some() {
                 1.0
+            } else if own_cut {
+                0.25
             } else if splat_i.is_none() && detail_i.is_some() && uv_s == 0.0 {
                 3.0
             } else {
@@ -2345,7 +2358,7 @@ impl Materials {
                 }
             }
             let under = m.slot(&["BodyShadowMap"]);
-            let mask2_tex = under.or(crate::lights::mask2_slot(m, car_fx))
+            let mask2_tex = under.or(crate::lights::mask2_slot(m, car_fx)).or(opacity_i.filter(|_| own_cut))
                 .and_then(|i| upload_view(device, queue, car, i, false))
                 .unwrap_or_else(|| solid_view(device, queue, [0, 0, 0, 255]));
             // Rim motion blur (VehicleRim): z 1 = shows with speed (blur
@@ -3156,4 +3169,28 @@ pub fn upload_brdf(
         wgpu::Extent3d { width: edge, height: edge, depth_or_array_layers: 1 },
     );
     tex.create_view(&Default::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::own_cut;
+
+    /// EXT_DECALS of the R8 GT3: layers and an opacity map, blended. The
+    /// place is taken where a shadow map or a lamp's mask is.
+    #[test]
+    fn a_decal_sheet_with_layers_has_a_place_for_its_opacity() {
+        let mut m = crate::asset::MaterialEntry { file: "ext_decals.material".into(), shader: Some("UberVehicle".into()), ..Default::default() };
+        m.params.insert("blendMode".into(), 2.0);
+        assert!(own_cut(&m, None, Some(1), Some(2)));
+        assert!(!own_cut(&m, None, None, Some(2)) && !own_cut(&m, None, Some(1), None));
+        let mut solid = m.clone();
+        solid.params.insert("blendMode".into(), 0.0);
+        assert!(!own_cut(&solid, None, Some(1), Some(2)));
+        let mut under = m.clone();
+        under.slots.insert("BodyShadowMap".into(), 3);
+        assert!(!own_cut(&under, None, Some(1), Some(2)));
+        // the shader reads that place for 0.1 .. 0.4 alone, the splat's from 0.5
+        let sh = include_str!("shader.wgsl");
+        assert!(sh.contains("mat.misc.w > 0.1 && mat.misc.w < 0.4") && sh.contains("mat.misc.w > 0.5 && mat.misc.w < 1.5"));
+    }
 }

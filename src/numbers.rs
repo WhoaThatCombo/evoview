@@ -523,6 +523,7 @@ pub fn add(
                 shadow_mesh: None,
                 colors: None,
                 uv1: None,
+                others: None,
             });
         }
         made += 1;
