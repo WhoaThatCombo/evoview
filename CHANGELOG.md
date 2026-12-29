@@ -20,7 +20,9 @@
 - Tinted glass is as dark as in the game where a material names an opacity map
   it does not use: the sky shone through the tower's windows at Brands Hatch.
 - The picture in a mirror or a rear-view screen takes no shade from the housing
-  round it. The door mirrors had a fifth of their light in some cars.
+  round it (a door mirror had a quarter of its light in some cars), and a
+  tinted side window darkens the mirror behind it. `EVOVIEW_MIRROR_GAIN` (0.85,
+  measured) is how much of the picture the glass shows.
 - A sheet of decals with paint layers keeps its cutout: no white patch behind
   the Audi R8 GT3's grille, no second arrow beside its lamp.
 - Roads have their plain colour in both, times the material's
