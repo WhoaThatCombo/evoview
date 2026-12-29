@@ -651,17 +651,6 @@ pub fn floor() -> f32 {
     0.2353 / (4.0 * std::f32::consts::PI) * l * if day { 1.0 } else { b[0][3] }
 }
 
-/// How much of `floor` the track's reflections take (EVOVIEW_SKY_FLOOR sets
-/// it): all of it in the dry, none on a wet track, where metal mirrors a grey
-/// ground as it did before. ⚠ The game's shaders have no such rule. But with
-/// their floor its pictures in the wet are not met: half too dark in the
-/// grooves of Spa's pit wall in the rain, half too bright under the roof of Red
-/// Bull Ring's stand; in the dry it is right under the stands of Imola. What is
-/// missing in the wet is not known.
-pub fn floor_share(wetness: f32) -> f32 {
-    crate::envc::f32_or("EVOVIEW_SKY_FLOOR", 1.0 - (wetness * 5.0).clamp(0.0, 1.0))
-}
-
 /// Exposure multiplier on top of the calibrated outdoor exposure.
 pub fn exposure() -> f32 {
     if active() { now().exposure } else { 1.0 }
@@ -790,13 +779,6 @@ mod tests {
             let d = direction(az, zen);
             assert!((d - Vec3::from_array(want)).length() < 0.01, "{h} {tz}: {d} for {want:?}");
         }
-    }
-
-    #[test]
-    fn the_floor_is_the_drys() {
-        // clear and overcast; the game's drizzle, rain and damp track
-        assert_eq!([0.0, 0.3, 0.7].map(floor_share), [1.0, 0.0, 0.0]);
-        assert!((floor_share(0.1) - 0.5).abs() < 1e-6);
     }
 
     #[test]

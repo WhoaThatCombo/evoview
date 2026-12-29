@@ -66,6 +66,28 @@ pub fn look_up_box(body: Mat4) -> [[f32; 4]; 4] {
     [ax(Vec3::X, BOX.x, up), ax(Vec3::Y, BOX.y, 0.0), ax(Vec3::Z, BOX.z, 0.0), [p.x, p.y, p.z, if on { 1.0 } else { 0.0 }]]
 }
 
+static CAR_VIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this frame is seen by one of the driven car's cameras, the chasing
+/// ones and the onboard ones too. In its TV, free and other cameras the game
+/// has the cube off for the track (disableDynamicSpecularGI, in the frames of
+/// 14 scenes: 0 after F1 and F6, 1 after F2 and F7): a wet road there shows the
+/// sky alone.
+pub fn set_car_view(on: bool) {
+    CAR_VIEW.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn car_view() -> bool {
+    CAR_VIEW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The car's camera a free one stands at, within a metre (the comparisons
+/// with the game's pictures fly there).
+pub fn camera_at(cams: &[crate::fxdata::CarCam], body: Mat4, eye: Vec3) -> Option<&crate::fxdata::CarCam> {
+    let far = |c: &crate::fxdata::CarCam| body.transform_point3(c.pos.into()).distance_squared(eye);
+    cams.iter().min_by(|a, b| far(a).total_cmp(&far(b))).filter(|c| far(c) < 1.0)
+}
+
 /// Half the box around the car in which the track mirrors its cube, in the
 /// car's axes: across, up, along (a frame capture's trackProbeInverseWorld).
 const SCENERY: Vec3 = Vec3::new(100.0, 100.0, 400.0);
@@ -75,8 +97,9 @@ const SCENERY: Vec3 = Vec3::new(100.0, 100.0, 400.0);
 /// the roads alone, 2 all the track. By night the scenery does not
 /// (disableEnviromentDynamicSpecularGI: 0 in the game's frames with the sun 2
 /// degrees up and more, 1 with it 18 and 24 degrees down. ⚠ The change is put
-/// at the horizon). EVOVIEW_TRACK_CUBE=0: never.
-pub fn scenery_box(near: &[[f32; 4]; 4], sun_y: f32) -> [[f32; 4]; 4] {
+/// at the horizon), and nothing does in a view that is not one of the car's own
+/// (`set_car_view`). EVOVIEW_TRACK_CUBE=0: never.
+pub fn scenery_box(near: &[[f32; 4]; 4], sun_y: f32, car_view: bool) -> [[f32; 4]; 4] {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| crate::envc::var("EVOVIEW_TRACK_CUBE").map_or(true, |v| v != "0"));
     let c = Vec3::from_slice(&near[3][..3]);
@@ -84,7 +107,7 @@ pub fn scenery_box(near: &[[f32; 4]; 4], sun_y: f32) -> [[f32; 4]; 4] {
         let d = Vec3::from_slice(&near[i][..3]).normalize_or_zero() / SCENERY[i];
         d.extend(-d.dot(c)).to_array()
     };
-    let what = if !on || near[0][..3] == [0.0; 3] { 0.0 } else if sun_y < 0.0 { 1.0 } else { 2.0 };
+    let what = if !on || !car_view || near[0][..3] == [0.0; 3] { 0.0 } else if sun_y < 0.0 { 1.0 } else { 2.0 };
     [row(0), row(1), row(2), [c.x, c.y, c.z, what]]
 }
 
@@ -463,7 +486,7 @@ mod tests {
     fn the_track_mirrors_the_cube_round_the_car() {
         let body = Mat4::from_translation(Vec3::new(163.0, 16.0, -405.0)) * Mat4::from_rotation_y(-1.4);
         let near = look_up_box(body);
-        let b = scenery_box(&near, 0.8);
+        let b = scenery_box(&near, 0.8, true);
         let at = |p: Vec3| Vec3::from_array(std::array::from_fn(|i| Vec3::from_slice(&b[i][..3]).dot(p) + b[i][3]));
         let c = centre(body);
         assert!(at(c).length() < 1e-4 && b[3] == [c.x, c.y, c.z, 2.0]);
@@ -472,7 +495,13 @@ mod tests {
             assert!((at(c + p) - want).length() < 1e-4, "{:?} for {want:?}", at(c + p));
         }
         // by night the roads alone; without a car nothing
-        assert_eq!((scenery_box(&near, -0.3)[3][3], scenery_box(&[[0.0; 4]; 4], 0.8)[3][3]), (1.0, 0.0));
+        let w = |near: &[[f32; 4]; 4], sun, view| scenery_box(near, sun, view)[3][3];
+        assert_eq!((w(&near, -0.3, true), w(&[[0.0; 4]; 4], 0.8, true), w(&near, 0.8, false)), (1.0, 0.0, 0.0));
+        // a free camera at the bonnet's is that; one beside the car is none
+        let cam = |mode, pos| crate::fxdata::CarCam { mode, pos, drivable: true, ..Default::default() };
+        let cams = [cam(1, [0.4, 1.0, 0.0]), cam(5, [0.0, 1.2, 1.0])];
+        let at = |p: [f32; 3]| camera_at(&cams, body, body.transform_point3(p.into())).map(|c| c.mode);
+        assert_eq!((at([0.0, 1.2, 0.9]), at([0.3, 1.0, 0.1]), at([4.0, 1.0, 1.0])), (Some(5), Some(1), None));
     }
 
     #[test]

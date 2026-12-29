@@ -3438,12 +3438,14 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let rr = reflect(-v, n);
         color += s.albedo * share.y * amb * (vec3<f32>(1.0) - fss) * mb * diff_shadow;
         // ambient specular: the sky, occluded by how much sky the volume sees
-        // (⚠ the game asks its sky cube with the height turned up, |y|, so that
-        // just below the horizon it is the sky's mirror image. Tried: smooth
-        // panels grew too bright, at Red Bull Ring most of all)
-        // (a road asks it 0.07 over the horizon at least: trackProbeAngleOffset)
+        // Where the track mirrors the cube round the car the game asks its sky for
+        // the reflection as it is, a road 0.07 over the horizon at least
+        // (trackProbeAngleOffset); where it does not (car_cube), with the height
+        // turned up, so that just below the horizon it is the sky's mirror image
         let road = mat.splat.x > 8.5;
-        let ry = select(rr.y, max(abs(rr.y), 0.07), road);
+        let near_on = frame.cube[3].w > select(1.5, 0.5, road);
+        let up_y = max(abs(rr.y), select(0.02, 0.07, road && near_on));
+        let ry = select(rr.y, up_y, road || (game_l && !side && !near_on && frame.wx[1].y > 0.5));
         let rd = normalize(vec3<f32>(rr.x, max(ry, 0.02), rr.z));
         var sky_occ = clamp(dot(amb, vec3<f32>(0.333)) / max(frame.haze.w * 0.45, 1e-3), 0.1, 1.0);
         // a normal turned so far that the reflection goes into the surface
@@ -3498,9 +3500,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             env_c = mix(sky_d * above, sky_avg, rk);
         }
         // below the horizon the game mirrors a grey floor in the sunlight
-        // (sky.rs floor and floor_share, skyFloorAngleOffset 5)
+        // (sky.rs floor, skyFloorAngleOffset 5)
         let game_floor = select(0.0, frame.atm2.z, cube);
-        env_c = mix(env_c, vec3<f32>(frame.atm2.x), game_floor * clamp(-5.0 * ry, 0.0, 1.0));
+        env_c = mix(env_c, vec3<f32>(frame.atm2.x), game_floor * clamp(-5.0 * rr.y, 0.0, 1.0));
         if (s.metal > 0.01 && game_floor < 1.0) {
             // ⚠ Without it: metal seen from above mirrors the ground, which is
             // not in the sky, about what the sun and sky there make of a grey

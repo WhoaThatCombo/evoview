@@ -5388,7 +5388,7 @@ impl TrackRender {
             },
             // (x, z: track.wgsl's floor below the horizon)
             atm2: [floor, crate::envc::f32_or("EVOVIEW_ATM_K", 1.0) * crate::envc::f32_or("EVOVIEW_SKY", 1.0),
-                   crate::sky::floor_share(crate::rain::surface_wetness()), crate::weather::now().dull()],
+                   crate::envc::f32_or("EVOVIEW_SKY_FLOOR", 1.0), crate::weather::now().dull()],
             atm3: [crate::envc::f32_or("EVOVIEW_CLOUD_SUN", 2.5), crate::envc::f32_or("EVOVIEW_CLOUD_AMB", if self.pano.on { 0.6 } else { 1.0 }),
                    crate::envc::f32_or("EVOVIEW_CLOUD_SUN_EXT", 1.0), crate::envc::f32_or("EVOVIEW_CLOUD_POWDER", 0.5)],
             // ⚠ The 0.16 extinction scale is a guess (strict SKY4); seen
@@ -5424,7 +5424,7 @@ impl TrackRender {
             wx,
             // (once the cube is whole: render.rs)
             cube: if cam.clouds[5][2] > 0.0 {
-                crate::probe::scenery_box(&cam.probe_box, if timed { crate::sky::now().sun.y } else { 1.0 })
+                crate::probe::scenery_box(&cam.probe_box, if timed { crate::sky::now().sun.y } else { 1.0 }, crate::probe::car_view())
             } else {
                 [[0.0; 4]; 4]
             },

@@ -6567,7 +6567,14 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if let Some(p) = probe.as_ref().filter(|p| p.ready()) {
                                 cam_u.clouds[5][2] = (p.mips - 1) as f32;
                                 if let Some(td) = opts.track_drive.as_ref() {
-                                    cam_u.probe_box = crate::probe::look_up_box(td.matrices().0);
+                                    let body = td.matrices().0;
+                                    cam_u.probe_box = crate::probe::look_up_box(body);
+                                    crate::probe::set_car_view(view_ai.is_none() && if follow == crate::camera::Follow::Free {
+                                        crate::probe::camera_at(&car_cams, body, eye).is_some()
+                                    } else {
+                                        // (the viewer's own chase camera comes after the TV ones)
+                                        cam_sel < car_cams.len() || cam_sel == car_cams.len() + 1
+                                    });
                                     if let Some(t) = cabin.as_ref() {
                                         cam_u.cabin = *t;
                                         cam_u.probe_box[1][3] = 1.0;
@@ -8108,11 +8115,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 t.set_wheels(td.rig.as_ref().map(|(rc, _)| ([0, 1, 2, 3].map(|k| rc.hub(k)), r + 0.05)));
                                 if let Some(p) = post.as_mut() {
                                     p.set_object(Some(m), (hi - lo) * 0.5);
-                                    // (a free camera in the car: as the car's camera
-                                    // nearest to it)
+                                    // (a free camera in the car: as the car's camera it
+                                    // stands at)
                                     let free = follow == crate::camera::Follow::Free;
-                                    let far = |c: &crate::fxdata::CarCam| b.transform_point3(c.pos.into()).distance_squared(eye);
-                                    let at = if free { car_cams.iter().min_by(|a, b| far(a).total_cmp(&far(b))) } else { car_cams.get(cam_sel) };
+                                    let at = if free { crate::probe::camera_at(&car_cams, b, eye) } else { car_cams.get(cam_sel) };
                                     p.skip_car = view_ai.is_none() && at.map_or(free, crate::post::exposure_skips_car);
                                     p.skip_in_car = free;
                                 }
