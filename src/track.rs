@@ -1617,6 +1617,10 @@ pub struct TrackMatUniform {
     pub detail2: [f32; 4],
     /// How strong the normal map of the base is, and which way the layers' go
     pub nscale: [f32; 4],
+    /// x specularProbeDistance: how far off a thing in the cube round the car may
+    /// be to be mirrored here, m (0 = the game's 800; a stand's glass front has
+    /// 0.02 and mirrors the sky alone)
+    pub cube: [f32; 4],
 }
 
 /// Where a layer's picture lies (Uber shaders, lift 039143a0): UVscale, then
@@ -1815,6 +1819,7 @@ impl TrackMatUniform {
         let file = m.file.to_lowercase();
         let p = |n: &str, d: f32| m.param(&[n], d);
         let mut u = TrackMatUniform::default();
+        u.cube[0] = p("specularProbeDistance", 0.0).max(0.0);
         let kind = if shader.contains("multilayer") {
             2.0
         } else if shader.contains("dynamictrack") {

@@ -452,3 +452,36 @@ impl Probe {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The box in which the track mirrors the car's cube, against the matrix in
+    /// a frame of the game (Imola's pit lane: 100 m across and up, 400 along).
+    #[test]
+    fn the_track_mirrors_the_cube_round_the_car() {
+        let body = Mat4::from_translation(Vec3::new(163.0, 16.0, -405.0)) * Mat4::from_rotation_y(-1.4);
+        let near = look_up_box(body);
+        let b = scenery_box(&near, 0.8);
+        let at = |p: Vec3| Vec3::from_array(std::array::from_fn(|i| Vec3::from_slice(&b[i][..3]).dot(p) + b[i][3]));
+        let c = centre(body);
+        assert!(at(c).length() < 1e-4 && b[3] == [c.x, c.y, c.z, 2.0]);
+        let ax = |v: Vec3| body.transform_vector3(v);
+        for (p, want) in [(ax(Vec3::X) * 50.0, Vec3::X * 0.5), (ax(Vec3::Y) * 100.0, Vec3::Y), (ax(Vec3::Z) * -200.0, Vec3::Z * -0.5)] {
+            assert!((at(c + p) - want).length() < 1e-4, "{:?} for {want:?}", at(c + p));
+        }
+        // by night the roads alone; without a car nothing
+        assert_eq!((scenery_box(&near, -0.3)[3][3], scenery_box(&[[0.0; 4]; 4], 0.8)[3][3]), (1.0, 0.0));
+    }
+
+    #[test]
+    fn the_shaders_are_valid() {
+        use wgpu::naga;
+        for src in [far_wgsl(1), far_wgsl(4), BLUR.to_string()] {
+            let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&m).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        }
+    }
+}
