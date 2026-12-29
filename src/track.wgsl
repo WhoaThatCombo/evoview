@@ -338,6 +338,8 @@ struct VsOut {
     @location(8) @interpolate(flat) lamps: vec4<f32>,
     // the third and fourth UV set (far_uvs)
     @location(9) far: vec4<f32>,
+    // from where it is to where it stands at rest, as the shadow maps have it
+    @location(10) rest: vec3<f32>,
 };
 
 /// The third and fourth UV set: in a rigid mesh's bone indices (load.rs).
@@ -439,8 +441,7 @@ fn facing_vertex(in: VsIn, face: f32) -> array<vec3<f32>, 3> {
         lp = lp * max(vec3<f32>(length(in.inst0.xyz), length(in.inst1.xyz), length(in.inst2.xyz)), vec3<f32>(0.0001));
     }
     var to = frame.eye.xyz - origin;
-    let m = frame.view_proj;
-    if (all(vec3<f32>(m[0].w, m[1].w, m[2].w) == vec3<f32>(0.0))) {
+    if (sun_view()) {
         to = view_ray(vec2<f32>(0.0));
     } else if (frame.debug.z < 1.5) {
         to = -view_ray(vec2<f32>(0.0));
@@ -472,6 +473,12 @@ fn copy_number(in: VsIn) -> u32 {
     return (h ^ (h >> 15u)) & 0xffffffu;
 }
 
+/// Whether this is a view along the sunlight: a shadow map's.
+fn sun_view() -> bool {
+    let m = frame.view_proj;
+    return all(vec3<f32>(m[0].w, m[1].w, m[2].w) == vec3<f32>(0.0));
+}
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     return vs_common(in);
@@ -484,6 +491,12 @@ fn vs_common(in: VsIn) -> VsOut {
     var nrm: vec3<f32>;
     var tan: vec3<f32>;
     var tw = in.tangent.w;
+    // What sways or moves by a clip stands at rest in the shadow maps, and
+    // asks them where it stands at rest: the game draws all its casters again
+    // every frame, ours are kept between frames, and what had moved on since
+    // lay in its own old shadow, in patches.
+    let still = sun_view();
+    var rest = vec3<f32>(0.0);
     // Camera-facing cards (MeshLodData f20 = 1 on every card tree: cf1,
     // cf2, bb_3 ...). Left in their authored orientation they read as two
     // crossed flat photos - "split images". EVOVIEW_TRACK_FACING = 0 off, 1
@@ -500,7 +513,7 @@ fn vs_common(in: VsIn) -> VsOut {
         var lt = in.tangent.xyz;
         // an animated prop: linear blend skinning with its instance's bone set
         let total = dot(in.bone_wgt, vec4<f32>(1.0));
-        if (in.facing.y > 0.5 && total > 0.0001) {
+        if (in.facing.y > 0.5 && total > 0.0001 && !still) {
             // facing.y = slot + 1, so slot = floor(facing.y - 0.5)
             let base = u32(in.facing.y - 0.5);
             let nb = arrayLength(&track_bones);
@@ -520,6 +533,7 @@ fn vs_common(in: VsIn) -> VsOut {
             lp = p / total;
             ln = n / total;
             lt = t / total;
+            rest = (world * vec4<f32>(in.position - lp, 0.0)).xyz;
         }
         pos = (world * vec4<f32>(lp, 1.0)).xyz;
         let m3 = mat3x3<f32>(world[0].xyz, world[1].xyz, world[2].xyz);
@@ -533,10 +547,13 @@ fn vs_common(in: VsIn) -> VsOut {
     // 4 constant only) x constant, stiffness, intensity, frequency, height
     // falloff over the mesh's own height (instance row 18/19). Globals the
     // weather would set (strength, gusts, direction wander) are fixed here.
-    if ((u32(mat.extra.w + 0.5) & 8u) != 0u) {
-        pos = pos + wind_offset(in, pos, frame.clouds3.x);
+    if ((u32(mat.extra.w + 0.5) & 8u) != 0u && !still) {
+        let sway = wind_offset(in, pos, frame.clouds3.x);
+        pos = pos + sway;
+        rest = rest - sway;
     }
     out.world = pos;
+    out.rest = rest;
     out.normal = nrm;
     out.uv = in.uv;
     out.tangent = vec4<f32>(tan, tw);
@@ -550,9 +567,8 @@ fn vs_common(in: VsIn) -> VsOut {
     out.inst = vec4<f32>(length(in.inst3.xyz - frame.eye.xyz), in.inst0.w, hand, 0.0);
     if (mat.gi.w > 0.5) {
         out.inst.w = mesh_height(in);
-        // by the tree's number: the same in every LOD; w -1: a flag that moves
-        // by its clip
-        out.tint = vec4<f32>(mat.vars[copy_number(in) & 7u].rgb, select(0.0, -1.0, in.facing.y > 0.5));
+        // by the tree's number: the same in every LOD
+        out.tint = vec4<f32>(mat.vars[copy_number(in) & 7u].rgb, 0.0);
     }
     // a prop's colour: which of the eight, and which of its mask's channels
     if (mat.maps.z > 0.0) {
@@ -607,10 +623,13 @@ struct VsOutI {
     @location(8) @interpolate(flat) lamps: vec4<f32>,
     // the third and fourth UV set (far_uvs)
     @location(9) far: vec4<f32>,
+    // from where it is to where it stands at rest, as the shadow maps have it
+    @location(10) rest: vec3<f32>,
 };
 
-/// vs_main's world position for an unskinned instance (the carpet's tufts)
-fn carpet_world(in: VsIn) -> vec3<f32> {
+/// vs_main's world position for an unskinned instance (the carpet's tufts),
+/// and from there to where it stands at rest
+fn carpet_world(in: VsIn) -> array<vec3<f32>, 2> {
     var pos: vec3<f32>;
     let face = select(0.0, in.facing.x, frame.debug.z > 0.5);
     if (face > 0.5) {
@@ -620,9 +639,10 @@ fn carpet_world(in: VsIn) -> vec3<f32> {
         pos = (world * vec4<f32>(in.position, 1.0)).xyz;
     }
     if ((u32(mat.extra.w + 0.5) & 8u) != 0u) {
-        pos = pos + wind_offset(in, pos, frame.clouds3.x);
+        let sway = wind_offset(in, pos, frame.clouds3.x);
+        return array<vec3<f32>, 2>(pos + sway, -sway);
     }
-    return pos;
+    return array<vec3<f32>, 2>(pos, vec3<f32>(0.0));
 }
 
 fn carpet_inst(in: VsIn) -> vec4<f32> {
@@ -633,7 +653,7 @@ fn carpet_inst(in: VsIn) -> vec4<f32> {
 @vertex
 fn vs_carpet_pre(in: VsIn) -> CarpetPre {
     var out: CarpetPre;
-    out.clip = frame.view_proj * vec4<f32>(carpet_world(in), 1.0);
+    out.clip = frame.view_proj * vec4<f32>(carpet_world(in)[0], 1.0);
     out.uv = in.uv;
     out.uv1 = in.uv1;
     out.inst = carpet_inst(in);
@@ -645,7 +665,9 @@ fn vs_carpet_pre(in: VsIn) -> CarpetPre {
 @vertex
 fn vs_carpet(in: VsIn) -> VsOutI {
     var out: VsOutI;
-    let pos = carpet_world(in);
+    let cw = carpet_world(in);
+    let pos = cw[0];
+    out.rest = cw[1];
     let face = select(0.0, in.facing.x, frame.debug.z > 0.5);
     if (face > 0.5) {
         let fv = facing_vertex(in, face);
@@ -3275,10 +3297,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - voh, 5.0);
         // the map's shadows, and the cumulus deck's on the ground
         let cloud = cloud_shadow_at(in.world);
-        // (⚠ the shadow maps hold a waving flag as it once stood: it hung in
-        // its own shadow, black where the game's lets the sun through. So it is
-        // asked for a flag's width nearer to the sun, past the flag itself)
-        var shadow = sun_shadow(in.world + l * select(0.0, 1.5, mat.gi.w > 0.5 && in.tint.w < -0.5), ng) * cloud;
+        var shadow = sun_shadow(in.world + in.rest, ng) * cloud;
         // ShadowCameraFacing (card tree lines): less shade on what is seen
         // against the sun's side
         if (mat.scf.x > 0.0) {
