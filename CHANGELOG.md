@@ -27,7 +27,8 @@
   layers of the shader they are made of: black rings round the GT3 RS's dials
   and numbers on its clock, yellow signs on its paddles, blue badge and yellow
   stitches on the Alpine and the Dallara. Their sheets lost the layers to the
-  opacity map before; the game's picture of the GT3 RS shows them.
+  opacity map before; the game's picture of the GT3 RS shows them. The dials of
+  the i30 N, the 205 T16 and the 718 GT4 RS were white or empty and can be read.
 - A bump that leans away from the eye keeps its light; it was turned over, black
   patches on alcantara seen at a low angle. The game turns whole faces only.
 - Windscreens (VehicleWindshield) are read as the other car glass.
