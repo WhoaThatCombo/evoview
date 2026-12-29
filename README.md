@@ -56,6 +56,7 @@ line and braking point. They follow or pass a car ahead, keep room beside a
 car alongside, and cars push apart on contact. Five red lights, then out
 (`EVOVIEW_AI_START=rolling`: a formation capped at 90 km/h until the leader
 takes the line). `R` cycles the proximity radar automatic / on / off.
+With opponents the track has the race's scenery (`EVOVIEW_RACE_SET=1`: always).
 Knobs: `EVOVIEW_AI_CARS=id1,id2` (models, default the player's),
 `EVOVIEW_AI_PACE=lo,hi` (default 0.9,1.0), `EVOVIEW_AI_GRID_POS=n` (the
 player's slot, 1 = pole), `EVOVIEW_RADAR_POS=x,y`, `EVOVIEW_AI_LOG=1`.

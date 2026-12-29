@@ -2257,7 +2257,7 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
         }
         // a blended material's alpha goes with the colours (lift 034e5ce0:
         // Spa's pit wall panes are dirt, times a layer that is nothing but an
-        // alpha of 0.43). ⚠ The layers' own opacity maps are not read
+        // alpha of 0.43)
         if (!LEAN && mat.surf.w <= 0.0 && !vehicle && (mat.base.w < 0.5 || mat.base.w > 2.5)) {
             let f = mix(vec3<f32>(1.0), la, wts);
             s.alpha = select((s.alpha * wbase + dot(la, wts)) / wsum, s.alpha * f.x * f.y * f.z, multiply);

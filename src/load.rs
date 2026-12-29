@@ -4096,14 +4096,13 @@ fn pick_race_layout_inner(containers: &[(String, bool)]) -> Option<String> {
 /// The game's per-layout container set: system/track_containers.table, f2
 /// -> f3 -> f8 {1 mode name, 10 track name, 11 container path (repeated),
 /// 14 layout name ("Nordschleife", "Gp Strecke"), 15 = 1 the layout's base
-/// "No Game Mode" set} - plus its Hotstint mode's set. The base set says which variant containers the
+/// "No Game Mode" set} - plus the set of the mode one drives: a race's with
+/// opponents (`RACE`), else the Hotlap mode's. The base set says which variant containers the
 /// layout switches on: the Nordschleife wants t13_on, nords_connected_off
 /// and the closed parks; the GP-Strecke mercedes_arena_on and so on.
 /// Lowercase '/' paths; empty when the table does not know the layout.
 fn layout_table_containers(vfs: &mut Vfs, layout: &str) -> Vec<String> {
     let d = vfs.read("system/track_containers.table");
-    let squash = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
-    let want = squash(layout);
     let mut root = vfs.root().to_string();
     // a loose mod track's folder has no root: every track's "gp" matched (174
     // containers of other tracks, not one of its own). Its id is its root
@@ -4116,22 +4115,34 @@ fn layout_table_containers(vfs: &mut Vfs, layout: &str) -> Vec<String> {
             None => return Vec::new(),
         }
     }
+    layout_containers(&d, &root, layout, RACE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// There are opponents: the track as in a race. (The Nordschleife's start line
+/// and the grid boxes of Donington Park, Road Atlanta, Sebring and Watkins Glen
+/// are in the race's set alone, the hot lap's own line at COTA, Laguna Seca and
+/// Mount Panorama is not.) EVOVIEW_RACE_SET=1: for a lone car too.
+pub static RACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn layout_containers(d: &[u8], root: &str, layout: &str, race: bool) -> Vec<String> {
+    let squash = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+    let want = squash(layout);
     let mut out: Vec<String> = Vec::new();
-    // the Hotlap mode's set, and the Hotstint mode's
-    let mut laps: [Vec<String>; 2] = Default::default();
-    let ours = |name: &str, paths: &[String]| squash(name) == want && paths.iter().any(|p| p.starts_with(&root));
-    fields(&d, 0, d.len(), |f, v| {
+    // the Hotlap mode's set, the Hotstint mode's and the race's
+    let mut laps: [Vec<String>; 3] = Default::default();
+    let ours = |name: &str, paths: &[String]| squash(name) == want && paths.iter().any(|p| p.starts_with(root));
+    fields(d, 0, d.len(), |f, v| {
         let (2, Val::Bytes(a, b)) = (f, v) else { return };
-        fields(&d, a, b, |f, v| {
+        fields(d, a, b, |f, v| {
             let (3, Val::Bytes(a, b)) = (f, v) else { return };
-            fields(&d, a, b, |f, v| {
+            fields(d, a, b, |f, v| {
                 let (8, Val::Bytes(a, b)) = (f, v) else { return };
                 let (mut name, mut base, mut paths) = (String::new(), false, Vec::new());
                 let mut mode = String::new();
-                fields(&d, a, b, |f, v| match (f, v) {
-                    (1, Val::Bytes(a, b)) => mode = text(&d, (a, b)).to_lowercase(),
-                    (11, Val::Bytes(a, b)) => paths.push(text(&d, (a, b)).replace('\\', "/").to_lowercase()),
-                    (14, Val::Bytes(a, b)) => name = text(&d, (a, b)),
+                fields(d, a, b, |f, v| match (f, v) {
+                    (1, Val::Bytes(a, b)) => mode = text(d, (a, b)).to_lowercase(),
+                    (11, Val::Bytes(a, b)) => paths.push(text(d, (a, b)).replace('\\', "/").to_lowercase()),
+                    (14, Val::Bytes(a, b)) => name = text(d, (a, b)),
                     (15, Val::Varint(n)) => base = n != 0,
                     _ => {}
                 });
@@ -4139,11 +4150,12 @@ fn layout_table_containers(vfs: &mut Vfs, layout: &str) -> Vec<String> {
                 // gates and parks closed, the hotlap spawn. (⚠ Not the hot
                 // stint's but where there is no other: the game's practice on
                 // the Nordschleife has the race's scenery, as Hotlap does)
-                if ours(&name, &paths) && !base && (mode.contains("hotlap") || mode.contains("hotstint")) {
-                    laps[mode.contains("hotstint") as usize].extend(paths);
+                let kind = if mode.contains("hotlap") { Some(0) } else if mode.contains("hotstint") { Some(1) } else if mode.ends_with(" race") { Some(2) } else { None };
+                if let Some(k) = kind.filter(|_| ours(&name, &paths) && !base) {
+                    laps[k].extend(paths);
                     return;
                 }
-                if crate::envc::var_os("EVOVIEW_CONTAINER_LOG").is_some() && paths.iter().any(|p| p.starts_with(&root)) {
+                if crate::envc::var_os("EVOVIEW_CONTAINER_LOG").is_some() && paths.iter().any(|p| p.starts_with(root)) {
                     println!("track_containers.table: layout {name:?} mode {mode:?} base {base}: {} path(s)", paths.len());
                 }
                 if base && ours(&name, &paths) {
@@ -4152,8 +4164,8 @@ fn layout_table_containers(vfs: &mut Vfs, layout: &str) -> Vec<String> {
             });
         });
     });
-    let [lap, stint] = laps;
-    out.extend(if lap.is_empty() { stint } else { lap });
+    let [lap, stint, race_set] = laps;
+    out.extend(if race && !race_set.is_empty() { race_set } else if lap.is_empty() { stint } else { lap });
     out.sort();
     out.dedup();
     out
@@ -9351,6 +9363,32 @@ mod format_tests {
                 }
             }
         }
+    }
+
+    /// A race takes the race's containers, a lone car the hot lap's, another
+    /// track's or layout's stay out.
+    #[test]
+    fn a_race_has_the_races_scenery() {
+        let msg = |f: u8, d: &[u8]| { let mut o = vec![f << 3 | 2]; let mut n = d.len(); while n > 127 { o.push(n as u8 | 128); n >>= 7; } o.push(n as u8); o.extend(d); o };
+        let mode = |name: &str, layout: &str, base: bool, paths: &[&str]| {
+            let mut m = msg(1, name.as_bytes());
+            for p in paths { m.extend(msg(11, p.as_bytes())); }
+            m.extend(msg(14, layout.as_bytes()));
+            if base { m.extend([15 << 3, 1]); }
+            msg(2, &msg(3, &msg(8, &m)))
+        };
+        let t = "content\\tracks\\ring\\containers\\";
+        let d: Vec<u8> = [
+            mode("No Game Mode", "Nord", true, &[&format!("{t}t13_on.scene")]),
+            mode("Nord Hotlap", "Nord", false, &[&format!("{t}lap.scene")]),
+            mode("Nord Race", "Nord", false, &[&format!("{t}race.scene")]),
+            mode("Nord Instant Race", "Nord", false, &[&format!("{t}race.scene")]),
+            mode("GP Race", "GP", false, &[&format!("{t}gp.scene")]),
+            mode("Nord Race", "Nord", false, &["content\\tracks\\other\\x.scene"]),
+        ].concat();
+        let get = |race| super::layout_containers(&d, "content/tracks/ring/", "nord", race).iter().map(|p| p.rsplit('/').next().unwrap_or("").to_string()).collect::<Vec<_>>();
+        assert_eq!(get(false), ["lap.scene", "t13_on.scene"]);
+        assert_eq!(get(true), ["race.scene", "t13_on.scene"]);
     }
 
     #[test]

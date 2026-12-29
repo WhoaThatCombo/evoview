@@ -49,8 +49,11 @@ New `src/signals.rs`; `src/load.rs`, `src/track.rs`, `src/track.wgsl`,
 - Windows and nets have the air between them and the eye, not that of the sky
   behind them: the windows of Brands Hatch's tower are dark, not white.
 - Track editor: a prop that is moved stays in sight and keeps its colour.
-- With all of this a frame takes no longer than in the last release by day and
-  by night, and 2 to 5 % longer in rain (the closed clouds).
+- A race has the race's scenery: the start line of the Nordschleife, the grid
+  boxes of Donington Park, Road Atlanta, Sebring and Watkins Glen, and no hot
+  lap line at COTA, Laguna Seca and Mount Panorama (`EVOVIEW_RACE_SET=1`: for a
+  lone car too).
+- With all of this a frame takes no longer than in the last release.
 
 ### The game's weather, sky and clouds
 
