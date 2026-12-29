@@ -1274,10 +1274,21 @@ fn sun_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
     if (frame.shadow.x < 0.5) {
         return 1.0;
     }
+    // A mirror and the cars' reflection have the main view's first cascade
+    // and nothing else (0406a4c0): all outside that box is in the sun, so no
+    // shadow lies there of a tree such a view does not draw. (track.rs
+    // near_shadow_box, in the place of the car's own map)
+    let side = side_view();
+    if (side && any(abs((frame.light_vp_hero * vec4<f32>(world, 1.0)).xyz) > vec3<f32>(1.0))) {
+        return 1.0;
+    }
     // the side of the surface the sun is on (cards are lit from both)
     let nl = n * select(-1.0, 1.0, dot(n, frame.sun.xyz) >= 0.0);
     let ndl = dot(nl, frame.sun.xyz);
-    let hill = hill_light(world);
+    var hill = 1.0;
+    if (!side) {
+        hill = hill_light(world);
+    }
     if (hill <= 0.0) {
         return 0.0;
     }
@@ -1800,6 +1811,12 @@ fn dither(p: vec2<f32>) -> f32 {
 /// An AC1 track (track.rs writes true for one): the game's own pay nothing
 /// for its branches.
 const AC1_TRACK: bool = false;
+
+/// A mirror or the cars' reflection of a track of the game's: its materials
+/// have a plainer shader for those (0406a4c0, 03e2db20, 0408da00).
+fn side_view() -> bool {
+    return !AC1_TRACK && frame.lod.z > 0.5;
+}
 
 /// ac1: the sss row is AC1's tone curve (ac1/material.rs `tone`; extra.w bit 12).
 fn ac1_toned() -> bool {
@@ -3270,11 +3287,15 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // frame.misc.x < 0: the game's lighting (EVOVIEW_GRADE_TRACK=game):
         // its irradiance as is, x1, and its shadow floors
         let game_l = frame.misc.x < 0.0;
+        // (a mirror's shader has no volumes, no local probes and half the
+        // open sky, whatever the material's occlusion)
+        let side = game_l && side_view();
+        let ao = select(s.ao, 0.5, side);
         var irr: vec3<f32>;
         if (game_l) {
             // (irradianceDetailBoost, irradianceDetailBoostCrowd)
             // (far trees and nets do not ask the volumes)
-            if (mat.splat_uv.w > 1.5) {
+            if (mat.splat_uv.w > 1.5 || side) {
                 irr = amb_fallback(n);
             } else {
                 irr = iv_irradiance_game(in.world, ng, n, select(2.2, 1.2, mat.splat_uv.w > 0.5));
@@ -3300,7 +3321,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         var amb = select(irr * frame.misc.x * 1.8, irr * -frame.misc.x, game_l);
         // in a garage or tunnel its probe takes over
         var bx = BoxLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
-        if (game_l && ((u32(mat.dmask.w + 0.5) >> 21u) & 1u) == 1u) {
+        if (game_l && !side && ((u32(mat.dmask.w + 0.5) >> 21u) & 1u) == 1u) {
             bx = box_probe(in.world, n, reflect(-v, n), r);
             amb = mix(amb, bx.diffuse, bx.w);
         }
@@ -3312,8 +3333,8 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let kb = -4.7951 * s.albedo + 0.6417;
         let kc = 2.7552 * s.albedo + 0.6903;
         // (the tracks' shaders have none: mat.dmask.w bit 22)
-        let mb = select(max(vec3<f32>(s.ao), ((s.ao * ka + kb) * s.ao + kc) * s.ao), vec3<f32>(s.ao),
-                        game_l && ((u32(mat.dmask.w + 0.5) >> 22u) & 1u) == 1u);
+        let mb = select(max(vec3<f32>(ao), ((ao * ka + kb) * ao + kc) * ao), vec3<f32>(ao),
+                        side || (game_l && ((u32(mat.dmask.w + 0.5) >> 22u) & 1u) == 1u));
         // shadowed ground loses a little of its sky too (IblDiffuseShadowFloor)
         // the game's frameData: envIblDiffuseShadowFloor 1, Specular 0.75
         let diff_shadow = select(mix(0.9, 1.0, shadow), 1.0, game_l);
@@ -3328,7 +3349,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // light only with the game's old lighting: useLegacyGI, 0 in every
         // frame read from it)
         let spec_hor = select(clamp(dot(rr, ng) * 1.3 + 1.0, 0.0, 1.0), 1.0, mat.gi.w > 0.5);
-        let so = clamp(pow(nov + s.ao, exp2(-16.0 * r * r - 1.0)) - 1.0 + s.ao, 0.0, 1.0) * spec_hor * spec_hor;
+        let so = clamp(pow(nov + ao, exp2(-16.0 * r * r - 1.0)) - 1.0 + ao, 0.0, 1.0) * spec_hor * spec_hor;
         // A rough surface sees a blurred sky, not the sharp blue overhead:
         // fade toward the hemisphere average (mostly the pale horizon band)
         // or every matte road and roof picks up a blue cast.
@@ -3341,7 +3362,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             // (038cea10), only GlobalIllumination_SpecularOcclusion, where the
             // diffuse is near black.
             sky_avg = amb_fallback(rd);
-            let lit = clamp(dot(full * amb, LUM709) * s.ao * 64.0, 0.0, 1.0);
+            let lit = clamp(dot(full * amb, LUM709) * ao * 64.0, 0.0, 1.0);
             sky_occ = (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
         }
         // DynamicTrack reads its reflection sharper than its roughness says,

@@ -523,10 +523,15 @@ impl Mirrors {
         let dv = body.transform_vector3(m.dv);
         let flip_u = if du.dot(right) < 0.0 { 1.0 } else { 0.0 };
         let flip_v = if dv.dot(up) > 0.0 { 1.0 } else { 0.0 };
-        // (0.85 is measured: what the game's glass shows over what the same
-        // picture holds, ten sunlit places in five scenes, 0.79 to 1.0. Its
-        // material says nothing of it)
-        let p = Params { uv: m.uv, flags: [flip_u, flip_v, crate::envc::f32_or("EVOVIEW_MIRROR_GAIN", 0.85), 0.0] };
+        // The glass shows its picture as it is. The virtual mirror is drawn
+        // over the finished frame with an exposure of its own: the key of the
+        // automatic one, without the adaptation, and 1.5 (the client's
+        // 0x141de5980 of 20260907, 0x141f90847 of 20261209; shader 036b4df0)
+        let gain = match (m.def.kind, crate::post::game_exposure()) {
+            (4, Some(e)) => (crate::post::game_ae_now().key + 1.5) * crate::post::game_units() / e.max(1e-6),
+            _ => crate::envc::f32_or("EVOVIEW_MIRROR_GAIN", 1.0),
+        };
+        let p = Params { uv: m.uv, flags: [flip_u, flip_v, gain, 0.0] };
         queue.write_buffer(&m.params, 0, bytemuck::bytes_of(&p));
         (vp, pos)
     }
@@ -717,5 +722,22 @@ impl Targets {
             ],
         });
         Targets { msaa, depth, resolve: level(0), mips, bg }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The picture in a glass is marked by an alpha below 0 (mirror.wgsl) for
+    /// the occlusion pass (taa.wgsl), and still is behind a window: its
+    /// highlights blend over (one, one minus theirs), its tint keeps the
+    /// alpha, and the air goes over the colour alone.
+    #[test]
+    fn a_mirrors_picture_stays_marked_behind_a_window() {
+        let sh = include_str!("mirror.wgsl");
+        let mark: f32 = sh.split("vec4<f32>(c, ").nth(1).and_then(|s| s.split(')').next()).and_then(|s| s.parse().ok()).expect("the mark");
+        for window in [0.0, 0.3, 0.75] {
+            assert!(window + mark * (1.0 - window) < 0.0, "{mark} behind {window}");
+        }
+        assert!(include_str!("taa.wgsl").contains("textureLoad(t_cur, q, 0).a < 0.0"));
     }
 }

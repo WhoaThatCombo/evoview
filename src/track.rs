@@ -1754,6 +1754,16 @@ fn uber_family(s: &str) -> bool {
     s.starts_with("uber") && !s.contains("vehicle") || s == "staticroad"
 }
 
+/// Whether `opacity` is a map the material names and does not use: of what
+/// blends, the base's opacity map counts under its flag alone (03d755c0). The
+/// tower windows at Brands Hatch had theirs twice, the layer's and this.
+fn unused_opacity(m: &MaterialEntry, opacity: Option<usize>) -> bool {
+    opacity.is_some() && opacity == m.slot(&["Base_OpacityMap"])
+        && uber_family(&m.shader.as_deref().unwrap_or("").to_lowercase())
+        && m.params.get("__blend").is_some_and(|b| matches!(*b as i32, 2 | 3))
+        && m.params.get("Base_HasOpacityMap") == Some(&0.0)
+}
+
 /// A splat layer that is its constant colour: enabled, no colour map asked
 /// for, not told to leave the colour alone (`<Layer>Ignore_BaseColor`).
 fn const_layer(m: &MaterialEntry, name: &str) -> bool {
@@ -3261,6 +3271,23 @@ fn cut_prepass() -> u8 {
     *ON.get_or_init(|| crate::envc::var("EVOVIEW_CUT_PREPASS").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
 }
 
+/// Where the game's mirrors and reflections have shadows: the first cascade
+/// of its main view, as world -> -1..1. That is the cube, along the light,
+/// round the ball about what the camera sees up to 51.45 m (Csm[0] of two
+/// frame captures and of the frames read beside the reference pictures).
+fn near_shadow_box(eye: [f32; 4], view_proj: [[f32; 4]; 4], to_sun: glam::Vec3) -> glam::Mat4 {
+    const SPLIT: f32 = 51.4494;
+    const MID: f32 = (0.1 + SPLIT) * 0.5;
+    let vp = glam::Mat4::from_cols_array_2d(&view_proj);
+    let ahead = vp.row(3).truncate().normalize_or_zero();
+    let corner = glam::Vec2::new(vp.row(0).truncate().length(), vp.row(1).truncate().length()).max(glam::Vec2::splat(1e-3)).recip().length();
+    let r = (SPLIT - MID).hypot(SPLIT * corner);
+    let up = if to_sun.y.abs() > 0.95 { glam::Vec3::Z } else { glam::Vec3::Y };
+    glam::Mat4::from_scale(glam::Vec3::splat(1.0 / r))
+        * glam::Mat4::look_at_rh(glam::Vec3::ZERO, -to_sun, up)
+        * glam::Mat4::from_translation(-(glam::Vec3::new(eye[0], eye[1], eye[2]) + ahead * MID))
+}
+
 impl TrackRender {
     /// Build the track pipeline and the owned materials. Returns None when the
     /// scene has no track materials (a car on its own).
@@ -3902,11 +3929,7 @@ impl TrackRender {
                 if off("Base_HasRoughnessMap") && slots.base_r == m.slot(&["Base_RoughnessMap"]) {
                     slots.base_r = None;
                 }
-                // (of what blends: the base's opacity map counts under its
-                // flag alone, 03d755c0. The tower windows at Brands Hatch had
-                // theirs twice, the layer's and this)
-                if uber_family(&sh) && m.params.get("__blend").is_some_and(|b| matches!(*b as i32, 2 | 3))
-                    && off("Base_HasOpacityMap") && slots.opacity == m.slot(&["Base_OpacityMap"]) {
+                if unused_opacity(m, slots.opacity) {
                     slots.opacity = None;
                 }
                 for (l, c, n) in [("Red", &mut slots.red, &mut slots.red_n),
@@ -5851,6 +5874,8 @@ impl TrackRender {
     /// `rear`: the rear-view camera's own (drawn in the same frame).
     pub fn update_mirror(&self, queue: &wgpu::Queue, view_proj: glam::Mat4, eye: glam::Vec3, rear: bool) {
         let Some(mut u) = self.last_frame.get() else { return };
+        // (of the main view's camera, before it is this one's)
+        u.light_vp_hero = near_shadow_box(u.eye, u.view_proj, crate::sky::key_dir()).to_cols_array_2d();
         u.view_proj = view_proj.to_cols_array_2d();
         u.inv_view_proj = view_proj.inverse().to_cols_array_2d();
         u.eye = [eye.x, eye.y, eye.z, 1.0];
@@ -5883,6 +5908,8 @@ impl TrackRender {
     /// A reflection-probe face's camera on this frame's uniform.
     pub fn update_probe(&self, queue: &wgpu::Queue, view_proj: glam::Mat4, eye: glam::Vec3) {
         let Some(mut u) = self.last_frame.get() else { return };
+        // (of the main view's camera, before it is this one's)
+        u.light_vp_hero = near_shadow_box(u.eye, u.view_proj, crate::sky::key_dir()).to_cols_array_2d();
         u.view_proj = view_proj.to_cols_array_2d();
         u.inv_view_proj = view_proj.inverse().to_cols_array_2d();
         u.eye = [eye.x, eye.y, eye.z, 1.0];
@@ -5936,6 +5963,46 @@ mod tests {
         m.params.insert("Red_RotateUV".into(), 1.0);
         let r = uv_place(&m, "Red").0;
         assert!((r[0] + 1.0).abs() < 1e-6 && (r[1] - 1.0).abs() < 1e-6);
+    }
+
+    /// glass_blend.material's opacity map is named, switched off, and the
+    /// layer's counts instead; a cut-out or a map in use keeps its own.
+    #[test]
+    fn a_blended_material_uses_its_opacity_map_under_its_flag() {
+        let of = |shader: &str, blend: f32, has: Option<f32>, slot: Option<usize>| {
+            let mut m = MaterialEntry { shader: Some(shader.into()), ..Default::default() };
+            m.slots.insert("Base_OpacityMap".into(), 4);
+            m.slots.insert("Red_OpacityMap".into(), 5);
+            m.params.insert("__blend".into(), blend);
+            if let Some(h) = has {
+                m.params.insert("Base_HasOpacityMap".into(), h);
+            }
+            unused_opacity(&m, slot)
+        };
+        assert!(of("UberSplatmap", 2.0, Some(0.0), Some(4)) && of("UberSplatmap", 3.0, Some(0.0), Some(4)));
+        assert!(!of("UberSplatmap", 2.0, Some(1.0), Some(4)) && !of("UberSplatmap", 2.0, None, Some(4)));
+        assert!(!of("UberSplatmap", 1.0, Some(0.0), Some(4)), "a cut-out");
+        assert!(!of("UberSplatmap", 2.0, Some(0.0), Some(5)) && !of("UberSplatmap", 2.0, Some(0.0), None), "another map");
+        assert!(!of("UberVehicle", 2.0, Some(0.0), Some(4)) && !of("Fence", 2.0, Some(0.0), Some(4)));
+    }
+
+    /// The first cascade of the game's own frames: Imola's pit lane in a
+    /// capture (40 degrees high), and the cockpit in Spa's rain (55).
+    #[test]
+    fn the_shadow_box_of_a_mirror_is_the_games_first_cascade() {
+        use glam::Vec3;
+        let of = |eye: Vec3, dir: Vec3, fov: f32, sun: Vec3| {
+            let vp = glam::Mat4::perspective_infinite_rh(fov.to_radians(), 3424.0 / 1353.0, 0.1) * glam::Mat4::look_to_rh(eye, dir, Vec3::Y);
+            near_shadow_box([eye.x, eye.y, eye.z, 1.0], vp.to_cols_array_2d(), sun)
+        };
+        let r = |b: &glam::Mat4| 1.0 / b.transform_vector3(Vec3::Y).length();
+        let b = of(Vec3::new(-64.667, 1.772, 183.041), Vec3::new(0.7422, -0.27439, -0.61141), 40.0, Vec3::new(-0.31989, 0.81402, 0.48481));
+        assert!((r(&b) - 57.1).abs() < 0.3 && b.transform_point3(Vec3::new(-45.5, -5.3, 167.3)).length() < 0.01, "{} {b}", r(&b));
+        let spa = of(Vec3::new(-1112.84, 121.63, -1960.77), Vec3::new(-0.53544, 0.01845, -0.84437), 55.0, Vec3::new(-0.5562, 0.69321, 0.45836));
+        assert!((r(&spa) - 0.5 / 0.006467).abs() < 0.3, "{}", r(&spa));
+        // 40 m behind that car there are shadows, 80 m behind none
+        let back = |m: f32| spa.transform_point3(Vec3::new(-1112.84 + 0.53544 * m, 120.0, -1960.77 + 0.84437 * m)).abs().max_element();
+        assert!(back(40.0) < 1.0 && back(80.0) > 1.0, "{} {}", back(40.0), back(80.0));
     }
 
     fn mat(shader: &str, params: &[(&str, f32)], colors: &[(&str, &[f32])]) -> MaterialEntry {
