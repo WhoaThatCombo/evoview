@@ -137,7 +137,9 @@ pub fn is_signal_tag(tag: &[u8]) -> bool {
 /// a multiple of 128 of the frame's (seen in a capture) with a header and one
 /// entry per 64 copies. ⚠ Which multiple goes by the order the meshes came off
 /// the disk: taken as 0, so the mask's channel may be another.
-/// `at` the copies' matrices, `lo` / `hi` the mesh's own box.
+/// (All 39 123 copies of the 126 sets of Imola that were tried have the number
+/// of the captured frame.) `at` the copies' matrices, `lo` / `hi` the
+/// box the mesh's file states (load.rs read_box).
 pub fn numbers(at: &[[f32; 16]], lo: [f32; 3], hi: [f32; 3]) -> Vec<u8> {
     let (mut a, mut b) = ([f32::MAX; 2], [f32::MIN; 2]);
     for m in at {

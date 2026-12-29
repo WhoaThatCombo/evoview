@@ -607,6 +607,19 @@ pub fn read_mesh_out(d: &[u8]) -> (f32, f32) {
     (out, dlo)
 }
 
+/// The box a mesh file states (MeshData f6, f7), its upper corner times
+/// boundsMaxMultiplier (f18) as the game takes it; None: it states none.
+fn read_box(d: &[u8]) -> Option<[[f32; 3]; 2]> {
+    let (mut b, mut times) = ([[0.0f32; 3]; 2], 1.0);
+    fields(d, 0, d.len(), |f, v| match (f, v) {
+        (6 | 7, Val::Bytes(s, e)) => fields(d, s, e, |k, w| if let (1..=3, Val::F32(x)) = (k, w) { b[f as usize - 6][k as usize - 1] = x }),
+        (18, Val::F32(x)) if x > 0.0 => times = x,
+        _ => {}
+    });
+    b[1] = b[1].map(|x| x * times);
+    (b != [[0.0; 3]; 2]).then_some(b)
+}
+
 /// What the mesh says of the views beside the main one (cull.rs `Others`).
 fn read_others(d: &[u8]) -> crate::cull::Others {
     let mut o = crate::cull::Others::default();
@@ -3577,6 +3590,7 @@ struct SetFile {
     out: (f32, f32),
     force_shadow: bool,
     others: crate::cull::Others,
+    bounds: Option<[[f32; 3]; 2]>,
 }
 
 /// A mesh file's first LOD, for the collision: where the drawn mesh's
@@ -5175,14 +5189,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             let some: Vec<usize> = (si..sets.len()).filter(|&i| set_keys[i].is_some())
                 .take_while(|&i| { let go = sum == 0 || sum < 256 << 20; sum += vfs.size_of(set_keys[i].as_deref().unwrap_or("")); go }).collect();
             let keys: Vec<String> = some.iter().filter_map(|&i| set_keys[i].clone()).collect();
-            ready = some.into_iter().zip(vfs.read_par(&keys, |b| SetFile { lods: read_mesh_lods(b), out: read_mesh_out(b), force_shadow: read_force_shadow_lod(b), others: read_others(b) })).collect();
+            ready = some.into_iter().zip(vfs.read_par(&keys, |b| SetFile { lods: read_mesh_lods(b), out: read_mesh_out(b), force_shadow: read_force_shadow_lod(b), others: read_others(b), bounds: read_box(b) })).collect();
         }
-        let SetFile { mut lods, out: mesh_out, force_shadow, others } = match ready.pop_front() {
+        let SetFile { mut lods, out: mesh_out, force_shadow, others, bounds: stated } = match ready.pop_front() {
             Some((i, f)) if i == si => f,
             other => {
                 ready.extend(other);
                 let b = vfs.read(&key);
-                SetFile { lods: read_mesh_lods(&b), out: read_mesh_out(&b), force_shadow: read_force_shadow_lod(&b), others: read_others(&b) }
+                SetFile { lods: read_mesh_lods(&b), out: read_mesh_out(&b), force_shadow: read_force_shadow_lod(&b), others: read_others(&b), bounds: read_box(&b) }
             }
         };
         for l in lods.iter_mut() {
@@ -5336,14 +5350,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             let mut m: Vec<[f32; 16]> = set.iter().step_by(step).take(take).map(|i| inst_matrix(i)).collect();
             // the game's number of each copy (signals.rs), 1 up, in the
             // matrix's idle [1].w: track.wgsl picks the colour variant by it
-            let ps: &[f32] = bytemuck::cast_slice(&src.positions);
-            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-            for v in ps.chunks_exact(3) {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(v[k]);
-                    hi[k] = hi[k].max(v[k]);
-                }
-            }
+            let [lo, hi] = stated.unwrap_or_else(|| {
+                let ps: &[f32] = bytemuck::cast_slice(&src.positions);
+                ps.chunks_exact(3).fold([[f32::MAX; 3], [f32::MIN; 3]], |[a, b], v| [std::array::from_fn(|k| a[k].min(v[k])), std::array::from_fn(|k| b[k].max(v[k]))])
+            });
             // (⚠ with the copies left out above as doubles: without Bathurst's
             // few people who stand in one another the rest had other clothes)
             let mut of: Vec<([u32; 2], [f32; 16], usize)> = set.iter().step_by(step).take(take).zip(&m).enumerate().map(|(i, (s, m))| (s.set, *m, i))
@@ -9497,6 +9507,19 @@ mod format_tests {
         assert!(super::far_uvs(&[], &[], &l).is_empty());
     }
     /// Enum 35 is two channels, not a colour: a flat normal reads back flat.
+    #[test]
+    fn a_box_grows_by_its_upper_corner() {
+        let f = |k: u8, x: f32| [vec![k << 3 | 5], x.to_le_bytes().to_vec()].concat();
+        let corner = |k: u8, v: Vec<u8>| [vec![k << 3 | 2, v.len() as u8], v].concat();
+        // (a coordinate of 0 is left out of the file)
+        let lo = corner(6, [f(1, -4.0), f(2, -0.5)].concat());
+        let hi = corner(7, [f(1, 4.0), f(2, 11.5)].concat());
+        let times = [vec![(18 << 3 | 5) as u8 | 0x80, 1], 10.0f32.to_le_bytes().to_vec()].concat();
+        assert_eq!(super::read_box(&[lo.clone(), hi.clone()].concat()), Some([[-4.0, -0.5, 0.0], [4.0, 11.5, 0.0]]));
+        assert_eq!(super::read_box(&[lo, hi, times].concat()), Some([[-4.0, -0.5, 0.0], [40.0, 115.0, 0.0]]));
+        assert_eq!(super::read_box(&[]), None);
+    }
+
     #[test]
     fn packed_normals_are_bc5() {
         assert_eq!(super::format_of(35).map(|f| f.0), Some("bc5"));
