@@ -3144,10 +3144,14 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         sky_occ = 1.0;
         // the sun's shadow blocks the sun, hardly the sky: shaded asphalt still
         // shows the sky's sheen at a grazing view
-        color += env_c * fss * so * sky_occ * mix(select(0.9, 0.75, game_l), 1.0, shadow) * ks_ibl;
+        // (the game's floor is met everywhere once the sun is gone, at night
+        // and under a dull sky: ⚠ by the shadow alone a wet road was a third
+        // too bright)
+        let env_shadow = select(mix(0.9, 1.0, shadow), mix(0.75, 1.0, shadow * frame.amb_night.y), game_l);
+        color += env_c * fss * so * sky_occ * env_shadow * ks_ibl;
         // what SSR swaps out; a hit on screen is occluded by AO only (the sky
         // occlusion is what the hit replaces)
-        g_env = vec4<f32>(env_c * fss * so * sky_occ * mix(0.9, 1.0, shadow) * ks_ibl,
+        g_env = vec4<f32>(env_c * fss * so * sky_occ * env_shadow * ks_ibl,
                           dot(fss, vec3<f32>(0.2126, 0.7152, 0.0722)) * so * ks_ibl);
         // night: the lamps' baked bounce (night irradiance x its curve) and
         // the lamps themselves

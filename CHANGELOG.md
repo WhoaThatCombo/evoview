@@ -29,6 +29,8 @@ New `src/signals.rs`; `src/load.rs`, `src/track.rs`, `src/track.wgsl`,
 - A material's shade and relief are put together as in the game: map times
   strength, each layer's own, the base's over the finished layers. A normal map
   whose scale is below 0 is turned over (Spa's ivy is lit from above now).
+- What mirrors the sky mirrors a quarter less of it once the sun is gone, at
+  night, in rain and under an overcast sky: a wet road is darker.
 - Windows and nets have the air between them and the eye, not that of the sky
   behind them: the windows of Brands Hatch's tower are dark, not white.
 - Track editor: a prop that is moved stays in sight and keeps its colour.
