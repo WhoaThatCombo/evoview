@@ -3902,6 +3902,13 @@ impl TrackRender {
                 if off("Base_HasRoughnessMap") && slots.base_r == m.slot(&["Base_RoughnessMap"]) {
                     slots.base_r = None;
                 }
+                // (of what blends: the base's opacity map counts under its
+                // flag alone, 03d755c0. The tower windows at Brands Hatch had
+                // theirs twice, the layer's and this)
+                if uber_family(&sh) && m.params.get("__blend").is_some_and(|b| matches!(*b as i32, 2 | 3))
+                    && off("Base_HasOpacityMap") && slots.opacity == m.slot(&["Base_OpacityMap"]) {
+                    slots.opacity = None;
+                }
                 for (l, c, n) in [("Red", &mut slots.red, &mut slots.red_n),
                                   ("Green", &mut slots.green, &mut slots.green_n),
                                   ("Blue", &mut slots.blue, &mut slots.blue_n)] {

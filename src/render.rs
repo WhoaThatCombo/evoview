@@ -8536,7 +8536,7 @@ pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
 }
 
 /// Mirrors and the reflection probe show what the game's show (cull.rs
-/// CUBE_SCALES, mirror_scales); EVOVIEW_VIEW_LOD=own: by size on screen.
+/// Side); EVOVIEW_VIEW_LOD=own: by size on screen.
 fn game_lods() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envc::var("EVOVIEW_VIEW_LOD").map_or(true, |v| v != "0" && v != "own"))
