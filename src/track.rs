@@ -1294,7 +1294,8 @@ pub struct FrameUniform {
     /// the game's ambient (skyamb.rs): per L1 coefficient rgb the sky's
     /// harmonics x 1.75, w the sun-bounce weight
     pub amb: [[f32; 4]; 4],
-    /// night volumes: x multiplier
+    /// night volumes: x multiplier; y sunShadowingFactor, what the hour and
+    /// the weather leave of the sun
     pub amb_night: [f32; 4],
     /// the sun's light at the cloud deck and at the cirrus (skyamb::high_sun)
     /// and the light from above under a closed deck (skyamb::deck_ambient)
@@ -5294,7 +5295,8 @@ impl TrackRender {
             beams,
             amb,
             // (x: its curve holds one value all night: in the atlas already)
-            amb_night: [if timed { sky[3][3] / crate::skyamb::NIGHT_MULT } else { 0.0 }, 0.0, 0.0, 0.0],
+            amb_night: [if timed { sky[3][3] / crate::skyamb::NIGHT_MULT } else { 0.0 },
+                        if timed { crate::sky::low_sun_at(crate::sky::now().sun.y) } else { 1.0 } * weather.sun(), 0.0, 0.0],
             high_sun: if timed {
                 let s = crate::sky::now().sun;
                 let [a, b] = [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(s, m));
