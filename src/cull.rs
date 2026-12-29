@@ -1220,10 +1220,14 @@ impl Culler {
         // placement: six of those per mesh were ~150 MB on the Nordschleife,
         // and past 3.36 M placements one was over the 256 MiB buffer limit
         let max_rows = *self.max_rows.get_or_insert_with(|| (device.limits().max_buffer_size / 80) as usize);
-        // (EVOVIEW_TRI_DUMP, as in `update`: once per view)
-        static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        // (EVOVIEW_TRI_DUMP, as in `update`: once per view, the probe's six faces)
+        static DUMPED: std::sync::Mutex<[u8; 6]> = std::sync::Mutex::new([0; 6]);
         let dump = c > 1 && c != 5 && crate::bench::held() && crate::envc::var_os("EVOVIEW_TRI_DUMP").is_some()
-            && DUMPED.fetch_or(1 << c, std::sync::atomic::Ordering::Relaxed) & (1 << c) == 0;
+            && DUMPED.lock().is_ok_and(|mut d| {
+                let left = d[c] < if c == 3 { 6 } else { 1 };
+                d[c] += left as u8;
+                left
+            });
         self.parts.resize_with(self.entries.len().div_ceil(size), Default::default);
         let mut work: Vec<_> = self.entries.chunks_mut(size).zip(self.cast.chunks(size)).zip(self.parts.iter_mut()).collect();
         pool.for_each_mut(&mut work, |_, ((entries, cast), part)| {
@@ -1521,8 +1525,7 @@ pub fn lod_scale(fov_y: Option<f32>) -> f32 {
 
 /// The game's lodDistanceScale and its lodOut's in a reflection cube
 /// (FUN_141dbce80's view kinds 4 and 5): on the Low, Medium and High presets
-/// everything is at its last level, and what has a lodOut is not there. The
-/// far trees and the pit building stood in the bonnets as dark patches.
+/// every prop is at its last level, and one that has a lodOut is not there.
 pub const CUBE_SCALES: [f32; 2] = [1.0e-5, 1.0e-5];
 
 /// The same for a mirror (view kinds 2 and 3) of that vertical field of view:

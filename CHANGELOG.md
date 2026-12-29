@@ -8,12 +8,10 @@
 `src/rainfall.rs`.
 
 - What a car mirrors, and what its mirrors show, is what the game puts there:
-  its own detail distances for such views, and nothing in the reflection that
-  has a distance to disappear at. A pit building and trees that lay in bonnets
-  as dark patches are gone. `EVOVIEW_VIEW_LOD=own` is the old rule.
+  its own detail distances for such views, and in the reflection no prop that
+  has a distance to disappear at. `EVOVIEW_VIEW_LOD=own` is the old rule.
 - Roads have their plain colour in both, times the material's
   `Mirror_ColorMultiplier`.
-- Buildings, barriers and posts stop at the distance their mesh files name.
 - Walls a few kilometres from a map's origin (the Nordschleife) had blotches of
   their own contact shadow: positions are worked out from the camera now.
 - Falling rain is as faint as the game's, and its drops on the paint are few
