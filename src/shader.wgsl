@@ -2253,9 +2253,11 @@ fn shade(in: VsOut) -> vec4<f32> {
     if (mat.layer_pbr[3].w > 0.5) {
         alpha = alpha * abs(in.tangent.w);
     }
-    if (mat.misc.w > 0.1 && mat.misc.w < 0.4) {
-        // the same, beside a splat map (material.rs own_cut)
+    // the opacity map of a material with layers (material.rs own_cut)
+    if (mat.misc.w > 0.1 && mat.misc.w < 0.3) {
         alpha = alpha * sample2(t_mask2, samp, in.uv, in.world, n).r;
+    } else if (mat.misc.w >= 0.3 && mat.misc.w < 0.4) {
+        alpha = alpha * sample2(t_gao, samp, in.uv, in.world, n).r;
     }
     if (mat.misc.w > 0.5 && mat.misc.w < 1.5) {
         // the opacity map shares the base colour's UV (Base_UVscale)
@@ -2634,9 +2636,13 @@ fn shade(in: VsOut) -> vec4<f32> {
     }
     let ks_ibl = clamp(ks + 0.75, 0.0, 1.0);
 
-    // Track meshes mix winding. Light the side facing the camera or
+    // Meshes mix winding. Light the side facing the camera or
     // every other triangle is a black hole.
-    if (camera.mode.x > 0.5 && dot(n, v) < 0.0) {
+    // ⚠ By the mesh's own normal: the game turns a face seen from behind
+    // (SV_IsFrontFace), never a bump. A bump that leans away from the eye
+    // was turned over and lit from below: black patches on the dash of the
+    // GT3 RS, whose alcantara has strong ones.
+    if (camera.mode.x > 0.5 && dot(in.normal, v) < 0.0) {
         n = -n;
         n_cc = -n_cc;
     }
