@@ -2681,7 +2681,13 @@ fn shade(in: VsOut) -> vec4<f32> {
             let sun_e = vec3<f32>(6.0, 5.64, 5.04) * sun_k;
             let ndl_g = dot(n, sun);
             let ndl = max(ndl_g, 1e-4);
-            let shade = car_sun_shadow(in.world, n, max(ndl_g, 0.0)) * cloud_shadow(in.world);
+            let cast_s = car_sun_shadow(in.world, n, max(ndl_g, 0.0));
+            let shade = cast_s * cloud_shadow(in.world);
+            // the shade the sky's light goes by (04418500): what stands in the
+            // way of the sun and what the weather and a low sun leave of it
+            // (sunShadowingFactor), not the clouds' shadow. ⚠ It was the sun's
+            // own: under a grey sky a white bonnet had 0.75 of the game's light
+            let lit_s = cast_s * clamp(camera.sky[0].w, 0.0, 1.0);
             let cabin = mat.layer_coat.w > 0.5;
             var under = vec2<f32>(1.0);
             if (is_tyre()) {
@@ -2769,14 +2775,14 @@ fn shade(in: VsOut) -> vec4<f32> {
             }
             let glass = mat.misc.x > 0.5;
             // (vehicleInteriorIblDiffuse / SpecularShadowFloor 0.9, 0.8)
-            let sd = select(select(mix(up_d, 1.0, shade) * mix(0.9, 1.0, shade), 1.0, glass),
-                            select(1.1 / 1.5, mix(0.9, 1.0, shade), in_cabin), cabin);
-            let ss = select(mix(select(0.6, 0.8, in_cabin), 1.0, shade), 1.0, glass);
+            let sd = select(select(mix(up_d, 1.0, lit_s) * mix(0.9, 1.0, lit_s), 1.0, glass),
+                            select(1.1 / 1.5, mix(0.9, 1.0, lit_s), in_cabin), cabin);
+            let ss = select(mix(select(0.6, 0.8, in_cabin), 1.0, lit_s), 1.0, glass);
             color += amb * diff_col * max(vec3<f32>(1.0) - fss - fms, vec3<f32>(0.0))
                    * (sd * (1.0 - fcc)) * multi_bounce(ao, diff_col);
             let so = clamp(pow(n_dot_v + ao, exp2(-16.0 * rough * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
             let oc = multi_bounce(so, f0) * ks_ibl;
-            let sw = fss * oc * (ss * select(mix(up_s, 1.0, shade), 1.0, cabin || glass) * sqrt(1.0 - fcc));
+            let sw = fss * oc * (ss * select(mix(up_s, 1.0, lit_s), 1.0, cabin || glass) * sqrt(1.0 - fcc));
             let cw = vec3<f32>(fcc * ss) * oc;
             var er: vec3<f32>;
             if (in_cabin) { er = cabin_env(rr, rough); } else { er = env_rough(rr, rough); }

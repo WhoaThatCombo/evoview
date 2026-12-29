@@ -3343,7 +3343,8 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // (⚠ the shadow maps hold a waving flag as it once stood: it hung in
         // its own shadow, black where the game's lets the sun through. So it is
         // asked for a flag's width nearer to the sun, past the flag itself)
-        var shadow = sun_shadow(in.world + l * select(0.0, 1.5, mat.gi.w > 0.5 && in.tint.w < -0.5), ng) * cloud;
+        let cast_s = sun_shadow(in.world + l * select(0.0, 1.5, mat.gi.w > 0.5 && in.tint.w < -0.5), ng);
+        var shadow = cast_s * cloud;
         // ShadowCameraFacing (card tree lines): less shade on what is seen
         // against the sun's side
         if (mat.scf.x > 0.0) {
@@ -3447,7 +3448,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let up_y = max(abs(rr.y), select(0.02, 0.07, road && near_on));
         let ry = select(rr.y, up_y, road || (game_l && !side && !near_on && frame.wx[1].y > 0.5));
         let rd = normalize(vec3<f32>(rr.x, max(ry, 0.02), rr.z));
-        var sky_occ = clamp(dot(amb, vec3<f32>(0.333)) / max(frame.haze.w * 0.45, 1e-3), 0.1, 1.0);
+        var sky_occ = vec3<f32>(clamp(dot(amb, vec3<f32>(0.333)) / max(frame.haze.w * 0.45, 1e-3), 0.1, 1.0));
         // a normal turned so far that the reflection goes into the surface
         // mirrors less, but for Grass / Subsurface. (The materials'
         // GlobalIllumination_DiffuseOcclusion does the like to the diffuse
@@ -3465,10 +3466,12 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             // sky's own harmonics toward the reflection are its blurriest
             // level, right at any hour and weather. The volumes do not dim it
             // (038cea10), only GlobalIllumination_SpecularOcclusion, where the
-            // diffuse is near black.
+            // diffuse is near black: each colour by its own (03bbdf70: dark
+            // grass mirrors less red and blue of the sky than green. ⚠ By the
+            // brightness of all three it had a pink film)
             sky_avg = amb_fallback(rd);
-            let lit = clamp(dot(full * amb, LUM709) * ao * 64.0, 0.0, 1.0);
-            sky_occ = (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
+            let lit = clamp(s.albedo * amb * (vec3<f32>(1.0) - fss) * (ao * 64.0), vec3<f32>(0.0), vec3<f32>(1.0));
+            sky_occ = vec3<f32>(1.0) + (lit - vec3<f32>(1.0)) * (f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
         }
         // DynamicTrack reads the cube round the car sharper than its roughness
         // says, blurrier when wet (frameData trackRoughnessMultiplier 0.55 dry,
@@ -3516,13 +3519,14 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         }
         // the probe's reflection in place of the sky's (which sky_occ dims)
         env_c = mix(env_c * sky_occ, bx.spec, bx.w);
-        sky_occ = 1.0;
+        sky_occ = vec3<f32>(1.0);
         // the sun's shadow blocks the sun, hardly the sky: shaded asphalt still
         // shows the sky's sheen at a grazing view
         // (the game's floor is met everywhere once the sun is gone, at night
         // and under a dull sky: ⚠ by the shadow alone a wet road was a third
-        // too bright)
-        let env_shadow = select(mix(0.9, 1.0, shadow), mix(0.75, 1.0, shadow * frame.amb_night.y), game_l);
+        // too bright. And the clouds' shadow is no part of it: a damp road under
+        // one was a fifth too dark)
+        let env_shadow = select(mix(0.9, 1.0, shadow), mix(0.75, 1.0, cast_s * frame.amb_night.y), game_l);
         color += env_c * fss * so * sky_occ * env_shadow * ks_ibl;
         // what SSR swaps out; a hit on screen is occluded by AO only (the sky
         // occlusion is what the hit replaces)
