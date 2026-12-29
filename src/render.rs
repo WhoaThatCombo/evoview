@@ -7160,7 +7160,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         carcull.side(&device, &queue, &meshes, k, mvp, meye, crate::cull::Side::mirror(fov).lod(), crate::carcull::MIRROR_FAR);
                                         if carcull.side_draws(k).is_some() {
                                             // (eye.w 2: shader.wgsl's plain variant)
-                                            let u = Uniforms { view_proj: mvp.to_cols_array_2d(), eye: [meye.x, meye.y, meye.z, 2.0], ..cam_u };
+                                            let mut u = Uniforms { view_proj: mvp.to_cols_array_2d(), eye: [meye.x, meye.y, meye.z, 2.0], ..cam_u };
+                                            // (no copy of the picture: what drops and frosted
+                                            // glass bend is the main view's)
+                                            u.rain[17][2] = 0.0;
                                             queue.write_buffer(&pipes_all.side[k].0, 0, bytemuck::bytes_of(&u));
                                         }
                                     }
@@ -7392,37 +7395,34 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // their windows over what is behind them
                             let side_cars = |mp: &mut wgpu::RenderPass<'_>, k: usize, glass: bool| {
                                 let Some((rows, draws)) = carcull_r.side_draws(k).filter(|_| !crate::ssr::active()) else { return };
-                                mp.set_pipeline(pipeline);
                                 mp.set_bind_group(0, &pipes_all.side[k].1, &[]);
                                 mp.set_bind_group(2, bone_bg, &[]);
                                 mp.set_vertex_buffer(1, rows.slice(..));
-                                for &(gi, first, n) in draws {
-                                    let m = &meshes_r[gi];
-                                    let mut bound = false;
-                                    for &(start, count, mi) in &m.draws {
-                                        // (⚠ as in the main pass: the shadow on the
-                                        // ground under a car has the track's vertices;
-                                        // drawn as a car's it filled the mirror)
-                                        if m.extra.is_some() && track_r.map_or(false, |t| t.owns(mi)) {
-                                            continue;
-                                        }
-                                        match mat_blend.get(mi).copied().unwrap_or(Blend::Opaque) {
-                                            Blend::Glass if glass => {}
-                                            Blend::Opaque | Blend::Cutout if !glass => {}
-                                            _ => continue,
-                                        }
-                                        if !bound {
-                                            mp.set_vertex_buffer(0, m.vertices.slice(..));
-                                            mp.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                                            bound = true;
-                                        }
-                                        mp.set_bind_group(1, &mat_groups[mi], &[]);
-                                        if glass {
-                                            mp.set_pipeline(&pipes_all.glass_tint);
+                                // (over the road, under the windows: the shadows
+                                // on the ground and the decals)
+                                let phases: &[Blend] = if glass { &[Blend::Alpha, Blend::Glass] } else { &[Blend::Opaque, Blend::Cutout] };
+                                for &want in phases {
+                                    mp.set_pipeline(if want == Blend::Alpha { blended } else { pipeline });
+                                    for &(gi, first, n) in draws {
+                                        let m = &meshes_r[gi];
+                                        let mut bound = false;
+                                        for &(start, count, mi) in &m.draws {
+                                            if mat_blend.get(mi).copied().unwrap_or(Blend::Opaque) != want {
+                                                continue;
+                                            }
+                                            if !bound {
+                                                mp.set_vertex_buffer(0, m.vertices.slice(..));
+                                                mp.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                                                bound = true;
+                                            }
+                                            mp.set_bind_group(1, &mat_groups[mi], &[]);
+                                            if want == Blend::Glass {
+                                                mp.set_pipeline(&pipes_all.glass_tint);
+                                                mp.draw_indexed(start..start + count, 0, first..first + n);
+                                                mp.set_pipeline(&pipes_all.glass_add);
+                                            }
                                             mp.draw_indexed(start..start + count, 0, first..first + n);
-                                            mp.set_pipeline(&pipes_all.glass_add);
                                         }
-                                        mp.draw_indexed(start..start + count, 0, first..first + n);
                                     }
                                 }
                             };

@@ -12,8 +12,10 @@
   out. It is drawn anew every other frame (`EVOVIEW_MIRROR_EVERY=1`: every
   frame); each glass was, one in three.
   `EVOVIEW_MIRROR_OWN=1` gives every mirror a view of its own again.
-- The other cars are in the mirrors, out to 200 m, their shadows on the ground
-  under them; only the track was.
+- The other cars are in the mirrors, out to 200 m; only the track was.
+- Opponents have their shadow on the ground under them, in the mirrors too: its
+  rows went to the first meshes of the track, and the cars seemed to float in
+  dull weather (`src/replayscene.rs`).
 - The numbers that pick the clothes of spectators and the colours of props and
   trees are worked out as the client does, in the same single precision, from
   the box the mesh file states, and count copies that stand in one another
