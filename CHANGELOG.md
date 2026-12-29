@@ -14,7 +14,8 @@
   parent as well. 859 of the game's 2730 such materials change: the BMW M2's
   third rim was missing altogether, the Morgan had green mudguards and another
   livery's number, suede seats a clear coat, spectators and grasses the wrong
-  cutout. The game's own pictures of these cars agree.
+  cutout, 38 of the Eifel's road signs white backs. The game's own pictures of
+  the M2 and the Morgan agree.
 - Car parts whose layers have fixed weights use them when there is a layer map
   as well, as the game's shader does: the carbon bonnets, roofs and mirrors of
   the GT3 RS Weissach, GT4 RS, M2, Purosangue and others were painted (about
