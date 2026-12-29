@@ -1256,7 +1256,7 @@ fn particle_material(vfs: &mut Vfs, mesh_ref: &str, blob: &mut Vec<u8>,
     let Some(md) = read_file(vfs, mesh_ref) else { return pm };
     let Some(mref) = mesh_material(&md) else { return pm };
     let Some(mat) = read_file(vfs, &mref) else { return pm };
-    let Some((_sh, slots, params, colors)) = crate::load::fx_material(&mat, &mref) else { return pm };
+    let Some((_sh, slots, params, colors)) = crate::load::fx_material(vfs, &mat, &mref) else { return pm };
     pm.file = mref.clone();
     let p = |n: &str, d: f32| params.get(n).copied().unwrap_or(d);
     pm.flipbook = p("Flipbook_Enable", 0.0) > 0.5;

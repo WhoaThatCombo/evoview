@@ -241,6 +241,13 @@ fn glass_reflection_strength() -> f32 {
     crate::envc::var("EVOVIEW_GLASS_REFL").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0)
 }
 
+/// The car glass shaders: one light model, their own slots behind Has flags,
+/// absent = 0. (⚠ VehicleWindshield was not in here: a windscreen that takes
+/// it from its parent got a guessed roughness and lost its reflection)
+fn is_car_glass(shader_l: &str) -> bool {
+    matches!(shader_l, "vehicleglass" | "vehicleglassinterior" | "vehiclewindow" | "vehiclewindshield" | "vehiclewindshieldnorain")
+}
+
 /// Glass coverage head-on, EVO's way: `OpacityOverride` when the material
 /// asks for it, else the alpha of its `Basecolor` (0.235 on most windows).
 /// NOT `ksTransparancy`: that is a legacy AC1 field, 0.8 on every window.
@@ -249,7 +256,7 @@ fn glass_opacity(m: &MaterialEntry, has_map: bool) -> f32 {
     // a txDiffuse without Modulation_BaseColor REPLACES Basecolor, alpha too:
     // the coverage is the map's
     let replaced = has_map && m.param(&["Modulation_BaseColor"], 0.0) < 0.5
-        && matches!(sh.as_str(), "vehicleglass" | "vehicleglassinterior" | "vehiclewindow");
+        && is_car_glass(&sh);
     // VehicleWindow has no opacity override: the file's UseOpacityOverride is dead
     if sh != "vehiclewindow" && m.param(&["UseOpacityOverride"], 0.0) > 0.5 {
         return m.param(&["OpacityOverride"], 1.0).clamp(0.0, 1.0);
@@ -883,7 +890,7 @@ fn paint_tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 /// Body paint (`ext_skin*`) keeps its Red layer to the livery code.
 fn layer_map(m: &MaterialEntry, layer: &str, shader_l: &str, fname: &str,
              splat_path: bool) -> Option<usize> {
-    if !shader_l.contains("ubervehicle") || !splat_path
+    if !is_uber(shader_l) || !splat_path
         || (layer == "Red" && fname.starts_with("ext_skin"))
     {
         return None;
@@ -1014,6 +1021,13 @@ fn wheel_part(shader_l: &str) -> f32 {
     }
 }
 
+/// The shaders with UberVehicle's base and three layers: its own two, and
+/// VehicleLed (gauge faces, switch legends, stitches: 03b73db0 with the lamps
+/// of a LedMask added).
+fn is_uber(shader_l: &str) -> bool {
+    shader_l.contains("ubervehicle") || shader_l == "vehicleled"
+}
+
 pub fn paint_detail_maps(m: &MaterialEntry) -> PaintDetail {
     let tyre = m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("vehicletyre"));
     let on = |l: &str| m.param(&[&format!("{l}_Enable")], 0.0) > 0.5 && (l == "Red" || !tyre);
@@ -1074,16 +1088,19 @@ pub fn paint_detail_maps(m: &MaterialEntry) -> PaintDetail {
     }
 }
 
-/// Fixed splat weights for an UberVehicleMaterial with `Splatmap_UseConstant`
-/// and no SpatMap, as an RGBA8 texel. None when the material has a real splat
-/// (or anything else in the splat slot), or is not a vehicle material - track
-/// UberBiplanar ground also carries a Splatmap_Constant and has its own path.
+/// Fixed splat weights for an UberVehicleMaterial with `Splatmap_UseConstant`,
+/// as an RGBA8 texel, in the SpatMap's place: the game's body shader (ps
+/// 0x039be5a0) reads the map and then puts the constant over it. A carbon
+/// option (the GT3 RS Weissach's bonnet) is its paint material, map and all,
+/// with the constant switched on. None with a detail map in the splat slot,
+/// or if it is not a vehicle material - track UberBiplanar ground also
+/// carries a Splatmap_Constant and has its own path.
 fn paint_splat_constant(m: &MaterialEntry, slot_taken: bool) -> Option<[u8; 4]> {
     if slot_taken || m.param(&["Splatmap_UseConstant"], 0.0) < 0.5 {
         return None;
     }
     let shader = m.shader.as_deref().unwrap_or("").to_lowercase();
-    if !shader.contains("ubervehicle") && wheel_part(&shader) == 0.0 {
+    if !is_uber(&shader) && wheel_part(&shader) == 0.0 {
         return None;
     }
     let c = match m.colors.get("Splatmap_Constant") {
@@ -1152,14 +1169,25 @@ fn solid_texture(device: &wgpu::Device, queue: &wgpu::Queue, rgba: [u8; 4]) -> w
     )
 }
 
-/// A sheet of decals with layers of paint (its SpatMap is bound as the splat)
-/// and an opacity map: that goes into the second light mask's place, which
-/// only lamps and LEDs use. Without it the whole sheet was drawn: a white
-/// patch behind the R8 GT3's grille.
-fn own_cut(m: &crate::asset::MaterialEntry, fx: Option<&crate::fxdata::CarFx>, splat: Option<usize>, opacity: Option<usize>) -> bool {
-    splat.is_some() && opacity.is_some() && m.param(&["blendMode"], 0.0) > 0.5
-        && m.slot(&["BodyShadowMap"]).is_none() && crate::lights::mask2_slot(m, fx).is_none()
+/// Where the opacity map of a material with layers goes: the splat's place has
+/// the layers' weights (a SpatMap, or the constant's texel). CUT_MASK2 is the
+/// second light mask's place, which only lamps and LEDs use, CUT_GAO the global
+/// AO's for those (a LED sheet has none). Without it the whole sheet was
+/// drawn: a white patch behind the R8 GT3's grille.
+fn own_cut(m: &crate::asset::MaterialEntry, fx: Option<&crate::fxdata::CarFx>, weights: bool, opacity: Option<usize>) -> Option<f32> {
+    if !weights || opacity.is_none() || m.param(&["blendMode"], 0.0) < 0.5 {
+        None
+    } else if m.slot(&["BodyShadowMap"]).is_none() && crate::lights::mask2_slot(m, fx).is_none() {
+        Some(CUT_MASK2)
+    } else if m.slot(&["GlobalAo_AmbientOcclusionMap"]).is_none() {
+        Some(CUT_GAO)
+    } else {
+        None
+    }
 }
+/// `misc.w` of the two places (shader.wgsl shade)
+const CUT_MASK2: f32 = 0.25;
+const CUT_GAO: f32 = 0.35;
 
 impl Materials {
     pub fn build(device: &wgpu::Device, queue: &wgpu::Queue, car: &Car) -> Self {
@@ -1465,7 +1493,7 @@ impl Materials {
             // (An empty value is 0 and the parser drops it, so absent = off.)
             if albedo_i.is_some()
                 && albedo_i == m.slot(&["Base_BaseColorMap"])
-                && m.shader.as_deref().map_or(false, |s| s.to_lowercase().starts_with("ubervehicle") || wheel_part(&s.to_lowercase()) > 0.0 && !s.eq_ignore_ascii_case("vehicletyre"))
+                && m.shader.as_deref().map_or(false, |s| is_uber(&s.to_lowercase()) || wheel_part(&s.to_lowercase()) > 0.0 && !s.eq_ignore_ascii_case("vehicletyre"))
                 && m.param(&["Base_HasBaseColorMap"], 0.0) < 0.5
             {
                 albedo_i = None;
@@ -1487,7 +1515,7 @@ impl Materials {
             // only behind its Has flag; stock glass also carries Base_* slots
             // the shader never reads (SPEC_small §2).
             let sh_l = m.shader.as_deref().unwrap_or("").to_lowercase();
-            let glass_tpl = matches!(sh_l.as_str(), "vehicleglass" | "vehicleglassinterior" | "vehiclewindow");
+            let glass_tpl = is_car_glass(&sh_l);
             let gate = |flag: &str, slot: &str| if m.param(&[flag], 0.0) > 0.5 { m.slot(&[slot]) } else { None };
             let (mut albedo_i, normal_i, rough_i) = if glass_tpl {
                 (gate("HasBaseColorMap", "txDiffuse"), gate("HasNormalMap", "NormalMap"), gate("HasRoughnessMap", "RoughnessMap"))
@@ -1590,13 +1618,19 @@ impl Materials {
             // the material has none: a body never does
             let aniso = ["Red", "Green", "Blue"].iter().position(|l| {
                 let f = |n: &str| m.param(&[&format!("{l}{n}")], 0.0) > 0.5;
-                sh_l.starts_with("ubervehicle") && f("_Enable") && (f("OverrideReplace_Anisotropy") || f("OverrideMultiply_Anisotropy")) && f("_HasAnisotropyMap")
+                is_uber(&sh_l) && f("_Enable") && (f("OverrideReplace_Anisotropy") || f("OverrideMultiply_Anisotropy")) && f("_HasAnisotropyMap")
                     && m.param(&[&format!("{l}_Anisotropy")], 0.0) != 0.0
             }).filter(|_| maps[2] == 0.0)
                 .and_then(|i| Some((i, m.slot(&[&format!("{}_AnisotropyMap", ["Red", "Green", "Blue"][i])])?)))
                 .and_then(|(i, s)| Some((i, upload_view(device, queue, car, s, false)?)));
+            // (layers and an opacity map: the opacity needs that place more)
+            let weights = m.slot(&["SpatMap", "SplatMap"]).is_some() || paint_splat_constant(m, detail_i.is_some()).is_some();
+            let own_cut = own_cut(m, car_fx, weights, opacity_i);
+            let aniso = aniso.filter(|_| own_cut != Some(CUT_GAO));
             let aniso_k = aniso.as_ref().map_or([0.0; 2], |(i, _)| [m.param(&[&format!("{}_Anisotropy", ["Red", "Green", "Blue"][*i])], 0.0), *i as f32]);
-            let t_gao = aniso.map_or(t_gao, |(_, v)| v);
+            let t_gao = aniso.map(|(_, v)| v)
+                .or_else(|| opacity_i.filter(|_| own_cut == Some(CUT_GAO)).and_then(|i| upload_view(device, queue, car, i, false)))
+                .unwrap_or(t_gao);
             let t_coat = coat_tex.unwrap_or_else(|| solid_view(device, queue, [255, 255, 255, 255]));
             let pd = paint_detail_maps(m);
             for i in [pd.n_r, pd.n_gb, pd.cc_n, pd.ao].into_iter().flatten() {
@@ -1655,7 +1689,7 @@ impl Materials {
             // straight through the bumper. The game samples base colour,
             // opacity and (without Base_CustomNormalUV) the normal in the
             // same base UV.
-            if shader_l.contains("ubervehicle") && (albedo_i.is_some() || opacity_i.is_some())
+            if is_uber(&shader_l) && (albedo_i.is_some() || opacity_i.is_some())
                 && ao_i.is_none() && rough_i.is_none()
             {
                 if let Some(b) = vec2_param(m, "Base_UVscale") {
@@ -1734,13 +1768,9 @@ impl Materials {
                        [0.62, 0.63, 0.66, 1.0])
             };
             // "SpatMap" is the engine's own spelling.
-            // A LED decal sheet (VehicleLed: gauge faces, switch legends) ships a
-            // SpatMap AND a Base_OpacityMap; the one extra binding took the
-            // splat, so the opacity was dropped and the whole sheet drew opaque
-            // over the gauges in its layer tints (the MX-5 NA's orange dials).
-            // Its cut-out matters more than the tint: keep the opacity.
-            let splat_i = m.slot(&["SpatMap", "SplatMap"])
-                .filter(|_| !(shader_l == "vehicleled" && opacity_i.is_some()));
+            // (with fixed weights the map is not looked at: paint_splat_constant)
+            let splat_const = paint_splat_constant(m, detail_i.is_some());
+            let splat_i = m.slot(&["SpatMap", "SplatMap"]).filter(|_| splat_const.is_none());
             let mut alb_name = albedo_i
                 .and_then(|i| car.textures.get(i))
                 .map(|t| t.name.to_lowercase())
@@ -1762,8 +1792,7 @@ impl Materials {
             // Same test paint_splat_constant makes below (nothing else in the
             // splat slot), so the shader's layer path is sure to run.
             let splat_path = splat_i.is_some()
-                || (m.param(&["Splatmap_UseConstant"], 0.0) > 0.5
-                    && opacity_i.is_none() && detail_i.is_none());
+                || (m.param(&["Splatmap_UseConstant"], 0.0) > 0.5 && detail_i.is_none());
             // Each splat layer's own colour and roughness maps (layer_map /
             // layer_rough_map), bound as two arrays (layers.rs).
             let col_tex: Vec<Option<std::sync::Arc<wgpu::Texture>>> = ["Red", "Green", "Blue"]
@@ -1780,7 +1809,10 @@ impl Materials {
                 })
                 .collect();
             let red_layer_tex = col_tex[0].clone();
+            // (not with fixed weights: the shader has the layer then. The M4
+            // CSL's alcantara was multiplied by its Red_Basecolor twice)
             if splat_i.is_none()
+                && splat_const.is_none()
                 && red_layer_tex.is_none()
                 && red_on
                 && red_i.is_some()
@@ -1812,36 +1844,8 @@ impl Materials {
                 base = if terrain {
                     [1.0, 1.0, 1.0, 1.0]
                 } else {
-                    let mut b = m.color(&["Base_Basecolor", "Red_Basecolor", "Red_BaseColor"],
-                                        [1.0, 1.0, 1.0, 1.0]);
-                    // With `Splatmap_UseConstant` the whole part sits on the
-                    // Red layer, and the Red colour then applies through its
-                    // override mode. The M4 CSL's seats are the case:
-                    // Base_Basecolor is 1.34 (a multiplier, not a colour) and
-                    // Red_Basecolor is 0.061 with RedOverrideMultiply_BaseColor
-                    // = 1, i.e. black alcantara. Taking the base alone
-                    // rendered them white. Red-stitched variants use the same
-                    // pattern with a red Red_Basecolor.
-                    let w = if m.param(&["Splatmap_UseConstant"], 0.0) > 0.5 {
-                        m.color(&["Splatmap_Constant"], [0.0; 4])[0]
-                            .max(m.param(&["Splatmap_Constant"], 0.0))
-                            .clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    if w > 0.0 && m.color(&["Red_Basecolor"], [-1.0; 4])[0] >= 0.0 {
-                        let r = m.color(&["Red_Basecolor"], [1.0; 4]);
-                        let mul = m.param(&["RedOverrideMultiply_BaseColor"], 0.0) > 0.5;
-                        let rep = m.param(&["RedOverrideReplace_BaseColor"], 0.0) > 0.5;
-                        for c in 0..3 {
-                            if mul {
-                                b[c] *= 1.0 + (r[c] - 1.0) * w;
-                            } else if rep {
-                                b[c] += (r[c] - b[c]) * w;
-                            }
-                        }
-                    }
-                    b
+                    m.color(&["Base_Basecolor", "Red_Basecolor", "Red_BaseColor"],
+                            [1.0, 1.0, 1.0, 1.0])
                 };
                 if red_trip && uv_s == 0.0 {
                     uv_s = m.color(&["Red_TriplanarScale"], [0.1, 0.1, 0.1, 0.0])[0]
@@ -1952,7 +1956,7 @@ impl Materials {
                 base[2] = base[2].min(1.0);
             }
             let extra_i = grass_tile.or(if track_splat_ground { None } else { splat_i })
-                .or(opacity_i)
+                .or(opacity_i.filter(|_| splat_const.is_none()))
                 .or(detail_i);
             // colour (sRGB) only when it IS the grass tile or the detail
             // map: with both an opacity and a detail map the opacity map
@@ -1960,13 +1964,13 @@ impl Materials {
             let extra_srgb = extra_i.is_some()
                 && (grass_tile.is_some()
                     || (splat_i.is_none() && opacity_i.is_none() && detail_i.is_some()));
-            // `Splatmap_UseConstant`: a car part with no SpatMap still blends
-            // its layers, with fixed weights from `Splatmap_Constant`. Every
+            // `Splatmap_UseConstant`: a car part blends its layers with fixed
+            // weights from `Splatmap_Constant` (splat_const). Every
             // ext_mech_* material on the M2 works this way (chrome, copper,
             // brushed, rubber), so ignoring it rendered them as the Base
             // fallback only. A 1x1 texture of the weights keeps the shader's
             // splat path unchanged.
-            let splat_const = paint_splat_constant(m, splat_i.is_some() || extra_i.is_some());
+            let splat_const = splat_const.filter(|_| extra_i.is_none());
             let sheen_map = if sheen > 0.0 { m.slot(&["Sheen_Texture"]).and_then(|i| upload_view(device, queue, car, i, false)) } else { None };
             let sheen = if sheen_map.is_some() { sheen } else { 0.0 };
             let splat = match splat_const {
@@ -1976,20 +1980,19 @@ impl Materials {
                     .and_then(|i| upload_view(device, queue, car, i, extra_srgb))
                     .unwrap_or_else(|| solid_view(device, queue, [0, 0, 0, 255])),
             };
-            let _has_opacity_map = splat_i.is_none() && opacity_i.is_some();
-            let own_cut = grass_tile.is_none() && !track_splat_ground && own_cut(m, car_fx, splat_i, opacity_i);
+            let own_cut = own_cut.filter(|_| grass_tile.is_none() && !track_splat_ground);
             // misc.w: 0 none, 0.25 opacity in the second light mask's place,
-            // 1 opacity-in-splat, 2 world-space terrain tile,
+            // 0.35 in the global AO's, 1 opacity-in-splat, 2 world-space terrain tile,
             // 3 mesh-UV detail multiply (roads).
             let extra_mode = if m.param(&["ac1TyreBlur"], 0.0) > 0.5 && detail_i.is_some() {
                 // ac1: a tyre's blurred tread in the detail slot (shader.wgsl)
                 -1.0
             } else if grass_tile.is_some() {
                 2.0
-            } else if splat_i.is_none() && opacity_i.is_some() {
+            } else if splat_i.is_none() && splat_const.is_none() && opacity_i.is_some() {
                 1.0
-            } else if own_cut {
-                0.25
+            } else if let Some(place) = own_cut {
+                place
             } else if splat_i.is_none() && detail_i.is_some() && uv_s == 0.0 {
                 3.0
             } else {
@@ -2032,7 +2035,7 @@ impl Materials {
                 // its gold in Base_BaseColorMap and a grey Green layer that
                 // only replaces METALNESS - replacing the colour too turned
                 // the game's gold rims grey.
-                let vehicle = shader_l.contains("ubervehicle") || wheel_part(&shader_l) > 0.0;
+                let vehicle = is_uber(&shader_l) || wheel_part(&shader_l) > 0.0;
                 let rep = m.param(&[&format!("{name}OverrideReplace_BaseColor")], 0.0) > 0.5;
                 let mul = m.param(&[&format!("{name}OverrideMultiply_BaseColor")], 0.0) > 0.5;
                 let (c, k) = if !vehicle || rep {
@@ -2251,8 +2254,9 @@ impl Materials {
                     if pd.ao.map_or(false, |i| detail_cache.contains_key(&i)) { pd.layer_ccr[3] } else { 0.0 },
                 ],
                 gl_em: [glass_opacity(m, has_albedo_tex),
-                        // VehicleGlassInterior declares EdgeThickness but never reads it
-                        if shader_l == "vehicleglassinterior" { 0.0 } else { m.param(&["EdgeThickness"], 0.0).max(0.0) },
+                        // VehicleGlassInterior and VehicleWindshield declare
+                        // EdgeThickness but never read it (03f77c90)
+                        if shader_l == "vehicleglassinterior" || shader_l.starts_with("vehiclewindshield") { 0.0 } else { m.param(&["EdgeThickness"], 0.0).max(0.0) },
                         0.0, glass_reflection_strength()],
                 ..bytemuck::Zeroable::zeroed()
             };
@@ -2299,7 +2303,7 @@ impl Materials {
             // (UberVehicle's layers one over the other: their normals each on
             // the last, their occlusion into it)
             let mut lay_n = None;
-            if shader_l.starts_with("ubervehicle") && pd.n_r.map_or(true, |i| detail_cache.contains_key(&i)) && pd.n_gb.map_or(true, |i| detail_cache.contains_key(&i)) {
+            if is_uber(&shader_l) && pd.n_r.map_or(true, |i| detail_cache.contains_key(&i)) && pd.n_gb.map_or(true, |i| detail_cache.contains_key(&i)) {
                 for (li, l) in ["Red", "Green", "Blue"].iter().enumerate() {
                     let f = |n: String| m.param(&[n.as_str()], 0.0) > 0.5;
                     if !f(format!("{l}_Enable")) {
@@ -2358,7 +2362,7 @@ impl Materials {
                 }
             }
             let under = m.slot(&["BodyShadowMap"]);
-            let mask2_tex = under.or(crate::lights::mask2_slot(m, car_fx)).or(opacity_i.filter(|_| own_cut))
+            let mask2_tex = under.or(crate::lights::mask2_slot(m, car_fx)).or(opacity_i.filter(|_| own_cut == Some(CUT_MASK2)))
                 .and_then(|i| upload_view(device, queue, car, i, false))
                 .unwrap_or_else(|| solid_view(device, queue, [0, 0, 0, 255]));
             // Rim motion blur (VehicleRim): z 1 = shows with speed (blur
@@ -2385,7 +2389,7 @@ impl Materials {
             }
             // (or the base's metalness map, which replaces the number, on
             // what takes no dirt: brake discs, rims)
-            let metal_i = if wheel_part(&shader_l) > 0.0 || shader_l.starts_with("ubervehicle") { m.slot(&["Base_MetalnessMap"]) } else { None }
+            let metal_i = if wheel_part(&shader_l) > 0.0 || is_uber(&shader_l) { m.slot(&["Base_MetalnessMap"]) } else { None }
                 .filter(|_| m.param(&["Base_HasMetalnessMap"], 0.0) > 0.5 && m.slot(&["Dirt_Map"]).is_none());
             let mut has_metal = false;
             let dirt_tex = if let Some(v) = metal_i.and_then(|i| upload_view(device, queue, car, i, false)) {
@@ -2400,7 +2404,7 @@ impl Materials {
                 uniform.layer_pbr[3][1] = 1.0;
             }
             // the windshield (IsWindshield): rain drops at Rain_ScaleUv (rain.rs)
-            let glass = matches!(shader_l.as_str(), "vehicleglass" | "vehicleglassinterior" | "vehiclewindow");
+            let glass = is_car_glass(&shader_l);
             if m.param(&["IsWindshield"], 0.0) > 0.5 {
                 uniform.layer_pbr[3][2] = m.param(&["Rain_ScaleUv"], 15.0).max(1.0);
             } else if glass && m.slot(&["Rain_RSVertMask"]).is_some() {
@@ -2446,7 +2450,7 @@ impl Materials {
             }
             // ---- glass shaders (SPEC_small §2): F0 from Reflectance, a txDiffuse
             // without Modulation_BaseColor replaces the colour, absent = 0 ----
-            if matches!(shader_l.as_str(), "vehicleglass" | "vehicleglassinterior" | "vehiclewindow") {
+            if is_car_glass(&shader_l) {
                 // the second specular lobe is a coat over the glass, with its
                 // own F0; Iridescence_* a thin film's colours in the first
                 let (coat, film) = if shader_l == "vehicleglass" {
@@ -2471,7 +2475,7 @@ impl Materials {
             }
             // ---- the Uber vehicle shaders' own decode (SPEC_uber §4-§7) ----
             let wheel = wheel_part(&shader_l);
-            if shader_l.starts_with("ubervehicle") || wheel > 0.0 {
+            if is_uber(&shader_l) || wheel > 0.0 {
                 let p = |n: &str| m.param(&[n], 0.0);
                 let f = |n: &str| m.param(&[n], 0.0) > 0.5;
                 // a paint file's clear coat (load.rs) wins over the material's
@@ -2823,7 +2827,7 @@ pub fn key_of(name: &str) -> String {
 /// cars use). Anything else on a car is drawn as generic PBR - a guess.
 pub const CAR_SHADERS: &[&str] = &[
     "ubervehiclematerial", "ubervehicleinteriormaterial", "vehicleglass", "vehicleglassinterior",
-    "vehiclerim", "vehicleled", "vehiclelight", "vehicledisc", "vehicletyre", "vehiclewindshield", "vehiclewindow",
+    "vehiclerim", "vehicleled", "vehiclelight", "vehicledisc", "vehicletyre", "vehiclewindshield", "vehiclewindshieldnorain", "vehiclewindow",
     "evoviewcontactshadow",
 ];
 
@@ -3175,22 +3179,72 @@ pub fn upload_brdf(
 mod tests {
     use super::own_cut;
 
+    /// EXT_SKIN_2 of the GT3 RS with the Weissach pack: the paint's own map,
+    /// and carbon everywhere by the constant.
+    #[test]
+    fn a_constant_wins_over_the_splat_map() {
+        let mut m = crate::asset::MaterialEntry { file: "ext_skin_2_opt_weissach.material".into(), shader: Some("UberVehicleMaterial".into()), ..Default::default() };
+        m.slots.insert("SpatMap".into(), 3);
+        m.colors.insert("Splatmap_Constant".into(), vec![0.0, 1.0, 0.0]);
+        assert_eq!(super::paint_splat_constant(&m, false), None);
+        m.params.insert("Splatmap_UseConstant".into(), 1.0);
+        assert_eq!(super::paint_splat_constant(&m, false), Some([0, 255, 0, 255]));
+        assert_eq!(super::paint_splat_constant(&m, true), None);
+        // the ground has its own path
+        m.shader = Some("UberBiplanarMaterial".into());
+        assert_eq!(super::paint_splat_constant(&m, false), None);
+    }
+
+    /// The game's windscreens take VehicleWindshield from their parent, dials
+    /// and stitches VehicleLed: both read as the shaders they are made of.
+    #[test]
+    fn the_windscreen_is_glass_and_a_led_sheet_has_layers() {
+        assert!(super::is_car_glass("vehiclewindshield") && !super::is_car_glass("vehiclelight"));
+        let mut m = crate::asset::MaterialEntry { file: "int_windshield.material".into(), shader: Some("VehicleWindshield".into()), ..Default::default() };
+        m.params.insert("UseOpacityOverride".into(), 1.0);
+        m.params.insert("OpacityOverride".into(), 0.2);
+        assert_eq!(super::glass_opacity(&m, false), 0.2);
+        m.shader = Some("VehicleWindow".into());
+        m.colors.insert("Basecolor".into(), vec![0.12, 0.21, 0.22, 0.235]);
+        assert_eq!(super::glass_opacity(&m, false), 0.235);
+        // int_steer_decals of the R8 GT3
+        let mut m = crate::asset::MaterialEntry { file: "int_steer_decals.material".into(), shader: Some("VehicleLed".into()), ..Default::default() };
+        m.params.insert("Splatmap_UseConstant".into(), 1.0);
+        m.colors.insert("Splatmap_Constant".into(), vec![1.0, 0.0, 0.0]);
+        assert_eq!(super::paint_splat_constant(&m, false), Some([255, 0, 0, 255]));
+    }
+
+    /// Which side of a face is lit goes by the mesh's normal, not the bumped
+    /// one (black patches on the GT3 RS Weissach's dash).
+    #[test]
+    fn a_bump_does_not_turn_a_face_over() {
+        let sh = include_str!("shader.wgsl");
+        assert!(sh.contains("dot(in.normal, v) < 0.0") && !sh.contains("dot(n, v) < 0.0"));
+    }
+
     /// EXT_DECALS of the R8 GT3: layers and an opacity map, blended. The
     /// place is taken where a shadow map or a lamp's mask is.
     #[test]
     fn a_decal_sheet_with_layers_has_a_place_for_its_opacity() {
         let mut m = crate::asset::MaterialEntry { file: "ext_decals.material".into(), shader: Some("UberVehicle".into()), ..Default::default() };
         m.params.insert("blendMode".into(), 2.0);
-        assert!(own_cut(&m, None, Some(1), Some(2)));
-        assert!(!own_cut(&m, None, None, Some(2)) && !own_cut(&m, None, Some(1), None));
+        assert_eq!(own_cut(&m, None, true, Some(2)), Some(super::CUT_MASK2));
+        assert!(own_cut(&m, None, false, Some(2)).is_none() && own_cut(&m, None, true, None).is_none());
         let mut solid = m.clone();
         solid.params.insert("blendMode".into(), 0.0);
-        assert!(!own_cut(&solid, None, Some(1), Some(2)));
+        assert!(own_cut(&solid, None, true, Some(2)).is_none());
         let mut under = m.clone();
         under.slots.insert("BodyShadowMap".into(), 3);
-        assert!(!own_cut(&under, None, Some(1), Some(2)));
-        // the shader reads that place for 0.1 .. 0.4 alone, the splat's from 0.5
+        assert_eq!(own_cut(&under, None, true, Some(2)), Some(super::CUT_GAO));
+        // the Alpine's int_decals: a LED sheet has its LedMask there
+        let mut led = m.clone();
+        led.shader = Some("VehicleLed".into());
+        led.slots.insert("LedMask".into(), 3);
+        assert_eq!(own_cut(&led, None, true, Some(2)), Some(super::CUT_GAO));
+        led.slots.insert("GlobalAo_AmbientOcclusionMap".into(), 4);
+        assert!(own_cut(&led, None, true, Some(2)).is_none());
+        // the shader reads those places by 0.1 .. 0.3 .. 0.4, the splat's from 0.5
         let sh = include_str!("shader.wgsl");
-        assert!(sh.contains("mat.misc.w > 0.1 && mat.misc.w < 0.4") && sh.contains("mat.misc.w > 0.5 && mat.misc.w < 1.5"));
+        assert!(sh.contains("mat.misc.w > 0.1 && mat.misc.w < 0.3") && sh.contains("mat.misc.w >= 0.3 && mat.misc.w < 0.4") && sh.contains("mat.misc.w > 0.5 && mat.misc.w < 1.5"));
     }
 }

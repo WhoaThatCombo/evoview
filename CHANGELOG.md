@@ -2,6 +2,39 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Materials with a parent as in the game
+
+`src/load.rs`.
+
+- A material file can name a parent. The game then takes everything from the
+  parent - shader, how it blends and is cut out, values, textures - but for what
+  the file flags as its own; the rest of the file is what the parent once was.
+  evoview let the file's own copies through where it had no list of flags or the
+  parent had no value, took its shader and blend fields, and asked the parent's
+  parent as well. 859 of the game's 2730 such materials change: the BMW M2's
+  third rim was missing altogether, the Morgan had green mudguards and another
+  livery's number, suede seats a clear coat, spectators and grasses the wrong
+  cutout, 38 of the Eifel's road signs white backs. The game's own pictures of
+  the M2 and the Morgan agree.
+- Car parts whose layers have fixed weights use them when there is a layer map
+  as well, as the game's shader does: the carbon bonnets, roofs and mirrors of
+  the GT3 RS Weissach, GT4 RS, M2, Purosangue and others were painted (54
+  materials, `src/material.rs`). With an opacity map too: about 140 grids,
+  nets and stickers had their base alone. And the Red layer is no longer laid
+  on twice where it has a colour map that is switched off (alcantara and
+  leather of 56 materials were too dark).
+- Dials, switch legends and stitches (VehicleLed, 161 materials) have the three
+  layers of the shader they are made of: black rings round the GT3 RS's dials
+  and numbers on its clock, yellow signs on its paddles, blue badge and yellow
+  stitches on the Alpine and the Dallara. Their sheets lost the layers to the
+  opacity map before; the game's picture of the GT3 RS shows them. The dials of
+  the i30 N, the 205 T16 and the 718 GT4 RS were white or empty and can be read.
+- A bump that leans away from the eye keeps its light; it was turned over, black
+  patches on alcantara seen at a low angle. The game turns whole faces only.
+- Windscreens (VehicleWindshield) are read as the other car glass.
+- A converted or edited car whose file forgets a flag looks wrong here too now,
+  as it does in the game.
+
 ### Trees, nets, flags and wires as in the game
 
 `src/track.rs`, `src/track.wgsl`, `src/load.rs`, `src/taa.wgsl`.

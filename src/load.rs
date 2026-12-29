@@ -1553,10 +1553,12 @@ struct Mat {
     colors: HashMap<String, Vec<f32>>,
     /// MaterialData f20 baseMaterialPath: the parent this one inherits from
     base: Option<String>,
-    /// f21 / f22 overrideVariables / overrideResources: the keys this
-    /// material sets over its parent (value true); None = no list
-    ov_vars: Option<std::collections::HashSet<String>>,
-    ov_res: Option<std::collections::HashSet<String>>,
+    /// f21 / f22 overrideVariables / overrideResources: the variables and
+    /// the textures that are its own, not the parent's (value true)
+    own_vars: Vec<String>,
+    own_res: Vec<String>,
+    /// the variables it lists without a value (nought in the game)
+    unset: Vec<String>,
 }
 
 /// Normalise a material reference or archive path to one comparable key:
@@ -1609,12 +1611,15 @@ fn read_material(d: &[u8], file: &str) -> Option<Mat> {
         params: [("__blend".to_string(), 0.0)].into(),
         colors: HashMap::new(),
         base: None,
-        ov_vars: None,
-        ov_res: None,
+        own_vars: Vec::new(),
+        own_res: Vec::new(),
+        unset: Vec::new(),
     };
     fields(&d, 0, d.len(), |f, v| {
         // f2 MaterialBlendMode, how the engine draws it: 0 opaque, 1 alpha to
-        // coverage, 2 alpha blend, 3 rgb blend, 4 alpha test, 5 OIT. (The
+        // coverage, 2 alpha blend, 3 rgb blend, 4 alpha test, 5 OIT (1 and 4
+        // are two prepasses, one dithers the cutout's edge, the other cuts
+        // it: track.rs). (The
         // variable `blendMode` is the shader's: 1 blended, 2 cut out, ..)
         if let (2, crate::proto::Val::Varint(n)) = (f, &v) {
             m.params.insert("__blend".into(), *n as f32);
@@ -1630,12 +1635,6 @@ fn read_material(d: &[u8], file: &str) -> Option<Mat> {
         // (SPEC_small §1). No car material has an `a2cCutoff` variable.
         if let (9 | 10, crate::proto::Val::F32(x)) = (f, &v) {
             m.params.insert(if f == 9 { "__a2c_scale" } else { "__a2c_cutoff" }.into(), *x);
-            return;
-        }
-        // f2 blendMode: 1 AlphaToCoverage, 4 AlphaTest - two prepasses, one
-        // dithers the cutout's edge, the other cuts it (track.rs)
-        if let (2, crate::proto::Val::Varint(n)) = (f, &v) {
-            m.params.insert("__blend".into(), *n as f32);
             return;
         }
         // f110 / f111 / f112: alphaTestOpacityScale / Cutoff / MipClamp, its
@@ -1681,10 +1680,8 @@ fn read_material(d: &[u8], file: &str) -> Option<Mat> {
                     (2, crate::proto::Val::Varint(n)) => on = n != 0,
                     _ => {}
                 });
-                let set = if f == 21 { &mut m.ov_vars } else { &mut m.ov_res };
-                let set = set.get_or_insert_with(Default::default);
                 if on && !key.is_empty() {
-                    set.insert(key);
+                    if f == 21 { &mut m.own_vars } else { &mut m.own_res }.push(key);
                 }
             }
             // ⚠ A parameter is { f1 = name, f2 = <message holding the value> }.
@@ -1703,7 +1700,11 @@ fn read_material(d: &[u8], file: &str) -> Option<Mat> {
                         }
                     }
                 });
-                if name.is_empty() || floats.is_empty() {
+                if name.is_empty() {
+                    return;
+                }
+                if floats.is_empty() {
+                    m.unset.push(name);
                     return;
                 }
                 // Keep VECTORS as well as scalars: car paint carries its colour
@@ -1749,67 +1750,73 @@ fn read_material(d: &[u8], file: &str) -> Option<Mat> {
     Some(m)
 }
 
-/// `read_material`, with its base-material chain resolved.
+/// `read_material` as the game makes it: a material that names a parent
+/// (f20) is that parent, but for what it flags as its own (`inherit`).
 ///
-/// ⚠ Track materials INHERIT (MaterialData f20 baseMaterialPath): Monza's
-/// road `apshalt_normal` sets only its colour and a few scales, and every
-/// texture the road shader uses - Base_BaseMap, Detail_Map, Variation_Map,
-/// the detail normal - comes from common_assets/materials/asphalt_new.
-/// Read alone it was a material of editor placeholders, which is why the
-/// asphalt was one stretched base photo with no grain. The child's values
-/// win only for the keys its override lists name (f21 / f22), or for every
-/// key it sets when it has no list.
+/// Monza's road `apshalt_normal` sets only its colour and a few scales; the
+/// maps of the road come from common_assets/materials/asphalt_new, and what
+/// the file itself says of them is a stale copy of the editor's.
 fn read_material_vfs(vfs: &mut Vfs, d: &[u8], file: &str) -> Option<Mat> {
     let m = read_material(d, file)?;
-    Some(resolve_material(vfs, m, 0))
+    // (its very file: `find` would take any of that name. No parent of the
+    // game's is missing; a mod's that is leaves what its child says)
+    let Some(key) = m.base.as_ref().and_then(|b| {
+        let (k, b) = (vfs.find(b, None)?, norm_mat_path(b));
+        let n = norm_mat_path(&k);
+        (n.ends_with(&b) || b.ends_with(&n)).then_some(k)
+    }) else { return Some(m) };
+    if let Some(p) = vfs.parents.get(&key) {
+        return Some(inherit(p, m));
+    }
+    let pd = vfs.read(&key);
+    let Some(p) = read_material(&pd, &base_of(&key)) else { return Some(m) };
+    let p = Mat { base: None, own_vars: Vec::new(), own_res: Vec::new(), unset: Vec::new(), ..p };
+    let out = inherit(&p, m);
+    vfs.parents.insert(key, p);
+    Some(out)
 }
 
-fn resolve_material(vfs: &mut Vfs, m: Mat, depth: u32) -> Mat {
-    let Some(base) = m.base.clone() else { return m };
-    if depth > 4 {
-        return m;
-    }
-    let Some(key) = vfs.find(&base, None) else { return m };
-    let pd = vfs.read(&key);
-    let Some(parent) = read_material(&pd, &base_of(&key)) else { return m };
-    let parent = resolve_material(vfs, parent, depth + 1);
-    let mut out = parent;
-    out.file = m.file.clone();
-    if m.shader.is_some() {
-        out.shader = m.shader.clone();
-    }
-    let var_ok = |k: &str| m.ov_vars.as_ref().map_or(true, |s| s.contains(k));
-    let res_ok = |k: &str| m.ov_res.as_ref().map_or(true, |s| s.contains(k));
-    for (k, v) in &m.params {
-        // "__" keys are the child's own top-level fields, not variables:
-        // they are never in its override list and always win
-        if var_ok(k) || k.starts_with("__") || !out.params.contains_key(k) && !out.colors.contains_key(k) {
-            out.params.insert(k.clone(), *v);
+/// The material the game makes of `m` and the file of its parent `p`
+/// (Material's constructor, client exe 20261209 FUN_1420662c0, the same in
+/// 20260907 FUN_141e61b10):
+/// - the shader and every field of the engine's own (blend, depth and cull
+///   mode, cutout, wind, probes, ..) are the parent's. The child's are not
+///   looked at, but for f18 renderOrder, which evoview does not use;
+/// - a variable is the child's if f21 has it with true and f4 lists it - with
+///   no value it is nought - and the parent's otherwise. What the parent does
+///   not list either stays at the shader's own default;
+/// - a texture is the child's if f22 has it with true and f5 names a file,
+///   the parent's otherwise: an empty slot takes nothing away.
+/// - The parent is its file as it is: one with a parent of its own gives its
+///   own copies, its parent is not asked.
+/// Without a list nothing is the child's. The child's other values are what
+/// the parent had when the editor last wrote the file. The game's own
+/// pictures of its cars show it: the three files of the M2's third rim hold
+/// each other's copies (the rim itself was see-through), the Morgan's
+/// `special` ones another livery's number and green mudguards.
+fn inherit(p: &Mat, m: Mat) -> Mat {
+    let mut out = Mat { file: m.file, ..p.clone() };
+    let (mut params, mut colors, mut slots) = (m.params, m.colors, m.slots);
+    for k in m.own_vars {
+        if let Some(v) = params.remove(&k) {
+            out.colors.remove(&k);
+            out.params.insert(k, v);
+        } else if let Some(v) = colors.remove(&k) {
+            out.params.remove(&k);
+            out.colors.insert(k, v);
+        } else if m.unset.contains(&k) {
+            if let Some(v) = out.params.get_mut(&k) {
+                *v = 0.0;
+            } else if let Some(v) = out.colors.get_mut(&k) {
+                v.fill(0.0);
+            }
         }
     }
-    for (k, v) in &m.colors {
-        if var_ok(k) || !out.colors.contains_key(k) && !out.params.contains_key(k) {
-            out.colors.insert(k.clone(), v.clone());
+    for k in m.own_res {
+        if let Some(t) = slots.remove(&k) {
+            out.slots.insert(k, t);
         }
     }
-    for (k, v) in &m.slots {
-        // an editor placeholder never overrides a real parent texture
-        // ⚠ raw string: "editor\textures" is editor<TAB>extures, so the
-        // backslash spelling (the usual one) never matched
-        let placeholder = v.to_lowercase().contains(r"editor\textures") || v.to_lowercase().contains("editor/textures");
-        if (res_ok(k) && !placeholder) || !out.slots.contains_key(k) {
-            out.slots.insert(k.clone(), v.clone());
-        }
-    }
-    // top-level fields, not variables: the child's own (absent = 0; a
-    // child without an opacity scale has left its cutout to the parent)
-    let cut = m.params.contains_key("__a2c_scale");
-    for k in ["__cull", "__a2c_cutoff", "__a2c_mip", "__at_scale", "__at_cutoff", "__at_mip"] {
-        if !m.params.contains_key(k) && (cut || k == "__cull") {
-            out.params.remove(k);
-        }
-    }
-    out.base = None;
     out
 }
 
@@ -2165,6 +2172,9 @@ pub struct Vfs {
     heads: HashMap<(String, u32), Tex>,
     /// ... and who reads one again (asset::later)
     second: Option<std::sync::Arc<Vfs>>,
+    /// the parents of the materials read so far (`read_material_vfs`): a car's
+    /// windows and displays, a town's shop fronts share a few
+    parents: HashMap<String, Mat>,
 }
 
 /// ⚠ Never bind the EDITOR's placeholder textures. Materials whose real map
@@ -2243,6 +2253,7 @@ impl Vfs {
             skips: HashMap::new(),
             heads: HashMap::new(),
             second: None,
+            parents: HashMap::new(),
         }
     }
 
@@ -2287,6 +2298,7 @@ impl Vfs {
             skips: HashMap::new(),
             heads: HashMap::new(),
             second: None,
+            parents: HashMap::new(),
         };
         let mut files = Vec::new();
         collect_all(dir, &mut files);
@@ -2427,6 +2439,7 @@ impl Vfs {
             skips: HashMap::new(),
             heads: HashMap::new(),
             second: None,
+            parents: HashMap::new(),
         };
         if let Some(ix) = &pkg.whole {
             v.table = Table::of(ix);
@@ -2742,6 +2755,7 @@ impl Vfs {
     pub fn put_key(&mut self, key: &str, bytes: Vec<u8>) {
         let key = key.replace('\\', "/").to_lowercase();
         self.kept_files.remove(&key);
+        self.parents.remove(&key);
         if !self.table.entries.contains_key(&key) {
             self.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
         } else {
@@ -2755,6 +2769,7 @@ impl Vfs {
     pub fn add_file(&mut self, rel: &str, bytes: Vec<u8>) {
         let key = format!("{}{}", self.root, rel.replace('\\', "/").to_lowercase());
         self.kept_files.remove(&key);
+        self.parents.remove(&key);
         if !self.table.entries.contains_key(&key) {
             self.insert(key, Src::Bytes(std::sync::Arc::new(bytes)));
         } else {
@@ -2860,6 +2875,7 @@ impl Vfs {
     pub fn drop_kept(&mut self) {
         self.keep = None;
         self.kept_files = HashMap::new();
+        self.parents = HashMap::new();
         self.decoded = HashMap::new();
         self.resident.clear();
         if let Ok(mut l) = self.listed.lock() {
@@ -2871,6 +2887,7 @@ impl Vfs {
     /// the scene files.
     pub fn drop_prefetched(&mut self) {
         self.decoded = HashMap::new();
+        self.parents = HashMap::new();
         if self.keep.is_none() {
             self.kept_files = HashMap::new();
         }
@@ -8975,9 +8992,9 @@ pub(crate) fn push_fx_texture(
 }
 
 /// A material's (shader, texture slot -> reference, scalar params, vectors).
-pub(crate) fn fx_material(d: &[u8], file: &str)
+pub(crate) fn fx_material(vfs: &mut Vfs, d: &[u8], file: &str)
     -> Option<(Option<String>, HashMap<String, String>, HashMap<String, f32>, HashMap<String, Vec<f32>>)> {
-    let m = read_material(d, file)?;
+    let m = read_material_vfs(vfs, d, file)?;
     Some((m.shader, m.slots, m.params, m.colors))
 }
 
@@ -9167,8 +9184,8 @@ pub fn tex_audit(pkg_path: &Path) {
 /// `--mat-audit <content.kspkg | mod .kspkg | folder>`: every `.material`'s
 /// shader template, counted per tree (cars / tracks / other), each marked
 /// whether evoview models it (track.rs KNOWN, material.rs CAR_SHADERS) or
-/// falls back to a generic PBR surface. Materials with no shader of their
-/// own inherit one (f20 base material) and are counted under "(inherits)".
+/// falls back to a generic PBR surface. A material with a parent (f20) has
+/// the parent's shader.
 pub fn mat_audit(path: &Path, known_track: &[&str], known_car: &[&str]) {
     let pkg = if path.is_dir() { None } else {
         match crate::pkg::Package::open_filtered(path, &["content\\"]) {
@@ -9217,14 +9234,18 @@ pub fn mat_audit(path: &Path, known_track: &[&str], known_car: &[&str]) {
         println!("MATREF {n} file(s)");
     }
     let mut counts: std::collections::BTreeMap<(String, String), (usize, String)> = Default::default();
+    let read = |k: &str| match pkg.as_ref() {
+        Some(pk) => pk.by_path.get(k).map(|e| pk.read(*e)),
+        None => files.get(k).and_then(|p| std::fs::read(p).ok()),
+    };
     for k in &keys {
-        let d = match pkg.as_ref() {
-            Some(pk) => pk.read(pk.by_path[k]),
-            None => std::fs::read(&files[k]).unwrap_or_default(),
-        };
+        let d = read(k).unwrap_or_default();
         let tree = if k.contains(r"\cars\") { "cars" } else if k.contains(r"\tracks\") { "tracks" } else { "other" };
-        let sh = read_material(&d, k).and_then(|m| m.shader).map(|s| s.to_lowercase())
-            .unwrap_or_else(|| "(inherits)".to_string());
+        let mut m = read_material(&d, k);
+        if let Some(p) = m.as_ref().and_then(|m| read(&norm_mat_path(m.base.as_ref()?).replace('/', "\\"))) {
+            m = read_material(&p, k);
+        }
+        let sh = m.and_then(|m| m.shader).map_or_else(|| "(none)".to_string(), |s| s.to_lowercase());
         // EVOVIEW_MATAUDIT_LIST=<shader>: every material on it
         if crate::envc::var("EVOVIEW_MATAUDIT_LIST").map_or(false, |v| v.eq_ignore_ascii_case(&sh)) {
             println!("MATLIST {sh} {k}");
@@ -9234,7 +9255,7 @@ pub fn mat_audit(path: &Path, known_track: &[&str], known_car: &[&str]) {
     }
     let mut unmodelled = 0usize;
     for ((tree, sh), (n, ex)) in &counts {
-        let known = sh == "(inherits)" || sh.contains("glass") || match tree.as_str() {
+        let known = sh.contains("glass") || match tree.as_str() {
             "cars" => known_car.contains(&sh.as_str()) || known_track.contains(&sh.as_str()),
             _ => known_track.contains(&sh.as_str()) || known_car.contains(&sh.as_str()),
         };
@@ -9419,6 +9440,64 @@ mod format_tests {
                     assert!(h.data.is_empty() && of(&h) == of(&a) && a.data.len() as u64 == a.levels.iter().map(|l| l.bytes).sum::<u64>());
                 }
             }
+        }
+    }
+
+    /// Everything is the parent's but what the child flags as its own.
+    #[test]
+    fn a_child_material_has_its_parents_values() {
+        let msg = |f: u32, d: &[u8]| {
+            let mut o = Vec::new();
+            for mut n in [f << 3 | 2, d.len() as u32] {
+                while n > 127 { o.push(n as u8 | 128); n >>= 7; }
+                o.push(n as u8);
+            }
+            o.extend(d);
+            o
+        };
+        let int = |f: u32, v: u8| { let t = f << 3; if t > 127 { vec![t as u8 | 128, (t >> 7) as u8, v] } else { vec![t as u8, v] } };
+        let num = |f: u32, v: f32| [&[(f << 3 | 5) as u8][..], &v.to_le_bytes()].concat();
+        let var = |k: &str, v: Vec<u8>| msg(4, &[msg(1, k.as_bytes()), msg(2, &v)].concat());
+        let tex = |k: &str, t: &str| msg(5, &[msg(1, k.as_bytes()), msg(2, &if t.is_empty() { vec![] } else { msg(2, t.as_bytes()) })].concat());
+        let own = |f: u32, k: &str, on: u8| msg(f, &[msg(1, k.as_bytes()), int(2, on)].concat());
+        let rgb = |c: [f32; 3]| msg(4, &[num(1, c[0]), num(2, c[1]), num(3, c[2])].concat());
+        let old = [msg(1, b"Fence"), var("Speckle", num(1, 9.0))].concat();
+        let parent = [
+            msg(1, b"VehicleWindow"), int(2, 1), int(6, 2), num(9, 1.5), msg(20, b"content\\m\\old.material"),
+            var("Roughness", num(1, 0.4)), var("Metalness", num(1, 1.0)), var("Coat", vec![]), var("Colour", rgb([0.1, 0.2, 0.3])),
+            tex("Map", "a.texture"), tex("Normal", "n.texture"), tex("Mask", "m.texture"),
+        ].concat();
+        let says = [
+            msg(1, b"VehicleGlassInterior"), int(2, 2), num(10, 0.7),
+            var("Roughness", num(1, 0.9)), var("Metalness", vec![]), var("Coat", num(1, 1.0)), var("Colour", rgb([1.0; 3])), var("New", num(1, 5.0)),
+            tex("Map", "b.texture"), tex("Normal", "o.texture"), tex("Mask", ""), tex("Extra", "x.texture"),
+        ].concat();
+        let flags = [own(21, "Roughness", 1), own(21, "Metalness", 1), own(21, "Colour", 0), own(21, "Gone", 1), own(22, "Map", 1), own(22, "Mask", 1)].concat();
+        let mut vfs = super::Vfs::folder(std::path::Path::new("no such folder"), &[]);
+        vfs.put_key("content/m/old.material", old);
+        vfs.put_key("content/m/parent.material", parent);
+        let mut read = |d: &[&[u8]]| super::read_material_vfs(&mut vfs, &d.concat(), "child.material").unwrap();
+        let of = msg(20, b"content\\M\\PARENT.material");
+        for _ in 0..2 {
+            let m = read(&[&says, &of, &flags]);
+            assert_eq!((m.file.as_str(), m.shader.as_deref()), ("child.material", Some("VehicleWindow")));
+            assert_eq!([m.params["__blend"], m.params["__cull"], m.params["__a2c_scale"]], [1.0, 2.0, 1.5]);
+            assert!(!m.params.contains_key("__a2c_cutoff"));
+            // flagged; flagged without a value; its own copy of an unset one;
+            // flagged as not its own; one the parent has not; the parent's
+            // parent's
+            assert_eq!([m.params["Roughness"], m.params["Metalness"]], [0.9, 0.0]);
+            assert_eq!(m.colors["Colour"], [0.1, 0.2, 0.3]);
+            assert!(["Coat", "New", "Speckle", "Gone"].iter().all(|k| !m.params.contains_key(*k)));
+            assert_eq!([&m.slots["Map"], &m.slots["Normal"], &m.slots["Mask"]], ["b.texture", "n.texture", "m.texture"]);
+            assert!(!m.slots.contains_key("Extra"));
+        }
+        // no list: nothing is its own; no parent, or one that is not there:
+        // what it says
+        let m = read(&[&says, &of]);
+        assert_eq!((m.params["Roughness"], m.slots["Map"].as_str()), (0.4, "a.texture"));
+        for m in [read(&[&says, &flags]), read(&[&says, &msg(20, b"content\\q\\parent.material"), &flags])] {
+            assert_eq!((m.shader.as_deref(), m.params["Coat"], m.slots["Extra"].as_str()), (Some("VehicleGlassInterior"), 1.0, "x.texture"));
         }
     }
 
