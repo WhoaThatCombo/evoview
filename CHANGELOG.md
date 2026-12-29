@@ -34,8 +34,8 @@ New `src/signals.rs`; `src/load.rs`, `src/track.rs`, `src/track.wgsl`,
 - Windows and nets have the air between them and the eye, not that of the sky
   behind them: the windows of Brands Hatch's tower are dark, not white.
 - Track editor: a prop that is moved stays in sight and keeps its colour.
-- With all of this a frame takes no longer than in the last release, by day,
-  by night and in rain; mostly it is a little quicker.
+- With all of this a frame takes no longer than in the last release by day and
+  by night, and 2 to 5 % longer in rain (the closed clouds).
 
 ### The game's weather, sky and clouds
 
