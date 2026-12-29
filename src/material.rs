@@ -1968,7 +1968,15 @@ impl Materials {
                     .unwrap_or_else(|| solid_view(device, queue, [0, 0, 0, 255])),
             };
             let _has_opacity_map = splat_i.is_none() && opacity_i.is_some();
-            // misc.w: 0 none, 1 opacity-in-splat, 2 world-space terrain tile,
+            // A sheet of decals with layers of paint (its SpatMap is bound as
+            // the splat) and an opacity map: that goes into the second light
+            // mask's place, which only lamps and LEDs use. Without it the
+            // whole sheet was drawn: a white patch behind the R8 GT3's grille.
+            let own_cut = splat_i.is_some() && opacity_i.is_some() && grass_tile.is_none() && !track_splat_ground
+                && m.param(&["blendMode"], 0.0) > 0.5
+                && m.slot(&["BodyShadowMap"]).is_none() && crate::lights::mask2_slot(m, car_fx).is_none();
+            // misc.w: 0 none, 0.25 opacity in the second light mask's place,
+            // 1 opacity-in-splat, 2 world-space terrain tile,
             // 3 mesh-UV detail multiply (roads).
             let extra_mode = if m.param(&["ac1TyreBlur"], 0.0) > 0.5 && detail_i.is_some() {
                 // ac1: a tyre's blurred tread in the detail slot (shader.wgsl)
@@ -1977,6 +1985,8 @@ impl Materials {
                 2.0
             } else if splat_i.is_none() && opacity_i.is_some() {
                 1.0
+            } else if own_cut {
+                0.25
             } else if splat_i.is_none() && detail_i.is_some() && uv_s == 0.0 {
                 3.0
             } else {
@@ -2345,7 +2355,7 @@ impl Materials {
                 }
             }
             let under = m.slot(&["BodyShadowMap"]);
-            let mask2_tex = under.or(crate::lights::mask2_slot(m, car_fx))
+            let mask2_tex = under.or(crate::lights::mask2_slot(m, car_fx)).or(opacity_i.filter(|_| own_cut))
                 .and_then(|i| upload_view(device, queue, car, i, false))
                 .unwrap_or_else(|| solid_view(device, queue, [0, 0, 0, 255]));
             // Rim motion blur (VehicleRim): z 1 = shows with speed (blur
