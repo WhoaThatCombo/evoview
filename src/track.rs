@@ -5852,6 +5852,9 @@ impl TrackRender {
         u.lod[0] = 0.0;
         // (its roads by the game's shader for such views, and no sun's disc)
         u.lod[2] = 1.0;
+        // nor the driven car's own shadow (the virtual mirror at Bathurst,
+        // the sun ahead: a bare road)
+        u.shadow_hero = [0.0; 4];
         // (track.wgsl mirror_fog)
         let sun = glam::Vec3::new(u.wx[8][3], u.wx[9][3], u.wx[10][3]);
         let above = if crate::sky::active() { crate::sky::light_above().1 } else { crate::skyamb::Air::CLEAR.sun };
