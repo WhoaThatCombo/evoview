@@ -5852,7 +5852,11 @@ impl TrackRender {
         u.lod[0] = 0.0;
         // (its roads by the game's shader for such views, and no sun's disc)
         u.lod[2] = 1.0;
-        u.wx[1][3] = crate::skyfog::sky_haze(&self.air, crate::weather::now().dull());
+        // (track.wgsl mirror_fog)
+        let sun = glam::Vec3::new(u.wx[8][3], u.wx[9][3], u.wx[10][3]);
+        let above = if crate::sky::active() { crate::sky::light_above().1 } else { crate::skyamb::Air::CLEAR.sun };
+        let air = crate::skyamb::Air::of(crate::weather::now().dull(), above);
+        u.wx[1][3] = 1.0 + crate::skyamb::deck_ambient(sun, &air).dot(glam::Vec3::new(0.2127, 0.7152, 0.0722));
         queue.write_buffer(if rear { &self.rear_buf } else { &self.mirror_buf }, 0, bytemuck::bytes_of(&u));
     }
 
@@ -5883,7 +5887,7 @@ impl TrackRender {
         // only (04a02080, MainPass) - it stood on tyres and wet paint as a
         // sharp second highlight
         u.lod[0] = 0.0;
-        u.lod[2] = 1.0;
+        u.lod[2] = 2.0;
         u.wx[1][3] = crate::skyfog::sky_haze(&self.air, crate::weather::now().dull());
         queue.write_buffer(&self.probe_buf, 0, bytemuck::bytes_of(&u));
     }

@@ -7132,7 +7132,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         let tiny = (focal > 0.0).then(|| (meye, 1.5 / focal));
                                         let fov = 2.0 * (1.0 / mvp.row(1).truncate().length()).atan();
                                         c.update_view(&device, &queue, slot, mvp, meye, 0.0, tiny, view_lod_scale(main_focal, focal),
-                                            game_lods().then(|| crate::cull::mirror_scales(fov)));
+                                            game_lods().then(|| crate::cull::Side::mirror(fov)));
                                     }
                                     t.update_mirror(&queue, mvp, meye, view == 3);
                                     mirror_jobs.push((i, slot, view));
@@ -7151,7 +7151,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     // whatever covers under ~2 face pixels is only draw calls
                                     let focal = pr.size as f32 * 0.5;
                                     c.update_view(&device, &queue, 3, pvp, peye, 0.0, Some((peye, 2.0 / focal)), view_lod_scale(main_focal, focal),
-                                        game_lods().then_some(crate::cull::CUBE_SCALES));
+                                        game_lods().then_some(crate::cull::Side::Cube));
                                 }
                                 t.update_probe(&queue, pvp, peye);
                                 probe_job = Some(face);

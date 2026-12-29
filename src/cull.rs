@@ -193,6 +193,103 @@ struct Entry {
     name: String,
     /// a placement of it is not where the scene had it (`rearrange`)
     moved: bool,
+    /// what the game's mirrors and reflections make of it (`Others`), and
+    /// half its box's diagonal, metres (placed once: the sphere it goes by)
+    others: Option<Others>,
+    wide: f32,
+}
+
+/// What a mesh file says of the views beside the main one (MeshData). A bit 1
+/// is the mirrors, a bit 2 the cars' reflections.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Others {
+    /// MeshType (f14): 1 tree, 2 grass, 3 crowd, 5 terrain, 6 road,
+    /// 7 particle, 8 bush, 9 rain
+    pub kind: u8,
+    /// doNotRender (f135)
+    pub hide: u8,
+    /// extendedVisibility (f134): its own distance is twice as far
+    pub far: u8,
+    /// disableVisibilityCulling (f22)
+    pub always: bool,
+    /// irradianceVolumeGroundLevel (f15): it is ground
+    pub ground: bool,
+    /// lodOut (f4), metres before any scale; 0: none
+    pub out: f32,
+}
+
+/// A view beside the main one and how far it sees what. The rules are the
+/// client exe's of 20261211: 0x14213b4e0 for a mesh placed once, 0x14212a650
+/// for a set of copies, 0x142134160 for the mirrors' distances.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Side {
+    /// a mirror, and its lodDistanceScale
+    Mirror(f32),
+    /// a face of the car's reflection cube
+    Cube,
+}
+
+/// The game's View Distance setting for mirrors (Medium), metres.
+const MIRROR_FAR: f32 = 200.0;
+
+impl Side {
+    /// A mirror of that vertical field of view: Medium's lodDistanceScale 0.2
+    /// (0x141eb4420) over min(1, fov / 80).
+    pub fn mirror(fov_y: f32) -> Side {
+        Side::Mirror(0.2 / (fov_y.to_degrees() / 80.0).clamp(1e-3, 1.0))
+    }
+
+    /// lodDistanceScale
+    pub fn lod(&self) -> f32 {
+        match self {
+            Side::Mirror(s) => *s,
+            Side::Cube => 1.0e-5,
+        }
+    }
+
+    /// From how near this view sees a mesh, metres (of one placed once the
+    /// sphere round its box counts, which may be 0 m away); None: never.
+    pub fn reach(&self, o: &Others) -> Option<f32> {
+        let bit = if matches!(self, Side::Cube) { 2 } else { 1 };
+        if o.hide & bit != 0 || o.kind == 2 {
+            return None;
+        }
+        if o.always {
+            return Some(f32::INFINITY);
+        }
+        let twice = if o.far & bit != 0 { 2.0 } else { 1.0 };
+        let own = if o.out > 0.0 { o.out * twice } else { f32::INFINITY };
+        match self {
+            // whichever is nearer: its own distance, or its kind's (0x14201a700)
+            Side::Mirror(_) => Some(own.min(match o.kind {
+                8 => return None,
+                1 => MIRROR_FAR * 0.5,
+                3 => MIRROR_FAR * 0.25,
+                4 => MIRROR_FAR,
+                5 => 2000.0,
+                6 => 1000.0,
+                0 if o.ground => 1000.0,
+                0 => MIRROR_FAR,
+                _ => f32::INFINITY,
+            })),
+            // (Medium: trees to the cube's 60 m, things to 15 m times the
+            // scale: only what surrounds the car)
+            Side::Cube => match o.kind {
+                7 | 9 => None,
+                1 => Some(60.0 * twice),
+                5 => Some(own * self.lod()),
+                _ => Some(15.0 * twice * self.lod()),
+            },
+        }
+    }
+
+    /// The distance of a placement's middle from which on this view has it no
+    /// more. `wide`: of a mesh placed once, whose nearest side counts, half its
+    /// box's diagonal; of a set of copies it is each one's middle, and `fade`
+    /// metres more (ditheredLodOut).
+    fn gone(&self, o: &Others, wide: Option<f32>, fade: f32) -> f32 {
+        self.reach(o).map_or(0.0, |m| m + wide.unwrap_or(fade))
+    }
 }
 
 impl Entry {
@@ -721,8 +818,9 @@ fn rows_buffer(device: &wgpu::Device, rows: usize) -> wgpu::Buffer {
     })
 }
 
-/// Local bounding sphere of a mesh's positions: AABB centre, max distance.
-fn local_sphere(pos: &[f32]) -> Option<(Vec3, f32)> {
+/// Local bounding sphere of a mesh's positions: AABB centre, max distance;
+/// and half the AABB's diagonal.
+fn local_sphere(pos: &[f32]) -> Option<(Vec3, f32, f32)> {
     if pos.len() < 3 {
         return None;
     }
@@ -738,7 +836,7 @@ fn local_sphere(pos: &[f32]) -> Option<(Vec3, f32)> {
         .map(|p| Vec3::new(p[0], p[1], p[2]).distance_squared(c))
         .fold(0.0f32, f32::max)
         .sqrt();
-    (r.is_finite() && c.is_finite()).then_some((c, r))
+    (r.is_finite() && c.is_finite()).then_some((c, r, (hi - lo).length() * 0.5))
 }
 
 impl Culler {
@@ -752,6 +850,7 @@ impl Culler {
             src: &'a crate::asset::MeshEntry,
             c: Vec3,
             r: f32,
+            wide: f32,
             xfs: std::borrow::Cow<'a, [[f32; 16]]>,
             spheres: Vec<glam::Vec4>,
             tail: Vec<[f32; 4]>,
@@ -769,7 +868,7 @@ impl Culler {
             if !animated && src.bone_wgt.is_some() && !car.floats(src.bone_wgt).iter().all(|&w| w == 0.0) {
                 return None;
             }
-            let (c, r) = local_sphere(&car.floats(src.positions))?;
+            let (c, r, wide) = local_sphere(&car.floats(src.positions))?;
             let r = if animated { r * 1.5 + 0.5 } else { r };
             // Camera-facing cards rotate about their origin in the shader, so
             // bound them by a sphere around the origin instead.
@@ -789,6 +888,7 @@ impl Culler {
                     .max(mm.z_axis.truncate().length());
                 spheres.push(wc.extend(r * s));
             }
+            let wide = wide * spheres.first().map_or(1.0, |s| s.w / r.max(1e-6));
             let mut tail = tails(car, m.src, facing, animated, xfs.len());
             if tail.windows(2).all(|w| w[0] == w[1]) {
                 tail.truncate(1);
@@ -805,13 +905,13 @@ impl Culler {
                 (xfs.len(), h)
             };
             let upright = upright(&xfs);
-            Some(Made { src, c, r, spheres, tail, key, upright, fill: fill(car, m.src, r), xfs })
+            Some(Made { src, c, r, wide, spheres, tail, key, upright, fill: fill(car, m.src, r), xfs })
         };
         let mut made: Vec<(usize, Option<Made>)> = (0..meshes.len()).filter(|gi| !skip.contains(gi)).map(|gi| (gi, None)).collect();
         crate::simpool::Pool::new(std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 8))
             .for_each_mut(&mut made, |_, (gi, d)| *d = make(*gi));
         for (gi, d) in made {
-            let Some(Made { src, c, r, xfs, spheres, tail, key, upright, fill }) = d else { continue };
+            let Some(Made { src, c, r, wide, xfs, spheres, tail, key, upright, fill }) = d else { continue };
             let m = &meshes[gi];
             let same = shared.entry(key).or_default();
             let place = match same.iter().find(|a| bytemuck::cast_slice::<_, u8>(&a[..]) == bytemuck::cast_slice::<_, u8>(&xfs[..])) {
@@ -848,6 +948,8 @@ impl Culler {
                 order: Vec::new(),
                 name: src.name.clone(),
                 moved: false,
+                others: src.others,
+                wide,
             });
         }
         // EVOVIEW_CULL_GRID=0: test every instance in every view
@@ -1088,15 +1190,15 @@ impl Culler {
     }
 
     /// `update_shadow` for a small perspective view (a mirror, a probe face).
-    /// `game`: the scenery's LODs and its lodOut by the game's scales for such
-    /// a view (`mirror_scales`, `CUBE_SCALES`). The plants, and everything
+    /// `game`: the scenery's LODs, and what of it is there at all, by the
+    /// game's rules for such a view (`Side`). The plants, and everything
     /// without `game`, as if `lod_scale` times further away: the main camera's
     /// focal length over this view's, so a prop gets the LOD the main view
     /// would give it at the same size in pixels.
     pub fn update_view(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, c: usize,
-                       light_vp: Mat4, focus: Vec3, min_radius: f32, tiny: Option<(Vec3, f32)>, lod_scale: f32, game: Option<[f32; 2]>) {
+                       light_vp: Mat4, focus: Vec3, min_radius: f32, tiny: Option<(Vec3, f32)>, lod_scale: f32, game: Option<Side>) {
         // (`lod` is scaled for the main view)
-        let s2 = game.map_or(lod_scale, |g| self.scale / g[0]).powi(2);
+        let s2 = game.map_or(lod_scale, |g| self.scale / g.lod()).powi(2);
         let p2 = lod_scale * lod_scale;
         let _t = crate::bench::cpu(["cull shadow", "cull far", "cull mirror", "cull probe", "cull rear cam", "cull mid"][c.min(5)]);
         let rows = [light_vp.row(0), light_vp.row(1), light_vp.row(2), light_vp.row(3)];
@@ -1161,9 +1263,9 @@ impl Culler {
                 (&[][..], 0..0)
             };
             let (near, far) = e.plant_lod.map_or((0.0, f32::INFINITY), |[a, b]| (a.sqrt() / lod_scale, b.sqrt() / lod_scale));
-            // past this the scenery's placements are gone (lodOut)
-            let gone = match game {
-                Some(g) if e.raw_fade[2] > 0.0 => (e.raw_fade[2] * g[1] + e.raw_fade[3]).powi(2),
+            // past this the scenery's placements are gone
+            let gone = match (game, &e.others) {
+                (Some(g), Some(o)) => g.gone(o, (e.spheres.len() == 1).then_some(e.wide), e.raw_fade[3]).powi(2),
                 _ => f32::INFINITY,
             };
             // (a mirror, the probe: the woods round the car, not the hills)
@@ -1523,18 +1625,6 @@ pub fn lod_scale(fov_y: Option<f32>) -> f32 {
     p / k
 }
 
-/// The game's lodDistanceScale and its lodOut's in a reflection cube
-/// (FUN_141dbce80's view kinds 4 and 5): on the Low, Medium and High presets
-/// every prop is at its last level, and one that has a lodOut is not there.
-pub const CUBE_SCALES: [f32; 2] = [1.0e-5, 1.0e-5];
-
-/// The same for a mirror (view kinds 2 and 3) of that vertical field of view:
-/// Medium mirrors, the Medium LOD preset.
-pub fn mirror_scales(fov_y: f32) -> [f32; 2] {
-    let k = (fov_y.to_degrees() / 80.0).clamp(1e-3, 1.0);
-    [0.035 / k, 0.05 / k]
-}
-
 /// The game's View Distance video settings, metres (VideoSettings f2
 /// graphics -> f53 ViewDistance in Saved Games/ACE/video.videosettings:
 /// 1 overall, 2 object, 3 tree, 4 vegetation = "grass and bushes",
@@ -1709,6 +1799,28 @@ mod grid_tests {
         assert!(carried(&at, &to, at.transform_point3(up)).distance(Vec3::new(806.0, 4.0, 1206.0)) < 1e-2);
     }
 
+    /// What the game's mirrors and reflections have of a track's things.
+    #[test]
+    fn mirrors_and_reflections_see_what_the_game_shows() {
+        let (m, c) = (Side::mirror(60f32.to_radians()), Side::Cube);
+        assert!((m.lod() - 0.2 / 0.75).abs() < 1e-5 && (Side::mirror(1.6).lod() - 0.2).abs() < 1e-5);
+        let thing = Others { out: 400.0, ..Default::default() };
+        // a building 150 m off is in the mirror and not in the paint; what
+        // stands round the car is in both, however far its middle
+        assert!(m.gone(&thing, Some(30.0), 0.0) == 230.0 && c.gone(&thing, Some(30.0), 0.0) < 30.01);
+        assert!(m.gone(&thing, None, 5.0) == 205.0 && c.gone(&thing, None, 0.0) < 0.01);
+        // its own distance when that is shorter, and twice that where the mesh asks for it
+        let near = Others { out: 60.0, ..thing };
+        assert_eq!((m.reach(&near), m.reach(&Others { far: 1, ..near }), m.reach(&Others { far: 2, ..near })), (Some(60.0), Some(120.0), Some(60.0)));
+        // the ground and the road further than things, the crowd less far
+        let far = Others::default();
+        let of = |kind| m.reach(&Others { kind, ..far });
+        assert_eq!((m.reach(&Others { ground: true, ..far }), of(6), of(3), of(1)), (Some(1000.0), Some(1000.0), Some(50.0), Some(100.0)));
+        assert_eq!((of(2), of(8), m.reach(&Others { hide: 1, ..far }), c.reach(&Others { hide: 1, ..far }).is_some()), (None, None, None, true));
+        assert_eq!((c.reach(&Others { kind: 1, ..far }), c.reach(&Others { hide: 2, ..far })), (Some(60.0), None));
+        assert_eq!(c.reach(&Others { always: true, ..thing }), Some(f32::INFINITY));
+    }
+
     #[test]
     fn a_numbered_placement_is_not_mirrored() {
         let mut m = Mat4::from_translation(Vec3::new(-900.0, 400.0, 1200.0)).to_cols_array();
@@ -1755,7 +1867,7 @@ mod grid_tests {
             extra_tail: Vec::new(), cast_map: None, last: Vec::new(), shadow_buf: Default::default(),
             shadow_count: [0; 6], shadow_last: Default::default(), lod, raw_lod: None, raw_fade: [0.0; 4],
             shadow_to: None, shadow_src: None, band: None, last_fade: Vec::new(), runs: Vec::new(),
-            run_r: Vec::new(), order: Vec::new(), name: String::new(),
+            run_r: Vec::new(), order: Vec::new(), name: String::new(), others: None, wide: 0.0,
         }
     }
 

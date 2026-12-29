@@ -285,6 +285,7 @@ pub fn load(folder: &str, layout: Option<&str>, evo: Option<&Path>) -> Result<Lo
                 // engine's colour / 255 units), uv1 0
                 colors: Some(push(&mut blob, kn5scene::bytes_f32(&vec![1.0f32 / 255.0; nv * 4]))),
                 uv1: Some(push(&mut blob, kn5scene::bytes_f32(&vec![0.0f32; nv * 2]))),
+                others: None,
             });
             n_here += 1;
         }

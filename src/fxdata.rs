@@ -970,6 +970,10 @@ fn read_car_actor(d: &[u8], a: usize, b: usize, out: &mut ActorFx) {
                     (5, _) => m.batch = s(d, x),
                     _ => {}
                 });
+                // (every car has this camera: it feeds the virtual mirror)
+                if crate::mirrors::virtual_on() {
+                    out.mirrors.push(MirrorDef { kind: 4, batch: String::new(), ..m.clone() });
+                }
                 if !m.batch.is_empty() {
                     out.mirrors.push(m);
                 }
