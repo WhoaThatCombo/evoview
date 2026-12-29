@@ -13,9 +13,10 @@
   frame); each glass was, one in three.
   `EVOVIEW_MIRROR_OWN=1` gives every mirror a view of its own again.
 - The other cars are in the mirrors, out to 200 m; only the track was.
-- Every spectator, prop and tree has the game's colour: the numbers that pick
-  it are worked out as the client does, in the same single precision, and count
-  copies that stand in one another (Bathurst's crowd was dressed wrongly).
+- The numbers that pick the clothes of spectators and the colours of props and
+  trees are worked out as the client does, in the same single precision, from
+  the box the mesh file states, and count copies that stand in one another
+  (Bathurst's crowd was dressed wrongly).
 - Grass keeps as many tufts far away as in the game: the lower of the setting's
   share and the level's own, not their product, so verges are as green. Tall
   grasses with fine models are thinned like the rest: brown stalks hedged the

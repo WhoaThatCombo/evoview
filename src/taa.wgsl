@@ -974,9 +974,9 @@ fn fs_main(in: VsOut) -> FsOut {
             let qi = vec2<i32>(q * u.size.xy);
             for (var j = 0; j < 4; j = j + 1) {
                 let o = vec2<f32>(vec2<i32>(select(1, 0, j == 1), select(select(1, -1, j == 3), 0, j == 0))) * 2.0 * u.size.zw;
-                let s0 = to_ycocg(textureSampleLevel(t_hist, s_lin, q + o, 0.0).rgb).x;
-                let s1 = to_ycocg(textureSampleLevel(t_hist, s_lin, q - o, 0.0).rgb).x;
                 if (is_sky) {
+                    let s0 = to_ycocg(textureSampleLevel(t_hist, s_lin, q + o, 0.0).rgb).x;
+                    let s1 = to_ycocg(textureSampleLevel(t_hist, s_lin, q - o, 0.0).rgb).x;
                     line = line || max(abs(s0 - mean.x), abs(s1 - mean.x)) < least;
                 } else {
                     let oi = vec2<i32>(round(o * u.size.xy));
