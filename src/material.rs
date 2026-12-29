@@ -1074,10 +1074,13 @@ pub fn paint_detail_maps(m: &MaterialEntry) -> PaintDetail {
     }
 }
 
-/// Fixed splat weights for an UberVehicleMaterial with `Splatmap_UseConstant`
-/// and no SpatMap, as an RGBA8 texel. None when the material has a real splat
-/// (or anything else in the splat slot), or is not a vehicle material - track
-/// UberBiplanar ground also carries a Splatmap_Constant and has its own path.
+/// Fixed splat weights for an UberVehicleMaterial with `Splatmap_UseConstant`,
+/// as an RGBA8 texel, in the SpatMap's place: the game's body shader (ps
+/// 0x039be5a0) reads the map and then puts the constant over it. A carbon
+/// option (the GT3 RS Weissach's bonnet) is its paint material, map and all,
+/// with the constant switched on. None with anything else in the splat slot,
+/// or if it is not a vehicle material - track UberBiplanar ground also
+/// carries a Splatmap_Constant and has its own path.
 fn paint_splat_constant(m: &MaterialEntry, slot_taken: bool) -> Option<[u8; 4]> {
     if slot_taken || m.param(&["Splatmap_UseConstant"], 0.0) < 0.5 {
         return None;
@@ -1740,7 +1743,8 @@ impl Materials {
             // over the gauges in its layer tints (the MX-5 NA's orange dials).
             // Its cut-out matters more than the tint: keep the opacity.
             let splat_i = m.slot(&["SpatMap", "SplatMap"])
-                .filter(|_| !(shader_l == "vehicleled" && opacity_i.is_some()));
+                .filter(|_| !(shader_l == "vehicleled" && opacity_i.is_some()))
+                .filter(|_| paint_splat_constant(m, opacity_i.is_some() || detail_i.is_some()).is_none());
             let mut alb_name = albedo_i
                 .and_then(|i| car.textures.get(i))
                 .map(|t| t.name.to_lowercase())
@@ -1960,8 +1964,8 @@ impl Materials {
             let extra_srgb = extra_i.is_some()
                 && (grass_tile.is_some()
                     || (splat_i.is_none() && opacity_i.is_none() && detail_i.is_some()));
-            // `Splatmap_UseConstant`: a car part with no SpatMap still blends
-            // its layers, with fixed weights from `Splatmap_Constant`. Every
+            // `Splatmap_UseConstant`: a car part blends its layers with fixed
+            // weights from `Splatmap_Constant`. Every
             // ext_mech_* material on the M2 works this way (chrome, copper,
             // brushed, rubber), so ignoring it rendered them as the Base
             // fallback only. A 1x1 texture of the weights keeps the shader's
@@ -3174,6 +3178,22 @@ pub fn upload_brdf(
 #[cfg(test)]
 mod tests {
     use super::own_cut;
+
+    /// EXT_SKIN_2 of the GT3 RS with the Weissach pack: the paint's own map,
+    /// and carbon everywhere by the constant.
+    #[test]
+    fn a_constant_wins_over_the_splat_map() {
+        let mut m = crate::asset::MaterialEntry { file: "ext_skin_2_opt_weissach.material".into(), shader: Some("UberVehicleMaterial".into()), ..Default::default() };
+        m.slots.insert("SpatMap".into(), 3);
+        m.colors.insert("Splatmap_Constant".into(), vec![0.0, 1.0, 0.0]);
+        assert_eq!(super::paint_splat_constant(&m, false), None);
+        m.params.insert("Splatmap_UseConstant".into(), 1.0);
+        assert_eq!(super::paint_splat_constant(&m, false), Some([0, 255, 0, 255]));
+        assert_eq!(super::paint_splat_constant(&m, true), None);
+        // the ground has its own path
+        m.shader = Some("UberBiplanarMaterial".into());
+        assert_eq!(super::paint_splat_constant(&m, false), None);
+    }
 
     /// EXT_DECALS of the R8 GT3: layers and an opacity map, blended. The
     /// place is taken where a shadow map or a lamp's mask is.

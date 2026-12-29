@@ -15,6 +15,10 @@
   third rim was missing altogether, the Morgan had green mudguards and another
   livery's number, suede seats a clear coat, spectators and grasses the wrong
   cutout. The game's own pictures of these cars agree.
+- Car parts whose layers have fixed weights use them when there is a layer map
+  as well, as the game's shader does: the carbon bonnets, roofs and mirrors of
+  the GT3 RS Weissach, GT4 RS, M2, Purosangue and others were painted (about
+  60 materials, `src/material.rs`).
 - A converted or edited car whose file forgets a flag looks wrong here too now,
   as it does in the game.
 
