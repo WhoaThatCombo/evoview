@@ -2,6 +2,28 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Trees, nets, flags and wires as in the game
+
+`src/track.rs`, `src/track.wgsl`, `src/load.rs`, `src/taa.wgsl`.
+
+- Trees that are one flat picture look at the eye's place, as in the game's
+  vertex shaders, so a row of them has the game's outline.
+  `EVOVIEW_TRACK_FACING=1` is the old turn, along the view.
+- Trees and bushes are cut out by the values their files have for a plain
+  test: light comes through the edges of their crowns.
+- Plants, flags, tents and road signs are read as their shaders read them, by
+  the names without a layer: some trees shone like wet paint, garden flowers
+  were all one kind and some road signs showed another sign.
+- Flags, tents and tarpaulins let the sun through; they were black against it.
+- Most trees and all paddock flags have no glint of the sun, as their files say:
+  a flag seen from its edge was a white line.
+- Nets and fence bars lose their shine with distance, as in the game: they were
+  bright lines against the light. Their pictures are read as sharp as the
+  game's (`EVOVIEW_SEETHROUGH_MIP_K=0`: softer).
+- Metal seen from above mirrors the game's grey ground.
+- Power lines thinner than a pixel stay in the picture (`EVOVIEW_TAA_THIN=0`:
+  not).
+
 ### Mirrors, reflections and rain as the game draws them
 
 `src/cull.rs`, `src/load.rs`, `src/track.wgsl`, `src/taa.wgsl`, `src/shader.wgsl`,

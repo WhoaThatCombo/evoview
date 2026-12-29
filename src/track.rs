@@ -2276,7 +2276,12 @@ impl TrackMatUniform {
         u.extra = [
             if pigment { 1.0 } else { 0.0 },
             if pigment || foliage { p("Pigment_SubsurfaceIntensity", 0.0).clamp(0.0, 1.0) } else { 0.0 },
-            p("SpecularScale", 1.0).clamp(0.0, 2.0),
+            // (the plants' shaders alone have it, and an empty one is 0: no
+            // glint of the sun on most trees and flags. Below 0: by distance)
+            if ac1 || shader == "terrainnew" { p("SpecularScale", 1.0).clamp(0.0, 2.0) }
+                else if !plant_shader(&shader) { 1.0 }
+                else if p("SpecularScaleOverDistance", 0.0) > 0.5 { -1.0 }
+                else { p("SpecularScale", 0.0).clamp(0.0, 2.0) },
             // bit 0 Splatmap_MultiplyBaseColor: the layers' colours are
             // multiplied, not averaged (Sebring's concrete, whose cracks
             // layer is white; the game's shaders never read the editor's
@@ -2323,6 +2328,10 @@ impl TrackMatUniform {
                 // bit 13: rougher by the level its base map is read at
                 | (((!ac1 && shader == "fence" && s.base.is_some() && !s.base_alpha && p("Base_Triplanar", 0.0) < 0.5) as u32) << 13)) as f32,
         ];
+        if u.extra[2] < 0.0 {
+            let d = p("SpecularScaleCloserDistance", 0.0);
+            u.green_uv = [p("SpecularScaleCloser", 0.0), p("SpecularScaleFar", 0.0), d, 1.0 / (p("SpecularScaleFarDistance", 0.0) - d).max(0.01)];
+        }
         // Light wrap: Grass / Subsurface have one, the Uber family and Fence
         // one per splat layer, blended by the layers' weights; absent = 0.
         // SunElevationParams scale it by a curve over the sun's height (lifts
@@ -5328,7 +5337,7 @@ impl TrackRender {
             // seen. The ground shadow keeps the old scale.
             // y: the share of TAA's mip bias see-through materials take (lod_bias)
             atm4: [if self.pano.on { crate::envc::f32_or("EVOVIEW_CLOUD_VIEW_DENSITY", 8.0) } else { 1.0 },
-                   crate::envc::f32_or("EVOVIEW_SEETHROUGH_MIP_K", 0.0),
+                   crate::envc::f32_or("EVOVIEW_SEETHROUGH_MIP_K", 1.0),
                    if timed { crate::sky::curves::GRASS_WRAP.at(crate::sky::now().zenith) } else { 0.1 },
                    if timed { crate::sky::curves::SURFACE_WRAP.at(crate::sky::now().zenith) } else { 0.0 }],
             beams,

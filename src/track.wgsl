@@ -1749,18 +1749,16 @@ fn cutout_drop(p: vec2<f32>, alpha: f32) -> bool {
 
 
 /// This material's texture LOD bias (track.rs turns every plain
-/// textureSample into a textureSampleBias by it): TAA's sharpening bias
-/// (taa.rs track_mip_bias, -0.5), except on alpha-blended materials (extra.w bit
-/// 6: fences, nets, screens; not the cutout foliage), which take frame.atm4.y of
-/// it (EVOVIEW_SEETHROUGH_MIP_K, 0). ⚠ A chain-link mesh sampled sharper
-/// than the pixel grid beats against it: the fences crawled and shimmered
-/// in motion (1 cm/frame dolly past Monza's: frame-to-frame fine change
-/// 2.69 at -1, 1.33 at 0), and the blended pass gives TAA nothing to
-/// clamp them with.
+/// textureSample into a textureSampleBias by it): the game's
+/// globalMaterialMipBias (taa.rs track_mip_bias, -0.5), blended nets and
+/// screens as well (03bfffa0; EVOVIEW_SEETHROUGH_MIP_K, their share of it, 1).
+/// Read without it, nets were a haze before what is behind them; 2 cm a frame
+/// past Bathurst's they flicker as much either way. ⚠ Not an AC1 track's: at
+/// -1 its fences crawl.
 fn lod_bias() -> f32 {
     let b = frame.lod.x * select(1.0, frame.lod.w, AC1_TRACK);
     if ((u32(mat.extra.w + 0.5) & 64u) != 0u) {
-        return b * frame.atm4.y;
+        return select(b * frame.atm4.y, 0.0, AC1_TRACK);
     }
     return b;
 }
@@ -3009,6 +3007,9 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         s.albedo = min(s.albedo * pow(y / mat.sss.x, mat.sss.y - 1.0), vec3<f32>(1.0));
     }
     s.spec = mat.extra.z;
+    if (mat.extra.z < 0.0) {
+        s.spec = mix(mat.green_uv.x, mat.green_uv.y, clamp((length(in.world - frame.eye.xyz) - mat.green_uv.z) * mat.green_uv.w, 0.0, 1.0));
+    }
     s.glow_t = vec4<f32>(1.0);
     if (mat.emissive.w < -1.5) {
         s.glow_t = textureSample(t_emis, s_wrap, uv_for(mat.emit_uv.z, in) * mat.emit_uv.xy);

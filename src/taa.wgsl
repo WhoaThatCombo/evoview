@@ -941,7 +941,21 @@ fn fs_main(in: VsOut) -> FsOut {
     let off = h - cen;
     let a = abs(off / ext);
     let ma = max(a.x, max(a.y, a.z));
-    if (ma > 1.0) {
+    // A wire before the sky, thinner than a pixel: the frames whose jitter
+    // misses it have nothing but sky round here, and the box took it out of
+    // the history again (power lines all but vanished). A thin line in the
+    // history, with the sky of this frame on both its sides, stays.
+    var line = false;
+    if (ma > 1.0 && is_sky && !moved && !on_obj && !near_obj && THIN_KEEP) {
+        let far = 0.25 * abs(h.x - mean.x);
+        for (var j = 0; j < 4; j = j + 1) {
+            let q = vec2<f32>(vec2<i32>(select(1, 0, j == 1), select(select(1, -1, j == 3), 0, j == 0))) * 2.0 * u.size.zw;
+            let s0 = to_ycocg(textureSampleLevel(t_hist, s_lin, puv + q, 0.0).rgb).x;
+            let s1 = to_ycocg(textureSampleLevel(t_hist, s_lin, puv - q, 0.0).rgb).x;
+            line = line || max(abs(s0 - mean.x), abs(s1 - mean.x)) < far;
+        }
+    }
+    if (ma > 1.0 && !line) {
         h = cen + off / ma;
     }
     // luminance-weighted blend (keeps bright specks from flickering)
@@ -963,7 +977,7 @@ fn fs_main(in: VsOut) -> FsOut {
     // The sky only reprojects (no disocclusion test applies to it), and the
     // cloud march's jitter wants a longer history: 5 % of this frame by
     // default (EVOVIEW_TAA_SKY) halves the cloud edges' grain and flicker.
-    if (is_sky && !moved) {
+    if (is_sky && !moved && !line) {
         wc = min(wc, u.sky.x);
     }
     if (on_obj) {
