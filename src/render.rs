@@ -7129,8 +7129,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 let glass = mr.due().filter(|&i| (!outside || mr.is_shared(i)) && seen(mr, i)
                                     && (all || inside || !matches!(mr.list[i].def.kind, 0 | 5) || {
                                         centre_tick = centre_tick.wrapping_add(1);
-                                        // (of the shared one's turns: every 8th frame)
-                                        centre_tick % 4 == 1
+                                        // (of the shared one's turns: every 8th frame; every
+                                        // 16th from the chase and TV cameras, when a small
+                                        // screen in the cabin alone shows it)
+                                        centre_tick % if outside { 8 } else { 4 } == 1
                                     }));
                                 let cam = mr.camera().filter(|&i| seen(mr, i) && (all || inside || mirror_tick % 4 == 0));
                                 mirror_tick = mirror_tick.wrapping_add(1);
