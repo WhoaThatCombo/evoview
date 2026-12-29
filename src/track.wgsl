@@ -334,13 +334,18 @@ struct VsOut {
     // trees: this one's colour variant
     @location(7) @interpolate(flat) tint: vec4<f32>,
     // free-roam traffic lamps (traffic_lamp): x FrontLights, y BackLights,
-    // z indicator sides lit (1 B > 0.5, 2 the others), w 1 = any lit
-    @location(8) @interpolate(flat) lamps: vec4<f32>,
+    // z indicator sides lit (1 B > 0.5, 2 the others), w 1 = any lit.
+    // w 2: what sways, xyz from where it is to where it stands at rest, as
+    // the shadow maps have it (`at_rest`)
+    @location(8) lamps: vec4<f32>,
     // the third and fourth UV set (far_uvs)
     @location(9) far: vec4<f32>,
-    // from where it is to where it stands at rest, as the shadow maps have it
-    @location(10) rest: vec3<f32>,
 };
+
+/// Where this point stands at rest, for the shadow maps.
+fn at_rest(in: VsOut) -> vec3<f32> {
+    return select(in.world, in.world + in.lamps.xyz, in.lamps.w > 1.5);
+}
 
 /// The third and fourth UV set: in a rigid mesh's bone indices (load.rs).
 fn far_uvs(in: VsIn) -> vec4<f32> {
@@ -553,7 +558,9 @@ fn vs_common(in: VsIn) -> VsOut {
         rest = rest - sway;
     }
     out.world = pos;
-    out.rest = rest;
+    if ((in.facing.y > 0.5 || (u32(mat.extra.w + 0.5) & 8u) != 0u) && !still) {
+        out.lamps = vec4<f32>(rest, 2.0);
+    }
     out.normal = nrm;
     out.uv = in.uv;
     out.tangent = vec4<f32>(tan, tw);
@@ -619,12 +626,10 @@ struct VsOutI {
     @location(5) uv1: vec2<f32>,
     @location(6) inst: vec4<f32>,
     @location(7) @interpolate(flat) tint: vec4<f32>,
-    // (VsOut's traffic lamps: the shading pass reads them; never lit here)
-    @location(8) @interpolate(flat) lamps: vec4<f32>,
+    // (VsOut's: never lit here, but it sways)
+    @location(8) lamps: vec4<f32>,
     // the third and fourth UV set (far_uvs)
     @location(9) far: vec4<f32>,
-    // from where it is to where it stands at rest, as the shadow maps have it
-    @location(10) rest: vec3<f32>,
 };
 
 /// vs_main's world position for an unskinned instance (the carpet's tufts),
@@ -667,7 +672,7 @@ fn vs_carpet(in: VsIn) -> VsOutI {
     var out: VsOutI;
     let cw = carpet_world(in);
     let pos = cw[0];
-    out.rest = cw[1];
+    out.lamps = vec4<f32>(cw[1], 2.0);
     let face = select(0.0, in.facing.x, frame.debug.z > 0.5);
     if (face > 0.5) {
         let fv = facing_vertex(in, face);
@@ -3316,7 +3321,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - voh, 5.0);
         // the map's shadows, and the cumulus deck's on the ground
         let cloud = cloud_shadow_at(in.world);
-        var shadow = sun_shadow(in.world + in.rest, ng) * cloud;
+        var shadow = sun_shadow(at_rest(in), ng) * cloud;
         // ShadowCameraFacing (card tree lines): less shade on what is seen
         // against the sun's side
         if (mat.scf.x > 0.0) {
@@ -3520,7 +3525,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             }
         }
         color += glow;
-        if (in.lamps.w > 0.5) {
+        if (in.lamps.w > 0.5 && in.lamps.w < 1.5) {
             color += traffic_lamp(in) * frame.debug.w;
         }
     }
