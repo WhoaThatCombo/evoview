@@ -2,6 +2,29 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### One picture in all mirrors, cars in them, and the crowd's clothes
+
+`src/mirrors.rs`, `src/carcull.rs`, `src/signals.rs`, `src/load.rs`,
+`src/track.rs`, `src/track.wgsl`, `src/taa.wgsl`, `src/shader.wgsl`.
+
+- All mirrors of a car show one picture, as in the game unless told otherwise
+  there: that of the camera at the car's back, each glass the part its uvs cut
+  out. It is drawn anew every frame; each glass was, one in three.
+  `EVOVIEW_MIRROR_OWN=1` gives every mirror a view of its own again.
+- The other cars are in the mirrors, out to 200 m; only the track was.
+- Every spectator, prop and tree has the game's colour: the numbers that pick
+  it are worked out as the client does, in the same single precision, and count
+  copies that stand in one another (Bathurst's crowd was dressed wrongly).
+- Grass keeps as many tufts far away as in the game: the lower of the setting's
+  share and the level's own, not their product, so verges are as green. Tall
+  grasses with fine models are thinned like the rest: brown stalks hedged the
+  banks at Brands Hatch.
+- What sways in the wind or moves by a clip has no old shadow of itself on it,
+  and no shadow jumps as the maps are drawn anew: the maps hold it at rest, and
+  it asks them where it stands at rest.
+- Wires thinner than a pixel stay in the picture before trees and hills as they
+  do before the sky (`EVOVIEW_TAA_THIN=sky`: there alone).
+
 ### Trees, nets, flags and wires as in the game
 
 `src/track.rs`, `src/track.wgsl`, `src/load.rs`, `src/taa.wgsl`.
