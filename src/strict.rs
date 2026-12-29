@@ -119,7 +119,6 @@ pub fn describe(id: &str) -> &'static str {
         "A3" => "cutout with no a2cCutoff; 0.5 assumed",
         "A5" => "glass with no tint colour; a grey quarter-opaque default",
         "SKY4" => "cloud noise channel roles and density scale are guessed, not decoded from the game's cloud shader",
-        "TR50" => "camera-facing cards turned to the view direction; the game's facing rule is not decoded",
         "SKY5" => "how the weather map is laid over the world (200 x 30 km, wind scroll) is guessed",
         "TR63" => "Fence / Grass AO map read the way the Subsurface shader reads it",
         "TR60" => "DynamicTrack road from its own maps; the vertex variation weight is a constant",

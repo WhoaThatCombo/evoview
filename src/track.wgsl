@@ -84,7 +84,8 @@ struct Frame {
     lod: vec4<f32>,
     // physical sky (track.rs FrameUniform.atm): xyz true sun direction, w on
     atm: vec4<f32>,
-    // y radiance scale, w how dull the weather is (weather.rs)
+    // y radiance scale, w how dull the weather is (weather.rs); x the grey
+    // floor below the horizon (sky.rs floor), z how much of it is mirrored
     atm2: vec4<f32>,
     // cloud light: x sun gain, y ambient gain, z extinction scale toward
     // the sun, w powder strength
@@ -97,7 +98,8 @@ struct Frame {
     // the game's ambient (skyamb.rs): per L1 coefficient rgb the live sky's
     // harmonics x 1.75, w the weight of the sun's bounce
     amb: array<vec4<f32>, 4>,
-    // night volumes: x multiplier (limited per texel in the atlas)
+    // night volumes: x multiplier (limited per texel in the atlas); y how much
+    // sun is left; z 1 over the maps' anisotropy
     amb_night: vec4<f32>,
     // the sun as the cloud deck and the cirrus see it (skyamb.rs high_sun),
     // and a closed deck's light from above (deck_ambient)
@@ -417,36 +419,41 @@ fn wind_offset(in: VsIn, pos: vec3<f32>, t: f32) -> vec3<f32> {
     return vec3<f32>(ox, oy, oz);
 }
 
-/// A camera-facing card's (MeshLodData f20) vertex turned to the camera:
-/// world position and normal.
-fn facing_vertex(in: VsIn, face: f32) -> array<vec3<f32>, 2> {
-    // CameraFacingMode: keep the instance translation and scale, turn the
-    // card toward the camera (yaw only for 1/3, yaw + pitch for 2/4).
+/// A camera-facing card's (MeshLodData f20) vertex as the game's vertex
+/// shaders turn it (0382bf10): world position, normal, tangent. It looks at
+/// the eye's place, 1 and 3 by yaw only, 2 and 4 by pitch as well; 1 and 2 in
+/// place of the copy's own rotation, 3 and 4 on top of it. A shadow pass turns
+/// it along the sunlight.
+fn facing_vertex(in: VsIn, face: f32) -> array<vec3<f32>, 3> {
     let origin = in.inst3.xyz;
-    let sc = vec3<f32>(length(in.inst0.xyz), length(in.inst1.xyz), length(in.inst2.xyz));
-    var lp = in.position * max(sc, vec3<f32>(0.0001));
+    var lp = in.position;
     var ln = in.normal;
+    var lt = in.tangent.xyz;
+    if (face > 2.5) {
+        let m3 = mat3x3<f32>(in.inst0.xyz, in.inst1.xyz, in.inst2.xyz);
+        lp = m3 * lp;
+        ln = normal_to_world(m3, ln);
+        lt = m3 * lt;
+    } else {
+        lp = lp * max(vec3<f32>(length(in.inst0.xyz), length(in.inst1.xyz), length(in.inst2.xyz)), vec3<f32>(0.0001));
+    }
     var to = frame.eye.xyz - origin;
-    if (frame.debug.z < 1.5) {
-        // the view direction (backwards: toward the camera)
+    let m = frame.view_proj;
+    if (all(vec3<f32>(m[0].w, m[1].w, m[2].w) == vec3<f32>(0.0))) {
+        to = view_ray(vec2<f32>(0.0));
+    } else if (frame.debug.z < 1.5) {
         to = -view_ray(vec2<f32>(0.0));
     }
-    if (face < 1.5 || (face > 2.5 && face < 3.5)) {
-        let hz = vec2<f32>(to.x, to.z);
-        if (dot(hz, hz) > 1e-8) {
-            let f = normalize(hz);
-            lp = vec3<f32>(f.y * lp.x + f.x * lp.z, lp.y, -f.x * lp.x + f.y * lp.z);
-            ln = vec3<f32>(f.y * ln.x + f.x * ln.z, ln.y, -f.x * ln.x + f.y * ln.z);
-        }
-    } else {
-        let f = normalize(to);
-        var right = cross(vec3<f32>(0.0, 1.0, 0.0), f);
-        right = select(normalize(right), vec3<f32>(1.0, 0.0, 0.0), dot(right, right) < 1e-8);
-        let up = cross(f, right);
-        lp = right * lp.x + up * lp.y + f * lp.z;
-        ln = right * ln.x + up * ln.y + f * ln.z;
+    // (above or below it: a quarter turn, atan2's own)
+    let hz = length(to.xz);
+    var y = vec2<f32>(1.0, 0.0);
+    if (hz > 1e-6) {
+        y = to.xz / hz;
     }
-    return array<vec3<f32>, 2>(lp + origin, ln);
+    let f = select(normalize(vec3<f32>(y.x * hz, to.y, y.y * hz) + vec3<f32>(0.0, 0.0, 1e-9)), vec3<f32>(y.x, 0.0, y.y), face < 1.5 || abs(face - 3.0) < 0.5);
+    let r = vec3<f32>(y.y, 0.0, -y.x);
+    let turn = mat3x3<f32>(r, cross(f, r), f);
+    return array<vec3<f32>, 3>(turn * lp + origin, turn * ln, turn * lt);
 }
 
 /// The game's MATERIALID modulo 24: the number of this copy of a prop
@@ -478,18 +485,14 @@ fn vs_common(in: VsIn) -> VsOut {
     var tw = in.tangent.w;
     // Camera-facing cards (MeshLodData f20 = 1 on every card tree: cf1,
     // cf2, bb_3 ...). Left in their authored orientation they read as two
-    // crossed flat photos - "split images". Turned toward the eye POSITION
-    // they visibly spin as a free camera passes them, so by default they
-    // are aligned to the view DIRECTION instead: sideways moves leave them
-    // still, only turning the camera turns them (strict TR50: the game's
-    // own facing rule is not decoded). EVOVIEW_TRACK_FACING = 0 off,
-    // 2 toward the eye.
+    // crossed flat photos - "split images". EVOVIEW_TRACK_FACING = 0 off, 1
+    // along the view's direction, 2 toward the eye, as in the game.
     let face = select(0.0, in.facing.x, frame.debug.z > 0.5);
     if (face > 0.5) {
         let fv = facing_vertex(in, face);
         pos = fv[0];
         nrm = fv[1];
-        tan = in.tangent.xyz;
+        tan = fv[2];
     } else {
         var lp = in.position;
         var ln = in.normal;
@@ -546,8 +549,9 @@ fn vs_common(in: VsIn) -> VsOut {
     out.inst = vec4<f32>(length(in.inst3.xyz - frame.eye.xyz), in.inst0.w, hand, 0.0);
     if (mat.gi.w > 0.5) {
         out.inst.w = mesh_height(in);
-        // by the tree's number: the same in every LOD
-        out.tint = vec4<f32>(mat.vars[copy_number(in) & 7u].rgb, 0.0);
+        // by the tree's number: the same in every LOD; w -1: a flag that moves
+        // by its clip
+        out.tint = vec4<f32>(mat.vars[copy_number(in) & 7u].rgb, select(0.0, -1.0, in.facing.y > 0.5));
     }
     // a prop's colour: which of the eight, and which of its mask's channels
     if (mat.maps.z > 0.0) {
@@ -643,8 +647,9 @@ fn vs_carpet(in: VsIn) -> VsOutI {
     let pos = carpet_world(in);
     let face = select(0.0, in.facing.x, frame.debug.z > 0.5);
     if (face > 0.5) {
-        out.normal = facing_vertex(in, face)[1];
-        out.tangent = in.tangent;
+        let fv = facing_vertex(in, face);
+        out.normal = fv[1];
+        out.tangent = vec4<f32>(fv[2], in.tangent.w);
     } else {
         let m3 = mat3x3<f32>(in.inst0.xyz, in.inst1.xyz, in.inst2.xyz);
         out.normal = normal_to_world(m3, in.normal);
@@ -1747,18 +1752,16 @@ fn cutout_drop(p: vec2<f32>, alpha: f32) -> bool {
 
 
 /// This material's texture LOD bias (track.rs turns every plain
-/// textureSample into a textureSampleBias by it): TAA's sharpening bias
-/// (taa.rs track_mip_bias, -0.5), except on alpha-blended materials (extra.w bit
-/// 6: fences, nets, screens; not the cutout foliage), which take frame.atm4.y of
-/// it (EVOVIEW_SEETHROUGH_MIP_K, 0). ⚠ A chain-link mesh sampled sharper
-/// than the pixel grid beats against it: the fences crawled and shimmered
-/// in motion (1 cm/frame dolly past Monza's: frame-to-frame fine change
-/// 2.69 at -1, 1.33 at 0), and the blended pass gives TAA nothing to
-/// clamp them with.
+/// textureSample into a textureSampleBias by it): the game's
+/// globalMaterialMipBias (taa.rs track_mip_bias, -0.5), blended nets and
+/// screens as well (03bfffa0; EVOVIEW_SEETHROUGH_MIP_K, their share of it, 1).
+/// Read without it, nets were a haze before what is behind them; 2 cm a frame
+/// past Bathurst's they flicker as much either way. ⚠ Not an AC1 track's: at
+/// -1 its fences crawl.
 fn lod_bias() -> f32 {
     let b = frame.lod.x * select(1.0, frame.lod.w, AC1_TRACK);
     if ((u32(mat.extra.w + 0.5) & 64u) != 0u) {
-        return b * frame.atm4.y;
+        return select(b * frame.atm4.y, 0.0, AC1_TRACK);
     }
     return b;
 }
@@ -1823,6 +1826,8 @@ struct Surface {
     glow_t: vec4<f32>,
     // the light of the room behind a window
     room: vec3<f32>,
+    // how far a net is to be fully rough (lit)
+    dull: f32,
 };
 
 /// The room behind a window (InteriorMapping, 03894990): one picture of a room
@@ -2043,31 +2048,34 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
     }
     s.albedo = base.rgb * mat.base.rgb;
     s.alpha = base.a * mat.dmask.y;
+    // grass cards take the colour of the ground they stand on, as much as the
+    // material wants (Pigment_BaseColorIntensity) and where the alpha of their
+    // subsurface map says so (03bbdf70): ⚠ without that yellow stalks were black
+    let has_sss = mat.splat.x < 0.5 && mat.blue.w > 0.5 && mat.base.w > 2.5 && mat.base.w < 3.5;
+    var sm = vec4<f32>(1.0);
+    if (has_sss) {
+        sm = textureSample(t_blue, s_wrap, buv);
+    }
+    var pig = vec3<f32>(0.0);
     if (mat.extra.x > 0.5) {
-        // grass cards take the colour of the ground they stand on
-        // (as much as the material wants: Pigment_BaseColorIntensity)
-        let pig = ground_pigment(in.world.xz);
-        s.albedo = min(s.albedo * mix(vec3<f32>(1.0), pig, mat.scf.w), vec3<f32>(1.0));
+        pig = ground_pigment(in.world.xz) - 1.0;
+        s.albedo = clamp(s.albedo * (1.0 + clamp(mat.scf.w * sm.a, 0.0, 1.0) * pig), vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (mat.gi.w > 0.5) {
         // a tree's own colour variant
         s.albedo = min(s.albedo * mix(vec3<f32>(1.0), in.tint.rgb, mat.scf.w), vec3<f32>(1.0));
     }
     // the subsurface map rides in the blue layer slot (track.rs): grass
     // tinted by the ground pigment, foliage as it is
-    if (mat.splat.x < 0.5 && mat.blue.w > 0.5 && mat.base.w > 2.5 && mat.base.w < 3.5) {
-        var tint = vec3<f32>(1.0);
-        if (mat.extra.x > 0.5) {
-            tint = mix(vec3<f32>(1.0), ground_pigment(in.world.xz), mat.extra.y);
-        }
+    if (has_sss) {
+        var tint = 1.0 + mat.extra.y * sm.a * pig;
         if (mat.extra.x < 0.5 && mat.gi.w > 0.5) {
             tint = mix(vec3<f32>(1.0), in.tint.rgb, mat.extra.y);
         }
-        let sm = textureSample(t_blue, s_wrap, buv);
         s.sss = sm.rgb * mat.blue.rgb * tint;
         s.sss_amt = clamp((mat.blue.w - 1.0) * select(1.0, sm.a, mat.layer_rough.x > 0.5), 0.0, 1.0);
         // the pigmented colour is clamped: Subsurface_Color goes past 10
         if (mat.gi.w > 0.5) {
-            s.sss = min(s.sss, vec3<f32>(1.0));
+            s.sss = clamp(s.sss, vec3<f32>(0.0), vec3<f32>(1.0));
         }
     }
     if (mat.flags.x > 0.5) {
@@ -3006,7 +3014,21 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         let y = max(dot(s.albedo, LUM709), 1e-4);
         s.albedo = min(s.albedo * pow(y / mat.sss.x, mat.sss.y - 1.0), vec3<f32>(1.0));
     }
+    if ((u32(mat.extra.w + 0.5) & 8192u) != 0u) {
+        // (CalculateLevelOfDetail, whose sampler is anisotropic: by the short
+        // side of the pixel's footprint. ⚠ By the long one the panes along
+        // Spa's pit wall lost their shine as well)
+        let q = uv_for(mat.base_uv.z, in) * mat.base_uv.xy * vec2<f32>(textureDimensions(t_base));
+        let qx = dpdx(q);
+        let qy = dpdy(q);
+        let long = sqrt(max(max(dot(qx, qx), dot(qy, qy)), 1e-6));
+        let lod = log2(max(max(abs(qx.x * qy.y - qx.y * qy.x) / long, long * frame.amb_night.z), 1e-3));
+        s.dull = clamp((lod - 0.5) / 3.0, 0.0, 1.0);
+    }
     s.spec = mat.extra.z;
+    if (mat.extra.z < 0.0) {
+        s.spec = mix(mat.green_uv.x, mat.green_uv.y, clamp((length(in.world - frame.eye.xyz) - mat.green_uv.z) * mat.green_uv.w, 0.0, 1.0));
+    }
     s.glow_t = vec4<f32>(1.0);
     if (mat.emissive.w < -1.5) {
         s.glow_t = textureSample(t_emis, s_wrap, uv_for(mat.emit_uv.z, in) * mat.emit_uv.xy);
@@ -3146,10 +3168,11 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         n = normalize(n + s.n_world);
     }
     let v = normalize(frame.eye.xyz - in.world);
-    if (dot(n, v) < 0.0 && kind > 2.5 && kind < 3.5 && !keep_n && mat.gi.w < 0.5) {
+    if (dot(n, v) < 0.0 && kind > 2.5 && kind < 3.5 && !keep_n && mat.gi.w < 0.5 && (u32(mat.extra.w + 0.5) & 1024u) == 0u) {
         // foliage cards: light the side we are looking at (not the game's own
-        // Grass / Subsurface: a blade's normal points up, mirrored it pointed
-        // into the ground and the blade went black)
+        // Fence, whose wires are round, nor its Grass / Subsurface: a blade's
+        // normal points up, mirrored it pointed into the ground and the blade
+        // went black)
         n = reflect(n, ng);
     }
     // GSAA on the final normal, wetness included (Gsaa_Variance 0.5 and
@@ -3158,6 +3181,10 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     // DynamicTrack 036c4720, 03935340, 0394f0f0; their grain glitters toward
     // a low sun, a painted wall has its shine in one place)
     s.rough = gsaa_rough(s.rough, select(sq_deriv(n) * 0.5, sq_deriv(ng), mat.splat.x > 8.5 || mat.gi.x > 0.5), 1.0);
+    // Nets and grids (the Fence shader alone, 03bfffa0) lose their shine the
+    // smaller their map is drawn, all of it from 3.5 levels down: without that
+    // far wires shone against the light, dark hair lines in the game
+    s.rough = mix(s.rough, 1.0, s.dull);
     let ks = spec_aa(sq_deriv(ng));
     let ks_ibl = clamp(ks + 0.75, 0.0, 1.0);
 
@@ -3202,7 +3229,10 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - voh, 5.0);
         // the map's shadows, and the cumulus deck's on the ground
         let cloud = cloud_shadow_at(in.world);
-        var shadow = sun_shadow(in.world, ng) * cloud;
+        // (⚠ the shadow maps hold a waving flag as it once stood: it hung in
+        // its own shadow, black where the game's lets the sun through. So it is
+        // asked for a flag's width nearer to the sun, past the flag itself)
+        var shadow = sun_shadow(in.world + l * select(0.0, 1.5, mat.gi.w > 0.5 && in.tint.w < -0.5), ng) * cloud;
         // ShadowCameraFacing (card tree lines): less shade on what is seen
         // against the sun's side
         if (mat.scf.x > 0.0) {
@@ -3224,10 +3254,12 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let sun_hor = select(1.0, dip * dip, frame.misc.x < 0.0 && mat.gi.w < 0.5);
         color = (s.albedo * share.x * fd + d_ggx * vis * f * s.spec * ks * sun_hor) * nol * sun_e * shadow * ms;
         // Grass subsurface (lift 0350dcb0): the sun through the blades, a
-        // lobe exp(power (v.-l - 1)) round the sun seen through them, half
+        // lobe 2^(power (v.-l - 1)) round the sun seen through them, half
         // of it, over pi, in the sun's shadow
         if (dot(s.sss, s.sss) > 0.0) {
-            let back = exp(mat.layer_rough.w * (clamp(dot(v, -l), 0.0, 1.0) - 1.0));
+            // (⚠ its Exp is to the base of 2, as every one in the listings: a
+            // third to a half of the light through leaves was missing)
+            let back = exp2(mat.layer_rough.w * (clamp(dot(v, -l), 0.0, 1.0) - 1.0));
             // Subsurface_ShadowFactor: light still crosses a shaded canopy,
             // the more the higher in it and the less occluded - from behind,
             // and as a fill of half the colour wherever the sun is blocked
@@ -3291,6 +3323,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let rr = reflect(-v, n);
         color += s.albedo * share.y * amb * (vec3<f32>(1.0) - fss) * mb * diff_shadow;
         // ambient specular: the sky, occluded by how much sky the volume sees
+        // (⚠ the game asks its sky cube with the height turned up, |y|, so that
+        // just below the horizon it is the sky's mirror image. Tried: smooth
+        // panels grew too bright, at Red Bull Ring most of all)
         let rd = normalize(vec3<f32>(rr.x, max(rr.y, 0.02), rr.z));
         var sky_occ = clamp(dot(amb, vec3<f32>(0.333)) / max(frame.haze.w * 0.45, 1e-3), 0.1, 1.0);
         // a normal turned so far that the reflection goes into the surface
@@ -3342,12 +3377,16 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             }
             env_c = mix(sky_d * above, sky_avg, rk);
         }
-        // ⚠ Metal seen from above mirrors the ground, which is not in the sky:
-        // about what the sun and sky there make of a grey one (0.18). The
-        // game's cube has the track in it
-        if (s.metal > 0.01) {
+        // below the horizon the game mirrors a grey floor in the sunlight
+        // (sky.rs floor and floor_share, skyFloorAngleOffset 5)
+        let game_floor = select(0.0, frame.atm2.z, cube);
+        env_c = mix(env_c, vec3<f32>(frame.atm2.x), game_floor * clamp(-5.0 * rr.y, 0.0, 1.0));
+        if (s.metal > 0.01 && game_floor < 1.0) {
+            // ⚠ Without it: metal seen from above mirrors the ground, which is
+            // not in the sky, about what the sun and sky there make of a grey
+            // one (0.18)
             let ground = (sun_e * max(l.y, 0.0) * cloud / PI + amb_fallback(vec3<f32>(0.0, 1.0, 0.0))) * 0.18;
-            env_c = mix(env_c, ground, s.metal * smoothstep(0.1, -0.35, rr.y));
+            env_c = mix(env_c, ground, (1.0 - game_floor) * s.metal * smoothstep(0.1, -0.35, rr.y));
         }
         // the probe's reflection in place of the sky's (which sky_occ dims)
         env_c = mix(env_c * sky_occ, bx.spec, bx.w);

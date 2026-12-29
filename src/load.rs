@@ -1622,6 +1622,12 @@ fn read_material(d: &[u8], file: &str) -> Option<Mat> {
             m.params.insert("__blend".into(), *n as f32);
             return;
         }
+        // f110 / f111 / f112: alphaTestOpacityScale / Cutoff / MipClamp, its
+        // plain alpha test (track.rs)
+        if let (110..=112, crate::proto::Val::F32(x)) = (f, &v) {
+            m.params.insert(["__at_scale", "__at_cutoff", "__at_mip"][f as usize - 110].into(), *x);
+            return;
+        }
         // f11: the cutout prepass's mip bias on the alpha read (Code_mipClamp;
         // the a2c prepass 0x03350b70 passes it as SampleBias's bias)
         if let (11, crate::proto::Val::F32(x)) = (f, &v) {
@@ -1782,7 +1788,7 @@ fn resolve_material(vfs: &mut Vfs, m: Mat, depth: u32) -> Mat {
     // top-level fields, not variables: the child's own (absent = 0; a
     // child without an opacity scale has left its cutout to the parent)
     let cut = m.params.contains_key("__a2c_scale");
-    for k in ["__cull", "__a2c_cutoff", "__a2c_mip"] {
+    for k in ["__cull", "__a2c_cutoff", "__a2c_mip", "__at_scale", "__at_cutoff", "__at_mip"] {
         if !m.params.contains_key(k) && (cut || k == "__cull") {
             out.params.remove(k);
         }
@@ -5670,6 +5676,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             params: m.params,
             colors: m.colors.into_iter().collect(),
         };
+        crate::track::single_layer(&mut e);
         if e.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("Semaphore")) {
             crate::signals::plain(&mut e, false);
         } else if e.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("InteriorMapping")) {

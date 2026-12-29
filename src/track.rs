@@ -1295,7 +1295,7 @@ pub struct FrameUniform {
     /// harmonics x 1.75, w the sun-bounce weight
     pub amb: [[f32; 4]; 4],
     /// night volumes: x multiplier; y sunShadowingFactor, what the hour and
-    /// the weather leave of the sun
+    /// the weather leave of the sun; z 1 over the maps' anisotropy
     pub amb_night: [f32; 4],
     /// the sun's light at the cloud deck and at the cirrus (skyamb::high_sun)
     /// and the light from above under a closed deck (skyamb::deck_ambient)
@@ -1754,6 +1754,37 @@ fn uber_family(s: &str) -> bool {
     s.starts_with("uber") && !s.contains("vehicle") || s == "staticroad"
 }
 
+/// The shaders of plants and cloth: one layer, no splat map.
+fn plant_shader(s: &str) -> bool {
+    ["subsurface", "grass", "crossimpostor", "impostor"].iter().any(|k| s.eq_ignore_ascii_case(k))
+}
+
+/// Their materials, and those of road signs (Retroreflective), as the shaders
+/// read them (038e1700, 03bbdf70, 039255c0, 038d1ca0): by the names without a
+/// layer, a map where its Has flag says so. ⚠ The Base_* and Red_* names
+/// beside them are left over from a layered shader the material had before: by
+/// those first, two of Bathurst's trees mirrored the sky 17 and 5 times too
+/// much, garden flowers were all one flower, forty road signs showed another
+/// sign and the flags of the crowd were black against the sun. ⚠ Three signs
+/// now show another one than their folder is named for (type_1/274_80 and
+/// 274_1, type_5/102): not looked at in the game.
+pub fn single_layer(e: &mut MaterialEntry) {
+    if !e.shader.as_deref().map_or(false, |s| plant_shader(s) || s.eq_ignore_ascii_case("retroreflective")) || e.params.contains_key("ac1") {
+        return;
+    }
+    let own = |k: &str| k == "Modulation_BaseColor"
+        || !["Base_", "Red_", "Green_", "Blue_", "Detail_", "Splatmap_", "Modulation_Base"].iter().any(|p| k.starts_with(p));
+    let has = |n: &str| e.params.get(n).map_or(false, |v| *v > 0.5);
+    let keep: Vec<(&str, usize)> = [("HasBaseColorMap", "txDiffuse", "Base_BaseColorMap"), ("HasNormalMap", "NormalMap", "Base_NormalMap"),
+        ("HasRoughnessMap", "RoughnessMap", "Base_RoughnessMap"), ("HasOpacityMap", "OpacityMap", ""), ("HasMetalnessMap", "MetalnessMap", ""),
+        ("HasAmbientOcclusionMap", "AmbientOcclusionMap", ""), ("HasSubsurfaceColorMap", "SubsurfaceColorMap", ""), ("Pigment_MaskMap", "PigmentMaskMap", "")]
+        // (the last: a map found by the file's name, load.rs `adopt`)
+        .iter().filter(|(f, ..)| has(f)).filter_map(|(_, s, old)| e.slot(&[*s, *old]).map(|i| (*s, i))).collect();
+    e.slots = keep.into_iter().map(|(s, i)| (s.to_string(), i)).collect();
+    e.params.retain(|k, _| own(k));
+    e.colors.retain(|k, _| own(k));
+}
+
 /// A splat layer that is its constant colour: enabled, no colour map asked
 /// for, not told to leave the colour alone (`<Layer>Ignore_BaseColor`).
 fn const_layer(m: &MaterialEntry, name: &str) -> bool {
@@ -1955,14 +1986,19 @@ impl TrackMatUniform {
         // zero out): the coverage is the alpha itself. Taken as "no fields"
         // it read alpha 0.3 as nearly nothing and 0.7 as all: leaves and
         // blades of grass stood solid where the game's are a loose dither.
-        let (a2s, a2c) = (p("__a2c_scale", 0.0), p("__a2c_cutoff", 0.0).max(0.0));
+        // (f110..f112, where a material has them: its values for the plain
+        // test. ⚠ That a tree with blendMode 1 is cut by them is not read in
+        // the exe: its outlines at Bathurst, Laguna, Brands Hatch and Imola
+        // are the game's this way, not as a dither)
+        let at = p("__at_scale", 0.0) > 0.0 && blend == Blend::Cutout;
+        let (a2s, a2c) = if at { (p("__at_scale", 0.0), p("__at_cutoff", 0.0).max(0.0)) } else { (p("__a2c_scale", 0.0), p("__a2c_cutoff", 0.0).max(0.0)) };
         let ac1_cut = p("ac1", 0.0) > 0.5;
         // ⚠ Two kinds of cutout, by the file's blendMode (f2). 1,
         // AlphaToCoverage: the dither below (trees, nets). 4, AlphaTest: a
         // prepass of its own (03633c50, 036370a0) that keeps a pixel where
         // the coverage is a half or more, no dither. That is the grass; as
         // a dither it was a see-through smear.
-        let test = !ac1_cut && p("__blend", 0.0) == 4.0;
+        let test = !ac1_cut && (at || p("__blend", 0.0) == 4.0);
         // EVOVIEW_CUTOUT_DITHER=0: the old hard threshold, at its old place
         let dith = blend == Blend::Cutout && crate::envc::f32_or("EVOVIEW_CUTOUT_DITHER", 1.0) > 0.5;
         let cutoff = if blend != Blend::Cutout { 0.0 }
@@ -1982,7 +2018,9 @@ impl TrackMatUniform {
         };
         // (signed, as the shaders take it: Spa's ivy has -1, bumps the other
         // way round)
-        let nscale = p("Base_NormalScale", p("NormalScale", 1.0)).clamp(-3.0, 3.0);
+        // (shrubs have -15)
+        let top = if !ac1 && plant_shader(&shader) { 16.0 } else { 3.0 };
+        let nscale = p("Base_NormalScale", p("NormalScale", 1.0)).clamp(-top, top);
         u.surf = [rough, refl, nscale.abs().max(0.01).copysign(nscale), cutoff];
         // (the layered shaders: every map by its own, lift 03935340, and
         // below 0 it is turned over: the ivy of Spa was lit from below. A
@@ -2003,7 +2041,7 @@ impl TrackMatUniform {
         // alpha test), ao.w the alpha read's own
         // mip bias (top-level f11)
         u.ao[2] = a2_scale;
-        u.ao[3] = if dith { p("__a2c_mip", 0.0).clamp(-4.0, 4.0) } else { 0.0 };
+        u.ao[3] = if dith { p(if at { "__at_mip" } else { "__a2c_mip" }, 0.0).clamp(-4.0, 4.0) } else { 0.0 };
         let buv = if road_tx {
             v2(m, "UVscale", [1.0, 1.0])
         } else {
@@ -2242,8 +2280,14 @@ impl TrackMatUniform {
         }
         u.extra = [
             if pigment { 1.0 } else { 0.0 },
-            if pigment || foliage { p("Pigment_SubsurfaceIntensity", 0.0).clamp(0.0, 1.0) } else { 0.0 },
-            p("SpecularScale", 1.0).clamp(0.0, 2.0),
+            // (the grass': past 1 as well, times a mask: track.wgsl surface)
+            if pigment || foliage { p("Pigment_SubsurfaceIntensity", 0.0).clamp(0.0, if pigment { 8.0 } else { 1.0 }) } else { 0.0 },
+            // (the plants' shaders alone have it, and an empty one is 0: no
+            // glint of the sun on most trees and flags. Below 0: by distance)
+            if ac1 || shader == "terrainnew" { p("SpecularScale", 1.0).clamp(0.0, 2.0) }
+                else if !plant_shader(&shader) { 1.0 }
+                else if p("SpecularScaleOverDistance", 0.0) > 0.5 { -1.0 }
+                else { p("SpecularScale", 0.0).clamp(0.0, 2.0) },
             // bit 0 Splatmap_MultiplyBaseColor: the layers' colours are
             // multiplied, not averaged (Sebring's concrete, whose cracks
             // layer is white; the game's shaders never read the editor's
@@ -2286,8 +2330,14 @@ impl TrackMatUniform {
                 // bit 11: takes the track's decals (decals.rs)
                 | (((!ac1 && !vehicle && (uber_family(&shader) || shader.starts_with("dynamictrack"))) as u32) << 11)
                 // bit 12 (ac1): the sss row is ac1/material.rs `tone`
-                | ((m.colors.contains_key("ac1Tone") as u32) << 12)) as f32,
+                | ((m.colors.contains_key("ac1Tone") as u32) << 12)
+                // bit 13: rougher by the level its base map is read at
+                | (((!ac1 && shader == "fence" && s.base.is_some() && !s.base_alpha && p("Base_Triplanar", 0.0) < 0.5) as u32) << 13)) as f32,
         ];
+        if u.extra[2] < 0.0 {
+            let d = p("SpecularScaleCloserDistance", 0.0);
+            u.green_uv = [p("SpecularScaleCloser", 0.0), p("SpecularScaleFar", 0.0), d, 1.0 / (p("SpecularScaleFarDistance", 0.0) - d).max(0.01)];
+        }
         // Light wrap: Grass / Subsurface have one, the Uber family and Fence
         // one per splat layer, blended by the layers' weights; absent = 0.
         // SunElevationParams scale it by a curve over the sun's height (lifts
@@ -2359,7 +2409,7 @@ impl TrackMatUniform {
             u.wind = [[cf[0], cf[1], cf[2], 0.0], [cb[0], cb[1], cb[2], 0.0], [g[0], g[1], g[2], 0.0]];
         }
         // The Grass shader's subsurface (lift 0350dcb0): sunlight through the
-        // blades, a lobe exp(Subsurface_Power (v.-l - 1)) round the sun seen
+        // blades, a lobe 2^(Subsurface_Power (v.-l - 1)) round the sun seen
         // through them, in SubsurfaceColorMap x Subsurface_Color x Amount.
         // Carried in the blue layer (grass has no splat layers): rgb colour,
         // w 1 + amount; layer_rough.w the power.
@@ -2372,7 +2422,7 @@ impl TrackMatUniform {
                 *v = m.color(&[&format!("Pigment_ColorVar{i}")], [0.0; 4]);
             }
         }
-        u.scf[3] = if foliage || pigment { p("Pigment_BaseColorIntensity", if pigment { 1.0 } else { 0.0 }).clamp(0.0, 1.0) } else { 0.0 };
+        u.scf[3] = if foliage || pigment { p("Pigment_BaseColorIntensity", if pigment { 1.0 } else { 0.0 }).clamp(0.0, if pigment { 8.0 } else { 1.0 }) } else { 0.0 };
         // Props in several colours (lift 0392e150): the same eight, through a
         // mask map's channel (instance % 3)
         let env_uber = !ac1 && shader.starts_with("uber") && !shader.contains("vehicle");
@@ -2407,12 +2457,15 @@ impl TrackMatUniform {
             }
             u.maps[1] = if p("Base_CustomPbrUV", 0.0) > 0.5 && p("Base_UVchannelPbr", 0.0) > 0.5 { 1.0 } else { p("Base_UVchannel", 0.0).min(1.0) };
         }
-        if (pigment || shader == "subsurface" || foliage) && p("Subsurface_Amount", 0.0) > 0.0 && s.blue.is_some() && s.splat.is_none() {
-            let sc = if foliage && p("Modulation_Subsurface", 0.0) < 0.5 { [1.0; 4] }
-                else { m.color(&["Subsurface_Color"], [1.0, 1.0, 1.0, 1.0]) };
+        // (without a map the light is Subsurface_Color's, at the full amount:
+        // flags, tents, nets)
+        let plain = s.blue.is_none() && !ac1;
+        if (pigment || shader == "subsurface" || foliage) && p("Subsurface_Amount", 0.0) > 0.0 && (s.blue.is_some() || plain) && s.splat.is_none() {
+            let sc = if foliage && !plain && p("Modulation_Subsurface", 0.0) < 0.5 { [1.0; 4] }
+                else { m.color(&["Subsurface_Color"], if plain { [0.0; 4] } else { [1.0; 4] }) };
             // w: 1 + the amount; layer_rough.x: the amount is x the map's alpha
             u.blue = [sc[0], sc[1], sc[2], 1.0 + p("Subsurface_Amount", 1.0).max(0.0)];
-            u.layer_rough[0] = if p("Subsurface_AmountInTextureAlpha", 0.0) > 0.5 { 1.0 } else { 0.0 };
+            u.layer_rough[0] = if !plain && p("Subsurface_AmountInTextureAlpha", 0.0) > 0.5 { 1.0 } else { 0.0 };
             u.layer_rough[3] = p("Subsurface_Power", 3.0).max(0.1);
             let ao = foliage && p("Subsurface_UseAmbientOcclusion", 0.0) > 0.5;
             u.sss = [p("Subsurface_ShadowFactor", 0.0).clamp(0.0, 1.0),
@@ -2633,9 +2686,8 @@ pub struct TrackRender {
     carpet_reach: f32,
     /// MSAA with alpha-to-coverage on the cutout pipeline
     a2c: bool,
-    /// EVOVIEW_TRACK_FACING=1: camera-facing cards as authored (they spin)
-    /// camera-facing cards (MeshLodData f20): 0 off, 1 aligned to the view
-    /// direction (default), 2 turned toward the eye position
+    /// camera-facing cards (MeshLodData f20): EVOVIEW_TRACK_FACING 0 off, 1
+    /// aligned to the view direction, 2 turned toward the eye (the game's)
     facing: f32,
     /// lamp grid rect and (cells deep, lamp count)
     lamp_rect: [f32; 4],
@@ -3939,7 +3991,7 @@ impl TrackRender {
             // the Grass shader's subsurface colour map rides in the unused
             // blue layer slot (track.wgsl grass_sss)
             let mut slots = slots;
-            let sss_shader = m.shader.as_deref().map_or(false, |s| ["grass", "subsurface", "crossimpostor", "impostor"].iter().any(|k| s.eq_ignore_ascii_case(k)));
+            let sss_shader = m.shader.as_deref().map_or(false, plant_shader);
             if sss_shader && slots.splat.is_none() && slots.blue.is_none()
                 && m.params.get("HasSubsurfaceColorMap").map_or(false, |v| *v > 0.5) {
                 slots.blue = m.slot(&["SubsurfaceColorMap"]);
@@ -4143,7 +4195,9 @@ impl TrackRender {
                 let green = if u.green[3] > 0.5 { get(slots.green, true) } else { None };
                 if green.is_none() && !mapless && !const_layer(m, "Green") { u.green[3] = 0.0; }
                 let blue = if u.blue[3] > 0.5 { get(slots.blue, true) } else { None };
-                if blue.is_none() && !mapless && !const_layer(m, "Blue") { u.blue[3] = 0.0; }
+                // (a plant's or a cloth's light through it may have no map)
+                let through = slots.blue.is_none() && sss_shader;
+                if blue.is_none() && !mapless && !through && !const_layer(m, "Blue") { u.blue[3] = 0.0; }
                 let mut nmask = u.splat[2] as u32;
                 let red_n = if u.red[3] > 0.5 && !mapless { get(slots.red_n, false) } else { None };
                 if red_n.is_none() { nmask &= !1; }
@@ -4906,7 +4960,7 @@ impl TrackRender {
             carpet_reach: carpet.iter().map(|c| c.reach).fold(0.0f32, f32::max).max(40.0),
             carpet,
             a2c: samples > 1,
-            facing: crate::envc::var("EVOVIEW_TRACK_FACING").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            facing: crate::envc::var("EVOVIEW_TRACK_FACING").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0),
             lamp_rect,
             lamp_info,
             lamp_list,
@@ -5182,6 +5236,11 @@ impl TrackRender {
         let weather = crate::weather::now();
         let air = crate::skyamb::Air::of(weather.dull(), above.1);
         let (amb, quad) = (crate::skyamb::rows(above.0, &air), crate::skyamb::quad(above.0, &air));
+        // the floor in the reflections, by the sun through this weather's air
+        let floor = {
+            let lum = |a: &crate::skyamb::Air| crate::skyamb::light_at(above.0, 290.0, a).dot(glam::Vec3::new(0.2126, 0.7152, 0.0722));
+            self.sun_e * crate::sky::floor() * lum(&air) / lum(&crate::skyamb::Air { sun: above.1, ..crate::skyamb::Air::CLEAR }).max(1e-6)
+        };
         let wx = {
             let lux = crate::skyamb::light_at(above.0, 290.0, &air);
             let game = self.clouds.is_some();
@@ -5280,7 +5339,9 @@ impl TrackRender {
                 let d = above.0;
                 [d.x, d.y, d.z, if self.pano.on { 1.0 } else { 0.0 }]
             },
-            atm2: [0.0, crate::envc::f32_or("EVOVIEW_ATM_K", 1.0) * crate::envc::f32_or("EVOVIEW_SKY", 1.0), 0.0, crate::weather::now().dull()],
+            // (x, z: track.wgsl's floor below the horizon)
+            atm2: [floor, crate::envc::f32_or("EVOVIEW_ATM_K", 1.0) * crate::envc::f32_or("EVOVIEW_SKY", 1.0),
+                   crate::sky::floor_share(crate::rain::surface_wetness()), crate::weather::now().dull()],
             atm3: [crate::envc::f32_or("EVOVIEW_CLOUD_SUN", 2.5), crate::envc::f32_or("EVOVIEW_CLOUD_AMB", if self.pano.on { 0.6 } else { 1.0 }),
                    crate::envc::f32_or("EVOVIEW_CLOUD_SUN_EXT", 1.0), crate::envc::f32_or("EVOVIEW_CLOUD_POWDER", 0.5)],
             // ⚠ The 0.16 extinction scale is a guess (strict SKY4); seen
@@ -5289,14 +5350,15 @@ impl TrackRender {
             // seen. The ground shadow keeps the old scale.
             // y: the share of TAA's mip bias see-through materials take (lod_bias)
             atm4: [if self.pano.on { crate::envc::f32_or("EVOVIEW_CLOUD_VIEW_DENSITY", 8.0) } else { 1.0 },
-                   crate::envc::f32_or("EVOVIEW_SEETHROUGH_MIP_K", 0.0),
+                   crate::envc::f32_or("EVOVIEW_SEETHROUGH_MIP_K", 1.0),
                    if timed { crate::sky::curves::GRASS_WRAP.at(crate::sky::now().zenith) } else { 0.1 },
                    if timed { crate::sky::curves::SURFACE_WRAP.at(crate::sky::now().zenith) } else { 0.0 }],
             beams,
             amb,
             // (x: its curve holds one value all night: in the atlas already)
             amb_night: [if timed { sky[3][3] / crate::skyamb::NIGHT_MULT } else { 0.0 },
-                        if timed { crate::sky::low_sun_at(crate::sky::now().sun.y) } else { 1.0 } * weather.sun(), 0.0, 0.0],
+                        if timed { crate::sky::low_sun_at(crate::sky::now().sun.y) } else { 1.0 } * weather.sun(),
+                        1.0 / crate::taa::anisotropy(false) as f32, 0.0],
             high_sun: if timed {
                 let s = crate::sky::now().sun;
                 let [a, b] = [cam.clouds[0][0] + 0.5 * cam.clouds[0][1], cam.clouds[3][1]].map(|m| crate::skyamb::high_sun(s, m));
@@ -6026,9 +6088,33 @@ mod tests {
         // alpha test: cut where the coverage is a half; dithered otherwise
         assert_eq!(u(&[("blendMode", 4.0), ("__blend", 4.0), ("__a2c_scale", 2.0)]), (-1.0, 0.25, 1.0));
         assert_eq!(u(&[("blendMode", 2.0), ("__blend", 1.0), ("__a2c_scale", 2.0), ("__a2c_cutoff", 0.25)]), (2.0, 0.5, 1.0));
+        // a tree of Bathurst: its own values for the plain test
+        assert_eq!(u(&[("blendMode", 2.0), ("__blend", 1.0), ("__a2c_scale", 3.0), ("__at_scale", 1.25)]), (-1.0, 0.4, 1.0));
         // a normal map read the other way round
         assert_eq!(u(&[("NormalScale", -1.0)]).2, -1.0);
         assert_eq!(["low", "", "high", "ultra", "1.25", "3"].map(preset_density), [0.15, 0.35, 0.75, 1.0, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn plants_and_cloth_have_one_layer() {
+        // a tree of Bathurst, a layered shader's names beside its own
+        let mut m = mat("Subsurface", &[("Base_Reflectance", 0.5), ("Reflectance", 0.12), ("Base_NormalScale", 1.0), ("NormalScale", -2.0),
+            ("HasBaseColorMap", 1.0), ("Base_HasBaseColorMap", 1.0), ("HasNormalMap", 0.0), ("Modulation_BaseColor", 1.0),
+            ("Red_Enable", 1.0), ("Subsurface_Amount", 0.4), ("Subsurface_AmountInTextureAlpha", 1.0)],
+            &[("Basecolor", &[0.78, 0.78, 0.69]), ("Base_Basecolor", &[0.4; 3]), ("Subsurface_Color", &[1.0, 0.9, 0.8])]);
+        for (i, k) in ["Base_BaseColorMap", "txDiffuse", "NormalMap", "SpatMap", "Red_BaseColorMap"].iter().enumerate() {
+            m.slots.insert(k.to_string(), i);
+        }
+        let layered = MaterialEntry { shader: Some("UberMaterial".into()), ..m.clone() };
+        single_layer(&mut m);
+        assert_eq!(m.slots.iter().map(|(k, i)| (k.as_str(), *i)).collect::<Vec<_>>(), [("txDiffuse", 1)]);
+        let u = TrackMatUniform::from_entry(&m, &Slots { base: m.slot(&["txDiffuse"]), ..Default::default() }, false).0;
+        assert_eq!((u.surf[1], u.surf[2], u.base[0], u.splat[0]), (0.12, -2.0, 0.78, 0.0));
+        // no map of the light through it: its colour, and all of the amount
+        assert_eq!((u.blue, u.layer_rough[0]), ([1.0, 0.9, 0.8, 1.4], 0.0));
+        let mut same = layered.clone();
+        single_layer(&mut same);
+        assert_eq!(same.slots.len(), layered.slots.len());
     }
 
     #[test]

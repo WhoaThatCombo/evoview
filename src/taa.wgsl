@@ -835,12 +835,14 @@ fn fs_main(in: VsOut) -> FsOut {
     let hp = vec2<i32>(puv * u.size.xy);
     let hm = vec2<i32>(i32(u.size.x) - 1, i32(u.size.y) - 1);
     var best = 1e9;
+    var nearest = 1e9;
     // by the car only the texel itself may vouch for the history
     let rad = select(1, 0, near_obj);
     for (var y = -rad; y <= rad; y = y + 1) {
         for (var x = -rad; x <= rad; x = x + 1) {
             let zp = textureLoad(t_hist, clamp(hp + vec2<i32>(x, y), vec2<i32>(0), hm), 0).a;
             best = min(best, abs(zp - pc.w));
+            nearest = min(nearest, zp);
         }
     }
     // A real jump only: u.ctl.w (taa.rs, EVOVIEW_TAA_TOL) is 10 % with motion
@@ -941,7 +943,39 @@ fn fs_main(in: VsOut) -> FsOut {
     let off = h - cen;
     let a = abs(off / ext);
     let ma = max(a.x, max(a.y, a.z));
-    if (ma > 1.0) {
+    // A wire before the sky, thinner than a pixel: the frames whose jitter
+    // misses it have nothing but sky round here, and the box took it out of
+    // the history again (power lines all but vanished). Where the history has
+    // something near, look at where that was a frame ago by its own depth (⚠ by
+    // the sky's, a net passing overhead left its stripes behind); a thin line
+    // there, this frame's sky on both its sides, stays, and so does its depth.
+    var line = false;
+    if (is_sky && nearest < 50000.0 && !moved && !on_obj && !near_obj && THIN_KEEP) {
+        let far = world0 - u.eye.xyz;
+        let pw = u.prev_vp * vec4<f32>(u.eye.xyz + far * (nearest / (u.vp * vec4<f32>(world0, 1.0)).w), 1.0);
+        let q = (pw.xy / pw.w) * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
+        var off_z = 1e9;
+        for (var j = 0; j < 4; j = j + 1) {
+            let t = vec2<i32>(floor(q * u.size.xy - 0.5)) + vec2<i32>(j & 1, j >> 1);
+            off_z = min(off_z, abs(textureLoad(t_hist, clamp(t, vec2<i32>(0), hm), 0).a - pw.w));
+        }
+        if (pw.w > 0.0 && off_z < 0.05 * pw.w && all(q > vec2<f32>(0.0)) && all(q < vec2<f32>(1.0))) {
+            let hl = to_ycocg(hist_cr(q));
+            let least = 0.25 * abs(hl.x - mean.x);
+            for (var j = 0; j < 4; j = j + 1) {
+                let o = vec2<f32>(vec2<i32>(select(1, 0, j == 1), select(select(1, -1, j == 3), 0, j == 0))) * 2.0 * u.size.zw;
+                let s0 = to_ycocg(textureSampleLevel(t_hist, s_lin, q + o, 0.0).rgb).x;
+                let s1 = to_ycocg(textureSampleLevel(t_hist, s_lin, q - o, 0.0).rgb).x;
+                line = line || max(abs(s0 - mean.x), abs(s1 - mean.x)) < least;
+            }
+            // (until nothing is left of it)
+            line = line && abs(hl.x - mean.x) > 0.02 * mean.x;
+            if (line) {
+                h = hl;
+            }
+        }
+    }
+    if (ma > 1.0 && !line) {
         h = cen + off / ma;
     }
     // luminance-weighted blend (keeps bright specks from flickering)
@@ -963,7 +997,7 @@ fn fs_main(in: VsOut) -> FsOut {
     // The sky only reprojects (no disocclusion test applies to it), and the
     // cloud march's jitter wants a longer history: 5 % of this frame by
     // default (EVOVIEW_TAA_SKY) halves the cloud edges' grain and flicker.
-    if (is_sky && !moved) {
+    if (is_sky && !moved && !line) {
         wc = min(wc, u.sky.x);
     }
     if (on_obj) {
@@ -1007,7 +1041,7 @@ fn fs_main(in: VsOut) -> FsOut {
     let r = from_ycocg((cy2 * kc + h * kh) / (kc + kh));
     let rc = max(r, vec3<f32>(0.0));
     o.screen = vec4<f32>(finish(rc, ao, fog), 1.0);
-    o.history = vec4<f32>(rc, zc);
+    o.history = vec4<f32>(rc, select(zc, nearest, line));
     return o;
 }
 
