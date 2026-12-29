@@ -1760,12 +1760,14 @@ fn plant_shader(s: &str) -> bool {
 }
 
 /// Their materials, and those of road signs (Retroreflective), as the shaders
-/// read them (038e1700, 03bbdf70, 039255c0, 038d1ca0): by the names without a layer, a map where its Has flag says so. ⚠ The
-/// Base_* and Red_* names beside them are left over from a layered shader
-/// the material had before: by those first, two of Bathurst's trees mirrored
-/// the sky 17 and 5 times too much, garden flowers were all one flower, forty
-/// road signs showed another sign and the flags of the crowd were black
-/// against the sun.
+/// read them (038e1700, 03bbdf70, 039255c0, 038d1ca0): by the names without a
+/// layer, a map where its Has flag says so. ⚠ The Base_* and Red_* names
+/// beside them are left over from a layered shader the material had before: by
+/// those first, two of Bathurst's trees mirrored the sky 17 and 5 times too
+/// much, garden flowers were all one flower, forty road signs showed another
+/// sign and the flags of the crowd were black against the sun. ⚠ Three signs
+/// now show another one than their folder is named for (type_1/274_80 and
+/// 274_1, type_5/102): not looked at in the game.
 pub fn single_layer(e: &mut MaterialEntry) {
     if !e.shader.as_deref().map_or(false, |s| plant_shader(s) || s.eq_ignore_ascii_case("retroreflective")) || e.params.contains_key("ac1") {
         return;
@@ -1984,7 +1986,10 @@ impl TrackMatUniform {
         // zero out): the coverage is the alpha itself. Taken as "no fields"
         // it read alpha 0.3 as nearly nothing and 0.7 as all: leaves and
         // blades of grass stood solid where the game's are a loose dither.
-        // (f110..f112, where a material has them: its values for the plain test)
+        // (f110..f112, where a material has them: its values for the plain
+        // test. ⚠ That a tree with blendMode 1 is cut by them is not read in
+        // the exe: its outlines at Bathurst, Laguna, Brands Hatch and Imola
+        // are the game's this way, not as a dither)
         let at = p("__at_scale", 0.0) > 0.0 && blend == Blend::Cutout;
         let (a2s, a2c) = if at { (p("__at_scale", 0.0), p("__at_cutoff", 0.0).max(0.0)) } else { (p("__a2c_scale", 0.0), p("__a2c_cutoff", 0.0).max(0.0)) };
         let ac1_cut = p("ac1", 0.0) > 0.5;
@@ -5334,8 +5339,9 @@ impl TrackRender {
                 let d = above.0;
                 [d.x, d.y, d.z, if self.pano.on { 1.0 } else { 0.0 }]
             },
-            // (x: track.wgsl's floor below the horizon)
-            atm2: [floor, crate::envc::f32_or("EVOVIEW_ATM_K", 1.0) * crate::envc::f32_or("EVOVIEW_SKY", 1.0), 0.0, crate::weather::now().dull()],
+            // (x, z: track.wgsl's floor below the horizon)
+            atm2: [floor, crate::envc::f32_or("EVOVIEW_ATM_K", 1.0) * crate::envc::f32_or("EVOVIEW_SKY", 1.0),
+                   crate::sky::floor_share(crate::rain::surface_wetness()), crate::weather::now().dull()],
             atm3: [crate::envc::f32_or("EVOVIEW_CLOUD_SUN", 2.5), crate::envc::f32_or("EVOVIEW_CLOUD_AMB", if self.pano.on { 0.6 } else { 1.0 }),
                    crate::envc::f32_or("EVOVIEW_CLOUD_SUN_EXT", 1.0), crate::envc::f32_or("EVOVIEW_CLOUD_POWDER", 0.5)],
             // ⚠ The 0.16 extinction scale is a guess (strict SKY4); seen

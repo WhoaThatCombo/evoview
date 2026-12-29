@@ -547,8 +547,9 @@ fn vs_common(in: VsIn) -> VsOut {
     out.inst = vec4<f32>(length(in.inst3.xyz - frame.eye.xyz), in.inst0.w, hand, 0.0);
     if (mat.gi.w > 0.5) {
         out.inst.w = mesh_height(in);
-        // by the tree's number: the same in every LOD
-        out.tint = vec4<f32>(mat.vars[copy_number(in) & 7u].rgb, 0.0);
+        // by the tree's number: the same in every LOD; w -1: a flag that moves
+        // by its clip
+        out.tint = vec4<f32>(mat.vars[copy_number(in) & 7u].rgb, select(0.0, -1.0, in.facing.y > 0.5));
     }
     // a prop's colour: which of the eight, and which of its mask's channels
     if (mat.maps.z > 0.0) {
@@ -3161,8 +3162,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     let v = normalize(frame.eye.xyz - in.world);
     if (dot(n, v) < 0.0 && kind > 2.5 && kind < 3.5 && !keep_n && mat.gi.w < 0.5 && (u32(mat.extra.w + 0.5) & 1024u) == 0u) {
         // foliage cards: light the side we are looking at (not the game's own
-        // Fence, whose wires are round, nor its Grass / Subsurface: a blade's normal points up, mirrored it pointed
-        // into the ground and the blade went black)
+        // Fence, whose wires are round, nor its Grass / Subsurface: a blade's
+        // normal points up, mirrored it pointed into the ground and the blade
+        // went black)
         n = reflect(n, ng);
     }
     // GSAA on the final normal, wetness included (Gsaa_Variance 0.5 and
@@ -3219,7 +3221,10 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - voh, 5.0);
         // the map's shadows, and the cumulus deck's on the ground
         let cloud = cloud_shadow_at(in.world);
-        var shadow = sun_shadow(in.world, ng) * cloud;
+        // (⚠ the shadow maps hold a waving flag as it once stood: it hung in
+        // its own shadow, black where the game's lets the sun through. So it is
+        // asked for a flag's width nearer to the sun, past the flag itself)
+        var shadow = sun_shadow(in.world + l * select(0.0, 1.5, mat.gi.w > 0.5 && in.tint.w < -0.5), ng) * cloud;
         // ShadowCameraFacing (card tree lines): less shade on what is seen
         // against the sun's side
         if (mat.scf.x > 0.0) {
@@ -3310,6 +3315,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let rr = reflect(-v, n);
         color += s.albedo * share.y * amb * (vec3<f32>(1.0) - fss) * mb * diff_shadow;
         // ambient specular: the sky, occluded by how much sky the volume sees
+        // (⚠ the game asks its sky cube with the height turned up, |y|, so that
+        // just below the horizon it is the sky's mirror image. Tried: smooth
+        // panels grew too bright, at Red Bull Ring most of all)
         let rd = normalize(vec3<f32>(rr.x, max(rr.y, 0.02), rr.z));
         var sky_occ = clamp(dot(amb, vec3<f32>(0.333)) / max(frame.haze.w * 0.45, 1e-3), 0.1, 1.0);
         // a normal turned so far that the reflection goes into the surface
@@ -3361,15 +3369,16 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             }
             env_c = mix(sky_d * above, sky_avg, rk);
         }
-        if (cube) {
-            // below the horizon the game mirrors a grey floor in the sunlight
-            // (sky.rs floor, skyFloorAngleOffset 5)
-            env_c = mix(env_c, vec3<f32>(frame.atm2.x), clamp(-5.0 * rr.y, 0.0, 1.0));
-        } else if (s.metal > 0.01) {
-            // ⚠ Metal seen from above mirrors the ground, which is not in the
-            // sky: about what the sun and sky there make of a grey one (0.18)
+        // below the horizon the game mirrors a grey floor in the sunlight
+        // (sky.rs floor and floor_share, skyFloorAngleOffset 5)
+        let game_floor = select(0.0, frame.atm2.z, cube);
+        env_c = mix(env_c, vec3<f32>(frame.atm2.x), game_floor * clamp(-5.0 * rr.y, 0.0, 1.0));
+        if (s.metal > 0.01 && game_floor < 1.0) {
+            // ⚠ Without it: metal seen from above mirrors the ground, which is
+            // not in the sky, about what the sun and sky there make of a grey
+            // one (0.18)
             let ground = (sun_e * max(l.y, 0.0) * cloud / PI + amb_fallback(vec3<f32>(0.0, 1.0, 0.0))) * 0.18;
-            env_c = mix(env_c, ground, s.metal * smoothstep(0.1, -0.35, rr.y));
+            env_c = mix(env_c, ground, (1.0 - game_floor) * s.metal * smoothstep(0.1, -0.35, rr.y));
         }
         // the probe's reflection in place of the sky's (which sky_occ dims)
         env_c = mix(env_c * sky_occ, bx.spec, bx.w);
