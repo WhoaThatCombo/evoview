@@ -142,7 +142,10 @@ fn uniform(eye: Vec3, sun: Vec3, angle: f32, air: &Air, w: &Preset, lift: f32, w
     let sky = crate::skyamb::deck_ambient(sun, air);
     // (the pass turns the map's densities down to a tenth)
     let cirrus = l.cirrus.map(|c| c * 0.1 * crate::envc::f32_or("EVOVIEW_CIRRUS", 1.0));
-    let c = eye + sun * ((SHADOW_ALT - eye.y) / sun.y.max(0.05));
+    // (the exe's tenth, 0x1421f3c10: with the sun under 6 degrees the map lies
+    // short of where the ground looks, and nothing is shaded)
+    let low = sun.y.max(0.1);
+    let c = eye + sun * ((SHADOW_ALT - eye.y) / low);
     // (whole texels, or the shadow's edges would crawl)
     let snap = |v: f32| (v / (SHADOW_SPAN / SHADOW as f32)).round() * (SHADOW_SPAN / SHADOW as f32);
     Uniform {
@@ -158,7 +161,7 @@ fn uniform(eye: Vec3, sun: Vec3, angle: f32, air: &Air, w: &Preset, lift: f32, w
         shell: [17000.0 + lift, 750.0, 0.0, 0.0],
         wind: [wind.x, wind.y, wind.z, if has_cirrus { 1.0 } else { 0.0 }],
         sky: [sky.x, sky.y, sky.z, 0.0],
-        shadow: [snap(c.x), snap(c.z), SHADOW_SPAN, 1.0 / sun.y.max(0.05)],
+        shadow: [snap(c.x), snap(c.z), SHADOW_SPAN, 1.0 / low],
         tile: [0.0, 0.0, 1.0, MAP as f32],
         lux: std::array::from_fn(|i| {
             let v = crate::skyamb::light_at(sun, (i as f32 * 2000.0).max(290.0), air);

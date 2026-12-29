@@ -156,18 +156,46 @@ pub fn cascades() -> bool {
     crate::envc::var_os("EVOVIEW_NO_CASCADE").is_none()
 }
 
-/// Orthographic world -> light clip matrix, centred on `at`.
-pub fn light_matrix(at: Vec3) -> glam::Mat4 {
-    light_matrix_span(at, SHADOW_SPAN)
+/// Orthographic world -> light clip matrix, centred on `at`; what stands more
+/// than `reach` towards the sun of it casts no shadow into this map.
+pub fn light_matrix(at: Vec3, reach: f32) -> glam::Mat4 {
+    light_matrix_reach(at, SHADOW_SPAN, reach)
 }
+
+/// How far towards the sun of the near map's middle `ahead` (from the eye) its
+/// casters stand. The game's first cascade is a cube, so what the eye has
+/// within 51 m gets no shadow from anything further than about 90 m from the
+/// middle of that: at Imola at seven in the evening the trees at the end of the
+/// straight stand before the sun, and the road still shines. (Csm[0] of two
+/// captures and of the frames beside the reference pictures: a half side of 77
+/// to 100 m by the view's width, 26 m ahead. In steps, or every turn of the head
+/// drew the map again.) From 51 m on the next map counts too: track.wgsl
+/// sun_shadow. With the sun over 20 degrees up nothing is that tall.
+pub fn near_reach(ahead: Vec3) -> f32 {
+    if crate::envc::var("EVOVIEW_SHADOW_REACH").map_or(false, |v| v == "far") {
+        return SHADOW_SPAN * 2.0;
+    }
+    near_reach_to(ahead, crate::sky::key_dir())
+}
+
+fn near_reach_to(ahead: Vec3, dir: Vec3) -> f32 {
+    if dir.y > LOW_SUN {
+        return SHADOW_SPAN * 2.0;
+    }
+    let out = ahead.normalize_or_zero().dot(dir) * 26.0 + 90.0;
+    ((out - ahead.dot(dir)) / 16.0).round() * 16.0
+}
+
+/// (track.wgsl sun_shadow has it too)
+const LOW_SUN: f32 = 0.35;
 
 /// The near cascade while driving (the scenery cache): snapped to a 32 m
 /// grid, so the cache is redrawn only when the cell changes (each redraw is
 /// ~3 ms of GPU; at 8 m, centred 120 m out along the view, every turn of
 /// the head swept it through cells and it redrew several times a second).
-pub fn light_matrix_cell(at: Vec3) -> glam::Mat4 {
+pub fn light_matrix_cell(at: Vec3, reach: f32) -> glam::Mat4 {
     let g = 32.0;
-    light_matrix(Vec3::new((at.x / g).round() * g, (at.y / g).round() * g, (at.z / g).round() * g))
+    light_matrix(Vec3::new((at.x / g).round() * g, (at.y / g).round() * g, (at.z / g).round() * g), reach)
 }
 
 /// The far cascade's matrix, centred on `at` snapped to SHADOW_FAR_SNAP.
@@ -231,6 +259,10 @@ pub fn view_focus(view_proj: glam::Mat4, eye: Vec3) -> Vec3 {
 }
 
 pub fn light_matrix_span(at: Vec3, span: f32) -> glam::Mat4 {
+    light_matrix_reach(at, span, span.max(SHADOW_SPAN * 2.0))
+}
+
+fn light_matrix_reach(at: Vec3, span: f32, reach: f32) -> glam::Mat4 {
     // the time of day's key light (sky.rs); SUN until one is chosen
     let dir = crate::sky::key_dir();
     let half = span * 0.5;
@@ -246,7 +278,7 @@ pub fn light_matrix_span(at: Vec3, span: f32) -> glam::Mat4 {
     let l = rot.transform_point3(at);
     let l = Vec3::new((l.x / texel).round() * texel, (l.y / texel).round() * texel, l.z);
     let at = rot.inverse().transform_point3(l);
-    let eye = at + dir * depth * 0.5;
+    let eye = at + dir * reach;
     let view = glam::Mat4::look_at_rh(eye, at, up);
     let proj = glam::Mat4::orthographic_rh(-half, half, -half, half, 0.1, depth * 1.5);
     proj * view
@@ -493,7 +525,7 @@ pub fn uniforms_lit(
             } else if env_lod >= 0.0 { 1.0 } else { 0.0 },
             env_lod.max(0.0),
         ],
-        light_vp: light_matrix(centre).to_cols_array_2d(),
+        light_vp: light_matrix(centre, SHADOW_SPAN * 2.0).to_cols_array_2d(),
         shadow: [0.0, 0.0, SHADOW_SPAN / SHADOW_DIM as f32, SHADOW_SPAN * 0.5],
         grade: grade_uniform(outdoor),
         fx: crate::lights::fx_block(None, &crate::fxstate::FxState::default(), outdoor),
@@ -557,7 +589,7 @@ pub fn uniforms_shadowed(
     focus: Vec3,
 ) -> Uniforms {
     let mut u = uniforms_lit(view_proj, e, lo, hi, outdoor, lit);
-    u.light_vp = light_matrix(focus).to_cols_array_2d();
+    u.light_vp = light_matrix(focus, if outdoor { near_reach(focus - e) } else { SHADOW_SPAN * 2.0 }).to_cols_array_2d();
     u.shadow[0] = 1.0;
     // Slope-scaled bias is applied in the shader; this is the constant floor.
     // ⚠ In light-depth units of a ~2400 m deep box: 0.0015 was 3.6 m, so
@@ -6331,6 +6363,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             focus = eye + (focus - eye) * 0.5;
                         }
                         let focus_mid = if opts.start_fly { view_focus_mid(view_proj, eye) } else { cam.target };
+                        let reach = if opts.start_fly { near_reach(focus - eye) } else { SHADOW_SPAN * 2.0 };
                         let mut cam_u = if hero_on {
                             uniforms_car_shadowed(
                                 uniforms_lit(vp_draw, eye, lo, hi, opts.start_fly, lit), lo, hi)
@@ -6343,7 +6376,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // ⚠ the cached cascade is DRAWN on the cell's matrix: sampled
                         // through the unsnapped one every shadow sat up to 4 m off
                         if shadows_on && !hero_on && cached {
-                            cam_u.light_vp = light_matrix_cell(focus).to_cols_array_2d();
+                            cam_u.light_vp = light_matrix_cell(focus, reach).to_cols_array_2d();
                         }
                         if shadows_on && !hero_on {
                             cam_u = uniforms_shadowed_mid(cam_u, focus_mid);
@@ -6592,9 +6625,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             car_light_matrix(lo, hi).0
                         } else if cached {
                             // the cache is redrawn when this cell changes
-                            light_matrix_cell(focus)
+                            light_matrix_cell(focus, reach)
                         } else {
-                            light_matrix(focus)
+                            light_matrix(focus, reach)
                         };
                         // the moving cars' rows go up now that the near cascade's
                         // box is known: the cars inside it first (carcull.rs)
@@ -8729,6 +8762,27 @@ fn pause_cmd(cmd: crate::pause::Cmd, pause: &mut crate::pause::Pause, opts: &mut
         Cmd::Quit => return true,
     }
     false
+}
+
+#[cfg(test)]
+mod shadow_tests {
+    use super::*;
+
+    /// Under a low sun the near shadow map has what stands within some 90 m of
+    /// the first 51 m of the view, whichever way that looks.
+    #[test]
+    fn a_low_sun_shines_past_far_trees() {
+        let low = Vec3::new(0.95, 0.04, 0.3).normalize();
+        for (ahead, want) in [(low, 116.0), (-low, 64.0), (low.cross(Vec3::Y).normalize(), 90.0)] {
+            let from_eye = near_reach_to(ahead * 60.0, low) + ahead.dot(low) * 60.0;
+            assert!((from_eye - want).abs() <= 8.0, "{from_eye} for {want}");
+        }
+        assert_eq!(near_reach_to(low * 60.0, Vec3::new(0.0, 0.8, 0.6)), 800.0);
+        // and a caster beyond it is not in the map
+        let m = light_matrix_reach(Vec3::ZERO, SHADOW_SPAN, 100.0);
+        let sun = crate::sky::key_dir();
+        assert!(m.project_point3(sun * 90.0).z > 0.0 && m.project_point3(sun * 110.0).z < 0.0);
+    }
 }
 
 #[cfg(test)]

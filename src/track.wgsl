@@ -1308,7 +1308,15 @@ fn sun_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
     }
     let hero = min(hero_shadow(world, nl, ndl), hill);
     let near = shadow_layer(world, nl, ndl, frame.light_vp, frame.shadow, 0, 0.7);
-    if (near.y <= 0.0) {
+    // under a low sun the near map has only what stands close (render.rs
+    // near_reach): from 51 m on, where the game goes to its next map, the
+    // others' shadows as well
+    var past = 0.0;
+    if (frame.sun.y < 0.35) {
+        let m = frame.view_proj;
+        past = smoothstep(36.0, 51.4, dot(vec4<f32>(m[0].w, m[1].w, m[2].w, m[3].w), vec4<f32>(world, 1.0)));
+    }
+    if (near.y <= 0.0 && past <= 0.0) {
         return min(near.x, hero);
     }
     var far = 1.0;
@@ -1324,7 +1332,7 @@ fn sun_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
     } else if (far_t > 0.0) {
         far = mix(far, 1.0, far_t);
     }
-    return min(mix(near.x, far, near.y), hero);
+    return min(mix(min(near.x, mix(1.0, far, past)), far, near.y), hero);
 }
 
 // ------------------------------------------------------------ ambient ----
