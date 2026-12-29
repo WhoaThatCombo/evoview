@@ -5280,7 +5280,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         // renderer, which draws the ones within its fade distance.
         // (⚠ up to 4000 vertices it was: Brands Hatch's 163 000 dallis grasses
         // have 6400 in their first LOD, stood unthinned and turned its banks
-        // into a hedge of brown stalks)
+        // into a hedge of brown stalks. Finer ones still, the free roam map's
+        // million tundra grasses of 12 400, are props: the culler takes them one
+        // by one, which costs less than their triangles beside the view)
         let grass = grass || others.kind == 2;
         if grass && span < 6.0 && verts <= 10_000 && set.len() > 2000
             && crate::envc::var("EVOVIEW_NO_CARPET").is_err()
@@ -5323,10 +5325,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             }
             continue;
         }
-        // the few of a kind are drawn as any prop, but the setting that thins
-        // the grass thins them as well (as it is while the track loads)
+        // the grass that is drawn as any prop is thinned as the carpet: by the
+        // setting (as it is while the track loads) and by each level's share
         let kept = if others.kind == 2 { crate::track::grass_density() } else { 1.0 };
-        let set: Vec<&SceneInst> = set.iter().enumerate().filter(|(k, _)| crate::track::tuft_hash(*k as u32) < kept).map(|s| s.1).collect();
+        let (rank, set): (Vec<f32>, Vec<&SceneInst>) = set.iter().enumerate().map(|(k, s)| (crate::track::tuft_hash(k as u32), s)).filter(|s| s.0 < kept).unzip();
         // Past the budget a set still gets its floor, never nothing.
         let remain = if inst_copies < max_inst_total {
             max_inst_total - inst_copies
@@ -5446,9 +5448,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 for k in 0..levels.len() {
                     let next = levels.get(k + 1).map_or((f32::INFINITY, 0.0), |x| (x.0, x.1.dlt));
                     let (near, l) = &levels[k];
+                    // (not where levels lend each other their shadows: those go
+                    // by the copies' places in the list)
+                    let thin = others.kind == 2 && l.density < kept && !force_shadow && xforms.len() == rank.len();
+                    let own: Vec<_> = xforms.iter().zip(&rank).filter(|x| thin && *x.1 < l.density).map(|x| *x.0).collect();
+                    let own = if own.is_empty() { xforms.clone() } else { own };
                     let mut e = instanced_entry(
                         &mut blob, format!("{}#lod{}", base_of(path), k + 1), l,
-                        xforms.clone(), Some([*near, next.0]));
+                        own, Some([*near, next.0]));
                     e.lod_fade = [l.dlt, next.1, out, dlo];
                     meshes.push(e);
                     if skinned(l) {

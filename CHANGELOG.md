@@ -23,7 +23,9 @@
 - Grass keeps as many tufts far away as in the game: the lower of the setting's
   share and the level's own, not their product, so verges are as green. Tall
   grasses with fine models are thinned like the rest: brown stalks hedged the
-  banks at Brands Hatch.
+  banks at Brands Hatch. Those of the free roam map stand all over it (a cap
+  left out the last quarter of its million), and like the other grass they do
+  not keep their fine models further out in a narrow view.
 - The shadow maps hold what sways in the wind or moves by a clip at rest, and it
   asks them where it stands at rest, in place of a flag's width nearer to the
   sun. Flags look as they did; people and trees have no old shadow of

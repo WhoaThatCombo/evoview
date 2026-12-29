@@ -1129,7 +1129,9 @@ impl Culler {
                 let (a, b) = (a * s, b * s);
                 (Some([a * a, if b.is_finite() { b * b } else { f32::INFINITY }]), Band::new([a, b], [f[0] * wide, f[1] * wide, f[2] * out, f[3]]))
             };
-            (e.lod, e.band) = at(s, s, 1.0);
+            // (grass changes its levels as the carpet does: track.rs)
+            let grass = e.others.as_ref().is_some_and(|o| o.kind == 2);
+            (e.lod, e.band) = at(if grass { crate::track::carpet_lod_scale(s) } else { s }, s, 1.0);
             if e.species.is_some() {
                 let k = plant_env("EVOVIEW_PLANT_LOD", PLANT_LOD);
                 (e.plant_lod, e.plant_band) = at(s * k, s, k);

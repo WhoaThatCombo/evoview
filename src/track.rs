@@ -3304,7 +3304,8 @@ fn carpet_prepass() -> bool {
     *ON.get_or_init(|| crate::envc::var("EVOVIEW_CARPET_PREPASS").map_or(true, |v| v != "0"))
 }
 
-/// The scale of the carpet's LOD switches past the first, for
+/// The scale of the carpet's LOD switches past the first (and of all those of
+/// grass drawn as props: cull.rs), for
 /// lodDistanceScale `s`: the LOD preset's, without the field-of-view term
 /// (those switches as the game makes them at a vertical fov of 80 deg or
 /// more). The first switch (the full tuft to LOD1, where the density first
@@ -3314,7 +3315,7 @@ fn carpet_prepass() -> bool {
 /// ~1 ms at 3440x1440 standing on Imola's verge, for a mid-distance verge
 /// that looks the same. EVOVIEW_GRASS_LOD=game: the full scale; =<k>: k x
 /// the preset.
-fn carpet_lod_scale(s: f32) -> f32 {
+pub(crate) fn carpet_lod_scale(s: f32) -> f32 {
     static K: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     let k = *K.get_or_init(|| match crate::envc::var("EVOVIEW_GRASS_LOD").ok().as_deref() {
         Some("game") => None,
@@ -6185,6 +6186,8 @@ mod tests {
         assert_eq!(["low", "", "high", "ultra", "1.25", "3"].map(preset_density), [0.15, 0.35, 0.75, 1.0, 0.75, 1.0]);
         // (Brands Hatch's verges on Medium: the setting's share to 60 m)
         assert_eq!([1.0, 0.8, 0.4, 0.3].map(|l| level_density(l, 0.35)), [0.35, 0.35, 0.35, 0.3]);
+        // (a narrow view keeps props' levels further out, not the grass's)
+        assert_eq!([1.0, 1.6, 0.5].map(carpet_lod_scale), [1.0, 1.0, 0.5]);
     }
 
     #[test]

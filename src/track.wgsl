@@ -336,8 +336,9 @@ struct VsOut {
     // free-roam traffic lamps (traffic_lamp): x FrontLights, y BackLights,
     // z indicator sides lit (1 B > 0.5, 2 the others), w 1 = any lit.
     // w 2: what sways, xyz from where it is to where it stands at rest, as
-    // the shadow maps have it (`at_rest`)
-    @location(8) lamps: vec4<f32>,
+    // the shadow maps have it (`at_rest`). One for a whole triangle: a value
+    // more to interpolate, in every pixel of the track, was 0.1 ms
+    @location(8) @interpolate(flat) lamps: vec4<f32>,
     // the third and fourth UV set (far_uvs)
     @location(9) far: vec4<f32>,
 };
@@ -627,7 +628,7 @@ struct VsOutI {
     @location(6) inst: vec4<f32>,
     @location(7) @interpolate(flat) tint: vec4<f32>,
     // (VsOut's: never lit here, but it sways)
-    @location(8) lamps: vec4<f32>,
+    @location(8) @interpolate(flat) lamps: vec4<f32>,
     // the third and fourth UV set (far_uvs)
     @location(9) far: vec4<f32>,
 };
