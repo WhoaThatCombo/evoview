@@ -121,6 +121,9 @@ struct Frame {
     // cube; then the cube's middle, w 1 the roads do, 2 all the track (probe.rs
     // scenery_box)
     cube: array<vec4<f32>, 4>,
+    // the road's own rubber and water (dyntrack.rs): xy its corner, z tiles a
+    // metre (0 = this track has none), w how much of the rubber is there
+    ground: vec4<f32>,
 };
 
 // a local reflection probe (boxprobe.rs Gpu)
@@ -292,6 +295,8 @@ struct HillGrid {
 @group(0) @binding(26) var t_brdf: texture_2d<f32>;
 // the sky as surfaces mirror it, blurred level by level (skycube.rs)
 @group(0) @binding(27) var t_skyc: texture_cube<f32>;
+// the rubber on the road and where its water gathers (dyntrack.rs)
+@group(0) @binding(28) var t_ground: texture_2d<f32>;
 
 @group(1) @binding(0) var<uniform> mat: TrackMat;
 @group(1) @binding(1) var s_wrap: sampler;
@@ -2055,6 +2060,41 @@ fn cut_map(buv: vec2<f32>) -> f32 {
     return textureSampleBias(t_base, s_cloud, buv, frame.lod.x + mat.ao.w).a;
 }
 
+/// What lies on the road here (surface() of the two road shaders sets it): x
+/// rubber, y how much of the weather's water stands here (1.5 at the most).
+var<private> on_road: vec2<f32> = vec2<f32>(0.0, 1.0);
+
+/// The track's grid of rubber and water at `world` (dyntrack.rs).
+fn road_cell(world: vec3<f32>) -> vec2<f32> {
+    if (frame.ground.z <= 0.0) {
+        return vec2<f32>(0.0, 1.0);
+    }
+    let p = (world.xz - frame.ground.xy) * frame.ground.z;
+    let t = floor(p);
+    if (min(t.x, t.y) < 0.0 || max(t.x, t.y) > 255.0) {
+        return vec2<f32>(0.0);
+    }
+    let e = textureLoad(t_ground, vec2<i32>(t), 0).rg * 255.0;
+    let n = u32(e.x + e.y * 256.0 + 0.5);
+    if (n == 0u) {
+        // (as in the game: neither, where the file has no tile)
+        return vec2<f32>(0.0);
+    }
+    // 64 cells and a border of one, 62 tiles to a row, below the 256 rows of
+    // the list. The game counts from a cell's corner: its value is at the
+    // corner, not in the middle
+    let at = vec2<f32>(f32((n - 1u) % 62u), f32((n - 1u) / 62u)) * 66.0 + vec2<f32>(1.5, 257.5) + (p - t) * 64.0;
+    let g = textureSampleLevel(t_ground, s_cloud, at / vec2<f32>(textureDimensions(t_ground)), 0.0).rg;
+    return vec2<f32>(g.x * frame.ground.w, g.y * 1.5);
+}
+
+/// The water under a road's point, 0..1: the weather's, as this place holds
+/// it, less what cars and the slope took off it (dry_line), or more.
+fn road_water(world: vec3<f32>) -> f32 {
+    let dw = dry_line(world);
+    return clamp(min(frame.wet.x * on_road.y, 1.0) * (1.0 - max(dw, 0.0)) + 0.55 * max(-dw, 0.0), 0.0, 1.0);
+}
+
 /// DynamicTrack, the game's road shader (lift road/lift_036c4720): the
 /// base map is packed (x y normal, z albedo, w roughness), the detail map
 /// (a r a o) is sampled in world XZ at Detail_BiplanarScale + 0.01, the
@@ -2079,6 +2119,7 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
         s.n_abs = normalize(tangents(in, ng) * map_normal(bm.xy, mat.blue.z));
         return s;
     }
+    let rub = on_road.x;
     let wxz = in.world.xz * mat.green_uv.xy;
     let dm = textureSample(t_detail, s_wrap, wxz);
     // lift: the map alone unless Base_ModulateBaseColor (base_uv.z)
@@ -2095,16 +2136,20 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
         let vm = textureSample(t_red, s_wrap, vuv);
         let tint = select(vec3<f32>(1.0), mat.red.rgb, mat.red_uv.w > 0.5);
         // how much variation (the lift's v524/v532): all of it, or where the
-        // vertex colour marks it (Vertex_UseVertexVariation, channel R).
-        // (the lift's v532 also takes Rubbering_VariationRemoval x the
-        // rubber; no rubber state here, so none removed)
+        // vertex colour marks it (Vertex_UseVertexVariation, channel R), less
+        // where rubber covers it
         var amt = 1.0;
         if (mat.layer_rough.w > 0.5) {
             let ch = i32(mat.layer_rough.w + 0.5) - 1;
             let vc = select(select(select(in.color.r, in.color.g, ch == 1), in.color.b, ch == 2), in.color.a, ch == 3);
             amt = clamp((vc + mat.ao.z) * mat.ao.w, 0.0, 1.0);
         }
+        amt = clamp((1.0 - mat.vars[5].w * rub) * amt, 0.0, 1.0);
         c = mix(c, c * vm.r * tint, amt);
+        // the marks tyres leave: the map's third channel
+        if (rub > 0.0) {
+            c = mix(c, c * vm.b * mat.red.rgb, clamp(ramp_shape(rub, mat.vars[4].z) * mat.vars[4].w, 0.0, 1.0));
+        }
         // the lift's roughness term (v1640): x Variation.g, or by
         // max(Variation_Roughness x g, 0.045) when ModulateRoughness - only
         // where the map has a g (not BC4, which reads g = 0)
@@ -2115,9 +2160,10 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
     // dirt and wear over it all (the lift's v953..v974)
     // the detail map's AO; the vertices' with it only when it is modulated
     // (Detail_ModulateAmbientOcclusion: the lift's v1617)
+    let laid = clamp(ramp_shape(rub, mat.vars[6].x) * mat.vars[6].y, 0.0, 1.0);
     s.ao = dm.b;
     if (mat.vars[2].y > 0.5) {
-        s.ao = dm.b * mat.vars[2].x * select(mat.vars[2].x, vertex_ao(in, mat.vars[2].x), mat.vao.x > 0.5);
+        s.ao = dm.b * mat.vars[2].x * mix(select(mat.vars[2].x, vertex_ao(in, mat.vars[2].x), mat.vao.x > 0.5), mat.vars[7].x, laid);
     }
     var imp = vec4<f32>(0.5, 0.5, 1.0, 1.0);
     if (mat.vars[0].w > 0.5) {
@@ -2125,6 +2171,7 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
         c = c * imp.z * mat.vars[1].rgb;
         s.ao = s.ao * imp.w * mat.vars[1].w;
     }
+    c = mix(c, mat.vars[5].rgb, clamp(ramp_shape(rub, mat.vars[4].x) * mat.vars[4].y, 0.0, 1.0));
     s.albedo = c;
     s.base_col = c;
     s.wrap = mat.wrap.x;
@@ -2133,10 +2180,14 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
     s.n_ts = vec3<f32>(0.0, 0.0, 1.0);
     let tb = tangents(in, ng);
     var nw = normalize(tb * map_normal(bm.xy, mat.blue.z));
+    nw = normalize(mix(nw, ng, clamp(min(mat.vars[7].z, mat.vars[7].y * rub), 0.0, 1.0)));
     // the lift's v1537..v1640: Base_Roughness x map, the reflectance from it
     // (rough patches reflect more), then x detail x variation
-    let r0 = clamp(select(bm.w, mat.blue.x * bm.w, mat.vars[2].z > 0.5), 0.045, 1.0);
+    // (rubber: a roughness and reflectance of its own, under the detail's)
+    var r0 = clamp(select(bm.w, mat.blue.x * bm.w, mat.vars[2].z > 0.5), 0.045, 1.0);
     s.refl = select(clamp(mat.vars[3].z, 0.0, 1.0), mix(mat.vars[3].x, mat.vars[3].y, r0) * mat.vars[3].z, mat.vars[3].w > 0.5);
+    s.refl = mix(s.refl, mat.vars[6].w, laid);
+    r0 = mix(r0, mat.vars[6].z, laid);
     s.rough = clamp(r0 * select(dm.g, max(max(mat.blue.y, 0.045) * dm.g, 0.045), mat.vars[2].w > 0.5) * vg, 0.045, 1.0);
     if (mat.green_uv.w > 0.5) {
         let dn = textureSample(t_red_n, s_wrap, wxz).xyz * 2.0 - 1.0;
@@ -2155,6 +2206,9 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
 }
 
 fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
+    if (mat.base.w > 0.5 && mat.base.w < 2.5) {
+        on_road = road_cell(in.world);
+    }
     if (mat.splat.x > 8.5) {
         return road_surface(in, ng);
     }
@@ -2239,6 +2293,10 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             wts = clamp(in.color.rgb * 255.0 * mat.splat_const.w, vec3<f32>(0.0), vec3<f32>(1.0));
         } else {
             wts = mat.splat_const.rgb;
+        }
+        if (mat.base.w > 1.5 && mat.base.w < 2.5) {
+            // (DynamicTrackMultilayer: its Blue layer is the rubbered paint)
+            wts.z = clamp(wts.z + on_road.x, 0.0, 1.0);
         }
         // As the game's UberBiplanar does it (lift of shader 0x034e5ce0):
         // unless Splatmap_DisableRestrictBlendToTwoLayers, the weakest of
@@ -2976,15 +3034,21 @@ fn ramp_shape(x: f32, shape: f32) -> f32 {
     return x / ((1.0 / shape - 2.0) * (1.0 - x) + 1.0);
 }
 
-/// DynamicTrack's own wetness (lift 036c4720), from the track's water at
-/// this point (rain.rs dry_map; POOL_RANGE 0.55): the asphalt's colour
-/// toward its square by the porosity, its roughness down to the wet one,
-/// and where the water stands deeper than Water_WetnessRange a layer of it
-/// on top. Returns that layer's cover. (The game lays the water over the
-/// asphalt as a second lobe; here the one lobe turns into it.)
-fn road_wet(s: ptr<function, Surface>, world: vec3<f32>) -> f32 {
-    let dw = dry_line(world);
-    let w = clamp(frame.wet.x * (1.0 - max(dw, 0.0)) + 0.55 * max(-dw, 0.0), 0.0, 1.0);
+/// The water standing on a road, a layer over it: x its cover, y its
+/// reflectance, z its occlusion, w 1 = a layered road (03b088b0), which mirrors
+/// by the angle; DynamicTrack's water is a mirror from every side.
+var<private> film: vec4<f32> = vec4<f32>(0.0);
+/// how the rain's rings lean its surface (world x, z)
+var<private> film_lean: vec2<f32> = vec2<f32>(0.0);
+
+/// DynamicTrack's own wetness (lifts 036c4720, 03af24d0), from the water at
+/// this point: the asphalt's colour toward its square by the porosity, its
+/// roughness down to the wet one, and where the water stands deeper than
+/// Water_WetnessRange a layer of it on top (film). ⚠ The asphalt keeps its
+/// own bumps and roughness under that layer: turned into the water itself, a
+/// damp straight was a grey mirror.
+fn road_wet(s: ptr<function, Surface>, world: vec3<f32>) {
+    let w = road_water(world);
     let deep = clamp((w - mat.wind1.w) / (mat.wind2.x - mat.wind1.w), 0.0, 1.0);
     let puddle = clamp(ramp_shape(deep, mat.wind2.y) * mat.wind2.z, 0.0, 1.0);
     let a = (*s).albedo;
@@ -2992,11 +3056,27 @@ fn road_wet(s: ptr<function, Surface>, world: vec3<f32>) -> f32 {
     let r = (*s).rough;
     let wet_r = min(r, mat.wind0.y);
     let k = ramp_shape(clamp((w - mat.wind1.x) / (mat.wind1.y - mat.wind1.x), 0.0, 1.0), mat.wind1.z);
-    let damp = r + k * (wet_r - r + (mat.wind0.z - wet_r) * puddle);
-    (*s).rough = mix(damp, mat.wind0.w, puddle);
-    (*s).n_ts = mix((*s).n_ts, vec3<f32>(0.0, 0.0, 1.0), puddle);
-    (*s).n_abs = normalize(mix((*s).n_abs, vec3<f32>(0.0, 1.0, 0.0), puddle));
-    return puddle;
+    (*s).rough = r + k * (wet_r - r + (mat.wind0.z - wet_r) * puddle);
+    film = vec4<f32>(puddle, mat.wind2.w, mat.vars[7].w, 0.0);
+}
+
+/// What the water of `film` mirrors at `p` seen along `v`, and how much of it.
+fn film_light(p: vec3<f32>, v: vec3<f32>, ng: vec3<f32>, road: bool, near_on: bool) -> vec4<f32> {
+    let nw = normalize(ng + vec3<f32>(film_lean.x, 0.0, film_lean.y));
+    let nov = clamp(dot(nw, v), 1e-4, 1.0);
+    let r = max(mat.wind0.w, 0.045);
+    let d = reflect(-v, nw);
+    let near = car_cube(p, d, r, road, false);
+    var c = near.rgb;
+    if (near.w < 0.99) {
+        let up = max(abs(d.y), select(0.02, 0.07, road && near_on));
+        c = mix(sky_mirror(normalize(vec3<f32>(d.x, up, d.z)), r), near.rgb, near.w);
+    }
+    let ao = film.z;
+    let occ = clamp(pow(ao + nov, exp2(-16.0 * r * r - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    let f0 = 0.16 * film.y * film.y;
+    let f = select(1.0, env_brdf(vec3<f32>(f0), r, nov).x, film.w > 0.5);
+    return vec4<f32>(c, occ * f);
 }
 
 /// Raindrops landing on standing water: in each 22 cm cell a drop hits at a
@@ -3294,16 +3374,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     }
     // rain: darker, glossier, puddles on the flat (wet_amount)
     var wa = vec2<f32>(0.0);
-    var refl_wet = s.refl;
     if (mat.dmask.z < -1.5) {
         if (frame.wet.x > 0.0) {
-            let water = road_wet(&s, in.world);
-            refl_wet = mix(refl_wet, mat.wind2.w, water);
-            let near = 1.0 - smoothstep(12.0, 40.0, length(frame.eye.xyz - in.world));
-            if (frame.wet.y * water * near > 0.001) {
-                let rp = rain_ripples(in.world.xz, frame.wet.z);
-                s.n_world = s.n_world + vec3<f32>(rp.x, 0.0, rp.y) * 0.9 * frame.wet.y * water * near;
-            }
+            road_wet(&s, in.world);
         }
     } else if (mat.dmask.z < 0.0) {
         wa = wet_amount(in.world, ng, kind);
@@ -3313,12 +3386,27 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // at the material's minimum + 0.2, puddles only where it asks
         let pk = u32(mat.dmask.w + 0.5);
         let up = mix(1.0, ng.y, f32((pk >> 8u) & 255u) / 255.0);
-        let w = max(frame.wet.x * up, 0.0);
-        let pud = select(0.0, wet_amount(in.world, ng, 0.0).y, (pk & 65536u) != 0u);
+        var w = max(frame.wet.x * up, 0.0);
+        var pud = 0.0;
+        if (kind > 1.5 && kind < 2.5) {
+            // (a layered road, 03b088b0: the road's own water)
+            w = road_water(in.world);
+            pud = clamp(clamp((w - mat.wind2.x) / (1.0 - mat.wind2.x), 0.0, 1.0) * mat.wind2.y, 0.0, 1.0);
+            film = vec4<f32>(pud, mat.wind2.z, mat.wind1.x, 1.0);
+        } else if ((pk & 65536u) != 0u) {
+            pud = wet_amount(in.world, ng, 0.0).y;
+        }
         s.albedo = mix(s.albedo, s.albedo * s.albedo, clamp(w * 14.28571, 0.0, 1.0) * mat.dmask.z);
         let rmin = min(s.rough, min(f32(pk & 255u) / 255.0 + 0.2, 1.0));
         s.rough = mix(s.rough, mix(rmin, 0.1, pud), clamp((w - 0.2) * 1.25, 0.0, 1.0));
         s.n_ts = mix(s.n_ts, vec3<f32>(0.0, 0.0, 1.0), pud);
+    }
+    if (film.x * frame.wet.y > 0.001) {
+        // falling rain rings the water, close to the eye
+        let near = 1.0 - smoothstep(12.0, 40.0, length(frame.eye.xyz - in.world));
+        if (near > 0.0) {
+            film_lean = rain_ripples(in.world.xz, frame.wet.z).xy * 0.9 * frame.wet.y * near;
+        }
     }
     if (wa.x > 0.0) {
         s.albedo = s.albedo * mix(1.0, mix(0.85, 0.5, s.rough), wa.x);
@@ -3404,7 +3492,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let sun_e = frame.sun_color.rgb * frame.sun.w;
         let r = s.rough;
         // water on the surface: at least its F0 of 0.02
-        let refl = max(refl_wet, 0.354 * wa.x);
+        let refl = max(s.refl, 0.354 * wa.x);
         // metal: no diffuse of its own, its colour is its reflection's
         let full = s.albedo;
         let f0 = mix(vec3<f32>(0.16 * refl * refl), full, s.metal);
@@ -3517,6 +3605,14 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             bx = box_probe(in.world, n, reflect(-v, n), r);
             amb = mix(amb, bx.diffuse, bx.w);
         }
+        // what the water on the road keeps from what lies under it
+        var under = 1.0;
+        if (film.x > 0.0) {
+            let c = 1.0 - clamp(dot(ng, v), 1e-4, 1.0);
+            let f0w = 0.16 * film.y * film.y;
+            under = 1.0 - (f0w + (1.0 - f0w) * c * c * c * c * c) * film.x;
+            amb *= under;
+        }
         let fss = env_brdf(f0, r, nov);
         // Jimenez multi-bounce AO on the diffuse (AC1 content; the game has
         // it on its cars, its ground and scenery take the plain occlusion:
@@ -3621,11 +3717,17 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // too bright. The clouds' shadow is part of it: without it the cast
         // shadows showed on a damp road while the sun was behind one)
         let env_shadow = select(mix(0.9, 1.0, shadow), mix(0.75, 1.0, shadow * frame.amb_night.y), game_l);
-        color += env_c * fss * so * sky_occ * env_shadow * ks_ibl;
+        var mirrored = env_c * fss * so * sky_occ * env_shadow * ks_ibl;
+        var mirror_w = dot(fss, vec3<f32>(0.2126, 0.7152, 0.0722)) * so * ks_ibl;
+        if (film.x > 0.002 && cube && !side) {
+            let w = film_light(in.world, v, ng, road, near_on);
+            mirrored = mix(mirrored * sqrt(under), w.rgb * w.a * env_shadow * ks_ibl, film.x);
+            mirror_w = mix(mirror_w * sqrt(under), w.a * ks_ibl, film.x);
+        }
+        color += mirrored;
         // what SSR swaps out; a hit on screen is occluded by AO only (the sky
         // occlusion is what the hit replaces)
-        g_env = vec4<f32>(env_c * fss * so * sky_occ * env_shadow * ks_ibl,
-                          dot(fss, vec3<f32>(0.2126, 0.7152, 0.0722)) * so * ks_ibl);
+        g_env = vec4<f32>(mirrored, mirror_w);
         // night: the lamps' baked bounce (night irradiance x its curve) and
         // the lamps themselves
         // (the game look has the volumes' night light in its ambient already)

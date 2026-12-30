@@ -4858,6 +4858,13 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     }
 
     lap("track: scene files");
+    // the rubber on this layout's road and its water (dyntrack.rs), while the
+    // rest loads
+    let surface = {
+        let (mut vfs, layout) = (vfs.again(), chosen_layout.clone());
+        std::thread::Builder::new().name("track surface".into())
+            .spawn(move || crate::perf::time("track surface (thread)", || crate::dyntrack::load(&mut vfs, layout.as_deref()))).ok()
+    };
     if crate::edit::on() {
         // (the track editor moves and copies them: src/edit/scenery.rs)
         use crate::edit::scenery::{keep, sort_of, Placed, Sort, PARKED, SPARE};
@@ -5949,6 +5956,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     }
     car.world_uv_scale = world_uv_scale;
     env.brdf = brdf_lut(vfs);
+    env.surface = surface.and_then(|t| t.join().ok()).flatten().map(std::sync::Arc::new);
     env.planted = planted;
     car.track_env = Some(Box::new(env));
     // EVOVIEW_STRESS: the track tiled / copied (limit finding)

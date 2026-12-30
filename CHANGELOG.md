@@ -2,6 +2,22 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The road's own rubber and water, as in the game
+
+`src/dyntrack.rs` (new), `src/track.wgsl`, `src/track.rs`, `src/rain.rs`, `src/post.rs`.
+
+- The game ships a map of every track layout: for each 0.37 m of road the rubber
+  that lies there and how much of the weather's water it holds. evoview reads it
+  now. In the wet a road is dry on its crown and wet where water gathers, instead
+  of the same everywhere with invented puddles, and the tyres feel the same water.
+  On a dry road rubber darkens the racing line, wipes the asphalt's patches out
+  and gives it its own shine; the white lines and kerbs show their rubbered paint.
+- Standing water is a layer over the asphalt, which keeps its own grain below it.
+  Before, the asphalt itself turned into water: a damp straight was a grey mirror.
+- Tracks without such a map (the free roam map, mods) look as they did.
+- A camera that sees nothing but the driven car opens its exposure as the game's
+  does. Views into the cabin were four times too dark.
+
 ### Materials with a parent as in the game
 
 `src/load.rs`.

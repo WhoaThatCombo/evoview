@@ -569,6 +569,7 @@ impl Post {
         let dt = std::mem::take(&mut self.ae_dt);
         let mut sum = 0.0f32;
         let mut n = 0u32;
+        let mut skipped = 0u32;
         let mut samples: Vec<f32> = Vec::with_capacity((LUM_W * LUM_H) as usize);
         {
             let data = self.readback.slice(..).get_mapped_range();
@@ -577,6 +578,7 @@ impl Post {
                     let o = y * 256 + x * 2;
                     let v = f16_to_f32(u16::from_le_bytes([data[o], data[o + 1]]));
                     if v < -500.0 {
+                        skipped += 1;
                         continue; // the driven car (post.wgsl LUM_SKIP)
                     }
                     // the centre counts double (what the eye looks at)
@@ -595,7 +597,11 @@ impl Post {
         self.mapped.store(false, Ordering::Release);
         REQUESTED.store(false, Ordering::Release);
         self.pending.store(false, Ordering::Release);
-        if n == 0 {
+        // (nothing but the driven car in view: the game's average of no pixels
+        // is 0, its least one after the clamp, and the picture opens up,
+        // 051f5c10. ⚠ Left as it was, a view into the car was four times too
+        // dark)
+        if n == 0 && !(skipped > 0 && game_ae_on()) {
             return;
         }
         if game_ae_on() {
@@ -991,6 +997,8 @@ mod game_ae_tests {
         v.extend(std::iter::repeat(500.0).take(30));
         let a = game_ae_average(ae, &v);
         assert!((a.log2() - 0.3f32.log2()).abs() < bin * 2.0, "{a}");
+        // the driven car all over the picture: nothing to go by
+        assert_eq!(game_ae_average(ae, &[]), 0.0);
     }
 }
 
