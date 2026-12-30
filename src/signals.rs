@@ -130,12 +130,16 @@ pub fn is_signal_tag(tag: &[u8]) -> bool {
 
 /// The number the game gives each copy of a prop, modulo 24: its colour
 /// variant is that modulo 8 (Pigment_ColorVar0..7), the channel of its colour
-/// mask modulo 3. Read out of a frame's instance buffer (Imola, 60 sets,
-/// 98 % of 29 000 copies): every set starts at a multiple of 128 with a
-/// header and one entry per 64 copies, then the copies along a Hilbert curve
-/// over the box round them all. ⚠ Which multiple goes by the order the meshes
-/// came off the disk: taken as 0, so the mask's channel may be another.
-/// `at` the copies' matrices, `lo` / `hi` the mesh's own box.
+/// mask - which garment of a spectator has the colour - modulo 3. The client's
+/// own (0x141e9f910 and 0x141e9cda0 of 20260907, 0x1420dc460 of 20261209): the
+/// copies in the order of `curve` over the box round them all, equal ones as
+/// the file has them; 8192 of them and 128 groups to a buffer, which starts at
+/// a multiple of 128 of the frame's (seen in a capture) with a header and one
+/// entry per 64 copies. ⚠ Which multiple goes by the order the meshes came off
+/// the disk: taken as 0, so the mask's channel may be another.
+/// (All 39 123 copies of the 126 sets of Imola that were tried have the number
+/// of the captured frame.) `at` the copies' matrices, `lo` / `hi` the
+/// box the mesh's file states (load.rs read_box).
 pub fn numbers(at: &[[f32; 16]], lo: [f32; 3], hi: [f32; 3]) -> Vec<u8> {
     let (mut a, mut b) = ([f32::MAX; 2], [f32::MIN; 2]);
     for m in at {
@@ -150,34 +154,33 @@ pub fn numbers(at: &[[f32; 16]], lo: [f32; 3], hi: [f32; 3]) -> Vec<u8> {
             b[k] = b[k].max(mx);
         }
     }
-    let q = |v: f32, k: usize| ((v - a[k]) / (b[k] - a[k]).max(1e-6) * 65535.0).clamp(0.0, 65535.0) as u32;
-    let mut order: Vec<(u32, u32)> = at.iter().enumerate().map(|(i, m)| (hilbert(q(m[12], 0), q(m[14], 1)), i as u32)).collect();
-    order.sort_unstable();
-    let head = 1 + at.len().div_ceil(64);
+    let q = |v: f32, k: usize| (v - a[k]) / (b[k] - a[k]).max(1e-6);
+    let mut order: Vec<(f32, u32)> = at.iter().enumerate().map(|(i, m)| (curve(q(m[12], 0), q(m[14], 1), 16), i as u32)).collect();
+    order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut out = vec![0u8; at.len()];
-    for (r, (_, i)) in order.into_iter().enumerate() {
-        out[i as usize] = ((head + r) % 24) as u8;
+    for part in order.chunks(8192) {
+        let head = 1 + part.len().div_ceil(64);
+        for (r, (_, i)) in part.iter().enumerate() {
+            out[*i as usize] = ((head + r) % 24) as u8;
+        }
     }
     out
 }
 
-/// The place of (x, y), 16 bits each, along the Hilbert curve.
-fn hilbert(mut x: u32, mut y: u32) -> u32 {
-    let mut d = 0;
-    let mut s = 1u32 << 15;
-    while s > 0 {
-        let (rx, ry) = ((x & s != 0) as u32, (y & s != 0) as u32);
-        d += s * s * ((3 * rx) ^ ry);
-        if ry == 0 {
-            if rx == 1 {
-                x = 65535 - x;
-                y = 65535 - y;
-            }
-            std::mem::swap(&mut x, &mut y);
-        }
-        s >>= 1;
+/// The place of (x, y), 0..1 each, along a Hilbert curve of `n` steps, 0..1.
+/// ⚠ In single precision as the game adds it up: over a crowd that lines two
+/// kilometres of a track people half a metre apart come out the same.
+fn curve(x: f32, y: f32, n: u32) -> f32 {
+    if n == 0 {
+        return 0.0;
     }
-    d
+    let (x, y, at) = match (x < 0.5, y < 0.5) {
+        (true, true) => (y + y, x + x, 0.0),
+        (true, false) => (x + x, (y - 0.5) + (y - 0.5), 0.25),
+        (false, false) => ((x - 0.5) + (x - 0.5), (y - 0.5) + (y - 0.5), 0.5),
+        (false, true) => ((0.5 - y) + (0.5 - y), (1.0 - x) + (1.0 - x), 0.75),
+    };
+    curve(x, y, n - 1) * 0.25 + at
 }
 
 #[cfg(test)]
@@ -205,6 +208,20 @@ mod tests {
         // (the places are rounded to a centimetre here)
         let wrong = got.iter().zip(want).filter(|(g, w)| **g as usize != w % 24).count();
         assert!(wrong <= 4, "{wrong} of 50: {got:?}");
+    }
+
+    #[test]
+    fn copies_at_one_place_are_numbered_as_the_file_has_them() {
+        let at = |x: f32| crate::load::trs([x, 0.0, x], [0.0; 3], [1.0; 3]).to_cols_array();
+        let b = ([-0.3, 0.0, -0.3], [0.3, 1.8, 0.3]);
+        // (a header and one group: the first is number 2)
+        assert_eq!(numbers(&[at(9.0), at(1.0), at(5.0), at(5.0), at(7.0)], b.0, b.1), [6, 2, 3, 4, 5]);
+        // past 8192 copies the next buffer starts, with a header of its own
+        let row: Vec<[f32; 16]> = (0..8194).map(|i| at(i as f32)).collect();
+        let n = numbers(&row, b.0, b.1);
+        assert_eq!([n[0], n[8191], n[8192], n[8193]], [((1 + 128) % 24) as u8, ((1 + 128 + 8191) % 24) as u8, 2, 3]);
+        // what is less than a few parts in ten million of the box apart is one place
+        assert_eq!(curve(0.7, 0.3, 16), curve(0.7 + 1e-8, 0.3, 16));
     }
 
     #[test]

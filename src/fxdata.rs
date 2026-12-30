@@ -847,7 +847,8 @@ pub struct ActorFx {
 
 #[derive(Clone, Debug, Default)]
 pub struct MirrorDef {
-    /// 0 centre, 1 left, 2 right, 3 the rear-view camera screen
+    /// 0 centre, 1 left, 2 right, 3 the rear-view camera screen; 4 and 5 that
+    /// camera itself: the virtual mirror, the picture all mirrors share
     pub kind: u32,
     pub batch: String,
     pub bone: String,
@@ -970,9 +971,15 @@ fn read_car_actor(d: &[u8], a: usize, b: usize, out: &mut ActorFx) {
                     (5, _) => m.batch = s(d, x),
                     _ => {}
                 });
-                // (every car has this camera: it feeds the virtual mirror)
+                // (every car has this camera: it feeds the virtual mirror, and
+                // all the mirrors of the car but for EVOVIEW_MIRROR_OWN)
+                let bare = MirrorDef { batch: String::new(), ..m.clone() };
                 if crate::mirrors::virtual_on() {
-                    out.mirrors.push(MirrorDef { kind: 4, batch: String::new(), ..m.clone() });
+                    out.mirrors.push(MirrorDef { kind: 4, ..bare.clone() });
+                }
+                if !crate::mirrors::own() {
+                    // (below 1 degree the game takes 90: 0x141de3780 of 20260907)
+                    out.mirrors.push(MirrorDef { kind: 5, fov: if m.fov < 1.0 { 90.0 } else { m.fov }, ..bare });
                 }
                 if !m.batch.is_empty() {
                     out.mirrors.push(m);

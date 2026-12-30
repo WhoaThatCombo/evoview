@@ -34,6 +34,7 @@
 - Windscreens (VehicleWindshield) are read as the other car glass.
 - A converted or edited car whose file forgets a flag looks wrong here too now,
   as it does in the game.
+
 ### Light in dull weather and with a low sun, as in the game
 
 `src/track.wgsl`, `src/probe.rs`, `src/skycube.rs`, `src/skyamb.rs`, `src/render.rs`,
@@ -70,6 +71,38 @@
 - Under a low sun only what stands within about 90 m shades the ground near the
   car, as in the game: a sunset shines down the straight past the trees at its
   end. `EVOVIEW_SHADOW_REACH=far`: as before.
+
+### One picture in all mirrors, cars in them, and the crowd's clothes
+
+`src/mirrors.rs`, `src/carcull.rs`, `src/signals.rs`, `src/load.rs`,
+`src/track.rs`, `src/track.wgsl`, `src/shader.wgsl`.
+
+- All mirrors of a car show one picture, as in the game unless told otherwise
+  there: that of the camera at the car's back, each glass the part its uvs cut
+  out. It is drawn anew every other frame (`EVOVIEW_MIRROR_EVERY=1`: every
+  frame); each glass was, one in three.
+  `EVOVIEW_MIRROR_OWN=1` gives every mirror a view of its own again.
+- The other cars are in the mirrors, out to 200 m; only the track was.
+- Opponents have their shadow on the ground under them, in the mirrors too: its
+  rows went to the first meshes of the track, and the cars seemed to float in
+  dull weather (`src/replayscene.rs`).
+- The numbers that pick the clothes of spectators and the colours of props and
+  trees are worked out as the client does, in the same single precision, from
+  the box the mesh file states, and count copies that stand in one another
+  (Bathurst's crowd was dressed wrongly).
+- Grass keeps as many tufts far away as in the game: the lower of the setting's
+  share and the level's own, not their product, so verges are as green. Tall
+  grasses with fine models are thinned like the rest: brown stalks hedged the
+  banks at Brands Hatch. Those of the free roam map stand all over it (a cap
+  left out the last quarter of its million), and like the other grass they do
+  not keep their fine models further out in a narrow view.
+- The shadow maps hold what sways in the wind or moves by a clip at rest, and it
+  asks them where it stands at rest, in place of a flag's width nearer to the
+  sun. Flags look as they did; people and trees have no old shadow of
+  themselves on them either.
+- Bases laid on by the world lie from three sides or from above as their shader
+  has it, their bumps too: the stones in the wire cages at Brands Hatch looked
+  crumpled. In mirrors nothing reads its shade maps, as in the game.
 
 ### Trees, nets, flags and wires as in the game
 

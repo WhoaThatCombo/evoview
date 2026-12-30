@@ -607,6 +607,19 @@ pub fn read_mesh_out(d: &[u8]) -> (f32, f32) {
     (out, dlo)
 }
 
+/// The box a mesh file states (MeshData f6, f7), its upper corner times
+/// boundsMaxMultiplier (f18) as the game takes it; None: it states none.
+fn read_box(d: &[u8]) -> Option<[[f32; 3]; 2]> {
+    let (mut b, mut times) = ([[0.0f32; 3]; 2], 1.0);
+    fields(d, 0, d.len(), |f, v| match (f, v) {
+        (6 | 7, Val::Bytes(s, e)) => fields(d, s, e, |k, w| if let (1..=3, Val::F32(x)) = (k, w) { b[f as usize - 6][k as usize - 1] = x }),
+        (18, Val::F32(x)) if x > 0.0 => times = x,
+        _ => {}
+    });
+    b[1] = b[1].map(|x| x * times);
+    (b != [[0.0; 3]; 2]).then_some(b)
+}
+
 /// What the mesh says of the views beside the main one (cull.rs `Others`).
 fn read_others(d: &[u8]) -> crate::cull::Others {
     let mut o = crate::cull::Others::default();
@@ -3481,8 +3494,9 @@ struct SceneInst {
     pos: [f32; 3],
     euler: [f32; 3],
     scale: [f32; 3],
-    /// the instance set it is one of (signals.rs numbers them), 0 = none
-    set: u32,
+    /// the instance set it is one of (signals.rs numbers them; 0 = none), and
+    /// which of it
+    set: [u32; 2],
 }
 
 /// A number for an instance set of its own.
@@ -3616,6 +3630,7 @@ struct SetFile {
     out: (f32, f32),
     force_shadow: bool,
     others: crate::cull::Others,
+    bounds: Option<[[f32; 3]; 2]>,
 }
 
 /// A mesh file's first LOD, for the collision: where the drawn mesh's
@@ -3907,7 +3922,7 @@ fn build_collision(blob: &crate::asset::Blob, geo: &HashMap<String, Geo>, collid
 
 /// A scene node's transform as a matrix (inst_matrix's convention).
 pub fn trs(pos: [f32; 3], euler: [f32; 3], scale: [f32; 3]) -> glam::Mat4 {
-    glam::Mat4::from_cols_array(&inst_matrix(&SceneInst { path: "".into(), pos, euler, scale, set: 0 }))
+    glam::Mat4::from_cols_array(&inst_matrix(&SceneInst { path: "".into(), pos, euler, scale, set: [0; 2] }))
 }
 
 /// `m` back as (pos, euler, scale) for inst_matrix: column lengths are the
@@ -4413,7 +4428,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             pos: xf.0,
                             euler: xf.1,
                             scale: xf.2,
-                            set: 0,
+                            set: [0; 2],
                         }, surface, physics_only));
                     }
                     if physics_only {
@@ -4426,7 +4441,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             pos: xf.0,
                             euler: xf.1,
                             scale: xf.2,
-                            set: 0,
+                            set: [0; 2],
                         });
                     }
                 }
@@ -4486,7 +4501,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                                     pos: f3_at(&d[ps..pe], i),
                                     euler: rot_b.filter(|r| r.1 > r.0).map(|r| f3_at(&d[r.0..r.1], i)).unwrap_or([0.0; 3]),
                                     scale: if sc == [0.0; 3] { [1.0; 3] } else { sc },
-                                    set: 0,
+                                    set: [0; 2],
                                 }, node), physics_only));
                             }
                         }
@@ -4524,7 +4539,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                             } else {
                                 [1.0; 3]
                             },
-                            set,
+                            set: [set, i as u32],
                         };
                         if inst.scale[0] == 0.0 && inst.scale[1] == 0.0 && inst.scale[2] == 0.0 {
                             inst.scale = [1.0; 3];
@@ -4560,7 +4575,7 @@ fn parse_scene_graph(d: &[u8], parent: glam::Mat4) -> SceneGraph {
                         if pit {
                             g.pit_exit.push(path.to_lowercase());
                         }
-                        g.instances.push(SceneInst { path: path.into(), pos: xf.0, euler: xf.1, scale: xf.2, set: next_set() });
+                        g.instances.push(SceneInst { path: path.into(), pos: xf.0, euler: xf.1, scale: xf.2, set: [next_set(), 0] });
                     }
                 }
                 121 => {
@@ -4858,7 +4873,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             }
         }
         for n in names {
-            insts.extend((0..SPARE).map(|k| SceneInst { path: n.clone(), pos: [0.0, PARKED - k as f32, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: 0 }));
+            insts.extend((0..SPARE).map(|k| SceneInst { path: n.clone(), pos: [0.0, PARKED - k as f32, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: [0; 2] }));
         }
     }
     let mut world_uv_scale = 0.0f32;
@@ -4900,7 +4915,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                         }
                         for s in &p.species {
                             let path = placed.get(&s.path).unwrap_or(&s.path).clone();
-                            insts.push(SceneInst { path: path.into(), pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: 0 });
+                            insts.push(SceneInst { path: path.into(), pos: [0.0, -5000.0, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: [0; 2] });
                         }
                         t.plan = (t.drawn.is_some() && !p.species.is_empty()).then(|| std::sync::Arc::new(p));
                     }
@@ -5110,9 +5125,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     // grandstands_a + grandstands_b (and similar pairs) list the same
     // bleachers twice. Two copies at one pivot look like a twisted stand.
     // (each set by itself: side by side)
-    let mut sets: Vec<(String, Vec<SceneInst>)> = by_path.into_iter().collect();
+    // (what is left out is kept beside: the game has it, and counts it)
+    let mut sets: Vec<(String, Vec<SceneInst>, Vec<SceneInst>)> = by_path.into_iter().map(|(p, s)| (p, s, Vec::new())).collect();
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(1, 4);
-    crate::simpool::Pool::new(threads).for_each_mut(&mut sets, |_, (_, set)| {
+    crate::simpool::Pool::new(threads).for_each_mut(&mut sets, |_, (_, set, twice)| {
         if set.len() < 2 {
             return;
         }
@@ -5128,7 +5144,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                     && (p.pos[1] - inst.pos[1]).abs() < 0.15
                     && (p.pos[2] - inst.pos[2]).abs() < 0.15
             });
-            if !dup {
+            if dup {
+                twice.push(inst);
+            } else {
                 kept.push(inst);
             }
         }
@@ -5182,9 +5200,9 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut carpet: Vec<Vec<MeshEntry>> = Vec::new();
     // the terrain's species: from which mesh on each set's are
     let mut set_at: Vec<usize> = Vec::with_capacity(sets.len());
-    let set_keys: Vec<Option<String>> = sets.iter().map(|(p, _)| vfs.find(p, None).filter(|_| !skip_track_mesh(&base_of(p), p))).collect();
+    let set_keys: Vec<Option<String>> = sets.iter().map(|(p, ..)| vfs.find(p, None).filter(|_| !skip_track_mesh(&base_of(p), p))).collect();
     let mut ready: std::collections::VecDeque<(usize, SetFile)> = Default::default();
-    for (si, (path, set)) in sets.iter().enumerate() {
+    for (si, (path, set, twice)) in sets.iter().enumerate() {
         set_at.push(meshes.len());
         if skip_track_mesh(&base_of(path), path) {
             inst_bad += 1;
@@ -5211,14 +5229,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             let some: Vec<usize> = (si..sets.len()).filter(|&i| set_keys[i].is_some())
                 .take_while(|&i| { let go = sum == 0 || sum < 256 << 20; sum += vfs.size_of(set_keys[i].as_deref().unwrap_or("")); go }).collect();
             let keys: Vec<String> = some.iter().filter_map(|&i| set_keys[i].clone()).collect();
-            ready = some.into_iter().zip(vfs.read_par(&keys, |b| SetFile { lods: read_mesh_lods(b), out: read_mesh_out(b), force_shadow: read_force_shadow_lod(b), others: read_others(b) })).collect();
+            ready = some.into_iter().zip(vfs.read_par(&keys, |b| SetFile { lods: read_mesh_lods(b), out: read_mesh_out(b), force_shadow: read_force_shadow_lod(b), others: read_others(b), bounds: read_box(b) })).collect();
         }
-        let SetFile { mut lods, out: mesh_out, force_shadow, others } = match ready.pop_front() {
+        let SetFile { mut lods, out: mesh_out, force_shadow, others, bounds: stated } = match ready.pop_front() {
             Some((i, f)) if i == si => f,
             other => {
                 ready.extend(other);
                 let b = vfs.read(&key);
-                SetFile { lods: read_mesh_lods(&b), out: read_mesh_out(&b), force_shadow: read_force_shadow_lod(&b), others: read_others(&b) }
+                SetFile { lods: read_mesh_lods(&b), out: read_mesh_out(&b), force_shadow: read_force_shadow_lod(&b), others: read_others(&b), bounds: read_box(&b) }
             }
         };
         for l in lods.iter_mut() {
@@ -5300,7 +5318,13 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         // 1-in-150 sample (all the budget allowed) spread them so far apart
         // they read as specks. Keep EVERY instance aside for the track
         // renderer, which draws the ones within its fade distance.
-        if grass && span < 6.0 && verts <= 4000 && set.len() > 2000
+        // (⚠ up to 4000 vertices it was: Brands Hatch's 163 000 dallis grasses
+        // have 6400 in their first LOD, stood unthinned and turned its banks
+        // into a hedge of brown stalks. Finer ones still, the free roam map's
+        // million tundra grasses of 12 400, are props: the culler takes them one
+        // by one, which costs less than their triangles beside the view)
+        let grass = grass || others.kind == 2;
+        if grass && span < 6.0 && verts <= 10_000 && set.len() > 2000
             && crate::envc::var("EVOVIEW_NO_CARPET").is_err()
         {
             let xforms: Vec<[f32; 16]> = set.iter().map(inst_matrix).collect();
@@ -5341,6 +5365,10 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
             }
             continue;
         }
+        // the grass that is drawn as any prop is thinned as the carpet: by the
+        // setting (as it is while the track loads) and by each level's share
+        let kept = if others.kind == 2 { crate::track::grass_density() } else { 1.0 };
+        let (rank, set): (Vec<f32>, Vec<&SceneInst>) = set.iter().enumerate().map(|(k, s)| (crate::track::tuft_hash(k as u32), s)).filter(|s| s.0 < kept).unzip();
         // Past the budget a set still gets its floor, never nothing.
         let remain = if inst_copies < max_inst_total {
             max_inst_total - inst_copies
@@ -5361,26 +5389,24 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         }
         let xforms: Vec<[f32; 16]> = {
             let step = (set.len() / take).max(1);
-            let mut m: Vec<[f32; 16]> = set.iter().step_by(step).take(take).map(inst_matrix).collect();
+            let mut m: Vec<[f32; 16]> = set.iter().step_by(step).take(take).map(|i| inst_matrix(i)).collect();
             // the game's number of each copy (signals.rs), 1 up, in the
             // matrix's idle [1].w: track.wgsl picks the colour variant by it
-            let ps: &[f32] = bytemuck::cast_slice(&src.positions);
-            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-            for v in ps.chunks_exact(3) {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(v[k]);
-                    hi[k] = hi[k].max(v[k]);
-                }
-            }
-            let of: Vec<u32> = set.iter().step_by(step).take(take).map(|i| i.set).collect();
-            let mut groups: Vec<u32> = of.clone();
-            groups.sort_unstable();
-            groups.dedup();
-            for g in groups {
-                let at: Vec<usize> = (0..m.len()).filter(|&i| of[i] == g).collect();
-                let copies: Vec<[f32; 16]> = at.iter().map(|&i| m[i]).collect();
-                for (i, n) in at.into_iter().zip(crate::signals::numbers(&copies, lo, hi)) {
-                    m[i][7] = n as f32 + 1.0;
+            let [lo, hi] = stated.unwrap_or_else(|| {
+                let ps: &[f32] = bytemuck::cast_slice(&src.positions);
+                ps.chunks_exact(3).fold([[f32::MAX; 3], [f32::MIN; 3]], |[a, b], v| [std::array::from_fn(|k| a[k].min(v[k])), std::array::from_fn(|k| b[k].max(v[k]))])
+            });
+            // (⚠ with the copies left out above as doubles: without Bathurst's
+            // few people who stand in one another the rest had other clothes)
+            let mut of: Vec<([u32; 2], [f32; 16], usize)> = set.iter().step_by(step).take(take).zip(&m).enumerate().map(|(i, (s, m))| (s.set, *m, i))
+                .chain(twice.iter().map(|s| (s.set, inst_matrix(s), usize::MAX))).collect();
+            of.sort_unstable_by_key(|o| o.0);
+            for g in of.chunk_by(|a, b| a.0[0] == b.0[0]) {
+                let copies: Vec<[f32; 16]> = g.iter().map(|o| o.1).collect();
+                for (o, n) in g.iter().zip(crate::signals::numbers(&copies, lo, hi)) {
+                    if let Some(m) = m.get_mut(o.2) {
+                        m[7] = n as f32 + 1.0;
+                    }
                 }
             }
             m
@@ -5462,9 +5488,14 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
                 for k in 0..levels.len() {
                     let next = levels.get(k + 1).map_or((f32::INFINITY, 0.0), |x| (x.0, x.1.dlt));
                     let (near, l) = &levels[k];
+                    // (not where levels lend each other their shadows: those go
+                    // by the copies' places in the list)
+                    let thin = others.kind == 2 && l.density < kept && !force_shadow && xforms.len() == rank.len();
+                    let own: Vec<_> = xforms.iter().zip(&rank).filter(|x| thin && *x.1 < l.density).map(|x| *x.0).collect();
+                    let own = if own.is_empty() { xforms.clone() } else { own };
                     let mut e = instanced_entry(
                         &mut blob, format!("{}#lod{}", base_of(path), k + 1), l,
-                        xforms.clone(), Some([*near, next.0]));
+                        own, Some([*near, next.0]));
                     e.lod_fade = [l.dlt, next.1, out, dlo];
                     meshes.push(e);
                     if skinned(l) {
@@ -5529,7 +5560,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     let mut planted: Vec<(usize, usize)> = Vec::new();
     if let Some(p) = terrain_splat.as_ref().and_then(|t| t.plan.as_ref()) {
         set_at.push(meshes.len());
-        for (i, (path, _)) in sets.iter().enumerate() {
+        for (i, (path, ..)) in sets.iter().enumerate() {
             let path = path.replace('\\', "/");
             if let Some(k) = p.species.iter().position(|s| s.path == path) {
                 planted.extend((set_at[i]..set_at[i + 1]).map(|m| (m, k)));
@@ -9605,6 +9636,19 @@ mod format_tests {
     }
 
     /// Enum 35 is two channels, not a colour: a flat normal reads back flat.
+    #[test]
+    fn a_box_grows_by_its_upper_corner() {
+        let f = |k: u8, x: f32| [vec![k << 3 | 5], x.to_le_bytes().to_vec()].concat();
+        let corner = |k: u8, v: Vec<u8>| [vec![k << 3 | 2, v.len() as u8], v].concat();
+        // (a coordinate of 0 is left out of the file)
+        let lo = corner(6, [f(1, -4.0), f(2, -0.5)].concat());
+        let hi = corner(7, [f(1, 4.0), f(2, 11.5)].concat());
+        let times = [vec![(18 << 3 | 5) as u8 | 0x80, 1], 10.0f32.to_le_bytes().to_vec()].concat();
+        assert_eq!(super::read_box(&[lo.clone(), hi.clone()].concat()), Some([[-4.0, -0.5, 0.0], [4.0, 11.5, 0.0]]));
+        assert_eq!(super::read_box(&[lo, hi, times].concat()), Some([[-4.0, -0.5, 0.0], [40.0, 115.0, 0.0]]));
+        assert_eq!(super::read_box(&[]), None);
+    }
+
     #[test]
     fn packed_normals_are_bc5() {
         assert_eq!(super::format_of(35).map(|f| f.0), Some("bc5"));

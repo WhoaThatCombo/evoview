@@ -2469,6 +2469,12 @@ fn shade(in: VsOut) -> vec4<f32> {
             }
             ao = ao * pd.ao;
         }
+        // In a mirror the game's cars have plainer shaders (03e93640 beside
+        // 03ea7340, 03e621c0 beside 03e77c70): no shade maps. (Nor maps of
+        // the coat, scuffs and dirt: under a pixel there, left as they are.)
+        if (camera.eye.w > 1.5) {
+            ao = 1.0;
+        }
         if (uber) {
             // ⚠ SPEC_uber §5: a layer changes roughness / metalness / clear
             // coat / reflectance ONLY when its override flag for that

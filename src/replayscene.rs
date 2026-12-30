@@ -17,7 +17,7 @@ use glam::{Mat4, Vec3};
 use std::path::Path;
 
 /// Where one car model landed in the merged scene.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Slot {
     pub model: String,
     /// Body meshes - everything that moves rigidly with the hull.
@@ -465,6 +465,18 @@ pub fn wheel_lift_one() -> bool {
 }
 
 impl Slot {
+    /// Its meshes went into a scene behind `n` others: every number of one.
+    /// (⚠ without the ground shadows', the track's first meshes stood under the
+    /// opponents instead of where they belong)
+    fn shift(&mut self, n: usize) {
+        let lists = self.wheels.iter_mut().chain(self.parts.iter_mut().map(|p| &mut p.1)).chain([&mut self.meshes]);
+        lists.flatten().chain(self.contact.iter_mut().map(|c| &mut c.0)).for_each(|i| *i += n);
+        for l in &mut self.lods {
+            l.0 += n;
+            l.2 += n;
+        }
+    }
+
     /// The tyre radius corner k's drawn wheel stands on: its own tyre
     /// mesh's (Slot::radii), else `phys` (the physics tyre's radius, when
     /// over 5 cm), else the largest mesh's. EVOVIEW_WHEEL_LIFT_ONE=1: the
@@ -1090,15 +1102,8 @@ impl Scene {
             shift_mesh(&mut m, off);
             meshes.push(m);
         }
-        let sh = |v: &mut Vec<usize>| v.iter_mut().for_each(|i| *i += ai_mesh_base);
         for mut s in ai_slots {
-            sh(&mut s.meshes);
-            s.parts.iter_mut().for_each(|p| sh(&mut p.1));
-            s.wheels.iter_mut().for_each(sh);
-            s.lods.iter_mut().for_each(|l| {
-                l.0 += ai_mesh_base;
-                l.2 += ai_mesh_base;
-            });
+            s.shift(ai_mesh_base);
             slots.push(s);
         }
         // the other cars' textures further down when the session would not
@@ -1518,4 +1523,23 @@ fn measure_slot(meshes: &mut [MeshEntry], range: std::ops::Range<usize>, src: &C
                   s.wheels.iter().filter(|w| !w.is_empty()).count());
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_slot_moves_whole() {
+        let mut s = super::Slot {
+            meshes: vec![0, 5],
+            wheels: [vec![1], vec![2], vec![3], vec![4]],
+            lods: vec![(0, 40.0, 6)],
+            parts: vec![(9, vec![5])],
+            contact: vec![(5, 0.02)],
+            ..Default::default()
+        };
+        s.shift(100);
+        assert_eq!((s.meshes, s.wheels), (vec![100, 105], [vec![101], vec![102], vec![103], vec![104]]));
+        // (a part's bone and a LOD's distance are no meshes)
+        assert_eq!((s.lods, s.parts, s.contact), (vec![(100, 40.0, 106)], vec![(9, vec![105])], vec![(105, 0.02)]));
+    }
 }

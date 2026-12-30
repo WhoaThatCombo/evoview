@@ -348,11 +348,19 @@ struct VsOut {
     // trees: this one's colour variant
     @location(7) @interpolate(flat) tint: vec4<f32>,
     // free-roam traffic lamps (traffic_lamp): x FrontLights, y BackLights,
-    // z indicator sides lit (1 B > 0.5, 2 the others), w 1 = any lit
+    // z indicator sides lit (1 B > 0.5, 2 the others), w 1 = any lit.
+    // w 2: what sways, xyz from where it is to where it stands at rest, as
+    // the shadow maps have it (`at_rest`). One for a whole triangle: a value
+    // more to interpolate, in every pixel of the track, was 0.1 ms
     @location(8) @interpolate(flat) lamps: vec4<f32>,
     // the third and fourth UV set (far_uvs)
     @location(9) far: vec4<f32>,
 };
+
+/// Where this point stands at rest, for the shadow maps.
+fn at_rest(in: VsOut) -> vec3<f32> {
+    return select(in.world, in.world + in.lamps.xyz, in.lamps.w > 1.5);
+}
 
 /// The third and fourth UV set: in a rigid mesh's bone indices (load.rs).
 fn far_uvs(in: VsIn) -> vec4<f32> {
@@ -453,8 +461,7 @@ fn facing_vertex(in: VsIn, face: f32) -> array<vec3<f32>, 3> {
         lp = lp * max(vec3<f32>(length(in.inst0.xyz), length(in.inst1.xyz), length(in.inst2.xyz)), vec3<f32>(0.0001));
     }
     var to = frame.eye.xyz - origin;
-    let m = frame.view_proj;
-    if (all(vec3<f32>(m[0].w, m[1].w, m[2].w) == vec3<f32>(0.0))) {
+    if (sun_view()) {
         to = view_ray(vec2<f32>(0.0));
     } else if (frame.debug.z < 1.5) {
         to = -view_ray(vec2<f32>(0.0));
@@ -486,6 +493,12 @@ fn copy_number(in: VsIn) -> u32 {
     return (h ^ (h >> 15u)) & 0xffffffu;
 }
 
+/// Whether this is a view along the sunlight: a shadow map's.
+fn sun_view() -> bool {
+    let m = frame.view_proj;
+    return all(vec3<f32>(m[0].w, m[1].w, m[2].w) == vec3<f32>(0.0));
+}
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     return vs_common(in);
@@ -498,6 +511,12 @@ fn vs_common(in: VsIn) -> VsOut {
     var nrm: vec3<f32>;
     var tan: vec3<f32>;
     var tw = in.tangent.w;
+    // What sways or moves by a clip stands at rest in the shadow maps, and
+    // asks them where it stands at rest: the game draws all its casters again
+    // every frame, ours are kept between frames, and what had moved on since
+    // lay in its own old shadow, in patches.
+    let still = sun_view();
+    var rest = vec3<f32>(0.0);
     // Camera-facing cards (MeshLodData f20 = 1 on every card tree: cf1,
     // cf2, bb_3 ...). Left in their authored orientation they read as two
     // crossed flat photos - "split images". EVOVIEW_TRACK_FACING = 0 off, 1
@@ -514,7 +533,7 @@ fn vs_common(in: VsIn) -> VsOut {
         var lt = in.tangent.xyz;
         // an animated prop: linear blend skinning with its instance's bone set
         let total = dot(in.bone_wgt, vec4<f32>(1.0));
-        if (in.facing.y > 0.5 && total > 0.0001) {
+        if (in.facing.y > 0.5 && total > 0.0001 && !still) {
             // facing.y = slot + 1, so slot = floor(facing.y - 0.5)
             let base = u32(in.facing.y - 0.5);
             let nb = arrayLength(&track_bones);
@@ -534,6 +553,7 @@ fn vs_common(in: VsIn) -> VsOut {
             lp = p / total;
             ln = n / total;
             lt = t / total;
+            rest = (world * vec4<f32>(in.position - lp, 0.0)).xyz;
         }
         pos = (world * vec4<f32>(lp, 1.0)).xyz;
         let m3 = mat3x3<f32>(world[0].xyz, world[1].xyz, world[2].xyz);
@@ -547,10 +567,15 @@ fn vs_common(in: VsIn) -> VsOut {
     // 4 constant only) x constant, stiffness, intensity, frequency, height
     // falloff over the mesh's own height (instance row 18/19). Globals the
     // weather would set (strength, gusts, direction wander) are fixed here.
-    if ((u32(mat.extra.w + 0.5) & 8u) != 0u) {
-        pos = pos + wind_offset(in, pos, frame.clouds3.x);
+    if ((u32(mat.extra.w + 0.5) & 8u) != 0u && !still) {
+        let sway = wind_offset(in, pos, frame.clouds3.x);
+        pos = pos + sway;
+        rest = rest - sway;
     }
     out.world = pos;
+    if ((in.facing.y > 0.5 || (u32(mat.extra.w + 0.5) & 8u) != 0u) && !still) {
+        out.lamps = vec4<f32>(rest, 2.0);
+    }
     out.normal = nrm;
     out.uv = in.uv;
     out.tangent = vec4<f32>(tan, tw);
@@ -564,9 +589,8 @@ fn vs_common(in: VsIn) -> VsOut {
     out.inst = vec4<f32>(length(in.inst3.xyz - frame.eye.xyz), in.inst0.w, hand, 0.0);
     if (mat.gi.w > 0.5) {
         out.inst.w = mesh_height(in);
-        // by the tree's number: the same in every LOD; w -1: a flag that moves
-        // by its clip
-        out.tint = vec4<f32>(mat.vars[copy_number(in) & 7u].rgb, select(0.0, -1.0, in.facing.y > 0.5));
+        // by the tree's number: the same in every LOD
+        out.tint = vec4<f32>(mat.vars[copy_number(in) & 7u].rgb, 0.0);
     }
     // a prop's colour: which of the eight, and which of its mask's channels
     if (mat.maps.z > 0.0) {
@@ -617,14 +641,15 @@ struct VsOutI {
     @location(5) uv1: vec2<f32>,
     @location(6) inst: vec4<f32>,
     @location(7) @interpolate(flat) tint: vec4<f32>,
-    // (VsOut's traffic lamps: the shading pass reads them; never lit here)
+    // (VsOut's: never lit here, but it sways)
     @location(8) @interpolate(flat) lamps: vec4<f32>,
     // the third and fourth UV set (far_uvs)
     @location(9) far: vec4<f32>,
 };
 
-/// vs_main's world position for an unskinned instance (the carpet's tufts)
-fn carpet_world(in: VsIn) -> vec3<f32> {
+/// vs_main's world position for an unskinned instance (the carpet's tufts),
+/// and from there to where it stands at rest
+fn carpet_world(in: VsIn) -> array<vec3<f32>, 2> {
     var pos: vec3<f32>;
     let face = select(0.0, in.facing.x, frame.debug.z > 0.5);
     if (face > 0.5) {
@@ -634,9 +659,10 @@ fn carpet_world(in: VsIn) -> vec3<f32> {
         pos = (world * vec4<f32>(in.position, 1.0)).xyz;
     }
     if ((u32(mat.extra.w + 0.5) & 8u) != 0u) {
-        pos = pos + wind_offset(in, pos, frame.clouds3.x);
+        let sway = wind_offset(in, pos, frame.clouds3.x);
+        return array<vec3<f32>, 2>(pos + sway, -sway);
     }
-    return pos;
+    return array<vec3<f32>, 2>(pos, vec3<f32>(0.0));
 }
 
 fn carpet_inst(in: VsIn) -> vec4<f32> {
@@ -647,7 +673,7 @@ fn carpet_inst(in: VsIn) -> vec4<f32> {
 @vertex
 fn vs_carpet_pre(in: VsIn) -> CarpetPre {
     var out: CarpetPre;
-    out.clip = frame.view_proj * vec4<f32>(carpet_world(in), 1.0);
+    out.clip = frame.view_proj * vec4<f32>(carpet_world(in)[0], 1.0);
     out.uv = in.uv;
     out.uv1 = in.uv1;
     out.inst = carpet_inst(in);
@@ -659,7 +685,9 @@ fn vs_carpet_pre(in: VsIn) -> CarpetPre {
 @vertex
 fn vs_carpet(in: VsIn) -> VsOutI {
     var out: VsOutI;
-    let pos = carpet_world(in);
+    let cw = carpet_world(in);
+    let pos = cw[0];
+    out.lamps = vec4<f32>(cw[1], 2.0);
     let face = select(0.0, in.facing.x, frame.debug.z > 0.5);
     if (face > 0.5) {
         let fv = facing_vertex(in, face);
@@ -1773,14 +1801,7 @@ fn layer_normal(tex: texture_2d<f32>, cfg: vec4<f32>, in: VsOut, n: vec3<f32>, k
     if (c.w > 0.5 && cfg.z <= 0.0) {
         q = textureSample(tex, s_wrap, uv_for(c.z, in) * c.xy);
     } else if (mat.layer_ns.w > 0.5 && cfg.z > 0.0) {
-        // (in the frame `lit` lays a normal out in)
-        let tp = in.tangent.xyz - n * dot(n, in.tangent.xyz);
-        if (dot(tp, tp) <= 1e-10) {
-            return vec3<f32>(0.0, 0.0, 1.0);
-        }
-        let t = normalize(tp);
-        let b = cross(t, n) * select(-1.0, 1.0, in.tangent.w >= 0.0) * BT_GAME;
-        return world_normal(tex, mat.layer_ns[k - 1], cfg, in.world, n) * mat3x3<f32>(t, b, n);
+        return world_n_ts(tex, mat.layer_ns[k - 1], cfg, in, n);
     } else {
         q = layer_sample(tex, cfg, in, n, k);
     }
@@ -2186,7 +2207,11 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             s.sss = clamp(s.sss, vec3<f32>(0.0), vec3<f32>(1.0));
         }
     }
-    if (mat.flags.x > 0.5) {
+    if (mat.flags.x > 0.5 && !LEAN && mat.base_tri.x > 0.0) {
+        // (⚠ by the mesh's own tangents the stones in the wire cages at Brands
+        // Hatch were lit from everywhere)
+        s.n_ts = world_n_ts(t_base_n, abs(mat.nscale.x), base_cfg(), in, ng);
+    } else if (mat.flags.x > 0.5) {
         s.n_ts = unpack_scaled(mat.nscale.x, base_sample(t_base_n, in, ng, select(buv, uv_for(mat.normal_uv[0].z, in) * mat.normal_uv[0].xy, mat.normal_uv[0].w > 0.5)));
     }
     if (mat.flags.y > 0.5) {
@@ -2488,9 +2513,26 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
 /// One of the base's maps: by its UVs, or laid on by the world.
 fn base_sample(tex: texture_2d<f32>, in: VsOut, ng: vec3<f32>, uv: vec2<f32>) -> vec4<f32> {
     if (!LEAN && mat.base_tri.x > 0.0) {
-        return triplanar3(tex, in.world, ng, mat.base_tri.xyz);
+        return world_sample(tex, base_cfg(), in.world, ng);
     }
     return flip_sample(tex, uv);
+}
+
+/// How `world_sample` lays the base: as the layers, by its shader. In a mirror
+/// from above alone, whichever it is (03dd6690): stripes down a wall there.
+fn base_cfg() -> vec4<f32> {
+    return vec4<f32>(mat.base_tri.x, mat.base_tri.z, select(200.0, 100.0, mat.base_tri.y <= 0.0 || side_view()), mat.base_tri.y);
+}
+
+/// The normal `world_normal` makes, in the frame `lit` lays a normal out in.
+fn world_n_ts(tex: texture_2d<f32>, k: f32, cfg: vec4<f32>, in: VsOut, n: vec3<f32>) -> vec3<f32> {
+    let tp = in.tangent.xyz - n * dot(n, in.tangent.xyz);
+    if (dot(tp, tp) <= 1e-10) {
+        return vec3<f32>(0.0, 0.0, 1.0);
+    }
+    let t = normalize(tp);
+    let b = cross(t, n) * select(-1.0, 1.0, in.tangent.w >= 0.0) * BT_GAME;
+    return world_normal(tex, k, cfg, in.world, n) * mat3x3<f32>(t, b, n);
 }
 
 /// A flipbook's map at this moment (lift 038eb360): two frames of the sheet,
@@ -3118,6 +3160,11 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         ng = -ng;
     }
     var s = surface(in, ng);
+    // (the shaders for mirrors and reflections read no shade maps: 03dd6690
+    // beside 03de93f0, 03d755c0 beside 03d87f90; the ambient's own is below)
+    if (side_view()) {
+        s.ao = 1.0;
+    }
     if (ac1_toned()) {
         // ac1: AC1's tones out of our tone curve (ac1/material.rs TONE; the
         // sss row carries it); base_col keeps the colour before it, for
@@ -3387,11 +3434,11 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - voh, 5.0);
         // the map's shadows, and the cumulus deck's on the ground
         let cloud = cloud_shadow_at(in.world);
-        // (⚠ the shadow maps hold a waving flag as it once stood: it hung in
-        // its own shadow, black where the game's lets the sun through. So it is
-        // asked for a flag's width nearer to the sun, past the flag itself)
-        let cast_s = sun_shadow(in.world + l * select(0.0, 1.5, mat.gi.w > 0.5 && in.tint.w < -0.5), ng);
-        var shadow = cast_s * cloud;
+        // where the point stands at rest: the shadow maps hold what waves so
+        // (⚠ and a flag a flag's width nearer to the sun, past the flag itself:
+        // it hung in its own shadow, black where the game's lets the sun through)
+        let rest = at_rest(in) + l * select(0.0, 1.5, mat.gi.w > 0.5 && in.tint.w < -0.5);
+        var shadow = sun_shadow(rest, ng) * cloud;
         // ShadowCameraFacing (card tree lines): less shade on what is seen
         // against the sun's side
         if (mat.scf.x > 0.0) {
@@ -3609,7 +3656,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             }
         }
         color += glow;
-        if (in.lamps.w > 0.5) {
+        if (in.lamps.w > 0.5 && in.lamps.w < 1.5) {
             color += traffic_lamp(in) * frame.debug.w;
         }
     }
