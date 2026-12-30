@@ -3534,7 +3534,13 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // (the old sky has no cube)
         let cube = game_l && frame.wx[1].y > 0.5;
         var env_c = sky_avg;
-        if (cube) {
+        var near = vec4<f32>(0.0);
+        if (game_l && !side) {
+            near = car_cube(in.world, rr, max(r_cube, re * f32(!road)), road || (wa.x > 0.0 && ng.y > 0.7), mat.room.w > 0.5);
+        }
+        if (cube && near.w > 0.99) {
+            // (nothing of the sky is left, as in the game)
+        } else if (cube) {
             env_c = sky_mirror(normalize(vec3<f32>(rr.x, ry, rr.z)), re);
         } else {
             if (game_l) {
@@ -3557,10 +3563,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             let ground = (sun_e * max(l.y, 0.0) * cloud / PI + amb_fallback(vec3<f32>(0.0, 1.0, 0.0))) * 0.18;
             env_c = mix(env_c, ground, (1.0 - game_floor) * s.metal * smoothstep(0.1, -0.35, rr.y));
         }
-        if (game_l && !side) {
-            let near = car_cube(in.world, rr, max(r_cube, re * f32(!road)), road || (wa.x > 0.0 && ng.y > 0.7), mat.room.w > 0.5);
-            env_c = mix(env_c, near.rgb, near.w);
-        }
+        env_c = mix(env_c, near.rgb, select(near.w, 1.0, cube && near.w > 0.99));
         // the probe's reflection in place of the sky's (which sky_occ dims)
         env_c = mix(env_c * sky_occ, bx.spec, bx.w);
         sky_occ = vec3<f32>(1.0);
