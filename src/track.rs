@@ -5961,7 +5961,7 @@ impl TrackRender {
         }
         crate::bench::mark(enc, "sky atm");
         if let (Some(c), Some(clear)) = (&self.clouds, &self.clear_sky) {
-            c.frame(queue, enc, glam::Vec3::new(u.eye[0], u.eye[1], u.eye[2]), clear);
+            c.frame(queue, enc, glam::Vec3::new(u.eye[0], u.eye[1], u.eye[2]), clear, !kept);
             self.sky_cube.draw(enc);
         }
         crate::bench::mark(enc, "sky clouds");

@@ -402,9 +402,8 @@ fn round_uv(d: vec3<f32>) -> vec2<f32> {
     return d.xz / (1.0 + d.y) * 0.5 + 0.5;
 }
 
-/// What the clouds add to the harmonics of the clear sky (t_clear, the sky
-/// panorama: rgb light, a what the air lets through): hidden sky away, cloud
-/// instead. Coefficients 1, y, z, x, xy, yz, 3z2-1, zx, x2-y2.
+/// The harmonics of the sky as it stands: t_clear, the clear sky's panorama (rgb
+/// light, a what the air lets through), with the clouds before it. Coefficients 1, y, z, x, xy, yz, 3z2-1, zx, x2-y2.
 @compute @workgroup_size(1, 1, 1)
 fn cs_light() {
     let size = vec2<f32>(textureDimensions(t_clear));
@@ -420,7 +419,7 @@ fn cs_light() {
             let cl = textureSampleLevel(t_a, s_wrap, round_uv(d), 0.0);
             let v = 1.0 - sqrt((asin(y) + 0.1) / 1.6707963);
             let sky = textureSampleLevel(t_clear, s_wrap, vec2<f32>(a / (2.0 * PI) + 0.5, clamp(v, 0.5 / size.y, 1.0 - 0.5 / size.y)), 0.0);
-            let e = cl.a * (cl.rgb + 0.15 * sky.a * sky.rgb - sky.rgb) * (2.0 * PI / f32(ny * na));
+            let e = mix(sky.rgb, cl.rgb + 0.15 * sky.a * sky.rgb, cl.a) * (2.0 * PI / f32(ny * na));
             s[0] += e * 0.282095;
             s[1] += e * (0.488603 * d.y);
             s[2] += e * (0.488603 * d.z);

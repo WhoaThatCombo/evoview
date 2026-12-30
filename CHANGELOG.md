@@ -5,7 +5,7 @@
 ### Light in dull weather and with a low sun, as in the game
 
 `src/track.wgsl`, `src/probe.rs`, `src/skycube.rs`, `src/skyamb.rs`, `src/render.rs`,
-`src/post.rs`, `src/load.rs`.
+`src/skyclouds.rs`, `src/post.rs`, `src/load.rs`.
 
 - How much a surface mirrors comes from the game's own table, for tracks and for
   cars outdoors. The formula in its place gave rough surfaces seen at a low angle
@@ -14,6 +14,9 @@
   it mixed up, and mirrored too much or too little.
 - The track mirrors a cube of the sky with the game's own blurred levels, in place
   of a formula for them that was too bright and too red near a low sun.
+- The light from the sky is measured from the sky that is drawn, clouds, haze and
+  all, until it settles. Under rain at Spa it was a seventh too weak: the air that
+  the clouds light was left out.
 - Roads, walls and windows near the car mirror what stands round it, as in the
   game's shaders: a wet road beside the pits is dark, not as bright as the sky
   over them. From the car's own cameras only (cockpit to chase, onboard); in the

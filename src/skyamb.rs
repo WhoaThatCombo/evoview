@@ -354,11 +354,20 @@ fn sky_sh9(sun: Vec3, air: &Air, eye: f32) -> [Vec3; 9] {
 }
 
 /// What the clouds of this moment do to the sky's harmonics (skyclouds.rs
-/// measures it on the graphics card), in `sky_sh`'s signs. None until then.
+/// measures the sky on the graphics card), in `sky_sh`'s signs. None until then.
 static CLOUDS: std::sync::Mutex<Option<[Vec3; 9]>> = std::sync::Mutex::new(None);
 
 pub fn set_clouds(c: Option<[Vec3; 9]>) {
     *CLOUDS.lock().unwrap() = c;
+}
+
+/// The bare air's harmonics as `now` last had them.
+static CLEAR: std::sync::Mutex<[Vec3; 9]> = std::sync::Mutex::new([Vec3::ZERO; 9]);
+
+/// What a sky of those harmonics has over the bare air's.
+pub fn over_clear(sky: [Vec3; 9]) -> [Vec3; 9] {
+    let clear = *CLEAR.lock().unwrap();
+    std::array::from_fn(|k| sky[k] - clear[k])
 }
 
 /// Until the clouds are measured, the thin cirrus of the game's clear sky:
@@ -367,6 +376,7 @@ pub fn set_clouds(c: Option<[Vec3; 9]>) {
 const CIRRUS: [Vec3; 3] = [Vec3::new(1.087, 1.049, 1.002), Vec3::new(1.052, 1.003, 0.949), Vec3::new(0.965, 1.01, 1.055)];
 
 fn with_clouds(c: [Vec3; 9]) -> [Vec3; 9] {
+    *CLEAR.lock().unwrap() = c;
     match *CLOUDS.lock().unwrap() {
         Some(d) => std::array::from_fn(|k| c[k] + d[k]),
         None => {
