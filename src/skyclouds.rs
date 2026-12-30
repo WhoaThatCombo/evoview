@@ -155,7 +155,10 @@ fn uniform(eye: Vec3, sun: Vec3, angle: f32, air: &Air, w: &Preset, lift: f32, w
         stratocumulus: l.stratocumulus,
         cumulus: l.cumulus,
         noise: [l.noise[0], l.noise[1], l.noise[2], m(l.absorption, 0.0003)],
-        look: [l.under, m(0.15, 0.0), m(l.spread, 0.0), l.powder],
+        // (the silver lining goes with the sun: 0.15 in a clear frame, 0 in an
+        // OVERCAST one, where the dullness alone would leave 0.0375; what lies
+        // between the two is not known)
+        look: [l.under, m(0.15, 0.0) * w.sun(), m(l.spread, 0.0), l.powder],
         light: [m(1.0, 0.5), m(on, 0.06).min(on), 0.002, 3e-5],
         cirrus,
         shell: [17000.0 + lift, 750.0, 0.0, 0.0],

@@ -1477,7 +1477,7 @@ fn iv_rows(p: vec3<f32>, n: vec3<f32>, row0: f32) -> vec3<f32> {
     }
     // Ground height under this column rides in the alpha of every texel.
     let rows = 24.0;
-    let g = textureSampleLevel(t_iv, s_clamp, vec3<f32>(u, 0.5 / rows, w), 0.0).a;
+    let g = iv_ground(u, w);
     let h = p.y - g;
     // probe layers sit at iv_elev.xyz above the ground
     let e = frame.iv_elev.xyz;
@@ -1507,6 +1507,16 @@ fn iv_rows(p: vec3<f32>, n: vec3<f32>, row0: f32) -> vec3<f32> {
     return max(e_, vec3<f32>(0.0)) * (1.0 / PI);
 }
 
+/// The ground's height in the volumes' cell round u, w. The cell's own, as in the
+/// game: ⚠ between cells it is a height that is nowhere. By buildings one cell
+/// says 16 m, the next 0 or a roof's 19, and the ground and walls there took the
+/// light of metres above them, up to 1.6 times too much.
+fn iv_ground(u: f32, w: f32) -> f32 {
+    let n = vec3<i32>(textureDimensions(t_iv));
+    let c = vec2<i32>(floor(vec2<f32>(u, w) * vec2<f32>(n.xz)));
+    return textureLoad(t_iv, vec3<i32>(clamp(c.x, 0, n.x - 1), 0, clamp(c.y, 0, n.z - 1)), 0).a;
+}
+
 /// The game's irradiance: its atlas pass (shader 05153870, skyamb.rs) done
 /// here per pixel, then its track shader's lookup (03870fb0): signed L1 for
 /// the vertex normal and the final normal, the final one's difference pushed
@@ -1522,7 +1532,7 @@ fn iv_irradiance_game(p: vec3<f32>, ng: vec3<f32>, n: vec3<f32>, boost: f32) -> 
         return amb_fallback(n);
     }
     let rows = 24.0;
-    let g = textureSampleLevel(t_iv, s_clamp, vec3<f32>(u, 0.5 / rows, w), 0.0).a;
+    let g = iv_ground(u, w);
     let h = p.y - g;
     let e = frame.iv_elev.xyz;
     var t = 0.0;
@@ -1530,18 +1540,19 @@ fn iv_irradiance_game(p: vec3<f32>, ng: vec3<f32>, n: vec3<f32>, boost: f32) -> 
         t = select(1.0 + clamp((h - e.y) / max(e.z - e.y, 0.01), 0.0, 1.0),
                    clamp((h - e.x) / max(e.y - e.x, 0.01), 0.0, 1.0), h < e.y);
     }
-    // the sky's share of the point, from how bright its volume texel is
-    var b: array<vec3<f32>, 4>;
+    // (and in the second one's alpha the sky's share of each texel, track.rs
+    // sky_share. ⚠ Taken from the blend of the texels it was too high: a yard
+    // stayed light right up to the building)
+    var b: array<vec4<f32>, 4>;
     for (var k = 0; k < 4; k = k + 1) {
-        b[k] = textureSampleLevel(t_iv, s_clamp, vec3<f32>(u, (f32(k) * 3.0 + 0.5 + t) / rows, w), 0.0).rgb;
+        b[k] = textureSampleLevel(t_iv, s_clamp, vec3<f32>(u, (f32(k) * 3.0 + 0.5 + t) / rows, w), 0.0);
     }
-    let lum = dot(max(b[0], vec3<f32>(0.0)), vec3<f32>(0.2127, 0.7152, 0.0722));
-    let occ = max(pow(clamp(lum / 0.175, 0.0, 1.0), 2.75), 0.1);
+    let occ = b[1].a;
     let gl = frame.amb[0].rgb * (0.66 / 1.75);
     var c: array<vec3<f32>, 4>;
     for (var k = 0; k < 4; k = k + 1) {
         let a = frame.amb[k];
-        c[k] = a.rgb * occ + 0.5 * gl * b[k] * (vec3<f32>(1.0) + a.w * gl);
+        c[k] = a.rgb * occ + 0.5 * gl * b[k].rgb * (vec3<f32>(1.0) + a.w * gl);
     }
     if (frame.amb_night.x > 0.0) {
         for (var k = 0; k < 4; k = k + 1) {

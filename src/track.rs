@@ -458,6 +458,13 @@ fn probe_read_heights(elev: [f32; 3]) -> [f32; 3] {
     [lower / 3.0, lower, lower + (mid - lower) * 2.0 / 3.0]
 }
 
+/// How much of the sky's light a volume texel lets on (skyamb.rs `occ`), from
+/// its first coefficient.
+fn sky_share(b0: [f32; 3]) -> f32 {
+    let lum = 0.2127 * b0[0].max(0.0) + 0.7152 * b0[1].max(0.0) + 0.0722 * b0[2].max(0.0);
+    (lum / 0.175).clamp(0.0, 1.0).powf(2.75).max(0.1)
+}
+
 struct Probe {
     pos: [f32; 3],
     tex: String,
@@ -1160,7 +1167,9 @@ fn build_atlas(vfs: &mut Vfs, probes: &[Probe], night_iv: [f32; 2]) -> Option<Iv
                 for cx in 0..16 {
                     for coef in 0..4 {
                         let i = (cz * 3 + layer) * 64 + cx * 4 + coef;
-                        let gh = g[cz * 16 + cx];
+                        // (a: the ground's height; in the second coefficient's rows the
+                        // cell's share of the sky, which the game takes cell by cell)
+                        let gh = if coef == 1 { sky_share(px[i - 1]) } else { g[cz * 16 + cx] };
                         put(ix * 16 + cx, coef * 3 + layer, iz * 16 + cz, px[i], gh);
                         // the game's pass (05153870) limits each texel, then
                         // samples between them: the other way round, every
@@ -1184,7 +1193,7 @@ fn build_atlas(vfs: &mut Vfs, probes: &[Probe], night_iv: [f32; 2]) -> Option<Iv
             for cz in 0..16 {
                 for y in 0..12 {
                     for cx in 0..16 {
-                        put(ix * 16 + cx, y, iz * 16 + cz, mean[y / 3], mean_g);
+                        put(ix * 16 + cx, y, iz * 16 + cz, mean[y / 3], if y / 3 == 1 { sky_share(mean[0]) } else { mean_g });
                         put(ix * 16 + cx, 12 + y, iz * 16 + cz, [0.0; 3], mean_g);
                     }
                 }

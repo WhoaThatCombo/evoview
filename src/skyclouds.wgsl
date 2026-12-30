@@ -225,8 +225,8 @@ fn rough_shape(m: vec2<f32>, ml: vec2<f32>, h: f32, floor_h: f32) -> vec2<f32> {
     return vec2<f32>(cov * ((base - cov) / (1.0 - cov)), cov);
 }
 
-/// How dense the clouds are at `p` (0..1).
-fn density(p: vec3<f32>) -> f32 {
+/// How dense the clouds are at `p` (0..1); without the fine noise, `rough`.
+fn density(p: vec3<f32>, rough: bool) -> f32 {
     let q = vec3<f32>(p.x - c.cam.x, p.y + EARTH, p.z - c.cam.z);
     let r = c.cam.w + EARTH;
     let h = (length(q) - r) / c.shell.x;
@@ -240,6 +240,9 @@ fn density(p: vec3<f32>) -> f32 {
     // the fine noise only takes away: nothing of 0 or less comes back
     if (d <= 0.0) {
         return 0.0;
+    }
+    if (rough) {
+        return sat(d);
     }
     let e = sat(dot(textureSampleLevel(t_fine, s_wrap, vec3<f32>(ml * c.noise.z * c.noise.y, h * c.noise.z), 0.0).xyz, FBM));
     let w = min(h * 10.0, 1.0) * (1.0 - 2.0 * e) + e;
@@ -266,8 +269,14 @@ fn thinned(x: f32) -> f32 {
 fn lit(p: vec3<f32>, d: f32, step: f32, ph: f32, alt: f32) -> vec3<f32> {
     var tr = 1.0;
     if (c.sun.w > 0.0) {
+        // (the fine noise only once 0.3 of cloud lies behind,
+        // lightRaymarchDensityTreshold: ⚠ with it from the start the clouds'
+        // edges let a tenth too much light through)
+        var sum = 0.0;
         for (var k = 0; k < 12; k = k + 1) {
-            tr *= thinned(c.noise.w * step * density(p + c.sun.xyz * (step * f32(k))));
+            let den = density(p + c.sun.xyz * (step * f32(k)), sum <= 0.3);
+            sum += den;
+            tr *= thinned(c.noise.w * step * den);
         }
     }
     let under = c.look.x * c.sky.rgb;
@@ -297,7 +306,7 @@ fn cs_clouds(@builtin(global_invocation_id) id: vec3<u32>) {
     let d = normalize(vec3<f32>(q.x, 0.5 - 0.53 * dot(q, q), q.y));
     let t0 = out_of(d, c.cam.w);
     let fog = exp(-t0 * c.light.w * (t0 / (0.3 * (c.cam.y + EARTH))));
-    if (d.y <= 0.0 || fog <= 0.001) {
+    if (d.y <= 0.0 || fog < 0.035) {
         textureStore(out_sky, t, vec4<f32>(0.0));
         return;
     }
@@ -313,12 +322,12 @@ fn cs_clouds(@builtin(global_invocation_id) id: vec3<u32>) {
         let jit = bayer[(t.x & 3) * 4 + (t.y & 3)];
         for (var i = 0; i < 64; i = i + 1) {
             let p = eye + d * (t0 + (f32(i) + jit) * ds);
-            let den = density(p);
+            let den = density(p, false);
             if (den > 0.0) {
                 let tv = thinned(c.light.z * ds * den);
                 l += tr * (1.0 - tv) * lit(p, den, step, ph, p.y);
                 tr *= tv;
-                if (tr < 0.01) {
+                if (tr <= 0.1) {
                     break;
                 }
             }

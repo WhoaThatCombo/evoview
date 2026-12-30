@@ -2,6 +2,20 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Light under clouds, and beside buildings
+
+`src/skyclouds.wgsl`, `src/skyclouds.rs`, `src/track.wgsl`, `src/track.rs`.
+
+- Clouds let as much light through as the game's: on its way to the sun a cloud's
+  thin edge is taken without the fine noise, a ray ends where a tenth of the light is
+  left, and there is no silver lining on a day without sun. An overcast sky gave 14 %
+  too much light; it is within 1 % of a captured frame now, and the glaring spot round
+  the hidden sun is gone.
+- The baked light round buildings is read as in the game: at the height of the cell's
+  own ground, not one blended with a roof's, and with each cell's share of the sky
+  taken before cells are blended. Yards and walls beside buildings had up to 1.6 times
+  the game's light, on sunny days too.
+
 ### Night: the car's lamps as in the game
 
 `src/lights.rs`, `src/track.wgsl`, `src/shader.wgsl`, `src/clouds.rs`, `src/load.rs`.
