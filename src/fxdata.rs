@@ -1133,6 +1133,10 @@ pub struct Shading {
     /// in the frame data of a capture at midday.)
     pub light_mult: Curve,
     pub led_mult: Curve,
+    /// how bright the dash's screens are: by the sun's zenith angle, by how
+    /// dull the weather is, and how much that counts by the zenith angle
+    /// (digital_display_*, f250 to f252)
+    pub displays: [Curve; 3],
 }
 
 fn lamp(d: &[u8], r: (usize, usize)) -> LampProps {
@@ -1153,6 +1157,7 @@ pub fn read_shading(d: &[u8], load: &mut dyn FnMut(&str) -> Vec<Curve>) -> Shadi
     let mut sh = Shading {
         light_mult: Curve::default(),
         led_mult: Curve::default(),
+        displays: Default::default(),
         ..Default::default()
     };
     let mut led_curve = String::new();
@@ -1176,6 +1181,7 @@ pub fn read_shading(d: &[u8], load: &mut dyn FnMut(&str) -> Vec<Curve>) -> Shadi
             1100 => if let Some(r) = v.range() { sh.light_front = lamp(d, r) },
             1101 => if let Some(r) = v.range() { sh.light_rear = lamp(d, r) },
             1102 => if let Some(r) = v.range() { sh.light_rain = lamp(d, r) },
+            250..=252 => sh.displays[f as usize - 250] = load(&s(d, v)).into_iter().next().unwrap_or_default(),
             1200 => led_curve = s(d, v),
             _ => {}
         }

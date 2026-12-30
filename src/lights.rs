@@ -61,7 +61,7 @@ const DISC_GAIN: f32 = 0.025;
 /// Hot exhaust: Base_EmissiveMap * mechanics_glow_intensity (0.2 on the
 /// M4 GT3) * heat.
 const MECH_GAIN: f32 = 12.0;
-/// LEDs and display screens.
+/// LEDs and display screens (the studio's; a track takes the game's).
 const LED_GAIN: f32 = 2.0;
 const DISPLAY_GAIN: f32 = 1.4;
 
@@ -609,7 +609,7 @@ pub fn disc_glow(fx: Option<&CarFx>, temp_c: f32) -> [f32; 3] {
 /// multiplier from its curve over the sun's zenith angle (degrees). `k` is what
 /// the shader multiplies every emission by after this (fx[63].w).
 /// ⚠ A car without the curve (an AC1 conversion) takes the game's values.
-pub fn outdoor_lamps(b: &mut [[f32; 4]; FX_VEC4], fx: Option<&CarFx>, zenith: f32, k: f32) {
+pub fn outdoor_lamps(b: &mut [[f32; 4]; FX_VEC4], fx: Option<&CarFx>, zenith: f32, dull: f32, k: f32) {
     let night = ((zenith - 91.0) / 4.0).clamp(0.0, 1.0);
     let of = |c: Option<&Curve>, n: f32| match c.filter(|c| !c.is_empty()) {
         Some(c) => c.eval(zenith),
@@ -620,6 +620,23 @@ pub fn outdoor_lamps(b: &mut [[f32; 4]; FX_VEC4], fx: Option<&CarFx>, zenith: f3
     // the dash and its buttons: vehicleInteriorEmissiveMultiplier, 1 by day
     // (the sun 2 degrees up too), 0.3 with it 18 and 24 degrees down
     b[1][2] *= of(None, 0.3) / (INTERIOR_GAIN * k.max(1e-4));
+    b[63][0] = display_light(fx, zenith, dull) / k.max(1e-4);
+}
+
+/// How bright a dash's screens are (CarShadingGlobalSetting digital_display_*):
+/// half of what their page says by day, more under a dull sky and at night.
+/// (The three curves are the game's, how they go together is read off their
+/// names: in its pictures a page's white is 0.36 to 0.5 of what 1.4 gave.)
+/// ⚠ A car without them (an AC1 conversion) takes the game's values.
+fn display_light(fx: Option<&CarFx>, zenith: f32, dull: f32) -> f32 {
+    let of = |i: usize, x: f32, own: [(f32, f32); 3]| match fx.map(|f| &f.shading.displays[i]).filter(|c| !c.is_empty()) {
+        Some(c) => c.eval(x),
+        None => Curve(own.to_vec()).eval(x),
+    };
+    let sun = of(0, zenith, [(85.0, 0.5), (88.0, 0.8), (95.0, 0.92)]);
+    let weather = of(1, dull, [(0.0, 1.0), (0.3, 1.5), (0.7, 1.8)]);
+    let counts = of(2, zenith, [(85.0, 0.9), (88.0, 0.6), (98.0, 0.5)]);
+    sun * (1.0 + (weather - 1.0) * counts)
 }
 
 /// The glows a car's graphics script asks for (carfx.rs), into the LED colour
@@ -920,6 +937,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn displays_by_sun_and_weather() {
+        let at = |z, d| display_light(None, z, d);
+        assert_eq!(at(40.0, 0.0), 0.5);
+        assert!((at(40.0, 1.0) - 0.5 * 1.72).abs() < 1e-5);
+        assert!((at(120.0, 0.0) - 0.92).abs() < 1e-5 && at(120.0, 1.0) > at(120.0, 0.0));
+    }
+
+    #[test]
     fn led_mask_steps() {
         // the artists' values are ten times the LED (10 = LED 1 ... 250)
         for k in 0..=25usize {
@@ -966,7 +991,7 @@ mod outdoor_tests {
     fn lamps_are_the_games_strength_by_day_and_a_fifth_at_night() {
         let at = |zen: f32, k: f32| {
             let mut b = [[0.0f32; 4]; FX_VEC4];
-            outdoor_lamps(&mut b, None, zen, k);
+            outdoor_lamps(&mut b, None, zen, 0.0, k);
             [b[2][3] * k, b[3][3] * k]
         };
         assert_eq!(at(40.0, 0.5), [1.0, 1.0]);

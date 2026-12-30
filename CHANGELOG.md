@@ -15,8 +15,17 @@
 - Standing water is a layer over the asphalt, which keeps its own grain below it.
   Before, the asphalt itself turned into water: a damp straight was a grey mirror.
 - Tracks without such a map (the free roam map, mods) look as they did.
-- A camera that sees nothing but the driven car opens its exposure as the game's
-  does. Views into the cabin were four times too dark.
+- `EVOVIEW_RUBBER=0..1` sets how much rubber lies there (the game's Optimum grip, 1,
+  is the default, Fast is 0.5). With it the road is as dark as in the game's own
+  pictures at every amount of rubber, to 2 %.
+- A camera that sees nothing but the driven car takes its exposure from the driver,
+  and without him opens up as the game's does. Views into the cabin were four times
+  too dark.
+- Dash screens are as bright as the game's, by its curves over the sun's height and
+  the weather (`src/lights.rs`); by day they were up to 2.8 times too bright.
+- Cabins mirror the surroundings as the game's do, without the car's own roof and
+  doors in the way (`src/shader.wgsl`; `src/cabin.rs` is gone): roofs, pillars, doors
+  and dashboards had half the game's light.
 
 ### Materials with a parent as in the game
 

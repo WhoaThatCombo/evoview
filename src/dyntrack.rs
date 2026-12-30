@@ -189,8 +189,10 @@ pub fn water_at(x: f32, z: f32) -> f32 {
     LIVE.read().unwrap().as_ref().map_or(1.0, |g| g.at(x, z)[1])
 }
 
-/// How much of the rubber the preset holds the session starts with (the game's
-/// initial grip). EVOVIEW_RUBBER=0..1.
+/// How much of the rubber in the file lies on the road, 0..1. The game's
+/// sessions say it by their initial grip: Optimum, the usual one, all of it,
+/// Fast half (as they stand in its last_season.seasondefinition), Green none.
+/// EVOVIEW_RUBBER=0..1.
 pub fn session_rubber() -> f32 {
     crate::envc::f32_or("EVOVIEW_RUBBER", 1.0).clamp(0.0, 1.0)
 }

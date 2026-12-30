@@ -179,6 +179,8 @@ fn veil_bspline(uv: vec2<f32>) -> vec3<f32> {
 }
 
 const LUM_SKIP: f32 = -1000.0;
+/// added where the driver sits (post.rs)
+const LUM_DRIVER: f32 = 40.0;
 
 fn world_at(px: vec2<i32>, uv: vec2<f32>) -> vec3<f32> {
     // the depth may be smaller than the screen (TAA upsampling): by uv
@@ -255,7 +257,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (u.src.w > 0.5 && u.obj_half.w > 0.5) {
             let l = u.obj_inv * vec4<f32>(world_at(vec2<i32>(0), uv), 1.0);
             if (all(abs(l.xyz) < u.obj_half.xyz + 0.05)) {
-                return vec4<f32>(LUM_SKIP, 0.0, 0.0, 1.0);
+                // (the driver is no part of the car: marked, by the room round
+                // his eyes, which u.dof holds here)
+                let q = l.xyz - u.dof.xyz;
+                if (u.dof.w < 0.5 || abs(q.x) > 0.38 || q.y > 0.2 || q.y < -0.95 || q.z < -0.35 || q.z > 0.5) {
+                    return vec4<f32>(LUM_SKIP, 0.0, 0.0, 1.0);
+                }
+                let c = textureSampleLevel(t_a, s_lin, uv, 0.0).rgb;
+                return vec4<f32>(log2(max(lum(c), 1e-4)) + LUM_DRIVER, 0.0, 0.0, 1.0);
             }
         }
         let c = textureSampleLevel(t_a, s_lin, uv, 0.0).rgb;

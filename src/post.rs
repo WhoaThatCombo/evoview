@@ -268,6 +268,8 @@ pub struct Post {
     pub skip_car: bool,
     /// ... only where the camera is in the car (a free one)
     pub skip_in_car: bool,
+    /// the driver's eyes in the car's box (`set_object`), for the exposure
+    pub driver_at: Option<Vec3>,
     /// the game's [min, max] brightness clamp on the adapted average
     ae_clamp: bool,
     /// time since the last luminance readback arrived (auto exposure steps
@@ -451,6 +453,7 @@ impl Post {
             game_mult_copied: 0.0,
             skip_car: false,
             skip_in_car: false,
+            driver_at: None,
             ae_clamp: crate::envc::var("EVOVIEW_AE_CLAMP").map_or(true, |v| v != "0"),
             ae_dt: 0.0,
             last: std::time::Instant::now(),
@@ -570,6 +573,7 @@ impl Post {
         let mut sum = 0.0f32;
         let mut n = 0u32;
         let mut skipped = 0u32;
+        let mut driver: Vec<f32> = Vec::new();
         let mut samples: Vec<f32> = Vec::with_capacity((LUM_W * LUM_H) as usize);
         {
             let data = self.readback.slice(..).get_mapped_range();
@@ -580,6 +584,11 @@ impl Post {
                     if v < -500.0 {
                         skipped += 1;
                         continue; // the driven car (post.wgsl LUM_SKIP)
+                    }
+                    if v > 24.0 {
+                        skipped += 1;
+                        driver.push(v - 40.0); // (post.wgsl LUM_DRIVER)
+                        continue;
                     }
                     // the centre counts double (what the eye looks at)
                     let dx = x as f32 / LUM_W as f32 - 0.5;
@@ -597,12 +606,16 @@ impl Post {
         self.mapped.store(false, Ordering::Release);
         REQUESTED.store(false, Ordering::Release);
         self.pending.store(false, Ordering::Release);
-        // (nothing but the driven car in view: the game's average of no pixels
-        // is 0, its least one after the clamp, and the picture opens up,
-        // 051f5c10. ⚠ Left as it was, a view into the car was four times too
+        // (nothing but the driven car in view: the game goes by its driver, who
+        // is no part of it, and without him by nothing: the average of no
+        // pixels is 0, its least one after the clamp, and the picture opens
+        // up, 051f5c10. ⚠ Left as it was, a view into the car was four times too
         // dark)
         if n == 0 && !(skipped > 0 && game_ae_on()) {
             return;
+        }
+        if n == 0 {
+            samples = driver;
         }
         if game_ae_on() {
             // the samples are log2 of the exposed scene: back to game units
@@ -880,6 +893,7 @@ impl Post {
             u.veil[3] = 4.0;
             let inside = || self.obj.map_or(false, |(m, h)| m.inverse().transform_point3(self.eye).abs().cmplt(h + 0.3).all());
             u.src[3] = if self.skip_car && (!self.skip_in_car || inside()) { 1.0 } else { 0.0 };
+            u.dof = self.driver_at.map_or([0.0; 4], |d| [d.x, d.y, d.z, 1.0]);
             self.pass(device, queue, enc, slot, u, &self.pipe_lum, &self.input, &self.black, depth, &self.lum_view, false, LUM_W, LUM_H, lut);
             enc.copy_texture_to_buffer(
                 self.lum.as_image_copy(),
