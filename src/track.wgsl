@@ -103,7 +103,8 @@ struct Frame {
     // sun is left; z 1 over the maps' anisotropy
     amb_night: vec4<f32>,
     // the sun as the cloud deck and the cirrus see it (skyamb.rs high_sun),
-    // and a closed deck's light from above (deck_ambient)
+    // and a closed deck's light from above (deck_ambient), its w the eye's
+    // height in the world, km
     high_sun: array<vec4<f32>, 3>,
     // local reflection probes: bounds of all boxes, lo.w how many; then their
     // colour at this height of the sun
@@ -116,6 +117,10 @@ struct Frame {
     // twilight's own glow, y the stars, z how strong the air's light is
     // drawn, w the wind (2 w its gusts); 5.. skyfog.rs rows
     wx: array<vec4<f32>, 18>,
+    // the world to the box round the driven car in which the track mirrors its
+    // cube; then the cube's middle, w 1 the roads do, 2 all the track (probe.rs
+    // scenery_box)
+    cube: array<vec4<f32>, 4>,
 };
 
 // a local reflection probe (boxprobe.rs Gpu)
@@ -229,6 +234,8 @@ struct TrackMat {
     detail2: vec4<f32>,
     // the normal maps' scales: base, red, green, blue (track.rs nscale)
     nscale: vec4<f32>,
+    // x how far off what it mirrors of the car's cube may be, 0 800 m (track.rs)
+    cube: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -278,6 +285,13 @@ struct HillGrid {
     clear: array<f32>,
 };
 @group(0) @binding(24) var<storage, read> hills: HillGrid;
+// what stands round the driven car, and in alpha how far off (probe.rs)
+@group(0) @binding(25) var t_car: texture_cube<f32>;
+// how much of the light round it a surface mirrors, by N.V and roughness: the
+// game's own table (load.rs brdf_lut), one texel where there is none
+@group(0) @binding(26) var t_brdf: texture_2d<f32>;
+// the sky as surfaces mirror it, blurred level by level (skycube.rs)
+@group(0) @binding(27) var t_skyc: texture_cube<f32>;
 
 @group(1) @binding(0) var<uniform> mat: TrackMat;
 @group(1) @binding(1) var s_wrap: sampler;
@@ -841,8 +855,6 @@ const ATM_MIE_S: f32 = 0.003996;
 const ATM_MIE_E: f32 = 0.0037;
 // the air lifts the sun by this (the game: 0.022, 0.027, 0.030 for r, g, b)
 const ATM_REFR: vec3<f32> = vec3<f32>(0.022, 0.027, 0.030);
-// eye altitude: the camera's height in the track's own coordinates
-const ATM_EYE: f32 = 0.002;
 
 /// Air and haze at `h` km, relative to the ground's.
 fn atm_dens(h: f32) -> vec2<f32> {
@@ -910,7 +922,9 @@ fn atm_ambient(d: vec3<f32>) -> vec3<f32> {
 /// near the setting sun came out up to 1.5x the game's, a pale sunset.
 /// a: how much of what is behind comes through.
 fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec4<f32> {
-    let r0 = ATM_R0 + ATM_EYE;
+    // (the eye's height in the world: skyamb.rs set_eye)
+    let eye = frame.high_sun[2].w;
+    let r0 = ATM_R0 + eye;
     // (below the horizon: the horizon's)
     let dy = max(d.y, 0.0);
     let tmax = atm_far(r0, dy, ATM_R1);
@@ -935,7 +949,7 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec4<f32> {
         let dt = tmax * (f1 * f1 - f0 * f0);
         let p = vec3<f32>(0.0, r0, 0.0) + dir * t;
         let rr = length(p);
-        let den = atm_dens(ATM_EYE + dir.y * t);
+        let den = atm_dens(eye + dir.y * t);
         let pn = p / rr;
         let su = atm_sun_tr(rr, vec3<f32>(dot(pn, up_r), dot(pn, up_g), dot(pn, up_b))) * gloom / (4.0 * PI);
         let src = ATM_MIE_S * den.y * (ph_m * su + amb) + ray * (den.x * ph_r) * (su + amb);
@@ -952,8 +966,10 @@ fn atmosphere(d: vec3<f32>, sun: vec3<f32>) -> vec4<f32> {
 /// a closed form): low stars are orange, as the game's sky draws them.
 fn air_through(d: vec3<f32>) -> vec3<f32> {
     let dy = max(d.y, 1e-4);
-    let far = dy * atm_far(ATM_R0 + ATM_EYE, dy, ATM_R1);
-    let od = frame.wx[0].rgb * (8.4 * (1.0 - exp(-far / 8.4))) + ATM_MIE_E * frame.wx[0].w * (1.5 * (1.0 - exp(-far / 1.5)));
+    let eye = frame.high_sun[2].w;
+    let far = dy * atm_far(ATM_R0 + eye, dy, ATM_R1);
+    let here = atm_dens(eye);
+    let od = frame.wx[0].rgb * (8.4 * here.x * (1.0 - exp(-far / 8.4))) + ATM_MIE_E * here.y * (1.5 * (1.0 - exp(-far / 1.5)));
     return exp(-od / dy);
 }
 
@@ -1010,6 +1026,44 @@ fn clouded(c: vec3<f32>, d: vec3<f32>, out: f32, lod: f32) -> vec3<f32> {
 fn fs_sky_atm(in: SkyOut) -> @location(0) vec4<f32> {
     let uv = vec2<f32>(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
     return sky_physical(pano_dir(uv));
+}
+
+struct CubeOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) face: u32,
+};
+
+@vertex
+fn vs_sky_cube(@builtin(vertex_index) i: u32, @builtin(instance_index) face: u32) -> CubeOut {
+    return CubeOut(vec4<f32>(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0.0, 1.0), face);
+}
+
+/// One texel of the sky's cube (skycube.rs): the air and the clouds, no disc,
+/// black below the horizon. As the game's cubes its z is turned over.
+@fragment
+fn fs_sky_cube(in: CubeOut) -> @location(0) vec4<f32> {
+    let p = in.clip.xy / 128.0 - 1.0;
+    var d: vec3<f32>;
+    switch in.face {
+        case 0u: { d = vec3<f32>(1.0, -p.y, p.x); }
+        case 1u: { d = vec3<f32>(-1.0, -p.y, -p.x); }
+        case 2u: { d = vec3<f32>(p.x, 1.0, -p.y); }
+        case 3u: { d = vec3<f32>(p.x, -1.0, p.y); }
+        case 4u: { d = vec3<f32>(p.x, -p.y, -1.0); }
+        default: { d = vec3<f32>(-p.x, -p.y, 1.0); }
+    }
+    if (d.y <= 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    d = normalize(d);
+    let s = textureSampleLevel(t_pano_sky, s_cloud, pano_uv(d, f32(textureDimensions(t_pano_sky).y)), 0.0);
+    return vec4<f32>(clouded(s.rgb, d, s.a, 0.0), 1.0);
+}
+
+/// The sky a surface of roughness `r` mirrors along `d`
+/// (globalProbeRoughnessToLodScale 1).
+fn sky_mirror(d: vec3<f32>, r: f32) -> vec3<f32> {
+    return textureSampleLevel(t_skyc, s_clamp, vec3<f32>(d.x, d.y, -d.z), 6.0 * r * (2.0 - r)).rgb;
 }
 
 /// The number of the clouds' noise: the frame's.
@@ -1299,7 +1353,15 @@ fn sun_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
     }
     let hero = min(hero_shadow(world, nl, ndl), hill);
     let near = shadow_layer(world, nl, ndl, frame.light_vp, frame.shadow, 0, 0.7);
-    if (near.y <= 0.0) {
+    // under a low sun the near map has only what stands close (render.rs
+    // near_reach): from 51 m on, where the game goes to its next map, the
+    // others' shadows as well
+    var past = 0.0;
+    if (frame.sun.y < 0.35) {
+        let m = frame.view_proj;
+        past = smoothstep(36.0, 51.4, dot(vec4<f32>(m[0].w, m[1].w, m[2].w, m[3].w), vec4<f32>(world, 1.0)));
+    }
+    if (near.y <= 0.0 && past <= 0.0) {
         return min(near.x, hero);
     }
     var far = 1.0;
@@ -1315,7 +1377,7 @@ fn sun_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
     } else if (far_t > 0.0) {
         far = mix(far, 1.0, far_t);
     }
-    return min(mix(near.x, far, near.y), hero);
+    return min(mix(min(near.x, mix(1.0, far, past)), far, near.y), hero);
 }
 
 // ------------------------------------------------------------ ambient ----
@@ -2676,6 +2738,10 @@ fn ggx(n_dot_h: f32, a: f32) -> f32 {
 }
 
 fn env_brdf(f0: vec3<f32>, rough: f32, n_dot_v: f32) -> vec3<f32> {
+    if (textureDimensions(t_brdf).x > 1u) {
+        let ab = textureSampleLevel(t_brdf, s_clamp, vec2<f32>(n_dot_v, rough), 0.0).rg;
+        return f0 * ab.x + vec3<f32>(ab.y * clamp(50.0 * f0.g, 0.0, 1.0));
+    }
     let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
     let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
     let r = vec4<f32>(rough) * c0 + c1;
@@ -3124,6 +3190,52 @@ fn decal_paint(albedo: vec3<f32>, w: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
+/// What the cube round the driven car has of the reflection along `d` at `p`
+/// (rgb) and how much of the sky's it replaces (w), for a surface or a road of
+/// roughness `r`. The game's shaders: 03af24d0 (roads: they look the cube up as
+/// they lie, never below its horizon + 0.07, and lose it 80 m behind what it
+/// shows) and 0396e720, 03935340, 03bbdf70, 03bfffa0 (everything else: through
+/// the box's walls, and less the farther off the thing seen is, none from 800 m
+/// or the material's own specularProbeDistance).
+/// ⚠ These ask how far it is with the height turned up. With 60 m at most in
+/// the cube it makes no difference here.
+fn car_cube(p: vec3<f32>, d: vec3<f32>, r: f32, road: bool, window: bool) -> vec4<f32> {
+    let w = frame.cube[3].w;
+    if (w < select(1.5, 0.5, road)) {
+        return vec4<f32>(0.0);
+    }
+    let q = vec3<f32>(dot(frame.cube[0], vec4<f32>(p, 1.0)), dot(frame.cube[1], vec4<f32>(p, 1.0)), dot(frame.cube[2], vec4<f32>(p, 1.0)));
+    let a = max(max(abs(q.x), abs(q.y)), abs(q.z));
+    if (a >= 1.0) {
+        return vec4<f32>(0.0);
+    }
+    // (globalProbeRoughnessToLodScale 1, envVehicleProbeLodOffset -1)
+    let lod = 6.0 * r * (2.0 - r) - 1.0;
+    if (road) {
+        let s = textureSampleLevel(t_car, s_clamp, vec3<f32>(d.x, max(abs(d.y), 0.07), -d.z), max(lod, 0.0));
+        let m = frame.view_proj;
+        let z = dot(vec4<f32>(m[0].w, m[1].w, m[2].w, m[3].w), vec4<f32>(p, 1.0));
+        return vec4<f32>(s.rgb, select(1.0 - a * a * a, clamp(1.0 - (z - s.a) / 80.0, 0.0, 1.0), z > s.a));
+    }
+    let most = select(800.0, mat.cube.x, mat.cube.x > 0.0);
+    if (most < 0.5) {
+        return vec4<f32>(0.0);
+    }
+    let e = vec3<f32>(dot(frame.cube[0].xyz, d), dot(frame.cube[1].xyz, d), dot(frame.cube[2].xyz, d));
+    let o = select(vec3<f32>(1.0), vec3<f32>(-1.0), e < vec3<f32>(0.0));
+    let t = (vec3<f32>(1.0) - o * q) / max(abs(e), vec3<f32>(1e-9));
+    var h = normalize(p + d * min(min(t.x, t.y), t.z) - frame.cube[3].xyz);
+    if (window) {
+        // a pane with a room behind it mirrors what is well above it, never
+        // the stand across the road (03ca72e0, interiorMappingProbeAngleOffset)
+        h = normalize(vec3<f32>(h.x, max(abs(h.y), 0.75), h.z));
+    }
+    let s = textureSampleLevel(t_car, s_clamp, vec3<f32>(h.x, h.y, -h.z), max(lod + 2.0, 0.0));
+    let at = frame.cube[3].xyz + h * (s.a / max(max(abs(h.x), abs(h.y)), abs(h.z)));
+    let far = distance(p, at) / most;
+    return vec4<f32>(s.rgb, clamp(1.0 - far * far, 0.0, 1.0));
+}
+
 /// Light on a surface: wetness, alpha test, sun, sky, lamps, haze. Reads of
 /// a material only its uniform, no map (the terrain has none of them).
 fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
@@ -3278,7 +3390,8 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // (⚠ the shadow maps hold a waving flag as it once stood: it hung in
         // its own shadow, black where the game's lets the sun through. So it is
         // asked for a flag's width nearer to the sun, past the flag itself)
-        var shadow = sun_shadow(in.world + l * select(0.0, 1.5, mat.gi.w > 0.5 && in.tint.w < -0.5), ng) * cloud;
+        let cast_s = sun_shadow(in.world + l * select(0.0, 1.5, mat.gi.w > 0.5 && in.tint.w < -0.5), ng);
+        var shadow = cast_s * cloud;
         // ShadowCameraFacing (card tree lines): less shade on what is seen
         // against the sun's side
         if (mat.scf.x > 0.0) {
@@ -3373,11 +3486,16 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         let rr = reflect(-v, n);
         color += s.albedo * share.y * amb * (vec3<f32>(1.0) - fss) * mb * diff_shadow;
         // ambient specular: the sky, occluded by how much sky the volume sees
-        // (⚠ the game asks its sky cube with the height turned up, |y|, so that
-        // just below the horizon it is the sky's mirror image. Tried: smooth
-        // panels grew too bright, at Red Bull Ring most of all)
-        let rd = normalize(vec3<f32>(rr.x, max(rr.y, 0.02), rr.z));
-        var sky_occ = clamp(dot(amb, vec3<f32>(0.333)) / max(frame.haze.w * 0.45, 1e-3), 0.1, 1.0);
+        // Where the track mirrors the cube round the car the game asks its sky for
+        // the reflection as it is, a road 0.07 over the horizon at least
+        // (trackProbeAngleOffset); where it does not (car_cube), with the height
+        // turned up, so that just below the horizon it is the sky's mirror image
+        let road = mat.splat.x > 8.5;
+        let near_on = frame.cube[3].w > select(1.5, 0.5, road);
+        let up_y = max(abs(rr.y), select(0.02, 0.07, road && near_on));
+        let ry = select(rr.y, up_y, road || (game_l && !side && !near_on && frame.wx[1].y > 0.5));
+        let rd = normalize(vec3<f32>(rr.x, max(ry, 0.02), rr.z));
+        var sky_occ = vec3<f32>(clamp(dot(amb, vec3<f32>(0.333)) / max(frame.haze.w * 0.45, 1e-3), 0.1, 1.0));
         // a normal turned so far that the reflection goes into the surface
         // mirrors less, but for Grass / Subsurface. (The materials'
         // GlobalIllumination_DiffuseOcclusion does the like to the diffuse
@@ -3391,19 +3509,21 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // (constant hemisphere average: one sky evaluation per pixel, not three)
         var sky_avg = vec3<f32>(0.52, 0.55, 0.58) * frame.haze.w;
         if (game_l) {
-            // the game samples its sky cube, blurred by the roughness: the
-            // sky's own harmonics toward the reflection are its blurriest
-            // level, right at any hour and weather. The volumes do not dim it
+            // the game samples its sky cube, blurred by the roughness
+            // (sky_mirror). The volumes do not dim it
             // (038cea10), only GlobalIllumination_SpecularOcclusion, where the
-            // diffuse is near black.
-            sky_avg = amb_fallback(rd);
-            let lit = clamp(dot(full * amb, LUM709) * ao * 64.0, 0.0, 1.0);
-            sky_occ = (1.0 + (lit - 1.0) * f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
+            // diffuse is near black: each colour by its own (03bbdf70: dark
+            // grass mirrors less red and blue of the sky than green. ⚠ By the
+            // brightness of all three it had a pink film)
+            let lit = clamp(s.albedo * amb * (vec3<f32>(1.0) - fss) * (ao * 64.0), vec3<f32>(0.0), vec3<f32>(1.0));
+            sky_occ = vec3<f32>(1.0) + (lit - vec3<f32>(1.0)) * (f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
         }
-        // DynamicTrack reads its reflection sharper than its roughness says,
-        // blurrier when wet (frameData trackRoughnessMultiplier 0.55 dry, 1.2
-        // in the rain, 1.85 at DAMP; lift 036c4720)
-        var re = r * select(1.0, frame.wx[3].w, mat.splat.x > 8.5);
+        // DynamicTrack reads the cube round the car sharper than its roughness
+        // says, blurrier when wet (frameData trackRoughnessMultiplier 0.55 dry,
+        // 1.2 in the rain, 1.85 at DAMP; lift 036c4720). ⚠ The sky's it reads by
+        // its plain roughness (03af24d0); that had the factor too.
+        let r_cube = r * select(1.0, frame.wx[3].w, road);
+        var re = r;
         if (wa.x > 0.0 && frame.wx[1].y > 0.5) {
             // An AC1 road in the wet mirrors as blurred as the game's own (its
             // DynamicTrack, 0.3 wet, is 0.5 rough and 1.2 times blurrier; its
@@ -3411,24 +3531,29 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             // on it like in a mirror
             re = max(re * max(frame.wx[3].w, 1.0), 0.45 * wa.x);
         }
-        // The game's sky cube is black below the horizon, so a blurred
-        // reflection near it is half dark: how much of the blur lies above,
-        // and how far it has gone to the harmonics, fitted to GGX over a cube
-        // out of the game (to 7 %; without it a wet road was 40 % too bright)
+        // (the old sky has no cube)
         let cube = game_l && frame.wx[1].y > 0.5;
-        let rk = select(clamp(re * 1.2, 0.0, 1.0), clamp(re * 1.35 - 0.2, 0.0, 1.0), cube);
         var env_c = sky_avg;
-        if (rk < 0.98) {
-            let above = select(1.0, clamp(0.5 + rr.y / (4.0 * re * re + 1e-4), 0.0, 1.0), cube);
-            var sky_d = sky_radiance(rd);
-            if (frame.wx[1].y > 0.5) {
-                // (the lobe is some 2 r^2 wide, a texel 1/300 to 1/500)
-                sky_d = clouded(sky_d, rd, 0.8, max(log2(700.0 * re * re), 0.0));
+        var near = vec4<f32>(0.0);
+        if (game_l && !side) {
+            near = car_cube(in.world, rr, max(r_cube, re * f32(!road)), road || (wa.x > 0.0 && ng.y > 0.7), mat.room.w > 0.5);
+        }
+        if (cube && near.w > 0.99) {
+            // (nothing of the sky is left, as in the game)
+        } else if (cube) {
+            env_c = sky_mirror(normalize(vec3<f32>(rr.x, ry, rr.z)), re);
+        } else {
+            if (game_l) {
+                sky_avg = amb_fallback(rd);
+                env_c = sky_avg;
             }
-            env_c = mix(sky_d * above, sky_avg, rk);
+            let rk = clamp(re * 1.2, 0.0, 1.0);
+            if (rk < 0.98) {
+                env_c = mix(sky_radiance(rd), sky_avg, rk);
+            }
         }
         // below the horizon the game mirrors a grey floor in the sunlight
-        // (sky.rs floor and floor_share, skyFloorAngleOffset 5)
+        // (sky.rs floor, skyFloorAngleOffset 5)
         let game_floor = select(0.0, frame.atm2.z, cube);
         env_c = mix(env_c, vec3<f32>(frame.atm2.x), game_floor * clamp(-5.0 * rr.y, 0.0, 1.0));
         if (s.metal > 0.01 && game_floor < 1.0) {
@@ -3438,14 +3563,16 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             let ground = (sun_e * max(l.y, 0.0) * cloud / PI + amb_fallback(vec3<f32>(0.0, 1.0, 0.0))) * 0.18;
             env_c = mix(env_c, ground, (1.0 - game_floor) * s.metal * smoothstep(0.1, -0.35, rr.y));
         }
+        env_c = mix(env_c, near.rgb, select(near.w, 1.0, cube && near.w > 0.99));
         // the probe's reflection in place of the sky's (which sky_occ dims)
         env_c = mix(env_c * sky_occ, bx.spec, bx.w);
-        sky_occ = 1.0;
+        sky_occ = vec3<f32>(1.0);
         // the sun's shadow blocks the sun, hardly the sky: shaded asphalt still
         // shows the sky's sheen at a grazing view
         // (the game's floor is met everywhere once the sun is gone, at night
         // and under a dull sky: ⚠ by the shadow alone a wet road was a third
-        // too bright)
+        // too bright. The clouds' shadow is part of it: without it the cast
+        // shadows showed on a damp road while the sun was behind one)
         let env_shadow = select(mix(0.9, 1.0, shadow), mix(0.75, 1.0, shadow * frame.amb_night.y), game_l);
         color += env_c * fss * so * sky_occ * env_shadow * ks_ibl;
         // what SSR swaps out; a hit on screen is occluded by AO only (the sky

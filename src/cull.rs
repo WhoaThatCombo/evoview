@@ -197,6 +197,8 @@ struct Entry {
     /// half its box's diagonal, metres (placed once: the sphere it goes by)
     others: Option<Others>,
     wide: f32,
+    /// how far the car's reflection cube has lost it (Side::lost): 0 all there
+    lost: f32,
 }
 
 /// What a mesh file says of the views beside the main one (MeshData). A bit 1
@@ -289,6 +291,19 @@ impl Side {
     /// metres more (ditheredLodOut).
     fn gone(&self, o: &Others, wide: Option<f32>, fade: f32) -> f32 {
         self.reach(o).map_or(0.0, |m| m + wide.unwrap_or(fade))
+    }
+
+    /// How far a mesh placed once, its middle `d` metres off, is gone from the
+    /// cube round the car, 0 to 1. The game has it there or not, by `gone`. ⚠
+    /// Ours fades it over a few metres to either side of that: a stand's roof
+    /// came into the cube in one frame, and a wet road beside it went dark.
+    fn lost(&self, o: &Others, wide: f32, d: f32) -> f32 {
+        let (at, half) = (self.gone(o, Some(wide), 0.0), Self::half_fade(wide));
+        if matches!(self, Side::Cube) && at.is_finite() { ((d - at) / half * 0.5 + 0.5).clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    fn half_fade(wide: f32) -> f32 {
+        (0.15 * wide).min(10.0)
     }
 }
 
@@ -950,6 +965,7 @@ impl Culler {
                 moved: false,
                 others: src.others,
                 wide,
+                lost: 0.0,
             });
         }
         // EVOVIEW_CULL_GRID=0: test every instance in every view
@@ -1265,7 +1281,11 @@ impl Culler {
             let (near, far) = e.plant_lod.map_or((0.0, f32::INFINITY), |[a, b]| (a.sqrt() / lod_scale, b.sqrt() / lod_scale));
             // past this the scenery's placements are gone
             let gone = match (game, &e.others) {
-                (Some(g), Some(o)) => g.gone(o, (e.spheres.len() == 1).then_some(e.wide), e.raw_fade[3]).powi(2),
+                (Some(g), Some(o)) => {
+                    let one = e.spheres.len() == 1;
+                    let fade = if one && g == Side::Cube && g.reach(o).is_some() { Side::half_fade(e.wide) } else { 0.0 };
+                    (g.gone(o, one.then_some(e.wide), e.raw_fade[3]) + fade).powi(2)
+                }
                 _ => f32::INFINITY,
             };
             // (a mirror, the probe: the woods round the car, not the hills)
@@ -1342,14 +1362,26 @@ impl Culler {
                 let d = vis.iter().map(|&k| e.sphere(k).truncate().distance(focus)).sum::<f32>() / n as f32;
                 println!("TRIV{c} {} {} {} {px:.1} {d:.0} {}", e.tris as u64 * n as u64, e.tris, n, e.name);
             }
+            // (what comes into the cube, a sixteenth at a time)
+            let lost = match (game, &e.others) {
+                (Some(g), Some(o)) if n == 1 && e.spheres.len() == 1 => (g.lost(o, e.wide, e.spheres[0].truncate().distance(focus)) * 16.0).ceil() / 16.0,
+                _ => 0.0,
+            };
+            let stale = c == 3 && lost != e.lost;
+            if c == 3 {
+                e.lost = lost;
+            }
             // a single placement with LOD bands gets its own buffer too:
             // the mesh's own one carries the MAIN view's dither-out amount
-            if n > 0 && (e.cast_len() > 1 || e.band.is_some() || e.species.is_some() || e.moved) {
+            if n > 0 && (e.cast_len() > 1 || e.band.is_some() || e.species.is_some() || e.moved || lost > 0.0) {
                 n = n.min(max_rows);
-                if e.shadow_last[c] != *vis {
+                if stale || e.shadow_last[c] != *vis {
                     e.shadow_last[c].clone_from(vis);
                     scratch.clear();
                     e.push_rows(&vis[..n], scratch);
+                    if lost > 0.0 {
+                        scratch[17] = lost;
+                    }
                     let need = (n * 80) as u64;
                     if e.shadow_buf[c].as_ref().map_or(true, |b| b.size() < need) {
                         let cap = (n + n / 2).max(256).min(if e.species.is_some() { max_rows } else { e.cast_len() }).min(max_rows).max(n);
@@ -1423,7 +1455,12 @@ impl Culler {
         let e = &self.entries[self.entry_of.get(i).copied().flatten()?];
         // (a banded single placement: its own fade-0 copy, not the main
         // buffer - mirrors / probe / rear view drew it main-view dithered)
-        Some((e.shadow_buf[c].as_ref().filter(|_| e.cast_len() > 1 || e.band.is_some() || e.species.is_some()), e.shadow_count[c]))
+        Some((e.shadow_buf[c].as_ref().filter(|_| e.cast_len() > 1 || e.band.is_some() || e.species.is_some() || (c == 3 && e.lost > 0.0)), e.shadow_count[c]))
+    }
+
+    /// The GPU meshes the car's reflection cube has in part (`Side::lost`).
+    pub fn half_lost(&self) -> Vec<usize> {
+        self.entries.iter().filter(|e| e.lost > 0.0 && e.shadow_count[3] > 0).map(|e| e.gpu).collect()
     }
 
     /// Cull against `view_proj` (wgpu clip space, z in 0..1) for a viewport
@@ -1809,6 +1846,10 @@ mod grid_tests {
         // stands round the car is in both, however far its middle
         assert!(m.gone(&thing, Some(30.0), 0.0) == 230.0 && c.gone(&thing, Some(30.0), 0.0) < 30.01);
         assert!(m.gone(&thing, None, 5.0) == 205.0 && c.gone(&thing, None, 0.0) < 0.01);
+        // it comes into the paint little by little, half there where the game's does
+        let at = [25.0, 30.0, 35.0].map(|d| c.lost(&thing, 30.0, d));
+        assert!(at[0] == 0.0 && (at[1] - 0.5).abs() < 1e-3 && at[2] == 1.0, "{at:?}");
+        assert_eq!((c.lost(&Others { always: true, ..thing }, 30.0, 500.0), m.lost(&thing, 30.0, 230.0)), (0.0, 0.0));
         // its own distance when that is shorter, and twice that where the mesh asks for it
         let near = Others { out: 60.0, ..thing };
         assert_eq!((m.reach(&near), m.reach(&Others { far: 1, ..near }), m.reach(&Others { far: 2, ..near })), (Some(60.0), Some(120.0), Some(60.0)));
@@ -1867,7 +1908,7 @@ mod grid_tests {
             extra_tail: Vec::new(), cast_map: None, last: Vec::new(), shadow_buf: Default::default(),
             shadow_count: [0; 6], shadow_last: Default::default(), lod, raw_lod: None, raw_fade: [0.0; 4],
             shadow_to: None, shadow_src: None, band: None, last_fade: Vec::new(), runs: Vec::new(),
-            run_r: Vec::new(), order: Vec::new(), name: String::new(), others: None, wide: 0.0,
+            run_r: Vec::new(), order: Vec::new(), name: String::new(), others: None, wide: 0.0, lost: 0.0,
         }
     }
 

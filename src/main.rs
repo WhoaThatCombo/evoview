@@ -150,6 +150,7 @@ mod cams;
 mod headcam;
 mod clouds;
 mod skyclouds;
+mod skycube;
 mod skyfog;
 mod weather;
 mod trackdrive;

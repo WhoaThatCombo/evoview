@@ -2746,7 +2746,7 @@ impl Materials {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let brdf_view = upload_brdf(device, queue, car.brdf.as_ref());
+        let brdf_view = upload_brdf(device, queue, car.brdf.as_ref().or(car.track_env.as_ref().and_then(|e| e.brdf.as_ref())));
         let (lut_tex, lut_view) = crate::grade::upload(device, queue);
         Materials { layout, groups, by_name, by_path, fallback, ground, blend,
                     env_view, env_samp, brdf_view, lut_view, lut_tex, lut_grade: None,

@@ -1417,10 +1417,11 @@ pub fn read_cubemap(hdr: &[u8], raw: &[u8]) -> Option<Cube> {
 
 /// The game's own split-sum BRDF lookup table.
 ///
-/// `content\ibl\specularbrdf` - 256x256, one mip, format 8, and 262144 bytes
-/// is exactly 256*256*4, so it is RG16F in plain rows. The shader has an
-/// analytic fit of this curve (the usual Karis polynomial); the real table is
-/// the same thing without the approximation, and it costs one texture.
+/// `content\ibl\specularbrdf` - 256x256, one mip, format 8, RG16F: across N.V,
+/// here down the roughness from 0 (`brdf_rows`). It is the split sum of GGX
+/// with the height-correlated Smith term, to 0.03 everywhere. The usual
+/// polynomial for it gives a rough surface seen at a low angle half of that or
+/// less: the far road under a sunset.
 pub fn brdf_lut(vfs: &mut Vfs) -> Option<(u32, Vec<u8>)> {
     let hdr = vfs.read("content/ibl/specularbrdf.texture");
     if hdr.is_empty() {
@@ -1444,7 +1445,26 @@ pub fn brdf_lut(vfs: &mut Vfs) -> Option<(u32, Vec<u8>)> {
     if raw.len() < need {
         return None;
     }
-    Some((w as u32, raw[..need].to_vec()))
+    Some((w as u32, brdf_rows(&raw[..need], w as usize)?))
+}
+
+/// The table's texels in rows: they lie in pages of 128 x 128, and the last row
+/// is the smoothest surface. ⚠ They were taken as rows as they lie, and cars had
+/// four strips of the table side by side and mirrored too much or too little by
+/// up to half of the light.
+fn brdf_rows(raw: &[u8], edge: usize) -> Option<Vec<u8>> {
+    const TILE: usize = 128;
+    if edge % TILE != 0 || raw.len() != edge * edge * 4 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for y in (0..edge).rev() {
+        for page in (0..edge / TILE).map(|x| (y / TILE * (edge / TILE) + x) * TILE * TILE * 4) {
+            let at = page + y % TILE * TILE * 4;
+            out.extend_from_slice(&raw[at..at + TILE * 4]);
+        }
+    }
+    Some(out)
 }
 
 /// Load a cubemap by virtual path stem (no extension).
@@ -3378,23 +3398,26 @@ fn read_sky(vfs: &Vfs) -> [Option<Tex>; 3] {
 }
 
 /// The game's clouds for a track that is not the game's (AC1, a map from
-/// nothing): the noise volume and the two weather maps, out of content.kspkg.
+/// nothing): the noise volume and the two weather maps, out of content.kspkg,
+/// and its table of what surfaces mirror.
 /// They need nothing of the track, so a thread reads them beside it.
 pub struct BorrowedSky {
     noise: Option<Vec<u8>>,
     maps: [Option<Tex>; 3],
+    brdf: Option<(u32, Vec<u8>)>,
 }
 
 impl BorrowedSky {
     pub fn read(pkg: &Path) -> Option<BorrowedSky> {
         crate::perf::time("env: borrowed sky", || {
             let mut vfs = Vfs::package_track(crate::pkg::Package::open(pkg).ok()?, "common_assets");
-            Some(BorrowedSky { noise: crate::track::load_cloud_noise(&mut vfs), maps: read_sky(&vfs) })
+            Some(BorrowedSky { noise: crate::track::load_cloud_noise(&mut vfs), maps: read_sky(&vfs), brdf: brdf_lut(&mut vfs) })
         })
     }
 
     pub fn put(self, env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
         env.cloud_noise = self.noise;
+        env.brdf = self.brdf;
         sky_textures(self.maps, env, textures, add);
     }
 }
@@ -5894,6 +5917,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
         }
     }
     car.world_uv_scale = world_uv_scale;
+    env.brdf = brdf_lut(vfs);
     env.planted = planted;
     car.track_env = Some(Box::new(env));
     // EVOVIEW_STRESS: the track tiled / copied (limit finding)
@@ -9561,6 +9585,25 @@ mod format_tests {
         assert_eq!(got, f(&[1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0]));
         assert!(super::far_uvs(&[], &[], &l).is_empty());
     }
+
+    /// What a surface mirrors: pages of 128 x 128 become rows, the last one first.
+    #[test]
+    fn the_brdf_table_is_put_in_order() {
+        let mut raw = Vec::new();
+        for (py, px) in [(0u8, 0u8), (0, 1), (1, 0), (1, 1)] {
+            for (y, x) in (0..128u8).flat_map(|y| (0..128u8).map(move |x| (y, x))) {
+                raw.extend_from_slice(&[py, px, y, x]);
+            }
+        }
+        let t = super::brdf_rows(&raw, 256).unwrap();
+        let at = |y: usize, x: usize| [0, 1, 2, 3].map(|k| t[(y * 256 + x) * 4 + k] as usize);
+        for (y, x) in [(0, 0), (0, 130), (127, 255), (128, 5), (255, 200)] {
+            let v = 255 - y;
+            assert_eq!(at(y, x), [v / 128, x / 128, v % 128, x % 128]);
+        }
+        assert!(super::brdf_rows(&raw[1..], 256).is_none());
+    }
+
     /// Enum 35 is two channels, not a colour: a flat normal reads back flat.
     #[test]
     fn packed_normals_are_bc5() {

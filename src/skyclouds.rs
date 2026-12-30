@@ -142,7 +142,10 @@ fn uniform(eye: Vec3, sun: Vec3, angle: f32, air: &Air, w: &Preset, lift: f32, w
     let sky = crate::skyamb::deck_ambient(sun, air);
     // (the pass turns the map's densities down to a tenth)
     let cirrus = l.cirrus.map(|c| c * 0.1 * crate::envc::f32_or("EVOVIEW_CIRRUS", 1.0));
-    let c = eye + sun * ((SHADOW_ALT - eye.y) / sun.y.max(0.05));
+    // (the exe's tenth, 0x1421f3c10: with the sun under 6 degrees the map lies
+    // short of where the ground looks, and nothing is shaded)
+    let low = sun.y.max(0.1);
+    let c = eye + sun * ((SHADOW_ALT - eye.y) / low);
     // (whole texels, or the shadow's edges would crawl)
     let snap = |v: f32| (v / (SHADOW_SPAN / SHADOW as f32)).round() * (SHADOW_SPAN / SHADOW as f32);
     Uniform {
@@ -158,7 +161,7 @@ fn uniform(eye: Vec3, sun: Vec3, angle: f32, air: &Air, w: &Preset, lift: f32, w
         shell: [17000.0 + lift, 750.0, 0.0, 0.0],
         wind: [wind.x, wind.y, wind.z, if has_cirrus { 1.0 } else { 0.0 }],
         sky: [sky.x, sky.y, sky.z, 0.0],
-        shadow: [snap(c.x), snap(c.z), SHADOW_SPAN, 1.0 / sun.y.max(0.05)],
+        shadow: [snap(c.x), snap(c.z), SHADOW_SPAN, 1.0 / low],
         tile: [0.0, 0.0, 1.0, MAP as f32],
         lux: std::array::from_fn(|i| {
             let v = crate::skyamb::light_at(sun, (i as f32 * 2000.0).max(290.0), air);
@@ -183,6 +186,8 @@ struct State {
     /// maps finished since the last sudden change (the light follows softly)
     maps: u32,
     sh: Option<[Vec3; 9]>,
+    /// the clear sky was drawn again since the light was measured
+    stale: bool,
     shade: f32,
 }
 
@@ -328,7 +333,7 @@ impl SkyClouds {
             ready: Default::default(),
             lift,
             has_cirrus: cirrus.is_some(),
-            state: Mutex::new(State { now: None, done: None, part: 0, faded: PARTS, shadow: None, cast: None, back: 0, maps: 0, sh: None, shade: 1.0 }),
+            state: Mutex::new(State { now: None, done: None, part: 0, faded: PARTS, shadow: None, cast: None, back: 0, maps: 0, sh: None, stale: false, shade: 1.0 }),
         }
     }
 
@@ -368,9 +373,11 @@ impl SkyClouds {
         uniform(eye, sun, angle, &Air::of(w.dull(), light), &w, self.lift, Vec3::ZERO, self.has_cirrus)
     }
 
-    /// This frame's share of the work. The clear sky must be drawn.
-    pub fn frame(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, eye: Vec3, clear: &ClearSky) {
+    /// This frame's share of the work. The clear sky must be drawn; `again`: it
+    /// was this frame.
+    pub fn frame(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, eye: Vec3, clear: &ClearSky, again: bool) {
         let mut s = self.state.lock().unwrap();
+        s.stale |= again;
         self.read_light(&mut s);
         let want = s.shadow.unwrap_or_else(|| self.wanted(eye));
         let differs = |a: &Uniform, b: &Uniform| {
@@ -392,6 +399,11 @@ impl SkyClouds {
             if s.part == 0 {
                 // (nothing has moved: the map stands)
                 if s.done.as_ref() == Some(&want) && s.faded >= PARTS {
+                    // (but the air is lit by the whole sky, so its light goes round
+                    // a few times until it settles)
+                    if s.stale {
+                        self.measure(&mut s, enc, clear);
+                    }
                     self.shade_map(&mut s, queue, enc, &want);
                     return;
                 }
@@ -454,7 +466,7 @@ impl SkyClouds {
                                     wgpu::Extent3d { width: MAP, height: MAP, depth_or_array_layers: 1 });
     }
 
-    /// The clouds' share of the sky's light, on its way to the processor.
+    /// The sky's light, clouds and all, on its way to the processor.
     fn measure(&self, s: &mut State, enc: &mut wgpu::CommandEncoder, clear: &ClearSky) {
         if s.back != 0 {
             return;
@@ -466,7 +478,7 @@ impl SkyClouds {
             p.dispatch_workgroups(1, 1, 1);
         }
         enc.copy_buffer_to_buffer(&self.sh_buf, 0, &self.sh_read, 0, 144);
-        s.back = 1;
+        (s.back, s.stale) = (1, false);
     }
 
     fn read_light(&self, s: &mut State) {
@@ -482,14 +494,23 @@ impl SkyClouds {
             s.back = 0;
             // the volumes' signs: 1, -y, z, -x (skyamb.rs); the second order's as they are
             let c: [Vec3; 9] = std::array::from_fn(|k| Vec3::new(v[k][0], v[k][1], v[k][2]) * if k == 1 || k == 3 { -1.0 } else { 1.0 });
+            // (what of it is not the bare air's by skyamb.rs: the clouds, and the air
+            // that they light. ⚠ The clouds alone left the light under Spa's rain a
+            // seventh short)
+            let sky = c[0].max_element();
+            let c = crate::skyamb::over_clear(c);
             if c.iter().all(|c| c.is_finite()) {
                 let c = match s.sh {
                     Some(l) if s.maps > 1 => std::array::from_fn(|k| l[k].lerp(c[k], 0.5)),
                     _ => c,
                 };
-                s.sh = Some(c);
                 s.shade = v[0][3].clamp(0.0, 1.0);
-                crate::skyamb::set_clouds(Some(c));
+                // (what no eye sees draws no new sky)
+                let near = |l: [Vec3; 9]| (0..9).all(|k| (l[k] - c[k]).abs().max_element() < 0.002 * sky);
+                if s.sh.map_or(true, |l| !near(l)) {
+                    s.sh = Some(c);
+                    crate::skyamb::set_clouds(Some(c));
+                }
             }
         }
     }

@@ -183,7 +183,7 @@ impl Still {
         light_u.view_proj = if hero {
             crate::render::car_light_matrix(lo, hi).0.to_cols_array_2d()
         } else {
-            light_matrix(focus).to_cols_array_2d()
+            light_matrix(focus, if outdoor { crate::render::near_reach(focus - eye, 0.0) } else { crate::render::SHADOW_SPAN * 2.0 }).to_cols_array_2d()
         };
         let light_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("light camera"),
@@ -218,7 +218,7 @@ impl Still {
         }
         let track = crate::track::TrackRender::new(
             &device, &queue, &car, format, 4, &shadow_view, &hero_shadow, &shadow_samp, &materials.lut_view, &materials,
-            &clouds);
+            &clouds, None);
         if let Some(t) = track.as_ref() {
             t.update(&queue, vp, eye, true, &cam_u);
         }
