@@ -3387,27 +3387,30 @@ pub fn load_track_from_package_opts(
     load_track_opts(&mut vfs, world.unwrap_or(is_eifel_world_folder(folder)))
 }
 
-/// The sky's maps, into a track's textures: the cirrus layer, the stars, and
+/// The sky's maps, into a track's textures: the cirrus layer, the stars, the
+/// pattern of a head light (as shared by all tracks as they are), and
 /// for the old sky alone (EVOVIEW_SKY_MODEL=old) the weather map its clouds
 /// are laid out by.
-fn sky_textures(read: [Option<Tex>; 3], env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
-    for (t, name) in read.into_iter().zip(["weather_map6", "cirrus_layer", "stars_skydome"]) {
+fn sky_textures(read: [Option<Tex>; 4], env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
+    for (t, name) in read.into_iter().zip(["weather_map6", "cirrus_layer", "stars_skydome", "projection_light_1"]) {
         let Some(t) = t else { continue };
         let data = add(t.data);
         textures.push(TextureEntry { name: name.into(), format: t.format, width: t.width, height: t.height, levels: t.levels, srgb: t.srgb, data });
         let slot = match name {
             "cirrus_layer" => &mut env.cirrus_tex,
             "stars_skydome" => &mut env.stars_tex,
+            "projection_light_1" => &mut env.beam_tex,
             _ => &mut env.weather_tex,
         };
         *slot = Some(textures.len() - 1);
     }
 }
 
-fn read_sky(vfs: &Vfs) -> [Option<Tex>; 3] {
+fn read_sky(vfs: &Vfs) -> [Option<Tex>; 4] {
     let old = crate::clouds::old_sky();
     [(old, "content/weather/weather_map6.texture"), (true, "content/weather/clouds/cirrus_layer.texture"),
-     (!old, "content/tracks/common_assets/textures/sky/stars_skydome.texture")].map(|(on, p)| vfs.full_texture(p).filter(|_| on).map(|t| t.1))
+     (!old, "content/tracks/common_assets/textures/sky/stars_skydome.texture"),
+     (!old, "content/cars/common_assets/instruments/lights/projection_light_1.texture")].map(|(on, p)| vfs.full_texture(p).filter(|_| on).map(|t| t.1))
 }
 
 /// The game's clouds for a track that is not the game's (AC1, a map from
@@ -3416,7 +3419,7 @@ fn read_sky(vfs: &Vfs) -> [Option<Tex>; 3] {
 /// They need nothing of the track, so a thread reads them beside it.
 pub struct BorrowedSky {
     noise: Option<Vec<u8>>,
-    maps: [Option<Tex>; 3],
+    maps: [Option<Tex>; 4],
     brdf: Option<(u32, Vec<u8>)>,
 }
 

@@ -1126,6 +1126,7 @@ pub struct Shading {
     pub light_front: LampProps,
     pub light_rear: LampProps,
     pub light_rain: LampProps,
+    pub light_cockpit: LampProps,
     /// lightsledsatsunelevation.curve4, what the game calls
     /// `vehicleLightEmissiveMultiplier` (c0) and `vehicleLedEmissiveMultiplier`
     /// (c3), over the sun's ZENITH angle in degrees like its other sun curves:
@@ -1181,6 +1182,7 @@ pub fn read_shading(d: &[u8], load: &mut dyn FnMut(&str) -> Vec<Curve>) -> Shadi
             1100 => if let Some(r) = v.range() { sh.light_front = lamp(d, r) },
             1101 => if let Some(r) = v.range() { sh.light_rear = lamp(d, r) },
             1102 => if let Some(r) = v.range() { sh.light_rain = lamp(d, r) },
+            1103 => if let Some(r) = v.range() { sh.light_cockpit = lamp(d, r) },
             250..=252 => sh.displays[f as usize - 250] = load(&s(d, v)).into_iter().next().unwrap_or_default(),
             1200 => led_curve = s(d, v),
             _ => {}

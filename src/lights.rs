@@ -620,8 +620,13 @@ pub fn outdoor_lamps(b: &mut [[f32; 4]; FX_VEC4], fx: Option<&CarFx>, zenith: f3
     // the dash and its buttons: vehicleInteriorEmissiveMultiplier, 1 by day
     // (the sun 2 degrees up too), 0.3 with it 18 and 24 degrees down
     b[1][2] *= of(None, 0.3) / (INTERIOR_GAIN * k.max(1e-4));
-    b[63][0] = display_light(fx, zenith, dull) / k.max(1e-4);
+    let exposed = crate::post::game_exposure().unwrap_or(1.0).max(1e-3);
+    b[63][0] = display_light(fx, zenith, dull) * (DISPLAY_EXPOSED / exposed).min(1.0) / k.max(1e-4);
 }
+
+/// The exposure past which a dash's screens get no brighter in the picture.
+/// Measured, not from the game's data: nine scenes, exposure 1.1 to 197.
+const DISPLAY_EXPOSED: f32 = 4.5;
 
 /// How bright a dash's screens are (CarShadingGlobalSetting digital_display_*):
 /// half of what their page says by day, more under a dull sky and at night.
@@ -811,21 +816,28 @@ pub fn head_beams(fx: Option<&CarFx>, st: &FxState, m: glam::Mat4, out: &mut [cr
         return;
     }
     let mut n = 0;
-    let mut put = |p: [f32; 3], d: [f32; 3], q: LampProps, c: [f32; 3]| {
+    // (`map`: the pattern it throws, Beam; the left lamp's is the mirrored one)
+    let side = m.transform_vector3(glam::Vec3::X).normalize_or_zero();
+    let mut put = |p: [f32; 3], d: [f32; 3], q: LampProps, c: [f32; 3], map: f32| {
         let c = c.map(|c| c * q.intensity * 0.25 / std::f32::consts::PI);
         let (p, d) = (m.transform_point3(p.into()), m.transform_vector3(d.into()).normalize_or_zero());
         if let Some(b) = out[..n].iter_mut().find(|b| p.distance(glam::Vec3::from_slice(&b[0])) < 0.2 && d.dot(glam::Vec3::from_slice(&b[1])) > 0.98) {
             for k in 0..3 { b[2][k] += c[k]; }
+            b[0][3] = b[0][3].max(q.radius.min(300.0));
         } else if let Some(b) = out.get_mut(n) {
-            // (past 300 m nothing of it is left)
+            // (how the car leans turns the pattern: its side against the level)
+            let level = d.cross(glam::Vec3::Y).normalize_or_zero();
+            let roll = side.dot(level.cross(d)).atan2(side.dot(level).abs()) * side.dot(level).signum();
+            // (past 300 m nothing of it is left; two in one place reach as far as
+            // the farther)
             *b = [[p.x, p.y, p.z, q.radius.min(300.0)], [d.x, d.y, d.z, q.outer.to_radians().cos()], [c[0], c[1], c[2], q.falloff],
-                [q.inner.to_radians().cos(), 0.0, 0.0, 0.0]];
+                [q.inner.to_radians().cos(), 0.0, map, roll]];
             n += 1;
         }
     };
     let Some(f) = fx.filter(|f| f.actor.lights.iter().any(|l| l.location <= 1)) else {
         for x in [-0.6, 0.6] {
-            put([x, 0.65, 1.9], [0.0, -0.17, 0.985], FRONT, FRONT.color);
+            put([x, 0.65, 1.9], [0.0, -0.17, 0.985], FRONT, FRONT.color, if x > 0.0 { 2.0 } else { 1.0 });
         }
         return;
     };
@@ -842,7 +854,11 @@ pub fn head_beams(fx: Option<&CarFx>, st: &FxState, m: glam::Mat4, out: &mut [cr
             (_, s) => s.light_rear,
         };
         if k > 0.0 && q.intensity > 0.0 {
-            put(l.pos, lamp_dir(l.rot), q, l.color.unwrap_or(q.color).map(|c| c * k));
+            let map = match l.location { 0 | 1 if l.pos[0] > 0.0 => 2.0, 0 | 1 => 1.0, _ => 0.0 };
+            // (a lamp at a third of its strength reaches a third as far: 180, 30
+            // and 6 m in a captured frame, of 600, 600 and 60)
+            let q = LampProps { radius: q.radius * k, ..q };
+            put(l.pos, lamp_dir(l.rot), q, l.color.unwrap_or(q.color).map(|c| c * k), map);
         }
     }
 }
@@ -884,6 +900,31 @@ pub fn track_spots(b: &mut [[f32; 4]; FX_VEC4], lamps: &[[f32; 16]], c: glam::Ve
         b[49 + n * 3] = [l[4] * s, l[5] * s, l[6] * s, ci];
     }
     b[63][1] = top.len() as f32;
+}
+
+/// The lamp in the driven car's cabin (location 5 of its .actor; blue in most
+/// race cars), lit by its own function with the head lights, after the
+/// track's lamps (`track_spots`), in place of the weakest where all rows are
+/// taken. Its negative radius tells the shader its falloff, which the game
+/// holds at 1 up close (track.wgsl lamp_falloff).
+pub fn cabin_lamp(b: &mut [[f32; 4]; FX_VEC4], fx: Option<&CarFx>, st: &FxState, m: glam::Mat4) {
+    let Some(f) = fx else { return };
+    let q = f.shading.light_cockpit;
+    let Some(l) = f.actor.lights.iter().find(|l| l.location == 5) else { return };
+    let (refl, _) = function_intensities(fx, st);
+    let k = l.functions.iter().map(|&i| i as usize).filter(|&i| i < FN_COUNT && refl[i] > 0.0)
+        .map(|i| emitter_share(f, st, i)).fold(0.0f32, f32::max);
+    if k <= 0.0 || q.intensity <= 0.0 {
+        return;
+    }
+    let n = (b[63][1] as usize).min(MAX_SPOTS - 1);
+    let p = m.transform_point3(l.pos.into());
+    let d = m.transform_vector3(lamp_dir(l.rot).into()).normalize_or_zero();
+    let c = l.color.unwrap_or(q.color).map(|c| c * k * q.intensity * 0.25 / std::f32::consts::PI);
+    b[47 + n * 3] = [p.x, p.y, p.z, -q.radius * k];
+    b[48 + n * 3] = [d.x, d.y, d.z, q.outer.to_radians().cos()];
+    b[49 + n * 3] = [c[0], c[1], c[2], q.inner.to_radians().cos()];
+    b[63][1] = (n + 1) as f32;
 }
 
 fn lamp_dir(rot: [f32; 3]) -> [f32; 3] {

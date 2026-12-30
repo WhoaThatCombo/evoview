@@ -1597,7 +1597,7 @@ fn lamp_falloff(d2: f32, rad: f32, e: f32) -> f32 {
 /// Burley's diffuse (0: the Uber family and the roads, Lambert).
 /// ⚠ One loop for both: the shader is as wide as its widest place, and two of
 /// them cost every pixel of the day 0.2 ms.
-fn local_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: vec3<f32>, r: f32, k: vec4<f32>) -> vec3<f32> {
+fn local_light(p: vec3<f32>, n: vec3<f32>, face: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: vec3<f32>, r: f32, k: vec4<f32>) -> vec3<f32> {
     var first = 0u;
     var own = 0u;
     if (frame.lamps.z > 0.0 && frame.lamps.y > 0.5) {
@@ -1631,7 +1631,11 @@ fn local_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: 
         }
         let l = d * inverseSqrt(max(d2, 1e-6));
         let raw = dot(n, l);
-        if (raw <= 0.0 && k.x <= 0.0) {
+        // (a lamp's light goes round roads, biplanar ground, fences and fake
+        // rooms that do not face straight away from it: the game's
+        // ligthWrapAtByLight, 0.4 in every frame; track.rs wraps_lamps)
+        let wrap = max(k.x, select(0.0, 0.4, mat.gi.w < -0.5 && dot(face, l) >= -0.85));
+        if (raw <= 0.0 && wrap <= 0.0) {
             continue;
         }
         // its cone (x cos(inner), y 1 = spot, z 1 = a car's jet, particles.rs
@@ -1659,8 +1663,20 @@ fn local_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: 
             att *= max(frame.sky[2].w, lamps[j].ext.z) * frame.lamps.z;
         } else {
             col = frame.beams[j + 2u];
+            // a head light's pattern, laid over its cone's square (the game's
+            // road shaders do so with the lamp's own matrix)
+            let map = frame.beams[j + 3u].zw;
+            if (map.x > 0.5) {
+                let ax = normalize(dir.xyz);
+                let lv = normalize(cross(ax, vec3<f32>(0.0, 1.0, 0.0)));
+                let rt = lv * cos(map.y) + cross(lv, ax) * sin(map.y);
+                let sq = 0.5 * dir.w / (max(dot(-l, ax), 1e-3) * sqrt(max(1.0 - dir.w * dir.w, 1e-6)));
+                let q = vec2<f32>(dot(-l, rt), dot(l, cross(rt, ax))) * sq;
+                let u = vec2<f32>(select(q.x, -q.x, map.x > 1.5), q.y) + 0.5;
+                col *= vec4<f32>(textureSampleLevel(t_cloud, s_clamp, u, 0, 0.0).rgb, 1.0);
+            }
         }
-        let nol = clamp((max(raw, 1e-4) + k.x) / sqrt(1.0 + k.x), 0.0, 1.0);
+        let nol = clamp((max(raw, 1e-4) + wrap) / sqrt(1.0 + wrap), 0.0, 1.0);
         att *= select(lamp_falloff(d2, at.w, col.w), 1.0 / (d2 + 0.3), ext.z > 0.5);
         let h = normalize(v + l);
         let noh = max(dot(n, h), 0.0);
@@ -3737,7 +3753,7 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
                 color += s.albedo * ni * frame.lamps.w * mb;
             }
         }
-        color += local_light(in.world, n, v, s.albedo, f0, r,
+        color += local_light(in.world, n, ng, v, s.albedo, f0, r,
                              vec4<f32>(wrap, 1.0 / max(sqrt(1.0 - s.ao), 0.001), s.micro, select(r, 0.0, lambert)));
         // (w: an AC1 texture that glows, 1 at night only, 2 always, + 2 masked; x 4 puts
         // its unit at what the sun makes of the texel by day, at night less:

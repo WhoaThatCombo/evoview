@@ -107,6 +107,9 @@ pub struct TrackEnv {
     /// content/weather/weather_map6.texture (clouds_settings/setting_1's
     /// weatherMapPath): 2048 x 64, R cloud cover, B rain
     pub weather_tex: Option<usize>,
+    /// the pattern a head light throws (content/cars/common_assets/instruments/
+    /// lights/projection_light_1.texture)
+    pub beam_tex: Option<usize>,
     /// the night's stars, a round map of the sky
     pub stars_tex: Option<usize>,
     /// what a car drives on: every static mesh with a surface_id, baked to
@@ -1335,9 +1338,18 @@ pub fn lamp_k() -> f32 {
 pub const BEAM_N: usize = 14;
 pub const PLAYER_BEAMS: usize = 5;
 
+/// The game's shaders whose lamps reach round a surface (ligthWrapAtByLight):
+/// by the meshes they drew in a captured frame, the plain Uber, the interiors,
+/// people, trees and grass do without.
+fn wraps_lamps(shader: &str) -> bool {
+    ["uberbiplanar", "dynamictrack", "fence", "interiormapping", "terrainnew"].iter().any(|s| shader.starts_with(s))
+}
+
 /// A car's lamp on the road: xyz position + radius; xyz direction + the cosine
 /// of the outer angle; rgb x intensity / 4 pi (0 = off) + the falloff's
-/// exponent; the cosine of the inner angle, 1 = a flame's light all round.
+/// exponent; the cosine of the inner angle, 1 = a flame's light all round, a
+/// head light's pattern (1 as it lies, 2 mirrored, 0 none), how far the lamp
+/// is rolled about its direction (radians).
 pub type Beam = [[f32; 4]; 4];
 
 /// This frame's (render.rs fills it from lights.rs `head_beams` and traffic.rs
@@ -1552,8 +1564,8 @@ pub struct TrackMatUniform {
     pub wrap: [f32; 4],
     /// x 1 = the shader roughens by the bare surface's curvature, not by the
     /// bumps'; the sun's height on the light wrap (SunElevationParams_*):
-    /// wrap x (y x curve + z), w which curve (1 = grass and foliage, 0 =
-    /// surfaces)
+    /// wrap x (y x curve + z), w which curve (1 = grass and foliage, 0 and
+    /// -1 = surfaces; -1 = every lamp wraps it too, wraps_lamps)
     pub gi: [f32; 4],
     /// Subsurface light in the shade: x ShadowFactor, y HeightShadowFactor,
     /// zw AmbientOcclusionIntensity / Offset
@@ -2416,7 +2428,7 @@ impl TrackMatUniform {
             (!ac1 && matches!(shader.as_str(), "ubermaterial" | "uberinteriormaterial")) as u32 as f32,
             if sun_wrap { p("SunElevationParams_LightWrapMultiply", 0.0) } else { 0.0 },
             if sun_wrap { p("SunElevationParams_LightWrapAdd", 0.0) } else { 1.0 },
-            if one && !ac1 { 1.0 } else { 0.0 },
+            if ac1 { 0.0 } else if one { 1.0 } else if wraps_lamps(&shader) { -1.0 } else { 0.0 },
         ];
         u.flags = [
             if s.base_n.is_some() { 1.0 } else { 0.0 },
@@ -2787,6 +2799,8 @@ pub struct TrackRender {
     /// FrameUniform.ground's first three
     surface_at: [f32; 3],
     dry_on: Shared<bool>,
+    /// the head lights' pattern is there
+    beam_map: bool,
 }
 
 pub const EXTRA_FLOATS: usize = 6;
@@ -4846,7 +4860,7 @@ impl TrackRender {
             let u = TrackMatUniform {
                 base: [1.0, 1.0, 1.0, 0.0],
                 surf: [0.9, 0.3, 1.0, 0.0],
-                gi: [0.0, 0.0, 1.0, 0.0],
+                gi: [0.0, 0.0, 1.0, -1.0],
                 // ⚠ one wetness for all: most of the materials' own values
                 // (Porosity 0.5, MinimumRoughness 0.2, puddles)
                 dmask: [0.0, 1.0, 0.5, 51.0 + 65536.0],
@@ -4863,7 +4877,7 @@ impl TrackRender {
             let u = TrackMatUniform {
                 base: [1.0, 1.0, 1.0, 0.0],
                 surf: [0.9, 0.3, 1.0, 0.0],
-                gi: [0.0, 0.0, 1.0, 0.0],
+                gi: [0.0, 0.0, 1.0, -1.0],
                 dmask: [0.0, 1.0, 0.5, 51.0 + 65536.0],
                 extra: [0.0, 0.0, 1.0, 0.0],
                 ..Default::default()
@@ -5117,6 +5131,7 @@ impl TrackRender {
             dry_tex,
             surface_at,
             dry_on: Shared::new(false),
+            beam_map: clouds.has_beam,
         })
     }
 
@@ -5359,6 +5374,9 @@ impl TrackRender {
         }
         // (the lit ones first: the shader walks no others)
         let mut beams = *BEAMS.lock().unwrap();
+        if !self.beam_map {
+            beams.iter_mut().for_each(|b| b[3][2] = 0.0);
+        }
         let lit_beam = |b: &Beam| b[2][..3].iter().any(|c| *c > 0.0);
         beams.sort_by_key(|b| !lit_beam(b));
         let n_beams = beams.iter().filter(|b| lit_beam(b)).count();
@@ -6240,6 +6258,15 @@ mod tests {
         let m = |ch: f32| mat("UberMaterial", &[("Base_CustomPbrUV", 1.0), ("Base_UVchannelPbr", ch)], &[("Base_UVscalePbr", &[1.69, 4.98])]);
         let dt = |ch: f32| TrackMatUniform::from_entry(&m(ch), &s, false).0.rough_uv;
         assert_eq!((dt(0.0), dt(1.0)), ([1.69, 4.98, 0.0, 0.0], [-1.69, 4.98, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn lamps_go_round_the_ground() {
+        let w = |sh: &str, ac1: f32| TrackMatUniform::from_entry(&mat(sh, &[("ac1", ac1)], &[]), &Slots { base: Some(0), ..Default::default() }, false).0.gi[3];
+        for sh in ["UberBiplanarMaterial", "DynamicTrack", "DynamicTrackMultilayer", "Fence", "InteriorMapping"] {
+            assert_eq!(w(sh, 0.0), -1.0, "{sh}");
+        }
+        assert_eq!((w("UberMaterial", 0.0), w("UberInteriorMaterial", 0.0), w("UberBiplanarMaterial", 1.0)), (0.0, 0.0, 0.0));
     }
 
     #[test]

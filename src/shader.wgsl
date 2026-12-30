@@ -1436,6 +1436,8 @@ fn lamp_car(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, metalli
             continue;
         }
         let win = clamp(1.0 - d2 * d2 / (a.w * a.w * a.w * a.w), 0.0, 1.0);
+        // (a negative radius: the cabin's own lamp, lights.rs cabin_lamp)
+        let near = min((1.0 - smoothstep(0.9 * abs(a.w), abs(a.w), sqrt(d2))) / d2, 1.0);
         let cone = clamp((dot(-l, b.xyz) - b.w) / max(k.w - b.w, 1e-3), 0.0, 1.0);
         let h = normalize(l + v);
         let ndh = max(dot(n, h), 0.0);
@@ -1448,7 +1450,7 @@ fn lamp_car(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, metalli
             let fc = fresnel(ldh, vec3<f32>(0.04)).x * coat;
             e = e * (1.0 - fc) + vec3<f32>(fc * ggx(ndh, 0.1) * smith(ndv, ndl, 0.1) * g);
         }
-        c += k.rgb * e * (win * win / d2 * cone * cone * ndl);
+        c += k.rgb * e * (select(win * win / d2, near, a.w < 0.0) * cone * cone * ndl);
     }
     return c;
 }

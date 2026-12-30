@@ -6480,6 +6480,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let night = if crate::sky::active() { crate::sky::now().night } else { 0.0 };
                             let put = crate::edit::on().then(|| crate::edit::gpu::scene(|s| s.lamp_list.clone())).flatten();
                             crate::lights::track_spots(&mut cam_u.fx, put.as_ref().unwrap_or(&t.lamp_list), m.transform_point3(Vec3::Y * 0.6), night, crate::track::lamp_k());
+                            crate::lights::cabin_lamp(&mut cam_u.fx, car_fx.as_deref(), &fxst, m);
                             let mut b = crate::track::BEAMS.lock().unwrap();
                             crate::lights::head_beams(car_fx.as_deref(), &fxst, m, &mut b[..crate::track::PLAYER_BEAMS]);
                             // the jet lights the road behind it (the last beam:

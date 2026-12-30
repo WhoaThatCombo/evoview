@@ -2,6 +2,21 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Night: the car's lamps as in the game
+
+`src/lights.rs`, `src/track.wgsl`, `src/shader.wgsl`, `src/clouds.rs`, `src/load.rs`.
+
+- Head lights throw the game's own pattern on the road (`projection_light_1`, laid
+  over the lamp's 100 degrees, mirrored for the left lamp). The light was a plain
+  cone: too bright just before the car, too weak from ten metres on.
+- A lamp reaches as far as it is strong: 180 m for a race car's low beam, 30 m for
+  its yellow day light. All of them reached 300 m.
+- The lamp in the cabin is lit (75 cars have one, blue in most race cars).
+- Every lamp, the track's too, reaches round roads, ground, fences and lit windows
+  that do not face straight away from it, as in the game's shaders; walls of the
+  plain material, people and plants do without, as there.
+- A dash's screens no longer glare at night.
+
 ### The road's own rubber and water, as in the game
 
 `src/dyntrack.rs` (new), `src/track.wgsl`, `src/track.rs`, `src/rain.rs`, `src/post.rs`.
