@@ -3571,9 +3571,9 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         // shows the sky's sheen at a grazing view
         // (the game's floor is met everywhere once the sun is gone, at night
         // and under a dull sky: ⚠ by the shadow alone a wet road was a third
-        // too bright. And the clouds' shadow is no part of it: a damp road under
-        // one was a fifth too dark)
-        let env_shadow = select(mix(0.9, 1.0, shadow), mix(0.75, 1.0, cast_s * frame.amb_night.y), game_l);
+        // too bright. The clouds' shadow is part of it: without it the cast
+        // shadows showed on a damp road while the sun was behind one)
+        let env_shadow = select(mix(0.9, 1.0, shadow), mix(0.75, 1.0, shadow * frame.amb_night.y), game_l);
         color += env_c * fss * so * sky_occ * env_shadow * ks_ibl;
         // what SSR swaps out; a hit on screen is occluded by AO only (the sky
         // occlusion is what the hit replaces)
