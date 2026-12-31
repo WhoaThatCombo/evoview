@@ -2,6 +2,26 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### What cars and wet roads mirror
+
+`src/track.wgsl`, `src/track.rs`, `src/probe.rs`. Off a captured frame of a damp pit lane.
+
+- The picture round the car that its paint and a wet road mirror is lit as in the game:
+  by the last level of the sky's cube. Walls in it had twice the light, ceilings four
+  times; a damp road beside dark garages was up to twice too bright.
+- Its maps are read two levels blurrier, and it has no decals (skid marks, dirt).
+- A road in it has its rubber, and `Mirror_ColorMultiplier` comes after the water: a wet
+  road was nearly black there on tracks that set it. In the mirrors too.
+- `EVOVIEW_PROBE_DUMP=<file>` writes that picture out, to put beside a captured one.
+
+### Black flags at the Red Bull Ring
+
+`src/track.rs`.
+
+- A material whose constant layer mix is all zeros shows its own maps. Ten had an empty
+  layer over them: those flags, kerbs at Fuji and Brands Hatch, signs, hedges and lines
+  at the Nürburgring, buildings at Imola.
+
 ### In the car: matte dashes, readable dials, an empty dash view
 
 `src/shader.wgsl`, `src/material.rs`, `src/taa.rs`, `src/taa.wgsl`, `src/render.rs`,

@@ -8447,6 +8447,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     p.dump(&device, &queue, &f);
                                 }
                             }
+                            if let (Ok(f), Some(p)) = (crate::envc::var("EVOVIEW_PROBE_DUMP"), probe.as_ref()) {
+                                let at = crate::envc::var("EVOVIEW_BENCH_SHOT_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(0u64);
+                                if n == at {
+                                    p.dump(&device, &queue, &f);
+                                }
+                            }
                             if let Ok(dir) = crate::envc::var("EVOVIEW_DASH_DUMP") {
                                 let at = crate::envc::var("EVOVIEW_BENCH_SHOT_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(0u64);
                                 if n == at {

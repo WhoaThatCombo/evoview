@@ -2139,9 +2139,12 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
     let bm = textureSample(t_base, s_wrap, buv);
     if (frame.lod.z > 0.5) {
         // Mirrors and the reflection cubes have a road shader of their own
-        // (0406a4c0): the base alone, no detail, no variation, its colour
-        // times Mirror_ColorMultiplier (0.25 at Imola, 2 at Kyalami)
-        s.albedo = select(vec3<f32>(bm.z), bm.z * mat.base.rgb, mat.base_uv.z > 0.5) * select(1.0, mat.splat.y, mat.splat.y > 0.0);
+        // (0406a4c0): the base and the rubber on it, no detail, no variation,
+        // its colour times Mirror_ColorMultiplier (0.25 at Imola, 2 at
+        // Kyalami; lit, once the water has darkened it)
+        s.albedo = select(vec3<f32>(bm.z), bm.z * mat.base.rgb, mat.base_uv.z > 0.5);
+        s.albedo = mix(s.albedo, mat.vars[5].rgb, clamp(ramp_shape(on_road.x, mat.vars[4].x) * mat.vars[4].y, 0.0, 1.0));
+        let laid = clamp(ramp_shape(on_road.x, mat.vars[6].x) * mat.vars[6].y, 0.0, 1.0);
         s.base_col = s.albedo;
         s.wrap = mat.wrap.x;
         s.micro = mat.micro.x;
@@ -2149,6 +2152,8 @@ fn road_surface(in: VsOut, ng: vec3<f32>) -> Surface {
         s.ao = 1.0;
         s.rough = clamp(select(bm.w, mat.blue.x * bm.w, mat.vars[2].z > 0.5), 0.15, 1.0);
         s.refl = select(clamp(mat.vars[3].z, 0.0, 1.0), mix(mat.vars[3].x, mat.vars[3].y, s.rough) * mat.vars[3].z, mat.vars[3].w > 0.5);
+        s.refl = mix(s.refl, mat.vars[6].w, laid);
+        s.rough = mix(s.rough, mat.vars[6].z, laid);
         s.n_ts = vec3<f32>(0.0, 0.0, 1.0);
         s.n_abs = normalize(tangents(in, ng) * map_normal(bm.xy, mat.blue.z));
         return s;
@@ -3403,7 +3408,8 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     let kind = mat.base.w;
     let keep_n = (u32(mat.extra.w) & 4u) != 0u;
     var s = surf;
-    if ((u32(mat.extra.w + 0.5) & 2048u) != 0u) {
+    // (none in the cars' reflection: decalsFlag 1 there)
+    if ((u32(mat.extra.w + 0.5) & 2048u) != 0u && frame.lod.z < 1.5) {
         s.albedo = decal_paint(s.albedo, in.world);
     }
     // rain: darker, glossier, puddles on the flat (wet_amount)
@@ -3411,6 +3417,11 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
     if (mat.dmask.z < -1.5) {
         if (frame.wet.x > 0.0) {
             road_wet(&s, in.world);
+        }
+        if (side_view() && mat.splat.x > 8.5 && mat.splat.y > 0.0) {
+            // Mirror_ColorMultiplier. ⚠ Before the water, which squares the
+            // colour, it was squared as well: a wet road was black in there
+            s.albedo *= mat.splat.y;
         }
     } else if (mat.dmask.z < 0.0) {
         wa = wet_amount(in.world, ng, kind);
@@ -3609,7 +3620,12 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
         if (game_l) {
             // (irradianceDetailBoost, irradianceDetailBoostCrowd)
             // (far trees and nets do not ask the volumes)
-            if (mat.splat_uv.w > 1.5 || side) {
+            if (side && frame.lod.z > 1.5 && frame.wx[1].y > 0.5) {
+                // (the cars' reflection, renderPassType 4: the sky cube's last
+                // level along the normal. ⚠ By the harmonics walls had twice
+                // the light and ceilings, which face no sky, some at all)
+                irr = textureSampleLevel(t_skyc, s_clamp, vec3<f32>(n.x, n.y, -n.z), 5.0).rgb;
+            } else if (mat.splat_uv.w > 1.5 || side) {
                 irr = amb_fallback(n);
             } else {
                 irr = iv_irradiance_game(in.world, ng, n, select(2.2, 1.2, mat.splat_uv.w > 0.5));

@@ -127,6 +127,7 @@ struct Params {
 
 pub struct Probe {
     pub cube: wgpu::TextureView,
+    tex: wgpu::Texture,
     /// render target per (mip, face): mip * 6 + face
     faces: Vec<wgpu::TextureView>,
     msaa: Option<wgpu::TextureView>,
@@ -354,6 +355,39 @@ impl Blur {
 }
 
 impl Probe {
+    /// EVOVIEW_PROBE_DUMP=<file>: every level (six faces each) as rgba half floats, to
+    /// put beside a captured cube of the game's.
+    pub fn dump(&self, device: &wgpu::Device, queue: &wgpu::Queue, path: &str) {
+        let mut out = Vec::new();
+        for mip in 0..self.mips {
+            let w = (self.size >> mip).max(1);
+            let row = (w * 8 + 255) / 256 * 256;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("probe dump"),
+                size: (row * w * 6) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture { texture: &self.tex, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyBuffer { buffer: &buf, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(w) } },
+                wgpu::Extent3d { width: w, height: w, depth_or_array_layers: 6 },
+            );
+            queue.submit([enc.finish()]);
+            buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::Maintain::Wait);
+            let data = buf.slice(..).get_mapped_range();
+            for y in 0..(w * 6) as usize {
+                out.extend_from_slice(&data[y * row as usize..][..w as usize * 8]);
+            }
+        }
+        match std::fs::write(path, out) {
+            Ok(()) => println!("probe dump: {path} ({} px, {:?})", self.size, self.tex.format()),
+            Err(e) => eprintln!("probe dump {path}: {e}"),
+        }
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, samples: u32) -> Probe {
         let size = size();
         let mips = MIPS.min(size.ilog2());
@@ -364,7 +398,7 @@ impl Probe {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let cube = tex.create_view(&wgpu::TextureViewDescriptor {
@@ -433,7 +467,7 @@ impl Probe {
         };
 
         let blur = Blur::new(device, queue, &tex, format);
-        Probe { cube, faces, msaa, depth, far, blur, mips, size, next: 0, tick: 0 }
+        Probe { cube, tex, faces, msaa, depth, far, blur, mips, size, next: 0, tick: 0 }
     }
 
     /// The face to draw this frame.
