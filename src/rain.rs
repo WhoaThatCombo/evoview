@@ -192,6 +192,11 @@ pub fn track_wetness() -> f32 {
     with_water(|w| if w.started { w.wet } else { w.fixed.unwrap_or(0.0) })
 }
 
+/// What the rain has left of the rubber a session started with, 0..1.
+pub fn rubber_left() -> f32 {
+    with_water(|w| w.rubber)
+}
+
 /// How wet the effects show that (tyre spray, the car): fully wet from the
 /// rain preset's 0.45 up (a look choice, not the game's).
 pub fn shown_wetness() -> f32 {
@@ -277,7 +282,8 @@ fn cell_of(x: f32, z: f32) -> (i32, i32) {
 /// car (x, z) flow. `height(x, z)` is the track's surface there.
 pub fn flow(x: f32, z: f32, dt: f32, height: impl Fn(f32, f32) -> Option<f32>) {
     with_water(|w| {
-        if !w.started || !w.flow_on || w.wet <= 0.0 {
+        // (the game's own map of the track says where the water stands)
+        if !w.started || !w.flow_on || w.wet <= 0.0 || crate::dyntrack::live() {
             return;
         }
         w.flow_dt += dt * w.speed;
@@ -360,17 +366,18 @@ fn take_off(w: &mut water::Water, x: f32, z: f32, speed: f32, dt: f32) {
 /// The water under a tyre at world x, z (0..1), the tyre model's wet input:
 /// the dynamic track cell's wetness (its dry line, if cars have run there,
 /// and what the flow piled up), clamped to 0..1, as the game's tyre step
-/// reads its track map (tyre+0x490). The game has no other water source:
-/// the DynamicTrack data (TrackData.proto DynamicTrackProtoData /
-/// DynamicTrackSettingsData) carries no puddle map, so the track shader's
-/// noise puddles are a look only. EVOVIEW_PUDDLE_GRIP=1: the tyres see
-/// them too (up to twice the water, as before).
+/// reads its track map (tyre+0x490), times what the track's own map holds of
+/// it there (dyntrack.rs). On a track without one the shader's noise puddles
+/// are a look only. EVOVIEW_PUDDLE_GRIP=1: the tyres see them too (up to twice
+/// the water, as before).
 pub fn patch_wetness(x: f32, z: f32) -> f32 {
     static PUDDLE_GRIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let w = with_water(|w| {
         let g = if w.started { w.wet } else { w.fixed.unwrap_or(0.0) };
         w.cells.get(&cell_of(x, z)).copied().unwrap_or(g)
     });
+    // (and what of it this place holds: the game's cells begin so)
+    let w = w * crate::dyntrack::water_at(x, z);
     if w <= 0.0 {
         0.0
     } else if *PUDDLE_GRIP.get_or_init(|| crate::envc::var("EVOVIEW_PUDDLE_GRIP").is_ok_and(|v| v != "0")) {

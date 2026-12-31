@@ -3387,27 +3387,30 @@ pub fn load_track_from_package_opts(
     load_track_opts(&mut vfs, world.unwrap_or(is_eifel_world_folder(folder)))
 }
 
-/// The sky's maps, into a track's textures: the cirrus layer, the stars, and
+/// The sky's maps, into a track's textures: the cirrus layer, the stars, the
+/// pattern of a head light (as shared by all tracks as they are), and
 /// for the old sky alone (EVOVIEW_SKY_MODEL=old) the weather map its clouds
 /// are laid out by.
-fn sky_textures(read: [Option<Tex>; 3], env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
-    for (t, name) in read.into_iter().zip(["weather_map6", "cirrus_layer", "stars_skydome"]) {
+fn sky_textures(read: [Option<Tex>; 4], env: &mut crate::track::TrackEnv, textures: &mut Vec<TextureEntry>, add: &mut dyn FnMut(Vec<u8>) -> [u64; 2]) {
+    for (t, name) in read.into_iter().zip(["weather_map6", "cirrus_layer", "stars_skydome", "projection_light_1"]) {
         let Some(t) = t else { continue };
         let data = add(t.data);
         textures.push(TextureEntry { name: name.into(), format: t.format, width: t.width, height: t.height, levels: t.levels, srgb: t.srgb, data });
         let slot = match name {
             "cirrus_layer" => &mut env.cirrus_tex,
             "stars_skydome" => &mut env.stars_tex,
+            "projection_light_1" => &mut env.beam_tex,
             _ => &mut env.weather_tex,
         };
         *slot = Some(textures.len() - 1);
     }
 }
 
-fn read_sky(vfs: &Vfs) -> [Option<Tex>; 3] {
+fn read_sky(vfs: &Vfs) -> [Option<Tex>; 4] {
     let old = crate::clouds::old_sky();
     [(old, "content/weather/weather_map6.texture"), (true, "content/weather/clouds/cirrus_layer.texture"),
-     (!old, "content/tracks/common_assets/textures/sky/stars_skydome.texture")].map(|(on, p)| vfs.full_texture(p).filter(|_| on).map(|t| t.1))
+     (!old, "content/tracks/common_assets/textures/sky/stars_skydome.texture"),
+     (!old, "content/cars/common_assets/instruments/lights/projection_light_1.texture")].map(|(on, p)| vfs.full_texture(p).filter(|_| on).map(|t| t.1))
 }
 
 /// The game's clouds for a track that is not the game's (AC1, a map from
@@ -3416,7 +3419,7 @@ fn read_sky(vfs: &Vfs) -> [Option<Tex>; 3] {
 /// They need nothing of the track, so a thread reads them beside it.
 pub struct BorrowedSky {
     noise: Option<Vec<u8>>,
-    maps: [Option<Tex>; 3],
+    maps: [Option<Tex>; 4],
     brdf: Option<(u32, Vec<u8>)>,
 }
 
@@ -4858,6 +4861,13 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     }
 
     lap("track: scene files");
+    // the rubber on this layout's road and its water (dyntrack.rs), while the
+    // rest loads
+    let surface = {
+        let (mut vfs, layout) = (vfs.again(), chosen_layout.clone());
+        std::thread::Builder::new().name("track surface".into())
+            .spawn(move || crate::perf::time("track surface (thread)", || crate::dyntrack::load(&mut vfs, layout.as_deref()))).ok()
+    };
     if crate::edit::on() {
         // (the track editor moves and copies them: src/edit/scenery.rs)
         use crate::edit::scenery::{keep, sort_of, Placed, Sort, PARKED, SPARE};
@@ -5895,8 +5905,34 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     }
     // the light at the pit exit is on, and shares its material with the start
     // lights: one of its own
+    let mut dark_parts: Vec<(usize, usize)> = Vec::new();
     for i in pit_meshes {
-        for b in &mut meshes[i].batches {
+        // (one lamp of the signal, not all it has)
+        if let MeshEntry { colors: Some(c), indices: Some(ix), .. } = meshes[i] {
+            let col: Vec<bool> = crate::asset::as_floats(&blob.bytes(c[0], c[1])).chunks_exact(4).map(|c| crate::signals::pit_lamp(c.try_into().unwrap())).collect();
+            let all: Vec<u32> = blob.bytes(ix[0], ix[1]).chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let mut sorted = all.clone();
+            let mut out = Vec::new();
+            for b in std::mem::take(&mut meshes[i].batches) {
+                let r = b.start as usize..(b.start + b.count) as usize;
+                let Some(tris) = all.get(r.clone()) else { out.push((0, b)); continue };
+                let (lit, dark): (Vec<_>, Vec<_>) = tris.chunks(3).partition(|t| t.iter().any(|v| col.get(*v as usize) == Some(&true)));
+                let n = lit.len() as u32 * 3;
+                sorted[r].iter_mut().zip(lit.iter().chain(&dark).flat_map(|t| t.iter())).for_each(|(o, v)| *o = *v);
+                out.push((n, crate::asset::Batch { count: n, ..b.clone() }));
+                out.push((0, crate::asset::Batch { start: b.start + n, count: b.count - n, ..b }));
+            }
+            meshes[i].indices = Some(blob_add(&mut blob, bytemuck::cast_slice(&sorted)));
+            out.retain(|(_, b)| b.count > 0);
+            // (a signal without such colours is lit as a whole)
+            let any = out.iter().any(|(n, _)| *n > 0);
+            dark_parts.extend(out.iter().enumerate().filter(|(_, (n, _))| any && *n == 0).map(|(k, _)| (i, k)));
+            meshes[i].batches = out.into_iter().map(|(_, b)| b).collect();
+        }
+        for (k, b) in meshes[i].batches.iter_mut().enumerate() {
+            if dark_parts.contains(&(i, k)) {
+                continue;
+            }
             let path = norm_mat_path(&b.material);
             let Some(m) = materials.iter().find(|m| m.path == path && m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("Semaphore"))) else { continue };
             let mut m = m.clone();
@@ -5949,6 +5985,7 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     }
     car.world_uv_scale = world_uv_scale;
     env.brdf = brdf_lut(vfs);
+    env.surface = surface.and_then(|t| t.join().ok()).flatten().map(std::sync::Arc::new);
     env.planted = planted;
     car.track_env = Some(Box::new(env));
     // EVOVIEW_STRESS: the track tiled / copied (limit finding)

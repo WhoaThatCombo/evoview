@@ -22,6 +22,8 @@ pub struct CloudGpu {
     pub weather: wgpu::TextureView,
     pub samp: wgpu::Sampler,
     pub has_noise: bool,
+    /// `noise` holds the pattern of a head light instead
+    pub has_beam: bool,
     pub has_cirrus: bool,
     pub has_weather: bool,
     pub ground: f32,
@@ -105,6 +107,11 @@ impl CloudGpu {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        // the old sky alone reads its noise: with the game's, the slot holds the
+        // pattern of a head light (track.wgsl local_light)
+        let beam = env.filter(|_| !old_sky()).and_then(|e| e.beam_tex).and_then(|i| crate::material::upload_rc(device, queue, car, i, true));
+        let has_beam = beam.is_some();
+        let noise = beam.map_or(noise, |t| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() }));
         let game = (env.is_some() && !old_sky())
             .then(|| std::sync::Arc::new(crate::skyclouds::SkyClouds::new(device, queue, cirrus.as_ref(), env.map_or(0.0, |e| e.cloud_lift))));
         let (game, gpu) = (game.is_some(), game);
@@ -115,6 +122,7 @@ impl CloudGpu {
             weather: weather.or(stars).unwrap_or_else(|| crate::material::solid(device, queue, [if game { 0 } else { 209 }, 0, 0, 255])),
             samp,
             has_noise,
+            has_beam,
             has_cirrus,
             has_weather,
             ground: env.map_or(0.0, |e| e.ground_y),

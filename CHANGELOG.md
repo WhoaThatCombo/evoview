@@ -2,6 +2,87 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### In the car: matte dashes, readable dials, an empty dash view
+
+`src/shader.wgsl`, `src/material.rs`, `src/taa.rs`, `src/taa.wgsl`, `src/render.rs`,
+`src/carrig.rs`, `src/headcam.rs`, `src/dash.rs`.
+
+- A cabin's clear coat only mirrors what is round it, as in the game's cabin shader: the
+  sun and the lamps had a highlight in it, and a sunlit dash shone like wet plastic.
+- Corners darken by the game's present rule (0.3 m round a point, half as strong): the
+  older one, 1.5 m, left dials under a deep hood a third of their light.
+- The dash camera shows no steering wheel, no shift paddles and no driver.
+- The chase cameras stay level with the world on a hill, as in the game: they take 0.6
+  of the car's own pitch. Those in the car still go with the road.
+- Dash screens show the distance driven (it began at 1234 km) and the weather's
+  temperature (it was always 21 degrees).
+
+### Lamps at night, and one at the pit exit
+
+`src/signals.rs`, `src/load.rs`, `src/track.rs`, `src/track.wgsl`.
+
+- The signal at a pit exit lights one lamp of its three, the green one, by the colours
+  its mesh gives them. All three were lit. In a race it is the red one.
+- The lamp beside it shines as strongly as the track's file says, read off a captured
+  frame. It was 64 times too strong at Imola and flooded the pit lane with cyan.
+- A lamp's highlight on roads and walls is the game's (GGX with its shadowing and
+  Fresnel, times the lamp's own `specular_scale`): the streak below a lamp on a road
+  seen flat was missing.
+
+### Light under clouds, and beside buildings
+
+`src/skyclouds.wgsl`, `src/skyclouds.rs`, `src/track.wgsl`, `src/track.rs`.
+
+- Clouds let as much light through as the game's: on its way to the sun a cloud's
+  thin edge is taken without the fine noise, a ray ends where a tenth of the light is
+  left, and there is no silver lining on a day without sun. An overcast sky gave 14 %
+  too much light; it is within 1 % of a captured frame now, and the glaring spot round
+  the hidden sun is gone.
+- The baked light round buildings is read as in the game: at the height of the cell's
+  own ground, not one blended with a roof's, and with each cell's share of the sky
+  taken before cells are blended. Yards and walls beside buildings had up to 1.6 times
+  the game's light, on sunny days too.
+
+### Night: the car's lamps as in the game
+
+`src/lights.rs`, `src/track.wgsl`, `src/shader.wgsl`, `src/clouds.rs`, `src/load.rs`.
+
+- Head lights throw the game's own pattern on the road (`projection_light_1`, laid
+  over the lamp's 100 degrees, mirrored for the left lamp). The light was a plain
+  cone: too bright just before the car, too weak from ten metres on.
+- A lamp reaches as far as it is strong: 180 m for a race car's low beam, 30 m for
+  its yellow day light. All of them reached 300 m.
+- The lamp in the cabin is lit (75 cars have one, blue in most race cars).
+- Every lamp, the track's too, reaches round roads, ground, fences and lit windows
+  that do not face straight away from it, as in the game's shaders; walls of the
+  plain material, people and plants do without, as there.
+- A dash's screens no longer glare at night.
+
+### The road's own rubber and water, as in the game
+
+`src/dyntrack.rs` (new), `src/track.wgsl`, `src/track.rs`, `src/rain.rs`, `src/post.rs`.
+
+- The game ships a map of every track layout: for each 0.37 m of road the rubber
+  that lies there and how much of the weather's water it holds. evoview reads it
+  now. In the wet a road is dry on its crown and wet where water gathers, instead
+  of the same everywhere with invented puddles, and the tyres feel the same water.
+  On a dry road rubber darkens the racing line, wipes the asphalt's patches out
+  and gives it its own shine; the white lines and kerbs show their rubbered paint.
+- Standing water is a layer over the asphalt, which keeps its own grain below it.
+  Before, the asphalt itself turned into water: a damp straight was a grey mirror.
+- Tracks without such a map (the free roam map, mods) look as they did.
+- `EVOVIEW_RUBBER=0..1` sets how much rubber lies there (the game's Optimum grip, 1,
+  is the default, Fast is 0.5). With it the road is as dark as in the game's own
+  pictures at every amount of rubber, to 2 %.
+- A camera that sees nothing but the driven car takes its exposure from the driver,
+  and without him opens up as the game's does. Views into the cabin were four times
+  too dark.
+- Dash screens are as bright as the game's, by its curves over the sun's height and
+  the weather (`src/lights.rs`); by day they were up to 2.8 times too bright.
+- Cabins mirror the surroundings as the game's do, without the car's own roof and
+  doors in the way (`src/shader.wgsl`; `src/cabin.rs` is gone): roofs, pillars, doors
+  and dashboards had half the game's light.
+
 ### Materials with a parent as in the game
 
 `src/load.rs`.

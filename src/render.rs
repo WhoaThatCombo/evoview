@@ -71,9 +71,6 @@ pub struct Uniforms {
     /// The open sky's harmonics x 1.75 (track.rs sky_rows), for the cabin;
     /// all 0 = not known.
     pub sky_sh: [[f32; 4]; 4],
-    /// How much of the outside the driver sees (cabin.rs); probe_box[1].w 1
-    /// = there
-    pub cabin: crate::cabin::Table,
 }
 
 /// The sun direction the outdoor branch shades with. Kept here so the shadow
@@ -543,7 +540,6 @@ pub fn uniforms_lit(
         ai_fx: [[0.0; 4]; crate::lights::AI_FX_VEC4],
         probe_box: [[0.0; 4]; 4],
         sky_sh: [[0.0; 4]; 4],
-        cabin: [[0.0; 4]; crate::cabin::ROWS],
     }
 }
 
@@ -3521,12 +3517,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         }
         _ => None,
     };
-    // what the driver sees of the outside, for the light in the cabin
-    let cabin = opts.track_drive.as_ref().and(slot_gpu.first())
-        .zip(car_cams.iter().find(|c| c.mode == 1).or_else(|| car_cams.iter().find(|c| c.mode == 4)))
-        .map(|((body, _), c)| crate::perf::time("car: cabin", || {
-            crate::cabin::table(&car, body.iter().map(|&g| &meshes[g].src), Vec3::from(c.pos))
-        }));
     if let Some(pb) = opts.playback.as_ref() {
         let mut src_to_gpu = vec![usize::MAX; car.meshes.len()];
         for (gi, m) in meshes.iter().enumerate() {
@@ -3660,6 +3650,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     };
     let mut driver_meshes: Vec<usize> = find_driver(&car, &meshes, crate::driver::PREFIX);
     let mut head_meshes: Vec<usize> = find_driver(&car, &meshes, crate::driver::HEAD_PREFIX);
+    // the car's dash camera is on: it shows no driver and no steering wheel (all
+    // seven of the game's pictures through one, race and road cars)
+    let mut dash_cam = false;
     let mut driver_on = true;
     if !driver_meshes.is_empty() {
         println!("B toggles the driver");
@@ -5780,14 +5773,20 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 // car, when in sight, needs its driver
                                 let watching = view_ai.and_then(|k| opts.race.as_ref().and_then(|r| r.ai.get(k)))
                                     .map_or(false, |a| a.td.pos.y > -1000.0);
-                                let inside = car_cams.get(cam_sel).map_or(false, |c| c.mode == 1 || c.mode == 4)
-                                    && follow != crate::camera::Follow::Free && !watching
+                                let free = follow == crate::camera::Follow::Free;
+                                let through = if free {
+                                    fly.as_ref().and_then(|f| crate::probe::flies_as(&car_cams, td.matrices().0, f.pos))
+                                } else {
+                                    car_cams.get(cam_sel).filter(|_| !watching)
+                                };
+                                dash_cam = through.is_some_and(|c| c.mode == 4);
+                                let inside = through.map_or_else(
                                     // (a free camera in the driver's seat too)
-                                    || follow == crate::camera::Follow::Free && fly.as_ref().zip(mirrors.as_ref())
-                                        .is_some_and(|(f, mr)| mr.in_cabin(td.matrices().0, f.pos));
+                                    || free && fly.as_ref().zip(mirrors.as_ref()).is_some_and(|(f, mr)| mr.in_cabin(td.matrices().0, f.pos)),
+                                    |c| c.mode == 1 || c.mode == 4);
                                 let zero = vec![0.0f32; 20];
                                 for &gi in body {
-                                    let hide = (!driver_on && driver_meshes.contains(&gi)) || (inside && head_meshes.contains(&gi));
+                                    let hide = ((!driver_on || dash_cam) && driver_meshes.contains(&gi)) || (inside && head_meshes.contains(&gi));
                                     queue.write_buffer(&meshes[gi].instances, 0,
                                         bytemuck::cast_slice(if hide { &zero } else { &br }));
                                 }
@@ -5873,6 +5872,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         }
                                     }
                                     let mut inp = d.inputs(rig);
+                                    inp.no_wheel = dash_cam;
                                     // the wheels where the physics has them
                                     // (wheeldraw.rs; EVOVIEW_WHEEL_DRAW_COSMETIC=1:
                                     // the cosmetic travel / steer model)
@@ -5999,9 +5999,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // the camera got there: C, EVOVIEW_CAM, the start)
                         if opts.track_drive.is_some() && Some(cam_sel) != cam_applied {
                             cam_applied = Some(cam_sel);
-                            let inside = car_cams.get(cam_sel).map_or(false, |c| c.mode == 1 || c.mode == 4);
+                            let mode = car_cams.get(cam_sel).map_or(0, |c| c.mode);
                             for &gi in &driver_meshes {
-                                let show = driver_on && !(inside && head_meshes.contains(&gi));
+                                let show = driver_on && mode != 4 && !(mode == 1 && head_meshes.contains(&gi));
                                 let m = if show { pack_instances(&[], 0) } else { vec![0.0f32; 20] };
                                 queue.write_buffer(&meshes[gi].instances, 0, bytemuck::cast_slice(&m));
                             }
@@ -6487,6 +6487,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let night = if crate::sky::active() { crate::sky::now().night } else { 0.0 };
                             let put = crate::edit::on().then(|| crate::edit::gpu::scene(|s| s.lamp_list.clone())).flatten();
                             crate::lights::track_spots(&mut cam_u.fx, put.as_ref().unwrap_or(&t.lamp_list), m.transform_point3(Vec3::Y * 0.6), night, crate::track::lamp_k());
+                            crate::lights::cabin_lamp(&mut cam_u.fx, car_fx.as_deref(), &fxst, m);
                             let mut b = crate::track::BEAMS.lock().unwrap();
                             crate::lights::head_beams(car_fx.as_deref(), &fxst, m, &mut b[..crate::track::PLAYER_BEAMS]);
                             // the jet lights the road behind it (the last beam:
@@ -6551,7 +6552,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 let a = crate::envc::var("EVOVIEW_EMISSIVE_ADAPT").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.8);
                                 cam_u.fx[63][3] = crate::sky::exposure().max(1e-3).powf(-a);
                                 let k = cam_u.fx[63][3];
-                                crate::lights::outdoor_lamps(&mut cam_u.fx, car_fx.as_deref(), crate::sky::now().zenith, k);
+                                crate::lights::outdoor_lamps(&mut cam_u.fx, car_fx.as_deref(), crate::sky::now().zenith, crate::weather::now().dull(), k);
                             }
                         }
                         // the weather everything reads this frame (rain.rs); the
@@ -6594,10 +6595,6 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         // (the viewer's own chase camera comes after the TV ones)
                                         cam_sel < car_cams.len() || cam_sel == car_cams.len() + 1
                                     });
-                                    if let Some(t) = cabin.as_ref() {
-                                        cam_u.cabin = *t;
-                                        cam_u.probe_box[1][3] = 1.0;
-                                    }
                                 }
                                 if let Some(r) = track.as_ref().and_then(|t| t.sky_rows()) {
                                     cam_u.sky_sh = r;
@@ -8197,6 +8194,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     let at = if free { crate::probe::flies_as(&car_cams, b, eye) } else { car_cams.get(cam_sel) };
                                     p.skip_car = view_ai.is_none() && at.map_or(free, crate::post::exposure_skips_car);
                                     p.skip_in_car = free && at.is_none();
+                                    p.driver_at = car_cams.iter().find(|c| c.mode == 1).or_else(|| car_cams.iter().find(|c| c.mode == 4))
+                                        .filter(|_| driver_on).map(|c| Vec3::from(c.pos) - (lo + hi) * 0.5);
                                 }
                             } else {
                                 t.set_object(None, Vec3::ZERO);

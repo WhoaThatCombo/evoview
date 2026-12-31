@@ -107,6 +107,9 @@ pub struct TrackEnv {
     /// content/weather/weather_map6.texture (clouds_settings/setting_1's
     /// weatherMapPath): 2048 x 64, R cloud cover, B rain
     pub weather_tex: Option<usize>,
+    /// the pattern a head light throws (content/cars/common_assets/instruments/
+    /// lights/projection_light_1.texture)
+    pub beam_tex: Option<usize>,
     /// the night's stars, a round map of the sky
     pub stars_tex: Option<usize>,
     /// what a car drives on: every static mesh with a surface_id, baked to
@@ -114,6 +117,8 @@ pub struct TrackEnv {
     pub collision: Option<Collision>,
     /// SurfaceDefinitionActorData (actor f109): grip and bumps per surface
     pub surface_defs: Vec<SurfaceDef>,
+    /// the rubber on the road and where its water gathers (dyntrack.rs)
+    pub surface: Option<std::sync::Arc<crate::dyntrack::Ground>>,
 }
 
 /// A Vec the track's colliders and the driving ground built from them
@@ -394,6 +399,9 @@ pub struct TrackLight {
     pub spot: bool,
     /// f17 disable_auto_switch_off: lit by day as well
     pub always_on: bool,
+    /// f14 specular_scale (none given is 0: 37 of the 132 lamps in a captured
+    /// frame have no highlight)
+    pub gloss: f32,
 }
 
 fn f32_to_f16(v: f32) -> u16 {
@@ -451,6 +459,13 @@ fn probe_read_heights(elev: [f32; 3]) -> [f32; 3] {
         return elev;
     }
     [lower / 3.0, lower, lower + (mid - lower) * 2.0 / 3.0]
+}
+
+/// How much of the sky's light a volume texel lets on (skyamb.rs `occ`), from
+/// its first coefficient.
+fn sky_share(b0: [f32; 3]) -> f32 {
+    let lum = 0.2127 * b0[0].max(0.0) + 0.7152 * b0[1].max(0.0) + 0.0722 * b0[2].max(0.0);
+    (lum / 0.175).clamp(0.0, 1.0).powf(2.75).max(0.1)
 }
 
 struct Probe {
@@ -909,7 +924,7 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
     let parse_light = |d: &[u8], a: usize, b: usize| -> TrackLight {
         let mut l = TrackLight {
             pos: [0.0; 3], dir: [0.0, -1.0, 0.0], color: [1.0; 3], intensity: 1.0, radius: 10.0,
-            inner: 0.0, outer: 45.0, falloff: 0.0, spot: false, always_on: false,
+            inner: 0.0, outer: 45.0, falloff: 0.0, spot: false, always_on: false, gloss: 0.0,
         };
         fields(d, a, b, |f, v| match (f, v) {
             (1, Val::Varint(t)) => l.spot = t == 1,
@@ -921,6 +936,7 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
             (4, v) => l.radius = v.f32(),
             (5, v) => l.inner = v.f32(),
             (6, v) => l.outer = v.f32(),
+            (14, v) => l.gloss = v.f32(),
             (21, v) => l.falloff = v.f32(),
             (17, Val::Varint(t)) => l.always_on = t != 0,
             _ => {}
@@ -1014,9 +1030,6 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
                     let Some(c) = control.colour(guid, pos.into(), tagged, l.color) else { return };
                     if c == l.color && signal_lamp(&name, l.color) {
                         return;
-                    }
-                    if c != l.color {
-                        l.intensity = crate::signals::LIT;
                     }
                     l.color = c;
                     l.pos = node.w_axis.truncate().into();
@@ -1155,7 +1168,9 @@ fn build_atlas(vfs: &mut Vfs, probes: &[Probe], night_iv: [f32; 2]) -> Option<Iv
                 for cx in 0..16 {
                     for coef in 0..4 {
                         let i = (cz * 3 + layer) * 64 + cx * 4 + coef;
-                        let gh = g[cz * 16 + cx];
+                        // (a: the ground's height; in the second coefficient's rows the
+                        // cell's share of the sky, which the game takes cell by cell)
+                        let gh = if coef == 1 { sky_share(px[i - 1]) } else { g[cz * 16 + cx] };
                         put(ix * 16 + cx, coef * 3 + layer, iz * 16 + cz, px[i], gh);
                         // the game's pass (05153870) limits each texel, then
                         // samples between them: the other way round, every
@@ -1179,7 +1194,7 @@ fn build_atlas(vfs: &mut Vfs, probes: &[Probe], night_iv: [f32; 2]) -> Option<Iv
             for cz in 0..16 {
                 for y in 0..12 {
                     for cx in 0..16 {
-                        put(ix * 16 + cx, y, iz * 16 + cz, mean[y / 3], mean_g);
+                        put(ix * 16 + cx, y, iz * 16 + cz, mean[y / 3], if y / 3 == 1 { sky_share(mean[0]) } else { mean_g });
                         put(ix * 16 + cx, 12 + y, iz * 16 + cz, [0.0; 3], mean_g);
                     }
                 }
@@ -1316,6 +1331,10 @@ pub struct FrameUniform {
     pub wx: [[f32; 4]; 5 + crate::skyfog::ROWS],
     /// where the track mirrors the cube round the driven car (probe::scenery_box)
     pub cube: [[f32; 4]; 4],
+    /// the road's own rubber and water (dyntrack.rs): xy its corner (world x,
+    /// z), z tiles a metre (0 = this track has none), w how much of the rubber
+    /// is there
+    pub ground: [f32; 4],
 }
 
 /// Track lamp radiance per unit of LightData intensity: 1 / 4 pi (the game's
@@ -1329,9 +1348,18 @@ pub fn lamp_k() -> f32 {
 pub const BEAM_N: usize = 14;
 pub const PLAYER_BEAMS: usize = 5;
 
+/// The game's shaders whose lamps reach round a surface (ligthWrapAtByLight):
+/// by the meshes they drew in a captured frame, the plain Uber, the interiors,
+/// people, trees and grass do without.
+fn wraps_lamps(shader: &str) -> bool {
+    ["uberbiplanar", "dynamictrack", "fence", "interiormapping", "terrainnew"].iter().any(|s| shader.starts_with(s))
+}
+
 /// A car's lamp on the road: xyz position + radius; xyz direction + the cosine
 /// of the outer angle; rgb x intensity / 4 pi (0 = off) + the falloff's
-/// exponent; the cosine of the inner angle, 1 = a flame's light all round.
+/// exponent; the cosine of the inner angle, 1 = a flame's light all round, a
+/// head light's pattern (1 as it lies, 2 mirrored, 0 none), how far the lamp
+/// is rolled about its direction (radians).
 pub type Beam = [[f32; 4]; 4];
 
 /// This frame's (render.rs fills it from lights.rs `head_beams` and traffic.rs
@@ -1478,7 +1506,7 @@ pub fn lamp_grid(lights: &[TrackLight]) -> Option<LampGrid> {
             l.pos[0], l.pos[1], l.pos[2], l.radius.max(0.1),
             l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity, l.falloff,
             l.dir[0], l.dir[1], l.dir[2], co,
-            ci.max(co + 1e-3), if l.spot { 1.0 } else { 0.0 }, if l.always_on { 1.0 } else { 0.0 }, 0.0,
+            ci.max(co + 1e-3), if l.spot { 1.0 } else { 0.0 }, if l.always_on { 1.0 } else { 0.0 }, l.gloss,
         ]);
     }
     let mut cells = Vec::with_capacity(lists.len());
@@ -1546,8 +1574,8 @@ pub struct TrackMatUniform {
     pub wrap: [f32; 4],
     /// x 1 = the shader roughens by the bare surface's curvature, not by the
     /// bumps'; the sun's height on the light wrap (SunElevationParams_*):
-    /// wrap x (y x curve + z), w which curve (1 = grass and foliage, 0 =
-    /// surfaces)
+    /// wrap x (y x curve + z), w which curve (1 = grass and foliage, 0 and
+    /// -1 = surfaces; -1 = every lamp wraps it too, wraps_lamps)
     pub gi: [f32; 4],
     /// Subsurface light in the shade: x ShadowFactor, y HeightShadowFactor,
     /// zw AmbientOcclusionIntensity / Offset
@@ -1961,7 +1989,7 @@ impl TrackMatUniform {
             // the road shader's own wetness and water layer (track.wgsl
             // road_wet); a road never sways, so the wind's rows carry it
             u.dmask[2] = -2.0;
-        } else if shader.starts_with("dynamictrack") || road_tx || (ac1 && !soft) {
+        } else if (shader.starts_with("dynamictrack") && kind != 2.0) || road_tx || (ac1 && !soft) {
             u.dmask[2] = -1.0;
         } else if p("Wetness_Hydrophobic", 0.0) > 0.5 {
             u.dmask[2] = 9.0;
@@ -1971,6 +1999,13 @@ impl TrackMatUniform {
             let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round();
             u.dmask[3] = b(p("Wetness_MinimumRoughness", rough)) + 256.0 * b(p("Wetness_UpwardsImportance", 0.0))
                 + if p("Wetness_HasPuddles", 0.0) > 0.5 { 65536.0 } else { 0.0 };
+            if kind == 2.0 {
+                // (a layered road's puddles, track.wgsl lit; it never sways)
+                u.wind = [[0.0, 0.0, 0.0, p("Water_Roughness", 0.0).clamp(0.045, 1.0)],
+                          [p("Water_AmbientOcclusion", 0.0).clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+                          [p("Water_WetnessRange", 0.0).clamp(0.0, 0.99), p("Water_PuddlesMultiplier", 0.0).max(0.0),
+                           p("Water_Reflectance", 0.0).clamp(0.0, 1.0), 0.0]];
+            }
         }
         // bits 17..20 of w: GlobalIllumination_SpecularOcclusion in 1/15ths
         u.dmask[3] += 131072.0 * (p("GlobalIllumination_SpecularOcclusion", 0.0).clamp(0.0, 1.0) * 15.0).round();
@@ -2403,7 +2438,7 @@ impl TrackMatUniform {
             (!ac1 && matches!(shader.as_str(), "ubermaterial" | "uberinteriormaterial")) as u32 as f32,
             if sun_wrap { p("SunElevationParams_LightWrapMultiply", 0.0) } else { 0.0 },
             if sun_wrap { p("SunElevationParams_LightWrapAdd", 0.0) } else { 1.0 },
-            if one && !ac1 { 1.0 } else { 0.0 },
+            if ac1 { 0.0 } else if one { 1.0 } else if wraps_lamps(&shader) { -1.0 } else { 0.0 },
         ];
         u.flags = [
             if s.base_n.is_some() { 1.0 } else { 0.0 },
@@ -2412,11 +2447,13 @@ impl TrackMatUniform {
             if grass { 1.0 } else { 0.0 },
         ];
         // proto3: an absent wind parameter is 0 (channel 0 = vertex red)
-        u.wind = [
-            [p("Wind_WeightChannel", 0.0), p("Wind_WeightConstant", 0.0), p("Wind_PhaseChannel", 0.0), p("Wind_PhaseConstant", 0.0)],
-            [p("Wind_FlutterChannel", 0.0), p("Wind_FlutterConstant", 0.0), p("Wind_Stiffness", 0.0), p("Wind_Intensity", 0.0)],
-            [p("Wind_HeightIntensity", 0.0), p("Wind_Frequency", 0.0), p("Height_RemapMin", 0.0), p("Height_RemapMax", 0.0)],
-        ];
+        if kind != 2.0 {
+            u.wind = [
+                [p("Wind_WeightChannel", 0.0), p("Wind_WeightConstant", 0.0), p("Wind_PhaseChannel", 0.0), p("Wind_PhaseConstant", 0.0)],
+                [p("Wind_FlutterChannel", 0.0), p("Wind_FlutterConstant", 0.0), p("Wind_Stiffness", 0.0), p("Wind_Intensity", 0.0)],
+                [p("Wind_HeightIntensity", 0.0), p("Wind_Frequency", 0.0), p("Height_RemapMin", 0.0), p("Height_RemapMax", 0.0)],
+            ];
+        }
         // TrafficVehicleMaterial never sways: its wind rows carry the lamps
         // (track.wgsl traffic_lamp) - 0 ColorFrontLights, 1 ColorBackLights,
         // 2 our gains front / rear / indicator (EVOVIEW_TRAFFIC_LAMPS=f,r,i;
@@ -2565,6 +2602,16 @@ impl TrackMatUniform {
                          f("Base_ModulateRoughness"), f("Detail_ModulateRoughness")];
             let mm = v2("Detail_ReflectanceMinMax", [0.0, 0.0]);
             u.vars[3] = [mm[0], mm[1], p("Detail_Reflectance", 0.0), f("Detail_ReflectanceUseRoughAsAlpha")];
+            // (4 to 7: what rubber makes of it, track.wgsl road_surface)
+            let shape = |n: &str| { let v = p(n, 0.0).clamp(0.0, 1.0); if v > 0.0 { v } else { 0.001 } };
+            let rc = m.color(&["Rubbering_Basecolor"], [0.0; 4]);
+            u.vars[4] = [shape("Rubbering_BaseColorResponse"), p("Rubbering_BaseColorStrength", 0.0),
+                         shape("Rubbering_SkidResponse"), p("Rubbering_SkidStrength", 0.0)];
+            u.vars[5] = [rc[0], rc[1], rc[2], p("Rubbering_VariationRemoval", 0.0)];
+            u.vars[6] = [shape("Rubbering_PbrResponse"), p("Rubbering_PbrStrength", 0.0),
+                         p("Rubbering_Roughness", 0.0), p("Rubbering_Reflectance", 0.0)];
+            u.vars[7] = [p("Rubbering_AmbientOcclusion", 0.0), p("Rubbering_NormalFlattening", 0.0),
+                         p("Rubbering_NormalFlatteningMax", 0.0), p("Water_AmbientOcclusion", 0.0).clamp(0.0, 1.0)];
             crate::strict::note("TR60", &m.file, "DynamicTrack road: lifted colour recipe");
         }
         if let Ok(f) = crate::envc::var("EVOVIEW_MAT_PARAMS") {
@@ -2759,7 +2806,11 @@ pub struct TrackRender {
     phase_meshes: std::sync::RwLock<std::sync::Arc<PhaseMeshes>>,
     /// the dry line (rain::dry_map), and whether it has been written yet
     dry_tex: wgpu::Texture,
+    /// FrameUniform.ground's first three
+    surface_at: [f32; 3],
     dry_on: Shared<bool>,
+    /// the head lights' pattern is there
+    beam_map: bool,
 }
 
 pub const EXTRA_FLOATS: usize = 6;
@@ -3511,6 +3562,8 @@ impl TrackRender {
                 tex_entry(26, wgpu::TextureViewDimension::D2),
                 // the sky as surfaces mirror it (skycube.rs)
                 tex_entry(27, wgpu::TextureViewDimension::Cube),
+                // the rubber on the road and its water (dyntrack.rs)
+                tex_entry(28, wgpu::TextureViewDimension::D2),
             ],
         });
         let anim = car.track_env.as_ref().and_then(|e| e.anim.clone());
@@ -3692,6 +3745,21 @@ impl TrackRender {
             view_formats: &[],
         });
         let dry_view = dry_tex.create_view(&Default::default());
+        let surface = env.and_then(|e| e.surface.as_ref()).filter(|g| g.height() as u32 <= device.limits().max_texture_dimension_2d);
+        crate::dyntrack::set_live(surface.cloned());
+        let surface_at = surface.map_or([0.0; 3], |g| [g.min[0], g.min[1], 1.0 / g.tile]);
+        let ground_view = surface.map_or_else(|| crate::material::solid(device, queue, [0, 0, 0, 0]), |g| {
+            wgpu::util::DeviceExt::create_texture_with_data(device, queue, &wgpu::TextureDescriptor {
+                label: Some("track surface"),
+                size: wgpu::Extent3d { width: crate::dyntrack::WIDTH as u32, height: g.height() as u32, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }, wgpu::util::TextureDataOrder::LayerMajor, &g.texels).create_view(&Default::default())
+        });
         let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("track frame bg"),
             layout: &frame_bgl,
@@ -3724,6 +3792,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(car_cube.unwrap_or(&materials.env_view)) },
                 wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
                 wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
+                wgpu::BindGroupEntry { binding: 28, resource: wgpu::BindingResource::TextureView(&ground_view) },
             ],
         });
         // the car's mirrors (render.rs): the same frame, another camera
@@ -3765,6 +3834,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&materials.env_view) },
                 wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
                 wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
+                wgpu::BindGroupEntry { binding: 28, resource: wgpu::BindingResource::TextureView(&ground_view) },
             ],
         });
 
@@ -3807,6 +3877,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&materials.env_view) },
                 wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
                 wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
+                wgpu::BindGroupEntry { binding: 28, resource: wgpu::BindingResource::TextureView(&ground_view) },
             ],
         });
 
@@ -3849,6 +3920,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&materials.env_view) },
                 wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
                 wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
+                wgpu::BindGroupEntry { binding: 28, resource: wgpu::BindingResource::TextureView(&ground_view) },
             ],
         });
 
@@ -3905,6 +3977,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(&materials.env_view) },
                 wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
                 wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
+                wgpu::BindGroupEntry { binding: 28, resource: wgpu::BindingResource::TextureView(&ground_view) },
             ],
         }));
 
@@ -4797,7 +4870,7 @@ impl TrackRender {
             let u = TrackMatUniform {
                 base: [1.0, 1.0, 1.0, 0.0],
                 surf: [0.9, 0.3, 1.0, 0.0],
-                gi: [0.0, 0.0, 1.0, 0.0],
+                gi: [0.0, 0.0, 1.0, -1.0],
                 // ⚠ one wetness for all: most of the materials' own values
                 // (Porosity 0.5, MinimumRoughness 0.2, puddles)
                 dmask: [0.0, 1.0, 0.5, 51.0 + 65536.0],
@@ -4814,7 +4887,7 @@ impl TrackRender {
             let u = TrackMatUniform {
                 base: [1.0, 1.0, 1.0, 0.0],
                 surf: [0.9, 0.3, 1.0, 0.0],
-                gi: [0.0, 0.0, 1.0, 0.0],
+                gi: [0.0, 0.0, 1.0, -1.0],
                 dmask: [0.0, 1.0, 0.5, 51.0 + 65536.0],
                 extra: [0.0, 0.0, 1.0, 0.0],
                 ..Default::default()
@@ -5066,7 +5139,9 @@ impl TrackRender {
             last_frame: Shared::new(None),
             phase_meshes: Default::default(),
             dry_tex,
+            surface_at,
             dry_on: Shared::new(false),
+            beam_map: clouds.has_beam,
         })
     }
 
@@ -5309,6 +5384,9 @@ impl TrackRender {
         }
         // (the lit ones first: the shader walks no others)
         let mut beams = *BEAMS.lock().unwrap();
+        if !self.beam_map {
+            beams.iter_mut().for_each(|b| b[3][2] = 0.0);
+        }
         let lit_beam = |b: &Beam| b[2][..3].iter().any(|c| *c > 0.0);
         beams.sort_by_key(|b| !lit_beam(b));
         let n_beams = beams.iter().filter(|b| lit_beam(b)).count();
@@ -5463,6 +5541,7 @@ impl TrackRender {
             } else {
                 [[0.0; 4]; 4]
             },
+            ground: [self.surface_at[0], self.surface_at[1], self.surface_at[2], crate::dyntrack::session_rubber() * crate::rain::rubber_left()],
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
         self.last_frame.set(Some(u));
@@ -6189,6 +6268,15 @@ mod tests {
         let m = |ch: f32| mat("UberMaterial", &[("Base_CustomPbrUV", 1.0), ("Base_UVchannelPbr", ch)], &[("Base_UVscalePbr", &[1.69, 4.98])]);
         let dt = |ch: f32| TrackMatUniform::from_entry(&m(ch), &s, false).0.rough_uv;
         assert_eq!((dt(0.0), dt(1.0)), ([1.69, 4.98, 0.0, 0.0], [-1.69, 4.98, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn lamps_go_round_the_ground() {
+        let w = |sh: &str, ac1: f32| TrackMatUniform::from_entry(&mat(sh, &[("ac1", ac1)], &[]), &Slots { base: Some(0), ..Default::default() }, false).0.gi[3];
+        for sh in ["UberBiplanarMaterial", "DynamicTrack", "DynamicTrackMultilayer", "Fence", "InteriorMapping"] {
+            assert_eq!(w(sh, 0.0), -1.0, "{sh}");
+        }
+        assert_eq!((w("UberMaterial", 0.0), w("UberInteriorMaterial", 0.0), w("UberBiplanarMaterial", 1.0)), (0.0, 0.0, 0.0));
     }
 
     #[test]

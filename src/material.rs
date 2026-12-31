@@ -78,7 +78,7 @@ pub struct MaterialUniform {
     /// The Uber vehicle shaders' own decode (UberVehicleMaterial DXIL
     /// 0x035a3710 / UberVehicleInteriorMaterial 0x03734cc0; SPEC_uber.md):
     /// [0] x Base_Reflectance, y base clear coat, z Base_ClearCoatRoughness,
-    ///     w 1 = this path is on
+    ///     w 1 = this path is on (1.25 = by the cabin's own shader)
     /// [1] x Base_Metalness, y Base_Roughness, z Base_AmbientOcclusion
     ///     (the AO map's strength; without a map the AO), w Global_AmbientOcclusionLevel; on glass
     ///     (uber[0].w 2) x its second lobe's F0, y Iridescence_Mask,
@@ -2484,7 +2484,8 @@ impl Materials {
                 } else {
                     p("Base_ClearCoat").clamp(0.0, 1.0)
                 };
-                uniform.uber[0] = [p("Base_Reflectance").clamp(0.0, 1.0), cc, p("Base_ClearCoatRoughness"), 1.0];
+                uniform.uber[0] = [p("Base_Reflectance").clamp(0.0, 1.0), cc, p("Base_ClearCoatRoughness"),
+                                    if shader_l.contains("interior") { 1.25 } else { 1.0 }];
                 // (without a map the ambient light by this number alone; a
                 // material that does not name it keeps all of it)
                 let ao = if uniform.flags[0] < 0.5 && !m.has(&["Base_AmbientOcclusion"]) { 1.0 } else { p("Base_AmbientOcclusion").max(0.0) };
