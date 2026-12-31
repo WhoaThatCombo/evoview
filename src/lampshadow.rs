@@ -80,7 +80,7 @@ pub static TOLD: std::sync::Mutex<Told> = std::sync::Mutex::new(Told { vp: [[[0.
 
 /// The maps, and which lamp has which.
 pub struct Maps {
-    pub view: wgpu::TextureView,
+    pub view: std::sync::Arc<wgpu::TextureView>,
     pub layers: Vec<wgpu::TextureView>,
     has: [Option<Has>; FIXED],
     /// where the head lights' maps were drawn from, and whose turn it is
@@ -146,7 +146,7 @@ impl Maps {
             ..Default::default()
         });
         Maps {
-            view: tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() }),
+            view: tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() }).into(),
             layers: (0..N).map(one).collect(),
             has: [None; FIXED],
             heads: [None; HEADS],

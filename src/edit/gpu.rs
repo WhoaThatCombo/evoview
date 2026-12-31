@@ -12,7 +12,19 @@ use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
 /// Added to the track's shader while a map is edited.
-pub const WGSL: &str = include_str!("edit.wgsl");
+const WGSL: &str = include_str!("edit.wgsl");
+
+/// The track's shader for a map being edited: with the editor's own shapes,
+/// and without what lies by itself in the look (the ground, the roads:
+/// cull.rs `shift` marks them) where the map is another one than the look shown (look.rs).
+pub fn shader(track: &str) -> String {
+    let own = WGSL.replace("ED_WORDS", &super::look::WORDS.to_string()).replace("ED_SIDE", &super::look::SIDE.to_string());
+    let track = track.replace("\r\n", "\n").replace(LIES.0, &format!("{}{}", LIES.1, LIES.0)).replace(CUTS.0, &format!("{}{}", CUTS.0, CUTS.1));
+    format!("{track}\n{own}")
+}
+
+const LIES: (&str, &str) = ("    if (mat.gi.w > 0.5) {\n        out.inst.w = mesh_height(in);", "    if (in.inst2.w > 0.5) { out.inst.w = -9.0; }\n");
+const CUTS: (&str, &str) = ("fn shade(in: VsOut, front: bool) -> vec4<f32> {\n", "    if (!NO_DISCARD && in.inst.w < -8.0 && ed_look_on() && ed_fresh(in.world.xz)) { discard; }\n");
 
 /// The scene of the map being edited (one a run).
 static SCENE: Mutex<Option<Scene>> = Mutex::new(None);
@@ -77,11 +89,13 @@ const FAR: [f32; 2] = [0.13, 0.035];
 
 pub struct Scene {
     pipes: [wgpu::RenderPipeline; 2],
+    /// what is picked, over the look of the map
+    hot_pipe: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
     group: wgpu::BindGroup,
     one: wgpu::Buffer,
     /// per view (main, three shadow layers, mirrors and probe): the shapes seen
-    inst: [wgpu::Buffer; 7],
+    inst: [wgpu::Buffer; 8],
     queue: Option<Arc<wgpu::Queue>>,
     lod_ix: Vec<(wgpu::Buffer, u32)>,
     chunks: HashMap<Key, Chunk>,
@@ -96,12 +110,20 @@ pub struct Scene {
     bodies: HashMap<Body, BodyMesh>,
     /// everything standing on the map: where, how large, its colour
     pub items: Vec<(Body, Mat4, [f32; 4])>,
+    /// how many of the last of them are only in the hand yet
+    pub loose: usize,
+    /// what is picked or under the mouse (look.rs: over the built map)
+    pub hot: Vec<(Body, Mat4, [f32; 4])>,
+    /// where the built map is another one by now; None: it is not shown
+    mask: Option<Arc<super::look::Mask>>,
     vp: Mat4,
     eye: Vec3,
     pub drawn: (u32, u64),
     lamp_bufs: Option<[wgpu::Buffer; 3]>,
     /// the lamps of the track the map is based on
     own_lamps: Vec<TrackLight>,
+    look_lamps: Vec<TrackLight>,
+    put_lamps: Vec<TrackLight>,
     /// all lamps as the track's shader has them, and their grid
     pub lamp_list: Vec<[f32; 16]>,
     pub lamp_head: ([f32; 4], [f32; 2]),
@@ -114,7 +136,7 @@ const LAMPS: (usize, usize, usize) = (8192, 1024 * 1024, 512 * 1024);
 pub fn lamp_room(device: &wgpu::Device) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
     let b = |label, size: usize| device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label), size: size as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-    (b("edit lamps", LAMPS.0 * 64), b("edit lamp cells", LAMPS.1 * 8), b("edit lamp index", LAMPS.2 * 4))
+    (b("edit lamps", LAMPS.0 * 64), b("edit lamp cells", LAMPS.1 * 8), b("edit lamp index", (LAMPS.2 + super::look::WORDS) * 4))
 }
 
 /// The ground kinds' colours (linear) and how grassy each is; the builder
@@ -123,6 +145,15 @@ pub fn ground_colour(k: u8) -> ([f32; 3], f32) {
     const C: [(u32, f32); 9] = [(0x5d6a37, 1.0), (0x8a8150, 0.8), (0x7c6a54, 0.15), (0x8f887c, 0.0), (0xab976c, 0.0), (0x7b766c, 0.1), (0x505154, 0.0), (0x8f8c84, 0.0), (0x524f33, 0.6)];
     let (c, g) = C[(k as usize).min(8)];
     (rgb(c), g)
+}
+
+/// ... and as the editor draws them: measured beside the builder's pictures
+/// of them, whose patterns and wear make them another colour on the whole.
+pub fn drawn_colour(k: u8) -> ([f32; 3], f32) {
+    const F: [[f32; 3]; 9] = [[1.0; 3], [0.64, 0.81, 0.69], [1.05, 1.03, 1.05], [1.27, 1.17, 1.07], [1.25, 1.27, 1.32], [1.22, 1.13, 1.05], [1.65, 1.53, 1.52], [1.18, 1.06, 0.98], [1.12, 1.1, 1.3]];
+    let k = k.min(8);
+    let (c, _) = ground_colour(k);
+    (std::array::from_fn(|i| (c[i] * F[k as usize][i]).min(1.0)), match k { 0 | 1 => 1.0, _ => 0.0 })
 }
 
 fn buf(device: &wgpu::Device, label: &str, b: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -168,6 +199,23 @@ impl Scene {
                 multiview: None, cache: None,
             })
         };
+        let hot_pipe = {
+            let mut targets = vec![Some(ColorTargetState { format, blend: Some(BlendState::ALPHA_BLENDING), write_mask: ColorWrites::COLOR })];
+            if crate::ssr::active() {
+                targets.extend(crate::ssr::extra_targets(false));
+            }
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("edit picked"), layout: Some(&pl),
+                vertex: VertexState { module: shader, entry_point: "vs_edit", compilation_options: Default::default(), buffers: &vb },
+                fragment: Some(FragmentState { module: shader, entry_point: "fs_edit_hot", compilation_options: Default::default(), targets: &targets }),
+                primitive: PrimitiveState { cull_mode: None, ..Default::default() },
+                // (a little before the thing it lies on)
+                depth_stencil: Some(DepthStencilState { format: TextureFormat::Depth32Float, depth_write_enabled: false, depth_compare: CompareFunction::LessEqual,
+                    stencil: Default::default(), bias: DepthBiasState { constant: -16, slope_scale: -1.0, clamp: 0.0 } }),
+                multisample: MultisampleState { count: samples, ..Default::default() },
+                multiview: None, cache: None,
+            })
+        };
         let shadow = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("edit shadow"), layout: Some(&pl),
             vertex: VertexState { module: shader, entry_point: "vs_edit", compilation_options: Default::default(), buffers: &vb },
@@ -184,10 +232,10 @@ impl Scene {
             (buf(device, "edit ground indices", bytemuck::cast_slice(&ix), BufferUsages::INDEX), ix.len() as u32)
         }).collect();
         let s = Scene {
-            pipes: [pipe(crate::ssr::active()), pipe(false)], shadow, group,
-            one: buf(device, "edit one", bytemuck::bytes_of(&Inst::of(&Mat4::IDENTITY, [0.0; 4])), BufferUsages::VERTEX),
-            inst, queue: None, lod_ix, chunks: HashMap::new(), rims: HashMap::new(), far: None, late: HashMap::new(), held: Default::default(), bodies: HashMap::new(), items: Vec::new(), vp: Mat4::IDENTITY, eye: Vec3::ZERO, drawn: (0, 0),
-            lamp_bufs: None, own_lamps: Vec::new(), lamp_list: Vec::new(), lamp_head: Default::default(),
+            pipes: [pipe(crate::ssr::active()), pipe(false)], hot_pipe, shadow, group,
+            one: buf(device, "edit one", bytemuck::bytes_of(&Inst::of(&Mat4::IDENTITY, [-1.0, 0.0, 0.0, 0.0])), BufferUsages::VERTEX),
+            inst, queue: None, lod_ix, chunks: HashMap::new(), rims: HashMap::new(), far: None, late: HashMap::new(), held: Default::default(), bodies: HashMap::new(), items: Vec::new(), loose: 0, hot: Vec::new(), mask: None, vp: Mat4::IDENTITY, eye: Vec3::ZERO, drawn: (0, 0),
+            lamp_bufs: None, own_lamps: Vec::new(), look_lamps: Vec::new(), put_lamps: Vec::new(), lamp_list: Vec::new(), lamp_head: Default::default(),
         };
         *SCENE.lock().unwrap() = Some(s);
     }
@@ -200,12 +248,41 @@ impl Scene {
     pub fn lamp_bufs(&mut self, lamps: wgpu::Buffer, cells: wgpu::Buffer, index: wgpu::Buffer, own: Vec<TrackLight>) {
         self.lamp_bufs = Some([lamps, cells, index]);
         self.own_lamps = own;
+        self.tell_mask();
+        // (into the new buffers with those put down)
+        self.set_lamps(self.put_lamps.clone());
+    }
+
+    /// The lamps of the look of what a map adds, beside its base's own.
+    pub fn look_lamps(&mut self, l: Vec<TrackLight>) {
+        self.look_lamps = l;
+        self.set_lamps(self.put_lamps.clone());
+    }
+
+    /// The built map is shown but for the squares of `m`; None: it is not.
+    pub fn set_mask(&mut self, m: Option<Arc<super::look::Mask>>) {
+        self.mask = m;
+        self.tell_mask();
+    }
+
+    fn tell_mask(&self) {
+        if let (Some([_, _, index]), Some(q)) = (&self.lamp_bufs, &self.queue) {
+            let w = self.mask.as_ref().map_or(vec![0u32; 4], |m| m.words());
+            q.write_buffer(index, LAMPS.2 as u64 * 4, bytemuck::cast_slice(&w));
+        }
     }
 
     /// The lamps put down, with the track's own.
     pub fn set_lamps(&mut self, put: Vec<TrackLight>) {
+        self.put_lamps = put.clone();
         let (Some([lamps, cells, index]), Some(q)) = (&self.lamp_bufs, &self.queue) else { return };
-        let all: Vec<TrackLight> = self.own_lamps.iter().copied().chain(put).take(LAMPS.0).collect();
+        // (of the built map those that are as they were, of the editor's the others)
+        let m = self.mask.clone();
+        let fresh = |l: &TrackLight| m.as_ref().map(|m| m.has(l.pos[0], l.pos[2]));
+        // (a track a map is based on has its own, always)
+        let none: &[TrackLight] = &[];
+        let (base, built) = if super::look::adds() { (&self.own_lamps[..], &self.look_lamps[..]) } else { (none, &self.own_lamps[..]) };
+        let all: Vec<TrackLight> = base.iter().copied().chain(built.iter().copied().filter(|l| fresh(l) != Some(true))).chain(put.into_iter().filter(|l| fresh(l) != Some(false))).take(LAMPS.0).collect();
         let Some(mut g) = crate::track::lamp_grid(&all) else {
             (self.lamp_list, self.lamp_head) = Default::default();
             return;
@@ -403,9 +480,14 @@ impl Scene {
         let focal = self.vp.row(1).truncate().length();
         let mut n = 0;
         let mut seen: Vec<(f32, u32)> = Vec::new();
+        let loose = self.items.len() - self.loose.min(self.items.len());
         for (i, (b, m, _)) in self.items.iter().enumerate() {
             let Some(mesh) = self.bodies.get(b) else { continue };
             let p = m.w_axis.truncate();
+            // (the built map has it)
+            if i < loose && self.mask.as_ref().is_some_and(|k| !k.has(p.x, p.z)) && super::look::solid(b) {
+                continue;
+            }
             let r = mesh.radius * m.x_axis.truncate().length();
             let d = p.distance(self.eye);
             // smaller than about a pixel, or out of sight
@@ -447,6 +529,9 @@ impl Scene {
         let mut order: Vec<(f32, &Key, &Chunk)> = self.chunks.iter().map(|(k, c)| (self.eye.clamp(c.lo, c.hi).distance(self.eye) + match k { Key::Road(_) | Key::Junction(_) | Key::Span(_) => 0.0, Key::Sea | Key::Beyond => 1.0e6, _ => 40.0 }, k, c)).collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (_, k, c) in order {
+            if self.mask.as_ref().is_some_and(|m| !m.touches(c.lo, c.hi)) {
+                continue;
+            }
             let near = self.eye.clamp(c.lo, c.hi).distance(self.eye);
             if if view == 0 { !Self::seen(&self.vp, c.lo, c.hi) } else { near > reach || (matches!(k, Key::Sea | Key::Beyond) && view < 4) } {
                 continue;
@@ -471,12 +556,43 @@ impl Scene {
         }
     }
 
+    /// What is picked, lit up over the thing as it was built.
+    fn draw_hot(&self, pass: &mut wgpu::RenderPass) {
+        let (Some(_), Some(q)) = (&self.mask, &self.queue) else { return };
+        let mut by: std::collections::BTreeMap<Body, Vec<Inst>> = Default::default();
+        for (b, at, t) in self.hot.iter().filter(|h| super::look::solid(&h.0)).take(MAX_INST) {
+            by.entry(*b).or_default().push(Inst::of(at, *t));
+        }
+        if by.is_empty() {
+            return;
+        }
+        let all: Vec<Inst> = by.values().flatten().copied().collect();
+        q.write_buffer(&self.inst[7], 0, bytemuck::cast_slice(&all));
+        pass.set_pipeline(&self.hot_pipe);
+        pass.set_bind_group(1, &self.group, &[]);
+        pass.set_vertex_buffer(1, self.inst[7].slice(..));
+        let mut at = 0;
+        for (b, l) in &by {
+            let n = l.len() as u32;
+            if let Some(mesh) = self.bodies.get(b) {
+                let (v, i, len) = &mesh.lods[0];
+                pass.set_vertex_buffer(0, v.slice(..));
+                pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..*len, 0, at..at + n);
+            }
+            at += n;
+        }
+    }
+
     /// Into the track's own passes (track.rs draw_phase): `view` 0 the main
     /// one, else a mirror's or the reflection probe's.
     pub fn draw(&mut self, pass: &mut wgpu::RenderPass, frame: &wgpu::BindGroup, view: usize) {
         pass.set_pipeline(&self.pipes[(view != 0) as usize]);
         pass.set_bind_group(0, frame, &[]);
         self.draw_in(pass, if view == 0 { 0 } else { 3 + view.min(3) }, 600.0);
+        if view == 0 {
+            self.draw_hot(pass);
+        }
     }
 
     /// Into a shadow map (track.rs draw_shadow_cutouts): 0 near, 1 far, 2 middle.
@@ -544,7 +660,7 @@ impl Far {
             edge[i] + (far - edge[i]) * t * t * (3.0 - 2.0 * t)
         };
         let at = |k: usize, i: usize| { let i = i % n; let q = self.at[k * n + i].0; Vec3::new(q.x, height(k, i), q.y) };
-        let field = [ground_colour(0), ground_colour(1)];
+        let field = [drawn_colour(0), drawn_colour(1)];
         for k in 0..self.rings.len() {
             // the edge's own ground goes over into meadows and fields
             let own = 1.0 - (self.rings[k] / 160.0).min(1.0);
@@ -554,8 +670,8 @@ impl Far {
                 let o = at((k + 1).min(self.rings.len() - 1), i) - at(k.saturating_sub(1), i);
                 let nn = e.cross(o).normalize_or(Vec3::Y);
                 let (x, z) = self.rim[i % n];
-                let (c, grass) = if sea.is_some() { ground_colour(4) } else {
-                    let (a, f) = (ground_colour(g.kind(x, z)), self.at[k * n + i % n].2);
+                let (c, grass) = if sea.is_some() { drawn_colour(4) } else {
+                    let (a, f) = (drawn_colour(g.kind(x, z)), self.at[k * n + i % n].2);
                     let far = std::array::from_fn::<f32, 3, _>(|q| field[0].0[q] + (field[1].0[q] - field[0].0[q]) * f);
                     (std::array::from_fn(|q| far[q] + (a.0[q] - far[q]) * own), field[0].1 + (a.1 - field[0].1) * own)
                 };
@@ -639,7 +755,7 @@ fn tile_mesh(g: &Terrain, tx: usize, tz: usize) -> Mesh {
             hs[b * W + a] = g.h((i0 + a).saturating_sub(1).min(g.nx - 1), j);
         }
     }
-    let colours: [([f32; 3], f32); 9] = std::array::from_fn(|k| ground_colour(k as u8));
+    let colours: [([f32; 3], f32); 9] = std::array::from_fn(|k| drawn_colour(k as u8));
     let (ni, nj) = ((g.nx - 1 - i0).min(TILE), (g.nz - 1 - j0).min(TILE));
     let mut point = |i: usize, j: usize, down: f32| {
         let (i, j) = (i.min(ni), j.min(nj));
@@ -938,7 +1054,10 @@ mod tests {
     #[test]
     fn the_shaders_are_valid() {
         check(include_str!("overlay.wgsl"));
-        let t = format!("{}\n{WGSL}", include_str!("../track.wgsl")).replace("MV_DEPTH", "texture_depth_2d");
+        let t = include_str!("../track.wgsl").replace("\r\n", "\n");
+        // (its two places in the track's shader are still there)
+        assert!(t.matches(LIES.0).count() == 1 && t.matches(CUTS.0).count() == 1);
+        let t = shader(&t).replace("MV_DEPTH", "texture_depth_2d");
         check(&crate::taa::with_mip_bias_expr(&crate::clouds::track_source(&t), "lod_bias()"));
     }
 

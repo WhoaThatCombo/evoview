@@ -33,8 +33,67 @@ fn vs_edit(in: EditIn) -> VsOut {
     return out;
 }
 
+/// The built map is shown (src/edit/look.rs): the last words of lamp_index
+/// are its mask's.
+fn ed_words() -> u32 {
+    return arrayLength(&lamp_index) - ED_WORDSu;
+}
+fn ed_look_on() -> bool {
+    return lamp_index[ed_words()] != 0u;
+}
+
+/// ... and here the map is another one since.
+fn ed_fresh(xz: vec2<f32>) -> bool {
+    let w = ed_words();
+    let q = floor((xz - vec2<f32>(bitcast<f32>(lamp_index[w + 1u]), bitcast<f32>(lamp_index[w + 2u]))) * bitcast<f32>(lamp_index[w + 3u]));
+    if (any(q < vec2<f32>(0.0)) || any(q >= vec2<f32>(ED_SIDE.0))) {
+        return false;
+    }
+    let i = u32(q.x);
+    return ((lamp_index[w + 4u + (u32(q.y) * ED_SIDEu + i) / 32u] >> (i % 32u)) & 1u) != 0u;
+}
+
+/// ... or a few metres from such a place: the two grounds are not made of the
+/// same triangles, and side by side the sky showed between them.
+fn ed_beside(xz: vec2<f32>) -> bool {
+    let r = 6.0;
+    for (var j = -1.0; j < 1.5; j += 1.0) {
+        for (var i = -1.0; i < 1.5; i += 1.0) {
+            if (ed_fresh(xz + vec2<f32>(i, j) * r)) { return true; }
+        }
+    }
+    return false;
+}
+
+/// The editor's own ground and roads (their tint says so) only there.
+fn ed_hidden(in: VsOut) -> bool {
+    return in.tint.r < -0.5 && ed_look_on() && !ed_beside(in.world.xz);
+}
+
+/// Noise as ed_noise, and what it is on the whole where it is finer than a pixel.
+fn ed_part(p: vec2<f32>, size: f32, foot: f32, add: f32, lo: f32, hi: f32, mean: f32) -> f32 {
+    return mix(mean, smoothstep(lo, hi, ed_noise(p, size, foot) * 1.6 + add), clamp(1.6 - 2.0 * foot / size, 0.0, 1.0));
+}
+
+/// A meadow of the colour `c`, as the builder paints it (its terrain.rs
+/// `colour`): dark tufts, dry stalks and thin places among them.
+fn ed_meadow(c: vec3<f32>, xz: vec2<f32>, foot: f32) -> vec3<f32> {
+    let big = ed_noise(xz, 190.0, foot);
+    let mid = ed_noise(xz + vec2<f32>(37.0, 11.0), 23.0, foot);
+    let t = 1.0 + 0.16 * big + 0.12 * mid;
+    let tuft = ed_part(xz, 1.7, foot, 0.5 * ed_noise(xz, 6.5, foot), -0.1, 0.5, 0.32);
+    let dry = ed_part(xz + vec2<f32>(91.0, 7.0), 2.6, foot, 0.7 * mid + 0.5 * big, 0.12, 0.62, 0.3);
+    let thin = ed_part(xz + vec2<f32>(5.0, 53.0), 1.4, foot, 0.6 * ed_noise(xz + vec2<f32>(19.0, 3.0), 9.0, foot), 0.48, 0.8, 0.08);
+    var q = mix(c, vec3<f32>(0.1470, 0.1384, 0.0497), clamp(0.08 + 0.45 * big + 0.3 * mid, 0.0, 0.6));
+    q = mix(q, vec3<f32>(0.0423, 0.0723, 0.0160), 0.55 * tuft);
+    q = mix(q, vec3<f32>(0.2270, 0.2016, 0.0844), 0.42 * dry * (1.0 - 0.6 * tuft));
+    // (and the light its many small slopes and blades send back)
+    return mix(q, vec3<f32>(0.1356, 0.1046, 0.0595), 0.5 * thin) * t * vec3<f32>(1.38, 1.32, 1.26);
+}
+
 @fragment
 fn fs_edit_shadow(in: VsOut) {
+    if (ed_hidden(in)) { discard; }
 }
 
 /// 1 inside a stripe a..b, its edges as wide as a pixel.
@@ -89,19 +148,20 @@ fn ed_surface(in: VsOut) -> Surface {
         // the ground: colours blended from point to point, uv.x how much of
         // it is grass
         let g = in.uv.x;
-        c = c * (1.0 + (patches + blades) * mix(0.35, 0.95, g) + grain * (1.0 - g));
+        c = mix(c * (1.0 + patches * 0.35 + grain), ed_meadow(c, xz, foot) * (1.0 + blades * 0.8), g);
         wrap = 0.25 * g;
         rough = 0.95;
         spec = 0.35;
     } else if (m == 0 || m == 1 || m == 8) {
-        c = vec3<f32>(0.1095, 0.1441, 0.0382) * (1.0 + (patches + blades) * 0.95);
+        c = ed_meadow(vec3<f32>(0.1095, 0.1441, 0.0382), xz, foot) * (1.0 + blades * 0.8);
         wrap = 0.25;
         rough = 0.95;
         spec = 0.35;
     } else if (m == 6 || m == 7 || m == 20 || m == 2 || m == 3 || m == 4) {
         // roads: uv.x metres right of the middle, uv.y along; prm.x half the
         // width, prm.y the markings and the lanes
-        var base = vec3<f32>(0.052, 0.053, 0.056);
+        // (as light as the builder's pictures are on the whole)
+        var base = select(vec3<f32>(0.066, 0.067, 0.069), vec3<f32>(0.071, 0.072, 0.074), i32(in.uv1.y + 0.001) == 4);
         if (m == 7) { base = vec3<f32>(0.30, 0.29, 0.27); rough = 0.8; }
         if (m == 20) {
             // cobbles
@@ -109,8 +169,8 @@ fn ed_surface(in: VsOut) -> Surface {
             let e = max(ed_band(fract(q.x + floor(q.y) * 0.5), 0.0, 0.12), ed_band(fract(q.y), 0.0, 0.12)) * clamp(2.0 - foot * 14.0, 0.0, 1.0);
             base = vec3<f32>(0.17, 0.16, 0.15) * (1.0 - 0.55 * e);
         }
-        if (m == 2) { base = vec3<f32>(0.15, 0.10, 0.065); rough = 0.95; }
-        if (m == 3) { base = vec3<f32>(0.27, 0.25, 0.22); rough = 0.95; }
+        if (m == 2) { base = vec3<f32>(0.19, 0.17, 0.145); rough = 0.95; }
+        if (m == 3) { base = vec3<f32>(0.23, 0.235, 0.245); rough = 0.95; }
         if (m == 4) { base = vec3<f32>(0.45, 0.36, 0.23); rough = 0.95; }
         c = base * in.color.rgb * (1.0 + grain * select(1.0, 1.7, m == 3));
         let h = in.uv1.x;
@@ -194,13 +254,21 @@ fn ed_shade(in: VsOut, front: bool) -> vec4<f32> {
     return lit(in, true, ng, ed_surface(in));
 }
 
+/// What is picked, over the same thing as it was built.
+@fragment
+fn fs_edit_hot(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return vec4<f32>(ed_shade(in, front).rgb, clamp(in.tint.a, 0.0, 0.6));
+}
+
 @fragment
 fn fs_edit(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (ed_hidden(in)) { discard; }
     return ed_shade(in, front);
 }
 
 @fragment
 fn fs_edit_ssr(in: VsOut, @builtin(front_facing) front: bool) -> SsrOut {
+    if (ed_hidden(in)) { discard; }
     let c = ed_shade(in, front);
     return SsrOut(c, g_env, g_geo);
 }

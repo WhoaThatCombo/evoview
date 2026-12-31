@@ -4,7 +4,6 @@
 use super::kinds::{self, Shape};
 use super::library::{place, Asset, Library};
 use super::project::{dir_of, yaw_of, Object};
-use super::terrain::noise;
 use crate::track::TrackLight;
 use super::world::{On, World};
 use glam::{Mat4, Vec3};
@@ -98,6 +97,80 @@ pub fn strewn(o: &Object, w: &World) -> Vec<(Vec3, f32, f32)> {
     out
 }
 
+/// A fixed stream of numbers (the builder's src/map/v.rs Rng).
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5851_f42d_4c95_7f2d)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn f(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    fn range(&mut self, a: f32, b: f32) -> f32 {
+        a + (b - a) * self.f()
+    }
+}
+
+/// The plants (or whatever it is of) of a wood, each where the builder will
+/// have it (its src/map/props.rs `scatter`: the same squares, the same dice).
+fn wood(o: &Object, ids: &[u32], lib: &Library, w: &World) -> Vec<(Mat4, u32)> {
+    let poly = o.list("points");
+    if poly.len() < 3 || ids.is_empty() {
+        return Vec::new();
+    }
+    // (how far each keeps from a road)
+    let room: Vec<f32> = ids.iter().map(|i| { let a = &lib.assets[*i as usize]; let wide = a.hi.x - a.lo.x; if a.group == "Plants" { wide.max(0.5) * 0.28 } else { wide * 0.5 } }).collect();
+    let (lo, hi) = poly.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), v| (a.min(*v), b.max(*v)));
+    let per = o.f("per_100m2", 1.0).clamp(0.001, 100.0);
+    let mut side = (100.0 / per).sqrt();
+    while ((hi.x - lo.x) / side) * ((hi.z - lo.z) / side) > 4.0e6 {
+        side *= 1.3;
+    }
+    let most = room.iter().fold(0.0f32, |a, b| a.max(*b)) + 1.8;
+    // (the stretches of road that come near it: from, to, half as wide)
+    let near: Vec<(glam::Vec2, glam::Vec2, f32)> = w.curves.iter().flat_map(|c| c.s.windows(2)).filter(|s| {
+        let r = s[0].width * 0.5 + most + s[0].pos.distance(s[1].pos);
+        let p = s[0].pos;
+        p.x > lo.x - r && p.x < hi.x + r && p.z > lo.z - r && p.z < hi.z + r
+    }).map(|s| (glam::Vec2::new(s[0].pos.x, s[0].pos.z), glam::Vec2::new(s[1].pos.x, s[1].pos.z), s[0].width.max(s[1].width) * 0.5)).collect();
+    let clear = |x: f32, z: f32| {
+        let q = glam::Vec2::new(x, z);
+        near.iter().map(|(a, b, half)| { let d = *b - *a; q.distance(*a + d * ((q - *a).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0)) - half }).fold(f32::MAX, f32::min)
+    };
+    let seed = o.f("seed", 1.0) as u64 ^ super::figures::fnv(&o.id);
+    let (nx, nz) = (((hi.x - lo.x) / side).ceil() as usize, ((hi.z - lo.z) / side).ceil() as usize);
+    let mut out = Vec::new();
+    for j in 0..nz {
+        for i in 0..nx {
+            let mut r = Rng::new(seed ^ (((j as u64) << 32 | i as u64) + 1).wrapping_mul(0xd6e8_feb8_6659_fd93));
+            let (x, z) = (lo.x + (i as f32 + r.f()) * side, lo.z + (j as f32 + r.f()) * side);
+            let (k, yaw, size) = ((r.next() % ids.len() as u64) as usize, r.range(0.0, 360.0), r.range(0.78, 1.22));
+            let tall = r.range(0.92, 1.1);
+            if out.len() >= MOST || !inside(&poly, x, z) || clear(x, z) < 1.8 + room[k] {
+                continue;
+            }
+            let p = match w.probe(x, z, hi.y + 200.0) {
+                Some(h) if matches!(h.on, On::Road(..)) || h.n.y < 0.6 => continue,
+                Some(h) => h.p,
+                None => Vec3::new(x, o.pos.y, z),
+            };
+            out.push((place(p - Vec3::Y * 0.04, yaw, 0.0, 0.0, size) * Mat4::from_scale(Vec3::new(1.0, tall, 1.0)), ids[k]));
+        }
+    }
+    out
+}
+
 /// A row's pieces as the builder sets them. A chain: whole pieces end to end,
 /// stretched to end on the last point (where, the way it goes, how much
 /// longer); other things: from the first point on, `step` metres apart.
@@ -164,13 +237,7 @@ fn library_items(o: &Object, lib: &Library, w: &World) -> Vec<(Mat4, u32)> {
         }
         "scatter" => {
             let ids: Vec<u32> = o.x.get("assets").and_then(|v| v.as_array()).map_or(Vec::new(), |a| a.iter().filter_map(|v| find(v.as_str()?)).collect());
-            if ids.is_empty() {
-                return Vec::new();
-            }
-            strewn(o, w).into_iter().map(|(p, a, b)| {
-                let k = 0.75 + 0.5 * b + 0.12 * noise(p.x * 0.05, p.z * 0.05, 3);
-                (place(p - Vec3::Y * 0.05, a * 360.0, 0.0, 0.0, k), ids[((a * 977.0).fract() * ids.len() as f32) as usize % ids.len()])
-            }).collect()
+            wood(o, &ids, lib, w)
         }
         _ => Vec::new(),
     }
@@ -363,6 +430,26 @@ mod tests {
         assert!((85..=115).contains(&a.len()), "{}", a.len());
         assert!(a.iter().all(|s| inside(&p, s.0.x, s.0.z)));
         assert_eq!(a.len(), strewn(&o, &w).len(), "the same every time");
+    }
+
+    /// (the same numbers as in the builder's props.rs
+    /// a_wood_stands_as_the_editor_shows_it)
+    #[test]
+    fn a_wood_stands_as_the_builder_sets_it() {
+        let c = super::super::templates::make("empty", super::super::project::tmp("wood"), "t", "t").unwrap();
+        let mut o = kinds::make("scatter", Vec3::ZERO, 0.0);
+        o.id = "w1".into();
+        o.set_list("points", &[Vec3::ZERO, Vec3::X * 40.0, Vec3::new(40.0, 0.0, 40.0), Vec3::Z * 40.0]);
+        o.set("per_100m2", 2.0);
+        o.set("seed", 1);
+        let ids = [c.lib.get("tree_oak").unwrap().0 as u32, c.lib.get("bush").unwrap().0 as u32];
+        let at = |w: &World| wood(&o, &ids, &c.lib, w).into_iter().map(|(m, i)| (m.w_axis.x, m.w_axis.z, i)).collect::<Vec<_>>();
+        let l = at(&World::new());
+        assert_eq!(l.len(), 33);
+        for (g, w) in l.iter().zip([(1.166, 2.519, 1), (13.745, 5.607, 1), (16.254, 6.669, 0), (22.432, 0.377, 1)]) {
+            assert!((g.0 - w.0).abs() < 2e-3 && (g.1 - w.1).abs() < 2e-3 && g.2 == ids[w.2], "{g:?} {w:?}");
+        }
+        std::fs::remove_dir_all(&c.dir).unwrap();
     }
 
     #[test]

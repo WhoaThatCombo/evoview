@@ -140,6 +140,14 @@ pub struct Frame {
     pub scenery: Option<super::scenery::Changes>,
     /// the map's sounds, when they are others
     pub sounds: Option<Vec<crate::soundzone::Zone>>,
+    /// the map as the game shows it, new (look.rs)
+    pub look: Option<Box<super::look::Swap>>,
+    /// other parts of it are left out
+    pub look_mask: bool,
+    /// away with it
+    pub look_off: bool,
+    /// its spare copies, for what it has not
+    pub stand: Option<Vec<(f32, usize, Mat4)>>,
 }
 
 struct Gpu {
@@ -267,6 +275,10 @@ pub struct Editor {
     /// closed: gone once the picture is made
     leaving: bool,
     pub cars: super::cars::Cars,
+    /// the map as the game shows it
+    pub look: super::look::Look,
+    /// it was switched off: out of the scene with it
+    look_gone: bool,
     /// the base track's things, which of them the map leaves out, and what
     /// that was made from
     pub scenery: Arc<super::scenery::Scenery>,
@@ -320,7 +332,7 @@ impl Editor {
         Editor {
             autosaved: c.s.clone(), c, cam, inp: Input::default(), held: HashSet::new(), keep: Keep::default(), t: tools::Mouse::default(), ui: ui::Ui::default(),
             d3: Draw3::default(), things: Things::default(), gpu: None, size: (1280, 720), driving: false, starting: false, auto: false, base: None, defs: Vec::new(),
-            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, listen: false, heard: None, lamps_rev: 0, held_map: None, versions: Vec::new(), unsafe_now: Default::default(), told_unsafe: false, by_hand: false, drove: (0.0, None), share: Default::default(), coming: None, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, cars: Default::default(), again: None, scenery: Default::default(), scenery_gone: Default::default(), scenery_of: None, scenery_now: Default::default(), since: 0, awake: 90, shadows: true, quit: false,
+            ground: None, lanes: None, ground_of: 0, solid_rev: 1, build: None, ask: None, tv: None, tv_said: String::new(), line: None, auto_line: None, laps: Default::default(), seed: 0x9E37_79B9_7F4A_7C15, listen: false, heard: None, lamps_rev: 0, held_map: None, versions: Vec::new(), unsafe_now: Default::default(), told_unsafe: false, by_hand: false, drove: (0.0, None), share: Default::default(), coming: None, lower: false, figs: Default::default(), rain: 0.0, rain_due: false, pic_was: (0.0, 0.0), shapes: 0, steps: Default::default(), known: Default::default(), lift: None, mark: None, bring: None, picking: None, play: None, script: None, fps: 60.0, lit: false, heavy: false, ahead: None, ending: None, pic_due: false, pic: None, pic_rt: None, pic_night: false, leaving: false, cars: Default::default(), look: Default::default(), look_gone: false, again: None, scenery: Default::default(), scenery_gone: Default::default(), scenery_of: None, scenery_now: Default::default(), since: 0, awake: 90, shadows: true, quit: false,
             saved_at: std::time::Instant::now(), toast: 0.0, shot: None, car_said: String::new(), prof: [0.0; 6], prof_was: [0.0; 6], through: None,
         }
     }
@@ -353,6 +365,8 @@ impl Editor {
             }
             put_away(td);
         }
+        // (the sun where the game has it: by the track's place and the hour)
+        crate::sky::activate();
         let grey = super::mesh::rgb(0x9aa3ad);
         super::gpu::scene(|s| {
             s.set_queue(queue.clone());
@@ -376,6 +390,35 @@ impl Editor {
         EDITING.store(true, Ordering::Relaxed);
     }
 
+    /// The map is made from a track there was.
+    pub fn based(&self) -> bool {
+        self.c.s.base_track().is_some()
+    }
+
+    /// The map as the game shows it, or the simple view.
+    pub fn game_look(&mut self, on: bool) {
+        if on {
+            self.look.on = self.look.can();
+        } else {
+            self.look.off();
+            super::gpu::scene(|s| s.set_mask(None));
+            (self.lit, self.shadows, self.look_gone) = (false, true, true);
+        }
+        self.known.plain = !on;
+        if !self.scripted() {
+            self.known.save();
+        }
+        self.wake();
+    }
+
+    /// What the look of the map is drawn with (render.rs).
+    pub fn look_from(&mut self, g: super::look::Gfx) {
+        self.look.own = self.c.dir.clone();
+        let on = !self.scripted() && !self.known.plain;
+        self.look.adds = self.based();
+        self.look.start(g, on);
+    }
+
     /// Something to show: keep drawing for a while.
     pub fn wake(&mut self) {
         self.awake = self.awake.max(45);
@@ -395,7 +438,7 @@ impl Editor {
     /// Nothing moves and nothing was touched: this frame need not be drawn.
     pub fn idle(&self) -> bool {
         let still = self.script.as_ref().map_or(true, |s| s.rest.is_some_and(|t| t > std::time::Instant::now()));
-        !self.driving && self.awake == 0 && self.picking.is_none() && still && !self.listen && !self.share.busy() && !self.share.then && !self.figs.busy() && self.rain == 0.0 && !self.autosave_due() && !self.pic_wanted() && self.pic.is_none()
+        !self.driving && self.awake == 0 && self.picking.is_none() && still && !self.listen && !self.share.busy() && !self.share.then && !self.figs.busy() && self.rain == 0.0 && !self.autosave_due() && !self.pic_wanted() && self.pic.is_none() && !self.look.due(&self.c.s)
     }
 
     /// A window event; true when it was the editor's.
@@ -531,7 +574,7 @@ impl Editor {
         self.size = size;
         self.awake = self.awake.saturating_sub(1);
         self.fps += (1.0 / dt.max(1e-4) - self.fps) * 0.05;
-        let mut f = Frame { scenery: None, view: None, shadows: false, drive: false, line: None, traffic: None, quit: false, lower: false, rain: std::mem::take(&mut self.rain_due).then_some(self.rain), sounds: None };
+        let mut f = Frame { scenery: None, view: None, shadows: false, drive: false, line: None, traffic: None, quit: false, look: None, look_mask: false, look_off: std::mem::take(&mut self.look_gone), stand: None, lower: false, rain: std::mem::take(&mut self.rain_due).then_some(self.rain), sounds: None };
         if self.t.drag.is_none() {
             self.c.undo.note(&self.c.sel);
         }
@@ -578,7 +621,7 @@ impl Editor {
                 }
                 let mut items = self.items();
                 self.figs.stand_in(&mut items);
-                super::gpu::scene(|s| s.items = items);
+                super::gpu::scene(|s| (s.items, s.loose, s.hot) = (items, 0, Vec::new()));
                 self.clear_input();
                 return f;
             }
@@ -663,6 +706,17 @@ impl Editor {
             self.solid_rev += 1;
             self.wake();
         }
+        // the map as the game shows it, and where it is another one by now
+        let held = self.inp.left || self.t.drag.is_some() || self.ahead.is_some();
+        let (look, turned) = self.look.step(&self.c.s, &self.c.world, &self.things, self.solid_rev, &self.ui.hidden, held);
+        if look.is_some() || turned {
+            super::gpu::scene(|s| s.set_mask(super::look::mask()));
+            // (its lamps and the editor's)
+            self.lit = false;
+            self.shadows = true;
+            self.wake();
+        }
+        (f.look, f.look_mask) = (look.map(Box::new), turned);
         let sea = self.c.s.meta.get("sea_level").and_then(|v| v.as_f64()).map(|v| v as f32);
         let mut items = self.items();
         let mut sh = std::mem::take(&mut self.shadows) || moved;
@@ -671,6 +725,9 @@ impl Editor {
         let lamps = (moved || roads || !self.lit).then(|| self.things.lamps(&self.c.s.objects, &self.c.lib, &self.c.world));
         self.lit = true;
         self.figs.stand_in(&mut items);
+        let (mut loose, hot) = (self.t.ghosts.len(), self.hot_items());
+        f.stand = self.look.stand_ins(&mut items, &mut loose, &self.c.lib);
+        sh |= f.stand.is_some();
         let came = self.figs.step();
         if !came.is_empty() {
             self.wake();
@@ -685,7 +742,7 @@ impl Editor {
                 s.set_lamps(l);
             }
             sh |= s.sync(device, &self.c.world, sea, tiles);
-            s.items = items;
+            (s.items, s.loose, s.hot) = (items, loose, hot);
         });
         self.shapes = self.c.lib.assets.len();
         // while something is dragged the shadows follow every few frames
@@ -775,6 +832,18 @@ impl Editor {
             }
         }
         out.extend(self.t.ghosts.iter().copied());
+        out
+    }
+
+    /// The shapes of what is picked or under the mouse, lit up.
+    fn hot_items(&mut self) -> Vec<(Body, Mat4, [f32; 4])> {
+        if !self.look.shown() || self.driving || self.pic.is_some() || self.filming() {
+            return Vec::new();
+        }
+        let hot = self.t.hover.as_ref().map(|s| (s.id(), [1.0, 1.0, 1.0, 0.25]));
+        let mut out: Vec<_> = self.c.sel.iter().map(|s| (s.id(), [1.6, 0.75, 0.15, 0.55])).chain(hot)
+            .flat_map(|(id, t)| self.things.of(id).iter().map(move |i| (i.body, i.at, t))).collect();
+        self.figs.stand_in(&mut out);
         out
     }
 
@@ -1490,6 +1559,8 @@ impl Editor {
                     self.cam.pos.y = self.c.world.probe(f(1), f(2), f32::MAX).map_or(0.0, |h| h.p.y);
                     self.cam.top = Some(f(3).max(20.0));
                 }
+                // the angle of view, up and down, degrees
+                "fov" => self.cam.fov = f(1).clamp(5.0, 120.0).to_radians(),
                 "focus" => self.focus(),
                 "shot" => {
                     let p = PathBuf::from(w[1..].join(" "));
@@ -1566,6 +1637,10 @@ impl Editor {
                         s.wait = 5;
                     }
                 }
+                // the map as the game shows it: gamelook on | off
+                "gamelook" => {
+                    if w.get(1) == Some(&"off") { self.game_look(false) } else if self.look.can() { self.game_look(true) } else { bad = Some("there is no builder (EVOVIEW_MAP_BUILDER)".into()) }
+                }
                 "steps" => self.steps.on = true,
                 "light" => self.light(f(1) as f64 * 60.0, f(2)),
                 "lightbox" => self.ui.light = !self.ui.light,
@@ -1616,6 +1691,7 @@ impl Editor {
                     // until driving | built, 60 s at most
                     let done = match w.get(1).copied() {
                         Some("driving") => self.driving,
+                        Some("gamelook") => self.look.current(&self.c.s) && !self.look.busy() || !self.look.wanted(&self.c.s),
                         Some("built") => self.build.as_ref().map_or(true, |b| !b.busy()),
                         _ => true,
                     };

@@ -2737,6 +2737,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut last_pose: Vec<[f32; 16]> = Vec::new();
     let shadow_dim = if hero_on { hero_dim() } else { SHADOW_DIM };
     let (shadow_view, shadow_samp, shadow_layers, shadow_tex) = shadow_target_tex(&device, shadow_dim);
+    // (the track editor's look of the map takes them, too)
+    let (shadow_view, shadow_samp) = (Arc::new(shadow_view), Arc::new(shadow_samp));
     // Driving: the near cascade's scenery is drawn once into this cache per
     // grid cell of its centre and copied in each frame; only the car is
     // redrawn on top (the whole cascade every frame cost ~8 ms at 3440x1440).
@@ -2749,7 +2751,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // scenery alone: drawn straight into its layer when the cell changes, no
     // cache texture and no 64 MB copy a frame.
     let dhero = cached && drive_hero() && opts.playback.is_none();
-    let hero_shadow = hero_shadow_target(&device, if dhero { hero_dim() } else { 1 });
+    let hero_shadow = Arc::new(hero_shadow_target(&device, if dhero { hero_dim() } else { 1 }));
     let make_shadow_cache = |device: &wgpu::Device| {
         let t = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadow cache"), // (read by shadowpatch.rs)
@@ -2787,7 +2789,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         mapped_at_creation: false,
     });
     crate::perf::vram_note("before clouds");
-    let clouds = crate::clouds::CloudGpu::new(&device, &queue, &car);
+    let clouds = Arc::new(crate::clouds::CloudGpu::new(&device, &queue, &car));
     crate::perf::vram_note("clouds");
     // what the rain drops on the glass refract (rain.rs), single-sample only
     let no_refract = crate::envc::var_os("EVOVIEW_NO_REFRACT").is_some();
@@ -2825,7 +2827,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         build_pipeline(
             &device, scene_format, &uniform_buf, samples, &materials.layout, &bone_buf,
             &materials.env_view, &materials.env_samp, &materials.brdf_view, &materials.lut_view,
-            &shadow_view, &hero_shadow, &lamp_maps.view, &shadow_samp, &light_buf, &clouds, probe.as_ref().map(|p| &p.cube), cabin_probe.as_ref().map(|p| &p.cube),
+            &shadow_view, &hero_shadow, &lamp_maps.view, &shadow_samp, &light_buf, &clouds, probe.as_ref().map(|p| &*p.cube), cabin_probe.as_ref().map(|p| &*p.cube),
             [rain_views[0].as_deref(), rain_views[1].as_deref(), rain_views[2].as_deref()],
             scene_copy.as_ref().map(|c| &c.view), &streak_view)
     });
@@ -2868,9 +2870,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     });
     // Track geometry gets its own pipeline; None for a car on its own.
     crate::perf::vram_note("car fx");
-    let track = crate::track::TrackRender::new(
+    let mut track = crate::track::TrackRender::new(
         &device, &queue, &car, scene_format, samples, &shadow_view, &hero_shadow, &lamp_maps.view, &shadow_samp, &materials.lut_view, &materials,
-        &clouds, probe.as_ref().map(|p| &p.cube));
+        &clouds, probe.as_ref().map(|p| &*p.cube));
+
+    // (the track editor's look of the map comes and goes after these)
+    let scene_own = (meshes.len(), materials.groups.len(), track.as_ref().map_or(0, |t| t.grass_sets()));
 
     // Manual animation control. Each take has its own open/closed target and
     // its own playhead, so a door, the other door and the hood can all be open
@@ -3656,6 +3661,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
             ed.scenery = std::sync::Arc::new(crate::edit::scenery::Scenery::measure(&car));
         }
         ed.start(&device, &queue, config.format, car.track_env.as_deref(), opts.track_drive.as_mut());
+        ed.look_from(crate::edit::look::Gfx {
+            device: device.clone(), queue: queue.clone(), format: scene_format, samples, shadow: shadow_view.clone(), hero: hero_shadow.clone(), lamps: lamp_maps.view.clone(), samp: shadow_samp.clone(),
+            lut: Arc::new(materials.lut_tex.create_view(&Default::default())), clouds: clouds.clone(), cube: probe.as_ref().map(|p| p.cube.clone()), pkg: opts.pkg.clone(),
+        });
     }
     let mut is_traffic = vec![false; meshes.len()];
     for &(_, _, gi) in &traffic_gi {
@@ -6188,6 +6197,73 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             if let (Some(x), Some(c)) = (&f.scenery, culler.as_mut()) {
                                 c.rearrange(x);
                             }
+                            // the map as the game shows it (src/edit/look.rs): the new
+                            // one in the old one's place, after the car's meshes
+                            let mut look_new = false;
+                            if f.look_off && meshes.len() > scene_own.0 {
+                                // (its renderer stays for the sky and the light: nothing it
+                                // has is drawn any more)
+                                meshes.truncate(scene_own.0);
+                                if scene_own.1 > 0 && opts.edit.as_ref().is_some_and(|ed| ed.based()) {
+                                    culler.as_mut().map(|c| c.part(scene_own.0));
+                                    track.as_mut().map(|t| t.part(scene_own.1, scene_own.2));
+                                } else {
+                                    culler = None;
+                                    track.as_mut().map(|t| t.bare());
+                                }
+                                far_map.redraw();
+                                (shadow_drawn, mid_drawn, shadow_cache_vp) = (None, None, None);
+                                shadow_invalid = true;
+                            }
+                            if let Some(l) = f.look {
+                                const SRCS: usize = 1 << 24;
+                                let mut l = *l;
+                                meshes.truncate(scene_own.0);
+                                materials.truncate(scene_own.1);
+                                l.materials.set_light_state(&queue, materials.light_state);
+                                l.materials.by_name.clear();
+                                l.materials.by_path.clear();
+                                let off = materials.append(l.materials);
+                                for g in l.meshes.iter_mut() {
+                                    g.src += SRCS;
+                                    g.draws.iter_mut().for_each(|d| d.2 += off);
+                                }
+                                meshes.extend(l.meshes);
+                                l.track.shift(off, SRCS);
+                                match (l.adds, track.as_mut(), culler.as_mut()) {
+                                    // (what the map adds to the track it is based on)
+                                    (true, Some(t), Some(c)) => {
+                                        t.part(scene_own.1, scene_own.2);
+                                        t.join(l.track, off);
+                                        c.part(scene_own.0);
+                                        c.join(l.culler, scene_own.0, meshes.len());
+                                        crate::edit::gpu::scene(|s| s.look_lamps(l.lights));
+                                    }
+                                    _ => {
+                                        l.culler.shift(scene_own.0, meshes.len());
+                                        if let Some(b) = l.track.edit_lamps.take() {
+                                            crate::edit::gpu::scene(|s| { let [a, c, i] = b; s.lamp_bufs(a, c, i, l.lights) });
+                                        }
+                                        (track, culler) = (Some(l.track), Some(l.culler));
+                                    }
+                                }
+                                look_new = true;
+                                far_map.redraw();
+                                (shadow_drawn, mid_drawn, shadow_cache_vp) = (None, None, None);
+                                shadow_invalid = true;
+                            }
+                            if let (Some(l), Some(c)) = (&f.stand, culler.as_mut()) {
+                                c.stand_in(l, scene_own.0);
+                            }
+                            if look_new || f.look_mask {
+                                let m = crate::edit::look::mask();
+                                if let Some(c) = culler.as_mut() {
+                                    c.leave_out(m.as_deref(), scene_own.0);
+                                }
+                                if let Some(t) = track.as_ref() {
+                                    t.resow();
+                                }
+                            }
                             edit_zones = f.sounds.or(edit_zones.take());
                             if f.lower {
                                 window.set_minimized(true);
@@ -6314,7 +6390,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 let area = config.width as f32 * rh as f32;
                                 t.set_once((0..meshes.len()).map(|gi| c.mean_px(gi) < px && c.layers(gi, area) < 0.25 && !trees[gi]));
                                 t.set_rings(&c.rings);
-                                t.set_order(&meshes, crate::envc::var("EVOVIEW_OPAQUE_WHOLE").map_or(true, |v| v != "0"), &|gi| c.near(gi), &|gi| c.fades(gi), &|gi| c.upright(gi));
+                                // (squares left out of the editor's look are cut out by the pixel)
+                                let cut = crate::edit::on() && crate::edit::look::mask().is_some_and(|m| m.any);
+                                t.set_order(&meshes, !cut && crate::envc::var("EVOVIEW_OPAQUE_WHOLE").map_or(true, |v| v != "0"), &|gi| c.near(gi), &|gi| c.fades(gi), &|gi| c.upright(gi));
                             }
                         }
                         // (fxgpu.rs's glow pass draws the emissive batches from

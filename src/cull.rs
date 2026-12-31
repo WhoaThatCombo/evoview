@@ -796,6 +796,17 @@ pub struct Culler {
     changed: Vec<(usize, usize, Vec4, [f32; 16])>,
     /// ... and those the cleared areas hide, and which areas they were
     mown: Vec<(usize, usize, Vec4)>,
+    /// meshes with spare copies: where those are parked, the entry, the first
+    spares: Vec<(f32, usize, usize)>,
+    /// placements of the look left out, and spare ones in use: as `mown` and
+    /// `changed`
+    left: Vec<(usize, usize, Vec4)>,
+    /// some squares of the look are another map by now: its ground and roads
+    /// throw no shade meanwhile (the old hill lay in shadow over the new road)
+    cut: bool,
+    /// the scene's own meshes, before the look's
+    mine: usize,
+    stood: Vec<(usize, usize, Vec4, [f32; 16])>,
     areas: Vec<crate::edit::scenery::Area>,
 }
 
@@ -1024,6 +1035,11 @@ impl Culler {
             rings: Vec::new(),
             changed: Vec::new(),
             mown: Vec::new(),
+            spares: Vec::new(),
+            left: Vec::new(),
+            mine: usize::MAX,
+            cut: false,
+            stood: Vec::new(),
             areas: Vec::new(),
         }.with_scale(lod_scale(None))
     }
@@ -1032,6 +1048,7 @@ impl Culler {
     /// (src/edit/scenery.rs): draws it so, from the scene as it was loaded.
     pub fn rearrange(&mut self, c: &crate::edit::scenery::Changes) {
         use crate::edit::scenery::{sort_of, Sort};
+        let own = self.mine;
         let mut touched = std::collections::HashSet::new();
         for (i, e) in self.entries.iter_mut().enumerate() {
             if let Some(w) = e.extra_was.take() {
@@ -1063,7 +1080,7 @@ impl Culler {
         let paths: HashMap<&str, Sort> = c.sorts.iter().map(|(n, p)| (n.as_str(), sort_of(p))).collect();
         for a in c.areas.iter().filter(|_| fresh) {
             let (lo, hi) = a.bounds();
-            for (i, e) in self.entries.iter_mut().enumerate().filter(|(_, e)| e.spheres.len() > 1) {
+            for (i, e) in self.entries.iter_mut().enumerate().filter(|(_, e)| e.spheres.len() > 1 && e.gpu < own) {
                 if !a.takes(paths.get(names[i].as_str()).copied().unwrap_or(Sort::Grass)) {
                     continue;
                 }
@@ -1080,7 +1097,7 @@ impl Culler {
         // ---- single ones
         let mut by: HashMap<&str, Vec<&crate::edit::scenery::Change>> = HashMap::new();
         c.list.iter().for_each(|x| by.entry(x.name.as_str()).or_default().push(x));
-        for (i, e) in self.entries.iter_mut().enumerate() {
+        for (i, e) in self.entries.iter_mut().enumerate().filter(|(_, e)| e.gpu < own) {
             let Some(l) = by.get(names[i].as_str()) else { continue };
             // (as they were: a copy has the colour of what it was made from)
             let was = e.place.clone();
@@ -1115,6 +1132,151 @@ impl Culler {
         // (the grid no longer leads to those tested one by one)
         if let Some(g) = self.grid.as_mut() {
             link(g, &self.entries);
+        }
+        for i in touched {
+            let e = &mut self.entries[i];
+            e.last = vec![u32::MAX];
+            e.shadow_last.iter_mut().for_each(|l| *l = vec![u32::MAX]);
+        }
+    }
+
+    /// Its meshes are the scene's from number `by` on, of `total` in all (the
+    /// track editor's look of the map: built on its own, then appended).
+    pub fn shift(&mut self, by: usize, total: usize) {
+        for e in &mut self.entries {
+            e.gpu += by;
+            // the ground and the roads lie by themselves: the shader cuts out
+            // of them what is another by now (edit.wgsl), and knows them by this
+            if e.place.len() == 1 && e.place[0][12..15] == [0.0; 3] {
+                Arc::make_mut(&mut e.place)[0][11] = 1.0;
+                e.moved = true;
+            }
+        }
+        fn front<T: Clone>(v: &mut Vec<T>, by: usize, total: usize, x: T) {
+            v.splice(0..0, std::iter::repeat(x.clone()).take(by));
+            v.resize(total, x);
+        }
+        front(&mut self.entry_of, by, total, None);
+        front(&mut self.counts, by, total, None);
+        front(&mut self.px, by, total, f32::MAX);
+        front(&mut self.near, by, total, (0.0, true, false));
+    }
+
+    /// The look of what a map adds to the track it is based on goes on after
+    /// the track's own meshes.
+    pub fn join(&mut self, mut l: Culler, by: usize, total: usize) {
+        l.shift(by, total);
+        self.mine = by;
+        let at = self.entries.len();
+        for e in &mut l.entries {
+            e.shadow_to = e.shadow_to.map(|t| t.map(|t| t + at));
+            // (not in this one's grid: tested one by one)
+            (e.runs, e.run_r, e.order) = Default::default();
+        }
+        self.entry_of.resize(total, None);
+        self.counts.resize(total, None);
+        self.px.resize(total, f32::MAX);
+        self.near.resize(total, (0.0, true, false));
+        for (gi, k) in l.entry_of.iter().enumerate().filter_map(|(gi, k)| Some((gi, (*k)?))) {
+            self.entry_of[gi] = Some(k + at);
+        }
+        self.entries.append(&mut l.entries);
+    }
+
+    /// Without the meshes from number `n` on.
+    pub fn part(&mut self, n: usize) {
+        let keep = self.entries.iter().take_while(|e| e.gpu < n).count();
+        self.entries.truncate(keep);
+        self.entry_of.truncate(n);
+        self.counts.truncate(n);
+        self.px.truncate(n);
+        self.near.truncate(n);
+        self.left.retain(|m| m.0 < keep);
+        self.stood.retain(|m| m.0 < keep);
+        self.spares.clear();
+        if let Some(g) = self.grid.as_mut() {
+            link(g, &self.entries);
+        }
+    }
+
+    /// Leaves out what stands in the squares of the map that were changed
+    /// since the look was made (src/edit/look.rs); None: everything is there.
+    /// Its meshes are those from `from` on.
+    pub fn leave_out(&mut self, m: Option<&crate::edit::look::Mask>, from: usize) {
+        const GONE: Vec4 = Vec4::new(0.0, -1.0e9, 0.0, 0.0);
+        let mut touched = std::collections::HashSet::new();
+        for (e, k, s) in self.left.drain(..) {
+            self.entries[e].spheres[k] = s;
+            touched.insert(e);
+        }
+        self.cut = m.is_some_and(|m| m.any);
+        // (what stands in for the map's new things stands there now)
+        let new: std::collections::HashSet<(usize, usize)> = self.stood.iter().map(|c| (c.0, c.1)).collect();
+        if let Some(m) = m.filter(|m| m.any) {
+            for (i, e) in self.entries.iter_mut().enumerate().filter(|(_, e)| e.gpu >= from) {
+                for k in 0..e.spheres.len() {
+                    let p = &e.place[k];
+                    if !new.is_empty() && new.contains(&(i, k)) {
+                        continue;
+                    }
+                    // (the ground and the roads lie where they were made:
+                    // the shader cuts them)
+                    if (p[12], p[13], p[14]) != (0.0, 0.0, 0.0) && m.has(p[12], p[14]) {
+                        self.left.push((i, k, e.spheres[k]));
+                        e.spheres[k] = GONE;
+                        touched.insert(i);
+                    }
+                }
+            }
+        }
+        for i in touched {
+            let e = &mut self.entries[i];
+            e.last = vec![u32::MAX];
+            e.shadow_last.iter_mut().for_each(|l| *l = vec![u32::MAX]);
+        }
+    }
+
+    /// Spare copies put where the map has something its look does not have yet
+    /// (src/edit/look.rs): which mesh's (where they are parked), which of
+    /// them, where to. Those of the last time go back.
+    pub fn stand_in(&mut self, l: &[(f32, usize, Mat4)], from: usize) {
+        let parked = crate::edit::scenery::PARKED + 500.0;
+        if self.spares.is_empty() {
+            for (i, e) in self.entries.iter_mut().enumerate().filter(|(_, e)| e.gpu >= from) {
+                if let Some(k) = e.place.iter().position(|p| p[13] < parked) {
+                    self.spares.push((e.place[k][12], i, k));
+                    // (their cell of the grid is the parked one: one by one)
+                    (e.runs, e.run_r, e.order) = Default::default();
+                }
+            }
+            if let Some(g) = self.grid.as_mut() {
+                link(g, &self.entries);
+            }
+        }
+        let mut touched = std::collections::HashSet::new();
+        for (e, k, s, m) in self.stood.drain(..).rev() {
+            let x = &mut self.entries[e];
+            x.spheres[k] = s;
+            Arc::make_mut(&mut x.place)[k] = m;
+            touched.insert(e);
+        }
+        for (x, n, to) in l {
+            for (_, i, first) in self.spares.iter().filter(|s| (s.0 - x).abs() < 0.5) {
+                let e = &mut self.entries[*i];
+                let k = first + n;
+                if k >= e.place.len() {
+                    continue;
+                }
+                self.stood.push((*i, k, e.spheres[k], e.place[k]));
+                let was = Mat4::from_cols_array(&e.place[k]);
+                let s = |m: &Mat4| m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length()).max(1e-6);
+                let old = e.spheres[k];
+                e.spheres[k] = carried(&was, to, old.truncate()).extend(old.w / s(&was) * s(to));
+                // (a tree's colour by where it stands, as the game's do)
+                Arc::make_mut(&mut e.place)[k] = numbered(to, &e.place[k].clone());
+                e.moved = true;
+                touched.insert(*i);
+            }
         }
         for i in touched {
             let e = &mut self.entries[i];
@@ -1270,11 +1432,15 @@ impl Culler {
         let size = self.entries.len().div_ceil(pool.threads() * PARTS).max(1);
         self.own.resize_with(self.entries.len(), Vec::new);
         let (entries, cands, on_grid) = (&self.entries, &self.cands, self.grid.is_some());
+        let cut = self.cut && redirect;
         pool.for_each_mut(&mut self.own.chunks_mut(size).collect::<Vec<_>>(), |wi, out| {
         let mut seen = SeenCells::default();
         for (ei, vis) in out.iter_mut().enumerate().map(|(i, v)| (wi * size + i, v)) {
             let e = &entries[ei];
             vis.clear();
+            if cut && e.place.len() == 1 && e.place[0][11] == 1.0 {
+                continue;
+            }
             let gridded = on_grid && !e.runs.is_empty();
             let (cand, all) = if gridded {
                 (&cands[ei][..], 0..0)

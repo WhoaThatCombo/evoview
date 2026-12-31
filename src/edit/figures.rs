@@ -138,7 +138,12 @@ fn animal(what: &str) -> u16 {
     t.animals + ANIMALS.iter().position(|a| a.0 == what).unwrap_or(0) as u16
 }
 
-fn fnv(s: &str) -> u64 {
+/// Is it a parked car (and nobody who moves)?
+pub fn parks(k: u16) -> bool {
+    fig(k).car.is_some()
+}
+
+pub fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
 

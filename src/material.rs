@@ -1223,6 +1223,19 @@ impl Materials {
         off
     }
 
+    /// Only the first `n` material groups stay (the track editor's look of the
+    /// map, appended after the car's, makes room for the next).
+    pub fn truncate(&mut self, n: usize) {
+        self.groups.truncate(n);
+        self.blend.truncate(n);
+        self.buffers.truncate(n);
+        self.uniforms.truncate(n);
+        self.light_srcs.truncate(n);
+        self.by_name.retain(|_, v| *v < n);
+        self.by_path.retain(|_, v| *v < n);
+        self.dash_targets.retain(|t| t.0 < n);
+    }
+
     /// `build`, starting from textures an earlier build uploaded (a livery
     /// switch: most of the car's maps are the same files).
     pub fn build_reusing(device: &wgpu::Device, queue: &wgpu::Queue, car: &Car, prev: TexCache) -> Self {

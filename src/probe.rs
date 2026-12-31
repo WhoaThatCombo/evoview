@@ -172,7 +172,7 @@ struct Params {
 }
 
 pub struct Probe {
-    pub cube: wgpu::TextureView,
+    pub cube: std::sync::Arc<wgpu::TextureView>,
     tex: wgpu::Texture,
     /// render target per (mip, face): mip * 6 + face
     faces: Vec<wgpu::TextureView>,
@@ -525,7 +525,7 @@ impl Probe {
         };
 
         let blur = Blur::new(device, queue, &tex, format);
-        Probe { cube, tex, faces, msaa, depth, far, blur, mips, size, next: 0, tick: 0 }
+        Probe { cube: cube.into(), tex, faces, msaa, depth, far, blur, mips, size, next: 0, tick: 0 }
     }
 
     /// The face to draw this frame.

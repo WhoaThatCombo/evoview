@@ -2860,6 +2860,8 @@ pub struct TrackRender {
     dry_on: Shared<bool>,
     /// the head lights' pattern is there
     beam_map: bool,
+    /// the track editor's look of the map: its lamps' buffers, for the editor
+    pub edit_lamps: Option<[wgpu::Buffer; 3]>,
 }
 
 pub const EXTRA_FLOATS: usize = 6;
@@ -3298,6 +3300,8 @@ impl CarpetSet {
         data.iter_mut().for_each(Vec::clear);
         let mut n = vec![0u32; nl];
         let r2 = radius * radius;
+        // (the track editor: not where the map is another one by now)
+        let cut = crate::edit::on().then(crate::edit::look::mask).flatten().filter(|m| m.any);
         for (dc, v) in near {
             // the densest level any tuft of this cell can draw at: the levels
             // from the cell's nearest corner out, and the one before for its
@@ -3325,7 +3329,7 @@ impl CarpetSet {
                     }
                 }
                 let d2 = t.p.distance_squared(eye);
-                if d2 > r2 {
+                if d2 > r2 || cut.as_ref().is_some_and(|m| m.has(t.p.x, t.p.z)) {
                     continue;
                 }
                 let row = &self.rows[k as usize];
@@ -4543,7 +4547,7 @@ impl TrackRender {
                         .unwrap_or_else(|| crate::clouds::track_source(include_str!("track.wgsl")));
                     // TAA resolves the track: its texture LOD bias (taa.rs),
                     // per view from the frame uniform (`lod`)
-                    let src = if crate::edit::on() { format!("{src}\n{}", crate::edit::gpu::WGSL) } else { src };
+                    let src = if crate::edit::on() { crate::edit::gpu::shader(&src) } else { src };
                     crate::render::prepass_invariant(&crate::taa::with_mip_bias_expr(&src, "lod_bias()"))
                         .replace("const AC1_TRACK: bool = false;", if ac1_track { "const AC1_TRACK: bool = true;" } else { "const AC1_TRACK: bool = false;" })
                         .replace("MV_DEPTH", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
@@ -4950,7 +4954,11 @@ impl TrackRender {
             crate::terrain::Terrain::new(device, queue, src, &frame_bgl, &shader, &wrap, &mat, format, samples)
         });
         // the track editor's ground, roads and things (src/edit): likewise
-        if crate::edit::on() {
+        // (its look of the map comes later and is drawn beside them)
+        let mut edit_lamps = None;
+        if crate::edit::look::loading() {
+            edit_lamps = lamp_buf.take().map(|l| [l, cell_buf, index_buf]);
+        } else if crate::edit::on() {
             use wgpu::util::DeviceExt;
             let u = TrackMatUniform {
                 base: [1.0, 1.0, 1.0, 0.0],
@@ -5212,7 +5220,56 @@ impl TrackRender {
             surface_at,
             dry_on: Shared::new(false),
             beam_map: clouds.has_beam,
+            edit_lamps,
         })
+    }
+
+    /// Its materials are the scene's from number `mats` on, its meshes'
+    /// sources from `srcs` on (built on its own, then appended to a scene: the
+    /// track editor's look of the map).
+    pub fn shift(&mut self, mats: usize, srcs: usize) {
+        self.mats.splice(0..0, (0..mats).map(|_| None));
+        for l in self.carpet.iter_mut().flat_map(|c| c.levels.iter_mut()) {
+            l.draws.iter_mut().for_each(|d| d.2 += mats);
+        }
+        self.anim_src = self.anim_src.iter().map(|s| s + srcs).collect();
+    }
+
+    /// The look of what a map adds to this track: its materials and its grass
+    /// after this one's (`l` has been shifted).
+    pub fn join(&mut self, l: TrackRender, from: usize) {
+        self.mats.resize_with(from, || None);
+        self.mats.extend(l.mats.into_iter().skip(from));
+        self.carpet.extend(l.carpet);
+        *self.phase_meshes.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+
+    /// Back to `mats` materials and `sets` kinds of grass.
+    pub fn part(&mut self, mats: usize, sets: usize) {
+        self.mats.truncate(mats);
+        self.carpet.truncate(sets);
+        *self.phase_meshes.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+
+    pub fn grass_sets(&self) -> usize {
+        self.carpet.len()
+    }
+
+    /// Its scenery is gone from the scene: without its grass, and the lists
+    /// that name its meshes.
+    pub fn bare(&mut self) {
+        self.carpet.clear();
+        self.order.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.once.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.rings.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.upright.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.half_lost.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.phase_meshes.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+
+    /// The grass is gone through again: other squares are left out of it.
+    pub fn resow(&self) {
+        self.carpet.iter().for_each(|c| c.last_eye.set(None));
     }
 
     /// Advance the animated props to `t` seconds.

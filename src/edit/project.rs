@@ -793,6 +793,18 @@ fn files(s: &State) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(out)
 }
 
+/// The map as it is now into a folder of its own, for the builder: what is
+/// there already is left.
+pub fn write_copy(s: &State, dir: &Path) -> Result<(), String> {
+    for (n, b) in files(s)? {
+        let p = dir.join(&n);
+        if std::fs::read(&p).map_or(true, |was| was != b) {
+            std::fs::write(&p, b).map_err(|e| format!("could not write {}: {e}", p.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// A place for one more version: (being written, when it is whole).
 fn next_version(dir: &Path) -> (PathBuf, PathBuf) {
     let root = dir.join("backup");

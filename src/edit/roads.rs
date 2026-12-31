@@ -349,7 +349,7 @@ pub fn mesh(r: &Road, c: &Curve, ground: &dyn Fn(f32, f32) -> Option<u8>, over: 
                         let at = s.at(side * (h + p.0), p.1);
                         match kind {
                             Some(k) => {
-                                let (col, grass) = super::gpu::ground_colour(k);
+                                let (col, grass) = super::gpu::drawn_colour(k);
                                 m.push(at, n, col, mat::GROUND, [grass, 0.0], [0.0; 2]);
                             }
                             None => { m.push(at, n, p.3, a.2, [side * p.0, s.s], [h, 0.0]); }

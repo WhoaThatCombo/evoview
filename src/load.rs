@@ -3510,9 +3510,16 @@ struct SceneInst {
 }
 
 /// A number for an instance set of its own.
+static SETS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 fn next_set() -> u32 {
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    SETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The sets are counted from the start again: the track editor's look of a map
+/// has its trees in the same colours each time it is loaded.
+pub fn count_sets_anew() {
+    SETS.store(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn f3_at(buf: &[u8], i: usize) -> [f32; 3] {
@@ -4878,19 +4885,23 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     if crate::edit::on() {
         // (the track editor moves and copies them: src/edit/scenery.rs)
         use crate::edit::scenery::{keep, sort_of, Placed, Sort, PARKED, SPARE};
+        let look = crate::edit::look::loading();
         let felt: HashMap<(String, [i32; 3]), &String> = colliders.iter().map(|c| ((c.0.path.to_lowercase(), c.0.pos.map(|v| (v * 100.0).round() as i32)), &c.1)).collect();
         let hard: std::collections::HashSet<String> = wall_insts.iter().map(|w| w.0.path.to_lowercase()).collect();
         let at = |i: &SceneInst| glam::Mat4::from_cols_array(&inst_matrix(i));
-        keep(statics.iter().map(|i| Placed { path: i.path.clone(), at: at(i), set: false, surface: felt.get(&(i.path.to_lowercase(), i.pos.map(|v| (v * 100.0).round() as i32))).filter(|s| !s.is_empty()).map(|s| s.to_string()) })
-            .chain(insts.iter().map(|i| Placed { path: i.path.clone(), at: at(i), set: true, surface: hard.contains(&i.path.to_lowercase()).then(|| "wall".to_string()) })));
+        if !look { keep(statics.iter().map(|i| Placed { path: i.path.clone(), at: at(i), set: false, surface: felt.get(&(i.path.to_lowercase(), i.pos.map(|v| (v * 100.0).round() as i32))).filter(|s| !s.is_empty()).map(|s| s.to_string()) })
+            .chain(insts.iter().map(|i| Placed { path: i.path.clone(), at: at(i), set: true, surface: hard.contains(&i.path.to_lowercase()).then(|| "wall".to_string()) }))) }
         let mut names: Vec<std::sync::Arc<str>> = Vec::new();
         for i in &insts {
             if names.last() != Some(&i.path) && sort_of(&i.path) != Sort::Grass && !names.contains(&i.path) {
                 names.push(i.path.clone());
             }
         }
-        for n in names {
-            insts.extend((0..SPARE).map(|k| SceneInst { path: n.clone(), pos: [0.0, PARKED - k as f32, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: [0; 2] }));
+        // (for what the map gets before its next look: src/edit/look.rs)
+        if look { crate::edit::look::spares(&names) }
+        for (i, n) in names.into_iter().enumerate() {
+            let (x, many) = if look { (crate::edit::look::spare_at(i), crate::edit::look::SPARES) } else { (0.0, SPARE) };
+            insts.extend((0..many).map(|k| SceneInst { path: n.clone(), pos: [x, PARKED - k as f32, 0.0], euler: [0.0; 3], scale: [1.0; 3], set: [0; 2] }));
         }
     }
     let mut world_uv_scale = 0.0f32;
