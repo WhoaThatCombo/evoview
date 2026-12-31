@@ -2207,6 +2207,11 @@ impl TrackMatUniform {
             [sc[0], sc[1], sc[2]]
         } else if let Some(v) = m.params.get("Splatmap_Constant") {
             [*v, 0.0, 0.0]
+        } else if use_const && !ac1 {
+            // (the file gives a constant of zeros: no layer, the base alone.
+            // ⚠ Read as Red alone, an empty layer lay on ten stock
+            // materials: the flags of the Red Bull Ring were black)
+            [0.0; 3]
         } else {
             [1.0, 0.0, 0.0]
         };
@@ -6131,7 +6136,9 @@ impl TrackRender {
         // nor the sun's disc: the game's sky shader draws it in the main view
         // only (04a02080, MainPass) - it stood on tyres and wet paint as a
         // sharp second highlight
-        u.lod[0] = 0.0;
+        // (the game reads every map of its cube two levels blurrier:
+        // globalMaterialMipBias and albedoMipBias are 2 in that pass)
+        (u.lod[0], u.lod[3]) = (crate::envc::f32_or("EVOVIEW_PROBE_MIP", 2.0), 1.0);
         u.cube[3][3] = 0.0;
         u.lod[2] = 2.0;
         u.wx[1][3] = crate::skyfog::sky_haze(&self.air, crate::weather::now().dull());
@@ -6242,6 +6249,18 @@ mod tests {
         assert_eq!(u("Subsurface", &[("MicroShadows", 0.9), ("Base_MicroShadows", 0.225)]), [0.9; 4]);
         assert_eq!(u("UberMaterial", &[("MicroShadows", 0.5), ("Base_MicroShadows", 0.225), ("Green_MicroShadows", 1.0)]),
                    [0.225, 0.0, 1.0, 0.0]);
+    }
+
+    /// A constant layer mix of zeros is the base alone (the flags of the Red
+    /// Bull Ring); without a source of weights it is Red, as is an AC1 one's.
+    #[test]
+    fn no_layer_where_the_mix_is_zero() {
+        let s = Slots { red: Some(0), ..Default::default() };
+        let u = |ps: &[(&str, f32)], cs: &[(&str, &[f32])]| TrackMatUniform::from_entry(&mat("UberBiplanarMaterial", ps, cs), &s, false).0.splat_const;
+        assert_eq!(u(&[("Blue_Enable", 1.0), ("Splatmap_UseConstant", 1.0)], &[])[..3], [0.0; 3]);
+        assert_eq!(u(&[("Blue_Enable", 1.0), ("Splatmap_UseConstant", 1.0)], &[("Splatmap_Constant", &[0.0, 0.0, 1.0])])[..3], [0.0, 0.0, 1.0]);
+        assert_eq!(u(&[("Red_Enable", 1.0)], &[])[..3], [1.0, 0.0, 0.0]);
+        assert_eq!(u(&[("Red_Enable", 1.0), ("Splatmap_UseConstant", 1.0), ("ac1", 1.0)], &[])[..3], [1.0, 0.0, 0.0]);
     }
 
     #[test]
