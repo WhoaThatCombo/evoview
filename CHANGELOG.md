@@ -20,6 +20,32 @@
   `EVOVIEW_LAMP_SHADOWS=0` turns them off, `EVOVIEW_LAMP_SHADOW_RES` sets a map's side
   (1024).
 
+### Whole trims, whole body colours
+
+`src/load.rs`, `src/render.rs`. Seen in photos of the game, checked against its thumbnails.
+
+- An option of a car's look brings everything that belongs to it. The look names one
+  material, the design says what follows (`CustomizableMaterial` fields 13 and 201):
+  the drift Supra had red seats with the standard cloth in the middle, the AE86 half a
+  red interior. 28 looks of 17 cars.
+- A look with a body material of its own wears it all over: the bonnet of the Camaro ZL1
+  1LE is black to the nose, the drift Supra's mirrors and the 240Z G-nose have the colour
+  of the rest. Only swaps to a material in `skins/` were taken before.
+- Parts that copy the body's colour copy the one picked by hand, not the look's.
+- The driver has a head while a free camera is in the car, as in the game.
+
+### Fences, nets and cloth at their full strength
+
+`src/track.rs`. Lift 03bfffa0, seen in a photo of the Nordschleife.
+
+- A blended material's alpha is its map times its colour's, and only the finished one is
+  clamped, as in the game's shader. The colour's was cut at 1, and 37 materials have more:
+  the cloth round the video screens was a film with the scaffolding behind it, the fences
+  and nets of Spa, Monza, Road Atlanta, Laguna Seca, Sebring and others were too thin.
+- A cut-out railing, net or grid is drawn from its front only where its file says so (146
+  materials; 104 say both). From both sides the bars at the Red Bull Ring's stands were
+  there twice, a little apart, and hid the seats behind.
+
 ### Cabins lit by a cube of their own
 
 `src/probe.rs`, `src/render.rs`, `src/shader.wgsl`, `src/fxdata.rs`. Off captured frames by

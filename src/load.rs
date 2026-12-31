@@ -1910,6 +1910,10 @@ struct Slot {
     /// CustomizableMaterial.is_optional (field 9): an option the visual
     /// preset has to switch on (e.g. the AE86's red interior).
     optional: bool,
+    /// The option it belongs to (field 13, 0 = none), and whether it only
+    /// follows that one's lead (field 201): the preset names the lead alone.
+    group: u64,
+    follows: bool,
     /// Channels that copy another material's channel instead of taking a
     /// paint of their own: (this channel, source material, source channel).
     /// CustomizableChannel mode 3 with f20 = material, f21 = channel.
@@ -1931,10 +1935,13 @@ fn read_design(d: &[u8]) -> Vec<Slot> {
             None => return,
         };
         let mut slot = Slot { id: String::new(), material: String::new(), paints: Vec::new(),
-                              optional: false, links: Vec::new(), paint_channel: None };
+                              optional: false, group: 0, follows: false, links: Vec::new(), paint_channel: None };
         fields(&d, s, e, |sf, sv| {
-            if let (9, Val::Varint(x)) = (sf, &sv) {
-                slot.optional = *x != 0;
+            match (sf, &sv) {
+                (9, Val::Varint(x)) => slot.optional = *x != 0,
+                (13, Val::Varint(x)) => slot.group = *x,
+                (201, Val::Varint(x)) => slot.follows = *x != 0,
+                _ => {}
             }
             if let Some((a, b)) = sv.range() {
                 match sf {
@@ -6670,6 +6677,37 @@ pub fn load(vfs: &mut Vfs) -> Result<Loaded, String> {
             }
         }
     }
+    // ---- the body's designs, likewise ----
+    // Those with a material in skins/ go by design_overrides. ⚠ One elsewhere
+    // was not fitted at all: the drift Supra's EXT_SKIN is a material of its
+    // own, painted by the preset, and its mirrors and doors kept the standard
+    // one's red.
+    let rim = fitted_rim_design(vfs);
+    let designs: Vec<String> = default_designs(vfs).into_iter().filter(|d| Some(d) != rim.as_ref()).collect();
+    if !designs.is_empty() {
+        let enabled = preset_enabled_options(vfs);
+        for dk in designs {
+            let slots = read_design(&vfs.read(&dk));
+            let mut swapped: Vec<(String, String)> = Vec::new();
+            for b in meshes.iter_mut().flat_map(|m| m.batches.iter_mut()) {
+                let Some(slot) = slots.iter().find(|s| s.id.eq_ignore_ascii_case(&b.name)
+                    && !s.material.is_empty()
+                    && !norm_mat_path(&s.material).contains("/skins/")
+                    && (!s.optional || enabled.contains(&base_name_lower(&s.material))))
+                else { continue };
+                if norm_mat_path(&slot.material) != norm_mat_path(&b.material) && vfs.find(&slot.material, None).is_some() {
+                    swapped.push((format!("{} {}", b.name, base_name_lower(&b.material)), slot.material.clone()));
+                    b.material = slot.material.clone();
+                }
+            }
+            swapped.sort();
+            swapped.dedup();
+            for (from, to) in swapped {
+                println!("design material: {from} -> {}", base_name_lower(&to));
+                shared_materials.push(to);
+            }
+        }
+    }
 
     // ---- tyres: shared geometry, placed on the same wheel bones ----
     let chosen_tyres = if let Some(p) = plan.as_ref().filter(|p| p.tyres.iter().any(|t| t.is_some())) {
@@ -8902,7 +8940,10 @@ fn preset_material_paints(vfs: &mut Vfs) -> Vec<(String, [Option<String>; 3])> {
 }
 
 /// Material files the visual preset switches on as options:
-/// multilayer_material_states (field 8) with is_optional_enabled (field 5).
+/// multilayer_material_states (field 8) with is_optional_enabled (field 5),
+/// and what follows them in the designs. ⚠ The preset names one material of an
+/// option: the red seats of the drift Supra had their middles in the standard
+/// cloth, and 28 looks of 17 cars wore half a trim.
 fn preset_enabled_options(vfs: &mut Vfs) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     let Some(preset) = pick_visual_preset(vfs) else { return out };
@@ -8920,7 +8961,22 @@ fn preset_enabled_options(vfs: &mut Vfs) -> std::collections::HashSet<String> {
             out.insert(base_name_lower(&mat));
         }
     });
+    if !out.is_empty() {
+        for f in default_designs(vfs) {
+            let slots = read_design(&vfs.read(&f));
+            let more = followers(&slots, &out);
+            out.extend(more);
+        }
+    }
     out
+}
+
+/// The materials that go with the options in `on`.
+fn followers(slots: &[Slot], on: &std::collections::HashSet<String>) -> Vec<String> {
+    let lead: std::collections::HashSet<u64> = slots.iter()
+        .filter(|s| s.group != 0 && !s.follows && on.contains(&base_name_lower(&s.material)))
+        .map(|s| s.group).collect();
+    slots.iter().filter(|s| s.follows && lead.contains(&s.group)).map(|s| base_name_lower(&s.material)).collect()
 }
 
 /// Design channels that are LINKED to another material's channel (mode 3).
@@ -8932,8 +8988,21 @@ fn preset_enabled_options(vfs: &mut Vfs) -> std::collections::HashSet<String> {
 /// rendered two-tone. Runs after the preset paints, copying what the source
 /// channel actually received.
 fn apply_paint_links(vfs: &mut Vfs, materials: &mut [MaterialEntry]) -> usize {
-    let chosen: HashMap<String, [Option<String>; 3]> = preset_material_paints(vfs)
+    let mut chosen: HashMap<String, [Option<String>; 3]> = preset_material_paints(vfs)
         .into_iter().collect();
+    // (a body colour picked by hand is copied too, not the preset's)
+    let wanted = crate::envc::var("EVOVIEW_PAINT").unwrap_or_default().to_lowercase();
+    if !wanted.is_empty() {
+        for f in default_designs(vfs) {
+            for slot in read_design(&vfs.read(&f)) {
+                let pick = slot.paints.iter().find(|p| p.to_lowercase().contains(&wanted));
+                if let Some(p) = pick.filter(|_| slot.id.starts_with("EXT_SKIN")) {
+                    let key = base_name_lower(&slot.material).trim_end_matches(".material").to_string();
+                    chosen.entry(key).or_default()[slot.paint_channel.unwrap_or(0)] = Some(p.clone());
+                }
+            }
+        }
+    }
     let mut n = 0;
     for f in default_designs(vfs) {
         let db = vfs.read(&f);
@@ -9423,6 +9492,20 @@ mod layout_container_tests {
 
 #[cfg(test)]
 mod format_tests {
+    /// An option switched on brings what follows its lead, and nothing of the
+    /// other options or of what does not follow.
+    #[test]
+    fn an_option_brings_its_followers() {
+        let s = |m: &str, group, follows| super::Slot { id: "A".into(), material: format!("content/x/{m}.material"), paints: vec![],
+            optional: true, group, follows, links: vec![], paint_channel: None };
+        let all = [s("leather_1", 1, false), s("leather_2", 1, true), s("red_1", 2, false), s("red_2", 2, true), s("red_3", 2, false), s("loose", 0, true)];
+        let on = |m: &str| [format!("{m}.material")].into_iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(super::followers(&all, &on("red_1")), ["red_2.material"]);
+        assert_eq!(super::followers(&all, &on("leather_1")), ["leather_2.material"]);
+        // (a follower alone leads nothing)
+        assert!(super::followers(&all, &on("red_2")).is_empty() && super::followers(&all, &on("loose")).is_empty());
+    }
+
     /// Files read in one go, whole, from a byte on, to a byte and in parts,
     /// are the files read one by one.
     #[test]

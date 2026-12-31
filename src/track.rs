@@ -1997,7 +1997,7 @@ impl TrackMatUniform {
         // dropped, every untextured glass (Imola's glass.material, the trucks'
         // windows) was drawn fully opaque. Blended materials only - a
         // cutout's coverage stays its map's.
-        u.dmask[1] = if matches!(blend, Blend::Alpha) && !pigment && !road_tx { tint[3].clamp(0.0, 1.0) } else { 1.0 };
+        u.dmask[1] = if matches!(blend, Blend::Alpha) && !pigment && !road_tx { tint[3].max(0.0) } else { 1.0 };
         // Rain (track.wgsl shade): dmask.z < 0 is the road's own water,
         // anything else the game's generic wetness: z Wetness_Porosity, w
         // Wetness_MinimumRoughness and Wetness_UpwardsImportance in 1/255ths,
@@ -2163,8 +2163,11 @@ impl TrackMatUniform {
             (
                 // (as authored, up to 28: the shader clamps the finished
                 // colour. ⚠ Cut at 2.5, Imola's garage floors were black)
-                // (w: 0 off, else 1 + the colour's own alpha)
-                [c[0], c[1], c[2], if on { 1.0 + c[3].clamp(0.0, 1.0) } else { 0.0 }],
+                // (w: 0 off, else 1 + the colour's own alpha, past 1 as well:
+                // only the finished alpha is clamped, lift 03bfffa0. ⚠ Cut at 1
+                // the cloth round the video screens, 1.78 times a weave, was a
+                // film, and 37 materials' fences and nets were too thin)
+                [c[0], c[1], c[2], if on { 1.0 + c[3].max(0.0) } else { 0.0 }],
                 if trip && !ac1 {
                     // (track.wgsl world_sample; the game adds the 0.01)
                     let s = m.colors.get(&format!("{name}_TriplanarScale"));
@@ -2301,7 +2304,11 @@ impl TrackMatUniform {
         }
         // (blended ones: a pane is a box, and its far side showed through)
         let culls = track_cull() && (blend == Blend::Opaque || own.is_some() && blend == Blend::Alpha
-            || !ac1 && blend == Blend::Cutout && matches!(shader.as_str(), "grass" | "subsurface" | "crossimpostor" | "impostor"));
+            || !ac1 && blend == Blend::Cutout && (matches!(shader.as_str(), "grass" | "subsurface" | "crossimpostor" | "impostor")
+                // ⚠ railings, nets and grids too: from both sides each bar of
+                // the Red Bull Ring's stands was there twice, a little apart,
+                // and hid the seats behind
+                || own.is_some() && (uber_family(&shader) || shader == "fence")));
         // (ac1) the texture itself glows: w 1 at night, 2 by day as well;
         // + 2: where the roughness map's alpha says
         // The game's sum (lift 0392e150, SPEC_uber 4): colour or map x
