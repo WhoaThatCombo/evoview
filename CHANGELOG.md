@@ -34,13 +34,20 @@
 - Parts that copy the body's colour copy the one picked by hand, not the look's.
 - The driver has a head while a free camera is in the car, as in the game.
 
-### Door mirrors without the window's tint
+### What mirrors show, and how bright
 
-`src/render.rs`. Measured in the photos of five cars.
+`src/render.rs`, `src/track.wgsl`, `src/track.rs`. Measured in the photos of five cars;
+lifts 03e2db20 and 0408da00.
 
 - From the driver's seat a door mirror is as bright as the one in the middle. It took the
   tint of the side window in front of it and was at 0.6 of the game's. A car without a side
   window, the MX-5 Cup, was right already. `EVOVIEW_MIRROR_TINT=1`: as before.
+- The ground in a mirror has the full colour of its baked picture, as the game's plainer
+  shader for mirrors reads no detail masks: Brands Hatch's verge was a blueish brown.
+- How much of the sky dark ground mirrors goes by the material's own number past 1 as well
+  (`GlobalIllumination_SpecularOcclusion`, 24 materials); it was cut there.
+- What a car's paint mirrors has no nets, panes or painted lines in it, as in a captured
+  frame of the game (its mirrors do). `EVOVIEW_CUBE_BLENDED=1` puts them back.
 
 ### Fences, nets and cloth at their full strength
 

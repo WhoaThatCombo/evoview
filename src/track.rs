@@ -1855,6 +1855,14 @@ fn unused_opacity(m: &MaterialEntry, opacity: Option<usize>) -> bool {
 
 /// A splat layer that is its constant colour: enabled, no colour map asked
 /// for, not told to leave the colour alone (`<Layer>Ignore_BaseColor`).
+/// GlobalIllumination_SpecularOcclusion in four bits: tenths up to 1, then
+/// powers of 1.5 (track.wgsl spec_occ). ⚠ It goes past 1 (24 materials: 1.5,
+/// the grass of Brands Hatch 7.66) and only what it makes is clamped, lift
+/// 03e2db20: cut at 1 that grass had a blue film of sky in the mirrors.
+fn spec_occ_code(k: f32) -> f32 {
+    if k <= 1.0 { (k.max(0.0) * 10.0).round() } else { (10.0 + k.ln() / 1.5f32.ln()).round().min(15.0) }
+}
+
 fn const_layer(m: &MaterialEntry, name: &str) -> bool {
     let p = |n: &str| m.params.get(&format!("{name}{n}")).copied().unwrap_or(0.0);
     let s = m.shader.as_deref().unwrap_or("").to_lowercase();
@@ -2028,8 +2036,8 @@ impl TrackMatUniform {
                            p("Water_Reflectance", 0.0).clamp(0.0, 1.0), 0.0]];
             }
         }
-        // bits 17..20 of w: GlobalIllumination_SpecularOcclusion in 1/15ths
-        u.dmask[3] += 131072.0 * (p("GlobalIllumination_SpecularOcclusion", 0.0).clamp(0.0, 1.0) * 15.0).round();
+        // bits 17..20 of w: GlobalIllumination_SpecularOcclusion (spec_occ_code)
+        u.dmask[3] += 131072.0 * spec_occ_code(p("GlobalIllumination_SpecularOcclusion", 0.0));
         // the local reflection probes light the interiors' shaders alone (43
         // of the game's 305 read them: UberInterior, TerrainNew, a car's)
         if matches!(shader.as_str(), "uberinteriormaterial" | "terrainnew") {
@@ -2705,6 +2713,12 @@ struct TrackMat {
 }
 
 pub struct TrackRender {
+    /// Whether the cube the cars mirror has the blended scenery. The game's
+    /// has none: of the 53 blended objects of a captured frame (nets, panes,
+    /// painted lines) not one is in its lists for the cube, a truck there has
+    /// its solid parts alone. ⚠ Its mirrors do have them: the photos show the
+    /// white lines and nets. An AC1 track's cube keeps them.
+    cube_blended: bool,
     opaque: wgpu::RenderPipeline,
     /// `opaque` for what drops no pixel: compiled without the discards, so a
     /// hidden pixel is found hidden before it is shaded
@@ -5106,6 +5120,7 @@ impl TrackRender {
                 .collect())
             .unwrap_or_default();
         Some(TrackRender {
+            cube_blended: crate::envc::var("EVOVIEW_CUBE_BLENDED").map_or(ac1_track, |v| v == "1"),
             opaque,
             opaque_whole,
             views_whole,
@@ -5862,6 +5877,9 @@ impl TrackRender {
         part: Option<usize>,
         run: (u64, u64),
     ) {
+        if view == 2 && phase == Blend::Alpha && !self.cube_blended {
+            return;
+        }
         // the draw at hand in the phase's whole order; only those of `run`
         // are recorded
         let mut nth = 0u64;
@@ -6247,6 +6265,16 @@ mod tests {
         m.params.insert("Red_RotateUV".into(), 1.0);
         let r = uv_place(&m, "Red").0;
         assert!((r[0] + 1.0).abs() < 1e-6 && (r[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn specular_occlusion_survives_its_four_bits() {
+        let back = |q: f32| if q > 10.5 { 1.5f32.powf(q - 10.0) } else { q * 0.1 };
+        for k in [0.0, 0.3, 0.5, 1.0, 1.5, 7.66] {
+            let q = spec_occ_code(k);
+            assert!((0.0..=15.0).contains(&q) && (back(q) - k).abs() <= 0.01 + k * 0.02, "{k} -> {q} -> {}", back(q));
+        }
+        assert_eq!((spec_occ_code(-1.0), spec_occ_code(100.0)), (0.0, 15.0));
     }
 
     /// glass_blend.material's opacity map is named, switched off, and the
