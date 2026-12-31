@@ -2526,7 +2526,10 @@ fn surface(in: VsOut, ng: vec3<f32>) -> Surface {
             var mk = wbase / wsum;
             // Detail_UseDetailMasks: faded by the layers' masks instead
             // (1 - sat(sum of normalised weight x mask.r); no mask = 1)
-            if (mat.dmask.x > 0.5) {
+            // ⚠ Not in a mirror: its shaders have no such masks (03e2db20,
+            // 0408da00). With them Brands Hatch's verge, green ahead of the
+            // car, was a blueish brown behind it.
+            if (mat.dmask.x > 0.5 && !side_view()) {
                 var ms = 0.0;
                 if (wts.x > 0.003) { ms += layer_sample(t_red_m, mat.red_uv, in, ng, 1).r * wts.x; }
                 if (wts.y > 0.003) { ms += layer_sample(t_green_m, mat.green_uv, in, ng, 2).r * wts.y; }
@@ -3751,7 +3754,10 @@ fn lit(in: VsOut, front: bool, ng: vec3<f32>, surf: Surface) -> vec4<f32> {
             // grass mirrors less red and blue of the sky than green. ⚠ By the
             // brightness of all three it had a pink film)
             let lit = clamp(s.albedo * amb * (vec3<f32>(1.0) - fss) * (ao * 64.0), vec3<f32>(0.0), vec3<f32>(1.0));
-            sky_occ = vec3<f32>(1.0) + (lit - vec3<f32>(1.0)) * (f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u) / 15.0);
+            // (track.rs spec_occ_code)
+            let q = f32((u32(mat.dmask.w + 0.5) >> 17u) & 15u);
+            let k_occ = select(q * 0.1, pow(1.5, q - 10.0), q > 10.5);
+            sky_occ = clamp(vec3<f32>(1.0) + (lit - vec3<f32>(1.0)) * k_occ, vec3<f32>(0.0), vec3<f32>(1.0));
         }
         // DynamicTrack reads the cube round the car sharper than its roughness
         // says, blurrier when wet (frameData trackRoughnessMultiplier 0.55 dry,
