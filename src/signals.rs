@@ -12,16 +12,32 @@ use crate::proto::{fields, Val};
 use std::collections::HashSet;
 
 /// The colours of the `Semaphore` shader's LEDs (ColorLed*, 041c8c30), as the
-/// stock signals have them: what the lamps beside them take too.
+/// stock signals have them (the lamps beside them: GREEN_LAMP).
 const GREEN: [f32; 3] = [0.0, 1.0, 0.8714];
 const RED: [f32; 3] = [1.0, 0.0, 0.0];
-/// How strong a signal's lamp shines when it is on. ⚠ Not the file's 2.5 or 5:
-/// the game sets it, to about 125 at Spa and 250 at Imola by two pictures.
-pub const LIT: f32 = 160.0;
+/// The colour of the lamp beside a green one, off a captured frame of Imola at
+/// night. ⚠ It shines as strongly as its file says, 2.5 there: by two pictures
+/// it was taken for 160, and flooded the pit exit.
+const GREEN_LAMP: [f32; 3] = [0.0, 1.0, 0.9412];
 
-/// EVOVIEW_PIT_LIGHT=red: the pit exit closed, as on a race's grid.
+/// The pit exit is closed, as the game has it in a race (its pictures of one at
+/// Imola): with opponents, or by EVOVIEW_PIT_LIGHT=red / green.
 fn pit_red() -> bool {
-    crate::envc::var("EVOVIEW_PIT_LIGHT").map_or(false, |v| v == "red")
+    static RED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RED.get_or_init(|| match crate::envc::var("EVOVIEW_PIT_LIGHT") {
+        Ok(v) => v == "red",
+        Err(_) => {
+            let ai = std::env::args().skip_while(|a| a != "--ai").nth(1).and_then(|n| n.parse::<usize>().ok());
+            ai.unwrap_or_else(crate::race::env_count) > 0
+        }
+    })
+}
+
+/// Whether a vertex of the pit exit's signal is of the lamp that is on: the
+/// `Semaphore` shader (03bcc170) tells its lamps by the vertex colour, red r,
+/// green g, yellow b. ⚠ All of them lit made three lamps of one.
+pub fn pit_lamp(c: [f32; 4]) -> bool {
+    c[if pit_red() { 0 } else { 1 }] > 0.0
 }
 
 /// A `Semaphore` material as its shader reads it: the names without a layer
@@ -98,7 +114,7 @@ impl Lamps {
     pub fn colour(&self, guid: [u64; 2], at: glam::Vec3, tagged: bool, own: [f32; 3]) -> Option<[f32; 3]> {
         let near = || own[1] < 0.1 && self.pit_at.iter().any(|p| p.distance(at) < 3.0);
         if guid.iter().any(|g| self.pit.contains(g)) || near() {
-            Some(if pit_red() { RED } else { GREEN })
+            Some(if pit_red() { RED } else { GREEN_LAMP })
         } else if tagged || guid.iter().any(|g| self.panel.contains(g)) {
             None
         } else {
@@ -247,10 +263,10 @@ mod tests {
         l.pit_at.push(glam::Vec3::X);
         let far = glam::Vec3::Y * 9.0;
         assert_eq!(l.colour([7, 0], far, false, [1.0; 3]), None);
-        assert_eq!(l.colour([3, 8], far, true, [1.0; 3]), Some(GREEN));
+        assert_eq!(l.colour([3, 8], far, true, [1.0; 3]), Some(GREEN_LAMP));
         assert_eq!(l.colour([9, 0], far, true, [1.0; 3]), None);
         assert_eq!(l.colour([9, 0], far, false, [1.0, 0.5, 0.2]), Some([1.0, 0.5, 0.2]));
-        assert_eq!(l.colour([9, 0], glam::Vec3::ZERO, false, [0.7, 0.0, 1.0]), Some(GREEN));
+        assert_eq!(l.colour([9, 0], glam::Vec3::ZERO, false, [0.7, 0.0, 1.0]), Some(GREEN_LAMP));
         assert_eq!(l.colour([9, 0], glam::Vec3::ZERO, false, [1.0, 0.5, 0.2]), Some([1.0, 0.5, 0.2]));
     }
 }

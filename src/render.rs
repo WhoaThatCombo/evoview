@@ -3650,6 +3650,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     };
     let mut driver_meshes: Vec<usize> = find_driver(&car, &meshes, crate::driver::PREFIX);
     let mut head_meshes: Vec<usize> = find_driver(&car, &meshes, crate::driver::HEAD_PREFIX);
+    // the car's dash camera is on: it shows no driver and no steering wheel (all
+    // seven of the game's pictures through one, race and road cars)
+    let mut dash_cam = false;
     let mut driver_on = true;
     if !driver_meshes.is_empty() {
         println!("B toggles the driver");
@@ -5770,17 +5773,20 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 // car, when in sight, needs its driver
                                 let watching = view_ai.and_then(|k| opts.race.as_ref().and_then(|r| r.ai.get(k)))
                                     .map_or(false, |a| a.td.pos.y > -1000.0);
-                                let inside = car_cams.get(cam_sel).map_or(false, |c| c.mode == 1 || c.mode == 4)
-                                    && follow != crate::camera::Follow::Free && !watching
+                                let free = follow == crate::camera::Follow::Free;
+                                let through = if free {
+                                    fly.as_ref().and_then(|f| crate::probe::flies_as(&car_cams, td.matrices().0, f.pos))
+                                } else {
+                                    car_cams.get(cam_sel).filter(|_| !watching)
+                                };
+                                dash_cam = through.is_some_and(|c| c.mode == 4);
+                                let inside = through.map_or_else(
                                     // (a free camera in the driver's seat too)
-                                    || follow == crate::camera::Follow::Free && fly.as_ref().zip(mirrors.as_ref()).is_some_and(|(f, mr)| {
-                                        let body = td.matrices().0;
-                                        crate::probe::flies_as(&car_cams, body, f.pos)
-                                            .map_or_else(|| mr.in_cabin(body, f.pos), |c| c.mode == 1 || c.mode == 4)
-                                    });
+                                    || free && fly.as_ref().zip(mirrors.as_ref()).is_some_and(|(f, mr)| mr.in_cabin(td.matrices().0, f.pos)),
+                                    |c| c.mode == 1 || c.mode == 4);
                                 let zero = vec![0.0f32; 20];
                                 for &gi in body {
-                                    let hide = (!driver_on && driver_meshes.contains(&gi)) || (inside && head_meshes.contains(&gi));
+                                    let hide = ((!driver_on || dash_cam) && driver_meshes.contains(&gi)) || (inside && head_meshes.contains(&gi));
                                     queue.write_buffer(&meshes[gi].instances, 0,
                                         bytemuck::cast_slice(if hide { &zero } else { &br }));
                                 }
@@ -5866,6 +5872,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         }
                                     }
                                     let mut inp = d.inputs(rig);
+                                    inp.no_wheel = dash_cam;
                                     // the wheels where the physics has them
                                     // (wheeldraw.rs; EVOVIEW_WHEEL_DRAW_COSMETIC=1:
                                     // the cosmetic travel / steer model)
@@ -5992,9 +5999,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                         // the camera got there: C, EVOVIEW_CAM, the start)
                         if opts.track_drive.is_some() && Some(cam_sel) != cam_applied {
                             cam_applied = Some(cam_sel);
-                            let inside = car_cams.get(cam_sel).map_or(false, |c| c.mode == 1 || c.mode == 4);
+                            let mode = car_cams.get(cam_sel).map_or(0, |c| c.mode);
                             for &gi in &driver_meshes {
-                                let show = driver_on && !(inside && head_meshes.contains(&gi));
+                                let show = driver_on && mode != 4 && !(mode == 1 && head_meshes.contains(&gi));
                                 let m = if show { pack_instances(&[], 0) } else { vec![0.0f32; 20] };
                                 queue.write_buffer(&meshes[gi].instances, 0, bytemuck::cast_slice(&m));
                             }

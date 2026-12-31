@@ -399,6 +399,9 @@ pub struct TrackLight {
     pub spot: bool,
     /// f17 disable_auto_switch_off: lit by day as well
     pub always_on: bool,
+    /// f14 specular_scale (none given is 0: 37 of the 132 lamps in a captured
+    /// frame have no highlight)
+    pub gloss: f32,
 }
 
 fn f32_to_f16(v: f32) -> u16 {
@@ -921,7 +924,7 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
     let parse_light = |d: &[u8], a: usize, b: usize| -> TrackLight {
         let mut l = TrackLight {
             pos: [0.0; 3], dir: [0.0, -1.0, 0.0], color: [1.0; 3], intensity: 1.0, radius: 10.0,
-            inner: 0.0, outer: 45.0, falloff: 0.0, spot: false, always_on: false,
+            inner: 0.0, outer: 45.0, falloff: 0.0, spot: false, always_on: false, gloss: 0.0,
         };
         fields(d, a, b, |f, v| match (f, v) {
             (1, Val::Varint(t)) => l.spot = t == 1,
@@ -933,6 +936,7 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
             (4, v) => l.radius = v.f32(),
             (5, v) => l.inner = v.f32(),
             (6, v) => l.outer = v.f32(),
+            (14, v) => l.gloss = v.f32(),
             (21, v) => l.falloff = v.f32(),
             (17, Val::Varint(t)) => l.always_on = t != 0,
             _ => {}
@@ -1026,9 +1030,6 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
                     let Some(c) = control.colour(guid, pos.into(), tagged, l.color) else { return };
                     if c == l.color && signal_lamp(&name, l.color) {
                         return;
-                    }
-                    if c != l.color {
-                        l.intensity = crate::signals::LIT;
                     }
                     l.color = c;
                     l.pos = node.w_axis.truncate().into();
@@ -1505,7 +1506,7 @@ pub fn lamp_grid(lights: &[TrackLight]) -> Option<LampGrid> {
             l.pos[0], l.pos[1], l.pos[2], l.radius.max(0.1),
             l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity, l.falloff,
             l.dir[0], l.dir[1], l.dir[2], co,
-            ci.max(co + 1e-3), if l.spot { 1.0 } else { 0.0 }, if l.always_on { 1.0 } else { 0.0 }, 0.0,
+            ci.max(co + 1e-3), if l.spot { 1.0 } else { 0.0 }, if l.always_on { 1.0 } else { 0.0 }, l.gloss,
         ]);
     }
     let mut cells = Vec::with_capacity(lists.len());

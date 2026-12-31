@@ -2361,6 +2361,12 @@ fn shade(in: VsOut) -> vec4<f32> {
     // uber[0].w: 1 = the Uber decode, 2 = only the game's F0 (glass shaders)
     let uber = mat.uber[0].w > 0.5 && mat.uber[0].w < 1.5;
     let game_f0 = mat.uber[0].w > 0.5;
+    // The cabin's own shader (UberVehicleInteriorMaterial, 03b73db0): its coat
+    // only mirrors what is round it, with an F0 of 0.16. No lamp and no sun has
+    // a highlight in it, and the base under it keeps its own reflection.
+    // ⚠ By the body's rules a sunlit dash shone like wet plastic.
+    let int_uber = mat.uber[0].w > 1.1 && mat.uber[0].w < 1.5;
+    if (int_uber) { g_coat_f0 = 0.1600342; }
     var refl = clamp(mat.misc.z, 0.0, 1.0);
     if (game_f0) {
         refl = mat.uber[0].x * sqrt(ac1_refl);
@@ -2622,7 +2628,7 @@ fn shade(in: VsOut) -> vec4<f32> {
     g_geo = vec4<f32>(ssr_oct(n), rough, select(1.0 / 3.0, 2.0 / 3.0, camera.clouds[5].y > 0.5));
     var f0 = select(mix(vec3<f32>(0.04), albedo, metallic),
                     mix(vec3<f32>(0.16 * refl * refl), albedo, metallic), game_f0);
-    if (uber) {
+    if (uber && !int_uber) {
         // under a clear coat the base's own (dielectric) reflection goes, all
         // of it from a coat of 0.5 up (03b37950): the coat has taken its
         // place. Both together put sky blue on every red car.
@@ -2710,7 +2716,7 @@ fn shade(in: VsOut) -> vec4<f32> {
             let fcc = paint_coat_fresnel(n_cc, v, clearcoat);
             // (a tyre's coat only mirrors: its shader, 03b6b390, has no
             // highlight in it)
-            if (clearcoat > 0.0 && !is_tyre()) {
+            if (clearcoat > 0.0 && !is_tyre() && !int_uber) {
                 let nl = max(dot(n_cc, sun), 1e-4);
                 let nv = max(dot(n_cc, v), 1e-4);
                 let lc = ggx(max(dot(n_cc, h), 0.0), cc_rough) * smith(nv, nl, cc_rough) / max(4.0 * nv * nl, 1e-4);
@@ -2942,7 +2948,7 @@ fn shade(in: VsOut) -> vec4<f32> {
         }
     } else if (camera.fx[63].y > 0.5) {
         // a cabin only gets what comes through the glass
-        color += lamp_car(in.world, n, v, albedo, metallic, rough, f0, clearcoat)
+        color += lamp_car(in.world, n, v, albedo, metallic, rough, f0, select(clearcoat, 0.0, int_uber))
                * select(1.0, 0.2, mat.layer_coat.w > 0.5);
     }
     // fx[63].w > 0: outdoors on a timed track, the night exposure taken back

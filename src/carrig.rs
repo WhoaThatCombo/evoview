@@ -300,6 +300,9 @@ pub struct Rig {
     pub movables: Vec<Movable>,
     pub corners: Vec<Corner>,
     pub steer_bone: Option<usize>,
+    /// shift paddles on the column (PAD_L, SHIFT_PAD_UP ..): with the wheel
+    /// they go from a dash camera's view (the Giulia's)
+    pub paddle_bones: Vec<usize>,
     /// steering column axis in STEER_BASE's local frame, pointing forward
     pub steer_axis: Vec3,
     /// the column's pivot in STEER_BASE's local frame (origin unless the
@@ -363,6 +366,9 @@ pub struct Inputs {
     /// the wheel from where the mesh has it to where it is drawn - HUB_xx
     /// and everything under it (rim, tyre, disc, caliper) go with it
     pub wheel_frames: [Option<Mat4>; 4],
+    /// the dash camera's: no steering wheel (STEER_BASE and all that hangs
+    /// from it - paddles, its screen and lamps - drawn to nothing)
+    pub no_wheel: bool,
 }
 
 impl Inputs {
@@ -385,6 +391,7 @@ impl Inputs {
             water_c: 85.0,
             oil_c: 95.0,
             wheel_frames: [None; 4],
+            no_wheel: false,
         }
     }
 }
@@ -548,6 +555,7 @@ impl Rig {
             movables: Vec::new(),
             corners: Vec::new(),
             steer_bone: None,
+            paddle_bones: Vec::new(),
             steer_axis: Vec3::Z,
             steer_pivot: Vec3::ZERO,
             aims: Vec::new(),
@@ -901,6 +909,7 @@ impl Rig {
             return;
         };
         self.steer_bone = Some(b);
+        self.paddle_bones = skel.index.iter().filter(|(n, _)| n.starts_with("PAD_") || n.contains("_PAD_")).map(|(_, b)| *b).collect();
         // the bone-local axis that points most nearly forward is the column
         let w = self.bind[b];
         let mut best = (0.0f32, Vec3::Z);
@@ -1411,6 +1420,10 @@ impl Rig {
             let p = self.steer_pivot;
             let l = m4(&local[b]) * Mat4::from_translation(p) * Mat4::from_quat(Quat::from_axis_angle(self.steer_axis, inp.wheel_deg.to_radians())) * Mat4::from_translation(-p);
             local[b] = l.to_cols_array();
+            // (not quite 0: some that hang from it are turned by the inverse)
+            for b in self.paddle_bones.iter().copied().chain([b]).filter(|_| inp.no_wheel) {
+                local[b] = (m4(&local[b]) * Mat4::from_scale(Vec3::splat(1e-5))).to_cols_array();
+            }
         }
         for n in &self.needles {
             let Some(b) = n.bone else { continue };

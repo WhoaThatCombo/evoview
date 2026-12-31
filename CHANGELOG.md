@@ -2,6 +2,33 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### In the car: matte dashes, readable dials, an empty dash view
+
+`src/shader.wgsl`, `src/material.rs`, `src/taa.rs`, `src/taa.wgsl`, `src/render.rs`,
+`src/carrig.rs`, `src/headcam.rs`, `src/dash.rs`.
+
+- A cabin's clear coat only mirrors what is round it, as in the game's cabin shader: the
+  sun and the lamps had a highlight in it, and a sunlit dash shone like wet plastic.
+- Corners darken by the game's present rule (0.3 m round a point, half as strong): the
+  older one, 1.5 m, left dials under a deep hood a third of their light.
+- The dash camera shows no steering wheel, no shift paddles and no driver.
+- The chase cameras stay level with the world on a hill, as in the game: they take 0.6
+  of the car's own pitch. Those in the car still go with the road.
+- Dash screens show the distance driven (it began at 1234 km) and the weather's
+  temperature (it was always 21 degrees).
+
+### Lamps at night, and one at the pit exit
+
+`src/signals.rs`, `src/load.rs`, `src/track.rs`, `src/track.wgsl`.
+
+- The signal at a pit exit lights one lamp of its three, the green one, by the colours
+  its mesh gives them. All three were lit. In a race it is the red one.
+- The lamp beside it shines as strongly as the track's file says, read off a captured
+  frame. It was 64 times too strong at Imola and flooded the pit lane with cyan.
+- A lamp's highlight on roads and walls is the game's (GGX with its shadowing and
+  Fresnel, times the lamp's own `specular_scale`): the streak below a lamp on a road
+  seen flat was missing.
+
 ### Light under clouds, and beside buildings
 
 `src/skyclouds.wgsl`, `src/skyclouds.rs`, `src/track.wgsl`, `src/track.rs`.

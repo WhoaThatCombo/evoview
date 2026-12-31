@@ -23,6 +23,8 @@
 //!      evoview levels to the road under the car instead (rigcar's hub
 //!      plane, else the body's slow tilt): only the car's own pitch and roll
 //!      on its springs are locked. EVOVIEW_CAM_HORIZON_REF=world = the game.
+//!      The chase cameras keep the game's world level: on ten of its
+//!      pictures (six tracks) they stand at 0.59-0.60 of the car's own pitch.
 //!   3. look with steer 0x141be1e30 (off by default: gain 0).
 //! - Classes by CameraModeType (0x141bcda40): 1 Cockpit, 2 ExternalDamped
 //!   (NearChase / FarChase), 3 ExternalFixed (Bumper: rigid, 0x141be1570),
@@ -474,12 +476,14 @@ impl HeadCam {
     /// heading alone by `lock`. The game levels to the world horizon, so
     /// 0.4 of every hill and camber is taken out of the view and the dash
     /// climbs the screen uphill; with slope_ref the level is the road's slow
-    /// tilt instead, and only the car's own pitch and roll on it are locked.
-    fn level(&self, q: Quat, lock: f32) -> Quat {
+    /// tilt instead, and only the car's own pitch and roll on it are locked
+    /// (`world`: the game's level all the same - a chase camera has no dash
+    /// to climb the screen).
+    fn level(&self, q: Quat, lock: f32, world: bool) -> Quat {
         if lock <= 0.0 {
             return q;
         }
-        let s = if self.s.slope_ref { Quat::from_rotation_arc(Vec3::Y, self.slope_up) } else { Quat::IDENTITY };
+        let s = if self.s.slope_ref && !world { Quat::from_rotation_arc(Vec3::Y, self.slope_up) } else { Quat::IDENTITY };
         let qr = s.inverse() * q;
         let f = qr * -Vec3::Z;
         let level = Quat::from_rotation_y((-f.x).atan2(-f.z));
@@ -525,13 +529,13 @@ impl HeadCam {
             // ExternalDampedCamera: car position, lagged and levelled body
             // rotation, then the camera's own offset (+ head) and angles
             Some(qc) => {
-                let ql = self.level(qc, mode.lock);
+                let ql = self.level(qc, mode.lock, true);
                 let scale = Vec3::new(b.x_axis.truncate().length(), b.y_axis.truncate().length(),
                                       b.z_axis.truncate().length());
                 (b.w_axis.truncate() + ql * ((Vec3::from(c.pos) + head) * scale), (ql * rot).normalize())
             }
             // the in-car ones: rigid on the body, the lock on the view
-            None => (b.transform_point3(Vec3::from(c.pos) + head), self.level((rb * rot).normalize(), mode.lock)),
+            None => (b.transform_point3(Vec3::from(c.pos) + head), self.level((rb * rot).normalize(), mode.lock, false)),
         };
         let fwd = q * -Vec3::Z;
         let up = q * Vec3::Y;
@@ -717,5 +721,39 @@ impl ViewLog {
         let _ = writeln!(self.w, "{:.4},{},{:.2},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
             self.t, cam, kmh, p.x, p.y, p.z, pitch(bf), roll(bf, bu), pitch(fwd), roll(fwd, up),
             rel_pitch, rel_roll, rel_yaw, eye.x, eye.y, eye.z, ec.x, ec.y, ec.z);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On a hill the chase cameras take 0.6 of the car's pitch, as in the
+    /// game; the cockpit's goes with the road, so the dash stays put.
+    #[test]
+    fn chase_levels_to_the_world_and_the_cockpit_to_the_road() {
+        let mut h = HeadCam::new(None);
+        h.s.game = GameSettings { horizon_lock: 0.4, ..h.s.game };
+        let hill = 6.0f32;
+        // (car +Z is forward: nose up turns it about -X)
+        let body = Mat4::from_rotation_x(-hill.to_radians());
+        let pitch = |h: &mut HeadCam, mode: u32, up: f32| {
+            let c = crate::fxdata::CarCam { rot: [up, 180.0, 0.0], fov: 55.0, mode, drivable: true, ..Default::default() };
+            h.prev_pos = None;
+            for _ in 0..3 {
+                let m = h.s.mode(mode, true);
+                h.step(1.0 / 60.0, body, 0.0, m);
+            }
+            let (vp, _) = h.view(&c, body, body, 1.7, 0.0);
+            // (clip w is the depth along the view)
+            let f = Vec3::new(vp.x_axis.w, vp.y_axis.w, vp.z_axis.w).normalize();
+            f.y.asin().to_degrees()
+        };
+        let chase = pitch(&mut h, 2, -5.0);
+        assert!((chase - (0.6 * hill - 5.0)).abs() < 0.05, "chase {chase}");
+        if h.s.slope_ref {
+            let cockpit = pitch(&mut h, 1, 0.0);
+            assert!((cockpit - hill).abs() < 0.05, "cockpit {cockpit}");
+        }
     }
 }

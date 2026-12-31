@@ -187,12 +187,16 @@ fn world_at(q: vec2<i32>) -> vec3<f32> {
 /// The darkening this pixel gets from ambient occlusion and contact shadows,
 /// as one multiplier (the history below accumulates it).
 ///
-/// AO is the game's (compute 04732820, a half-res pass): a normal from the
+/// AO is the game's (compute 051b2950, a half-res pass): a normal from the
 /// neighbouring depths, AO_SAMPLES points on a golden-angle disk whose
-/// radius is EVOVIEW_AO_RADIUS metres (growing to 3x by 200 m) on screen,
+/// radius is EVOVIEW_AO_RADIUS metres on screen (as flat there as the
+/// picture is wide),
 /// each occluding by max(0, n.v/|v| - bias) with a (1 - |v|^2/r^2)
 /// falloff - so a car never darkens the far background it stands in front
-/// of (no halo) - then (1 - mean)^AO_POW.
+/// of (no halo) - then (1 - mean)^strength. The bias goes from 0.1 to 0.2 and
+/// the strength from 1.5 to 0.75 over the first 100 m (two captured frames).
+/// ⚠ By an older build's 1.5 m and 2.5 all that lay deep was too dark: dials
+/// under a dash's hood had a third of the game's light.
 /// The game applies it to the ambient light only; here it scales the whole
 /// colour, so where the sun reaches (the shadow map, N.L, and not under
 /// the driven car) only 1 - AO_SUNLIT of it applies - the share of a sunlit
@@ -228,7 +232,10 @@ fn ssao(q: vec2<i32>, wp: vec3<f32>) -> f32 {
     let fq = vec2<f32>(q) + vec2<f32>(u.ao.z * 5.588238, u.ao.z * 2.7);
     let noise = fract(52.9829189 * fract(dot(fq, vec2<f32>(0.06711056, 0.00583715))));
     let c0 = u.vp * vec4<f32>(wp, 1.0);
-    let rad = u.ao.x * mix(1.0, 3.0, clamp(c0.w / 200.0, 0.0, 1.0));
+    let rad = u.ao.x;
+    let far = clamp(c0.w / 100.0, 0.0, 1.0);
+    let bias = AO_BIAS * mix(0.1, 0.2, far);
+    let flat = vec2<f32>(1.0, u.rsize.y / u.rsize.x);
     // the disk on screen, in render pixels (the game: P00/2 r / z, <= 0.15 uv)
     let p00 = length(vec3<f32>(u.vp[0].x, u.vp[1].x, u.vp[2].x));
     let rpx = min(0.5 * p00 * rad / max(c0.w, 0.01), 0.15) * u.rsize.x;
@@ -239,14 +246,14 @@ fn ssao(q: vec2<i32>, wp: vec3<f32>) -> f32 {
         let fi = f32(i);
         let ang = fi * 2.399963 + rot;
         let rr = sqrt((fi + 0.5) / f32(ns));
-        let o = vec2<f32>(cos(ang), sin(ang)) * rr * rpx;
+        let o = vec2<f32>(cos(ang), sin(ang)) * rr * rpx * flat;
         let sw = world_r(q + vec2<i32>(round(o)));
         let v = sw - wp;
         let d2 = dot(v, v);
-        occ += max(0.0, dot(n, v) * inverseSqrt(d2 + 1e-4) - AO_BIAS)
+        occ += max(0.0, dot(n, v) * inverseSqrt(d2 + 1e-4) - bias)
              * clamp(1.0 - d2 / (rad * rad), 0.0, 1.0);
     }
-    var ao = pow(clamp(1.0 - occ / f32(ns), 0.0, 1.0), AO_POW);
+    var ao = pow(clamp(1.0 - occ / f32(ns), 0.0, 1.0), AO_POW * mix(2.0, 1.0, far));
     // fade out with distance (far pixels are coarse)
     ao = mix(ao, 1.0, smoothstep(150.0, 300.0, dist));
     let lit = sun_lit(wp, n);

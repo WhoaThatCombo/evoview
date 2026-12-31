@@ -273,12 +273,12 @@ impl Taa {
             // depth-aware upsampling + bilinear, depth-tested history of the
             // half-res occlusion / fog (EVOVIEW_AOFOG_UP=0: plain bilinear)
             .replace("AOFUP_ON", if crate::envc::var("EVOVIEW_AOFOG_UP").map_or(true, |v| v != "0") { "true" } else { "false" })
-            // ambient occlusion (the game's 04732820) and contact shadows:
+            // ambient occlusion (the game's 051b2950) and contact shadows:
             // EVOVIEW_AO_POW, _AO_BIAS, _AO_SUNLIT; EVOVIEW_CONTACT=0 off,
             // EVOVIEW_CONTACT_STEPS / _PX / _LEN / _THICK (march steps, render px,
             // max m, surface thickness m)
-            .replace("AO_POW", &format!("{:.3}", crate::envc::f32_or("EVOVIEW_AO_POW", 2.5)))
-            .replace("AO_BIAS", &format!("{:.3}", crate::envc::f32_or("EVOVIEW_AO_BIAS", 0.1)))
+            .replace("AO_POW", &format!("{:.3}", crate::envc::f32_or("EVOVIEW_AO_POW", 0.75)))
+            .replace("AO_BIAS", &format!("{:.3}", crate::envc::f32_or("EVOVIEW_AO_BIAS", 1.0)))
             .replace("AO_SUNLIT", &format!("{:.3}", crate::envc::f32_or("EVOVIEW_AO_SUNLIT", 0.6).clamp(0.0, 1.0)))
             .replace("CS_STEPS", &(if crate::envc::var("EVOVIEW_CONTACT").map_or(false, |v| v == "0") { 0 }
                                    else { crate::envc::f32_or("EVOVIEW_CONTACT_STEPS", 12.0).clamp(1.0, 64.0) as u32 }).to_string())
@@ -647,7 +647,7 @@ impl Taa {
             wheels: self.wheels,
             air: crate::skyfog::resolve().unwrap_or_default().0,
             air_on: [crate::skyfog::resolve().is_some() as u32 as f32, 0.0, 0.0, 0.0],
-            ao: [crate::envc::var("EVOVIEW_AO_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5f32), self.ao_strength, (self.frame % 64) as f32, if self.ao_strength > 0.0 { 1.0 } else { 0.0 }],
+            ao: [crate::envc::var("EVOVIEW_AO_RADIUS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3f32), self.ao_strength, (self.frame % 64) as f32, if self.ao_strength > 0.0 { 1.0 } else { 0.0 }],
         };
         queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));
         let read = self.idx;

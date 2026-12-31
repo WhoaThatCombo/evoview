@@ -145,7 +145,7 @@ struct Lamp {
     col: vec4<f32>,
     // xyz spot direction, w cos(outer half-angle)
     dir: vec4<f32>,
-    // x cos(inner), y 1 = spot, z 1 = on by day too
+    // x cos(inner), y 1 = spot, z 1 = on by day too, w its specular_scale
     ext: vec4<f32>,
 };
 
@@ -1623,6 +1623,8 @@ fn local_light(p: vec3<f32>, n: vec3<f32>, face: vec3<f32>, v: vec3<f32>, albedo
     }
     // (the cars': the lit ones)
     let all_of = own + u32(frame.lod.y + 0.5);
+    let nov = clamp(dot(n, v), 1e-4, 1.0);
+    let a2 = max(r * r * r * r, 1e-4);
     var out = vec3<f32>(0.0);
     for (var i = 0u; i < all_of; i = i + 1u) {
         // its place alone first: most of a cell's lamps do not reach
@@ -1661,6 +1663,7 @@ fn local_light(p: vec3<f32>, n: vec3<f32>, face: vec3<f32>, v: vec3<f32>, albedo
             ext = vec3<f32>(frame.beams[j + 3u].x, 1.0 - frame.beams[j + 3u].y, frame.beams[j + 3u].y);
         }
         var att = 1.0;
+        var gloss = 1.0;
         if (ext.y > 0.5) {
             let cone = clamp((dot(-l, normalize(dir.xyz)) - dir.w) / max(ext.x - dir.w, 1e-4), 0.0, 1.0);
             if (cone <= 0.0) {
@@ -1671,6 +1674,7 @@ fn local_light(p: vec3<f32>, n: vec3<f32>, face: vec3<f32>, v: vec3<f32>, albedo
         var col: vec4<f32>;
         if (i < own) {
             col = lamps[j].col;
+            gloss = lamps[j].ext.w;
             att *= max(frame.sky[2].w, lamps[j].ext.z) * frame.lamps.z;
         } else {
             col = frame.beams[j + 2u];
@@ -1691,9 +1695,12 @@ fn local_light(p: vec3<f32>, n: vec3<f32>, face: vec3<f32>, v: vec3<f32>, albedo
         att *= select(lamp_falloff(d2, at.w, col.w), 1.0 / (d2 + 0.3), ext.z > 0.5);
         let h = normalize(v + l);
         let noh = max(dot(n, h), 0.0);
-        let a2 = max(r * r * r * r, 1e-4);
         let dd = noh * noh * (a2 - 1.0) + 1.0;
-        let spec = f0 * a2 / max(PI * dd * dd, 1e-6) * 0.25;
+        // (GGX with Smith's heights and Schlick's Fresnel, as in the game. ⚠ A
+        // quarter stood for both: a road seen flat had no streak below a lamp)
+        let vis = 0.5 / (nol * sqrt(nov * nov * (1.0 - a2) + a2) + nov * sqrt(nol * nol * (1.0 - a2) + a2));
+        let fr = pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0);
+        let spec = (f0 * (1.0 - fr) + fr) * (gloss * vis * a2 / max(PI * dd * dd, 1e-6));
         let ms = mix(1.0, pow(min(nol * k.y, 1.0), 2.0), k.z);
         out += (albedo * (1.0 / PI - 0.1075086 * k.w) + spec) * col.rgb * (att * nol * ms);
     }

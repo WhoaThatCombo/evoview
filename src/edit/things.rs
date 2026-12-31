@@ -280,7 +280,7 @@ fn shine(pos: Vec3, dir: Vec3, color: [f32; 3], reach: f32, cone: f32, lumens: f
     TrackLight {
         pos: pos.to_array(), dir: dir.normalize_or(Vec3::NEG_Y).to_array(), color, radius: reach,
         intensity: base * (lumens / 8000.0).clamp(0.02, 60.0).sqrt().clamp(0.3, 3.0),
-        inner: (outer * 0.55).max(1.0), outer, falloff: 2.0, spot: cone < 300.0, always_on: by_day,
+        inner: (outer * 0.55).max(1.0), outer, falloff: 2.0, spot: cone < 300.0, always_on: by_day, gloss: 1.0,
     }
 }
 

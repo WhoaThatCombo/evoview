@@ -5905,8 +5905,34 @@ pub fn load_track_opts(vfs: &mut Vfs, include_world: bool) -> Result<Loaded, Str
     }
     // the light at the pit exit is on, and shares its material with the start
     // lights: one of its own
+    let mut dark_parts: Vec<(usize, usize)> = Vec::new();
     for i in pit_meshes {
-        for b in &mut meshes[i].batches {
+        // (one lamp of the signal, not all it has)
+        if let MeshEntry { colors: Some(c), indices: Some(ix), .. } = meshes[i] {
+            let col: Vec<bool> = crate::asset::as_floats(&blob.bytes(c[0], c[1])).chunks_exact(4).map(|c| crate::signals::pit_lamp(c.try_into().unwrap())).collect();
+            let all: Vec<u32> = blob.bytes(ix[0], ix[1]).chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let mut sorted = all.clone();
+            let mut out = Vec::new();
+            for b in std::mem::take(&mut meshes[i].batches) {
+                let r = b.start as usize..(b.start + b.count) as usize;
+                let Some(tris) = all.get(r.clone()) else { out.push((0, b)); continue };
+                let (lit, dark): (Vec<_>, Vec<_>) = tris.chunks(3).partition(|t| t.iter().any(|v| col.get(*v as usize) == Some(&true)));
+                let n = lit.len() as u32 * 3;
+                sorted[r].iter_mut().zip(lit.iter().chain(&dark).flat_map(|t| t.iter())).for_each(|(o, v)| *o = *v);
+                out.push((n, crate::asset::Batch { count: n, ..b.clone() }));
+                out.push((0, crate::asset::Batch { start: b.start + n, count: b.count - n, ..b }));
+            }
+            meshes[i].indices = Some(blob_add(&mut blob, bytemuck::cast_slice(&sorted)));
+            out.retain(|(_, b)| b.count > 0);
+            // (a signal without such colours is lit as a whole)
+            let any = out.iter().any(|(n, _)| *n > 0);
+            dark_parts.extend(out.iter().enumerate().filter(|(_, (n, _))| any && *n == 0).map(|(k, _)| (i, k)));
+            meshes[i].batches = out.into_iter().map(|(_, b)| b).collect();
+        }
+        for (k, b) in meshes[i].batches.iter_mut().enumerate() {
+            if dark_parts.contains(&(i, k)) {
+                continue;
+            }
             let path = norm_mat_path(&b.material);
             let Some(m) = materials.iter().find(|m| m.path == path && m.shader.as_deref().map_or(false, |s| s.eq_ignore_ascii_case("Semaphore"))) else { continue };
             let mut m = m.clone();
