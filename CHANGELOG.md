@@ -20,6 +20,20 @@
   `EVOVIEW_LAMP_SHADOWS=0` turns them off, `EVOVIEW_LAMP_SHADOW_RES` sets a map's side
   (1024).
 
+### Cabins lit by a cube of their own
+
+`src/probe.rs`, `src/render.rs`, `src/shader.wgsl`, `src/fxdata.rs`. Off captured frames by
+night and under cloud.
+
+- From inside the car its cabin mirrors, and is lit by, a second cube as in the game
+  (`cockpit_cubemap`): turned with the car, with its own dash, doors and roof in it and
+  the sky behind, drawn from where the car's file says and looked up in the box it gives
+  (`ActorData.car` field 17, another in nearly every car). The cube round the car stood in
+  for it, and lit footwells by night as if there were no car. The two take turns: about
+  0.1 ms a frame. `EVOVIEW_CABIN_CUBE=0` leaves it out.
+- Lamps shine into a cabin at their full strength: a fifth of it was a stand-in from
+  before they had shadows, and what they hit directly had a third of the game's light.
+
 ### Hands on the wheel, leather with its own grain, one-sided panels
 
 `src/carrig.rs`, `src/material.rs`, `src/render.rs`, `src/dash.rs`.

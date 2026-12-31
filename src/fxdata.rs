@@ -829,6 +829,9 @@ pub struct ActorFx {
     pub rim_inverse_velocity_gamma: f32,
     /// base_meshes f18..f21: the motion-blur rims
     pub rim_blur_meshes: Vec<String>,
+    /// the cabin's reflection cube (f17, a transform): where it is drawn from,
+    /// and half the box it is looked up in (probe.rs)
+    pub cabin_cube: Option<([f32; 3], [f32; 3])>,
     /// drivable_cameras[0] (the cockpit camera): position, rotation (deg)
     pub cockpit_cam: Option<([f32; 3], [f32; 3])>,
     /// every camera the car brings: drivable_cameras (f10: Cockpit, Dash,
@@ -904,6 +907,10 @@ fn read_car_actor(d: &[u8], a: usize, b: usize, out: &mut ActorFx) {
     fields(d, a, b, |f, v| {
         let r = v.range();
         match f {
+            17 => if let Some((a, b)) = r {
+                let (p, _, half) = crate::load::parse_transform(d, a, b);
+                out.cabin_cube = Some((p, half)).filter(|_| half.iter().all(|h| *h > 0.01));
+            },
             2 => {
                 let Some((la, lb)) = r else { return };
                 let mut l = PhysLight { name: String::new(), location: 0, pos: [0.0; 3],

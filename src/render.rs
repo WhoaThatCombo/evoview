@@ -76,6 +76,10 @@ pub struct Uniforms {
     /// each has (-1: none).
     pub lamp_vp: [[[f32; 4]; 4]; crate::lights::MAX_SPOTS],
     pub lamp_map: [f32; crate::lights::MAX_SPOTS],
+    /// x: the last level of the cabin's cube (probe.rs), 0 none; the rest free
+    pub cabin: [f32; 4],
+    /// the box it is looked up in (probe.rs Cabin::look_up)
+    pub cabin_box: [[f32; 4]; 4],
 }
 
 /// The sun direction the outdoor branch shades with. Kept here so the shadow
@@ -547,6 +551,8 @@ pub fn uniforms_lit(
         sky_sh: [[0.0; 4]; 4],
         lamp_vp: [[[0.0; 4]; 4]; crate::lights::MAX_SPOTS],
         lamp_map: [-1.0; crate::lights::MAX_SPOTS],
+        cabin: [0.0; 4],
+        cabin_box: [[0.0; 4]; 4],
     }
 }
 
@@ -1528,6 +1534,7 @@ pub fn build_pipeline(
     light_buf: &wgpu::Buffer,
     clouds: &crate::clouds::CloudGpu,
     probe: Option<&wgpu::TextureView>,
+    cabin: Option<&wgpu::TextureView>,
     rain: [Option<&wgpu::TextureView>; 3],
     scene_copy: Option<&wgpu::TextureView>,
     streaks: &wgpu::TextureView,
@@ -1654,9 +1661,11 @@ pub fn build_pipeline(
             wgpu::BindGroupLayoutEntry { binding: 16, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
             // the track lamps' shadow maps (lampshadow.rs)
             wgpu::BindGroupLayoutEntry { binding: 17, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
+            // the cabin's cube (probe.rs)
+            wgpu::BindGroupLayoutEntry { binding: 18, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::Cube, multisampled: false }, count: None },
         ],
     });
-    let camera_bg = |uniform_buf: &wgpu::Buffer| device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let camera_bg = |uniform_buf: &wgpu::Buffer, cabin: &wgpu::TextureView| device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("camera bg"),
         layout: &bgl,
         entries: &[
@@ -1699,20 +1708,23 @@ pub fn build_pipeline(
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(streaks) },
             wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(hero_shadow) },
             wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(lamp_shadows) },
+            wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(cabin) },
         ],
     });
-    let bind_group = camera_bg(uniform_buf);
-    // the mirrors' cameras, for the cars seen in them
-    let side = std::array::from_fn(|_| {
+    let bind_group = camera_bg(uniform_buf, cabin.unwrap_or(env_view));
+    // the mirrors' cameras, for the cars seen in them, and the cabin's cube's
+    // (which cannot read itself)
+    let [s0, s1, cabin_cam] = std::array::from_fn(|i| {
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mirror camera (cars)"),
             size: std::mem::size_of::<Uniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bg = camera_bg(&buf);
+        let bg = camera_bg(&buf, cabin.filter(|_| i < 2).unwrap_or(env_view));
         (buf, bg)
     });
+    let side = [s0, s1];
     // ⚠ The shadow pass reuses `vs_main` unchanged by binding a DIFFERENT
     // uniform buffer whose `view_proj` is the light matrix. That keeps skinning
     // and instancing identical between the two passes for free - a separate
@@ -1771,6 +1783,7 @@ pub fn build_pipeline(
                 wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(streaks) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dummy_hero_view) },
                 wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&dummy_shadow_view) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(env_view) },
             ],
         });
         (buf, bg)
@@ -1800,6 +1813,7 @@ pub fn build_pipeline(
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(streaks) },
             wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dummy_hero_view) },
             wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&dummy_shadow_view) },
+            wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(env_view) },
         ],
     });
     let bone_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2055,7 +2069,7 @@ pub fn build_pipeline(
     // was left, ~15 cm off the road - inside the bias - so cars cast nothing.
     let shadow_car = shadow_with("shadow (cars)", None, false);
     Pipelines { pipeline, blended, glass_tint, glass_add, shadow: shadow_pipeline, shadow_car, shadow_split, bind_group,
-                light_bind_group, light_buf_far, light_bind_group_far, light_x, side, bone_bg, glow, opaque_eq, opaque_whole, one_side: [one0, one1, one2], depth_pre }
+                light_bind_group, light_buf_far, light_bind_group_far, light_x, side, cabin_cam, bone_bg, glow, opaque_eq, opaque_whole, one_side: [one0, one1, one2], depth_pre }
 }
 
 /// How the frame is drawn - samples a pixel, the format the scene is drawn in -
@@ -2137,7 +2151,7 @@ pub fn rehearse(device: &wgpu::Device, queue: &wgpu::Queue, fly: bool, driving: 
     let streaks = crate::rain::streak_view(device, queue, None);
     std::thread::scope(|s| {
         s.spawn(|| build_pipeline(device, scene_format, &camera, samples, &mats.layout, &bones, &mats.env_view, &mats.env_samp, &mats.brdf_view,
-                                  &mats.lut_view, &shadow, &hero, &crate::lampshadow::Maps::new(device).view, &samp, &light, &clouds, None, [None; 3], None, &streaks));
+                                  &mats.lut_view, &shadow, &hero, &crate::lampshadow::Maps::new(device).view, &samp, &light, &clouds, None, None, [None; 3], None, &streaks));
         s.spawn(|| crate::fxgpu::FxGpu::new(device, queue, &car, &mats, scene_format, samples, &camera));
         s.spawn(|| crate::hud::Hud::new(device, out));
         if fly {
@@ -2180,6 +2194,8 @@ pub struct Pipelines {
     /// the cameras of a mirror and of the rear-view screen, with all the
     /// main one binds
     pub side: [(wgpu::Buffer, wgpu::BindGroup); 2],
+    /// the cabin's cube's (probe.rs)
+    pub cabin_cam: (wgpu::Buffer, wgpu::BindGroup),
     pub bone_bg: wgpu::BindGroup,
     /// emissive-only pass into the bloom buffer (fxgpu.rs)
     pub glow: wgpu::RenderPipeline,
@@ -2795,6 +2811,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     let mut probe = (opts.track_drive.is_some() && hdr
         && crate::envc::var("EVOVIEW_PROBE").map_or(true, |v| v != "0"))
         .then(|| crate::probe::Probe::new(&device, &queue, scene_format, samples));
+    // the cabin's own (probe.rs; with screen-space reflections the cars'
+    // pipelines have targets its pass has not)
+    let mut cabin_probe = (probe.is_some() && crate::probe::cabin_wanted() && !crate::ssr::active())
+        .then(|| crate::probe::Probe::new(&device, &queue, scene_format, samples));
+    let cabin_at = crate::probe::Cabin::of(car.fx.as_deref());
+    let mut cabin_turn = false;
     crate::perf::vram_note("probe");
     crate::early::rehearsed();
     let mut lamp_maps = crate::lampshadow::Maps::new(&device);
@@ -2802,7 +2824,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         build_pipeline(
             &device, scene_format, &uniform_buf, samples, &materials.layout, &bone_buf,
             &materials.env_view, &materials.env_samp, &materials.brdf_view, &materials.lut_view,
-            &shadow_view, &hero_shadow, &lamp_maps.view, &shadow_samp, &light_buf, &clouds, probe.as_ref().map(|p| &p.cube),
+            &shadow_view, &hero_shadow, &lamp_maps.view, &shadow_samp, &light_buf, &clouds, probe.as_ref().map(|p| &p.cube), cabin_probe.as_ref().map(|p| &p.cube),
             [rain_views[0].as_deref(), rain_views[1].as_deref(), rain_views[2].as_deref()],
             scene_copy.as_ref().map(|c| &c.view), &streak_view)
     });
@@ -6638,6 +6660,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 if let Some(td) = opts.track_drive.as_ref() {
                                     let body = td.matrices().0;
                                     cam_u.probe_box = crate::probe::look_up_box(body);
+                                    if let Some(c) = cabin_probe.as_ref().filter(|c| c.ready() && crate::probe::in_car(body, eye)) {
+                                        cam_u.cabin[0] = c.mips as f32 - 1.0;
+                                        cam_u.cabin_box = cabin_at.look_up(body);
+                                    }
                                     crate::probe::set_car_view(view_ai.is_none() && if follow == crate::camera::Follow::Free {
                                         crate::probe::flies_as(&car_cams, body, eye).is_some()
                                     } else {
@@ -7283,7 +7309,26 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // one reflection-probe face a frame, from the middle
                             // of the car, through the track pipelines again
                             let mut probe_job: Option<usize> = None;
-                            let probe_face = probe.as_mut().and_then(|p| p.due_paced());
+                            // (from the driver's seat every second one is the cabin's)
+                            let mut cabin_job: Option<usize> = None;
+                            if let (Some(cp), Some(t), Some(td)) = (cabin_probe.as_mut(), track.as_ref(), opts.track_drive.as_ref()) {
+                                let body = if drive_mode == 4 { td.body_flat() } else { td.matrices().0 };
+                                cabin_turn = !cabin_turn && probe.as_ref().is_some_and(|p| p.ready()) && crate::probe::in_car(body, eye);
+                                if cabin_turn {
+                                    let face = cp.due();
+                                    let (cvp, ceye) = crate::probe::Probe::cabin_view(face, body, &cabin_at);
+                                    t.update_probe(&queue, cvp, ceye);
+                                    // (eye.w 3: shader.wgsl's cube pass; the light as it
+                                    // is, unexposed, like the outer cube)
+                                    let mut u = Uniforms { view_proj: cvp.to_cols_array_2d(), eye: [ceye.x, ceye.y, ceye.z, 3.0], ..cam_u };
+                                    u.grade[0] = 1.0;
+                                    u.rain[17][2] = 0.0;
+                                    u.cabin = [0.0; 4];
+                                    queue.write_buffer(&pipes_all.cabin_cam.0, 0, bytemuck::bytes_of(&u));
+                                    cabin_job = Some(face);
+                                }
+                            }
+                            let probe_face = probe.as_mut().filter(|_| cabin_job.is_none()).and_then(|p| p.due_paced());
                             if let (Some(pr), Some(t), Some(td), Some(face)) = (probe.as_ref(), track.as_ref(), opts.track_drive.as_ref(), probe_face) {
                                 let _t = crate::bench::cpu("enc probe");
                                 let body = if drive_mode == 4 { td.body_flat() } else { td.matrices().0 };
@@ -7307,6 +7352,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 else { (0..mat_groups.len()).map(|mi| materials.casts_no_shadow(mi)).collect() };
                             let (meshes_r, carcull_r, culler_r, track_r, mirrors_r, probe_r, ssr_r) =
                                 (&meshes[..], &carcull, culler.as_ref(), track.as_ref(), mirrors.as_ref(), probe.as_ref(), ssr.as_ref());
+                            let cabin_r = cabin_probe.as_ref();
                             static SHADOW_MERGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                             let shadow_merge = *SHADOW_MERGE.get_or_init(|| crate::envc::var("EVOVIEW_SHADOW_MERGE").map_or(true, |v| v != "0"));
                             let rec_shadow = |enc: &mut wgpu::CommandEncoder| {
@@ -7577,8 +7623,56 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 }
                                 crate::bench::mark(enc, "mirror");
                             };
+                            let one_cabin: Vec<bool> = if cabin_job.is_some() { materials.uniforms.iter().map(one_sided).collect() } else { Vec::new() };
+                            let (one_cabin, driver_r) = (&one_cabin[..], &driver_meshes);
+                            let own_r = slot_gpu.first().map_or(&[][..], |(b, _)| &b[..]);
                             let rec_probe = |enc: &mut wgpu::CommandEncoder| {
                                 let _t = crate::bench::cpu("enc probe");
+                                // the cabin's: the sky and the car's own body round the
+                                // seats, without who sits in it
+                                if let (Some(pr), Some(t), Some(face)) = (cabin_r, track_r, cabin_job) {
+                                    {
+                                        let mut pp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                            label: Some("cabin cube"),
+                                            color_attachments: &[Some(pr.attachment(face, clear))],
+                                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                                view: pr.depth(),
+                                                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                                                stencil_ops: None,
+                                            }),
+                                            ..Default::default()
+                                        });
+                                        pp.set_bind_group(0, &pipes_all.cabin_cam.1, &[]);
+                                        pp.set_bind_group(2, bone_bg, &[]);
+                                        let mut side = 2usize;
+                                        for &gi in own_r.iter().filter(|gi| !driver_r.contains(gi)) {
+                                            let m = &meshes_r[gi];
+                                            let n = culler_r.map_or(m.instance_count, |c| c.count(gi, m.instance_count));
+                                            if n == 0 || m.extra.is_some() {
+                                                continue;
+                                            }
+                                            let (inst, first) = carcull_r.rows(gi).map_or((&m.instances, 0), |(b, _, f)| (b, f));
+                                            pp.set_vertex_buffer(0, m.vertices.slice(..));
+                                            pp.set_vertex_buffer(1, inst.slice(..));
+                                            pp.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                                            for &(start, count, mi) in &m.draws {
+                                                if !matches!(mat_blend.get(mi).copied().unwrap_or(Blend::Opaque), Blend::Opaque | Blend::Cutout) {
+                                                    continue;
+                                                }
+                                                let one = one_cabin.get(mi).copied().unwrap_or(false) as usize;
+                                                if one != side {
+                                                    pp.set_pipeline(if one == 1 { &pipes_all.one_side[0] } else { pipeline });
+                                                    side = one;
+                                                }
+                                                pp.set_bind_group(1, &mat_groups[mi], &[]);
+                                                pp.draw_indexed(start..start + count, 0, first..first + n);
+                                            }
+                                        }
+                                        t.draw_sky_view(&mut pp, 2);
+                                    }
+                                    pr.filter(enc, face);
+                                    crate::bench::mark(enc, "probe");
+                                }
                                 if let (Some(pr), Some(t), Some(face)) = (probe_r, track_r, probe_job) {
                                     {
                                         let mut pp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -8529,6 +8623,13 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 let at = crate::envc::var("EVOVIEW_BENCH_SHOT_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(0u64);
                                 if n == at {
                                     p.dump(&device, &queue, &f);
+                                    // (shader.wgsl sky_diffuse, up / sideways x4 / down)
+                                    let sh = cam_u.sky_sh;
+                                    let sky = |n: Vec3| [0, 1, 2].map(|c| ((sh[0][c] * 0.886227 + (sh[1][c] * -n.y + sh[2][c] * n.z + sh[3][c] * -n.x) * 1.0233) / (1.75 * std::f32::consts::PI)).max(0.0));
+                                    println!("sky diffuse: {:?}", [Vec3::Y, Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z, Vec3::NEG_Y].map(sky));
+                                    if let Some(c) = cabin_probe.as_ref() {
+                                        c.dump(&device, &queue, &format!("{f}.cabin"));
+                                    }
                                 }
                             }
                             if let Ok(dir) = crate::envc::var("EVOVIEW_DASH_DUMP") {

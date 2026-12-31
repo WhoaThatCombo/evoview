@@ -209,7 +209,7 @@ impl Still {
         let pipes = crate::render::build_pipeline(
             &device, format, &uniform_buf, 4, &materials.layout, &bone_buf,
             &materials.env_view, &materials.env_samp, &materials.brdf_view, &materials.lut_view,
-            &shadow_view, &hero_shadow, &crate::lampshadow::Maps::new(&device).view, &shadow_samp, &light_buf, &clouds, None, [None; 3], None, &crate::rain::streak_view(&device, &queue, None));
+            &shadow_view, &hero_shadow, &crate::lampshadow::Maps::new(&device).view, &shadow_samp, &light_buf, &clouds, None, None, [None; 3], None, &crate::rain::streak_view(&device, &queue, None));
         let far = shadows && !hero && outdoor && crate::render::cascades();
         if far {
             let mut lf = cam_u;
