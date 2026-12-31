@@ -28,6 +28,14 @@
 //! cube's alpha is how far off its picture is (the game has a second cube with
 //! the place and the depth, compute 05177b80).
 
+//!
+//! A second cube is the cabin's (a night frame's `cockpit_cubemap`): drawn from
+//! inside the car, turned with it, nothing past 5 m but the sky. In it are the
+//! car's own dash, doors and roof, so what lies deep in the cabin is lit by
+//! what little gets there. With the outer cube in its place a cabin beside a
+//! lit garage at night was more than twice too bright. The two take turns
+//! while the camera is in the car. EVOVIEW_CABIN_CUBE=0: the outer one alone.
+
 use glam::{Mat4, Vec3};
 
 /// face size in pixels (EVOVIEW_PROBE_RES)
@@ -51,6 +59,44 @@ pub const BOX: Vec3 = Vec3::new(4.0, 4.0, 6.0);
 /// the car filled the whole lower face and the windows flashed over it.
 pub fn centre(body: Mat4) -> Vec3 {
     body.w_axis.truncate() + Vec3::Y * crate::envc::f32_or("EVOVIEW_PROBE_Y", 1.0)
+}
+
+/// Where the cabin's cube is drawn from and half the box it is looked up in,
+/// in the car's axes: each car's own (ActorFx::cabin_cube). ⚠ With one place
+/// for all, an R8's cube looked up at its roof, not out of the windscreen, and
+/// its cabin was half as bright as the game's in the rain.
+#[derive(Clone, Copy, Debug)]
+pub struct Cabin {
+    pub at: Vec3,
+    pub half: Vec3,
+}
+
+impl Cabin {
+    pub fn of(fx: Option<&crate::fxdata::CarFx>) -> Cabin {
+        let (at, half) = fx.and_then(|f| f.actor.cabin_cube).unwrap_or(([0.0, 1.0, 0.4], [2.0, 1.0, 2.2]));
+        Cabin { at: at.into(), half: half.into() }
+    }
+
+    /// Uniforms::cabin_box for a car at `body`: its axes over the half sides,
+    /// then where the cube stands.
+    pub fn look_up(&self, body: Mat4) -> [[f32; 4]; 4] {
+        let (_, q, p) = body.to_scale_rotation_translation();
+        let ax = |v: Vec3, h: f32| (q * v / h).extend(h).to_array();
+        [ax(Vec3::X, self.half.x), ax(Vec3::Y, self.half.y), ax(Vec3::Z, self.half.z), (p + q * self.at).extend(1.0).to_array()]
+    }
+}
+
+/// How near and far it sees (two frames' constants).
+const CABIN_DEPTH: (f32, f32) = (0.01, 5.0);
+
+pub fn cabin_wanted() -> bool {
+    crate::envc::var("EVOVIEW_CABIN_CUBE").map_or(true, |v| v != "0")
+}
+
+/// Is `eye` in the car at `body` (a box round the seats)?
+pub fn in_car(body: Mat4, eye: Vec3) -> bool {
+    let p = body.inverse().transform_point3(eye);
+    p.x.abs() < 0.9 && (0.3..1.6).contains(&p.y) && (-1.3..0.9).contains(&p.z)
 }
 
 /// Uniforms::probe_box for a car at `body` (EVOVIEW_PROBE_BOX=0: no box);
@@ -354,6 +400,18 @@ impl Blur {
     }
 }
 
+/// Forward and up of each face, cube_dir's z negation included.
+fn facing(face: usize) -> (Vec3, Vec3) {
+    match face {
+        0 => (Vec3::X, Vec3::Y),
+        1 => (Vec3::NEG_X, Vec3::Y),
+        2 => (Vec3::Y, Vec3::Z),
+        3 => (Vec3::NEG_Y, Vec3::NEG_Z),
+        4 => (Vec3::NEG_Z, Vec3::Y),
+        _ => (Vec3::Z, Vec3::Y),
+    }
+}
+
 impl Probe {
     /// EVOVIEW_PROBE_DUMP=<file>: every level (six faces each) as rgba half floats, to
     /// put beside a captured cube of the game's.
@@ -493,17 +551,18 @@ impl Probe {
 
     /// (view_proj, eye) of `face` from `pos` (world).
     pub fn view(face: usize, pos: Vec3) -> (Mat4, Vec3) {
-        // world forward and up of each face, cube_dir's z negation included
-        let (f, up) = match face {
-            0 => (Vec3::X, Vec3::Y),
-            1 => (Vec3::NEG_X, Vec3::Y),
-            2 => (Vec3::Y, Vec3::Z),
-            3 => (Vec3::NEG_Y, Vec3::NEG_Z),
-            4 => (Vec3::NEG_Z, Vec3::Y),
-            _ => (Vec3::Z, Vec3::Y),
-        };
+        let (f, up) = facing(face);
         let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, NEAR, far());
         (proj * Mat4::look_at_rh(pos, pos + f, up), pos)
+    }
+
+    /// (view_proj, eye) of `face` of the cabin's cube, turned with the car.
+    pub fn cabin_view(face: usize, body: Mat4, cabin: &Cabin) -> (Mat4, Vec3) {
+        let (_, q, p) = body.to_scale_rotation_translation();
+        let at = p + q * cabin.at;
+        let (f, up) = facing(face);
+        let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, CABIN_DEPTH.0, CABIN_DEPTH.1);
+        (proj * Mat4::look_at_rh(at, at + q * f, q * up), at)
     }
 
     /// The pass's colour attachment for `face` (mip 0).
@@ -567,6 +626,23 @@ mod tests {
         let at = |p: [f32; 3]| nearest(&cams, body, body.transform_point3(p.into())).map(|c| c.mode);
         assert_eq!((at([0.0, 1.2, 0.9]), at([0.3, 1.0, 0.1])), (Some(5), Some(1)));
         assert!(flies_as(&cams, body, body.transform_point3(cams[1].pos.into())).is_none());
+    }
+
+    #[test]
+    fn the_cabins_cube_turns_with_the_car() {
+        // the capture's car: where its cube stood, to 5 mm
+        let f = Vec3::new(-0.999007, -0.006705, 0.044036);
+        let l = Vec3::Y.cross(f).normalize();
+        let body = Mat4::from_cols(l.extend(0.0), f.cross(l).extend(0.0), f.extend(0.0), Vec3::new(163.088196, 16.183609, -405.295258).extend(1.0));
+        let cabin = Cabin { at: Vec3::new(0.0, 1.0, 0.4), half: Vec3::new(2.0, 1.0, 2.5) };
+        let (vp, at) = Probe::cabin_view(5, body, &cabin);
+        let b = cabin.look_up(body);
+        let on = |i: usize, p: Vec3| Vec3::from_slice(&b[i][..3]).dot(p - Vec3::from_slice(&b[3][..3]));
+        assert!((on(2, at + f * 2.5) - 1.0).abs() < 1e-3 && (on(1, at + body.y_axis.truncate()) - 1.0).abs() < 1e-3);
+        assert!((at - Vec3::new(162.688599, 17.180927, -405.277649)).length() < 0.01, "{at}");
+        let p = vp.project_point3(at + f);
+        assert!(p.x.abs() < 1e-4 && p.y.abs() < 1e-4 && p.z > 0.0 && p.z < 1.0);
+        assert!(in_car(body, at) && !in_car(body, at - f * 6.0));
     }
 
     #[test]

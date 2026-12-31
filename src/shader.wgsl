@@ -82,6 +82,11 @@ struct Camera {
     // fx[47..]: their views, and which map each has (-1: none)
     lamp_vp: array<mat4x4<f32>, 4>,
     lamp_map: vec4<f32>,
+    // x: the last level of the cabin's cube (probe.rs), 0 = none
+    cabin: vec4<f32>,
+    // the car's axes over half the box the cube is looked up in, w that half;
+    // then where the cube stands
+    cabin_box: array<vec4<f32>, 4>,
 };
 
 /// Toward the sun (or the moon at night).
@@ -184,6 +189,8 @@ struct Material {
 @group(0) @binding(16) var t_shadow_hero: texture_depth_2d;
 // the track lamps' shadow maps (lampshadow.rs)
 @group(0) @binding(17) var t_spots: texture_depth_2d_array;
+// the cabin round the driver, turned with the car (probe.rs)
+@group(0) @binding(18) var t_cabin: texture_cube<f32>;
 @group(0) @binding(5) var shadow_samp: sampler_comparison;
 // The game's grading LUT: 32x32x64, studio in z 0..32, outdoor in 32..64.
 @group(0) @binding(6) var t_lut: texture_3d<f32>;
@@ -483,12 +490,41 @@ fn sky_diffuse(n: vec3<f32>) -> vec3<f32> {
                + camera.sky_sh[3].rgb * -n.x) * 1.0233, vec3<f32>(0.0)) * k;
 }
 
-/// What a point in the cabin mirrors along `d`: the cube round the car (0.6,
-/// 03ea7340) and the open sky's (0.4), black below the horizon. The car itself
-/// is not in that cube: ⚠ with its roof and doors in the way every cabin was
-/// half as bright as the game's, a GT3's roof black over a sunlit road.
+fn cabin_cube_on() -> bool {
+    return camera.cabin.x > 0.5;
+}
+
+/// The cabin's cube along `d` (world), at `level`: its axes are the car's.
+fn cabin_cube(d: vec3<f32>, level: f32) -> vec3<f32> {
+    let b = camera.cabin_box;
+    let q = vec3<f32>(dot(d, b[0].xyz), dot(d, b[1].xyz), dot(d, b[2].xyz)) * vec3<f32>(b[0].w, b[1].w, b[2].w);
+    return textureSampleLevel(t_cabin, env_samp, cube_dir(q), level).rgb;
+}
+
+/// What the shaded point sees of it along `d`, on the walls of the cabin's
+/// box (as probe_parallax for the cube round the car).
+fn cabin_parallax(d: vec3<f32>) -> vec3<f32> {
+    let b = camera.cabin_box;
+    let o = g_at - b[3].xyz;
+    let q = vec3<f32>(dot(o, b[0].xyz), dot(o, b[1].xyz), dot(o, b[2].xyz));
+    if (any(abs(q) > vec3<f32>(1.0))) {
+        return d;
+    }
+    let r = vec3<f32>(dot(d, b[0].xyz), dot(d, b[1].xyz), dot(d, b[2].xyz));
+    let t = max((vec3<f32>(1.0) - q) / r, (vec3<f32>(-1.0) - q) / r);
+    return o + d * min(t.x, min(t.y, t.z));
+}
+
+/// What a point in the cabin mirrors along `d`: the cabin's own cube (0.6,
+/// 03ea7340) and the open sky's (0.4), black below the horizon. From outside
+/// the car, and until the cabin's is drawn, the cube round the car stands in.
 fn cabin_env(d: vec3<f32>, rough: f32) -> vec3<f32> {
     let e = env_rough(d, rough);
+    if (cabin_cube_on()) {
+        // (cockpitProbeRoughnessToLodScale 0.875)
+        let r = clamp(rough, 0.0, 1.0);
+        return 0.6 * cabin_cube(cabin_parallax(d), r * (2.0 - r) * 5.25) + e * (0.4 * smoothstep(-rough, rough + 1e-3, d.y));
+    }
     return e * (0.6 + 0.4 * smoothstep(-rough, rough + 1e-3, d.y));
 }
 
@@ -1469,7 +1505,10 @@ fn lamp_car(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, metalli
         if (ndl <= 0.0) {
             continue;
         }
-        let lit = select(1.0, lamp_shadow(i, p), a.w > 0.0);
+        // (into a cabin a lamp without a map lets a fifth, about what the
+        // glass leaves; ⚠ every lamp did, and with its shadow besides)
+        let blind = mat.layer_coat.w > 0.5 && camera.lamp_map[i] < -0.5;
+        let lit = select(1.0, select(lamp_shadow(i, p), 0.2, blind), a.w > 0.0);
         if (lit <= 0.0) {
             continue;
         }
@@ -2492,6 +2531,7 @@ fn shade(in: VsOut) -> vec4<f32> {
         // In a mirror the game's cars have plainer shaders (03e93640 beside
         // 03ea7340, 03e621c0 beside 03e77c70): no shade maps. (Nor maps of
         // the coat, scuffs and dirt: under a pixel there, left as they are.)
+        // The cabin's cube is drawn with them too (its pass in a night frame).
         if (camera.eye.w > 1.5) {
             ao = 1.0;
         }
@@ -2784,7 +2824,13 @@ fn shade(in: VsOut) -> vec4<f32> {
             if (in_cabin) {
                 // the game's interior shader (03b52e10): a quarter the cube
                 // round the driver, three quarters the open sky's
+                // (in the cube's own pass the sky's alone)
                 amb = mix(probe_diffuse(n), sky_diffuse(n), 0.75);
+                if (camera.eye.w > 2.5) {
+                    amb = sky_diffuse(n);
+                } else if (cabin_cube_on()) {
+                    amb = mix(cabin_cube(n, camera.cabin.x), sky_diffuse(n), 0.75);
+                }
             } else if (probe_on()) {
                 amb = probe_diffuse(n);
             } else {
@@ -2985,9 +3031,7 @@ fn shade(in: VsOut) -> vec4<f32> {
             color += lamp_spots(in.world, n) * albedo * (1.0 - metallic) * 0.3183;
         }
     } else if (camera.fx[63].y > 0.5) {
-        // a cabin only gets what comes through the glass
-        color += lamp_car(in.world, n, v, albedo, metallic, rough, f0, select(clearcoat, 0.0, int_uber))
-               * select(1.0, 0.2, mat.layer_coat.w > 0.5);
+        color += lamp_car(in.world, n, v, albedo, metallic, rough, f0, select(clearcoat, 0.0, int_uber));
     }
     // fx[63].w > 0: outdoors on a timed track, the night exposure taken back
     // out of the lamps (render.rs)
