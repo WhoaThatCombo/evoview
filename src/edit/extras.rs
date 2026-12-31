@@ -23,6 +23,8 @@ pub struct Known {
     pub tour_seen: bool,
     /// the car of the last test drives (cars.rs)
     pub car: Option<String>,
+    /// the map is shown the simple way only (look.rs)
+    pub plain: bool,
     file: Option<PathBuf>,
 }
 
@@ -40,6 +42,7 @@ impl Known {
             steps_seen: v.get("steps_seen").and_then(|b| b.as_bool()).unwrap_or(false),
             tour_seen: v.get("tour_seen").and_then(|b| b.as_bool()).unwrap_or(false),
             car: v.get("car").and_then(|c| c.as_str()).map(str::to_string),
+            plain: v.get("plain").and_then(|b| b.as_bool()).unwrap_or(false),
             file,
         }
     }
@@ -49,7 +52,7 @@ impl Known {
         if let Some(d) = f.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        let v = json!({"favourites": self.favourites, "steps_seen": self.steps_seen, "tour_seen": self.tour_seen, "car": self.car});
+        let v = json!({"favourites": self.favourites, "steps_seen": self.steps_seen, "tour_seen": self.tour_seen, "car": self.car, "plain": self.plain});
         if let Err(e) = std::fs::write(f, serde_json::to_vec_pretty(&v).unwrap()) {
             eprintln!("edit: {} could not be written: {e}", f.display());
         }

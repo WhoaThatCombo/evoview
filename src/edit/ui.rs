@@ -277,6 +277,7 @@ impl Editor {
             "top" => self.toggle_top(),
             "night" => self.day_night(),
             "light" => self.ui.light = !self.ui.light,
+            "gamelook" => { let on = !self.look.on; self.game_look(on) }
             "file" => self.bring_pick(),
             "help" => self.ui.help = true,
             "delete" => { self.c.delete(); }
@@ -453,9 +454,13 @@ impl Editor {
                                   ('\u{E7A6}', "redo", d.as_ref().map_or("Nothing to do again".into(), |n| format!("Do again: {n} (Ctrl+Y)"))),
                                   ('\u{E7A7}', "undo", u.as_ref().map_or("Nothing to undo".into(), |n| format!("Undo: {n} (Ctrl+Z)"))),
                                   ('\u{E81E}', "top", if self.cam.top.is_some() { "Back into the map (T)".into() } else { "From above (T)".to_string() }),
-                                  (if self.rain > 0.0 { '\u{EB42}' } else if self.is_night() { '\u{E708}' } else { '\u{E706}' }, "light", "Time of day and weather (N: day and night)".to_string())] {
+                                  (if self.rain > 0.0 { '\u{EB42}' } else if self.is_night() { '\u{E708}' } else { '\u{E706}' }, "light", "Time of day and weather (N: day and night)".to_string()),
+                                  ('\u{E7B3}', "gamelook", if self.look.on { "Shown as in the game. Click for the simple view" } else { "Simple view. Click to see the map as in the game" }.to_string())] {
+            if what == "gamelook" && !self.look.can() {
+                continue;
+            }
             let q = put(34.0);
-            let on = (what == "top" && self.cam.top.is_some()) || (what == "light" && self.ui.light);
+            let on = (what == "gamelook" && self.look.on) || (what == "top" && self.cam.top.is_some()) || (what == "light" && self.ui.light);
             let dim = (what == "undo" && u.is_none()) || (what == "redo" && d.is_none()) || (what == "save" && !dirty);
             let over = g.over(q);
             if on || over {
@@ -1654,8 +1659,15 @@ impl Editor {
             let speed = if self.cam.top.is_some() { "from above".into() } else { format!("{:.0} m/s", self.cam.speed) };
             format!("{at}     {speed}     {:.0} fps", self.fps)
         };
+        let look = self.look.state(&self.c.s);
         let iw = g.text_w(&info, 11.5, Weight::Regular) + 16.0 * s;
         g.line(&info, [g.w - iw, y - 1.0 * s, iw, 19.0 * s], 11.5, Weight::Regular, t::dim(1.0));
+        // (how near the picture is to the game's)
+        let iw = iw + look.map_or(0.0, |(what, ok)| {
+            let w = g.text_w(what, 11.5, Weight::Regular) + 22.0 * s;
+            g.line(what, [g.w - iw - w, y - 1.0 * s, w, 19.0 * s], 11.5, Weight::Regular, if ok { t::ok(1.0) } else { t::gold(1.0) });
+            w
+        });
         let mut x = 14.0 * s;
         if self.starting {
             g.key(x, y, "", "Getting the road ready to drive...");

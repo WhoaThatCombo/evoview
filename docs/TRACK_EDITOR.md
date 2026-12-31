@@ -181,6 +181,7 @@ shapes for the editor are read from the installed game.
 | `EVOVIEW_MAP_TRACKS` | the folder of the installed tracks: a map opened from an .acemap takes none of their ids |
 | `EVOVIEW_ACECM` | ACECM's address for the editor, `http://127.0.0.1:<port>/<path>`: see below |
 | `EVOVIEW_MAP_LIBRARY` | a library.json to use instead of the builder's |
+| `EVOVIEW_EDIT_LOOK=0` | the editor's own drawing only, never the builder's (see "The map as the game shows it") |
 
 ## What keeps a map safe
 
@@ -219,6 +220,32 @@ Where both a height map and the roads know their place they fit together. The
 land is best brought in first: roads are then laid over it, no steeper than 15 %,
 as high as each other where they meet, and bridges over what they cross.
 The project folder also gets `preview.png` (640 x 360) after a save.
+
+## The map as the game shows it
+
+`src/edit/look.rs`. The editor's own drawing is quick and simple. What the game gets is
+the builder's, so that is what is shown:
+
+1. The map has not changed for 0.7 s: its state goes to a folder of its own in the
+   temporary files (nothing of the project is touched), and `EVOVIEW_MAP_BUILDER` runs
+   `map build <map> <out> --look` with half the processors, below everything else.
+   `--look` leaves out what only the game needs (menu pictures, the map page, colliders
+   under the ground). For a map based on a track it makes only what the map adds.
+2. A thread loads the result as any track and puts it on the graphics card.
+3. render.rs takes it into the scene in one frame, after the car's meshes and materials;
+   the one before goes.
+
+What was changed since then is marked in a mask of 1024 x 1024 squares (`Mask`). There the
+look's things are left out (`Culler::leave_out`), its ground and roads are cut out by the
+pixel (edit.wgsl), and the editor draws its own. Things of the library that stand there
+are drawn by spare copies of the look's own meshes (`stand_ins`, by the builder's
+`ui\look.json`), so a moved house stays a house.
+
+Whatever decides where something stands has to be the same rule in both: `curve.rs`, the
+rows and the woods (`things.rs`, the builder's `props.rs`, with the same numbers in the
+tests of both).
+
+Scripts draw the simple way; `gamelook on`, then `until gamelook`, shows the look.
 
 ## Testing and checking
 

@@ -2,6 +2,27 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### The track editor shows the map as the game will
+
+`src/edit/look.rs` (new), `src/edit/{view,gpu,things,ui}.rs`, `src/edit/edit.wgsl`,
+`src/cull.rs`, `src/track.rs`, `src/render.rs`. Checked against pictures of two built maps
+in the real game, from the same places with the same sun.
+
+- The map is drawn from what the builder makes of it: worn tarmac, standing grass, the
+  game's trees, the pit building, rails, signs, wires and lines the editor never drew. It
+  is made beside the window whenever the map has rested for a moment (about 7 s for a
+  whole map, 2 s for what is added to one of the game's tracks) and takes its place in one
+  frame. Beside a finished build the picture was off by 23.8 on the whole (8 px blur,
+  0..255), now by 5.4.
+- What was changed since shows at once: moved and new things by spare copies of the same
+  meshes, ground and roads in the simple drawing until the next look is there. That
+  drawing has the builder's colours now, measured patch by patch.
+- The eye in the top bar switches it off; the line at the foot says how things stand.
+  `EVOVIEW_EDIT_LOOK=0`: never.
+- The sun over a map based on a track stands where the game has it.
+- A wood stands in the editor as the builder sets it, tree by tree, and raising a hill in
+  one corner of it no longer shuffles the others.
+
 ### Shadows in the light of lamps
 
 `src/lampshadow.rs` (new), `src/track.rs`, `src/track.wgsl`, `src/render.rs`, `src/cull.rs`,

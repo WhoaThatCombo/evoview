@@ -29,6 +29,7 @@ pub mod gui;
 pub mod land;
 pub mod lanes;
 pub mod library;
+pub mod look;
 pub mod marks;
 pub mod mesh;
 pub mod open;
