@@ -332,7 +332,7 @@ fn lamp(s: &Section, gain: f32, all: &[Section]) -> Option<TrackLight> {
         falloff: -(start + 1.0),
         // (0 or a full turn: a bare bulb)
         spot: full > 0.0 && full < 300.0,
-        always_on: day >= 0.5 * night, gloss: 1.0,
+        always_on: day >= 0.5 * night, gloss: 1.0, casts: crate::lampshadow::Casts::No,
     })
 }
 

@@ -2,6 +2,39 @@
 
 ## Unreleased — accuracy and provenance pass
 
+### Shadows in the light of lamps
+
+`src/lampshadow.rs` (new), `src/track.rs`, `src/track.wgsl`, `src/render.rs`, `src/cull.rs`,
+`src/lights.rs`, `src/shader.wgsl`.
+
+- At night the driven car's head lights and the six nearest lamps that cast shadows have
+  a shadow map each, as in the game (eight in a captured frame, with its filter and bias):
+  a pit building's shadow on the lane, the car's own under a street lamp, walls and
+  barriers in the head lights' way. The lamps farther off still shine through walls.
+- The driven car's own body and cabin are shaded with the same maps: under a pit lane's
+  lamps the roof keeps the light off the floor.
+- At tracks that ship baked lamp shadows (Imola, Brands Hatch, Bathurst) only cars are in
+  a lamp's way: in the captured frame of Imola the game had none of the baked ones, and
+  its crowds are lit though the lamps' own fittings are in the way.
+- Costs nothing by day; at night 0.1 ms (Imola) to 0.6 ms (Spa) of the graphics card.
+  `EVOVIEW_LAMP_SHADOWS=0` turns them off, `EVOVIEW_LAMP_SHADOW_RES` sets a map's side
+  (1024).
+
+### Hands on the wheel, leather with its own grain, one-sided panels
+
+`src/carrig.rs`, `src/material.rs`, `src/render.rs`, `src/dash.rs`.
+
+- At a standstill the driver's hands stay on the wheel: the idle clip moved the shoulders
+  but not the arms, and the hands were 3 to 9 cm beside the rim on average. The game does
+  not play that clip in the driven car at all; `EVOVIEW_DRV_IDLE=1` brings it back.
+- The relief of a layer's clear coat repeats with the layer (`<L>_CustomClearCoatNormalUV`
+  decides, as in the game's shader). In 785 materials, most of them cabin leather and
+  plastic, it lay stretched over the whole part: an airbag cover looked crumpled.
+- A car's surfaces are seen from their front only where the material says so
+  (`cullMode`), as glass already was. `EVOVIEW_CAR_CULL=0` draws both sides.
+- Air temperature and steering angle are whole numbers for the cars' screens: one showed
+  "26.86400032043457".
+
 ### What cars and wet roads mirror
 
 `src/track.wgsl`, `src/track.rs`, `src/probe.rs`. Off a captured frame of a damp pit lane.

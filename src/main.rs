@@ -143,6 +143,7 @@ mod check_fx;
 mod strict;
 mod sky;
 mod signals;
+mod lampshadow;
 mod skyamb;
 mod taa;
 mod ssr;

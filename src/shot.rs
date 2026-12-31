@@ -209,7 +209,7 @@ impl Still {
         let pipes = crate::render::build_pipeline(
             &device, format, &uniform_buf, 4, &materials.layout, &bone_buf,
             &materials.env_view, &materials.env_samp, &materials.brdf_view, &materials.lut_view,
-            &shadow_view, &hero_shadow, &shadow_samp, &light_buf, &clouds, None, [None; 3], None, &crate::rain::streak_view(&device, &queue, None));
+            &shadow_view, &hero_shadow, &crate::lampshadow::Maps::new(&device).view, &shadow_samp, &light_buf, &clouds, None, [None; 3], None, &crate::rain::streak_view(&device, &queue, None));
         let far = shadows && !hero && outdoor && crate::render::cascades();
         if far {
             let mut lf = cam_u;
@@ -217,7 +217,7 @@ impl Still {
             queue.write_buffer(&pipes.light_buf_far, 0, bytemuck::bytes_of(&lf));
         }
         let track = crate::track::TrackRender::new(
-            &device, &queue, &car, format, 4, &shadow_view, &hero_shadow, &shadow_samp, &materials.lut_view, &materials,
+            &device, &queue, &car, format, 4, &shadow_view, &hero_shadow, &crate::lampshadow::Maps::new(&device).view, &shadow_samp, &materials.lut_view, &materials,
             &clouds, None);
         if let Some(t) = track.as_ref() {
             t.update(&queue, vp, eye, true, &cam_u);

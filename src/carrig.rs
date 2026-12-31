@@ -1339,22 +1339,30 @@ impl Rig {
                 self.apply_slot(&mut local, si, f, 1.0);
             }
         }
-        // 2. driver: base, idle (torso and head only), steer, legs, shifting
+        // 2. driver: base, idle, steer, legs, shifting. `rest`: how much of the
+        // arms is the idle's
+        let mut rest = 0.0;
         let driver_order = [Kind::DrvBase, Kind::DrvIdle];
         for k in driver_order.iter() {
             if let Some(si) = self.slot_of(k) {
                 if let Some(f) = self.slot_frame(si, inp) {
                     if *k == Kind::DrvIdle {
-                        // the idle (looking around, breathing) is a parked
-                        // car's: it fades out as the car gets going, so on the
-                        // move the driver faces the road
+                        // ⚠ The game does not play the idle (looking around,
+                        // letting go of the wheel for a third of the time) in
+                        // the driven car: in seven photos of cockpits on the
+                        // grid the hands are where the seat and steer clips put
+                        // them. EVOVIEW_DRV_IDLE=1 plays it in a parked car.
                         let v = inp.cs.speed_mps.abs() * 3.6;
-                        let w = 1.0 - ((v - 1.0) / 14.0).clamp(0.0, 1.0);
+                        let w = (1.0 - ((v - 1.0) / 14.0).clamp(0.0, 1.0)) * crate::envc::f32_or("EVOVIEW_DRV_IDLE", 0.0);
                         if crate::envc::var_os("EVOVIEW_DRV_LOG").is_some() && (inp.time * 4.0).fract() < 0.05 {
                             eprintln!("DRV t {:.2} kmh {v:.1} idle w {w:.2} frame {f:.1} wheel {:.1}", inp.time, inp.wheel_deg);
                         }
+                        // its arms hold the wheel straight: once it turns
+                        // they are the steer clip's
+                        let arms = self.slots[si].anim.as_ref().is_some_and(|a| a.tracks.iter().any(|t| t.bone.ends_with("LeftHand")));
+                        rest = if arms { w * (1.0 - inp.wheel_deg.abs() / 10.0).clamp(0.0, 1.0) } else { 0.0 };
                         if w > 0.0 {
-                            self.apply_idle(&mut local, si, f, w);
+                            self.apply_idle(&mut local, si, f, w, rest);
                         }
                     } else {
                         self.apply_slot(&mut local, si, f, 1.0);
@@ -1369,7 +1377,7 @@ impl Rig {
         };
         if let Some(si) = self.slot_of(&steer_kind) {
             if let Some(f) = self.slot_frame(si, inp) {
-                self.apply_slot(&mut local, si, f, 1.0);
+                self.apply_slot(&mut local, si, f, 1.0 - rest);
             }
         }
         for k in [Kind::DrvAccel, Kind::DrvBrake, Kind::DrvClutch, Kind::DrvHandbrake] {
@@ -1483,30 +1491,24 @@ impl Rig {
             .collect()
     }
 
-    /// The idle take breathes and looks around; only its torso, neck and head
-    /// tracks are used, so it never fights the steer or pedal layers.
-    fn apply_idle(&self, local: &mut [[f32; 16]], si: usize, f: f32, w: f32) {
+    /// The idle take breathes, looks around and lets go of the wheel now and
+    /// then: its neck and head by `w`, its torso and arms by `rest` (its legs
+    /// are the pedals'). ⚠ Torso and arms go together: the arms hang from the
+    /// shoulders, and on the steer clip's arms the hands left the wheel with
+    /// every breath, 3 to 9 cm on average.
+    fn apply_idle(&self, local: &mut [[f32; 16]], si: usize, f: f32, w: f32, rest: f32) {
         let s = &self.slots[si];
         let Some(a) = s.anim.as_ref() else { return };
         for (ti, t) in a.tracks.iter().enumerate() {
             let Some(bi) = s.track_bone.get(ti).copied().flatten() else { continue };
             let n = t.bone.trim_start_matches(crate::driver::BONE_PREFIX);
-            if !(n.starts_with("A_Abdom") || n == "A_CEST" || n == "A_Neck" || n == "A_Head") {
-                continue;
-            }
-            if t.frames.is_empty() {
+            let arm = ["LEFT", "RIGHT", "Left", "Right"].iter().any(|s| n.starts_with(s)) && ["Should", "Arm", "Hand"].iter().any(|s| n.contains(s));
+            let w = if n == "A_Neck" || n == "A_Head" { w } else if arm || n.starts_with("A_Abdom") || n == "A_CEST" || n == "A_Hips" { rest } else { 0.0 };
+            if t.frames.is_empty() || w <= 0.0 {
                 continue;
             }
             let k = t.frames[(f as usize).min(t.frames.len() - 1)];
-            if w >= 0.999 {
-                local[bi] = k;
-            } else {
-                // a component blend toward the take: fine for the small
-                // head / torso turns an idle makes
-                for j in 0..16 {
-                    local[bi][j] += (k[j] - local[bi][j]) * w;
-                }
-            }
+            local[bi] = if w >= 0.999 { k } else { blend_m(&local[bi], &k, w) };
         }
     }
 
