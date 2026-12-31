@@ -5833,10 +5833,10 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     car_cams.get(cam_sel).filter(|_| !watching)
                                 };
                                 dash_cam = through.is_some_and(|c| c.mode == 4);
-                                let inside = through.map_or_else(
-                                    // (a free camera in the driver's seat too)
-                                    || free && fly.as_ref().zip(mirrors.as_ref()).is_some_and(|(f, mr)| mr.in_cabin(td.matrices().0, f.pos)),
-                                    |c| c.mode == 1 || c.mode == 4);
+                                // ⚠ not from a free camera in the car: the game's
+                                // photos from the back seats have the head in them,
+                                // even from 10 cm away
+                                let inside = through.is_some_and(|c| c.mode == 1 || c.mode == 4);
                                 let zero = vec![0.0f32; 20];
                                 for &gi in body {
                                     let hide = ((!driver_on || dash_cam) && driver_meshes.contains(&gi)) || (inside && head_meshes.contains(&gi));
