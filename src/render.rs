@@ -2817,6 +2817,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         .then(|| crate::probe::Probe::new(&device, &queue, scene_format, samples));
     let cabin_at = crate::probe::Cabin::of(car.fx.as_deref());
     let mut cabin_turn = false;
+    let mirror_tint = crate::envc::var("EVOVIEW_MIRROR_TINT").map_or(false, |v| v == "1");
     crate::perf::vram_note("probe");
     crate::early::rehearsed();
     let mut lamp_maps = crate::lampshadow::Maps::new(&device);
@@ -8282,6 +8283,15 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             generic_draws!(pass, *phase);
                         }
                     }
+                            // ⚠ And once more over the windows: the game's door
+                            // mirrors do not take the side window's tint. In the
+                            // photos of five cars they are as bright as the mirror
+                            // in the middle, which shows the same picture; behind
+                            // the window ours were at 0.6 of that.
+                            // (EVOVIEW_MIRROR_TINT=1: tinted)
+                            if let Some(mr) = mirrors.as_ref().filter(|_| !mirror_tint) {
+                                mr.draw_glass(&queue, &mut pass, &meshes, vp_draw);
+                            }
                             drop(pass);
                             drop(_enc_main);
                             {
