@@ -865,8 +865,9 @@ pub fn head_beams(fx: Option<&CarFx>, st: &FxState, m: glam::Mat4, out: &mut [cr
 
 /// The track lamps on the driven car: the MAX_SPOTS that light its centre
 /// `c` most, in the fx block's spot rows (shader.wgsl `lamp_car`). `lamps`
-/// is LampGrid::lamps, `night` and `k` as the track shader's.
-pub fn track_spots(b: &mut [[f32; 4]; FX_VEC4], lamps: &[[f32; 16]], c: glam::Vec3, night: f32, k: f32) {
+/// is LampGrid::lamps, `night` and `k` as the track shader's. Returns which
+/// lamp each row is.
+pub fn track_spots(b: &mut [[f32; 4]; FX_VEC4], lamps: &[[f32; 16]], c: glam::Vec3, night: f32, k: f32) -> Vec<usize> {
     let mut top: Vec<(f32, usize, f32)> = Vec::new();
     for (i, l) in lamps.iter().enumerate() {
         let on = night.max(l[14]) * k;
@@ -900,6 +901,7 @@ pub fn track_spots(b: &mut [[f32; 4]; FX_VEC4], lamps: &[[f32; 16]], c: glam::Ve
         b[49 + n * 3] = [l[4] * s, l[5] * s, l[6] * s, ci];
     }
     b[63][1] = top.len() as f32;
+    top.iter().map(|t| t.1).collect()
 }
 
 /// The lamp in the driven car's cabin (location 5 of its .actor; blue in most

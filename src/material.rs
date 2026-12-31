@@ -990,8 +990,16 @@ fn layer_tile(m: &MaterialEntry, key: &str) -> f32 {
 /// The tile a layer's detail NORMAL uses: <L>_UVscaleNormal when the layer
 /// gives normals their own UV (<L>_CustomNormalUV), else the layer's UV.
 fn layer_normal_tile(m: &MaterialEntry, layer: &str) -> f32 {
-    if m.param(&[&format!("{layer}_CustomNormalUV")], 0.0) > 0.5 {
-        layer_tile(m, &format!("{layer}_UVscaleNormal"))
+    layer_own_tile(m, layer, "Normal")
+}
+
+/// ... and its clear coat's (<L>_CustomClearCoatNormalUV). ⚠ Without that
+/// switch the file's own scale is empty: read all the same, it was 1, and the
+/// relief of 785 materials, most of them leather and plastic in cabins, lay
+/// stretched over the whole part.
+fn layer_own_tile(m: &MaterialEntry, layer: &str, what: &str) -> f32 {
+    if m.param(&[&format!("{layer}_Custom{what}UV")], 0.0) > 0.5 {
+        layer_tile(m, &format!("{layer}_UVscale{what}"))
     } else {
         layer_tile(m, &format!("{layer}_UVscale"))
     }
@@ -1056,11 +1064,11 @@ pub fn paint_detail_maps(m: &MaterialEntry) -> PaintDetail {
     let (cc_n, cc_scale, cc_tile) = match slot("Red", "ClearCoatNormalMap") {
         Some(i) => (Some(i),
                     m.param(&["Red_ClearCoatNormalScale"], 0.0).clamp(0.0, 4.0),
-                    layer_tile(m, "Red_UVscaleClearCoatNormal")),
+                    layer_own_tile(m, "Red", "ClearCoatNormal")),
         None => match m.slot(&["Base_ClearCoatNormalMap"]) {
             Some(i) => (Some(i),
                         m.param(&["Base_ClearCoatNormalScale"], 0.0).clamp(0.0, 4.0),
-                        layer_tile(m, "Base_UVscaleClearCoatNormal")),
+                        layer_own_tile(m, "Base", "ClearCoatNormal")),
             None => (None, 0.0, 1.0),
         },
     };
@@ -2221,9 +2229,12 @@ impl Materials {
                     // 0, the default). A window is two sheets, ext_windows
                     // facing out and int_windows facing in: with both drawn
                     // it was tinted twice from either side.
-                    if !glass_blend { 0.0 }
-                    else if m.param(&["__cull"], 0.0) < 0.5 && m.param(&["ac1"], 0.0) < 0.5 && m.param(&["ac1F0"], 0.0) < 0.5 { 2.0 }
-                    else { 1.0 },
+                    // (-1: any other surface seen from its front only,
+                    // render.rs `one_sided`; an AC1 car's own are two-sided)
+                    match (glass_blend, m.param(&["__cull"], 0.0) < 0.5 && m.param(&["ac1"], 0.0) < 0.5 && m.param(&["ac1F0"], 0.0) < 0.5) {
+                        (true, one) => if one { 2.0 } else { 1.0 },
+                        (false, one) => if one { -1.0 } else { 0.0 },
+                    },
                     // y: 1 = hard cutout at flags.w; >= 2 = the game's
                     // dithered coverage at that opacity scale (shader.wgsl
                     // cutout_drop; EVOVIEW_CUTOUT_DITHER=0 the old threshold)

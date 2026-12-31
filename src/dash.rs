@@ -668,6 +668,8 @@ fn model(js: &mut Js, st: &FxState, shift_rpm: f32, limiter_rpm: f32) -> Val {
     let kmh = (st.speed_mps.abs() * 3.6) as f64;
     let whole = |x: f64| Val::Num(x.round());
     let num = |x: f32| Val::Num(x as f64);
+    // (whole numbers in the game's UICurrentCarState: pages print them as they come)
+    let int = |x: f32| Val::Num(x.trunc() as f64);
     let yes = Val::Bool;
     let limit = if t.rpm_limit > 0.0 { t.rpm_limit } else if limiter_rpm > 0.0 { limiter_rpm } else if shift_rpm > 0.0 { shift_rpm } else { 8000.0 };
     let fuel = if driven { t.fuel_l } else { 42.0 };
@@ -750,11 +752,11 @@ fn model(js: &mut Js, st: &FxState, shift_rpm: f32, limiter_rpm: f32) -> Val {
         ("gas_percent", num(st.throttle)), ("brake_percent", num(st.brake)), ("handbrake_percent", num(t.handbrake as u8 as f32)),
         ("water_temperature_c", whole(water as f64)), ("water_temperature_percent", num(water / 130.0)), ("water_pressure_bar", num(1.4)),
         ("oil_temperature", num(oil)), ("oil_pressure", num(if live { 4.2 } else { 0.0 })), ("fuel_pressure_bar", num(if on { 4.0 } else { 0.0 })),
-        ("air_temperature_c", num(air)), ("road_temperature_c", num(30.0)), ("exhaust_temperature_c", num(if live { 620.0 } else { air })),
+        ("air_temperature_c", int(air)), ("road_temperature_c", num(30.0)), ("exhaust_temperature_c", num(if live { 620.0 } else { air })),
         ("battery_temperature_c", num(32.0)), ("battery_voltage", num(if live { 13.8 } else { 12.4 })),
         ("g_forces", g), ("turbo_boost", num(t.boost)), ("turbo_boost_perc", num(if t.boost_max > 0.0 { (t.boost / t.boost_max).clamp(0.0, 1.0) } else { 0.0 })), ("turbo_boost_level", num(1.0)),
         ("current_torque", num(torque)), ("current_bhp", num(bhp)), ("maxtorque", num(t.torque_max)), ("maxbhp", num(t.bhp_max)),
-        ("steer_degrees", num(t.steer_deg)), ("steering_percent", num(t.steer)), ("car_compass", num(t.compass)),
+        ("steer_degrees", int(t.steer_deg)), ("steering_percent", num(t.steer)), ("car_compass", num(t.compass)),
         ("current_km", num(t.km)), ("total_km", whole(t.km as f64)), ("total_driving_time_s", Val::Num(secs as f64)),
         ("time_of_day_hours", Val::Num((mins / 60 % 24) as f64)), ("time_of_day_minutes", Val::Num((mins % 60) as f64)), ("time_of_day_seconds", Val::Num((secs % 60) as f64)),
         ("delta_time_ms", whole(lap.delta_ms)), ("current_lap_time_ms", whole(lap.current_ms)), ("predicted_lap_time_ms", whole(lap.predicted_ms)),

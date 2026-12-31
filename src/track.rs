@@ -402,6 +402,7 @@ pub struct TrackLight {
     /// f14 specular_scale (none given is 0: 37 of the 132 lamps in a captured
     /// frame have no highlight)
     pub gloss: f32,
+    pub casts: crate::lampshadow::Casts,
 }
 
 fn f32_to_f16(v: f32) -> u16 {
@@ -921,10 +922,13 @@ fn signal_lamp(name: &str, c: [f32; 3]) -> bool {
 pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
     let mut out = Vec::new();
     let keys = vfs.own_keys("scene");
+    use crate::lampshadow::Casts;
+    // (a lamp with a shadow map in a file of its own: Casts::Movers)
+    let baked = std::cell::Cell::new(false);
     let parse_light = |d: &[u8], a: usize, b: usize| -> TrackLight {
         let mut l = TrackLight {
             pos: [0.0; 3], dir: [0.0, -1.0, 0.0], color: [1.0; 3], intensity: 1.0, radius: 10.0,
-            inner: 0.0, outer: 45.0, falloff: 0.0, spot: false, always_on: false, gloss: 0.0,
+            inner: 0.0, outer: 45.0, falloff: 0.0, spot: false, always_on: false, gloss: 0.0, casts: Casts::No,
         };
         fields(d, a, b, |f, v| match (f, v) {
             (1, Val::Varint(t)) => l.spot = t == 1,
@@ -937,6 +941,8 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
             (5, v) => l.inner = v.f32(),
             (6, v) => l.outer = v.f32(),
             (14, v) => l.gloss = v.f32(),
+            (7, Val::Varint(t)) if t != 0 => l.casts = Casts::All,
+            (11, Val::Bytes(x, y)) if y > x => baked.set(true),
             (21, v) => l.falloff = v.f32(),
             (17, Val::Varint(t)) => l.always_on = t != 0,
             _ => {}
@@ -1076,6 +1082,9 @@ pub fn load_lights(vfs: &mut Vfs) -> Vec<TrackLight> {
                 }
             });
         });
+    }
+    if baked.get() {
+        out.iter_mut().filter(|l| l.casts == Casts::All).for_each(|l| l.casts = Casts::Movers);
     }
     if !out.is_empty() {
         let spots = out.iter().filter(|l| l.spot).count();
@@ -1335,6 +1344,10 @@ pub struct FrameUniform {
     /// z), z tiles a metre (0 = this track has none), w how much of the rubber
     /// is there
     pub ground: [f32; 4],
+    /// the lamps' shadow maps (lampshadow.rs Told): the views, and which beams
+    /// have the last two
+    pub spots: [[[f32; 4]; 4]; crate::lampshadow::N],
+    pub spot_heads: [f32; 4],
 }
 
 /// Track lamp radiance per unit of LightData intensity: 1 / 4 pi (the game's
@@ -1353,6 +1366,14 @@ pub const PLAYER_BEAMS: usize = 5;
 /// people, trees and grass do without.
 fn wraps_lamps(shader: &str) -> bool {
     ["uberbiplanar", "dynamictrack", "fence", "interiormapping", "terrainnew"].iter().any(|s| shader.starts_with(s))
+}
+
+/// The cameras of the shadow passes: the sun's three, then the lamps'
+/// (render.rs numbers its layers with the hero map, the car's alone, between).
+const SHADOW_CAMS: usize = 3 + crate::lampshadow::JOBS;
+
+fn shadow_cam(layer: usize) -> usize {
+    if layer > crate::render::LAYER_HERO as usize { layer - 1 } else { layer.min(2) }
 }
 
 /// A car's lamp on the road: xyz position + radius; xyz direction + the cosine
@@ -1506,7 +1527,7 @@ pub fn lamp_grid(lights: &[TrackLight]) -> Option<LampGrid> {
             l.pos[0], l.pos[1], l.pos[2], l.radius.max(0.1),
             l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity, l.falloff,
             l.dir[0], l.dir[1], l.dir[2], co,
-            ci.max(co + 1e-3), if l.spot { 1.0 } else { 0.0 }, if l.always_on { 1.0 } else { 0.0 }, l.gloss,
+            ci.max(co + 1e-3), if l.spot { l.casts.mark() } else { 0.0 }, if l.always_on { 1.0 } else { 0.0 }, l.gloss,
         ]);
     }
     let mut cells = Vec::with_capacity(lists.len());
@@ -2772,6 +2793,8 @@ pub struct TrackRender {
     lamp_info: [f32; 2],
     /// the lamps as uploaded (LampGrid::lamps), for the cars' own shading
     pub lamp_list: Vec<[f32; 16]>,
+    /// (None: the track editor's, src/edit/gpu.rs)
+    lamp_buf: Option<wgpu::Buffer>,
     /// Alpha-tested shadow casting for cutout materials (tree and forest
     /// cards): the car-style shadow pass has no fragment stage, so a card
     /// threw its whole rectangle as a solid shadow - the dark slabs and
@@ -2779,8 +2802,8 @@ pub struct TrackRender {
     /// cascade, its view_proj the light matrix, with a stand-in at the
     /// shadow-map slot (the map is being written).
     shadow_cut: wgpu::RenderPipeline,
-    shadow_bufs: [wgpu::Buffer; 3],
-    shadow_bgs: [wgpu::BindGroup; 3],
+    shadow_bufs: [wgpu::Buffer; SHADOW_CAMS],
+    shadow_bgs: [wgpu::BindGroup; SHADOW_CAMS],
     /// animated props and their bone buffer (binding 14)
     anim: Option<std::sync::Arc<TrackAnim>>,
     /// the clip frames last written (TrackAnim::frame_key): the clips step
@@ -3431,6 +3454,7 @@ impl TrackRender {
         samples: u32,
         shadow_view: &wgpu::TextureView,
         hero_shadow: &wgpu::TextureView,
+        lamp_shadows: &wgpu::TextureView,
         shadow_samp: &wgpu::Sampler,
         lut_view: &wgpu::TextureView,
         materials: &crate::material::Materials,
@@ -3569,6 +3593,17 @@ impl TrackRender {
                 tex_entry(27, wgpu::TextureViewDimension::Cube),
                 // the rubber on the road and its water (dyntrack.rs)
                 tex_entry(28, wgpu::TextureViewDimension::D2),
+                // the lamps' shadow maps (lampshadow.rs)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 29,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let anim = car.track_env.as_ref().and_then(|e| e.anim.clone());
@@ -3706,7 +3741,7 @@ impl TrackRender {
         let storage = |label: &str, bytes: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytes,
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let lamp_list = grid.as_ref().map_or(Vec::new(), |g| g.lamps.clone());
         let (lamp_buf, cell_buf, index_buf, lamp_rect, lamp_info) = match &grid {
@@ -3722,6 +3757,8 @@ impl TrackRender {
         };
         // (a map being edited: room for the lamps still to be put down)
         let (lamp_buf, cell_buf, index_buf) = if crate::edit::on() { crate::edit::gpu::lamp_room(device) } else { (lamp_buf, cell_buf, index_buf) };
+        // (the editor takes it below)
+        let mut lamp_buf = Some(lamp_buf);
         crate::perf::vram_note("track: lamps + storage");
         let pano = SkyPano::new(device);
         let cmap_view = device.create_texture(&wgpu::TextureDescriptor {
@@ -3776,7 +3813,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(shadow_samp) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(lut_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&pig_view) },
-                wgpu::BindGroupEntry { binding: 7, resource: lamp_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: lamp_buf.as_ref().unwrap().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: cell_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 9, resource: index_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(cloud_view) },
@@ -3798,6 +3835,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
                 wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
                 wgpu::BindGroupEntry { binding: 28, resource: wgpu::BindingResource::TextureView(&ground_view) },
+                wgpu::BindGroupEntry { binding: 29, resource: wgpu::BindingResource::TextureView(lamp_shadows) },
             ],
         });
         // the car's mirrors (render.rs): the same frame, another camera
@@ -3818,7 +3856,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(shadow_samp) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(lut_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&pig_view) },
-                wgpu::BindGroupEntry { binding: 7, resource: lamp_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: lamp_buf.as_ref().unwrap().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: cell_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 9, resource: index_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(cloud_view) },
@@ -3840,6 +3878,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
                 wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
                 wgpu::BindGroupEntry { binding: 28, resource: wgpu::BindingResource::TextureView(&ground_view) },
+                wgpu::BindGroupEntry { binding: 29, resource: wgpu::BindingResource::TextureView(lamp_shadows) },
             ],
         });
 
@@ -3861,7 +3900,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(shadow_samp) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(lut_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&pig_view) },
-                wgpu::BindGroupEntry { binding: 7, resource: lamp_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: lamp_buf.as_ref().unwrap().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: cell_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 9, resource: index_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(cloud_view) },
@@ -3883,6 +3922,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
                 wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
                 wgpu::BindGroupEntry { binding: 28, resource: wgpu::BindingResource::TextureView(&ground_view) },
+                wgpu::BindGroupEntry { binding: 29, resource: wgpu::BindingResource::TextureView(lamp_shadows) },
             ],
         });
 
@@ -3904,7 +3944,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(shadow_samp) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(lut_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&pig_view) },
-                wgpu::BindGroupEntry { binding: 7, resource: lamp_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: lamp_buf.as_ref().unwrap().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: cell_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 9, resource: index_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(cloud_view) },
@@ -3926,6 +3966,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
                 wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
                 wgpu::BindGroupEntry { binding: 28, resource: wgpu::BindingResource::TextureView(&ground_view) },
+                wgpu::BindGroupEntry { binding: 29, resource: wgpu::BindingResource::TextureView(lamp_shadows) },
             ],
         });
 
@@ -3944,13 +3985,13 @@ impl TrackRender {
         });
         // (and for the hero map, which a shadow pass writes too)
         let hero_standin = crate::render::hero_shadow_target(device, 1);
-        let shadow_bufs: [wgpu::Buffer; 3] = std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor {
+        let shadow_bufs: [wgpu::Buffer; SHADOW_CAMS] = std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("track shadow frame"),
             size: std::mem::size_of::<FrameUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
-        let shadow_bgs: [wgpu::BindGroup; 3] = std::array::from_fn(|i| device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let shadow_bgs: [wgpu::BindGroup; SHADOW_CAMS] = std::array::from_fn(|i| device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("track shadow frame bg"),
             layout: &frame_bgl,
             entries: &[
@@ -3961,7 +4002,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(shadow_samp) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(lut_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&pig_view) },
-                wgpu::BindGroupEntry { binding: 7, resource: lamp_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: lamp_buf.as_ref().unwrap().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: cell_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 9, resource: index_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(cloud_view) },
@@ -3983,6 +4024,7 @@ impl TrackRender {
                 wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::TextureView(&materials.brdf_view) },
                 wgpu::BindGroupEntry { binding: 27, resource: wgpu::BindingResource::TextureView(&sky_cube.1) },
                 wgpu::BindGroupEntry { binding: 28, resource: wgpu::BindingResource::TextureView(&ground_view) },
+                wgpu::BindGroupEntry { binding: 29, resource: wgpu::BindingResource::TextureView(&shadow_standin) },
             ],
         }));
 
@@ -4900,7 +4942,7 @@ impl TrackRender {
             let mat = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("edit material"), contents: bytemuck::bytes_of(&u), usage: wgpu::BufferUsages::UNIFORM });
             crate::edit::gpu::Scene::make(device, &frame_bgl, &shader, &wrap, &mat, format, samples);
-            crate::edit::gpu::scene(|s| s.lamp_bufs(lamp_buf, cell_buf, index_buf, env.map_or(Vec::new(), |e| e.lights.clone())));
+            crate::edit::gpu::scene(|s| s.lamp_bufs(lamp_buf.take().unwrap(), cell_buf, index_buf, env.map_or(Vec::new(), |e| e.lights.clone())));
         }
 
         // the cloud shadow map: only the frame and the cloud textures (the
@@ -5123,6 +5165,7 @@ impl TrackRender {
             lamp_rect,
             lamp_info,
             lamp_list,
+            lamp_buf,
             shadow_cut,
             shadow_bufs,
             shadow_bgs,
@@ -5294,7 +5337,7 @@ impl TrackRender {
     ) {
         // the track editor's ground and things cast too (src/edit)
         if crate::edit::on() {
-            crate::edit::gpu::scene(|s| s.draw_shadow(pass, &self.shadow_bgs[layer.min(2)], layer));
+            crate::edit::gpu::scene(|s| s.draw_shadow(pass, &self.shadow_bgs[shadow_cam(layer)], layer));
         }
         let mut set = false;
         let mut geo: *const wgpu::Buffer = std::ptr::null();
@@ -5315,7 +5358,7 @@ impl TrackRender {
             }
             if !set {
                 pass.set_pipeline(&self.shadow_cut);
-                pass.set_bind_group(0, &self.shadow_bgs[layer.min(2)], &[]);
+                pass.set_bind_group(0, &self.shadow_bgs[shadow_cam(layer)], &[]);
                 set = true;
             }
             if !std::ptr::eq(geo, std::sync::Arc::as_ptr(&m.vertices)) {
@@ -5430,6 +5473,7 @@ impl TrackRender {
             w[5..].copy_from_slice(&fog(1.0));
             w
         };
+        let told = *crate::lampshadow::TOLD.lock().unwrap_or_else(|e| e.into_inner());
         let u = FrameUniform {
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
@@ -5547,6 +5591,8 @@ impl TrackRender {
                 [[0.0; 4]; 4]
             },
             ground: [self.surface_at[0], self.surface_at[1], self.surface_at[2], crate::dyntrack::session_rubber() * crate::rain::rubber_left()],
+            spots: told.vp,
+            spot_heads: told.heads,
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
         self.last_frame.set(Some(u));
@@ -6110,6 +6156,21 @@ impl TrackRender {
 
     /// The far cascade's pass draws on `vp`: not the map the frame reads
     /// while the next one is being made (farmap.rs).
+    pub fn update_lamp(&self, queue: &wgpu::Queue, job: usize, vp: glam::Mat4) {
+        let Some(mut s) = self.last_frame.get() else { return };
+        s.view_proj = vp.to_cols_array_2d();
+        s.misc[2] = 1.0e9;
+        s.misc[3] = 1.0e9;
+        queue.write_buffer(&self.shadow_bufs[3 + job], 0, bytemuck::bytes_of(&s));
+    }
+
+    /// Lamp `i` has shadow map `map` (track.wgsl lamp_shadow), or none.
+    pub fn lamp_map(&self, queue: &wgpu::Queue, i: usize, map: Option<usize>) {
+        let v = map.map_or(1.5, |m| 2.0 + m as f32);
+        let Some(b) = &self.lamp_buf else { return };
+        queue.write_buffer(b, (i * 64 + 13 * 4) as u64, bytemuck::bytes_of(&v));
+    }
+
     pub fn update_far(&self, queue: &wgpu::Queue, vp: glam::Mat4) {
         let Some(mut s) = self.last_frame.get() else { return };
         s.view_proj = vp.to_cols_array_2d();

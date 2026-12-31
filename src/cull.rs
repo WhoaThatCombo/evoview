@@ -101,6 +101,9 @@ impl SeenCells {
 
 /// Plants are drawn in rings this far out, m, every species of a ring before
 /// the next ring: a near tree of one hides the far ones of all.
+/// the views culled for: near, far, two mirrors, the probe, middle, and the
+/// lamps' shadow maps (lampshadow.rs)
+const SLOTS: usize = 6 + crate::lampshadow::JOBS;
 const RINGS: [f32; 6] = [120.0, 250.0, 500.0, 1000.0, 1800.0, f32::INFINITY];
 pub type Rings = [u32; RINGS.len()];
 
@@ -162,10 +165,10 @@ struct Entry {
     /// per shadow cascade (0 near, 1 far)
     /// per extra view: 0 near shadow, 1 far shadow, 2 mirror, 3 reflection probe, 4 rear-view camera,
     /// 5 middle shadow cascade
-    shadow_buf: [Option<wgpu::Buffer>; 6],
-    shadow_count: [u32; 6],
+    shadow_buf: [Option<wgpu::Buffer>; SLOTS],
+    shadow_count: [u32; SLOTS],
     /// the instances last uploaded per view, to skip identical uploads
-    shadow_last: [Vec<u32>; 6],
+    shadow_last: [Vec<u32>; SLOTS],
     /// squared [near, far) distance band when this is one LOD of a prop,
     /// x the current lodDistanceScale
     lod: Option<[f32; 2]>,
@@ -950,7 +953,7 @@ impl Culler {
                 fill,
                 tris: m.draws.iter().map(|d| d.1 / 3).sum(),
                 gpu: gi, balls: crate::edit::on().then(|| c.extend(r)), spheres, place, tail, extra: Vec::new(), extra_was: None, extra_tail: Vec::new(), cast_map: None,
-                last: Vec::new(), shadow_buf: Default::default(), shadow_count: [0; 6], shadow_last: Default::default(),
+                last: Vec::new(), shadow_buf: Default::default(), shadow_count: [0; SLOTS], shadow_last: Default::default(),
                 lod: None,
                 band: None,
                 raw_lod: src.lod,
@@ -1218,7 +1221,7 @@ impl Culler {
         // (`lod` is scaled for the main view)
         let s2 = game.map_or(lod_scale, |g| self.scale / g.lod()).powi(2);
         let p2 = lod_scale * lod_scale;
-        let _t = crate::bench::cpu(["cull shadow", "cull far", "cull mirror", "cull probe", "cull rear cam", "cull mid"][c.min(5)]);
+        let _t = crate::bench::cpu(["cull shadow", "cull far", "cull mirror", "cull probe", "cull rear cam", "cull mid", "cull lamps"][c.min(6)]);
         let rows = [light_vp.row(0), light_vp.row(1), light_vp.row(2), light_vp.row(3)];
         let mut planes = [
             rows[3] + rows[0],
@@ -1245,7 +1248,7 @@ impl Culler {
         };
         // the shadow cascades draw each LOD's casters with its shadow
         // level's geometry (load.rs forceShadowLod); other views draw as seen
-        let redirect = matches!(c, 0 | 1 | 5);
+        let redirect = matches!(c, 0 | 1 | 5..);
         let slice = if c == 1 { self.far_slice } else { (0, 1) };
         // The mirrors, the rear-view camera and the probe: specks a kilometre
         // off (VIEW_FAR). `tiny` is VIEW_PX pixels of radius there.
@@ -1345,8 +1348,8 @@ impl Culler {
         // and past 3.36 M placements one was over the 256 MiB buffer limit
         let max_rows = *self.max_rows.get_or_insert_with(|| (device.limits().max_buffer_size / 80) as usize);
         // (EVOVIEW_TRI_DUMP, as in `update`: once per view, the probe's six faces)
-        static DUMPED: std::sync::Mutex<[u8; 6]> = std::sync::Mutex::new([0; 6]);
-        let dump = c > 1 && c != 5 && crate::bench::held() && crate::envc::var_os("EVOVIEW_TRI_DUMP").is_some()
+        static DUMPED: std::sync::Mutex<[u8; SLOTS]> = std::sync::Mutex::new([0; SLOTS]);
+        let dump = c > 1 && c < 5 && crate::bench::held() && crate::envc::var_os("EVOVIEW_TRI_DUMP").is_some()
             && DUMPED.lock().is_ok_and(|mut d| {
                 let left = d[c] < if c == 3 { 6 } else { 1 };
                 d[c] += left as u8;
@@ -1908,7 +1911,7 @@ mod grid_tests {
             fill: 1.0,
             gpu: 0, balls: None, moved: false, extra_was: None, spheres, place: Arc::new(vec![[0.0; 16]; n]), tail: vec![[0.0; 4]], extra: Vec::new(),
             extra_tail: Vec::new(), cast_map: None, last: Vec::new(), shadow_buf: Default::default(),
-            shadow_count: [0; 6], shadow_last: Default::default(), lod, raw_lod: None, raw_fade: [0.0; 4],
+            shadow_count: [0; SLOTS], shadow_last: Default::default(), lod, raw_lod: None, raw_fade: [0.0; 4],
             shadow_to: None, shadow_src: None, band: None, last_fade: Vec::new(), runs: Vec::new(),
             run_r: Vec::new(), order: Vec::new(), name: String::new(), others: None, wide: 0.0, lost: 0.0,
         }

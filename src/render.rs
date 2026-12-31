@@ -71,6 +71,11 @@ pub struct Uniforms {
     /// The open sky's harmonics x 1.75 (track.rs sky_rows), for the cabin;
     /// all 0 = not known.
     pub sky_sh: [[f32; 4]; 4],
+    /// The shadow maps of the track's lamps on the car (lights.rs
+    /// track_spots, row by row; lampshadow.rs): their views, and which map
+    /// each has (-1: none).
+    pub lamp_vp: [[[f32; 4]; 4]; crate::lights::MAX_SPOTS],
+    pub lamp_map: [f32; crate::lights::MAX_SPOTS],
 }
 
 /// The sun direction the outdoor branch shades with. Kept here so the shadow
@@ -540,6 +545,8 @@ pub fn uniforms_lit(
         ai_fx: [[0.0; 4]; crate::lights::AI_FX_VEC4],
         probe_box: [[0.0; 4]; 4],
         sky_sh: [[0.0; 4]; 4],
+        lamp_vp: [[[0.0; 4]; 4]; crate::lights::MAX_SPOTS],
+        lamp_map: [-1.0; crate::lights::MAX_SPOTS],
     }
 }
 
@@ -1516,6 +1523,7 @@ pub fn build_pipeline(
     lut_view: &wgpu::TextureView,
     shadow_view: &wgpu::TextureView,
     hero_shadow: &wgpu::TextureView,
+    lamp_shadows: &wgpu::TextureView,
     shadow_samp: &wgpu::Sampler,
     light_buf: &wgpu::Buffer,
     clouds: &crate::clouds::CloudGpu,
@@ -1644,6 +1652,8 @@ pub fn build_pipeline(
             wgpu::BindGroupLayoutEntry { binding: 15, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
             // the driven car's hero shadow map (hero_shadow_target)
             wgpu::BindGroupLayoutEntry { binding: 16, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+            // the track lamps' shadow maps (lampshadow.rs)
+            wgpu::BindGroupLayoutEntry { binding: 17, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
         ],
     });
     let camera_bg = |uniform_buf: &wgpu::Buffer| device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1688,6 +1698,7 @@ pub fn build_pipeline(
             wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(copy_view) },
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(streaks) },
             wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(hero_shadow) },
+            wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(lamp_shadows) },
         ],
     });
     let bind_group = camera_bg(uniform_buf);
@@ -1759,12 +1770,14 @@ pub fn build_pipeline(
                 wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(copy_view) },
                 wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(streaks) },
                 wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dummy_hero_view) },
+                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&dummy_shadow_view) },
             ],
         });
         (buf, bg)
     };
     let (light_buf_far, light_bind_group_far) = light_bg("light camera (far cascade)");
-    let light_x = [light_bg("light camera (mid cascade)"), light_bg("light camera (hero)")];
+    // (the middle cascade's, the hero map's, the lamps')
+    let light_x = std::array::from_fn(|_| light_bg("light camera"));
     let light_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("light bg"),
         layout: &bgl,
@@ -1786,6 +1799,7 @@ pub fn build_pipeline(
             wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(copy_view) },
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(streaks) },
             wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(&dummy_hero_view) },
+            wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&dummy_shadow_view) },
         ],
     });
     let bone_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1838,7 +1852,7 @@ pub fn build_pipeline(
     // `ssr`: the main pass's SSR targets after the colour (ssr.rs): Some(true)
     // where the material writes them; see-through surfaces attenuate them
     // (ssr::Behind) - the alpha-blended by coverage, the glass by its tint
-    let make_w = |label, entry: &str, blend: Option<wgpu::BlendState>, depth_write, format, cmp, ssr: Option<bool>, whole: bool| {
+    let make_w = |label, entry: &str, blend: Option<wgpu::BlendState>, depth_write, format, cmp, ssr: Option<bool>, whole: bool, cull: Option<wgpu::Face>| {
         let mut targets = vec![Some(wgpu::ColorTargetState {
             format,
             blend,
@@ -1893,10 +1907,7 @@ pub fn build_pipeline(
                 targets: &targets,
             }),
             primitive: wgpu::PrimitiveState {
-                // Car meshes carry plenty of single-sided trim; culling stays
-                // off until the winding convention is confirmed against the
-                // game.
-                cull_mode: None,
+                cull_mode: cull,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -1914,15 +1925,20 @@ pub fn build_pipeline(
             cache: None,
         })
     };
-    let make_f = |label, entry: &str, blend, depth_write, format, cmp, ssr| make_w(label, entry, blend, depth_write, format, cmp, ssr, false);
+    let make_f = |label, entry: &str, blend, depth_write, format, cmp, ssr| make_w(label, entry, blend, depth_write, format, cmp, ssr, false, None);
     let make = |label, entry, blend, depth_write| make_f(label, entry, blend, depth_write, format, wgpu::CompareFunction::Less, Some(false));
     let pipeline = || make_f("opaque", "fs_main", None, true, format, wgpu::CompareFunction::Less, Some(true));
     // ... for materials that never drop a pixel (`car_whole`)
-    let opaque_whole = || make_w("opaque (no discard)", "fs_main", None, true, format, wgpu::CompareFunction::Less, Some(true), true);
+    let opaque_whole = || make_w("opaque (no discard)", "fs_main", None, true, format, wgpu::CompareFunction::Less, Some(true), true, None);
     // The driven car from its cockpit (car_prepass): its opaque parts'
     // depth first, then shaded only where they are the nearest surface.
     let opaque_eq = || make_f("opaque (depth equal)", "fs_main", None, false, format, wgpu::CompareFunction::Equal, Some(true));
-    let depth_pre = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    // each of the three for what is seen from its front only (`one_sided`)
+    let front = Some(wgpu::Face::Back);
+    let one0 = || make_w("opaque, one side", "fs_main", None, true, format, wgpu::CompareFunction::Less, Some(true), false, front);
+    let one1 = || make_w("opaque (depth equal), one side", "fs_main", None, false, format, wgpu::CompareFunction::Equal, Some(true), false, front);
+    let one2 = || make_w("opaque (no discard), one side", "fs_main", None, true, format, wgpu::CompareFunction::Less, Some(true), true, front);
+    let depth_pre = [None, front].map(|cull| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("car depth prepass"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
@@ -1942,7 +1958,7 @@ pub fn build_pipeline(
             targets: &std::iter::once(Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::empty() }))
                 .chain(crate::ssr::extra_targets(false)).collect::<Vec<_>>(),
         }),
-        primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+        primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: true,
@@ -1953,7 +1969,7 @@ pub fn build_pipeline(
         multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
         multiview: None,
         cache: None,
-    });
+    }));
     // Bloom source (fxgpu.rs): emission only, HDR, on the main pass's depth.
     let glow = || make_f("glow", "fs_glow", Some(wgpu::BlendState {
         color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
@@ -1986,7 +2002,7 @@ pub fn build_pipeline(
     }), false);
     // side by side: with nothing in the driver's shader cache (a first start,
     // a new driver) each takes seconds to compile
-    let [pipeline, opaque_eq, opaque_whole, glow, blended, glass_tint, glass_add] = side_by_side([&pipeline, &opaque_eq, &opaque_whole, &glow, &blended, &glass_tint, &glass_add]);
+    let [pipeline, opaque_eq, opaque_whole, glow, blended, glass_tint, glass_add, one0, one1, one2] = side_by_side([&pipeline, &opaque_eq, &opaque_whole, &glow, &blended, &glass_tint, &glass_add, &one0, &one1, &one2]);
     // Depth-only, single-sampled, front faces culled. Culling the FRONT rather
     // than the back pushes the stored depth to the far side of a solid, which
     // is the cheapest way to keep near-flat ground from shadowing itself.
@@ -2039,7 +2055,7 @@ pub fn build_pipeline(
     // was left, ~15 cm off the road - inside the bias - so cars cast nothing.
     let shadow_car = shadow_with("shadow (cars)", None, false);
     Pipelines { pipeline, blended, glass_tint, glass_add, shadow: shadow_pipeline, shadow_car, shadow_split, bind_group,
-                light_bind_group, light_buf_far, light_bind_group_far, light_x, side, bone_bg, glow, opaque_eq, opaque_whole, depth_pre }
+                light_bind_group, light_buf_far, light_bind_group_far, light_x, side, bone_bg, glow, opaque_eq, opaque_whole, one_side: [one0, one1, one2], depth_pre }
 }
 
 /// How the frame is drawn - samples a pixel, the format the scene is drawn in -
@@ -2121,11 +2137,11 @@ pub fn rehearse(device: &wgpu::Device, queue: &wgpu::Queue, fly: bool, driving: 
     let streaks = crate::rain::streak_view(device, queue, None);
     std::thread::scope(|s| {
         s.spawn(|| build_pipeline(device, scene_format, &camera, samples, &mats.layout, &bones, &mats.env_view, &mats.env_samp, &mats.brdf_view,
-                                  &mats.lut_view, &shadow, &hero, &samp, &light, &clouds, None, [None; 3], None, &streaks));
+                                  &mats.lut_view, &shadow, &hero, &crate::lampshadow::Maps::new(device).view, &samp, &light, &clouds, None, [None; 3], None, &streaks));
         s.spawn(|| crate::fxgpu::FxGpu::new(device, queue, &car, &mats, scene_format, samples, &camera));
         s.spawn(|| crate::hud::Hud::new(device, out));
         if fly {
-            s.spawn(|| crate::track::TrackRender::new(device, queue, &car, scene_format, samples, &shadow, &hero, &samp, &mats.lut_view, &mats, &clouds, None));
+            s.spawn(|| crate::track::TrackRender::new(device, queue, &car, scene_format, samples, &shadow, &hero, &crate::lampshadow::Maps::new(device).view, &samp, &mats.lut_view, &mats, &clouds, None));
             s.spawn(|| crate::rainfall::Rainfall::new(device, scene_format));
             s.spawn(|| crate::taa::Taa::new(device, scene_format, 64, 64, 64, 64, samples));
             s.spawn(|| crate::ssr::active().then(|| crate::ssr::Ssr::new(device, scene_format, 64, 64)));
@@ -2158,8 +2174,9 @@ pub struct Pipelines {
     /// the far shadow cascade's light camera
     pub light_buf_far: wgpu::Buffer,
     pub light_bind_group_far: wgpu::BindGroup,
-    /// the middle cascade's and the driven car's hero map's light cameras
-    pub light_x: [(wgpu::Buffer, wgpu::BindGroup); 2],
+    /// the middle cascade's, the driven car's hero map's and the lamps' maps'
+    /// (lampshadow.rs) light cameras
+    pub light_x: [(wgpu::Buffer, wgpu::BindGroup); 2 + crate::lampshadow::JOBS],
     /// the cameras of a mirror and of the rear-view screen, with all the
     /// main one binds
     pub side: [(wgpu::Buffer, wgpu::BindGroup); 2],
@@ -2171,7 +2188,11 @@ pub struct Pipelines {
     pub opaque_eq: wgpu::RenderPipeline,
     /// the opaque pipeline without discards (`car_whole`)
     pub opaque_whole: wgpu::RenderPipeline,
-    pub depth_pre: wgpu::RenderPipeline,
+    /// the opaque pipeline, `opaque_eq` and `opaque_whole` with the back faces
+    /// left out (`one_sided`)
+    pub one_side: [wgpu::RenderPipeline; 3],
+    /// (and with the back faces left out)
+    pub depth_pre: [wgpu::RenderPipeline; 2],
 }
 
 /// The depth prepasses (car_prepass, track.rs cut_prepass) shade at depth
@@ -2200,6 +2221,15 @@ pub fn prepass_invariant(src: &str) -> String {
 /// discards: a fading rim, an AC1 light bar's steps, a cutout)?
 fn car_whole(u: &crate::material::MaterialUniform) -> bool {
     u.fx_m[2] < 0.5 && u.gl_em[2] <= 8.5 && u.misc[1] <= 0.5
+}
+
+/// Is an opaque car material seen from its front only (MaterialData.cullMode
+/// 0, most of them; material.rs misc.x)? Drawn from behind too, folds of the
+/// driver's skin and the insides of panels showed. EVOVIEW_CAR_CULL=0: all
+/// two-sided.
+fn one_sided(u: &crate::material::MaterialUniform) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    u.misc[0] < -0.5 && *ON.get_or_init(|| crate::envc::var("EVOVIEW_CAR_CULL").map_or(true, |v| v != "0"))
 }
 
 fn car_prepass() -> u8 {
@@ -2767,11 +2797,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
         .then(|| crate::probe::Probe::new(&device, &queue, scene_format, samples));
     crate::perf::vram_note("probe");
     crate::early::rehearsed();
+    let mut lamp_maps = crate::lampshadow::Maps::new(&device);
     let pipes = crate::perf::time("pipeline creation", || {
         build_pipeline(
             &device, scene_format, &uniform_buf, samples, &materials.layout, &bone_buf,
             &materials.env_view, &materials.env_samp, &materials.brdf_view, &materials.lut_view,
-            &shadow_view, &hero_shadow, &shadow_samp, &light_buf, &clouds, probe.as_ref().map(|p| &p.cube),
+            &shadow_view, &hero_shadow, &lamp_maps.view, &shadow_samp, &light_buf, &clouds, probe.as_ref().map(|p| &p.cube),
             [rain_views[0].as_deref(), rain_views[1].as_deref(), rain_views[2].as_deref()],
             scene_copy.as_ref().map(|c| &c.view), &streak_view)
     });
@@ -2815,7 +2846,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
     // Track geometry gets its own pipeline; None for a car on its own.
     crate::perf::vram_note("car fx");
     let track = crate::track::TrackRender::new(
-        &device, &queue, &car, scene_format, samples, &shadow_view, &hero_shadow, &shadow_samp, &materials.lut_view, &materials,
+        &device, &queue, &car, scene_format, samples, &shadow_view, &hero_shadow, &lamp_maps.view, &shadow_samp, &materials.lut_view, &materials,
         &clouds, probe.as_ref().map(|p| &p.cube));
 
     // Manual animation control. Each take has its own open/closed target and
@@ -6477,6 +6508,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             };
                         }
                         cam_u.fx = crate::lights::fx_block(car_fx.as_deref(), &fxst, opts.start_fly);
+                        // the lamps that light the driven car
+                        let mut on_car: Vec<usize> = Vec::new();
                         if let Some(g) = car_gfx.as_ref() {
                             crate::lights::script_glow(&mut cam_u.fx, &g.frame.glow);
                         }
@@ -6486,7 +6519,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let m = td.matrices().0;
                             let night = if crate::sky::active() { crate::sky::now().night } else { 0.0 };
                             let put = crate::edit::on().then(|| crate::edit::gpu::scene(|s| s.lamp_list.clone())).flatten();
-                            crate::lights::track_spots(&mut cam_u.fx, put.as_ref().unwrap_or(&t.lamp_list), m.transform_point3(Vec3::Y * 0.6), night, crate::track::lamp_k());
+                            on_car = crate::lights::track_spots(&mut cam_u.fx, put.as_ref().unwrap_or(&t.lamp_list), m.transform_point3(Vec3::Y * 0.6), night, crate::track::lamp_k());
                             crate::lights::cabin_lamp(&mut cam_u.fx, car_fx.as_deref(), &fxst, m);
                             let mut b = crate::track::BEAMS.lock().unwrap();
                             crate::lights::head_beams(car_fx.as_deref(), &fxst, m, &mut b[..crate::track::PLAYER_BEAMS]);
@@ -6524,6 +6557,22 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     let st = crate::fxstate::FxState { brake: a.brake(), ..st };
                                     crate::lights::head_beams(car_fx.as_deref(), &st, a.td.matrices().0, o);
                                 }
+                            }
+                        }
+                        // which lamps cast shadows this frame, and from which maps
+                        let lamp_jobs = match track.as_ref().filter(|_| shadows_on) {
+                            Some(t) => {
+                                let car = opts.track_drive.as_ref().map(|td| td.matrices().0.w_axis.truncate());
+                                let night = crate::sky::active() && crate::sky::now().night > 0.0;
+                                let beams = *crate::track::BEAMS.lock().unwrap();
+                                lamp_maps.choose(eye, car, &t.lamp_list, &beams, night, |i, m| t.lamp_map(&queue, i, m))
+                            }
+                            None => Vec::new(),
+                        };
+                        for (n, &i) in on_car.iter().enumerate() {
+                            if let Some((k, vp)) = lamp_maps.of(i) {
+                                cam_u.lamp_map[n] = k as f32;
+                                cam_u.lamp_vp[n] = vp;
                             }
                         }
                         if opts.start_fly {
@@ -6759,6 +6808,21 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 c.update_shadow(&device, &queue, 5, mid_vp, focus_mid, 0.3, tiny);
                             }
                             mid_drawn = Some(mid_vp);
+                        }
+                        // the lamps' maps (lampshadow.rs)
+                        for (k, j) in lamp_jobs.iter().enumerate() {
+                            let mut lu = cam_u;
+                            lu.view_proj = j.vp.to_cols_array_2d();
+                            queue.write_buffer(&pipes_all.light_x[2 + k].0, 0, bytemuck::bytes_of(&lu));
+                            if let Some(t) = track.as_ref() {
+                                t.update_lamp(&queue, k, j.vp);
+                            }
+                            if let Some(c) = culler.as_mut() {
+                                // (what covers less than two texels casts nothing seen,
+                                // and in a head light's beam less than six)
+                                let focal = j.vp.row(1).truncate().length() * crate::lampshadow::dim() as f32 * 0.5;
+                                c.update_shadow(&device, &queue, 6 + k, j.vp, j.at, 0.0, Some((j.at, if j.what == 5 { 3.0 } else { 1.0 } / focal)));
+                            }
                         }
                         // the car's hero map: every frame, it is the car alone
                         if let Some(m) = hero_vp {
@@ -7088,7 +7152,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             // jobs: (layer, target, clear, what) - what 0 all,
                             // 1 the scenery only (the cache), 2 the cars only,
                             // 3 the opponents only (carcull's meshes), 4 the
-                            // player's car only (the hero map)
+                            // player's car only (the hero map), 5 all but it
                             let mut jobs: Vec<(usize, &wgpu::TextureView, bool, u8)> = Vec::new();
                             if shadow_dirty {
                                 match shadow_cache.as_ref().filter(|_| !dhero || hero_opp) {
@@ -7117,6 +7181,9 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             }
                             if hero_vp.is_some() {
                                 jobs.push((LAYER_HERO as usize, &hero_shadow, true, 4));
+                            }
+                            for (k, j) in lamp_jobs.iter().enumerate() {
+                                jobs.push((LAYER_HERO as usize + 1 + k, &lamp_maps.layers[j.map], true, j.what));
                             }
                             if cache_dirty && shadow_dirty {
                                 shadow_cache_vp = Some(light_vp);
@@ -7246,7 +7313,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let _t = crate::bench::cpu("enc shadow");
                             let (meshes, carcull, culler, track) = (meshes_r, carcull_r, culler_r, track_r);
                             for &(layer, target, clear_it, what) in &jobs {
-                                if what == 2 || what == 3 && patch_old.is_none() {
+                                if layer == 0 && (what == 2 || what == 3 && patch_old.is_none()) {
                                     // the cached scenery into the live cascade
                                     if let Some((ct, _)) = shadow_cache.as_ref() {
                                         enc.copy_texture_to_texture(
@@ -7257,7 +7324,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     }
                                 }
                                 let mut sp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some(["shadow", "shadow (far)", "shadow (mid)", "shadow (hero)"][layer.min(3)]),
+                                    label: Some(["shadow", "shadow (far)", "shadow (mid)", "shadow (hero)", "shadow (lamp)"][layer.min(4)]),
                                     color_attachments: &[],
                                     depth_stencil_attachment: Some(
                                         wgpu::RenderPassDepthStencilAttachment {
@@ -7278,17 +7345,17 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 sp.set_bind_group(0, match layer {
                                     0 => &pipes_all.light_bind_group,
                                     1 => &pipes_all.light_bind_group_far,
-                                    2 => &pipes_all.light_x[0].1,
-                                    _ => &pipes_all.light_x[1].1,
+                                    l => &pipes_all.light_x[l - 2].1,
                                 }, &[]);
                                 // the culler's slot for this cascade (5: the middle one)
-                                let cslot = if layer == LAYER_MID as usize { 5 } else { layer };
+                                let cslot = if layer == LAYER_MID as usize { 5 } else if layer > LAYER_HERO as usize { layer + 2 } else { layer };
                                 // this map's light box: a moving car's mesh whose
                                 // cars all lie outside it casts nothing here
                                 let layer_vp = match layer {
                                     0 => Some(light_vp),
                                     1 => Some(far_vp),
                                     l if l == LAYER_MID as usize => Some(mid_vp),
+                                    l if l > LAYER_HERO as usize => Some(lamp_jobs[l - LAYER_HERO as usize - 1].vp),
                                     _ => hero_vp,
                                 };
                                 sp.set_bind_group(2, bone_bg, &[]);
@@ -7311,11 +7378,12 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                         continue;
                                     }
                                     // track geometry carries its extra stream, the car not
-                                    if (what == 1 && m.extra.is_none()) || (what >= 2 && m.extra.is_some() && !traf) {
+                                    if (what == 1 && m.extra.is_none()) || ((2..5).contains(&what) && m.extra.is_some() && !traf) {
                                         continue;
                                     }
                                     // opponents (carcull's) vs the player's car
-                                    if (what == 3 && !carcull.manages(mi_mesh) && !traf) || (what == 4 && carcull.manages(mi_mesh)) {
+                                    if (what == 3 && !carcull.manages(mi_mesh) && !traf) || (what == 4 && carcull.manages(mi_mesh))
+                                        || (what == 5 && m.extra.is_none() && !carcull.manages(mi_mesh)) {
                                         continue;
                                     }
                                     if m.extra.is_none() && m.instance_count > 0
@@ -7409,7 +7477,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                 }
                                 crate::bench::count("shadow meshes", n_mesh);
                                 crate::bench::count("shadow draws", n_draw);
-                                if let Some(t) = track.filter(|_| what < 2) {
+                                if let Some(t) = track.filter(|_| what < 2 || what == 5) {
                                     t.draw_shadow_cutouts(&mut sp, layer, meshes, &|gi| {
                                         let m = &meshes[gi];
                                         // (traffic: not into cached maps, as above)
@@ -7431,7 +7499,7 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                             origin: wgpu::Origin3d { x: 0, y: 0, z: 1 }, aspect: wgpu::TextureAspect::All },
                                         wgpu::Extent3d { width: shadow_dim, height: shadow_dim, depth_or_array_layers: 1 });
                                 }
-                                crate::bench::mark(enc, ["shadow near", "shadow far", "shadow mid", "shadow hero"][layer.min(3)]);
+                                crate::bench::mark(enc, ["shadow near", "shadow far", "shadow mid", "shadow hero", "shadow lamps"][layer.min(4)]);
                             }
                             crate::bench::mark(enc, "shadow");
                             };
@@ -7566,6 +7634,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                             let whole_on = crate::envc::var("EVOVIEW_CAR_WHOLE").map_or(true, |v| v != "0");
                             let whole_mat: Vec<bool> = materials.uniforms.iter().map(|u| whole_on && car_whole(u)).collect();
                             let whole_mat = &whole_mat[..];
+                            let one_mat: Vec<bool> = materials.uniforms.iter().map(one_sided).collect();
+                            let one_mat = &one_mat[..];
                             // every non-track mesh in load order (the cars on a track)
                             // (not each phase through the scenery's thousands)
                             let others: Vec<u32> = track_r.map_or_else(|| (0..meshes_r.len() as u32).collect(), |t| t.others(meshes_r));
@@ -7613,9 +7683,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                             continue;
                                         }
                                         if $phase == Blend::Opaque {
-                                            let want = if eq { 1 } else if whole_mat.get(mi).copied().unwrap_or(false) { 2 } else { 0 };
+                                            let one = one_mat.get(mi).copied().unwrap_or(false);
+                                            let want = (if eq { 1 } else if whole_mat.get(mi).copied().unwrap_or(false) { 2 } else { 0 }) + (if one { 3 } else { 0 });
                                             if want != pipe_cur {
-                                                $pass.set_pipeline([pipeline, &pipes_all.opaque_eq, &pipes_all.opaque_whole][want]);
+                                                let [a, b, c] = &pipes_all.one_side;
+                                                $pass.set_pipeline([pipeline, &pipes_all.opaque_eq, &pipes_all.opaque_whole, a, b, c][want]);
                                                 pipe_cur = want;
                                             }
                                         }
@@ -7659,7 +7731,8 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                     pass.set_bind_group(2, bone_bg, &[]);
                                     if pre_mesh.iter().any(|&p| p) {
                                         // (the same batches generic_draws! shades)
-                                        pass.set_pipeline(&pipes_all.depth_pre);
+                                        pass.set_pipeline(&pipes_all.depth_pre[0]);
+                                        let mut side = false;
                                         pass.set_bind_group(1, &mat_groups[0], &[]);
                                         for (gi, m) in meshes_r.iter().enumerate().filter(|&(gi, _)| pre_mesh[gi]) {
                                             let instances = culler_r.map_or(m.instance_count, |c| c.count(gi, m.instance_count));
@@ -7677,6 +7750,11 @@ pub async fn run(car: Car, skeleton: Option<crate::load::Skeleton>, animations: 
                                                 if mat_blend.get(mi).copied().unwrap_or(Blend::Opaque) != Blend::Opaque
                                                     || mirrors_r.map_or(false, |mr| mr.is_glass(gi, start)) {
                                                     continue;
+                                                }
+                                                let one = one_mat.get(mi).copied().unwrap_or(false);
+                                                if one != side {
+                                                    pass.set_pipeline(&pipes_all.depth_pre[one as usize]);
+                                                    side = one;
                                                 }
                                                 pass.draw_indexed(start..start + count, 0, first..first + instances);
                                             }

@@ -124,6 +124,10 @@ struct Frame {
     // the road's own rubber and water (dyntrack.rs): xy its corner, z tiles a
     // metre (0 = this track has none), w how much of the rubber is there
     ground: vec4<f32>,
+    // the lamps' shadow maps (lampshadow.rs): their views, and which beams
+    // have the last two
+    spots: array<mat4x4<f32>, 8>,
+    spot_heads: vec4<f32>,
 };
 
 // a local reflection probe (boxprobe.rs Gpu)
@@ -145,7 +149,8 @@ struct Lamp {
     col: vec4<f32>,
     // xyz spot direction, w cos(outer half-angle)
     dir: vec4<f32>,
-    // x cos(inner), y 1 = spot, z 1 = on by day too, w its specular_scale
+    // x cos(inner), y 1 = spot (1.5: one that casts shadows, 2 up: and has
+    // map y - 2, lampshadow.rs), z 1 = on by day too, w its specular_scale
     ext: vec4<f32>,
 };
 
@@ -297,6 +302,8 @@ struct HillGrid {
 @group(0) @binding(27) var t_skyc: texture_cube<f32>;
 // the rubber on the road and where its water gathers (dyntrack.rs)
 @group(0) @binding(28) var t_ground: texture_2d<f32>;
+// the lamps' shadow maps (lampshadow.rs)
+@group(0) @binding(29) var t_spots: texture_depth_2d_array;
 
 @group(1) @binding(0) var<uniform> mat: TrackMat;
 @group(1) @binding(1) var s_wrap: sampler;
@@ -1608,6 +1615,34 @@ fn lamp_falloff(d2: f32, rad: f32, e: f32) -> f32 {
 /// Burley's diffuse (0: the Uber family and the roads, Lambert).
 /// ⚠ One loop for both: the shader is as wide as its widest place, and two of
 /// them cost every pixel of the day 0.2 ms.
+/// How much of a lamp's light its shadow map `m` lets through at `p`: the
+/// game's (a tent of 3 x 3 texels in four looks, its bias, all of it outside
+/// the map).
+fn lamp_shadow(m: i32, p: vec3<f32>) -> f32 {
+    let c = frame.spots[m] * vec4<f32>(p, 1.0);
+    if (c.w <= 0.0) {
+        return 1.0;
+    }
+    let q = c.xyz / c.w;
+    let z = clamp(q.z - 0.00012, 0.01, 0.99999);
+    let dim = f32(textureDimensions(t_spots).x);
+    let at = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5) * dim + 0.5;
+    let b = floor(at);
+    let f = at - b;
+    let w0 = 3.0 - 2.0 * f;
+    let w1 = 1.0 + 2.0 * f;
+    let u0 = (b - 0.5 + (2.0 - f) / w0 - 1.0) / dim;
+    let u1 = (b - 0.5 + f / w1 + 1.0) / dim;
+    let lo = u0 == saturate(u0);
+    let hi = u1 == saturate(u1);
+    var s = 0.0;
+    s += w0.x * w0.y * select(1.0, textureSampleCompareLevel(t_spots, s_shadow, u0, m, z), all(lo));
+    s += w1.x * w0.y * select(1.0, textureSampleCompareLevel(t_spots, s_shadow, vec2<f32>(u1.x, u0.y), m, z), hi.x && lo.y);
+    s += w0.x * w1.y * select(1.0, textureSampleCompareLevel(t_spots, s_shadow, vec2<f32>(u0.x, u1.y), m, z), lo.x && hi.y);
+    s += w1.x * w1.y * select(1.0, textureSampleCompareLevel(t_spots, s_shadow, u1, m, z), all(hi));
+    return s * 0.0625;
+}
+
 fn local_light(p: vec3<f32>, n: vec3<f32>, face: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, f0: vec3<f32>, r: f32, k: vec4<f32>) -> vec3<f32> {
     var first = 0u;
     var own = 0u;
@@ -1676,8 +1711,15 @@ fn local_light(p: vec3<f32>, n: vec3<f32>, face: vec3<f32>, v: vec3<f32>, albedo
             col = lamps[j].col;
             gloss = lamps[j].ext.w;
             att *= max(frame.sky[2].w, lamps[j].ext.z) * frame.lamps.z;
+            if (ext.y > 1.75) {
+                att *= lamp_shadow(i32(ext.y - 1.5), p);
+            }
         } else {
             col = frame.beams[j + 2u];
+            let hd = vec2<f32>(f32(i - own)) == frame.spot_heads.xy;
+            if (any(hd)) {
+                att *= lamp_shadow(select(7, 6, hd.x), p);
+            }
             // a head light's pattern, laid over its cone's square (the game's
             // road shaders do so with the lamp's own matrix)
             let map = frame.beams[j + 3u].zw;

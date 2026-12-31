@@ -78,6 +78,10 @@ struct Camera {
     probe_box: array<vec4<f32>, 4>,
     // the open sky's harmonics x 1.75 (track.rs sky_rows), all 0 = unknown
     sky_sh: array<vec4<f32>, 4>,
+    // the shadow maps of the lamps on the car (lampshadow.rs), row by row of
+    // fx[47..]: their views, and which map each has (-1: none)
+    lamp_vp: array<mat4x4<f32>, 4>,
+    lamp_map: vec4<f32>,
 };
 
 /// Toward the sun (or the moon at night).
@@ -178,6 +182,8 @@ struct Material {
 @group(0) @binding(15) var t_streaks: texture_2d_array<f32>;
 // the driven car's hero shadow map (render.rs hero_shadow_target)
 @group(0) @binding(16) var t_shadow_hero: texture_depth_2d;
+// the track lamps' shadow maps (lampshadow.rs)
+@group(0) @binding(17) var t_spots: texture_depth_2d_array;
 @group(0) @binding(5) var shadow_samp: sampler_comparison;
 // The game's grading LUT: 32x32x64, studio in z 0..32, outdoor in 32..64.
 @group(0) @binding(6) var t_lut: texture_3d<f32>;
@@ -1417,6 +1423,34 @@ fn lamp_spots(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
+/// How much of lamp row `i` its shadow map lets through at `p` (track.wgsl
+/// lamp_shadow; the game's wider bias in the cabin, cockpitSpotlightShadowBias).
+fn lamp_shadow(i: i32, p: vec3<f32>) -> f32 {
+    let m = i32(camera.lamp_map[i]);
+    let c = camera.lamp_vp[i] * vec4<f32>(p, 1.0);
+    if (m < 0 || c.w <= 0.0) {
+        return 1.0;
+    }
+    let q = c.xyz / c.w;
+    let z = clamp(q.z - select(0.00012, 0.0005, mat.layer_coat.w > 0.5), 0.01, 0.99999);
+    let dim = f32(textureDimensions(t_spots).x);
+    let at = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5) * dim + 0.5;
+    let b = floor(at);
+    let f = at - b;
+    let w0 = 3.0 - 2.0 * f;
+    let w1 = 1.0 + 2.0 * f;
+    let u0 = (b - 0.5 + (2.0 - f) / w0 - 1.0) / dim;
+    let u1 = (b - 0.5 + f / w1 + 1.0) / dim;
+    if (any(u0 != saturate(u0)) || any(u1 != saturate(u1))) {
+        return 1.0;
+    }
+    var s = w0.x * w0.y * textureSampleCompareLevel(t_spots, shadow_samp, u0, m, z);
+    s += w1.x * w0.y * textureSampleCompareLevel(t_spots, shadow_samp, vec2<f32>(u1.x, u0.y), m, z);
+    s += w0.x * w1.y * textureSampleCompareLevel(t_spots, shadow_samp, vec2<f32>(u0.x, u1.y), m, z);
+    s += w1.x * w1.y * textureSampleCompareLevel(t_spots, shadow_samp, u1, m, z);
+    return s * 0.0625;
+}
+
 /// The track's lamps on the driven car (lights.rs track_spots): diffuse,
 /// the base's highlight, and the clear coat's.
 fn lamp_car(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, metallic: f32, rough: f32,
@@ -1435,6 +1469,10 @@ fn lamp_car(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, metalli
         if (ndl <= 0.0) {
             continue;
         }
+        let lit = select(1.0, lamp_shadow(i, p), a.w > 0.0);
+        if (lit <= 0.0) {
+            continue;
+        }
         let win = clamp(1.0 - d2 * d2 / (a.w * a.w * a.w * a.w), 0.0, 1.0);
         // (a negative radius: the cabin's own lamp, lights.rs cabin_lamp)
         let near = min((1.0 - smoothstep(0.9 * abs(a.w), abs(a.w), sqrt(d2))) / d2, 1.0);
@@ -1450,7 +1488,7 @@ fn lamp_car(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, metalli
             let fc = fresnel(ldh, vec3<f32>(0.04)).x * coat;
             e = e * (1.0 - fc) + vec3<f32>(fc * ggx(ndh, 0.1) * smith(ndv, ndl, 0.1) * g);
         }
-        c += k.rgb * e * (select(win * win / d2, near, a.w < 0.0) * cone * cone * ndl);
+        c += k.rgb * e * (select(win * win / d2, near, a.w < 0.0) * cone * cone * ndl * lit);
     }
     return c;
 }
