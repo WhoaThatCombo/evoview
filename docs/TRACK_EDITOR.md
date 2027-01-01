@@ -221,6 +221,18 @@ land is best brought in first: roads are then laid over it, no steeper than 15 %
 as high as each other where they meet, and bridges over what they cross.
 The project folder also gets `preview.png` (640 x 360) after a save.
 
+A height map is often drawn finer than it was measured. `grain` (metres, in
+map.json's `origin`) says how far apart its heights really are: a road then
+follows the run of the land over six times that to both sides, not each height
+(the Col de Turini went up 153 m on its way down with heights 30 m apart, now
+51). A coast in the `.osm` file sets the level of the sea.
+
+`evoview <content.kspkg> --edit <project> --edit-make <script>` runs commands
+of `script.rs` without a window, saves and ends. ACECM makes maps of real
+places with it: it fetches both files, then `land`, `osm` and `settle <country>`
+(the side of the road, up to eight start places named after their streets).
+Lakes and rivers are not drawn yet.
+
 ## The map as the game shows it
 
 `src/edit/look.rs`. The editor's own drawing is quick and simple. What the game gets is

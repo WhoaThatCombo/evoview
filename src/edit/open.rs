@@ -5,6 +5,7 @@
 //!     --edit-name <name>       its name then (else the folder's)
 //!     --edit-script <file>     runs commands (script.rs, view.rs) unseen, then ends:
 //!                              exit code 1 when one failed; --size WxH the pictures' size
+//!     --edit-make <file>       runs commands of script.rs without a window, saves, ends
 //!     --drive-car <car>        the car Test drives
 
 use super::project::{self, State};
@@ -74,6 +75,24 @@ fn make(pkg: &Path, dir: &Path, what: &str, name: &str) -> Result<Core, String> 
     c.save()?;
     println!("edit: made {} from {what}", dir.display());
     Ok(c)
+}
+
+/// `--edit-make <script>`: runs script.rs commands on a project, saves it and
+/// ends. No window, no game files: how ACECM makes a map of a real place.
+/// One line for each command; exit code 1 and the reason when one failed.
+pub fn unseen(dir: &str, script: &str) {
+    let dir = PathBuf::from(dir);
+    let text = std::fs::read_to_string(script).unwrap_or_else(|e| fail(format!("{script}: {e}")));
+    let Some(_held) = project::hold(&dir) else { fail("this map is open in the editor") };
+    let mut c = project::load(&dir).map(|s| Core::new(dir.clone(), s)).unwrap_or_else(|e| fail(e));
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match super::script::run(&mut c, l) {
+            Some(Ok(m)) => println!("made: {m}"),
+            Some(Err(e)) => fail(e),
+            None => fail(format!("{l}: no such command")),
+        }
+    }
+    c.save().unwrap_or_else(|e| fail(e));
 }
 
 pub fn run(pkg: &PathBuf, base_pkg: Option<&Path>, dir: &str, flag: &dyn Fn(&str) -> Option<String>) {

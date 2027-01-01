@@ -694,6 +694,9 @@ fn main() {
     if path.extension().map(|e| e == "kspkg").unwrap_or(false) {
         let base = flag("--base").map(PathBuf::from);
         // `--edit <project folder>`: the track editor (src/edit)
+        if let (Some(p), Some(f)) = (flag("--edit"), flag("--edit-make")) {
+            return edit::open::unseen(&p, &f);
+        }
         if let Some(p) = flag("--edit") {
             early(true, true);
             return edit::open::run(&path, base.as_deref(), &p, &flag);

@@ -226,6 +226,11 @@ impl Osm {
         of(&|w| rank(w) == Some(0)).or_else(|| of(&|w| rank(w).is_some())).or_else(|| of(&|_| true))
     }
 
+    /// Is there a coast in it?
+    pub fn coast(&self) -> bool {
+        self.ways.values().any(|w| w.tag("natural") == "coastline")
+    }
+
     /// From the middle to the farthest road, metres.
     pub fn reach(&self, c: LatLon) -> f32 {
         self.ways.values().filter(|w| rank(w).is_some()).flat_map(|w| &w.nodes).filter_map(|n| self.nodes.get(n)).map(|p| {
@@ -315,6 +320,10 @@ fn road_of(w: &Way) -> Road {
         r.speed_kmh = 50.0;
     }
     r.traffic = !matches!(h, "raceway" | "track" | "service");
+    // (two cars need 4.5 m; a lane narrower than that has none)
+    if r.traffic && !way1 {
+        if width >= 3.8 { r.nodes[0].width = r.nodes[0].width.max(4.5); } else { r.traffic = false; }
+    }
     r.name = [w.tag("name"), w.tag("ref")].into_iter().find(|s| !s.is_empty()).map_or_else(|| match h {
         "raceway" => "Race track", "motorway" => "Motorway", "service" => "Yard road", "track" => "Field track", "motorway_link" | "trunk_link" | "primary_link" => "Slip road", _ => "Road",
     }.to_string(), |s| s.to_string());

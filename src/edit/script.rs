@@ -15,7 +15,7 @@
 //!     opt <name> <value>   tool <name>   bring [kinds]
 //!     mark <kind> <x> <z> [yaw]   piece <tee|cross|round> <x> <z>   putset <n> <x> <z> [yaw]
 //!     pits <x> <z> <x> <z>   rails <road>   kerb <road> <n>   strew <x> <z>   align | even | sameway
-//!     land <file> [side n] [low n] [high n] ...   osm <file> [reach n] ...
+//!     land <file> [side n] [low n] [high n] ...   osm <file> [reach n] ...   settle [country]
 //!     undo [n]   redo [n]   save   reload   print <id>
 //!     expect <n> <kind | things | roads | joins | removed | picked>
 //!     expect_saved   the file read again is the same map
@@ -262,7 +262,7 @@ pub fn run(c: &mut Core, line: &str) -> Option<Result<String, String>> {
                 let size = a.iter().position(|x| *x == "size").and_then(|i| Some((a.get(i + 1)?.parse().ok()?, a.get(i + 2)?.parse().ok()?)));
                 let h = super::land::read(p, size)?;
                 let mut q = super::land::Fit::of(&h);
-                for (k, v) in [("side", &mut q.side), ("across", &mut q.across), ("low", &mut q.low), ("high", &mut q.high), ("times", &mut q.steep), ("smooth", &mut q.smooth), ("east", &mut q.east), ("south", &mut q.south)] {
+                for (k, v) in [("side", &mut q.side), ("across", &mut q.across), ("low", &mut q.low), ("high", &mut q.high), ("times", &mut q.steep), ("smooth", &mut q.smooth), ("east", &mut q.east), ("south", &mut q.south), ("grain", &mut q.grain)] {
                     if let Some(n) = opt(k) {
                         *v = n;
                     }
@@ -280,6 +280,8 @@ pub fn run(c: &mut Core, line: &str) -> Option<Result<String, String>> {
                 (q.houses, q.woods) = (opt("houses") != Some(0.0), opt("woods") != Some(0.0));
                 c.bring_osm(&super::osm::read(&b)?, &q)?
             }
+            // settle [country]: start places, the side of the road
+            "settle" => c.settle(a.first().copied().unwrap_or(""))?,
             "print" => {
                 let i = first()?;
                 c.s.object(i).map(|o| o.to_json().to_string()).or_else(|| c.s.road(i).map(|r| r.to_json().to_string())).ok_or(format!("nothing is called {i:?}"))?

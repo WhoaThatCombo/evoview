@@ -118,6 +118,11 @@ impl Heights {
         g.earth(self.w as f64 * 0.5 - 0.5, self.h as f64 * 0.5 - 0.5)
     }
 
+    /// Metres from one height to the next (0: the file does not say).
+    pub fn step(&self) -> f32 {
+        self.size().map_or(0.0, |s| (s.0 / (self.w.max(2) - 1) as f64) as f32)
+    }
+
     /// Its width and height in metres, when the file says so.
     pub fn size(&self) -> Option<(f64, f64)> {
         let g = self.grid?;
@@ -666,6 +671,9 @@ pub struct Fit {
     /// the map's middle, metres east and south of the file's
     pub east: f32,
     pub south: f32,
+    /// how far apart the heights were measured, when the file is finer than
+    /// that (0: as far as its points)
+    pub grain: f32,
 }
 
 impl Fit {
@@ -674,7 +682,7 @@ impl Fit {
         let across = known.map_or((h.w - 1) as f32 * 4.0, |s| s.0 as f32);
         let deep = known.map_or(across * (h.h - 1) as f32 / (h.w - 1) as f32, |s| s.1 as f32);
         let side = across.min(deep).min(4096.0);
-        Fit { side: (side / 64.0).floor().max(1.0) * 64.0, across: across.clamp(64.0, 200_000.0), low: 0.0, high: 120.0, steep: 1.0, smooth: 0.25, turn: 0, east: 0.0, south: 0.0 }
+        Fit { side: (side / 64.0).floor().max(1.0) * 64.0, across: across.clamp(64.0, 200_000.0), low: 0.0, high: 120.0, steep: 1.0, smooth: 0.25, turn: 0, east: 0.0, south: 0.0, grain: 0.0 }
     }
 
     /// The distance between two points of the ground.

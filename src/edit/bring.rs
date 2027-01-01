@@ -5,7 +5,7 @@
 use super::gui::Gui;
 use super::land::{self, local, Fit, Heights, LatLon, Need};
 use super::osm::{self, Osm, Take};
-use super::project::{num, Node, Road};
+use super::project::{num, Node, Object, Road};
 use super::roads::Curve;
 use super::terrain::{Terrain, KINDS};
 use super::view::Editor;
@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const CREDIT: &str = "Map data (c) OpenStreetMap contributors";
+/// Where one drives on the left (ISO 3166).
+const DRIVES_LEFT: &str = "AG AI AU BB BD BM BN BS BT BW CY DM FJ FK GB GD GG GY HK ID IE IM IN JE JM JP KE KI KN KY LC LK LS MO MS MT MU MV MW MY MZ NA NP NR NZ PG PK SB SC SG SH SR SZ TC TH TL TO TT TV TZ UG VC VG VI WS ZA ZM ZW";
 /// The steepest a real road is laid: 15 %.
 const STEEP: f32 = 0.15;
 /// A bridge's road over the one below.
@@ -30,13 +32,14 @@ impl Core {
         Some(LatLon { lat: o.get("lat")?.as_f64()?, lon: o.get("lon")?.as_f64()? })
     }
 
-    fn set_origin(&mut self, p: LatLon, sea: Option<f32>) {
+    fn set_origin(&mut self, p: LatLon, sea: Option<(f32, f32)>) {
         let r = |v: f64| (v * 1e7).round() / 1e7;
         let mut o = self.s.meta.get("origin").and_then(|v| v.as_object()).cloned().unwrap_or_default();
         o.insert("lat".into(), json!(r(p.lat)));
         o.insert("lon".into(), json!(r(p.lon)));
-        if let Some(h) = sea {
+        if let Some((h, grain)) = sea {
             o.insert("height".into(), num(h));
+            o.insert("grain".into(), num(grain));
         }
         self.s.set_meta("origin", Value::Object(o));
         // (the sun goes by it)
@@ -44,6 +47,13 @@ impl Core {
         q.insert("lat".into(), json!((p.lat * 1e4).round() / 1e4));
         q.insert("lon".into(), json!((p.lon * 1e4).round() / 1e4));
         self.s.set_meta("place", Value::Object(q));
+    }
+
+    /// How far apart the heights of the land really are, metres: a height map
+    /// drawn finer than it was measured says nothing in between.
+    fn grain(&self) -> f32 {
+        let o = self.s.meta.get("origin").and_then(|o| o.get("grain")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        o.clamp(0.0, 40.0)
     }
 
     fn empty(&self) -> bool {
@@ -100,7 +110,7 @@ impl Core {
         let side = t.size().x;
         self.s.terrain = Some(t);
         if let Some(p) = g.at {
-            self.set_origin(p, Some(g.sea));
+            self.set_origin(p, Some((g.sea, f.grain.max(h.step()))));
         }
         self.world.sync(&self.s);
         let real: HashSet<String> = self.s.roads.iter().filter(|r| r.x.get("source").and_then(|v| v.as_str()) == Some("osm")).map(|r| r.id.clone()).collect();
@@ -151,6 +161,10 @@ impl Core {
         if self.origin().is_none() {
             self.set_origin(c, None);
         }
+        // (level 0 is the land in the middle: the sea lies that much under it)
+        if let (true, None, Some(h)) = (o.coast(), self.s.meta.get("sea_level"), self.s.meta.get("origin").and_then(|v| v.get("height")).and_then(|v| v.as_f64())) {
+            self.s.set_meta("sea_level", num(-h as f32));
+        }
         if let (Some(id), true) = (&m.race, self.s.meta.get("layout").and_then(|l| l.get("racing_line")).and_then(|v| v.as_str()).unwrap_or("").is_empty()) {
             self.s.set_meta("layout", json!({"id": "main", "closed": true, "racing_line": id}));
         }
@@ -187,9 +201,80 @@ impl Core {
         Ok(said)
     }
 
+    /// What makes a real place one to drive in at once: the side of the road
+    /// its country drives on, and places to start from, named after their
+    /// streets. `country`: two letters, or nothing.
+    pub fn settle(&mut self, country: &str) -> Result<String, String> {
+        let cc = country.to_uppercase();
+        let left = DRIVES_LEFT.split(' ').any(|c| c == cc);
+        if cc.len() == 2 {
+            let mut q = self.s.meta.get("place").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+            q.insert("country".into(), json!(cc));
+            self.s.set_meta("place", Value::Object(q));
+            let mut t = self.s.meta.get("traffic").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+            t.insert("side".into(), json!(if left { "left" } else { "right" }));
+            self.s.set_meta("traffic", Value::Object(t));
+        }
+        let mut n = 0;
+        if !self.s.objects.iter().any(|o| o.kind == "freeroam_place") {
+            for o in self.street_places(left) {
+                self.s.add(o);
+                n += 1;
+            }
+        }
+        self.sel.clear();
+        self.commit("Places to start from");
+        Ok(format!("{n} places to start from, traffic on the {}", if left { "left" } else { "right" }))
+    }
+
+    /// Up to eight places on the streets, spread over the map, the first one
+    /// in its middle: four cars behind each other in their lane.
+    fn street_places(&self, left: bool) -> Vec<Object> {
+        const CARS: usize = 4;
+        const STEP: f32 = 8.0;
+        let need = CARS as f32 * STEP + 16.0;
+        let mut at: Vec<(Vec3, usize, f32)> = Vec::new();
+        for (i, r) in self.s.roads.iter().enumerate().filter(|(_, r)| r.traffic && r.nodes.len() > 1) {
+            let Some(c) = self.world.curves.get(i).filter(|c| c.len > need * 1.6) else { continue };
+            let mut s = need;
+            while s < c.len - 20.0 {
+                let on = |w: &str| c.at(s).is_some_and(|q| r.nodes.get(q.node).is_some_and(|n| n.x.contains_key(w)));
+                let clear = |q: Vec3| self.s.junctions.iter().all(|j| j.pos.distance(q) > 14.0);
+                if let (Some(q), Some(b)) = (c.at(s), c.at(s - need + 16.0)) {
+                    // (level, straight, and not where roads meet)
+                    if !on("bridge") && !on("tunnel") && clear(q.pos) && clear(b.pos) && q.fwd.dot(b.fwd) > 0.97 && (q.pos.y - b.pos.y).abs() < 0.07 * need {
+                        at.push((q.pos, i, s));
+                    }
+                }
+                s += 40.0;
+            }
+        }
+        let mut got: Vec<(Vec3, usize, f32)> = Vec::new();
+        let apart = self.s.terrain.as_ref().map_or(300.0, |t| t.size().min_element() * 0.12);
+        while got.len() < 8 {
+            let far = |p: &Vec3| got.iter().map(|g| g.0.distance(*p)).fold(f32::INFINITY, f32::min);
+            let next = if got.is_empty() { at.iter().min_by(|a, b| a.0.length().total_cmp(&b.0.length())) } else { at.iter().filter(|p| far(&p.0) > apart).max_by(|a, b| far(&a.0).total_cmp(&far(&b.0))) };
+            let Some(p) = next else { break };
+            got.push(*p);
+        }
+        let mut names: HashSet<String> = HashSet::new();
+        got.into_iter().map(|(_, i, s)| {
+            let (r, c) = (&self.s.roads[i], &self.world.curves[i]);
+            let spots: Vec<(Vec3, f32)> = (0..CARS).filter_map(|k| c.at(s - k as f32 * STEP)).map(|q| {
+                let side = if r.lanes.1 == 0 { 0.0 } else { q.width * if left { -0.25 } else { 0.25 } };
+                (q.at(side, 0.0), (super::project::yaw_of(q.fwd) * 10.0).round() / 10.0)
+            }).collect();
+            let name = (1..).map(|k| if k == 1 { r.name.clone() } else { format!("{} {k}", r.name) }).find(|n| names.insert(n.clone())).unwrap();
+            let mut o = super::kinds::make("freeroam_place", spots[0].0, spots[0].1);
+            o.set("name", json!(name));
+            o.set("spots", json!(spots.iter().map(|(p, y)| json!([num(p.x), num(p.y), num(p.z), num(*y)])).collect::<Vec<_>>()));
+            o
+        }).collect()
+    }
+
     /// More ground round the ground there is, level with its edge.
     fn widen(&mut self, side: f32) {
-        let f = Fit { side: (side / 64.0).ceil() * 64.0, across: 1.0, low: 0.0, high: 0.0, steep: 1.0, smooth: 0.0, turn: 0, east: 0.0, south: 0.0 };
+        let f = Fit { side: (side / 64.0).ceil() * 64.0, across: 1.0, low: 0.0, high: 0.0, steep: 1.0, smooth: 0.0, turn: 0, east: 0.0, south: 0.0, grain: 0.0 };
         let old = self.s.terrain.clone();
         let cell = f.cell().max(old.as_ref().map_or(1.0, |o| if o.size().x >= side { o.cell } else { 1.0 }));
         let n = (f.side / cell).round() as usize + 1;
@@ -301,17 +386,23 @@ impl Core {
         let mut g = vec![(0.0f32, 1.0f32); count];
         let mut near: Vec<Vec<(usize, f32)>> = vec![Vec::new(); count];
         let mut fixed = vec![true; count];
-        for (i, r) in roads.iter().enumerate() {
-            let mine = ids.contains(&r.id);
+        let over = 6.0 * self.grain();
+        // (where roads meet the wider one has more of a say)
+        let mut say = vec![(0.0f32, 0.0f32, 0.0f32); count];
+        for (i, r) in roads.iter().enumerate().filter(|(_, r)| ids.contains(&r.id)) {
+            let run = (over > 12.0).then(|| trend(r, over, &level));
             for (k, n) in r.nodes.iter().enumerate() {
                 let v = var[i][k];
-                if mine {
-                    // (inside a hill the land over it does not count)
-                    let inside = super::spans::is(r, k, "tunnel") && (k + 1 >= r.nodes.len() || super::spans::is(r, k + 1, "tunnel")) && (k == 0 || super::spans::is(r, k - 1, "tunnel"));
-                    g[v] = (level(n.pos), if inside { 0.001 } else { 1.0 });
-                    fixed[v] = false;
-                }
+                // (inside a hill the land over it does not count)
+                let inside = super::spans::is(r, k, "tunnel") && (k + 1 >= r.nodes.len() || super::spans::is(r, k + 1, "tunnel")) && (k == 0 || super::spans::is(r, k - 1, "tunnel"));
+                let (w, m) = (n.width * n.width, if inside && run.is_none() { 0.001 } else { 1.0 });
+                let h = run.as_ref().map_or_else(|| level(n.pos), |t| t[k]);
+                say[v] = (say[v].0 + h * w * m, say[v].1 + w * m, say[v].2.max(m));
+                fixed[v] = false;
             }
+        }
+        for (v, s) in say.iter().enumerate().filter(|x| x.1.1 > 0.0) {
+            g[v] = (s.0 / s.1, s.2);
         }
         for (i, r) in roads.iter().enumerate() {
             for (k, n) in r.nodes.iter().enumerate() {
@@ -430,6 +521,63 @@ impl Core {
         }
         self.world.sync(&self.s);
     }
+}
+
+/// How high the land runs along a road, at each of its points, without the
+/// ups and downs the height map only has because it is coarse: a straight
+/// line through the land `over` metres to both sides. Under a bridge and over
+/// a tunnel the land says nothing.
+fn trend(r: &Road, over: f32, level: &dyn Fn(Vec3) -> f32) -> Vec<f32> {
+    let n = r.nodes.len();
+    let (mut at, mut land): (Vec<f32>, Vec<(f32, f32)>) = (Vec::with_capacity(n), Vec::new());
+    let mut s = 0.0;
+    for k in 0..n {
+        at.push(s);
+        if k + 1 == n && !r.closed {
+            land.push((s, level(r.nodes[k].pos)));
+            break;
+        }
+        let (a, b) = (&r.nodes[k], &r.nodes[(k + 1) % n]);
+        let d = Vec2::new(a.pos.x - b.pos.x, a.pos.z - b.pos.z).length();
+        let off = |w: &str| a.x.contains_key(w) && b.x.contains_key(w);
+        if !off("bridge") && !off("tunnel") {
+            let m = (d / 10.0).ceil().max(1.0) as usize;
+            land.extend((0..m).map(|i| { let t = i as f32 / m as f32; (s + d * t, level(a.pos.lerp(b.pos, t))) }));
+        }
+        s += d;
+    }
+    if land.is_empty() {
+        return r.nodes.iter().map(|n| level(n.pos)).collect();
+    }
+    let round = r.closed.then_some(s);
+    at.iter().enumerate().map(|(k, &a)| {
+        let mut reach = over;
+        loop {
+            let (mut w, mut x, mut y, mut xx, mut xy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for &(q, h) in &land {
+                let mut d = q - a;
+                if let Some(l) = round {
+                    d -= (d / l).round() * l;
+                }
+                let u = (d / reach).abs();
+                if u < 1.0 {
+                    let (c, d, h) = ((1.0 - (u * u * u) as f64).powi(3), d as f64, h as f64);
+                    w += c;
+                    x += c * d;
+                    y += c * h;
+                    xx += c * d * d;
+                    xy += c * d * h;
+                }
+            }
+            // (in the middle of a long tunnel: from further away)
+            if w < 2.0 && reach < 5000.0 && land.len() > 3 {
+                reach *= 2.0;
+                continue;
+            }
+            let den = w * xx - x * x;
+            break if w < 1e-6 { level(r.nodes[k].pos) } else if den > w * w { ((y * xx - x * xy) / den) as f32 } else { (y / w) as f32 };
+        }
+    }).collect()
 }
 
 /// Paints an area with a kind of ground.
@@ -917,6 +1065,74 @@ mod tests {
         // and land from elsewhere is not taken
         std::fs::write(d.join("far.tif"), land_file(LatLon { lat: 51.0, lon: 7.5 })).unwrap();
         assert!(run_all(&mut m, &format!("land {}", d.join("far.tif").display())).unwrap_err().contains("somewhere else"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A slope of 6 % whose heights were measured every 30 m, each a few
+    /// metres off: the road goes down it, and not up and down.
+    #[test]
+    fn a_coarse_height_map_makes_no_hills_of_a_road() {
+        let c = LatLon { lat: 50.33, lon: 6.94 };
+        let d = project::tmp("coarse");
+        std::fs::create_dir_all(&d).unwrap();
+        let (x, y) = to_utm(c, 32, false);
+        let off = |i: usize, j: usize| ((i * 7919 + j * 104_729) % 97) as f64 / 97.0 * 8.0 - 4.0;
+        let f = |i: usize, j: usize| 400.0 - i as f64 * 30.0 * 0.06 + off(i, j);
+        std::fs::write(d.join("land.tif"), make_tiff(101, 101, f, true, 1, 1, 0, Some(("utm", 32632, [x - 1515.0, y + 1515.0, 30.0, 30.0])))).unwrap();
+        let node = |id: i64, e: f64, n: f64| { let p = super::super::land::earth(e, n, c); format!("<node id=\"{id}\" lat=\"{}\" lon=\"{}\"/>", p.lat, p.lon) };
+        let mut o = String::from("<osm version=\"0.6\">");
+        for k in 0..21 {
+            o += &node(k + 1, k as f64 * 100.0 - 1000.0, if k % 2 == 0 { 20.0 } else { -20.0 });
+        }
+        o += &format!("<way id=\"1\">{}<tag k=\"highway\" v=\"secondary\"/><tag k=\"name\" v=\"Slope Road\"/></way></osm>", (1..=21).map(|k| format!("<nd ref=\"{k}\"/>")).collect::<String>());
+        std::fs::write(d.join("roads.osm"), o).unwrap();
+        let climb = |grain: f32| {
+            let mut m = templates::make("empty", d.join("map"), "m", "m").unwrap();
+            run_all(&mut m, &format!("land {} side 2560 smooth 0 grain {grain}\nosm {} reach 1200", d.join("land.tif").display(), d.join("roads.osm").display())).unwrap();
+            let y: Vec<f32> = m.s.roads[0].nodes.iter().map(|n| n.pos.y).collect();
+            (y.windows(2).map(|w| (w[1] - w[0]).max(0.0)).sum::<f32>().min(y.windows(2).map(|w| (w[0] - w[1]).max(0.0)).sum()), (y[0] - y[y.len() - 1]).abs())
+        };
+        let (up, all) = climb(30.0);
+        assert!(up < 2.0 && (all - 120.0).abs() < 8.0, "{up} the wrong way, {all} in all");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_real_place_is_ready_to_drive() {
+        let c = LatLon { lat: 50.33, lon: 6.94 };
+        let d = project::tmp("settle");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("hills.tif"), land_file(c)).unwrap();
+        let shore = "<way id=\"900\"><nd ref=\"1\"/><nd ref=\"2\"/><tag k=\"natural\" v=\"coastline\"/></way></osm>";
+        std::fs::write(d.join("town.osm"), town(c).replace("</osm>", shore)).unwrap();
+        for (cc, side) in [("gb", "left"), ("DE", "right"), ("", "right")] {
+            let mut m = templates::make("empty", d.join("map"), "m", "m").unwrap();
+            run_all(&mut m, &format!("land {} side 2560\nosm {} reach 1200\nsettle {cc}", d.join("hills.tif").display(), d.join("town.osm").display())).unwrap();
+            assert_eq!(m.s.meta["traffic"]["side"], *side);
+            // the sea lies as far under level 0 as the middle of the map over it
+            let over = m.s.meta["origin"]["height"].as_f64().unwrap();
+            assert_eq!(m.s.meta["sea_level"].as_f64(), Some(-over));
+            let places: Vec<_> = m.s.objects.iter().filter(|o| o.kind == "freeroam_place").collect();
+            assert!(!places.is_empty());
+            let names: HashSet<&str> = places.iter().map(|o| o.s("name")).collect();
+            assert_eq!(names.len(), places.len());
+            for o in &places {
+                let spots = o.x["spots"].as_array().unwrap();
+                assert_eq!(spots.len(), 4);
+                for q in spots {
+                    let v: Vec<f32> = q.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+                    let p = Vec3::new(v[0], v[1], v[2]);
+                    // on a road, in its lane
+                    let (s, off) = m.world.curves.iter().filter_map(|c| c.nearest(p).map(|(k, u, _)| { let s = c.lerp(k, u); (s, (p - s.pos).dot(s.right)) })).min_by(|a, b| { let d = |x: &(super::super::roads::Sample, f32)| x.1.abs() + 3.0 * (p.y - x.0.pos.y).abs(); d(a).total_cmp(&d(b)) }).unwrap();
+                    assert!(off.abs() < s.width * 0.3 && (p.y - s.pos.y).abs() < 0.3, "{off} of {}", s.width);
+                    assert!(if side == "left" { off < 0.1 } else { off > -0.1 }, "{cc}: {off}");
+                }
+            }
+            // doing it again adds nothing
+            let n = m.s.objects.len();
+            run_all(&mut m, "settle FR").unwrap();
+            assert_eq!(m.s.objects.len(), n);
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 
