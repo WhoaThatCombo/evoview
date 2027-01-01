@@ -204,6 +204,11 @@ impl Core {
             Arc::make_mut(&mut self.s.objects).extend(l);
         }
         self.world.sync(&self.s);
+        if thin > 0 {
+            // (where a brook runs is known less well than where a road does)
+            self.lay_over(&ids, false);
+            self.brooks_under_roads();
+        }
         self.lay_roads(&ids);
         self.tidy_junctions();
         self.world.sync(&self.s);
@@ -333,6 +338,52 @@ impl Core {
     /// not with every bump, no steeper than 15 %, the same height where they
     /// meet, a bridge over what it crosses, and all of it over the water.
     pub fn lay_roads(&mut self, ids: &HashSet<String>) {
+        self.lay_over(ids, true);
+    }
+
+    /// Streams that come in cross roads lower than those, as far as their
+    /// channels can go down.
+    fn brooks_under_roads(&mut self) {
+        let Some(land) = self.s.terrain.clone() else { return };
+        let Some(w) = self.world.water.clone() else { return };
+        for o in self.s.objects.clone().iter().filter(|o| o.kind == "stream" && o.s("source") == "osm") {
+            let half = o.f("width", 3.0) * 0.5;
+            let l = o.list("points");
+            let mut p: Vec<Vec3> = l.windows(2).flat_map(|q| { let n = (q[0].distance(q[1]) / 6.0).ceil().max(1.0) as usize; (0..n).map(move |k| q[0].lerp(q[1], k as f32 / n as f32)) }).chain(l.last().copied()).collect();
+            let was = p.clone();
+            // the lake or river it ends in
+            let end = p.last().and_then(|e| w.near(e.x, e.z).filter(|q| q.depth > 0.0 && !w.bodies[q.body].is_stream()).map(|q| q.level).reduce(f32::max)).unwrap_or(f32::MIN);
+            for (r, c) in self.s.roads.iter().zip(&self.world.curves) {
+                let on = |k: usize, what: &str| super::spans::is(r, k, what) && super::spans::is(r, k + 1, what);
+                for q in &mut p {
+                    let Some((k, u, side)) = c.nearest(*q) else { continue };
+                    let s = c.lerp(k, u);
+                    if side.abs().max(Vec2::new(s.pos.x - q.x, s.pos.z - q.z).length()) > s.width * 0.5 + half + 3.0 || on(s.node, "tunnel") {
+                        continue;
+                    }
+                    let y = s.pos.y - if on(s.node, "bridge") { 1.5 } else { 0.5 };
+                    if land.sample(q.x, q.z).is_some_and(|h| h.0 - y < super::waters::TRENCH + 1.0) {
+                        q.y = q.y.min(y);
+                    }
+                }
+            }
+            for k in 1..p.len() {
+                p[k].y = p[k].y.min(p[k - 1].y);
+            }
+            p.iter_mut().for_each(|q| q.y = q.y.max(end));
+            if p != was {
+                let p = super::waters::slim(&p);
+                self.s.edit(&o.id, |o| {
+                    o.set_list("points", &p);
+                    o.pos.y = p[p.len() / 2].y;
+                });
+            }
+        }
+        self.world.sync(&self.s);
+    }
+
+    /// `brooks`: over the streams too.
+    fn lay_over(&mut self, ids: &HashSet<String>, brooks: bool) {
         let Some(land) = self.s.terrain.clone() else { return };
         let level = |p: Vec3| -> f32 {
             let (mut s, mut n) = (0.0, 0.0);
@@ -425,7 +476,7 @@ impl Core {
         if self.world.water.is_some() {
             self.world.sync(&self.s);
             for (i, _) in roads.iter().enumerate().filter(|(_, r)| ids.contains(&r.id)) {
-                floors.extend(self.floors(i, &var[i]));
+                floors.extend(self.floors(i, &var[i], brooks));
             }
         }
         let mut g = vec![(0.0f32, 1.0f32); count];
@@ -604,7 +655,7 @@ impl Core {
 
     /// How high road `i` has to lie at the water: a bridge well over it, any
     /// other road on a bank. `var`: the number of each of its points.
-    fn floors(&self, i: usize, var: &[usize]) -> Vec<Floor> {
+    fn floors(&self, i: usize, var: &[usize], brooks: bool) -> Vec<Floor> {
         let (r, c) = (&self.s.roads[i], &self.world.curves[i]);
         let Some(w) = self.world.water.as_ref() else { return Vec::new() };
         let n = r.nodes.len();
@@ -626,7 +677,7 @@ impl Core {
             let mut want = f32::NEG_INFINITY;
             for side in [-half, 0.0, half] {
                 let p = s.pos + s.right * side;
-                for q in w.near(p.x, p.z) {
+                for q in w.near(p.x, p.z).filter(|q| brooks || !w.bodies[q.body].is_stream()) {
                     let (out, brook) = (-q.depth, w.bodies[q.body].is_stream());
                     let over = match (brook, bridge) {
                         (false, true) if out < 2.0 => 3.0,

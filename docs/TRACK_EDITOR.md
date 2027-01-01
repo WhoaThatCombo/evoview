@@ -241,8 +241,9 @@ that share an edge are one. What falls dry, runs in a pipe or is smaller than
 80 m2 is left out, as are ditches, streams under 60 m, and a stream where the
 height map has no valley for it (its channel would be more than 3 m deep). At
 most 150 areas and 15 km of streams come in. Roads are laid over the water: a
-bridge 3 m over it, any other road beside it or across it on a bank. No house
-is put into it.
+bridge 3 m over it, any other road beside it or across it on a bank. A stream
+gives way first: it is cut lower where a road crosses it. No house is put
+into it.
 
 Its level comes from the height map, which is rough over water: a lake stands
 where most of it is drawn, but not over the lowest places of its shore. A river

@@ -131,7 +131,7 @@ fn rings(ways: &[&[i64]], at: &HashMap<i64, Vec2>, half: f32) -> Vec<Vec<i64>> {
         from.entry(a).or_default().push(b);
         from.entry(b).or_default().push(a);
     }
-    let mut walk = |start: i64, from: &mut BTreeMap<i64, Vec<i64>>| {
+    let walk = |start: i64, from: &mut BTreeMap<i64, Vec<i64>>| {
         let mut l = vec![start];
         loop {
             let a = l[l.len() - 1];
@@ -452,7 +452,7 @@ const STREAMS: f32 = 15_000.0;
 const POOLS: usize = 150;
 /// A stream whose channel would be cut deeper than this is not where the
 /// land has its valley.
-const TRENCH: f32 = 3.0;
+pub const TRENCH: f32 = 3.0;
 
 /// The waters of the file as things of the map. `land`: its height before
 /// any road; `half`: from the middle to the map's edge; `sea`: its level.
@@ -638,7 +638,7 @@ fn lines(o: &Osm, at: &HashMap<i64, Vec2>, r: f32, land: &dyn Fn(Vec2) -> Option
 }
 
 /// The points a stream needs: within a metre of its way, 20 cm of its fall.
-fn slim(p: &[Vec3]) -> Vec<Vec3> {
+pub fn slim(p: &[Vec3]) -> Vec<Vec3> {
     let mut keep = vec![false; p.len()];
     (keep[0], keep[p.len() - 1]) = (true, true);
     let mut todo = vec![(0, p.len() - 1)];
