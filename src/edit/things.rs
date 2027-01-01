@@ -218,7 +218,7 @@ pub fn row_step(a: &Asset, spacing: f32) -> f32 {
 fn library_items(o: &Object, lib: &Library, w: &World) -> Vec<(Mat4, u32)> {
     let find = |id: &str| lib.get(id).map(|(i, _)| i as u32);
     match o.kind.as_str() {
-        "prop" => find(o.s("asset")).map(|i| (place(o.pos, o.yaw, o.f("pitch", 0.0), o.f("roll", 0.0), o.f("scale", 1.0)), i)).into_iter().collect(),
+        "prop" => find(o.s("asset")).map(|i| (super::library::place_sized(o.pos, o.yaw, o.f("pitch", 0.0), o.f("roll", 0.0), o.size()), i)).into_iter().collect(),
         "line_of_props" => {
             let Some((i, a)) = lib.get(o.s("asset")) else { return Vec::new() };
             let down = |p: Vec3| w.probe(p.x, p.z, p.y + 1.5).filter(|h| p.y - h.p.y < 1.5).map_or(p, |h| h.p);

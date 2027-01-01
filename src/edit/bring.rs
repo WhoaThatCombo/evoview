@@ -152,6 +152,13 @@ impl Core {
         }
         let count = (m.roads.len(), m.junctions.len(), m.objects.iter().filter(|o| o.kind == "prop").count(), m.objects.iter().filter(|o| o.kind == "scatter").count());
         if let Some(t) = self.s.terrain.as_mut() {
+            if let Some(w) = &m.town {
+                // (what someone painted stays, and so does the rock of a slope)
+                let reach = Vec2::splat(take.reach);
+                // (yards of asphalt, here and there slabs)
+                let slabs = |p: Vec2| (p.x * 0.031 + 1.7 * (p.y * 0.013).sin()).sin() * (p.y * 0.027 + 1.3 * (p.x * 0.017).sin()).sin() > 0.42;
+                t.edit(-reach, reach, |p, _, _, _, k| if *k == 0 && w.at(p) { *k = if slabs(p) { 7 } else { 6 } });
+            }
             for (k, p) in &m.paint {
                 fill(t, *k, p);
             }
@@ -805,7 +812,8 @@ fn fill(t: &mut Terrain, kind: u8, p: &[Vec3]) {
             v.sort_by(f32::total_cmp);
             v
         });
-        if cuts.partition_point(|x| *x < q.x) % 2 == 1 {
+        // (a meadow on a cliff is a cliff)
+        if cuts.partition_point(|x| *x < q.x) % 2 == 1 && !(kind == 0 && *k == 5) {
             *k = kind;
         }
     });

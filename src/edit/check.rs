@@ -243,11 +243,11 @@ pub fn check(c: &Core) -> Vec<Finding> {
         let mut n = 0;
         for o in s.objects.iter().filter(|o| o.kind == "prop" && o.b("solid", true)) {
             let Some((_, a)) = c.lib.get(o.s("asset")).filter(|(_, a)| !a.hits.is_empty()) else { continue };
-            let (k, yaw) = (o.f("scale", 1.0), o.yaw.to_radians());
+            let (k, yaw) = (o.size(), o.yaw.to_radians());
             let hit = a.hits.iter().any(|(lo, hi)| {
                 let m = (*lo + *hi) * 0.5 * k;
                 let p = o.pos + Vec3::new(m.x * yaw.cos() + m.z * yaw.sin(), 0.0, m.z * yaw.cos() - m.x * yaw.sin());
-                let half = ((hi.x - lo.x).min(hi.z - lo.z) * 0.5 * k).min(6.0);
+                let half = (((hi.x - lo.x) * k.x).min((hi.z - lo.z) * k.z) * 0.5).min(6.0);
                 l.nearest(p).is_some_and(|(i, u, side)| { let q = l.lerp(i, u); side.abs() < q.width * 0.5 - 0.9 + half * 0.6 && flat(q.pos, p) < q.width * 0.5 + half && (q.pos.y - p.y).abs() < 4.0 })
             });
             if hit {

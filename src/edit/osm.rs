@@ -195,6 +195,8 @@ pub struct Made {
     pub objects: Vec<Object>,
     /// ground kinds over areas
     pub paint: Vec<(u8, Vec<Vec3>)>,
+    /// where houses stand close together
+    pub town: Option<Town>,
     /// the longest race track, if there is one
     pub race: Option<String>,
     pub notes: Vec<String>,
@@ -279,9 +281,65 @@ fn ground_kind(t: &HashMap<String, String>) -> Option<u8> {
         (_, "bare_rock" | "scree" | "cliff", _) => 5,
         (_, "heath" | "scrub", _) => 1,
         (_, _, "parking") => 6,
-        ("quarry", ..) => 3,
+        ("quarry" | "railway", ..) => 3,
+        ("industrial" | "commercial" | "retail", ..) => 6,
+        // (so a park in the middle of a city stays one)
+        ("grass" | "meadow" | "cemetery" | "village_green" | "recreation_ground" | "allotments", ..) | (_, "grassland", _) => 0,
+        _ if g("place") == "square" => 7,
+        _ if matches!(g("leisure"), "park" | "garden" | "golf_course" | "pitch" | "playground" | "dog_park") => if matches!(g("surface"), "asphalt" | "concrete" | "tartan" | "acrylic") { 6 } else { 0 },
         _ => return None,
     })
+}
+
+/// How much of the land round a point houses stand on, 0..1. Where that is a
+/// lot there are no lawns between them but yards, lanes and pavements.
+pub struct Town {
+    n: usize,
+    r: f32,
+    share: Vec<f32>,
+}
+
+impl Town {
+    const CELL: f32 = 8.0;
+    /// Half the side of the square a share is of, cells.
+    const ROUND: usize = 4;
+    /// From here on it is a town. Houses with gardens cover a tenth to a
+    /// fifth of the land, old towns and city blocks a third to a half.
+    const DENSE: f32 = 0.25;
+
+    /// `l`: the outlines of the houses, `r`: metres from the middle.
+    fn of(l: &[&[Vec2]], r: f32) -> Town {
+        let n = (2.0 * r / Self::CELL).ceil() as usize + 1;
+        let mut on = vec![0.0f32; n * n];
+        for p in l {
+            let (lo, hi) = p.iter().fold((Vec2::MAX, Vec2::MIN), |a, q| (a.0.min(*q), a.1.max(*q)));
+            // (a house is often smaller than a cell: its area goes to the cells it touches)
+            let c = |v: f32| (((v + r) / Self::CELL).floor().max(0.0) as usize).min(n - 1);
+            let (x, z) = (c(lo.x)..=c(hi.x), c(lo.y)..=c(hi.y));
+            let each = area(p) / (x.clone().count() * z.clone().count()) as f32 / (Self::CELL * Self::CELL);
+            z.for_each(|j| x.clone().for_each(|i| on[j * n + i] += each));
+        }
+        on.iter_mut().for_each(|v| *v = v.min(1.0));
+        // a mean along the rows, then along the columns
+        for flip in [false, true] {
+            let at = |a: usize, b: usize| if flip { b * n + a } else { a * n + b };
+            let mut out = vec![0.0f32; n * n];
+            for a in 0..n {
+                for b in 0..n {
+                    let (from, to) = (b.saturating_sub(Self::ROUND), (b + Self::ROUND).min(n - 1));
+                    out[at(a, b)] = (from..=to).map(|q| on[at(a, q)]).sum::<f32>() / (to - from + 1) as f32;
+                }
+            }
+            on = out;
+        }
+        Town { n, r, share: on }
+    }
+
+    pub fn at(&self, p: Vec2) -> bool {
+        let c = |v: f32| (v + self.r) / Self::CELL;
+        let (i, j) = (c(p.x), c(p.y));
+        i >= 0.0 && j >= 0.0 && (i as usize) < self.n && (j as usize) < self.n && self.share[j as usize * self.n + i as usize] >= Self::DENSE
+    }
 }
 
 /// "7.5", "24'", "7,5 m" in metres.
@@ -703,25 +761,60 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
     };
     // ---- houses
     if take.houses {
-        let homes: Vec<&std::sync::Arc<super::library::Asset>> = ["house_a", "house_b", "house_c", "house_d", "house_e", "house_f", "house_g", "house_h", "house_i", "shed", "garage_small", "barn", "stable", "shop", "bakery", "inn", "church", "tower_block", "warehouse"].iter().filter_map(|i| lib.assets.iter().find(|a| a.id == *i)).collect();
-        let mut found: Vec<(f32, Object)> = Vec::new();
-        for w in o.ways.values().filter(|w| w.tags.contains_key("building") && w.tag("building") != "no") {
+        let homes: Vec<&std::sync::Arc<super::library::Asset>> = ["house_a", "house_b", "house_c", "house_d", "house_e", "house_f", "house_g", "house_h", "house_i", "shed", "garage_small", "barn", "stable", "shop", "bakery", "inn", "church", "tower_block", "warehouse",
+            "city_a", "city_b", "city_c", "city_d", "city_e", "city_f", "city_g", "city_h", "city_i", "city_j", "city_k", "city_l", "city_m", "city_n"].iter().filter_map(|i| lib.assets.iter().find(|a| a.id == *i)).collect();
+        let high_of = |w: &Way| metres(w.tag("height")).or_else(|| w.tag("building:levels").parse::<f32>().ok().map(|n| n * 3.0 + 1.5)).filter(|h| (2.0..400.0).contains(h));
+        let plots: Vec<(&Way, Vec<Vec2>)> = o.ways.values().filter(|w| w.tags.contains_key("building") && w.tag("building") != "no").filter_map(|w| {
             let p: Vec<Vec2> = w.nodes.iter().filter_map(|n| at.get(n)).copied().collect();
-            if p.len() < 4 || p.iter().any(|q| q.x.abs() > r || q.y.abs() > r) || homes.is_empty() {
+            (p.len() >= 4 && p.iter().all(|q| q.x.abs() <= r && q.y.abs() <= r) && area(&p) >= 12.0).then_some((w, p))
+        }).collect();
+        let town = (!plots.is_empty()).then(|| Town::of(&plots.iter().map(|p| &p.1[..]).collect::<Vec<_>>(), r));
+        // north of the Alps the old towns have steep roofs, most other cities flat ones
+        let steep = c.lat > 45.0 && (-12.0..40.0).contains(&c.lon);
+        // (how much it is missed, how near to a road, half its narrow side, the thing)
+        let mut found: Vec<(f32, f32, Object)> = Vec::new();
+        for (w, p) in if homes.is_empty() { &[][..] } else { &plots[..] } {
+            let Some((mid, along, long, short)) = rect(p) else { continue };
+            // (an L or a yard in the middle: what is built on, not all round it)
+            let fill = (area(p) / (long * short).max(1.0)).clamp(0.3, 1.0);
+            let fit = if fill < 0.72 { (fill / 0.72).sqrt() } else { 1.0 };
+            let (long, short) = (long * fit, short * fit);
+            let Some((edge, to)) = road_at(mid) else { continue };
+            if edge < short * 0.3 + 0.8 {
                 continue;
             }
-            let Some((mid, along, long, short)) = rect(&p) else { continue };
-            if area(&p) < 12.0 {
-                continue;
-            }
-            let high = metres(w.tag("height")).or_else(|| w.tag("building:levels").parse::<f32>().ok().map(|n| n * 3.0 + 1.5));
-            let kind = w.tag("building");
+            let u = to.normalize_or_zero();
+            let city = town.as_ref().is_some_and(|t| t.at(mid));
+            let high = high_of(w).or(city.then_some(if long * short > 250.0 { 13.0 } else { 9.5 }));
+            let (kind, roof) = (w.tag("building"), w.tag("roof:shape"));
+            // a city's buildings are as long, deep and high as the real ones,
+            // with the front to the street
+            let turned = along.dot(u).abs() > 0.72;
+            let (wide, deep) = if turned { (short, long) } else { (long, short) };
             // the shape most like it, a little larger or smaller
-            let pick = homes.iter().map(|a| {
+            let pick = homes.iter().enumerate().map(|(n, a)| {
                 let (sx, sz) = (a.hi.x - a.lo.x, a.hi.z - a.lo.z);
+                // (not twice the same beside each other when several would do)
+                let some = ((w.nodes[0].unsigned_abs().wrapping_mul(2_654_435_761) >> 7).wrapping_add(n as u64 * 7919) % 101) as f32 / 101.0;
+                if a.id.starts_with("city_") {
+                    let (kx, kz) = ((wide / sx).clamp(0.7, 1.45), (deep / sz).clamp(0.7, 1.45));
+                    let mut off = (wide / (sx * kx)).ln().abs() * 2.0 + (deep / (sz * kz)).ln().abs() * 2.0 + (kx.ln().abs() + kz.ln().abs()) * 0.35 + 0.3 * some;
+                    let ky = high.map_or(1.0, |h| (h / a.hi.y).clamp(0.72, 1.4));
+                    off += high.map_or(if a.hi.y > 14.0 { 1.5 } else { 0.0 }, |h| (h / (a.hi.y * ky)).ln().abs() * 1.5 + ky.ln().abs() * 0.3);
+                    off += if city { if steep && high.unwrap_or(9.0) < 14.0 { 0.9 } else { -0.3 } } else { 0.9 };
+                    off += match roof { "" => 0.0, "flat" | "skillion" => -0.8, _ => 1.5 };
+                    off += match (kind, a.id.as_str()) {
+                        ("church" | "chapel" | "cathedral" | "garage" | "garages" | "shed" | "hut" | "roof" | "barn" | "farm_auxiliary" | "stable" | "greenhouse", _) => 3.0,
+                        ("industrial" | "warehouse", _) => 0.6,
+                        ("office" | "commercial" | "retail" | "supermarket" | "public" | "hotel", "city_e" | "city_h" | "city_j" | "city_k" | "city_l" | "city_m") => -0.3,
+                        ("apartments" | "residential", "city_e" | "city_h" | "city_j" | "city_k" | "city_l" | "city_m") => 0.5,
+                        _ => 0.0,
+                    };
+                    return (off, *a, Vec3::new(kx, ky, kz), if turned { along } else { along.perp() });
+                }
                 let (l, s) = (sx.max(sz), sx.min(sz));
                 let k = ((long * short) / (l * s).max(1.0)).sqrt().clamp(0.6, 1.8);
-                let mut off = (long / (l * k)).ln().abs() + (short / (s * k)).ln().abs();
+                let mut off = (long / (l * k)).ln().abs() + (short / (s * k)).ln().abs() + 0.15 * some;
                 off += high.map_or(if a.hi.y > 20.0 { 1.5 } else { 0.0 }, |h| (h / (a.hi.y * k)).ln().abs() * 0.7);
                 off += match (kind, a.id.as_str()) {
                     ("church" | "chapel" | "cathedral", "church") => -3.0,
@@ -730,41 +823,47 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
                     ("house" | "detached" | "residential" | "yes", "shop" | "warehouse" | "bakery" | "stable" | "barn" | "inn") if long < 25.0 => 0.6,
                     _ => 0.0,
                 };
-                (off, a, k, sx >= sz)
+                // (no farm in the middle of a city)
+                off += match a.id.as_str() { "barn" | "stable" | "house_d" | "house_g" if city => 0.8, _ => 0.0 };
+                off += if matches!(roof, "flat") { 0.5 } else { 0.0 };
+                (off, *a, Vec3::splat(k), if sx >= sz { along.perp() } else { along })
             }).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
-            let Some((edge, to)) = road_at(mid) else { continue };
-            if edge < short * 0.5 + 0.8 {
-                continue;
-            }
             // its front to the road, square with its outline
-            let long_way = Vec3::new(along.x, 0.0, along.y);
-            let front = if pick.3 { along.perp() } else { along };
-            let front = if front.dot(to) < 0.0 { -front } else { front };
-            let _ = long_way;
+            let front = if pick.3.dot(to) < 0.0 { -pick.3 } else { pick.3 };
+            let mut size = pick.2;
             // (the shape can be deeper than the house was, or a corner nearer)
-            let u = to.normalize_or_zero();
-            let deep = (front.dot(u).abs() * (pick.1.hi.z - pick.1.lo.z) + front.perp().dot(u).abs() * (pick.1.hi.x - pick.1.lo.x)) * 0.5 * pick.2;
-            if edge < deep + 0.8 {
-                continue;
+            let reach = (front.dot(u).abs() * (pick.1.hi.z - pick.1.lo.z) * size.z + front.perp().dot(u).abs() * (pick.1.hi.x - pick.1.lo.x) * size.x) * 0.5;
+            if edge < reach + 0.8 {
+                // a little smaller it may still stand there
+                let k = (edge - 0.8) / reach;
+                if k < 0.62 {
+                    continue;
+                }
+                size = Vec3::new(size.x * k, if k < 0.85 { size.y * 0.9 } else { size.y }, size.z * k);
             }
             let mut b = Object::new("prop", Vec3::new(mid.x, 0.0, mid.y), (yaw_of(Vec3::new(front.x, 0.0, front.y)) * 10.0).round() / 10.0);
             b.set("asset", json!(pick.1.id));
             b.set("solid", json!(true));
-            if (pick.2 - 1.0).abs() > 0.04 {
-                b.set("scale", super::project::num((pick.2 * 100.0).round() / 100.0));
+            let round = |v: f32| super::project::num((v * 100.0).round() / 100.0);
+            if size.x == size.y && size.y == size.z {
+                if (size.x - 1.0).abs() > 0.04 {
+                    b.set("scale", round(size.x));
+                }
+            } else {
+                b.set("stretch", json!([round(size.x), round(size.y), round(size.z)]));
             }
-            found.push((edge, b));
+            // (a tall one is seen from far)
+            found.push((edge - 0.5 * (pick.1.hi.y * size.y).min(80.0), ((pick.1.hi.x - pick.1.lo.x) * size.x).min((pick.1.hi.z - pick.1.lo.z) * size.z) * 0.5, b));
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
-        const HOUSES: usize = 3000;
+        const HOUSES: usize = 6000;
         if found.len() > HOUSES {
             m.notes.push(format!("{} houses: the {HOUSES} nearest to a road were taken", found.len()));
         }
         // (standing in each other they look broken)
         let mut taken: HashMap<(i32, i32), Vec<(Vec2, f32)>> = HashMap::new();
-        for (_, mut b) in found.into_iter().take(HOUSES) {
+        for (_, size, mut b) in found.into_iter().take(HOUSES) {
             let p = Vec2::new(b.pos.x, b.pos.z);
-            let size = lib.assets.iter().find(|a| a.id == b.s("asset")).map_or(4.0, |a| (a.hi.x - a.lo.x).min(a.hi.z - a.lo.z) * 0.5) * b.f("scale", 1.0);
             let c = ((p.x / CELL).floor() as i32, (p.y / CELL).floor() as i32);
             if (-1..=1).any(|x| (-1..=1).any(|z| taken.get(&(c.0 + x, c.1 + z)).is_some_and(|l| l.iter().any(|q| q.0.distance(p) < (q.1 + size) * 0.8)))) {
                 continue;
@@ -773,6 +872,23 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
             b.id = id("o");
             m.objects.push(b);
         }
+        // the streets of a city have pavements
+        if let Some(t) = &town {
+            for w in &mut m.roads {
+                // (along it, not at its points: a straight street has only two)
+                let (mut inside, mut all) = (0, 0);
+                for n in w.nodes.windows(2) {
+                    let (a, b) = (Vec2::new(n[0].pos.x, n[0].pos.z), Vec2::new(n[1].pos.x, n[1].pos.z));
+                    let k = (a.distance(b) / 10.0).ceil().max(1.0) as usize;
+                    inside += (0..k).filter(|i| t.at(a.lerp(b, (*i as f32 + 0.5) / k as f32))).count();
+                    all += k;
+                }
+                if inside * 2 > all && !matches!(w.preset.as_str(), "race" | "motorway" | "gravel") && w.edge_left == "grass" && w.edge_right == "grass" {
+                    (w.edge_left, w.edge_right) = ("pavement".into(), "pavement".into());
+                }
+            }
+        }
+        m.town = town;
     }
     // ---- areas: closed ways, and rings put together from several
     let mut shapes: Vec<(&HashMap<String, String>, Vec<Vec2>)> = Vec::new();
@@ -973,6 +1089,68 @@ pub mod tests {
         at.sort_by(f32::total_cmp);
         assert!(at.len() == 2 && (at[0] + 150.0).abs() < 1.0 && (at[1] - 150.0).abs() < 1.0, "{at:?}");
         assert!(m.roads[0].nodes.iter().all(|n| !n.x.contains_key("bridge")));
+    }
+
+    #[test]
+    fn a_town_has_no_lawns_between_its_houses() {
+        let house = |x: f32, z: f32, s: f32| vec![Vec2::new(x, z), Vec2::new(x + s, z), Vec2::new(x + s, z + s), Vec2::new(x, z + s)];
+        // city blocks west of the middle, houses in gardens east of it
+        let mut l = Vec::new();
+        for i in 0..12 {
+            for j in 0..12 {
+                l.push(house(-280.0 + i as f32 * 20.0, -120.0 + j as f32 * 20.0, 13.0));
+                l.push(house(80.0 + i as f32 * 28.0, -160.0 + j as f32 * 28.0, 11.0));
+            }
+        }
+        let t = Town::of(&l.iter().map(|p| &p[..]).collect::<Vec<_>>(), 500.0);
+        for z in [-60.0, 0.0, 37.0] {
+            assert!([-230.0, -170.0, -101.0].iter().all(|x| t.at(Vec2::new(*x, z))));
+            assert!([-480.0, 20.0, 150.0, 203.0, 300.0, 499.0].iter().all(|x| !t.at(Vec2::new(*x, z))));
+        }
+        assert!(!t.at(Vec2::new(-900.0, 0.0)) && !t.at(Vec2::new(0.0, 900.0)));
+        let kind = |t: &[(&str, &str)]| ground_kind(&t.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+        assert_eq!([kind(&[("leisure", "park")]), kind(&[("landuse", "retail")]), kind(&[("leisure", "pitch"), ("surface", "asphalt")]), kind(&[("landuse", "residential")]), kind(&[("place", "square")])], [Some(0), Some(6), Some(6), None, Some(7)]);
+    }
+
+    /// Rows of flats along a street: each as long, deep and high as the real
+    /// one, its front to the street, which has pavements.
+    #[test]
+    fn city_buildings_fit_their_outlines() {
+        let c = LatLon { lat: 37.8, lon: -122.4 };
+        let mut s = String::from("<osm version=\"0.6\">\n");
+        let mut node = |id: i64, e: f64, n: f64| { let p = earth(e, n, c); s += &format!("<node id=\"{id}\" lat=\"{:.8}\" lon=\"{:.8}\"/>\n", p.lat, p.lon) };
+        node(1, -200.0, 0.0);
+        node(2, 200.0, 0.0);
+        for k in 0..16 {
+            // (to the north and south of the street, 28 x 13 m)
+            let (e, n) = (-180.0 + (k % 8) as f64 * 30.0, if k < 8 { 9.0 } else { -22.0 });
+            for (i, (x, y)) in [(0.0, 0.0), (28.0, 0.0), (28.0, 13.0), (0.0, 13.0)].into_iter().enumerate() {
+                node(100 + k * 4 + i as i64, e + x, n + y);
+            }
+        }
+        s += "<way id=\"1\"><nd ref=\"1\"/><nd ref=\"2\"/><tag k=\"highway\" v=\"tertiary\"/></way>\n";
+        for k in 0..16 {
+            let n = 100 + k * 4;
+            s += &format!("<way id=\"{}\"><nd ref=\"{n}\"/><nd ref=\"{}\"/><nd ref=\"{}\"/><nd ref=\"{}\"/><nd ref=\"{n}\"/><tag k=\"building\" v=\"apartments\"/><tag k=\"building:levels\" v=\"4\"/></way>\n", 10 + k, n + 1, n + 2, n + 3);
+        }
+        s += "</osm>";
+        let mut lib = Library::load(std::path::Path::new("."));
+        let (lo, hi) = (Vec3::new(-12.0, 0.0, -7.5), Vec3::new(12.0, 12.7, 7.5));
+        lib.assets.push(std::sync::Arc::new(super::super::library::Asset { id: "city_f".into(), name: String::new(), group: "Buildings".into(), size: hi - lo, mesh: Default::default(), solid: true,
+            spacing: 0.0, chain: false, wild: false, hits: Vec::new(), lo, hi, icon: Default::default() }));
+        let m = make(&read(s.as_bytes()).unwrap(), c, &Take { reach: 400.0, ..Take::default() }, &lib, &HashSet::new());
+        let of = |o: &&Object| o.kind == "prop";
+        assert_eq!(m.objects.iter().filter(of).count(), 16);
+        // (the last ones of a row lie at the town's edge, where others may stand)
+        let l: Vec<&Object> = m.objects.iter().filter(of).filter(|o| (-130.0..0.0).contains(&o.pos.x)).collect();
+        assert!(l.len() >= 8 && l.iter().all(|o| o.s("asset") == "city_f"), "{:?}", m.objects.iter().map(|o| (o.s("asset").to_string(), o.pos.x, o.pos.z)).collect::<Vec<_>>());
+        for o in l {
+            let k = o.size();
+            assert!((24.0 * k.x - 28.0).abs() < 0.5 && (15.0 * k.z - 13.0).abs() < 0.5 && (12.7 * k.y - 13.5).abs() < 0.3, "{k:?}");
+            let front = (o.yaw.to_radians().sin(), o.yaw.to_radians().cos());
+            assert!(front.1 * -o.pos.z > 1.0, "{} at {:?}", o.yaw, o.pos);
+        }
+        assert!(m.roads[0].edge_left == "pavement" && m.roads[0].edge_right == "pavement" && m.town.unwrap().at(Vec2::new(-60.0, 0.0)));
     }
 
     #[test]

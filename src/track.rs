@@ -3486,6 +3486,8 @@ impl TrackRender {
         clouds: &crate::clouds::CloudGpu,
         car_cube: Option<&wgpu::TextureView>,
     ) -> Option<Self> {
+        // (asked once: this also runs on a thread of its own while the editor starts)
+        let editing = crate::edit::on();
         if crate::envc::var("EVOVIEW_OLD_TRACK").is_ok() {
             return None;
         }
@@ -3781,7 +3783,7 @@ impl TrackRender {
                      storage("track lamp index", &[0u8; 4]), [0.0; 4], [0.0; 2]),
         };
         // (a map being edited: room for the lamps still to be put down)
-        let (lamp_buf, cell_buf, index_buf) = if crate::edit::on() { crate::edit::gpu::lamp_room(device) } else { (lamp_buf, cell_buf, index_buf) };
+        let (lamp_buf, cell_buf, index_buf) = if editing { crate::edit::gpu::lamp_room(device) } else { (lamp_buf, cell_buf, index_buf) };
         // (the editor takes it below)
         let mut lamp_buf = Some(lamp_buf);
         crate::perf::vram_note("track: lamps + storage");
@@ -4547,7 +4549,7 @@ impl TrackRender {
                         .unwrap_or_else(|| crate::clouds::track_source(include_str!("track.wgsl")));
                     // TAA resolves the track: its texture LOD bias (taa.rs),
                     // per view from the frame uniform (`lod`)
-                    let src = if crate::edit::on() { crate::edit::gpu::shader(&src) } else { src };
+                    let src = if editing { crate::edit::gpu::shader(&src) } else { src };
                     crate::render::prepass_invariant(&crate::taa::with_mip_bias_expr(&src, "lod_bias()"))
                         .replace("const AC1_TRACK: bool = false;", if ac1_track { "const AC1_TRACK: bool = true;" } else { "const AC1_TRACK: bool = false;" })
                         .replace("MV_DEPTH", if samples > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
@@ -4958,7 +4960,7 @@ impl TrackRender {
         let mut edit_lamps = None;
         if crate::edit::look::loading() {
             edit_lamps = lamp_buf.take().map(|l| [l, cell_buf, index_buf]);
-        } else if crate::edit::on() {
+        } else if editing {
             use wgpu::util::DeviceExt;
             let u = TrackMatUniform {
                 base: [1.0, 1.0, 1.0, 0.0],

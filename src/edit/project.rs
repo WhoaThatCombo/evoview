@@ -114,6 +114,12 @@ impl Object {
         self.x.get(k).and_then(|v| v.as_f64()).map_or(d, |v| v as f32)
     }
 
+    /// How much wider, higher and deeper than its shape it stands there: its
+    /// `scale`, and the `stretch` that fits a house to the real one's outline.
+    pub fn size(&self) -> Vec3 {
+        self.f("scale", 1.0) * self.v("stretch").filter(|w| w.min_element() > 0.05 && w.max_element() < 20.0).unwrap_or(Vec3::ONE)
+    }
+
     pub fn b(&self, k: &str, d: bool) -> bool {
         self.x.get(k).and_then(|v| v.as_bool()).unwrap_or(d)
     }

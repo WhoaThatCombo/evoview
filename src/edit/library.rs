@@ -661,8 +661,13 @@ pub fn camera_mesh(col: [f32; 3]) -> Mesh {
 
 /// `mesh` drawn at a place: standing up, turned, scaled.
 pub fn place(pos: Vec3, yaw: f32, pitch: f32, roll: f32, scale: f32) -> Mat4 {
+    place_sized(pos, yaw, pitch, roll, Vec3::splat(scale))
+}
+
+/// ... wider, higher or deeper than its shape is.
+pub fn place_sized(pos: Vec3, yaw: f32, pitch: f32, roll: f32, size: Vec3) -> Mat4 {
     Mat4::from_scale_rotation_translation(
-        Vec3::splat(scale),
+        size,
         glam::Quat::from_euler(glam::EulerRot::YXZ, yaw.to_radians(), pitch.to_radians(), roll.to_radians()),
         pos,
     )
