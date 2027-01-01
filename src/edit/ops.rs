@@ -210,6 +210,10 @@ impl Core {
             self.warn(format!("{}: {need} points at least", k.name));
             return None;
         }
+        if matches!(kind, "water" | "stream") && self.s.terrain.is_none() {
+            self.warn("Water needs ground that can be shaped: only new maps have it");
+            return None;
+        }
         if kind == "fence_crowd" {
             // behind the line: on the side away from the road
             let (a, b) = (pts[0], pts[1]);
@@ -235,6 +239,13 @@ impl Core {
             _ => o.set_list("points", pts),
         }
         match kind {
+            // as high as its shore is at its lowest place, or a brook in its bed
+            "water" => {
+                let y = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min) - 0.3;
+                o.pos.y = y;
+                o.set_list("course", &[Vec3::new(mid.x, y, mid.z)]);
+            }
+            "stream" => o.edit_points(|_, p| p.y -= 0.4),
             "line_of_props" => {
                 let a = self.opts.row_asset.clone();
                 let own = self.lib.get(&a).map_or((4.0, true), |(_, a)| (super::things::row_step(a, self.opts.row_every), a.solid));
@@ -406,6 +417,10 @@ impl Core {
         let whole: std::collections::HashSet<&str> = sel.iter().filter(|s| matches!(s, Sel::Object(_) | Sel::Road(_))).map(|s| s.id()).collect();
         for s in &sel {
             match s {
+                // (water stays level)
+                Sel::Object(i) if self.s.object(i).is_some_and(|o| o.kind == "water") => {
+                    self.s.edit(i, |o| o.shift(d));
+                }
                 Sel::Object(i) => {
                     self.s.edit(i, |o| {
                         o.pos = ride(o.pos);
@@ -582,6 +597,7 @@ impl Core {
     pub fn to_ground(&mut self) {
         for s in self.sel.clone() {
             match &s {
+                Sel::Object(i) | Sel::Point(i, _) if self.s.object(i).is_some_and(|o| super::waters::is_water(o)) => {}
                 Sel::Object(i) => {
                     let w = &self.world;
                     self.s.edit(i, |o| {

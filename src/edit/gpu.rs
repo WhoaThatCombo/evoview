@@ -73,6 +73,8 @@ pub enum Key {
     /// a road's bridges and tunnels
     Span(usize),
     Sea,
+    /// one of the map's lakes, rivers and streams
+    Water(usize),
     /// the land beyond the map's edge
     Beyond,
 }
@@ -340,6 +342,10 @@ impl Scene {
         for (i, m) in w.span_meshes.iter().enumerate() {
             any |= self.mesh_chunk(device, Key::Span(i), Arc::as_ptr(m) as usize, m);
         }
+        for (i, m) in w.water_meshes.iter().enumerate() {
+            any |= self.mesh_chunk(device, Key::Water(i), Arc::as_ptr(m) as usize, m);
+        }
+        let nw = w.water_meshes.len();
         let (nr, nj, ns) = (w.meshes.len(), w.junction_meshes.len(), w.span_meshes.len());
         let tiles = w.ground.as_ref().map_or(0, |g| g.tiles.len());
         let n0 = self.chunks.len();
@@ -348,6 +354,7 @@ impl Scene {
             Key::Junction(i) => *i < nj,
             Key::Span(i) => *i < ns,
             Key::Tile(i) => *i < tiles,
+            Key::Water(i) => *i < nw,
             Key::Sea => sea.is_some(),
             Key::Beyond => tiles > 0,
         });
@@ -364,10 +371,10 @@ impl Scene {
         if let Some(g) = &w.ground {
             // (its own ground's edge: a drag in the middle leaves it alone)
             let edge = |t: usize| t % g.tx == 0 || t % g.tx + 1 >= g.tx - 1 || t / g.tx == 0 || t / g.tx + 1 >= g.tz - 1;
-            let from = g.tiles.iter().enumerate().filter(|(i, _)| edge(*i)).fold(sea.map_or(1, |s| s.to_bits() as usize), |a, (_, t)| a.rotate_left(9).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ Arc::as_ptr(t) as usize);
+            let from = g.tiles.iter().enumerate().filter(|(i, _)| edge(*i)).fold(sea.map_or(1, |s| s.to_bits() as usize), |a, (_, t)| a.rotate_left(9).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ Arc::as_ptr(t) as usize) ^ w.water.as_ref().map_or(0, |w| Arc::as_ptr(w) as usize);
             if self.chunks.get(&Key::Beyond).map_or(true, |c| c.from != from) {
                 let far = self.far.take().filter(|f| f.grid == (g.nx, g.nz, g.cell, g.x0, g.z0)).unwrap_or_else(|| Far::new(g));
-                any |= self.mesh_chunk(device, Key::Beyond, from, &far.mesh(g, sea));
+                any |= self.mesh_chunk(device, Key::Beyond, from, &far.mesh(g, sea, w.water.as_deref()));
                 self.far = Some(far);
             }
             // what was put off last time, if it still is what is wanted
@@ -446,7 +453,7 @@ impl Scene {
             }
         }
         if any {
-            self.held = (w.ground.as_ref().map(|g| g.tiles.clone()), w.meshes.iter().chain(&w.span_meshes).cloned().collect(), w.junction_meshes.clone());
+            self.held = (w.ground.as_ref().map(|g| g.tiles.clone()), w.meshes.iter().chain(&w.span_meshes).chain(&w.water_meshes).cloned().collect(), w.junction_meshes.clone());
         }
         any
     }
@@ -533,7 +540,7 @@ impl Scene {
                 continue;
             }
             let near = self.eye.clamp(c.lo, c.hi).distance(self.eye);
-            if if view == 0 { !Self::seen(&self.vp, c.lo, c.hi) } else { near > reach || (matches!(k, Key::Sea | Key::Beyond) && view < 4) } {
+            if if view == 0 { !Self::seen(&self.vp, c.lo, c.hi) } else { near > reach || (matches!(k, Key::Sea | Key::Water(_) | Key::Beyond) && view < 4) } {
                 continue;
             }
             pass.set_vertex_buffer(0, c.v.slice(..));
@@ -649,12 +656,18 @@ impl Far {
         Far { grid: (g.nx, g.nz, g.cell, g.x0, g.z0), rim, rings, at }
     }
 
-    fn mesh(&self, g: &Terrain, sea: Option<f32>) -> Mesh {
+    fn mesh(&self, g: &Terrain, sea: Option<f32>, water: Option<&super::water::Water>) -> Mesh {
         let n = self.rim.len();
         let edge: Vec<f32> = self.rim.iter().map(|(i, j)| g.h(*i, *j)).collect();
         let mean = edge.iter().sum::<f32>() / n as f32;
         let mut m = Mesh { v: Vec::with_capacity(self.at.len() + self.rings.len()), i: Vec::with_capacity(self.at.len() * 6) };
         let height = |k: usize, i: usize| {
+            // (a river runs on between its banks)
+            let run = water.filter(|_| sea.is_none()).and_then(|w| { let p = g.world(self.rim[i].0, self.rim[i].1); w.open(p.x, p.y) });
+            if let Some(l) = run.filter(|_| k > 0) {
+                let h = super::water::hills_beyond(self.rings[k]);
+                return edge[i].min(l - 1.0) * (1.0 - h) + (mean + self.at[k * n + i].1).max(l + 2.0) * h;
+            }
             let t = (self.rings[k] / 700.0).min(1.0);
             let far = match sea { Some(s) => mean.min(s - 6.0), None => mean + self.at[k * n + i].1 };
             edge[i] + (far - edge[i]) * t * t * (3.0 - 2.0 * t)

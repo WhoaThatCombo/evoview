@@ -7,6 +7,7 @@ use super::mesh::{mat, Mesh};
 use super::project::{Junction, Object, Road, State};
 use super::roads::{self, Curve};
 use super::terrain::{self, Terrain};
+use super::water::Water;
 use crate::track::{Collision, SurfaceDef};
 use crate::trackdrive::Ground;
 use glam::{Vec2, Vec3};
@@ -73,7 +74,15 @@ pub struct World {
     pub holes: std::collections::HashSet<(u32, u32)>,
     /// the ground as drawn: the map's with the roads laid in
     pub ground: Option<Terrain>,
+    /// the map's own, as drawn
+    drawn: Option<Terrain>,
+    /// that with the beds of its waters: what roads are laid into
     raw: Option<Terrain>,
+    /// the waters there are, and what they were read from
+    pub water: Option<Arc<Water>>,
+    waters: (Vec<Arc<Object>>, Option<f32>),
+    /// how each of them looks, and how they go on past the map's edge
+    pub water_meshes: Vec<Arc<Mesh>>,
     bed: terrain::Bed,
     grid: Arc<HashMap<(i32, i32), Vec<(u32, u32)>>>,
     pub base: Option<Arc<Ground>>,
@@ -93,34 +102,62 @@ impl World {
         World {
             joins: Vec::new(), join_keys: HashMap::new(), roads: Vec::new(), curves: Vec::new(), meshes: Vec::new(), junctions: Vec::new(), junction_meshes: Vec::new(),
             spans: Vec::new(), span_meshes: Vec::new(), holes: Default::default(),
-            ground: None, raw: None, bed: Default::default(), grid: Default::default(), base: None, guides: Vec::new(), level: 0.0, rev: 0, log: Vec::new(), log_from: 0,
+            ground: None, drawn: None, raw: None, water: None, waters: Default::default(), water_meshes: Vec::new(), bed: Default::default(), grid: Default::default(), base: None, guides: Vec::new(), level: 0.0, rev: 0, log: Vec::new(), log_from: 0,
         }
+    }
+
+    fn same_water(&self, s: &State) -> bool {
+        let mut l = s.objects.iter().filter(|o| super::waters::is_water(o));
+        self.waters.0.iter().all(|a| l.next().is_some_and(|b| Arc::ptr_eq(a, b))) && l.next().is_none() && (self.waters.0.is_empty() || self.waters.1 == sea(s))
     }
 
     /// Is it what `s` makes: the roads / the crossings and the ground?
     pub fn fits(&self, s: &State) -> (bool, bool) {
         let roads = self.roads.len() == s.roads.len() && self.roads.iter().zip(s.roads.iter()).all(|(a, b)| Arc::ptr_eq(a, b));
         let j = self.junctions.len() == s.junctions.len() && self.junctions.iter().zip(s.junctions.iter()).all(|(a, b)| Arc::ptr_eq(a, b));
-        let t = match (&self.raw, &s.terrain) {
+        let t = match (&self.drawn, &s.terrain) {
             (Some(a), Some(b)) => a.same(b),
             (None, None) => true,
             _ => false,
         };
-        (roads, j && t)
+        (roads, j && t && self.same_water(s))
     }
 
     /// Brings everything up to `s`; true when a road or the ground changed.
     pub fn sync(&mut self, s: &State) -> bool {
         let same_roads = self.roads.len() == s.roads.len() && self.roads.iter().zip(s.roads.iter()).all(|(a, b)| Arc::ptr_eq(a, b));
         let same_j = self.junctions.len() == s.junctions.len() && self.junctions.iter().zip(s.junctions.iter()).all(|(a, b)| Arc::ptr_eq(a, b));
-        let same_t = match (&self.raw, &s.terrain) {
+        let same_d = match (&self.drawn, &s.terrain) {
             (Some(a), Some(b)) => a.same(b),
             (None, None) => true,
             _ => false,
         };
+        let same_w = self.same_water(s);
+        let same_t = same_d && same_w;
         if same_roads && same_j && same_t {
             return false;
         }
+        // the land with the waters' beds in it
+        let land: Option<Terrain> = if same_t { self.raw.clone() } else {
+            let mut broad = None;
+            if !same_w || !same_d {
+                self.waters = (s.objects.iter().filter(|o| super::waters::is_water(o)).cloned().collect(), sea(s));
+                let cell = s.terrain.as_ref().map_or(0.0, |t| t.cell);
+                let read = |least: f32| super::waters::read(&self.waters.0, self.waters.1, least).filter(|_| s.terrain.is_some());
+                if !same_w || self.water.is_none() {
+                    self.water = read(0.0).map(Arc::new);
+                }
+                // (a brook as wide as this ground can show)
+                broad = if self.water.is_some() { read(cell * 1.3) } else { None };
+            }
+            let new = s.terrain.as_ref().map(|t| {
+                let old = match (&self.drawn, &self.raw) { (Some(a), Some(b)) => Some((a, same_w, b)), _ => None };
+                super::waters::carve(t, broad.as_ref(), old)
+            });
+            self.water_meshes = match (&broad, &new) { (Some(w), Some(t)) => water_meshes(w, t), _ => Vec::new() };
+            self.drawn = s.terrain.clone();
+            new
+        };
         let was_ground = self.ground.clone();
         let mut made: Vec<Option<Arc<Mesh>>> = self.meshes.iter().cloned().map(Some).collect();
         let mut near: Vec<(Vec2, Vec2)> = Vec::new();
@@ -168,7 +205,7 @@ impl World {
         }
         // where roads run over and through the land: by the land as it is
         // without them
-        let spans: Vec<super::spans::Spans> = self.roads.iter().zip(&self.curves).map(|(r, c)| s.terrain.as_ref().map_or(Default::default(), |t| super::spans::spans(r, c, t))).collect();
+        let spans: Vec<super::spans::Spans> = self.roads.iter().zip(&self.curves).map(|(r, c)| land.as_ref().map_or(Default::default(), |t| super::spans::spans(r, c, t))).collect();
         let same_spans = spans == self.spans || (spans.len() != self.spans.len() && same_roads);
         for (i, (a, m)) in spans.iter().zip(made.iter_mut()).enumerate() {
             if self.spans.get(i).is_some_and(|b| b != a) || (self.spans.len() != spans.len() && !a.none()) {
@@ -190,11 +227,11 @@ impl World {
             }
             self.join_keys = joins.iter().enumerate().map(|(i, j)| (Arc::as_ptr(&self.roads[i]) as usize, j.iter().map(|j| (Arc::as_ptr(&self.curves[j.road]) as usize, j.at, j.ends_here, j.road)).collect())).collect();
             self.joins = joins;
-            self.meshes = (0..self.roads.len()).map(|i| made[i].take().unwrap_or_else(|| Arc::new(self.road_mesh(i, s.terrain.as_ref())))).collect();
+            self.meshes = (0..self.roads.len()).map(|i| made[i].take().unwrap_or_else(|| Arc::new(self.road_mesh(i, land.as_ref())))).collect();
             self.junction_meshes = self.junctions.iter().map(|j| Arc::new(roads::junction_mesh(j, &self.roads, &self.curves))).collect();
         }
         // where the paint changed, the strips beside the roads there go with it
-        if let (true, false, Some(old), Some(new)) = (same_roads, same_t, &self.raw, &s.terrain) {
+        if let (true, false, Some(old), Some(new)) = (same_roads, same_t, &self.raw, &land) {
             if old.tiles.len() == new.tiles.len() && old.nx == new.nx {
                 let side = terrain::TILE as f32 * new.cell;
                 let gone: std::collections::HashSet<(i32, i32)> = old.tiles.iter().zip(new.tiles.iter()).enumerate()
@@ -206,13 +243,13 @@ impl World {
                     }
                 }
                 for i in redo {
-                    self.meshes[i] = Arc::new(self.road_mesh(i, s.terrain.as_ref()));
+                    self.meshes[i] = Arc::new(self.road_mesh(i, land.as_ref()));
                 }
             }
         }
         if !same_roads || !same_t {
             let was = (self.raw.take(), std::mem::take(&mut self.bed), self.ground.take());
-            let raw = s.terrain.clone();
+            let raw = land.clone();
             self.ground = raw.as_ref().map(|t| {
                 let grid = |a: &Terrain| (a.nx, a.nz, a.cell, a.x0, a.z0);
                 let fits = was.0.as_ref().is_some_and(|o| grid(o) == grid(t));
@@ -229,6 +266,9 @@ impl World {
                 self.bed.lay(t, match (&was.0, &was.2) { (Some(r), Some(g)) if fits => Some((r, &was.1, g)), _ => None })
             });
             self.raw = raw;
+            if let (Some(_), Some(g), Some(r), Some(d)) = (&self.water, &mut self.ground, &self.raw, &self.drawn) {
+                dry_banks(g, r, d);
+            }
             // over the tunnels, and at their mouths
             self.holes.clear();
             let mut meshes = Vec::with_capacity(self.curves.len());
@@ -507,6 +547,35 @@ impl World {
         }
         (c, defs)
     }
+}
+
+/// The level of the sea round a map.
+pub fn sea(s: &State) -> Option<f32> {
+    s.meta.get("sea_level").and_then(|v| v.as_f64()).map(|v| v as f32).filter(|v| v.is_finite())
+}
+
+/// Where a road's bank lies over a water's bed the ground is what it was.
+fn dry_banks(g: &mut Terrain, bed: &Terrain, drawn: &Terrain) {
+    let tiles = Arc::make_mut(&mut g.tiles);
+    for ((t, b), d) in tiles.iter_mut().zip(bed.tiles.iter()).zip(drawn.tiles.iter()).filter(|q| !Arc::ptr_eq(q.0.0, q.0.1)) {
+        let l: Vec<usize> = (0..t.h.len()).filter(|&k| t.paint[k] != d.paint[k] && t.h[k] > b.h[k] + 0.9).collect();
+        if !l.is_empty() {
+            let m = Arc::make_mut(t);
+            l.into_iter().for_each(|k| m.paint[k] = d.paint[k]);
+        }
+    }
+}
+
+fn water_meshes(w: &Water, t: &Terrain) -> Vec<Arc<Mesh>> {
+    let g = super::water::Grid { x0: t.x0, z0: t.z0, cell: t.cell, nx: t.nx, nz: t.nz };
+    (0..w.bodies.len()).map(|k| w.sheet(k, g, &|_, _, _, _| false)).chain([w.beyond(g)]).map(|s| {
+        let mut m = Mesh::default();
+        for p in s.pos {
+            m.push(p.into(), Vec3::Y, super::mesh::rgb(0x2a5a6e), mat::GLASS, [0.0; 2], [0.0; 2]);
+        }
+        m.i = s.idx;
+        Arc::new(m)
+    }).collect()
 }
 
 #[cfg(test)]

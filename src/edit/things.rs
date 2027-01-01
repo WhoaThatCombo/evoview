@@ -145,8 +145,10 @@ fn wood(o: &Object, ids: &[u32], lib: &Library, w: &World) -> Vec<(Mat4, u32)> {
         p.x > lo.x - r && p.x < hi.x + r && p.z > lo.z - r && p.z < hi.z + r
     }).map(|s| (glam::Vec2::new(s[0].pos.x, s[0].pos.z), glam::Vec2::new(s[1].pos.x, s[1].pos.z), s[0].width.max(s[1].width) * 0.5)).collect();
     let clear = |x: f32, z: f32| {
+        // (nothing grows in the water)
+        let wet = w.water.as_ref().map_or(f32::MAX, |w| 0.8 - w.depth(x, z));
         let q = glam::Vec2::new(x, z);
-        near.iter().map(|(a, b, half)| { let d = *b - *a; q.distance(*a + d * ((q - *a).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0)) - half }).fold(f32::MAX, f32::min)
+        near.iter().map(|(a, b, half)| { let d = *b - *a; q.distance(*a + d * ((q - *a).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0)) - half }).fold(wet, f32::min)
     };
     let seed = o.f("seed", 1.0) as u64 ^ super::figures::fnv(&o.id);
     let (nx, nz) = (((hi.x - lo.x) / side).ceil() as usize, ((hi.z - lo.z) / side).ceil() as usize);

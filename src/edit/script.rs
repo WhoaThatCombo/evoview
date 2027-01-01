@@ -270,14 +270,14 @@ pub fn run(c: &mut Core, line: &str) -> Option<Result<String, String>> {
                 q.turn = opt("turn").unwrap_or(0.0) as u8;
                 c.bring_land(&h, &q)?
             }
-            // osm <file> [roads 0..2] [reach n] [houses 0] [woods 0]
+            // osm <file> [roads 0..2] [reach n] [houses 0] [woods 0] [water 0]
             "osm" => {
                 let b = std::fs::read(first()?).map_err(|e| format!("osm: {e}"))?;
                 let opt = |k: &str| a.iter().position(|x| *x == k).and_then(|i| a.get(i + 1)).and_then(|v| v.parse::<f32>().ok());
                 let mut q = super::osm::Take::default();
                 q.roads = opt("roads").unwrap_or(1.0) as u8;
                 q.reach = opt("reach").unwrap_or(q.reach);
-                (q.houses, q.woods) = (opt("houses") != Some(0.0), opt("woods") != Some(0.0));
+                (q.houses, q.woods, q.water) = (opt("houses") != Some(0.0), opt("woods") != Some(0.0), opt("water") != Some(0.0));
                 c.bring_osm(&super::osm::read(&b)?, &q)?
             }
             // settle [country]: start places, the side of the road

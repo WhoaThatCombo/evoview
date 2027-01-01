@@ -717,7 +717,7 @@ impl Editor {
             self.wake();
         }
         (f.look, f.look_mask) = (look.map(Box::new), turned);
-        let sea = self.c.s.meta.get("sea_level").and_then(|v| v.as_f64()).map(|v| v as f32);
+        let sea = self.c.sea();
         let mut items = self.items();
         let mut sh = std::mem::take(&mut self.shadows) || moved;
         // the lamps shine as they are put down

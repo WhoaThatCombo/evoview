@@ -9,6 +9,7 @@
 //! - undo.rs     steps back and forward
 //! - terrain.rs, roads.rs (curve.rs), world.rs  the ground and the roads
 //! - kinds.rs, library.rs, things.rs  what can be put down, and its shapes
+//! - water.rs, waters.rs  lakes, rivers and streams in the ground
 //! - ops.rs, auto.rs  what the tools do to the map
 //! - script.rs   the same by name, for --edit-script and the tests
 //! - view.rs, tools.rs, ui.rs, gpu.rs  the camera, the mouse, the panels, the drawing
@@ -55,6 +56,8 @@ pub mod tools;
 pub mod ui;
 pub mod undo;
 pub mod view;
+pub mod water;
+pub mod waters;
 pub mod world;
 
 use glam::Vec3;

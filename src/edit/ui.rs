@@ -27,7 +27,7 @@ pub fn scale(size: (u32, u32)) -> f32 {
 pub const GROUPS: &[(&str, char, &[&str], &str)] = &[
     ("Start", '\u{E7C1}', &["start_line", "grid_spot", "hotlap_start", "pit_spot", "pit_zone", "sector_line", "finish_line", "drs_zone"], "Start line, grid, pits, sectors"),
     ("Free roam", '\u{E707}', &["freeroam_place"], "Places to start from"),
-    ("Things", '\u{E7B8}', &["prop", "line_of_props", "scatter", "clear_area"], "Barriers, signs, buildings, trees"),
+    ("Things", '\u{E7B8}', &["prop", "line_of_props", "scatter", "water", "stream", "clear_area"], "Barriers, signs, buildings, trees"),
     ("Cameras", '\u{E714}', &["tv_camera", "flyover_camera"], "TV cameras and flyovers"),
     ("Lights", '\u{EA80}', &["light"], "Lights for the night"),
     ("Life", '\u{E716}', &["person", "crowd", "fence_crowd", "walkway", "figure", "herd", "parked_car", "sound"], "People, animals, parked cars, sounds"),
@@ -1109,7 +1109,7 @@ impl Editor {
         let q = &GROUPS[self.ui.group];
         g.title(x, y, "Put down");
         y += 20.0 * s;
-        for id in q.2.iter().filter(|i| **i != "clear_area" || self.c.s.base_track().is_some()) {
+        for id in q.2.iter().filter(|i| match **i { "clear_area" => self.c.s.base_track().is_some(), "water" | "stream" => self.c.s.terrain.is_some(), _ => true }) {
             let n = kinds::kind(id);
             let on = Some(n.id) == now;
             let r = [x - 4.0 * s, y, w + 8.0 * s, 34.0 * s];
