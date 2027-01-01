@@ -284,6 +284,16 @@ fn preset(id: &str) -> &'static Preset {
     PRESETS.iter().find(|p| p.id == id).unwrap_or(&PRESETS[1])
 }
 
+/// Its names, the best first. In another script than ours its Latin one comes
+/// first: the game's own list shows these names.
+fn called(w: &Way) -> Vec<&str> {
+    let own = w.tag("name");
+    if own.chars().all(|c| (c as u32) < 0x370) {
+        return vec![own, w.tag("ref")];
+    }
+    vec![w.tag("name:en"), w.tag("int_name"), w.tag("name:ja_rm"), w.tag("name:ja-Latn"), w.tag("name:ko-Latn"), w.tag("ref"), own]
+}
+
 /// A road of the map with what its tags say.
 fn road_of(w: &Way) -> Road {
     let h = w.tag("highway");
@@ -324,7 +334,7 @@ fn road_of(w: &Way) -> Road {
     if r.traffic && !way1 {
         if width >= 3.8 { r.nodes[0].width = r.nodes[0].width.max(4.5); } else { r.traffic = false; }
     }
-    r.name = [w.tag("name"), w.tag("ref")].into_iter().find(|s| !s.is_empty()).map_or_else(|| match h {
+    r.name = called(w).into_iter().find(|s| !s.is_empty()).map_or_else(|| match h {
         "raceway" => "Race track", "motorway" => "Motorway", "service" => "Yard road", "track" => "Field track", "motorway_link" | "trunk_link" | "primary_link" => "Slip road", _ => "Road",
     }.to_string(), |s| s.to_string());
     r
@@ -952,6 +962,15 @@ pub mod tests {
         at.sort_by(f32::total_cmp);
         assert!(at.len() == 2 && (at[0] + 150.0).abs() < 1.0 && (at[1] - 150.0).abs() < 1.0, "{at:?}");
         assert!(m.roads[0].nodes.iter().all(|n| !n.x.contains_key("bridge")));
+    }
+
+    #[test]
+    fn streets_go_by_their_latin_names() {
+        let way = |t: &[(&str, &str)]| Way { nodes: vec![1, 2], tags: t.iter().map(|(k, v)| (k.to_string(), v.to_string())).chain([("highway".to_string(), "secondary".to_string())]).collect() };
+        for (t, want) in [(&[("name", "Endertstraße"), ("name:en", "End Street")][..], "Endertstraße"), (&[("name", "箱根新道"), ("name:en", "Hakone-Shindo")], "Hakone-Shindo"),
+                          (&[("name", "箱根新道"), ("ref", "1")], "1"), (&[("name", "箱根新道")], "箱根新道"), (&[("ref", "B 49")], "B 49"), (&[], "Road")] {
+            assert_eq!(road_of(&way(t)).name, want);
+        }
     }
 
     #[test]
