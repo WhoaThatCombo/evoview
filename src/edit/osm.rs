@@ -244,6 +244,16 @@ impl Osm {
         self.ways.values().filter(|w| w.tag("natural") == "coastline").flat_map(|w| &w.nodes).filter_map(|n| self.place(*n, c)).any(|p| p.abs().max_element() < reach)
     }
 
+    /// The coast in and just round a map of `half` metres to its edge.
+    pub fn shore(&self, c: LatLon, half: f32) -> Option<Shore> {
+        let mut l: Vec<(Vec2, Vec2)> = Vec::new();
+        for w in self.ways.values().filter(|w| w.tag("natural") == "coastline") {
+            let p: Vec<Vec2> = w.nodes.iter().filter_map(|n| self.place(*n, c)).collect();
+            l.extend(p.windows(2).map(|q| (q[0], q[1])).filter(|(a, b)| a != b && a.min(*b).max_element() < half + 300.0 && a.max(*b).min_element() > -half - 300.0));
+        }
+        (!l.is_empty()).then(|| Shore::of(&l, half))
+    }
+
     /// From the middle to the farthest road, metres.
     pub fn reach(&self, c: LatLon) -> f32 {
         self.ways.values().filter(|w| rank(w).is_some()).flat_map(|w| &w.nodes).filter_map(|n| self.nodes.get(n)).map(|p| {
@@ -263,6 +273,75 @@ impl Osm {
     pub fn place(&self, n: i64, c: LatLon) -> Option<Vec2> {
         let (e, no) = local(*self.nodes.get(&n)?, c);
         Some(Vec2::new(e as f32, -no as f32))
+    }
+}
+
+/// Metres from the coast, every few metres of the map: out at sea they are
+/// positive, on land negative.
+pub struct Shore {
+    n: usize,
+    cell: f32,
+    half: f32,
+    d: Vec<f32>,
+}
+
+impl Shore {
+    /// `l`: pieces of the coast. Whoever follows one has the sea on the right.
+    fn of(l: &[(Vec2, Vec2)], half: f32) -> Shore {
+        let cell = (half / 150.0).max(10.0);
+        let n = (2.0 * half / cell).ceil() as usize + 1;
+        let mut d = vec![0.0f32; n * n];
+        let at = |p: Vec2| {
+            // (past a corner two pieces are as near: the one seen more from
+            // the side tells)
+            let mut best = (f32::INFINITY, 0.0f32);
+            for (a, b) in l {
+                let v = *b - *a;
+                let e = p - *a - v * ((p - *a).dot(v) / v.length_squared()).clamp(0.0, 1.0);
+                let (far, side) = (e.length_squared(), v.perp_dot(p - *a) / v.length());
+                if far < best.0 * 0.9999 || (far < best.0 * 1.0001 && side.abs() > best.1.abs()) {
+                    best = (far, side);
+                }
+            }
+            best.0.sqrt().copysign(best.1)
+        };
+        std::thread::scope(|s| {
+            for (k, part) in d.chunks_mut(n.div_ceil(3) * n).enumerate() {
+                let at = &at;
+                s.spawn(move || part.iter_mut().enumerate().for_each(|(i, o)| {
+                    let (x, z) = (i % n, k * n.div_ceil(3) + i / n);
+                    *o = at(Vec2::new(x as f32, z as f32) * cell - half);
+                }));
+            }
+        });
+        Shore { n, cell, half, d }
+    }
+
+    pub fn at(&self, p: Vec2) -> f32 {
+        let q = ((p + self.half) / self.cell).clamp(Vec2::ZERO, Vec2::splat(self.n as f32 - 1.001));
+        let (i, j, f) = (q.x as usize, q.y as usize, q.fract());
+        let g = |a: usize, b: usize| self.d[(j + b).min(self.n - 1) * self.n + (i + a).min(self.n - 1)];
+        (g(0, 0) * (1.0 - f.x) + g(1, 0) * f.x) * (1.0 - f.y) + (g(0, 1) * (1.0 - f.x) + g(1, 1) * f.x) * f.y
+    }
+
+    /// Most height maps have the sea as land at level 0, with noise on it, and
+    /// the quays of a harbour no higher: the sea gets its bed, they get dry.
+    pub fn settle(&self, t: &mut super::terrain::Terrain, sea: f32) {
+        t.edit(Vec2::splat(-1.0e6), Vec2::splat(1.0e6), |p, _, _, h, k| {
+            let s = self.at(p);
+            if s > 0.0 {
+                let bed = sea - (0.6 + 0.06 * s).min(8.0);
+                if *h > bed {
+                    // (a cliff is not cut off: a height map is too coarse for where it ends)
+                    *h += (bed - *h) * (s / 12.0).min(1.0);
+                    if *k == 0 {
+                        *k = 4;
+                    }
+                }
+            } else if *h > sea - 3.0 {
+                *h = h.max(sea + (0.3 - 0.07 * s).min(1.3));
+            }
+        });
     }
 }
 
@@ -290,6 +369,9 @@ fn ground_kind(t: &HashMap<String, String>) -> Option<u8> {
         _ => return None,
     })
 }
+
+/// A pavement and a hand's breadth, metres.
+pub const PAVEMENT: f32 = 2.3;
 
 /// How much of the land round a point houses stand on, 0..1. Where that is a
 /// lot there are no lawns between them but yards, lanes and pavements.
@@ -872,18 +954,58 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
             b.id = id("o");
             m.objects.push(b);
         }
-        // the streets of a city have pavements
+        // the streets of a city have pavements, where the houses leave room
         if let Some(t) = &town {
-            for w in &mut m.roads {
+            let mut walls: HashMap<(i32, i32), Vec<(Vec2, Vec2)>> = HashMap::new();
+            for (_, p) in &plots {
+                for (k, a) in p.iter().enumerate() {
+                    let b = p[(k + 1) % p.len()];
+                    for i in 0..=(a.distance(b) / 10.0) as usize {
+                        let c = (a.lerp(b, (i as f32 * 10.0 / a.distance(b).max(0.01)).min(1.0)) / 20.0).floor();
+                        let l = walls.entry((c.x as i32, c.y as i32)).or_default();
+                        if l.last() != Some(&(*a, b)) {
+                            l.push((*a, b));
+                        }
+                    }
+                }
+            }
+            // (metres to the nearest wall, when there is one close by)
+            let wall = |p: Vec2| -> Option<f32> {
+                let c = (p / 20.0).floor();
+                let mut best = 15.0f32;
+                for (a, b) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))).filter_map(|(x, z)| walls.get(&(c.x as i32 + x, c.y as i32 + z))).flatten() {
+                    let v = *b - *a;
+                    best = best.min(p.distance(*a + v * ((p - *a).dot(v) / v.length_squared().max(1e-6)).clamp(0.0, 1.0)));
+                }
+                (best < 15.0).then_some(best)
+            };
+            for w in m.roads.iter_mut().filter(|w| !matches!(w.preset.as_str(), "race" | "motorway" | "gravel")) {
                 // (along it, not at its points: a straight street has only two)
-                let (mut inside, mut all) = (0, 0);
+                let (mut inside, mut all, mut room) = (0, 0, Vec::new());
                 for n in w.nodes.windows(2) {
                     let (a, b) = (Vec2::new(n[0].pos.x, n[0].pos.z), Vec2::new(n[1].pos.x, n[1].pos.z));
                     let k = (a.distance(b) / 10.0).ceil().max(1.0) as usize;
-                    inside += (0..k).filter(|i| t.at(a.lerp(b, (*i as f32 + 0.5) / k as f32))).count();
+                    for q in (0..k).map(|i| a.lerp(b, (i as f32 + 0.5) / k as f32)) {
+                        inside += t.at(q) as usize;
+                        room.extend(wall(q));
+                    }
                     all += k;
                 }
-                if inside * 2 > all && !matches!(w.preset.as_str(), "race" | "motorway" | "gravel") && w.edge_left == "grass" && w.edge_right == "grass" {
+                room.sort_by(f32::total_cmp);
+                let wide = w.nodes.iter().map(|n| n.width).fold(0.0, f32::max);
+                let free = room.get(room.len() / 5).copied().unwrap_or(f32::INFINITY);
+                let paved = inside * 2 > all && w.edge_left == "grass" && w.edge_right == "grass";
+                let least = if w.traffic && w.lanes.1 > 0 { 4.5 } else { 3.2 };
+                // a street that is narrower than its kind mostly is
+                let beside = if paved && free * 2.0 >= (wide * 0.75).max(least) + 2.0 * PAVEMENT { PAVEMENT } else { 0.4 };
+                let fits = ((free - beside) * 2.0).max(least);
+                if fits < wide {
+                    w.nodes.iter_mut().for_each(|n| n.width = (n.width.min(fits) * 10.0).floor() / 10.0);
+                    if fits < 5.2 && matches!(w.markings.as_str(), "two_lane" | "edge_lines" | "one_way") {
+                        w.markings = "none".into();
+                    }
+                }
+                if paved && beside == PAVEMENT {
                     (w.edge_left, w.edge_right) = ("pavement".into(), "pavement".into());
                 }
             }
@@ -1089,6 +1211,21 @@ pub mod tests {
         at.sort_by(f32::total_cmp);
         assert!(at.len() == 2 && (at[0] + 150.0).abs() < 1.0 && (at[1] - 150.0).abs() < 1.0, "{at:?}");
         assert!(m.roads[0].nodes.iter().all(|n| !n.x.contains_key("bridge")));
+    }
+
+    #[test]
+    fn the_sea_is_no_meadow() {
+        // a coast that runs east, a harbour cut into it: the sea lies south
+        let p = [(-900.0, 0.0), (-100.0, 0.0), (-100.0, -200.0), (100.0, -200.0), (100.0, 0.0), (900.0, 0.0)].map(|q| Vec2::new(q.0, q.1));
+        let c = Shore::of(&p.windows(2).map(|q| (q[0], q[1])).collect::<Vec<_>>(), 600.0);
+        for (x, z, want) in [(-400.0, 300.0, 300.0), (-400.0, -50.0, -50.0), (0.0, -100.0, 100.0), (0.0, -300.0, -100.0), (300.0, 80.0, 80.0), (200.0, -60.0, -60.0), (0.0, 400.0, 412.3)] {
+            assert!((c.at(Vec2::new(x, z)) - want).abs() < 6.0, "{x} {z}: {}", c.at(Vec2::new(x, z)));
+        }
+        let mut t = super::super::terrain::Terrain::flat(241, 241, 5.0, -20.0, 0);
+        c.settle(&mut t, -20.0);
+        let h = |x: f32, z: f32| t.sample(x, z).unwrap();
+        assert!(h(-400.0, 300.0).0 < -27.0 && h(0.0, -100.0).0 < -25.0 && h(-400.0, 300.0).2 == 4);
+        assert!((h(-400.0, -50.0).0 + 18.7).abs() < 0.1 && (h(0.0, -215.0).0 + 18.7).abs() < 0.5 && h(-400.0, -50.0).2 == 0);
     }
 
     #[test]

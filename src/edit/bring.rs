@@ -150,7 +150,7 @@ impl Core {
         if m.roads.is_empty() {
             return Err("There are no roads of that kind in reach".into());
         }
-        let count = (m.roads.len(), m.junctions.len(), m.objects.iter().filter(|o| o.kind == "prop").count(), m.objects.iter().filter(|o| o.kind == "scatter").count());
+        let count = (m.roads.len(), m.junctions.len(), m.objects.iter().filter(|o| o.kind == "scatter").count());
         if let Some(t) = self.s.terrain.as_mut() {
             if let Some(w) = &m.town {
                 // (what someone painted stays, and so does the rock of a slope)
@@ -176,6 +176,11 @@ impl Core {
         // (level 0 is the land in the middle: the sea lies that much under it)
         if let (true, None, Some(h)) = (o.coast(c, half.max(take.reach) + 100.0), self.s.meta.get("sea_level"), self.s.meta.get("origin").and_then(|v| v.get("height")).and_then(|v| v.as_f64())) {
             self.s.set_meta("sea_level", num(-h as f32));
+        }
+        if let (Some(sea), Some(t)) = (self.sea(), self.s.terrain.as_mut()) {
+            if let Some(shore) = o.shore(c, t.size().max_element() * 0.5) {
+                shore.settle(t, sea);
+            }
         }
         if let (Some(id), true) = (&m.race, self.s.meta.get("layout").and_then(|l| l.get("racing_line")).and_then(|v| v.as_str()).unwrap_or("").is_empty()) {
             self.s.set_meta("layout", json!({"id": "main", "closed": true, "racing_line": id}));
@@ -223,7 +228,18 @@ impl Core {
         let w = &self.world;
         // (an outline drawn into the water: no house there)
         let dry = |o: &Object| o.kind != "prop" || w.water.as_ref().is_none_or(|w| w.depth(o.pos.x, o.pos.z) < 0.5);
-        let objects = m.objects.into_iter().filter(dry).map(|mut o| {
+        let streets = Streets::of(w);
+        let mut houses = 0;
+        let ground = |p: Vec3| w.ground.as_ref().and_then(|g| g.sample(p.x, p.z)).map_or(0.0, |s| s.0);
+        let free = |o: Object| {
+            if o.kind != "prop" {
+                return Some(o);
+            }
+            let o = streets.make_room(o, &self.lib, &ground)?;
+            houses += 1;
+            Some(o)
+        };
+        let objects = m.objects.into_iter().filter(dry).filter_map(free).map(|mut o| {
             let on = |p: Vec3| w.ground.as_ref().and_then(|g| g.sample(p.x, p.z)).map_or(p, |s| Vec3::new(p.x, (s.0 * 100.0).round() / 100.0, p.z));
             o.pos = on(o.pos);
             o.edit_points(|_, p| *p = on(*p));
@@ -233,11 +249,11 @@ impl Core {
         self.sel.clear();
         self.commit("Bring in the roads");
         let mut said = format!("{} roads, {} crossings", count.0, count.1);
-        if count.2 > 0 {
-            said += &format!(", {} houses", count.2);
+        if houses > 0 {
+            said += &format!(", {houses} houses");
         }
-        if count.3 > 0 {
-            said += &format!(", {} woods", count.3);
+        if count.2 > 0 {
+            said += &format!(", {} woods", count.2);
         }
         if wide > 0 {
             said += &format!(", {wide} lakes and rivers");
@@ -792,6 +808,94 @@ fn trend(r: &Road, over: f32, level: &dyn Fn(Vec3) -> f32) -> Vec<f32> {
             break if w < 1e-6 { level(r.nodes[k].pos) } else if den > w * w { ((y * xx - x * xy) / den) as f32 } else { (y / w) as f32 };
         }
     }).collect()
+}
+
+/// The finished roads as points close together, with the room each needs.
+struct Streets(HashMap<(i32, i32), Vec<(Vec3, f32)>>);
+
+impl Streets {
+    const CELL: f32 = 24.0;
+
+    fn of(w: &super::world::World) -> Streets {
+        let mut l: HashMap<(i32, i32), Vec<(Vec3, f32)>> = HashMap::new();
+        for (r, c) in w.roads.iter().zip(&w.curves) {
+            for q in c.s.windows(2) {
+                let n = (q[0].pos.distance(q[1].pos) / 1.5).ceil().max(1.0) as usize;
+                let beside = [-1.0, 1.0].map(|side| if super::roads::edge_at(r, q[0].node, side) == "pavement" { super::osm::PAVEMENT - 0.1 } else { 0.3 });
+                for p in (0..n).map(|i| q[0].pos.lerp(q[1].pos, i as f32 / n as f32)) {
+                    l.entry(Self::cell(Vec2::new(p.x, p.z))).or_default().push((p, q[0].width.max(q[1].width) * 0.5 + beside[0].max(beside[1])));
+                }
+            }
+        }
+        Streets(l)
+    }
+
+    fn cell(p: Vec2) -> (i32, i32) {
+        ((p.x / Self::CELL).floor() as i32, (p.y / Self::CELL).floor() as i32)
+    }
+
+    /// The way a house has to go to be off the road that it stands on most.
+    fn push(&self, c: Vec2, half: Vec2, yaw: f32, y: f32, top: f32) -> Option<Vec2> {
+        // (its own right and front, seen from above)
+        let (fx, fz) = (Vec2::new(yaw.cos(), -yaw.sin()), Vec2::new(yaw.sin(), yaw.cos()));
+        let reach = half.length() + 20.0;
+        let (a, b) = (Self::cell(c - reach), Self::cell(c + reach));
+        let mut worst: Option<(f32, Vec2)> = None;
+        for (p, need) in (a.0..=b.0).flat_map(|i| (a.1..=b.1).map(move |j| (i, j))).filter_map(|k| self.0.get(&k)).flatten() {
+            // (a tunnel under it, a bridge over it)
+            if p.y < y - 4.5 || p.y > top + 1.0 {
+                continue;
+            }
+            let d = Vec2::new(p.x, p.z) - c;
+            let q = Vec2::new(d.dot(fx), d.dot(fz));
+            let out = q.abs() - half;
+            let (deep, way) = if out.max_element() > 0.0 {
+                let e = out.max(Vec2::ZERO);
+                (need - e.length(), -(e * q.signum()) / e.length().max(1e-4))
+            } else if out.x > out.y {
+                (need - out.x, Vec2::new(-q.x.signum(), 0.0))
+            } else {
+                (need - out.y, Vec2::new(0.0, -q.y.signum()))
+            };
+            if deep > 0.02 && worst.is_none_or(|w| deep > w.0) {
+                worst = Some((deep, (fx * way.x + fz * way.y) * deep));
+            }
+        }
+        worst.map(|w| w.1)
+    }
+
+    /// The house where no road is: moved a step, a little smaller, or not at
+    /// all.
+    fn make_room(&self, mut o: Object, lib: &super::library::Library, ground: &dyn Fn(Vec3) -> f32) -> Option<Object> {
+        let Some((_, a)) = lib.get(o.s("asset")) else { return Some(o) };
+        // (what a car runs into: a roof may hang over the pavement)
+        let (lo, hi) = a.hits.iter().fold((Vec3::MAX, Vec3::MIN), |b, h| (b.0.min(h.0), b.1.max(h.1)));
+        let (lo, hi) = if a.hits.is_empty() { (a.lo, a.hi) } else { (lo, hi) };
+        let (size, yaw, y) = (o.size(), o.yaw.to_radians(), ground(o.pos));
+        let turn = |q: Vec2| Vec2::new(q.x * yaw.cos() + q.y * yaw.sin(), q.y * yaw.cos() - q.x * yaw.sin());
+        for k in [1.0f32, 0.9, 0.8, 0.7] {
+            let (lo, hi) = (lo * size * k, hi * size * k);
+            let (mid, half) = (turn(Vec2::new(lo.x + hi.x, lo.z + hi.z) * 0.5), Vec2::new(hi.x - lo.x, hi.z - lo.z) * 0.5);
+            let (from, mut at) = (Vec2::new(o.pos.x, o.pos.z), Vec2::new(o.pos.x, o.pos.z));
+            for _ in 0..8 {
+                let Some(d) = self.push(at + mid, half, yaw, y, y + hi.y) else {
+                    o.pos = Vec3::new((at.x * 100.0).round() / 100.0, o.pos.y, (at.y * 100.0).round() / 100.0);
+                    if k < 1.0 {
+                        // (as high as before)
+                        let w = o.v("stretch").unwrap_or(Vec3::ONE) * Vec3::new(k, 1.0, k);
+                        o.set("stretch", json!([num((w.x * 100.0).floor() / 100.0), num(w.y), num((w.z * 100.0).floor() / 100.0)]));
+                    }
+                    return Some(o);
+                };
+                at += d * 1.02;
+                // (farther, and it stands in the house behind)
+                if at.distance(from) > 2.0 {
+                    break;
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Paints an area with a kind of ground.
@@ -1388,6 +1492,50 @@ mod tests {
             let n = m.s.objects.len();
             run_all(&mut m, "settle FR").unwrap();
             assert_eq!(m.s.objects.len(), n);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Houses drawn closer to a bend than its road is wide, and one across it.
+    #[test]
+    fn no_house_stands_on_a_road() {
+        let c = LatLon { lat: 50.33, lon: 6.94 };
+        let d = project::tmp("plots");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("hills.tif"), land_file(c)).unwrap();
+        let mut more = String::new();
+        for k in 0..60 {
+            // (beside the main road, which is a gentle S)
+            let e = -760.0 + 25.0 * k as f64;
+            let n = 60.0 * ((e + 800.0) / 40.0 * 0.16).sin() + if k == 30 { 0.0 } else if k % 2 == 0 { 10.0 } else { -10.5 };
+            let at: Vec<String> = [(-6.0, -5.0), (6.0, -5.0), (6.0, 5.0), (-6.0, 5.0)].iter().enumerate().map(|(i, q)| {
+                let p = super::super::land::earth(e + q.0, n + q.1, c);
+                format!("<node id=\"{}\" lat=\"{:.8}\" lon=\"{:.8}\"/>", 9000 + k * 4 + i, p.lat, p.lon)
+            }).collect();
+            let n = 9000 + k * 4;
+            more += &format!("{}<way id=\"{}\"><nd ref=\"{n}\"/><nd ref=\"{}\"/><nd ref=\"{}\"/><nd ref=\"{}\"/><nd ref=\"{n}\"/><tag k=\"building\" v=\"house\"/></way>", at.concat(), 8000 + k, n + 1, n + 2, n + 3);
+        }
+        std::fs::write(d.join("town.osm"), town(c).replace("</osm>", &(more + "</osm>"))).unwrap();
+        let mut m = templates::make("empty", d.join("map"), "m", "m").unwrap();
+        run_all(&mut m, &format!("land {} side 2560\nosm {} reach 1200", d.join("hills.tif").display(), d.join("town.osm").display())).unwrap();
+        let l: Vec<&Arc<Object>> = m.s.objects.iter().filter(|o| o.kind == "prop").collect();
+        assert!(l.len() > 35, "only {} houses are left", l.len());
+        for o in l {
+            // none of its corners and sides is on a road
+            let a = m.lib.get(o.s("asset")).unwrap().1;
+            let (lo, hi) = a.hits.iter().fold((Vec3::MAX, Vec3::MIN), |b, h| (b.0.min(h.0), b.1.max(h.1)));
+            let (lo, hi) = if a.hits.is_empty() { (a.lo, a.hi) } else { (lo, hi) };
+            let place = super::super::library::place_sized(o.pos, o.yaw, 0.0, 0.0, o.size());
+            for i in 0..=8 {
+                for j in 0..=8 {
+                    let p = place.transform_point3(Vec3::new(lo.x + (hi.x - lo.x) * i as f32 / 8.0, 0.0, lo.z + (hi.z - lo.z) * j as f32 / 8.0));
+                    for r in m.world.curves.iter() {
+                        let Some((k, u, _)) = r.nearest(p) else { continue };
+                        let s = r.lerp(k, u);
+                        assert!(Vec2::new(p.x - s.pos.x, p.z - s.pos.z).length() > s.width * 0.5 || (p.y - s.pos.y).abs() > 4.0, "{} at {} on a road", o.s("asset"), o.pos);
+                    }
+                }
+            }
         }
         std::fs::remove_dir_all(&d).unwrap();
     }
