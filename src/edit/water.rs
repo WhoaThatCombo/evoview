@@ -404,7 +404,7 @@ impl Water {
             }
         }
         let mut s = Sheet::default();
-        let mut have: std::collections::HashMap<(i64, i64), u32> = Default::default();
+        let mut have: std::collections::BTreeMap<(i64, i64), u32> = Default::default();
         for &(i, j, k) in &leaves {
             for c in [(i, j), (i + k, j), (i, j + k), (i + k, j + k)] {
                 have.entry(c).or_insert_with(|| {
