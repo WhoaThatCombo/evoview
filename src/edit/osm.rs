@@ -756,7 +756,7 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
             found.push((edge, b));
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
-        const HOUSES: usize = 1500;
+        const HOUSES: usize = 3000;
         if found.len() > HOUSES {
             m.notes.push(format!("{} houses: the {HOUSES} nearest to a road were taken", found.len()));
         }
