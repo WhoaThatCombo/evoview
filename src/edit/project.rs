@@ -175,11 +175,16 @@ impl Object {
                 one(v, &mut n);
             }
         }
-        for k in ["points", "spots", "detect", "start", "end", "entry", "exit"] {
+        for k in ["points", "spots", "detect", "start", "end", "entry", "exit", "course"] {
             if let Some(Value::Array(a)) = self.x.get_mut(k) {
                 for v in a.iter_mut() {
                     one(v, &mut n);
                 }
+            }
+        }
+        if let Some(Value::Array(a)) = self.x.get_mut("holes") {
+            for v in a.iter_mut().filter_map(|h| h.as_array_mut()).flatten() {
+                one(v, &mut n);
             }
         }
         if let Some(Value::Array(a)) = self.x.get_mut("keys") {

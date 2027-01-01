@@ -72,6 +72,26 @@ impl Heights {
         (n > 0.01).then(|| s / n)
     }
 
+    /// Seams between the pictures a height map was put together from can hold
+    /// heights of thousands of metres under the land beside them (Japan's
+    /// have: -6900 m in Lake Ashi): those are holes.
+    fn tears(&mut self) {
+        let Some(s) = self.size().filter(|_| self.metres && self.w > 4 && self.h > 4) else { return };
+        let deep = 150.0 + 10.0 * (s.0 / (self.w - 1) as f64) as f32;
+        let (w, h) = (self.w as i64, self.h as i64);
+        let at = |i: i64, j: i64| self.z[(j.clamp(0, h - 1) * w + i.clamp(0, w - 1)) as usize];
+        let bad: Vec<usize> = (0..self.z.len()).filter(|k| {
+            let (i, j, v) = (*k as i64 % w, *k as i64 / w, self.z[*k]);
+            if ![(2, 0), (-2, 0), (0, 2), (0, -2)].iter().any(|d| at(i + d.0, j + d.1) > v + deep) {
+                return false;
+            }
+            let mut l: Vec<f32> = (0..25).map(|q| at(i + q % 5 - 2, j + q / 5 - 2)).filter(|v| v.is_finite()).collect();
+            l.sort_by(f32::total_cmp);
+            l[l.len() / 2] > v + deep
+        }).collect();
+        bad.into_iter().for_each(|k| self.z[k] = f32::NAN);
+    }
+
     /// Fills the holes from what is round them.
     pub fn fill_holes(&mut self) {
         let (w, h) = (self.w, self.h);
@@ -277,7 +297,7 @@ pub fn read(p: &Path, size: Option<(usize, usize)>) -> Result<Heights, String> {
         return Err("The file is larger than 1 GB: cut the part you need out of it first".into());
     }
     let b = std::fs::read(p).map_err(|e| format!("{} cannot be read: {e}", p.display()))?;
-    let h = match ext(p).as_str() {
+    let mut h = match ext(p).as_str() {
         "png" => png(&b),
         "tif" | "tiff" => tiff(&b),
         "asc" => asc(&b),
@@ -291,6 +311,7 @@ pub fn read(p: &Path, size: Option<(usize, usize)>) -> Result<Heights, String> {
     if h.w < 2 || h.h < 2 {
         return Err("The height map is empty".into());
     }
+    h.tears();
     if h.z.iter().all(|v| !v.is_finite()) {
         return Err("The height map has no heights in it, only holes".into());
     }
@@ -989,6 +1010,10 @@ pub mod tests {
         assert!(read(&d.join("nothing.asc"), None).is_err());
         std::fs::write(d.join("b.asc"), &t[..t.len() / 2]).unwrap();
         assert!(read(&d.join("b.asc"), None).unwrap_err().contains("ends after"));
+        // a seam with heights from nowhere in it: a hole; a steep hill is none
+        std::fs::write(d.join("c.asc"), t.replace(&format!("{:.3}", f(20, 20)), "-6907.6")).unwrap();
+        let h = read(&d.join("c.asc"), None).unwrap();
+        assert!(h.z[20 * n + 20].is_nan() && h.z.iter().filter(|v| v.is_nan()).count() < 9, "{}", h.z.iter().filter(|v| v.is_nan()).count());
         // .hgt: its name is its place
         let b: Vec<u8> = (0..n * n).flat_map(|k| (f(k % n, k / n) as i16).to_be_bytes()).collect();
         std::fs::write(d.join("N50E006.hgt"), &b).unwrap();

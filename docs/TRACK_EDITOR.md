@@ -84,6 +84,8 @@ bytes, the ground kind: 0 grass, 1 dry grass, 2 dirt, 3 gravel, 4 sand, 5 rock,
 | `prop` | `asset` (library id), `scale`, `pitch`, `roll`, `solid` |
 | `line_of_props` | `asset`, `points`, `spacing`, `solid` (fences, barriers, cones, lamps, trees along a road) |
 | `scatter` | `assets`, `points` (outline), `per_100m2`, `seed` (woods) |
+| `water` | a lake or a wide river: `points` (outline), `holes` (islands), `course`, `deep`: see "Water" |
+| `stream` | `points` (its course, at the height of the water), `width`, `deep` |
 | `light` | `color`, `lumens`, `radius`, `cone`, `night_only` |
 | `person`, `crowd` | `pose`; crowd: `points`, `per_100m2`, `seed` |
 | `parked_car` | `model` |
@@ -214,7 +216,7 @@ the window. Nothing is fetched: the files come from the disk.
 | `.tif` | GeoTIFF: 8, 16, 32 bit, whole or decimal, plain, LZW, deflate, PackBits; degrees, UTM or web map metres are understood, other systems count as metres without a place |
 | `.asc`, `.hgt` | ESRI grids, SRTM squares (the name says where) |
 | `.png`, `.r16`, `.raw` | grey: how wide, how low and how high it is, is asked |
-| `.osm` | OpenStreetMap's own export: roads with width, lanes, surface, speed, crossings, bridges; houses; woods |
+| `.osm` | OpenStreetMap's own export: roads with width, lanes, surface, speed, crossings, bridges; houses; woods; lakes, rivers, streams |
 
 Where both a height map and the roads know their place they fit together. The
 land is best brought in first: roads are then laid over it, no steeper than 15 %,
@@ -231,7 +233,50 @@ follows the run of the land over six times that to both sides, not each height
 of `script.rs` without a window, saves and ends. ACECM makes maps of real
 places with it: it fetches both files, then `land`, `osm` and `settle <country>`
 (the side of the road, up to eight start places named after their streets).
-Lakes and rivers are not drawn yet.
+
+Water in the `.osm` file (`src/edit/waters.rs`): areas (`natural=water`,
+`waterway=riverbank`, `landuse=reservoir`, also ones made of several ways, with
+islands) and the lines of streams, rivers and canals that have no area. Areas
+that share an edge are one. What falls dry, runs in a pipe or is smaller than
+80 m2 is left out, as are ditches, streams under 60 m, and a stream where the
+height map has no valley for it (its channel would be more than 3 m deep). At
+most 150 areas and 15 km of streams come in. Roads are laid over the water: a
+bridge 3 m over it, any other road beside it or across it on a bank. A stream
+gives way first: it is cut lower where a road crosses it. No house is put
+into it.
+
+Its level comes from the height map, which is rough over water: a lake stands
+where most of it is drawn, but not over the lowest places of its shore. A river
+is as high as the lower part of the land drawn in it, every 40 m along its
+course, and then made to fall all the way. The lines in the file say which way;
+without one, the land does.
+
+## Water
+
+The land is never stored with its waters in it: `src/edit/water.rs`, the same
+file in the editor and in the builder (`src/map/water.rs`), cuts them into it.
+
+- `water`: `points` is the shore, `holes` the shores of islands (a list of
+  lists). `course` is a list of [x, y, z], and its y are the water's level: one
+  point for a lake, a line from the higher end down for a river. At each place
+  the nearest part of the course counts, and one that goes uphill is read as
+  level from there on. Without a course the lowest of `points` is the level.
+  The y of `points` and `holes` mean nothing else. `deep`: metres of water
+  a few metres from the shore (1.8 when it is not given), three times that in
+  the middle of a wide one.
+- `stream`: a channel `width` m wide (3) and `deep` m deep (0.5) along `points`.
+- The ground inside is the bed, a slope one can drive out of again. Beside it
+  the land is cut back to a bank, or raised to a small dyke where it is lower
+  than the water.
+- Roads and the level ground under houses are laid over that: a road across a
+  river without a bridge gets a bank. A road that lies lower than the water
+  stays dry, and the builder and "Check my map" say so.
+- The water is a sheet one sees, as the sea round an island is. Cars drive
+  through it on the bed (sand: slow); nothing stops them and nobody swims.
+- Water that reaches the map's edge goes on for some hundred metres beyond it.
+- Only maps with ground of their own have water (not ones based on a track).
+  An older editor keeps both kinds and does not show them; an older builder
+  leaves them out.
 
 ## The map as the game shows it
 

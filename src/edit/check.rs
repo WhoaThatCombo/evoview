@@ -204,6 +204,22 @@ pub fn check(c: &Core) -> Vec<Finding> {
             out.push(f(format!("{} leaves the map", r.name), true).of(a, b));
         }
     }
+    // ---- the water
+    if let Some(wet) = &w.water {
+        for (i, r) in s.roads.iter().enumerate() {
+            let Some(l) = w.curves.get(i) else { continue };
+            let under = l.s.iter().step_by(2).filter(|q| !w.spans[i].bored(q.s) && !w.spans[i].decks.iter().any(|d| q.s > d.0 && q.s < d.1))
+                .find(|q| wet.highest(q.pos.x, q.pos.z, 1.5 + q.width * 0.5).is_some_and(|h| h.level > q.pos.y));
+            if let Some(q) = under {
+                out.push(f(format!("{} runs lower than the water beside it", r.name), true).of(Sel::Road(r.id.clone()), q.pos));
+            }
+        }
+        for o in &cars {
+            if wet.at(o.pos.x, o.pos.z).is_some_and(|q| q.depth > 0.0 && q.level > o.pos.y + 0.15) {
+                out.push(f(format!("{} stands in the water", name(o)), true).of(Sel::Object(o.id.clone()), o.pos));
+            }
+        }
+    }
     // ---- where a car would go over the edge
     if s.terrain.is_some() && w.curves.iter().map(|l| l.len).sum::<f32>() < 40_000.0 {
         for r in s.roads.iter().filter(|r| r.preset != "pit_lane") {

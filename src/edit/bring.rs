@@ -1,5 +1,5 @@
 //! Real places: a height map becomes the map's ground, an OpenStreetMap file
-//! its roads, houses and woods. Both lie right to each other when both say
+//! its roads, houses, woods and waters. Both lie right to each other when both say
 //! where on earth they are (map.json `origin`: the place of x = 0, z = 0).
 
 use super::gui::Gui;
@@ -54,6 +54,11 @@ impl Core {
     fn grain(&self) -> f32 {
         let o = self.s.meta.get("origin").and_then(|o| o.get("grain")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
         o.clamp(0.0, 40.0)
+    }
+
+    /// The level of the sea round the map.
+    pub fn sea(&self) -> Option<f32> {
+        super::world::sea(&self.s)
     }
 
     fn empty(&self) -> bool {
@@ -121,7 +126,7 @@ impl Core {
         Ok(format!("The land is there: {:.1} km a side, {:.0} m from its lowest to its highest", side / 1000.0, hi - lo))
     }
 
-    /// Roads, houses and woods of an OpenStreetMap file.
+    /// Roads, houses, woods and waters of an OpenStreetMap file.
     pub fn bring_osm(&mut self, o: &Osm, take: &Take) -> Result<String, String> {
         if self.s.base_track().is_some() {
             return Err("Roads from a file need a new map: this one is based on a track".into());
@@ -140,7 +145,7 @@ impl Core {
         } else if take.reach + 60.0 > half {
             self.widen((take.reach + 120.0) * 2.0);
         }
-        let busy: HashSet<String> = self.s.objects.iter().map(|o| o.id.clone()).chain(self.s.roads.iter().map(|r| r.id.clone())).chain(self.s.junctions.iter().map(|j| j.id.clone())).collect();
+        let mut busy: HashSet<String> = self.s.objects.iter().map(|o| o.id.clone()).chain(self.s.roads.iter().map(|r| r.id.clone())).chain(self.s.junctions.iter().map(|j| j.id.clone())).collect();
         let m = osm::make(o, c, &take, &self.lib, &busy);
         if m.roads.is_empty() {
             return Err("There are no roads of that kind in reach".into());
@@ -162,7 +167,7 @@ impl Core {
             self.set_origin(c, None);
         }
         // (level 0 is the land in the middle: the sea lies that much under it)
-        if let (true, None, Some(h)) = (o.coast(), self.s.meta.get("sea_level"), self.s.meta.get("origin").and_then(|v| v.get("height")).and_then(|v| v.as_f64())) {
+        if let (true, None, Some(h)) = (o.coast(c, half.max(take.reach) + 100.0), self.s.meta.get("sea_level"), self.s.meta.get("origin").and_then(|v| v.get("height")).and_then(|v| v.as_f64())) {
             self.s.set_meta("sea_level", num(-h as f32));
         }
         if let (Some(id), true) = (&m.race, self.s.meta.get("layout").and_then(|l| l.get("racing_line")).and_then(|v| v.as_str()).unwrap_or("").is_empty()) {
@@ -173,13 +178,45 @@ impl Core {
         if !about.contains("OpenStreetMap") {
             self.s.set_meta("description", json!(if about.is_empty() { CREDIT.to_string() } else { format!("{about}. {CREDIT}") }));
         }
+        // the waters are there before the roads: those run over them
+        let (mut wide, mut thin) = (0, 0);
+        let mut notes = m.notes;
+        if let (true, Some(t)) = (take.water, self.s.terrain.clone()) {
+            busy.extend(self.s.roads.iter().map(|r| r.id.clone()).chain(self.s.junctions.iter().map(|j| j.id.clone())).chain(m.objects.iter().map(|o| o.id.clone())));
+            let sea = self.sea();
+            let mut next = 0;
+            let id = || loop {
+                next += 1;
+                let s = format!("w{next}");
+                if !busy.contains(&s) {
+                    return s;
+                }
+            };
+            let land = |p: Vec2| t.sample(p.x, p.y).map(|s| s.0);
+            let (l, n) = super::waters::make(o, c, t.size().min_element() * 0.5, &land, sea, id);
+            wide = l.iter().filter(|o| o.kind == "water").count();
+            thin = l.len() - wide;
+            notes.extend(n);
+            let l: Vec<_> = l.into_iter().map(Arc::new).collect();
+            if let (Some(w), Some(t)) = (super::waters::read(&l, sea, 0.0), self.s.terrain.as_mut()) {
+                super::waters::settle(t, &w);
+            }
+            Arc::make_mut(&mut self.s.objects).extend(l);
+        }
         self.world.sync(&self.s);
+        if thin > 0 {
+            // (where a brook runs is known less well than where a road does)
+            self.lay_over(&ids, false);
+            self.brooks_under_roads();
+        }
         self.lay_roads(&ids);
         self.tidy_junctions();
         self.world.sync(&self.s);
         // the houses stand on the ground the roads left
         let w = &self.world;
-        let objects = m.objects.into_iter().map(|mut o| {
+        // (an outline drawn into the water: no house there)
+        let dry = |o: &Object| o.kind != "prop" || w.water.as_ref().is_none_or(|w| w.depth(o.pos.x, o.pos.z) < 0.5);
+        let objects = m.objects.into_iter().filter(dry).map(|mut o| {
             let on = |p: Vec3| w.ground.as_ref().and_then(|g| g.sample(p.x, p.z)).map_or(p, |s| Vec3::new(p.x, (s.0 * 100.0).round() / 100.0, p.z));
             o.pos = on(o.pos);
             o.edit_points(|_, p| *p = on(*p));
@@ -195,7 +232,13 @@ impl Core {
         if count.3 > 0 {
             said += &format!(", {} woods", count.3);
         }
-        for n in m.notes {
+        if wide > 0 {
+            said += &format!(", {wide} lakes and rivers");
+        }
+        if thin > 0 {
+            said += &format!(", {thin} streams");
+        }
+        for n in notes {
             said += &format!(". {n}");
         }
         Ok(said)
@@ -310,8 +353,54 @@ impl Core {
 
     /// Lays roads over the land as they are built: they go with the hills but
     /// not with every bump, no steeper than 15 %, the same height where they
-    /// meet, and a bridge over what it crosses.
+    /// meet, a bridge over what it crosses, and all of it over the water.
     pub fn lay_roads(&mut self, ids: &HashSet<String>) {
+        self.lay_over(ids, true);
+    }
+
+    /// Streams that come in cross roads lower than those, as far as their
+    /// channels can go down.
+    fn brooks_under_roads(&mut self) {
+        let Some(land) = self.s.terrain.clone() else { return };
+        let Some(w) = self.world.water.clone() else { return };
+        for o in self.s.objects.clone().iter().filter(|o| o.kind == "stream" && o.s("source") == "osm") {
+            let half = o.f("width", 3.0) * 0.5;
+            let l = o.list("points");
+            let mut p: Vec<Vec3> = l.windows(2).flat_map(|q| { let n = (q[0].distance(q[1]) / 6.0).ceil().max(1.0) as usize; (0..n).map(move |k| q[0].lerp(q[1], k as f32 / n as f32)) }).chain(l.last().copied()).collect();
+            let was = p.clone();
+            // the lake or river it ends in
+            let end = p.last().and_then(|e| w.near(e.x, e.z).filter(|q| q.depth > 0.0 && !w.bodies[q.body].is_stream()).map(|q| q.level).reduce(f32::max)).unwrap_or(f32::MIN);
+            for (r, c) in self.s.roads.iter().zip(&self.world.curves) {
+                let on = |k: usize, what: &str| super::spans::is(r, k, what) && super::spans::is(r, k + 1, what);
+                for q in &mut p {
+                    let Some((k, u, side)) = c.nearest(*q) else { continue };
+                    let s = c.lerp(k, u);
+                    if side.abs().max(Vec2::new(s.pos.x - q.x, s.pos.z - q.z).length()) > s.width * 0.5 + half + 3.0 || on(s.node, "tunnel") {
+                        continue;
+                    }
+                    let y = s.pos.y - if on(s.node, "bridge") { 1.5 } else { 0.5 };
+                    if land.sample(q.x, q.z).is_some_and(|h| h.0 - y < super::waters::TRENCH + 1.0) {
+                        q.y = q.y.min(y);
+                    }
+                }
+            }
+            for k in 1..p.len() {
+                p[k].y = p[k].y.min(p[k - 1].y);
+            }
+            p.iter_mut().for_each(|q| q.y = q.y.max(end));
+            if p != was {
+                let p = super::waters::slim(&p);
+                self.s.edit(&o.id, |o| {
+                    o.set_list("points", &p);
+                    o.pos.y = p[p.len() / 2].y;
+                });
+            }
+        }
+        self.world.sync(&self.s);
+    }
+
+    /// `brooks`: over the streams too.
+    fn lay_over(&mut self, ids: &HashSet<String>, brooks: bool) {
         let Some(land) = self.s.terrain.clone() else { return };
         let level = |p: Vec3| -> f32 {
             let (mut s, mut n) = (0.0, 0.0);
@@ -400,6 +489,13 @@ impl Core {
         }
         var.iter_mut().flatten().for_each(|v| *v = same[*v]);
         // height of the land, how much it counts, neighbours with their distance
+        let mut floors: Vec<Floor> = Vec::new();
+        if self.world.water.is_some() {
+            self.world.sync(&self.s);
+            for (i, _) in roads.iter().enumerate().filter(|(_, r)| ids.contains(&r.id)) {
+                floors.extend(self.floors(i, &var[i], brooks));
+            }
+        }
         let mut g = vec![(0.0f32, 1.0f32); count];
         let mut near: Vec<Vec<(usize, f32)>> = vec![Vec::new(); count];
         let mut fixed = vec![true; count];
@@ -412,7 +508,9 @@ impl Core {
                 let v = var[i][k];
                 // (inside a hill the land over it does not count)
                 let inside = super::spans::is(r, k, "tunnel") && (k + 1 >= r.nodes.len() || super::spans::is(r, k + 1, "tunnel")) && (k == 0 || super::spans::is(r, k - 1, "tunnel"));
-                let (w, m) = (n.width * n.width, if inside && run.is_none() { 0.001 } else { 1.0 });
+                // (nor the water under a bridge)
+                let over_water = n.x.contains_key("bridge") && self.world.water.as_ref().is_some_and(|w| w.depth(n.pos.x, n.pos.z) > 0.0);
+                let (w, m) = (n.width * n.width, if (inside || over_water) && run.is_none() { 0.001 } else { 1.0 });
                 let h = run.as_ref().map_or_else(|| level(n.pos), |t| t[k]);
                 say[v] = (say[v].0 + h * w * m, say[v].1 + w * m, say[v].2.max(m));
                 fixed[v] = false;
@@ -441,7 +539,23 @@ impl Core {
                 }
             }
         }
-        let solve = |g: &[(f32, f32)]| -> Vec<f32> {
+        let solve = |g: &[(f32, f32)], floors: &[Floor]| -> Vec<f32> {
+            // (over the water: each end of the piece as much as it lies near)
+            let lift = |y: &mut Vec<f32>| {
+                let mut most = 0.0f32;
+                for f in floors {
+                    let (a, b) = (1.0 - f.t, f.t);
+                    let low = f.y - y[f.a] * a - y[f.b] * b;
+                    if low > 0.0 {
+                        most = most.max(low);
+                        let (fa, fb) = (!fixed[f.a], !fixed[f.b]);
+                        let k = low / if f.a == f.b { 1.0 } else { a * a + b * b };
+                        if fa { y[f.a] += k * if f.a == f.b { 1.0 } else { a }; }
+                        if fb && f.a != f.b { y[f.b] += k * b; }
+                    }
+                }
+                most
+            };
             let mut y: Vec<f32> = g.iter().map(|x| x.0).collect();
             for _ in 0..120 {
                 for v in 0..count {
@@ -455,6 +569,7 @@ impl Core {
                     }
                     y[v] = s / n;
                 }
+                lift(&mut y);
             }
             // nowhere too steep: the higher end comes down, the lower one up
             for _ in 0..400 {
@@ -470,13 +585,14 @@ impl Core {
                         }
                     }
                 }
+                most = most.max(lift(&mut y));
                 if most < 0.02 {
                     break;
                 }
             }
             y
         };
-        let mut y = solve(&g);
+        let mut y = solve(&g, &floors);
         // ---- bridges: over every road that runs under them
         let flat = |p: Vec3| Vec2::new(p.x, p.z);
         let mut decks: Vec<(usize, usize, usize)> = Vec::new();
@@ -529,15 +645,89 @@ impl Core {
             if !raised {
                 break;
             }
-            y = solve(&g);
+            y = solve(&g, &floors);
         }
-        for (i, r) in roads.iter().enumerate().filter(|(_, r)| ids.contains(&r.id)) {
-            self.s.edit_road(&r.id, |r| for (k, n) in r.nodes.iter_mut().enumerate() {
-                n.pos.y = (y[var[i][k]] * 100.0).round() / 100.0;
-            });
+        for turn in 0..4 {
+            for (i, r) in roads.iter().enumerate().filter(|(_, r)| ids.contains(&r.id)) {
+                self.s.edit_road(&r.id, |r| for (k, n) in r.nodes.iter_mut().enumerate() {
+                    n.pos.y = (y[var[i][k]] * 100.0).round() / 100.0;
+                });
+            }
+            self.world.sync(&self.s);
+            // (between two points the curve hangs a little lower than they do)
+            let mut again = false;
+            for f in &mut floors {
+                let low = f.want - self.world.curves[f.road].at(f.s).map_or(f32::INFINITY, |q| q.pos.y);
+                if low > 0.03 {
+                    f.y += low;
+                    again = true;
+                }
+            }
+            if !again || turn == 3 {
+                break;
+            }
+            y = solve(&g, &floors);
         }
-        self.world.sync(&self.s);
     }
+
+    /// How high road `i` has to lie at the water: a bridge well over it, any
+    /// other road on a bank. `var`: the number of each of its points.
+    fn floors(&self, i: usize, var: &[usize], brooks: bool) -> Vec<Floor> {
+        let (r, c) = (&self.s.roads[i], &self.world.curves[i]);
+        let Some(w) = self.world.water.as_ref() else { return Vec::new() };
+        let n = r.nodes.len();
+        // (where along the curve each point lies)
+        let mut first = vec![c.len; n + 1];
+        for s in c.s.iter().rev() {
+            first[s.node.min(n)] = s.s;
+        }
+        let mut out: Vec<Floor> = Vec::new();
+        let mut last = f32::NEG_INFINITY;
+        for s in &c.s {
+            let k = s.node;
+            if s.s - last < 4.0 || k >= n || (!r.closed && k + 1 >= n) || super::spans::is(r, k, "tunnel") && super::spans::is(r, k + 1, "tunnel") {
+                continue;
+            }
+            last = s.s;
+            let half = s.width * 0.5;
+            let bridge = super::spans::is(r, k, "bridge") && super::spans::is(r, k + 1, "bridge");
+            let mut want = f32::NEG_INFINITY;
+            for side in [-half, 0.0, half] {
+                let p = s.pos + s.right * side;
+                for q in w.near(p.x, p.z).filter(|q| brooks || !w.bodies[q.body].is_stream()) {
+                    let (out, brook) = (-q.depth, w.bodies[q.body].is_stream());
+                    let over = match (brook, bridge) {
+                        (false, true) if out < 2.0 => 3.0,
+                        (true, true) if out < 1.0 => 1.4,
+                        // (the bank goes down to the water; farther off the
+                        // land between is a dyke)
+                        (false, _) if out < 20.0 => 0.9 - 0.5 * ((out - 3.0) / 10.0).clamp(0.0, 1.0),
+                        (true, _) if out < 2.0 => 0.35,
+                        _ => continue,
+                    };
+                    want = want.max(q.level + over);
+                }
+            }
+            if want > f32::NEG_INFINITY {
+                let t = ((s.s - first[k]) / (first[k + 1] - first[k]).max(0.1)).clamp(0.0, 1.0);
+                out.push(Floor { a: var[k], b: var[(k + 1) % n], t, y: want, want, road: i, s: s.s });
+            }
+        }
+        out
+    }
+}
+
+/// A place of a road that must not lie lower than `want`: between its points
+/// `a` and `b` (numbers of their heights), `t` of the way; `y` is what is
+/// asked of the straight line between them.
+struct Floor {
+    a: usize,
+    b: usize,
+    t: f32,
+    y: f32,
+    want: f32,
+    road: usize,
+    s: f32,
 }
 
 /// How high the land runs along a road, at each of its points, without the
@@ -772,7 +962,7 @@ impl Editor {
         let inp = self.inp.clone();
         let mut g = Gui { h: hud, i: &inp, k: &mut keep, s, w, hh: h, dt, panels: Vec::new(), blocked: false };
         g.rect([0.0, 0.0, w, h], [0.0, 0.0, 0.0, 0.45]);
-        let tall = match &b { Bring::Land(..) => 430.0, Bring::Roads(..) => 330.0, _ => 190.0 };
+        let tall = match &b { Bring::Land(..) => 430.0, Bring::Roads(..) => 360.0, _ => 190.0 };
         let r = [(w - 620.0 * s) * 0.5, (h - tall * s) * 0.42, 620.0 * s, tall * s];
         g.panel(r, 10.0);
         let (x, fw) = (r[0] + 24.0 * s, 300.0 * s);
@@ -881,6 +1071,8 @@ impl Editor {
                 if let Some(v) = g.switch(row(y), "Houses", take.houses) { take.houses = v; }
                 y += 30.0 * s;
                 if let Some(v) = g.switch(row(y), "Woods", take.woods) { take.woods = v; }
+                y += 30.0 * s;
+                if let Some(v) = g.switch(row(y), "Lakes and rivers", take.water) { take.water = v; }
                 y += 36.0 * s;
                 if *take != was {
                     *n = o.count(c, take);
@@ -1153,8 +1345,13 @@ mod tests {
         let d = project::tmp("settle");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("hills.tif"), land_file(c)).unwrap();
-        let shore = "<way id=\"900\"><nd ref=\"1\"/><nd ref=\"2\"/><tag k=\"natural\" v=\"coastline\"/></way></osm>";
-        std::fs::write(d.join("town.osm"), town(c).replace("</osm>", shore)).unwrap();
+        // (a coast 9 km away, and where it says so one in the map)
+        let shore = |r: &str| format!("<node id=\"901\" lat=\"50.41\" lon=\"6.94\"/><node id=\"902\" lat=\"50.41\" lon=\"6.95\"/><way id=\"900\">{r}<nd ref=\"901\"/><nd ref=\"902\"/><tag k=\"natural\" v=\"coastline\"/></way></osm>");
+        std::fs::write(d.join("inland.osm"), town(c).replace("</osm>", &shore(""))).unwrap();
+        std::fs::write(d.join("town.osm"), town(c).replace("</osm>", &shore("<nd ref=\"100\"/>"))).unwrap();
+        let mut m = templates::make("empty", d.join("map"), "m", "m").unwrap();
+        run_all(&mut m, &format!("land {} side 2560\nosm {} reach 1200", d.join("hills.tif").display(), d.join("inland.osm").display())).unwrap();
+        assert!(!m.s.meta.contains_key("sea_level"));
         for (cc, side) in [("gb", "left"), ("DE", "right"), ("", "right")] {
             let mut m = templates::make("empty", d.join("map"), "m", "m").unwrap();
             run_all(&mut m, &format!("land {} side 2560\nosm {} reach 1200\nsettle {cc}", d.join("hills.tif").display(), d.join("town.osm").display())).unwrap();

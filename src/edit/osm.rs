@@ -16,13 +16,21 @@ pub struct Way {
     pub tags: HashMap<String, String>,
 }
 
+/// An area made of several ways: round it, and round what is not in it.
+#[derive(Clone, Debug, Default)]
+pub struct Area {
+    pub tags: HashMap<String, String>,
+    pub outer: Vec<i64>,
+    pub inner: Vec<i64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Osm {
     pub nodes: HashMap<i64, LatLon>,
     /// (kept by number: one file always gives the same roads)
     pub ways: BTreeMap<i64, Way>,
-    /// areas made of several ways: their tags and outer ways
-    pub areas: Vec<(HashMap<String, String>, Vec<i64>)>,
+    /// areas made of several ways
+    pub areas: Vec<Area>,
     /// crossings with lights, stop signs
     pub signs: HashMap<i64, String>,
 }
@@ -80,7 +88,7 @@ pub fn read(b: &[u8]) -> Result<Osm, String> {
     enum In {
         Node(i64),
         Way(i64, Way),
-        Rel(HashMap<String, String>, Vec<i64>),
+        Rel(Area),
         Not,
     }
     let mut now = In::Not;
@@ -118,16 +126,16 @@ pub fn read(b: &[u8]) -> Result<Osm, String> {
             "way" | "relation" => {
                 let mut id = 0;
                 attrs(inside, |k, v| if k == "id" { id = v.parse().unwrap_or(0) });
-                now = if alone { In::Not } else if name == "way" { In::Way(id, Way::default()) } else { In::Rel(HashMap::new(), Vec::new()) };
+                now = if alone { In::Not } else if name == "way" { In::Way(id, Way::default()) } else { In::Rel(Area::default()) };
             }
             "nd" => if let In::Way(_, w) = &mut now {
                 attrs(inside, |k, v| if let ("ref", Ok(n)) = (k, v.parse()) { w.nodes.push(n) });
             },
-            "member" => if let In::Rel(_, m) = &mut now {
+            "member" => if let In::Rel(m) = &mut now {
                 let (mut way, mut id, mut role) = (false, 0, "");
                 attrs(inside, |k, v| match k { "type" => way = v == "way", "ref" => id = v.parse().unwrap_or(0), "role" => role = v, _ => {} });
-                if way && matches!(role, "outer" | "") {
-                    m.push(id);
+                if way {
+                    match role { "outer" | "" => m.outer.push(id), "inner" => m.inner.push(id), _ => {} }
                 }
             },
             "tag" => {
@@ -135,7 +143,7 @@ pub fn read(b: &[u8]) -> Result<Osm, String> {
                 attrs(inside, |k, v| match k { "k" => key = v, "v" => val = v, _ => {} });
                 match &mut now {
                     In::Way(_, w) => { w.tags.insert(text(key), text(val)); }
-                    In::Rel(t, _) => { t.insert(text(key), text(val)); }
+                    In::Rel(a) => { a.tags.insert(text(key), text(val)); }
                     In::Node(id) if key == "highway" && matches!(val, "traffic_signals" | "stop" | "give_way" | "mini_roundabout") => { o.signs.insert(*id, val.into()); }
                     _ => {}
                 }
@@ -146,9 +154,9 @@ pub fn read(b: &[u8]) -> Result<Osm, String> {
                     o.ways.insert(id, w);
                 }
             },
-            "/relation" => if let In::Rel(t, m) = std::mem::replace(&mut now, In::Not) {
-                if t.get("type").is_some_and(|t| t == "multipolygon" || t == "boundary") {
-                    o.areas.push((t, m));
+            "/relation" => if let In::Rel(a) = std::mem::replace(&mut now, In::Not) {
+                if a.tags.get("type").is_some_and(|t| t == "multipolygon" || t == "boundary") {
+                    o.areas.push(a);
                 }
             },
             _ => {}
@@ -167,13 +175,15 @@ pub struct Take {
     pub roads: u8,
     pub houses: bool,
     pub woods: bool,
+    /// lakes, rivers, streams
+    pub water: bool,
     /// from the middle to a side of the square taken, metres
     pub reach: f32,
 }
 
 impl Default for Take {
     fn default() -> Take {
-        Take { roads: 1, houses: true, woods: true, reach: 1000.0 }
+        Take { roads: 1, houses: true, woods: true, water: true, reach: 1000.0 }
     }
 }
 
@@ -226,9 +236,10 @@ impl Osm {
         of(&|w| rank(w) == Some(0)).or_else(|| of(&|w| rank(w).is_some())).or_else(|| of(&|_| true))
     }
 
-    /// Is there a coast in it?
-    pub fn coast(&self) -> bool {
-        self.ways.values().any(|w| w.tag("natural") == "coastline")
+    /// Is there a coast within reach? (A wood or a park in the file can
+    /// bring one along that lies far away.)
+    pub fn coast(&self, c: LatLon, reach: f32) -> bool {
+        self.ways.values().filter(|w| w.tag("natural") == "coastline").flat_map(|w| &w.nodes).filter_map(|n| self.place(*n, c)).any(|p| p.abs().max_element() < reach)
     }
 
     /// From the middle to the farthest road, metres.
@@ -243,11 +254,11 @@ impl Osm {
     pub fn count(&self, c: LatLon, take: &Take) -> (usize, usize, usize) {
         let near = |w: &Way| w.nodes.iter().filter_map(|n| self.nodes.get(n)).any(|p| { let (e, n) = local(*p, c); e.abs().max(n.abs()) as f32 <= take.reach });
         let n = |f: &dyn Fn(&Way) -> bool| self.ways.values().filter(|w| f(w) && near(w)).count();
-        (n(&|w| rank(w).is_some_and(|r| r <= most_rank(take.roads))), n(&|w| w.tags.contains_key("building")), n(&|w| wood(&w.tags)) + self.areas.iter().filter(|a| wood(&a.0)).count())
+        (n(&|w| rank(w).is_some_and(|r| r <= most_rank(take.roads))), n(&|w| w.tags.contains_key("building")), n(&|w| wood(&w.tags)) + self.areas.iter().filter(|a| wood(&a.tags)).count())
     }
 
     /// Metres east (+x) and south (+z) of the middle.
-    fn place(&self, n: i64, c: LatLon) -> Option<Vec2> {
+    pub fn place(&self, n: i64, c: LatLon) -> Option<Vec2> {
         let (e, no) = local(*self.nodes.get(&n)?, c);
         Some(Vec2::new(e as f32, -no as f32))
     }
@@ -274,7 +285,7 @@ fn ground_kind(t: &HashMap<String, String>) -> Option<u8> {
 }
 
 /// "7.5", "24'", "7,5 m" in metres.
-fn metres(s: &str) -> Option<f32> {
+pub fn metres(s: &str) -> Option<f32> {
     let n: String = s.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | ',')).collect();
     let v: f32 = n.replace(',', ".").parse().ok()?;
     Some(if s.contains('\'') || s.contains("ft") { v * 0.3048 } else { v })
@@ -429,7 +440,7 @@ fn merge(lines: Vec<Line>, at: &dyn Fn(i64) -> Vec2) -> Vec<Line> {
 }
 
 /// Which points a line needs to stay within `off` metres of itself.
-fn thin(p: &[Vec2], keep: &[bool], off: f32) -> Vec<bool> {
+pub fn thin(p: &[Vec2], keep: &[bool], off: f32) -> Vec<bool> {
     let mut out = keep.to_vec();
     let n = p.len();
     (out[0], out[n - 1]) = (true, true);
@@ -458,7 +469,7 @@ fn thin(p: &[Vec2], keep: &[bool], off: f32) -> Vec<bool> {
 }
 
 /// Cuts an outline to a square round the middle.
-fn cut(p: &[Vec2], r: f32) -> Vec<Vec2> {
+pub fn cut(p: &[Vec2], r: f32) -> Vec<Vec2> {
     let mut p = p.to_vec();
     for (axis, sign) in [(0, 1.0f32), (0, -1.0), (1, 1.0), (1, -1.0)] {
         let d = |q: &Vec2| r - q[axis] * sign;
@@ -481,7 +492,7 @@ fn cut(p: &[Vec2], r: f32) -> Vec<Vec2> {
     p
 }
 
-fn area(p: &[Vec2]) -> f32 {
+pub fn area(p: &[Vec2]) -> f32 {
     (0..p.len()).map(|i| p[i].perp_dot(p[(i + 1) % p.len()])).sum::<f32>().abs() * 0.5
 }
 
@@ -769,7 +780,7 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
     for w in o.ways.values().filter(|w| w.nodes.len() > 3 && w.nodes[0] == w.nodes[w.nodes.len() - 1] && useful(&w.tags)) {
         shapes.push((&w.tags, w.nodes[1..].iter().filter_map(|n| at.get(n)).copied().collect()));
     }
-    for (t, ways) in o.areas.iter().filter(|a| useful(&a.0)) {
+    for (t, ways) in o.areas.iter().filter(|a| useful(&a.tags)).map(|a| (&a.tags, &a.outer)) {
         let mut parts: Vec<Vec<i64>> = ways.iter().filter_map(|w| o.ways.get(w)).map(|w| w.nodes.clone()).collect();
         while let Some(mut ring) = parts.pop() {
             while ring[0] != ring[ring.len() - 1] {
@@ -903,7 +914,7 @@ pub mod tests {
         let c = LatLon { lat: 50.33, lon: 6.94 };
         let o = read(town(c).as_bytes()).unwrap();
         let lib = Library::load(std::path::Path::new("."));
-        let m = make(&o, c, &Take { roads: 1, houses: true, woods: true, reach: 1200.0 }, &lib, &HashSet::from(["r1".to_string()]));
+        let m = make(&o, c, &Take { roads: 1, houses: true, woods: true, water: true, reach: 1200.0 }, &lib, &HashSet::from(["r1".to_string()]));
         // the two halves of a street are one road, the field track is not taken
         let names: Vec<&str> = m.roads.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(m.roads.len(), 5, "{names:?}");
@@ -933,7 +944,7 @@ pub mod tests {
         assert!(p.len() == 4 && inside(&p, 550.0, -300.0) && !inside(&p, 550.0, 300.0), "{p:?}");
         assert_eq!(m.paint.len(), 1);
         // with field tracks: one more, joined to the ring
-        let m = make(&o, c, &Take { roads: 2, houses: false, woods: false, reach: 1200.0 }, &lib, &HashSet::new());
+        let m = make(&o, c, &Take { roads: 2, houses: false, woods: false, water: false, reach: 1200.0 }, &lib, &HashSet::new());
         assert_eq!((m.roads.len(), m.junctions.len(), m.objects.len()), (6, 2, 0));
         // a small square cuts them off at its edge
         let m = make(&o, c, &Take { reach: 300.0, ..Take::default() }, &lib, &HashSet::new());

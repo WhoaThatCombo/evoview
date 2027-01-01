@@ -277,11 +277,11 @@ pub fn adds() -> bool {
 /// What a thing covers that has no shape of its own: a field, painted lines.
 fn outline(m: &mut Mask, o: &super::project::Object) {
     let p = o.points();
-    if p.is_empty() || !matches!(o.kind.as_str(), "field" | "marking" | "clear_area" | "level_place" | "freeroam_place" | "start_line" | "finish_line") {
+    if p.is_empty() || !matches!(o.kind.as_str(), "water" | "stream" | "field" | "marking" | "clear_area" | "level_place" | "freeroam_place" | "start_line" | "finish_line") {
         return;
     }
     let (lo, hi) = p.iter().fold((Vec2::MAX, Vec2::MIN), |(a, b), q| (a.min(Vec2::new(q.x, q.z)), b.max(Vec2::new(q.x, q.z))));
-    if o.kind == "field" {
+    if matches!(o.kind.as_str(), "field" | "water") {
         m.rect(lo - 1.0, hi + 1.0, |x, z| super::things::inside(&p, x, z));
     }
     for w in p.windows(2).map(|w| (w[0], w[1])).chain([(p[p.len() - 1], p[0])]) {
