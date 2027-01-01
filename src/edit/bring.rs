@@ -228,14 +228,21 @@ impl Core {
     }
 
     /// Up to eight places on the streets, spread over the map, the first one
-    /// in its middle: four cars behind each other in their lane.
+    /// in its middle: four cars behind each other in their lane, and the road
+    /// goes on in front of them.
     fn street_places(&self, left: bool) -> Vec<Object> {
         const CARS: usize = 4;
         const STEP: f32 = 8.0;
+        /// so much road in front of them, or one that meets another
+        const AHEAD: f32 = 300.0;
         let need = CARS as f32 * STEP + 16.0;
-        let mut at: Vec<(Vec3, usize, f32)> = Vec::new();
+        // (where, the road, how far along it, the way it was drawn)
+        let mut at: Vec<(Vec3, usize, f32, bool)> = Vec::new();
+        let mut short = Vec::new();
         for (i, r) in self.s.roads.iter().enumerate().filter(|(_, r)| r.traffic && r.nodes.len() > 1) {
             let Some(c) = self.world.curves.get(i).filter(|c| c.len > need * 1.6) else { continue };
+            let meets = |s: f32| c.at(s).is_some_and(|q| self.s.junctions.iter().any(|j| j.pos.distance(q.pos) < 25.0));
+            let goes_on = [meets(0.0), meets(c.len - 0.01)];
             let mut s = need;
             while s < c.len - 20.0 {
                 let on = |w: &str| c.at(s).is_some_and(|q| r.nodes.get(q.node).is_some_and(|n| n.x.contains_key(w)));
@@ -243,13 +250,23 @@ impl Core {
                 if let (Some(q), Some(b)) = (c.at(s), c.at(s - need + 16.0)) {
                     // (level, straight, and not where roads meet)
                     if !on("bridge") && !on("tunnel") && clear(q.pos) && clear(b.pos) && q.fwd.dot(b.fwd) > 0.97 && (q.pos.y - b.pos.y).abs() < 0.07 * need {
-                        at.push((q.pos, i, s));
+                        let back = s - need + 16.0;
+                        if r.closed || goes_on[1] || c.len - s > AHEAD {
+                            at.push((q.pos, i, s, true));
+                        } else if r.lanes.1 > 0 && (goes_on[0] || back > AHEAD) {
+                            at.push((b.pos, i, back, false));
+                        } else {
+                            short.push((q.pos, i, s, true));
+                        }
                     }
                 }
                 s += 40.0;
             }
         }
-        let mut got: Vec<(Vec3, usize, f32)> = Vec::new();
+        if at.is_empty() {
+            at = short;
+        }
+        let mut got: Vec<(Vec3, usize, f32, bool)> = Vec::new();
         let apart = self.s.terrain.as_ref().map_or(300.0, |t| t.size().min_element() * 0.12);
         while got.len() < 8 {
             let far = |p: &Vec3| got.iter().map(|g| g.0.distance(*p)).fold(f32::INFINITY, f32::min);
@@ -258,11 +275,11 @@ impl Core {
             got.push(*p);
         }
         let mut names: HashSet<String> = HashSet::new();
-        got.into_iter().map(|(_, i, s)| {
+        got.into_iter().map(|(_, i, s, on)| {
             let (r, c) = (&self.s.roads[i], &self.world.curves[i]);
-            let spots: Vec<(Vec3, f32)> = (0..CARS).filter_map(|k| c.at(s - k as f32 * STEP)).map(|q| {
-                let side = if r.lanes.1 == 0 { 0.0 } else { q.width * if left { -0.25 } else { 0.25 } };
-                (q.at(side, 0.0), (super::project::yaw_of(q.fwd) * 10.0).round() / 10.0)
+            let spots: Vec<(Vec3, f32)> = (0..CARS).filter_map(|k| c.at(if on { s - k as f32 * STEP } else { s + k as f32 * STEP })).map(|q| {
+                let side = if r.lanes.1 == 0 { 0.0 } else { q.width * if left == on { -0.25 } else { 0.25 } };
+                (q.at(side, 0.0), (super::project::yaw_of(if on { q.fwd } else { -q.fwd }) * 10.0).round() / 10.0)
             }).collect();
             let name = (1..).map(|k| if k == 1 { r.name.clone() } else { format!("{} {k}", r.name) }).find(|n| names.insert(n.clone())).unwrap();
             let mut o = super::kinds::make("freeroam_place", spots[0].0, spots[0].1);
@@ -1097,6 +1114,39 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// does a car turned by `yaw` look along `fwd`?
+    fn ahead_of(yaw: f32, fwd: Vec3) -> bool {
+        (super::super::project::yaw_of(fwd) - yaw).to_radians().cos() > 0.0
+    }
+
+    #[test]
+    fn nobody_starts_before_a_dead_end() {
+        let c = LatLon { lat: 50.33, lon: 6.94 };
+        let d = project::tmp("dead_end");
+        std::fs::create_dir_all(&d).unwrap();
+        let node = |id: i64, e: f64| { let p = super::super::land::earth(e, 0.0, c); format!("<node id=\"{id}\" lat=\"{}\" lon=\"{}\"/>", p.lat, p.lon) };
+        for (way, oneway) in [([1, 2, 3], false), ([3, 2, 1], false), ([1, 2, 3], true)] {
+            // (a road that ends 90 m after the middle of the map)
+            let o = format!("<osm version=\"0.6\">{}{}{}<way id=\"1\">{}<tag k=\"highway\" v=\"secondary\"/><tag k=\"name\" v=\"Dead End\"/>{}</way></osm>", node(1, -900.0), node(2, -300.0), node(3, 90.0),
+                way.map(|n| format!("<nd ref=\"{n}\"/>")).concat(), if oneway { "<tag k=\"oneway\" v=\"yes\"/>" } else { "" });
+            std::fs::write(d.join("roads.osm"), o).unwrap();
+            let mut m = templates::make("empty", d.join("map"), "m", "m").unwrap();
+            run_all(&mut m, &format!("osm {} reach 1200\nsettle DE", d.join("roads.osm").display())).unwrap();
+            let places: Vec<_> = m.s.objects.iter().filter(|o| o.kind == "freeroam_place").collect();
+            assert!(!places.is_empty(), "{way:?} {oneway}");
+            for o in places {
+                let v: Vec<f32> = o.x["spots"][0].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+                let k = &m.world.curves[0];
+                let (i, u, _) = k.nearest(Vec3::new(v[0], v[1], v[2])).unwrap();
+                let at = k.lerp(i, u);
+                let on = ahead_of(v[3], at.fwd);
+                assert!(on || !oneway, "the wrong way on a one way road");
+                assert!(if on { k.len - at.s } else { at.s } > 290.0, "{way:?}: {} of {}, {on}", at.s, k.len);
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn a_real_place_is_ready_to_drive() {
         let c = LatLon { lat: 50.33, lon: 6.94 };
@@ -1124,6 +1174,7 @@ mod tests {
                     let p = Vec3::new(v[0], v[1], v[2]);
                     // on a road, in its lane
                     let (s, off) = m.world.curves.iter().filter_map(|c| c.nearest(p).map(|(k, u, _)| { let s = c.lerp(k, u); (s, (p - s.pos).dot(s.right)) })).min_by(|a, b| { let d = |x: &(super::super::roads::Sample, f32)| x.1.abs() + 3.0 * (p.y - x.0.pos.y).abs(); d(a).total_cmp(&d(b)) }).unwrap();
+                    let off = if ahead_of(v[3], s.fwd) { off } else { -off };
                     assert!(off.abs() < s.width * 0.3 && (p.y - s.pos.y).abs() < 0.3, "{off} of {}", s.width);
                     assert!(if side == "left" { off < 0.1 } else { off > -0.1 }, "{cc}: {off}");
                 }
