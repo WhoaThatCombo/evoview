@@ -8,7 +8,7 @@ use super::roads::{Preset, PRESETS};
 use super::things::inside;
 use glam::{Vec2, Vec3};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Debug, Default)]
 pub struct Way {
@@ -525,6 +525,205 @@ impl Line {
     }
 }
 
+/// A roundabout no wider than a street with its pavements is a plain
+/// crossing: there is no room on the ring between the roads that meet it.
+fn tiny_rings(lines: &mut Vec<Line>, at: &mut HashMap<i64, Vec2>) {
+    const WIDE: f32 = 18.0;
+    let ring = |l: &Line| l.rank != 0 && l.way.tag("junction") == "roundabout";
+    // (one ring may be drawn in several pieces)
+    let mut sets: Vec<BTreeSet<i64>> = Vec::new();
+    for l in lines.iter().filter(|l| ring(l)) {
+        let mut one: BTreeSet<i64> = l.n.iter().copied().collect();
+        sets.retain(|s| { let touch = !s.is_disjoint(&one); if touch { one.extend(s) } !touch });
+        sets.push(one);
+    }
+    sets.retain(|s| {
+        let (lo, hi) = s.iter().fold((Vec2::MAX, Vec2::MIN), |b, n| (b.0.min(at[n]), b.1.max(at[n])));
+        (hi - lo).max_element() < WIDE
+    });
+    if sets.is_empty() {
+        return;
+    }
+    let mut of: HashMap<i64, i64> = HashMap::new();
+    for s in &sets {
+        let a = *s.first().unwrap();
+        let mid = s.iter().map(|n| at[n]).sum::<Vec2>() / s.len() as f32;
+        s.iter().for_each(|n| { of.insert(*n, a); });
+        at.insert(a, mid);
+    }
+    lines.retain(|l| !(ring(l) && of.contains_key(&l.n[0])));
+    for l in lines.iter_mut() {
+        l.n.iter_mut().for_each(|n| *n = *of.get(n).unwrap_or(n));
+        for i in (1..l.n.len()).rev() {
+            if l.n[i] == l.n[i - 1] {
+                l.n.remove(i);
+                l.bridge.remove(i - 1);
+            }
+        }
+    }
+    lines.retain(|l| l.n.len() > 1);
+}
+
+/// Crossings so near each other that a street's tarmac would lie on the next
+/// one's become one, in their middle: where two one way streets cross two
+/// others, or a side street meets the main road beside another one.
+fn join_close(lines: &mut Vec<Line>, at: &mut HashMap<i64, Vec2>) {
+    /// so far apart along a road, metres
+    const NEAR: f32 = 12.0;
+    /// and so far all in all
+    const WIDE: f32 = 16.0;
+    let mut arms: HashMap<i64, usize> = HashMap::new();
+    let mut stay: HashSet<i64> = HashSet::new();
+    for l in lines.iter() {
+        let keep = l.rank == 0 || l.way.tag("junction") == "roundabout";
+        for (k, n) in l.n.iter().enumerate() {
+            *arms.entry(*n).or_default() += if k == 0 || k + 1 == l.n.len() { 1 } else { 2 };
+            if keep {
+                stay.insert(*n);
+            }
+        }
+    }
+    let meets = |n: &i64| arms[n] > 2 && !stay.contains(n);
+    // (from one crossing of a line to the next: how far, by which points)
+    let hops = |l: &Line, at: &HashMap<i64, Vec2>| -> Vec<(f32, usize, usize)> {
+        let mut out = Vec::new();
+        let mut last: Option<usize> = None;
+        for i in 0..l.n.len() {
+            if arms[&l.n[i]] > 2 {
+                if let Some(j) = last {
+                    if l.bridge[j..i].iter().all(|b| *b == 0) {
+                        out.push((l.n[j..=i].windows(2).map(|w| at[&w[0]].distance(at[&w[1]])).sum(), j, i));
+                    }
+                }
+                last = Some(i);
+            }
+        }
+        out
+    };
+    let mut pairs: Vec<(f32, i64, i64)> = lines.iter().flat_map(|l| hops(l, at).into_iter().map(|(d, j, i)| (d, l.n[j].min(l.n[i]), l.n[j].max(l.n[i]))).collect::<Vec<_>>())
+        .filter(|(d, a, b)| *d < NEAR && a != b && meets(a) && meets(b)).collect();
+    if pairs.is_empty() {
+        return;
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    let mut of: HashMap<i64, i64> = HashMap::new();
+    let mut all: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for (_, a, b) in pairs {
+        let (a, b) = (*of.get(&a).unwrap_or(&a), *of.get(&b).unwrap_or(&b));
+        if a == b {
+            continue;
+        }
+        let mut l = all.get(&a).cloned().unwrap_or_else(|| vec![a]);
+        l.extend(all.get(&b).cloned().unwrap_or_else(|| vec![b]));
+        if l.iter().any(|p| l.iter().any(|q| at[p].distance(at[q]) > WIDE)) {
+            continue;
+        }
+        all.remove(&b);
+        l.iter().for_each(|n| { of.insert(*n, a); });
+        all.insert(a, l);
+    }
+    // (the pieces between them go)
+    for l in lines.iter_mut() {
+        let gone: Vec<(usize, usize)> = hops(l, at).into_iter().filter(|(d, j, i)| *d < WIDE * 1.5 && of.get(&l.n[*j]).is_some_and(|a| of.get(&l.n[*i]) == Some(a))).map(|h| (h.1, h.2)).collect();
+        for (j, i) in gone.into_iter().rev() {
+            l.bridge[j] = l.bridge[i];
+            l.n.drain(j + 1..=i);
+            l.bridge.drain(j + 1..=i);
+        }
+        l.n.iter_mut().for_each(|n| *n = *of.get(n).unwrap_or(n));
+    }
+    lines.retain(|l| l.n.len() > 1);
+    for (a, l) in &all {
+        let mid = l.iter().map(|n| at[n]).sum::<Vec2>() / l.len() as f32;
+        at.insert(*a, mid);
+    }
+}
+
+/// Two streets from one crossing to the same next one, so near each other that
+/// their tarmac overlaps (the ways round a traffic island), become one. Two
+/// one way streets against each other: one with both ways.
+fn join_beside(lines: &mut Vec<Line>, at: &HashMap<i64, Vec2>) {
+    const NEAR: f32 = 6.0;
+    let mut arms: HashMap<i64, usize> = HashMap::new();
+    for l in lines.iter() {
+        for (k, n) in l.n.iter().enumerate() {
+            *arms.entry(*n).or_default() += if k == 0 || k + 1 == l.n.len() { 1 } else { 2 };
+        }
+    }
+    // (between two crossings: line, from its point, to its point)
+    let mut hops: BTreeMap<(i64, i64), Vec<(usize, usize, usize)>> = BTreeMap::new();
+    for (k, l) in lines.iter().enumerate().filter(|(_, l)| l.rank != 0 && l.way.tag("junction") != "roundabout") {
+        let mut last: Option<usize> = None;
+        for i in (0..l.n.len()).filter(|i| arms[&l.n[*i]] > 2) {
+            if let Some(j) = last {
+                let (a, b) = (l.n[j], l.n[i]);
+                if a != b {
+                    hops.entry((a.min(b), a.max(b))).or_default().push((k, j, i));
+                }
+            }
+            last = Some(i);
+        }
+    }
+    let to = |p: Vec2, l: &[Vec2]| l.windows(2).map(|w| { let d = w[1] - w[0]; p.distance(w[0] + d * ((p - w[0]).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0)) }).fold(f32::INFINITY, f32::min);
+    // per line: pieces that go, pieces that get both ways
+    let mut gone: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut both: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    for l in hops.values().filter(|l| l.len() > 1) {
+        let mut l = l.clone();
+        l.sort_by_key(|h| (lines[h.0].rank, h.0, h.1));
+        let path = |h: &(usize, usize, usize)| lines[h.0].n[h.1..=h.2].iter().map(|n| at[n]).collect::<Vec<_>>();
+        let mut kept: Vec<(usize, usize, usize)> = Vec::new();
+        for h in l {
+            let p = path(&h);
+            let same = kept.iter().find(|k| {
+                let q = path(k);
+                lines[h.0].bridge[h.1..h.2].iter().all(|b| *b == lines[k.0].bridge[k.1]) && p.iter().all(|x| to(*x, &q) < NEAR) && q.iter().all(|x| to(*x, &p) < NEAR)
+            });
+            match same {
+                Some(k) => {
+                    gone.entry(h.0).or_default().push((h.1, h.2));
+                    let one = |i: usize| lines[i].way.yes("oneway");
+                    if one(k.0) && (!one(h.0) || lines[k.0].n[k.1] != lines[h.0].n[h.1]) {
+                        both.entry(k.0).or_default().push((k.1, k.2));
+                    }
+                }
+                None => kept.push(h),
+            }
+        }
+    }
+    if gone.is_empty() {
+        return;
+    }
+    let old = std::mem::take(lines);
+    for (k, l) in old.into_iter().enumerate() {
+        let (mut cuts, two) = (gone.remove(&k).unwrap_or_default(), both.remove(&k).unwrap_or_default());
+        if cuts.is_empty() && two.is_empty() {
+            lines.push(l);
+            continue;
+        }
+        let drop = cuts.clone();
+        cuts.extend(&two);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut from = 0;
+        let part = |a: usize, b: usize| Line { way: l.way.clone(), rank: l.rank, n: l.n[a..=b].to_vec(), bridge: l.bridge[a..=b].to_vec() };
+        for (a, b) in cuts {
+            if a > from {
+                lines.push(part(from, a));
+            }
+            if !drop.contains(&(a, b)) {
+                let mut p = part(a, b);
+                p.way.tags.insert("oneway".into(), "no".into());
+                lines.push(p);
+            }
+            from = b;
+        }
+        if from + 1 < l.n.len() {
+            lines.push(part(from, l.n.len() - 1));
+        }
+    }
+}
+
 /// Ends that go on into each other become one road.
 fn merge(lines: Vec<Line>, at: &dyn Fn(i64) -> Vec2) -> Vec<Line> {
     let mut lines: Vec<Option<Line>> = lines.into_iter().map(Some).collect();
@@ -681,7 +880,8 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
             at.insert(*n, p);
         }
     }
-    let within = |n: &i64| at.get(n).is_some_and(|p| p.x.abs() <= r && p.y.abs() <= r);
+    let inside: HashSet<i64> = at.iter().filter(|(_, p)| p.x.abs() <= r && p.y.abs() <= r).map(|q| *q.0).collect();
+    let within = |n: &i64| inside.contains(n);
     // ---- roads: what lies inside, in runs
     let mut lines: Vec<Line> = Vec::new();
     for w in o.ways.values() {
@@ -707,6 +907,9 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
         }
         flush(&mut run);
     }
+    tiny_rings(&mut lines, &mut at);
+    join_close(&mut lines, &mut at);
+    join_beside(&mut lines, &at);
     let lines = merge(lines, &|n| at[&n]);
     let length = |l: &Line| l.n.windows(2).map(|w| at[&w[0]].distance(at[&w[1]])).sum::<f32>();
     // what is shared is a crossing
@@ -1203,6 +1406,63 @@ pub mod tests {
         let m = make(&o, c, &Take { reach: 300.0, ..Take::default() }, &lib, &HashSet::new());
         assert!(m.roads.iter().flat_map(|r| &r.nodes).all(|n| n.pos.x.abs() <= 300.0 && n.pos.z.abs() <= 300.0));
         let _ = hill;
+    }
+
+    /// Two one way streets over two others: four crossings 9 m apart are one,
+    /// with four roads; the next crossing, 60 m on, stays.
+    #[test]
+    fn crossings_close_together_are_one() {
+        let c = LatLon { lat: 50.0, lon: 7.0 };
+        let pts: Vec<(i64, f64, f64)> = vec![(1, 0.0, 0.0), (2, 9.0, 0.0), (3, 9.0, 9.0), (4, 0.0, 9.0), (11, -80.0, 0.0), (12, 69.0, 0.0), (13, 69.0, 9.0), (14, -80.0, 9.0),
+            (21, 0.0, -80.0), (22, 0.0, 90.0), (23, 9.0, 90.0), (24, 9.0, -80.0), (31, 69.0, -70.0), (32, 69.0, 80.0), (33, 140.0, 0.0)];
+        let node = |p: &(i64, f64, f64)| { let q = super::super::land::earth(p.1, p.2, c); format!("<node id=\"{}\" lat=\"{}\" lon=\"{}\"/>", p.0, q.lat, q.lon) };
+        let way = |id: i64, n: &[i64], name: &str| format!("<way id=\"{id}\">{}<tag k=\"highway\" v=\"residential\"/><tag k=\"oneway\" v=\"yes\"/><tag k=\"name\" v=\"{name}\"/></way>", n.iter().map(|n| format!("<nd ref=\"{n}\"/>")).collect::<String>());
+        let x = format!("<osm>{}{}{}{}{}{}</osm>", pts.iter().map(node).collect::<String>(), way(1, &[11, 1, 2, 12, 33], "East"), way(2, &[13, 3, 4, 14], "West"), way(3, &[22, 4, 1, 21], "South"), way(4, &[24, 2, 3, 23], "North"), way(5, &[31, 12, 32], "Far"));
+        let o = read(x.as_bytes()).unwrap();
+        let m = make(&o, c, &Take { reach: 400.0, ..Take::default() }, &Library::load(std::path::Path::new(".")), &Default::default());
+        let near: Vec<_> = m.junctions.iter().filter(|j| Vec2::new(j.pos.x, j.pos.z).length() < 25.0).collect();
+        assert_eq!(near.len(), 1, "{:?}", m.junctions.iter().map(|j| j.pos).collect::<Vec<_>>());
+        assert!(near[0].ends.len() >= 4, "{:?}", near[0].ends);
+        assert!(m.junctions.iter().any(|j| j.pos.distance(near[0].pos) > 50.0));
+        // (every road ends or runs on there, none is a bit of four metres)
+        assert!(m.roads.iter().all(|r| r.nodes.windows(2).map(|w| w[0].pos.distance(w[1].pos)).sum::<f32>() > 40.0));
+    }
+
+    /// A roundabout 12 m across becomes a crossing, one 40 m across stays.
+    #[test]
+    fn a_tiny_roundabout_is_a_crossing() {
+        let c = LatLon { lat: 50.0, lon: 7.0 };
+        for (wide, rings) in [(6.0f64, 0), (20.0, 1)] {
+            let ring: Vec<(i64, f64, f64)> = (0..12).map(|k| { let a = k as f64 * std::f64::consts::TAU / 12.0; (100 + k, wide * a.cos(), wide * a.sin()) }).collect();
+            let out: Vec<(i64, f64, f64)> = [0i64, 3, 6, 9].iter().map(|k| { let a = *k as f64 * std::f64::consts::TAU / 12.0; (200 + k, 90.0 * a.cos(), 90.0 * a.sin()) }).collect();
+            let node = |p: &(i64, f64, f64)| { let q = super::super::land::earth(p.1, p.2, c); format!("<node id=\"{}\" lat=\"{}\" lon=\"{}\"/>", p.0, q.lat, q.lon) };
+            let nd = |n: i64| format!("<nd ref=\"{n}\"/>");
+            let mut x: String = ring.iter().chain(&out).map(node).collect();
+            x += &format!("<way id=\"1\">{}<tag k=\"highway\" v=\"residential\"/><tag k=\"junction\" v=\"roundabout\"/></way>", (0..=12).map(|k| nd(100 + k % 12)).collect::<String>());
+            for k in [0, 3, 6, 9] {
+                x += &format!("<way id=\"{}\">{}{}<tag k=\"highway\" v=\"residential\"/><tag k=\"name\" v=\"S{k}\"/></way>", 10 + k, nd(200 + k), nd(100 + k));
+            }
+            let m = make(&read(format!("<osm>{x}</osm>").as_bytes()).unwrap(), c, &Take { reach: 400.0, ..Take::default() }, &Library::load(std::path::Path::new(".")), &Default::default());
+            assert_eq!(m.roads.iter().filter(|r| r.closed).count(), rings, "{wide}");
+            if rings == 0 {
+                assert!(m.junctions.len() == 1 && m.junctions[0].ends.len() == 4 && m.junctions[0].pos.length() < 0.5, "{:?}", m.junctions);
+            }
+        }
+    }
+
+    /// The two ways round a traffic island become one street with both ways.
+    #[test]
+    fn two_ways_round_an_island_are_one() {
+        let c = LatLon { lat: 50.0, lon: 7.0 };
+        let pts: Vec<(i64, f64, f64)> = vec![(1, -90.0, 0.0), (2, 0.0, 0.0), (3, 15.0, 2.0), (4, 15.0, -2.0), (5, 30.0, 0.0), (6, 120.0, 0.0), (7, 0.0, 70.0), (8, 30.0, 70.0)];
+        let node = |p: &(i64, f64, f64)| { let q = super::super::land::earth(p.1, p.2, c); format!("<node id=\"{}\" lat=\"{}\" lon=\"{}\"/>", p.0, q.lat, q.lon) };
+        let way = |id: i64, n: &[i64], name: &str, one: bool| format!("<way id=\"{id}\">{}<tag k=\"highway\" v=\"residential\"/><tag k=\"name\" v=\"{name}\"/>{}</way>", n.iter().map(|n| format!("<nd ref=\"{n}\"/>")).collect::<String>(), if one { "<tag k=\"oneway\" v=\"yes\"/>" } else { "" });
+        let x = format!("<osm>{}{}{}{}{}{}{}</osm>", pts.iter().map(node).collect::<String>(), way(1, &[1, 2], "A", false), way(2, &[2, 3, 5], "A", true), way(3, &[5, 4, 2], "A", true), way(4, &[5, 6], "A", false), way(5, &[2, 7], "B", false), way(6, &[5, 8], "C", false));
+        let m = make(&read(x.as_bytes()).unwrap(), c, &Take { reach: 400.0, ..Take::default() }, &Library::load(std::path::Path::new(".")), &Default::default());
+        let long = |r: &Road| r.nodes.windows(2).map(|w| w[0].pos.distance(w[1].pos)).sum::<f32>();
+        let all: f32 = m.roads.iter().map(long).sum();
+        assert!((all - 350.0).abs() < 3.0, "{all}: {:?}", m.roads.iter().map(|r| (r.name.clone(), long(r), r.lanes)).collect::<Vec<_>>());
+        assert!(m.roads.iter().all(|r| r.lanes.1 > 0), "a one way street is left");
     }
 
     #[test]

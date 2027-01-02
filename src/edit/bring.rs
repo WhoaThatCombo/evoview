@@ -309,8 +309,8 @@ impl Core {
         /// so much road in front of them, or one that meets another
         const AHEAD: f32 = 300.0;
         let need = CARS as f32 * STEP + 16.0;
-        // (where, the road, how far along it, the way it was drawn)
-        let mut at: Vec<(Vec3, usize, f32, bool)> = Vec::new();
+        // (where, the road, how far along it, the way it was drawn, how steep)
+        let mut at: Vec<(Vec3, usize, f32, bool, f32)> = Vec::new();
         let mut short = Vec::new();
         for (i, r) in self.s.roads.iter().enumerate().filter(|(_, r)| r.traffic && r.nodes.len() > 1) {
             let Some(c) = self.world.curves.get(i).filter(|c| c.len > need * 1.6) else { continue };
@@ -322,14 +322,15 @@ impl Core {
                 let clear = |q: Vec3| self.s.junctions.iter().all(|j| j.pos.distance(q) > 14.0);
                 if let (Some(q), Some(b)) = (c.at(s), c.at(s - need + 16.0)) {
                     // (level, straight, and not where roads meet)
-                    if !on("bridge") && !on("tunnel") && clear(q.pos) && clear(b.pos) && q.fwd.dot(b.fwd) > 0.97 && (q.pos.y - b.pos.y).abs() < 0.07 * need {
+                    let steep = (q.pos.y - b.pos.y).abs() / (need - 16.0);
+                    if !on("bridge") && !on("tunnel") && clear(q.pos) && clear(b.pos) && q.fwd.dot(b.fwd) > 0.97 && steep < 0.105 {
                         let back = s - need + 16.0;
                         if r.closed || goes_on[1] || c.len - s > AHEAD {
-                            at.push((q.pos, i, s, true));
+                            at.push((q.pos, i, s, true, steep));
                         } else if r.lanes.1 > 0 && (goes_on[0] || back > AHEAD) {
-                            at.push((b.pos, i, back, false));
+                            at.push((b.pos, i, back, false, steep));
                         } else {
-                            short.push((q.pos, i, s, true));
+                            short.push((q.pos, i, s, true, steep));
                         }
                     }
                 }
@@ -339,16 +340,19 @@ impl Core {
         if at.is_empty() {
             at = short;
         }
-        let mut got: Vec<(Vec3, usize, f32, bool)> = Vec::new();
+        let mut got: Vec<(Vec3, usize, f32, bool, f32)> = Vec::new();
+        // (nobody likes to start on a hill with traffic behind: a level place
+        // is worth a third of the way)
+        let even = |p: &(Vec3, usize, f32, bool, f32)| 1.0 - 9.0 * (p.4 - 0.025).max(0.0);
         let apart = self.s.terrain.as_ref().map_or(300.0, |t| t.size().min_element() * 0.12);
         while got.len() < 8 {
             let far = |p: &Vec3| got.iter().map(|g| g.0.distance(*p)).fold(f32::INFINITY, f32::min);
-            let next = if got.is_empty() { at.iter().min_by(|a, b| a.0.length().total_cmp(&b.0.length())) } else { at.iter().filter(|p| far(&p.0) > apart).max_by(|a, b| far(&a.0).total_cmp(&far(&b.0))) };
+            let next = if got.is_empty() { at.iter().min_by(|a, b| ((a.0.length() + 60.0) / even(a)).total_cmp(&((b.0.length() + 60.0) / even(b)))) } else { at.iter().filter(|p| far(&p.0) > apart).max_by(|a, b| (far(&a.0) * even(a)).total_cmp(&(far(&b.0) * even(b)))) };
             let Some(p) = next else { break };
             got.push(*p);
         }
         let mut names: HashSet<String> = HashSet::new();
-        got.into_iter().map(|(_, i, s, on)| {
+        got.into_iter().map(|(_, i, s, on, _)| {
             let (r, c) = (&self.s.roads[i], &self.world.curves[i]);
             let spots: Vec<(Vec3, f32)> = (0..CARS).filter_map(|k| c.at(if on { s - k as f32 * STEP } else { s + k as f32 * STEP })).map(|q| {
                 let side = if r.lanes.1 == 0 { 0.0 } else { q.width * if left == on { -0.25 } else { 0.25 } };
