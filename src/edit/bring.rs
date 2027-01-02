@@ -120,6 +120,7 @@ impl Core {
         self.world.sync(&self.s);
         let real: HashSet<String> = self.s.roads.iter().filter(|r| r.x.get("source").and_then(|v| v.as_str()) == Some("osm")).map(|r| r.id.clone()).collect();
         self.lay_roads(&real);
+        self.lean_roads(&real);
         self.tidy_junctions();
         self.world.sync(&self.s);
         self.commit("Bring in the land");
@@ -222,6 +223,7 @@ impl Core {
             self.brooks_under_roads();
         }
         self.lay_roads(&ids);
+        self.lean_roads(&ids);
         self.tidy_junctions();
         self.world.sync(&self.s);
         // (a height map shows the roofs of a town as well)
@@ -289,11 +291,17 @@ impl Core {
             self.s.set_meta("traffic", Value::Object(t));
         }
         let mut n = 0;
-        if !self.s.objects.iter().any(|o| o.kind == "freeroam_place") {
+        let brought = |o: &Object| o.kind == "freeroam_place" && o.s("source") == "osm";
+        if !self.s.objects.iter().any(|o| o.kind == "freeroam_place" && !brought(o)) {
+            // (the streets first, then the car parks that came with them)
+            let (lots, rest): (Vec<Arc<Object>>, Vec<Arc<Object>>) = self.s.objects.iter().cloned().partition(|o| brought(o));
+            self.s.objects = Arc::new(rest);
             for o in self.street_places(left) {
                 self.s.add(o);
                 n += 1;
             }
+            n += lots.len();
+            Arc::make_mut(&mut self.s.objects).extend(lots);
         }
         self.sel.clear();
         self.commit("Places to start from");
@@ -681,6 +689,65 @@ impl Core {
             }
             y = solve(&g, &floors);
         }
+        // ---- tunnels: under every street over or beside them, a deeper one
+        // under the other
+        let pipe = |r: &Road, k: usize| super::spans::is(r, k, "tunnel") && (r.closed || k + 1 < r.nodes.len()) && super::spans::is(r, k + 1, "tunnel");
+        let floor = |r: &Road, k: usize| [k, (k + 1) % r.nodes.len()].iter().map(|k| r.nodes[*k].x.get("floor").and_then(|v| v.as_i64()).unwrap_or(-1)).max().unwrap_or(-1);
+        for _ in 0..5 {
+            let mut lower: HashMap<usize, f32> = HashMap::new();
+            for (i, r) in roads.iter().enumerate().filter(|(_, r)| ids.contains(&r.id)) {
+                let n = r.nodes.len();
+                for a in (0..n).filter(|a| pipe(r, *a)) {
+                    let b = (a + 1) % n;
+                    let (p, q, va, vb) = (flat(r.nodes[a].pos), flat(r.nodes[b].pos), var[i][a], var[i][b]);
+                    if fixed[va] || fixed[vb] || va == vb {
+                        continue;
+                    }
+                    let long = p.distance(q);
+                    // (at its mouth it comes up)
+                    let from = if (r.closed || a > 0) && pipe(r, (a + n - 1) % n) { 0.0 } else { 16.0 };
+                    let to = long - if (r.closed || b + 1 < n) && pipe(r, b) { 0.0 } else { 16.0 };
+                    let m = (long / 10.0).ceil().max(1.0) as usize;
+                    let mut most = 0.0f32;
+                    for s in (0..=m).map(|k| long * k as f32 / m as f32).filter(|s| *s >= from && *s <= to) {
+                        let c = p.lerp(q, s / long.max(0.1));
+                        let now = y[va] + (y[vb] - y[va]) * s / long.max(0.1);
+                        for (o, x) in roads.iter().enumerate().filter(|(o, _)| *o != i) {
+                            let m = x.nodes.len();
+                            for k in 0..if x.closed { m } else { m - 1 } {
+                                let (s, e) = (flat(x.nodes[k].pos), flat(x.nodes[(k + 1) % m].pos));
+                                let room = (r.nodes[a].width + x.nodes[k].width) * 0.5 + 2.5;
+                                if (c - s.min(e)).min_element() < -room || (s.max(e) - c).min_element() < -room {
+                                    continue;
+                                }
+                                let (vc, vd) = (var[o][k], var[o][(k + 1) % m]);
+                                let under = pipe(x, k);
+                                if [vc, vd].contains(&va) || [vc, vd].contains(&vb) || (under && floor(r, a) >= floor(x, k)) || (x.nodes[k].x.contains_key("bridge") && x.nodes[(k + 1) % m].x.contains_key("bridge")) {
+                                    continue;
+                                }
+                                let t = ((c - s).dot(e - s) / (e - s).length_squared().max(1e-6)).clamp(0.0, 1.0);
+                                if c.distance(s.lerp(e, t)) < room {
+                                    most = most.max(now - (y[vc] + (y[vd] - y[vc]) * t - super::spans::ROOF - if under { 0.5 } else { 0.9 }));
+                                }
+                            }
+                        }
+                    }
+                    if most > 0.15 {
+                        for v in [va, vb] {
+                            let l = lower.entry(v).or_insert(0.0);
+                            *l = l.max(most);
+                        }
+                    }
+                }
+            }
+            if lower.is_empty() {
+                break;
+            }
+            for (v, by) in lower {
+                g[v] = (y[v] - by * 1.05, 14.0);
+            }
+            y = solve(&g, &floors);
+        }
         for turn in 0..4 {
             for (i, r) in roads.iter().enumerate().filter(|(_, r)| ids.contains(&r.id)) {
                 self.s.edit_road(&r.id, |r| for (k, n) in r.nodes.iter_mut().enumerate() {
@@ -702,6 +769,39 @@ impl Core {
             }
             y = solve(&g, &floors);
         }
+    }
+
+    /// Roads in the open lean into their bends, as they are built: up to
+    /// 5.5 %, level again where others join them.
+    fn lean_roads(&mut self, ids: &HashSet<String>) {
+        self.world.sync(&self.s);
+        let joints: Vec<Vec2> = self.s.junctions.iter().map(|j| Vec2::new(j.pos.x, j.pos.z)).collect();
+        for (i, r) in self.s.roads.clone().iter().enumerate().filter(|(_, r)| ids.contains(&r.id)) {
+            let race = r.markings == "race";
+            let v = if race { 120.0 } else { r.speed_kmh.min(100.0) } / 3.6;
+            if (!race && r.speed_kmh < 60.0) || r.nodes.len() < 3 {
+                continue;
+            }
+            let c = self.world.curves[i].clone();
+            let n = r.nodes.len();
+            let bank: Vec<f32> = (0..n).map(|k| {
+                let Some(at) = c.s.iter().find(|s| s.node >= k).map(|s| s.s) else { return 0.0 };
+                if !r.closed && (k == 0 || k + 1 == n) {
+                    return 0.0;
+                }
+                let (sum, m) = c.s.iter().filter(|s| (s.s - at).abs() < 12.0).fold((0.0, 0.0), |a, s| (a.0 + s.curv, a.1 + 1.0));
+                let bend: f32 = sum / f32::max(m, 1.0);
+                let p = Vec2::new(r.nodes[k].pos.x, r.nodes[k].pos.z);
+                let free = joints.iter().map(|j| j.distance(p)).fold(f32::INFINITY, f32::min);
+                let lean = (0.30 * v * v * bend.abs() / 9.81).min(0.055) * ((free - 14.0) / 26.0).clamp(0.0, 1.0);
+                // (the left edge is up in a bend to the right)
+                -bend.signum() * (lean.atan().to_degrees() * 10.0).round() / 10.0
+            }).collect();
+            if bank.iter().any(|b| b.abs() > 0.3) {
+                self.s.edit_road(&r.id, |r| r.nodes.iter_mut().zip(&bank).for_each(|(n, b)| n.bank = *b));
+            }
+        }
+        self.world.sync(&self.s);
     }
 
     /// How high road `i` has to lie at the water: a bridge well over it, any
@@ -1548,6 +1648,58 @@ mod tests {
                 }
             }
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A city tunnel right under a street that runs along over it, and a
+    /// second one a floor deeper that crosses both.
+    #[test]
+    fn a_tunnel_lies_under_the_streets() {
+        let d = project::tmp("under");
+        let mut m = templates::make("empty", d.join("map"), "m", "m").unwrap();
+        m.s.terrain = Some(Terrain::flat(129, 129, 8.0, 0.0, 0));
+        m.world.sync(&m.s);
+        let line = |f: &dyn Fn(f32) -> (f32, f32)| (0..=8).map(|k| { let p = f(k as f32 * 50.0 - 200.0); format!("{:.1} {:.1}", p.0, p.1) }).collect::<Vec<_>>().join(" ");
+        run_all(&mut m, &format!("road city {}\nroad two_lane {}\nroad two_lane {}", line(&|x| (x, 0.0)), line(&|x| (x, 104.0)), line(&|x| (405.0, x)))).unwrap();
+        let id: Vec<String> = m.s.roads.iter().map(|r| r.id.clone()).collect();
+        // (drawn apart, or the pen joins them)
+        m.s.edit_road(&id[1], |r| r.nodes.iter_mut().for_each(|n| n.pos.z -= 100.0));
+        m.s.edit_road(&id[2], |r| r.nodes.iter_mut().for_each(|n| n.pos.x -= 400.0));
+        for (r, floor) in [(1, -1), (2, -2)] {
+            m.s.edit_road(&id[r], |r| { let n = r.nodes.len(); r.nodes[1..n - 1].iter_mut().for_each(|n| {
+                n.x.insert("tunnel".into(), json!(true));
+                n.x.insert("floor".into(), json!(floor));
+            }) });
+        }
+        m.lay_roads(&id.iter().cloned().collect());
+        let y = |r: usize, x: f32, z: f32| { let c = &m.world.curves[r]; let (k, u, _) = c.nearest(Vec3::new(x, 0.0, z)).unwrap(); c.lerp(k, u).pos.y };
+        // in the middle it has the room of a tunnel, its ends come up
+        for x in [-50.0, 0.0, 50.0] {
+            assert!(y(1, x, 4.0) < y(0, x, 0.0) - super::super::spans::ROOF - 0.5, "{x}: {} under {}", y(1, x, 4.0), y(0, x, 0.0));
+        }
+        assert!(y(2, 5.0, 4.0) < y(1, 5.0, 4.0) - super::super::spans::ROOF, "{} under {}", y(2, 5.0, 4.0), y(1, 5.0, 4.0));
+        assert!(y(1, -200.0, 4.0).abs() < 3.5 && y(0, 0.0, 0.0).abs() < 0.3, "{} {}", y(1, -200.0, 4.0), y(0, 0.0, 0.0));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn roads_in_the_open_lean_into_their_bends() {
+        let d = project::tmp("lean");
+        let mut m = templates::make("empty", d.join("map"), "m", "m").unwrap();
+        // a quarter of a circle of 120 m, the same as a street
+        let line = |x0: f32| (0..=8).map(|k| { let a = k as f32 / 8.0 * 1.5708; format!("{:.1} {:.1}", x0 + 120.0 * a.sin(), 120.0 * a.cos()) }).collect::<Vec<_>>().join(" ");
+        run_all(&mut m, &format!("road two_lane {}\nroad city {}", line(-180.0), line(40.0))).unwrap();
+        let (a, b) = (m.s.roads[0].id.clone(), m.s.roads[1].id.clone());
+        m.s.edit_road(&a, |r| r.speed_kmh = 80.0);
+        m.s.edit_road(&b, |r| r.speed_kmh = 50.0);
+        m.lean_roads(&m.s.roads.iter().map(|r| r.id.clone()).collect());
+        let (a, b) = (m.s.roads[0].clone(), m.s.roads[1].clone());
+        assert!(a.nodes[0].bank == 0.0 && a.nodes[8].bank == 0.0 && b.nodes.iter().all(|n| n.bank == 0.0));
+        let bend = m.world.curves[0].s.iter().map(|s| s.curv).sum::<f32>().signum();
+        assert!(a.nodes[2..7].iter().all(|n| n.bank * -bend > 2.0 && n.bank.abs() < 3.3), "{:?}", a.nodes.iter().map(|n| n.bank).collect::<Vec<_>>());
+        // the inner edge is the lower one
+        let s = m.world.curves[0].at(m.world.curves[0].len * 0.5).unwrap();
+        assert!(s.at(3.0 * s.curv.signum(), 0.0).y > s.at(-3.0 * s.curv.signum(), 0.0).y + 0.1);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

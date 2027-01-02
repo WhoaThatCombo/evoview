@@ -33,6 +33,8 @@ pub struct Osm {
     pub areas: Vec<Area>,
     /// crossings with lights, stop signs
     pub signs: HashMap<i64, String>,
+    /// petrol stations drawn as a point
+    pub fuel: Vec<i64>,
 }
 
 impl Way {
@@ -145,6 +147,7 @@ pub fn read(b: &[u8]) -> Result<Osm, String> {
                     In::Way(_, w) => { w.tags.insert(text(key), text(val)); }
                     In::Rel(a) => { a.tags.insert(text(key), text(val)); }
                     In::Node(id) if key == "highway" && matches!(val, "traffic_signals" | "stop" | "give_way" | "mini_roundabout") => { o.signs.insert(*id, val.into()); }
+                    In::Node(id) if key == "amenity" && val == "fuel" => o.fuel.push(*id),
                     _ => {}
                 }
             }
@@ -511,7 +514,8 @@ struct Line {
     way: Way,
     rank: u8,
     n: Vec<i64>,
-    /// what the piece after point i is: 0 plain, 1 a bridge, 2 a tunnel
+    /// what the piece after point i is: 0 plain, 1 a bridge, 2 a tunnel, 3
+    /// and more one that lies so many floors deeper
     bridge: Vec<u8>,
 }
 
@@ -888,7 +892,7 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
         let Some(k) = rank(w).filter(|k| *k <= most_rank(take.roads) || *k == 0) else { continue };
         let is = |k: &str| w.tags.contains_key(k) && w.tag(k) != "no";
         // (a way under a house is no tunnel through a hill)
-        let bridge = if is("tunnel") && w.tag("tunnel") != "building_passage" { 2u8 } else { is("bridge") as u8 };
+        let bridge = if is("tunnel") && w.tag("tunnel") != "building_passage" { 1 + w.tag("layer").parse::<i32>().map_or(1, |n| (-n).clamp(1, 5)) as u8 } else { is("bridge") as u8 };
         let mut run: Vec<i64> = Vec::new();
         let mut flush = |run: &mut Vec<i64>| {
             run.dedup();
@@ -992,9 +996,15 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
         }
         for (k, &i) in src.iter().enumerate() {
             let mut n = Node::at(Vec3::new(p[i].x, 0.0, p[i].y), width);
-            for (k, what) in [(1, "bridge"), (2, "tunnel")] {
-                if l.bridge[i] == k || (i > 0 && l.bridge[i - 1] == k) {
-                    n.x.insert(what.into(), json!(true));
+            let here = [l.bridge[i], if i > 0 { l.bridge[i - 1] } else { 0 }];
+            if here.contains(&1) {
+                n.x.insert("bridge".into(), json!(true));
+            }
+            let deep = here[0].max(here[1]);
+            if deep > 1 {
+                n.x.insert("tunnel".into(), json!(true));
+                if deep > 2 {
+                    n.x.insert("floor".into(), json!(1 - deep as i32));
                 }
             }
             // a real corner: not where roads meet, they need the point itself
@@ -1085,6 +1095,7 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
             }
             let u = to.normalize_or_zero();
             let city = town.as_ref().is_some_and(|t| t.at(mid));
+            let near_town = town.as_ref().is_some_and(|t| t.much(mid) > 0.02);
             let high = high_of(w).or(city.then_some(if long * short > 250.0 { 13.0 } else { 9.5 }));
             let (kind, roof) = (w.tag("building"), w.tag("roof:shape"));
             // a city's buildings are as long, deep and high as the real ones,
@@ -1124,13 +1135,21 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
                     _ => 0.0,
                 };
                 // (no farm in the middle of a city)
-                off += match a.id.as_str() { "barn" | "stable" | "house_d" | "house_g" if city => 0.8, _ => 0.0 };
+                off += match a.id.as_str() { "barn" | "stable" | "house_d" | "house_g" if city => 0.8, "barn" | "stable" if !matches!(kind, "barn" | "farm_auxiliary" | "farm" | "stable") => if near_town { 0.8 } else { 0.35 }, _ => 0.0 };
+                // (gables and shutters are not what Tokyo is built of)
+                off += if city && c.lon > 95.0 && a.id.starts_with("house_") && matches!(roof, "" | "flat") { 0.5 } else { 0.0 };
                 off += if matches!(roof, "flat") { 0.5 } else { 0.0 };
                 (off, *a, Vec3::splat(k), if sx >= sz { along.perp() } else { along })
             }).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
             // its front to the road, square with its outline
-            let front = if pick.3.dot(to) < 0.0 { -pick.3 } else { pick.3 };
+            let mut front = if pick.3.dot(to) < 0.0 { -pick.3 } else { pick.3 };
             let mut size = pick.2;
+            // (a garage has nothing but its gate to show)
+            if matches!(pick.1.id.as_str(), "garage_small" | "shed") && front.dot(u).abs() < 0.7 {
+                front = if front.perp().dot(u) < 0.0 { -front.perp() } else { front.perp() };
+                let s = pick.1.hi - pick.1.lo;
+                size = Vec3::new((wide / s.x).clamp(0.6, 2.0), size.y, (deep / s.z).clamp(0.6, 2.0));
+            }
             // (the shape can be deeper than the house was, or a corner nearer)
             let reach = (front.dot(u).abs() * (pick.1.hi.z - pick.1.lo.z) * size.z + front.perp().dot(u).abs() * (pick.1.hi.x - pick.1.lo.x) * size.x) * 0.5;
             if edge < reach + 0.8 {
@@ -1306,7 +1325,161 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
         m.objects.push(b);
     }
     let _ = (dir_of, inside);
+    let built: Vec<(Vec2, Vec2, Vec<Vec2>)> = o.ways.values().filter(|w| w.tags.contains_key("building") && w.tag("building") != "no").map(|w| w.nodes.iter().filter_map(|n| at.get(n)).copied().collect::<Vec<_>>()).filter(|p| p.len() > 3)
+        .map(|p| { let b = p.iter().fold((Vec2::MAX, Vec2::MIN), |b, q| (b.0.min(*q), b.1.max(*q))); (b.0, b.1, p) }).collect();
+    let free = |p: Vec2| road_at(p).is_none_or(|e| e.0 > 3.2) && !built.iter().any(|(a, b, q)| p.cmpgt(*a - 1.6).all() && p.cmplt(*b + 1.6).all() && (within_ring(q, p) || to_ring(q, p) < 1.6));
+    let named = |p: Vec2| m.roads.iter().filter(|r| !r.name.is_empty()).flat_map(|r| r.nodes.iter().map(move |n| (Vec2::new(n.pos.x, n.pos.z).distance(p), &r.name))).min_by(|a, b| a.0.total_cmp(&b.0)).map(|n| n.1.clone());
+    let lots = car_parks(o, &at, r, &free, &named);
+    // ---- petrol stations, in place of the buildings drawn there
+    let pumps: Vec<(Vec2, String)> = o.ways.values().filter(|w| w.tag("amenity") == "fuel").filter_map(|w| {
+        let p: Vec<Vec2> = w.nodes.iter().filter_map(|n| at.get(n)).copied().collect();
+        Some((rect(&p)?.0, [w.tag("brand"), w.tag("name")].into_iter().find(|s| !s.is_empty()).unwrap_or("").to_string()))
+    }).chain(o.fuel.iter().filter_map(|n| o.place(*n, c)).map(|p| (p, String::new()))).filter(|p| p.0.abs().max_element() < r - 30.0).collect();
+    let mut stations: Vec<(Vec2, Vec2, String)> = Vec::new();
+    for (p, _) in pumps {
+        if stations.len() == 6 || stations.iter().any(|s| s.0.distance(p) < 120.0) {
+            continue;
+        }
+        let Some((edge, to)) = road_at(p).filter(|e| e.0 < 45.0) else { continue };
+        // (its front to the road, room to drive in)
+        let f = to.normalize_or_zero();
+        let p = p - f * (10.8 - edge).clamp(0.0, 12.0);
+        let x = Vec2::new(f.y, -f.x);
+        let on = |p: Vec2| road_at(p).is_some_and(|e| e.0 < 1.0);
+        if f == Vec2::ZERO || (-4..=4).any(|i| (-5..=3).any(|j| on(p + x * (i as f32 * 2.9) + f * (j as f32 * 2.7)))) {
+            continue;
+        }
+        let name = named(p).map_or("Petrol station".into(), |s| format!("{s} petrol station"));
+        stations.push((p, f, name));
+    }
+    if take.houses && lib.assets.iter().any(|a| a.id == "petrol_station") {
+        for (p, f, name) in stations {
+            let x = Vec2::new(f.y, -f.x);
+            m.objects.retain(|o| o.kind == "freeroam_place" || { let d = Vec2::new(o.pos.x, o.pos.z) - p; d.dot(x).abs() > 17.0 || !(-22.0..13.0).contains(&d.dot(f)) });
+            let yaw = (f.x.atan2(f.y).to_degrees() * 10.0).round() / 10.0;
+            let num = super::project::num;
+            let to = |p: Vec2| Vec3::new((p.x * 100.0).round() / 100.0, 0.0, (p.y * 100.0).round() / 100.0);
+            let mut s = Object::new("prop", to(p), yaw);
+            s.id = id("o");
+            s.set("asset", json!("petrol_station"));
+            m.objects.push(s);
+            let spots: Vec<Vec3> = [2.1f32, -2.1, 5.9, -5.9].iter().map(|k| to(p + x * *k)).collect();
+            let mut g = super::kinds::make("freeroam_place", spots[0], yaw);
+            g.id = id("o");
+            g.set("name", json!(name));
+            g.set("type", json!("gas"));
+            g.set("source", json!("osm"));
+            g.set("spots", json!(spots.iter().map(|p| json!([num(p.x), 0.0, num(p.z), num(yaw)])).collect::<Vec<_>>()));
+            m.objects.push(g);
+        }
+    }
+    m.objects.extend(lots.into_iter().map(|mut o| { o.id = id("o"); o }));
     m
+}
+
+/// Is a point in a ring?
+fn within_ring(p: &[Vec2], q: Vec2) -> bool {
+    let mut on = false;
+    for i in 0..p.len() {
+        let (a, b) = (p[i], p[(i + 1) % p.len()]);
+        if (a.y > q.y) != (b.y > q.y) && q.x < a.x + (q.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+            on = !on;
+        }
+    }
+    on
+}
+
+/// How far a point is from a ring's line.
+fn to_ring(p: &[Vec2], q: Vec2) -> f32 {
+    (0..p.len()).map(|i| {
+        let (a, d) = (p[i], p[(i + 1) % p.len()] - p[i]);
+        q.distance(a + d * ((q - a).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0))
+    }).fold(f32::INFINITY, f32::min)
+}
+
+/// The largest car parks, well apart: each a place to start from with a row
+/// of free bays, and cars in some of the others.
+fn car_parks(o: &Osm, at: &HashMap<i64, Vec2>, reach: f32, free: &dyn Fn(Vec2) -> bool, named: &dyn Fn(Vec2) -> Option<String>) -> Vec<Object> {
+    const MOST: usize = 6;
+    const BAY: f32 = 2.7;
+    const CARS: usize = 130;
+    let mut all: Vec<(f32, Vec2, Vec2, f32, f32, Vec<Vec2>, String)> = o.ways.values().filter(|w| w.tag("amenity") == "parking" && !matches!(w.tag("parking"), "underground" | "multi-storey" | "rooftop" | "sheds" | "carports") && w.nodes.len() > 4 && w.nodes[0] == w.nodes[w.nodes.len() - 1]).filter_map(|w| {
+        let p: Vec<Vec2> = w.nodes[1..].iter().filter_map(|n| at.get(n)).copied().collect();
+        let (mid, along, long, short) = rect(&p)?;
+        let a = area(&p);
+        // (an L of narrow lanes is no yard)
+        (p.iter().all(|q| q.abs().max_element() < reach - 12.0) && long > 22.0 && short > 13.0 && a > long * short * 0.6).then(|| (a, mid, along, long, short, p, w.tag("name").to_string()))
+    }).collect();
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (mut out, mut got, mut cars): (Vec<Object>, Vec<Vec2>, usize) = Default::default();
+    for (_, mid, u, long, short, ring, name) in all {
+        if got.len() == MOST {
+            break;
+        }
+        if got.iter().any(|g| g.distance(mid) < reach * 0.22) {
+            continue;
+        }
+        let v = u.perp();
+        // rows: (across from the middle, the way the noses look); cars stand
+        // on both long sides, and back to back down the middle of a wide one
+        let side = short * 0.5 - 3.0;
+        let mut rows = vec![(-side, 1.0f32), (side, -1.0)];
+        if short < 17.0 {
+            rows.pop();
+        }
+        if short > 34.0 {
+            rows.extend([(-2.6, -1.0), (2.6, 1.0)]);
+        }
+        let n = ((long - 4.0) / BAY).floor() as usize;
+        let stand = |k: usize, c: f32| mid + u * ((k as f32 - (n as f32 - 1.0) * 0.5) * BAY) + v * c;
+        let ok = |k: usize, c: f32| { let p = stand(k, c); [-2.2f32, 0.0, 2.2].iter().all(|d| within_ring(&ring, p + v * *d) && free(p + v * *d)) };
+        // the longest free run of a row, as near to its middle as can be
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (q, row) in rows.iter().enumerate() {
+            let mut from = 0;
+            for k in 0..=n {
+                if k == n || !ok(k, row.0) {
+                    if k - from > best.map_or(3, |b| b.2) {
+                        best = Some((q, from, k - from));
+                    }
+                    from = k + 1;
+                }
+            }
+        }
+        let Some((row, from, len)) = best else { continue };
+        let take = len.min(6);
+        let from = from + (len - take) / 2;
+        let yaw = |way: f32| { let f = v * way; (f.x.atan2(f.y).to_degrees() * 10.0).round() / 10.0 };
+        let num = super::project::num;
+        let to = |p: Vec2| Vec3::new((p.x * 100.0).round() / 100.0, 0.0, (p.y * 100.0).round() / 100.0);
+        let spots: Vec<Vec3> = (from..from + take).map(|k| to(stand(k, rows[row].0))).collect();
+        let w = yaw(rows[row].1);
+        let mut f = super::kinds::make("freeroam_place", spots[0], w);
+        let name = if name.is_empty() { named(mid).map_or("Car park".into(), |s| format!("{s} car park")) } else { name };
+        f.set("name", json!(name));
+        f.set("source", json!("osm"));
+        f.set("spots", json!(spots.iter().map(|p| json!([num(p.x), 0.0, num(p.z), num(w)])).collect::<Vec<_>>()));
+        out.push(f);
+        got.push(mid);
+        // (the same cars every time)
+        let mut h = (mid.x * 13.7 + mid.y * 7.3).abs() as u64 + 11;
+        for (q, (c, way)) in rows.iter().enumerate() {
+            for k in 0..n {
+                h = h.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let dice = (h >> 33) % 1000;
+                if dice > 430 || cars >= CARS || (q == row && k + 1 >= from && k <= from + take) || !ok(k, *c) {
+                    continue;
+                }
+                let model = ["golf", "fiat", "audi", "hyundai", "toyota", "bmw", "van", "mercedes"][((h >> 45) % 8) as usize];
+                let mut car = Object::new("parked_car", to(stand(k, *c)), yaw(if dice % 3 == 0 { -way } else { *way }));
+                car.set("model", json!(model));
+                car.set("bay", json!(true));
+                out.push(car);
+                cars += 1;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1463,6 +1636,42 @@ pub mod tests {
         let all: f32 = m.roads.iter().map(long).sum();
         assert!((all - 350.0).abs() < 3.0, "{all}: {:?}", m.roads.iter().map(|r| (r.name.clone(), long(r), r.lanes)).collect::<Vec<_>>());
         assert!(m.roads.iter().all(|r| r.lanes.1 > 0), "a one way street is left");
+    }
+
+    /// A car park of 70 x 36 m with a kiosk in one corner, a road beside it.
+    #[test]
+    fn a_car_park_is_a_place_to_start_from() {
+        let c = LatLon { lat: 50.33, lon: 6.94 };
+        let mut s = String::from("<osm version=\"0.6\">\n");
+        for (i, (e, n)) in [(-300.0, -30.0), (300.0, -30.0), (-35.0, -18.0), (35.0, -18.0), (35.0, 18.0), (-35.0, 18.0), (-36.0, 10.0), (-14.0, 10.0), (-14.0, 19.0), (-36.0, 19.0)].iter().enumerate() {
+            let p = earth(*e, *n, c);
+            s += &format!("<node id=\"{}\" lat=\"{:.8}\" lon=\"{:.8}\"/>\n", i + 1, p.lat, p.lon);
+        }
+        s += "<way id=\"1\"><nd ref=\"1\"/><nd ref=\"2\"/><tag k=\"highway\" v=\"secondary\"/><tag k=\"name\" v=\"Station Road\"/></way>\n";
+        for (id, n, t) in [(2, 3, "k=\"amenity\" v=\"parking\""), (3, 7, "k=\"building\" v=\"kiosk\"")] {
+            s += &format!("<way id=\"{id}\"><nd ref=\"{n}\"/><nd ref=\"{}\"/><nd ref=\"{}\"/><nd ref=\"{}\"/><nd ref=\"{n}\"/><tag {t}/></way>\n", n + 1, n + 2, n + 3);
+        }
+        let p = earth(200.0, -42.0, c);
+        s += &format!("<node id=\"90\" lat=\"{:.8}\" lon=\"{:.8}\"><tag k=\"amenity\" v=\"fuel\"/></node></osm>", p.lat, p.lon);
+        let lib = Library::load(std::path::Path::new("."));
+        let m = make(&read(s.as_bytes()).unwrap(), c, &Take { reach: 1200.0, ..Take::default() }, &lib, &HashSet::new());
+        // the petrol station looks at the road (that runs north of it, -z)
+        if lib.assets.iter().any(|a| a.id == "petrol_station") {
+            let s = m.objects.iter().find(|o| o.s("asset") == "petrol_station").unwrap();
+            assert!((s.pos.x - 200.0).abs() < 1.0 && s.pos.z > 42.0 && s.pos.z < 50.0 && s.yaw.abs() > 179.0, "{} {}", s.pos, s.yaw);
+            assert!(m.objects.iter().any(|o| o.kind == "freeroam_place" && o.s("type") == "gas"));
+        }
+        let place = m.objects.iter().find(|o| o.kind == "freeroam_place" && o.s("type") != "gas").unwrap();
+        assert_eq!(place.s("name"), "Station Road car park");
+        let spots: Vec<Vec2> = place.x["spots"].as_array().unwrap().iter().map(|v| Vec2::new(v[0].as_f64().unwrap() as f32, v[2].as_f64().unwrap() as f32)).collect();
+        let cars: Vec<Vec2> = m.objects.iter().filter(|o| o.kind == "parked_car").map(|o| Vec2::new(o.pos.x, o.pos.z)).collect();
+        assert!(spots.len() == 6 && cars.len() > 6, "{} {}", spots.len(), cars.len());
+        for (k, q) in spots.iter().chain(&cars).enumerate() {
+            assert!(q.x.abs() < 34.0 && q.y.abs() < 17.0, "{q}");
+            // (north is -z: the kiosk is at the back left)
+            assert!(!(q.x < -13.0 && q.y < -9.0 && q.y > -20.0), "{q} in the kiosk");
+            assert!(spots.iter().chain(&cars).enumerate().all(|(j, o)| j == k || o.distance(*q) > 2.5), "{q} on another car");
+        }
     }
 
     #[test]
