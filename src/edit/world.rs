@@ -83,7 +83,7 @@ pub struct World {
     waters: (Vec<Arc<Object>>, Option<f32>),
     /// how each of them looks, and how they go on past the map's edge
     pub water_meshes: Vec<Arc<Mesh>>,
-    bed: terrain::Bed,
+    pub bed: terrain::Bed,
     grid: Arc<HashMap<(i32, i32), Vec<(u32, u32)>>>,
     pub base: Option<Arc<Ground>>,
     /// the way round the track the map is based on

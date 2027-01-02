@@ -224,6 +224,13 @@ impl Core {
         self.lay_roads(&ids);
         self.tidy_junctions();
         self.world.sync(&self.s);
+        // (a height map shows the roofs of a town as well)
+        if let (Some(town), Some(mut t)) = (&m.town, self.s.terrain.take()) {
+            let wet = |p: Vec2| self.world.water.as_ref().is_some_and(|w| w.depth(p.x, p.y) > -3.0);
+            super::between::level(&mut t, town, &self.world.bed, &wet, self.sea());
+            self.s.terrain = Some(t);
+            self.world.sync(&self.s);
+        }
         // the houses stand on the ground the roads left
         let w = &self.world;
         // (an outline drawn into the water: no house there)

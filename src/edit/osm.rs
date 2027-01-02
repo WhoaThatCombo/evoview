@@ -390,7 +390,7 @@ impl Town {
     const DENSE: f32 = 0.25;
 
     /// `l`: the outlines of the houses, `r`: metres from the middle.
-    fn of(l: &[&[Vec2]], r: f32) -> Town {
+    pub fn of(l: &[&[Vec2]], r: f32) -> Town {
         let n = (2.0 * r / Self::CELL).ceil() as usize + 1;
         let mut on = vec![0.0f32; n * n];
         for p in l {
@@ -415,6 +415,21 @@ impl Town {
             on = out;
         }
         Town { n, r, share: on }
+    }
+
+    /// How much of a town it is there: 0 outside, 1 inside, smoothly.
+    pub fn much(&self, p: Vec2) -> f32 {
+        let c = |v: f32| (v + self.r) / Self::CELL - 0.5;
+        let (x, z) = (c(p.x), c(p.y));
+        if self.n < 2 || x < 0.0 || z < 0.0 || x >= (self.n - 1) as f32 || z >= (self.n - 1) as f32 {
+            return 0.0;
+        }
+        let (i, j) = (x as usize, z as usize);
+        let (u, v) = (x - i as f32, z - j as f32);
+        let q = |a: usize, b: usize| self.share[(j + b) * self.n + i + a];
+        let s = (q(0, 0) * (1.0 - u) + q(1, 0) * u) * (1.0 - v) + (q(0, 1) * (1.0 - u) + q(1, 1) * u) * v;
+        let t = ((s - Self::DENSE * 0.6) / (Self::DENSE * 0.5)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 
     pub fn at(&self, p: Vec2) -> bool {
