@@ -463,6 +463,52 @@ fn called(w: &Way) -> Vec<&str> {
     vec![w.tag("name:en"), w.tag("int_name"), w.tag("name:ja_rm"), w.tag("name:ja-Latn"), w.tag("name:ko-Latn"), w.tag("ref"), own]
 }
 
+/// A curve through the points of a long straight and the bend after it swings
+/// out to the other side before the bend: 2.7 m in a street of San Francisco.
+/// Points shortly before and after a bend hold the straight.
+fn straight(l: &mut Line, p: Vec<Vec2>, joins: Vec<bool>, keep: Vec<bool>, shut: bool) -> (Vec<Vec2>, Vec<bool>, Vec<bool>) {
+    const LONG: f32 = 42.0;
+    let k: Vec<usize> = (0..p.len()).filter(|i| keep[*i]).collect();
+    let m = k.len();
+    if m < 3 {
+        return (p, joins, keep);
+    }
+    // (how much it bends at a kept point, radians)
+    let bend = |i: usize| -> f32 {
+        if !shut && (i == 0 || i + 1 == m) {
+            return 0.0;
+        }
+        let (a, b, c) = (p[k[(i + m - 1) % m]], p[k[i]], p[k[(i + 1) % m]]);
+        let t = (b - a).angle_to(c - b).abs();
+        // (a real corner ends both straights by itself)
+        if t > 1.04 && !joins[k[i]] { 0.0 } else { t }
+    };
+    let (mut q, mut j, mut on, mut n, mut bridge): (Vec<Vec2>, Vec<bool>, Vec<bool>, Vec<i64>, Vec<u8>) = Default::default();
+    for i in 0..m {
+        let to = if i + 1 < m { k[i + 1] } else { p.len() };
+        for t in k[i]..to {
+            (q.push(p[t]), j.push(joins[t]), on.push(keep[t]), n.push(l.n[t]), bridge.push(l.bridge[t]));
+        }
+        if i + 1 == m && !shut {
+            break;
+        }
+        let (a, b) = (p[k[i]], p[k[(i + 1) % m]]);
+        let long = a.distance(b);
+        if long < LONG {
+            continue;
+        }
+        let (x, y) = (bend(i), bend((i + 1) % m));
+        let at = 0.3 * long.min(60.0);
+        for (s, need) in [(at, x), (long - at, y)] {
+            if need > 0.035 {
+                (q.push(a.lerp(b, s / long)), j.push(false), on.push(true), n.push(i64::MIN), bridge.push(l.bridge[to - 1]));
+            }
+        }
+    }
+    (l.n, l.bridge) = (n, bridge);
+    (q, j, on)
+}
+
 /// A road of the map with what its tags say.
 fn road_of(w: &Way) -> Road {
     let h = w.tag("highway");
@@ -970,6 +1016,7 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
             need[l.n.len() / 2] = true;
         }
         let keep = thin(&p, &need, if l.rank == 0 { 0.35 } else { 0.6 });
+        let (p, joins, keep) = straight(&mut l, p, joins, keep, shut);
         let mut road = road_of(&l.way);
         let width = road.nodes[0].width;
         road.nodes.clear();
@@ -1019,7 +1066,7 @@ pub fn make(o: &Osm, c: LatLon, take: &Take, lib: &Library, busy: &HashSet<Strin
             }
         }
         if l.rank == 0 && shut {
-            let d = length(&l);
+            let d = p.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>();
             if race.as_ref().map_or(true, |r| d > r.0) {
                 race = Some((d, road.id.clone()));
             }
@@ -1672,6 +1719,29 @@ pub mod tests {
             assert!(!(q.x < -13.0 && q.y < -9.0 && q.y > -20.0), "{q} in the kiosk");
             assert!(spots.iter().chain(&cars).enumerate().all(|(j, o)| j == k || o.distance(*q) > 2.5), "{q} on another car");
         }
+    }
+
+    /// A street straight for 200 m, then a bend of 12 degrees.
+    #[test]
+    fn a_straight_street_is_straight() {
+        let c = LatLon { lat: 50.33, lon: 6.94 };
+        let mut s = String::from("<osm version=\"0.6\">\n");
+        let bend = 12f64.to_radians();
+        for (i, (e, n)) in [(-200.0, 0.0), (-90.0, 0.1), (0.0, 0.0), (30.0 * bend.cos(), 30.0 * bend.sin()), (200.0 * bend.cos(), 200.0 * bend.sin())].iter().enumerate() {
+            let p = earth(*e, *n, c);
+            s += &format!("<node id=\"{}\" lat=\"{:.8}\" lon=\"{:.8}\"/>\n", i + 1, p.lat, p.lon);
+        }
+        s += "<way id=\"1\"><nd ref=\"1\"/><nd ref=\"2\"/><nd ref=\"3\"/><nd ref=\"4\"/><nd ref=\"5\"/><tag k=\"highway\" v=\"residential\"/></way></osm>";
+        let lib = Library::load(std::path::Path::new("."));
+        let m = make(&read(s.as_bytes()).unwrap(), c, &Take { reach: 1200.0, ..Take::default() }, &lib, &HashSet::new());
+        let r = &m.roads[0];
+        let q = super::super::roads::Curve::through(&r.nodes, false);
+        let b = bend as f32;
+        for s in &q.s {
+            let off = if s.pos.x < 0.0 { s.pos.z.abs() } else { (s.pos.x * b.sin() + s.pos.z * b.cos()).abs() };
+            assert!(off < 0.8, "{off} m beside the street at {}", s.pos);
+        }
+        assert!(r.nodes.len() <= 7, "{}", r.nodes.len());
     }
 
     #[test]
